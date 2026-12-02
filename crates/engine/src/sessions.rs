@@ -627,10 +627,22 @@ impl SessionsEngine {
             .inner
             .agent_tokens
             .mint(chat_id, run_id, &space_id, &self.inner.device_id);
-        let mut injection = launch.injection_for_harness(lease.token(), harness.id())?;
+        let mut injection = launch.injection_for_harness(
+            lease.token(),
+            harness.id(),
+            chat.parent_chat_id.is_some(),
+        )?;
         // The harness scrubs a sandboxed worker's child environment (P12) only
         // on this flag; it cannot see roles itself.
         stamp_worker_flag(&mut injection, self.is_task_worker_chat(&chat, &space_id));
+        // The lean tool policy is harness-neutral; each adapter translates it.
+        let workspace = self.inner.workspace()?;
+        let spec = workspace.chat_task_spec(&chat.id, &space_id);
+        injection.tool_policy = launch_tool_policy_for(
+            chat.parent_chat_id.is_some(),
+            spec,
+            workspace.chat_launch_role(&chat.id).as_deref(),
+        );
         Some((lease, injection))
     }
 
@@ -7093,6 +7105,67 @@ fn is_task_worker(
         && assigned_role == Some(mast_proto::AgentRoleProfile::Worker)
 }
 
+/// The lean tool policy for an autonomous child run, or `None` to keep the harness's defaults.
+fn launch_tool_policy_for(
+    has_parent: bool,
+    spec: Option<mast_proto::WorkItemTaskSpec>,
+    launch_role: Option<&str>,
+) -> Option<mast_harness::agent_tools::LaunchToolPolicy> {
+    use mast_proto::{LaunchRole, TaskRole};
+    let spec = spec.filter(|spec| has_parent && spec.required_report && spec.claude_restrict_tools != Some(false))?;
+    let role = match launch_role {
+        Some("reviewer") => LaunchRole::Reviewer,
+        Some("verifier") => LaunchRole::Verifier,
+        Some("lead" | "manager" | "coordinator") => LaunchRole::Coordinator,
+        _ => match spec.task_class.role {
+            TaskRole::Reviewer => LaunchRole::Reviewer,
+            TaskRole::SpecAuditor => LaunchRole::Verifier,
+            TaskRole::LeadIntegrator | TaskRole::ArchitectPlanner => LaunchRole::Coordinator,
+            TaskRole::Implementer | TaskRole::TestAuthor | TaskRole::DocWriter => LaunchRole::Worker,
+        },
+    };
+    Some(mast_harness::agent_tools::LaunchToolPolicy { role, extra_tools: spec.extra_tools })
+}
+
+#[cfg(test)]
+mod launch_tool_policy_tests {
+    use super::launch_tool_policy_for;
+    use mast_proto::{LaunchRole, TaskRole, WorkItemTaskSpec};
+
+    fn spec(role: TaskRole) -> WorkItemTaskSpec {
+        let mut spec = WorkItemTaskSpec { required_report: true, extra_tools: vec!["Skill".into()], ..Default::default() };
+        spec.task_class.role = role;
+        spec
+    }
+
+    #[test]
+    fn launch_role_and_task_role_pick_the_tool_set_role() {
+        let role = |spec, launch| launch_tool_policy_for(true, Some(spec), launch).unwrap().role;
+        assert_eq!(role(spec(TaskRole::Implementer), Some("reviewer")), LaunchRole::Reviewer);
+        assert_eq!(role(spec(TaskRole::Implementer), Some("verifier")), LaunchRole::Verifier);
+        for launch in ["lead", "manager", "coordinator"] {
+            assert_eq!(role(spec(TaskRole::Implementer), Some(launch)), LaunchRole::Coordinator);
+        }
+        assert_eq!(role(spec(TaskRole::Reviewer), None), LaunchRole::Reviewer);
+        assert_eq!(role(spec(TaskRole::SpecAuditor), None), LaunchRole::Verifier);
+        assert_eq!(role(spec(TaskRole::LeadIntegrator), None), LaunchRole::Coordinator);
+        assert_eq!(role(spec(TaskRole::DocWriter), Some("other")), LaunchRole::Worker);
+        assert_eq!(launch_tool_policy_for(true, Some(spec(TaskRole::Implementer)), None).unwrap().extra_tools, ["Skill"]);
+    }
+
+    #[test]
+    fn opt_out_missing_report_or_no_parent_keep_harness_defaults() {
+        let mut opted_out = spec(TaskRole::Implementer);
+        opted_out.claude_restrict_tools = Some(false);
+        assert!(launch_tool_policy_for(true, Some(opted_out), None).is_none());
+        let mut no_report = spec(TaskRole::Implementer);
+        no_report.required_report = false;
+        assert!(launch_tool_policy_for(true, Some(no_report), None).is_none());
+        assert!(launch_tool_policy_for(false, Some(spec(TaskRole::Implementer)), None).is_none());
+        assert!(launch_tool_policy_for(true, None, None).is_none());
+    }
+}
+
 #[cfg(test)]
 mod worker_scrub_tests {
     use super::{is_task_worker, stamp_worker_flag};
@@ -7120,6 +7193,7 @@ mod worker_scrub_tests {
 
     fn injection(preset: Option<&str>) -> AgentToolsInjection {
         AgentToolsInjection {
+            tool_policy: None,
             server_name: "mast-agent".into(),
             command: "/bin/true".into(),
             args: Vec::new(),

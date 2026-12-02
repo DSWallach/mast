@@ -30,6 +30,13 @@ variables are ignored). It is launched with:
 | `MAST_PEER_URL` / `MAST_PEER_TOKEN` | Legacy way to configure a peer MCP server. Prefer `mast mcp --peer NAME` for a pairing saved on this device. |
 | `MAST_AGENT_TOKEN` | Engine-minted per-Run capability token (revoked at Run end). |
 
+Child runs use the Compact schema profile across supported harnesses. Parentless
+runs keep the usual profile, including Compact for Antigravity. The engine
+resolves tool access separately. A child with a Worker launch role uses the
+Worker catalog when its work item has no task spec. Reviewer or Verifier
+launches use the Verifier catalog, and standing Manager and Lead roles retain
+their orchestration catalogs.
+
 To dispatch workers to a saved paired device, explicitly register a separate
 stdio server in Claude Code or Codex. In both, set the command to your
 installed Mast executable and the arguments to `["mcp", "--peer", "NAME"]`.
@@ -47,7 +54,9 @@ engine-command result by run key with `peer_command_status`. See [Peer link](int
 Every tool call re-authenticates the token (`AgentAuthenticate`); the engine
 answers with the Chat the token was minted for. `MAST_CHAT_ID` is no longer
 read: no self-declared origin is trusted. With a token, every `send_message` is
-prefixed with a `[Message from Mast chat <title> (<id8>) …]` line, the server
+prefixed with a `[Message from Mast chat <title> (<id8>) …]` line (directing the
+recipient to reply with `report_to_parent` when the sender is its parent, and
+`send_message` otherwise), the server
 refuses to message its own chat, and the Work Outline agent tools
 (`work_outline_*`, forwarded to `AgentToolCall`) are listed. The server
 instructions and the create/resolve tool descriptions tell agents to raise
@@ -76,7 +85,7 @@ may discard it when rewriting the options.
 | `interrupt_chat`, `respond_to_input` | Only chats the caller created. On approval prompts, an agent caller may always answer `"No"`, while `"Yes"` requires caller `Auto` (`autoApprove` with a writable sandbox, never `read-only`) or caller `Rules` matching an enabled Space approval rule on the command; `"Always allow"` is always refused for agents. |
 | `wait_for_turn`, `read_chat` | Chats the caller created, plus non-archived chats on items in its subtree or project; `read_chat` also reads the caller and recorded handoff predecessors in scope even after archiving. |
 | `archive_chat` | Chats the caller created; eligible project workers can also be archived. Archiving also cancels the build jobs the chat waits on (a job another chat still waits on only drops this chat), unless a hand-off successor took over. |
-| `send_message` | Chats the caller created, its parent, or non-archived chats on items in its subtree or project. A non-child, non-parent target cannot have a wider sandbox. An Ask chat can send a plain note to an Auto chat in the same nearest project using the default delivery or queue mode without waiting. Unknown argument fields now return an error. |
+| `send_message` | Chats the caller created or non-archived chats on items in its subtree or project; messaging your own parent via `send_message` is refused and directs you to `report_to_parent`. A non-child target cannot have a wider sandbox. An Ask chat can send a plain note to an Auto chat in the same nearest project using the default delivery or queue mode without waiting. Unknown argument fields now return an error. |
 | `report_to_parent` | Needs a parent chat. Optional `completion` (`testedSha`, `evidence`, and optional `changelogFragmentPath`, `docDeltaPaths`, `artifactRefs`) starts one reviewer for the full diff against the integration base, ending at that commit. The pointers are listed in the reviewer's prompt. Each path must be repo-relative with no `..` (at most 16, 256 bytes each) and each artifact ref must be `mast-artifact:<id>`; an invalid one is dropped on its own and the commit and evidence still count. The reviewer cannot change the reviewed item's status or use final handback for that item. The reply gains `reviewDispatch`. Not combinable with `finalHandback`. |
 | `hand_off_orchestrator` | Starts a successor on the same work item and transfers worker chats, including idle and archived workers. Use the same `idempotencyKey` to retry. Pass `autoApprove: true` only from an Auto chat. Omitting it keeps the source's approval settings. Pass `false` to turn off Auto. A delegated hand-off also requires the source chat to be on Auto when explicitly requesting Auto. |
 | `list_chats` | Lists the caller and its child chats. `workers: true` also lists workers in project scope. Each summary includes `autoApprove` and the configured `contextWindow` option, or `null` when no window is configured. |
@@ -135,6 +144,11 @@ A worker whose single tool call stays open (a hung wait loop, an ssh that never 
 - **Per-kind long-call limits.** The `longToolCall` limit for an autonomous worker is 60 minutes for a build command (`cargo`, `remote-cargo.sh`, `make`, `ninja`, …), 20 minutes for other shell commands and ACP tools, and 4 minutes for an MCP, file, search or web tool. Other workers keep 20 minutes for every call.
 - **Auto-continue is on** for an autonomous worker whose item is still open, with the usual three nudges, even when the Manager's own toggle is off. The Manager's master wake switch still turns it off. When the worker stops with its item open, the `autoContinueStopped` event goes out at once instead of after the routine hold of up to 30 minutes.
 - **Scope flags.** At each turn end and at each `report_to_parent`, Mast compares the worker's worktree with the commit its turn started on (commits, edits and untracked files). Paths outside the task spec's `ownedPaths` are flagged in the next report the parent reads: "Scope: edited outside the task's ownedPaths (flagged, not reverted): <paths>". Each path is listed once; later reports name only paths found since. Nothing is reverted. Archiving the worker drops this state. A task with no `ownedPaths` flags nothing.
+- **Lean launch tools.** An autonomous worker (a child chat with a required report) starts with Mast's core capabilities plus subagents (`shell`, `edit`, `search`, `mcp:mast-agent`, `subagents`) instead of its harness's full tool list. One shared policy decides this; each harness only translates it. A Space context profile that sets `capabilities` replaces the default (add `subagents` to keep them); the task spec's `extraTools` are added on top either way; `claudeRestrictTools: false` in the task spec opts the item out for every harness. Per harness:
+  - **Claude Code:** `--tools Bash,Read,Edit,Write,Grep,Glob,ToolSearch,Agent`, saving startup tokens. `WebSearch`, `WebFetch`, `TodoWrite`, `NotebookEdit` and `Skill` are gone unless listed in `extraTools` (plain built-in names; `"default"`, empty and non-alphanumeric entries are ignored with a warning).
+  - **Codex:** thread `config` flags: `features.shell_tool` on, `agents.enabled` on, `web_search` disabled, browser and computer use off. `extraTools` are Claude-native names and are logged once and ignored. Codex has no separate edit switch, so `edit` is not restricted.
+  - **Antigravity and OpenCode:** no native tool allowlist, so the policy is not enforced. Mast logs that once at launch. Antigravity still gets the Compact MCP catalog and its declaration budget.
+  Chats that are not autonomous, and title-only runs, are unchanged on every harness.
 
 **First-response stall for ACP agents.** For every chat, not only autonomous workers, a Devin, Hermes, Pi or Antigravity turn errors out with "<agent> did not respond to the prompt at all (no wire activity for 45s)" when the agent sends no turn progress within 45 seconds of the prompt. Advertising commands or modes does not count as a response. Once the agent answers, the turn may run as long as it needs. Grok keeps its 30-second bound. To turn the bound off (for example, an agent that is legitimately slow to start on one machine), set `MAST_ACP_PROMPT_STALL_MS=0` in the engine's environment; any other value sets the bound in milliseconds.
 
@@ -350,11 +364,14 @@ Reading `quota_status` probes each provider that is due (at most every 90 s,
 service. A call made while another is probing does not wait for those probes; it
 returns the last data (`used` is `null` before the first reading).
 Probes use the live sign-in on this device and never refresh a token. Verified
-Claude usage-endpoint throttling retains a prior provider sample only on the
-same source and credential generation. `quota_status` can keep that provider
+Claude usage-endpoint throttling retains a prior provider sample (or seeds a
+cold broker from the token gate's verified cached reading) only on the same
+source and credential generation, bounded by `reservation_ttl` (normally 10
+minutes, capped at 15 minutes) from the original observation so every admitted
+launch stays reserved across the window. `quota_status` can keep that provider
 percentage and later mark it `stale`; expiry or a window reset hides its windows
 from headroom and suppresses its wake warning. Admission still requires a
-sample within its original freshness budget. Confirmed missing credentials
+sample within that original freshness budget. Confirmed missing credentials
 invalidate the source; an indeterminate credential lookup holds the route
 without treating it as sign-out. Other failed probes use a local estimate from
 `token-usage.sqlite3`: the last good reading from the past 5 hours, scaled by the
@@ -623,7 +640,9 @@ Decisions, Open questions, Standing preferences and Recent user requests, in tha
 order. `content` and `kind` are optional fields: a host that predates them
 rejects the call or reads the default kind, and nothing else changes.
 
-A message to the parent chat (and `report_to_parent`) is not a direct send: the
+`report_to_parent` is not a direct send (calling `send_message` targeting your
+own parent is refused and directs you to `report_to_parent` so `completion` and
+`finalHandback` are not lost): the
 engine queues a "worker report" wake event (text capped at 4 KB, cut text marked)
 and delivers it in the parent's next "Worker updates:" batch, only while the
 parent is idle and the user is not drafting or recently active there (a user

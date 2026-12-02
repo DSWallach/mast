@@ -779,6 +779,55 @@ fn check_agent_option(request: &RunRequest) -> Result<(), HarnessError> {
     crate::agent_definition::request_agent(HarnessId::ClaudeCode, request).map(|_| ())
 }
 
+/// The one place Claude's `--tools` is emitted: the shared launch policy
+/// (`launch_policy::resolve`) translated to Claude's built-in names. The task
+/// spec's `extra_tools` are Claude-native names appended to the list.
+fn claude_tools_arg(
+    profile: Option<&mast_proto::context_profile::ContextProfile>,
+    policy: Option<&crate::agent_tools::LaunchToolPolicy>,
+) -> Option<String> {
+    let resolved = crate::launch_policy::resolve(profile, policy)?;
+    let mut tools = context_profile::tools_for(&resolved.capabilities);
+    for tool in &resolved.extra_tools {
+        // Claude treats separators and the literal "default" specially.
+        let valid = !tool.is_empty()
+            && tool != "default"
+            && tool.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+        if !valid {
+            tracing::warn!(tool = %tool, "ignoring extra_tools entry: only plain built-in tool names are supported");
+        } else if !tools.contains(&tool.as_str()) {
+            tools.push(tool);
+        }
+    }
+    Some(tools.join(","))
+}
+
+fn apply_tool_mode(
+    cmd: &mut Command,
+    title_only: bool,
+    system_prompt: Option<&str>,
+    agent_tools: Option<&crate::AgentToolsInjection>,
+    profile: Option<&mast_proto::context_profile::ContextProfile>,
+) {
+    if title_only {
+        cmd.args([
+            "--system-prompt",
+            system_prompt.unwrap_or(crate::TITLE_INSTRUCTIONS),
+            "--tools",
+            "",
+            "--strict-mcp-config",
+            "--mcp-config",
+            "{\"mcpServers\":{}}",
+            "--setting-sources",
+            "",
+        ]);
+    } else if let Some(list) =
+        claude_tools_arg(profile, agent_tools.and_then(|tools| tools.tool_policy.as_ref()))
+    {
+        cmd.arg("--tools").arg(list);
+    }
+}
+
 impl ClaudeHarness {
     async fn run_with_mode(
         &self,
@@ -798,6 +847,7 @@ impl ClaudeHarness {
             self.agent_tools_args(mcp_tools.filter(|_| strict_profile.is_none()))?;
         extra_args.extend(tool_args);
         let mut cmd = self.build_command(&exe, &request, extra_args);
+        apply_tool_mode(&mut cmd, title_only, system_prompt, agent_tools, profile);
         crate::account_home::scrub_worker_env(
             &mut cmd,
             HarnessId::ClaudeCode,
@@ -805,19 +855,6 @@ impl ClaudeHarness {
             request.sandbox,
             agent_tools,
         );
-        if title_only {
-            cmd.args([
-                "--system-prompt",
-                system_prompt.unwrap_or(crate::TITLE_INSTRUCTIONS),
-                "--tools",
-                "",
-                "--strict-mcp-config",
-                "--mcp-config",
-                "{\"mcpServers\":{}}",
-                "--setting-sources",
-                "",
-            ]);
-        }
         if let Some(profile) = profile {
             context_profile::apply(&mut cmd, profile);
         }
@@ -1452,6 +1489,8 @@ fn subagent_limit_env(
 mod tests {
     use super::*;
 
+    const CORE: &str = "Bash,Read,Edit,Write,Grep,Glob,ToolSearch";
+
     #[test]
     fn every_run_caps_subagents_unless_the_engine_environment_does() {
         let none = |_: &str| None;
@@ -1784,6 +1823,94 @@ mod tests {
     }
 
     #[test]
+    fn autonomous_tool_mode_only_adds_the_selected_builtin_tools() {
+        use mast_proto::LaunchRole;
+
+        let harness = ClaudeHarness::new();
+        let request = plain_request();
+        let args_for = |title_only, tools: Option<&crate::AgentToolsInjection>| {
+            let mut cmd = harness.build_command(&PathBuf::from("/bin/claude"), &request, vec![]);
+            apply_tool_mode(&mut cmd, title_only, None, tools, None);
+            cmd.as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>()
+        };
+
+        let mut tools = tools_injection();
+        let baseline = args_for(false, None);
+        assert_eq!(args_for(false, Some(&tools)), baseline);
+        for (role, role_tools) in [
+            (LaunchRole::Worker, ",Agent"),
+            (LaunchRole::Verifier, ",Agent"),
+            (LaunchRole::Reviewer, ",Agent"),
+            (LaunchRole::Coordinator, ",Agent"),
+        ] {
+            tools.tool_policy = Some(crate::agent_tools::LaunchToolPolicy {
+                role,
+                extra_tools: vec!["Skill".into(), "ToolSearch".into()],
+            });
+            let args = args_for(false, Some(&tools));
+            assert_eq!(args[..baseline.len()], baseline);
+            assert_eq!(args[baseline.len()], "--tools");
+            assert_eq!(args[baseline.len() + 1], format!("{}{role_tools},Skill", CORE));
+            assert_eq!(args.len(), baseline.len() + 2);
+        }
+
+        let title_baseline = args_for(true, None);
+        assert_eq!(args_for(true, Some(&tools)), title_baseline);
+        assert_eq!(title_baseline[baseline.len() + 2], "--tools");
+        assert_eq!(title_baseline[baseline.len() + 3], "");
+    }
+
+    #[test]
+    fn explicit_profile_capabilities_beat_the_role_default_and_keep_extras() {
+        use mast_proto::context_profile::{Capability, ContextProfile};
+
+        let set = |role, extra: &[&str]| crate::agent_tools::LaunchToolPolicy {
+            role,
+            extra_tools: extra.iter().map(|tool| tool.to_string()).collect(),
+        };
+        let profile = ContextProfile {
+            capabilities: Some(vec![Capability::Search, Capability::Subagents]),
+            ..Default::default()
+        };
+        let no_agent = ContextProfile { capabilities: Some(vec![Capability::Search]), ..Default::default() };
+        // No explicit profile: an autonomous worker keeps Agent. An explicit profile can drop it.
+        assert_eq!(
+            claude_tools_arg(None, Some(&set(mast_proto::LaunchRole::Worker, &[]))).unwrap(),
+            format!("{CORE},Agent")
+        );
+        assert_eq!(
+            claude_tools_arg(Some(&no_agent), Some(&set(mast_proto::LaunchRole::Worker, &[]))).unwrap(),
+            "Read,Grep,Glob"
+        );
+        // The profile wins: no Bash/Edit/ToolSearch from the worker default; extras are appended.
+        assert_eq!(
+            claude_tools_arg(Some(&profile), Some(&set(mast_proto::LaunchRole::Worker, &["WebSearch"]))).unwrap(),
+            "Read,Grep,Glob,Agent,WebSearch"
+        );
+        // A profile without capabilities leaves the role default alone.
+        assert_eq!(
+            claude_tools_arg(Some(&ContextProfile::default()), Some(&set(mast_proto::LaunchRole::Reviewer, &[]))).unwrap(),
+            format!("{CORE},Agent")
+        );
+        // Profile alone, no engine tool set: the profile list is emitted.
+        assert_eq!(claude_tools_arg(Some(&profile), None).unwrap(), "Read,Grep,Glob,Agent");
+        assert!(claude_tools_arg(None, None).is_none());
+    }
+
+    #[test]
+    fn extra_tools_drops_default_empty_and_non_builtin_names() {
+        let list = |extra: &[&str]| {
+            claude_tools_arg(None, Some(&crate::agent_tools::LaunchToolPolicy {
+                role: mast_proto::LaunchRole::Worker,
+                extra_tools: extra.iter().map(|tool| tool.to_string()).collect(),
+            }))
+            .unwrap()
+        };
+        let core = CORE;
+        assert_eq!(list(&["default", "", "mcp__a-b__c", "Bash(ls)", "WebSearch", "WebSearch"]), format!("{core},Agent,WebSearch"));
+    }
+
+    #[test]
     fn read_only_denies_mutating_tools_and_never_bypasses_permissions() {
         let harness = ClaudeHarness::new();
         for auto_approve in [false, true] {
@@ -1922,6 +2049,7 @@ mod tests {
 
     fn tools_injection() -> crate::AgentToolsInjection {
         crate::AgentToolsInjection {
+            tool_policy: None,
             server_name: "mast-agent".into(),
             command: PathBuf::from("/opt/mast/bin/mast"),
             args: vec!["mcp".into()],

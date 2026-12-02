@@ -60,7 +60,7 @@ use mast_proto::{
 };
 
 use crate::managed_accounts::ManagedAccounts;
-use crate::quota_broker::{ProbeAccount, ProbeError};
+use crate::quota_broker::{ProbeAccount, ProbeError, ProbeReading};
 use crate::repos::home_dir;
 use crate::{EngineError, new_id, now_ms};
 
@@ -1935,9 +1935,24 @@ impl AgentAccounts {
                     .await
                     .map_err(|error| error.probe(refreshable.get(), &token))?
                     .ok_or_else(unavailable)?;
-                // The broker estimates from its own last reading instead.
-                if usage.stale_for.is_some() {
-                    return Err(ProbeError::ClaudeUsageRateLimited(quota_login_generation(&token)));
+                // Preserve the token gate's last good reading as a rate-limited
+                // fallback (with its true observation age) rather than throwing
+                // it away on a cold broker.
+                if let Some(stale_for) = usage.stale_for {
+                    let generation = quota_login_generation(&token);
+                    if quota_windows_complete(harness, &usage) {
+                        let account = self.claude_probe_account(&token).await;
+                        return Err(ProbeError::ClaudeUsageRateLimitedCached {
+                            login_generation: generation,
+                            reading: ProbeReading {
+                                windows: usage.windows,
+                                credit_budget_fraction: None,
+                            },
+                            account,
+                            observed_age: stale_for,
+                        });
+                    }
+                    return Err(ProbeError::ClaudeUsageRateLimited(generation));
                 }
                 let account = self.claude_probe_account(&token).await;
                 (usage, account)
@@ -2011,9 +2026,24 @@ impl AgentAccounts {
                     .await
                     .map_err(|error| error.probe(refreshable, &token))?
                     .ok_or_else(|| ProbeError::Unavailable("no usage data returned".into()))?;
-                // A rate-limited token's last good reading is not a current one.
-                if usage.stale_for.is_some() {
-                    return Err(ProbeError::ClaudeUsageRateLimited(quota_login_generation(&token)));
+                // A rate-limited token's last good reading is not a live one,
+                // but carries its original observation age as a verified
+                // fallback when the broker has no reading yet.
+                if let Some(stale_for) = usage.stale_for {
+                    let generation = quota_login_generation(&token);
+                    if quota_windows_complete(harness, &usage) {
+                        let account = self.claude_probe_account(&token).await;
+                        return Err(ProbeError::ClaudeUsageRateLimitedCached {
+                            login_generation: generation,
+                            reading: ProbeReading {
+                                windows: usage.windows,
+                                credit_budget_fraction: None,
+                            },
+                            account,
+                            observed_age: stale_for,
+                        });
+                    }
+                    return Err(ProbeError::ClaudeUsageRateLimited(generation));
                 }
                 (usage, self.claude_probe_account(&token).await)
             }
@@ -2654,14 +2684,15 @@ fn quota_login_generation(access_token: &str) -> [u8; 32] {
     Sha256::digest(access_token.as_bytes()).into()
 }
 
-fn claude_profile_quota_account(
+pub(crate) fn claude_profile_quota_account(
     profile: &serde_json::Value,
     generation: [u8; 32],
 ) -> Option<ProbeAccount> {
     let organization = profile.get("organization")?;
     if !matches!(
         organization.get("organization_type")?.as_str()?,
-        "claude_pro" | "claude_max"
+        // Team's included usage windows are per member of the organization.
+        "claude_pro" | "claude_max" | "claude_team"
     ) {
         return None;
     }
@@ -3710,7 +3741,19 @@ mod tests {
         let generation = quota_login_generation("synthetic-claude-token");
         let personal = claude_profile_quota_account(&account("claude_max"), generation).unwrap();
         assert!(claude_profile_quota_account(&account("claude_pro"), generation) == Some(personal));
-        assert!(claude_profile_quota_account(&account("claude_team"), generation).is_none());
+        let team = account("claude_team");
+        let seat = claude_profile_quota_account(&team, generation).unwrap();
+        assert!(seat == personal);
+        let rotated = claude_profile_quota_account(&team, quota_login_generation("renewed")).unwrap();
+        assert!(seat != rotated && seat.same_pool(&rotated));
+        let mut teammate = team.clone();
+        teammate["account"]["uuid"] = serde_json::json!(second_id);
+        let teammate = claude_profile_quota_account(&teammate, generation).unwrap();
+        assert!(!seat.same_pool(&teammate));
+        let mut malformed = team;
+        malformed["organization"]["uuid"] = serde_json::json!("invalid");
+        assert!(claude_profile_quota_account(&malformed, generation).is_none());
+        assert!(claude_profile_quota_account(&account("claude_enterprise"), generation).is_none());
         assert!(claude_profile_quota_account(&serde_json::Value::Null, generation).is_none());
 
         let auth = |workspace, access| serde_json::json!({
@@ -3859,7 +3902,11 @@ mod tests {
         let probed = accounts
             .quota_probe_managed(&managed, HarnessId::ClaudeCode, &id)
             .await;
-        assert!(matches!(probed, Err(ProbeError::ClaudeUsageRateLimited(_))));
+        assert!(matches!(
+            probed,
+            Err(ProbeError::ClaudeUsageRateLimited(_)
+                | ProbeError::ClaudeUsageRateLimitedCached { .. })
+        ));
     }
 
     #[tokio::test]

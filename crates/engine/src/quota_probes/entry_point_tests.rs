@@ -33,7 +33,7 @@ type Readings = Arc<Mutex<[Result<ProbeReading, ProbeError>; 3]>>;
 /// What a managed login's probe returns, by account id.
 type ManagedScript = Arc<Mutex<BTreeMap<String, Result<(ProbeReading, ProbeAccount), ProbeError>>>>;
 /// The login each provider's Default probe reports.
-type ProbeAccounts = Arc<Mutex<[ProbeAccount; 3]>>;
+type ProbeAccounts = Arc<Mutex<[Option<ProbeAccount>; 3]>>;
 
 fn fixture_account(index: usize) -> ProbeAccount {
     ProbeAccount::new([index as u8 + 1; 32], [index as u8 + 4; 32])
@@ -55,7 +55,7 @@ impl UsageProbe for ScriptedProbe {
         provider: Provider,
     ) -> Result<(ProbeReading, Option<ProbeAccount>), ProbeError> {
         self.probe(provider)
-            .map(|reading| (reading, Some(lock(&self.accounts)[provider as usize])))
+            .map(|reading| (reading, lock(&self.accounts)[provider as usize]))
     }
 
     fn probe_source(
@@ -299,7 +299,7 @@ impl Fixture {
         let clock = Arc::new(MockClock::new(Utc::now()));
         let managed_script = ManagedScript::default();
         let probe_accounts: ProbeAccounts =
-            Arc::new(Mutex::new(std::array::from_fn(fixture_account)));
+            Arc::new(Mutex::new(std::array::from_fn(|i| Some(fixture_account(i)))));
         let mut config = BrokerConfig::default();
         settings.apply_to(&mut config);
         let broker = Arc::new(
@@ -381,7 +381,7 @@ impl Fixture {
 
     /// The Default login the next probe reads; the gate is unchanged.
     fn probe_reads_default(&self, account: ProbeAccount) {
-        *lock(&self.probe_accounts) = [account; 3];
+        *lock(&self.probe_accounts) = [Some(account); 3];
     }
 
     /// Create a chat and run its create command to the gate.
@@ -1767,6 +1767,67 @@ fn plain_attempt(id: &str) -> SubmissionAttempt<'_> {
 }
 
 #[tokio::test]
+async fn team_seat_admission_requires_verified_identity_and_checks_model_windows() {
+    use crate::agent_accounts::claude_profile_quota_account;
+
+    let fixture = Fixture::new(ProviderQuotaPolicy::BalancedFailover).await;
+    let provider = Provider::ClaudeCode;
+    let harness = HarnessId::ClaudeCode;
+    let sonnet = Some("claude-sonnet-5-5");
+    let mut profile = json!({
+        "organization": {"uuid": "8c1bdfdc-5ca8-4378-9376-d0be07b2aada", "organization_type": "claude_team"},
+        "account": {"uuid": "741e2d08-eae4-40c1-bc4b-415edc19371f"}
+    });
+    let generation = [7; 32];
+    let verified = claude_profile_quota_account(&profile, generation).unwrap();
+    fixture.gate_sees_default(verified);
+    profile["account"] = json!({});
+    lock(&fixture.probe_accounts)[provider as usize] = claude_profile_quota_account(&profile, generation);
+    lock(&fixture.readings)[provider as usize] = Ok(ProbeReading {
+        windows: vec![
+            ScopedUsageWindow { label: "Session".into(), used_fraction: 0.0, ..Default::default() },
+            ScopedUsageWindow { label: "Week".into(), used_fraction: 0.09, ..Default::default() },
+            ScopedUsageWindow {
+                label: "Opus Week".into(),
+                used_fraction: 0.99,
+                scope: mast_proto::UsageWindowScope::ModelFamily("Opus".into()),
+                ..Default::default()
+            },
+        ],
+        credit_budget_fraction: None,
+    });
+    fixture.poll();
+    let gate = fixture.gate();
+    let attempt = || plain_attempt("team-sonnet");
+    let held = gate.claim(attempt(), harness, sonnet, None, None, None).await;
+    assert!(matches!(held, Err(EngineError::QuotaHeld(_))));
+    let receipt = fixture.receipt("team-sonnet");
+    assert_eq!(receipt["admission"]["probe_outcome"], "ok");
+    assert_eq!(receipt["admission"]["verdict"], "account_mismatch");
+    assert!(receipt["admission"]["reservation"].is_null());
+    assert_eq!(fixture.broker.reservations_issued(), 0);
+
+    lock(&fixture.probe_accounts)[provider as usize] = Some(verified);
+    fixture.clock.advance(Duration::from_secs(90));
+    fixture.poll();
+    let permit = gate.claim(attempt(), harness, sonnet, None, None, None).await.unwrap().unwrap();
+    let admitted = fixture.receipt("team-sonnet");
+    assert_eq!(admitted["admission"]["verdict"], "reserved");
+    assert_eq!(admitted["source"], "default");
+    assert_eq!(admitted["admission"]["account_matched"], true);
+    let cap = admitted["admission"]["cap"].as_f64().unwrap();
+    assert!((cap - 0.85).abs() < 1e-6);
+    let opus = gate.claim(plain_attempt("team-opus"), harness, Some("claude-opus-5-5"), None, None, None).await;
+    assert!(matches!(opus, Err(EngineError::QuotaHeld(_))));
+    let capped = fixture.receipt("team-opus");
+    assert_eq!(capped["admission"]["verdict"], "capped");
+    assert_eq!(capped["admission"]["cap"], admitted["admission"]["cap"]);
+    assert_eq!(fixture.broker.reservations_issued(), 1);
+    drop(permit);
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_harness_with_no_quota_provider_starts_once_with_an_untracked_receipt() {
     let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
     let gate = fixture.gate();
@@ -2631,4 +2692,110 @@ async fn claude_already_held_row_recovers_once_after_usage_throttling() {
         assert_eq!(fixture.broker.reservations_issued(), u64::from(!cancel));
         fixture.core.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn balanced_failover_moves_to_claude_with_more_headroom_and_accurate_note() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::BalancedFailover).await;
+    let acct_window = |label: &str, used: f32| ScopedUsageWindow {
+        label: label.into(),
+        used_fraction: used,
+        resets_at: None,
+        scope: mast_proto::UsageWindowScope::AccountWide,
+        credit_budget_fraction: None,
+        models: Vec::new(),
+    };
+    // Warm balanced failover so Codex becomes `current` while below soft cap.
+    lock(&fixture.readings)[Provider::Codex as usize] = Ok(ProbeReading {
+        windows: vec![acct_window("Session", 0.50)],
+        credit_budget_fraction: None,
+    });
+    lock(&fixture.readings)[Provider::ClaudeCode as usize] = Ok(ProbeReading {
+        windows: vec![acct_window("Session", 0.12), acct_window("Week", 0.78)],
+        credit_budget_fraction: None,
+    });
+    fixture.poll();
+    let warm_prompt = "warm codex as current";
+    let mut warm_args = Fixture::args("warm-codex", warm_prompt);
+    warm_args["config"]["harness"] = json!("codex");
+    fixture.create(&warm_args).await.unwrap();
+    fixture.wait_for_start(warm_prompt).await;
+    assert_eq!(fixture.starts(warm_prompt), [HarnessId::Codex]);
+
+    // Codex moves to 80% (over 78% soft cap, headroom 5%), while Claude is at
+    // Session 12% / Week 78% + 2 in-flight launches (78.4% effective, headroom 6.6%).
+    lock(&fixture.readings)[Provider::Codex as usize] = Ok(ProbeReading {
+        windows: vec![acct_window("Session", 0.80)],
+        credit_budget_fraction: None,
+    });
+    fixture.clock.advance(Duration::from_secs(90));
+    fixture.poll();
+    fixture.broker.reserve(Provider::ClaudeCode, 0.02);
+    fixture.broker.reserve(Provider::ClaudeCode, 0.02);
+
+    let prompt = "failover to claude with more headroom";
+    let mut args = Fixture::args("claude-headroom-failover", prompt);
+    args["config"]["harness"] = json!("codex");
+    let reply = fixture.create(&args).await.unwrap();
+    fixture.wait_for_start(prompt).await;
+    assert_eq!(fixture.starts(prompt), [HarnessId::ClaudeCode]);
+    let detail = reply.detail.as_deref().unwrap_or_default();
+    assert!(
+        detail.contains("Balanced failover preferred Claude Code") && detail.contains("Claude Code Session 12% / Week 78%"),
+        "unexpected launch note: {detail}"
+    );
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn claude_reviewer_starts_during_rate_limit_and_ignores_worker_current_provider() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::BalancedFailover).await;
+    let acct_window = |label: &str, used: f32| ScopedUsageWindow {
+        label: label.into(),
+        used_fraction: used,
+        resets_at: None,
+        scope: mast_proto::UsageWindowScope::AccountWide,
+        credit_budget_fraction: None,
+        models: Vec::new(),
+    };
+    let claude_reading = ProbeReading {
+        windows: vec![acct_window("Session", 0.12), acct_window("Week", 0.78)],
+        credit_budget_fraction: None,
+    };
+    // Codex is active and below soft cap (`current = Codex`), while Claude's usage
+    // endpoint returns 429 with a 180s-old verified cached reading on a cold source.
+    lock(&fixture.readings)[Provider::Codex as usize] = Ok(ProbeReading {
+        windows: vec![acct_window("Session", 0.40)],
+        credit_budget_fraction: None,
+    });
+    lock(&fixture.readings)[Provider::ClaudeCode as usize] =
+        Err(ProbeError::ClaudeUsageRateLimitedCached {
+            login_generation: [5; 32],
+            reading: claude_reading,
+            account: Some(fixture_account(Provider::ClaudeCode as usize)),
+            observed_age: Duration::from_secs(180),
+        });
+    fixture.poll();
+    let worker_prompt = "codex worker sets current";
+    let mut worker_args = Fixture::args("worker-sets-codex", worker_prompt);
+    worker_args["config"]["harness"] = json!("codex");
+    fixture.create(&worker_args).await.unwrap();
+    fixture.wait_for_start(worker_prompt).await;
+    assert_eq!(fixture.starts(worker_prompt), [HarnessId::Codex]);
+
+    // Advance 120s so the cached Claude reading is 300s old (past 270s, within 600s).
+    fixture.clock.advance(Duration::from_secs(120));
+    fixture.poll();
+
+    // Automatic reviewer dispatch on Claude must not be blocked by Codex being
+    // `current` or by the verified Claude usage rate-limit fallback.
+    let review_prompt = "review commit on claude during rate limit";
+    let mut review_args = Fixture::args("claude-reviewer-rate-limited", review_prompt);
+    review_args["config"]["harness"] = json!("claude-code");
+    review_args["launchRole"] = json!("reviewer");
+    let reply = fixture.create(&review_args).await.unwrap();
+    fixture.drain(&reply.chat_id).await;
+    fixture.wait_for_start(review_prompt).await;
+    assert_eq!(fixture.starts(review_prompt), [HarnessId::ClaudeCode]);
+    fixture.core.shutdown().await;
 }

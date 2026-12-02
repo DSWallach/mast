@@ -547,6 +547,7 @@ fn instruction_request(
 
 fn tools_injection() -> mast_harness::AgentToolsInjection {
     mast_harness::AgentToolsInjection {
+        tool_policy: None,
         server_name: "mast-agent".into(),
         command: PathBuf::from("/opt/mast/bin/mast"),
         args: vec!["mcp".into()],

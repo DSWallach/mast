@@ -24,9 +24,20 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
+/// The lean launch tool policy the engine selects for an autonomous run;
+/// each adapter translates it (see `launch_policy`). `extra_tools` are
+/// harness-native names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchToolPolicy {
+    pub role: mast_proto::LaunchRole,
+    pub extra_tools: Vec<String>,
+}
+
 /// One MCP stdio server the engine wants a Run to have.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentToolsInjection {
+    /// Host-side launch metadata, omitted from the MCP server config.
+    pub tool_policy: Option<LaunchToolPolicy>,
     /// MCP server name (`mast-agent`).
     pub server_name: String,
     /// Executable to spawn (the running `mast` binary).
@@ -39,9 +50,10 @@ pub struct AgentToolsInjection {
 }
 
 impl AgentToolsInjection {
-    /// Select the input schema profile for this harness.
-    pub fn configure_catalog(&mut self, harness: mast_proto::HarnessId) {
-        if harness == mast_proto::HarnessId::Antigravity {
+    /// Autonomous runs use Compact on every harness. Antigravity also
+    /// needs Compact for interactive runs to fit its declaration budget.
+    pub fn configure_catalog(&mut self, harness: mast_proto::HarnessId, autonomous: bool) {
+        if autonomous || harness == mast_proto::HarnessId::Antigravity {
             self.env.insert("MAST_MCP_CATALOG".into(), "compact".into());
         }
     }
@@ -237,6 +249,7 @@ mod tests {
 
     fn injection() -> AgentToolsInjection {
         AgentToolsInjection {
+            tool_policy: None,
             server_name: "mast-agent".into(),
             command: PathBuf::from("/opt/mast/bin/mast"),
             args: vec!["mcp".into()],
@@ -248,15 +261,18 @@ mod tests {
     }
 
     #[test]
-    fn catalog_profile_is_compact_only_for_antigravity() {
+    fn autonomous_and_antigravity_runs_use_compact_catalogs() {
         for harness in mast_proto::HarnessId::ALL {
-            let mut injection = injection();
-            injection.configure_catalog(harness);
-            assert_eq!(
-                injection.env.get("MAST_MCP_CATALOG").map(String::as_str),
-                (harness == mast_proto::HarnessId::Antigravity).then_some("compact")
-            );
-            assert!(!injection.env.contains_key("MAST_AGENT_ROLE"));
+            for autonomous in [false, true] {
+                let mut injection = injection();
+                injection.configure_catalog(harness, autonomous);
+                assert_eq!(
+                    injection.env.get("MAST_MCP_CATALOG").map(String::as_str),
+                    (autonomous || harness == mast_proto::HarnessId::Antigravity).then_some("compact"),
+                    "{harness:?}, autonomous={autonomous}"
+                );
+                assert!(!injection.env.contains_key("MAST_AGENT_ROLE"));
+            }
         }
     }
 

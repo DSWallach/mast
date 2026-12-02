@@ -6382,22 +6382,22 @@ async fn dispatched_reviewer_cannot_complete_or_reopen_the_reviewed_item() {
     let reviewer = derive_id(&operation, roles::CHAT);
     let tokens = rig.core.sessions.agent_tokens();
     let reviewer_token = tokens.mint(&reviewer, "review-status", SPACE, &rig.core.device_id);
-    let worker_token = tokens.mint(&worker, "worker-status", SPACE, &rig.core.device_id);
+    // A Worker's catalog has no set_status, so the item's Manager moves its status.
     let owner_token = tokens.mint(&owner, "owner-status", SPACE, &rig.core.device_id);
     let set_status = |token: &str, arguments| {
         rig.client.call(TOOL_CALL_METHOD, json!({ "token": token, "tool": SET_STATUS, "arguments": arguments }))
     };
 
-    set_status(worker_token.token(), json!({ "status": "active", "idempotencyKey": "activate" })).await.unwrap();
+    set_status(owner_token.token(), json!({ "workItemId": &item, "status": "active", "idempotencyKey": "activate" })).await.unwrap();
     let error = set_status(reviewer_token.token(), json!({ "status": "completed" })).await.unwrap_err();
     assert!(error.to_string().contains("not available to this role"), "{error}");
     assert_eq!(outline(&rig).item(&item).unwrap().status, WorkItemStatus::Active);
 
-    set_status(worker_token.token(), json!({ "status": "completed", "idempotencyKey": "complete" })).await.unwrap();
+    set_status(owner_token.token(), json!({ "workItemId": &item, "status": "completed", "idempotencyKey": "complete" })).await.unwrap();
     let error = set_status(reviewer_token.token(), json!({ "workItemId": &item[..8], "status": "active" })).await.unwrap_err();
     assert!(error.to_string().contains("not available to this role"), "{error}");
     assert_eq!(outline(&rig).item(&item).unwrap().status, WorkItemStatus::Completed);
-    set_status(worker_token.token(), json!({ "status": "active", "idempotencyKey": "reopen" })).await.unwrap();
+    set_status(owner_token.token(), json!({ "workItemId": &item, "status": "active", "idempotencyKey": "reopen" })).await.unwrap();
     assert_eq!(outline(&rig).item(&item).unwrap().status, WorkItemStatus::Active);
     set_status(owner_token.token(), json!({
         "workItemId": &item, "status": "completed", "idempotencyKey": "owner-complete",
@@ -6435,10 +6435,9 @@ async fn an_unstamped_reviewer_on_a_worker_item_is_still_stopped_by_the_reviewer
         }))
         .await
         .unwrap_err();
-    assert!(
-        error.to_string().contains("A dispatched reviewer cannot change the status of the item it reviews"),
-        "{error}"
-    );
+    // The Worker catalog does not list set_status, so the role check stops it
+    // before the older reviewer guard is reached.
+    assert!(error.to_string().contains("not available to this role"), "{error}");
     assert_ne!(outline(&rig).item(&item).unwrap().status, WorkItemStatus::Completed);
     rig.core.shutdown().await;
 }

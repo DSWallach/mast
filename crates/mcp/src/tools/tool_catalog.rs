@@ -142,7 +142,7 @@ pub(super) fn catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: agent_tool_names::MCP_ONLY[9],
-            description: "Send a message to a chat you created, a non-archived chat on an item in your subtree or project, or your parent. Messages are attributed to your chat; a chat cannot message itself. Same-project notes can cross Ask and Auto. A message to your parent is queued as a worker report (returns delivery `queuedForParent`, and `heldReason` while it waits): it reaches the parent in its next \"Worker updates:\" batch when the parent is idle and the user is not in it (a user hold lasts at most 10 min), so `mode` and `wait` do not apply; prefer `report_to_parent`. For other reachable chats: mode 'auto' starts a turn when the chat is idle and, when the chat is running, queues the note for the end of its turn. Use mode 'steer' only to stop or redirect a running turn; 'queue' always holds for the end of the turn; 'run' starts a turn. With wait=true, 'auto' keeps the composer's delivery (it steers a running turn when the harness supports it), so the reply covers your message. A message to a finished scheduled run continues in that run chat; it never opens a follow-up chat (only the composer does). With wait=true, blocks until the turn finishes (at most 1500 s; then turn.status is \"stillRunning\", call `wait_for_turn`) and returns the assistant's reply, cut to its tail when long (turn.truncated); otherwise collect it with `wait_for_turn`. The personal assistant chat can message any chat in any Space.",
+            description: "Send a message to a chat you created or a non-archived chat on an item in your subtree or project. Messages are attributed to your chat; a chat cannot message itself. Same-project notes can cross Ask and Auto. To reach your parent chat, call `report_to_parent` instead (`send_message` refuses your own parent). Mode 'auto' starts a turn when the chat is idle and, when the chat is running, queues the note for the end of its turn. Use mode 'steer' only to stop or redirect a running turn; 'queue' always holds for the end of the turn; 'run' starts a turn. With wait=true, 'auto' keeps the composer's delivery (it steers a running turn when the harness supports it), so the reply covers your message. A message to a finished scheduled run continues in that run chat; it never opens a follow-up chat (only the composer does). With wait=true, blocks until the turn finishes (at most 1500 s; then turn.status is \"stillRunning\", call `wait_for_turn`) and returns the assistant's reply, cut to its tail when long (turn.truncated); otherwise collect it with `wait_for_turn`. The personal assistant chat can message any chat in any Space.",
             input_schema: chat_key_schema(json!({
                 "text": { "type": "string" },
                 "mode": { "type": "string", "enum": ["auto", "run", "steer", "queue"], "default": "auto" },
@@ -1067,7 +1067,7 @@ impl ToolCatalogProfile {
                 tool.description = "Read a chat's transcript (newest first, capped ~48 KB; page back with offset: nextOffset). Reads own, child, subtree, project and handoff chats.";
             }
             "send_message" => {
-                tool.description = "Message a reachable chat. Parent messages queue as reports (prefer report_to_parent). mode: auto|run|steer|queue; wait collects reply.";
+                tool.description = "Message a non-parent chat (use report_to_parent for your parent). mode: auto, run, queue or steer (redirects work); wait collects the reply. holdUntilWork holds a note.";
             }
             "report_to_parent" => {
                 tool.description = "Report to parent in at most 5 lines (STATUS / RESULT / NEXT). completion (testedSha, evidence) starts review. finalHandback uses assignmentGeneration + idempotencyKey.";
@@ -1108,8 +1108,14 @@ impl ToolCatalogProfile {
             agent_tool_names::MERGE_QUEUE_ARM => {
                 tool.description = "Arm or disarm auto-landing onto local mast/int/<project>/<lead> (Manager only). Arming needs buildArgv and expectedGeneration.";
             }
+            agent_tool_names::LIVING_DOC_REGISTER => {
+                tool.description = "Register or unregister a project Living Doc and link pinned-plan REQ ids (Manager/Lead/admin).";
+            }
             agent_tool_names::CREATE_CHILD => {
                 tool.description = "Create a work item under parentWorkItemId (defaults to project worker destination or your item). Needs title and idempotencyKey.";
+            }
+            agent_tool_names::LINK => {
+                tool.description = "Attach one Linear issue, Linear project, or GitHub PR to your work item or a descendant (offline).";
             }
             agent_tool_names::EXTERNAL_RUN_UPSERT => {
                 tool.description = "Record or update an external run (e.g. Codespace) keyed by (workItemId, runTag). Set expectedAlive=false or outcome to end; reopen to resume.";
@@ -1120,12 +1126,18 @@ impl ToolCatalogProfile {
             agent_tool_names::CODESPACE_TASK => {
                 tool.description = "Run Space Codespace playbook (launch, resume, inspect, stop, cleanup) via mode requestApproval, execute or status. launch/resume need scope.";
             }
+            agent_tool_names::ASSOCIATE_CURRENT_CHAT => {
+                tool.description = "Associate this chat with a Space work item (workItemId, optional idempotencyKey).";
+            }
             agent_tool_names::SET_STATUS => {
                 tool.description = "Set work item status (active|completed) or waitingUntil (epoch ms)/waitingReason (null to clear). Waiting changes need idempotencyKey.";
             }
             agent_tool_names::CREATE_USER_ACTION_REQUEST => {
                 tool.description = "Raise a Required Action when blocked: one-line request, detail, dedupeKey (or idempotencyKey), optional kind, options, links, facts.";
                 tool.input_schema["properties"]["links"]["items"]["properties"]["target"] = json!({"type": "object"});
+            }
+            agent_tool_names::GET_USER_ACTION_REQUEST => {
+                tool.description = "Read a Required Action in your scope with its kind and resolution (requestId or 6+ char prefix).";
             }
             agent_tool_names::RESOLVE_USER_ACTION_REQUEST => {
                 tool.description = "Resolve an open Required Action (userActionRequestId, optional resolution, outcome). If user answered in your chat, use answer_user_action_request instead.";
@@ -1138,6 +1150,9 @@ impl ToolCatalogProfile {
             }
             agent_tool_names::PROPOSE_INSTRUCTION => {
                 tool.description = "Propose an instruction add/edit/remove for user review (target item|parent|spaceRoot|childTemplate). Needs idempotencyKey and text for add/edit.";
+            }
+            agent_tool_names::PROPOSE_APPROVAL_RULE => {
+                tool.description = "Propose a command approval rule for user review via a Required Action; never enables a rule.";
             }
             agent_tool_names::ADMIN => {
                 tool.description = "Admin/Manager batch outline tool: pass read:true to inspect, or steps[] (dryRun:true previews; >10 steps returns confirmToken). Needs idempotencyKey.";
@@ -1172,10 +1187,14 @@ impl ToolCatalogProfile {
             agent_tool_names::RUN_COMMAND => {
                 tool.description = "Start an allowed long command or attach using its idempotencyKey. Returns the log path; end the turn and Mast wakes you on exit. Use command_status to check state.";
             }
+            agent_tool_names::COMMAND_STATUS => {
+                tool.description = "Check state, exit code, log path and failure summary of a run_command started by this chat.";
+            }
             agent_tool_names::BIND_CHAT_WORKTREE => {
                 tool.description = "Call immediately after git worktree add and on resume. Pass the absolute git rev-parse --show-toplevel path once per repository or submodule worktree.";
             }
             agent_tool_names::REPORT_FRICTION => {
+                tool.description = "Record a bug, tool, permission, environment, workflow, or docs friction report; Mast adds provenance and groups matches.";
                 tool.input_schema["properties"]["links"]["items"]["properties"]["target"] = json!({"type": "object"});
             }
             agent_tool_names::LIST_FRICTION => {

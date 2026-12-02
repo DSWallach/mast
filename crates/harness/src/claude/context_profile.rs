@@ -77,30 +77,35 @@ fn child_env(cmd: &Command, key: &str) -> Option<OsString> {
     .filter(|value| !value.is_empty())
 }
 
-pub(super) fn apply(cmd: &mut Command, profile: &ContextProfile) {
-    if let Some(capabilities) = &profile.capabilities {
-        let mut tools = Vec::new();
-        for capability in capabilities {
-            let mapped: &[&str] = match capability {
-                Capability::Shell => &["Bash"],
-                Capability::Edit => &["Read", "Edit", "Write"],
-                Capability::Search => &["Read", "Grep", "Glob"],
-                Capability::Web => &["WebSearch", "WebFetch"],
-                Capability::Subagents => &["Agent"],
-                Capability::Browser => &[],
-                Capability::Mcp(_) => &["ToolSearch"],
-                Capability::Unknown(name) => {
-                    warn_unmapped(HarnessId::ClaudeCode, name);
-                    &[]
-                }
-            };
-            for tool in mapped {
-                if !tools.contains(tool) {
-                    tools.push(*tool);
-                }
+/// Claude built-in tool names for a capability list (deduplicated, in order).
+pub(super) fn tools_for(capabilities: &[Capability]) -> Vec<&'static str> {
+    let mut tools = Vec::new();
+    for capability in capabilities {
+        let mapped: &[&str] = match capability {
+            Capability::Shell => &["Bash"],
+            Capability::Edit => &["Read", "Edit", "Write"],
+            Capability::Search => &["Read", "Grep", "Glob"],
+            Capability::Web => &["WebSearch", "WebFetch"],
+            Capability::Subagents => &["Agent"],
+            Capability::Browser => &[],
+            Capability::Mcp(_) => &["ToolSearch"],
+            Capability::Unknown(name) => {
+                warn_unmapped(HarnessId::ClaudeCode, name);
+                &[]
+            }
+        };
+        for tool in mapped {
+            if !tools.contains(tool) {
+                tools.push(*tool);
             }
         }
-        cmd.arg("--tools").arg(tools.join(","));
+    }
+    tools
+}
+
+/// Everything but `--tools`, which `claude_tools_arg` emits for the run.
+pub(super) fn apply(cmd: &mut Command, profile: &ContextProfile) {
+    if let Some(capabilities) = &profile.capabilities {
         cmd.arg(if capabilities.contains(&Capability::Browser) {
             "--chrome"
         } else {
@@ -149,10 +154,12 @@ mod tests {
         );
         let args: Vec<_> = command.as_std().get_args().collect();
         assert_eq!(
+            tools_for(&[Capability::Edit, Capability::Search]).join(","),
+            "Read,Edit,Write,Grep,Glob"
+        );
+        assert_eq!(
             args,
             [
-                "--tools",
-                "Read,Edit,Write,Grep,Glob",
                 "--no-chrome",
                 "--setting-sources",
                 "project,local",
