@@ -1733,7 +1733,7 @@ impl QuotaBroker {
                 format!("{left}, so weighted round-robin over eligible providers that fit, by headroom")
             }
         };
-        let pinned_state = Self::pinned_state_locked(&state, &cfg, pinned, model, cost, now);
+        let pinned_state = self.pinned_state_locked(&state, &cfg, pinned, model, cost, now);
         let detail = format!(
             "Balanced failover preferred {} ({why}); {}; {}; {pinned_state}.",
             to.display(),
@@ -1747,6 +1747,7 @@ impl QuotaBroker {
     /// a stale reading, or the limiting window against the hard cap with the
     /// in-flight share and the launch cost spelled out.
     fn pinned_state_locked(
+        &self,
         state: &State,
         cfg: &BrokerConfig,
         provider: Provider,
@@ -1766,8 +1767,7 @@ impl QuotaBroker {
         let Some(reading) = entry.reading.as_ref().filter(|r| !r.windows.is_empty()) else {
             return format!("{name} has no usable reading");
         };
-        let stale = entry.last_polled.is_none_or(|at| now - at > cfg.interval(provider) * STALE_AFTER_INTERVALS)
-            || reset_passed(reading, now);
+        let stale = self.is_stale_in(state, provider, &Source::Default, now);
         let Some((_, limiting)) = evaluate_reading_for_model(state, provider, &Source::Default, reading, model) else {
             return format!("{name} has an unreadable usage figure");
         };
