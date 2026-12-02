@@ -207,7 +207,7 @@ fn item_depth(snapshot: &WorkOutlineSnapshot, id: &str) -> usize {
 pub fn role_is_live(
     role: &mast_proto::StandingRole,
     snapshot: &WorkOutlineSnapshot,
-    chats: &[mast_proto::Chat],
+    chat_live: &dyn Fn(&str) -> bool,
 ) -> bool {
     let Some(item) = snapshot.item(&role.scope_item_id) else { return false };
     if item.archived_at.is_some() {
@@ -216,9 +216,7 @@ pub fn role_is_live(
     if is_item_role(role.role) && item.status == mast_proto::WorkItemStatus::Completed {
         return false;
     }
-    role.current_chat_id
-        .as_deref()
-        .is_some_and(|id| chats.iter().any(|chat| chat.id == id && !chat.archived))
+    role.current_chat_id.as_deref().is_some_and(chat_live)
 }
 
 /// The role holder a report about `item` goes to: the live Manager, Lead or
@@ -227,7 +225,7 @@ pub fn role_is_live(
 pub fn deepest_live_role(
     roles: &[mast_proto::StandingRole],
     snapshot: &WorkOutlineSnapshot,
-    chats: &[mast_proto::Chat],
+    chat_live: &dyn Fn(&str) -> bool,
     item: &str,
     skip_scope: Option<&str>,
 ) -> Option<mast_proto::StandingRole> {
@@ -236,7 +234,7 @@ pub fn deepest_live_role(
         .filter(|role| matches!(role.role, StandingRoleKind::Manager | StandingRoleKind::Lead | StandingRoleKind::Coordinator))
         .filter(|role| skip_scope != Some(role.scope_item_id.as_str()))
         .filter(|role| snapshot.is_within(&role.scope_item_id, item))
-        .filter(|role| role_is_live(role, snapshot, chats))
+        .filter(|role| role_is_live(role, snapshot, chat_live))
         .max_by_key(|role| item_depth(snapshot, &role.scope_item_id))
         .cloned()
 }
@@ -452,6 +450,65 @@ mod tests {
     fn worker_of_worker_under_a_role_stays_refused() {
         let t = tree(&[("m", None, Some(Manager)), ("l", Some("m"), Some(Lead)), ("w", Some("l"), None)]);
         assert_eq!(check_worker_parent("w", &lookup(&t), 0), Err(LeadRefusal::TooDeep { depth: 3 }));
+    }
+
+    fn snap(items: &[(&str, Option<&str>, mast_proto::WorkItemStatus)]) -> WorkOutlineSnapshot {
+        let mut snapshot = WorkOutlineSnapshot::default();
+        for (id, parent, status) in items {
+            snapshot.items.push(
+                serde_json::from_value(serde_json::json!({
+                    "id": id, "spaceId": "s", "parentWorkItemId": parent, "status": status,
+                }))
+                .unwrap(),
+            );
+        }
+        snapshot
+    }
+
+    fn role(kind: StandingRoleKind, scope: &str, chat: &str) -> mast_proto::StandingRole {
+        mast_proto::StandingRole {
+            id: mast_proto::standing_role_id(kind, scope),
+            role: kind,
+            scope_item_id: scope.into(),
+            current_chat_id: Some(chat.into()),
+            chain: vec![chat.into()],
+            fallback_chain: Vec::new(),
+            state: Default::default(),
+            worker_model: None,
+            read_only: None,
+        }
+    }
+
+    #[test]
+    fn deepest_role_routing_picks_the_innermost_live_role() {
+        use mast_proto::WorkItemStatus::{Active, Completed};
+        let s = snap(&[("p", None, Active), ("a", Some("p"), Active), ("b", Some("a"), Active), ("x", Some("b"), Active)]);
+        let roles = [role(Manager, "p", "cm"), role(Lead, "a", "cl"), role(Coordinator, "b", "cc")];
+        let all_live = |_: &str| true;
+        let pick = |live: &dyn Fn(&str) -> bool, skip| deepest_live_role(&roles, &s, live, "x", skip).map(|r| r.scope_item_id);
+        assert_eq!(pick(&all_live, None), Some("b".into()));
+        // A role's own item reports above it.
+        assert_eq!(pick(&all_live, Some("b")), Some("a".into()));
+        // Routing skips a dead role.
+        assert_eq!(pick(&|id| id != "cc", None), Some("a".into()));
+        assert_eq!(pick(&|id| id == "cm", None), Some("p".into()));
+        // A completed item's role is not live; an unknown scope is not live.
+        let done = snap(&[("p", None, Active), ("a", Some("p"), Completed), ("x", Some("a"), Active)]);
+        let two = [role(Manager, "p", "cm"), role(Lead, "a", "cl")];
+        assert_eq!(deepest_live_role(&two, &done, &all_live, "x", None).map(|r| r.scope_item_id), Some("p".into()));
+        let ghost = [role(Lead, "nope", "cl")];
+        assert!(deepest_live_role(&ghost, &s, &all_live, "x", None).is_none());
+    }
+
+    #[test]
+    fn handoff_at_depth_three_keeps_role_parent_and_lease_shape() {
+        // A hand-off successor takes the holder's place in the tree; the depth
+        // check sees the same chain, so a depth-3 holder's successor is not
+        // refused as a fourth level.
+        let t = tree(&[("m", None, Some(Manager)), ("l1", Some("m"), Some(Lead)), ("l2", Some("l1"), Some(Lead))]);
+        assert_eq!(check_worker_parent("l2", &lookup(&t), 0), Ok(Some("l2".into())));
+        let successor = tree(&[("m", None, Some(Manager)), ("l1", Some("m"), Some(Lead)), ("l2b", Some("l1"), Some(Lead))]);
+        assert_eq!(check_worker_parent("l2b", &lookup(&successor), 0), Ok(Some("l2b".into())));
     }
 
     #[test]

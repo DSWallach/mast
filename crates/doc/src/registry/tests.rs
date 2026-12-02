@@ -354,6 +354,19 @@ fn hand_off_chat_children_records_provenance_and_replays() {
     assert_eq!(provenance["at"], 123);
 }
 
+#[test]
+fn completion_reparent_moves_children_up_without_provenance_and_is_idempotent() {
+    let mut doc = chain_doc(&[("mgr", None, false), ("role", Some("mgr"), false), ("w1", Some("role"), false), ("w2", Some("role"), false)]);
+    let moved = doc.reparent_chat_children("role", "mgr");
+    assert_eq!(moved.len(), 2);
+    for id in ["w1", "w2"] {
+        assert_eq!(doc.chat(id).unwrap().unwrap().parent_chat_id.as_deref(), Some("mgr"));
+    }
+    assert!(doc.overlay_row(KIND_CHATS, "mgr").map_or(true, |row| !row.fields.contains_key("orchestratorHandOff")));
+    assert!(doc.reparent_chat_children("role", "mgr").is_empty(), "a repeat finds nothing under the role");
+    assert!(doc.reparent_chat_children("mgr", "mgr").is_empty());
+}
+
 /// Chats `ids` in one Space on `dev-a`, each `(id, parent, archived)`.
 fn chain_doc(chats: &[(&str, Option<&str>, bool)]) -> RegistryDoc {
     let mut doc = RegistryDoc::new("dev-a");

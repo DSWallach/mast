@@ -102,7 +102,7 @@ pub(crate) fn launch_scheduled_chat(
             // Lead's slice reports to that Lead, anything else to the Manager.
             let chats = workspace.read_chats().unwrap_or_default();
             // Routing goes to the deepest live role whose scope holds the item.
-            let lead = crate::coordination_tier::deepest_live_role(&workspace.standing_roles(), &snapshot, &chats, item, Some(item))
+            let lead = crate::coordination_tier::deepest_live_role(&workspace.standing_roles(), &snapshot, &|id| chats.iter().any(|c| c.id == id && !c.archived), item, Some(item))
                 .filter(|role| role.role != mast_proto::StandingRoleKind::Manager)
                 .and_then(|role| role.current_chat_id);
             lead.or_else(|| {
@@ -2871,7 +2871,7 @@ No active workers.");
                 .and_then(|parent| self.workspace.standing_role_of_chat(parent))
                 .filter(|role| role.role == mast_proto::StandingRoleKind::Lead);
             if let Some(parent_role) = &parent_role {
-                if !lead_role::role_is_live(parent_role, snapshot, &chats) {
+                if !lead_role::role_is_live(parent_role, snapshot, &|id| chats.iter().any(|c| c.id == id && !c.archived)) {
                     return Err(refuse(lead_role::LeadRefusal::RoleParentNotLive));
                 }
                 if parent_role.scope_item_id == item.id || !snapshot.is_within(&parent_role.scope_item_id, &item.id) {

@@ -411,6 +411,29 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_decode_keeps_a_coordinator_and_skips_an_unknown_kind() {
+        // An older peer lacks Coordinator, so it takes the unknown-kind path
+        // that is exercised here with a kind no build knows.
+        let row = |role: &str| serde_json::json!({
+            "id": format!("{role}:i"), "role": role, "scopeItemId": "i",
+            "currentChatId": "c", "chain": ["c"], "fallbackChain": [], "state": "idle",
+        });
+        let rows = serde_json::json!([row("coordinator"), row("from-the-future"), row("lead")]);
+        let roles = deserialize_snapshot_roles(rows).unwrap();
+        assert_eq!(
+            roles.iter().map(|r| r.role).collect::<Vec<_>>(),
+            [StandingRoleKind::Coordinator, StandingRoleKind::Lead]
+        );
+        assert!(serde_json::from_value::<StandingRoleKind>(serde_json::json!("from-the-future")).is_err());
+    }
+
+    #[test]
+    fn the_coordinator_role_is_gated_by_its_capability() {
+        assert_eq!(StandingRoleKind::Coordinator.as_str(), "coordinator");
+        assert!(crate::capabilities::CURRENT.contains(&crate::capabilities::COORDINATOR_ROLE_V1));
+    }
+
+    #[test]
     fn role_id_is_per_kind_and_scope() {
         assert_eq!(
             standing_role_id(StandingRoleKind::Manager, "p1"),

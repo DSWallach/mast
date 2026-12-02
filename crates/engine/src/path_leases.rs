@@ -522,6 +522,7 @@ mod tests {
         for kind in [StandingRoleKind::Manager, StandingRoleKind::Lead] {
             assert!(!provisions_worktree(SandboxLevel::WorkspaceWrite, Some(kind), None), "{kind:?}");
         }
+        assert!(provisions_worktree(SandboxLevel::WorkspaceWrite, Some(StandingRoleKind::Coordinator), None));
     }
 
     #[test]
