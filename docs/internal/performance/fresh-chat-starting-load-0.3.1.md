@@ -365,3 +365,13 @@ precedence. The usage ledger records the applied values for autonomous runs
 under `diagnostics.category = 'claude_launch_settings'`.
 
 Status: W9-B landed on v0.3.1 (L2 `--setting-sources` and L4 `autoMemoryEnabled: false` for autonomous workers; reviewers and interactive chats unchanged). User-facing note: `docs/guide/context-profiles.md`.
+
+## Installed-engine check (a006cf376, 2026-12-02)
+
+The smoke worker's 42,431 tokens was not its first turn. In `context_samples` for
+that worker's first Run, 42,431 is the 15th of 57 samples, after about 14 tool
+calls (a 39.8 KB shell result among them). The first sample was **24,800**.
+Eleven fresh autonomous workers the same evening started at 23,118–27,366. The
+requirement (REQ-42/47/54: first turn at most 30k, target at most 25k with W9-B)
+holds. Read the first sample of a turn
+(`ORDER BY at LIMIT 1` per `turn_id`), never the latest.
