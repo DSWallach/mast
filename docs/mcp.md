@@ -422,10 +422,17 @@ a Manager hosted on a device without `manager-role-v1` is refused with "Update
 Mast on the device hosting this Manager". Wakes from `report_to_parent` do not
 add the role until the next user send.
 
-`WorkOutlineMutate` op `setManagerWorkerModel {workItemId, workerModel,
-operationId}` follows the same rules for the role's `workerModel`: user only,
-project only, an operation id applies once, and null restores the Sonnet 5.5
-default. The harness must be a known one.
+`WorkOutlineMutate` uses the user-only `setRoleModelDefault` operation for model,
+effort and context-window defaults. Supply `spaceId`, `role` and `operationId`.
+Include `workItemId` to set an item or project default, or omit it for a Space
+default. For example, to inherit the project's Worker model, send `role: "worker"`,
+the project's `workItemId` and `model: "inherit"`. Omit `effort` and `contextWindow`
+to preserve those fields. Retry the same request with the same operation ID.
+
+Upgrade all participating peers together for this change. Both the previous and
+current versions advertise `role-model-defaults-v1`, so that capability alone
+cannot establish compatibility for editing, snapshot and Watch responses,
+launch resolution, or replay.
 
 `WorkOutlineMutate` op `setManagerFallbackChain {workItemId, fallbackChain,
 operationId}` replaces the role's `fallbackChain` (entries of `{harness, model?}`,
