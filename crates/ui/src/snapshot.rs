@@ -742,6 +742,7 @@ deliver = false
         context_toml_exists: true,
         context_toml_hash: Some("preview-toml-hash".into()),
         diagnostics: Vec::new(),
+        ..Default::default()
     }
 }
 
