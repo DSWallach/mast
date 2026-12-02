@@ -871,10 +871,13 @@ impl Runner<'_> {
             Action::JobWait { name, slot } => {
                 let chat = self.world.chats.first().ok_or("`job_wait`: world has no seeded chat")?;
                 let (chat_id, space_id) = (chat.id.clone(), chat.space_id.clone());
+                let receipts = crate::materialize::worktree_path(self.scratch, &chat.worktree);
+                // SAFETY: the scenario runner is single-threaded here and nothing else reads the variable.
+                unsafe { std::env::set_var("MAST_JOB_RECEIPT_DIR", &receipts) };
                 self.session().job_wait(&chat_id, &space_id, name, slot)?
             }
             Action::JobFinish { name } => {
-                self.session().job_finish(name)?
+                self.session().job_finish(name, &std::env::var("MAST_JOB_RECEIPT_DIR").unwrap_or_default())?
             }
             Action::Expect(_) => unreachable!("handled by the caller"),
         };

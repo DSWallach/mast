@@ -700,15 +700,15 @@ impl Session {
     }
 
     /// The watched job's completion receipt appears; the engine wakes the chat.
-    pub fn job_finish(&mut self, name: &str) -> Result<Timing, String> {
+    pub fn job_finish(&mut self, name: &str, dir: &str) -> Result<Timing, String> {
         let started = Instant::now();
-        std::fs::write(format!("/tmp/{name}.done"), format!("name={name}\nexit=0\n")).map_err(|e| e.to_string())?;
+        std::fs::write(format!("{dir}/{name}.done"), format!("name={name}\nexit=0\n")).map_err(|e| e.to_string())?;
         let end = Instant::now() + Duration::from_secs(4);
         while Instant::now() < end {
             self.cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(50));
         }
-        let _ = std::fs::remove_file(format!("/tmp/{name}.done"));
+        let _ = std::fs::remove_file(format!("{dir}/{name}.done"));
         let mut timing = self.settle();
         timing.wall_ms = started.elapsed().as_secs_f64() * 1000.0;
         Ok(timing)

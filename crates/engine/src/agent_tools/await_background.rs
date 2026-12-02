@@ -55,7 +55,7 @@ enum Probe {
     Unreachable,
 }
 
-const REMOTE_PROBE: &str = r#"f=/tmp/$1
+const REMOTE_PROBE: &str = r#"f=${2:-/tmp}/$1
 if [ -s "$f.done" ]; then echo done; cat "$f.done"; exit 0; fi
 if [ -e "$f.exit" ]; then echo done; echo "exit=$(cat "$f.exit")"; exit 0; fi
 if [ -e "$f.pid" ]; then
@@ -69,7 +69,8 @@ echo unknown"#;
 /// Looks at a job. `local` reads `/tmp/<name>.done` on this machine.
 fn probe_job(host: &str, name: &str) -> Probe {
     if host == "local" {
-        let out = std::process::Command::new("sh").arg("-c").arg(REMOTE_PROBE).arg("sh").arg(name).output();
+        let out = std::process::Command::new("sh").arg("-c").arg(REMOTE_PROBE).arg("sh").arg(name)
+            .arg(std::env::var("MAST_JOB_RECEIPT_DIR").unwrap_or_else(|_| "/tmp".into())).output();
         return match out {
             Ok(out) if out.status.success() => parse_probe(&String::from_utf8_lossy(&out.stdout)),
             _ => Probe::Unreachable,
