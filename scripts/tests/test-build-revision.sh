@@ -27,7 +27,7 @@ check "a dirty tree appends -dirty" "$(sh "$tmp/repo/scripts/build-revision.sh")
 rm -rf "$tmp/repo/.git"
 check "outside a checkout the stamp is unknown" "$(sh "$tmp/repo/scripts/build-revision.sh")" "unknown"
 
-for s in package-macos.sh run-macos-dev.sh dev-demo.sh e2e-smoke.sh check-installed-clean.sh remote-cargo.sh; do
+for s in package-macos.sh run-macos-dev.sh dev-demo.sh e2e-smoke.sh check-installed-clean.sh remote-cargo.sh run_release_tests.sh; do
     if grep -q "build-revision.sh" "$root/scripts/$s"; then echo "ok   $s stamps its build"; else echo "FAIL $s does not stamp its build"; failures=1; fi
 done
 for s in package-macos.sh check-installed-clean.sh; do

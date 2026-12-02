@@ -111,7 +111,8 @@ echo "nextest packages: ${non_ui_packages[*]:-<none>}   ui suite: $run_ui   mast
 with_time_limit() { perl -e 'alarm shift; exec @ARGV' "$suite_timeout" "$@"; }
 status=0; build_pid=""
 if [ "$run_build" = 1 ]; then
-  ( CARGO_TARGET_DIR="$PWD/target/release-build" cargo build --profile installed -p mast \
+  ( MAST_USAGE_BUILD_REVISION="$(sh scripts/build-revision.sh)" \
+      CARGO_TARGET_DIR="$PWD/target/release-build" cargo build --profile installed -p mast \
       > target/release-build.log 2>&1 ) &
   build_pid=$!
   echo "installed build started (pid $build_pid, log target/release-build.log)"

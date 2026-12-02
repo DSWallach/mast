@@ -23,6 +23,7 @@ async fn turn(
     let controls = RunControls {
         steering,
         interrupt: token.clone(),
+        context_profile: None,
         approval: None,
         request_input: Box::new(|_| {
             let (tx, rx) = oneshot::channel();
@@ -144,6 +145,7 @@ async fn parked(harness: &CursorHarness, count: usize) {
     let controls = RunControls {
         steering,
         interrupt: CancellationToken::new(),
+        context_profile: None,
         approval: None,
         request_input: Box::new(|_| {
             let (tx, rx) = oneshot::channel();
@@ -255,6 +257,7 @@ async fn burst(harness: &CursorHarness, count: usize, cancel: bool) {
     let controls = RunControls {
         steering,
         interrupt: token.clone(),
+        context_profile: None,
         approval: None,
         request_input: Box::new(|_| {
             let (tx, rx) = oneshot::channel();
@@ -394,6 +397,7 @@ async fn history(harness: &CursorHarness, count: usize) {
     let controls = RunControls {
         steering,
         interrupt: CancellationToken::new(),
+        context_profile: None,
         approval: None,
         request_input: Box::new(|_| {
             let (tx, rx) = oneshot::channel();

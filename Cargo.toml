@@ -38,6 +38,7 @@ mast-ui = { path = "crates/ui" }
 mast-syntax = { path = "crates/syntax" }
 mast-theme = { path = "crates/theme" }
 mast-mcp = { path = "crates/mcp" }
+toml = "0.8"
 
 # CRDT
 loro = "1.17"

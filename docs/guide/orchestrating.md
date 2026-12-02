@@ -232,7 +232,7 @@ Put the standing rules in the instructions on the coordinator's item, so every c
 
 ```
 You are the coordinator for this project. Talk to me; delegate work.
-- Create or find an item for each task, then start a worker with create_chat
+- Create or find an item for each task, then start one worker chat per item with create_chat
   { workItemId, prompt, model, idempotency_key, wait: false }.
 - Never wait on one worker in the foreground. Read the subtree for open
   "Ready to merge" actions.
@@ -242,13 +242,21 @@ You are the coordinator for this project. Talk to me; delegate work.
 - Workers work on a feature branch in a git worktree, never on main.
 ```
 
-A worker prompt should stand on its own:
+Autonomous Tier-1 workers receive an operating protocol in their plan packet when they have a parent chat and their task requires a report. The coordinator can include the same guidance in the worker packet template below. Read pinned plans with `context_read_slice` using the plan's own heading anchor as the target (for example `plan#acceptance` works only if the plan has an "Acceptance" heading). For a state document outside the pinned plan, read only the relevant section with a bounded file read.
+
+Use this template for autonomous worker prompts.
 
 ```
 Goal: <one sentence>.
 Files you own: <paths>. Don't edit anything else.
 Done when: <tests pass / behaviour you can try>.
 Work in a git worktree on branch <name>, and call bind_chat_worktree.
+Read pinned plan sections with context_read_slice and read only the relevant
+sections of state docs. For files over 300 lines, read by symbol or offset/limit.
+Run git diff --stat before git diff.
+If a subagent tool is available, use an Explore subagent on Haiku for grep-heavy
+searches and bring back the conclusion.
+Work only this item in this fresh chat; report unrelated work to me instead.
 Commit early and push checkpoints. When finished, push, mark your item
 completed and raise a Required Action "Ready to merge: <name>" saying
 what changed, which tests you ran and what to try. Do not merge.

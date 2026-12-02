@@ -185,6 +185,7 @@ impl TurnWire {
                 }),
                 steering,
                 interrupt: interrupt.clone(),
+                context_profile: None,
                 approval: None,
             },
             request: serde_json::from_value(request).unwrap(),

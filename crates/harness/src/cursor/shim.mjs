@@ -531,6 +531,7 @@ function modelSelection(msg) {
 async function start(msg) {
   const model = modelSelection(msg);
   const local = { cwd: msg.cwd || process.cwd(), enableAgentRetries: true };
+  if (Array.isArray(msg.settingSources)) local.settingSources = msg.settingSources;
   // Isolated per-run store (see the header above). Resume looks the agent's
   // store up by marker; a markerless (pre-isolation) agent resumes from the
   // SDK's default store exactly as before.
@@ -557,6 +558,7 @@ async function start(msg) {
     disallowedTools: ["askQuestion", "generateImage"],
     local,
   };
+  if (Array.isArray(msg.tools)) options.tools = msg.tools;
   // The Mast MCP server (stdio). The SDK documents no persistence of
   // `mcpServers` across `Agent.resume`, so it rides create, resume and every
   // send (SendOptions has the same field).
