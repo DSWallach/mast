@@ -803,6 +803,20 @@ fn tool_file_paths_keep_workspace_activity_only() {
 }
 
 #[tokio::test]
+async fn register_living_doc_is_forwardable_and_refuses_an_unknown_space() {
+    use super::*;
+    use serde_json::json;
+    assert!(super::forwarding_policy::forwardable(methods::REGISTER_LIVING_DOC));
+    let dir = tempfile::tempdir().unwrap();
+    let core = crate::EngineCore::assemble(dir.path(), std::sync::Arc::new(HarnessRegistry::new()), HarnessId::Mock, None).unwrap();
+    let rpc = core.rpc_service();
+    let params = json!({"spaceId": "nope", "projectId": "p", "docId": "docs/a.md", "operationId": "k"});
+    assert!(rpc.handle(methods::REGISTER_LIVING_DOC, params).await.is_err());
+    assert!(rpc.handle(methods::REGISTER_LIVING_DOC, json!({})).await.is_err());
+    core.shutdown().await;
+}
+
+#[tokio::test]
 async fn get_living_docs_answers_an_empty_list_for_an_unseeded_project_and_rejects_a_missing_project_id() {
     use super::*;
     use serde_json::json;

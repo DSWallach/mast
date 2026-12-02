@@ -57,6 +57,9 @@ pub mod methods {
     pub const GET_QUOTA_HEADROOM: &str = "GetQuotaHeadroom";
     /// Read-only: one project's Living Doc rows (freshness) on the target device.
     pub const GET_LIVING_DOCS: &str = "GetLivingDocs";
+    /// `RegisterLivingDocParams` → `RegisterLivingDocReply`. Forwardable with
+    /// `targetDeviceId`: the ledger lives on the project's owning device.
+    pub const REGISTER_LIVING_DOC: &str = "RegisterLivingDoc";
     /// Read-only: the model-fit ledger aggregated by launch role, plus the raw runs.
     pub const GET_MODEL_STATS: &str = "GetModelStats";
     /// Read-only: the model, effort and window the ledger suggests per launch role.

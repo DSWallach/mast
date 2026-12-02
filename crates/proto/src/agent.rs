@@ -1325,6 +1325,8 @@ pub mod agent_tools {
         /// branch (the project's Manager only; never origin, `main`, v0.3.0
         /// or david-rolling).
         pub const MERGE_QUEUE_ARM: &str = "merge_queue_arm";
+        /// Register, update or unregister a project Living Doc and link plan REQ ids.
+        pub const LIVING_DOC_REGISTER: &str = "living_doc_register";
         /// Create a child under the Chat's item or one of its descendants.
         pub const CREATE_CHILD: &str = "work_outline_create_child";
         /// Attach an external reference to a work item.
@@ -1487,7 +1489,7 @@ pub mod agent_tools {
         pub const APPROVED_BUILDS: [&str; 2] = [APPROVED_BUILD_VERDICT, APPROVED_BUILD_CONTROL];
 
         /// The Work Outline tools, in catalog order.
-        pub const WORK_OUTLINE: [&str; 27] = [
+        pub const WORK_OUTLINE: [&str; 28] = [
             READ_CURRENT,
             READ_SUBTREE,
             HEALTH,
@@ -1495,6 +1497,7 @@ pub mod agent_tools {
             WORK_QUEUE_SET,
             WORK_QUEUE_PAUSE,
             MERGE_QUEUE_ARM,
+            LIVING_DOC_REGISTER,
             CREATE_CHILD,
             LINK,
             EXTERNAL_RUN_UPSERT,
@@ -1972,6 +1975,17 @@ pub mod agent_tools {
                 p("rationale", "short reason"),
             ],
             example: r#"{"text": "Desktop slots a-f; heavy cap 2 in a-d, 1 in e/f.", "topic": "cargo.slots", "sourceMessageId": "<id from read_chat>", "supersedes": ["D-7"], "idempotencyKey": "slots-a-f"}"#,
+        },
+        ToolUsage {
+            tool: tools::LIVING_DOC_REGISTER,
+            required: &[p("doc", "repo path or artifact:<id>"), KEY_CREATE],
+            optional: &[
+                p("op", "register (default) or unregister"),
+                p("owner", "owner item in the project"),
+                p("linkedReqIds", "plan REQ ids; [] clears"),
+                p("projectId", "defaults to your project"),
+            ],
+            example: r#"{"doc": "docs/mcp.md", "linkedReqIds": ["REQ-2"], "idempotencyKey": "reg-mcp-doc"}"#,
         },
         ToolUsage {
             tool: tools::DIRECTIVE_LIST,

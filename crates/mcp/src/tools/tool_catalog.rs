@@ -332,6 +332,18 @@ pub(super) fn work_outline_catalog() -> Vec<ToolDef> {
             }, "required": ["lead", "armed"] }),
         },
         ToolDef {
+            name: agent_tool_names::LIVING_DOC_REGISTER,
+            description: "Register or unregister a Living Doc of your project and link it to REQ ids of its pinned plan. Manager, project Lead or admin; runs on the project's host device.",
+            input_schema: json!({ "type": "object", "properties": {
+                "doc": { "type": "string", "description": "Repo path, or artifact:<id>." },
+                "op": { "type": "string", "enum": ["register", "unregister"] },
+                "owner": { "type": "string", "description": "Owner item in the project." },
+                "linkedReqIds": { "type": "array", "items": { "type": "string" }, "description": "REQ ids of the pinned plan; [] clears." },
+                "projectId": { "type": "string", "description": "Defaults to your project." },
+                "idempotencyKey": idempotency_key_schema()
+            }, "required": ["doc", "idempotencyKey"] }),
+        },
+        ToolDef {
             name: agent_tool_names::CREATE_CHILD,
             description: "Create a work item under your chat's item, a descendant, or an item inside your project. The item records your chat as its creator. Required: title and idempotencyKey. Optional: description, parentWorkItemId, status. Without parentWorkItemId, a chat inside a project creates the item in the project's worker destination (e.g. its \"Tasks\" container) when it has one, otherwise under your own item; the reply says which (resolvedToWorkerDestination). Inside a project you may also name any item of that project (e.g. a sibling Tasks container) as parentWorkItemId.",
             input_schema: json!({
