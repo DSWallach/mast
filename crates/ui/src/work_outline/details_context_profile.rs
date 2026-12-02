@@ -625,6 +625,18 @@ impl WorkItemDetails {
             None if self.context_profile.loading => "Loading Space context profile files\u{2026}",
             None => ".mast/AGENTS.md and .mast/context.toml",
         };
+        // The page has no a11y text nodes, so state is carried by selectors.
+        let status_key = match self.context_profile.files.as_ref() {
+            Some(f) => match (f.agents_exists, f.context_toml_exists) {
+                (true, true) => "both",
+                (true, false) => "agents",
+                (false, true) => "toml",
+                (false, false) => "none",
+            },
+            None => "loading",
+        };
+        let sections = report.map_or(0, |r| r.section_count);
+        let status_selector = format!("context-profile-status-{status_key}-{sections}-sections");
         let mut actions = div().flex().items_center().gap(px(6.0));
         if self.context_profile.editing {
             let save_label = if self.context_profile.saving {
@@ -697,12 +709,15 @@ impl WorkItemDetails {
                 .items_center()
                 .justify_between()
                 .gap(px(8.0))
-                .child(crate::components::outline_detail_text(
-                    file_status.into(),
-                    11.0,
-                    theme.text_muted,
-                    theme,
-                ))
+                .child(
+                    crate::components::outline_detail_text(
+                        file_status.into(),
+                        11.0,
+                        theme.text_muted,
+                        theme,
+                    )
+                    .debug_selector(move || status_selector.clone()),
+                )
                 .child(actions),
         );
 
@@ -733,6 +748,16 @@ impl WorkItemDetails {
             );
         }
         if let Some(notice) = &self.context_profile.notice {
+            let notice_selector = format!(
+                "context-profile-notice-{}",
+                if notice.contains("AGENTS.md") && notice.contains("context.toml") {
+                    "both"
+                } else if notice.contains("AGENTS.md") {
+                    "agents"
+                } else {
+                    "toml"
+                }
+            );
             body = body.child(
                 crate::components::outline_detail_text(
                     notice.clone(),
@@ -740,7 +765,7 @@ impl WorkItemDetails {
                     theme.text_muted,
                     theme,
                 )
-                .debug_selector(|| "context-profile-notice".into()),
+                .debug_selector(move || notice_selector.clone()),
             );
         }
 

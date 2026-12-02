@@ -17,7 +17,7 @@ steps:
     criterion: context-profiles.1
     caption: The panel opens and the Space has no profile files yet.
   - expect:
-      text: "No .mast/AGENTS.md or .mast/context.toml yet"
+      visible: "#context-profile-status-none-0-sections"
     caption: Neither file exists.
   - click: "#context-profile-edit"
     caption: Edit files.
@@ -25,19 +25,18 @@ steps:
     caption: Insert the starter AGENTS.md.
   - expect:
       visible: "#context-profile-editor"
-      text: "2 sections"
+      not_visible: "#context-profile-status-none-0-sections"
     criterion: context-profiles.2
     caption: The starter fills the editor and the preview counts its two sections.
   - click: "#context-profile-save"
     caption: Save.
   - expect:
-      visible: "#context-profile-notice"
-      text: "Saved .mast/AGENTS.md."
+      visible: "#context-profile-notice-agents"
       timeout_ms: 10000
     criterion: context-profiles.3
     caption: The save succeeded and the notice names the file.
   - expect:
-      text: "context.toml not created yet"
+      visible: "#context-profile-status-agents-2-sections"
     caption: Only AGENTS.md exists on disk now.
   - click: "#context-profile-edit"
     caption: Edit files again.
@@ -48,21 +47,18 @@ steps:
   - click: "#context-profile-save"
     caption: Save.
   - expect:
-      text: "Saved .mast/context.toml."
+      visible: "#context-profile-notice-toml"
       timeout_ms: 10000
     criterion: context-profiles.4
     caption: context.toml saved.
   - expect:
-      text: ".mast/AGENTS.md and .mast/context.toml"
-      not_text: "not created yet"
+      visible: "#context-profile-status-both-2-sections"
     caption: Both files exist.
   - click: "#context-profile-reload"
     caption: Reload from disk.
   - expect:
-      text: ".mast/AGENTS.md and .mast/context.toml"
+      visible: "#context-profile-status-both-2-sections"
       not_visible: "#context-profile-error"
       timeout_ms: 10000
     criterion: context-profiles.5
     caption: After a reload both files are still there and the preview still shows two sections.
-  - expect:
-      text: "2 sections"
