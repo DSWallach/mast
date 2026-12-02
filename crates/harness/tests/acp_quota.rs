@@ -182,6 +182,7 @@ async fn an_ordinary_acp_failure_gets_no_limit_code() {
 
 fn tools() -> AgentToolsInjection {
     AgentToolsInjection {
+        tool_policy: None,
         server_name: "mast-agent".into(),
         command: PathBuf::from("/bin/true"),
         args: vec!["mcp".into()],

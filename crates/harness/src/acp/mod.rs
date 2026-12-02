@@ -1141,6 +1141,13 @@ impl AcpHarness {
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
         let profile = controls.context_profile.as_ref();
         crate::context_profile::warn_best_effort(self.id(), profile);
+        // ACP has no native tool allowlist: the policy cannot be enforced, so
+        // log that once (the Compact MCP catalog still applies).
+        crate::launch_policy::warn_unenforced(
+            self.id(),
+            profile,
+            agent_tools.as_ref().and_then(|tools| tools.tool_policy.as_ref()),
+        );
         crate::require_read_only_support(self.id(), &request)?;
         crate::require_instruction_support(self.id(), &self.instruction_support(), &request)?;
         crate::require_named_agent_support(self.id(), self.capabilities(), &request)?;

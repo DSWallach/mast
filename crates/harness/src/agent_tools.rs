@@ -24,9 +24,20 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
+/// The lean launch tool policy the engine selects for an autonomous run;
+/// each adapter translates it (see `launch_policy`). `extra_tools` are
+/// harness-native names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchToolPolicy {
+    pub role: mast_proto::LaunchRole,
+    pub extra_tools: Vec<String>,
+}
+
 /// One MCP stdio server the engine wants a Run to have.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentToolsInjection {
+    /// Host-side launch metadata, omitted from the MCP server config.
+    pub tool_policy: Option<LaunchToolPolicy>,
     /// MCP server name (`mast-agent`).
     pub server_name: String,
     /// Executable to spawn (the running `mast` binary).
@@ -238,6 +249,7 @@ mod tests {
 
     fn injection() -> AgentToolsInjection {
         AgentToolsInjection {
+            tool_policy: None,
             server_name: "mast-agent".into(),
             command: PathBuf::from("/opt/mast/bin/mast"),
             args: vec!["mcp".into()],

@@ -13,34 +13,26 @@ pub(super) fn restricts_writes(profile: &ContextProfile) -> bool {
         .is_some_and(|caps| !caps.contains(&Capability::Edit))
 }
 
+/// Translate the shared launch policy: the role default when the profile does
+/// not set `capabilities`, plus a one-time log for `extra_tools`, which are
+/// Claude-native names Codex cannot add.
+pub(super) fn apply_launch_policy(
+    params: &mut Map<String, Value>,
+    profile: Option<&ContextProfile>,
+    policy: Option<&crate::agent_tools::LaunchToolPolicy>,
+) {
+    let Some(tools) = crate::launch_policy::resolve(profile, policy) else { return };
+    if !tools.from_profile {
+        apply_capabilities(params, &tools.capabilities);
+    }
+    for tool in &tools.extra_tools {
+        warn_unmapped(HarnessId::Codex, &format!("extra_tools:{tool}"));
+    }
+}
+
 pub(super) fn apply(params: &mut Map<String, Value>, profile: &ContextProfile) {
     if let Some(caps) = &profile.capabilities {
-        let config = params.entry("config").or_insert_with(|| json!({}));
-        config["features.shell_tool"] = json!(caps.contains(&Capability::Shell));
-        config["web_search"] = json!(if caps.contains(&Capability::Web) {
-            "cached"
-        } else {
-            "disabled"
-        });
-        let subagents = caps.contains(&Capability::Subagents);
-        config["agents.enabled"] = json!(subagents);
-        if !subagents {
-            config["features.multi_agent"] = json!(false);
-            config["features.multi_agent_v2"] = json!(false);
-        }
-        config["features.browser_use"] = json!(caps.contains(&Capability::Browser));
-        if !caps.contains(&Capability::Browser) {
-            config["features.computer_use"] = json!(false);
-        }
-        for cap in caps {
-            match cap {
-                Capability::Search if !caps.contains(&Capability::Shell) => {
-                    warn_unmapped(HarnessId::Codex, "search without shell")
-                }
-                Capability::Unknown(name) => warn_unmapped(HarnessId::Codex, name),
-                _ => {}
-            }
-        }
+        apply_capabilities(params, caps);
     }
     if profile.servers.is_some() || profile.capabilities.is_some() {
         // Apps and plugins register MCP tools outside the mcp_servers table.
@@ -53,6 +45,35 @@ pub(super) fn apply(params: &mut Map<String, Value>, profile: &ContextProfile) {
     }
     if profile.settings_sources.is_some() {
         warn_unmapped(HarnessId::Codex, "settings_sources");
+    }
+}
+
+fn apply_capabilities(params: &mut Map<String, Value>, caps: &[Capability]) {
+    let config = params.entry("config").or_insert_with(|| json!({}));
+    config["features.shell_tool"] = json!(caps.contains(&Capability::Shell));
+    config["web_search"] = json!(if caps.contains(&Capability::Web) {
+        "cached"
+    } else {
+        "disabled"
+    });
+    let subagents = caps.contains(&Capability::Subagents);
+    config["agents.enabled"] = json!(subagents);
+    if !subagents {
+        config["features.multi_agent"] = json!(false);
+        config["features.multi_agent_v2"] = json!(false);
+    }
+    config["features.browser_use"] = json!(caps.contains(&Capability::Browser));
+    if !caps.contains(&Capability::Browser) {
+        config["features.computer_use"] = json!(false);
+    }
+    for cap in caps {
+        match cap {
+            Capability::Search if !caps.contains(&Capability::Shell) => {
+                warn_unmapped(HarnessId::Codex, "search without shell")
+            }
+            Capability::Unknown(name) => warn_unmapped(HarnessId::Codex, name),
+            _ => {}
+        }
     }
 }
 
@@ -107,5 +128,32 @@ mod tests {
         assert_eq!(config["model_context_window"], 100000);
         assert!(restricts_writes(&profile));
         assert!(!restricts_writes(&ContextProfile::default()));
+    }
+
+    #[test]
+    fn launch_policy_maps_the_role_default_and_defers_to_a_profile() {
+        let policy = crate::agent_tools::LaunchToolPolicy {
+            role: mast_proto::LaunchRole::Worker,
+            extra_tools: vec!["Skill".into()],
+        };
+        let mut params = Map::new();
+        apply_launch_policy(&mut params, None, Some(&policy));
+        let config = &params["config"];
+        assert_eq!(config["features.shell_tool"], true);
+        assert_eq!(config["agents.enabled"], true);
+        assert_eq!(config["web_search"], "disabled");
+        assert_eq!(config["features.browser_use"], false);
+        // A profile that sets capabilities wins; the policy adds nothing.
+        let profile = ContextProfile {
+            capabilities: Some(vec![Capability::Shell]),
+            ..Default::default()
+        };
+        let mut params = Map::new();
+        apply_launch_policy(&mut params, Some(&profile), Some(&policy));
+        assert!(params.is_empty());
+        // No policy, no profile capabilities: Codex defaults untouched.
+        let mut params = Map::new();
+        apply_launch_policy(&mut params, None, None);
+        assert!(params.is_empty());
     }
 }
