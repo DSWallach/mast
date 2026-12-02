@@ -1923,7 +1923,7 @@ mod tests {
             .unwrap()
         };
         let core = CORE;
-        assert_eq!(list(&["default", "", "mcp__a-b__c", "Bash(ls)", "WebSearch", "WebSearch"]), format!("{core},WebSearch"));
+        assert_eq!(list(&["default", "", "mcp__a-b__c", "Bash(ls)", "WebSearch", "WebSearch"]), format!("{core},Agent,WebSearch"));
     }
 
     #[test]
