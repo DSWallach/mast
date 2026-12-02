@@ -2172,11 +2172,15 @@ impl OrchestratorWakes {
         let Ok(chats) = self.inner.workspace.read_chats() else {
             return;
         };
-        let Some(space_id) = chats
-            .iter()
-            .find(|chat| &chat.id == worker)
-            .and_then(|chat| chat.space_id.clone())
-        else {
+        let Some(chat) = chats.iter().find(|chat| &chat.id == worker) else {
+            return;
+        };
+        // A side chat shares its main chat's item and Space but does no work
+        // of its own: it never gets auto-continue, only the assigned worker.
+        if chat.is_side_chat() {
+            return;
+        }
+        let Some(space_id) = chat.space_id.clone() else {
             return;
         };
         self.ingest_chats(&chats).await;
@@ -2199,6 +2203,11 @@ impl OrchestratorWakes {
         else {
             return;
         };
+        // Only a chat the item is assigned to is nudged, never one that merely
+        // appears among the item's chats.
+        if !snapshot.assignments.iter().any(|assignment| assignment.chat_id == *worker) {
+            return;
+        }
         if snapshot.assignments.iter().find(|assignment| assignment.chat_id == *worker)
             .and_then(|assignment| assignment.generation.as_deref())
             .is_some_and(|generation| self.inner.workspace.has_final_handback_for_assignment(worker, generation))
