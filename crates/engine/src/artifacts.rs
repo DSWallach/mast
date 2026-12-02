@@ -711,6 +711,9 @@ impl RenderBroker {
         let timeout = *lock(&self.timeout);
         match rx.recv_timeout(timeout) {
             Ok(Ok(result)) => Ok(result),
+            Ok(Err(error)) if error.starts_with("artifact/renderUnavailable:") => Err(
+                ArtifactError::new(ArtifactErrorCode::RenderUnavailable, error),
+            ),
             Ok(Err(error)) => Err(ArtifactError::new(
                 ArtifactErrorCode::RenderFailed,
                 format!("the renderer failed: {error}"),
@@ -3867,34 +3870,34 @@ impl ArtifactsService {
             }
         }
         self.inner.render.check_rate(&caller.run_id)?;
-        let artifact_id = request.artifact_id.clone();
-        let result = self.inner.render.request(request)?;
-        // `screenshot` stays the first image for older callers.
-        let first = result
-            .screenshots
-            .first()
-            .map(|shot| shot.png_base64.clone())
-            .or(result.screenshot_png_base64);
-        Ok(json!({
-            "artifactId": artifact_id,
-            "errors": result.errors,
-            "warnings": result.warnings,
-            "layoutWarnings": result.layout_warnings,
-            "screenshots": result.screenshots.iter().map(|shot| json!({
-                "viewport": shot.viewport,
-                "width": shot.width,
-                "height": shot.height,
-                "theme": shot.theme,
-                "png": shot.png_base64,
-            })).collect::<Vec<_>>(),
-            "screenshot": first.map(|data| json!({
-                "mimeType": "image/png",
-                "data": data,
-            })),
-            "note": "Layout warnings are heuristics and can be wrong or miss problems: fix \
-                     every error, look at every screenshot, and check again before you say \
-                     the artifact is done.",
-        }))
+        let viewport = request.viewport;
+        match self.inner.render.request(request) {
+            Ok(result) => {
+                let screenshots = save_render_screenshots(&result, viewport)?;
+                let warnings = result
+                    .errors
+                    .into_iter()
+                    .map(|error| format!("Error: {error}"))
+                    .chain(result.warnings)
+                    .chain(result.layout_warnings.into_iter().map(|warning| {
+                        format!(
+                            "{} ({}, {}): {}",
+                            warning.kind, warning.viewport, warning.theme, warning.selector
+                        )
+                    }));
+                Ok(render_check_reply(false, screenshots, warnings))
+            }
+            Err(error) if error.code == ArtifactErrorCode::RenderUnavailable => {
+                let message = error
+                    .message
+                    .strip_prefix("artifact/renderUnavailable:")
+                    .unwrap_or(&error.message)
+                    .trim()
+                    .to_owned();
+                Ok(render_check_reply(true, Vec::new(), [message]))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     // ── marker fallback ─────────────────────────────────────────────────────
@@ -4006,6 +4009,119 @@ impl ArtifactsService {
     }
 }
 
+const RENDER_CHECK_REPLY_MAX_BYTES: usize = 4 * 1024;
+const RENDER_CHECK_OMITTED_RESERVE_BYTES: usize = 24;
+const RENDER_DIR_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+const RENDER_CHECK_MAX_WARNINGS: usize = 20;
+const RENDER_CHECK_WARNING_MAX_CHARS: usize = 200;
+
+fn render_check_reply(
+    unavailable: bool,
+    screenshots: Vec<Value>,
+    warnings: impl IntoIterator<Item = String>,
+) -> Value {
+    let mut reply = json!({
+        "renderUnavailable": unavailable,
+        "screenshots": [],
+        "warnings": [],
+    });
+    // Leave room for the `warningsOmitted` count added below.
+    let mut bytes = reply.to_string().len() + RENDER_CHECK_OMITTED_RESERVE_BYTES;
+    let warnings: Vec<String> = warnings.into_iter().collect();
+    let warning_total = warnings.len();
+    for (field, entries) in [
+        ("screenshots", screenshots),
+        (
+            "warnings",
+            warnings
+                .iter()
+                .take(RENDER_CHECK_MAX_WARNINGS)
+                .map(|warning| json!(clip_chars(warning, RENDER_CHECK_WARNING_MAX_CHARS)))
+                .collect(),
+        ),
+    ] {
+        let array = reply[field]
+            .as_array_mut()
+            .expect("reply field is an array");
+        for entry in entries {
+            let entry_bytes = entry.to_string().len() + usize::from(!array.is_empty());
+            if bytes + entry_bytes > RENDER_CHECK_REPLY_MAX_BYTES {
+                break;
+            }
+            array.push(entry);
+            bytes += entry_bytes;
+        }
+    }
+    let kept = reply["warnings"].as_array().map_or(0, Vec::len);
+    if warning_total > kept {
+        reply["warningsOmitted"] = json!(warning_total - kept);
+    }
+    reply
+}
+
+/// Delete `mast-render-*` directories under `parent` older than `max_age`. Best effort: screenshots must outlive the call that made
+/// them, so they are pruned on a later call instead.
+fn prune_render_dirs(parent: &Path, max_age: std::time::Duration) {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let is_render_dir = entry.file_name().to_string_lossy().starts_with("mast-render-");
+        let old = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age > max_age);
+        if is_render_dir && old && entry.path().is_dir() {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+fn save_render_screenshots(
+    result: &ArtifactRenderCheckResult,
+    viewport: ArtifactViewport,
+) -> Outcome<Vec<Value>> {
+    let mut images = result
+        .screenshots
+        .iter()
+        .take(artifact_limits::MAX_RENDER_IMAGES)
+        .map(|shot| (shot.png_base64.as_str(), shot.width, shot.height));
+    let first = images.next().or_else(|| {
+        result
+            .screenshot_png_base64
+            .as_deref()
+            .map(|png| (png, viewport.width, viewport.height))
+    });
+    let Some(first) = first else {
+        return Ok(Vec::new());
+    };
+    prune_render_dirs(&std::env::temp_dir(), RENDER_DIR_MAX_AGE);
+    let dir = tempfile::Builder::new()
+        .prefix("mast-render-")
+        .tempdir()
+        .map_err(|error| ArtifactError::io(error.to_string()))?;
+    let mut screenshots = Vec::new();
+    for (index, (png, width, height)) in std::iter::once(first).chain(images).enumerate() {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(png)
+            .map_err(|error| {
+                ArtifactError::new(ArtifactErrorCode::RenderFailed, error.to_string())
+            })?;
+        let path = dir.path().join(format!("{index}.png"));
+        std::fs::write(&path, &bytes).map_err(|error| io_error("write", &path, error))?;
+        let path = path
+            .to_str()
+            .ok_or_else(|| ArtifactError::io("screenshot path is not valid UTF-8"))?;
+        screenshots
+            .push(json!({ "path": path, "width": width, "height": height, "bytes": bytes.len() }));
+    }
+    // Keep the files available to the caller after this tool call returns.
+    let _ = dir.keep();
+    Ok(screenshots)
+}
+
 fn set_content(request: &mut ArtifactRenderRequest, bytes: Vec<u8>) {
     if request.kind.is_binary() {
         request.encoding = ArtifactContentEncoding::Base64;
@@ -4060,6 +4176,55 @@ fn clip_chars(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn render_check_reply_caps_serialized_bytes_and_warnings() {
+        let screenshots = vec![json!({
+            "path": "/tmp/render.png", "width": 800, "height": 800, "bytes": 200_000,
+        })];
+        let reply = render_check_reply(
+            false,
+            screenshots.clone(),
+            std::iter::repeat_n("\u{0000}🦀\"".repeat(200), 30),
+        );
+        assert!(reply.to_string().len() <= 4 * 1024);
+        assert_eq!(reply["screenshots"], json!(screenshots));
+        assert_eq!(reply["renderUnavailable"], false);
+        let warnings = reply["warnings"].as_array().unwrap();
+        assert!(!warnings.is_empty() && warnings.len() < 20);
+        assert_eq!(warnings[0].as_str().unwrap().chars().count(), 200);
+
+        let reply = render_check_reply(true, Vec::new(), std::iter::repeat_n("short".into(), 30));
+        assert_eq!(reply["warnings"].as_array().unwrap().len(), 20);
+        assert_eq!(reply["warningsOmitted"], 10);
+        assert_eq!(reply["renderUnavailable"], true);
+
+        let reply = render_check_reply(false, Vec::new(), ["one".to_owned()]);
+        assert!(reply.get("warningsOmitted").is_none());
+    }
+
+    #[test]
+    fn render_check_reply_reports_warnings_dropped_for_size_within_budget() {
+        let reply = render_check_reply(false, Vec::new(), std::iter::repeat_n("x".repeat(200), 20));
+        let kept = reply["warnings"].as_array().unwrap().len();
+        assert!(kept < 20);
+        assert_eq!(reply["warningsOmitted"], 20 - kept);
+        assert!(reply.to_string().len() <= 4 * 1024);
+    }
+
+    #[test]
+    fn prune_render_dirs_removes_only_old_render_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        for name in ["mast-render-a", "other-dir"] {
+            std::fs::create_dir(tmp.path().join(name)).unwrap();
+        }
+        prune_render_dirs(tmp.path(), std::time::Duration::from_secs(3600));
+        assert!(tmp.path().join("mast-render-a").exists());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        prune_render_dirs(tmp.path(), std::time::Duration::ZERO);
+        assert!(!tmp.path().join("mast-render-a").exists());
+        assert!(tmp.path().join("other-dir").exists());
+    }
 
     fn git_init(dir: &Path) {
         std::fs::create_dir_all(dir).unwrap();
