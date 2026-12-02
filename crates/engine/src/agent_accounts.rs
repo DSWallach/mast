@@ -2654,7 +2654,7 @@ fn quota_login_generation(access_token: &str) -> [u8; 32] {
     Sha256::digest(access_token.as_bytes()).into()
 }
 
-fn claude_profile_quota_account(
+pub(crate) fn claude_profile_quota_account(
     profile: &serde_json::Value,
     generation: [u8; 32],
 ) -> Option<ProbeAccount> {
