@@ -983,6 +983,7 @@ async fn w5_payload_sizes() {
 #[tokio::test]
 async fn a_standalone_wait_falls_back_to_the_last_message_with_text() {
     let world = Arc::new(World {
+        alpha_parent: Some("chat-beta-2"),
         transcript_messages: Some(json!([
             { "id": "m1", "role": "user", "deviceId": "dev-local", "createdAt": 1,
               "parts": [{ "kind": "text", "id": "t", "text": "go" }] },
