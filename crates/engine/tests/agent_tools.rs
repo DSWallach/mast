@@ -14040,3 +14040,60 @@ async fn artifact_get_plan_falls_back_to_the_project_plan_and_lists_its_living_d
     assert_eq!(reply["livingDocs"]["rows"], json!([]));
     assert!(tool(&rig, &outsider, "context_read_slice", json!({ "target": "plan", "reason": "x" })).await.is_err());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_reads_an_inherited_project_plan_as_a_packet_cut_for_its_own_task() {
+    let (rig, p) = living_doc_rig().await;
+    extra_chat(&rig, "chat-gw-plan", &p.project).await;
+    let (_l, planner) = mint_token(&rig, "chat-gw-plan");
+    std::fs::write(
+        std::path::Path::new(&rig.space_path).join("plan.md"),
+        "# Plan\n\n## Task T1 · own task\nOWN-TASK text.\n\n## Task T2 · sibling\nSIBLING-ONLY text.\n",
+    )
+    .unwrap();
+    tool(&rig, &planner, "artifact_publish", json!({ "path": "plan.md", "title": "Plan", "role": "plan", "note": "n", "pinAsPlan": true, "idempotencyKey": "gw-plan" }))
+        .await
+        .unwrap();
+    update_item(
+        &rig,
+        "gw-spec",
+        &p.ticket,
+        json!({ "title": "T1 · own task", "taskSpec": { "goal": "g", "requiredReport": true, "ownedPaths": ["a.rs"], "taskClass": { "role": "implementer" } } }),
+    )
+    .await
+    .unwrap();
+    rig.client
+        .call(methods::MUTATE, json!({ "op": "createChat", "chatId": "chat-gw-worker", "spaceId": SPACE, "deviceId": rig.core.device_id, "parentChatId": CHAT }))
+        .await
+        .unwrap();
+    assign_chat(&rig, "gw-assign", "chat-gw-worker", &p.ticket).await;
+    let (_l, worker) = mint_token(&rig, "chat-gw-worker");
+    let reply = tool(&rig, &worker, "artifact_get_plan", json!({})).await.unwrap();
+    assert_eq!(reply["scope"], "worker-packet", "{reply}");
+    assert_eq!(reply["inheritedFromItemId"], p.project);
+    let packet = reply["packet"].as_str().unwrap();
+    assert!(packet.contains("OWN-TASK") && !packet.contains("SIBLING-ONLY"), "{packet}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_plan_fallback_does_not_climb_above_a_project_root() {
+    let (rig, p) = living_doc_rig().await;
+    let above = create_item(&rig, "gr-above", "Above", None).await;
+    rig.client
+        .call(
+            methods::WORK_OUTLINE_MUTATE,
+            json!({ "op": "moveWorkItem", "workItemId": p.project, "destinationParentWorkItemId": above, "operationId": "gr-reparent" }),
+        )
+        .await
+        .unwrap();
+    extra_chat(&rig, "chat-gr-above", &above).await;
+    let (_l, planner) = mint_token(&rig, "chat-gr-above");
+    std::fs::write(std::path::Path::new(&rig.space_path).join("plan.json"), plan_with_reqs(1)).unwrap();
+    tool(&rig, &planner, "artifact_publish", json!({ "path": "plan.json", "title": "Plan", "role": "plan", "kind": "plan", "note": "n", "pinAsPlan": true, "idempotencyKey": "gr-plan" }))
+        .await
+        .unwrap();
+    extra_chat(&rig, "chat-gr-root", &p.project).await;
+    let (_l, root) = mint_token(&rig, "chat-gr-root");
+    let reply = tool(&rig, &root, "artifact_get_plan", json!({})).await.unwrap();
+    assert!(reply["artifactId"].is_null(), "a plan above the project is not the project plan: {reply}");
+}

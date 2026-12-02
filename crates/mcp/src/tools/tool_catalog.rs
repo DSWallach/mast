@@ -1073,7 +1073,7 @@ impl ToolCatalogProfile {
                 tool.description = "Publish a file as a planning artifact and link its mast-artifact URL. Supply path, or content for the Manager status record (Manager only). Reuse idempotencyKey on retry. Use pinAsPlan for the current plan and addressedComments for comments resolved by this revision.";
             }
             agent_tool_names::ARTIFACT_GET_PLAN => {
-                tool.description = "Read your work item's pinned plan, answers, open comments and picked options. Call at chat start and build on the pinned revision when present.";
+                tool.description = "Read your work item's pinned plan, answers, open comments and picked options. With none on your item, the nearest ancestor's plan inside your project is returned (inheritedFromItemId, read only). livingDocs lists the project's Living Doc rows you may read. Call at chat start and build on the pinned revision when present.";
             }
             agent_tool_names::CREATE_USER_ACTION_REQUEST => {
                 tool.description = "Ask the user in chat and in Required Actions when this item is blocked. Use a one-line request, detail for context and dedupeKey per topic (updates an open request; replaces idempotencyKey). Options use id and label. Link targets use type and id (artifact/chat), path and optional line (file), optional branch (diff), or url (pr/url).";

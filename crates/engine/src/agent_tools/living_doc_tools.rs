@@ -91,6 +91,9 @@ impl AgentToolsService {
         let Some(root) = item.and_then(|id| snapshot.project_root(id)).map(|root| root.id.clone()) else {
             return Vec::new();
         };
+        if item == Some(root.as_str()) {
+            return Vec::new();
+        }
         let mut chain = Vec::new();
         let mut cursor = item.and_then(|id| snapshot.item(id)).and_then(|i| i.parent_work_item_id.clone());
         while let Some(id) = cursor {

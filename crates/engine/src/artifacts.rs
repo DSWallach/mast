@@ -3712,8 +3712,9 @@ impl ArtifactsService {
         Ok(reply)
     }
 
-    /// `context_read_slice`: part of the caller's own pinned plan, cut at
-    /// headings. Nothing but the caller's plan can be named.
+    /// `context_read_slice`: part of the pinned plan the caller reads (its own
+    /// item's, or the ancestor plan the caller is scoped to by
+    /// [`Self::plan_reader`]), cut at headings. Nothing else can be named.
     pub fn agent_context_read_slice(
         &self,
         caller: &AgentCaller,
@@ -3724,7 +3725,7 @@ impl ArtifactsService {
         let SliceTarget::Plan { anchor } = args.validate().map_err(ArtifactError::invalid)?;
         let plan = self
             .pinned_plan(caller)
-            .ok_or_else(|| ArtifactError::not_found("no plan is pinned for your work item"))?;
+            .ok_or_else(|| ArtifactError::not_found("no plan is pinned for your work item or its project"))?;
         if plan.device_id != self.device_id() {
             return Err(ArtifactError::not_found("the plan is on another device"));
         }

@@ -1422,7 +1422,7 @@ pub mod agent_tools {
         /// ancestor's within its project, plus the project's readable Living Doc rows.
         pub const ARTIFACT_GET_PLAN: &str = "artifact_get_plan";
         pub const ARTIFACT_GET_DECISIONS: &str = "artifact_get_decisions";
-        /// Read part of the caller's own pinned plan, cut at headings.
+        /// Read part of the pinned plan the caller reads (its item's, else its project's), cut at headings.
         pub const CONTEXT_READ_SLICE: &str = "context_read_slice";
         /// Read-only: the latest results artifact of one scheduled task, or of
         /// every task in the caller's Space, with run times.
