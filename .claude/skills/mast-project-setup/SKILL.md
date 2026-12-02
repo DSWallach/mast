@@ -25,12 +25,14 @@ v0.3.1 days.
   `Plan::validate`:
   - Ids are `REQ-1..N` in order. A workstream tag goes in the text, such as
     "W10-B: ...".
+  - `requirements.tickets` reference plan ticket ids `T1..Tn`. Put the Mast
+    work item ids in the ticket titles.
   - Every REQ names tickets that exist in the plan, and has at least one
     acceptance command and one doc requirement (`Plan::validate`).
   - Context packets stay under their tier cap.
 - [ ] **One REQ per verification check**, taken from each workstream's
   "Verification" bullets. Put the status (PASS / MISSING / DEFERRED) as the
-  first word of the REQ text.
+  first token of the REQ text (words or ✅/❌/⏸ markers; keep one style).
 - [ ] **Expect the Swarm view's "Verification matrix"** to come from this
   plan (`matrix_rows` in `crates/ui/src/work_outline/details_swarm.rs`). A
   markdown matrix document never appears there. A plan without
@@ -57,8 +59,10 @@ v0.3.1 days.
   - No MCP tool or RPC registers a doc or links it to a REQ id. A REQ link
     needs `linked_req_ids` set on a row. Do not promise it.
   - `docs/internal/living-docs.md` says what is wired.
-  - Until registration exists, keep state docs as pinned artifacts and
-    require a `docDeltaPaths` entry in worker completions.
+  - Living Docs are only partly wired (`docs/internal/living-docs.md`). Say
+    so plainly and don't promise per-REQ doc tracking.
+  - Put state docs under `docs/` (or `.mast/artifacts`) so the engine seeds
+    them. Require a `docDeltaPaths` entry in worker completions.
 - [ ] **Durable-state changes** (replay, restart, hand-off, quota, merge
   queue, proto). Before implementing, agree the failure matrix with the
   reviewer: replay, restart, stale or missing reference, and competing
@@ -99,6 +103,9 @@ v0.3.1 days.
 - [ ] **Tell in-flight workers when the release branch moves.**
   `send_message` the new base SHA and whether they need to rebase. Do it
   before they report, not after.
+- [ ] **A worker that swaps providers mid-task continues in a new chat.**
+  Address follow-ups to the new chat id (`list_chats` on the item), not the
+  old one.
 - [ ] **Confirm a worker's report by reading the branch** (`git log`,
   `git diff --stat`), not only the report text.
 - [ ] **Cheap upkeep chats** (matrix and state-doc edits) run on a
