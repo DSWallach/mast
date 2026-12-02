@@ -162,7 +162,6 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::BTreeMap;
 
-    #[derive(Default)]
     struct Fake {
         docs: RefCell<BTreeMap<String, String>>,
         reqs: RefCell<Result<Vec<String>, String>>,
@@ -171,7 +170,11 @@ mod tests {
 
     impl Fake {
         fn with_docs(docs: &[&str]) -> Self {
-            let fake = Fake::default();
+            let fake = Fake {
+                docs: RefCell::default(),
+                reqs: RefCell::new(Ok(Vec::new())),
+                applied: RefCell::default(),
+            };
             for doc in docs {
                 fake.docs.borrow_mut().insert((*doc).to_owned(), format!("hash-{doc}"));
             }

@@ -65,7 +65,6 @@ pub const STATE_CHANGING_TOOLS: [&str; 16] = [
     mast_proto::agent_tools::tools::CLAIM_CHILD_CHAT,
     mast_proto::agent_tools::tools::CHAT_ARCHIVE,
     mast_proto::agent_tools::tools::PROPOSE_INSTRUCTION,
-    mast_proto::agent_tools::tools::LIVING_DOC_REGISTER,
     mast_proto::agent_tools::tools::DIRECTIVE_PROPOSE,
     mast_proto::agent_tools::tools::DIRECTIVE_RECORD_COPY,
 ];

@@ -43,9 +43,9 @@ impl AgentToolsService {
         let project = named
             .or_else(|| context.manager_scope.clone())
             .or(current_root.clone())
-            .ok_or_else(|| refuse(AgentToolErrorCode::InvalidArguments, "name the projectId"))?;
+            .ok_or_else(|| refuse(AgentToolErrorCode::Invalid, "name the projectId"))?;
         if !snapshot.item(&project).is_some_and(|item| item.is_project && item.archived_at.is_none()) {
-            return Err(refuse(AgentToolErrorCode::InvalidArguments, "that item is not a live project"));
+            return Err(refuse(AgentToolErrorCode::Invalid, "that item is not a live project"));
         }
         let admin = context.admin_space.as_deref() == Some(space.as_str());
         let manager = context.manager_scope.as_deref() == Some(project.as_str());
@@ -59,6 +59,7 @@ impl AgentToolsService {
         crate::living_docs::env::require_hosting(&self.workspace, &space)
             .map_err(|message| refuse(AgentToolErrorCode::Unsupported, message))?;
         let store = self
+            .tokens
             .pending_handoffs
             .living_docs()
             .ok_or_else(|| refuse(AgentToolErrorCode::Unsupported, "the living-docs ledger is unavailable on this engine"))?;
@@ -79,7 +80,7 @@ impl AgentToolsService {
             operation_id,
         };
         let reply = register::apply(&store, &env, &params)
-            .map_err(|message| refuse(AgentToolErrorCode::InvalidArguments, message))?;
+            .map_err(|message| refuse(AgentToolErrorCode::Invalid, message))?;
         serde_json::to_value(reply).map_err(|e| AgentToolError::invalid(e.to_string()))
     }
 }
