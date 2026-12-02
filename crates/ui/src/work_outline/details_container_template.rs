@@ -75,7 +75,7 @@ impl TemplateEditor {
                 title: String::new(),
                 description: None,
                 is_project: false,
-                coordination: None,
+            coordination: None,
                 is_worker_destination: false,
                 instructions: Vec::new(),
                 children: Vec::new(),
@@ -126,7 +126,7 @@ impl TemplateEditor {
                 title: node.title.trim().to_owned(),
                 description: node.description.clone(),
                 is_project: node.is_project,
-            coordination: node.coordination,
+                coordination: node.coordination,
                 is_worker_destination: node.is_worker_destination,
                 instructions: node
                     .instructions
@@ -181,7 +181,7 @@ impl TemplateEditor {
             title: String::new(),
             description: None,
             is_project: false,
-                coordination: None,
+            coordination: None,
             is_worker_destination: false,
             instructions: Vec::new(),
             children: Vec::new(),
