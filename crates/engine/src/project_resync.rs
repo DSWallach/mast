@@ -284,33 +284,56 @@ pub fn build_prompt_with_decisions(
 /// The production model step: one read-only, tool-less Claude Code run in a
 /// scratch directory, on `model` (the Space's worker default).
 pub fn harness_model_step(registry: Arc<crate::registry::HarnessRegistry>, model: String) -> ModelStep {
-    harness_model_step_with(registry, model, SYSTEM_PROMPT)
+    harness_model_step_with(registry, mast_proto::HarnessId::ClaudeCode, Some(model), SYSTEM_PROMPT)
 }
 
 /// [`harness_model_step`] for the multi-target patch contract.
 pub fn harness_patch_model_step(registry: Arc<crate::registry::HarnessRegistry>, model: String) -> ModelStep {
-    harness_model_step_with(registry, model, PATCH_SYSTEM_PROMPT)
+    harness_model_step_with(registry, mast_proto::HarnessId::ClaudeCode, Some(model), PATCH_SYSTEM_PROMPT)
+}
+
+/// Build the isolated runner from the Worker role's paired harness and model.
+pub(crate) fn worker_model_step(
+    registry: Arc<crate::registry::HarnessRegistry>,
+    choice: Option<mast_proto::StandingRoleModel>,
+) -> ModelStep {
+    let Some(choice) = choice else {
+        return harness_model_step(registry, mast_proto::DEFAULT_WORKER_CLAUDE_MODEL.into());
+    };
+    let harness = serde_json::from_value(serde_json::Value::String(choice.harness.clone()));
+    match harness {
+        Ok(id @ (mast_proto::HarnessId::ClaudeCode | mast_proto::HarnessId::Mock)) => {
+            let model = choice.model.or_else(|| (id == mast_proto::HarnessId::ClaudeCode)
+                .then(|| mast_proto::DEFAULT_WORKER_CLAUDE_MODEL.to_owned()));
+            harness_model_step_with(registry, id, model, SYSTEM_PROMPT)
+        }
+        _ => Arc::new(move |_| {
+            let error = format!("Project Re-sync requires a read-only, tool-less one-shot runner; {} does not support it", choice.harness);
+            Box::pin(async move { Err(error) })
+        }),
+    }
 }
 
 fn harness_model_step_with(
     registry: Arc<crate::registry::HarnessRegistry>,
-    model: String,
+    harness_id: mast_proto::HarnessId,
+    model: Option<String>,
     system_prompt: &'static str,
 ) -> ModelStep {
     use futures::StreamExt;
-    use mast_proto::{AgentEvent, DoneStatus, HarnessId, ReasoningLevel, RunRequest, SandboxLevel};
+    use mast_proto::{AgentEvent, DoneStatus, ReasoningLevel, RunRequest, SandboxLevel};
     Arc::new(move |prompt: String| {
         let (registry, model) = (registry.clone(), model.clone());
         Box::pin(async move {
-            let harness = registry.resolve(HarnessId::ClaudeCode).map_err(|e| e.to_string())?;
+            let harness = registry.resolve(harness_id).map_err(|e| e.to_string())?;
             let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
             let request = RunRequest {
                 scheduled_task: None,
                 scheduled_notion_writes: None,
                 approval_rules: false,
                 prompt,
-                harness: Some(HarnessId::ClaudeCode),
-                model: Some(model),
+                harness: Some(harness_id),
+                model,
                 reasoning: Some(ReasoningLevel::Low),
                 model_options: serde_json::Map::new(),
                 cwd: scratch.path().to_string_lossy().into_owned(),
@@ -1585,6 +1608,27 @@ enum Begun {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn worker_model_step_uses_the_selected_one_shot_harness() {
+        use mast_proto::{AgentEvent, DoneStatus, StandingRoleModel};
+        let registry = Arc::new(crate::registry::HarnessRegistry::new());
+        registry.register(Arc::new(mast_harness::mock::MockHarness {
+            script: vec![
+                AgentEvent::TextDelta { text: "ok".into() },
+                AgentEvent::Done { status: DoneStatus::Completed, result: None, error: None, session_id: None },
+            ],
+        }));
+        let paired = |harness: &str, model: &str| Some(StandingRoleModel {
+            harness: harness.to_owned(), model: Some(model.to_owned()),
+        });
+        let mock = worker_model_step(registry.clone(), paired("mock", "mock-1"));
+        assert_eq!(mock("check".into()).await.unwrap(), "ok");
+        let unsupported = worker_model_step(registry.clone(), paired("codex", "codex-model"));
+        assert!(unsupported("check".into()).await.unwrap_err().contains("codex does not support"));
+        let unset = worker_model_step(registry, None);
+        assert!(unset("check".into()).await.unwrap_err().contains("ClaudeCode"));
+    }
 
     fn reply(new_plan: Option<&str>, summary: &str, evidence: &[&str]) -> String {
         serde_json::json!({

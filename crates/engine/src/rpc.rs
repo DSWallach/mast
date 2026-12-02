@@ -6439,9 +6439,7 @@ impl RpcService for EngineRpc {
                     &mast_proto::ExplicitChoice::default(),
                 )
                 .model
-                .value
-                .and_then(|m| m.model)
-                .unwrap_or_else(|| mast_proto::DEFAULT_WORKER_CLAUDE_MODEL.to_owned());
+                .value;
                 let service = std::sync::Arc::new(crate::project_resync::ResyncService::new(
                     self.workspace.clone(),
                     self.work_outline.clone(),
@@ -6449,7 +6447,7 @@ impl RpcService for EngineRpc {
                     self.project_document_inventory_gate.clone(),
                     self.repos.data_dir(),
                     self.doc_host.device_id().to_owned(),
-                    self.resync_model.clone().unwrap_or_else(|| crate::project_resync::harness_model_step(self.registry.clone(), model)),
+                    self.resync_model.clone().unwrap_or_else(|| crate::project_resync::worker_model_step(self.registry.clone(), model)),
                 ));
                 let proposal = p.proposal_hash.clone().unwrap_or_default();
                 let view = match p.action.as_str() {
