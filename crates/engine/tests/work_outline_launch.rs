@@ -8893,6 +8893,64 @@ async fn only_the_manager_of_an_enclosing_project_may_adopt_for_a_descendant() {
     rig.core.shutdown().await;
 }
 
+fn reparent_params(chat: &str, parent: Option<&str>, op: &str) -> mast_proto::ReparentChatParams {
+    mast_proto::ReparentChatParams { chat_id: chat.into(), parent_chat_id: parent.map(Into::into), operation_id: op.into(), target_device_id: None }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_user_reparents_a_chat_replays_a_retry_and_refuses_a_cycle() {
+    use mast_engine::manager_controls::{Actor, reparent_chat};
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let a = launch(&rig, &params(&rig, "rp-a", "Chat a")).await.unwrap().chat_id;
+    let b = launch(&rig, &params(&rig, "rp-b", "Chat b")).await.unwrap().chat_id;
+    let outline = mast_engine::work_outline::WorkOutlineService::new(rig.core.workspace.clone());
+    let ask = |chat: &str, parent: Option<&str>, op: &str| reparent_chat(&rig.core.workspace, &outline, Actor::User, &reparent_params(chat, parent, op));
+    assert!(!ask(&b, Some(&a), "rp-1").unwrap().replayed);
+    assert_eq!(rig.core.workspace.chat(&b).unwrap().unwrap().parent_chat_id.as_deref(), Some(a.as_str()));
+    assert!(ask(&b, Some(&a), "rp-1").unwrap().replayed);
+    // a under its own child b would close a loop; so would a under itself.
+    assert!(matches!(ask(&a, Some(&b), "rp-2").unwrap_err(), mast_proto::ReparentRefusal::Other(m) if m.contains("cycle")));
+    assert!(ask(&a, Some(&a), "rp-3").is_err());
+    assert!(matches!(ask("no-such-chat", Some(&a), "rp-4").unwrap_err(), mast_proto::ReparentRefusal::ChatMissing));
+    assert!(!ask(&b, None, "rp-5").unwrap().replayed);
+    assert_eq!(rig.core.workspace.chat(&b).unwrap().unwrap().parent_chat_id, None);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_manager_reparents_only_chats_inside_its_project_under_itself_or_a_project_chat() {
+    use mast_engine::manager_controls::{Actor, reparent_chat};
+    let rig = rig().await;
+    mark_project(&rig).await;
+    rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({ "op": "createWorkItem", "spaceId": SPACE, "title": "Unrelated", "operationId": "rp-unrelated" })).await.unwrap();
+    let unrelated = derive_id("rp-unrelated", roles::ITEM);
+    let manager = launch(&rig, &manager_params(&rig, "rp-manager", "Manager")).await.unwrap().chat_id;
+    wait_for(|| manager_chat(&rig).as_deref() == Some(manager.as_str()), "Manager role").await;
+    let inside_a = launch(&rig, &params(&rig, "rp-in-a", "Inside a")).await.unwrap().chat_id;
+    let inside_b = launch(&rig, &params(&rig, "rp-in-b", "Inside b")).await.unwrap().chat_id;
+    let mut elsewhere = params(&rig, "rp-out", "Outside");
+    elsewhere.work_item_id = unrelated;
+    let outside = launch(&rig, &elsewhere).await.unwrap().chat_id;
+    let outline = mast_engine::work_outline::WorkOutlineService::new(rig.core.workspace.clone());
+    let ask = |actor: Actor<'_>, chat: &str, parent: Option<&str>, op: &str| reparent_chat(&rig.core.workspace, &outline, actor, &reparent_params(chat, parent, op));
+    let denied = |r: Result<mast_proto::ReparentChatReply, mast_proto::ReparentRefusal>| assert_eq!(r.unwrap_err(), mast_proto::ReparentRefusal::NotInScope);
+    // Refused: a chat outside the project, a parent outside it, an ordinary chat as the caller,
+    // detaching, and the Manager moving itself.
+    denied(ask(Actor::Chat(&manager), &outside, Some(&manager), "m1"));
+    denied(ask(Actor::Chat(&manager), &inside_a, Some(&outside), "m2"));
+    denied(ask(Actor::Chat(&inside_a), &inside_b, Some(&inside_a), "m3"));
+    denied(ask(Actor::Chat(&manager), &inside_a, None, "m4"));
+    denied(ask(Actor::Chat(&manager), &manager, Some(&inside_a), "m5"));
+    // Allowed: under itself, and under another chat of the project.
+    assert!(!ask(Actor::Chat(&manager), &inside_a, Some(&manager), "m6").unwrap().replayed);
+    assert!(!ask(Actor::Chat(&manager), &inside_b, Some(&inside_a), "m7").unwrap().replayed);
+    assert_eq!(rig.core.workspace.chat(&inside_b).unwrap().unwrap().parent_chat_id.as_deref(), Some(inside_a.as_str()));
+    // A cycle is still refused for a Manager.
+    assert!(ask(Actor::Chat(&manager), &inside_a, Some(&inside_b), "m8").is_err());
+    rig.core.shutdown().await;
+}
+
 /// A Manager that holds two instruction-only notes when its context fills, and
 /// the successor the automatic hand-off creates.
 async fn manager_handoff_with_held_rows(rig: &Rig) -> (String, String) {
