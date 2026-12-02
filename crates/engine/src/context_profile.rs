@@ -949,7 +949,7 @@ mod tests {
         if std::env::var_os("MAST_UPDATE_GOLDEN").is_some() {
             std::fs::write(&golden_path, &first).unwrap();
         }
-        let golden = std::fs::read_to_string(&golden_path).expect("golden file");
+        let golden = std::fs::read_to_string(&golden_path).unwrap_or_else(|e| panic!("golden file missing ({e}); text was:\n<<<{first}>>>"));
         assert!(!golden.is_empty());
         for harness in [ClaudeCode, Codex, Cursor, Antigravity] {
             assert_eq!(envelope_for(harness, ProfileRole::Worker, PacketTier::Tier2), golden, "{harness:?}");
