@@ -338,7 +338,11 @@ Each provider has `used` (0 to 1, the highest of its windows and credit budgets;
 `null` when unknown) and `inflight` (reserved, currently always 0 because nothing
 dispatches), plus these only when they apply: `cap` (its own hard cap), `credit`,
 `signIn` (needs sign-in), `estimated` (`used` is a local estimate, not a
-reading) and `stale`. When a provider is at or above the soft cap, `wake` holds
+reading) and `stale`. Provider samples use their original observation time for
+freshness, including time spent in the Claude account cache; a retry cannot
+renew that time. Expired or reset provider samples do not produce a `wake`
+warning. Local estimates retain their poll-based diagnostic age and soft-cap
+warnings, but cannot authorize delivery. When a provider is at or above the soft cap, `wake` holds
 one line such as `quota: codex 80% (soft cap 78%)`; otherwise it is absent. If
 the broker cannot be built, both are left out and the rest of the reply stands.
 
@@ -346,10 +350,18 @@ Reading `quota_status` probes each provider that is due (at most every 90 s,
 180 s for Antigravity), in parallel, so a call can wait on the slowest usage
 service. A call made while another is probing does not wait for those probes; it
 returns the last data (`used` is `null` before the first reading).
-Probes use the live sign-in on this device and never refresh a token. When one
-fails, `used` is estimated from `token-usage.sqlite3`: the last good reading from
-the past 5 hours, scaled by the growth in that harness's recorded tokens;
-otherwise it is unknown. The call itself still changes no work.
+Probes use the live sign-in on this device and never refresh a token. Verified
+Claude usage-endpoint throttling retains a prior provider sample only on the
+same source and credential generation. `quota_status` can keep that provider
+percentage and later mark it `stale`; expiry or a window reset hides its windows
+from headroom and suppresses its wake warning. Admission still requires a
+sample within its original freshness budget. Confirmed missing credentials
+invalidate the source; an indeterminate credential lookup holds the route
+without treating it as sign-out. Other failed probes use a local estimate from
+`token-usage.sqlite3`: the last good reading from the past 5 hours, scaled by the
+growth in that harness's recorded tokens; otherwise usage is unknown. Fresh
+fallback estimates keep their existing diagnostic age and wake warnings but
+cannot authorize dispatch. The call itself still changes no work.
 
 `quota_status` takes no arguments, is listed only
 for Managers and Leads, and the engine refuses it unless the chat currently holds

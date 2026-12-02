@@ -157,6 +157,37 @@ pub struct LivingDocRow {
     pub owed_since_commit: Option<String>,
     pub pending_deltas: Vec<DocDeltaRef>,
     pub drift_status: DocDriftStatus,
+    /// An orchestrator registered this row (`RegisterLivingDoc`). Seeding and
+    /// the land hook never touch the owner or `linked_req_ids` of such a row.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub registered: bool,
+}
+
+/// `RegisterLivingDoc`: register, update or unregister one Living Doc row.
+/// Forwardable with `targetDeviceId` (the device hosting the project's ledger).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RegisterLivingDocParams {
+    pub space_id: String,
+    pub project_id: String,
+    /// `register` (default) or `unregister`.
+    pub op: String,
+    /// `repo:<path>` or `artifact:<id>`; a bare path means `repo:`.
+    pub doc_id: String,
+    /// Owner item, inside the project. Empty keeps the row's owner (the project on a new row).
+    pub owner_scope_item_id: String,
+    /// `None` keeps the row's links; `Some(vec![])` clears them.
+    pub linked_req_ids: Option<Vec<String>>,
+    pub operation_id: String,
+}
+
+/// The reply: the row after the call (absent once unregistered or when none existed).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RegisterLivingDocReply {
+    pub row: Option<LivingDocRow>,
+    pub changed: bool,
+    pub replayed: bool,
 }
 
 /// Canonical pins and outstanding documentation work carried across handoffs.

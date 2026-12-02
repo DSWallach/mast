@@ -3,7 +3,7 @@
 `crates/engine/src/living_docs/` tracks which documents a project keeps current,
 which are owed an update and which no longer match the code. It calls no model.
 
-**Partly wired.** Automatic Manager hand-offs read the ledger (`PendingHandoffs::living_docs`, opened beside the pending-hand-off file, keyed by the Manager's scope item id) and put every row owed work in the successor prompt. `MergeQueue::set_land_hook(land::merge_queue_hook(store))` applies each landed commit; `spec_orchestrator::open_merge_queue` installs it (called at `lib.rs:1020`), and the queue's `project_id` must equal that scope item id. A hook failure (for example a failed blob lookup) logs a warning and abandons that land's row changes: the owed document stays unrecorded until the next land (known loss). No tool or manual hand-off calls the ledger.
+**Partly wired.** Automatic Manager hand-offs read the ledger (`PendingHandoffs::living_docs`, opened beside the pending-hand-off file, keyed by the Manager's scope item id) and put every row owed work in the successor prompt. `MergeQueue::set_land_hook(land::merge_queue_hook(store))` applies each landed commit; `spec_orchestrator::open_merge_queue` installs it (called at `lib.rs:1020`), and the queue's `project_id` must equal that scope item id. A hook failure (for example a failed blob lookup) logs a warning and abandons that land's row changes: the owed document stays unrecorded until the next land (known loss). The `living_doc_register` tool and the `RegisterLivingDoc` RPC (see "Registering") add and link rows; no other tool or manual hand-off calls the ledger.
 
 Added with W4-T4: `inventory.rs` (the repo-doc allowlist; filters the seed rules), `doc_gate.rs` (post-turn `cargo doc` and link check, library only), `dreaming.rs` (note verification, `project-memory.md`, proposals) and a dreaming line in `manager_prompt`. Follow-ups: nothing calls `doc_gate` after a turn yet (no engine post-turn seam); nothing calls `dream` yet, because `SpecWorld::consolidate_docs` has no production impl and the 80% status checkpoint does not run it; the worker `docDeltaPaths` field is Task 3's `ReportCompletion` change, so notes reach `dream` only once that lands; the idle build wait trigger (`Trigger::IdleWait`) has no engine seam; manual hand-offs do not carry the ledger; the matrix's `check_repo_docs(root, known)` drift pass over repo docs is not added (Tier-A drift stays in `drift.rs` over the existing rows). Rows are stored
 engine-side only; syncing them into the project document inventory is deferred.
@@ -35,6 +35,17 @@ atomic. A file that does not parse is reported and left in place.
 exists (this repository's code-to-doc rules, in `rules.rs`).
 `merge_blast_radius` adds a plan's path-like blast-radius surfaces to the
 plan's own row.
+
+## Registering
+
+`living_doc_register` (Manager, Lead of the project and admin catalogs; not Worker or Verifier) and the `RegisterLivingDoc` RPC share `living_docs::register::apply`. Arguments: `doc` (`repo:<path>`, a bare path, or `artifact:<id>`), `op` (`register` default, or `unregister`), `owner` (an item inside the project), `linkedReqIds`, `projectId` (default: your project) and `idempotencyKey` (`operationId` on the RPC, which also takes `spaceId`).
+
+- A row gets `registered: true` (additive, default false, omitted when false). Registering sets only that, the owner and `linkedReqIds`. It never touches the hash, status, watch globs or owed updates, and seeding and the land hook never touch the owner or links, so neither overwrites the other.
+- `linkedReqIds` are checked against the `REQ` ids of the project's pinned plan (`Plan.requirements`). No pinned plan, no matrix, a plan stored on another device or one that does not parse refuses a non-empty list; `[]` clears and needs no plan. Omitting the field keeps the links. A REQ removed from the plan later stays stored: `GetLivingDocs` with `spaceId` adds `staleReqIds` (`{docId: [id]}`), and registering it again is refused.
+- A repo path must exist inside the Space folder and an artifact must be live in the same Space, else the register is refused. A document deleted later leaves the row to the land hook (drifted); only `unregister` removes it.
+- Idempotent: the same operation id with the same inputs answers the current row with `replayed: true`; the same id with other inputs is refused; a new id with unchanged fields writes nothing (`changed: false`). The operation ledger is the workspace's durable replay ledger, so it survives a restart.
+- `unregister` of a row an automatic seed rule would recreate keeps the row without owner and links; any other registered row is removed unless it carries owed updates. An unregistered or unknown document changes nothing.
+- The ledger lives on the Space's owning device. The tool on another device refuses with "this project's ledger is hosted on device X"; it does not forward. The RPC is forwardable with `targetDeviceId`.
 
 ## Staleness on land
 

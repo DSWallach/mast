@@ -196,57 +196,50 @@ impl UsageProbe for LiveProbe {
         self.probe_bound(provider).map(|(reading, _)| reading)
     }
 
-    /// Blocks; the service calls `poll_due` on a blocking thread.
     fn probe_bound(
         &self,
         provider: Provider,
     ) -> Result<(ProbeReading, Option<ProbeAccount>), ProbeError> {
-        if self.offline.get().is_some() {
-            return Err(ProbeError::Unavailable("offline quota fixture".into()));
-        }
-        let runtime = lock(&self.runtime)
-            .clone()
-            .ok_or_else(|| ProbeError::Unavailable("no runtime".into()))?;
-        let (windows, account) = runtime.block_on(self.accounts.quota_probe(harness(provider)))?;
-        let reading = ProbeReading {
-            windows,
-            credit_budget_fraction: None,
-        };
-        self.estimator.record(provider, &reading);
-        Ok((reading, account))
+        self.probe_observed(provider, &Source::Default).map(|(sample, _)| sample)
     }
 
-    /// A managed login is read from its own home, never refreshed, and does
-    /// not feed the Default login's estimate.
     fn probe_source(
         &self,
         provider: Provider,
         source: &Source,
     ) -> Result<(ProbeReading, Option<ProbeAccount>), ProbeError> {
-        let Source::Managed(account_id) = source else {
-            return self.probe_bound(provider);
-        };
+        self.probe_observed(provider, source).map(|(sample, _)| sample)
+    }
+
+    /// Blocks on the read-only account probe, retaining the age of a reused
+    /// observation rather than giving it a new broker freshness budget.
+    fn probe_observed(
+        &self,
+        provider: Provider,
+        source: &Source,
+    ) -> Result<((ProbeReading, Option<ProbeAccount>), Duration), ProbeError> {
         if self.offline.get().is_some() {
             return Err(ProbeError::Unavailable("offline quota fixture".into()));
         }
-        let managed = self.managed.get().ok_or_else(|| {
-            ProbeError::Unavailable("per-project accounts are not available".into())
-        })?;
         let runtime = lock(&self.runtime)
             .clone()
             .ok_or_else(|| ProbeError::Unavailable("no runtime".into()))?;
-        let (windows, account) = runtime.block_on(self.accounts.quota_probe_managed(
-            managed,
-            harness(provider),
-            account_id,
-        ))?;
-        Ok((
-            ProbeReading {
-                windows,
-                credit_budget_fraction: None,
-            },
-            account,
-        ))
+        let (windows, account, age) = match source {
+            Source::Default => runtime.block_on(self.accounts.quota_probe_sample(harness(provider)))?,
+            Source::Managed(account_id) => {
+                let managed = self.managed.get().ok_or_else(|| {
+                    ProbeError::Unavailable("per-project accounts are not available".into())
+                })?;
+                runtime.block_on(self.accounts.quota_probe_managed_sample(
+                    managed, harness(provider), account_id,
+                ))?
+            }
+        };
+        let reading = ProbeReading { windows, credit_budget_fraction: None };
+        if matches!(source, Source::Default) {
+            self.estimator.record(provider, &reading);
+        }
+        Ok(((reading, account), age))
     }
 }
 
@@ -745,7 +738,17 @@ impl TurnGate {
         provider: Provider,
         route: &AccountRoute,
     ) {
-        let Some(account) = route.account else { return };
+        let Some(account) = route.account else {
+            // A stale chat pin or warm-session pool mismatch is local to that
+            // chat. Only a source-wide credential failure invalidates its data.
+            if matches!(route.unverified_because,
+                Some(AdmissionVerdict::NeedsSignIn | AdmissionVerdict::TokenExpired
+                    | AdmissionVerdict::AccountRemoved))
+            {
+                broker.invalidate_reading(provider, &route.source);
+            }
+            return;
+        };
         if !broker.account_changed(provider, &route.source, account) {
             return;
         }
@@ -825,23 +828,34 @@ impl TurnGate {
                 }))
             }
             SubmissionQuota::Hold(admission) => {
-                let reason = match admission.verdict {
-                    AdmissionVerdict::AccountUnverified => "the account could not be verified",
-                    AdmissionVerdict::AccountMismatch => "the reading belongs to a different login",
-                    AdmissionVerdict::NeedsSignIn => "sign-in is required",
-                    AdmissionVerdict::ReadingMissing => "no quota reading is available",
+                let reason: String = match admission.verdict {
+                    AdmissionVerdict::AccountUnverified => "the account could not be verified".into(),
+                    AdmissionVerdict::AccountMismatch => {
+                        "the reading belongs to a different login".into()
+                    }
+                    AdmissionVerdict::NeedsSignIn => "sign-in is required".into(),
+                    AdmissionVerdict::ReadingMissing => "no quota reading is available".into(),
                     AdmissionVerdict::ReadingIncomplete => {
-                        "the quota reading lacks a required window"
+                        // The plan and the windows that did arrive say what the
+                        // provider sent, so a hold is diagnosable from its text.
+                        match admission.reading_detail.as_deref() {
+                            Some(detail) => {
+                                format!("the quota reading lacks a required window ({detail})")
+                            }
+                            None => "the quota reading lacks a required window".into(),
+                        }
                     }
-                    AdmissionVerdict::ReadingStale => "the quota reading is stale",
-                    AdmissionVerdict::Capped => "the next request would exceed the effective cap",
-                    AdmissionVerdict::Reserved => "the submission could not be reserved",
-                    AdmissionVerdict::TokenExpired => "the login's access token expired",
+                    AdmissionVerdict::ReadingStale => "the quota reading is stale".into(),
+                    AdmissionVerdict::Capped => {
+                        "the next request would exceed the effective cap".into()
+                    }
+                    AdmissionVerdict::Reserved => "the submission could not be reserved".into(),
+                    AdmissionVerdict::TokenExpired => "the login's access token expired".into(),
                     AdmissionVerdict::KeychainUnreadable => {
-                        "the login's Keychain item could not be read"
+                        "the login's credentials could not be read".into()
                     }
-                    AdmissionVerdict::AccountRemoved => "the chat's login was removed",
-                    AdmissionVerdict::PinCleared => "the chat's login changed",
+                    AdmissionVerdict::AccountRemoved => "the chat's login was removed".into(),
+                    AdmissionVerdict::PinCleared => "the chat's login changed".into(),
                 };
                 let recovery = admission.verdict.recovery().map(|step| {
                     format!(

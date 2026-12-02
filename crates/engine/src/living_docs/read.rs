@@ -16,9 +16,37 @@ pub fn read(store: Option<&LivingDocStore>, params: &Value) -> Result<Value, Str
     Ok(json!({ "rows": rows }))
 }
 
+/// `{docId: [reqId]}` of the linked ids in `reply["rows"]` that `known` lacks.
+pub fn stale_req_ids(reply: &Value, known: &[String]) -> Value {
+    let mut stale = serde_json::Map::new();
+    for row in reply["rows"].as_array().into_iter().flatten() {
+        let gone: Vec<&str> = row["linkedReqIds"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|id| !known.iter().any(|k| k == id))
+            .collect();
+        if let (false, Some(doc)) = (gone.is_empty(), row["docId"].as_str()) {
+            stale.insert(doc.to_owned(), json!(gone));
+        }
+    }
+    Value::Object(stale)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flags_linked_ids_the_plan_no_longer_has() {
+        let reply = json!({"rows": [
+            {"docId": "repo:a.md", "linkedReqIds": ["REQ-1", "REQ-9"]},
+            {"docId": "repo:b.md", "linkedReqIds": ["REQ-1"]},
+        ]});
+        let stale = stale_req_ids(&reply, &["REQ-1".to_owned()]);
+        assert_eq!(stale, json!({"repo:a.md": ["REQ-9"]}));
+    }
 
     #[test]
     fn needs_a_project_and_answers_empty_without_a_ledger() {

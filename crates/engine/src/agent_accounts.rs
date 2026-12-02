@@ -306,6 +306,24 @@ fn reading_age(read_at_ms: i64) -> Duration {
     Duration::from_millis(Utc::now().timestamp_millis().saturating_sub(read_at_ms).max(0) as u64)
 }
 
+enum ClaudeUsageError {
+    RateLimited(String),
+    Other(String),
+}
+
+impl ClaudeUsageError {
+    fn message(self) -> String {
+        match self { Self::RateLimited(reason) | Self::Other(reason) => reason }
+    }
+
+    fn probe(self, refreshable: bool, token: &str) -> ProbeError {
+        match self {
+            Self::RateLimited(_) => ProbeError::ClaudeUsageRateLimited(quota_login_generation(token)),
+            Self::Other(reason) => rejection(reason, refreshable),
+        }
+    }
+}
+
 #[derive(Default)]
 struct ClaudeUsageGate {
     last_good: Option<(UsageSnapshot, Instant)>,
@@ -316,7 +334,7 @@ struct ClaudeUsageGate {
 impl ClaudeUsageGate {
     /// The answer while the endpoint refuses this token: the last good
     /// reading if it is recent enough, else why there is none.
-    fn while_limited(&self) -> Result<Option<UsageSnapshot>, String> {
+    fn while_limited(&self) -> Result<Option<UsageSnapshot>, ClaudeUsageError> {
         match &self.last_good {
             Some((usage, at)) if at.elapsed() < CLAUDE_STALE_LIMIT => {
                 Ok(Some(UsageSnapshot { stale_for: Some(at.elapsed()), ..usage.clone() }))
@@ -325,7 +343,7 @@ impl ClaudeUsageGate {
                 let wait = self
                     .blocked_until
                     .map_or(0, |until| until.saturating_duration_since(Instant::now()).as_secs());
-                Err(format!("usage service rate limited; retrying in {wait}s"))
+                Err(ClaudeUsageError::RateLimited(format!("usage service rate limited; retrying in {wait}s")))
             }
         }
     }
@@ -346,6 +364,7 @@ struct UsageSnapshot {
     /// rate-limited, or as the last reading on a non-forced list; `None` for
     /// a live one.
     stale_for: Option<Duration>,
+    observed_age: Duration,
 }
 
 impl UsageSnapshot {
@@ -365,6 +384,7 @@ impl UsageSnapshot {
                 .collect(),
             plan_label,
             stale_for: None,
+            observed_age: Duration::ZERO,
         }
     }
 
@@ -383,6 +403,8 @@ impl UsageSnapshot {
 }
 
 struct Inner {
+    #[cfg(test)]
+    keychain_lookup_result: Mutex<Option<Option<i32>>>,
     config: AgentAccountsConfig,
     sign_in_cache: Mutex<HashMap<HarnessId, (LocalSignInStatus, Instant)>>,
     sign_in_generation: std::sync::atomic::AtomicU64,
@@ -490,6 +512,8 @@ impl AgentAccounts {
                 usage_urls: Mutex::new(usage_urls),
                 claude_quota_account: Mutex::new(HashMap::new()),
                 claude_usage_gates: Mutex::new(HashMap::new()),
+                #[cfg(test)]
+                keychain_lookup_result: Mutex::new(None),
                 last_readings: Mutex::new(last_readings),
                 inflight_refreshes: Mutex::new(std::collections::HashSet::new()),
                 last_active: Mutex::new(None),
@@ -1607,8 +1631,8 @@ impl AgentAccounts {
 
     // ── Claude credential store (Keychain on macOS, file elsewhere) ─────────
 
-    /// Read the live Claude credentials. `None` payload + warning ⇒ we know a
-    /// login exists but couldn't read the secret (Keychain denied us).
+    /// Activation keeps the established file-to-Keychain fallback so a bad
+    /// file does not hide live MCP/plugin OAuth when switching accounts.
     async fn read_claude_credentials(&self) -> (Option<serde_json::Value>, Option<String>) {
         if let Some(creds) = read_json(&self.inner.config.claude_creds_file()) {
             return (Some(creds), None);
@@ -1619,6 +1643,43 @@ impl AgentAccounts {
         }
         #[cfg(not(target_os = "macos"))]
         (None, None)
+    }
+
+    /// Read the live Claude credentials. No payload and no warning means
+    /// confirmed absence; a warning means the lookup was indeterminate.
+    async fn read_claude_quota_credentials(&self) -> (Option<serde_json::Value>, Option<String>) {
+        match std::fs::read(self.inner.config.claude_creds_file()) {
+            Ok(bytes) => return match serde_json::from_slice(&bytes) {
+                Ok(creds) if claude_credentials_shape_valid(&creds) => (Some(creds), None),
+                Ok(_) => (None, Some("The Claude Code credentials file has an invalid object shape.".into())),
+                Err(_) => (None, Some("The Claude Code credentials file could not be parsed.".into())),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+            Err(_) => return (None, Some("The Claude Code credentials file could not be read.".into())),
+        }
+        #[cfg(test)]
+        if let Some(code) = *lock(&self.inner.keychain_lookup_result) {
+            return match claude_keychain_presence(code) {
+                Ok(false) => (None, None),
+                Err(reason) => (None, Some(reason)),
+                Ok(true) => (None, Some("The test did not supply a credential secret.".into())),
+            };
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let (credentials, warning) = keychain::read_credentials().await;
+            if credentials.as_ref().is_some_and(|value| !claude_credentials_shape_valid(value)) {
+                return (None, Some("The Claude Code Keychain entry is not a credential object.".into()));
+            }
+            (credentials, warning)
+        }
+        #[cfg(not(target_os = "macos"))]
+        (None, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_keychain_lookup_result(&self, exit_code: Option<i32>) {
+        *lock(&self.inner.keychain_lookup_result) = Some(exit_code);
     }
 
     async fn write_claude_credentials(
@@ -1801,7 +1862,7 @@ impl AgentAccounts {
     /// current. Marked with its age.
     fn last_reading(&self, harness: HarnessId, slot: &Slot, key: &str) -> Option<UsageSnapshot> {
         let saved = lock(&self.inner.last_readings).get(key).map(|reading| (
-            UsageSnapshot { windows: reading.windows.clone(), plan_label: reading.plan_label.clone(), stale_for: None },
+            UsageSnapshot { windows: reading.windows.clone(), plan_label: reading.plan_label.clone(), stale_for: None, observed_age: Duration::ZERO },
             reading_age(reading.read_at_ms),
         ));
         let gated = (harness == HarnessId::ClaudeCode).then(|| self.gate_reading(slot)).flatten();
@@ -1828,21 +1889,40 @@ impl AgentAccounts {
     /// missing sign-in, or a rejected one with no refresh token, is
     /// `NeedsSignIn`. A rejected access token the CLI can still refresh is
     /// only stale: `Unavailable`, and the CLI refreshes it on its next use.
+    #[cfg(test)]
     pub(crate) async fn quota_probe(
+        &self, harness: HarnessId,
+    ) -> Result<(Vec<ScopedUsageWindow>, Option<ProbeAccount>), ProbeError> {
+        self.quota_probe_sample(harness).await.map(|(windows, account, _)| (windows, account))
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn quota_probe_managed(
+        &self, managed: &ManagedAccounts, harness: HarnessId, account_id: &str,
+    ) -> Result<(Vec<ScopedUsageWindow>, Option<ProbeAccount>), ProbeError> {
+        self.quota_probe_managed_sample(managed, harness, account_id).await
+            .map(|(windows, account, _)| (windows, account))
+    }
+
+    pub(crate) async fn quota_probe_sample(
         &self,
         harness: HarnessId,
-    ) -> Result<(Vec<ScopedUsageWindow>, Option<ProbeAccount>), ProbeError> {
+    ) -> Result<(Vec<ScopedUsageWindow>, Option<ProbeAccount>, Duration), ProbeError> {
         let refreshable = std::cell::Cell::new(false);
         let rejected = |reason: String| rejection(reason, refreshable.get());
         let unavailable = || ProbeError::Unavailable("no usage data returned".into());
         let (usage, account) = match harness {
             HarnessId::ClaudeCode => {
-                let (credentials, _) = self.read_claude_credentials().await;
+                let (credentials, warning) = self.read_claude_quota_credentials().await;
                 let token = credentials
                     .as_ref()
                     .and_then(|c| c.get("claudeAiOauth"))
                     .and_then(|oauth| str_field(oauth, "accessToken"))
-                    .ok_or(ProbeError::NeedsSignIn)?;
+                    .ok_or_else(|| if warning.is_some() {
+                        ProbeError::KeychainUnreadable
+                    } else {
+                        ProbeError::NeedsSignIn
+                    })?;
                 refreshable.set(
                     credentials
                         .as_ref()
@@ -1851,13 +1931,13 @@ impl AgentAccounts {
                         .is_some(),
                 );
                 let usage = self
-                    .claude_usage_request(&token)
+                    .claude_usage_request_typed(&token)
                     .await
-                    .map_err(rejected)?
+                    .map_err(|error| error.probe(refreshable.get(), &token))?
                     .ok_or_else(unavailable)?;
                 // The broker estimates from its own last reading instead.
-                if let Some(age) = usage.stale_for {
-                    return Err(ProbeError::Unavailable(stale_note(age)));
+                if usage.stale_for.is_some() {
+                    return Err(ProbeError::ClaudeUsageRateLimited(quota_login_generation(&token)));
                 }
                 let account = self.claude_probe_account(&token).await;
                 (usage, account)
@@ -1871,7 +1951,7 @@ impl AgentAccounts {
                         .and_then(|t| str_field(t, "refresh_token"))
                         .is_some(),
                 );
-                let usage = self.codex_probe(&credentials).await.map_err(rejected)?;
+                let usage = self.codex_quota_usage(&credentials, rejected).await?;
                 let account = if lock(&self.inner.usage_urls).1 == CODEX_USAGE_URL {
                     codex_probe_account(&credentials)
                 } else {
@@ -1893,9 +1973,9 @@ impl AgentAccounts {
             _ => return Err(unavailable()),
         };
         if !quota_windows_complete(harness, &usage) {
-            return Err(ProbeError::Incomplete);
+            return Err(ProbeError::Incomplete(Some(reading_detail(&usage, &[]))));
         }
-        Ok((usage.windows, account))
+        Ok((usage.windows, account, usage.observed_age))
     }
 
     /// One usage probe of a managed (per-project) login, read from that
@@ -1905,12 +1985,12 @@ impl AgentAccounts {
     /// and bypasses the display caches so the reading is current. A rejected
     /// token that still has a refresh token is `TokenExpired`, never a generic
     /// outage. Pool identity comes from the login's own OAuth profile.
-    pub(crate) async fn quota_probe_managed(
+    pub(crate) async fn quota_probe_managed_sample(
         &self,
         managed: &ManagedAccounts,
         harness: HarnessId,
         account_id: &str,
-    ) -> Result<(Vec<ScopedUsageWindow>, Option<ProbeAccount>), ProbeError> {
+    ) -> Result<(Vec<ScopedUsageWindow>, Option<ProbeAccount>, Duration), ProbeError> {
         let (found, credentials) = managed.credentials_checked(account_id).map_err(gap_error)?;
         if found != harness {
             return Err(ProbeError::Unavailable(
@@ -1927,13 +2007,13 @@ impl AgentAccounts {
                     .and_then(|oauth| str_field(oauth, "refreshToken"))
                     .is_some();
                 let usage = self
-                    .claude_usage_request(&token)
+                    .claude_usage_request_typed(&token)
                     .await
-                    .map_err(|reason| rejection(reason, refreshable))?
+                    .map_err(|error| error.probe(refreshable, &token))?
                     .ok_or_else(|| ProbeError::Unavailable("no usage data returned".into()))?;
                 // A rate-limited token's last good reading is not a current one.
-                if let Some(age) = usage.stale_for {
-                    return Err(ProbeError::Unavailable(stale_note(age)));
+                if usage.stale_for.is_some() {
+                    return Err(ProbeError::ClaudeUsageRateLimited(quota_login_generation(&token)));
                 }
                 (usage, self.claude_probe_account(&token).await)
             }
@@ -1943,9 +2023,8 @@ impl AgentAccounts {
                     .and_then(|tokens| str_field(tokens, "refresh_token"))
                     .is_some();
                 let usage = self
-                    .codex_probe(&credentials)
-                    .await
-                    .map_err(|reason| rejection(reason, refreshable))?;
+                    .codex_quota_usage(&credentials, |reason| rejection(reason, refreshable))
+                    .await?;
                 let account = if lock(&self.inner.usage_urls).1 == CODEX_USAGE_URL {
                     codex_probe_account(&credentials)
                 } else {
@@ -1956,9 +2035,9 @@ impl AgentAccounts {
             _ => return Err(ProbeError::Unavailable("no usage data returned".into())),
         };
         if !quota_windows_complete(harness, &usage) {
-            return Err(ProbeError::Incomplete);
+            return Err(ProbeError::Incomplete(Some(reading_detail(&usage, &[]))));
         }
-        Ok((usage.windows, account))
+        Ok((usage.windows, account, usage.observed_age))
     }
 
     /// The pool and token generation a managed login's next run would use,
@@ -2009,23 +2088,20 @@ impl AgentAccounts {
                     "CLAUDE_CODE_USE_FOUNDRY",
                 ]) =>
             {
-                let (credentials, warning) = self.read_claude_credentials().await;
+                let (credentials, warning) = self.read_claude_quota_credentials().await;
                 let Some(credentials) = credentials else {
-                    // A login exists but its secret could not be read (the
-                    // Keychain denied us): held with its own reason.
+                    // A read/parse failure is indeterminate, not sign-out.
                     return Err(if warning.is_some() {
                         ProbeError::KeychainUnreadable
                     } else {
-                        unverified()
+                        ProbeError::NeedsSignIn
                     });
                 };
+                let access = credentials.pointer("/claudeAiOauth/accessToken")
+                    .and_then(|token| token.as_str())
+                    .filter(|token| !token.is_empty())
+                    .ok_or(ProbeError::NeedsSignIn)?;
                 (|| {
-                    let access = credentials
-                        .pointer("/claudeAiOauth/accessToken")?
-                        .as_str()?;
-                    if access.is_empty() {
-                        return None;
-                    }
                     let identity = read_json(&self.inner.config.claude_config_file)?;
                     claude_quota_account(
                         identity
@@ -2131,7 +2207,10 @@ impl AgentAccounts {
                     None => Err("the sign-in has no access token".to_string()),
                 }
             }
-            HarnessId::Codex => self.codex_probe(credentials).await,
+            HarnessId::Codex => self
+                .codex_probe(credentials)
+                .await
+                .and_then(CodexProbe::display),
             _ => Err("usage is not available for this harness".to_string()),
         };
         let usage = match probed {
@@ -2189,14 +2268,20 @@ impl AgentAccounts {
     /// token's gate. `Err(TOKEN_REJECTED)` (401/403) is the only case worth a
     /// refresh.
     async fn claude_usage_request(
+        &self, access_token: &str,
+    ) -> Result<Option<UsageSnapshot>, String> {
+        self.claude_usage_request_typed(access_token).await.map_err(ClaudeUsageError::message)
+    }
+
+    async fn claude_usage_request_typed(
         &self,
         access_token: &str,
-    ) -> Result<Option<UsageSnapshot>, String> {
+    ) -> Result<Option<UsageSnapshot>, ClaudeUsageError> {
         if let Some(gate) = lock(&self.inner.claude_usage_gates).get(access_token) {
             if let Some((usage, at)) = &gate.last_good
                 && at.elapsed() < CLAUDE_USAGE_MIN_GAP
             {
-                return Ok(Some(usage.clone()));
+                return Ok(Some(UsageSnapshot { observed_age: at.elapsed(), ..usage.clone() }));
             }
             if gate.blocked_until.is_some_and(|until| Instant::now() < until) {
                 return gate.while_limited();
@@ -2211,13 +2296,13 @@ impl AgentAccounts {
             .header("anthropic-beta", "oauth-2025-04-20")
             .send()
             .await
-            .map_err(|_| "usage service unreachable".to_string())?;
+            .map_err(|_| ClaudeUsageError::Other("usage service unreachable".to_string()))?;
         if response.status() == reqwest::StatusCode::UNAUTHORIZED
             || response.status() == reqwest::StatusCode::FORBIDDEN
         {
             // Nothing read before the rejection is served after it.
             lock(&self.inner.claude_usage_gates).remove(access_token);
-            return Err(TOKEN_REJECTED.to_string());
+            return Err(ClaudeUsageError::Other(TOKEN_REJECTED.to_string()));
         }
         if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
             // Capped, so a token the service revokes meanwhile is asked, and
@@ -2237,10 +2322,10 @@ impl AgentAccounts {
         let status = response.status();
         let body: serde_json::Value = response
             .error_for_status()
-            .map_err(|_| format!("usage service returned {status}"))?
+            .map_err(|_| ClaudeUsageError::Other(format!("usage service returned {status}")))?
             .json()
             .await
-            .map_err(|_| "usage response unreadable".to_string())?;
+            .map_err(|_| ClaudeUsageError::Other("usage response unreadable".to_string()))?;
         let usage = claude_usage_windows(&body);
         if let Some(usage) = &usage {
             let mut gates = lock(&self.inner.claude_usage_gates);
@@ -2258,11 +2343,17 @@ impl AgentAccounts {
     }
 
     async fn codex_usage(&self, credentials: &serde_json::Value) -> Option<UsageSnapshot> {
-        self.codex_probe(credentials).await.ok()
+        self.codex_probe(credentials)
+            .await
+            .and_then(CodexProbe::display)
+            .ok()
     }
 
-    /// The Codex usage probe with the reason it found nothing.
-    async fn codex_probe(&self, credentials: &serde_json::Value) -> Result<UsageSnapshot, String> {
+    /// The Codex usage probe with the reason it found nothing. The payload's
+    /// shape decides completeness: a window the plan lacks is absent or null,
+    /// so it is skipped; a window object with no finite `used_percent` is a
+    /// broken reading, which the quota paths treat as incomplete.
+    async fn codex_probe(&self, credentials: &serde_json::Value) -> Result<CodexProbe, String> {
         let no_login = || "no ChatGPT sign-in (API key login, or not signed in)".to_string();
         let tokens = credentials.get("tokens").ok_or_else(no_login)?;
         // api-key mode has no ChatGPT rate windows.
@@ -2294,29 +2385,57 @@ impl AgentAccounts {
         let rl = body.get("rate_limit").ok_or_else(no_data)?;
 
         let mut windows = Vec::new();
+        let mut broken = Vec::new();
         for key in ["primary_window", "secondary_window"] {
-            if let Some(w) = rl.get(key)
-                && let Some(used) = w.get("used_percent").and_then(|v| v.as_f64())
-            {
-                let span = w
-                    .get("limit_window_seconds")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0);
-                windows.push(AgentUsageWindow {
-                    label: codex_window_label(span).to_string(),
-                    used_fraction: (used / 100.0) as f32,
-                    resets_at: parse_when(w.get("reset_at")),
-                });
-            }
+            let Some(w) = rl.get(key).filter(|w| !w.is_null()) else {
+                continue;
+            };
+            let Some(used) = w
+                .get("used_percent")
+                .and_then(|v| v.as_f64())
+                .filter(|used| used.is_finite() && *used >= 0.0)
+            else {
+                broken.push(key);
+                continue;
+            };
+            let span = w
+                .get("limit_window_seconds")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            windows.push(AgentUsageWindow {
+                label: codex_window_label(span).to_string(),
+                used_fraction: (used / 100.0) as f32,
+                resets_at: parse_when(w.get("reset_at")),
+            });
         }
-        if windows.is_empty() {
+        if windows.is_empty() && broken.is_empty() {
             return Err(no_data());
         }
         // Live plan ("free"/"plus"/"pro"…) — beats the login-time JWT claim,
         // so a plan change shows up on the next forced refresh without a
         // re-login.
         let plan_label = codex_plan(str_field(&body, "plan_type").as_deref());
-        Ok(UsageSnapshot::account_wide(windows, plan_label))
+        Ok(CodexProbe {
+            usage: UsageSnapshot::account_wide(windows, plan_label),
+            broken,
+        })
+    }
+
+    /// A Codex probe as the quota broker reads it: complete, or incomplete
+    /// with the plan and the windows that did arrive.
+    async fn codex_quota_usage(
+        &self,
+        credentials: &serde_json::Value,
+        rejected: impl FnOnce(String) -> ProbeError,
+    ) -> Result<UsageSnapshot, ProbeError> {
+        let probe = self.codex_probe(credentials).await.map_err(rejected)?;
+        if !probe.broken.is_empty() {
+            return Err(ProbeError::Incomplete(Some(reading_detail(
+                &probe.usage,
+                &probe.broken,
+            ))));
+        }
+        Ok(probe.usage)
     }
 
     async fn cursor_usage(&self, slot: &Slot) -> Option<UsageSnapshot> {
@@ -2482,8 +2601,21 @@ fn quota_windows_complete(harness: HarnessId, usage: &UsageSnapshot) -> bool {
         })
     };
     match harness {
-        HarnessId::Codex if usage.plan_label.as_deref() == Some("ChatGPT Free") => has("Month"),
-        HarnessId::ClaudeCode | HarnessId::Codex => has("Session") && has("Week"),
+        // Which windows exist depends on the plan (Free has only a Month,
+        // some business plans only a Week), so an unknown plan is complete
+        // with any finite account-wide set. The plans known to carry a
+        // 5-hour limit must still deliver their Session window, or the cap
+        // would ignore that limit. The broker's cap applies to what arrives.
+        HarnessId::Codex => {
+            !usage.windows.is_empty()
+                && usage.windows.iter().all(|window| {
+                    window.scope == UsageWindowScope::AccountWide
+                        && window.used_fraction.is_finite()
+                        && window.used_fraction >= 0.0
+                })
+                && (!codex_plan_has_session(usage.plan_label.as_deref()) || has("Session"))
+        }
+        HarnessId::ClaudeCode => has("Session") && has("Week"),
         HarnessId::Antigravity => {
             !usage.windows.is_empty()
                 && usage.windows.iter().all(|window| {
@@ -2579,6 +2711,21 @@ fn codex_probe_account(credentials: &serde_json::Value) -> Option<ProbeAccount> 
 // from "not logged in". Writes use `add-generic-password -U` (update in place).
 // Every call is bounded at 15s: an unanswered Keychain consent dialog blocks
 // `security` INDEFINITELY, and this runs on every list.
+fn claude_credentials_shape_valid(credentials: &serde_json::Value) -> bool {
+    credentials.is_object() && credentials.get("claudeAiOauth").is_none_or(|oauth| {
+        oauth.is_object() && oauth.get("accessToken").is_none_or(serde_json::Value::is_string)
+    })
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn claude_keychain_presence(exit_code: Option<i32>) -> Result<bool, String> {
+    match exit_code {
+        Some(0) => Ok(true),
+        Some(44) => Ok(false),
+        _ => Err("The Claude Code Keychain lookup could not be completed.".into()),
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod keychain {
     use super::*;
@@ -2599,18 +2746,18 @@ mod keychain {
         }
     }
 
-    async fn exec(args: &[&str]) -> (bool, String, String) {
+    async fn exec(args: &[&str]) -> (Option<i32>, String, String) {
         let run = mast_harness::command_async("security")
             .args(args)
             .stdin(std::process::Stdio::null())
             .output();
         match tokio::time::timeout(EXEC_TIMEOUT, run).await {
             Ok(Ok(out)) => (
-                out.status.success(),
+                out.status.code(),
                 String::from_utf8_lossy(&out.stdout).to_string(),
                 String::from_utf8_lossy(&out.stderr).to_string(),
             ),
-            _ => (false, String::new(), "security timed out".into()),
+            _ => (None, String::new(), "security timed out".into()),
         }
     }
 
@@ -2619,9 +2766,11 @@ mod keychain {
     }
 
     pub(super) async fn read_credentials() -> (Option<serde_json::Value>, Option<String>) {
-        let (probe_ok, ..) = exec(&["find-generic-password", "-s", KEYCHAIN_SERVICE]).await;
-        if !probe_ok {
-            return (None, None);
+        let (probe_code, ..) = exec(&["find-generic-password", "-s", KEYCHAIN_SERVICE]).await;
+        match claude_keychain_presence(probe_code) {
+            Ok(false) => return (None, None),
+            Err(reason) => return (None, Some(reason)),
+            Ok(true) => {},
         }
         let (ok, stdout, _) = exec(&[
             "find-generic-password",
@@ -2632,7 +2781,7 @@ mod keychain {
             "-w",
         ])
         .await;
-        if !ok {
+        if ok != Some(0) {
             return (
                 None,
                 Some(
@@ -2663,7 +2812,7 @@ mod keychain {
             json,
         ])
         .await;
-        if ok {
+        if ok == Some(0) {
             Ok(())
         } else {
             Err(EngineError::Other(format!(
@@ -2765,6 +2914,53 @@ fn codex_plan(plan: Option<&str>) -> Option<String> {
         first.to_uppercase(),
         chars.as_str()
     ))
+}
+
+/// Plans known to report a 5-hour Session window beside the Week. Matched on
+/// the whole label, so `ChatGPT Self_serve_business_prolite` is not Pro.
+fn codex_plan_has_session(plan_label: Option<&str>) -> bool {
+    matches!(plan_label, Some("ChatGPT Plus" | "ChatGPT Pro"))
+}
+
+/// A parsed Codex usage payload. `broken` names the window objects that
+/// arrived without a finite `used_percent`; a window the plan does not have
+/// is absent or null and is not listed.
+struct CodexProbe {
+    usage: UsageSnapshot,
+    broken: Vec<&'static str>,
+}
+
+impl CodexProbe {
+    /// The reading as the accounts UI shows it: the windows that parsed.
+    fn display(self) -> Result<UsageSnapshot, String> {
+        if self.usage.windows.is_empty() {
+            return Err("no usage data returned".to_string());
+        }
+        Ok(self.usage)
+    }
+}
+
+/// The plan and the windows that arrived with a reading, plus any window
+/// objects that came without a usable figure. Carries nothing secret.
+fn reading_detail(usage: &UsageSnapshot, broken: &[&str]) -> String {
+    let labels = usage
+        .windows
+        .iter()
+        .map(|window| window.label.as_str())
+        .collect::<Vec<_>>();
+    let mut detail = format!(
+        "plan {}; windows received: {}",
+        usage.plan_label.as_deref().unwrap_or("unknown"),
+        if labels.is_empty() {
+            "none".to_string()
+        } else {
+            labels.join(", ")
+        },
+    );
+    if !broken.is_empty() {
+        detail.push_str(&format!("; no usable reading in: {}", broken.join(", ")));
+    }
+    detail
 }
 
 /// Meter label for a Codex rate-limit window from its `limit_window_seconds`:
@@ -3048,6 +3244,7 @@ fn claude_usage_windows(body: &serde_json::Value) -> Option<UsageSnapshot> {
         windows,
         plan_label: None,
         stale_for: None,
+        observed_age: Duration::ZERO,
     })
 }
 
@@ -3203,6 +3400,7 @@ fn parse_antigravity_usage(body: &serde_json::Value) -> Option<UsageSnapshot> {
         windows,
         plan_label: None,
         stale_for: None,
+        observed_age: Duration::ZERO,
     })
 }
 
@@ -3596,8 +3794,11 @@ mod tests {
         let first = accounts.claude_usage_request("warm").await.unwrap().unwrap();
         assert_eq!(first.windows.len(), 2);
         assert!(first.stale_for.is_none());
+        age_reading(&accounts, "warm", Duration::from_secs(50));
         *lock(&reply) = (429, USAGE_LIMITED, 0);
-        assert!(accounts.claude_usage_request("warm").await.unwrap().is_some());
+        let cached = accounts.claude_usage_request("warm").await.unwrap().unwrap();
+        assert!(cached.observed_age >= Duration::from_secs(50));
+        assert!(cached.stale_for.is_none());
         assert_eq!(asked(), 2);
 
         // Once it is due again, a 429 serves the last good reading, marked
@@ -3658,7 +3859,7 @@ mod tests {
         let probed = accounts
             .quota_probe_managed(&managed, HarnessId::ClaudeCode, &id)
             .await;
-        assert!(matches!(probed, Err(ProbeError::Unavailable(_))));
+        assert!(matches!(probed, Err(ProbeError::ClaudeUsageRateLimited(_))));
     }
 
     #[tokio::test]
@@ -3878,6 +4079,130 @@ mod tests {
         assert_eq!(codex_window_label(604_800), "Week");
         // Unknown/absent span falls back to the shortest label.
         assert_eq!(codex_window_label(0), "Session");
+    }
+
+    const CODEX_PROLITE_WEEK_ONLY: &str = r#"{"plan_type":"self_serve_business_prolite","rate_limit":{"primary_window":null,"secondary_window":{"used_percent":0,"limit_window_seconds":604800,"reset_at":null}}}"#;
+    const CODEX_PLUS_BROKEN_WEEK: &str = r#"{"plan_type":"plus","rate_limit":{"primary_window":{"used_percent":25.0,"limit_window_seconds":18000},"secondary_window":{}}}"#;
+    const CODEX_FREE_MONTH_ONLY: &str = r#"{"plan_type":"free","rate_limit":{"primary_window":{"used_percent":3.0,"limit_window_seconds":2592000}}}"#;
+    const CODEX_NO_WINDOWS: &str = r#"{"plan_type":"plus","rate_limit":{"primary_window":null}}"#;
+
+    /// The broker's Codex probe of `body`, served by a local usage service.
+    async fn codex_quota_probe(
+        body: &'static str,
+    ) -> Result<Vec<ScopedUsageWindow>, ProbeError> {
+        let home = tempfile::tempdir().unwrap();
+        let reply = Arc::new(Mutex::new((200, body, 0)));
+        let (accounts, _) = gated_accounts(home.path(), reply).await;
+        std::fs::create_dir_all(home.path().join("codex")).unwrap();
+        std::fs::write(
+            home.path().join("codex").join("auth.json"),
+            r#"{"tokens":{"access_token":"tok","account_id":"acct"}}"#,
+        )
+        .unwrap();
+        accounts
+            .quota_probe(HarnessId::Codex)
+            .await
+            .map(|(windows, _)| windows)
+    }
+
+    #[tokio::test]
+    async fn a_codex_plan_with_only_a_week_window_probes_complete() {
+        let windows = codex_quota_probe(CODEX_PROLITE_WEEK_ONLY).await.unwrap();
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].label, "Week");
+        assert_eq!(windows[0].used_fraction, 0.0);
+        assert_eq!(windows[0].scope, UsageWindowScope::AccountWide);
+    }
+
+    #[tokio::test]
+    async fn other_codex_plans_probe_complete_with_whatever_windows_they_have() {
+        let free = codex_quota_probe(CODEX_FREE_MONTH_ONLY).await.unwrap();
+        assert_eq!(free.iter().map(|w| w.label.as_str()).collect::<Vec<_>>(), ["Month"]);
+        let plus = codex_quota_probe(CODEX_BODY_BOTH).await.unwrap();
+        assert_eq!(plus.iter().map(|w| w.label.as_str()).collect::<Vec<_>>(), ["Session", "Week"]);
+    }
+
+    const CODEX_BODY_BOTH: &str = r#"{"plan_type":"plus","rate_limit":{"primary_window":{"used_percent":25.0,"limit_window_seconds":18000},"secondary_window":{"used_percent":10.0,"limit_window_seconds":604800}}}"#;
+
+    #[tokio::test]
+    async fn a_codex_window_without_a_figure_is_incomplete_and_says_what_arrived() {
+        let error = codex_quota_probe(CODEX_PLUS_BROKEN_WEEK).await.unwrap_err();
+        let ProbeError::Incomplete(Some(detail)) = error else {
+            panic!("expected an incomplete reading, got {error:?}");
+        };
+        assert!(detail.contains("plan ChatGPT Plus"), "{detail}");
+        assert!(detail.contains("windows received: Session"), "{detail}");
+        assert!(detail.contains("secondary_window"), "{detail}");
+    }
+
+    #[tokio::test]
+    async fn a_plus_payload_without_its_session_window_is_incomplete() {
+        let body = r#"{"plan_type":"plus","rate_limit":{"primary_window":null,"secondary_window":{"used_percent":0,"limit_window_seconds":604800}}}"#;
+        let error = codex_quota_probe(body).await.unwrap_err();
+        let ProbeError::Incomplete(Some(detail)) = error else {
+            panic!("expected an incomplete reading, got {error:?}");
+        };
+        assert!(detail.contains("plan ChatGPT Plus; windows received: Week"), "{detail}");
+    }
+
+    #[tokio::test]
+    async fn a_codex_window_with_a_negative_string_or_null_figure_is_incomplete() {
+        for body in [
+            r#"{"plan_type":"free","rate_limit":{"primary_window":{"used_percent":-5.0,"limit_window_seconds":2592000}}}"#,
+            r#"{"plan_type":"free","rate_limit":{"primary_window":{"used_percent":"25","limit_window_seconds":2592000}}}"#,
+            r#"{"plan_type":"free","rate_limit":{"primary_window":{"used_percent":null,"limit_window_seconds":2592000}}}"#,
+        ] {
+            let error = codex_quota_probe(body).await.unwrap_err();
+            let ProbeError::Incomplete(Some(detail)) = error else {
+                panic!("expected an incomplete reading for {body}, got {error:?}");
+            };
+            assert!(detail.contains("windows received: none"), "{detail}");
+            assert!(detail.contains("primary_window"), "{detail}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_codex_payload_with_no_windows_at_all_is_no_data_not_incomplete() {
+        let error = codex_quota_probe(CODEX_NO_WINDOWS).await.unwrap_err();
+        assert!(matches!(error, ProbeError::Unavailable(_)), "{error:?}");
+    }
+
+    #[test]
+    fn codex_completeness_needs_only_finite_account_wide_windows() {
+        let snapshot = |plan: &str, windows: Vec<(&str, f32)>| {
+            UsageSnapshot::account_wide(
+                windows
+                    .into_iter()
+                    .map(|(label, used)| AgentUsageWindow {
+                        label: label.into(),
+                        used_fraction: used,
+                        resets_at: None,
+                    })
+                    .collect(),
+                Some(plan.into()),
+            )
+        };
+        let unknown = "ChatGPT Self_serve_business_prolite";
+        for windows in [vec![("Week", 0.0)], vec![("Month", 0.3)], vec![("Session", 0.2), ("Week", 0.1)]] {
+            assert!(quota_windows_complete(HarnessId::Codex, &snapshot(unknown, windows)));
+        }
+        for windows in [vec![], vec![("Week", f32::NAN)], vec![("Week", -0.1)], vec![("Session", 0.1), ("Week", f32::INFINITY)]] {
+            assert!(!quota_windows_complete(HarnessId::Codex, &snapshot(unknown, windows)));
+        }
+        // Plans with a 5-hour limit must deliver their Session window.
+        for plan in ["ChatGPT Plus", "ChatGPT Pro"] {
+            assert!(!quota_windows_complete(HarnessId::Codex, &snapshot(plan, vec![("Week", 0.0)])));
+            assert!(quota_windows_complete(
+                HarnessId::Codex,
+                &snapshot(plan, vec![("Session", 0.1), ("Week", 0.0)])
+            ));
+        }
+        // Claude still needs both of its windows.
+        assert!(!quota_windows_complete(HarnessId::ClaudeCode, &snapshot("", vec![("Week", 0.1)])));
+        assert!(quota_windows_complete(
+            HarnessId::ClaudeCode,
+            &snapshot("", vec![("Session", 0.1), ("Week", 0.1)])
+        ));
     }
 
     #[test]

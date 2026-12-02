@@ -101,9 +101,13 @@ pub struct ProbeReading {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProbeError {
+    /// Verified throttling of the Claude usage endpoint, not a turn limit.
+    ClaudeUsageRateLimited([u8; 32]),
     /// The single-use token needs a refresh; the broker must not do it.
     NeedsSignIn,
-    Incomplete,
+    /// The reading is missing a window the provider should have sent. The
+    /// text names the plan and the windows that did arrive, for the hold.
+    Incomplete(Option<String>),
     Unavailable(String),
     /// The provider rejected an access token that still has a refresh token.
     /// Only a started turn would refresh it, so this is held as its own
@@ -134,10 +138,11 @@ pub enum ProbeOutcome {
 impl ProbeOutcome {
     fn of<T>(result: &Result<(ProbeReading, T), ProbeError>) -> Self {
         match result {
+            Err(ProbeError::ClaudeUsageRateLimited(_)) => ProbeOutcome::RateLimited,
             Ok((reading, _)) if authoritative_fraction(reading).is_some() => ProbeOutcome::Ok,
             Ok(_) => ProbeOutcome::Empty,
             Err(ProbeError::NeedsSignIn) => ProbeOutcome::NeedsSignIn,
-            Err(ProbeError::Incomplete) => ProbeOutcome::Partial,
+            Err(ProbeError::Incomplete(_)) => ProbeOutcome::Partial,
             Err(ProbeError::TokenExpired) => ProbeOutcome::TokenExpired,
             Err(ProbeError::KeychainUnreadable) => ProbeOutcome::KeychainUnreadable,
             Err(ProbeError::AccountRemoved) => ProbeOutcome::AccountRemoved,
@@ -231,6 +236,16 @@ pub trait UsageProbe: Send + Sync {
                 "managed logins cannot be probed here".into(),
             )),
         }
+    }
+
+    /// Age of the observation when probing began. Cached successes must not
+    /// acquire a new freshness budget when another consumer reuses them.
+    fn probe_observed(
+        &self,
+        provider: Provider,
+        source: &Source,
+    ) -> Result<((ProbeReading, Option<ProbeAccount>), Duration), ProbeError> {
+        self.probe_source(provider, source).map(|sample| (sample, Duration::ZERO))
     }
 }
 
@@ -442,7 +457,7 @@ impl AdmissionVerdict {
                 "Sign in to this login again in Settings; held work resumes after the next successful usage check.",
             ),
             AdmissionVerdict::KeychainUnreadable => {
-                Some("Allow Mast to read this login's Keychain item, or sign in to it again.")
+                Some("Check that this login's credential store is readable and contains valid credentials, or sign in to it again.")
             }
             AdmissionVerdict::AccountRemoved => {
                 Some("Start a new chat on another login; this chat's login was removed.")
@@ -473,16 +488,22 @@ pub struct AccountAdmission {
     pub policy: ProviderQuotaPolicy,
     pub cap: f32,
     pub reservation: Option<u64>,
+    /// For `ReadingIncomplete`: the plan and the windows that did arrive.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reading_detail: Option<String>,
 }
 
 #[derive(Default)]
 struct ProviderState {
     reading: Option<ProbeReading>,
+    reading_at: Option<DateTime<Utc>>,
+    invalidation_epoch: u64,
     account: Option<ProbeAccount>,
     last_polled: Option<DateTime<Utc>>,
     outcome: Option<ProbeOutcome>,
     needs_sign_in: bool,
     incomplete: bool,
+    incomplete_detail: Option<String>,
     fallback_fraction: Option<f32>,
     /// Smooth weighted round-robin credit.
     wrr: f32,
@@ -757,16 +778,25 @@ impl State {
             .sum()
     }
 
-    /// Reserved share applicable to one window scope on `(provider, source)`.
+    /// Reserved share applicable to one window scope on `(provider, source)`,
+    /// each reservation scaled to the window's length (see [`window_cost`]).
     fn inflight_for_window(
         &self,
         provider: Provider,
         source: &Source,
         window_scope: &UsageWindowScope,
+        label: &str,
     ) -> f32 {
         self.reservations_in(provider, source)
             .filter(|r| r.applies_to_window(window_scope))
-            .map(|r| r.fraction)
+            .map(|r| window_cost(r.fraction, label))
+            .sum()
+    }
+
+    /// Every reservation on `(provider, source)`, scaled to one window's length.
+    fn inflight_all_for_label(&self, provider: Provider, source: &Source, label: &str) -> f32 {
+        self.reservations_in(provider, source)
+            .map(|r| window_cost(r.fraction, label))
             .sum()
     }
 
@@ -787,7 +817,8 @@ impl State {
     ) -> Option<f32> {
         let entry = self.entry(provider, source)?;
         if let Some(reading) = entry.reading.as_ref() {
-            let (_, limiting) = evaluate_reading_for_model(self, provider, source, reading, model)?;
+            let (_, limiting) =
+                evaluate_reading_for_model(self, provider, source, reading, model, 0.0)?;
             return Some(limiting.used + limiting.pending);
         }
         let fallback = entry.fallback_fraction?;
@@ -872,6 +903,45 @@ fn used_fraction(p: &ProviderState) -> Option<f32> {
     highest_fraction(usage_sources(p))
 }
 
+/// Length of a usage window in hours, read from its label ("Session", "5h",
+/// "Week", "Opus Week", "wk", "Month"). `None` when the label does not say.
+fn window_hours(label: &str) -> Option<f32> {
+    let l = label.to_ascii_lowercase();
+    let has = |needle: &str| l.contains(needle);
+    if has("week") || l.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| t == "wk" || t == "weekly") {
+        Some(168.0)
+    } else if has("month") || l.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| t == "mo") {
+        Some(720.0)
+    } else if has("session") || l.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| t == "5h") {
+        Some(WINDOW_COST_REFERENCE_HOURS)
+    } else {
+        None
+    }
+}
+
+/// The 5-hour session window is the length `LAUNCH_COST` was sized for.
+const WINDOW_COST_REFERENCE_HOURS: f32 = 5.0;
+
+/// Smallest share of the base cost a long window is charged. A launch spends
+/// the same tokens whichever window counts them, so its share of a window falls
+/// with the window's length: 2% of a 5h session is about 0.06% of a week.
+/// Charging weekly the full 2% let four in-flight claims (0.08) push a week at
+/// 0.76 over the 0.85 cap while real usage was far below it. Strict
+/// proportion (0.02 * 5/168) rounds to nothing, so the charge is floored at a
+/// tenth of the base (0.002 of a week), which still counts a burst of claims.
+const WINDOW_COST_FLOOR_SHARE: f32 = 0.1;
+
+/// `cost` (sized for a 5h window) scaled to the window labelled `label`. An
+/// unknown length keeps the full `cost`.
+fn window_cost(cost: f32, label: &str) -> f32 {
+    match window_hours(label) {
+        Some(hours) if hours > WINDOW_COST_REFERENCE_HOURS => {
+            (cost * WINDOW_COST_REFERENCE_HOURS / hours).max(cost * WINDOW_COST_FLOOR_SHARE)
+        }
+        _ => cost,
+    }
+}
+
 /// A credit reading can tighten a limit, but does not establish plan headroom.
 fn authoritative_fraction(reading: &ProbeReading) -> Option<f32> {
     if reading.windows.is_empty() {
@@ -885,11 +955,14 @@ struct EvaluatedSource {
     ordinal: usize,
     used: f32,
     pending: f32,
+    /// The launch cost as charged to this window.
+    cost: f32,
     resets_at: Option<DateTime<Utc>>,
 }
 
 /// Evaluate all sources in `reading` that apply to `model`, returning the
-/// reservation scope to take and the limiting source (highest `used + pending`).
+/// reservation scope to take and the limiting source (highest
+/// `used + pending + cost`, with `cost` scaled to each window's length).
 /// Missing, non-finite, or negative figures fail closed (`None`).
 fn evaluate_reading_for_model(
     state: &State,
@@ -897,6 +970,7 @@ fn evaluate_reading_for_model(
     source: &Source,
     reading: &ProbeReading,
     model: Option<&str>,
+    cost: f32,
 ) -> Option<(ReservationScope, EvaluatedSource)> {
     let (res_scope, window_indices) = resolve_model_scope(reading, model);
     if window_indices.is_empty() && reading.credit_budget_fraction.is_none() {
@@ -908,7 +982,12 @@ fn evaluate_reading_for_model(
     let mut ordinal = 0usize;
     let mut limiting: Option<EvaluatedSource> = None;
 
-    let mut consider = |ord: usize, used: f32, pending: f32, resets_at: Option<DateTime<Utc>>| -> bool {
+    let mut consider = |ord: usize,
+                        used: f32,
+                        pending: f32,
+                        cost: f32,
+                        resets_at: Option<DateTime<Utc>>|
+     -> bool {
         if !used.is_finite() || used < 0.0 {
             return false;
         }
@@ -916,13 +995,14 @@ fn evaluate_reading_for_model(
             ordinal: ord,
             used,
             pending,
+            cost,
             resets_at,
         };
         let replace = match limiting {
             None => true,
             Some(prev) => {
-                let cand_eff = candidate.used + candidate.pending;
-                let prev_eff = prev.used + prev.pending;
+                let cand_eff = candidate.used + candidate.pending + candidate.cost;
+                let prev_eff = prev.used + prev.pending + prev.cost;
                 cand_eff > prev_eff || (cand_eff == prev_eff && candidate.used > prev.used)
             }
         };
@@ -935,23 +1015,24 @@ fn evaluate_reading_for_model(
     for (idx, w) in reading.windows.iter().enumerate() {
         let applicable = window_indices.binary_search(&idx).is_ok();
         let pending = if conservative {
-            all_inflight
+            state.inflight_all_for_label(provider, source, &w.label)
         } else {
-            state.inflight_for_window(provider, source, &w.scope)
+            state.inflight_for_window(provider, source, &w.scope, &w.label)
         };
-        if applicable && !consider(ordinal, w.used_fraction, pending, w.resets_at) {
+        let w_cost = window_cost(cost, &w.label);
+        if applicable && !consider(ordinal, w.used_fraction, pending, w_cost, w.resets_at) {
             return None;
         }
         ordinal += 1;
         if let Some(credit) = w.credit_budget_fraction {
-            if applicable && !consider(ordinal, credit, pending, w.resets_at) {
+            if applicable && !consider(ordinal, credit, pending, w_cost, w.resets_at) {
                 return None;
             }
             ordinal += 1;
         }
     }
     if let Some(credit) = reading.credit_budget_fraction
-        && !consider(ordinal, credit, all_inflight, None)
+        && !consider(ordinal, credit, all_inflight, cost, None)
     {
         return None;
     }
@@ -1074,6 +1155,16 @@ impl QuotaBroker {
         self.is_stale_in(state, provider, &Source::Default, now)
     }
 
+    /// Estimates have a poll timestamp, but no authoritative observation.
+    /// Keep their existing diagnostic age independent of admission freshness.
+    fn is_display_stale(&self, state: &State, provider: Provider, now: DateTime<Utc>) -> bool {
+        match state.providers.get(&provider) {
+            Some(entry) if entry.reading.is_none() => entry.last_polled
+                .is_none_or(|at| now - at > self.interval(provider) * STALE_AFTER_INTERVALS),
+            _ => self.is_stale(state, provider, now),
+        }
+    }
+
     /// Each source's reading ages on its own.
     fn is_stale_in(
         &self,
@@ -1084,7 +1175,8 @@ impl QuotaBroker {
     ) -> bool {
         let max_age = self.interval(provider) * STALE_AFTER_INTERVALS;
         state.entry(provider, source).is_none_or(|entry| {
-            entry.last_polled.is_none_or(|at| now - at > max_age)
+            entry.last_polled.is_none()
+                || entry.reading_at.is_none_or(|at| now - at > max_age)
                 || entry
                     .reading
                     .as_ref()
@@ -1119,7 +1211,8 @@ impl QuotaBroker {
             .map_or(ordinary, |reset| reset.min(ordinary))
     }
 
-    /// The usage new work is judged on. Fallback estimates remain visible in
+    /// The usage new work is judged on, with the launch cost as charged to the
+    /// limiting window. Fallback estimates remain visible in
     /// status, but only a fresh provider reading can authorize spend.
     fn dispatchable_in_for_model(
         &self,
@@ -1127,8 +1220,9 @@ impl QuotaBroker {
         provider: Provider,
         source: &Source,
         model: Option<&str>,
+        cost: f32,
         now: DateTime<Utc>,
-    ) -> Option<f32> {
+    ) -> Option<(f32, f32)> {
         let entry = state.entry(provider, source)?;
         if entry.needs_sign_in || self.is_stale_in(state, provider, source, now) {
             return None;
@@ -1137,8 +1231,9 @@ impl QuotaBroker {
         if reading.windows.is_empty() {
             return None;
         }
-        let (_, limiting) = evaluate_reading_for_model(state, provider, source, reading, model)?;
-        Some(limiting.used + limiting.pending)
+        let (_, limiting) =
+            evaluate_reading_for_model(state, provider, source, reading, model, cost)?;
+        Some((limiting.used + limiting.pending, limiting.cost))
     }
 
     /// Start tracking a managed source so polling reads it. Claims call this;
@@ -1160,10 +1255,23 @@ impl QuotaBroker {
         source: &Source,
         account: ProbeAccount,
     ) -> bool {
-        self.lock_state()
-            .entry(provider, source)
-            .and_then(|entry| entry.account)
-            .is_some_and(|read| read != account)
+        let mut state = self.lock_state();
+        let entry = state.entry_mut(provider, source);
+        let changed = entry.account.is_some_and(|read| read != account);
+        if changed {
+            entry.reading = None;
+            entry.reading_at = None;
+            entry.invalidation_epoch += 1;
+        }
+        changed
+    }
+
+    pub(crate) fn invalidate_reading(&self, provider: Provider, source: &Source) {
+        let mut state = self.lock_state();
+        let entry = state.entry_mut(provider, source);
+        entry.reading = None;
+        entry.reading_at = None;
+        entry.invalidation_epoch += 1;
     }
 
     /// Whether the source's last probe found its login's token expired.
@@ -1275,13 +1383,27 @@ impl QuotaBroker {
             broker: self,
             key: (provider, source.clone()),
         };
-        let result = self.probe.probe_source(provider, source);
+        let epoch = self.lock_state().entry_mut(provider, source).invalidation_epoch;
+        let (result, age) = match self.probe.probe_observed(provider, source) {
+            Ok((sample, age)) => (Ok(sample), age),
+            Err(error) => (Err(error), Duration::ZERO),
+        };
+        let observed_at = chrono::TimeDelta::from_std(age).ok()
+            .and_then(|age| now.checked_sub_signed(age))
+            .unwrap_or(DateTime::<Utc>::MIN_UTC);
         // Only the Default login has a local ledger to estimate from.
         let fallback = match (&result, source) {
             (Err(_), Source::Default) => self.fallback.local_fraction(provider),
             _ => None,
         };
         let mut state = self.lock_state();
+        if state.entry_mut(provider, source).invalidation_epoch != epoch {
+            return;
+        }
+        let retain = provider == Provider::ClaudeCode
+            && matches!(&result, Err(ProbeError::ClaudeUsageRateLimited(generation))
+                if state.entry(provider, source).and_then(|e| e.account)
+                    .is_some_and(|account| account.login_generation == *generation));
         if let Ok((reading, account)) = &result
             && authoritative_fraction(reading).is_some()
             && !reset_passed(reading, self.clock.now())
@@ -1289,7 +1411,8 @@ impl QuotaBroker {
             let max_age = self.interval(provider);
             let pool = account.map(|account| account.pool);
             state.reservations.retain(|_, r| {
-                r.provider != provider || r.pool != pool || now - r.taken_at < max_age
+                r.provider != provider || r.pool != pool
+                    || now - r.taken_at < max_age || r.taken_at >= observed_at
             });
         }
         let outcome = ProbeOutcome::of(&result);
@@ -1300,16 +1423,28 @@ impl QuotaBroker {
         match result {
             Ok((reading, account)) => {
                 entry.reading = Some(reading);
+                entry.reading_at = Some(observed_at);
                 entry.account = account;
                 entry.needs_sign_in = false;
                 entry.incomplete = false;
+                entry.incomplete_detail = None;
                 entry.fallback_fraction = None;
             }
             Err(error) => {
-                entry.reading = None;
                 entry.needs_sign_in = error == ProbeError::NeedsSignIn;
-                entry.incomplete = error == ProbeError::Incomplete;
+                entry.incomplete_detail = match &error {
+                    ProbeError::Incomplete(detail) => detail.clone(),
+                    _ => None,
+                };
+                entry.incomplete = matches!(error, ProbeError::Incomplete(_));
                 entry.fallback_fraction = fallback;
+                // Preserve a recent sample only across usage-endpoint rate
+                // limits. Failed probes never renew its age; resets and max_age
+                // still expire it, and dispatch still verifies the login.
+                if !retain {
+                    entry.reading = None;
+                    entry.reading_at = None;
+                }
             }
         }
     }
@@ -1403,7 +1538,7 @@ impl QuotaBroker {
             return AutomaticTransferQuota::KeepOwner;
         }
         let Some(reading) = state.providers.get(&provider).and_then(|entry| {
-            self.dispatchable_in_for_model(&state, provider, &Source::Default, model, now)?;
+            self.dispatchable_in_for_model(&state, provider, &Source::Default, model, 0.0, now)?;
             entry.reading.as_ref()
         }) else {
             return AutomaticTransferQuota::WaitForReading;
@@ -1556,6 +1691,7 @@ impl QuotaBroker {
             policy: config.policy,
             cap: config.cap_for(config.policy, provider),
             reservation: None,
+            reading_detail: None,
         };
         let entry = state.entry(provider, source);
         let failure = entry.and_then(|entry| failure_verdict(entry.outcome));
@@ -1586,6 +1722,7 @@ impl QuotaBroker {
         }
         if entry.incomplete {
             receipt.verdict = AdmissionVerdict::ReadingIncomplete;
+            receipt.reading_detail = entry.incomplete_detail.clone();
             return receipt;
         }
         let Some(reading) = entry.reading.as_ref().filter(|r| !r.windows.is_empty()) else {
@@ -1594,7 +1731,7 @@ impl QuotaBroker {
             return receipt;
         };
         let Some((res_scope, limiting)) =
-            evaluate_reading_for_model(&state, provider, source, reading, model)
+            evaluate_reading_for_model(&state, provider, source, reading, model, cost)
         else {
             receipt.pending_fraction = Some(state.inflight_in(provider, source));
             receipt.verdict = AdmissionVerdict::ReadingMissing;
@@ -1610,7 +1747,7 @@ impl QuotaBroker {
         receipt.limiting_reset_at = limiting.resets_at;
         if self.is_stale_in(&state, provider, source, now) {
             receipt.verdict = AdmissionVerdict::ReadingStale;
-        } else if fits(limiting.used + limiting.pending, cost, receipt.cap) {
+        } else if fits(limiting.used + limiting.pending, limiting.cost, receipt.cap) {
             receipt.verdict = AdmissionVerdict::Reserved;
             receipt.reservation = Some(Self::reserve_locked(
                 &mut state, provider, source, res_scope, cost, now,
@@ -1781,8 +1918,8 @@ impl QuotaBroker {
         now: DateTime<Utc>,
     ) -> Decision {
         let cap = config.cap_for(config.policy, provider);
-        match self.dispatchable_in_for_model(state, provider, source, model, now) {
-            Some(fraction) if fits(fraction, cost, cap) => Decision::Dispatch(provider),
+        match self.dispatchable_in_for_model(state, provider, source, model, cost, now) {
+            Some((fraction, cost)) if fits(fraction, cost, cap) => Decision::Dispatch(provider),
             _ => Decision::Freeze {
                 provider,
                 fraction: state.effective_in_for_model(provider, source, model),
@@ -1805,10 +1942,11 @@ impl QuotaBroker {
             .iter()
             .copied()
             .filter_map(|p| {
-                self.dispatchable_in_for_model(state, p, &Source::Default, model_for(p), now)
-                    .map(|f| (p, f))
+                self.dispatchable_in_for_model(state, p, &Source::Default, model_for(p), cost, now)
+                    .map(|(f, c)| (p, f, c))
             })
-            .filter(|(p, f)| fits(*f, cost, cfg.hard_cap_for(*p)))
+            .filter(|(p, f, c)| fits(*f, *c, cfg.hard_cap_for(*p)))
+            .map(|(p, f, _)| (p, f))
             .map(|(p, f)| (p, cfg.hard_cap_for(p) - f))
             .collect();
         if headroom.is_empty() {
@@ -1881,7 +2019,7 @@ impl QuotaBroker {
         let interval = self.interval(provider);
         let next_poll = self.next_poll_at(entry, provider, now).max(now);
         if self
-            .dispatchable_in_for_model(state, provider, &Source::Default, model, now)
+            .dispatchable_in_for_model(state, provider, &Source::Default, model, cost, now)
             .is_none()
         {
             return Some(next_poll);
@@ -1894,17 +2032,17 @@ impl QuotaBroker {
 
         // Each applicable source carries its window scope so we only count
         // reservations that apply to that window.
-        let mut usage: Vec<(UsageWindowScope, f32, DateTime<Utc>)> = Vec::new();
+        let mut usage: Vec<(UsageWindowScope, f32, DateTime<Utc>, Option<&str>)> = Vec::new();
         for idx in window_indices {
             let w = &reading.windows[idx];
             let at = w.resets_at.filter(|at| *at > now).unwrap_or(next_poll);
-            usage.push((w.scope.clone(), w.used_fraction, at));
+            usage.push((w.scope.clone(), w.used_fraction, at, Some(w.label.as_str())));
             if let Some(credit) = w.credit_budget_fraction {
-                usage.push((w.scope.clone(), credit, at));
+                usage.push((w.scope.clone(), credit, at, Some(w.label.as_str())));
             }
         }
         if let Some(credit) = reading.credit_budget_fraction {
-            usage.push((UsageWindowScope::AccountWide, credit, next_poll));
+            usage.push((UsageWindowScope::AccountWide, credit, next_poll, None));
         }
         let reserved: Vec<(&Reservation, DateTime<Utc>)> = state
             .reservations_for(provider)
@@ -1916,34 +2054,28 @@ impl QuotaBroker {
             .collect();
         let mut times: Vec<DateTime<Utc>> = usage
             .iter()
-            .map(|(_, _, at)| *at)
+            .map(|(_, _, at, _)| *at)
             .chain(reserved.iter().map(|(_, at)| *at))
             .collect();
         times.sort();
         times.dedup();
         times.into_iter().find(|t| {
-            let all_inflight: f32 = reserved
-                .iter()
-                .filter(|(_, at)| at > t)
-                .map(|(r, _)| r.fraction)
-                .sum();
-            let worst = usage
-                .iter()
-                .map(|(scope, f, at)| {
-                    let used = if at > t { *f } else { 0.0 };
-                    let inflight = if conservative {
-                        all_inflight
-                    } else {
-                        reserved
-                            .iter()
-                            .filter(|(r, r_at)| r_at > t && r.applies_to_window(scope))
-                            .map(|(r, _)| r.fraction)
-                            .sum()
-                    };
-                    used + inflight
-                })
-                .fold(0.0_f32, f32::max);
-            fits(worst, cost, cap)
+            usage.iter().all(|(scope, f, at, label)| {
+                let used = if at > t { *f } else { 0.0 };
+                let scale = |r: &Reservation| match label {
+                    Some(label) => window_cost(r.fraction, label),
+                    None => r.fraction,
+                };
+                let inflight: f32 = reserved
+                    .iter()
+                    .filter(|(r, r_at)| {
+                        r_at > t && (conservative || label.is_none() || r.applies_to_window(scope))
+                    })
+                    .map(|(r, _)| scale(r))
+                    .sum();
+                let w_cost = label.map_or(cost, |label| window_cost(cost, label));
+                fits(used + inflight, w_cost, cap)
+            })
         })
     }
 
@@ -1953,6 +2085,8 @@ impl QuotaBroker {
         let parts: Vec<String> = Provider::ALL
             .into_iter()
             .filter_map(|p| {
+                if state.providers.get(&p).is_some_and(|entry| entry.reading.is_some())
+                    && self.is_stale(&state, p, self.clock.now()) { return None; }
                 let f = state.effective(p)?;
                 (f >= self.config().soft_cap).then(|| format!("{} {:.0}%", p.slug(), f * 100.0))
             })
@@ -1969,6 +2103,7 @@ impl QuotaBroker {
     /// Each provider's last windows or estimate, for the headroom bars.
     pub fn headroom(&self) -> QuotaHeadroom {
         let state = self.lock_state();
+        let now = self.clock.now();
         let providers = Provider::ALL
             .into_iter()
             .map(|p| {
@@ -1976,6 +2111,7 @@ impl QuotaBroker {
                 ProviderHeadroom {
                     harness: p.harness_id().into(),
                     windows: entry
+                        .filter(|_| !self.is_stale(&state, p, now))
                         .and_then(|e| e.reading.as_ref())
                         .map(|r| r.windows.clone())
                         .unwrap_or_default(),
@@ -2021,7 +2157,7 @@ impl QuotaBroker {
             if config.provider_hard_caps[p as usize].is_some() {
                 obj.insert("cap".into(), percent(cap));
             }
-            if used.is_some() && self.is_stale(&state, p, now) {
+            if used.is_some() && self.is_display_stale(&state, p, now) {
                 obj.insert("stale".into(), json!(true));
             }
             if entry.is_some_and(|e| e.needs_sign_in) {
@@ -2834,6 +2970,93 @@ mod tests {
         assert!(b.dispatch_exact_configured(source, 0.02).1.is_some());
     }
 
+    fn labelled(label: &str, used: f32, resets_at: Option<DateTime<Utc>>) -> ScopedUsageWindow {
+        ScopedUsageWindow {
+            label: label.into(),
+            ..window(used, resets_at)
+        }
+    }
+
+    #[test]
+    fn window_cost_scales_to_window_length_and_falls_back_when_unknown() {
+        assert_eq!(window_cost(0.02, "Session"), 0.02);
+        assert_eq!(window_cost(0.02, "5h"), 0.02);
+        assert_eq!(window_cost(0.02, "Week"), 0.002);
+        assert_eq!(window_cost(0.02, "Opus Week"), 0.002);
+        assert_eq!(window_cost(0.02, "wk"), 0.002);
+        assert_eq!(window_cost(0.02, "Month"), 0.002);
+        // No length in the label: the old flat cost.
+        assert_eq!(window_cost(0.02, ""), 0.02);
+        assert_eq!(window_cost(0.02, "Gemini group"), 0.02);
+    }
+
+    #[test]
+    fn weekly_window_is_not_held_by_a_burst_of_in_flight_claims() {
+        let (b, clock, readings, _) = rig(None);
+        let source = Provider::ClaudeCode;
+        let now = clock.now();
+        put(
+            &readings,
+            source,
+            vec![
+                labelled("Session", 0.30, Some(now + chrono::TimeDelta::hours(4))),
+                labelled("Week", 0.76, Some(now + chrono::TimeDelta::days(3))),
+            ],
+            None,
+        );
+        b.set_orchestration_active(true);
+        b.poll_due();
+        // Four claims inside one poll window, then a fifth: 0.76 + 4 * 0.002
+        // + 0.002 fits under 0.85. A flat 0.02 each made it 0.86.
+        for _ in 0..4 {
+            assert!(b.dispatch_exact_configured(source, 0.02).1.is_some());
+        }
+        let fifth = b.dispatch_exact_configured(source, 0.02);
+        assert!(fifth.1.is_some(), "{fifth:?}");
+    }
+
+    #[test]
+    fn session_window_still_trips_at_its_cap_with_the_full_cost() {
+        let (b, clock, readings, _) = rig(None);
+        let source = Provider::ClaudeCode;
+        let now = clock.now();
+        put(
+            &readings,
+            source,
+            vec![
+                labelled("Session", 0.76, Some(now + chrono::TimeDelta::hours(4))),
+                labelled("Week", 0.10, Some(now + chrono::TimeDelta::days(3))),
+            ],
+            None,
+        );
+        b.set_orchestration_active(true);
+        b.poll_due();
+        for _ in 0..4 {
+            assert!(b.dispatch_exact_configured(source, 0.02).1.is_some());
+        }
+        // 0.76 + 4 * 0.02 + 0.02 = 0.86 > 0.85.
+        assert!(b.dispatch_exact_configured(source, 0.02).1.is_none());
+    }
+
+    #[test]
+    fn window_of_unknown_length_keeps_the_flat_cost() {
+        let (b, clock, readings, _) = rig(None);
+        let source = Provider::ClaudeCode;
+        let now = clock.now();
+        put(
+            &readings,
+            source,
+            vec![window(0.76, Some(now + chrono::TimeDelta::days(3)))],
+            None,
+        );
+        b.set_orchestration_active(true);
+        b.poll_due();
+        for _ in 0..4 {
+            assert!(b.dispatch_exact_configured(source, 0.02).1.is_some());
+        }
+        assert!(b.dispatch_exact_configured(source, 0.02).1.is_none());
+    }
+
     #[test]
     fn automatic_transfer_does_not_move_pinned_or_reservation_only_work() {
         let (b, clock, readings, _) = rig(None);
@@ -3548,7 +3771,7 @@ mod tests {
                 Err(ProbeError::Unavailable("no usage data returned".into())),
                 ProbeOutcome::Empty,
             ),
-            (Err(ProbeError::Incomplete), ProbeOutcome::Partial),
+            (Err(ProbeError::Incomplete(None)), ProbeOutcome::Partial),
             (
                 Err(ProbeError::Unavailable(
                     "connect https://example.invalid/x".into(),
@@ -3582,9 +3805,19 @@ mod tests {
         reading: ProbeReading,
         account: ProbeAccount,
     ) -> (QuotaBroker, Arc<MockClock>, SharedReading) {
+        bound_broker_aged(config, reading, account, Duration::ZERO)
+    }
+
+    fn bound_broker_aged(
+        config: BrokerConfig,
+        reading: ProbeReading,
+        account: ProbeAccount,
+        age: Duration,
+    ) -> (QuotaBroker, Arc<MockClock>, SharedReading) {
         struct SingleProbe {
             reading: Arc<Mutex<Result<ProbeReading, ProbeError>>>,
             account: ProbeAccount,
+            age: Duration,
         }
         impl UsageProbe for SingleProbe {
             fn probe(&self, _: Provider) -> Result<ProbeReading, ProbeError> {
@@ -3595,6 +3828,12 @@ mod tests {
                 provider: Provider,
             ) -> Result<(ProbeReading, Option<ProbeAccount>), ProbeError> {
                 self.probe(provider).map(|r| (r, Some(self.account)))
+            }
+
+            fn probe_observed(
+                &self, provider: Provider, source: &Source,
+            ) -> Result<((ProbeReading, Option<ProbeAccount>), Duration), ProbeError> {
+                self.probe_source(provider, source).map(|sample| (sample, self.age))
             }
         }
         let clock = Arc::new(MockClock::new(
@@ -3609,6 +3848,7 @@ mod tests {
             Box::new(SingleProbe {
                 reading: shared.clone(),
                 account,
+                age,
             }),
             Box::new(FakeFallback(None)),
         )
@@ -3822,6 +4062,323 @@ mod tests {
     }
 
     #[test]
+    fn a_week_only_codex_reading_admits_under_the_cap_and_holds_capped_over_it() {
+        let acct = ProbeAccount::new([6; 32], [7; 32]);
+        for (used, expected) in [(0.0, AdmissionVerdict::Reserved), (0.85, AdmissionVerdict::Capped)] {
+            let reading = ProbeReading {
+                windows: vec![ScopedUsageWindow {
+                    label: "Week".into(),
+                    used_fraction: used,
+                    ..Default::default()
+                }],
+                credit_budget_fraction: None,
+            };
+            let (b, _, _) = bound_broker(BrokerConfig::default(), reading, acct);
+            let receipt = b.dispatch_on_source_for_model(
+                Provider::Codex,
+                &Source::Default,
+                Some(acct),
+                None,
+                None,
+                0.02,
+            );
+            assert_eq!(receipt.verdict, expected, "used={used}");
+            assert_eq!(receipt.reading_detail, None);
+            // A receipt without a detail gains no null key.
+            assert!(
+                serde_json::to_value(&receipt)
+                    .unwrap()
+                    .get("reading_detail")
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn an_incomplete_reading_hold_carries_what_arrived() {
+        let acct = ProbeAccount::new([6; 32], [7; 32]);
+        let reading = ProbeReading::default();
+        let (b, clock, shared) = bound_broker(BrokerConfig::default(), reading, acct);
+        let detail = "plan ChatGPT Plus; windows received: Session".to_string();
+        *shared.lock().unwrap() = Err(ProbeError::Incomplete(Some(detail.clone())));
+        clock.advance(Duration::from_secs(900));
+        b.poll_due();
+        let receipt = b.dispatch_on_source_for_model(
+            Provider::Codex,
+            &Source::Default,
+            Some(acct),
+            None,
+            None,
+            0.02,
+        );
+        assert_eq!(receipt.verdict, AdmissionVerdict::ReadingIncomplete);
+        assert_eq!(receipt.reading_detail, Some(detail));
+    }
+
+    #[test]
+    fn fresh_fallback_estimates_keep_their_wake_and_status_semantics() {
+        let (b, clock, _, _) = rig(Some(0.80));
+        b.set_orchestration_active(true);
+        b.poll_due();
+        let payload = b.status_payload();
+        for p in Provider::ALL {
+            assert_eq!(payload["providers"][p.slug()]["estimated"], true);
+            assert!(payload["providers"][p.slug()].get("stale").is_none());
+        }
+        assert!(b.wake_header().is_some());
+        clock.advance(Duration::from_secs(541));
+        let payload = b.status_payload();
+        assert_eq!(payload["providers"]["claude"]["stale"], true);
+        // Display estimates never become authoritative dispatch headroom.
+        assert!(b.dispatch_exact_configured(Provider::ClaudeCode, 0.02).1.is_none());
+    }
+
+    #[test]
+    fn cached_observation_does_not_retire_newer_reservations() {
+        let acct = ProbeAccount::new([11; 32], [12; 32]);
+        let (b, clock, _) = bound_broker_aged(
+            BrokerConfig { poll_interval: Duration::from_secs(20), ..BrokerConfig::default() },
+            ProbeReading { windows: vec![window(0.09, None)], credit_budget_fraction: None },
+            acct, Duration::from_secs(50),
+        );
+        let reservation = b.reserve(Provider::ClaudeCode, 0.02);
+        clock.advance(Duration::from_secs(30));
+        b.poll_source_now(Provider::ClaudeCode, &Source::Default);
+        assert!(b.lock_state().reservations.contains_key(&reservation));
+    }
+
+    #[test]
+    fn throttle_binding_and_inflight_invalidation_are_source_local() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Script {
+            result: SharedReading,
+            account: ProbeAccount,
+            block: Arc<AtomicBool>,
+            entered: Arc<std::sync::Barrier>,
+            resume: Arc<std::sync::Barrier>,
+        }
+        impl UsageProbe for Script {
+            fn probe(&self, _: Provider) -> Result<ProbeReading, ProbeError> {
+                self.result.lock().unwrap().clone()
+            }
+            fn probe_source(&self, p: Provider, _: &Source)
+                -> Result<(ProbeReading, Option<ProbeAccount>), ProbeError>
+            {
+                let result = self.probe(p).map(|reading| (reading, Some(self.account)));
+                if self.block.swap(false, Ordering::SeqCst) {
+                    self.entered.wait();
+                    self.resume.wait();
+                }
+                result
+            }
+        }
+        let account = ProbeAccount::new([11; 32], [12; 32]);
+        let rotated = ProbeAccount::new([11; 32], [13; 32]);
+        let good = ProbeReading { windows: vec![window(0.09, None)], credit_budget_fraction: None };
+        let result = Arc::new(Mutex::new(Ok(good.clone())));
+        let block = Arc::new(AtomicBool::new(false));
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let resume = Arc::new(std::sync::Barrier::new(2));
+        let b = QuotaBroker::new(BrokerConfig::default(), Box::new(SystemClock),
+            Box::new(Script { result: result.clone(), account, block: block.clone(),
+                entered: entered.clone(), resume: resume.clone() }), Box::new(FakeFallback(None))).unwrap();
+        b.set_orchestration_active(true);
+        for source in [Source::Default, Source::Managed("fixture".into())] {
+            *result.lock().unwrap() = Ok(good.clone());
+            b.poll_source_now(Provider::ClaudeCode, &source);
+            *result.lock().unwrap() = Err(ProbeError::ClaudeUsageRateLimited([13; 32]));
+            b.poll_source_now(Provider::ClaudeCode, &source);
+            assert!(!b.has_bound_headroom(Provider::ClaudeCode, &source, 0.02));
+            assert!(b.lock_state().entry(Provider::ClaudeCode, &source).unwrap().reading.is_none());
+
+            *result.lock().unwrap() = Ok(good.clone());
+            b.poll_source_now(Provider::ClaudeCode, &source);
+            block.store(true, Ordering::SeqCst);
+            std::thread::scope(|scope| {
+                let source_ref = &source;
+                let broker = &b;
+                scope.spawn(move || broker.poll_source_now(Provider::ClaudeCode, source_ref));
+                entered.wait();
+                assert!(b.account_changed(Provider::ClaudeCode, &source, rotated));
+                resume.wait();
+            });
+            assert!(b.lock_state().entry(Provider::ClaudeCode, &source).unwrap().reading.is_none(),
+                "an old in-flight success must not restore invalidated windows");
+        }
+    }
+
+    #[test]
+    fn cached_success_keeps_original_age_and_login_change_invalidates_headroom() {
+        let acct = ProbeAccount::new([11; 32], [12; 32]);
+        let (b, clock, shared) = bound_broker_aged(
+            BrokerConfig::default(),
+            ProbeReading { windows: vec![window(0.79, None)], credit_budget_fraction: None },
+            acct, Duration::from_secs(50),
+        );
+        assert!(b.wake_header().is_some());
+        *shared.lock().unwrap() = Err(ProbeError::ClaudeUsageRateLimited([12; 32]));
+        clock.advance(Duration::from_secs(90));
+        b.poll_due();
+        let fresh = b.dispatch_on_account(Provider::ClaudeCode, Some(acct), 0.02);
+        assert_eq!(fresh.verdict, AdmissionVerdict::Reserved);
+        b.release(fresh.reservation.unwrap());
+        clock.advance(Duration::from_secs(131));
+        b.poll_due();
+        assert_eq!(b.dispatch_on_account(Provider::ClaudeCode, Some(acct), 0.02).verdict,
+            AdmissionVerdict::ReadingStale);
+        assert!(b.headroom().providers[Provider::ClaudeCode as usize].windows.is_empty());
+
+        assert!(b.wake_header().is_none());
+
+        // Successful refresh then a changed credential generation. A failed
+        // re-poll cannot bring the previous login's windows back.
+        *shared.lock().unwrap() = Ok(ProbeReading {
+            windows: vec![window(0.09, None)], credit_budget_fraction: None,
+        });
+        b.poll_source_now(Provider::ClaudeCode, &Source::Default);
+        assert!(b.has_bound_headroom(Provider::ClaudeCode, &Source::Default, 0.02));
+        let rotated = ProbeAccount::new(acct.pool, [13; 32]);
+        assert!(b.account_changed(Provider::ClaudeCode, &Source::Default, rotated));
+        *shared.lock().unwrap() = Err(ProbeError::ClaudeUsageRateLimited([12; 32]));
+        b.poll_source_now(Provider::ClaudeCode, &Source::Default);
+        assert!(b.headroom().providers[Provider::ClaudeCode as usize].windows.is_empty());
+        assert_ne!(b.dispatch_on_account(Provider::ClaudeCode, Some(rotated), 0.02).verdict,
+            AdmissionVerdict::Reserved);
+
+        // Text that happens to mention throttling gets no retention exception,
+        // including another provider's HTTP 429.
+        *shared.lock().unwrap() = Ok(ProbeReading {
+            windows: vec![window(0.02, None)], credit_budget_fraction: None,
+        });
+        b.poll_source_now(Provider::Codex, &Source::Default);
+        *shared.lock().unwrap() = Err(ProbeError::Unavailable("HTTP 429 rate limited".into()));
+        b.poll_source_now(Provider::Codex, &Source::Default);
+        assert_eq!(b.dispatch_on_account(Provider::Codex, Some(acct), 0.02).verdict,
+            AdmissionVerdict::ReadingMissing);
+    }
+
+    #[test]
+    fn rate_limit_preserves_recent_reading_until_stale_or_auth_error() {
+        let acct = ProbeAccount::new([11; 32], [12; 32]);
+        let reading = ProbeReading {
+            windows: vec![window(0.0, None), window(0.09, None)],
+            credit_budget_fraction: None,
+        };
+        let (b, clock, shared) = bound_broker(BrokerConfig::default(), reading, acct);
+
+        // A transient Unavailable (e.g. Claude 429 rate-limit) keeps the recent
+        // reading within max_age (270s) so healthy sessions are not held.
+        *shared.lock().unwrap() = Err(ProbeError::ClaudeUsageRateLimited([12; 32]));
+        clock.advance(Duration::from_secs(90));
+        b.poll_due();
+        assert_eq!(
+            b.probe_outcome(Provider::ClaudeCode).map(|(o, _)| o),
+            Some(ProbeOutcome::RateLimited)
+        );
+        let under_cap = b.dispatch_on_source_for_model(
+            Provider::ClaudeCode,
+            &Source::Default,
+            Some(acct),
+            None,
+            None,
+            0.02,
+        );
+        assert_eq!(under_cap.verdict, AdmissionVerdict::Reserved);
+
+        // Once reading_at ages past max_age (270s), even with another poll at 180s,
+        // the preserved reading expires and fails closed as ReadingStale.
+        clock.advance(Duration::from_secs(90));
+        b.poll_due();
+        clock.advance(Duration::from_secs(91));
+        let stale = b.dispatch_on_source_for_model(
+            Provider::ClaudeCode,
+            &Source::Default,
+            Some(acct),
+            None,
+            None,
+            0.02,
+        );
+        assert_eq!(stale.verdict, AdmissionVerdict::ReadingStale);
+
+        // Genuine over-cap readings remain capped across a transient Unavailable.
+        *shared.lock().unwrap() = Ok(ProbeReading {
+            windows: vec![window(0.86, None), window(0.09, None)],
+            credit_budget_fraction: None,
+        });
+        clock.advance(Duration::from_secs(90));
+        b.poll_due();
+        *shared.lock().unwrap() = Err(ProbeError::ClaudeUsageRateLimited([12; 32]));
+        clock.advance(Duration::from_secs(90));
+        b.poll_due();
+        let capped = b.dispatch_on_source_for_model(
+            Provider::ClaudeCode,
+            &Source::Default,
+            Some(acct),
+            None,
+            None,
+            0.02,
+        );
+        assert_eq!(capped.verdict, AdmissionVerdict::Capped);
+
+        // Auth/account failures clear the preserved reading immediately.
+        *shared.lock().unwrap() = Err(ProbeError::TokenExpired);
+        clock.advance(Duration::from_secs(90));
+        b.poll_due();
+        let expired = b.dispatch_on_source_for_model(
+            Provider::ClaudeCode,
+            &Source::Default,
+            Some(acct),
+            None,
+            None,
+            0.02,
+        );
+        assert_eq!(expired.verdict, AdmissionVerdict::TokenExpired);
+    }
+
+    #[test]
+    fn rate_limit_never_supplies_a_missing_or_reset_reading() {
+        let acct = ProbeAccount::new([11; 32], [12; 32]);
+        let (b, clock, shared) = bound_broker(
+            BrokerConfig::default(),
+            ProbeReading {
+                windows: vec![window(0.09, None)],
+                credit_budget_fraction: None,
+            },
+            acct,
+        );
+        let admit = || b.dispatch_on_account(Provider::ClaudeCode, Some(acct), 0.02);
+
+        // A cold source that has never supplied a reading must fail closed.
+        b.lock_state().providers.remove(&Provider::ClaudeCode);
+        *shared.lock().unwrap() = Err(ProbeError::ClaudeUsageRateLimited([12; 32]));
+        b.poll_source_now(Provider::ClaudeCode, &Source::Default);
+        assert_eq!(admit().verdict, AdmissionVerdict::ReadingMissing);
+
+        // A successful refresh recovers, but a reset expires that sample even
+        // when its age remains below max_age and the next poll is rate limited.
+        *shared.lock().unwrap() = Ok(ProbeReading {
+            windows: vec![window(
+                0.09,
+                Some(clock.now() + chrono::TimeDelta::seconds(30)),
+            )],
+            credit_budget_fraction: None,
+        });
+        b.poll_source_now(Provider::ClaudeCode, &Source::Default);
+        let fresh = admit();
+        assert_eq!(fresh.verdict, AdmissionVerdict::Reserved);
+        b.release(fresh.reservation.unwrap());
+        *shared.lock().unwrap() = Err(ProbeError::ClaudeUsageRateLimited([12; 32]));
+        clock.advance(Duration::from_secs(30));
+        b.poll_source_now(Provider::ClaudeCode, &Source::Default);
+        assert_eq!(admit().verdict, AdmissionVerdict::ReadingStale);
+
+        // Unknown outages do not get the rate-limit exception.
+        *shared.lock().unwrap() = Err(ProbeError::Unavailable("connection failed".into()));
+        b.poll_source_now(Provider::ClaudeCode, &Source::Default);
+        assert_eq!(admit().verdict, AdmissionVerdict::ReadingMissing);
+    }
+
+    #[test]
     fn exact_cap_boundaries_provider_override_pinned_freeze_and_stale_resets() {
         let acct = ProbeAccount::new([9; 32], [8; 32]);
         // Exact cap boundaries at default 0.85 cap: 0.83+0.02 fits, 0.84+0.02 capped, 0.85+0.0 capped.
@@ -3909,13 +4466,13 @@ mod tests {
                     models: Vec::new(),
                 },
                 agy_window("Opus Week", "Opus", 0.90, None, &[]),
-                agy_window("Sonnet Week", "Sonnet", 0.83, None, &[]),
+                agy_window("Sonnet Week", "Sonnet", 0.847, None, &[]),
             ],
             credit_budget_fraction: None,
         };
         let (b, clock, shared) = bound_broker(BrokerConfig::default(), reading, acct);
 
-        // Claude ModelFamily regression: Opus is capped, Sonnet fits at 0.83+0.02, Haiku fits via AccountWide.
+        // Claude ModelFamily regression: Opus is capped, Sonnet fits at 0.847+0.002, Haiku fits via AccountWide.
         assert_eq!(
             b.dispatch_on_source_for_model(
                 Provider::ClaudeCode, &Source::Default, Some(acct), None, Some("claude-opus-5-5"), 0.02
@@ -3934,7 +4491,8 @@ mod tests {
             ).verdict,
             AdmissionVerdict::Reserved
         );
-        // Second Sonnet is capped by the in-flight Sonnet reservation (0.83 + 0.02 + 0.02 > 0.85).
+        // Second Sonnet is capped by the in-flight Sonnet reservation, scaled to the
+        // weekly window (0.847 + 0.002 + 0.002 > 0.85).
         assert_eq!(
             b.dispatch_on_source_for_model(
                 Provider::ClaudeCode, &Source::Default, Some(acct), None, Some("claude-sonnet-5-5"), 0.02
