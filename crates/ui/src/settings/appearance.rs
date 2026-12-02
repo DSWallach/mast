@@ -53,6 +53,7 @@ pub enum AppearanceSettingsEvent {
     TeamTabVisibilityChanged(crate::settings::TeamTabVisibility),
     CompactSingleChatChanged(bool),
     PinnedAlwaysVisibleChanged(bool),
+    CombineRoleWithItemChanged(bool),
     ScheduledTasksInOverviewChanged(bool),
     LayoutChanged(crate::ui_style::UiLayout),
 }
@@ -2721,6 +2722,21 @@ impl Render for AppearancePage {
                 .id("compact-single-chat-toggle").cursor_pointer()
                 .on_click(cx.listener(move |_, _, _, cx| {
                     cx.emit(AppearanceSettingsEvent::CompactSingleChatChanged(!ui_settings.compact_single_chat));
+                    cx.notify();
+                }))).into_any_element());
+        settings_rows.push(widgets::card_row(&theme, false)
+            .child(widgets::row_tile(&theme, icons::LIST))
+            .child(div().flex_1().child(widgets::row_title(&theme, "Combine role chats with their item"))
+                .child(widgets::meta_line(&theme, vec![div().child("Combine a Manager or Coordinator chat with its work item's row.").into_any_element()])))
+            .child(widgets::toggle_switch(&theme, ui_settings.combine_role_with_item)
+                .id("combine-role-with-item-toggle")
+                .debug_selector({
+                    let on = ui_settings.combine_role_with_item;
+                    move || if on { "combine-role-with-item-toggle-on" } else { "combine-role-with-item-toggle-off" }.into()
+                })
+                .cursor_pointer()
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.emit(AppearanceSettingsEvent::CombineRoleWithItemChanged(!ui_settings.combine_role_with_item));
                     cx.notify();
                 }))).into_any_element());
         settings_rows.push(widgets::card_row(&theme, false)

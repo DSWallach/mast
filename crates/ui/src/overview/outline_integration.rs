@@ -638,6 +638,12 @@ impl Overview {
                     outline.reassociate_chat(space_id, chat_id, work_item_id.clone(), cx)
                 });
             }
+            DetailsEvent::SetRole { space_id, item_id, choice } => {
+                let (space_id, item_id, choice) = (space_id.clone(), item_id.clone(), *choice);
+                this.shell
+                    .update(cx, |shell, cx| shell.open_set_role(&space_id, &item_id, choice, cx))
+                    .ok();
+            }
             DetailsEvent::StartChat { space_id, item_id } => {
                 if let Err(notice) = this.start_chat_for_item(space_id.clone(), item_id.clone(), cx)
                 {
@@ -894,7 +900,7 @@ impl Overview {
             let row = (self.view_mode == OverviewMode::Outline)
                 .then(|| self.outline.read(cx).selected_row())
                 .flatten()?;
-            if let Some(manager) = row.manager() {
+            if let Some(manager) = row.role() {
                 return manager.chat_id.clone();
             }
             row.open_chat()

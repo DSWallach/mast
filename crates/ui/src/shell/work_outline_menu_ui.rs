@@ -511,6 +511,11 @@ impl Shell {
                     details.set_status(status, cx)
                 })
             }
+            MenuAction::SetRole(choice) => {
+                if let Some((space_id, item_id)) = target {
+                    self.open_set_role(&space_id, &item_id, choice, cx);
+                }
+            }
             MenuAction::AddInstruction => {
                 self.with_menu_details(target, window, cx, |details, window, cx| {
                     details.begin_instruction_draft(None, window, cx)

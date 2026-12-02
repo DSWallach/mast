@@ -96,6 +96,7 @@ mod files_panel;
 mod github_ui;
 mod hand_off_directives;
 mod hand_off_ui;
+mod set_role_ui;
 mod notice;
 mod instructions_ui;
 mod key_routing;
@@ -2664,6 +2665,16 @@ impl Shell {
                                 if let Some(overview) = &this.overview_page {
                                     overview.update(cx, |overview, cx| {
                                         overview.set_pinned_always_visible(value, cx)
+                                    });
+                                }
+                                this.schedule_save(cx);
+                                cx.notify();
+                            }
+                            AppearanceSettingsEvent::CombineRoleWithItemChanged(value) => {
+                                this.settings.combine_role_with_item = value;
+                                if let Some(overview) = &this.overview_page {
+                                    overview.update(cx, |overview, cx| {
+                                        overview.set_combine_role_with_item(value, cx)
                                     });
                                 }
                                 this.schedule_save(cx);

@@ -208,6 +208,12 @@ pub(crate) enum DetailsEvent {
         space_id: String,
         item_id: String,
     },
+    /// "Set Manager… / Set Coordinator…" on this item (the shell opens the dialog).
+    SetRole {
+        space_id: String,
+        item_id: String,
+        choice: super::set_role::RoleChoice,
+    },
     /// Start a Chat in this work item (Milestone 3).
     StartChat {
         space_id: String,

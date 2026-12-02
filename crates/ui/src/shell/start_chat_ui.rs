@@ -272,7 +272,7 @@ impl Shell {
         )
     }
 
-    fn open_start_chat_as(
+    pub(super) fn open_start_chat_as(
         &mut self,
         space_id: &str,
         item_id: &str,

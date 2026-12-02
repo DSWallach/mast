@@ -27,6 +27,7 @@ use super::chips::{self, TextTooltip};
 pub(crate) mod group;
 mod move_toast;
 mod quiet_tree;
+mod role_accent;
 pub(crate) use quiet_tree::{chat_summary_body, group_body};
 pub(crate) mod templates;
 mod tree_guides_view;
@@ -36,7 +37,7 @@ mod worker_rollup;
 use super::hints::{HintKey, WithHint};
 use super::instructions::{self, OutlineChange};
 use super::model::{
-    self, ChatRow, ItemRow, ManagerRow, NoticeTone, OutlineChat, OutlineModel, OutlineOptions, OutlineRow,
+    self, ChatRow, ItemRow, RoleRow, NoticeTone, OutlineChat, OutlineModel, OutlineOptions, OutlineRow,
     OutlineRowKind, OutlineSpace, row_key,
 };
 use super::nav::{self, NavCommand};
@@ -392,7 +393,7 @@ fn row_kind_name(kind: &OutlineRowKind) -> &'static str {
     match kind {
         OutlineRowKind::Space { .. } => "space",
         OutlineRowKind::Item(_) => "item",
-        OutlineRowKind::Manager(_) => "manager",
+        OutlineRowKind::Role(_) => "manager",
         OutlineRowKind::Chat(_) => "chat",
         OutlineRowKind::Unassociated { .. } => "unassociated",
         OutlineRowKind::Notice { .. } => "notice",
@@ -524,6 +525,8 @@ pub(crate) struct OutlineView {
     show_hidden_spaces: bool,
     /// Legacy compact presentation for the full Overview; sidebar rows stay separate.
     compact_single_chat: bool,
+    /// `combineRoleWithItem`: a live role chat folds into its item's row.
+    combine_role_with_item: bool,
     sidebar: bool,
     sidebar_metadata: quiet_tree::SidebarMetadata,
     _editor_events: Subscription,
@@ -608,6 +611,7 @@ impl OutlineView {
             move_toast_seq: 0,
             templates: Default::default(),
             compact_single_chat: crate::settings::current(cx).compact_single_chat,
+            combine_role_with_item: crate::settings::current(cx).combine_role_with_item,
             sidebar: false,
             sidebar_metadata: Default::default(),
             log_busy: false,
@@ -649,6 +653,14 @@ impl OutlineView {
         if self.sidebar != value {
             self.sidebar = value;
             self.sidebar_metadata = quiet_tree::SidebarMetadata::new(&self.inputs);
+            self.reflatten();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_combine_role_with_item(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.combine_role_with_item != on {
+            self.combine_role_with_item = on;
             self.reflatten();
             cx.notify();
         }
@@ -882,6 +894,7 @@ impl OutlineView {
             pinned_always_visible: self.pinned_always_visible,
             show_hidden_spaces: self.show_hidden_spaces,
             compact_single_chat: self.compact_single_chat && !self.sidebar,
+            combine_role_with_item: self.combine_role_with_item,
             ..self.inputs.options.clone()
         };
         model::flatten(
@@ -1164,10 +1177,11 @@ impl OutlineView {
         match &row.kind {
             // A compact row opens its Chat (the common action); Open Details
             // in its context menu reaches the item.
-            OutlineRowKind::Item(ItemRow {
-                compact_chat: Some(chat),
-                ..
-            }) => cx.emit(OutlineEvent::OpenChat(chat.chat.id.clone())),
+            OutlineRowKind::Item(item) if item.folded_chat().is_some() => {
+                if let Some(chat) = item.folded_chat() {
+                    cx.emit(OutlineEvent::OpenChat(chat.chat.id.clone()))
+                }
+            }
             OutlineRowKind::Item(item) => cx.emit(OutlineEvent::OpenDetails {
                 space_id: item.space_id.clone(),
                 item_id: item.item_id.clone(),
@@ -1180,11 +1194,11 @@ impl OutlineView {
             }
             // The role, not a chat id, is what the row addresses: follow its
             // current Chat, or start the Manager when it has none yet.
-            OutlineRowKind::Manager(ManagerRow {
+            OutlineRowKind::Role(RoleRow {
                 chat_id: Some(chat_id),
                 ..
             }) => cx.emit(OutlineEvent::OpenChat(chat_id.clone())),
-            OutlineRowKind::Manager(manager) => cx.emit(OutlineEvent::StartManager {
+            OutlineRowKind::Role(manager) => cx.emit(OutlineEvent::StartManager {
                 space_id: manager.space_id.clone(),
                 item_id: manager.item_id.clone(),
             }),
@@ -2954,12 +2968,17 @@ impl OutlineView {
             || row
                 .open_chat()
                 .is_some_and(|chat| self.panel_chat.as_deref() == Some(chat.chat.id.as_str()));
-        let manager = row.manager().is_some();
+        // The role a row shows: its own, or the one folded into its item.
+        let role_kind = row
+            .role()
+            .map(|role| role.kind)
+            .or_else(|| row.item().and_then(|item| item.combined_role.as_ref()).map(|role| role.kind));
+        let manager = role_kind.is_some();
         let pinned_chat = row
             .open_chat()
             .filter(|chat| !chat.dangling)
             .map(|chat| chat.chat.id.as_str())
-            .or_else(|| row.manager().and_then(|manager| manager.chat_id.as_deref()))
+            .or_else(|| row.role().and_then(|manager| manager.chat_id.as_deref()))
             .filter(|chat_id| self.pinned_chats.contains(*chat_id));
         let pinned = pinned_chat.is_some();
         let pin_mark = pinned_chat.map(|chat_id| {
@@ -3188,7 +3207,7 @@ impl OutlineView {
                 })
                 .child(SharedString::from(text.clone()))
                 .into_any_element(),
-            OutlineRowKind::Manager(manager) => self.manager_body(&key, manager, theme),
+            OutlineRowKind::Role(manager) => self.manager_body(&key, manager, theme),
             OutlineRowKind::Item(item) if self.sidebar && !renaming => {
                 self.quiet_item_body(&key, item, theme, cx)
             }
@@ -3241,9 +3260,20 @@ impl OutlineView {
                         };
                     let external =
                         self.external_chips(&key, item, row.depth, other_width, theme, cx);
-                    let compact_chat = item.compact_chat.as_ref().map(|chat| {
+                    let compact_chat = item.folded_chat().map(|chat| {
                         let drift = self.drift_chip(&key, chat, theme, cx);
-                        compact_chat_segment(&key, chat, drift, &self.state, theme, cx)
+                        let segment = compact_chat_segment(&key, chat, drift, &self.state, theme, cx);
+                        match &item.combined_role {
+                            Some(role) => div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(role_accent::role_chips(&key, role.kind, role.handing_off, theme))
+                                .child(segment)
+                                .into_any_element(),
+                            None => segment,
+                        }
                     });
                     // A compact row's status glyph opens the item's details
                     // (the rest of the row opens the Chat).
@@ -3251,7 +3281,7 @@ impl OutlineView {
                         cx.stop_propagation();
                         this.glyph_press = true;
                     });
-                    let open_details = item.compact_chat.as_ref().map(|_| {
+                    let open_details = item.folded_chat().map(|_| {
                         let space_id = item.space_id.clone();
                         let item_id = item.item_id.clone();
                         let open = cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
@@ -3373,10 +3403,10 @@ impl OutlineView {
         .when(highlighted, |el| {
             el.border_color(crate::components::outline_row_highlight(theme))
         })
-        // A Manager keeps its own fill; pinning one adds the pinned accent as
-        // its outline.
-        .when(manager && !(selected || in_group), |el| {
-            el.bg(theme.manager_wash())
+        // A role row shows its role by a strip on its leading edge, not a
+        // tinted row; pinning one adds the pinned accent as its outline.
+        .when_some(role_kind, |el, kind| {
+            el.child(role_accent::accent_strip(role_accent::role_accent(theme, kind)))
         })
         .when(pinned && !manager && !(selected || in_group), |el| {
             el.bg(theme.accent_wash)
@@ -3511,7 +3541,7 @@ impl OutlineView {
                         .open_chat()
                         .filter(|chat| !chat.dangling)
                         .map(|chat| chat.chat.id.clone())
-                        .or_else(|| open_row.manager().and_then(|m| m.chat_id.clone()));
+                        .or_else(|| open_row.role().and_then(|m| m.chat_id.clone()));
                     if this.sidebar
                         && event.click_count() < 2
                         && let Some(chat_id) = sidebar_chat
@@ -3881,7 +3911,7 @@ fn item_body(
         .when(
             item.chat_count > 0
                 && !compact_pr
-                && item.compact_chat.is_none()
+                && item.folded_chat().is_none()
                 && crate::components::outline_row_extras(theme),
             |el| {
                 el.child(
