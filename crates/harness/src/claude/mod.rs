@@ -792,15 +792,15 @@ fn claude_tools_arg(
         Some(capabilities) => context_profile::tools_for(capabilities),
         None => {
             let tool_set = tool_set?;
-            let mut capabilities = vec![
+            // Subagents are part of every autonomous role's default; a profile's
+            // explicit `capabilities` is how a Space takes them away.
+            let capabilities = [
                 Capability::Shell,
                 Capability::Edit,
                 Capability::Search,
                 Capability::Mcp(String::new()),
+                Capability::Subagents,
             ];
-            if matches!(tool_set.role, mast_proto::LaunchRole::Reviewer | mast_proto::LaunchRole::Coordinator) {
-                capabilities.push(Capability::Subagents);
-            }
             context_profile::tools_for(&capabilities)
         }
     };
@@ -1854,8 +1854,8 @@ mod tests {
         let baseline = args_for(false, None);
         assert_eq!(args_for(false, Some(&tools)), baseline);
         for (role, role_tools) in [
-            (LaunchRole::Worker, ""),
-            (LaunchRole::Verifier, ""),
+            (LaunchRole::Worker, ",Agent"),
+            (LaunchRole::Verifier, ",Agent"),
             (LaunchRole::Reviewer, ",Agent"),
             (LaunchRole::Coordinator, ",Agent"),
         ] {
@@ -1888,8 +1888,17 @@ mod tests {
             capabilities: Some(vec![Capability::Search, Capability::Subagents]),
             ..Default::default()
         };
-        // The profile wins: no Bash/Edit/ToolSearch from the worker default; its Subagents is honoured
-        // for a worker, and extras are appended.
+        let no_agent = ContextProfile { capabilities: Some(vec![Capability::Search]), ..Default::default() };
+        // No explicit profile: an autonomous worker keeps Agent. An explicit profile can drop it.
+        assert_eq!(
+            claude_tools_arg(None, Some(&set(mast_proto::LaunchRole::Worker, &[]))).unwrap(),
+            format!("{CORE},Agent")
+        );
+        assert_eq!(
+            claude_tools_arg(Some(&no_agent), Some(&set(mast_proto::LaunchRole::Worker, &[]))).unwrap(),
+            "Read,Grep,Glob"
+        );
+        // The profile wins: no Bash/Edit/ToolSearch from the worker default; extras are appended.
         assert_eq!(
             claude_tools_arg(Some(&profile), Some(&set(mast_proto::LaunchRole::Worker, &["WebSearch"]))).unwrap(),
             "Read,Grep,Glob,Agent,WebSearch"
