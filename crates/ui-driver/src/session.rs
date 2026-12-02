@@ -666,9 +666,9 @@ impl Session {
         let (name, slot) = (name.to_owned(), slot.to_owned());
         let task = self._runtime.spawn(async move {
             let _keep_lease = lease;
-            task_engine
+            let reply: serde_json::Value = task_engine
                 .rpc()
-                .call::<serde_json::Value>(
+                .call(
                     mast_proto::agent_tools::TOOL_CALL_METHOD,
                     serde_json::json!({
                         "token": token,
@@ -681,7 +681,8 @@ impl Session {
                     }),
                 )
                 .await
-                .map_err(|e| format!("await_background failed: {e}"))
+                .map_err(|e| format!("await_background failed: {e}"))?;
+            Ok::<_, String>(reply)
         });
         let deadline = Instant::now() + Duration::from_secs(10);
         while !task.is_finished() {
