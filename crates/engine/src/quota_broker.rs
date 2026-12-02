@@ -55,6 +55,15 @@ impl Provider {
         Self::ALL.into_iter().find(|provider| provider.slug() == slug)
     }
 
+    /// Name for people, as in notes and logs.
+    pub fn display(self) -> &'static str {
+        match self {
+            Provider::Antigravity => "Antigravity",
+            Provider::ClaudeCode => "Claude Code",
+            Provider::Codex => "Codex",
+        }
+    }
+
     /// The harness id that keys per-provider settings.
     pub fn harness_id(self) -> &'static str {
         match self {
@@ -965,6 +974,34 @@ fn evaluate_reading_for_model(
     limiting.map(|lim| (res_scope, lim))
 }
 
+/// The label of the usage source at `ordinal`, numbered as
+/// `evaluate_reading_for_model` numbers them.
+fn source_label(reading: &ProbeReading, ordinal: usize) -> Option<String> {
+    let mut next = 0usize;
+    for w in &reading.windows {
+        if next == ordinal {
+            return Some(w.label.clone());
+        }
+        next += 1;
+        if w.credit_budget_fraction.is_some() {
+            if next == ordinal {
+                return Some(format!("{} credit", w.label));
+            }
+            next += 1;
+        }
+    }
+    (next == ordinal && reading.credit_budget_fraction.is_some()).then(|| "Credit budget".to_owned())
+}
+
+/// Why a launch pinned to one provider was sent to another, in words fit for
+/// a note, a refusal or a log line.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RerouteWhy {
+    /// The pinned provider still fits under its hard cap with a fresh reading.
+    pub pinned_fits: bool,
+    pub detail: String,
+}
+
 fn reset_passed(reading: &ProbeReading, now: DateTime<Utc>) -> bool {
     reading
         .windows
@@ -980,6 +1017,11 @@ fn failure_verdict(outcome: Option<ProbeOutcome>) -> Option<AdmissionVerdict> {
         ProbeOutcome::AccountRemoved => Some(AdmissionVerdict::AccountRemoved),
         _ => None,
     }
+}
+
+/// Whole percent for words, e.g. `78%`.
+fn pct(fraction: f32) -> String {
+    format!("{:.0}%", fraction * 100.0)
 }
 
 /// Two decimals, widened to f64 first so `0.85` does not print as
@@ -1642,6 +1684,76 @@ impl QuotaBroker {
             == Some(account)
     }
 
+    /// [`Self::preview_launch`] plus, when the launch moves, why: read before
+    /// the decision changes the current provider.
+    pub(crate) fn preview_launch_explained(
+        &self,
+        pinned: Provider,
+        model: Option<&str>,
+        cost: f32,
+        eligible: &[Provider],
+    ) -> (Decision, Option<RerouteWhy>) {
+        let mut state = self.lock_state();
+        let now = self.clock.now();
+        let cfg = self.config();
+        let current_before = state.current;
+        let pinned_fraction = self.dispatchable_in_for_model(&state, pinned, &Source::Default, model, now);
+        let decision = self.decide_locked(&mut state, cfg.policy, pinned, model, cost, now, eligible);
+        let Decision::Dispatch(to) = decision else {
+            return (decision, None);
+        };
+        if to == pinned {
+            return (decision, None);
+        }
+        let pinned_fits = pinned_fraction.is_some_and(|f| fits(f, cost, cfg.hard_cap_for(pinned)));
+        let to_below_soft = state
+            .effective_in_for_model(to, &Source::Default, None)
+            .is_some_and(|f| f < cfg.soft_cap);
+        let why = match (current_before == Some(to), to_below_soft) {
+            (true, true) => format!("the current provider, under the {} soft cap", pct(cfg.soft_cap)),
+            (true, false) => "the current provider; no other provider is under the soft cap".to_owned(),
+            (false, _) => "the provider with the most headroom".to_owned(),
+        };
+        let pinned_state = if pinned_fits {
+            format!("{} fits under its {} hard cap", pinned.display(), pct(cfg.hard_cap_for(pinned)))
+        } else {
+            format!(
+                "{} cannot take it: over its {} hard cap or no fresh reading",
+                pinned.display(),
+                pct(cfg.hard_cap_for(pinned))
+            )
+        };
+        let detail = format!(
+            "Balanced failover preferred {} ({why}); {}; {}; {pinned_state}.",
+            to.display(),
+            Self::figures_locked(&state, to),
+            Self::figures_locked(&state, pinned),
+        );
+        (decision, Some(RerouteWhy { pinned_fits, detail }))
+    }
+
+    /// "Claude Code Session 12% / Week 74%": every window the last reading had.
+    fn figures_locked(state: &State, provider: Provider) -> String {
+        let windows = state
+            .providers
+            .get(&provider)
+            .and_then(|e| e.reading.as_ref())
+            .map(|r| {
+                r.windows
+                    .iter()
+                    .map(|w| format!("{} {}", w.label, pct(w.used_fraction)))
+                    .collect::<Vec<_>>()
+                    .join(" / ")
+            })
+            .filter(|joined| !joined.is_empty());
+        format!("{} {}", provider.display(), windows.unwrap_or_else(|| "no fresh reading".into()))
+    }
+
+    /// The provider balanced failover currently favours.
+    pub(crate) fn current_provider(&self) -> Option<Provider> {
+        self.lock_state().current
+    }
+
     pub(crate) fn preview_launch(
         &self,
         pinned: Provider,
@@ -2004,7 +2116,7 @@ impl QuotaBroker {
         QuotaHeadroom { providers }
     }
 
-    /// Read-only `quota_status` payload, kept under 550 bytes.
+    /// Read-only `quota_status` payload, kept under 700 bytes.
     /// The last probe's outcome code and when it ran.
     pub fn probe_outcome(&self, provider: Provider) -> Option<(ProbeOutcome, DateTime<Utc>)> {
         let state = self.lock_state();
@@ -2034,6 +2146,13 @@ impl QuotaBroker {
             if config.provider_hard_caps[p as usize].is_some() {
                 obj.insert("cap".into(), percent(cap));
             }
+            if let Some(entry) = entry
+                && let Some(reading) = entry.reading.as_ref()
+                && let Some((_, limiting)) = evaluate_reading_for_model(&state, p, &Source::Default, reading, None)
+                && let Some(label) = source_label(reading, limiting.ordinal)
+            {
+                obj.insert("win".into(), json!(label.chars().take(16).collect::<String>()));
+            }
             if used.is_some() && self.is_stale(&state, p, now) {
                 obj.insert("stale".into(), json!(true));
             }
@@ -2050,6 +2169,7 @@ impl QuotaBroker {
             "active": state.active,
             "hard": percent(default_cap),
             "soft": percent(config.soft_cap),
+            "current": state.current.map(Provider::slug),
             "providers": providers,
         })
     }
@@ -3327,11 +3447,11 @@ mod tests {
         b.reserve(Provider::ClaudeCode, 0.5);
         b.reserve(Provider::Antigravity, 0.6);
         let payload = serde_json::to_string(&b.status_payload()).unwrap();
-        assert!(payload.len() < 550, "{} bytes", payload.len());
+        assert!(payload.len() < 700, "{} bytes", payload.len());
     }
 
     #[test]
-    fn worst_case_payload_stays_under_550_bytes() {
+    fn worst_case_payload_stays_under_700_bytes() {
         // Every optional field at once, with two-decimal values everywhere.
         let (b, clock, readings) = rig_with(BrokerConfig {
             provider_hard_caps: [Some(0.87); 3],
@@ -3356,7 +3476,7 @@ mod tests {
         for key in ["cap", "stale", "signIn", "credit", "inflight"] {
             assert_eq!(payload.matches(&format!("\"{key}\":")).count(), 3, "{key}");
         }
-        assert!(payload.len() < 550, "{} bytes: {payload}", payload.len());
+        assert!(payload.len() < 700, "{} bytes: {payload}", payload.len());
 
         // The other worst case: estimates instead of credit budgets.
         {
@@ -3368,7 +3488,7 @@ mod tests {
         }
         let payload = serde_json::to_string(&b.status_payload()).unwrap();
         assert_eq!(payload.matches("\"estimated\":true").count(), 3);
-        assert!(payload.len() < 550, "{} bytes: {payload}", payload.len());
+        assert!(payload.len() < 700, "{} bytes: {payload}", payload.len());
     }
 
     #[test]
@@ -3957,9 +4077,9 @@ mod tests {
             AdmissionVerdict::ReadingStale
         );
 
-        // status_payload stays under 550 bytes even with multi-group Antigravity readings.
+        // status_payload stays under 700 bytes even with multi-group Antigravity readings.
         let payload = serde_json::to_string(&b.status_payload()).unwrap();
-        assert!(payload.len() < 550, "status_payload too large: {} bytes", payload.len());
+        assert!(payload.len() < 700, "status_payload too large: {} bytes", payload.len());
     }
 
     #[test]
