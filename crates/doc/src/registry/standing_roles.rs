@@ -407,6 +407,10 @@ impl RegistryDoc {
         {
             return Ok(existing.clone());
         }
+        if role == StandingRoleKind::Manager {
+            self.check_project_manager_adoption(scope_item_id)
+                .map_err(|error| error.to_wire_message())?;
+        }
         StandingRoleModel::validate_chain(fallback_chain)?;
         let space_id = chat
             .space_id

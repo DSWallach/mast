@@ -4,7 +4,7 @@
 //! "Tickets"). A child module of `details_panel`, so it uses the surface's
 //! private state directly.
 use gpui::{AnyElement, Context, div, prelude::*, px};
-use mast_proto::{FieldPatch, WorkItemChanges, WorkItemView, WorkOutlineSnapshot};
+use mast_proto::{FieldPatch, ProjectCoordination, WorkItemChanges, WorkItemView, WorkOutlineSnapshot};
 
 use super::WorkItemDetails;
 use crate::components::SummaryChip;
@@ -17,6 +17,25 @@ impl WorkItemDetails {
             "project",
             WorkItemChanges {
                 is_project: Some(is_project),
+                coordination: is_project.then_some(ProjectCoordination::Off),
+                ..Default::default()
+            },
+            cx,
+            |_| {},
+        );
+    }
+
+    fn set_coordination(
+        &mut self,
+        coordination: ProjectCoordination,
+        make_project: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_item(
+            "project-coordination",
+            WorkItemChanges {
+                is_project: make_project.then_some(true),
+                coordination: Some(coordination),
                 ..Default::default()
             },
             cx,
@@ -106,6 +125,31 @@ impl WorkItemDetails {
             for element in this.render_save_template(item, theme, cx) {
                 section = section.child(element);
             }
+            let coordination = item.effective_coordination(snapshot);
+            let mut choices = div().flex().flex_wrap().gap(px(4.0));
+            for (id, label, mode, selected) in [
+                ("project-coordination-off", "Off", ProjectCoordination::Off,
+                    coordination == ProjectCoordination::Off),
+                ("project-coordination-manager", "Manager", ProjectCoordination::Manager { delegate: true },
+                    matches!(coordination, ProjectCoordination::Manager { .. })),
+            ] {
+                choices = choices.child(
+                    crate::work_outline::hints::details_button(id, label, theme)
+                    .when(selected, |button| button.border_color(theme.accent))
+                    .debug_selector(move || id.into())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !is_project || !selected {
+                            this.set_coordination(mode, !is_project, cx);
+                        }
+                    })),
+                );
+            }
+            if coordination == ProjectCoordination::Coordinator {
+                choices = choices.child(crate::components::outline_secondary_text("Coordinator".into(), theme));
+            }
+            section = section
+                .child(crate::components::outline_secondary_text("Coordination".into(), theme))
+                .child(choices);
             if !is_project {
                 return section
                     .child(crate::components::outline_secondary_text(

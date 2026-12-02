@@ -751,7 +751,9 @@ fn item_node<'s>(
     });
     // The placeholder is chrome, not content: it never keeps a hidden
     // project in view, and it stays out of filtered and searched views.
-    let manager_placeholder = item.is_project
+    let show_manager_without_node = (manager_chat_id.is_some()
+        || matches!(item.effective_coordination(snapshot), mast_proto::ProjectCoordination::Manager { .. }))
+        && item.is_project
         && !archived
         && !options.attention_only
         && options.query.is_empty()
@@ -766,7 +768,7 @@ fn item_node<'s>(
         }
         return None;
     }
-    let has_manager_row = manager_chat_node.is_some() || manager_placeholder;
+    let has_manager_row = manager_chat_node.is_some() || show_manager_without_node;
     let compact_chat = (options.compact_single_chat && !has_manager_row)
         .then(|| compactable_chat(&children, &chat_nodes))
         .flatten();
@@ -783,7 +785,7 @@ fn item_node<'s>(
         &item.id,
         manager_chat_id.as_deref(),
         manager_chat_node,
-        manager_placeholder,
+        show_manager_without_node,
     );
     let mut ordered: Vec<Node> = manager.into_iter().collect();
     ordered.extend(pinned);
@@ -1383,12 +1385,11 @@ pub(crate) mod tests {
     /// and the child item `API_AUTH`) and an optional Manager role.
     fn project_snapshot(role: Option<mast_proto::StandingRole>) -> WorkOutlineSnapshot {
         let mut snapshot = fixture_snapshot("s1");
-        snapshot
-            .items
-            .iter_mut()
-            .find(|i| i.id == API)
-            .unwrap()
-            .is_project = true;
+        let item = snapshot.items.iter_mut().find(|item| item.id == API).unwrap();
+        item.is_project = true;
+        if role.is_none() {
+            item.coordination = Some(mast_proto::ProjectCoordination::Manager { delegate: true });
+        }
         snapshot.standing_roles.extend(role);
         snapshot
     }
@@ -1409,6 +1410,30 @@ pub(crate) mod tests {
             model.rows.iter().filter(|row| row.manager().is_some()).count(),
             1
         );
+    }
+
+    #[test]
+    fn vacant_manager_requires_manager_mode_and_hidden_holder_stays_occupied() {
+        use mast_proto::ProjectCoordination;
+        for mode in [None, Some(ProjectCoordination::Off), Some(ProjectCoordination::Coordinator)] {
+            let mut snapshot = project_snapshot(None);
+            snapshot.items.iter_mut().find(|item| item.id == API).unwrap().coordination = mode;
+            let spaces = [ready("s1", "Repo", snapshot)];
+            let model = flatten(&spaces, &[], &HashSet::new(), &opts());
+            assert!(model.row(&row_key::manager("s1", API)).is_none());
+        }
+        let empty = project_snapshot(Some(manager_role(API, None, &[])));
+        assert_eq!(empty.item(API).unwrap().effective_coordination(&empty), ProjectCoordination::Off);
+        let stale = project_snapshot(Some(manager_role(API, None, &[CHAT_API])));
+        assert_eq!(stale.item(API).unwrap().effective_coordination(&stale), ProjectCoordination::Manager { delegate: false });
+        let mut explicit = stale.clone();
+        explicit.items.iter_mut().find(|item| item.id == API).unwrap().coordination = Some(ProjectCoordination::Off);
+        assert_eq!(explicit.item(API).unwrap().effective_coordination(&explicit), ProjectCoordination::Off);
+        let role = manager_role(API, Some(CHAT_API), &[CHAT_API]);
+        let spaces = [ready("s1", "Repo", project_snapshot(Some(role)))];
+        let model = flatten(&spaces, &[], &HashSet::new(), &opts());
+        let manager = model.row(&row_key::manager("s1", API)).unwrap().manager().unwrap();
+        assert_eq!(manager.chat_id.as_deref(), Some(CHAT_API));
     }
 
     #[test]

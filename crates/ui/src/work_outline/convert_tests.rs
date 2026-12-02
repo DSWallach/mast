@@ -14,6 +14,7 @@ fn cnode(title: &str, children: Vec<mast_proto::TemplateNode>) -> mast_proto::Te
         title: title.into(),
         description: None,
         is_project: false,
+        coordination: None,
         is_worker_destination: false,
         instructions: Vec::new(),
         children,

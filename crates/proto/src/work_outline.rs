@@ -476,6 +476,9 @@ pub struct WorkItemView {
     /// nearest project at or above a Chat's item is its agent "project scope".
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_project: bool,
+    /// Explicit project coordination. An absent value uses Manager history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordination: Option<ProjectCoordination>,
     /// Project templates: the container where workers created by Chats on this
     /// project go (`workItems.workerDestinationId`), e.g. its "Tickets" child.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -533,7 +536,35 @@ pub struct WorkItemView {
     pub directive_auto_accept: bool,
 }
 
+/// The standing role a project is configured to use.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum ProjectCoordination {
+    #[default]
+    Off,
+    Manager { delegate: bool },
+    Coordinator,
+}
+
+impl ProjectCoordination {
+    pub fn infer(manager: Option<&crate::StandingRole>) -> Self {
+        if manager.is_some_and(|role| !role.chain.is_empty()) {
+            Self::Manager { delegate: false }
+        } else {
+            Self::Off
+        }
+    }
+}
+
 impl WorkItemView {
+    pub fn effective_coordination(&self, snapshot: &WorkOutlineSnapshot) -> ProjectCoordination {
+        if !self.is_project {
+            return ProjectCoordination::Off;
+        }
+        self.coordination.unwrap_or_else(|| {
+            ProjectCoordination::infer(snapshot.standing_role(crate::StandingRoleKind::Manager, &self.id))
+        })
+    }
     /// Whether Linear sync may still update `field`
     /// ([`crate::linear::SYNC_FIELD_TITLE`] / `SYNC_FIELD_DESCRIPTION`).
     pub fn follows_external_sync(&self, field: &str) -> bool {
@@ -1851,6 +1882,9 @@ pub struct WorkItemChanges {
     /// Mark or unmark the item as a project (users only; absent = unchanged).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_project: Option<bool>,
+    /// Set project coordination. An absent patch preserves the stored mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordination: Option<ProjectCoordination>,
     /// Set or clear the project's worker destination (a live item inside the
     /// project's own subtree; users only; absent = unchanged).
     #[serde(default, skip_serializing_if = "FieldPatch::is_unchanged")]
@@ -1872,6 +1906,15 @@ pub struct UpdateWorkItemParams {
     pub work_item_id: String,
     #[serde(default)]
     pub changes: WorkItemChanges,
+    pub operation_id: String,
+}
+
+/// Set a project's coordination through the shared work item update path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetProjectCoordinationParams {
+    pub work_item_id: String,
+    pub coordination: ProjectCoordination,
     pub operation_id: String,
 }
 
@@ -2445,6 +2488,7 @@ pub struct SetLinearAssignedDestinationParams {
 pub enum WorkOutlineMutation {
     CreateWorkItem(CreateWorkItemParams),
     UpdateWorkItem(UpdateWorkItemParams),
+    SetProjectCoordination(SetProjectCoordinationParams),
     MoveWorkItem(MoveWorkItemParams),
     SetQueuePosition(SetQueuePositionParams),
     SetQueuePaused(SetQueuePausedParams),
@@ -2524,6 +2568,7 @@ impl WorkOutlineMutation {
         match self {
             Self::CreateWorkItem(p) => &p.operation_id,
             Self::UpdateWorkItem(p) => &p.operation_id,
+            Self::SetProjectCoordination(p) => &p.operation_id,
             Self::MoveWorkItem(p) => &p.operation_id,
             Self::SetQueuePosition(p) => &p.operation_id,
             Self::SetQueuePaused(p) => &p.operation_id,
@@ -2591,6 +2636,7 @@ impl WorkOutlineMutation {
         match self {
             Self::CreateWorkItem(_) => "createWorkItem",
             Self::UpdateWorkItem(_) => "updateWorkItem",
+            Self::SetProjectCoordination(_) => "setProjectCoordination",
             Self::MoveWorkItem(_) => "moveWorkItem",
             Self::SetQueuePosition(_) => "setQueuePosition",
             Self::SetQueuePaused(_) => "setQueuePaused",
@@ -3305,6 +3351,7 @@ mod tests {
             worker_destination: FieldPatch::Unchanged,
             task_spec: FieldPatch::Unchanged,
             template: FieldPatch::Unchanged,
+            coordination: None,
         };
         round_trip(
             &all,
@@ -3379,6 +3426,7 @@ mod tests {
                 external_sync_modified_fields: Vec::new(),
                 external_sync_state: None,
                 is_project: false,
+                coordination: None,
                 worker_destination_id: None,
                 model_defaults: Default::default(),
                 queue_order_key: None,
@@ -3837,6 +3885,7 @@ mod tests {
                     worker_destination: FieldPatch::Unchanged,
                     task_spec: FieldPatch::Unchanged,
                     template: FieldPatch::Unchanged,
+                    coordination: None,
                 },
                 operation_id: "op".into(),
             }),

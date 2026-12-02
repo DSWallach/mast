@@ -48,6 +48,7 @@ pub(crate) struct EditorNode {
     /// Kept as is (the editor has no field for it).
     pub description: Option<String>,
     pub is_project: bool,
+    pub coordination: Option<mast_proto::ProjectCoordination>,
     pub is_worker_destination: bool,
     pub instructions: Vec<EditorInstruction>,
     pub children: Vec<EditorNode>,
@@ -74,6 +75,7 @@ impl TemplateEditor {
                 title: String::new(),
                 description: None,
                 is_project: false,
+                coordination: None,
                 is_worker_destination: false,
                 instructions: Vec::new(),
                 children: Vec::new(),
@@ -99,6 +101,7 @@ impl TemplateEditor {
             title: node.title.clone(),
             description: node.description.clone(),
             is_project: node.is_project,
+            coordination: node.coordination,
             is_worker_destination: node.is_worker_destination,
             instructions: node
                 .instructions
@@ -123,6 +126,7 @@ impl TemplateEditor {
                 title: node.title.trim().to_owned(),
                 description: node.description.clone(),
                 is_project: node.is_project,
+            coordination: node.coordination,
                 is_worker_destination: node.is_worker_destination,
                 instructions: node
                     .instructions
@@ -177,6 +181,7 @@ impl TemplateEditor {
             title: String::new(),
             description: None,
             is_project: false,
+                coordination: None,
             is_worker_destination: false,
             instructions: Vec::new(),
             children: Vec::new(),
@@ -217,6 +222,9 @@ impl TemplateEditor {
     pub(crate) fn set_project(&mut self, key: u64, on: bool) {
         if let Some(node) = self.node_mut(key) {
             node.is_project = on;
+            if !on {
+                node.coordination = None;
+            }
         }
     }
 

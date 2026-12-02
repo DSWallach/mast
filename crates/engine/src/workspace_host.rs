@@ -1114,6 +1114,20 @@ impl WorkspaceHost {
         self.mutate(|doc| doc.adopt_standing_role(role, scope_item_id, chat_id, fallback_chain))
     }
 
+    pub(crate) fn adopt_project_manager(
+        &self,
+        item_id: &str,
+        chat_id: &str,
+    ) -> Result<mast_proto::StandingRole, String> {
+        self.mutate(|doc| {
+            if !doc.chat(chat_id).ok().flatten().is_some_and(|chat| chat.device_id == self.device_id()) {
+                return Err("a role can only be adopted on the chat's own host".into());
+            }
+            doc.check_project_manager_start(item_id).map_err(|error| error.to_wire_message())?;
+            doc.adopt_standing_role(mast_proto::StandingRoleKind::Manager, item_id, chat_id, &[])
+        })
+    }
+
     /// Adopt the role's provisional first-start chat and clear its marker in
     /// one registry batch (see `RegistryDoc::activate_standing_role_chat`).
     pub fn activate_standing_role_chat(
@@ -2403,6 +2417,19 @@ impl WorkspaceHost {
         self.read(|doc| doc.work_item_space(work_item_id))
     }
 
+    pub(crate) fn work_item_has_explicit_coordination(&self, id: &str) -> bool {
+        self.registry_row(mast_doc::work_outline::KIND_WORK_ITEMS, id)
+            .is_some_and(|row| row.fields.get("coordination").is_some_and(|mode| !mode.is_null()))
+    }
+
+    pub(crate) fn validate_project_coordination(&self, item_id: &str, mode: mast_proto::ProjectCoordination) -> Result<(), mast_proto::WorkOutlineError> {
+        self.read(|doc| doc.validate_project_coordination(item_id, mode))
+    }
+
+    pub(crate) fn coordination_approval(&self, id: &str) -> Option<mast_proto::UserActionRequestView> {
+        self.read(|doc| doc.user_action_request(id))
+    }
+
     /// A live instruction revision with its integrity verified.
     pub fn instruction_revision(
         &self,
@@ -3129,6 +3156,13 @@ impl WorkspaceHost {
             _ => (None, None),
         };
         self.mutate(|doc| {
+            if let Some(scope) = provisional.as_deref().and_then(|tag| {
+                let prefix = mast_proto::standing_role_provisional_tag(mast_proto::StandingRoleKind::Manager, "");
+                tag.strip_prefix(&prefix).and_then(|rest| rest.split('|').next())
+            }) {
+                doc.check_project_manager_start(scope)
+                    .map_err(|error| mast_doc::DocError::Schema(error.to_wire_message()))?;
+            }
             doc.upsert_chat(&Chat {
                 id: chat_id.to_string(),
                 device_id: host_device.clone(),

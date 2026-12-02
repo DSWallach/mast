@@ -1785,6 +1785,14 @@ No active workers.");
                     "Only a project can have a Manager",
                 ));
             }
+            if kind == mast_proto::StandingRoleKind::Manager
+                && matches!(
+                    item.coordination,
+                    Some(mast_proto::ProjectCoordination::Off | mast_proto::ProjectCoordination::Coordinator)
+                )
+            {
+                return Err(error(WorkOutlineErrorCode::Invalid, "The project is not configured for a Manager"));
+            }
             match self.workspace.standing_role_chat(kind, &p.work_item_id) {
                 // This operation's own, already adopted chat: a retry.
                 Some(current) if current == chat_id => {}

@@ -1213,6 +1213,7 @@ fn attributed_note(context: &CallContext, note: Option<String>) -> Option<String
 }
 
 mod admin_tool;
+mod project_coordination;
 mod workflow_pack_tool;
 
 fn non_empty(value: Option<String>) -> Option<String> {

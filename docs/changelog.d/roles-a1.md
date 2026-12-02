@@ -1,0 +1,1 @@
+Projects default to Off in the new Coordination setting. Choose Manager in Work Item Details to reveal its launch row. Existing Manager history is recognized, and project blueprints preserve the setting.

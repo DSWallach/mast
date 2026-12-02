@@ -49,6 +49,8 @@ pub struct RuleNode {
     /// The item is a project (`isProject`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_project: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordination: Option<crate::ProjectCoordination>,
     /// The item is the worker destination of its nearest project.
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_worker_destination: bool,

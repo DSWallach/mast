@@ -57,6 +57,7 @@ fn item(id: &str, parent: Option<&str>) -> WorkItemView {
         external_sync_modified_fields: Vec::new(),
         external_sync_state: None,
         is_project: false,
+        coordination: None,
         worker_destination_id: None,
         model_defaults: Default::default(),
         queue_order_key: None,
