@@ -3555,6 +3555,16 @@ async fn a_tier1_budget_refuses_an_oversized_packet_with_an_outline() {
                     "taskClass": { "role": "implementer" } } } }),
     )
     .await;
+    let reply = tool(&rig, &token, "artifact_get_plan", json!({})).await.unwrap();
+    assert_eq!(reply["tier"], "tier1");
+    let packet = reply["packet"].as_str().unwrap();
+    assert!(packet.contains("Run git diff --stat before git diff."));
+    assert!(packet.contains("Ask your parent for a fresh chat before taking on a different item."));
+    let tokens = reply["packetTokens"].as_u64().unwrap();
+    assert_eq!(tokens, packet.len().div_ceil(4) as u64);
+    eprintln!("Representative Tier-1 packet: {} bytes, {tokens} estimated tokens", packet.len());
+    assert!(packet.contains("If a subagent tool is available, use an Explore subagent on Haiku"));
+
     let big = format!("{}\n## Task W3-T4 · packets\n{}\n", WORKER_PLAN.split("## Task W3-T4").next().unwrap(), "x ".repeat(8_000));
     let path = rig.worktree.join("worker-plan.md");
     std::fs::write(&path, big).unwrap();
@@ -3574,9 +3584,9 @@ async fn a_tier1_budget_refuses_an_oversized_packet_with_an_outline() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn non_workers_still_get_the_whole_plan() {
+async fn parentless_and_interactive_chats_get_the_plan_byte_for_byte() {
     // The parentless chat has no catalog role, so it reads the whole plan.
-    let (rig, _token) = worker_rig().await;
+    let (rig, token) = worker_rig().await;
     let plan = rig.worktree.join("plain.md");
     std::fs::write(&plan, WORKER_PLAN).unwrap();
     publish(
@@ -3587,6 +3597,20 @@ async fn non_workers_still_get_the_whole_plan() {
     )
     .await;
     let whole = tool(&rig, &rig.token, "artifact_get_plan", json!({})).await.unwrap();
+    assert_eq!(whole["content"].as_str().unwrap(), WORKER_PLAN);
+    assert!(whole.get("packet").is_none() && whole.get("scope").is_none());
+
+    // A parented chat with a Tier-1 budget is interactive without a required report.
+    outline(
+        &rig.client,
+        json!({ "op": "updateWorkItem", "operationId": "op-interactive-budget",
+                "workItemId": derive_id("op-worker-item", roles::ITEM),
+                "changes": { "taskSpec": { "goal": "packets", "requiredReport": false,
+                    "contextBudget": { "launchTokens": 3000 },
+                    "taskClass": { "role": "implementer" } } } }),
+    )
+    .await;
+    let whole = tool(&rig, &token, "artifact_get_plan", json!({})).await.unwrap();
     assert_eq!(whole["content"].as_str().unwrap(), WORKER_PLAN);
     assert!(whole.get("packet").is_none() && whole.get("scope").is_none());
 }
