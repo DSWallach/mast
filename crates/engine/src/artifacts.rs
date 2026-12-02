@@ -748,6 +748,8 @@ struct Inner {
     manager_commit_hook: Mutex<Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>>,
     /// Told of every review a chat publishes, after the artifact is stored.
     review_published_hook: Mutex<Option<ReviewPublishedHook>>,
+    /// Told of every new artifact revision (`artifact id`, `revision hash`), after it is stored.
+    revision_published_hook: Mutex<Option<RevisionPublishedHook>>,
     /// The watcher's file list (`(artifact id, stored path)` of this device's live
     /// artifacts) with the artifact-rows generation it was built at. The watcher polls
     /// every [`WATCH_INTERVAL`]; decoding every row (revision lists included) each time
@@ -764,6 +766,9 @@ struct Inner {
 
 /// Called with the publishing chat and the stored review sidecar.
 pub type ReviewPublishedHook = Arc<dyn Fn(&str, &mast_proto::ReviewSidecar) + Send + Sync>;
+
+/// Called with the artifact id and the hash of the revision just stored.
+pub type RevisionPublishedHook = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
 /// The engine's planning artifact service (one per engine; cheap to clone).
 #[derive(Clone)]
@@ -822,6 +827,7 @@ impl ArtifactsService {
                 manager_publish_hook: Mutex::new(None),
                 manager_commit_hook: Mutex::new(None),
                 review_published_hook: Mutex::new(None),
+                revision_published_hook: Mutex::new(None),
                 watch_index: Mutex::new(None),
                 watch_index_builds: std::sync::atomic::AtomicU64::new(0),
                 render: Arc::new(RenderBroker::default()),
@@ -841,6 +847,11 @@ impl ArtifactsService {
     #[doc(hidden)]
     pub fn set_manager_commit_hook(&self, hook: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>) {
         *lock(&self.inner.manager_commit_hook) = hook;
+    }
+
+    /// Install the observer of new artifact revisions (the living-docs debt clear).
+    pub fn set_revision_published_hook(&self, hook: Option<RevisionPublishedHook>) {
+        *lock(&self.inner.revision_published_hook) = hook;
     }
 
     /// Install the observer of published reviews (the merge queue's verdict feed).
@@ -1400,9 +1411,15 @@ impl ArtifactsService {
             (
                 meta.as_ref().and_then(|m| m.modified().ok()),
                 meta.map_or(0, |m| m.len()),
-                hash,
+                hash.clone(),
             ),
         );
+        if changed {
+            let hook = lock(&self.inner.revision_published_hook).clone();
+            if let Some(hook) = hook {
+                hook(&id, &hash);
+            }
+        }
         Ok((
             ArtifactPublishReply {
                 url: view.url(),

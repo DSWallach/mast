@@ -187,6 +187,31 @@ impl LivingDocStore {
         })
     }
 
+    /// [`Self::on_artifact_published`] for every project that tracks
+    /// `artifact:<artifact_id>`: a publication does not know its project.
+    /// Returns the changes made; the first failed write stops the rest.
+    pub fn on_artifact_revision(
+        &self,
+        artifact_id: &str,
+        hash: &str,
+    ) -> Result<Vec<DocStatusChange>, String> {
+        let doc_id = format!("{ARTIFACT_PREFIX}{artifact_id}");
+        let projects: Vec<String> = {
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state
+                .projects
+                .iter()
+                .filter(|(_, ledger)| ledger.rows.iter().any(|row| row.doc_id == doc_id))
+                .map(|(project, _)| project.clone())
+                .collect()
+        };
+        let mut changes = Vec::new();
+        for project in projects {
+            changes.extend(self.on_artifact_published(&project, &doc_id, hash)?);
+        }
+        Ok(changes)
+    }
+
     /// Record that `commit` (the SHA that lands, not the one a worker tested)
     /// needs no update to the tracked document `doc_id`. Returns whether the
     /// receipt can still apply: `false` means that commit already landed, and
@@ -650,6 +675,34 @@ mod tests {
             Ok(None)
         );
         assert!(store.on_artifact_published("p", "repo:a.md", "h").is_err());
+    }
+
+    #[test]
+    fn a_published_revision_clears_the_debt_in_every_project_tracking_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LivingDocStore::open(dir.path()).unwrap();
+        for project in ["p", "q"] {
+            store
+                .update(project, |ledger| {
+                    ledger.rows.push(LivingDocRow {
+                        current_hash: "r1".into(),
+                        drift_status: DocDriftStatus::OwedUpdate,
+                        owed_since_commit: Some("c1".into()),
+                        ..doc("artifact:plan")
+                    });
+                })
+                .unwrap();
+        }
+        store.update("other", |ledger| ledger.rows.push(doc("artifact:other"))).unwrap();
+        assert!(store.on_artifact_revision("plan", "r1").unwrap().is_empty());
+        assert_eq!(store.on_artifact_revision("plan", "r2").unwrap().len(), 2);
+        for project in ["p", "q"] {
+            let row = store.ledger(project).rows.remove(0);
+            assert_eq!(row.drift_status, DocDriftStatus::Fresh);
+            assert_eq!(row.owed_since_commit, None);
+        }
+        assert_eq!(store.ledger("other").rows[0].drift_status, DocDriftStatus::default());
+        assert!(store.on_artifact_revision("untracked", "h").unwrap().is_empty());
     }
 
     #[test]

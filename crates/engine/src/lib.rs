@@ -1023,6 +1023,14 @@ impl EngineCore {
                 }
             });
         }
+        // Publishing the artifact a doc debt points at is the update that clears it.
+        if let Some(ledger) = sessions.agent_tokens().pending_handoffs.living_docs() {
+            artifacts.set_revision_published_hook(Some(Arc::new(move |artifact, hash| {
+                if let Err(error) = ledger.on_artifact_revision(artifact, hash) {
+                    tracing::warn!(%error, artifact, "doc debt was not cleared for a published artifact");
+                }
+            })));
+        }
         let merge_queue = match (&build_queue, sessions.agent_tokens().pending_handoffs.living_docs()) {
             (Ok(jobs), Some(ledger)) => spec_orchestrator::open_merge_queue(data_dir, jobs.clone(), ledger)
                 .inspect_err(|error| tracing::warn!(%error, "merge queue is unavailable"))

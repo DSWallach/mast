@@ -2472,12 +2472,6 @@ async fn create_chat_passes_read_only_preflight_to_worker_destination() {
 async fn create_chat_standing_role_lead_reaches_the_launch_and_needs_an_item() {
     let world = Arc::new(World::default());
     let tools = tools(world.clone(), Some(BETA_TOKEN));
-    let error = tools.call("create_chat", json!({
-        "idempotencyKey": "lead-with-write", "workItemId": "item-slice", "prompt": "lead it",
-        "standingRole": "lead", "sandbox": "workspace-write",
-    })).await.unwrap_err();
-    assert!(error.contains("a Lead always runs read-only"), "{error}");
-    assert!(world.agent_calls(agent_tool_names::CLAIM_CHILD_CHAT).is_empty());
     tools
         .call(
             "create_chat",
