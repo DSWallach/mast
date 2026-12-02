@@ -827,7 +827,7 @@ impl WorkItemDetails {
                     })
                     .is_ok();
                 if discarded {
-                    then(cx);
+                    cx.defer(then);
                 }
             }),
         };

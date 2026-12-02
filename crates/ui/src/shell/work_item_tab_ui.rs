@@ -318,13 +318,14 @@ impl Shell {
             return;
         }
         let shell = cx.weak_entity();
-        current.update(cx, |details, cx| {
-            details.confirm_discard(cx, move |cx| {
-                shell
-                    .update(cx, |this, cx| {
+        // The details panel opens the confirmation through the shell.
+        cx.defer(move |cx| {
+            current.update(cx, |details, cx| {
+                details.confirm_discard(cx, move |cx| {
+                    let _ = shell.update(cx, |this, cx| {
                         this.replace_work_item_tab(tab_id, space_id, item_id, open_proposals, cx);
-                    })
-                    .ok();
+                    });
+                });
             });
         });
     }
@@ -336,11 +337,11 @@ impl Shell {
         {
             self.set_right_active(RightSurface::WorkItem(id), cx);
             let shell = cx.weak_entity();
-            details.update(cx, |details, cx| {
-                details.confirm_discard(cx, move |cx| {
-                    shell
-                        .update(cx, |this, cx| this.complete_work_item_close(id, cx))
-                        .ok();
+            cx.defer(move |cx| {
+                details.update(cx, |details, cx| {
+                    details.confirm_discard(cx, move |cx| {
+                        let _ = shell.update(cx, |this, cx| this.complete_work_item_close(id, cx));
+                    });
                 });
             });
             return;
