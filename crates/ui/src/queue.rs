@@ -556,6 +556,10 @@ impl Composer {
 
         let row = div()
             .id(SharedString::from(format!("{key}-row")))
+            .debug_selector({
+                let selector = format!("{key}-row");
+                move || selector
+            })
             .h(px(ROW_HEIGHT))
             .flex_none()
             .px(px(ROW_PAD_X))
@@ -979,6 +983,10 @@ impl Composer {
         let accent = theme.accent;
         div()
             .id(SharedString::from(format!("{key}-{slot}")))
+            .debug_selector({
+                let selector = format!("{key}-{slot}");
+                move || selector
+            })
             .group(own.clone())
             .role(gpui::Role::Button)
             .aria_label(label)
