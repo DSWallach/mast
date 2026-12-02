@@ -1359,6 +1359,7 @@ mod tests {
         let extract = extract_plan(doc, Some("T2"), "");
         assert!(extract.contracts.contains("c1"), "{extract:?}");
         assert!(!extract.contracts.contains("ticket-level") && !extract.contracts.contains("other ticket"), "{extract:?}");
+        assert!(!extract.task_slice.contains("c1"), "C1 stays in the shared contracts layer, not the task slice: {extract:?}");
         assert!(extract.task_slice.contains("other ticket"));
     }
 
