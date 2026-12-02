@@ -3,9 +3,10 @@
 //! that. One core for the RPC and the `living_doc_register` tool; the caller
 //! supplies the facts only its engine knows through [`RegisterEnv`].
 //!
-//! Registering sets only `registered`, the owner and `linked_req_ids`. The
-//! land hook and the seed rules never touch those, and a register never
-//! touches the hash, status, watch globs or owed updates.
+//! Registering sets `registered`, the owner, `linked_req_ids` and adds any
+//! `watch_globs`. The land hook and the seed rules never touch the first three,
+//! and a register never touches the hash, status, existing watch globs or owed
+//! updates.
 
 use mast_proto::project_document_inventory::{RegisterLivingDocParams, RegisterLivingDocReply};
 
@@ -15,6 +16,8 @@ use super::{
 
 /// Most requirement ids one row may link.
 pub const MAX_LINKED_REQS: usize = 64;
+/// Most watch globs one register may add.
+pub const MAX_WATCH_GLOBS: usize = 64;
 
 /// What the hosting engine knows. Every method may block briefly.
 pub trait RegisterEnv {
@@ -64,6 +67,21 @@ pub fn normalize_doc_id(raw: &str) -> Result<String, String> {
     Ok(format!("{REPO_PREFIX}{path}"))
 }
 
+/// A watch glob is repo-relative: not empty, not absolute, no backslash or NUL,
+/// and no empty, `.` or `..` segment (such a glob could never match a path).
+fn normalize_watch_glob(raw: &str) -> Result<String, String> {
+    let glob = raw.trim();
+    let clean = !glob.is_empty()
+        && !glob.contains('\\')
+        && !glob.contains('\0')
+        && glob.split('/').all(|part| !part.is_empty() && part != "." && part != "..");
+    if clean {
+        Ok(glob.to_owned())
+    } else {
+        Err(format!("watchGlobs holds {glob:?}, which is not a repo-relative glob"))
+    }
+}
+
 fn seed_rule_class(doc_id: &str) -> Option<LivingDocClass> {
     let path = doc_id.strip_prefix(REPO_PREFIX)?;
     default_seed_rules()
@@ -99,10 +117,20 @@ pub fn apply(
         ids.dedup();
         ids
     });
-    if !register && (!owner.is_empty() || linked.is_some()) {
+    if !register && (!owner.is_empty() || linked.is_some() || !params.watch_globs.is_empty()) {
         return Err("unregister takes only the document".to_owned());
     }
-    let inputs = format!("{register}|{doc_id}|{owner}|{linked:?}");
+    if params.watch_globs.len() > MAX_WATCH_GLOBS {
+        return Err(format!("watchGlobs takes at most {MAX_WATCH_GLOBS} globs"));
+    }
+    let mut globs = params
+        .watch_globs
+        .iter()
+        .map(|glob| normalize_watch_glob(glob))
+        .collect::<Result<Vec<_>, _>>()?;
+    globs.sort();
+    globs.dedup();
+    let inputs = format!("{register}|{doc_id}|{owner}|{linked:?}|{globs:?}");
     let current_row = || {
         store
             .ledger(project)
@@ -144,7 +172,23 @@ pub fn apply(
             .doc_hash(project, &doc_id)?
             .ok_or_else(|| format!("{doc_id} does not exist in this project"))?;
         let class = seed_rule_class(&doc_id).unwrap_or_default();
-        let (row, changed) = store.register(project, &doc_id, class, owner, linked, &hash)?;
+        let (mut row, mut changed) = store.register(project, &doc_id, class, owner, linked, &hash)?;
+        if !globs.is_empty() {
+            let (merged, added) = store
+                .update(project, |ledger| {
+                    let row = ledger.rows.iter_mut().find(|row| row.doc_id == doc_id)?;
+                    let before = row.watch_globs.len();
+                    for glob in &globs {
+                        if !row.watch_globs.contains(glob) {
+                            row.watch_globs.push(glob.clone());
+                        }
+                    }
+                    Some((row.clone(), row.watch_globs.len() != before))
+                })?
+                .ok_or_else(|| format!("{doc_id} was unregistered while its watchGlobs were being added; retry"))?;
+            row = merged;
+            changed |= added;
+        }
         RegisterLivingDocReply { row: Some(row), changed, replayed: false }
     } else {
         let keep = seed_rule_class(&doc_id).is_some();
@@ -317,6 +361,54 @@ mod tests {
         assert_eq!(row.drift_status, DocDriftStatus::OwedUpdate);
         assert_eq!(row.owed_since_commit.as_deref(), Some("c1"));
         assert_eq!(row.current_hash, format!("hash-{doc}"), "register keeps the recorded hash");
+    }
+
+    #[test]
+    fn watch_globs_merge_dedupe_and_owe_the_doc_on_a_matching_land() {
+        let (_dir, store) = store();
+        let env = Fake::with_docs(&["artifact:plan"]);
+        let mut p = params("register", "artifact:plan", "k1", None);
+        p.watch_globs = vec!["crates/engine/**".into(), " crates/engine/**".into(), "docs/*.md".into()];
+        let reply = apply(&store, &env, &p).unwrap();
+        assert!(reply.changed);
+        assert_eq!(reply.row.unwrap().watch_globs, ["crates/engine/**", "docs/*.md"]);
+        let mut again = params("register", "artifact:plan", "k2", None);
+        again.watch_globs = vec!["crates/engine/**".into(), "crates/proto/**".into()];
+        assert!(apply(&store, &env, &again).unwrap().changed);
+        let mut same = again.clone();
+        same.operation_id = "k3".into();
+        assert!(!apply(&store, &env, &same).unwrap().changed);
+        let none = |_: &str| Ok(None);
+        store
+            .on_landed("p", "c1", &["crates/engine/src/lib.rs".to_owned()], none, none)
+            .unwrap();
+        let row = store.ledger("p").rows.remove(0);
+        assert_eq!(row.watch_globs, ["crates/engine/**", "docs/*.md", "crates/proto/**"]);
+        assert_eq!(row.drift_status, DocDriftStatus::OwedUpdate);
+        assert_eq!(row.owed_since_commit.as_deref(), Some("c1"));
+    }
+
+    #[test]
+    fn omitting_watch_globs_keeps_them_and_bad_globs_are_refused() {
+        let (_dir, store) = store();
+        let env = Fake::with_docs(&["repo:docs/a.md"]);
+        let mut p = params("register", "docs/a.md", "k1", None);
+        p.watch_globs = vec!["src/**".into()];
+        apply(&store, &env, &p).unwrap();
+        let plain = apply(&store, &env, &params("register", "docs/a.md", "k2", Some(&["REQ-1"]))).unwrap();
+        assert_eq!(plain.row.unwrap().watch_globs, ["src/**"]);
+        for (n, bad) in ["/etc/**", "../x/**", "a/../b", "", "  ", "a\\b", "./src/**", "a//b", "src/**/"].into_iter().enumerate() {
+            let mut p = params("register", "docs/a.md", &format!("bad{n}"), None);
+            p.watch_globs = vec![bad.into()];
+            assert!(apply(&store, &env, &p).is_err(), "{bad:?}");
+        }
+        let mut many = params("register", "docs/a.md", "many", None);
+        many.watch_globs = (0..=MAX_WATCH_GLOBS).map(|n| format!("d{n}/**")).collect();
+        assert!(apply(&store, &env, &many).is_err());
+        let mut unreg = params("unregister", "docs/a.md", "u", None);
+        unreg.watch_globs = vec!["x/**".into()];
+        assert!(apply(&store, &env, &unreg).is_err());
+        assert_eq!(store.ledger("p").rows[0].watch_globs, ["src/**"]);
     }
 
     #[test]

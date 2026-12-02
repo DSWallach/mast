@@ -178,6 +178,8 @@ pub struct RegisterLivingDocParams {
     pub owner_scope_item_id: String,
     /// `None` keeps the row's links; `Some(vec![])` clears them.
     pub linked_req_ids: Option<Vec<String>>,
+    /// Repo-relative globs merged into the row's watch globs (deduped, never removed). Empty keeps them.
+    pub watch_globs: Vec<String>,
     pub operation_id: String,
 }
 
