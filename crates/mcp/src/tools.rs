@@ -1066,6 +1066,41 @@ impl Tools {
         Ok(result)
     }
 
+    /// The sandbox a new child gets, never wider than its caller's. A Lead
+    /// always runs read-only but its workers do not, so a Lead caller may start
+    /// children up to workspace-write (the engine re-checks it). Out of
+    /// `create_chat`: its frame sits near the debug worker-stack budget.
+    #[inline(never)]
+    async fn child_sandbox(
+        &self,
+        agent_mode: bool,
+        caller: Option<&Chat>,
+        requested_sandbox: Option<SandboxLevel>,
+    ) -> anyhow::Result<SandboxLevel> {
+        let Some(caller) = caller else {
+            return Ok(requested_sandbox.unwrap_or(SandboxLevel::WorkspaceWrite));
+        };
+        let caller_is_lead = agent_mode
+            && caller.config.as_ref().is_some_and(|c| c.sandbox == SandboxLevel::ReadOnly)
+            && self.caller_is_lead().await;
+        let cap = if caller_is_lead {
+            SandboxLevel::WorkspaceWrite
+        } else {
+            caller.config.as_ref().map(|c| c.sandbox).unwrap_or(SandboxLevel::WorkspaceWrite)
+        };
+        match requested_sandbox {
+            Some(level) if sandbox_rank(level) > sandbox_rank(cap) => anyhow::bail!(
+                "sandbox {} is more permissive than this chat's ({}); a child chat \
+                 can never have a wider sandbox than its parent (only a Lead's \
+                 workers may exceed their read-only parent, up to workspace-write)",
+                sandbox_name(level),
+                sandbox_name(cap)
+            ),
+            Some(level) => Ok(level),
+            None => Ok(std::cmp::min_by_key(SandboxLevel::WorkspaceWrite, cap, |l| sandbox_rank(*l))),
+        }
+    }
+
     /// Whether the calling agent is a Lead (its engine says so on the item read).
     async fn caller_is_lead(&self) -> bool {
         self.mast
@@ -1148,43 +1183,7 @@ impl Tools {
             ),
             None => None,
         };
-        // A Lead always runs read-only, but its workers do not: a Lead parent
-        // may start children up to workspace-write (the engine re-checks it).
-        let caller_is_lead = match (origin, &caller) {
-            (Some(_), Some(caller))
-                if caller.config.as_ref().is_some_and(|c| c.sandbox == SandboxLevel::ReadOnly) =>
-            {
-                Box::pin(self.caller_is_lead()).await
-            }
-            _ => false,
-        };
-        let sandbox = match &caller {
-            Some(caller) => {
-                let cap = if caller_is_lead {
-                    SandboxLevel::WorkspaceWrite
-                } else {
-                    caller
-                        .config
-                        .as_ref()
-                        .map(|c| c.sandbox)
-                        .unwrap_or(SandboxLevel::WorkspaceWrite)
-                };
-                match requested_sandbox {
-                    Some(level) if sandbox_rank(level) > sandbox_rank(cap) => anyhow::bail!(
-                        "sandbox {} is more permissive than this chat's ({}); a child chat \
-                         can never have a wider sandbox than its parent (only a Lead's \
-                         workers may exceed their read-only parent, up to workspace-write)",
-                        sandbox_name(level),
-                        sandbox_name(cap)
-                    ),
-                    Some(level) => level,
-                    None => std::cmp::min_by_key(SandboxLevel::WorkspaceWrite, cap, |l| {
-                        sandbox_rank(*l)
-                    }),
-                }
-            }
-            None => requested_sandbox.unwrap_or(SandboxLevel::WorkspaceWrite),
-        };
+        let sandbox = Box::pin(self.child_sandbox(origin.is_some(), caller.as_ref(), requested_sandbox)).await?;
         // Auto (full access, never asks) is never wider than the parent: only
         // a chat that is itself on Auto may start an Auto child.
         let auto_approve = args.auto_approve.unwrap_or(false);
