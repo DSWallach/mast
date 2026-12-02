@@ -10224,6 +10224,105 @@ impl HeldChildLaunch {
     }
 }
 
+/// Both callers use a current-thread runtime so the reopened engine cannot
+/// poll a scheduled startup drain between assembly and installing the hold.
+async fn restart_held_launch(case: HeldChildLaunch) -> HeldChildLaunch {
+    let HeldChildLaunch { rig, _lease, args, child, command, message, saved, .. } = case;
+    rig.core.doc_host.persist_chat_now(&child).unwrap();
+    rig.core.workspace.persist_registry_now().unwrap();
+    rig.core.shutdown().await;
+    drop(_lease);
+    let Rig { _tmp, core, client, service, harness, space_path } = rig;
+    drop((client, service, core));
+    let registry = HarnessRegistry::new();
+    registry.register(Arc::new(harness.clone()));
+    let core = EngineCore::assemble(&_tmp.path().join("data"), Arc::new(registry), HarnessId::Mock, None).unwrap();
+    let held = child.clone();
+    core.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(move |event, id| {
+        event == "hold_command_drain" && id == held
+    })));
+    core.sessions.set_agent_tools_launch(Some(AgentToolsLaunch {
+        command: "/opt/zeron/bin/zeron".into(), args: vec!["mcp".into()], ipc_port: Some(27999),
+    }));
+    let service = core.rpc_service();
+    let client = mast_rpc::memory_client(service.clone());
+    let rig = Rig { _tmp, core, service, client, harness, space_path };
+    let (lease, token) = mint_token(&rig, CHAT);
+    let op = mast_proto::agent_tools::operation_id(CHAT, "controlled-replay");
+    assert!(rig.core.workspace.ledger_holds(&format!("work-outline:launch:{op}")));
+    assert_eq!(rig.core.workspace.chat_config(&child).unwrap(), saved);
+    HeldChildLaunch { rig, _lease: lease, token, args, child, command, message, saved }
+}
+
+async fn check_controlled_restart(original_status: mast_doc::SessionCommandStatus) {
+    use mast_doc::SessionCommandStatus::{Applied, Pending, Rejected};
+    let case = HeldChildLaunch::new().await;
+    if original_status == Rejected {
+        case.reject(&case.command, "fixture transient delivery rejection");
+    }
+    let original = vec![(case.command.clone(), original_status)];
+    assert_eq!(case.attempts(&case.message), original);
+    let case = restart_held_launch(case).await;
+    let host = &case.rig.core.doc_host;
+    let handle = host.open(&case.child).unwrap();
+    assert_eq!(case.attempts(&case.message), original);
+    assert!(handle.doc().read_queue().unwrap().is_empty());
+    case.assert_delivery(0);
+    case.replay().await;
+    let attempts = case.attempts(&case.message);
+    let delivered_id = if original_status == Pending {
+        assert_eq!(attempts, original);
+        case.command.clone()
+    } else {
+        assert_eq!(attempts.len(), 2);
+        assert!(attempts.contains(&(case.command.clone(), Rejected)));
+        attempts.iter().find(|(id, status)| id != &case.command && *status == Pending).unwrap().0.clone()
+    };
+    case.replay().await;
+    assert_eq!(case.attempts(&case.message), attempts);
+    assert!(handle.doc().read_queue().unwrap().is_empty());
+    case.assert_delivery(0);
+    case.deliver().await;
+    {
+        let requests = case.rig.harness.requests.lock().unwrap();
+        let request = requests.iter().find(|r| r.prompt == "controlled first turn").unwrap();
+        assert_eq!(request.harness, Some(case.saved.harness));
+        assert_eq!(request.model, case.saved.model);
+        assert_eq!(request.reasoning, case.saved.reasoning);
+        assert_eq!(request.model_options, case.saved.model_options);
+        assert_eq!(request.sandbox, case.saved.sandbox);
+        assert_eq!(request.approval_rules, case.saved.approval_rules);
+        assert_eq!(request.auto_approve, case.saved.auto_approve);
+    }
+    case.rig.harness.release.notify_one();
+    let applied = (delivered_id, Applied);
+    wait_for(|| case.rig.core.sessions.session_status(&case.child).is_some_and(|s| s.status == mast_proto::SessionStatus::Idle)
+        && case.attempts(&case.message).contains(&applied), "applied first command and idle session").await;
+
+    for replay_after_settlement in [false, true] {
+        if replay_after_settlement { case.replay().await; }
+        host.drain_commands(&handle).await;
+        host.drain_queue(&handle).await;
+        assert!(handle.doc().read_queue().unwrap().is_empty());
+        let settled = case.attempts(&case.message);
+        assert_eq!(settled.len(), attempts.len());
+        assert!(settled.contains(&applied));
+        if original_status == Rejected { assert!(settled.contains(&(case.command.clone(), Rejected))); }
+        case.assert_delivery(1);
+    }
+    case.rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn pending_child_launch_replay_after_controlled_restart() {
+    check_controlled_restart(mast_doc::SessionCommandStatus::Pending).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn rejected_child_launch_replay_after_controlled_restart() {
+    check_controlled_restart(mast_doc::SessionCommandStatus::Rejected).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn pending_child_launch_replay_keeps_original_attempt() {
     let case = HeldChildLaunch::new().await;
