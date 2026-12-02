@@ -1644,8 +1644,8 @@ impl QuotaBroker {
             // A reservation taken a settle period before this observation is
             // already inside the reading's usage; keeping it would count the
             // launch twice (94% used + 6% reserved read as 100%).
-            let settle = chrono::Duration::from_std(self.interval(provider).min(RESERVATION_SETTLE))
-                .unwrap_or_else(|_| chrono::Duration::zero());
+            let settle = chrono::Duration::from_std(RESERVATION_SETTLE)
+                .map_or_else(|_| self.interval(provider), |s| s.min(self.interval(provider)));
             let pool = account.map(|account| account.pool);
             state.reservations.retain(|_, r| {
                 r.provider != provider || r.pool != pool || r.taken_at + settle >= observed_at
