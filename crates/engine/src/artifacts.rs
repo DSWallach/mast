@@ -3596,11 +3596,24 @@ impl ArtifactsService {
         role: Option<AgentRoleProfile>,
         scope: &WorkerPlanScope,
     ) -> Outcome<Value> {
-        let mut reply = self.agent_get_plan(caller)?;
+        self.agent_get_plan_from(caller, caller, role, scope)
+    }
+
+    /// [`Self::agent_get_plan_for_role`] reading the plan pinned for
+    /// `plan_caller`'s item (an ancestor of `caller`'s) while the Worker's
+    /// task slice is still cut for `caller`'s own item.
+    pub fn agent_get_plan_from(
+        &self,
+        caller: &AgentCaller,
+        plan_caller: &AgentCaller,
+        role: Option<AgentRoleProfile>,
+        scope: &WorkerPlanScope,
+    ) -> Outcome<Value> {
+        let mut reply = self.agent_get_plan(plan_caller)?;
         if role != Some(AgentRoleProfile::Worker) || reply["artifactId"].is_null() {
             return Ok(reply);
         }
-        let kind = self.pinned_plan(caller).map(|plan| plan.kind).unwrap_or_default();
+        let kind = self.pinned_plan(plan_caller).map(|plan| plan.kind).unwrap_or_default();
         let content = reply["content"].as_str().map(str::to_owned);
         let Some(object) = reply.as_object_mut() else {
             return Ok(reply);

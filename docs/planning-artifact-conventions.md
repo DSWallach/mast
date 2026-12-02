@@ -221,7 +221,9 @@ projects; Datadog, Sentry and Metabase; anything else is shown as a documentatio
       answeredQuestions }
   ```
 
-  With no plan, `artifactId` is `null` and a `note` explains why. If a plan exists, work from it and update it (publish a new revision) rather than writing a new
+  With no plan on your own item, the nearest ancestor's pinned plan is returned with
+  `inheritedFromItemId` (a Lead reads the project plan this way), and `livingDocs` lists the
+  project's Living Doc rows you may read. With no plan anywhere, `artifactId` is `null` and a `note` explains why. If a plan exists, work from it and update it (publish a new revision) rather than writing a new
   one.
 - Mast shows the work item's linked Linear project next to the plan. Syncing plan content into
   Linear is the skill's job (for example with the `linear` CLI); Mast does not write to Linear.

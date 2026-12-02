@@ -13990,3 +13990,49 @@ async fn register_living_doc_rpc_registers_replays_and_flags_a_requirement_the_p
     assert!(bare.get("staleReqIds").is_none());
     assert!(register("rpc-3", json!(["REQ-2"])).await.is_err(), "a dropped id cannot be linked again");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn artifact_get_plan_falls_back_to_the_project_plan_and_lists_its_living_docs() {
+    use mast_proto::StandingRoleKind;
+    let (rig, p) = living_doc_rig().await;
+    std::fs::write(std::path::Path::new(&rig.space_path).join("docs/b.md"), "# B\n").unwrap();
+    extra_chat(&rig, "chat-gp-plan", &p.project).await;
+    let (_l, planner) = mint_token(&rig, "chat-gp-plan");
+    std::fs::write(std::path::Path::new(&rig.space_path).join("plan.json"), plan_with_reqs(2)).unwrap();
+    tool(&rig, &planner, "artifact_publish", json!({ "path": "plan.json", "title": "Plan", "role": "plan", "kind": "plan", "note": "n", "pinAsPlan": true, "idempotencyKey": "gp-plan" }))
+        .await
+        .unwrap();
+    for (doc, owner, key) in [("docs/a.md", &p.ticket, "gp-a"), ("docs/b.md", &p.planning, "gp-b")] {
+        rig.client
+            .call(methods::REGISTER_LIVING_DOC, json!({ "spaceId": SPACE, "projectId": p.project, "docId": doc, "ownerScopeItemId": owner, "linkedReqIds": ["REQ-1"], "operationId": key }))
+            .await
+            .unwrap();
+    }
+    let get_plan = |token: String| {
+        let rig = &rig;
+        async move { tool(rig, &token, "artifact_get_plan", json!({})).await.unwrap() }
+    };
+
+    // A Lead sees the project's plan, marked as inherited, and every row.
+    rig.core.workspace.adopt_standing_role(StandingRoleKind::Lead, &p.ticket, HAND_CHAT, &[]).unwrap();
+    let (_l, lead) = mint_token(&rig, HAND_CHAT);
+    let reply = get_plan(lead).await;
+    assert!(!reply["artifactId"].is_null(), "{reply}");
+    assert_eq!(reply["inheritedFromItemId"], p.project);
+    let docs: Vec<&str> = reply["livingDocs"]["rows"].as_array().unwrap().iter().map(|r| r["docId"].as_str().unwrap()).collect();
+    assert_eq!(docs, ["repo:docs/a.md", "repo:docs/b.md"]);
+
+    // A worker in the same item sees the plan and only the rows its item owns.
+    extra_chat(&rig, "chat-gp-worker", &p.ticket).await;
+    let (_l, worker) = mint_token(&rig, "chat-gp-worker");
+    let reply = get_plan(worker).await;
+    assert_eq!(reply["inheritedFromItemId"], p.project);
+    let docs: Vec<&str> = reply["livingDocs"]["rows"].as_array().unwrap().iter().map(|r| r["docId"].as_str().unwrap()).collect();
+    assert_eq!(docs, ["repo:docs/a.md"]);
+
+    // Another project's chat gets neither.
+    let (_l, outsider) = mint_token(&rig, OUTSIDE_CHAT);
+    let reply = get_plan(outsider).await;
+    assert!(reply["artifactId"].is_null() && reply.get("inheritedFromItemId").is_none(), "{reply}");
+    assert!(reply["livingDocs"]["rows"].as_array().is_none_or(|r| r.is_empty()), "{reply}");
+}

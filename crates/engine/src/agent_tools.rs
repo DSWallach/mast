@@ -2050,7 +2050,23 @@ impl AgentToolsService {
                 let (service, caller) = self.artifact_call(context)?;
                 let role = self.catalog_role(context);
                 let scope = self.worker_plan_scope(context, role, &service, &caller);
-                Ok(service.agent_get_plan_for_role(&caller, role, &scope)?)
+                let mut reply = service.agent_get_plan_for_role(&caller, role, &scope)?;
+                let ancestors = self.item_ancestors(&caller.space_id, caller.work_item_id.as_deref());
+                if reply["artifactId"].is_null() {
+                    for ancestor in &ancestors {
+                        let plan_caller = crate::artifacts::AgentCaller { work_item_id: Some(ancestor.clone()), ..caller.clone() };
+                        let inherited = service.agent_get_plan_from(&caller, &plan_caller, role, &scope)?;
+                        if !inherited["artifactId"].is_null() {
+                            reply = inherited;
+                            reply["inheritedFromItemId"] = json!(ancestor);
+                            break;
+                        }
+                    }
+                }
+                if let Some(docs) = self.readable_living_docs(&caller.space_id, role, caller.work_item_id.as_deref(), &ancestors) {
+                    reply["livingDocs"] = docs;
+                }
+                Ok(reply)
             }
             tools::CONTEXT_READ_SLICE => {
                 let (service, caller) = self.artifact_call(context)?;
