@@ -991,9 +991,10 @@ async fn a_peer_hosted_lead_is_read_only_reports_a_digest_and_keeps_to_its_subtr
     let (manager, manager_tools, _manager_lease) = rig.manager_world().await;
     let item = rig.lead_item("Slice", &["crates/a/**"]).await;
     let lead = rig.start_lead(&manager_tools, &item).await.unwrap();
-    // Read-only on B whatever the Manager asked for.
+    // Its runs are read-only on B; the stored sandbox is the cap for its Workers.
+    assert!(rig.b.workspace.chat_is_lead(&lead));
     let row = rig.b.workspace.chat(&lead).unwrap().unwrap();
-    assert_eq!(
+    assert_ne!(
         row.config.unwrap().sandbox,
         mast_proto::SandboxLevel::ReadOnly
     );
@@ -1209,7 +1210,7 @@ async fn a_peer_lead_hand_off_keeps_its_role_workers_limits_and_the_firewall() {
         rig.b.workspace.peer_lead_item(&successor).as_deref(),
         Some(item.as_str())
     );
-    assert_eq!(
+    assert_ne!(
         rig.b
             .workspace
             .chat(&successor)
@@ -1220,6 +1221,7 @@ async fn a_peer_lead_hand_off_keeps_its_role_workers_limits_and_the_firewall() {
             .sandbox,
         mast_proto::SandboxLevel::ReadOnly
     );
+    assert!(rig.b.workspace.chat_is_lead(&successor), "the successor's runs are read-only too");
     assert_eq!(
         rig.b
             .orchestrator_wakes

@@ -254,6 +254,7 @@ fn check_host_policy(
         .and_then(|chat| chat.config)
         .is_some_and(|config| config.sandbox != mast_proto::SandboxLevel::ReadOnly)
         && !workspace.manager_runs_read_only(chat_id)
+        && !workspace.chat_is_lead(chat_id)
         && !sessions
             .last_request(chat_id)
             .is_some_and(|request| request.sandbox == mast_proto::SandboxLevel::ReadOnly);

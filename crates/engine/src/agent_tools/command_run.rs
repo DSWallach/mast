@@ -634,6 +634,9 @@ impl AgentToolsService {
         if self.workspace.manager_runs_read_only(&context.grant.chat_id) {
             return Err(forbidden("a read-only Manager cannot start commands"));
         }
+        if self.workspace.chat_is_lead(&context.grant.chat_id) {
+            return Err(forbidden("a Lead cannot start commands; its Workers can"));
+        }
         let Some(config) = chat.config.as_ref().filter(|c| c.sandbox != SandboxLevel::ReadOnly) else {
             return Err(forbidden("a read-only chat cannot start commands"));
         };
