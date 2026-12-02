@@ -789,6 +789,27 @@ impl WorkItemLaunchService {
         }
     }
 
+    /// A launch the broker moved off the requested harness is recorded on the
+    /// chat (first value wins), so the move is never silent; a replay reports
+    /// the recorded move. Kept out of the launch workflow's future: that async
+    /// fn is large and its frame is already near the worker-stack budget.
+    #[inline(never)]
+    fn record_failover(&self, chat_id: &str, ticket: &QuotaTicket) -> Result<Option<mast_proto::LaunchFailover>, WorkOutlineError> {
+        if let (Some(why), Some((requested_harness, requested_model))) = (ticket.rerouted.as_deref(), ticket.requested.clone()) {
+            let actual = self.workspace.chat_config(chat_id);
+            let record = mast_proto::LaunchFailover {
+                requested_harness,
+                requested_model,
+                actual_harness: actual.as_ref().map_or(requested_harness, |c| c.harness),
+                actual_model: actual.and_then(|c| c.model),
+                reason: why.to_owned(),
+            };
+            self.workspace.set_chat_launch_failover_if_absent(chat_id, &record).map_err(engine_error)?;
+            return Ok(Some(record));
+        }
+        Ok(self.workspace.chat_launch_failover(chat_id))
+    }
+
     /// Record the Lead items paired device `peer` holds (replacing its last list).
     pub fn record_peer_leads(&self, peer: &str, items: Vec<String>) {
         self.peer_leads.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(peer.to_owned(), items);
@@ -2193,23 +2214,7 @@ No active workers.");
         if let Some(role) = chat_launch_role(&self.workspace, hand_off.map(|(_, source, _, _)| source), p) {
             self.workspace.set_chat_launch_role_if_absent(&chat_id, role).map_err(engine_error)?;
         }
-        // A launch the broker moved off the requested harness is recorded on
-        // the chat (first value wins), so the move is never silent.
-        let mut failover = None;
-        if let (Some(why), Some((requested_harness, requested_model))) = (ticket.rerouted.as_deref(), ticket.requested.clone()) {
-            let actual = self.workspace.chat_config(&chat_id);
-            let record = mast_proto::LaunchFailover {
-                requested_harness,
-                requested_model,
-                actual_harness: actual.as_ref().map_or(requested_harness, |c| c.harness),
-                actual_model: actual.and_then(|c| c.model),
-                reason: why.to_owned(),
-            };
-            self.workspace.set_chat_launch_failover_if_absent(&chat_id, &record).map_err(engine_error)?;
-            failover = Some(record);
-        }
-        // A replay of a moved launch reports the recorded move.
-        let failover = failover.or_else(|| self.workspace.chat_launch_failover(&chat_id));
+        let failover = self.record_failover(&chat_id, ticket)?;
         self.checkpoint(LaunchStep::ChatCreated)?;
 
         // ── 4. assignment ──

@@ -1066,6 +1066,16 @@ impl Tools {
         Ok(result)
     }
 
+    /// Whether the calling agent is a Lead (its engine says so on the item read).
+    async fn caller_is_lead(&self) -> bool {
+        self.mast
+            .agent_tool(agent_tool_names::READ_CURRENT, json!({}))
+            .await
+            .ok()
+            .and_then(|current| current.get("callerIsLead").and_then(Value::as_bool))
+            .unwrap_or(false)
+    }
+
     async fn create_chat(
         &self,
         origin: Option<&AgentOrigin>,
@@ -1144,12 +1154,7 @@ impl Tools {
             (Some(_), Some(caller))
                 if caller.config.as_ref().is_some_and(|c| c.sandbox == SandboxLevel::ReadOnly) =>
             {
-                self.mast
-                    .agent_tool(agent_tool_names::READ_CURRENT, json!({}))
-                    .await
-                    .ok()
-                    .and_then(|current| current.get("callerIsLead").and_then(Value::as_bool))
-                    .unwrap_or(false)
+                Box::pin(self.caller_is_lead()).await
             }
             _ => false,
         };
