@@ -655,7 +655,7 @@ impl SessionsEngine {
             injection.claude_worker_setting_sources = Some(claude_worker_setting_sources(root));
         }
         let launch_role = workspace.chat_launch_role(&chat.id);
-        if harness.id() == HarnessId::ClaudeCode && workspace.standing_role_of_chat(&chat.id).is_none() {
+        if workspace.standing_role_of_chat(&chat.id).is_none() {
             injection.autonomous_leaf = autonomous_launch_role(
                 chat.parent_chat_id.is_some(), spec.as_ref(), launch_role.as_deref(),
             ).is_some_and(|role| role != mast_proto::LaunchRole::Coordinator);

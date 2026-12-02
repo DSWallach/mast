@@ -23,7 +23,7 @@ impl PreCompact {
         if window >= native_window {
             return Ok(None);
         }
-        let tokens = window * 85 / 100;
+        let tokens = crate::compaction::threshold_tokens(window);
         // Claude rejects values under 100K. Keep its existing window handling
         // for older chats with a custom choice too small for the flag.
         if tokens < 100_000 {

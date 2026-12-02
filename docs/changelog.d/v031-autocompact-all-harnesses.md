@@ -1,0 +1,1 @@
+- Autonomous worker and review runs now compact early on Codex as well as Claude Code, at 85% of the selected context window. Harnesses without a native compaction setting are unchanged.

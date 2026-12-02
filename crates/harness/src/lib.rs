@@ -311,6 +311,7 @@ pub(crate) mod adapter_install;
 pub mod archive_install;
 mod catalog;
 mod catalog_failure;
+mod compaction;
 pub use catalog_failure::{CatalogFailure, CatalogFailureCode};
 mod instruction_support;
 pub use instruction_support::{

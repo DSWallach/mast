@@ -1107,6 +1107,26 @@ fn thread_start_params(request: &RunRequest, title_only: bool) -> serde_json::Ma
     p
 }
 
+/// Compact an autonomous run early through Codex's own
+/// `model_auto_compact_token_limit`, at the share of its selected window that
+/// every harness uses. Without a selected window Codex keeps its default.
+fn with_autocompact(
+    params: &mut serde_json::Map<String, Value>,
+    request: &RunRequest,
+    tools: Option<&crate::AgentToolsInjection>,
+) {
+    if !tools.is_some_and(|tools| tools.autonomous_leaf) {
+        return;
+    }
+    let Some(window) = context::selected(request) else {
+        return;
+    };
+    params
+        .entry("config")
+        .or_insert_with(|| json!({}))["model_auto_compact_token_limit"] =
+        json!(crate::compaction::threshold_tokens(window));
+}
+
 /// Add the Mast MCP server to one thread through the `config` override
 /// layer (dotted `mcp_servers.mast-agent.*` keys), leaving the user's
 /// `~/.codex/config.toml` servers untouched. A no-op without an injection.
@@ -1201,6 +1221,9 @@ async fn run_session(session: Session) {
     }
     let mcp_tools = crate::context_profile::injected_server(profile, agent_tools.as_ref());
     with_agent_tools(&mut start_params, mcp_tools);
+    if !title_only {
+        with_autocompact(&mut start_params, &request, agent_tools.as_ref());
+    }
 
     // ---- handshake + thread + first turn (interruptible) ------------------
     let setup = async {
@@ -2453,6 +2476,31 @@ mod tests {
             request.model_options.insert("contextWindow".into(), json!(value));
             assert!(!thread_start_params(&request, false).contains_key("config"));
         }
+    }
+
+    #[test]
+    fn autonomous_runs_compact_early_inside_the_selected_window() {
+        let mut request = instruction_request(None, mast_proto::InstructionTransition::Fresh);
+        let mut tools = crate::AgentToolsInjection {
+            claude_worker_setting_sources: None,
+            tool_policy: None,
+            autonomous_leaf: true,
+            server_name: "mast-agent".into(), command: "/opt/mast".into(),
+            args: vec!["mcp".into()], env: Default::default(),
+        };
+        let mut start = thread_start_params(&request, false);
+        with_autocompact(&mut start, &request, Some(&tools));
+        assert!(!start.contains_key("config"), "no selected window keeps the default");
+        request.model_options.insert("contextWindow".into(), json!("200000"));
+        let mut start = thread_start_params(&request, false);
+        with_autocompact(&mut start, &request, Some(&tools));
+        assert_eq!(start["config"]["model_auto_compact_token_limit"], json!(170000));
+        assert_eq!(start["config"]["model_context_window"], json!(200000));
+        assert_eq!(thread_resume_params(&start, "t")["config"]["model_auto_compact_token_limit"], json!(170000));
+        tools.autonomous_leaf = false;
+        let mut start = thread_start_params(&request, false);
+        with_autocompact(&mut start, &request, Some(&tools));
+        assert!(start["config"].get("model_auto_compact_token_limit").is_none());
     }
 
     #[test]
