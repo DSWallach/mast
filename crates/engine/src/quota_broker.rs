@@ -3740,6 +3740,97 @@ mod tests {
     }
 
     #[test]
+    fn fresh_broker_after_restart_fails_closed_until_polled_and_missing_pinned_never_stays_put() {
+        let (b, _clock, readings) = rig_with(BrokerConfig::default());
+        b.set_orchestration_active(true);
+        // Before any probe runs (post-restart state), preview never invents a reroute
+        // and send-time admission fails closed without reserving.
+        assert_eq!(b.current_provider(), None);
+        let (decision, why) = b.preview_launch_explained(Provider::ClaudeCode, None, 0.02, &Provider::ALL);
+        assert!(matches!(decision, Decision::Freeze { provider: Provider::ClaudeCode, .. }), "{decision:?}");
+        assert!(why.is_none());
+        let (admitted, reservation, _) = b.dispatch_exact_configured(Provider::ClaudeCode, 0.02);
+        assert!(matches!(admitted, Decision::Freeze { provider: Provider::ClaudeCode, .. }), "{admitted:?}");
+        assert_eq!(reservation, None);
+
+        // Once Codex has a fresh reading while Claude still has no reading, failover
+        // routes to Codex, marks `pinned_fits = false` (so a Claude reviewer holds),
+        // and names the missing reading rather than calling Claude capped.
+        put(&readings, Provider::Codex, vec![window(0.2, None)], None);
+        b.poll_due();
+        let (decision, why) = b.preview_launch_explained(Provider::ClaudeCode, None, 0.02, &Provider::ALL);
+        assert_eq!(decision, Decision::Dispatch(Provider::Codex));
+        let why = why.expect("moved off missing Claude");
+        assert!(!why.pinned_fits, "{why:?}");
+        assert!(why.detail.contains("Claude Code has no usable reading"), "{}", why.detail);
+        assert!(!why.detail.contains("is capped"), "{}", why.detail);
+    }
+
+    #[test]
+    fn needs_sign_in_pinned_provider_sets_pinned_fits_false_and_names_sign_in() {
+        let (b, _clock, readings) = rig_with(BrokerConfig::default());
+        readings.lock().unwrap().insert(Provider::ClaudeCode, Err(ProbeError::NeedsSignIn));
+        put(&readings, Provider::Codex, vec![window(0.2, None)], None);
+        b.set_orchestration_active(true);
+        b.poll_due();
+        let (decision, why) = b.preview_launch_explained(Provider::ClaudeCode, None, 0.02, &Provider::ALL);
+        assert_eq!(decision, Decision::Dispatch(Provider::Codex));
+        let why = why.expect("moved off signed-out Claude");
+        assert!(!why.pinned_fits, "{why:?}");
+        assert!(why.detail.contains("Claude Code needs sign-in"), "{}", why.detail);
+        assert!(!why.detail.contains("is capped"), "{}", why.detail);
+    }
+
+    #[test]
+    fn competing_cancellation_and_duplicate_release_preserve_other_reservations_and_unblock_waiting_launch() {
+        let (b, _clock, readings) = rig_with(BrokerConfig::default());
+        put(&readings, Provider::ClaudeCode, vec![window(0.80, None)], None);
+        put(&readings, Provider::Codex, vec![window(0.10, None)], None);
+        b.set_orchestration_active(true);
+        b.poll_due();
+        // Make Codex current so Claude-pinned previews explain why Claude does/doesn't fit.
+        let _ = b.preview_launch_explained(Provider::Codex, None, 0.02, &Provider::ALL);
+
+        // Two competing reservations on Claude: A takes 0.02 (0.82), B takes 0.02 (0.84).
+        let (d_a, res_a, _) = b.dispatch_exact_configured(Provider::ClaudeCode, 0.02);
+        assert_eq!(d_a, Decision::Dispatch(Provider::ClaudeCode));
+        let res_a = res_a.expect("reservation A");
+        let (d_b, res_b, _) = b.dispatch_exact_configured(Provider::ClaudeCode, 0.02);
+        assert_eq!(d_b, Decision::Dispatch(Provider::ClaudeCode));
+        let res_b = res_b.expect("reservation B");
+
+        // A third competing launch C (0.02) would reach 0.86 > 0.85 hard cap: held.
+        let (d_c, res_c, _) = b.dispatch_exact_configured(Provider::ClaudeCode, 0.02);
+        assert!(matches!(d_c, Decision::Freeze { provider: Provider::ClaudeCode, .. }), "{d_c:?}");
+        assert_eq!(res_c, None);
+        let (_, why) = b.preview_launch_explained(Provider::ClaudeCode, None, 0.02, &Provider::ALL);
+        let why = why.expect("moved to Codex");
+        assert!(!why.pinned_fits, "{why:?}");
+        assert!(why.detail.contains("4% in flight"), "{}", why.detail);
+
+        // Launch A cancels and releases twice (replay): duplicate release must not
+        // drop B's reservation, and headroom immediately unblocks C.
+        b.release(res_a);
+        b.release(res_a);
+        let (_, why_after_cancel) = b.preview_launch_explained(Provider::ClaudeCode, None, 0.02, &Provider::ALL);
+        let why_after_cancel = why_after_cancel.expect("still sticky on Codex");
+        assert!(why_after_cancel.pinned_fits, "{why_after_cancel:?}");
+        assert!(why_after_cancel.detail.contains("2% in flight"), "{}", why_after_cancel.detail);
+
+        let (d_c2, res_c2, _) = b.dispatch_exact_configured(Provider::ClaudeCode, 0.02);
+        assert_eq!(d_c2, Decision::Dispatch(Provider::ClaudeCode));
+        let res_c2 = res_c2.expect("reservation C admitted after A cancelled");
+        // Both B and C now hold 0.04 in flight; a fourth competing launch is still blocked.
+        let (d_d, res_d, _) = b.dispatch_exact_configured(Provider::ClaudeCode, 0.02);
+        assert!(matches!(d_d, Decision::Freeze { provider: Provider::ClaudeCode, .. }), "{d_d:?}");
+        assert_eq!(res_d, None);
+
+        b.release(res_b);
+        b.release(res_c2);
+        assert_eq!(b.effective_fraction(Provider::ClaudeCode), Some(0.80));
+    }
+
+    #[test]
     fn worst_case_payload_stays_under_700_bytes() {
         // Every optional field at once, with two-decimal values everywhere.
         let (b, clock, readings) = rig_with(BrokerConfig {

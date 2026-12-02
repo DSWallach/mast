@@ -705,6 +705,91 @@ class TokenEfficiencyReportTests(unittest.TestCase):
             self.assertIn("(partial)", res_md.stdout)
             self.assertIn("landed_task_cache_coverage", res_md.stdout)
 
+    def test_w6_whole_file_read_metrics_and_time_window(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            claude_dir = root / "claude"
+            claude_dir.mkdir()
+
+            big_305 = "\n".join(f"line {i}" for i in range(305))
+            small_200 = "\n".join(f"line {i}" for i in range(200))
+
+            # Pre-window session (2026-12-01T10:00:00Z): one unbounded >300-line Read
+            pre_events = [
+                {
+                    "type": "assistant",
+                    "timestamp": "2026-12-01T10:00:00.000Z",
+                    "message": {
+                        "content": [
+                            {"type": "tool_use", "id": "r1", "name": "Read", "input": {"file_path": "/repo/big.rs"}},
+                        ]
+                    },
+                },
+                {
+                    "type": "user",
+                    "timestamp": "2026-12-01T10:00:01.000Z",
+                    "message": {
+                        "content": [
+                            {"type": "tool_result", "tool_use_id": "r1", "content": big_305},
+                        ]
+                    },
+                },
+            ]
+            # Post-window session (2026-12-02T01:00:00Z): one bounded >300-line Read + one unbounded <=300-line Read
+            post_events = [
+                {
+                    "type": "assistant",
+                    "timestamp": "2026-12-02T01:00:00.000Z",
+                    "message": {
+                        "content": [
+                            {"type": "tool_use", "id": "r2", "name": "Read", "input": {"file_path": "/repo/big.rs", "offset": 1, "limit": 305}},
+                            {"type": "tool_use", "id": "r3", "name": "Read", "input": {"file_path": "/repo/small.rs"}},
+                        ]
+                    },
+                },
+                {
+                    "type": "user",
+                    "timestamp": "2026-12-02T01:00:01.000Z",
+                    "message": {
+                        "content": [
+                            {"type": "tool_result", "tool_use_id": "r2", "content": big_305},
+                            {"type": "tool_result", "tool_use_id": "r3", "content": small_200},
+                        ]
+                    },
+                },
+            ]
+            (claude_dir / "pre.jsonl").write_text("\n".join(json.dumps(e) for e in pre_events) + "\n", encoding="utf-8")
+            (claude_dir / "post.jsonl").write_text("\n".join(json.dumps(e) for e in post_events) + "\n", encoding="utf-8")
+
+            all_res = self.run_cli("--claude-dir", str(claude_dir), "--format", "json")
+            self.assertEqual(all_res.returncode, 0, all_res.stderr)
+            all_rm = json.loads(all_res.stdout)["claude_transcript_tools"]["read_metrics"]
+            self.assertEqual(all_rm["read_calls"], 3)
+            self.assertEqual(all_rm["bounded_read_calls"], 1)
+            self.assertEqual(all_rm["unbounded_read_calls"], 2)
+            self.assertEqual(all_rm["whole_file_reads_over_300_lines"], 1)
+            self.assertEqual(all_rm["whole_file_reads_over_300_bytes"], len(big_305.encode("utf-8")))
+
+            # Filter post-window only (2026-12-02T00:34:00Z = 1796171640000 ms)
+            cutoff_ms = int(
+                __import__("datetime")
+                .datetime(2026, 12, 2, 0, 34, 0, tzinfo=__import__("datetime").timezone.utc)
+                .timestamp()
+                * 1000
+            )
+            post_res = self.run_cli("--claude-dir", str(claude_dir), "--since-ms", str(cutoff_ms), "--format", "json")
+            self.assertEqual(post_res.returncode, 0, post_res.stderr)
+            post_ct = json.loads(post_res.stdout)["claude_transcript_tools"]
+            self.assertEqual(post_ct["sessions_scanned"], 1)
+            self.assertEqual(post_ct["read_metrics"]["whole_file_reads_over_300_lines"], 0)
+            self.assertEqual(post_ct["read_metrics"]["bounded_read_calls"], 1)
+
+            pre_res = self.run_cli("--claude-dir", str(claude_dir), "--until-ms", str(cutoff_ms), "--format", "json")
+            self.assertEqual(pre_res.returncode, 0, pre_res.stderr)
+            pre_ct = json.loads(pre_res.stdout)["claude_transcript_tools"]
+            self.assertEqual(pre_ct["sessions_scanned"], 1)
+            self.assertEqual(pre_ct["read_metrics"]["whole_file_reads_over_300_lines"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

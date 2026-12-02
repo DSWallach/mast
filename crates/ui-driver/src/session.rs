@@ -69,6 +69,7 @@ pub struct Session {
     render: bool,
     frame: Frame,
     header: String,
+    driver_artifact_renderer_installed: bool,
     // Drives the UI tasks and restart coordination.
     _runtime: Arc<tokio::runtime::Runtime>,
     #[cfg(test)]
@@ -194,6 +195,7 @@ impl Session {
             render,
             frame: Frame::default(),
             header: header_prefix,
+            driver_artifact_renderer_installed: false,
             _runtime: runtime,
             #[cfg(test)]
             drain_pending: None,
@@ -652,4 +654,223 @@ impl Session {
             .map_err(|e| format!("capture: {e:#}"))?;
         image.save(path).map_err(|e| e.to_string())
     }
+
+    /// Publish an HTML fragment for `chat_id`, call `artifact_render_check`
+    /// through the live engine + UI `WatchArtifactRenderRequests` loop, and
+    /// validate the W1 compact-reply contract (<= `max_bytes`, local PNG paths
+    /// on disk, bounded warnings, no inline image/HTML payload).
+    #[allow(clippy::too_many_arguments)]
+    pub fn artifact_render_check(
+        &mut self,
+        chat_id: &str,
+        space_id: &str,
+        worktree: &Path,
+        filename: &str,
+        html: &str,
+        expect_screenshots: bool,
+        max_bytes: usize,
+        expect_omitted: bool,
+    ) -> Result<Timing, String> {
+        let started = Instant::now();
+        let engine = self
+            .cx
+            .update(|cx| mast_ui::snapshot::world_engine(&self.shell, cx))?;
+        if !self.driver_artifact_renderer_installed {
+            // Stop the default platform-renderer subscription first and wait for
+            // the engine to observe 0 subscribers so no request can race into the
+            // display-requiring platform renderer inside the sandbox.
+            self.cx.update(|cx| {
+                mast_ui::snapshot::world_stop_artifact_render_executor(&self.shell, cx);
+            });
+            self.cx.run_until_parked();
+            let drop_deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let count = self._runtime.block_on(engine.render_subscriber_count())?;
+                if count == 0 {
+                    break;
+                }
+                if Instant::now() >= drop_deadline {
+                    return Err("previous artifact render executor did not unsubscribe in time".into());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+                self.cx.run_until_parked();
+            }
+            self.cx.update(|cx| {
+                mast_ui::snapshot::world_install_driver_artifact_renderer(&self.shell, cx)
+            })?;
+            self.driver_artifact_renderer_installed = true;
+            self.cx.run_until_parked();
+            let sub_deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let count = self
+                    ._runtime
+                    .block_on(engine.render_subscriber_count())?;
+                if count >= 1 {
+                    break;
+                }
+                if Instant::now() >= sub_deadline {
+                    return Err("UI artifact render executor did not subscribe in time".into());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+                self.cx.run_until_parked();
+            }
+        }
+
+        let rel_path = Path::new(filename);
+        let full_path = worktree.join(rel_path);
+        if let Some(parent) = full_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("create artifact dir: {e}"))?;
+        }
+        std::fs::write(&full_path, html).map_err(|e| format!("write artifact fixture: {e}"))?;
+
+        let run_id = format!("driver-render-{}", filename.replace('.', "-"));
+        let idempotency_key = format!("driver-publish-{}", filename.replace('.', "-"));
+        let lease = self
+            ._runtime
+            .block_on(engine.mint_agent_token(chat_id, &run_id, space_id))?;
+        let token = lease.token().to_owned();
+        let rel_str = rel_path.to_string_lossy().into_owned();
+        let rpc = engine.rpc().clone();
+
+        let call_task = self._runtime.spawn(async move {
+            let _keep_lease = lease;
+            let published: serde_json::Value = rpc
+                .call(
+                    mast_proto::agent_tools::TOOL_CALL_METHOD,
+                    serde_json::json!({
+                        "token": token,
+                        "tool": "artifact_publish",
+                        "arguments": {
+                            "path": rel_str,
+                            "title": "Driver W1 Render Check",
+                            "note": "ui-driver scenario",
+                            "idempotencyKey": idempotency_key,
+                        }
+                    }),
+                )
+                .await
+                .map_err(|e| format!("artifact_publish failed: {e}"))?;
+            let artifact_id = published["artifactId"]
+                .as_str()
+                .ok_or_else(|| format!("artifact_publish missing artifactId: {published}"))?
+                .to_owned();
+            rpc.call(
+                mast_proto::agent_tools::TOOL_CALL_METHOD,
+                serde_json::json!({
+                    "token": token,
+                    "tool": "artifact_render_check",
+                    "arguments": {
+                        "artifactId": artifact_id,
+                    }
+                }),
+            )
+            .await
+            .map_err(|e| format!("artifact_render_check failed: {e}"))
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !call_task.is_finished() {
+            if Instant::now() >= deadline {
+                call_task.abort();
+                return Err("artifact_render_check timed out waiting for UI executor".into());
+            }
+            self.cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let reply: serde_json::Value = self
+            ._runtime
+            .block_on(call_task)
+            .map_err(|e| format!("artifact_render_check task panicked: {e}"))??;
+
+        validate_render_check_reply(&reply, expect_screenshots, max_bytes, expect_omitted)?;
+        let mut timing = self.settle();
+        timing.wall_ms = started.elapsed().as_secs_f64() * 1000.0;
+        Ok(timing)
+    }
+}
+
+fn contains_forbidden_inline_key(value: &serde_json::Value) -> Option<&'static str> {
+    const FORBIDDEN: &[&str] = &["pngBase64", "screenshotPngBase64", "html", "dataUrl"];
+    match value {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                if let Some(&bad) = FORBIDDEN.iter().find(|&&f| f == k) {
+                    return Some(bad);
+                }
+                if let Some(found) = contains_forbidden_inline_key(v) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        serde_json::Value::Array(items) => items.iter().find_map(contains_forbidden_inline_key),
+        _ => None,
+    }
+}
+
+fn validate_render_check_reply(
+    reply: &serde_json::Value,
+    expect_screenshots: bool,
+    max_bytes: usize,
+    expect_omitted: bool,
+) -> Result<(), String> {
+    let serialized = serde_json::to_vec(reply).map_err(|e| e.to_string())?;
+    if serialized.len() > max_bytes {
+        return Err(format!(
+            "artifact_render_check reply is {} bytes, exceeding {max_bytes}-byte cap",
+            serialized.len()
+        ));
+    }
+    if reply["renderUnavailable"] != serde_json::json!(false) {
+        return Err(format!("expected renderUnavailable=false, got {reply}"));
+    }
+    if let Some(bad) = contains_forbidden_inline_key(reply) {
+        return Err(format!("reply contained forbidden inline payload key {bad:?}: {reply}"));
+    }
+    let warnings = reply["warnings"]
+        .as_array()
+        .ok_or_else(|| format!("reply missing warnings array: {reply}"))?;
+    if warnings.len() > 20 {
+        return Err(format!("reply returned {} warnings (> 20 cap)", warnings.len()));
+    }
+    for w in warnings {
+        let text = w
+            .as_str()
+            .ok_or_else(|| format!("warning is not a string: {w}"))?;
+        if text.chars().count() > 200 {
+            return Err(format!("warning exceeds 200 chars ({}): {text}", text.chars().count()));
+        }
+    }
+    if expect_omitted && reply["warningsOmitted"].as_u64().unwrap_or(0) == 0 {
+        return Err(format!("expected warningsOmitted > 0 under budget stress, got {reply}"));
+    }
+    let screenshots = reply["screenshots"]
+        .as_array()
+        .ok_or_else(|| format!("reply missing screenshots array: {reply}"))?;
+    if expect_screenshots && screenshots.is_empty() {
+        return Err(format!("expected at least one local screenshot path, got {reply}"));
+    }
+    for shot in screenshots {
+        let path = shot["path"]
+            .as_str()
+            .ok_or_else(|| format!("screenshot missing path: {shot}"))?;
+        let width = shot["width"].as_u64().unwrap_or(0);
+        let height = shot["height"].as_u64().unwrap_or(0);
+        let bytes = shot["bytes"].as_u64().unwrap_or(0);
+        if width == 0 || height == 0 || bytes == 0 {
+            return Err(format!("screenshot metadata invalid: {shot}"));
+        }
+        let content = std::fs::read(path)
+            .map_err(|e| format!("screenshot file {path:?} unreadable: {e}"))?;
+        if content.len() as u64 != bytes {
+            return Err(format!(
+                "screenshot file {path:?} has {} bytes on disk, reply reported {bytes}",
+                content.len()
+            ));
+        }
+        if !content.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Err(format!("screenshot file {path:?} is not a PNG"));
+        }
+    }
+    Ok(())
 }

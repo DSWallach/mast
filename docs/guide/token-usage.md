@@ -190,11 +190,11 @@ isolate that child's share of the parent context. The provider-token rankings
 and Efficiency candidates use per-observation agent attribution instead.
 
 Packaged and development-app builds pass provenance explicitly through
-`MAST_USAGE_BUILD_REVISION`, using `sh scripts/build-revision.sh`. For a manual
-build, export that value before invoking Cargo. Cargo tracks the environment
-value even in the shared cache. Builds without explicit provenance report
-**unknown**, rather than risking another worktree's commit label. This metadata
-does not cause engine rebuilds on unrelated UI edits.
+`MAST_USAGE_BUILD_REVISION`, using `sh scripts/build-revision.sh` (which also
+appends `-dirty` when tracked files have uncommitted edits). Manual Cargo builds
+inside a Git checkout fall back to `git rev-parse HEAD` automatically and watch
+only Git refs, so unrelated UI edits still do not rebuild `mast-engine`. Only
+source archives without Git metadata (and no explicit env var) report **unknown**.
 
 ## Model fit and pins
 

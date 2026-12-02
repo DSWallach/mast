@@ -732,6 +732,44 @@ fn comparison_groups_retain_build_identity_even_with_the_same_package_version() 
 }
 
 #[test]
+fn compiled_build_revision_matches_checkout_git_head_and_records_on_turns() {
+    let rev = env!("MAST_USAGE_BUILD_REVISION");
+    let git_out = mast_harness::git_command()
+        .args(["rev-parse", "HEAD"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output();
+    if let Ok(out) = git_out
+        && out.status.success()
+    {
+        let head = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        assert_ne!(rev, "unknown", "builds inside a Git checkout must report a commit SHA");
+        let sha = rev.strip_suffix("-dirty").unwrap_or(rev);
+        assert_eq!(sha.len(), 40, "expected 40-char hex SHA in {rev:?}");
+        assert!(sha.bytes().all(|b| b.is_ascii_hexdigit()), "non-hex SHA in {rev:?}");
+        assert_eq!(sha, head, "build_revision SHA must match checkout HEAD");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = TokenUsage::open(dir.path()).unwrap();
+    store.begin("chat", "rev-run", &request(), "Conversation");
+    store.observe("chat", &measurement("usage", "model", "turn", 10, 1));
+    store.observe("chat", &done());
+    store.flush().unwrap();
+    let recorded: String = store
+        .0
+        .lock()
+        .unwrap()
+        .db
+        .query_row(
+            "SELECT json_extract(context, '$.buildRevision') FROM turns WHERE id = 'rev-run:0'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(recorded, rev);
+}
+
+#[test]
 #[ignore = "synthetic ledger timing; run explicitly when evaluating monitoring overhead"]
 fn large_ledger_snapshot_and_capture_overhead() {
     let dir = tempfile::tempdir().unwrap();

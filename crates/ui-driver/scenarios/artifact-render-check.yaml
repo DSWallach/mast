@@ -1,0 +1,27 @@
+# W1: Call artifact_render_check through the live embedded engine and headed UI
+# render-check executor, asserting the <=4 KiB compact reply, bounded warnings,
+# and local PNG screenshot paths with no inline image/HTML payload.
+name: artifact-render-check
+world: { preset: small, seed: 1 }
+screenshot: on-fail
+steps:
+  - open: { chat: "Review the workspace" }
+    caption: Open the seeded chat attached to the fixture worktree.
+  - expect: { text: "Walk me through the design.", within: "#transcript-region" }
+    criterion: chat-loaded
+    caption: The chat transcript loads before invoking artifact_render_check.
+  - artifact_render_check:
+      html: "<main><h1>W1 Compact Check</h1><p>Rendered via WatchArtifactRenderRequests.</p></main>"
+      screenshots: true
+      max_bytes: 4096
+    criterion: render-check-compact
+    caption: artifact_render_check routes to the UI executor and returns <=4 KiB with local PNG paths.
+  - artifact_render_check:
+      html: "<main data-test='MAST_OVERFLOW_TEST'><h1>Budget Stress</h1></main>"
+      screenshots: true
+      max_bytes: 4096
+      expect_omitted: true
+    criterion: render-check-budget-cap
+    caption: Even with 25 long probe warnings, the serialized reply stays within 4 KiB and bounds warnings.
+  - settle
+    caption: The UI remains responsive after serving render checks.

@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import collections
 import csv
+import datetime
 import hashlib
 import json
 import os
@@ -459,10 +460,41 @@ def payload_utf8_bytes(content: Any) -> int:
     return len(json.dumps(content, separators=(",", ":"), sort_keys=True).encode("utf-8"))
 
 
+def payload_line_count(content: Any) -> int:
+    if content is None:
+        return 0
+    if isinstance(content, str):
+        return len(content.splitlines())
+    if isinstance(content, list):
+        total = 0
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
+                total += len(item["text"].splitlines())
+        return total
+    return 0
+
+
+def parse_iso_timestamp_ms(raw: Any) -> int | None:
+    if not isinstance(raw, str) or not raw:
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return int(dt.timestamp() * 1000)
+
+
 def analyze_claude_transcripts(
     claude_dirs: list[Path],
     project_filter: str | None = None,
     top_n: int = 20,
+    since_ms: int | None = None,
+    until_ms: int | None = None,
 ) -> dict[str, Any]:
     """Scan local Claude Code JSONL transcripts (read-only) for tool-byte metrics."""
     jsonl_files: list[Path] = []
@@ -496,15 +528,21 @@ def analyze_claude_transcripts(
     total_repeated_reads = 0
     total_repeated_read_bytes = 0
     compact_boundaries = 0
+    read_calls = 0
+    read_bytes = 0
+    bounded_read_calls = 0
+    unbounded_read_calls = 0
+    whole_file_reads_over_300_lines = 0
+    whole_file_reads_over_300_bytes = 0
 
     for path in jsonl_files:
-        sessions_scanned += 1
-        tool_uses: dict[str, tuple[str, str, str | None]] = {}
+        tool_uses: dict[str, tuple[str, str, str | None, bool]] = {}
         seen_read_paths: set[str] = set()
         # Each uncompacted segment tracks (key, bytes) of tool results already in context
         segment_results: list[tuple[tuple[str, str], int]] = []
         has_api_request_events = False
         events: list[dict[str, Any]] = []
+        earliest_ts_ms: int | None = None
 
         with path.open("r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
@@ -517,10 +555,28 @@ def analyze_claude_transcripts(
                     continue
                 if not isinstance(obj, dict):
                     continue
+                ts_ms = parse_iso_timestamp_ms(obj.get("timestamp"))
+                if ts_ms is not None and (earliest_ts_ms is None or ts_ms < earliest_ts_ms):
+                    earliest_ts_ms = ts_ms
                 if obj.get("type") == "api-request":
                     has_api_request_events = True
                 events.append(obj)
 
+        if since_ms is not None or until_ms is not None:
+            session_ts_ms = earliest_ts_ms
+            if session_ts_ms is None:
+                try:
+                    session_ts_ms = int(path.stat().st_mtime * 1000)
+                except OSError:
+                    session_ts_ms = None
+            if session_ts_ms is None:
+                continue
+            if since_ms is not None and session_ts_ms < since_ms:
+                continue
+            if until_ms is not None and session_ts_ms >= until_ms:
+                continue
+
+        sessions_scanned += 1
         awaiting_compact_summary = False
         for obj in events:
             ev_type = obj.get("type")
@@ -565,6 +621,7 @@ def analyze_claude_transcripts(
                     if not isinstance(tu_id, str):
                         continue
                     read_path: str | None = None
+                    unbounded_read = False
                     if name == "Bash":
                         tool_label = "Bash"
                         head = extract_command_head(str(inp.get("command") or ""))
@@ -583,7 +640,8 @@ def analyze_claude_transcripts(
                             fp = inp.get("file_path") or inp.get("path")
                             if isinstance(fp, str) and fp:
                                 read_path = fp
-                    tool_uses[tu_id] = (tool_label, head, read_path)
+                            unbounded_read = inp.get("offset") is None and inp.get("limit") is None
+                    tool_uses[tu_id] = (tool_label, head, read_path, unbounded_read)
 
             elif ev_type == "user":
                 for block in content:
@@ -592,7 +650,7 @@ def analyze_claude_transcripts(
                     tu_id = block.get("tool_use_id")
                     if not isinstance(tu_id, str) or tu_id not in tool_uses:
                         continue
-                    tool_label, head, read_path = tool_uses[tu_id]
+                    tool_label, head, read_path, unbounded_read = tool_uses[tu_id]
                     rbytes = payload_utf8_bytes(block.get("content"))
                     key = (tool_label, head)
                     row = agg[key]
@@ -602,6 +660,16 @@ def analyze_claude_transcripts(
                         row["errors"] += 1
                     total_tool_results += 1
                     total_bytes += rbytes
+                    if tool_label == "Read":
+                        read_calls += 1
+                        read_bytes += rbytes
+                        if unbounded_read:
+                            unbounded_read_calls += 1
+                            if not block.get("is_error") and payload_line_count(block.get("content")) > 300:
+                                whole_file_reads_over_300_lines += 1
+                                whole_file_reads_over_300_bytes += rbytes
+                        else:
+                            bounded_read_calls += 1
                     if read_path is not None:
                         if read_path in seen_read_paths:
                             row["repeated_reads"] += 1
@@ -645,6 +713,20 @@ def analyze_claude_transcripts(
         "total_carried_byte_requests": total_carried,
         "total_repeated_reads": total_repeated_reads,
         "total_repeated_read_bytes": total_repeated_read_bytes,
+        "read_metrics": {
+            "read_calls": read_calls,
+            "read_bytes": read_bytes,
+            "read_bytes_per_session": round(read_bytes / sessions_scanned, 1) if sessions_scanned else 0.0,
+            "bounded_read_calls": bounded_read_calls,
+            "unbounded_read_calls": unbounded_read_calls,
+            "whole_file_reads_over_300_lines": whole_file_reads_over_300_lines,
+            "whole_file_reads_over_300_bytes": whole_file_reads_over_300_bytes,
+            "whole_file_reads_over_300_per_session": round(
+                whole_file_reads_over_300_lines / sessions_scanned, 3
+            )
+            if sessions_scanned
+            else 0.0,
+        },
         "unique_tool_heads": len(rows_sorted),
         "top_breakdown": breakdown,
     }
@@ -1235,7 +1317,13 @@ def build_report(
 
     # Optional Claude transcript tool-byte breakdown
     claude_report = (
-        analyze_claude_transcripts(claude_dirs, project_filter=project_filter, top_n=top_n)
+        analyze_claude_transcripts(
+            claude_dirs,
+            project_filter=project_filter,
+            top_n=top_n,
+            since_ms=since_ms,
+            until_ms=until_ms,
+        )
         if claude_dirs
         else None
     )
@@ -1558,6 +1646,16 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"{fmt_int(cr['total_repeated_reads'])} repeated file reads / "
             f"{fmt_int(cr['total_repeated_read_bytes'])} bytes)."
         )
+        rm = cr.get("read_metrics")
+        if rm is not None:
+            lines.append(
+                f"W6 `Read` discipline: **{fmt_int(rm['read_calls'])}** calls "
+                f"({fmt_int(rm['bounded_read_calls'])} bounded, {fmt_int(rm['unbounded_read_calls'])} unbounded), "
+                f"**{fmt_float(rm['read_bytes_per_session'], 1)}** `Read` bytes/session, "
+                f"**{fmt_int(rm['whole_file_reads_over_300_lines'])}** unbounded `>300`-line whole-file reads "
+                f"({rm['whole_file_reads_over_300_per_session']:.3f}/session, "
+                f"{fmt_int(rm['whole_file_reads_over_300_bytes'])} bytes)."
+            )
         lines.append("")
         lines.append("| Tool | Command Head | Calls | Raw Bytes | Avg Bytes | Carried Byte-Reqs | Carried Share | Repeated Reads | Repeated Read Bytes |")
         lines.append("|---|---|---:|---:|---:|---:|---:|---:|---:|")
