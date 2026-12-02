@@ -102,7 +102,10 @@ mode, no override. Only clearing the debt lifts it.
 
 - `SpecOrchestrator` S5 settle, S6 `audit` and S7 `closeout` return `Step::Blocked` with the refusal.
 - `ReviewDispatcher::dispatch_spec_audit` (given the ledger by `with_living_docs`) returns `SpecAuditError::DocsOwed` and starts no auditor.
-- `work_outline_set_status` with `completed` is refused for a project (any owed row) or an item (rows it, or an item under it, owns).
+- Completing a work item is refused at one shared write path, `WorkspaceHost::work_outline_mutate_admin_with_receipt` (`debt_gate::completion_refusal`). Every caller goes through it: `work_outline_set_status`, the `work_outline_admin` `status` step, queue tools, merged-PR auto-completion and Linear sync. A project is held by any owed row; an item is held by a row it owns or that an item under it owns (so a container above the owning ticket is held, and an ownerless row holds only the project root).
+- The automatic callers (merged-PR auto-completion, Linear sync) leave the item as it was and log the refusal text as a warning; they do not fail loudly.
+- **Exemption:** the user's own status change from the UI or RPC (actor kind `user`) is NOT gated, for now. It is the single function `user_status_change_is_exempt` in `debt_gate.rs`; making the gate apply to the user is a one-line change there.
+- `dispatch_spec_audit` carries only its function-level guard (`SpecAuditError::DocsOwed`); it has no second check at a lower layer.
 
 `debt_gate::refusal(action, rows)` builds the text. It lists each document with
 how long it has been owed and says how to clear it: update the repo document and

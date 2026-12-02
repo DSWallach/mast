@@ -1024,6 +1024,7 @@ impl EngineCore {
                 }
             });
         }
+        workspace.set_doc_debt_gate(sessions.agent_tokens().pending_handoffs.living_docs());
         // Publishing the artifact a doc debt points at is the update that clears it.
         if let Some(ledger) = sessions.agent_tokens().pending_handoffs.living_docs() {
             artifacts.set_revision_published_hook(Some(Arc::new(move |artifact, hash| {

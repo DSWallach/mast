@@ -5,7 +5,59 @@
 //! clearing the debt lifts it. The text names each owed document and says how
 //! to clear it.
 
-use super::{DocDriftStatus, LivingDocRow};
+use super::{DocDriftStatus, LivingDocRow, LivingDocStore};
+use mast_proto::{WorkItemStatus, WorkOutlineActor, WorkOutlineActorKind, WorkOutlineMutation, WorkOutlineSnapshot};
+
+/// The ONE exemption from the completion gate: the user's own status change
+/// from the UI or RPC. Pending David's decision on whether the gate applies to
+/// him; to make it apply, make this return `false` (a one-line change).
+fn user_status_change_is_exempt(actor: &WorkOutlineActor) -> bool {
+    actor.kind == WorkOutlineActorKind::User
+}
+
+fn in_subtree(snapshot: &WorkOutlineSnapshot, root: &str, target: &str) -> bool {
+    let mut cursor = Some(target.to_owned());
+    let mut steps = 0usize;
+    while let Some(id) = cursor {
+        if id == root {
+            return true;
+        }
+        steps += 1;
+        if steps > snapshot.items.len() {
+            return false;
+        }
+        cursor = snapshot.item(&id).and_then(|item| item.parent_work_item_id.clone());
+    }
+    false
+}
+
+/// The completion gate, applied at the one shared write path
+/// (`WorkspaceHost::work_outline_mutate_admin_with_receipt`) so every caller
+/// is covered: `work_outline_set_status`, the `work_outline_admin` batch,
+/// queue tools, merged-PR auto-completion and Linear sync. Returns the refusal
+/// when `mutation` completes a project (any owed row) or an item (a row it, or
+/// an item under it, owns) while documents are owed. Automatic callers log the
+/// refusal and leave the item active.
+pub fn completion_refusal(
+    store: &LivingDocStore,
+    snapshot: &WorkOutlineSnapshot,
+    mutation: &WorkOutlineMutation,
+    actor: &WorkOutlineActor,
+) -> Option<String> {
+    let WorkOutlineMutation::UpdateWorkItem(params) = mutation else { return None };
+    if params.changes.status != Some(WorkItemStatus::Completed) || user_status_change_is_exempt(actor) {
+        return None;
+    }
+    let target = params.work_item_id.as_str();
+    let project = snapshot.project_root(target)?.id.clone();
+    let rows: Vec<LivingDocRow> = store
+        .ledger(&project)
+        .rows
+        .into_iter()
+        .filter(|row| project == target || row.owner_scope_item_id == target || in_subtree(snapshot, target, &row.owner_scope_item_id))
+        .collect();
+    refusal("completing this work item", &rows)
+}
 
 /// Rows that block the audit and closeout: documentation still owed or drifted.
 pub fn blocking_rows(rows: &[LivingDocRow]) -> Vec<&LivingDocRow> {

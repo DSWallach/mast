@@ -14032,36 +14032,75 @@ async fn only_a_manager_or_admin_can_exempt_a_land_and_must_give_a_reason() {
     assert_eq!(exempt(admin, "ex-admin", json!("typo")).await.unwrap()["exempt"], true);
 }
 
+fn owed_row(doc: &str, owner: &str) -> mast_engine::living_docs::LivingDocRow {
+    use mast_engine::living_docs::{DocDriftStatus, LivingDocRow};
+    LivingDocRow {
+        doc_id: doc.into(),
+        owner_scope_item_id: owner.into(),
+        drift_status: DocDriftStatus::OwedUpdate,
+        owed_since_commit: Some("abc1234567890".into()),
+        current_hash: "h1".into(),
+        ..LivingDocRow::default()
+    }
+}
+
+fn status_of(rig: &Rig, id: &str) -> mast_proto::WorkItemStatus {
+    snapshot(rig).item(id).expect("item").status
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn completing_a_project_or_item_is_refused_while_its_docs_are_owed() {
-    use mast_engine::living_docs::{DocDriftStatus, LivingDocRow};
+    use mast_proto::WorkItemStatus::Completed;
     let (rig, p) = living_doc_rig().await;
     let store = rig.core.sessions.agent_tokens().test_living_docs().expect("ledger");
-    store
-        .update(&p.project, |ledger| {
-            ledger.rows.push(LivingDocRow {
-                doc_id: "artifact:arch".into(),
-                owner_scope_item_id: p.ticket.clone(),
-                drift_status: DocDriftStatus::OwedUpdate,
-                owed_since_commit: Some("abc1234567890".into()),
-                current_hash: "h1".into(),
-                ..LivingDocRow::default()
-            })
-        })
-        .unwrap();
+    store.update(&p.project, |ledger| ledger.rows.push(owed_row("artifact:arch", &p.ticket))).unwrap();
     extra_chat(&rig, "chat-dg-admin", &p.bystander).await;
     rig.core.sessions.agent_tokens().admin().grant("chat-dg-admin", SPACE, Some(600), true);
     let (_l, manager) = mint_token(&rig, "chat-dg-admin");
-    for (target, key) in [(&p.ticket, "dg-item"), (&p.project, "dg-project")] {
+    // The owning ticket, the container above it and the project are held.
+    for (target, key) in [(&p.ticket, "dg-item"), (&p.tickets, "dg-container"), (&p.project, "dg-project")] {
         let err = tool(&rig, &manager, "work_outline_set_status", json!({ "workItemId": target, "status": "completed", "idempotencyKey": key })).await.unwrap_err();
         assert!(err.contains("artifact:arch") && err.contains("no override") && err.contains("publish"), "{target}: {err}");
+        assert_ne!(status_of(&rig, target), Completed, "{target} stays open");
     }
-    // An unrelated item is not held by the debt.
-    assert!(!tool(&rig, &manager, "work_outline_set_status", json!({ "workItemId": p.planning, "status": "active", "idempotencyKey": "dg-active" })).await.is_err_and(|e| e.contains("Refused")));
+    // The work_outline_admin batch op is held too.
+    let err = admin(&rig, &manager, json!({ "idempotencyKey": "dg-admin", "steps": [{ "op": "status", "itemId": p.ticket, "status": "completed" }] })).await.unwrap_err();
+    assert!(err.contains("artifact:arch") && err.contains("no override"), "{err}");
+    assert_ne!(status_of(&rig, &p.ticket), Completed);
+    // An item that owns nothing and sits outside the owner's line is not held.
+    tool(&rig, &manager, "work_outline_set_status", json!({ "workItemId": p.planning, "status": "completed", "idempotencyKey": "dg-planning" })).await.unwrap();
+    assert_eq!(status_of(&rig, &p.planning), Completed);
     // Publishing the artifact clears the debt, which lifts the refusal.
     store.on_artifact_published(&p.project, "artifact:arch", "h2").unwrap();
-    let done = tool(&rig, &manager, "work_outline_set_status", json!({ "workItemId": p.ticket, "status": "completed", "idempotencyKey": "dg-done" })).await;
-    assert!(!done.as_ref().is_err_and(|e| e.contains("Refused")), "{done:?}");
+    tool(&rig, &manager, "work_outline_set_status", json!({ "workItemId": p.ticket, "status": "completed", "idempotencyKey": "dg-done" })).await.unwrap();
+    assert_eq!(status_of(&rig, &p.ticket), Completed);
+    assert_ne!(status_of(&rig, &p.project), Completed);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ownerless_owed_row_holds_only_the_project_root() {
+    use mast_proto::WorkItemStatus::Completed;
+    let (rig, p) = living_doc_rig().await;
+    let store = rig.core.sessions.agent_tokens().test_living_docs().expect("ledger");
+    store.update(&p.project, |ledger| ledger.rows.push(owed_row("repo:docs/a.md", ""))).unwrap();
+    extra_chat(&rig, "chat-dg-own", &p.bystander).await;
+    rig.core.sessions.agent_tokens().admin().grant("chat-dg-own", SPACE, Some(600), true);
+    let (_l, manager) = mint_token(&rig, "chat-dg-own");
+    tool(&rig, &manager, "work_outline_set_status", json!({ "workItemId": p.ticket, "status": "completed", "idempotencyKey": "own-item" })).await.unwrap();
+    assert_eq!(status_of(&rig, &p.ticket), Completed);
+    let err = tool(&rig, &manager, "work_outline_set_status", json!({ "workItemId": p.project, "status": "completed", "idempotencyKey": "own-root" })).await.unwrap_err();
+    assert!(err.contains("repo:docs/a.md"), "{err}");
+    assert_ne!(status_of(&rig, &p.project), Completed);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_users_own_status_change_is_exempt_from_the_doc_gate() {
+    use mast_proto::WorkItemStatus::Completed;
+    let (rig, p) = living_doc_rig().await;
+    let store = rig.core.sessions.agent_tokens().test_living_docs().expect("ledger");
+    store.update(&p.project, |ledger| ledger.rows.push(owed_row("artifact:arch", &p.ticket))).unwrap();
+    update_item(&rig, "ui-done", &p.ticket, json!({ "status": "completed" })).await.unwrap();
+    assert_eq!(status_of(&rig, &p.ticket), Completed);
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -260,6 +260,8 @@ struct WorkspaceHostInner {
     /// durable snapshot; claimed together with the next snapshot save.
     /// Lock order: `reg` before this.
     pending_ledger_marks: Mutex<Vec<String>>,
+    /// The doc debt ledger the completion gate reads (set once at engine assembly).
+    doc_debt: Mutex<Option<Arc<crate::living_docs::LivingDocStore>>>,
     /// The approval rules `propose_approval_rule` proposed on this device; Accept checks it.
     approval_proposals: crate::approval_proposals::ProposalLedger,
     /// No registry server will ever ack this replica's writes (no edge is
@@ -520,6 +522,7 @@ impl WorkspaceHost {
                 presence_watch: Mutex::new(PresenceWatch::default()),
                 room_joined_at: std::sync::atomic::AtomicI64::new(0),
                 pending_ledger_marks: Mutex::new(Vec::new()),
+                doc_debt: Mutex::new(None),
                 approval_proposals: Default::default(),
                 local_authority: std::sync::atomic::AtomicBool::new(local_authority),
             }),
@@ -1901,6 +1904,11 @@ impl WorkspaceHost {
         self.work_outline_mutate_admin_with_receipt(mutation, actor, admin_space, guard, ledger_keys).map(|(reply, _)| reply)
     }
 
+    /// Wire the doc debt ledger the completion gate checks.
+    pub(crate) fn set_doc_debt_gate(&self, store: Option<Arc<crate::living_docs::LivingDocStore>>) {
+        *lock(&self.inner.doc_debt) = store;
+    }
+
     pub(crate) fn work_outline_mutate_admin_with_receipt(
         &self, mutation: &mast_proto::WorkOutlineMutation, actor: &mast_proto::WorkOutlineActor,
         admin_space: Option<&str>, guard: Option<&crate::work_outline::ManagerGuard>, ledger_keys: &[String],
@@ -1979,6 +1987,15 @@ impl WorkspaceHost {
                     if !self.inner.approval_proposals.verify(&saved.rule.id, &saved.space_id, chat, &crate::approval_proposals::rule_fingerprint(&saved.rule), now) {
                         return Err(mast_proto::WorkOutlineError::new(mast_proto::WorkOutlineErrorCode::Invalid,
                             "This approval card was not made by the proposal tool, or its rule has changed since. Decline it and ask the agent to propose the rule again"));
+                    }
+                }
+            }
+            let debt_store = lock(&self.inner.doc_debt).clone();
+            if let (Some(store), mast_proto::WorkOutlineMutation::UpdateWorkItem(params)) = (debt_store, &prepared) {
+                if let Some(space) = doc.work_item_space(&params.work_item_id) {
+                    let snapshot = doc.work_outline_snapshot(&space, synced);
+                    if let Some(refusal) = crate::living_docs::debt_gate::completion_refusal(&store, &snapshot, &prepared, actor) {
+                        return Err(mast_proto::WorkOutlineError::new(mast_proto::WorkOutlineErrorCode::Invalid, refusal));
                     }
                 }
             }
