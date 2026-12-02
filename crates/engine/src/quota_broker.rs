@@ -703,6 +703,41 @@ fn family_matches_model(family: &str, req_tokens: &[String]) -> bool {
     })
 }
 
+/// Windows that limit work whose model is not yet known (provider-level
+/// status, wake line and failover eligibility). Account-wide windows limit
+/// every model. Without any, the provider has room while some model family
+/// does, so the family with the most room speaks for it: one exhausted family
+/// (Antigravity's "Gemini Models · Week") must not cap models of the others.
+/// The submission itself names its model and is checked against that model's
+/// own windows.
+fn unspecified_model_indices(reading: &ProbeReading) -> Vec<usize> {
+    let all: Vec<usize> = (0..reading.windows.len()).collect();
+    let account_wide: Vec<usize> = all
+        .iter()
+        .copied()
+        .filter(|&i| matches!(reading.windows[i].scope, UsageWindowScope::AccountWide))
+        .collect();
+    if !account_wide.is_empty() {
+        return account_wide;
+    }
+    let mut families: BTreeMap<String, (f32, Vec<usize>)> = BTreeMap::new();
+    for &i in &all {
+        if let UsageWindowScope::ModelFamily(f) = &reading.windows[i].scope {
+            let entry = families.entry(canonical_family(f)).or_insert((0.0, Vec::new()));
+            let used = reading.windows[i].used_fraction;
+            // A non-finite figure poisons its family so evaluation fails closed.
+            entry.0 = if used.is_finite() && entry.0.is_finite() { entry.0.max(used) } else { f32::NAN };
+            entry.1.push(i);
+        }
+    }
+    families
+        .into_values()
+        .filter(|(used, _)| used.is_finite())
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, idx)| idx)
+        .unwrap_or(all)
+}
+
 /// Resolve which windows in `reading` apply to `model` and what reservation
 /// scope should be taken.
 ///
@@ -718,12 +753,13 @@ fn family_matches_model(family: &str, req_tokens: &[String]) -> bool {
 ///   conservatively to all windows and `ReservationScope::All`.
 fn resolve_model_scope(reading: &ProbeReading, model: Option<&str>) -> (ReservationScope, Vec<usize>) {
     let all_indices = || (0..reading.windows.len()).collect::<Vec<_>>();
+    let unspecified = || (ReservationScope::All, unspecified_model_indices(reading));
     let Some(model) = model.map(str::trim).filter(|m| !m.is_empty()) else {
-        return (ReservationScope::All, all_indices());
+        return unspecified();
     };
     let req_tokens = model_tokens(model);
     if req_tokens.is_empty() {
-        return (ReservationScope::All, all_indices());
+        return unspecified();
     }
 
     let mut account_wide = Vec::new();
@@ -1169,6 +1205,14 @@ fn percent(fraction: f32) -> Value {
     json!((f64::from(fraction) * 100.0).round() / 100.0)
 }
 
+/// What a cap judges: `(used + pending, cost)`. At a cap of 100% or more the
+/// only limit left is the provider's own, so in-flight reservations and the
+/// launch cost are estimates that must not hold work below real exhaustion
+/// (0.94 used plus three 0.02 reservations is not a full plan).
+fn admission_figures(used: f32, pending: f32, cost: f32, cap: f32) -> (f32, f32) {
+    if cap >= 1.0 { (used, 0.0) } else { (used + pending, cost) }
+}
+
 /// Whether a provider at `fraction` can take `cost` under `cap`.
 fn fits(fraction: f32, cost: f32, cap: f32) -> bool {
     // The second test matters at zero cost: a provider exactly at the cap
@@ -1359,7 +1403,9 @@ impl QuotaBroker {
         }
         let (_, limiting) =
             evaluate_reading_for_model(state, provider, source, reading, model, cost)?;
-        Some((limiting.used + limiting.pending, limiting.cost))
+        let config = self.config();
+        let cap = config.cap_for(config.policy, provider);
+        Some(admission_figures(limiting.used, limiting.pending, limiting.cost, cap))
     }
 
     /// Start tracking a managed source so polling reads it. Claims call this;
@@ -1976,7 +2022,11 @@ impl QuotaBroker {
         receipt.limiting_reset_at = limiting.resets_at;
         if self.is_stale_in(&state, provider, source, now) {
             receipt.verdict = AdmissionVerdict::ReadingStale;
-        } else if fits(limiting.used + limiting.pending, limiting.cost, receipt.cap) {
+        } else if {
+            let (fraction, scaled) =
+                admission_figures(limiting.used, limiting.pending, limiting.cost, receipt.cap);
+            fits(fraction, scaled, receipt.cap)
+        } {
             receipt.verdict = AdmissionVerdict::Reserved;
             receipt.reservation = Some(Self::reserve_locked(
                 &mut state, provider, source, res_scope, cost, now,
@@ -2130,7 +2180,9 @@ impl QuotaBroker {
             .unwrap_or_else(|| "usage".to_owned());
         // Round up when the verdict is "no" and down when it is "yes", so the
         // sum shown always agrees with it.
-        let fit = fits(limiting.used + limiting.pending, limiting.cost, cap);
+        let (fit_fraction, fit_cost) =
+            admission_figures(limiting.used, limiting.pending, limiting.cost, cap);
+        let fit = fits(fit_fraction, fit_cost, cap);
         let up = !fit;
         let (u, f, c) = (
             tenths(limiting.used, up),
@@ -2584,7 +2636,7 @@ impl QuotaBroker {
                 if state.providers.get(&p).is_some_and(|entry| entry.reading.is_some())
                     && self.is_stale(&state, p, self.clock.now()) { return None; }
                 let f = state.effective(p)?;
-                (f >= self.config().soft_cap).then(|| format!("{} {:.0}%", p.slug(), f * 100.0))
+                (f >= self.config().soft_cap).then(|| format!("{} {:.0}%", p.slug(), f.min(1.0) * 100.0))
             })
             .collect();
         (!parts.is_empty()).then(|| {
@@ -2639,7 +2691,13 @@ impl QuotaBroker {
         let mut providers = serde_json::Map::new();
         for p in Provider::ALL {
             let entry = state.providers.get(&p);
-            let used = entry.and_then(used_fraction);
+            let used = entry.and_then(|e| match e.reading.as_ref() {
+                Some(reading) if !reading.windows.is_empty() => {
+                    evaluate_reading_for_model(&state, p, &Source::Default, reading, None, 0.0)
+                        .map(|(_, limiting)| limiting.used)
+                }
+                _ => used_fraction(e),
+            });
             let mut obj = serde_json::Map::new();
             obj.insert("used".into(), used.map_or(Value::Null, percent));
             obj.insert("inflight".into(), percent(state.inflight(p)));
@@ -4819,6 +4877,106 @@ mod tests {
         let (scope, idx) = resolve_model_scope(&reading, Some("totally-unknown-model"));
         assert_eq!(scope, ReservationScope::All);
         assert_eq!(idx, vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn full_cap_holds_only_at_real_exhaustion_not_for_reservations() {
+        let acct = ProbeAccount::new([6; 32], [7; 32]);
+        let session = |used: f32| ScopedUsageWindow {
+            label: "Session".into(),
+            used_fraction: used,
+            resets_at: None,
+            scope: UsageWindowScope::AccountWide,
+            credit_budget_fraction: None,
+            models: Vec::new(),
+        };
+        let full_cap = BrokerConfig { hard_cap: 1.0, freeze_cap: 1.0, ..BrokerConfig::default() };
+        let (b, _, _) = bound_broker(
+            full_cap,
+            ProbeReading { windows: vec![session(0.94)], credit_budget_fraction: None },
+            acct,
+        );
+        // Three in-flight launches: 0.94 + 0.06 + 0.02 would exceed 1.0.
+        for _ in 0..4 {
+            let r = b.dispatch_on_source_for_model(
+                Provider::ClaudeCode, &Source::Default, Some(acct), None, Some("claude-opus-5-5"), 0.02,
+            );
+            assert_eq!(r.verdict, AdmissionVerdict::Reserved);
+        }
+        assert!(b.effective_fraction(Provider::ClaudeCode).unwrap() > 1.0);
+        // The default cap still counts reservations.
+        let (d, _, _) = bound_broker(
+            BrokerConfig::default(),
+            ProbeReading { windows: vec![session(0.80)], credit_budget_fraction: None },
+            acct,
+        );
+        let mut verdicts = Vec::new();
+        for _ in 0..4 {
+            verdicts.push(
+                d.dispatch_on_source_for_model(
+                    Provider::ClaudeCode, &Source::Default, Some(acct), None, None, 0.02,
+                )
+                .verdict,
+            );
+        }
+        assert_eq!(verdicts.last(), Some(&AdmissionVerdict::Capped));
+        // A genuinely exhausted provider is still held at a full cap.
+        let (e, _, _) = bound_broker(
+            full_cap,
+            ProbeReading { windows: vec![session(1.0)], credit_budget_fraction: None },
+            acct,
+        );
+        let r = e.dispatch_on_source_for_model(
+            Provider::Codex, &Source::Default, Some(acct), None, None, 0.02,
+        );
+        assert_eq!(r.verdict, AdmissionVerdict::Capped);
+    }
+
+    #[test]
+    fn exhausted_model_family_does_not_cap_provider_level_view() {
+        let acct = ProbeAccount::new([8; 32], [9; 32]);
+        let reading = ProbeReading {
+            windows: vec![
+                agy_window("Gemini Models · 5h", "Gemini Models", 0.12, None, &["Gemini 4 Neon"]),
+                agy_window("Gemini Models · Week", "Gemini Models", 1.0, None, &["Gemini 4 Neon"]),
+                agy_window("Claude and GPT models · 5h", "Claude and GPT models", 0.41, None, &["Claude Sonnet 5.5"]),
+                agy_window("Claude and GPT models · Week", "Claude and GPT models", 0.54, None, &["Claude Sonnet 5.5"]),
+            ],
+            credit_budget_fraction: None,
+        };
+        let (b, _, _) = bound_broker(BrokerConfig::default(), reading, acct);
+        // Provider-level (no model): Claude/GPT family has room, so agy is not capped.
+        let used = b.status_payload()["providers"]["agy"]["used"].as_f64().unwrap();
+        assert!((used - 0.54).abs() < 1e-6, "{used}");
+        assert_eq!(b.wake_header(), None);
+        // The Gemini model itself is still held by its own exhausted window.
+        let gemini = b.dispatch_on_source_for_model(
+            Provider::Antigravity, &Source::Default, Some(acct), None, Some("gemini-4-neon"), 0.02,
+        );
+        assert_eq!(gemini.verdict, AdmissionVerdict::Capped);
+        let sonnet = b.dispatch_on_source_for_model(
+            Provider::Antigravity, &Source::Default, Some(acct), None, Some("claude-sonnet-5-5"), 0.02,
+        );
+        assert_eq!(sonnet.verdict, AdmissionVerdict::Reserved);
+    }
+
+    #[test]
+    fn wake_header_never_shows_more_than_100_percent() {
+        let acct = ProbeAccount::new([10; 32], [11; 32]);
+        let reading = ProbeReading {
+            windows: vec![ScopedUsageWindow {
+                label: "Session".into(),
+                used_fraction: 1.0,
+                resets_at: None,
+                scope: UsageWindowScope::AccountWide,
+                credit_budget_fraction: None,
+                models: Vec::new(),
+            }],
+            credit_budget_fraction: None,
+        };
+        let (b, _, _) = bound_broker(BrokerConfig::default(), reading, acct);
+        b.reserve(Provider::Antigravity, 0.02);
+        assert!(!b.wake_header().unwrap_or_default().contains("101%"));
     }
 
     #[test]
