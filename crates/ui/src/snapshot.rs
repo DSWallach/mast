@@ -680,8 +680,69 @@ pub fn space_settings_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<impl Re
     let shell = cx.new(|cx| crate::shell::Shell::new(state.clone(), boot, cx));
     let details = cx.new(|cx| crate::work_outline::details_panel::WorkItemDetails::new(
         state, shell.downgrade(), "s1".into(), "".into(), cx));
-    details.update(cx, |details, _| details.set_data(Some(Arc::new(snapshot)), Arc::new(Vec::new())));
+    details.update(cx, |details, cx| {
+        details.set_data(Some(Arc::new(snapshot)), Arc::new(Vec::new()));
+        if let Some(mode) = std::env::var_os("MAST_PREVIEW_CONTEXT_PROFILES") {
+            let open_editor = mode.to_string_lossy() == "editing";
+            details.set_preview_context_profile(context_profile_preview_files("s1"), open_editor, cx);
+        }
+    });
     cx.new(|_| SpaceSettingsFixture { details, _shell: shell })
+}
+
+fn context_profile_preview_files(space_id: &str) -> mast_proto::context_profile::SpaceContextProfileFiles {
+    let agents_md = "\
+# Mast Space
+<!-- mast: roles=worker,verifier,reviewer,coordinator,lead,manager priority=high -->
+Mast is a Rust and GPUI desktop app for coding agents. Stay within owned paths and preserve parentless chat behavior on autonomous-only changes.
+
+## Git and worktrees
+<!-- mast: roles=worker,verifier,coordinator,lead priority=high -->
+Branch from the assigned base. Call `bind_chat_worktree` with the absolute root after creating or resuming a worktree. Keep commits scoped and free of agent attribution.
+
+## Desktop Cargo
+<!-- mast: roles=worker,verifier,coordinator,lead priority=high -->
+Run Cargo on desktop slots assigned by the Work Outline. Use `scripts/remote-cargo.sh start --admit` for manual runs. Check `df -h .` first, aim for 50 GiB free, and hold new Cargo work below 15 GiB.
+
+## Review
+<!-- mast: roles=reviewer priority=high -->
+Review the exact candidate against its assigned base. Cite file and line, triggering scenario, and expected behavior. Record the verdict with both SHAs.
+
+## Coordination
+<!-- mast: roles=coordinator,lead,manager priority=high -->
+Use one worker chat per item. Follow active dispatch and quota rules. Update state docs before `hand_off_orchestrator` and leave running jobs in place.
+
+## Repository map
+<!-- mast: roles=worker,verifier,reviewer tiers=2,3 priority=low -->
+`crates/proto` owns wire types, `crates/engine` owns RPC and state, `crates/harness` owns provider adapters, and `crates/mcp` owns tool catalogs.
+"
+    .to_owned();
+    let context_toml = "\
+[profile.default]
+budget_tokens = 800
+
+[profile.worker]
+capabilities = [\"shell\", \"edit\", \"search\"]
+settings_sources = [\"project\", \"local\"]
+memory_index = \"off\"
+
+[profile.interactive]
+deliver = false
+
+[profile.title]
+deliver = false
+"
+    .to_owned();
+    mast_proto::context_profile::SpaceContextProfileFiles {
+        space_id: space_id.to_owned(),
+        agents_md,
+        agents_exists: true,
+        agents_hash: Some("preview-agents-hash".into()),
+        context_toml,
+        context_toml_exists: true,
+        context_toml_hash: Some("preview-toml-hash".into()),
+        diagnostics: Vec::new(),
+    }
 }
 
 /// Offline Overview with its outline toolbar visible.

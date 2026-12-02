@@ -41,6 +41,9 @@ use crate::theme::Theme;
 mod instructions_section;
 pub(crate) use instructions_section::InstructionDraft;
 
+#[path = "details_context_profile.rs"]
+mod context_profile_section;
+
 #[path = "details_execution.rs"]
 mod execution_section;
 
@@ -419,6 +422,8 @@ pub(crate) struct WorkItemDetails {
     models: models_section::ModelsState,
     /// Cached model price status and the re-fetch control (`details_pricing.rs`).
     pricing: pricing_section::PricingState,
+    /// Space context profiles: compiled role slices and `.mast/AGENTS.md` / `.mast/context.toml` editor.
+    context_profile: context_profile_section::ContextProfileState,
     /// Container templates: the rules editor (`details_container_template.rs`).
     pub(crate) container_template: container_template_section::ContainerTemplateState,
     template_name_input: Entity<ComposerInput>,
@@ -556,6 +561,16 @@ impl WorkItemDetails {
             .with_single_line()
             .with_text_metrics(12.0, 18.0)
         });
+        let context_agents_input = cx.new(|cx| {
+            ComposerInput::new("Markdown sections tagged with <!-- mast: roles=... -->", cx)
+                .with_text_metrics(12.0, 17.5)
+                .with_auto_grow()
+        });
+        let context_toml_input = cx.new(|cx| {
+            ComposerInput::new("[profile.default]\nbudget_tokens = 1200", cx)
+                .with_text_metrics(12.0, 17.5)
+                .with_auto_grow()
+        });
         let (required_actions, required_actions_events) =
             Self::new_required_actions(&state, &space_id, &item_id, cx);
         required_actions.update(cx, |list, _| list.shell = Some(shell.clone()));
@@ -599,6 +614,16 @@ impl WorkItemDetails {
             cx.subscribe(&reference_input, |this: &mut Self, _, event, cx| {
                 if matches!(event, ComposerInputEvent::Submitted) {
                     this.add_reference(cx);
+                }
+            }),
+            cx.subscribe(&context_agents_input, |_, _, event, cx| {
+                if matches!(event, ComposerInputEvent::Edited) {
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(&context_toml_input, |_, _, event, cx| {
+                if matches!(event, ComposerInputEvent::Edited) {
+                    cx.notify();
                 }
             }),
         ];
@@ -691,6 +716,10 @@ impl WorkItemDetails {
             swarm: Default::default(),
             models: Default::default(),
             pricing: Default::default(),
+            context_profile: context_profile_section::ContextProfileState::new(
+                context_agents_input,
+                context_toml_input,
+            ),
             container_template: Default::default(),
             template_name_input,
             _subscriptions: subscriptions,
@@ -733,6 +762,7 @@ impl WorkItemDetails {
         if self.instruction_draft_dirty(cx)
             || self.execution_draft_dirty(cx)
             || self.proposal_review_dirty(cx)
+            || self.context_profile_draft_dirty(cx)
         {
             return true;
         }
@@ -778,6 +808,8 @@ impl WorkItemDetails {
                 "Your execution configuration edits have not been saved.".into()
             } else if self.proposal_review_dirty(cx) {
                 "Your edits to the proposed instruction have not been approved.".into()
+            } else if self.context_profile_draft_dirty(cx) {
+                "Your edits to the Space context profile files have not been saved.".into()
             } else {
                 "Your edits to this work item have not been saved.".into()
             },
@@ -864,6 +896,7 @@ impl WorkItemDetails {
         self.execution_draft = None;
         self.execution_ref_inputs.clear();
         self.proposal_review = None;
+        self.discard_context_profile_draft();
     }
 
     // ----------------------------------------------------------------------

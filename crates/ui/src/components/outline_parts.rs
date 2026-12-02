@@ -491,6 +491,59 @@ pub fn outline_date_input_frame(
     })
 }
 
+/// Bordered raised card for Space settings sub-panels (context profiles, editors).
+pub fn outline_card_frame(theme: &Theme) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .p(px(8.0))
+        .rounded(px(theme.ui_style.tokens.control_radius.unwrap_or(5.0)))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.surface_raised)
+}
+
+/// Bordered container for a compact list/table inside item or Space details.
+pub fn outline_list_frame(theme: &Theme) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .rounded(px(theme.ui_style.tokens.control_radius.unwrap_or(5.0)))
+        .border_1()
+        .border_color(theme.border)
+        .overflow_hidden()
+}
+
+/// Bordered callout box for inline warnings, errors, or diagnostics.
+pub fn outline_notice_box(color: gpui::Hsla, theme: &Theme) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(3.0))
+        .px(px(8.0))
+        .py(px(6.0))
+        .rounded(px(theme.ui_style.tokens.control_radius.unwrap_or(4.0)))
+        .border_1()
+        .border_color(color.opacity(0.45))
+        .bg(color.opacity(0.08))
+}
+
+/// Monospace preview box for compiled slices or file excerpts.
+pub fn outline_code_block(text: String, muted: bool, theme: &Theme) -> Div {
+    div()
+        .w_full()
+        .p(px(8.0))
+        .rounded(px(theme.ui_style.tokens.control_radius.unwrap_or(4.0)))
+        .border_1()
+        .border_color(theme.border.opacity(0.7))
+        .bg(theme.surface)
+        .font_family(theme.font_mono.clone())
+        .text_size(crate::typography::ui_rems(10.5))
+        .text_color(if muted { theme.text_muted } else { theme.text })
+        .child(text)
+}
+
 /// Close action for item details, including the Guided label.
 pub fn outline_details_close(theme: &Theme) -> Stateful<Div> {
     let labels = theme.ui_style.behavior.labels == crate::ui_style::LabelMode::All;

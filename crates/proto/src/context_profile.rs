@@ -160,3 +160,53 @@ pub struct ProfileDiagnostic {
     pub line: u32,
     pub message: String,
 }
+
+/// Request for `GetSpaceContextProfile`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetSpaceContextProfileParams {
+    pub space_id: String,
+}
+
+/// One file update in `SaveSpaceContextProfile`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextProfileFileWrite {
+    pub text: String,
+    /// SHA-256 hex of the file as last loaded, or `None` when it did not exist.
+    #[serde(default)]
+    pub expected_hash: Option<String>,
+}
+
+/// Request for `SaveSpaceContextProfile`: writes `.mast/AGENTS.md` and/or
+/// `.mast/context.toml` in the Space root.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveSpaceContextProfileParams {
+    pub space_id: String,
+    #[serde(default)]
+    pub agents_md: Option<ContextProfileFileWrite>,
+    #[serde(default)]
+    pub context_toml: Option<ContextProfileFileWrite>,
+}
+
+/// Reply for `GetSpaceContextProfile` and `SaveSpaceContextProfile`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpaceContextProfileFiles {
+    pub space_id: String,
+    #[serde(default)]
+    pub agents_md: String,
+    #[serde(default)]
+    pub agents_exists: bool,
+    #[serde(default)]
+    pub agents_hash: Option<String>,
+    #[serde(default)]
+    pub context_toml: String,
+    #[serde(default)]
+    pub context_toml_exists: bool,
+    #[serde(default)]
+    pub context_toml_hash: Option<String>,
+    #[serde(default)]
+    pub diagnostics: Vec<ProfileDiagnostic>,
+}
