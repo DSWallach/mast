@@ -8382,6 +8382,7 @@ async fn a_spec_audit_is_never_started_without_an_independent_family() {
 #[tokio::test(flavor = "multi_thread")]
 async fn spec_audit_dispatch_is_refused_while_docs_are_owed() {
     use mast_engine::living_docs::{DocDriftStatus, LivingDocRow, LivingDocStore};
+    use mast_engine::review_dispatch::{ReviewerCandidate, SpecAuditError, SpecAuditRequest};
     use mast_proto::HarnessId;
     let rig = rig().await;
     let (manager, item, _worker) = manager_with_worker(&rig, "sd").await;

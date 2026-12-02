@@ -25,7 +25,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use mast_proto::plan::Plan;
 use mast_proto::{
-    DocDriftStatus, ExecutionScale, LivingDocRow, MAX_AUDIT_REMEDIATIONS, OrchestrationState, SpecStage,
+    ExecutionScale, LivingDocRow, MAX_AUDIT_REMEDIATIONS, OrchestrationState, SpecStage,
     artifacts::content_hash,
 };
 
@@ -569,6 +569,7 @@ mod tests {
 
     #[test]
     fn only_owed_or_drifted_rows_block() {
+        use mast_proto::DocDriftStatus;
         let row = |status| LivingDocRow { doc_id: "d".into(), drift_status: status, ..Default::default() };
         let rows = [
             row(DocDriftStatus::Fresh),
