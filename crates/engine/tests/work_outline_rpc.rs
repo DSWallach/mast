@@ -918,3 +918,71 @@ async fn mutations_stay_fast_on_a_large_local_registry() {
     assert!(frame < frame_budget, "frame latency {frame:?}");
     core.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn role_default_watch_and_restart_replay_after_caller_cancellation() {
+    // Hold the first caller's reply after real RPC dispatch. The watch and
+    // subsequent calls use the unwrapped service.
+    struct HeldReply {
+        service: Arc<dyn mast_rpc::RpcService>,
+        release: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl mast_rpc::RpcService for HeldReply {
+        async fn handle(&self, method: &str, params: Value) -> Result<mast_rpc::RpcReply, mast_rpc::RpcError> {
+            let reply = self.service.handle(method, params).await?;
+            self.release.notified().await;
+            Ok(reply)
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let write = |op: &str, tokens: u64| json!({
+        "op": "setRoleModelDefault", "spaceId": "space-1", "role": "worker",
+        "contextWindow": { "value": tokens }, "operationId": op
+    });
+    let original = write("window-first", 128_000);
+    let window = |snapshot: &WorkOutlineSnapshot| {
+        snapshot.space_settings.role_model_defaults.get(mast_proto::LaunchRole::Worker)
+            .map(|setting| setting.context_window.clone())
+    };
+    {
+        let core = assemble(&data);
+        let client = mast_rpc::memory_client(core.rpc_service());
+        client.call(methods::MUTATE, json!({
+            "op": "createSpace", "spaceId": "space-1", "deviceId": "dev-a", "path": "/tmp"
+        })).await.unwrap();
+        let mut stream = client.subscribe(methods::WATCH_WORK_OUTLINE, json!({"spaceId":"space-1"})).await.unwrap();
+        frame_until(&mut stream, |snapshot| snapshot.available).await;
+        let held = Arc::new(HeldReply {
+            service: core.rpc_service(),
+            release: tokio::sync::Notify::new(),
+        });
+        let caller = mast_rpc::memory_client(held.clone());
+        let input = original.clone();
+        let before = core.workspace.registry_batches_written();
+        let request = tokio::spawn(async move { mutate(&caller, input).await });
+        frame_until(&mut stream, |snapshot| window(snapshot) == Some(mast_proto::FieldSetting::Value(128_000))).await;
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        held.release.notify_one();
+        mutate(&client, original.clone()).await.unwrap();
+        assert_eq!(core.workspace.registry_batches_written(), before + 1);
+        mutate(&client, write("window-later", 64_000)).await.unwrap();
+        core.workspace.flush();
+        core.shutdown().await;
+    }
+
+    let core = assemble(&data);
+    let client = mast_rpc::memory_client(core.rpc_service());
+    let mut stream = client.subscribe(methods::WATCH_WORK_OUTLINE, json!({"spaceId":"space-1"})).await.unwrap();
+    let restored = frame_until(&mut stream, |snapshot| snapshot.available).await;
+    assert_eq!(window(&restored), Some(mast_proto::FieldSetting::Value(64_000)));
+    let before = core.workspace.registry_batches_written();
+    mutate(&client, original).await.unwrap();
+    assert_eq!(core.workspace.registry_batches_written(), before);
+    assert_eq!(window(&core.rpc_service().work_outline().snapshot("space-1")), window(&restored));
+    core.shutdown().await;
+}
