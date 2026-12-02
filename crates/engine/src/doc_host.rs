@@ -4739,7 +4739,7 @@ impl DocHost {
         {
             let _ingress = lock(&handle.work_ingress);
             handle.doc.push_queued_marked(
-                &QueuedMessage { origin: Default::default(),
+                &QueuedMessage {
                     id: id.clone(),
                     text: text.to_string(),
                     attachments,

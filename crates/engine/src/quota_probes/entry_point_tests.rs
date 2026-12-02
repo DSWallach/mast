@@ -478,7 +478,7 @@ impl Fixture {
         mast_doc::SessionCommandEntry {
             id: id.into(),
             payload: mast_doc::SessionCommandPayload::Run {
-                request: RunRequest {
+                request: RunRequest { origin: Default::default(),
                     scheduled_task: None,
                     scheduled_notion_writes: None,
                     approval_rules: false,
