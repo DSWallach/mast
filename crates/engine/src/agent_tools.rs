@@ -3819,7 +3819,7 @@ impl AgentToolsService {
         let mut delivered = false;
         if !delivered_before && let Some(origin) = origin_chat.as_ref() {
             doc_host
-                .queue_message(
+                .queue_user_authored_message(
                     &origin.id,
                     &mast_proto::user_reply_message(&request.text, &text),
                     Vec::new(),

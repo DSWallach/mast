@@ -4474,6 +4474,18 @@ impl DocHost {
         self.queue_message_with_behavior(chat_id, text, attachments, false)
     }
 
+    /// Queue the user's own words, relayed by an agent that was asked to pass
+    /// them on (an answer to a Required Action). Authored by the user, so no
+    /// quota cap holds it.
+    pub fn queue_user_authored_message(
+        &self,
+        chat_id: &str,
+        text: &str,
+        attachments: Vec<String>,
+    ) -> Result<String, EngineError> {
+        self.queue_message_inner(chat_id, text, attachments, false, true, None, None, mast_proto::TurnOrigin::User)
+    }
+
     /// Append a message while preserving the submitter's active-turn policy
     /// on the synchronized row. This matters when another device hosts the
     /// chat: the host, not the submitting UI, decides when to drain it.
