@@ -1235,7 +1235,7 @@ mod tests {
 
     #[test]
     fn the_window_rises_when_the_peaks_no_longer_fit() {
-        // Medium tier holds 78% of the window: 90k peaks need more than 100k.
+        // Medium tier holds 70% of the window: 90k peaks need more than 100k.
         assert_eq!(
             window_of(
                 peaking(6, 90_000, 100_000, 2),
