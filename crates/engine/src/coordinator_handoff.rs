@@ -105,7 +105,7 @@ const HARD_CEILING_TOKENS: u64 = 300_000;
 /// roles have one.
 pub(crate) fn absolute_limit(role: StandingRoleKind, setting: u64) -> u64 {
     match role {
-        StandingRoleKind::Manager | StandingRoleKind::Lead => setting,
+        StandingRoleKind::Manager | StandingRoleKind::Lead | StandingRoleKind::Coordinator => setting,
         _ => 0,
     }
 }

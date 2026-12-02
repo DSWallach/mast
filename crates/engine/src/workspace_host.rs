@@ -942,6 +942,11 @@ impl WorkspaceHost {
         Ok(self.read(|doc| doc.read_chats())?)
     }
 
+    /// Re-parent `from`'s children under `to` without hand-off provenance.
+    pub fn reparent_chat_children(&self, from: &str, to: &str) -> Result<Vec<String>, String> {
+        self.mutate(|doc| Ok(doc.reparent_chat_children(from, to)))
+    }
+
     pub fn hand_off_chat_children(&self, from: &str, to: &str, actor: &str, at_ms: i64) -> Result<(Vec<String>, bool), String> {
         self.mutate(|doc| doc.hand_off_chat_children(from, to, actor, at_ms))
     }

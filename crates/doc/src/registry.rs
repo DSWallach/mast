@@ -1687,6 +1687,23 @@ impl RegistryDoc {
         stale.into_iter().map(|(chat, _)| chat).collect()
     }
 
+    /// Move every chat whose parent is `from` under `to`, leaving no hand-off
+    /// provenance (a role holder's item completed: its children go up one
+    /// level). Idempotent: a second call finds nothing under `from`.
+    pub fn reparent_chat_children(&mut self, from: &str, to: &str) -> Vec<String> {
+        if from == to {
+            return Vec::new();
+        }
+        let moved: Vec<String> = self.read_chats().unwrap_or_default().into_iter()
+            .filter(|chat| chat.parent_chat_id.as_deref() == Some(from))
+            .map(|chat| chat.id)
+            .collect();
+        for chat in &moved {
+            self.write(KIND_CHATS, chat, OpKind::Update, fields([("parentChatId", json!(to))]));
+        }
+        moved
+    }
+
     /// Reparent worker chats (including archived ones) and record the hand-off on the destination.
     pub fn hand_off_chat_children(
         &mut self,

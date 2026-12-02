@@ -482,7 +482,7 @@ fn take_peer_argument(name: &str, args: &mut Value) -> Result<Option<String>, St
     let Some(object) = args.as_object_mut() else {
         return Ok(None);
     };
-    if name == "create_chat" && object.get("standingRole").and_then(Value::as_str) == Some("lead") {
+    if name == "create_chat" && matches!(object.get("standingRole").and_then(Value::as_str), Some("lead" | "coordinator")) {
         return Ok(None);
     }
     match object.get("peer") {
@@ -1164,7 +1164,7 @@ impl Tools {
                  omit autoApprove to start the child on Ask"
             );
         }
-        let lead_requested = args.standing_role.as_deref().map(str::trim) == Some("lead");
+        let lead_requested = matches!(args.standing_role.as_deref().map(str::trim), Some("lead" | "coordinator"));
         let may_reuse = !args.new_chat && !lead_requested
             && args.work_item_id.as_deref().is_some_and(|item| !item.trim().is_empty());
         // An item worker can reuse a live chat or continue a stopped one with
@@ -1449,12 +1449,14 @@ impl Tools {
             model: args.model.as_deref().map(str::trim).filter(|m| !m.is_empty()).map(str::to_owned),
             account_id: args.account_id.as_deref().map(str::trim).filter(|a| !a.is_empty()).map(str::to_owned),
         };
-        let lead = match args.standing_role.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
-            None => false,
-            Some("lead") if work_item_id.is_some() => true,
-            Some("lead") => anyhow::bail!("standingRole lead needs a workItemId"),
-            Some(other) => anyhow::bail!("standingRole must be \"lead\", not {other:?}"),
+        let standing: Option<&'static str> = match args.standing_role.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+            None => None,
+            Some("lead") if work_item_id.is_some() => Some("lead"),
+            Some("coordinator") if work_item_id.is_some() => Some("coordinator"),
+            Some(role @ ("lead" | "coordinator")) => anyhow::bail!("standingRole {role} needs a workItemId"),
+            Some(other) => anyhow::bail!("standingRole must be \"lead\" or \"coordinator\", not {other:?}"),
         };
+        let lead = standing.is_some();
         let review_role: Option<&'static str> = match args.role.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
             None => None,
             Some("verifier" | "reviewer") if lead => anyhow::bail!("role cannot be combined with standingRole"),
@@ -1511,7 +1513,7 @@ impl Tools {
                     inputs["workItemId"] = json!(item);
                 }
                 if args.new_chat { inputs["newChat"] = json!(true); }
-                if lead { inputs["standingRole"] = json!("lead"); }
+                if let Some(role) = standing { inputs["standingRole"] = json!(role); }
                 if let Some(role) = review_role { inputs["role"] = json!(role); }
                 let mut legacy_inputs_hash = None;
                 if work_item_id.is_some() && !args.new_chat && !lead {
@@ -1601,7 +1603,7 @@ impl Tools {
                             // parallel) assignment; otherwise the engine continues the
                             // item's existing worker as a hand-off.
                             "separate": args.new_chat || lead || review,
-                            "standingRole": lead.then_some("lead"),
+                            "standingRole": standing,
                             "launchRole": review_role,
                             "sandboxRequested": requested_sandbox.is_some(),
                             "autoApproveRequested": args.auto_approve.is_some(),

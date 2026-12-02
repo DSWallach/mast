@@ -50,7 +50,7 @@ use serde::Serialize;
 
 use crate::EngineError;
 use crate::doc_host::DocHost;
-use crate::lead_role;
+use crate::coordination_tier as lead_role;
 use crate::handoff_roles::{AutomaticHandoff, PendingHandoff, RoleObservations};
 use crate::path_leases;
 use crate::execution_scope::{
@@ -101,14 +101,10 @@ pub(crate) fn launch_scheduled_chat(
             // The firewall holds for scheduled runs: an item inside a live
             // Lead's slice reports to that Lead, anything else to the Manager.
             let chats = workspace.read_chats().unwrap_or_default();
-            let lead = workspace
-                .standing_roles()
-                .into_iter()
-                .filter(|role| role.role == mast_proto::StandingRoleKind::Lead && role.scope_item_id != item)
-                .filter(|role| snapshot.is_within(&role.scope_item_id, item))
-                .filter(|role| snapshot.item(&role.scope_item_id).is_none_or(|lead| lead.status != mast_proto::WorkItemStatus::Completed))
-                .filter_map(|role| role.current_chat_id)
-                .find(|id| chats.iter().any(|chat| chat.id == *id && !chat.archived));
+            // Routing goes to the deepest live role whose scope holds the item.
+            let lead = crate::coordination_tier::deepest_live_role(&workspace.standing_roles(), &snapshot, &chats, item, Some(item))
+                .filter(|role| role.role != mast_proto::StandingRoleKind::Manager)
+                .and_then(|role| role.current_chat_id);
             lead.or_else(|| {
                 snapshot.project_root(item).and_then(|project| workspace.standing_role_chat(mast_proto::StandingRoleKind::Manager, &project.id))
             })
@@ -853,7 +849,7 @@ impl WorkItemLaunchService {
     /// Lead launch is forwarded to the device that owns the item. The owner
     /// runs them again; this device sees every Lead the Manager has started.
     pub async fn precheck_lead(&self, p: &CreateChatForWorkItemParams) -> Result<(), WorkOutlineError> {
-        if p.standing_role != Some(mast_proto::StandingRoleKind::Lead) {
+        if !matches!(p.standing_role, Some(mast_proto::StandingRoleKind::Lead | mast_proto::StandingRoleKind::Coordinator)) {
             return Ok(());
         }
         let _gate = self.gate.lock().await;
@@ -1739,6 +1735,9 @@ No active workers.");
                 "The work item is archived",
             ));
         }
+        let role_launch = matches!(p.standing_role, Some(mast_proto::StandingRoleKind::Lead | mast_proto::StandingRoleKind::Coordinator))
+            || hand_off.is_some_and(|(_, source, _, _)| self.chat_holds_item_role(source));
+        // Only a Lead's own runs are read-only; a Coordinator writes and lands.
         let lead_launch = p.standing_role == Some(mast_proto::StandingRoleKind::Lead)
             || hand_off.is_some_and(|(_, source, _, _)| self.chat_holds_lead(source));
         // An automatic successor keeps its stored config, except a Lead's with
@@ -1746,7 +1745,7 @@ No active workers.");
         // A retry of a launch whose chat exists keeps the config that chat
         // stored, so a later change to a default never reaches it.
         let mut launch_notes = Vec::new();
-        let filled = if automatic.is_none() || (lead_launch && p.config.is_none()) {
+        let filled = if automatic.is_none() || (role_launch && p.config.is_none()) {
             let (filled, notes) = self.prepare_launch_model(p, &chat_id, Some(&snapshot), hand_off.is_some()).await?;
             launch_notes = notes;
             Some(filled)
@@ -1770,7 +1769,7 @@ No active workers.");
         // stored sandbox stays the cap for its Workers; its own runs are
         // restricted to read-only at dispatch, like a Manager's. A hand-off
         // successor of a Lead adds no Lead: it takes the role over.
-        let under_lead = self.admit_lead_tier(p, &chat_id, &snapshot, &outline_inputs, item, lead_launch, hand_off.is_some())?;
+        let under_lead = self.admit_lead_tier(p, &chat_id, &snapshot, &outline_inputs, item, role_launch, hand_off.is_some())?;
         // A role launch is the role's first start: only a project can have a
         // Manager, and a start that finds the Manager already started sends
         // nothing. Each operation creates its own hidden provisional chat; the
@@ -2015,7 +2014,8 @@ No active workers.");
                         p.standing_role,
                         spec,
                     );
-                if worker_launch {
+                // A Coordinator's subtree lease was taken at role admission.
+                if worker_launch && p.standing_role != Some(mast_proto::StandingRoleKind::Coordinator) {
                     self.take_path_lease(&snapshot, &item.id, spec, &task_specs, under_lead.as_deref())?;
                 }
                 let mut resolved = self.effective_configuration(p, &space_id).await?;
@@ -2052,6 +2052,9 @@ No active workers.");
             .await
             .map_err(|errors| validation_error(&errors))?;
         let mut request = self.launch_request(p, &validated);
+        if let Some(preface) = self.role_preface(p, hand_off.map(|(_, source, _, _)| source)) {
+            request.prompt = format!("{preface}\n\n{}", request.prompt);
+        }
         if let Some((task, _)) = scheduled {
             request.scheduled_task = Some(task.name.clone());
             request.scheduled_notion_writes = task.write_to_notion;
@@ -2071,7 +2074,7 @@ No active workers.");
             p.standing_role.map(|kind| ProvisionalRole {
                 tag: mast_proto::standing_role_provisional_marker(kind, &p.work_item_id, op),
                 // Only a Lead has a parent (its Manager); other roles start unparented.
-                keeps_parent: kind == mast_proto::StandingRoleKind::Lead,
+                keeps_parent: lead_role::is_item_role(kind),
             }),
         )?;
         // A Work Outline launch has no Run worktree directive, so stamp the
@@ -2786,6 +2789,37 @@ No active workers.");
             .map_err(|err| error(WorkOutlineErrorCode::Invalid, format!("Could not name the worker branch: {err}")))
     }
 
+    /// The built-in role text an item role's first prompt starts with. Only a
+    /// role launch gets one, so an ordinary chat's prompt is untouched: a
+    /// Coordinator (and its hand-off successor) gets its instructions, and a
+    /// Lead started by the project's Manager gets the delegation paragraph.
+    fn role_preface(&self, p: &CreateChatForWorkItemParams, hand_off_source: Option<&str>) -> Option<String> {
+        use mast_proto::StandingRoleKind::{Coordinator, Lead, Manager};
+        let source_role = hand_off_source.and_then(|source| self.workspace.standing_role_of_chat(source));
+        let kind = p.standing_role.or_else(|| source_role.as_ref().map(|role| role.role))?;
+        match kind {
+            Coordinator => {
+                let model = source_role
+                    .and_then(|role| role.worker_model)
+                    .unwrap_or_else(mast_proto::default_manager_worker_model);
+                Some(mast_proto::coordinator_role_instructions(&model))
+            }
+            Lead if hand_off_source.is_none() => p
+                .parent_chat_id
+                .as_deref()
+                .and_then(|parent| self.workspace.standing_role_of_chat(parent))
+                .filter(|role| role.role == Manager)
+                .map(|_| mast_proto::ROLE_DELEGATION_PARAGRAPH.to_owned()),
+            _ => None,
+        }
+    }
+
+    /// A Lead or Coordinator here, or a Lead a paired Manager started on this device.
+    fn chat_holds_item_role(&self, chat: &str) -> bool {
+        self.workspace.standing_role_of_chat(chat).is_some_and(|role| lead_role::is_item_role(role.role))
+            || self.workspace.peer_lead_item(chat).is_some()
+    }
+
     /// A Lead here, or one a paired Manager started on this device: its
     /// hand-off successor stays read-only either way.
     fn chat_holds_lead(&self, chat: &str) -> bool {
@@ -2809,7 +2843,7 @@ No active workers.");
         snapshot: &mast_proto::WorkOutlineSnapshot,
         inputs: &mast_doc::WorkOutlineInputs,
         item: &mast_proto::WorkItemView,
-        lead_launch: bool,
+        role_launch: bool,
         hand_off: bool,
     ) -> Result<Option<String>, WorkOutlineError> {
         let refuse = |refusal: lead_role::LeadRefusal| conflict(refusal.to_string());
@@ -2817,52 +2851,107 @@ No active workers.");
         let specs = path_leases::task_specs(inputs);
         let project = snapshot.project_root(&item.id).map(|root| root.id.clone());
         let chats = self.workspace.read_chats().unwrap_or_default();
-        if lead_launch {
+        if role_launch {
             lead_role::check_context_size(&p.initial_prompt.text).map_err(refuse)?;
-            if hand_off || self.workspace.standing_role_chat(mast_proto::StandingRoleKind::Lead, &item.id).as_deref() == Some(chat_id) {
+            let holds_here = [mast_proto::StandingRoleKind::Lead, mast_proto::StandingRoleKind::Coordinator]
+                .iter()
+                .any(|kind| self.workspace.standing_role_chat(*kind, &item.id).as_deref() == Some(chat_id));
+            if hand_off || holds_here {
                 return Ok(None);
             }
             if item.is_project {
-                return Err(error(WorkOutlineErrorCode::Invalid, "A Lead takes a work item inside a project, not the project"));
+                return Err(error(WorkOutlineErrorCode::Invalid, "A Lead or Coordinator takes a work item inside a project, not the project"));
             }
-            lead_role::check_lead_parent(p.parent_chat_id.as_deref(), &node).map_err(refuse)?;
-            let other_leads: Vec<String> = self
-                .workspace
-                .standing_roles()
-                .into_iter()
-                .filter(|role| role.role == mast_proto::StandingRoleKind::Lead && role.scope_item_id != item.id)
+            lead_role::check_role_parent(p.parent_chat_id.as_deref(), &node).map_err(refuse)?;
+            let roles = self.workspace.standing_roles();
+            // The parent role, when the new role is a sub-role of an item Manager.
+            let parent_role = p
+                .parent_chat_id
+                .as_deref()
+                .and_then(|parent| self.workspace.standing_role_of_chat(parent))
+                .filter(|role| role.role == mast_proto::StandingRoleKind::Lead);
+            if let Some(parent_role) = &parent_role {
+                if !lead_role::role_is_live(parent_role, snapshot, &chats) {
+                    return Err(refuse(lead_role::LeadRefusal::RoleParentNotLive));
+                }
+                if parent_role.scope_item_id == item.id || !snapshot.is_within(&parent_role.scope_item_id, &item.id) {
+                    return Err(refuse(lead_role::LeadRefusal::ParentScopeMismatch));
+                }
+            }
+            let parent_chat = p.parent_chat_id.as_deref().unwrap_or_default();
+            let children_of_parent: Vec<&mast_proto::Chat> = chats
+                .iter()
+                .filter(|chat| chat.parent_chat_id.as_deref() == Some(parent_chat) && !chat.archived && chat.id != chat_id)
+                .collect();
+            if parent_role.is_some() {
+                let sub_roles = children_of_parent
+                    .iter()
+                    .filter(|chat| {
+                        self.workspace
+                            .standing_role_of_chat(&chat.id)
+                            .is_some_and(|role| lead_role::is_item_role(role.role) && role.scope_item_id != item.id)
+                    })
+                    .count();
+                lead_role::check_sub_role_count(sub_roles).map_err(refuse)?;
+                // A sub-role counts as one of its parent's Workers.
+                if children_of_parent.len() >= mast_proto::MAX_WORKERS_PER_LEAD {
+                    return Err(refuse(lead_role::LeadRefusal::TooManyWorkers));
+                }
+            }
+            let other_roles: Vec<&mast_proto::StandingRole> = roles
+                .iter()
+                .filter(|role| lead_role::is_item_role(role.role) && role.scope_item_id != item.id)
                 .filter(|role| snapshot.project_root(&role.scope_item_id).map(|root| &root.id) == project.as_ref())
-                // A Lead whose item is Completed has handed its subtree back:
+                // A role whose item is Completed has handed its subtree back:
                 // it frees its slot and its lease even if its chat is not archived.
-                .filter(|role| {
-                    snapshot.item(&role.scope_item_id).is_none_or(|lead| lead.status != mast_proto::WorkItemStatus::Completed)
-                })
+                .filter(|role| snapshot.item(&role.scope_item_id).is_none_or(|it| it.status != mast_proto::WorkItemStatus::Completed))
                 .filter(|role| {
                     role.current_chat_id
                         .as_deref()
                         .is_some_and(|id| chats.iter().any(|chat| chat.id == id && !chat.archived))
                 })
-                .map(|role| role.scope_item_id)
                 .collect();
-            // Leads on paired devices: same project, not Completed, and not
-            // this item again (a retry of the same launch).
-            let mut other_leads = other_leads;
+            // Roles on paired devices: same project, not Completed, and not
+            // this item again (a retry of the same launch). They hang off a
+            // Manager, so they are top-level siblings.
+            let mut peer_items: Vec<String> = Vec::new();
             for id in &self.peer_lead_items() {
                 let counts = *id != item.id
-                    && !other_leads.contains(id)
+                    && !other_roles.iter().any(|role| &role.scope_item_id == id)
                     && snapshot.project_root(id).map(|root| &root.id) == project.as_ref()
                     && snapshot.item(id).is_none_or(|lead| lead.status != mast_proto::WorkItemStatus::Completed);
                 if counts {
-                    other_leads.push(id.clone());
+                    peer_items.push(id.clone());
                 }
             }
-            lead_role::check_lead_count(other_leads.len()).map_err(refuse)?;
+            lead_role::check_lead_count(other_roles.len() + peer_items.len()).map_err(refuse)?;
+            // Siblings share the parent's budget and lease: the roles whose
+            // chat hangs off the same parent chat (peer roles hang off a Manager).
+            let sibling_items: Vec<String> = other_roles
+                .iter()
+                .filter(|role| {
+                    role.current_chat_id.as_deref().is_some_and(|id| {
+                        chats.iter().any(|chat| chat.id == id && chat.parent_chat_id.as_deref() == Some(parent_chat))
+                    })
+                })
+                .map(|role| role.scope_item_id.clone())
+                .chain(peer_items.iter().filter(|_| parent_role.is_none()).cloned())
+                .collect();
             let spec = specs.get(&item.id).cloned().unwrap_or_default();
-            let project_budget = project.as_ref().and_then(|id| specs.get(id)).map(|s| s.item_budget.clone()).unwrap_or_default();
-            let siblings: Vec<_> = other_leads.iter().filter_map(|id| specs.get(id)).map(|s| s.item_budget.clone()).collect();
-            lead_role::carve_budget(&project_budget, &siblings, &spec.item_budget).map_err(refuse)?;
+            let parent_spec = match &parent_role {
+                Some(role) => specs.get(&role.scope_item_id).cloned().unwrap_or_default(),
+                None => project.as_ref().and_then(|id| specs.get(id)).cloned().unwrap_or_default(),
+            };
+            let siblings: Vec<_> = sibling_items.iter().filter_map(|id| specs.get(id)).map(|s| s.item_budget.clone()).collect();
+            lead_role::carve_budget(&parent_spec.item_budget, &siblings, &spec.item_budget).map_err(refuse)?;
             if !spec.owned_paths.is_empty() {
-                let held: Vec<_> = other_leads
+                if let Some(parent_role) = &parent_role
+                    && let Some(parent_spec) = specs.get(&parent_role.scope_item_id)
+                {
+                    lead_role::check_worker_paths(&lead_role::subtree_lease(&parent_role.scope_item_id, parent_spec), &spec)
+                        .map_err(refuse)?;
+                }
+                let held: Vec<_> = sibling_items
                     .iter()
                     .filter_map(|id| specs.get(id).filter(|s| !s.owned_paths.is_empty()).map(|s| lead_role::subtree_lease(id, s)))
                     .collect();

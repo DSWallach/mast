@@ -142,6 +142,9 @@ pub mod capabilities {
     /// whole report reaches the Manager, so a Lead is only placed on a host
     /// that advertises it.
     pub const LEAD_TIER_V1: &str = "lead-tier-v1";
+    /// The host runs item Coordinators and depth-3 item roles (a Lead under a
+    /// Lead). An older host would run a Coordinator as a plain chat.
+    pub const COORDINATOR_ROLE_V1: &str = "coordinator-role-v1";
     /// The host adopts an existing chat into a project's vacant Manager slot
     /// (`AdoptManagerChat`).
     pub const MANAGER_ADOPT_V1: &str = "manager-adopt-v1";
@@ -214,6 +217,7 @@ pub mod capabilities {
         MESSAGE_QUEUE_ID_REPLAY_V1,
         RESPOND_SCOPED_LIVE_INPUT_V1,
         LEAD_TIER_V1,
+        COORDINATOR_ROLE_V1,
         MANAGER_ADOPT_V1,
         ROLE_MODEL_DEFAULTS_V1,
         DIRECTIVE_LEDGER_V1,

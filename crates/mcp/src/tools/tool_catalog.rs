@@ -107,7 +107,7 @@ pub(super) fn catalog() -> Vec<ToolDef> {
                 "properties": {
                     "idempotency_key": { "type": "string", "description": "Stable key for this request (required inside a Mast chat). The same key returns the same chat; a new chat needs a new key." },
                     "newChat": { "type": "boolean", "default": false, "description": "Start a separate assignment (a reviewer or a parallel worker) instead of reusing or continuing the item's existing worker. Without it, a worker of yours that stopped is continued as a hand-off that keeps its assignment, worktree and settings." },
-                    "standingRole": { "type": "string", "enum": ["lead"], "description": "Manager only: start the child as a Lead of workItemId." },
+                    "standingRole": { "type": "string", "enum": ["lead", "coordinator"], "description": "Manager or item Manager: start the child as the Manager (lead) or Coordinator of workItemId." },
                     "role": { "type": "string", "enum": ["verifier", "reviewer"], "description": "Start a review chat on the narrower Verifier tool catalog; needs workItemId." },
                     "peer": { "type": "string", "description": "With standingRole lead: run the Lead on this paired device (its saved name). Your engine counts it with your local Leads and checks its lease, then creates it there; send its first prompt with the paired device's send_message." },
                     "peerProject": { "type": "string", "description": "With peer: the Space id on the paired device (its list_projects)." },
@@ -1022,22 +1022,22 @@ pub(crate) fn tool_visible(role: Option<AgentRoleProfile>, name: &str) -> bool {
         // Declared once in `work_outline_catalog`; visible to coordinators only.
         "quota_status" => matches!(
             role,
-            Some(AgentRoleProfile::Manager | AgentRoleProfile::Lead)
+            Some(AgentRoleProfile::Manager | AgentRoleProfile::Lead | AgentRoleProfile::Coordinator)
         ),
         // Orchestrators move workers; a Worker or Verifier never sees it.
         agent_tool_names::SWAP_WORKER => matches!(
             role,
-            Some(AgentRoleProfile::Manager | AgentRoleProfile::Lead)
+            Some(AgentRoleProfile::Manager | AgentRoleProfile::Lead | AgentRoleProfile::Coordinator)
         ),
         // Worker and Verifier sets only; coordinators read the whole plan.
         agent_tool_names::CONTEXT_READ_SLICE => !matches!(
             role,
-            Some(AgentRoleProfile::Manager | AgentRoleProfile::Lead | AgentRoleProfile::Admin)
+            Some(AgentRoleProfile::Manager | AgentRoleProfile::Lead | AgentRoleProfile::Coordinator | AgentRoleProfile::Admin)
         ),
         _ if worker_catalog(role) => WORKER_TOOLS.contains(&name),
         name if matches!(
             role,
-            Some(AgentRoleProfile::Lead | AgentRoleProfile::Manager)
+            Some(AgentRoleProfile::Lead | AgentRoleProfile::Manager | AgentRoleProfile::Coordinator)
         ) =>
         {
             name != mast_proto::mast_management::TOOL

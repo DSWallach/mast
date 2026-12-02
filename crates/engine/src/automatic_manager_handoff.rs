@@ -423,6 +423,7 @@ fn start_inner(
                         _ if coordinator => "coordinator",
                         StandingRoleKind::Manager => "Manager",
                         StandingRoleKind::Lead => "Lead",
+                        StandingRoleKind::Coordinator => "Coordinator",
                         _ => "assistant",
                     };
                     if let Err(error) = source_handle.write_system_notice(

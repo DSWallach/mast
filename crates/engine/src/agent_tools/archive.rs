@@ -297,6 +297,21 @@ impl AgentToolsService {
         (chats, scope)
     }
 
+    /// Whether `chat` holds a Manager, Lead or Coordinator role whose scope
+    /// item is still open. A role ends only when its item completes; until
+    /// then its chat is handed off, never archived by an agent.
+    fn holds_open_role(&self, chat: &Chat, snapshot: &WorkOutlineSnapshot) -> bool {
+        use mast_proto::{StandingRoleKind as Kind, WorkItemStatus};
+        let Some(role) = self.workspace.standing_role_of_chat(&chat.id) else { return false };
+        if !matches!(role.role, Kind::Manager | Kind::Lead | Kind::Coordinator) {
+            return false;
+        }
+        // The Space is another Space's when the personal assistant reaches across.
+        snapshot
+            .item(&role.scope_item_id)
+            .is_some_and(|item| item.archived_at.is_none() && item.status != WorkItemStatus::Completed)
+    }
+
     pub(super) fn chat_archive_info(
         &self,
         context: &CallContext<'_>,
@@ -348,6 +363,12 @@ impl AgentToolsService {
             return Err(AgentToolError::refused(
                 AgentToolErrorCode::Forbidden,
                 "agents can only archive chats they created and the workers in their project",
+            ));
+        }
+        if args.archived && self.holds_open_role(chat, &snapshot) {
+            return Err(AgentToolError::refused(
+                AgentToolErrorCode::Forbidden,
+                "this chat holds a role whose item is not complete: hand off instead (`hand_off_orchestrator`)",
             ));
         }
         let child = chat.parent_chat_id.as_deref() == Some(caller.as_str());
