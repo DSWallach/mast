@@ -2203,13 +2203,13 @@ impl OrchestratorWakes {
         else {
             return;
         };
-        // Only a chat the item is assigned to is nudged, never one that merely
-        // appears among the item's chats.
-        if !snapshot.assignments.iter().any(|assignment| assignment.chat_id == *worker) {
+        // The assignment list is authoritative: only a chat the item is
+        // assigned to is nudged, never one that merely appears among the
+        // item's chats.
+        let Some(assignment) = snapshot.assignments.iter().find(|assignment| assignment.chat_id == *worker) else {
             return;
-        }
-        if snapshot.assignments.iter().find(|assignment| assignment.chat_id == *worker)
-            .and_then(|assignment| assignment.generation.as_deref())
+        };
+        if assignment.generation.as_deref()
             .is_some_and(|generation| self.inner.workspace.has_final_handback_for_assignment(worker, generation))
         {
             return;
