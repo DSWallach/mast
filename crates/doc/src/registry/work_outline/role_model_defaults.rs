@@ -7,7 +7,7 @@
 //! the Space's `managerDefaultModel`, `workerDefaultModel` and
 //! `workerContextWindow`, or in a project Manager's `workerModel`, are folded
 //! into the role's cell when the row is read and that cell is still inherit.
-//! A write of a field clears the old value for it, so resetting a field to
+//! An explicit field supersedes the saved value, so resetting a field to
 //! inherit does not bring the old value back.
 
 use std::collections::BTreeMap;
@@ -17,7 +17,6 @@ use mast_proto::work_outline::{
 };
 use mast_proto::{
     FieldSetting, HarnessId, LaunchRole, RoleModelDefaults, RoleModelSetting, StandingRoleModel,
-    StandingRoleKind, standing_role_id,
 };
 use serde_json::{Value, json};
 
@@ -95,30 +94,21 @@ pub(crate) fn decode_space_role_model_defaults(row: Option<&RegistryRow>) -> Rol
     let mut defaults = decode_role_model_defaults(row);
     let Some(row) = row else { return defaults };
     for (field, role) in [("managerDefaultModel", LaunchRole::Manager), ("workerDefaultModel", LaunchRole::Worker)] {
-        let semantic = semantic_field(role, "model");
-        let canonical_clock = row.clocks.get(&semantic);
-        let legacy_clock = row.clocks.get(field);
-        let legacy_wins = match (canonical_clock, legacy_clock) {
-            (Some(c), Some(l)) => l > c,
-            (Some(_), None) => false,
-            (None, _) => defaults.get(role).is_none_or(|s| s.model.is_inherit()),
-        };
-        if legacy_wins {
-            let model = row.fields.get(field).and_then(Value::as_str).map(legacy_claude_model).unwrap_or(FieldSetting::Inherit);
-            fold(&mut defaults, role, |setting| setting.model = model);
+        if !row.fields.contains_key(&semantic_field(role, "model"))
+            && let Some(model) = row.fields.get(field).and_then(Value::as_str) {
+            fold(&mut defaults, role, |setting| {
+                if setting.model.is_inherit() {
+                    setting.model = legacy_claude_model(model);
+                }
+            });
         }
     }
-    let canonical_clock = row.clocks.get(&semantic_field(LaunchRole::Worker, "window"));
-    let legacy_clock = row.clocks.get("workerContextWindow");
-    let legacy_wins = match (canonical_clock, legacy_clock) {
-        (Some(c), Some(l)) => l > c,
-        (Some(_), None) => false,
-        (None, _) => defaults.get(LaunchRole::Worker).is_none_or(|s| s.context_window.is_inherit()),
-    };
-    if legacy_wins && legacy_clock.is_some() {
-        let tokens = row.fields.get("workerContextWindow").and_then(Value::as_u64);
+    if !row.fields.contains_key(&semantic_field(LaunchRole::Worker, "window"))
+        && let Some(tokens) = row.fields.get("workerContextWindow").and_then(Value::as_u64) {
         fold(&mut defaults, LaunchRole::Worker, |setting| {
-            setting.context_window = match tokens { None => FieldSetting::Inherit, Some(0) => FieldSetting::Auto, Some(n) => FieldSetting::Value(n) };
+            if setting.context_window.is_inherit() {
+                setting.context_window = if tokens == 0 { FieldSetting::Auto } else { FieldSetting::Value(tokens) };
+            }
         });
     }
     defaults
@@ -126,17 +116,11 @@ pub(crate) fn decode_space_role_model_defaults(row: Option<&RegistryRow>) -> Rol
 
 /// A project's Worker model cell with the Manager's legacy `workerModel`
 /// filled in when the cell is still inherit.
-pub(crate) fn fold_project_worker_model(defaults: &mut RoleModelDefaults, canonical_clock: Option<&str>, legacy: &RegistryRow) {
-    let legacy_clock = legacy.clocks.get("workerModel").map(String::as_str);
-    let legacy_wins = match (canonical_clock, legacy_clock) {
-        (Some(c), Some(l)) => l > c,
-        (Some(_), None) => false,
-        (None, _) => defaults.get(LaunchRole::Worker).is_none_or(|s| s.model.is_inherit()),
-    };
-    if !legacy_wins { return; }
-    let model = legacy.fields.get("workerModel").and_then(|v| serde_json::from_value::<StandingRoleModel>(v.clone()).ok());
+pub(crate) fn fold_project_worker_model(defaults: &mut RoleModelDefaults, legacy: &StandingRoleModel) {
     fold(defaults, LaunchRole::Worker, |setting| {
-        setting.model = model.map_or(FieldSetting::Inherit, FieldSetting::Value);
+        if setting.model.is_inherit() {
+            setting.model = FieldSetting::Value(legacy.clone());
+        }
     });
 }
 
@@ -218,8 +202,9 @@ fn normalized(p: &SetRoleModelDefaultParams) -> SetRoleModelDefaultParams {
     p
 }
 
-/// The effort and the dismissal, which every level stores the same way.
-fn patch_plain_fields(stored: &mut RoleModelSetting, p: &SetRoleModelDefaultParams) {
+fn apply_patch(stored: &mut RoleModelSetting, p: &SetRoleModelDefaultParams) {
+    if let Some(model) = &p.model { stored.model = model.clone(); }
+    if let Some(window) = &p.context_window { stored.context_window = window.clone(); }
     if let Some(effort) = &p.effort {
         stored.effort = effort.clone();
     }
@@ -228,30 +213,6 @@ fn patch_plain_fields(stored: &mut RoleModelSetting, p: &SetRoleModelDefaultPara
         FieldPatch::Clear => stored.dismissed = None,
         FieldPatch::Set(fingerprint) => stored.dismissed = Some(fingerprint.clone()),
     }
-}
-
-/// `p` applied to a Space's stored setting of the role. A field it sets also
-/// clears the legacy field that held that value, added to `set`.
-fn patch_space(stored: &mut RoleModelSetting, set: &mut BTreeMap<String, Value>, p: &SetRoleModelDefaultParams) {
-    if let Some(model) = &p.model {
-        stored.model = model.clone();
-        let projection = match model {
-            FieldSetting::Value(m) if m.harness == "claude-code" => m.model.as_ref().map_or(Value::Null, |m| json!(m)),
-            _ => Value::Null,
-        };
-        match p.role {
-            LaunchRole::Manager => set.insert("managerDefaultModel".to_owned(), projection),
-            LaunchRole::Worker => set.insert("workerDefaultModel".to_owned(), projection),
-            _ => None,
-        };
-    }
-    if let Some(window) = &p.context_window {
-        stored.context_window = window.clone();
-        if p.role == LaunchRole::Worker {
-            set.insert("workerContextWindow".to_owned(), match window { FieldSetting::Inherit => Value::Null, FieldSetting::Auto => json!(0), FieldSetting::Value(n) => json!(n) });
-        }
-    }
-    patch_plain_fields(stored, p);
 }
 
 impl RegistryDoc {
@@ -274,7 +235,7 @@ impl RegistryDoc {
         }
         let mut stored = decode_role_model_defaults(row.as_ref()).get(p.role).cloned().unwrap_or_default();
         let mut set = BTreeMap::new();
-        patch_space(&mut stored, &mut set, p);
+        apply_patch(&mut stored, p);
         patch_semantic_fields(&mut set, p);
         set.insert(field_name(p.role), stored_value(&stored));
         set.insert(OPS_FIELD.to_owned(), json!(ops));
@@ -303,64 +264,13 @@ impl RegistryDoc {
             return Ok(());
         }
         let mut stored = decode_role_model_defaults(row.as_ref()).get(p.role).cloned().unwrap_or_default();
-        let mut plan = Vec::new();
-        if let Some(model) = &p.model {
-            if item.is_project && p.role == LaunchRole::Worker {
-                let id = standing_role_id(StandingRoleKind::Manager, item_id);
-                let value = match model { FieldSetting::Value(value) => json!(value), _ => Value::Null };
-                let mut projection = BTreeMap::from([("workerModel".to_owned(), value)]);
-                let planned = match self.row_state(crate::registry::KIND_STANDING_ROLES, &id) {
-                    RowState::Live => Planned::update(crate::registry::KIND_STANDING_ROLES, &id, projection),
-                    RowState::Absent => {
-                        projection.insert("id".into(), json!(id));
-                        projection.insert("role".into(), json!(StandingRoleKind::Manager));
-                        projection.insert("scopeItemId".into(), json!(item_id));
-                        Planned::upsert(crate::registry::KIND_STANDING_ROLES, &id, projection)
-                    }
-                    RowState::Tombstoned => return Err(not_found("This project's Manager role was deleted")),
-                };
-                plan.push(planned);
-            }
-            stored.model = model.clone();
-        }
-        if let Some(window) = &p.context_window {
-            stored.context_window = window.clone();
-        }
-        patch_plain_fields(&mut stored, p);
+        apply_patch(&mut stored, p);
         let mut set = BTreeMap::from([
             (field_name(p.role), stored_value(&stored)),
             (OPS_FIELD.to_owned(), json!(ops)),
             ("updatedAt".to_owned(), json!(now_ms)),
         ]);
         patch_semantic_fields(&mut set, p);
-        plan.push(Planned::update(KIND_WORK_ITEMS, item_id, set));
-        self.commit_atomic(plan, &[(super::KIND_SPACES, p.space_id.as_str())])
-    }
-}
-
-#[cfg(test)]
-mod precedence_tests {
-    use super::*;
-
-    #[test]
-    fn space_model_clock_precedence_keeps_equal_canonical_and_accepts_newer_legacy_clear() {
-        let row = |legacy_clock: &str, legacy: Value| RegistryRow {
-            kind: KIND_WORK_OUTLINE_SPACE_SETTINGS.into(), id: "space".into(), seq: 0,
-            deleted: false, del_hlc: None,
-            fields: BTreeMap::from([
-                (semantic_field(LaunchRole::Worker, "model"), json!({"value": {"harness":"codex", "model":"gpt"}})),
-                ("workerDefaultModel".into(), legacy),
-            ]),
-            clocks: BTreeMap::from([
-                (semantic_field(LaunchRole::Worker, "model"), "002".into()),
-                ("workerDefaultModel".into(), legacy_clock.into()),
-            ]),
-        };
-        let tied = decode_space_role_model_defaults(Some(&row("002", json!("old"))));
-        assert_eq!(tied.get(LaunchRole::Worker).unwrap().model, FieldSetting::Value(StandingRoleModel { harness: "codex".into(), model: Some("gpt".into()) }));
-        let mut clear = row("003", Value::Null);
-        clear.fields.remove("workerDefaultModel");
-        let newer = decode_space_role_model_defaults(Some(&clear));
-        assert!(newer.get(LaunchRole::Worker).is_none_or(|setting| setting.model.is_inherit()));
+        self.commit(vec![Planned::update(KIND_WORK_ITEMS, item_id, set)], &[(super::KIND_SPACES, p.space_id.as_str())])
     }
 }

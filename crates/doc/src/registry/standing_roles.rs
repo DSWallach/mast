@@ -190,13 +190,11 @@ impl RegistryDoc {
     }
 
     /// Every such stored model, by the project it belongs to.
-    pub(crate) fn legacy_manager_worker_models(&self) -> BTreeMap<String, RegistryRow> {
-        self.overlay_rows(KIND_STANDING_ROLES)
+    pub(crate) fn legacy_manager_worker_models(&self) -> BTreeMap<String, StandingRoleModel> {
+        self.read_kind::<RawStandingRole>(KIND_STANDING_ROLES)
             .into_iter()
-            .filter_map(|row| {
-                let raw = row_to::<RawStandingRole>(&row)?;
-                (raw.role == StandingRoleKind::Manager).then_some((raw.scope_item_id, row))
-            })
+            .filter(|raw| raw.role == StandingRoleKind::Manager)
+            .filter_map(|raw| raw.worker_model.map(|model| (raw.scope_item_id, model)))
             .collect()
     }
 

@@ -2205,45 +2205,6 @@ pub struct SetCoordinatorHandoffTokensParams {
     pub operation_id: String,
 }
 
-/// Compatibility with earlier peers.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SetWorkerContextWindowParams {
-    pub space_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tokens: Option<u64>,
-    pub operation_id: String,
-}
-
-/// Compatibility with earlier peers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum DefaultModelRole {
-    Manager,
-    Worker,
-}
-
-/// Compatibility with earlier peers.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SetRoleDefaultModelParams {
-    pub space_id: String,
-    pub role: DefaultModelRole,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    pub operation_id: String,
-}
-
-/// Compatibility with earlier peers.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SetManagerWorkerModelParams {
-    pub work_item_id: String,
-    #[serde(default)]
-    pub worker_model: Option<crate::StandingRoleModel>,
-    pub operation_id: String,
-}
-
 /// Set a role's model, effort and context window at the Space (no
 /// `workItemId`), on a project or on any item (it applies to the item's
 /// descendants). A field left out is unchanged; `inherit` clears it. User
@@ -2448,9 +2409,6 @@ pub enum WorkOutlineMutation {
     SetResolveMergedHandoffs(SetResolveMergedHandoffsParams),
     SetWorkerCallNudge(SetWorkerCallNudgeParams),
     SetCoordinatorHandoffTokens(SetCoordinatorHandoffTokensParams),
-    SetWorkerContextWindow(SetWorkerContextWindowParams),
-    SetRoleDefaultModel(SetRoleDefaultModelParams),
-    SetManagerWorkerModel(SetManagerWorkerModelParams),
     SetRoleModelDefault(SetRoleModelDefaultParams),
     SetWorkerAutomation(SetWorkerAutomationParams),
     SetExternalRunSettings(crate::external_run_state::SetExternalRunSettingsParams),
@@ -2523,9 +2481,6 @@ impl WorkOutlineMutation {
             Self::SetResolveMergedHandoffs(p) => &p.operation_id,
             Self::SetWorkerCallNudge(p) => &p.operation_id,
             Self::SetCoordinatorHandoffTokens(p) => &p.operation_id,
-            Self::SetWorkerContextWindow(p) => &p.operation_id,
-            Self::SetRoleDefaultModel(p) => &p.operation_id,
-            Self::SetManagerWorkerModel(p) => &p.operation_id,
             Self::SetRoleModelDefault(p) => &p.operation_id,
             Self::SetWorkerAutomation(p) => &p.operation_id,
             Self::SetExternalRunSettings(p) => &p.operation_id,
@@ -2590,9 +2545,6 @@ impl WorkOutlineMutation {
             Self::SetResolveMergedHandoffs(_) => "setResolveMergedHandoffs",
             Self::SetWorkerCallNudge(_) => "setWorkerCallNudge",
             Self::SetCoordinatorHandoffTokens(_) => "setCoordinatorHandoffTokens",
-            Self::SetWorkerContextWindow(_) => "setWorkerContextWindow",
-            Self::SetRoleDefaultModel(_) => "setRoleDefaultModel",
-            Self::SetManagerWorkerModel(_) => "setManagerWorkerModel",
             Self::SetRoleModelDefault(_) => "setRoleModelDefault",
             Self::SetWorkerAutomation(_) => "setWorkerAutomation",
             Self::SetExternalRunSettings(_) => "setExternalRunSettings",
