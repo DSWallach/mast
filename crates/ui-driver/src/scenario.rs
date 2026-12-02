@@ -158,6 +158,12 @@ pub enum Action {
     Scroll { at: String, dx: f32, dy: f32 },
     Settle(Settle),
     Reset,
+    ArtifactRenderCheck {
+        html: String,
+        screenshots: bool,
+        max_bytes: usize,
+        expect_omitted: bool,
+    },
     Expect(Expect),
 }
 
@@ -213,7 +219,27 @@ struct ScrollArgs {
     dy: f32,
 }
 
-const STEP_NAMES: &str = "open, click, right_click, hover, type, key, scroll, settle, reset, restart, expect";
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArtifactRenderCheckArgs {
+    html: String,
+    #[serde(default = "default_true")]
+    screenshots: bool,
+    #[serde(default = "default_render_check_max_bytes")]
+    max_bytes: usize,
+    #[serde(default)]
+    expect_omitted: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_render_check_max_bytes() -> usize {
+    4096
+}
+
+const STEP_NAMES: &str = "open, click, right_click, hover, type, key, scroll, settle, reset, restart, artifact_render_check, expect";
 
 fn string_arg(value: &Value, step: &str) -> Result<String, String> {
     value
@@ -281,6 +307,21 @@ fn parse_step(value: &Value) -> Result<Action, String> {
         "reset" => Err("`reset` takes no arguments".into()),
         "restart" if arg.is_null() => Ok(Action::Restart),
         "restart" => Err("`restart` takes no arguments".into()),
+        "artifact_render_check" => {
+            let a: ArtifactRenderCheckArgs = serde_yaml::from_value(arg.clone()).map_err(args)?;
+            if a.html.trim().is_empty() {
+                return Err("`artifact_render_check`: html must not be empty".into());
+            }
+            if a.max_bytes == 0 {
+                return Err("`artifact_render_check`: max_bytes must be > 0".into());
+            }
+            Ok(Action::ArtifactRenderCheck {
+                html: a.html,
+                screenshots: a.screenshots,
+                max_bytes: a.max_bytes,
+                expect_omitted: a.expect_omitted,
+            })
+        }
         "expect" => {
             let e: Expect = serde_yaml::from_value(arg.clone()).map_err(args)?;
             validate_expect(&e)?;
@@ -767,6 +808,33 @@ impl Runner<'_> {
                 )?;
                 self.session = Some(session);
                 self.session().settle()
+            }
+            Action::ArtifactRenderCheck {
+                html,
+                screenshots,
+                max_bytes,
+                expect_omitted,
+            } => {
+                let chat = self
+                    .world
+                    .chats
+                    .first()
+                    .ok_or("`artifact_render_check`: world has no seeded chat")?;
+                let chat_id = chat.id.clone();
+                let space_id = chat.space_id.clone();
+                let worktree = crate::materialize::worktree_path(self.scratch, &chat.worktree);
+                let seq = self.report.steps.len();
+                let filename = format!("w1-render-check-{seq}.fragment.html");
+                self.session().artifact_render_check(
+                    &chat_id,
+                    &space_id,
+                    &worktree,
+                    &filename,
+                    html,
+                    *screenshots,
+                    *max_bytes,
+                    *expect_omitted,
+                )?
             }
             Action::Expect(_) => unreachable!("handled by the caller"),
         };
