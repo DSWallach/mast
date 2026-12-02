@@ -339,7 +339,7 @@ pub(super) fn work_outline_catalog() -> Vec<ToolDef> {
                 "op": { "type": "string", "enum": ["register", "unregister"] },
                 "owner": { "type": "string", "description": "Owner item in the project." },
                 "linkedReqIds": { "type": "array", "items": { "type": "string" }, "description": "REQ ids of the pinned plan; [] clears." },
-                "watchGlobs": { "type": "array", "items": { "type": "string" }, "description": "Globs owing it an update." },
+                "watchGlobs": { "type": "array", "items": { "type": "string" }, "description": "Repo globs; a change to matching files re-flags the doc." },
                 "projectId": { "type": "string", "description": "Defaults to your project." },
                 "idempotencyKey": idempotency_key_schema()
             }, "required": ["doc", "idempotencyKey"] }),
