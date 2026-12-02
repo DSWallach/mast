@@ -2485,6 +2485,41 @@ async fn claude_queued_message_delivers_across_transient_rate_limit_within_max_a
 }
 
 #[tokio::test]
+#[cfg(not(target_os = "macos"))]
+async fn real_default_claude_signout_invalidates_before_the_next_poll() {
+    // Missing-file semantics are tested on the file-backed platform, so this
+    // test never consults a developer's macOS Keychain.
+    for (credentials, signed_out) in [
+        (None, true),
+        (Some(json!({})), true),
+        (Some(json!({"claudeAiOauth": {}})), true),
+        (Some(json!({"claudeAiOauth": {"accessToken": ""}})), true),
+        (Some(json!({"claudeAiOauth": {"accessToken": "synthetic-default-token"}})), false),
+    ] {
+        let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+        fixture.reading(Provider::ClaudeCode, 0.09);
+        fixture.poll();
+        let before = fixture.broker.probe_outcome(Provider::ClaudeCode);
+        *lock(&fixture._quota.0.test_accounts) = None;
+        let gate = fixture.gate();
+        if let Some(credentials) = credentials {
+            let dir = fixture._dir.path().join("gate-claude");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(".credentials.json"), credentials.to_string()).unwrap();
+        }
+        let route = gate.route(Provider::ClaudeCode, None, None, None).await;
+        assert!(route.account.is_none());
+        assert_eq!(route.unverified_because, signed_out.then_some(AdmissionVerdict::NeedsSignIn));
+        gate.repoll_if_changed(&fixture.broker, Provider::ClaudeCode, &route).await;
+        assert_eq!(fixture.broker.probe_outcome(Provider::ClaudeCode), before,
+            "the verifier must invalidate sign-out without waiting for a poll");
+        assert_eq!(fixture.broker.headroom().providers[Provider::ClaudeCode as usize].windows.is_empty(),
+            signed_out);
+        fixture.core.shutdown().await;
+    }
+}
+
+#[tokio::test]
 async fn stale_chat_routes_do_not_erase_shared_usage_during_throttling() {
     let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
     fixture.reading(Provider::ClaudeCode, 0.09);
@@ -2500,6 +2535,11 @@ async fn stale_chat_routes_do_not_erase_shared_usage_during_throttling() {
     fixture.clock.advance(Duration::from_secs(90));
     fixture.poll();
     assert!(fixture.broker.has_bound_headroom(Provider::ClaudeCode, &Source::Default, 0.02));
+    let healthy_prompt = "healthy second chat during usage throttle";
+    let healthy = fixture.create(&Fixture::args("healthy-second", healthy_prompt)).await.unwrap();
+    fixture.wait_for_start(healthy_prompt).await;
+    assert_eq!(fixture.starts(healthy_prompt), [HarnessId::ClaudeCode]);
+    fixture.wait_for_first_completion(&healthy.chat_id).await;
     gate.repoll_if_changed(&fixture.broker, Provider::ClaudeCode, &AccountRoute {
         source: Source::Default, account: None,
         unverified_because: Some(AdmissionVerdict::NeedsSignIn), login: None,

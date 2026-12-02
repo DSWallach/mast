@@ -337,7 +337,11 @@ Each provider has `used` (0 to 1, the highest of its windows and credit budgets;
 `null` when unknown) and `inflight` (reserved, currently always 0 because nothing
 dispatches), plus these only when they apply: `cap` (its own hard cap), `credit`,
 `signIn` (needs sign-in), `estimated` (`used` is a local estimate, not a
-reading) and `stale`. When a provider is at or above the soft cap, `wake` holds
+reading) and `stale`. Provider samples use their original observation time for
+freshness, including time spent in the Claude account cache; a retry cannot
+renew that time. Expired or reset provider samples do not produce a `wake`
+warning. Local estimates retain their poll-based diagnostic age and soft-cap
+warnings, but cannot authorize delivery. When a provider is at or above the soft cap, `wake` holds
 one line such as `quota: codex 80% (soft cap 78%)`; otherwise it is absent. If
 the broker cannot be built, both are left out and the rest of the reply stands.
 

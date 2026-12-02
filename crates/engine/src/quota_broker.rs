@@ -1095,6 +1095,16 @@ impl QuotaBroker {
         self.is_stale_in(state, provider, &Source::Default, now)
     }
 
+    /// Estimates have a poll timestamp, but no authoritative observation.
+    /// Keep their existing diagnostic age independent of admission freshness.
+    fn is_display_stale(&self, state: &State, provider: Provider, now: DateTime<Utc>) -> bool {
+        match state.providers.get(&provider) {
+            Some(entry) if entry.reading.is_none() => entry.last_polled
+                .is_none_or(|at| now - at > self.interval(provider) * STALE_AFTER_INTERVALS),
+            _ => self.is_stale(state, provider, now),
+        }
+    }
+
     /// Each source's reading ages on its own.
     fn is_stale_in(
         &self,
@@ -2017,7 +2027,8 @@ impl QuotaBroker {
         let parts: Vec<String> = Provider::ALL
             .into_iter()
             .filter_map(|p| {
-                if self.is_stale(&state, p, self.clock.now()) { return None; }
+                if state.providers.get(&p).is_some_and(|entry| entry.reading.is_some())
+                    && self.is_stale(&state, p, self.clock.now()) { return None; }
                 let f = state.effective(p)?;
                 (f >= self.config().soft_cap).then(|| format!("{} {:.0}%", p.slug(), f * 100.0))
             })
@@ -2088,7 +2099,7 @@ impl QuotaBroker {
             if config.provider_hard_caps[p as usize].is_some() {
                 obj.insert("cap".into(), percent(cap));
             }
-            if used.is_some() && self.is_stale(&state, p, now) {
+            if used.is_some() && self.is_display_stale(&state, p, now) {
                 obj.insert("stale".into(), json!(true));
             }
             if entry.is_some_and(|e| e.needs_sign_in) {
@@ -3957,6 +3968,24 @@ mod tests {
         );
         assert_eq!(receipt.verdict, AdmissionVerdict::ReadingIncomplete);
         assert_eq!(receipt.reading_detail, Some(detail));
+    }
+
+    #[test]
+    fn fresh_fallback_estimates_keep_their_wake_and_status_semantics() {
+        let (b, clock, _, _) = rig(Some(0.80));
+        b.set_orchestration_active(true);
+        b.poll_due();
+        let payload = b.status_payload();
+        for p in Provider::ALL {
+            assert_eq!(payload["providers"][p.slug()]["estimated"], true);
+            assert!(payload["providers"][p.slug()].get("stale").is_none());
+        }
+        assert!(b.wake_header().is_some());
+        clock.advance(Duration::from_secs(541));
+        let payload = b.status_payload();
+        assert_eq!(payload["providers"]["claude"]["stale"], true);
+        // Display estimates never become authoritative dispatch headroom.
+        assert!(b.dispatch_exact_configured(Provider::ClaudeCode, 0.02).1.is_none());
     }
 
     #[test]

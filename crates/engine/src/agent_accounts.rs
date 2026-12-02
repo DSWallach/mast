@@ -2050,16 +2050,14 @@ impl AgentAccounts {
                     return Err(if warning.is_some() {
                         ProbeError::KeychainUnreadable
                     } else {
-                        unverified()
+                        ProbeError::NeedsSignIn
                     });
                 };
+                let access = credentials.pointer("/claudeAiOauth/accessToken")
+                    .and_then(|token| token.as_str())
+                    .filter(|token| !token.is_empty())
+                    .ok_or(ProbeError::NeedsSignIn)?;
                 (|| {
-                    let access = credentials
-                        .pointer("/claudeAiOauth/accessToken")?
-                        .as_str()?;
-                    if access.is_empty() {
-                        return None;
-                    }
                     let identity = read_json(&self.inner.config.claude_config_file)?;
                     claude_quota_account(
                         identity
