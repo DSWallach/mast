@@ -388,7 +388,7 @@ impl Shell {
         } else {
             status_color
         };
-        let status_label: Option<SharedString> = job_label.map(Into::into).or(status_label.map(Into::into));
+        let status_label: Option<&str> = job_label.as_deref().or(status_label);
         let identity = {
             let config = chat.and_then(|chat| chat.config.as_ref());
             theme.agent_identity_color(
@@ -408,7 +408,7 @@ impl Shell {
             identity,
             title.clone(),
             resolved_status,
-            status_label.unwrap_or_else(|| "Idle".into()),
+            status_label.unwrap_or("Idle"),
             selected,
             search_query.is_some(),
             self.state.read(cx).chat_account_badge(&id),

@@ -951,7 +951,7 @@ pub(crate) fn horizon_sidebar_chat_row(
                 el.child(
                     div()
                         .text_size(crate::typography::ui_rems(10.0))
-                        .child(status_label),
+                        .child(status_label.clone()),
                 )
             })
             .into_any_element()
