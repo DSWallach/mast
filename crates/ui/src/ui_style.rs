@@ -779,6 +779,18 @@ mod tests {
             // An open section always shows every chip.
             assert_eq!(crate::components::visible_summary_chips(3, true, &theme), 3);
         }
+        // Minimal's single chip on a closed section is the one that needs you.
+        use crate::components::{SummaryChip, SummaryTone, shown_summary_chips};
+        let chips = [
+            SummaryChip::new("3 items", SummaryTone::Neutral),
+            SummaryChip::attention("1 needs you"),
+        ];
+        let minimal = crate::theme::Theme::default().with_ui_style(UiStyle::MINIMAL);
+        let shown = shown_summary_chips(&chips, false, &minimal);
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].label.as_ref(), "1 needs you");
+        assert_eq!(shown_summary_chips(&chips, true, &minimal).len(), 2);
+        assert_eq!(shown_summary_chips(&chips[..1], false, &minimal)[0].label.as_ref(), "3 items");
     }
 
     #[test]
