@@ -1,6 +1,6 @@
-//! "Set Lead… / Set Coordinator…": the rules behind the entry and its
-//! popover. Pure functions over the Work Outline snapshot, so the context
-//! menu, the Details button and the popover all refuse for the same reason,
+//! "Set Role…": the rules behind the entry and its popover. Pure functions
+//! over the Work Outline snapshot, so the context menu, the Details button
+//! and the popover all refuse for the same reason,
 //! and the popover shows the engine's tier limits (depth, sub-roles per role,
 //! roles per project, no roles under a Coordinator) before a launch is tried.
 //!
@@ -9,7 +9,7 @@
 //! reparents a role itself. An item takes a Lead or a Coordinator: only a
 //! project has a `StandingRoleKind::Manager`.
 
-use mast_proto::{StandingRoleKind, WorkItemView, WorkOutlineSnapshot};
+use mast_proto::{StandingRoleKind, WorkOutlineSnapshot};
 
 use super::model;
 
@@ -142,21 +142,19 @@ pub(crate) struct ParentRole {
     pub chat_id: String,
 }
 
+/// The role a new item role on `item_id` reports to: the nearest live
+/// Manager or Lead above it, as [`roles_above`] sees liveness (a Lead on a
+/// Completed or archived item has handed its subtree back). The launch, the
+/// reports-to chain and [`tier_refusal`] all use this one pick.
 pub(crate) fn nearest_live_role(snapshot: &WorkOutlineSnapshot, item_id: &str) -> Option<ParentRole> {
-    let path = model::item_path(snapshot, item_id);
-    path.iter().rev().skip(1).find_map(|ancestor: &&WorkItemView| {
-        snapshot
-            .standing_roles
-            .iter()
-            .filter(|role| role.scope_item_id == ancestor.id && can_parent(role.role))
-            .find_map(|role| {
-                Some(ParentRole {
-                    kind: role.role,
-                    scope_item_id: ancestor.id.clone(),
-                    scope_title: ancestor.title.clone(),
-                    chat_id: role.current_chat_id.clone()?,
-                })
-            })
+    roles_above(snapshot, item_id).into_iter().filter(|role| can_parent(role.role)).find_map(|role| {
+        let scope = snapshot.item(&role.scope_item_id)?;
+        Some(ParentRole {
+            kind: role.role,
+            scope_item_id: scope.id.clone(),
+            scope_title: scope.title.clone(),
+            chat_id: role.current_chat_id.clone()?,
+        })
     })
 }
 
@@ -208,7 +206,7 @@ pub(crate) fn reports_to_links(snapshot: &WorkOutlineSnapshot, item_id: &str, ch
         for role in snapshot
             .standing_roles
             .iter()
-            .filter(|role| role.scope_item_id == item.id && role.current_chat_id.is_some() && can_parent(role.role))
+            .filter(|role| role.scope_item_id == item.id && can_parent(role.role) && role_live(snapshot, role))
         {
             chain.push(ChainLink { kind: role.role, title: title.clone(), new: false });
         }
@@ -643,6 +641,33 @@ mod tests {
         assert_eq!(tier(&snapshot, "x3"), None);
         // A role in another project does not count.
         assert_eq!(tier(&snapshot, HOUSEKEEPING).as_deref(), Some("A running Manager or Lead above this item must exist first"));
+    }
+
+    #[test]
+    fn a_lead_on_a_completed_or_archived_item_is_passed_over_everywhere() {
+        // M (LAUNCH) -> A (API, Lead) -> B (API_AUTH): with A Completed, the
+        // launch, the chain and the tier check all go to the Manager.
+        let mut snapshot = tier_snapshot(&[]);
+        snapshot.standing_roles.push(role(StandingRoleKind::Lead, API, "lead"));
+        assert_eq!(nearest_live_role(&snapshot, API_AUTH).unwrap().chat_id, "lead");
+        for done in [true, false] {
+            let api = snapshot.items.iter_mut().find(|i| i.id == API).unwrap();
+            if done {
+                api.status = mast_proto::WorkItemStatus::Completed;
+            } else {
+                api.status = mast_proto::WorkItemStatus::Active;
+                api.archived_at = Some(1);
+            }
+            let parent = nearest_live_role(&snapshot, API_AUTH).unwrap();
+            assert_eq!((parent.kind, parent.chat_id.as_str()), (StandingRoleKind::Manager, "mgr"));
+            let chain = reports_to_links(&snapshot, API_AUTH, RoleChoice::Lead);
+            assert_eq!(chain.iter().map(|link| link.kind).collect::<Vec<_>>(), [
+                StandingRoleKind::Manager,
+                StandingRoleKind::Lead
+            ]);
+            assert!(chain[1].new);
+            assert_eq!(tier(&snapshot, API_AUTH), None, "a top-level role under the Manager");
+        }
     }
 
     #[test]
