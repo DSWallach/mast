@@ -24,6 +24,18 @@ steps:
       timeout_ms: 10000
     criterion: SM-C-3.open.light
     caption: The Space Manager chat opens.
+  - key: "mod-r"
+    caption: Open the right pane.
+  - expect:
+      visible: "#space-manager-details-header"
+      timeout_ms: 10000
+    criterion: SM-C-3.details.light
+    caption: The chat's Details tab shows the Space Manager, then Required Actions and the instructions.
+  - expect:
+      visible: "#detail-section-space-manager-projects-summary"
+      text: "watching 2 projects"
+    criterion: SM-C-3.projects.light
+    caption: All projects comes last and counts the same 2 projects as Space settings.
   - click: "#outline-space-root-entry"
     caption: Open the Space root page (Space settings).
   - scroll: { at: "#detail-section-instructions-toggle", dy: -2000 }
