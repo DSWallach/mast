@@ -20,7 +20,7 @@ pub(super) struct MenuBarUi {
     last: Option<menu_bar::MenuView>,
     checked_at: Option<std::time::Instant>,
     /// `None` until the first probe answers.
-    usage: Option<Vec<menu_bar::UsageAccount>>,
+    pub(super) usage: Option<Vec<menu_bar::UsageAccount>>,
     pub(super) last_accounts_snapshot: Option<mast_proto::AgentAccountsSnapshot>,
     /// Why the last probe failed outright; shown only while there is no data.
     usage_error: Option<menu_bar::StaleReason>,

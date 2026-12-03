@@ -45,7 +45,7 @@ Help cards: one component, `components::help_card(page, title, body, theme, cx)`
 
 Sidebar density: the layout is the only density control. The sidebar View menu's "Compact rows" toggle and `UiSettings.sidebar_compact` are removed; Overview sidebar rows are always one line at the layout's row height (search results keep their two-line rows). An older settings file's `sidebarCompact` value loads silently, is ignored and isn't written back (`removed_sidebar_compact_setting_loads_silently_and_is_dropped`).
 
-Not in this ticket: the Compact status bar and right-pane drawer (T5). `StyleBehavior.status_bar`, `outline_columns`, `walkthrough_rail` and `reveal` still have no readers.
+Not in this ticket: the Compact status bar and right-pane drawer (T5, see Workspace). `StyleBehavior.outline_columns` still has no readers.
 
 Deviations:
 - Guided type is no longer 1/16 larger, and its controls are 30 px rather than 34, matching the mockup's 13 px base and 30 px controls.
@@ -67,7 +67,24 @@ Appearance page built (ticket T3, R5) in `crates/ui/src/settings/appearance.rs`.
 Deviations: the mockup puts Layout first; the ticket order (Theme, Accent, Fonts, Layout, Overview, Status light) is used. The mockup's per-state status light toggles don't exist in the app, so the section holds the single Live app icon toggle. Background effect and Panels hold existing rows the mockup doesn't place.
 
 ## Workspace (R7–R9)
-Not started.
+Compact pane dock (ticket T5, R7, D-70). `StyleBehavior.pane_dock` (Compact only) replaces the unread `walkthrough_rail` flag. With it set, Compact has no right pane: opening any right-pane surface on a chat (Item, Team, Changes, a file or artifact tab, Review) makes the pane the main window, and the chat docks below it at 188 px (`pane_dock::DOCK_HEIGHT`). The pane's tab strip stays in the titlebar band and carries Close (esc) instead of the expand toggle. The dock has a 28 px header with the `▴ Chat ⌘J` control and the chat title, then the transcript and composer, so typing and sending work while docked.
+- State machine: `crates/ui/src/pane_dock.rs` (`PaneDock`, `DockEvent`, `DockLayout`). It holds only whether ⌘J expanded the dock. Opening or closing a pane, switching tab and navigating to another chat or route all collapse it again. The shell applies these from `set_surfaces_open` and from `sync_pane_dock` (once a frame, comparing route, chat and active tab).
+- Shell: `dock_layout`, `pane_takeover`, `dock_owns_keys`, `toggle_dock_expand` and `close_docked_pane` in `shell.rs`. The docked layout reuses the takeover width (`pane_takeover` stands in for `right_pane_expanded` in `right_target`, the frame, the resize handle and the bounce), and the root render stacks the pane over the dock in the centre column. The conversation keeps the column's full width, with no rail and no chat header metadata.
+- Keys: ⌘J (the Toggle terminal binding) expands and collapses the dock only while a Compact pane is open; otherwise it still toggles the terminal (`shell/action_bindings.rs`). esc closes the pane before "esc stops the agent" is considered, so a second esc still interrupts (`shell/key_routing.rs`). Overlays keep esc first.
+- Components: `components/dock_parts.rs` (`dock_header`, `dock_expand_control`, `pane_close`, `key_cap`). Selectors: `pane-dock`, `dock-header`, `dock-expand`, `pane-close`.
+- Minimal and Guided are unchanged: their `pane_dock` is false, so `DockLayout` is always `Full`.
+
+Status bar (R8). `StyleBehavior.status_bar` (Compact) shows a 24 px bar along the window's bottom edge, under the sidebar and the content. Left to right it shows running chats, needs you, the active build, then (right-aligned) the selected chat's branch and quota.
+- Model: `crates/ui/src/status_bar.rs` (`StatusBar::new(StatusBarInput)`).
+  - Running is the running popover's active count.
+  - Needs you is unresolved requests, plus pending proposals, plus chats waiting on input.
+  - The build is the first building job, else the first queued one, plus "quiet window" when the desktop is in one.
+  - Quota is the Default-login account with the fullest window (managed accounts only when there is none), warning at the provider's hard cap or 90%.
+- Inputs: gathered by `shell/status_bar_ui.rs`. Element: `dock_parts::status_bar` (selector `status-bar`).
+
+`reveal` keeps its readers (`reveal_on_hover` in comment, history, changes and conversation parts), so it stays.
+
+Not in this ticket: the Scheduled definition and Review panes (T9). The Scheduled page has no definition pane yet, and full-width Review is its own route, so their docks (`▴ Tasks`, `▴ Diff`) aren't wired. Review opened as a right-pane tab on a chat docks the chat like any other surface. The sidebar footer, usage pill and build chip still show in Compact alongside the status bar.
 
 ## Overview (R10, R11)
 Not started. The row menu is in `work_outline/context_menu.rs` and `shell/work_outline_menu_ui.rs`.

@@ -130,6 +130,7 @@ mod required_actions_ui;
 mod review_ui;
 mod right_surfaces;
 mod running_ui;
+mod status_bar_ui;
 mod settings_tab_ui;
 mod side_chat_ui;
 mod work_item_tab_ui;
@@ -946,6 +947,11 @@ pub struct Shell {
     /// everything right of the sidebar and the conversation column collapses
     /// to zero. Session-local view state — never persisted, reset on close.
     right_pane_expanded: bool,
+    /// Compact's pane dock (R7, D-70): whether ⌘J expanded the docked chat,
+    /// plus the route, chat and surface it last saw, so navigating or
+    /// switching tab collapses it again.
+    pane_dock: crate::pane_dock::PaneDock,
+    pane_dock_seen: Option<(Route, String, RightSurface)>,
     /// Viewport width stamped each frame at render — the expanded panel's
     /// width target and the physical ceiling for free-form resizing
     /// ([`Self::right_target`] has no `Window`).
@@ -1461,6 +1467,8 @@ impl Shell {
             right_takeover_content_tween: None,
             main_takeover_tween: None,
             right_pane_expanded: false,
+            pane_dock: crate::pane_dock::PaneDock::default(),
+            pane_dock_seen: None,
             viewport_width: 1280.0,
             viewport_height: 880.0,
             terminal_tween: None,
@@ -1987,6 +1995,63 @@ impl Shell {
         !self.active_chat.is_empty() && self.panels.get(&self.panel_key(cx)).changes_open
     }
 
+    /// Compact (D-70): the open right pane is the main window and the chat
+    /// docks along the bottom. `Full` everywhere else.
+    fn dock_layout(&self, cx: &App) -> crate::pane_dock::DockLayout {
+        let open = matches!(self.route, Route::Chat) && self.right_pane_open(cx);
+        self.pane_dock
+            .layout(crate::ui_style::current(cx).behavior.pane_dock, open)
+    }
+
+    /// The right pane fills everything right of the sidebar: the header's
+    /// expand button, or Compact's docked layout.
+    fn pane_takeover(&self, cx: &App) -> bool {
+        self.right_pane_expanded || self.dock_layout(cx).is_docked()
+    }
+
+    /// Whether ⌘J and esc belong to the dock (Compact with a pane open).
+    fn dock_owns_keys(&self, cx: &App) -> bool {
+        crate::pane_dock::owns_keys(
+            crate::ui_style::current(cx).behavior.pane_dock,
+            matches!(self.route, Route::Chat) && self.right_pane_open(cx),
+        )
+    }
+
+    /// Collapse the dock when the route, the chat or the pane's tab changed
+    /// since the last frame.
+    fn sync_pane_dock(&mut self, cx: &App) {
+        let seen = (
+            self.route,
+            self.active_chat.clone(),
+            self.resolved_right_active(cx),
+        );
+        let event = match &self.pane_dock_seen {
+            Some((route, chat, _)) if *route != seen.0 || *chat != seen.1 => {
+                Some(crate::pane_dock::DockEvent::NavigatedAway)
+            }
+            Some((_, _, surface)) if *surface != seen.2 => {
+                Some(crate::pane_dock::DockEvent::TabSwitched)
+            }
+            _ => None,
+        };
+        if let Some(event) = event {
+            let open = matches!(self.route, Route::Chat) && self.right_pane_open(cx);
+            self.pane_dock.apply(event, open);
+        }
+        self.pane_dock_seen = Some(seen);
+    }
+
+    /// ⌘J and the dock header's control.
+    fn toggle_dock_expand(&mut self, cx: &mut Context<Self>) {
+        let open = matches!(self.route, Route::Chat) && self.right_pane_open(cx);
+        if self
+            .pane_dock
+            .apply(crate::pane_dock::DockEvent::ToggleExpand, open)
+        {
+            cx.notify();
+        }
+    }
+
     /// The current chat's terminal flag (per-session, in-memory).
     fn terminal_open(&self, cx: &App) -> bool {
         self.panels.get(&self.panel_key(cx)).terminal_open
@@ -2000,7 +2065,7 @@ impl Shell {
             // intentionally consumes it completely. Both ride the sidebar
             // tween so toggling it remains seamless.
             let sidebar_now = self.sidebar_now();
-            if self.right_pane_expanded {
+            if self.pane_takeover(cx) {
                 right_pane_takeover_width(
                     self.viewport_width - self.files_reserved_width(cx),
                     sidebar_now,
@@ -2042,6 +2107,13 @@ impl Shell {
     /// only the explorer's own toggle undocks that portion.
     fn toggle_right_pane(&mut self, cx: &mut Context<Self>) {
         self.set_surfaces_open(!self.right_pane_open(cx), cx);
+    }
+
+    /// Close (esc) in Compact's docked layout: the pane shuts and the chat
+    /// gets the window back, with the composer focused.
+    fn close_docked_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_surfaces_open(false, cx);
+        window.focus(&self.composer.focus_handle(cx), cx);
     }
 
 
@@ -4384,7 +4456,13 @@ impl Render for Shell {
                 // sizes itself to the viewport.
                 self.viewport_width = viewport;
                 let on_chat = matches!(self.route, Route::Chat);
-                let right_target_width = if on_chat {
+                self.sync_pane_dock(cx);
+                // Compact (D-70): the pane is the main window and the chat
+                // docks below it, so the conversation keeps the column's
+                // full width rather than sharing it with the pane.
+                let dock_layout = self.dock_layout(cx);
+                let docked = dock_layout.is_docked();
+                let right_target_width = if on_chat && !docked {
                     self.right_visible_width(cx)
                 } else {
                     0.0
@@ -4435,6 +4513,13 @@ impl Render for Shell {
                         t.set_rail_enabled(false, cx);
                         t.set_bottom_clearance(0.0, cx);
                         t.set_top_inset(crate::overview::CHAT_PANEL_TRANSCRIPT_TOP_INSET, cx);
+                    } else if docked {
+                        // The dock has its own header and no titlebar above.
+                        t.set_top_inset(crate::transcript::OWN_SEND_TOP_INSET_PX, cx);
+                        t.set_rail_enabled(false, cx);
+                        if bottom_stack_ready && expected_has_composer {
+                            t.set_bottom_clearance(stack_h, cx);
+                        }
                     } else {
                         t.set_top_inset(
                             crate::transcript::OWN_SEND_TOP_INSET_PX
@@ -4470,7 +4555,7 @@ impl Render for Shell {
                 // manual drag handle would fight the expanded target.
                 let right_handle = (right_open
                     && !panel_handoff
-                    && !self.right_pane_expanded
+                    && !self.pane_takeover(cx)
                     && !self.tween_active(self.right_tween))
                 .then(|| {
                     self.resize_handle(
@@ -4512,6 +4597,84 @@ impl Render for Shell {
                     main
                 };
                 let card = crate::components::shell_parts::main_panel(&theme, main);
+                let status_bar = self.status_bar_model(cx).map(|bar| {
+                    crate::components::dock_parts::status_bar(&theme, &bar)
+                });
+                let status_h = if status_bar.is_some() {
+                    crate::components::dock_parts::STATUS_BAR_HEIGHT
+                } else {
+                    0.0
+                };
+                // Docked: the pane on top (its tab strip in the titlebar
+                // band), the chat in a dock along the bottom. Otherwise the
+                // pane keeps its column to the card's right.
+                let (card, right) = if docked {
+                    let column =
+                        (self.viewport_height - status_h - Theme::TITLEBAR_HEIGHT).max(0.0);
+                    let key: SharedString = crate::settings::keymap::display_combo(
+                        self.settings.keymap.get(ShortcutId::ToggleTerminal),
+                    )
+                    .into();
+                    let control = crate::components::dock_parts::dock_expand_control(
+                        &theme,
+                        "Chat",
+                        key,
+                        self.pane_dock.expanded(),
+                    )
+                    .on_click(cx.listener(|shell, _, _, cx| shell.toggle_dock_expand(cx)));
+                    let title: SharedString = self
+                        .state
+                        .read(cx)
+                        .selected_chat_row()
+                        .and_then(|chat| chat.title.clone())
+                        .filter(|title| !title.trim().is_empty())
+                        .unwrap_or_else(|| "Chat".to_owned())
+                        .into();
+                    let column_el = div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .w_full()
+                                .flex_none()
+                                .h(px(Theme::TITLEBAR_HEIGHT + dock_layout.pane_height(column)))
+                                .overflow_hidden()
+                                .flex()
+                                .flex_row()
+                                // Expanded: only the tab strip (in the
+                                // titlebar band) is left of the pane.
+                                .when(!self.pane_dock.expanded(), |el| el.child(right)),
+                        )
+                        .child(
+                            div()
+                                .id("pane-dock")
+                                .debug_selector(|| "pane-dock".into())
+                                .w_full()
+                                .flex_none()
+                                .h(px(dock_layout.dock_height(column)))
+                                .flex()
+                                .flex_col()
+                                .overflow_hidden()
+                                .child(crate::components::dock_parts::dock_header(
+                                    &theme, control, title,
+                                ))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .relative()
+                                        .flex()
+                                        .flex_row()
+                                        .child(card),
+                                ),
+                        );
+                    (column_el.into_any_element(), Empty.into_any_element())
+                } else {
+                    (card, right)
+                };
                 // The whole app page is one keyed `animate-in` entrance (zeron
                 // App.tsx `<div key={phase} className="animate-in h-full">`):
                 // arriving from the splash or any gate fades the page in; the
@@ -4575,9 +4738,13 @@ impl Render for Shell {
                 let page = div()
                     .size_full()
                     .relative()
+                    .flex()
+                    .flex_col()
                     .child(
                         div()
-                            .size_full()
+                            .w_full()
+                            .flex_1()
+                            .min_h_0()
                             .flex()
                             .flex_row()
                             .child(sidebar)
@@ -4603,6 +4770,7 @@ impl Render for Shell {
                                     .child(right_seam),
                             ),
                     )
+                    .children(status_bar)
                     .children(sidebar_overlay)
                     .child(crate::components::shell_parts::titlebar_overlay(
                         &theme, title_bar,

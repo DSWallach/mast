@@ -145,9 +145,13 @@ pub struct StyleBehavior {
     pub full_breadcrumbs: bool,
     /// Closed item sections show only their first summary chip.
     pub single_summary_chip: bool,
+    /// A status bar along the window's bottom edge: running, needs you, the
+    /// active build, branch and quota (R8).
     pub status_bar: bool,
     pub outline_columns: bool,
-    pub walkthrough_rail: bool,
+    /// No right pane (D-70): an opened right-pane surface becomes the main
+    /// window and the page's own content docks along the bottom (R7).
+    pub pane_dock: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -196,7 +200,7 @@ impl UiStyle {
             single_summary_chip: true,
             status_bar: false,
             outline_columns: false,
-            walkthrough_rail: false,
+            pane_dock: false,
         },
     };
     pub const COMPACT: Self = Self {
@@ -236,7 +240,7 @@ impl UiStyle {
             single_summary_chip: false,
             status_bar: true,
             outline_columns: true,
-            walkthrough_rail: true,
+            pane_dock: true,
         },
     };
     pub const GUIDED: Self = Self {
@@ -275,7 +279,7 @@ impl UiStyle {
             single_summary_chip: false,
             status_bar: false,
             outline_columns: false,
-            walkthrough_rail: false,
+            pane_dock: false,
         },
     };
     pub const fn of(id: UiStyleId) -> Self {
@@ -863,7 +867,7 @@ mod tests {
                 single_summary_chip: true,
                 status_bar: false,
                 outline_columns: false,
-                walkthrough_rail: false,
+                pane_dock: false,
             }
         );
     }

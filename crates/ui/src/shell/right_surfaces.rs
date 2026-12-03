@@ -1771,7 +1771,7 @@ impl Shell {
         // (translucent over the frost; solid otherwise). The resize grabber
         // lives outside this clipped container, on the root layout's seam.
         let panel =
-            crate::components::shell_parts::right_panel_frame(&theme, self.right_pane_expanded)
+            crate::components::shell_parts::right_panel_frame(&theme, self.pane_takeover(cx))
                 // With the explorer undocked the panel's right edge IS the
                 // window's right edge: it carries the CSD window's rounded corners
                 // directly (gpui cannot clip children rounded — each full-bleed
@@ -1792,7 +1792,7 @@ impl Shell {
         let target = self.right_target(cx);
         let edge_offset = self.eval_resize_edge_bounce(
             self.right_edge_bounce,
-            self.right_pane_open(cx) && !self.right_pane_expanded,
+            self.right_pane_open(cx) && !self.pane_takeover(cx),
         );
         self.right_pane_container(
             self.right_tween,
@@ -1926,6 +1926,14 @@ impl Shell {
         let was_expanded = self.right_pane_expanded;
         let key = self.panel_key(cx);
         self.panels.update(&key, |p| p.changes_open = open);
+        self.pane_dock.apply(
+            if open {
+                crate::pane_dock::DockEvent::PaneOpened
+            } else {
+                crate::pane_dock::DockEvent::PaneClosed
+            },
+            open,
+        );
         if !open {
             self.stop_tracker_sync();
             self.suspend_file_images(cx);

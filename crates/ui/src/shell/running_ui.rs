@@ -713,7 +713,7 @@ impl Shell {
         ))
     }
 
-    fn builds_model(&self, cx: &App) -> Option<build_watch::jobs::PanelModel> {
+    pub(super) fn builds_model(&self, cx: &App) -> Option<build_watch::jobs::PanelModel> {
         let now_ms = Utc::now().timestamp_millis();
         self.state.read(cx).build_jobs().panel(now_ms, &|chat_id| {
             self.chat_item_facts(chat_id, cx).map(|facts| facts.title.clone())
