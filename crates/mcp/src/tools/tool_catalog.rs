@@ -1104,7 +1104,7 @@ impl ToolCatalogProfile {
                 tool.description = "Read your project's work queue order, entry states, waiting reasons and pause state (Manager/admin only).";
             }
             agent_tool_names::WORK_QUEUE_SET => {
-                tool.description = "Update project work queue (Manager/admin): place (position), remove, prerequisites, completion (reported|landed), offload (reason, waitingUntil) or resume. Needs idempotencyKey.";
+                tool.description = "Update project work queue (Manager/admin): place (position), remove, prerequisites, completion (reported|landed), offload (reason, waitingUntil), resume. Needs idempotencyKey.";
             }
             agent_tool_names::WORK_QUEUE_PAUSE => {
                 tool.description = "Pause or resume project work-queue auto-start (Manager/admin; Manager must give reason). Needs idempotencyKey.";
@@ -1124,38 +1124,38 @@ impl ToolCatalogProfile {
                 }
             }
             agent_tool_names::CREATE_CHILD => {
-                tool.description = "Create a work item under parentWorkItemId (defaults to project worker destination or your item). Needs title and idempotencyKey.";
+                tool.description = "Create a work item under parentWorkItemId (default: project worker destination or your item). Needs title, idempotencyKey.";
             }
             agent_tool_names::LINK => {
                 tool.description = "Attach one Linear issue, Linear project, or GitHub PR to your work item or a descendant (offline).";
             }
             agent_tool_names::EXTERNAL_RUN_UPSERT => {
-                tool.description = "Record or update an external run (e.g. Codespace) keyed by (workItemId, runTag). Set expectedAlive=false or outcome to end; reopen to resume.";
+                tool.description = "Record or update an external run (e.g. Codespace) by (workItemId, runTag). expectedAlive=false or outcome ends it; reopen resumes.";
             }
             agent_tool_names::EXTERNAL_RUN_LIST => {
-                tool.description = "List external runs. Pass observed=false to omit observation and capacity, or observed=\"full\" for exit code and idle seconds.";
+                tool.description = "List external runs. observed=false omits observation and capacity; observed=\"full\" adds exit code and idle seconds.";
             }
             agent_tool_names::CODESPACE_TASK => {
-                tool.description = "Run Space Codespace playbook (launch, resume, inspect, stop, cleanup) via mode requestApproval, execute or status. launch/resume need scope.";
+                tool.description = "Run Space Codespace playbook (launch, resume, inspect, stop, cleanup); mode requestApproval, execute or status. launch/resume need scope.";
             }
             agent_tool_names::ASSOCIATE_CURRENT_CHAT => {
                 tool.description = "Associate this chat with a Space work item (workItemId, optional idempotencyKey).";
             }
             agent_tool_names::SET_STATUS => {
-                tool.description = "Set work item status (active|completed) or waitingUntil (epoch ms)/waitingReason (null to clear). Waiting changes need idempotencyKey.";
+                tool.description = "Set item status (active|completed) or waitingUntil (epoch ms)/waitingReason (null clears). Waiting changes need idempotencyKey.";
             }
             agent_tool_names::CREATE_USER_ACTION_REQUEST => {
-                tool.description = "Raise a Required Action when blocked: one-line request, detail, dedupeKey (or idempotencyKey), optional kind, options, links, facts.";
+                tool.description = "Raise a Required Action when blocked: one-line request, detail, dedupeKey (or idempotencyKey), optional kind/options/links/facts.";
                 tool.input_schema["properties"]["links"]["items"]["properties"]["target"] = json!({"type": "object"});
             }
             agent_tool_names::GET_USER_ACTION_REQUEST => {
                 tool.description = "Read a Required Action in your scope with its kind and resolution (requestId or 6+ char prefix).";
             }
             agent_tool_names::RESOLVE_USER_ACTION_REQUEST => {
-                tool.description = "Resolve an open Required Action (userActionRequestId, optional resolution, outcome). If user answered in your chat, use answer_user_action_request instead.";
+                tool.description = "Resolve an open Required Action (userActionRequestId, resolution, outcome). If the user answered in chat, use answer_user_action_request.";
             }
             agent_tool_names::ANSWER_USER_ACTION_REQUEST => {
-                tool.description = "Forward the user's own chat message (userMessageId from read_chat) to answer and resolve an open Required Action (requestId, idempotencyKey).";
+                tool.description = "Forward the user's chat message (userMessageId from read_chat) to answer an open Required Action (requestId, idempotencyKey).";
             }
             agent_tool_names::APPLY_CONTAINER_TEMPLATE => {
                 tool.description = "Apply a container's child template to workItemId (or its direct children), matching existing titles and creating missing sub-items.";
@@ -1185,7 +1185,7 @@ impl ToolCatalogProfile {
                 tool.description = "Publish a file (or Manager status content) as an artifact and link mast-artifact:<id>. Reuse idempotencyKey; pinAsPlan pins it; addressedComments resolves comments.";
             }
             agent_tool_names::ARTIFACT_GET_PLAN => {
-                tool.description = "Read your item's pinned plan, answers, comments, picked options; else the nearest project ancestor's plan (inheritedFromItemId, read only). livingDocs: readable Living Doc rows. Call at chat start.";
+                tool.description = "Read your item's pinned plan (else nearest ancestor's, read only), answers, comments, picked options, livingDocs. Call at chat start.";
             }
             agent_tool_names::ARTIFACT_GET_DECISIONS => {
                 tool.description = "Read sent decisions for a decision sheet (artifactId): row IDs, outcomes, notes and revisions.";
