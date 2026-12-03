@@ -1,2 +1,3 @@
 - Reworked the item page: header facts as chips (Manager, branch, needs you, working), Chats and Items as tables, and a side column with an at-a-glance card, recent activity and, in Guided, key hints. Compact drops the side column and starts Models closed.
 - Reworked Needs you: plainer group headings, a filter strip by request kind with counts, and an origin column showing where the selected request came from, with buttons to open its chat or item.
+- Needs you cards stop at a fixed height (340 px, 232 px in Compact): the title and buttons stay in place and the rest scrolls inside the card. Long commands show their first lines with "Show all".
