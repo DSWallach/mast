@@ -161,7 +161,7 @@
       ],
       "acceptance": [
         "Manager-UI exists on origin and its head equals the local head after every merge",
-        "git merge-base --is-ancestor holds for 87d701e30, 1782c673f, 0eff6fe2f, b67e3e18f, a683ce96f, e0b10b356, c92eafe81 and the A7 head",
+        "git merge-base --is-ancestor holds for 87d701e30 (via origin/swarm-fix), 1782c673f, 0eff6fe2f, b67e3e18f, a683ce96f, e0b10b356, c92eafe81 and the A7 head",
         "cargo nextest run --workspace green on a desktop slot (D-25 gate) at the cut head"
       ],
       "outOfScope": [],
@@ -207,7 +207,8 @@
         "git grep MAST_ROLES_VARIANT and roles_variant( find nothing under crates/",
         "A3: hoisted pinned combined row keeps only combined_kids; no duplicate Manager in the placeholder summary; row_kind_name gives coordinator",
         "A4: on_state_changed gates only the chat-switch block; the Details header strip uses the active chat's role colour; roles-a4-details-tab.yaml opens the right pane and checks Keep Editing / Discard and Reports to",
-        "A5: default role colours show no similar-highlight warning"
+        "A5: default role colours show no similar-highlight warning",
+        "gap tests written: project_coordination_inference_table (REQ-3), older_peer_decodes_project_coordination_snapshot (REQ-7), setting_off_gives_separate_role_row (REQ-22)"
       ],
       "outOfScope": [],
       "where": [
@@ -1101,7 +1102,7 @@
       "id": "REQ-3",
       "text": "A1: inference table: no role gives Off; a role with a chain gives Manager; explicit Off overrides an existing role",
       "tickets": [
-        "T1"
+        "T2"
       ],
       "acceptanceCommands": [
         "cargo nextest run --workspace -E 'test(project_coordination_inference_table)'"
@@ -1153,7 +1154,7 @@
       "id": "REQ-7",
       "text": "A1: an older peer's snapshot decodes",
       "tickets": [
-        "T1"
+        "T2"
       ],
       "acceptanceCommands": [
         "cargo nextest run --workspace -E 'test(older_peer_decodes_project_coordination_snapshot)'"
@@ -1353,7 +1354,7 @@
       "id": "REQ-22",
       "text": "A3: setting off gives a separate role row as today",
       "tickets": [
-        "T1"
+        "T2"
       ],
       "acceptanceCommands": [
         "cargo nextest run --workspace -E 'test(setting_off_gives_separate_role_row)'"
@@ -2369,13 +2370,18 @@
     },
     {
       "id": "REQ-98",
-      "text": "Quota fix (D-44): the quota-reservation agy-cap fix on work/v031-quota-reservation-agy-cap (head 87d701e30) is merged into Manager-UI and is an ancestor of every future release branch; Mast does not work without it.",
+      "text": "Manager-UI carries the quota-reservation fix (87d701e30 via origin/swarm-fix), required in every release by D-44; checked at the final gate.",
       "tickets": [
-        "T1",
-        "T17"
+        "T1"
       ],
       "acceptanceCommands": [
-        "manual:MUI-QF-1 git merge-base --is-ancestor 87d701e30 Manager-UI, checked at the cut and at the release SHA"
+        "manual:MUI-QF-1 git merge-base --is-ancestor 87d701e30 <gated head>",
+        "cargo nextest run --workspace -E 'test(a_reservation_inside_the_settle_still_counts_after_a_fresh_reading)'",
+        "cargo nextest run --workspace -E 'test(a_reservation_older_than_the_settle_is_not_counted_again_after_a_fresh_reading)'",
+        "cargo nextest run --workspace -E 'test(an_overridden_claim_starts_a_capped_provider_without_a_reservation)'",
+        "cargo nextest run --workspace -E 'test(an_overridden_launch_is_never_rerouted_off_its_capped_provider)'",
+        "cargo nextest run --workspace -E 'test(an_overridden_chat_is_admitted_and_the_providers_own_error_reaches_it_unchanged)'",
+        "cargo nextest run --workspace -E 'test(the_capped_note_never_shows_a_total_above_a_full_window)'"
       ],
       "docRequirements": [
         "docs/plans/manager-ui-matrix.md#reused"
