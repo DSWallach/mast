@@ -2972,12 +2972,9 @@ impl OutlineView {
             || row
                 .open_chat()
                 .is_some_and(|chat| self.panel_chat.as_deref() == Some(chat.chat.id.as_str()));
-        // The role a row shows: its own, or the one folded into its item.
-        let role_kind = row
-            .role()
-            .map(|role| role.kind)
-            .or_else(|| row.item().and_then(|item| item.combined_role.as_ref()).map(|role| role.kind));
-        let manager = role_kind.is_some();
+        // The role a row shows: its own, the one folded into its item, or
+        // its Chat's launch role.
+        let row_role = row.row_role();
         let pinned_chat = row
             .open_chat()
             .filter(|chat| !chat.dangling)
@@ -2985,6 +2982,9 @@ impl OutlineView {
             .or_else(|| row.role().and_then(|manager| manager.chat_id.as_deref()))
             .filter(|chat_id| self.pinned_chats.contains(*chat_id));
         let pinned = pinned_chat.is_some();
+        // Outline C: a role row draws its role's rail (and its body the
+        // label); a pinned Chat with no visible role draws the pinned rail.
+        let paint = role_accent::row_paint(theme, row_role, pinned);
         let pin_mark = pinned_chat.map(|chat_id| {
             let selector = format!("outline-pinned-chat-{chat_id}");
             div()
@@ -3211,12 +3211,12 @@ impl OutlineView {
                 })
                 .child(SharedString::from(text.clone()))
                 .into_any_element(),
-            OutlineRowKind::Role(manager) => self.manager_body(&key, manager, theme),
+            OutlineRowKind::Role(manager) => self.manager_body(&key, manager, paint.label, theme),
             OutlineRowKind::Item(item) if self.sidebar && !renaming => {
-                self.quiet_item_body(&key, item, theme, cx)
+                self.quiet_item_body(&key, item, paint.label, theme, cx)
             }
             OutlineRowKind::Chat(chat) if self.sidebar => {
-                self.quiet_chat_body(&key, chat, theme, cx)
+                self.quiet_chat_body(&key, chat, paint.label, theme, cx)
             }
             OutlineRowKind::Item(item) => {
                 if renaming {
@@ -3398,13 +3398,6 @@ impl OutlineView {
         let drop_label = drop_zone.and_then(|_| self.drop_label_element(theme));
         let guides = self.guide_layer(ix, compact, theme, cx);
         let flash = self.move_flash_overlay(&key, theme);
-        // Each role row paints its own role's colours (Project Manager, Item
-        // Manager or Coordinator); a pinned plain Chat paints the pinned ones.
-        let paint_key = role_accent::role_paint_key(role_kind, pinned);
-        let role_border = (pinned && manager)
-            .then(|| theme.pinned_role_border())
-            .flatten()
-            .or_else(|| paint_key.and_then(|key| theme.role_border(key)));
         crate::components::outline_row(
             SharedString::from(format!("outline-row-{key}")),
             self.rendered_row_height(compact, theme.ui_style.tokens, cx),
@@ -3427,15 +3420,22 @@ impl OutlineView {
             },
             |el, title| el.role(gpui::Role::Button).aria_label(title),
         )
-        // A Manager keeps its own accent strip; pinning one adds the pinned
-        // accent as its outline.
+        // A role keeps its own rail; pinning one adds the pinned accent as
+        // its outline, so the rail never replaces the pin.
         .when_some(
-            paint_key
+            paint
+                .rail
                 .filter(|_| !(selected || in_group))
-                .and_then(|key| crate::components::role_accent_strip(theme.role_strip(key), theme)),
-            |el, strip| el.child(strip),
+                .and_then(|rail| crate::components::role_accent_strip(rail, theme)),
+            |el, strip| {
+                // `outline-rail-<role>` (or `-pinned`) lets a flow check
+                // which rail a row draws.
+                let role = paint.label.map_or("pinned", |(role, _)| role.name());
+                let selector = format!("outline-rail-{}", role.to_lowercase());
+                el.child(strip.debug_selector(move || selector.clone()))
+            },
         )
-        .when_some(role_border, |el, border| {
+        .when_some(paint.border, |el, border| {
             el.border_color(border)
         })
         // The keyboard highlight wins over any role border.

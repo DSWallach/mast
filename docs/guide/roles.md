@@ -52,6 +52,13 @@ The Mast Manager is one chat per device that oversees every Space. You designate
 **Reports.** While the Mast Manager is on and its chat is live, each Space Manager's reports reach it as bounded digests, one per Space. In a Space with no live Space Manager, the project Managers' and Coordinators' digests go to it instead. Digests that arrive together wake it once, and a newer digest from the same sender replaces the older one. Worker and Lead reports never reach it. Only Spaces on this device report to it; digests from Spaces hosted on another device do not reach it. With the Mast Manager off, reports go where they did before.
 
 **Instructions and directives.** It never changes another Space's instructions or directives. Such a change becomes an **Approve** Required Action in that Space, with the requested change in its detail, and nothing changes until you make it yourself. A hand-off successor's first turn carries the Mast Manager's own role instructions.
+## Outline
+
+In the outline, a role's row shows its role with a slim rail along the left edge and a label, such as **MANAGER**, **LEAD** or **REVIEWER**, in the role's colour. The row itself is never tinted. Coordinator, Manager, Lead, Reviewer and Verifier rows always show their rail and label. A Coordinator, Manager or Lead rail follows whoever holds the role now: after a hand-off, or when Set Role gives the role to another chat, the earlier chat's row loses that rail. A Reviewer or Verifier keeps the role it was launched with for as long as it lives.
+
+Worker rows stay plain unless you turn on **Worker colour** (see [Colours](#colours)). A chat outside any project, and the Personal Assistant, have no role and stay plain.
+
+When **Combine role chats with their item** is on, a project's or item's role chat folds into the item's row, and that row draws the role's rail and label. The combined row keeps them while the role hands off to a successor. A pinned row keeps its pinned outline beside its role rail; a pinned chat with no visible role shows the pinned rail instead.
 
 ## Colours
 

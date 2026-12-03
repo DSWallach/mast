@@ -1730,6 +1730,7 @@ pub(super) fn start_chat_card(
             theme,
             match dialog.standing_role {
                 Some(mast_proto::StandingRoleKind::Coordinator) => "Start Coordinator",
+                Some(mast_proto::StandingRoleKind::Lead) => "Start Lead",
                 Some(_) => "Start Manager",
                 None => "Start Chat",
             },
