@@ -2776,6 +2776,11 @@ fn role_stripes_sit_at_the_row_indent_in_every_layout(cx: &mut gpui::TestAppCont
                 inset,
                 "{layout:?} {key} inset"
             );
+            // At least 2 px clear between the stripe and the caret (a 10 px
+            // icon centred in the 14 px disclosure box).
+            let caret = row_bounds(vcx, format!("outline-disclosure-{key}")).unwrap();
+            let clear = f32::from(caret.origin.x - stripe.origin.x - stripe.size.width) + 2.0;
+            assert!(clear >= 2.0, "{layout:?} {key}: {clear} px to the caret");
             depths.push(depth);
         }
         assert_eq!(
