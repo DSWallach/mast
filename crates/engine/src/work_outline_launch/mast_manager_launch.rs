@@ -103,14 +103,16 @@ impl WorkItemLaunchService {
             self.workspace.rename_chat(&to, title).map_err(engine_error)?;
         }
         self.workspace.persist_registry_now().map_err(engine_error)?;
-        // The Mast Manager's own first turn: the hand-off summary, with no
-        // Space Manager role text.
+        // The Mast Manager's own first turn: its role envelope, then the
+        // hand-off summary, with no Space Manager role text. A successor
+        // gets it again, so the role never lives only in a summary.
         let successor = self
             .workspace
             .chat(&to)
             .map_err(engine_error)?
             .ok_or_else(|| error(WorkOutlineErrorCode::NotFound, "Mast Manager chat not found"))?;
-        let payload = self.first_turn(&successor, &message_id, summary, &cwd);
+        let text = crate::mast_manager_authority::with_role_envelope(summary);
+        let payload = self.first_turn(&successor, &message_id, text, &cwd);
         self.doc_host
             .quota_store()
             .bind_quota_operation(&to, &message_id, operation_id)

@@ -197,6 +197,17 @@ async fn hand_off_config(
 }
 
 impl EngineRpc {
+    /// The Mast Manager's message rule, enforced where an agent's message is
+    /// queued: a send from the live Mast Manager to a plain worker in
+    /// another Space is refused. Any other sender, or none, passes.
+    #[inline(never)]
+    fn refuse_mast_manager_send(&self, source_chat_id: Option<&str>, target_chat_id: &str) -> Result<(), RpcError> {
+        let Some(source) = source_chat_id else { return Ok(()) };
+        let tokens = self.sessions.agent_tokens();
+        crate::mast_manager_authority::refuse_send(&self.workspace, tokens.personal_assistant(), source, target_chat_id)
+            .map_err(RpcError::Failed)
+    }
+
     /// Start a child for a work item. When the caller already has a worker on
     /// the item, the child continues it: a hand-off that keeps the
     /// assignment, lineage, worktree and configuration, archives the old
@@ -3054,6 +3065,7 @@ impl RpcService for EngineRpc {
             }
             methods::QUEUE_COMMAND => {
                 let p: QueueCommandParams = parse_params(params)?;
+                self.refuse_mast_manager_send(p.source_chat_id.as_deref(), &p.chat_id)?;
                 let command_id = if matches!(&p.command, mast_doc::SessionCommandPayload::Run { .. } | mast_doc::SessionCommandPayload::RunWithInstructions { .. } | mast_doc::SessionCommandPayload::Steer { .. }) {
                     self.doc_host.queue_user_command(&p.chat_id, p.command_id.as_deref(), p.command, p.transfers, p.source_chat_id).await
                 } else { match p.command_id {
@@ -3307,6 +3319,7 @@ impl RpcService for EngineRpc {
             }
             methods::QUEUE_MESSAGE => {
                 let p: QueueMessageParams = parse_params(params)?;
+                self.refuse_mast_manager_send(p.source_chat_id.as_deref(), &p.chat_id)?;
                 let queued = if p.hold_until_work {
                     match (p.message_id.as_deref(), p.source_chat_id.as_deref()) {
                         (Some(id), Some(source)) if p.attachments.is_empty() =>

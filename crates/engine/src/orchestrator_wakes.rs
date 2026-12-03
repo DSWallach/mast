@@ -3546,9 +3546,15 @@ impl OrchestratorWakes {
         (!parent.archived && parent.space_id == row.space_id && parent.device_id == self.inner.doc_host.device_id()).then_some(parent_id)
     }
 
-    /// Where `from`'s project digest goes, if `from` holds a project role.
+    /// Where `from`'s digest goes: to its Space's live Space Manager when
+    /// `from` holds a project role; else to the live Mast Manager, when
+    /// `from` is a Space Manager or a project role in a Space with none.
     fn digest_route(&self, from: &str) -> Option<crate::space_manager::digest::DigestRoute> {
-        crate::space_manager::digest::route(&self.inner.workspace, from, self.inner.doc_host.device_id())
+        let device = self.inner.doc_host.device_id();
+        crate::space_manager::digest::route(&self.inner.workspace, from, device).or_else(|| {
+            let tokens = self.inner.sessions.agent_tokens();
+            crate::mast_manager_authority::digest_route(&self.inner.workspace, tokens.personal_assistant(), from, device)
+        })
     }
 
     /// Hold `from`'s digest copy for the Space Manager and wake it as usual.
@@ -3646,7 +3652,15 @@ impl OrchestratorWakes {
         // Re-read under the lock: the role may have moved or ended since the
         // route was read.
         let device = self.inner.doc_host.device_id();
-        let Some(holder) = digest::live_space_manager(&self.inner.workspace, &route.space_id, device) else {
+        let tokens = self.inner.sessions.agent_tokens();
+        let holder = crate::mast_manager_authority::digest_holder(
+            &self.inner.workspace,
+            tokens.personal_assistant(),
+            &route.space_id,
+            from,
+            device,
+        );
+        let Some(holder) = holder else {
             return Err(DigestRefused::Gone);
         };
         let target = hand_off_destination(&state.handed_off_to, &holder).to_owned();

@@ -43,6 +43,16 @@ While the Space Manager is on and its chat is live, it gets a short digest of ea
 
 A Space status dated more than 5 minutes ahead is refused. If the Space status is more than 24 hours old and a digest or outline change has arrived since, the Space Manager is woken once to refresh it, at most once a day. An idle Space is never nudged.
 
+## Mast Manager
+
+The Mast Manager is one chat per device that oversees every Space. You designate it in the sidebar, or start one, and turn it on and off. Its rights come from the live designation, checked on every call, so a chat that has been cleared, turned off, handed on or archived loses them at its next call.
+
+**Reach.** It reads every chat. Its own Space is the Personal Space it is filed in; a Mast Manager with no Space, or one filed in an ordinary Space, has none. In any other Space it messages only role holders: a Coordinator, Manager, Lead or the Space Manager. A message to a plain Worker, Reviewer or Verifier there is refused, and the refusal names who to go through: the nearest role holder above that chat, else the Space Manager, else you. Other chats' reach does not change.
+
+**Reports.** While the Mast Manager is on and its chat is live, each Space Manager's reports reach it as bounded digests, one per Space. In a Space with no live Space Manager, the project Managers' and Coordinators' digests go to it instead. Digests that arrive together wake it once, and a newer digest from the same sender replaces the older one. Worker and Lead reports never reach it. Only Spaces on this device report to it; digests from Spaces hosted on another device do not reach it. With the Mast Manager off, reports go where they did before.
+
+**Instructions and directives.** It never changes another Space's instructions or directives. Such a change becomes an **Approve** Required Action in that Space, with the requested change in its detail, and nothing changes until you make it yourself. A hand-off successor's first turn carries the Mast Manager's own role instructions.
+
 ## Colours
 
 In **Settings → Appearance → Role colours**, choose a highlight (a slim accent strip along the row edge) and border for each role: Coordinator, Manager, Lead, Verifier, Reviewer and Worker, plus pinned chats. Each role starts on a distinct theme colour. Use the theme defaults, choose a preset, or enter custom hex colours. Custom colours can have separate light and dark values. Turn on **Same for both** to share one value.

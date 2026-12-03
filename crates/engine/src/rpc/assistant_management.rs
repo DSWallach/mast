@@ -61,6 +61,11 @@ impl EngineRpc {
             return Err(RpcError::Failed("params must be an object".into()));
         }
         refuse_assistant_task_spec_write(&method, &args.params)?;
+        // Another Space's instructions and directives: proposed there as a
+        // Required Action, never applied.
+        if let Some(reply) = self.mast_manager_propose_only(&origin, &method, &args.params).await? {
+            return Ok(reply);
+        }
         refuse_assistant_directive_write(&method, &args.params)?;
         self.refuse_manager_loosening_itself(&origin.chat_id, &method, &args.params)?;
         if method == methods::WORK_OUTLINE_MUTATE {
@@ -211,6 +216,38 @@ impl EngineRpc {
         // exists: archive it. Reads (Get) never archive.
         store.archive_superseded_starts(&self.workspace);
         RpcReply::value(&self.mast_manager_reply())
+    }
+
+    /// The Mast Manager's change to another Space's instructions or
+    /// directives, raised there as a Required Action; `None` for any other
+    /// call, which goes ahead as before.
+    async fn mast_manager_propose_only(
+        &self,
+        origin: &mast_proto::agent_tools::AgentOrigin,
+        method: &str,
+        params: &serde_json::Value,
+    ) -> Result<Option<serde_json::Value>, RpcError> {
+        let (workspace, origin, method, params) = (self.workspace.clone(), origin.clone(), method.to_owned(), params.clone());
+        tokio::task::spawn_blocking(move || {
+            use crate::mast_manager_authority as authority;
+            let chat = workspace.chat(&origin.chat_id).ok().flatten();
+            let own_space = chat.as_ref().and_then(authority::own_space);
+            let Some(change) = authority::foreign_instruction_change(&workspace, own_space, &method, &params) else {
+                return Ok(None);
+            };
+            let change = change.map_err(RpcError::Failed)?;
+            let operation_id = params
+                .get("operationId")
+                .and_then(serde_json::Value::as_str)
+                .filter(|id| !id.trim().is_empty())
+                .ok_or_else(|| RpcError::BadParams("operationId is required".into()))?;
+            let title = chat.and_then(|chat| chat.title).unwrap_or_default();
+            authority::raise_proposal(&workspace, &origin.chat_id, &title, &change, &params, operation_id)
+                .map(Some)
+                .map_err(RpcError::Failed)
+        })
+        .await
+        .map_err(|error| RpcError::Failed(error.to_string()))?
     }
 
     /// The designation as the sidebar shows it: absent when it resolves to

@@ -3691,6 +3691,20 @@ impl AgentToolsService {
     /// `chat_project_scope_chats`: the Chats on items inside the caller's
     /// project, or the caller's own item subtree when outside a project.
     fn project_scope_chats(&self, context: &CallContext, arguments: &Value) -> Value {
+        // The Mast Manager's message pre-check, on the live designation.
+        // Every other caller is let through: its reach is unchanged. The
+        // engine checks again where the message is queued.
+        if let Some(target) = arguments["mastManagerMessageTo"].as_str() {
+            return match crate::mast_manager_authority::refuse_send(
+                &self.workspace,
+                self.tokens.personal_assistant(),
+                &context.grant.chat_id,
+                target,
+            ) {
+                Ok(()) => json!({ "allowed": true }),
+                Err(reason) => json!({ "allowed": false, "reason": reason }),
+            };
+        }
         // Message reach also includes children and administrative scope. The
         // Auto exception needs an actual shared project, including when two
         // independently managed projects happen to share a Space.

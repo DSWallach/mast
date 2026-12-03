@@ -1918,6 +1918,18 @@ impl Tools {
                 short(&chat.id)
             );
         }
+        // The Mast Manager messages only role holders in another Space; the
+        // engine decides on the live designation.
+        if origin.is_some_and(|o| o.personal_assistant) {
+            let reply = self
+                .mast
+                .agent_tool(agent_tool_names::PROJECT_SCOPE_CHATS, json!({ "mastManagerMessageTo": chat.id }))
+                .await?;
+            if reply["allowed"] != true {
+                let reason = reply["reason"].as_str().unwrap_or("refused: the Mast Manager may not message this chat");
+                anyhow::bail!("{reason}");
+            }
+        }
         let caller = match origin {
             Some(origin) => Some(
                 self.mast
