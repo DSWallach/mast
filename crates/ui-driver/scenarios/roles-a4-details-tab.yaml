@@ -1,0 +1,36 @@
+# A chat that holds the Lead role on an item opens with the item's Details beside it. The world is the
+# small one with chat "Review the workspace" holding the Lead role on "Add search to the sidebar", which
+# carries one open Required Action. Every step is a UI action.
+# TODO(roles-a4): the selectors below follow the shell's own debug selectors; settle them on the first
+# desktop run (ui-flow) before this scenario gates anything.
+name: roles-a4-details-tab
+world: { preset: roles-details-tab, seed: 1 }
+screenshot: on-fail
+steps:
+  - click: "button[name='Review the workspace']"
+    caption: Open the role chat.
+  - expect:
+      visible: "#right-surface-details-tab"
+    criterion: roles-a4.tab
+    caption: The right pane's strip leads with the Details tab.
+  - expect:
+      visible: "#details-tab"
+      text: "Add search to the sidebar"
+    criterion: roles-a4.active
+    caption: Details is the tab the pane opens on, showing the item.
+  - expect:
+      visible: "#right-surface-item-tab"
+      text: "Chat"
+    criterion: roles-a4.chat-tab
+    caption: The old Item tab now reads Chat.
+  - expect:
+      visible: "#work-item-required-actions"
+      text: "Approve the search plan?"
+    criterion: roles-a4.required-action
+    caption: The item's open Required Action is listed on the tab.
+  - click: "button[name='Chat']"
+    caption: Switch to the Chat tab.
+  - expect:
+      visible: "#chat-item-tab"
+    criterion: roles-a4.switch
+    caption: The Chat tab opens, with no question since nothing was edited.

@@ -125,6 +125,10 @@ impl SmallWorld {
     /// `item-model-defaults` plus a model-fit ledger whose runs make the engine suggest a Worker model
     /// for the project (see `materialize::seed_model_fit_ledger`).
     pub const MODEL_SUGGESTIONS: &'static str = "model-suggestions";
+    /// The small world with chat 0 holding the Lead role on item 3, so its Details tab applies.
+    pub const ROLES_DETAILS_TAB: &'static str = "roles-details-tab";
+    pub const ROLES_DETAILS_TAB_ITEM: usize = 3;
+    pub const ROLES_DETAILS_TAB_CHAT: usize = 0;
     /// Index in `items` of the project the `item-model-defaults` preset marks.
     pub const ITEM_MODEL_DEFAULTS_PROJECT: usize = 3;
     /// The small world with two projects whose directive sets await review (see
@@ -150,6 +154,7 @@ impl SmallWorld {
             Self::ITEM_MODEL_DEFAULTS => Ok(Self::ITEM_MODEL_DEFAULTS),
             Self::HANDOFF_DIRECTIVES => Ok(Self::HANDOFF_DIRECTIVES),
             Self::MODEL_SUGGESTIONS => Ok(Self::MODEL_SUGGESTIONS),
+            Self::ROLES_DETAILS_TAB => Ok(Self::ROLES_DETAILS_TAB),
             _ => Err(format!("unknown preset {preset:?}")),
         }
     }
