@@ -68,7 +68,7 @@ steps:
     caption: The Chat tab opens, with no question since nothing was edited.
   - click: "#right-surface-details-tab"
     caption: Back to the Details tab.
-  - scroll: { at: "#details-tab-header", dy: -2400 }
+  - scroll: { at: "#details-tab", dy: -2400 }
     caption: Scroll down to Coordination.
   - expect:
       visible: "#details-role-tree"
@@ -108,7 +108,7 @@ steps:
   # Resolve the Required Action from the tab.
   - click: "#right-surface-details-tab"
     caption: Back to the Details tab.
-  - scroll: { at: "#details-tab-header", dy: 2400 }
+  - scroll: { at: "#details-tab", dy: 2400 }
     caption: Scroll to the top, where Required Actions is.
   - click: "#required-actions-resolve-*"
     caption: Dismiss "Approve the search plan?" from the tab.
