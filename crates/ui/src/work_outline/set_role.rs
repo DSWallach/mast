@@ -687,6 +687,8 @@ mod tests {
         assert_eq!(parent.chat_id, CHAT_API);
         let chain = reports_to_chain(&snapshot, "auth-child", RoleChoice::Lead);
         assert_eq!(chain.len(), 2, "{chain:?}");
+        // A live Lead (its item not Completed) is the parent.
+        snapshot.items.iter_mut().find(|i| i.id == API_AUTH).unwrap().status = mast_proto::WorkItemStatus::Active;
         snapshot.standing_roles.push(role(StandingRoleKind::Lead, API_AUTH, "lead"));
         snapshot.standing_roles.retain(|role| role.role != StandingRoleKind::Coordinator);
         assert_eq!(nearest_live_role(&snapshot, "auth-child").unwrap().chat_id, "lead");
