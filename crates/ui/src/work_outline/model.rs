@@ -1601,6 +1601,7 @@ pub(crate) mod tests {
             state: mast_proto::StandingRoleState::Idle,
             worker_model: None,
             read_only: None,
+            disabled_at_ms: None,
         }
     }
 

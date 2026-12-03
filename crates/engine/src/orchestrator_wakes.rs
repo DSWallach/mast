@@ -1707,6 +1707,63 @@ impl OrchestratorWakes {
         if !recorded.is_empty() {
             self.after_ingest(recorded).await;
         }
+        Box::pin(self.complete_disabled_space_managers()).await;
+    }
+
+    /// The completion steps for a Space Manager the user turned off, run by
+    /// the Space's owner: its pending wakes are dropped (nothing more reaches
+    /// it as work), its workers keep it as their parent, and it gets one
+    /// wake saying it was turned off. The synced `disableHandledAtMs` marker
+    /// makes a repeat or a restart a no-op. A Space Manager has no parent
+    /// role, so nothing moves up.
+    pub(crate) async fn complete_disabled_space_managers(&self) {
+        let workspace = self.inner.workspace.clone();
+        let pending = match tokio::task::spawn_blocking(move || workspace.space_manager_disables_pending()).await {
+            Ok(pending) => pending,
+            Err(error) => {
+                tracing::warn!(%error, "could not read Space Manager turn-offs");
+                return;
+            }
+        };
+        let mut recorded = HashSet::new();
+        for disable in pending {
+            if let Some(holder) = disable.last_holder.as_deref() {
+                let now = self.now();
+                let mut state = lock(&self.inner.state);
+                let dropped = state.core.take_held_with_prefix(holder, "");
+                let archived = state.chats.get(holder).is_none_or(|info| info.archived);
+                let told = !archived && {
+                    let event = make_event(
+                        &mut state,
+                        holder,
+                        WakeEventKind::WorkerReport,
+                        format!("space-manager-off:{}:{}", disable.space_id, disable.disabled_at_ms),
+                        "The user turned the Space Manager off. You no longer have its rights: start nothing and change nothing. Workers you started keep running under you.",
+                        now,
+                    );
+                    state.core.record(holder, event, now)
+                };
+                if (!dropped.is_empty() || told)
+                    && let Err(error) = self.inner.event_turns.synchronize_held(&state.core.held_events())
+                {
+                    tracing::warn!(%error, "could not save held wake events");
+                }
+                drop(state);
+                if told {
+                    recorded.insert(holder.to_owned());
+                }
+            }
+            let workspace = self.inner.workspace.clone();
+            let space = disable.space_id.clone();
+            match tokio::task::spawn_blocking(move || workspace.mark_space_manager_disable_handled(&space, disable.disabled_at_ms)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::warn!(%error, space = %disable.space_id, "could not record the Space Manager turn-off"),
+                Err(error) => tracing::warn!(%error, space = %disable.space_id, "could not record the Space Manager turn-off"),
+            }
+        }
+        if !recorded.is_empty() {
+            self.after_ingest(recorded).await;
+        }
     }
 
     /// Hand off direct workers and their pending wakes to another orchestrator.

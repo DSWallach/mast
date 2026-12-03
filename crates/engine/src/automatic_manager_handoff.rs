@@ -329,6 +329,7 @@ fn start_inner(
                             state: StandingRoleState::Idle,
                             worker_model: None,
                             read_only: None,
+                            disabled_at_ms: None,
                         }
                     }
                     // A chat with no role is handed off only as a coordinator:
@@ -471,6 +472,7 @@ fn start_inner(
                         StandingRoleKind::Manager => "Manager",
                         StandingRoleKind::Lead => "Lead",
                         StandingRoleKind::Coordinator => "Coordinator",
+                        StandingRoleKind::SpaceManager => "Space Manager",
                         _ => "assistant",
                     };
                     if let Err(error) = source_handle.write_system_notice(
@@ -702,6 +704,7 @@ fn roleless_coordinator(
         state: StandingRoleState::Idle,
         worker_model: None,
         read_only: None,
+        disabled_at_ms: None,
     })
 }
 

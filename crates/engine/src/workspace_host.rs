@@ -1125,7 +1125,69 @@ impl WorkspaceHost {
         self.read(|doc| doc.chat_is_lead(chat_id)) || self.peer_lead_item(chat_id).is_some()
     }
 
-    /// Whether `chat_id` is a Manager whose runs are read-only right now.
+    /// Whether `chat_id` is, or is about to become, a Space Manager.
+    pub fn chat_is_space_manager(&self, chat_id: &str) -> bool {
+        self.read(|doc| doc.chat_is_space_manager(chat_id))
+    }
+
+    /// Whether `chat_id` ever held a Space Manager role (on or off).
+    pub fn chat_was_space_manager(&self, chat_id: &str) -> bool {
+        self.read(|doc| doc.chat_was_space_manager(chat_id))
+    }
+
+    /// The Space `chat_id` administers as its Space Manager right now.
+    pub fn space_manager_space_of_chat(&self, chat_id: &str) -> Option<String> {
+        self.read(|doc| doc.space_manager_space_of_chat(chat_id))
+    }
+
+    /// The Space's Space Manager row, on or off.
+    pub fn space_manager(&self, space_id: &str) -> Option<mast_proto::StandingRole> {
+        self.read(|doc| doc.space_manager(space_id))
+    }
+
+    /// Whether the user lets this Space's Space Manager skip the bulk-change
+    /// confirmation.
+    pub fn space_manager_skips_bulk_confirmation(&self, space_id: &str) -> bool {
+        self.read(|doc| doc.space_manager_skips_bulk_confirmation(space_id))
+    }
+
+    /// Turn the Space's Space Manager on or off (see
+    /// `RegistryDoc::set_space_manager_enabled`), saved before it returns.
+    pub fn set_space_manager_enabled(
+        &self,
+        space_id: &str,
+        enabled: bool,
+        operation_id: &str,
+    ) -> Result<mast_doc::registry::SpaceManagerToggle, String> {
+        let toggle = self.mutate(|doc| doc.set_space_manager_enabled(space_id, enabled, operation_id))?;
+        self.persist_registry_now().map_err(|e| e.to_string())?;
+        Ok(toggle)
+    }
+
+    /// Record the user's bulk-confirmation choice for the Space Manager.
+    pub fn set_space_manager_skip_bulk_confirmation(
+        &self,
+        space_id: &str,
+        skip: bool,
+        operation_id: &str,
+    ) -> Result<(), String> {
+        self.mutate(|doc| doc.set_space_manager_skip_bulk_confirmation(space_id, skip, operation_id))?;
+        self.persist_registry_now().map_err(|e| e.to_string())
+    }
+
+    /// Turn-offs of Space Managers in Spaces this device owns, not acted on yet.
+    pub fn space_manager_disables_pending(&self) -> Vec<mast_doc::registry::SpaceManagerDisablePending> {
+        let device = self.device_id().to_owned();
+        self.read(|doc| doc.space_manager_disables_pending(&device))
+    }
+
+    /// Record that this owner acted on the Space Manager turn-off.
+    pub fn mark_space_manager_disable_handled(&self, space_id: &str, disabled_at_ms: i64) -> Result<(), String> {
+        self.mutate(|doc| doc.mark_space_manager_disable_handled(space_id, disabled_at_ms))
+    }
+
+    /// Whether `chat_id` is a Manager whose runs are read-only right now (a
+    /// Space Manager always is).
     pub fn manager_runs_read_only(&self, chat_id: &str) -> bool {
         self.read(|doc| doc.manager_runs_read_only(chat_id))
     }
@@ -2982,6 +3044,13 @@ impl WorkspaceHost {
             if chat.archived && !chat.is_standing_role_predecessor() {
                 return Err(EngineError::Other(
                     "An archived chat cannot start new work".into(),
+                ));
+            }
+            // A Space Manager works across its Space and is never filed
+            // under one item, before, during or after holding the role.
+            if doc.chat_is_space_manager(chat_id) || doc.chat_was_space_manager(chat_id) {
+                return Err(EngineError::Other(
+                    "A Space Manager chat has no work item".into(),
                 ));
             }
             let space_id = match chat.space_id.as_deref() {

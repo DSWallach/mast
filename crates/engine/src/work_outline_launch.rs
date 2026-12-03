@@ -59,6 +59,8 @@ use crate::execution_scope::{
 use crate::sessions::SessionsEngine;
 use crate::workspace_host::WorkspaceHost;
 
+mod space_manager_launch;
+
 /// Shared deterministic launch identities, including standalone scheduled chats.
 pub(crate) fn scheduled_id(operation: &str, role: &str) -> String {
     derive_id(operation, role)

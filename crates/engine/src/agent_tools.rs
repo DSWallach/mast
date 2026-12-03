@@ -268,6 +268,7 @@ impl AgentGrant {
             admin_space_id: None,
             personal_assistant: false,
             manager_scope_item_id: None,
+            space_manager_space_id: None,
             catalog_role: None,
         }
     }
@@ -1160,9 +1161,14 @@ fn parse_args<T: serde::de::DeserializeOwned>(arguments: &Value) -> Result<T, Ag
 struct CallContext<'a> {
     grant: AgentGrant,
     workspace: &'a WorkspaceHost,
-    /// The Space this chat administers right now (a live user grant on this
-    /// call), else `None`.
+    /// The Space this chat administers right now (a live user grant, or the
+    /// Space Manager role it holds, on this call), else `None`.
     admin_space: Option<String>,
+    /// The Space whose Space Manager this chat is on this call, when that
+    /// (not a user grant) is where `admin_space` came from. Its runs and the
+    /// workers it starts are read-only, and its bulk changes follow the
+    /// role's confirmation setting.
+    space_manager_space: Option<String>,
     /// The chat is the user's personal assistant on this call: its chat
     /// tools reach every Space.
     personal_assistant: bool,
@@ -1681,6 +1687,7 @@ impl AgentToolsService {
         origin.admin_space_id = context.admin_space.clone();
         origin.personal_assistant = context.personal_assistant;
         origin.manager_scope_item_id = context.manager_scope.clone();
+        origin.space_manager_space_id = context.space_manager_space.clone();
         origin.catalog_role = self.catalog_role(context);
         origin
     }
@@ -1688,6 +1695,9 @@ impl AgentToolsService {
     fn catalog_role(&self, context: &CallContext<'_>) -> Option<mast_proto::AgentRoleProfile> {
         use mast_proto::{AgentRoleProfile, StandingRoleKind};
 
+        if context.space_manager_space.is_some() {
+            return Some(AgentRoleProfile::SpaceManager);
+        }
         if context.admin_space.is_some() || context.personal_assistant {
             return Some(AgentRoleProfile::Admin);
         }
@@ -1778,6 +1788,17 @@ impl AgentToolsService {
             .tokens
             .personal_assistant()
             .is_assistant(&chat, || self.workspace.read_chats().unwrap_or_default());
+        // A Space Manager administers its own Space, read from the live role
+        // row on every call, so turning it off or handing it on ends the
+        // rights at the next call. A user's admin grant outranks it.
+        let space_manager_space = if admin_space.is_some() || personal_assistant {
+            None
+        } else {
+            self.workspace
+                .space_manager_space_of_chat(&grant.chat_id)
+                .filter(|space| *space == grant.space_id)
+        };
+        let admin_space = admin_space.or_else(|| space_manager_space.clone());
         // One precedence rule: a grant the user made on purpose (a Space
         // admin grant, or the personal-assistant designation) wins everywhere,
         // so the manager's narrower reach never applies on top of it.
@@ -1790,6 +1811,7 @@ impl AgentToolsService {
             grant,
             workspace: &self.workspace,
             admin_space,
+            space_manager_space,
             personal_assistant,
             manager_scope,
             role_scope,

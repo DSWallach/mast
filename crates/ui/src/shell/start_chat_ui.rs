@@ -2599,6 +2599,7 @@ mod tests {
             state: mast_proto::StandingRoleState::Idle,
             worker_model: None,
             read_only: None,
+            disabled_at_ms: None,
         });
         let item = |snapshot: &WorkOutlineSnapshot, id: &str| snapshot.item(id).unwrap().clone();
         for kind in [mast_proto::StandingRoleKind::Lead, mast_proto::StandingRoleKind::Coordinator] {
@@ -2683,6 +2684,7 @@ mod tests {
             state: mast_proto::StandingRoleState::Idle,
             worker_model: None,
             read_only: None,
+            disabled_at_ms: None,
         });
         assert_eq!(check_project_role_start(&snapshot, LAUNCH), Ok(()));
         assert!(check_project_role_start(&snapshot, "gone").is_err());
@@ -2731,6 +2733,7 @@ mod tests {
             state: mast_proto::StandingRoleState::Idle,
             worker_model: None,
             read_only: None,
+            disabled_at_ms: None,
         });
         let _calls = seed(&shell, cx, snapshot, true, validated_ok(), launched("chat-lead"));
         shell.update(cx, |shell, cx| {
@@ -2773,6 +2776,7 @@ mod tests {
             state: mast_proto::StandingRoleState::Idle,
             worker_model: None,
             read_only: None,
+            disabled_at_ms: None,
         });
         let calls = seed(&shell, cx, snapshot, true, validated_ok(), launched("unused"));
         shell.update(cx, |shell, cx| {
@@ -2818,6 +2822,7 @@ mod tests {
             state: mast_proto::StandingRoleState::Idle,
             worker_model: None,
             read_only: None,
+            disabled_at_ms: None,
         });
         cx.update(|_, cx| {
             crate::history::init(Default::default(), Default::default(), Default::default(), Default::default(), cx)

@@ -4,6 +4,9 @@ use mast_proto::{
     standing_role_id,
 };
 
+mod space_manager;
+pub use space_manager::{MAX_SPACE_MANAGER_OPERATION_ID_LEN, SpaceManagerDisablePending, SpaceManagerToggle};
+
 pub const KIND_STANDING_ROLES: &str = "standingRoles";
 
 /// Newest chain entries kept on the role row so its op stays far under the
@@ -45,6 +48,9 @@ struct RawStandingRole {
     /// sub-roles re-parented). Additive: older rows read as `false`.
     #[serde(default)]
     completion_notified: bool,
+    /// Set on a Space Manager that is turned off.
+    #[serde(default)]
+    disabled_at_ms: Option<i64>,
 }
 
 impl From<RawStandingRole> for StandingRole {
@@ -59,6 +65,7 @@ impl From<RawStandingRole> for StandingRole {
             state: raw.state,
             worker_model: raw.worker_model,
             read_only: raw.read_only,
+            disabled_at_ms: raw.disabled_at_ms,
         }
     }
 }
@@ -194,7 +201,13 @@ impl RegistryDoc {
     /// the role it holds, will hold (a reserved hand-off successor) or is
     /// first starting, read now. A Manager of a project that never chose is
     /// read-only; a chat that is no Manager is not.
+    ///
+    /// A Space Manager (holder, reserved successor or first start) always
+    /// runs read-only, so the hand-off and credit-fallback successors are too.
     pub fn manager_runs_read_only(&self, chat_id: &str) -> bool {
+        if self.chat_is_space_manager(chat_id) || self.chat_was_space_manager(chat_id) {
+            return true;
+        }
         if !self.chat_is_manager(chat_id) {
             return false;
         }
@@ -242,6 +255,7 @@ impl RegistryDoc {
                 state: StandingRoleState::Idle,
                 worker_model: None,
                 read_only: None,
+                disabled_at_ms: None,
             });
             role.worker_model = worker_model.cloned();
             self.check_manager_role_budget(scope_item_id, &role, "Changing the worker model")?;
@@ -455,10 +469,15 @@ impl RegistryDoc {
             .space_id
             .clone()
             .ok_or("a role chat belongs to a Space")?;
-        match self.work_item_space(scope_item_id) {
-            Some(scope_space) if scope_space == space_id => {}
-            Some(_) => return Err("the scope item belongs to another Space".into()),
-            None => return Err("the scope item does not exist".into()),
+        if role == StandingRoleKind::SpaceManager {
+            // Scoped by the Space itself, not by a work item.
+            self.check_space_manager_adoption(scope_item_id, &chat)?;
+        } else {
+            match self.work_item_space(scope_item_id) {
+                Some(scope_space) if scope_space == space_id => {}
+                Some(_) => return Err("the scope item belongs to another Space".into()),
+                None => return Err("the scope item does not exist".into()),
+            }
         }
         let owner = self
             .space(&space_id)
@@ -493,11 +512,26 @@ impl RegistryDoc {
                 state: StandingRoleState::Idle,
                 worker_model: None,
                 read_only: None,
+                disabled_at_ms: None,
             },
+        };
+        // A Space Manager's chain survives turning it off and on: a new
+        // holder continues it. Other roles start a fresh chain on adoption.
+        let chain = if role == StandingRoleKind::SpaceManager {
+            let mut chain = record.chain.clone();
+            if chain.last().map(String::as_str) != Some(chat_id) {
+                chain.push(chat_id.to_owned());
+            }
+            if chain.len() > MAX_CHAIN {
+                chain.drain(..chain.len() - MAX_CHAIN);
+            }
+            chain
+        } else {
+            vec![chat_id.to_owned()]
         };
         let record = StandingRole {
             current_chat_id: Some(chat_id.to_owned()),
-            chain: vec![chat_id.to_owned()],
+            chain,
             ..record
         };
         // Adoption writes only what it changes: who holds the role, plus a
@@ -603,6 +637,9 @@ impl RegistryDoc {
             };
         }
         let Some(role) = self.standing_role_of_chat(from) else {
+            if self.disabled_space_manager_of_last_holder(from).is_some() {
+                return Err("the Space Manager is turned off; turn it on before handing it off".into());
+            }
             return Ok(None);
         };
         if from == to {

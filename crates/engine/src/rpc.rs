@@ -356,6 +356,83 @@ impl EngineRpc {
         })
     }
 
+    /// The Space Manager RPCs (see `crate::space_manager`). Boxed like
+    /// `adopt_manager_chat_rpc` to keep `handle`'s frame small.
+    fn space_manager_rpc(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<RpcReply, RpcError>> + Send + '_>> {
+        let method = method.to_owned();
+        Box::pin(async move {
+            match method.as_str() {
+                methods::SET_SPACE_MANAGER_ENABLED => {
+                    let p: mast_proto::SetSpaceManagerEnabledParams = parse_params(params)?;
+                    let workspace = self.workspace.clone();
+                    let reply = tokio::task::spawn_blocking(move || crate::space_manager::set_enabled(&workspace, &p))
+                        .await
+                        .map_err(|e| RpcError::Failed(e.to_string()))?
+                        .map_err(RpcError::Failed)?;
+                    // The Space's host acts on a turn-off now; other hosts
+                    // act on their next pass over the synced row.
+                    if reply.changed && reply.role.as_ref().is_some_and(|role| role.disabled_at_ms.is_some()) {
+                        self.orchestrator_wakes.complete_disabled_space_managers().await;
+                    }
+                    RpcReply::value(&reply)
+                }
+                methods::SET_SPACE_MANAGER_BULK_CONFIRMATION => {
+                    let p: mast_proto::SetSpaceManagerBulkConfirmationParams = parse_params(params)?;
+                    let workspace = self.workspace.clone();
+                    tokio::task::spawn_blocking(move || crate::space_manager::set_bulk_confirmation(&workspace, &p))
+                        .await
+                        .map_err(|e| RpcError::Failed(e.to_string()))?
+                        .map_err(RpcError::Failed)?;
+                    RpcReply::value(&serde_json::Value::Null)
+                }
+                _ => {
+                    let p: mast_proto::StartSpaceManagerParams = parse_params(params)?;
+                    let space = self
+                        .workspace
+                        .space(&p.space_id)
+                        .map_err(|e| RpcError::Failed(e.to_string()))?
+                        .ok_or_else(|| RpcError::Failed("The Space does not exist".into()))?;
+                    // Only the Space's host starts the chat; any other device
+                    // forwards, and an older host that does not know the role
+                    // is refused rather than handed a launch it would misread.
+                    if space.device_id != self.workspace.device_id() {
+                        if p.target_device_id.is_some() {
+                            return Err(RpcError::Failed("The Space's host changed. Reconnect and try again.".into()));
+                        }
+                        if !self.device_supports(&space.device_id, mast_proto::capabilities::SPACE_MANAGER_V1) {
+                            return Err(RpcError::Failed(format!(
+                                "Update Mast on {} and reconnect to start a Space Manager there.",
+                                self.device_label(&space.device_id)
+                            )));
+                        }
+                        let mut forwarded = serde_json::to_value(&p).map_err(|e| RpcError::Failed(e.to_string()))?;
+                        forwarded["targetDeviceId"] = serde_json::json!(space.device_id);
+                        return self.forward(&space.device_id, methods::START_SPACE_MANAGER, forwarded).await;
+                    }
+                    let reply = self
+                        .launch
+                        .start_space_manager(&p)
+                        .await
+                        .map_err(|e| RpcError::Failed(e.to_wire_message()))?;
+                    RpcReply::value(&reply)
+                }
+            }
+        })
+    }
+
+    /// Whether the paired device `device_id` reports `capability`.
+    fn device_supports(&self, device_id: &str, capability: &str) -> bool {
+        self.workspace
+            .read_devices()
+            .ok()
+            .and_then(|devices| devices.into_iter().find(|device| device.id == device_id))
+            .is_some_and(|device| device.supports(capability))
+    }
+
     /// `ReparentChat` (see `crate::manager_controls`). Boxed like
     /// `adopt_manager_chat_rpc` to keep `handle`'s frame small.
     fn reparent_chat_rpc(
@@ -2160,6 +2237,14 @@ impl EngineRpc {
             if self.workspace.chat_in_standing_role(chat_id) && !supports(STANDING_ROLE_HANDOFF_V1) {
                 return Err(RpcError::Failed(format!(
                     "Update Mast on {} and reconnect to hand off this manager or assistant chat.",
+                    self.device_label(target)
+                )));
+            }
+            if self.workspace.chat_was_space_manager(chat_id)
+                && !supports(mast_proto::capabilities::SPACE_MANAGER_V1)
+            {
+                return Err(RpcError::Failed(format!(
+                    "Update Mast on {} and reconnect to hand off this Space Manager chat.",
                     self.device_label(target)
                 )));
             }
@@ -4386,6 +4471,17 @@ impl RpcService for EngineRpc {
                     forwarded["targetDeviceId"] = serde_json::json!(source.device_id);
                     return self.forward(&source.device_id, methods::HAND_OFF_ORCHESTRATOR, forwarded).await;
                 }
+                // A Space Manager has no work item: its own path makes the
+                // successor in the Space's folder and rotates the role.
+                if self.workspace.chat_was_space_manager(&p.chat_id) {
+                    let config = hand_off_config(&self.registry, self.repos.data_dir(), source.config.clone(), self.doc_host.harness_for(&p.chat_id), p.harness, p.model, p.reasoning, p.model_options).await?;
+                    let reply = Box::pin(self.launch.hand_off_space_manager(
+                        &self.orchestrator_wakes, &p.chat_id, p.summary, config, &p.operation_id,
+                    ))
+                    .await
+                    .map_err(|e| RpcError::Failed(e.to_wire_message()))?;
+                    return RpcReply::value(&reply);
+                }
                 let item = if source.archived && !source.is_standing_role_predecessor() {
                     let successor = mast_proto::work_outline::derive_id(
                         &p.operation_id,
@@ -4440,6 +4536,9 @@ impl RpcService for EngineRpc {
                 let p: mast_proto::AdoptManagerChatParams = parse_params(params)?;
                 self.adopt_manager_chat_rpc(p).await
             }
+            methods::SET_SPACE_MANAGER_ENABLED
+            | methods::SET_SPACE_MANAGER_BULK_CONFIRMATION
+            | methods::START_SPACE_MANAGER => self.space_manager_rpc(method, params).await,
             methods::REPARENT_CHAT => {
                 let p: mast_proto::ReparentChatParams = parse_params(params)?;
                 self.reparent_chat_rpc(p).await

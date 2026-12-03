@@ -874,6 +874,7 @@ fn a_combined_role_rows_glyph_opens_the_role_chats_details_tab(cx: &mut gpui::Te
         state: mast_proto::StandingRoleState::Idle,
         worker_model: None,
         read_only: None,
+        disabled_at_ms: None,
     });
     let dir = tempfile::tempdir().unwrap();
     let (_overview, outline, _calls, events, vcx) = compact_overview(cx, dir.path(), snapshot);

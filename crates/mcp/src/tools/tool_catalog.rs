@@ -1042,7 +1042,13 @@ pub(crate) fn tool_visible(role: Option<AgentRoleProfile>, name: &str) -> bool {
         // Worker and Verifier sets only; coordinators read the whole plan.
         agent_tool_names::CONTEXT_READ_SLICE => !matches!(
             role,
-            Some(AgentRoleProfile::Manager | AgentRoleProfile::Lead | AgentRoleProfile::Coordinator | AgentRoleProfile::Admin)
+            Some(
+                AgentRoleProfile::Manager
+                    | AgentRoleProfile::Lead
+                    | AgentRoleProfile::Coordinator
+                    | AgentRoleProfile::Admin
+                    | AgentRoleProfile::SpaceManager
+            )
         ),
         _ if worker_catalog(role) => WORKER_TOOLS.contains(&name),
         name if matches!(

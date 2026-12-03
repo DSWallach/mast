@@ -62,6 +62,8 @@ impl LaunchRole {
             StandingRoleKind::Lead => Self::Lead,
             StandingRoleKind::Coordinator => Self::Coordinator,
             StandingRoleKind::Assistant => Self::Assistant,
+            // A Space Manager takes the Manager tier's defaults.
+            StandingRoleKind::SpaceManager => Self::Manager,
         }
     }
 }

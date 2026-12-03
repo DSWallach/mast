@@ -87,6 +87,7 @@ pub mod quota_broker;
 pub mod quota_probes;
 mod quota_override;
 pub mod quota_settings;
+pub mod space_manager;
 pub mod permission_rules;
 pub mod personal_assistant;
 pub mod pr_chat_links;

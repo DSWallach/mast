@@ -1345,6 +1345,7 @@ mod tests {
             state: mast_proto::StandingRoleState::Idle,
             worker_model: None,
             read_only: None,
+            disabled_at_ms: None,
         });
         let (shell, _outline, _calls, cx) = menu_shell(cx, dir.path(), fixture);
         let manager = selector(format!("outline-row-{}", row_key::manager("s1", API)));
@@ -1400,6 +1401,7 @@ mod tests {
             state: mast_proto::StandingRoleState::Idle,
             worker_model: None,
             read_only: None,
+            disabled_at_ms: None,
         };
         let move_under = |shell: &Entity<Shell>, cx: &mut gpui::VisualTestContext| {
             ids(shell, cx).into_iter().filter(|id| id.starts_with("move-under-chat")).collect::<Vec<_>>()
@@ -2678,6 +2680,7 @@ mod tests {
             state: mast_proto::StandingRoleState::Idle,
             worker_model: None,
             read_only: None,
+            disabled_at_ms: None,
         });
         let (shell, outline, _calls, cx) = menu_shell(cx, dir.path(), fixture);
         shell.update(cx, |shell, _| {

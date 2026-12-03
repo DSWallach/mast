@@ -335,6 +335,7 @@ pub(crate) fn preview_snapshot(mut snapshot: WorkOutlineSnapshot) -> WorkOutline
         state: StandingRoleState::Idle,
         worker_model: None,
         read_only: Some(false),
+        disabled_at_ms: None,
     }];
     snapshot
 }
