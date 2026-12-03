@@ -31,10 +31,12 @@ pub(crate) fn mast_manager_avatar(size: f32, off: bool, theme: &Theme) -> Div {
 }
 
 /// The fixed slot's frame (all three states). `hued` gives the enabled
-/// state its Manager edge; the placeholders keep a quiet border.
+/// state its Manager edge; the placeholders keep a quiet border. `selected`
+/// (the held chat is the open chat) deepens the wash and the edge.
 pub(crate) fn mast_manager_slot_frame(
     id: &'static str,
     hued: bool,
+    selected: bool,
     in_sidebar: bool,
     theme: &Theme,
 ) -> Stateful<Div> {
@@ -51,12 +53,14 @@ pub(crate) fn mast_manager_slot_frame(
         .py(px(7.0))
         .rounded(px(theme.ui_style.tokens.control_radius.unwrap_or(6.0)))
         .border_1()
-        .border_color(if hued {
-            mast_manager_hue(theme).opacity(0.55)
-        } else {
-            theme.border
+        .border_color(match (hued, selected) {
+            (true, true) => mast_manager_hue(theme),
+            (true, false) => mast_manager_hue(theme).opacity(0.55),
+            (false, _) => theme.border,
         })
-        .when(hued, |el| el.bg(mast_manager_hue(theme).opacity(0.05)))
+        .when(hued, |el| {
+            el.bg(mast_manager_hue(theme).opacity(if selected { 0.14 } else { 0.05 }))
+        })
 }
 
 /// The Start button, filled with the Manager hue in every UI style

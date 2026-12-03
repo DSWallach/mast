@@ -174,7 +174,7 @@ fn preview_mast_manager(
     harness: &str,
     model: &str,
 ) {
-    let held = matches!(variant, "on" | "hover");
+    let held = matches!(variant, "on" | "hover" | "current");
     if held {
         let at = chrono::Utc::now() - chrono::Duration::minutes(4);
         state.chats.push(serde_json::from_value(serde_json::json!({
@@ -192,6 +192,10 @@ fn preview_mast_manager(
         assistant,
         enabled: Some(variant != "off"),
     });
+    if variant == "current" {
+        // The held chat is the open chat: the slot shows "Mast Manager · Current".
+        state.selected_chat = Some("fixture-mast-manager".into());
+    }
 }
 
 /// [`chat_fixture`] with extra state applied before the shell is built.

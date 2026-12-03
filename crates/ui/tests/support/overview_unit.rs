@@ -800,6 +800,10 @@
         assert!(vcx.debug_bounds("overview-assistant").is_some());
         assert!(vcx.debug_bounds("overview-mast-manager-none").is_none());
         assert!(vcx.debug_bounds("overview-mast-manager-digest").is_none());
+        assert!(
+            vcx.debug_bounds("overview-mast-manager-current").is_none(),
+            "no Current badge while another chat is open"
+        );
         let page = shell.read_with(vcx, |shell, _| shell.overview_page.clone().unwrap());
         page.update(vcx, |page, cx| page.pin_mast_manager_digest(true, cx));
         redraw_assistant(vcx);
@@ -813,6 +817,10 @@
         shell.read_with(vcx, |shell, cx| {
             assert_eq!(shell.state.read(cx).selected_chat.as_deref(), Some("assistant"));
         });
+        assert!(
+            vcx.debug_bounds("overview-mast-manager-current").is_some(),
+            "the slot shows Mast Manager · Current once its chat is open"
+        );
     }
 
     #[gpui::test]

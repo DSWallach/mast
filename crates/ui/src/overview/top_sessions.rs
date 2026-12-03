@@ -52,9 +52,13 @@ impl Overview {
                 .cloned();
             (slot, current)
         };
-        let same = match (&slot, &current) {
-            (SlotView::On(holder), Some(current)) => holder.id == current.id,
-            _ => false,
+        let same = {
+            let state = self.state.read(cx);
+            mast_manager::slot_badge(
+                state.personal_assistant.slot(&state.chats),
+                current.as_ref().map(|chat| chat.id.as_str()),
+            )
+            .is_some()
         };
         if self.in_sidebar && theme.ui_style.behavior.compact_overview_navigation {
             let show_slot = self.compact_show_assistant || current.is_none();
@@ -175,7 +179,7 @@ impl Overview {
     ) -> gpui::AnyElement {
         let in_sidebar = self.in_sidebar;
         let placeholder = |id: &'static str, title: &'static str| {
-            parts::mast_manager_slot_frame(id, false, in_sidebar, theme)
+            parts::mast_manager_slot_frame(id, false, false, in_sidebar, theme)
                 .child(parts::mast_manager_avatar(34.0, true, theme))
                 .child(
                     crate::components::overview_session_title()
@@ -272,7 +276,7 @@ impl Overview {
             .mast_manager_hover
             .open()
             .then(|| self.render_mast_manager_digest(chat, need_you, theme, cx));
-        parts::mast_manager_slot_frame(ID, true, self.in_sidebar, theme)
+        parts::mast_manager_slot_frame(ID, true, same, self.in_sidebar, theme)
             .when_some(
                 crate::components::role_accent_strip(
                     theme.role_strip(RoleColorKey::MastManager),
@@ -321,7 +325,10 @@ impl Overview {
                     ),
             )
             .when(same, |el| {
-                el.child(parts::mast_manager_badge("Current", false, theme))
+                el.child(
+                    parts::mast_manager_badge(mast_manager::CURRENT_BADGE, true, theme)
+                        .debug_selector(|| "overview-mast-manager-current".into()),
+                )
             })
             .children(mast_manager::need_you_tag(need_you).map(|tag| {
                 let tip = SharedString::from(mast_manager::need_you_tooltip(need_you));

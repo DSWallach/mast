@@ -17,7 +17,6 @@ const LOAD_RETRY: Duration = Duration::from_secs(5);
 
 pub(crate) const SET_LABEL: &str = "Make Mast Manager";
 pub(crate) const CLEAR_LABEL: &str = "Remove Mast Manager";
-pub(crate) const SECTION_LABEL: &str = "Mast Manager";
 /// The Overview slot's kicker and the role's name in the UI.
 pub(crate) const ROLE_LABEL: &str = "Mast Manager";
 pub(crate) const OFF_LABEL: &str = "Mast Manager is off";
@@ -74,10 +73,24 @@ pub(crate) fn digest_subtitle(
 /// The badge on the Mast Manager's row and in session lists.
 pub(crate) fn session_badge_label(mast_manager: bool, current: bool) -> Option<&'static str> {
     match (mast_manager, current) {
-        (true, true) => Some("Mast Manager · Current"),
+        (true, true) => Some(CURRENT_BADGE),
         (true, false) => Some("Mast Manager"),
         (false, true) => Some("Current"),
         (false, false) => None,
+    }
+}
+
+/// The badge on the held chat while it is the open chat.
+pub(crate) const CURRENT_BADGE: &str = "Mast Manager · Current";
+
+/// The Overview slot's badge: "Mast Manager · Current" while the held chat
+/// is the open chat, none otherwise.
+pub(crate) fn slot_badge(slot: MastManagerSlot<'_>, open_chat: Option<&str>) -> Option<&'static str> {
+    match slot {
+        MastManagerSlot::On(chat) if open_chat == Some(chat.id.as_str()) => {
+            session_badge_label(true, true)
+        }
+        _ => None,
     }
 }
 
@@ -342,7 +355,14 @@ mod tests {
         state.apply(reply(None));
         assert_eq!(state.slot(&chats), MastManagerSlot::Off);
 
-        // The Sessions badge, open and not open.
+        // The Overview slot while the held chat is open, and while it isn't.
+        state.apply(PersonalAssistantReply { enabled: Some(true), ..reply(Some("c1")) });
+        assert_eq!(slot_badge(state.slot(&chats), Some("c1")), Some("Mast Manager · Current"));
+        assert_eq!(slot_badge(state.slot(&chats), Some("other")), None);
+        assert_eq!(slot_badge(state.slot(&chats), None), None);
+        assert_eq!(slot_badge(MastManagerSlot::NoChat, Some("c1")), None);
+
+        // The session-row badge, open and not open.
         assert_eq!(session_badge_label(true, true), Some("Mast Manager · Current"));
         assert_eq!(session_badge_label(true, false), Some("Mast Manager"));
         assert_eq!(session_badge_label(false, true), Some("Current"));
