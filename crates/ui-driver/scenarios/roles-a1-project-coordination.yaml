@@ -102,7 +102,7 @@ steps:
     caption: The placeholder is back.
   - right_click: "#outline-row-manager:*"
     caption: Open the placeholder's menu.
-  - click: "#start-manager"
+  - click: "#outline-menu-start-manager"
     caption: Start Manager.
   - expect:
       visible: "#start-chat-start"
