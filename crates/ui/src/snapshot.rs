@@ -1057,6 +1057,7 @@ fn outline_with_requests(space: &str) -> mast_proto::WorkOutlineSnapshot {
             state: mast_proto::StandingRoleState::Idle,
             worker_model: None,
             read_only: None,
+            disabled_at_ms: None,
         });
     }
     if std::env::var_os("MAST_PREVIEW_INSTRUCTION_PROPOSALS").is_some() {

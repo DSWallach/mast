@@ -147,6 +147,7 @@ fn push_roles_of(
         StandingRoleKind::Assistant => 1,
         StandingRoleKind::Lead => 2,
         StandingRoleKind::Coordinator => 3,
+        StandingRoleKind::SpaceManager => 4,
     });
     for role in &roles {
         // A digest is a Lead's report; Managers and Assistants have none.
@@ -175,6 +176,7 @@ pub(crate) fn role_accent(kind: StandingRoleKind, theme: &Theme) -> gpui::Hsla {
         StandingRoleKind::Lead => theme.role_strip(RoleColorKey::Lead),
         StandingRoleKind::Coordinator => theme.role_strip(RoleColorKey::Coordinator),
         StandingRoleKind::Assistant => theme.text_muted,
+        StandingRoleKind::SpaceManager => theme.role_strip(RoleColorKey::SpaceManager),
     }
 }
 
@@ -519,6 +521,7 @@ impl WorkItemDetails {
                 StandingRoleKind::Assistant => "Assistant",
                 StandingRoleKind::Lead => "Lead",
                 StandingRoleKind::Coordinator => "Coordinator",
+                StandingRoleKind::SpaceManager => "Space Manager",
             };
             let chat = row.chat_id.clone();
             let mut line = div()
@@ -660,6 +663,7 @@ pub(crate) fn preview_snapshot(mut snapshot: WorkOutlineSnapshot) -> WorkOutline
         state: StandingRoleState::Idle,
         worker_model: None,
         read_only: None,
+        disabled_at_ms: None,
     };
     snapshot.standing_roles = vec![lead(API, "lead-api"), lead(UI, "lead-ui")];
     snapshot

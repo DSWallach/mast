@@ -19,6 +19,7 @@ fn lead_of_api(snapshot: &mut mast_proto::WorkOutlineSnapshot) {
         state: StandingRoleState::Idle,
         worker_model: None,
         read_only: None,
+        disabled_at_ms: None,
     });
 }
 

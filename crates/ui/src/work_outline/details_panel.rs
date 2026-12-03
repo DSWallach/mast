@@ -1502,6 +1502,7 @@ mod manager_settings_tests {
             state: StandingRoleState::Idle,
             worker_model: None,
             read_only: None,
+            disabled_at_ms: None,
         }
     }
 

@@ -486,6 +486,7 @@ mod tests {
             state: Default::default(),
             worker_model: None,
             read_only: None,
+            disabled_at_ms: None,
         }
     }
 

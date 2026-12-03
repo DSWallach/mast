@@ -2245,6 +2245,7 @@ impl Overview {
                 state: StandingRoleState::Idle,
                 worker_model: None,
                 read_only: None,
+                disabled_at_ms: None,
             });
         }
         let chat = with_chat.then(|| "fixture-design".to_owned());
@@ -2271,6 +2272,7 @@ impl Overview {
             state: StandingRoleState::Idle,
             worker_model: None,
             read_only: None,
+            disabled_at_ms: None,
         });
         self.set_outline_loads(
             [(
