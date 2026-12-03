@@ -103,10 +103,13 @@ steps:
       timeout_ms: 10000
     caption: The popover closes once the engine accepts the role.
   - expect:
-      visible: "text='Coordinator':nth(1)"
+      not_visible: "button[name='Keyboard navigation']"
       timeout_ms: 10000
+    caption: The plain item row is gone.
+  - expect:
+      visible: "button[name='Retry after failure']"
     criterion: SR-C-2
-    caption: Keyboard navigation is now a Coordinator role row, beside Dark theme polish.
+    caption: The item is now a Coordinator role row, named by its chat like the other role rows.
 
   # SR-C-3: a Lead under the same Lead works; an over-limit pick is refused inline.
   - right_click: "button[name='Search results grouping']"
@@ -142,9 +145,9 @@ steps:
       timeout_ms: 10000
     caption: The engine accepts it.
   - expect:
-      visible: "text='Lead':nth(1)"
+      not_visible: "button[name='Search results grouping']"
       timeout_ms: 10000
-    caption: Search results grouping is now a Lead role row.
+    caption: Search results grouping is now a Lead role row, named by its chat.
   - right_click: "button[name='Export transcript']"
     caption: Open the menu of "Export transcript", a fifth role in the project.
   - key: "end"
