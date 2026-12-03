@@ -942,7 +942,7 @@ mod tests {
     }
 
     #[test]
-    fn the_same_agents_and_context_toml_compile_to_identical_envelope_text_on_every_harness() {
+    fn compiled_envelope_text_is_harness_independent_and_locks_compiled_text_only() {
         use mast_proto::HarnessId::*;
         let golden_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/context_profile/worker_tier2.golden.txt");
         let first = envelope_for(ClaudeCode, ProfileRole::Worker, PacketTier::Tier2);
