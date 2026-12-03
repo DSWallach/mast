@@ -145,6 +145,10 @@ impl SmallWorld {
         (mast_proto::StandingRoleKind::Lead, 3, 1),
         (mast_proto::StandingRoleKind::Coordinator, 7, 2),
     ];
+    /// `roles-rows` plus a Space Manager: chat 3 holds the role (turned on, adopted) and has
+    /// published the Space status [`SPACE_MANAGER_STATUS`] (two asks, two projects).
+    pub const SPACE_MANAGER: &'static str = "space-manager";
+    pub const SPACE_MANAGER_CHAT: usize = 3;
     /// Index in `items` of the project the `item-model-defaults` preset marks.
     pub const ITEM_MODEL_DEFAULTS_PROJECT: usize = 3;
     /// The small world with two projects whose directive sets await review (see
@@ -183,6 +187,7 @@ impl SmallWorld {
             Self::MODEL_SUGGESTIONS => Ok(Self::MODEL_SUGGESTIONS),
             Self::ROLES_DETAILS_TAB => Ok(Self::ROLES_DETAILS_TAB),
             Self::ROLES_ROWS => Ok(Self::ROLES_ROWS),
+            Self::SPACE_MANAGER => Ok(Self::SPACE_MANAGER),
             Self::REPARENT => Ok(Self::REPARENT),
             _ => Err(format!("unknown preset {preset:?}")),
         }

@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 
 use gpui::{
-    AnyElement, Context, Entity, IntoElement, ParentElement, SharedString, Styled, WeakEntity,
+    Context, Entity, IntoElement, ParentElement, SharedString, Styled, WeakEntity,
     Window, div, prelude::*, px,
 };
 use mast_proto::{
@@ -138,7 +138,7 @@ impl SpaceManagerSettings {
     fn run<T: 'static>(
         &mut self,
         op: Op,
-        task: gpui::Task<Result<T, crate::work_outline::WorkOutlineError>>,
+        task: gpui::Task<Result<T, mast_proto::WorkOutlineError>>,
         done: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) {
@@ -374,6 +374,7 @@ impl gpui::Render for SpaceManagerSettings {
                     ButtonVariant::Primary,
                     ButtonSize::Sm,
                     &theme,
+                    true,
                 )),
             };
             if let Some(artifact_id) = status {
