@@ -934,6 +934,8 @@ where
     settings.remove("openWebLinksInZeron");
     settings.remove("sidebarOverview");
     settings.remove("sidebarSectionsByProfile");
+    // Retired when the layout took over sidebar row density.
+    settings.remove("sidebarCompact");
     Ok(settings)
 }
 
