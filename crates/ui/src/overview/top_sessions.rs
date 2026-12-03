@@ -315,7 +315,19 @@ impl Overview {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .child(parts::mast_manager_kicker(theme))
+                    // While its chat is open, the "Mast Manager · Current"
+                    // badge takes the kicker's line, so the card keeps its width.
+                    .child(if same {
+                        div()
+                            .flex()
+                            .child(
+                                parts::mast_manager_badge(mast_manager::CURRENT_BADGE, true, theme)
+                                    .debug_selector(|| "overview-mast-manager-current".into()),
+                            )
+                            .into_any_element()
+                    } else {
+                        parts::mast_manager_kicker(theme).into_any_element()
+                    })
                     .child(
                         crate::components::overview_session_title()
                             .min_w_0()
@@ -324,12 +336,6 @@ impl Overview {
                             .child(title),
                     ),
             )
-            .when(same, |el| {
-                el.child(
-                    parts::mast_manager_badge(mast_manager::CURRENT_BADGE, true, theme)
-                        .debug_selector(|| "overview-mast-manager-current".into()),
-                )
-            })
             .children(mast_manager::need_you_tag(need_you).map(|tag| {
                 let tip = SharedString::from(mast_manager::need_you_tooltip(need_you));
                 parts::mast_manager_need_tag("overview-mast-manager-need-you", tag, theme)

@@ -44,6 +44,8 @@ pub(crate) fn mast_manager_slot_frame(
         .id(id)
         .debug_selector(move || id.into())
         .when(!in_sidebar, |el| el.flex_1())
+        // In the sidebar the card fills the column and never grows past it.
+        .when(in_sidebar, |el| el.w_full())
         .min_w_0()
         .relative()
         .flex()
@@ -113,7 +115,7 @@ pub(crate) fn mast_manager_need_tag(
     text: impl Into<SharedString>,
     theme: &Theme,
 ) -> Stateful<Div> {
-    tag(theme.warning, text, theme).id(id)
+    tag(theme.warning, text, theme).flex_none().id(id)
 }
 
 /// A role badge: the Manager hue for "Mast Manager", neutral for "Current".
@@ -123,6 +125,7 @@ pub(crate) fn mast_manager_badge(text: &'static str, mast_manager: bool, theme: 
     } else {
         tag(theme.text_muted, text, theme).text_color(theme.text_muted)
     }
+    .flex_none()
 }
 
 /// The hover card under the enabled slot: latest digest, per-Space top
