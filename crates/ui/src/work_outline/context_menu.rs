@@ -479,13 +479,27 @@ fn open_chat_entries(gone: Option<&'static str>) -> [MenuEntry; 2] {
     ]
 }
 
+/// "Start Manager", "Start Lead" or "Start Coordinator": the placeholder
+/// row's entry follows the role the row stands for.
+fn start_role_label(kind: model::RoleRowKind) -> &'static str {
+    match kind {
+        model::RoleRowKind::ProjectManager => "Start Manager",
+        model::RoleRowKind::Lead => "Start Lead",
+        model::RoleRowKind::ProjectCoordinator | model::RoleRowKind::ItemCoordinator => {
+            "Start Coordinator"
+        }
+    }
+}
+
 fn manager_context_menu(key: &str, row: &RoleRow) -> OutlineContextMenu {
     let entries = if row.chat_id.is_some() {
         Vec::from(open_chat_entries(None))
     } else {
+        // The placeholder names the role it starts: a project in Coordinator
+        // mode starts its Coordinator, not a Manager.
         vec![MenuEntry::new(
             "start-manager",
-            "Start Manager",
+            start_role_label(row.kind),
             icons::ACTION_PLAY,
             MenuAction::Outline(OutlineNavKey::OpenSelected),
         )]
@@ -1328,6 +1342,33 @@ mod tests {
         let ids: Vec<_> = menu.entries.iter().map(|entry| entry.id).collect();
         assert_eq!(ids, ["start-manager"]);
         assert_eq!(menu.entries[0].label, "Start Manager");
+    }
+
+    #[test]
+    fn a_vacant_coordinator_placeholder_says_start_coordinator() {
+        use crate::work_outline::store::fixture_ids::API;
+        let placeholder = |kind| RoleRow {
+            kind,
+            space_id: "s1".into(),
+            item_id: API.into(),
+            item_title: "Project".into(),
+            chat_id: None,
+            model: None,
+            status: None,
+            title: None,
+            handing_off: false,
+        };
+        let label = |kind| {
+            let row = placeholder(kind);
+            let menu = manager_context_menu(&row_key::role(kind, "s1", API), &row);
+            assert_eq!(menu.entries.len(), 1);
+            assert_eq!(menu.entries[0].id, "start-manager");
+            menu.entries[0].label
+        };
+        assert_eq!(label(model::RoleRowKind::ProjectCoordinator), "Start Coordinator");
+        assert_eq!(label(model::RoleRowKind::ItemCoordinator), "Start Coordinator");
+        assert_eq!(label(model::RoleRowKind::ProjectManager), "Start Manager");
+        assert_eq!(label(model::RoleRowKind::Lead), "Start Lead");
     }
 
     #[test]

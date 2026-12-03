@@ -254,6 +254,81 @@ impl RoleRowKind {
     }
 }
 
+/// The role a row's rail and label show (Outline C). Standing role rows map
+/// from their [`RoleRowKind`]; a Chat maps from its role marker through
+/// [`LAUNCH_ROLE_ROWS`], so a new role is one table entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RowRole {
+    Coordinator,
+    Manager,
+    Lead,
+    Reviewer,
+    Verifier,
+    Worker,
+}
+
+/// A Chat's role marker and the row role it draws. The Assistant (and a role
+/// this build does not know) draws none.
+pub(crate) const LAUNCH_ROLE_ROWS: [(mast_proto::LaunchRole, RowRole); 6] = [
+    (mast_proto::LaunchRole::Coordinator, RowRole::Coordinator),
+    (mast_proto::LaunchRole::Manager, RowRole::Manager),
+    (mast_proto::LaunchRole::Lead, RowRole::Lead),
+    (mast_proto::LaunchRole::Reviewer, RowRole::Reviewer),
+    (mast_proto::LaunchRole::Verifier, RowRole::Verifier),
+    (mast_proto::LaunchRole::Worker, RowRole::Worker),
+];
+
+impl RowRole {
+    pub(crate) const ALL: [RowRole; 6] = [
+        Self::Coordinator,
+        Self::Manager,
+        Self::Lead,
+        Self::Reviewer,
+        Self::Verifier,
+        Self::Worker,
+    ];
+
+    pub(crate) fn of_kind(kind: RoleRowKind) -> Self {
+        match kind {
+            RoleRowKind::ProjectManager => Self::Manager,
+            RoleRowKind::Lead => Self::Lead,
+            RoleRowKind::ProjectCoordinator | RoleRowKind::ItemCoordinator => Self::Coordinator,
+        }
+    }
+
+    pub(crate) fn of_launch_role(role: mast_proto::LaunchRole) -> Option<Self> {
+        LAUNCH_ROLE_ROWS
+            .iter()
+            .find(|(launch, _)| *launch == role)
+            .map(|(_, row)| *row)
+    }
+
+    /// The Role colours entry (Settings → Appearance) the rail paints with.
+    pub(crate) fn color_key(self) -> mast_theme::RoleColorKey {
+        use mast_theme::RoleColorKey;
+        match self {
+            Self::Coordinator => RoleColorKey::Coordinator,
+            Self::Manager => RoleColorKey::ProjectManager,
+            Self::Lead => RoleColorKey::Lead,
+            Self::Reviewer => RoleColorKey::Reviewer,
+            Self::Verifier => RoleColorKey::Verifier,
+            Self::Worker => RoleColorKey::Worker,
+        }
+    }
+
+    /// The row's label text.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Coordinator => "Coordinator",
+            Self::Manager => "Manager",
+            Self::Lead => "Lead",
+            Self::Reviewer => "Reviewer",
+            Self::Verifier => "Verifier",
+            Self::Worker => "Worker",
+        }
+    }
+}
+
 /// A Manager or Coordinator row: first among its item's children. A
 /// placeholder until the first message creates the Chat (`chat_id` is `None`);
 /// afterwards it stands for whichever Chat currently holds the role.
@@ -368,6 +443,27 @@ impl OutlineRow {
         match &self.kind {
             OutlineRowKind::Role(manager) => Some(manager),
             _ => None,
+        }
+    }
+
+    /// The role this row's rail and label show: a standing role row's own,
+    /// the role folded into a combined item row, else the role marker of the
+    /// Chat the row opens (`chat_role`). A Chat in a work item with no marker
+    /// is a Worker; a projectless Chat has no role.
+    pub(crate) fn row_role(
+        &self,
+        chat_role: impl Fn(&str) -> Option<mast_proto::LaunchRole>,
+    ) -> Option<RowRole> {
+        if let Some(role) = self.role() {
+            return Some(RowRole::of_kind(role.kind));
+        }
+        if let Some(role) = self.item().and_then(|item| item.combined_role.as_deref()) {
+            return Some(RowRole::of_kind(role.kind));
+        }
+        let chat = self.open_chat().filter(|chat| !chat.dangling)?;
+        match chat_role(&chat.chat.id) {
+            Some(role) => RowRole::of_launch_role(role),
+            None => chat.work_item.is_some().then_some(RowRole::Worker),
         }
     }
 
