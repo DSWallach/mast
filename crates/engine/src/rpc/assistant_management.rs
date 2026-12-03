@@ -197,14 +197,19 @@ impl EngineRpc {
                 }
                 let chats = self.workspace.read_chats().map_err(|e| RpcError::Failed(e.to_string()))?;
                 let refused = |refusal: crate::personal_assistant::StartRefusal| RpcError::Failed(refusal.to_string());
-                if let crate::personal_assistant::StartPlan::Create(chat_id) =
-                    store.begin_start(key, self.workspace.device_id(), &chats).map_err(refused)?
-                {
+                let plan = store.begin_start(key, self.workspace.device_id(), &chats);
+                // Archive the chat of any start this one found superseded,
+                // whether or not this one goes ahead.
+                store.archive_superseded_starts(&self.workspace);
+                if let crate::personal_assistant::StartPlan::Create(chat_id) = plan.map_err(refused)? {
                     store.complete_start(&self.workspace, key, &chat_id).map_err(refused)?;
                 }
             }
             _ => {}
         }
+        // A user change or a Start may have overtaken a start whose chat
+        // exists: archive it.
+        store.archive_superseded_starts(&self.workspace);
         RpcReply::value(&self.mast_manager_reply())
     }
 

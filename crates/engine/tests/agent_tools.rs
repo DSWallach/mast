@@ -15492,7 +15492,7 @@ mod mast_manager {
 
     /// A start a user change superseded archives the chat it made.
     #[tokio::test(flavor = "multi_thread")]
-    async fn superseded_start_archives_orphan_chat() {
+    async fn start_superseded_archives_orphan_chat() {
         use mast_engine::personal_assistant::{StartPlan, StartRefusal};
         let rig = rig().await;
         let tokens = rig.core.sessions.agent_tokens();
@@ -15505,5 +15505,35 @@ mod mast_manager {
         assert_eq!(store.complete_start(&rig.core.workspace, "mm-orphan", &chat_id), Err(StartRefusal::Superseded));
         assert!(rig.core.workspace.chat(&chat_id).unwrap().unwrap().archived);
         assert_eq!(store.get(), None);
+    }
+
+    /// A stale journal whose chat was made is dropped by the next Start,
+    /// and that chat is archived; the new key then starts normally.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stale_journal_drop_archives_orphan() {
+        const ORPHAN: &str = "mm-stale-orphan";
+        let rig = rig().await;
+        let device = rig.core.device_id.clone();
+        rig.core.workspace.create_chat(ORPHAN, None, Some(&device), None, None).unwrap();
+        rig.core.workspace.persist_registry_now().unwrap();
+        // The journal observed a generation something has since moved past.
+        let path = std::fs::canonicalize(rig._tmp.path()).unwrap().join("data").join("personal-assistant.json");
+        std::fs::write(
+            &path,
+            json!({
+                "roles": null, "completedHandoffs": [], "generation": "g2", "enabled": true,
+                "pendingStart": { "key": "mm-stale", "observedGeneration": "g1", "chatId": ORPHAN }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let tokens = rig.core.sessions.agent_tokens();
+        let store = tokens.personal_assistant();
+        store.set_store(path);
+
+        let started = call(&rig, methods::START_MAST_MANAGER, json!({ "idempotencyKey": "mm-fresh" })).await.unwrap();
+        assert_eq!(assistant_chat(&started), Some(start_id(&rig, "mm-fresh").as_str()));
+        assert!(rig.core.workspace.chat(ORPHAN).unwrap().unwrap().archived, "the stale start's chat is archived");
+        assert_eq!(store.pending_start(), None);
     }
 }

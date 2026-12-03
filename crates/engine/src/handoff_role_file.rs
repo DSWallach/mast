@@ -112,6 +112,19 @@ impl HandoffRoleFile {
         Ok(())
     }
 
+    /// A user write of `value`: see [`Self::prepare_user_write`]. If the
+    /// write then fails, the guard comes back, so a later automatic save
+    /// still cannot replace the unreadable file.
+    pub(crate) fn write_user(&mut self, value: &impl Serialize) -> io::Result<()> {
+        let guarded = self.load_failed;
+        self.prepare_user_write()?;
+        let written = self.write(value);
+        if written.is_err() {
+            self.load_failed = guarded;
+        }
+        written
+    }
+
     /// Write `value` to the file. A no-op while the load guard is set.
     pub(crate) fn write(&self, value: &impl Serialize) -> io::Result<()> {
         match &self.path {
@@ -130,8 +143,13 @@ impl HandoffRoleFile {
 
     /// A save the user asked for: see [`Self::prepare_user_write`].
     pub(crate) fn save_user(&mut self, roles: impl Serialize) -> io::Result<()> {
+        let guarded = self.load_failed;
         self.prepare_user_write()?;
-        self.save(roles)
+        let saved = self.save(roles);
+        if saved.is_err() {
+            self.load_failed = guarded;
+        }
+        saved
     }
 
     pub(crate) fn save_with_generation(&self, roles: impl Serialize, generation: Option<&str>) -> io::Result<()> {

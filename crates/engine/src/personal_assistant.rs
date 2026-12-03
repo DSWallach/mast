@@ -66,7 +66,12 @@ struct Snapshot {
     parked: Option<StoredAssistant>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_start: Option<PendingStart>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    superseded_starts: Vec<String>,
 }
+
+/// How many superseded start chats the file remembers.
+const SUPERSEDED_STARTS_KEPT: usize = 32;
 
 #[derive(Default)]
 struct State {
@@ -76,6 +81,9 @@ struct State {
     parked: Option<StoredAssistant>,
     enabled: Option<bool>,
     pending_start: Option<PendingStart>,
+    /// Chats of starts a change overtook, newest last. A same-key retry
+    /// of one is refused, and the chat, if it was made, is archived.
+    superseded_starts: Vec<String>,
     generation: String,
     store: HandoffRoleFile,
 }
@@ -98,7 +106,33 @@ impl State {
             enabled: self.enabled,
             parked: self.parked.clone(),
             pending_start: self.pending_start.clone(),
+            superseded_starts: self.superseded_starts.clone(),
         }
+    }
+
+    /// `superseded_starts` with the pending start's chat added.
+    fn superseding_pending(&self) -> Vec<String> {
+        match &self.pending_start {
+            Some(pending) => with_superseded(&self.superseded_starts, &pending.chat_id),
+            None => self.superseded_starts.clone(),
+        }
+    }
+
+    /// Drop a journal the generation or the switch has moved past, and
+    /// remember its chat as superseded. Returns the dropped start.
+    fn drop_stale_start(&mut self) -> Option<PendingStart> {
+        let stale = self.pending_start.as_ref().is_some_and(|pending| {
+            pending.observed_generation != self.generation || self.is_disabled()
+        });
+        if !stale {
+            return None;
+        }
+        self.superseded_starts = self.superseding_pending();
+        let dropped = self.pending_start.take();
+        if let Err(error) = self.save() {
+            tracing::warn!(%error, "could not drop a stale Mast Manager start");
+        }
+        dropped
     }
 
     /// An automatic save: a no-op while the file could not be read.
@@ -108,8 +142,8 @@ impl State {
 
     /// A save the user asked for: backs up an unreadable file first.
     fn save_user(&mut self) -> io::Result<()> {
-        self.store.prepare_user_write()?;
-        self.save()
+        let snapshot = self.snapshot();
+        self.store.write_user(&snapshot)
     }
 
     /// A user change: save the new designation, parked one and switch with a
@@ -128,13 +162,14 @@ impl State {
         snapshot.enabled = enabled;
         snapshot.generation = Some(generation.clone());
         snapshot.pending_start = None;
-        self.store.prepare_user_write()?;
-        self.store.write(&snapshot)?;
+        snapshot.superseded_starts = self.superseding_pending();
+        self.store.write_user(&snapshot)?;
         self.current = current;
         self.parked = parked;
         self.enabled = enabled;
         self.generation = generation;
         self.pending_start = None;
+        self.superseded_starts = snapshot.superseded_starts;
         Ok(())
     }
 }
@@ -152,6 +187,9 @@ pub enum StartRefusal {
     InProgress,
     /// A user change landed between the journal and the designation.
     Superseded,
+    /// A same-key retry whose chat is archived or gone: its id cannot be
+    /// made again, so Start needs a new key.
+    StartChatArchived,
     Io(String),
 }
 
@@ -163,6 +201,7 @@ impl std::fmt::Display for StartRefusal {
             Self::AlreadyDesignated => f.write_str("MastManagerDesignated: the Mast Manager already has a chat"),
             Self::InProgress => f.write_str("StartInProgress: another Mast Manager start has not finished"),
             Self::Superseded => f.write_str("StartSuperseded: the Mast Manager changed while this start ran"),
+            Self::StartChatArchived => f.write_str("StartChatArchived: this start's chat is archived or gone; start again with a new key"),
             Self::Io(error) => write!(f, "could not save the Mast Manager: {error}"),
         }
     }
@@ -209,6 +248,7 @@ impl PersonalAssistantStore {
             state.parked = saved.parked;
             state.enabled = saved.enabled;
             state.pending_start = saved.pending_start;
+            state.superseded_starts = saved.superseded_starts;
             state.generation = saved.generation.unwrap_or_default();
             if state.enabled == Some(false)
                 && let Some(current) = state.current.take()
@@ -313,14 +353,8 @@ impl PersonalAssistantStore {
         let mut state = lock(&self.state);
         // A journal a user change or the switch has moved past (its chat was
         // never created, or never designated) no longer holds Start back.
-        if state.pending_start.as_ref().is_some_and(|pending| {
-            pending.observed_generation != state.generation || state.is_disabled()
-        }) {
-            state.pending_start = None;
-            if let Err(error) = state.save() {
-                tracing::warn!(%error, "could not drop a stale Mast Manager start");
-            }
-        }
+        // Its chat is remembered as superseded.
+        state.drop_stale_start();
         if let Some(pending) = &state.pending_start {
             return if pending.key == key {
                 Ok(StartPlan::Create(pending.chat_id.clone()))
@@ -328,8 +362,16 @@ impl PersonalAssistantStore {
                 Err(StartRefusal::InProgress)
             };
         }
+        let live = |id: &str| chats.iter().any(|chat| chat.id == id && !chat.archived);
         if state.current.as_ref().is_some_and(|entry| entry.assistant.chat_id == chat_id) {
-            return Ok(StartPlan::Done(chat_id));
+            return if live(&chat_id) { Ok(StartPlan::Done(chat_id)) } else { Err(StartRefusal::StartChatArchived) };
+        }
+        // A retry of a start a change overtook never designates.
+        if state.superseded_starts.contains(&chat_id) {
+            return Err(StartRefusal::Superseded);
+        }
+        if chats.iter().any(|chat| chat.id == chat_id && chat.archived) {
+            return Err(StartRefusal::StartChatArchived);
         }
         if state.is_disabled() {
             return Err(StartRefusal::Disabled);
@@ -370,7 +412,10 @@ impl PersonalAssistantStore {
         state.pending_start = None;
         let designated = match Self::set_if_generation_locked(&mut state, chat, &pending.observed_generation) {
             Ok(true) => true,
-            Ok(false) => state.save().map(|()| false)?,
+            Ok(false) => {
+                state.superseded_starts = with_superseded(&state.superseded_starts, &pending.chat_id);
+                state.save().map(|()| false)?
+            }
             Err(error) => {
                 state.pending_start = Some(pending);
                 return Err(error.into());
@@ -384,22 +429,46 @@ impl PersonalAssistantStore {
     /// is dropped here.
     pub fn pending_start(&self) -> Option<(String, String)> {
         let mut state = lock(&self.state);
-        let pending = state.pending_start.clone()?;
-        if pending.observed_generation == state.generation && !state.is_disabled() {
-            return Some((pending.key, pending.chat_id));
+        state.drop_stale_start();
+        state.pending_start.clone().map(|pending| (pending.key, pending.chat_id))
+    }
+
+    /// Chats of superseded starts that this store does not designate.
+    pub(crate) fn superseded_start_chats(&self) -> Vec<String> {
+        let state = lock(&self.state);
+        state
+            .superseded_starts
+            .iter()
+            .filter(|id| ![&state.current, &state.parked].into_iter().flatten().any(|entry| &entry.assistant.chat_id == *id))
+            .cloned()
+            .collect()
+    }
+
+    /// Archive every chat a superseded start made and left unarchived, so
+    /// no orphan Manager chat stays in the sidebar.
+    pub(crate) fn archive_superseded_starts(&self, workspace: &crate::WorkspaceHost) {
+        let mut archived_any = false;
+        for chat_id in self.superseded_start_chats() {
+            match workspace.chat(&chat_id) {
+                Ok(Some(chat)) if !chat.archived => match workspace.set_chat_archived(&chat_id, true) {
+                    Ok(_) => archived_any = true,
+                    Err(error) => tracing::warn!(%error, chat_id, "could not archive a superseded Mast Manager chat"),
+                },
+                _ => {}
+            }
         }
-        state.pending_start = None;
-        if let Err(error) = state.save() {
-            tracing::warn!(%error, "could not drop a stale Mast Manager start");
+        if archived_any && let Err(error) = workspace.persist_registry_now() {
+            tracing::warn!(%error, "could not save the archived Mast Manager chats");
         }
-        None
     }
 
     /// Finish a start a crash interrupted: create its chat and designate it,
     /// unless a user change moved the generation since (then the journal is
     /// dropped).
     pub(crate) fn reconcile_start(&self, workspace: &crate::WorkspaceHost) {
-        let Some((key, chat_id)) = self.pending_start() else {
+        let pending = self.pending_start();
+        self.archive_superseded_starts(workspace);
+        let Some((key, chat_id)) = pending else {
             return;
         };
         if let Err(error) = self.complete_start(workspace, &key, &chat_id) {
@@ -413,13 +482,8 @@ impl PersonalAssistantStore {
     pub fn complete_start(&self, workspace: &crate::WorkspaceHost, key: &str, chat_id: &str) -> Result<(), StartRefusal> {
         let chat = create_start_chat(workspace, chat_id).map_err(|error| StartRefusal::Io(error.to_string()))?;
         let finished = self.finish_start(key, &chat);
-        if finished == Err(StartRefusal::Superseded) && !self.designates(&chat.id) && !chat.archived {
-            let archived = workspace
-                .set_chat_archived(&chat.id, true)
-                .and_then(|_| workspace.persist_registry_now());
-            if let Err(error) = archived {
-                tracing::warn!(%error, chat_id, "could not archive a superseded Mast Manager chat");
-            }
+        if finished == Err(StartRefusal::Superseded) {
+            self.archive_superseded_starts(workspace);
         }
         finished
     }
@@ -504,6 +568,18 @@ impl PersonalAssistantStore {
                 && chat.scheduled_task_info.is_some()
                 && assistant.covers(chat, &chats()))
     }
+}
+
+/// `superseded` with `chat_id` added once, keeping the newest
+/// [`SUPERSEDED_STARTS_KEPT`].
+fn with_superseded(superseded: &[String], chat_id: &str) -> Vec<String> {
+    let mut superseded = superseded.to_vec();
+    if !superseded.iter().any(|id| id == chat_id) {
+        superseded.push(chat_id.to_owned());
+        let excess = superseded.len().saturating_sub(SUPERSEDED_STARTS_KEPT);
+        superseded.drain(..excess);
+    }
+    superseded
 }
 
 /// The chat a `StartMastManager` with `key` creates on `device_id`. The
@@ -891,7 +967,7 @@ mod tests {
         assert_eq!(reopened.get().map(|a| a.chat_id), Some(chat_id.clone()));
         assert_eq!(reopened.pending_start(), None);
         // A retry after it finished returns the same chat.
-        assert_eq!(reopened.begin_start("key", "dev", &[]), Ok(StartPlan::Done(chat_id)));
+        assert_eq!(reopened.begin_start("key", "dev", &[chat(&chat_id, None)]), Ok(StartPlan::Done(chat_id)));
     }
 
     // F9.
@@ -937,10 +1013,12 @@ mod tests {
         assert!(matches!(store.begin_start("k3", "dev", &[]), Ok(StartPlan::Create(_))));
     }
 
-    // A same-key retry of a journal a Clear moved past starts afresh at the
-    // new generation: it designates its chat instead of ending Superseded.
+    // A same-key retry after a user change never designates: the start is
+    // Superseded, at once and on every later retry, and its chat is listed
+    // for archiving. A journal the generation moved past without a user
+    // change (dropped by Start or the reconcile) is treated the same way.
     #[test]
-    fn same_key_retry_of_stale_journal_designates() {
+    fn same_key_retry_after_user_change_is_superseded() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("personal-assistant.json");
         let store = opened(&path);
@@ -948,9 +1026,70 @@ mod tests {
         let StartPlan::Create(chat_id) = store.begin_start("k", "dev", &[]).unwrap() else { panic!() };
         store.clear().unwrap();
         assert!(file(&path).get("pendingStart").is_none(), "Clear drops the journal");
-        assert_eq!(store.begin_start("k", "dev", &[]), Ok(StartPlan::Create(chat_id.clone())));
+        assert_eq!(store.begin_start("k", "dev", &[]), Err(StartRefusal::Superseded));
+        assert_eq!(store.finish_start("k", &chat(&chat_id, None)), Err(StartRefusal::Superseded));
+        assert_eq!(store.get(), None);
+        assert_eq!(store.superseded_start_chats(), vec![chat_id.clone()]);
+        // It survives a restart.
+        let reopened = opened(&path);
+        assert_eq!(reopened.begin_start("k", "dev", &[]), Err(StartRefusal::Superseded));
+
+        // A journal made stale by a launch's designation, not a user change.
+        let StartPlan::Create(other) = reopened.begin_start("k2", "dev", &[]).unwrap() else { panic!() };
+        {
+            let mut state = lock(&reopened.state);
+            state.generation = "moved".into();
+        }
+        assert_eq!(reopened.begin_start("k2", "dev", &[]), Err(StartRefusal::Superseded));
+        assert!(reopened.superseded_start_chats().contains(&other));
+        assert!(file(&path).get("pendingStart").is_none());
+    }
+
+    // (C) A same-key retry whose designated chat is archived or gone is an
+    // error, not Done: its id cannot be made again.
+    #[test]
+    fn same_key_start_after_archive_reports_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = opened(&dir.path().join("personal-assistant.json"));
+        store.set_enabled(true).unwrap();
+        let StartPlan::Create(chat_id) = store.begin_start("k", "dev", &[]).unwrap() else { panic!() };
         store.finish_start("k", &chat(&chat_id, None)).unwrap();
-        assert_eq!(store.get().map(|a| a.chat_id), Some(chat_id));
+        let live = [chat(&chat_id, None)];
+        assert_eq!(store.begin_start("k", "dev", &live), Ok(StartPlan::Done(chat_id.clone())));
+        assert_eq!(store.begin_start("k", "dev", &[archived(&chat_id)]), Err(StartRefusal::StartChatArchived));
+        assert_eq!(store.begin_start("k", "dev", &[]), Err(StartRefusal::StartChatArchived));
+        // Its archived chat cannot be designated by a retry after a Clear.
+        store.clear().unwrap();
+        assert_eq!(store.begin_start("k", "dev", &[archived(&chat_id)]), Err(StartRefusal::StartChatArchived));
+        assert!(matches!(store.begin_start("k-new", "dev", &[archived(&chat_id)]), Ok(StartPlan::Create(_))));
+    }
+
+    // The nit: a user write that fails after the backup lifted the guard
+    // puts the guard back, so an automatic save cannot replace the file.
+    #[cfg(unix)]
+    #[test]
+    fn failed_write_after_backup_keeps_load_failed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("personal-assistant.json");
+        std::fs::write(&path, b"{ not json").unwrap();
+        // The backup overwrites an existing file; the write needs a new
+        // file in the directory, which a read-only directory refuses.
+        std::fs::write(dir.path().join("personal-assistant.json.corrupt"), b"").unwrap();
+        let store = opened(&path);
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let set = store.set(&chat("c", None));
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        if set.is_ok() {
+            // Running as root: permissions do not apply.
+            return;
+        }
+        assert_eq!(std::fs::read(dir.path().join("personal-assistant.json.corrupt")).unwrap(), b"{ not json");
+        assert!(lock(&store.state).store.load_failed(), "the guard is back");
+        assert!(!store.is_enabled());
+        store.transfer_for_hand_off(&chat("a", None), "b", &[], None).unwrap();
+        lock(&store.state).save().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"{ not json", "no automatic save replaced the file");
     }
 
     // Set, Clear and the switch each drop a pending start.
