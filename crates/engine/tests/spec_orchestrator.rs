@@ -108,7 +108,7 @@ pub(crate) struct Inner {
     closeouts: u32,
     fail_execute: bool,
     /// `execute` waits here until notified.
-    gate: Option<Arc<tokio::sync::Notify>>,
+    pub(crate) gate: Option<Arc<tokio::sync::Notify>>,
     /// What `worktrees` fails with (a worktree whose gitdir is stale).
     worktrees_error: Option<String>,
 }
