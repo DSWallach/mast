@@ -149,7 +149,7 @@ impl WorkItemDetails {
 
     /// `params` with `targetDeviceId` set to the ledger's host.
     fn living_docs_call(
-        &self,
+        &mut self,
         method: &'static str,
         params: impl serde::Serialize,
         key: String,
@@ -1237,7 +1237,7 @@ impl WorkItemDetails {
                 if let (Some(_), Some(inputs)) = (this.living_docs.edit, &this.living_docs.inputs) {
                     let input = inputs.pane_edit.clone();
                     clear(&input, cx);
-                    let handle = input.read(cx).focus_handle(cx);
+                    let handle = gpui::Focusable::focus_handle(input.read(cx), cx);
                     window.focus(&handle, cx);
                 }
                 cx.notify();
