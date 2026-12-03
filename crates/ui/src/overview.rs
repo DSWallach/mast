@@ -1450,6 +1450,7 @@ pub struct Overview {
     list_order: Vec<(String, usize)>,
     view_mode: OverviewMode,
     pub(crate) in_sidebar: bool,
+    /// Compact navigation shows the Mast Manager slot instead of Current.
     compact_show_assistant: bool,
     sidebar_scope: Option<String>,
     /// Rows currently showing their expanded detail (toggled by a click,
@@ -1514,7 +1515,8 @@ pub struct Overview {
     /// close-then-reopening).
     repo_filter: popover::Popup<()>,
     filter_menu: popover::Popup<()>,
-    assistant_chooser: popover::Popup<()>,
+    /// Whether the Mast Manager slot's digest card is showing.
+    mast_manager_hover: top_sessions::MastManagerHover,
     /// Rows before any filter (archived-inclusion aside) — lets the empty
     /// state tell "no chats at all" from "everything filtered out".
     unfiltered_count: usize,

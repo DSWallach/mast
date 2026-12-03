@@ -290,11 +290,6 @@ impl Shell {
         // The space filter lives ABOVE the scroll region (fixed) so its
         // dropdown can float without being clipped by the list's overflow.
         let filter_row = self.render_spaces_filter(theme, cx);
-        let assistant_section = if self.sidebar_shows_overview() {
-            None
-        } else {
-            self.render_personal_assistant_section(theme, cx)
-        };
         let sidebar_lists = if self.sidebar_shows_overview() {
             None
         } else {
@@ -316,7 +311,6 @@ impl Shell {
             .flex_col()
             // (No titlebar strip: the unified window titlebar spans the whole
             // window above this column.)
-            .children(assistant_section)
             .child(filter_row)
             .children(self.render_overview_filter_notice(theme, cx))
             .children(crate::ui_style::help_card(

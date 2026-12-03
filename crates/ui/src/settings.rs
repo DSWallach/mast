@@ -23,6 +23,7 @@ pub mod composer;
 pub mod design_panel;
 pub mod devices;
 pub mod files;
+pub mod general;
 pub mod harnesses;
 pub mod notifications;
 pub mod quota_caps;
