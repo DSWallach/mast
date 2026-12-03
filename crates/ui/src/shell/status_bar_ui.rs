@@ -40,4 +40,41 @@ impl Shell {
             usage: self.menu_bar.usage.as_deref(),
         }))
     }
+
+    /// Settings and the account menu at the status bar's right end: the bar
+    /// replaces the sidebar footer that carries them in other layouts.
+    pub(super) fn render_status_bar_account(
+        &mut self,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (user_line, menu_identity) = self.account_menu_lines(cx);
+        let user_menu = self.render_user_menu(user_line, menu_identity, theme, cx);
+        let hover_bg = theme.glass_hover();
+        let text = theme.text;
+        let settings = div()
+            .id("status-bar-settings")
+            .debug_selector(|| "status-bar-settings".into())
+            .role(gpui::Role::Button)
+            .aria_label("Settings")
+            .flex_none()
+            .size(px(20.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(5.0))
+            .text_color(theme.text_muted)
+            .cursor_pointer()
+            .hover(move |style| style.bg(hover_bg).text_color(text))
+            .on_click(cx.listener(|this, _, _, cx| this.open_account_settings(cx)))
+            .child(icon(icons::SETTINGS_MINIMALISTIC).size(px(13.0)));
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .child(settings)
+            .child(user_menu)
+            .into_any_element()
+    }
 }

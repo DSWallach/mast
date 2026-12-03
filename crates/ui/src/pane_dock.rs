@@ -10,8 +10,22 @@
 //! This module is the pure state machine; the shell owns one [`PaneDock`] and
 //! asks it for the [`DockLayout`] each frame.
 
-/// The dock's height while the pane is the main window (D-70: 188 px).
-pub const DOCK_HEIGHT: f32 = 188.0;
+/// How many transcript lines the collapsed dock shows above the composer:
+/// enough for the last turn (the mockup's header + last turn + composer).
+pub const DOCK_TRANSCRIPT_LINES: f32 = 3.0;
+/// Gap between the dock header and the first transcript line.
+pub const DOCK_TRANSCRIPT_TOP_INSET: f32 = 8.0;
+
+/// The collapsed dock's height: its header, [`DOCK_TRANSCRIPT_LINES`] lines
+/// of transcript at `line_height` (the layout's scaled transcript line), and
+/// the composer stack `composer` px tall. In Compact (12 px text, 20.3 px
+/// lines) with the empty composer and its footer this comes to about 210 px.
+pub fn docked_height(line_height: f32, composer: f32) -> f32 {
+    crate::components::dock_parts::DOCK_HEADER_HEIGHT
+        + DOCK_TRANSCRIPT_TOP_INSET
+        + DOCK_TRANSCRIPT_LINES * line_height.max(0.0)
+        + composer.max(0.0)
+}
 
 /// Something that changes what the dock shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,7 +47,7 @@ pub enum DockEvent {
 pub enum DockLayout {
     /// No pane open, or a layout with a right pane: the page fills the column.
     Full,
-    /// The pane is the main window and the page docks below at [`DOCK_HEIGHT`].
+    /// The pane is the main window and the page docks below at [`docked_height`].
     Docked,
     /// ⌘J: the dock fills the column; the pane keeps only its tab strip.
     Expanded,
@@ -45,19 +59,20 @@ impl DockLayout {
         !matches!(self, Self::Full)
     }
 
-    /// The dock's height inside a column `available` px tall.
-    pub fn dock_height(self, available: f32) -> f32 {
+    /// The dock's height inside a column `available` px tall, when the
+    /// collapsed dock wants `docked` px ([`docked_height`]).
+    pub fn dock_height(self, available: f32, docked: f32) -> f32 {
         let available = available.max(0.0);
         match self {
             Self::Full | Self::Expanded => available,
-            Self::Docked => DOCK_HEIGHT.min(available),
+            Self::Docked => docked.max(0.0).min(available),
         }
     }
 
     /// The pane's height above the dock in a column `available` px tall.
-    pub fn pane_height(self, available: f32) -> f32 {
+    pub fn pane_height(self, available: f32, docked: f32) -> f32 {
         match self {
-            Self::Docked => (available.max(0.0) - DOCK_HEIGHT).max(0.0),
+            Self::Docked => (available.max(0.0) - docked.max(0.0)).max(0.0),
             Self::Full | Self::Expanded => 0.0,
         }
     }
@@ -115,13 +130,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn docked_height_fits_header_three_lines_and_the_composer() {
+        let header = crate::components::dock_parts::DOCK_HEADER_HEIGHT;
+        let compact_line =
+            crate::transcript::USER_LINE_HEIGHT * crate::ui_style::COMPACT_TYPE_SCALE;
+        let composer = 110.0;
+        let docked = docked_height(compact_line, composer);
+        assert_eq!(
+            docked,
+            header + DOCK_TRANSCRIPT_TOP_INSET + 3.0 * compact_line + composer
+        );
+        // Room for the last turn: three whole lines above the composer.
+        assert!(docked - header - DOCK_TRANSCRIPT_TOP_INSET - composer >= 3.0 * compact_line);
+        // A taller composer (a multi-line draft) grows the dock, not the
+        // transcript's share.
+        assert_eq!(docked_height(compact_line, composer + 40.0), docked + 40.0);
+        assert_eq!(
+            docked_height(-1.0, -1.0),
+            header + DOCK_TRANSCRIPT_TOP_INSET
+        );
+    }
+
+    #[test]
     fn opening_a_pane_docks_the_page() {
         let mut dock = PaneDock::default();
         assert_eq!(dock.layout(true, false), DockLayout::Full);
         assert!(!dock.apply(DockEvent::PaneOpened, true));
         assert_eq!(dock.layout(true, true), DockLayout::Docked);
-        assert_eq!(DockLayout::Docked.dock_height(752.0), DOCK_HEIGHT);
-        assert_eq!(DockLayout::Docked.pane_height(752.0), 752.0 - DOCK_HEIGHT);
+        let docked = docked_height(20.0, 110.0);
+        assert_eq!(DockLayout::Docked.dock_height(752.0, docked), docked);
+        assert_eq!(
+            DockLayout::Docked.pane_height(752.0, docked),
+            752.0 - docked
+        );
     }
 
     #[test]
@@ -129,8 +170,8 @@ mod tests {
         let mut dock = PaneDock::default();
         assert!(dock.apply(DockEvent::ToggleExpand, true));
         assert_eq!(dock.layout(true, true), DockLayout::Expanded);
-        assert_eq!(DockLayout::Expanded.dock_height(700.0), 700.0);
-        assert_eq!(DockLayout::Expanded.pane_height(700.0), 0.0);
+        assert_eq!(DockLayout::Expanded.dock_height(700.0, 200.0), 700.0);
+        assert_eq!(DockLayout::Expanded.pane_height(700.0, 200.0), 0.0);
         assert!(dock.apply(DockEvent::ToggleExpand, true));
         assert_eq!(dock.layout(true, true), DockLayout::Docked);
     }
@@ -182,8 +223,8 @@ mod tests {
 
     #[test]
     fn a_short_column_gives_the_dock_what_there_is() {
-        assert_eq!(DockLayout::Docked.dock_height(120.0), 120.0);
-        assert_eq!(DockLayout::Docked.pane_height(120.0), 0.0);
-        assert_eq!(DockLayout::Docked.dock_height(-5.0), 0.0);
+        assert_eq!(DockLayout::Docked.dock_height(120.0, 200.0), 120.0);
+        assert_eq!(DockLayout::Docked.pane_height(120.0, 200.0), 0.0);
+        assert_eq!(DockLayout::Docked.dock_height(-5.0, 200.0), 0.0);
     }
 }

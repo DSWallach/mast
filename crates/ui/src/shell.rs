@@ -4518,7 +4518,7 @@ impl Render for Shell {
                         t.set_top_inset(crate::overview::CHAT_PANEL_TRANSCRIPT_TOP_INSET, cx);
                     } else if docked {
                         // The dock has its own header and no titlebar above.
-                        t.set_top_inset(crate::transcript::OWN_SEND_TOP_INSET_PX, cx);
+                        t.set_top_inset(crate::pane_dock::DOCK_TRANSCRIPT_TOP_INSET, cx);
                         t.set_rail_enabled(false, cx);
                         if bottom_stack_ready && expected_has_composer {
                             t.set_bottom_clearance(stack_h, cx);
@@ -4601,7 +4601,8 @@ impl Render for Shell {
                 };
                 let card = crate::components::shell_parts::main_panel(&theme, main);
                 let status_bar = self.status_bar_model(cx).map(|bar| {
-                    crate::components::dock_parts::status_bar(&theme, &bar)
+                    let account = self.render_status_bar_account(&theme, cx);
+                    crate::components::dock_parts::status_bar(&theme, &bar).child(account)
                 });
                 let status_h = if status_bar.is_some() {
                     crate::components::dock_parts::STATUS_BAR_HEIGHT
@@ -4614,6 +4615,13 @@ impl Render for Shell {
                 let (card, right) = if docked {
                     let column =
                         (self.viewport_height - status_h - Theme::TITLEBAR_HEIGHT).max(0.0);
+                    // Header + the last few transcript lines + the composer
+                    // as it is measured this frame.
+                    let docked_h = crate::pane_dock::docked_height(
+                        crate::transcript::USER_LINE_HEIGHT
+                            * crate::ui_style::current(cx).tokens.type_scale,
+                        stack_h,
+                    );
                     let key: SharedString = crate::settings::display_combo(
                         self.settings.keymap.get(ShortcutId::ToggleTerminal),
                     )
@@ -4643,7 +4651,7 @@ impl Render for Shell {
                             div()
                                 .w_full()
                                 .flex_none()
-                                .h(px(Theme::TITLEBAR_HEIGHT + dock_layout.pane_height(column)))
+                                .h(px(Theme::TITLEBAR_HEIGHT + dock_layout.pane_height(column, docked_h)))
                                 .overflow_hidden()
                                 .flex()
                                 .flex_row()
@@ -4657,7 +4665,7 @@ impl Render for Shell {
                                 .debug_selector(|| "pane-dock".into())
                                 .w_full()
                                 .flex_none()
-                                .h(px(dock_layout.dock_height(column)))
+                                .h(px(dock_layout.dock_height(column, docked_h)))
                                 .flex()
                                 .flex_col()
                                 .overflow_hidden()
