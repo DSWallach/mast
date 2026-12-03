@@ -21,11 +21,9 @@ unsaved drafts stay in Mast. It never writes that file. Running `cargo run -p ma
 but does not retain selections between launches unless `MAST_GALLERY_STATE`
 points to a writable state file.
 
-Select a component in the left rail to compare its states in Default,
-Industrial and Horizon columns. Layout buttons (or Shift-1 through Shift-3)
+Select a component in the left rail to compare its states in the Default style. Layout buttons (or Shift-1 through Shift-3)
 select Minimal, Compact and Guided. L and D choose light and dark, and T cycles
-through built-in themes. The 1–3 keys select the style for the full-screen
-fixtures. Screens use production views and the offscreen preview fixtures: Chat and
+through built-in themes. Screens use production views and the offscreen preview fixtures: Chat and
 sidebar includes sessions, requests, transcript and composer; Item details,
 Overview and outline, Changes and walkthrough, Appearance, Developer → Design,
 and Browser each open their corresponding view. The Design screen can preview
