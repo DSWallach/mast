@@ -1960,6 +1960,7 @@ pub fn needs_you_directives_fixture(cx: &mut App) -> Entity<impl Render + use<>>
     seed_directives_store(&state, "s1", crate::work_outline::store::fixture_ids::LAUNCH, cx);
     let list = cx.new(|cx| RequiredActionsList::new(state, RequestScope::Global, true, cx));
     list.update(cx, |list, _| {
+        list.directive_cards_open = true;
         list.set_data(
             vec![SpaceSnapshot { space_id: "s1".into(), label: "Project".into(), snapshot: Arc::new(snapshot) }],
             Arc::new(Vec::new()),

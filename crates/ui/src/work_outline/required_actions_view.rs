@@ -436,6 +436,8 @@ pub(crate) struct RequiredActionsList {
     pub(crate) resolving: Option<String>,
     /// The directive cards drawn here, by project item id.
     directive_cards: HashMap<String, directive_card::CardState>,
+    /// Cards open on first draw (the previews); folded otherwise.
+    pub(crate) directive_cards_open: bool,
     decision: Option<String>,
     /// Explicit detail visibility choices for open requests.
     info_visibility: HashMap<String, bool>,
@@ -561,6 +563,7 @@ impl RequiredActionsList {
             handoff_chat_links_pending: HashSet::new(),
             resolving: None,
             directive_cards: HashMap::new(),
+            directive_cards_open: false,
             decision: None,
             info_visibility: HashMap::new(),
             single_open: false,

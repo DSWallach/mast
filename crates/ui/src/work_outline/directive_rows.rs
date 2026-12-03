@@ -290,22 +290,36 @@ pub(crate) fn card_title(views: &[DirectiveView], base: Option<&ApprovedBase>) -
 /// The facts strip: when David-cited changes confirm themselves (only while a
 /// provisional row exists) and that agent proposals are not in force. `fact_at`
 /// is the card's `Auto-confirms at` epoch, used before the ledger has loaded.
-pub(crate) fn facts_lines(views: &[DirectiveView], now_ms: i64, fact_at: Option<i64>) -> Vec<String> {
+/// The card's strip: when the rows citing David confirm themselves, and
+/// whether agent proposals wait on him.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct CardFacts {
+    pub confirm: Option<String>,
+    pub agent_proposals: bool,
+}
+
+impl CardFacts {
+    pub(crate) const AGENT_LINE: &'static str = "Agent proposals are not in force until you accept them.";
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.confirm.is_none() && !self.agent_proposals
+    }
+}
+
+pub(crate) fn facts_lines(views: &[DirectiveView], now_ms: i64, fact_at: Option<i64>) -> CardFacts {
     let parts = model::partition(views);
-    let mut lines = Vec::new();
     let at = model::earliest_confirm(views)
         .or_else(|| fact_at.filter(|_| views.is_empty()));
-    if let Some(at) = at {
-        lines.push(format!(
-            "David-cited changes auto-confirm in {} ({})",
-            model::countdown(at - now_ms),
-            model::date_label(at)
-        ));
+    CardFacts {
+        confirm: at.map(|at| {
+            format!(
+                "Your cited changes confirm themselves in {} ({}).",
+                model::countdown(at - now_ms),
+                model::date_label(at)
+            )
+        }),
+        agent_proposals: !parts.proposed.is_empty(),
     }
-    if !parts.proposed.is_empty() {
-        lines.push("Agent proposals are not in force until accepted".to_owned());
-    }
-    lines
 }
 
 // ── a row's meta line ───────────────────────────────────────────────────────
@@ -424,7 +438,10 @@ pub(crate) fn chips_row(chips: &DiffChips, suffix: &str, theme: &Theme) -> gpui:
         .child(one("new", chips.new, "new", Group::New.color(theme)))
         .child(one("dropped", chips.dropped, "dropped", Group::Dropped.color(theme)))
         .child(one("changed", chips.changed, "changed", Group::Changed.color(theme)))
-        .child(one("carried", chips.carried, "carried", theme.text_muted))
+        // Compact keeps the three counts that need a decision.
+        .when(!theme.ui_style.behavior.status_bar, |el| {
+            el.child(one("carried", chips.carried, "carried", theme.text_muted))
+        })
 }
 
 /// A row's wording (replaced wording struck through) and its meta chips, with
@@ -459,9 +476,11 @@ pub(crate) fn row_body(row: &DiffRow, meta: &RowMeta, base: &str, theme: &Theme)
     }
     let state_selector = format!("{base}-state-{}", meta.slug);
     let timer_selector = format!("{base}-timer");
+    // Compact drops the topic, the source and the copies from the meta line.
+    let full = !theme.ui_style.behavior.status_bar;
     let mut chips = div().flex().flex_wrap().items_center().gap(px(4.0));
     chips = chips.child(chip(meta.kind, theme.text_muted));
-    if !meta.topic.is_empty() {
+    if full && !meta.topic.is_empty() {
         chips = chips.child(chip(meta.topic.clone(), theme.text_faint).font_family(theme.font_mono.clone()));
     }
     chips = chips.child(
@@ -473,11 +492,13 @@ pub(crate) fn row_body(row: &DiffRow, meta: &RowMeta, base: &str, theme: &Theme)
             .child(div().size(px(7.0)).flex_none().rounded_full().bg(dot_color(meta.slug, theme)))
             .child(text(meta.state, 10.5, theme.text_muted)),
     );
-    chips = chips.child(chip(
-        meta.source.clone(),
-        if meta.verified { theme.accent } else { theme.text_muted },
-    ));
-    if meta.copies > 0 {
+    if full {
+        chips = chips.child(chip(
+            meta.source.clone(),
+            if meta.verified { theme.accent } else { theme.text_muted },
+        ));
+    }
+    if full && meta.copies > 0 {
         chips = chips.child(chip(
             plural(meta.copies, "copy to retire", "copies to retire"),
             theme.warning,
@@ -517,17 +538,25 @@ pub(crate) fn row_buttons<T: 'static>(
     cx: &mut Context<T>,
     on_action: impl Fn(&mut T, RowAction, Vec<String>, &mut Window, &mut Context<T>) + Clone + 'static,
 ) -> gpui::Div {
+    let behavior = &theme.ui_style.behavior;
+    let guided = behavior.labels == crate::ui_style::LabelMode::All;
     let mut buttons = div().flex().flex_none().items_center().gap(px(4.0));
-    for button in &actions.buttons {
+    // Compact edits from the Directives section; the card keeps the decisions.
+    let shown = actions
+        .buttons
+        .iter()
+        .filter(|button| !(behavior.status_bar && button.action == RowAction::Edit));
+    for (ix, button) in shown.enumerate() {
         let id: SharedString = format!("{base}-{}", button.action.selector_suffix()).into();
         let selector = id.to_string();
         let (action, targets) = (button.action, button.targets.clone());
         let on_action = on_action.clone();
+        let label = if action == RowAction::UndoReplacement && !guided { "Undo" } else { button.label };
         buttons = buttons.child(
             crate::components::button_disabled(
                 id,
-                button.label,
-                ButtonVariant::Secondary,
+                label,
+                if ix == 0 { ButtonVariant::Secondary } else { ButtonVariant::Ghost },
                 ButtonSize::Sm,
                 theme,
                 busy,
@@ -842,12 +871,12 @@ mod tests {
     #[test]
     fn the_facts_strip_follows_the_pending_rows() {
         let (views, _) = sample();
-        let lines = facts_lines(&views, NOW, None);
-        assert_eq!(lines.len(), 2);
-        assert!(lines[0].starts_with("David-cited changes auto-confirm in "));
-        assert_eq!(lines[1], "Agent proposals are not in force until accepted");
+        let facts = facts_lines(&views, NOW, None);
+        assert!(facts.confirm.as_deref().is_some_and(|line| line.starts_with("Your cited changes confirm themselves in ")));
+        assert!(facts.agent_proposals);
         let settled = vec![view("n", "D-3", "approved", 1)];
         assert!(facts_lines(&settled, NOW, Some(NOW)).is_empty(), "no provisional row, no strip");
-        assert_eq!(facts_lines(&[], NOW, Some(NOW + 60_000 * 90)).len(), 1, "before the ledger loads the card's epoch is used");
+        let early = facts_lines(&[], NOW, Some(NOW + 60_000 * 90));
+        assert!(early.confirm.is_some() && !early.agent_proposals, "before the ledger loads the card's epoch is used");
     }
 }
