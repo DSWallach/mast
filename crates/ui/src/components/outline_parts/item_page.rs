@@ -120,7 +120,7 @@ pub fn details_table_text(text: impl Into<SharedString>, muted: bool, theme: &Th
 }
 
 /// A small status dot for a table row or a glance line.
-pub fn status_dot(color: gpui::Hsla) -> Div {
+pub fn fact_dot(color: gpui::Hsla) -> Div {
     div().flex_none().size(px(7.0)).rounded_full().bg(color)
 }
 
@@ -169,7 +169,7 @@ pub fn item_fact_chip(
             11.0 + super::layout_type_adjustment(theme),
         ))
         .text_color(text)
-        .when_some(dot, |el, dot| el.child(status_dot(dot)))
+        .when_some(dot, |el, dot| el.child(fact_dot(dot)))
         .child(label.into())
 }
 

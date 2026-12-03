@@ -192,7 +192,7 @@ impl WorkItemDetails {
     /// as a tab in a layout with a side column: where the item stands, its
     /// latest chat activity and (Guided) its keys. `None` elsewhere.
     pub(super) fn render_glance_rail(&self, item: &WorkItemView, snapshot: &WorkOutlineSnapshot, theme: &Theme, cx: &mut Context<Self>) -> Option<Vec<AnyElement>> {
-        use crate::components::{glance_row, glance_value, key_hint, side_card, side_card_note, status_dot};
+        use crate::components::{glance_row, glance_value, key_hint, side_card, side_card_note, fact_dot};
         let behavior = theme.ui_style.behavior;
         if !(self.panel_surface && behavior.side_column) {
             return None;
@@ -204,7 +204,7 @@ impl WorkItemDetails {
         let reports_to = guided.then(|| item_page_model::reports_to(snapshot, &item.id, &self.chats)).flatten();
         let (_, status_label, status_color) = chips::status_style(item.effective_status, theme);
         let glance = side_card("work-item-glance", "At a glance", theme)
-            .child(glance_row("Status", theme).child(status_dot(status_color)).child(glance_value(status_label, false, theme)))
+            .child(glance_row("Status", theme).child(fact_dot(status_color)).child(glance_value(status_label, false, theme)))
             .child(glance_row("Manager", theme).child(glance_value(manager.map_or_else(|| "None".to_owned(), |m| m.title), false, theme)))
             .when_some(reports_to, |el, top| el.child(glance_row("Reports to", theme).child(glance_value(top.title, false, theme))))
             .child(glance_row("Branch", theme).child(glance_value(branch.unwrap_or_else(|| "—".into()), true, theme)))
@@ -220,7 +220,7 @@ impl WorkItemDetails {
                     crate::status_style::status_style(status, theme.appearance).color
                 });
                 glance_row(super::super::required_actions::age_label(row.activity, now), theme)
-                    .child(status_dot(color))
+                    .child(fact_dot(color))
                     .child(glance_value(row.title, false, theme))
             }));
         let keys = guided.then(|| {

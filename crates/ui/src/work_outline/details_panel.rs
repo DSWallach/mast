@@ -1396,7 +1396,9 @@ impl Render for WorkItemDetails {
             section_group("details-group-context", "Context", context, &theme),
             section_group("details-group-project", "Project", project, &theme),
         ]
-        .concat();
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
         let sections = match rail {
             Some(rail) => vec![crate::components::page_with_side_column(sections, rail, &theme).into_any_element()],
             None => sections,

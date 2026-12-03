@@ -213,14 +213,15 @@ pub fn outline_artifact_link(id: SharedString, label: String, theme: &Theme) -> 
         .child(div().min_w_0().truncate().child(SharedString::from(label)))
 }
 
-/// Heading for a Needs-you group.
+/// Heading for a Needs-you group: `label` keys its selectors, `displayed`
+/// is the text the user reads.
 pub fn outline_needs_heading(
     label: &'static str,
+    displayed: &'static str,
     count: usize,
     color: gpui::Hsla,
     theme: &Theme,
 ) -> Div {
-    let displayed = label.to_owned();
     div()
         .debug_selector(move || format!("required-actions-group-{label}"))
         .px(px(6.0))

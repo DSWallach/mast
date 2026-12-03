@@ -1497,6 +1497,8 @@ fn outline_fixture_with(data_dir: PathBuf, preview: DetailsPreview, cx: &mut App
             activity: 0,
             tool_failures: None,
         }]
+    } else if preview == DetailsPreview::Plain {
+        item_page_preview_chats()
     } else {
         Vec::new()
     };
@@ -1587,11 +1589,15 @@ fn outline_fixture_with(data_dir: PathBuf, preview: DetailsPreview, cx: &mut App
                 crate::work_outline::details_panel::swarm_preview_snapshot(outline_with_requests("s1"))
             } else if tracker {
                 crate::work_outline::details_panel::manager_preview_snapshot(outline_with_requests("s1"))
+            } else if preview == DetailsPreview::Plain {
+                item_page_preview_snapshot(outline_with_requests("s1"))
             } else {
                 outline_with_requests("s1")
             })),
             Arc::new(chats),
         );
+        // The plain item page shows as a main-window tab, with its glance rail.
+        details.panel_surface = preview == DetailsPreview::Plain;
         if matches!(preview, DetailsPreview::ModelsEditor | DetailsPreview::ModelsSpaceEditor) {
             details.set_preview_models_editor(cx);
         }
@@ -1939,14 +1945,117 @@ fn seed_directives_store_with(state: &Entity<crate::state::AppState>, space: &st
     store.update(cx, |store, cx| store.seed_fixture(views, diff, vec![pair], Some(base), set, DIRECTIVES_NOW, cx));
 }
 
+/// Chats for the item page and Needs you previews (R12, R13): API's own chat
+/// working on its branch, UI's chat waiting on the user, the Auth child's
+/// chat idle, and Launch's Manager.
+fn item_page_preview_chats() -> Vec<crate::work_outline::model::OutlineChat> {
+    use crate::work_outline::store::fixture_ids::{CHAT_API, CHAT_AUTH, CHAT_UI};
+    let now = crate::artifacts::model::now_ms();
+    let chat = |id: &str, title: &str, status, branch: Option<&str>, model: &str, ago: i64| crate::work_outline::model::OutlineChat {
+        id: id.into(),
+        space_id: Some("s1".into()),
+        parent_chat_id: None,
+        title: title.into(),
+        status,
+        archived: false,
+        stale: false,
+        branch: branch.map(Into::into),
+        harness: Some(model.into()),
+        pr_number: None,
+        visible: true,
+        activity: now - ago,
+        tool_failures: None,
+    };
+    vec![
+        chat(CHAT_API, "API worker", mast_proto::ChatIndicator::Working, Some("work/api-v2"), "claude-sonnet-5-5", 2 * 60_000),
+        chat(CHAT_UI, "UI worker", mast_proto::ChatIndicator::AwaitingInput, Some("work/ui-v2"), "gpt-6.1-terra", 9 * 60_000),
+        chat(CHAT_AUTH, "Auth endpoints", mast_proto::ChatIndicator::Idle, Some("work/auth"), "gemini-4-neon", 3 * 3_600_000),
+        chat("preview-manager", "Launch Manager", mast_proto::ChatIndicator::Idle, Some("work/launch-v2"), "claude-opus-5-5", 40 * 60_000),
+    ]
+}
+
+/// Launch as a project with a Manager, for the item page preview.
+fn item_page_preview_snapshot(mut snapshot: mast_proto::WorkOutlineSnapshot) -> mast_proto::WorkOutlineSnapshot {
+    use crate::work_outline::store::fixture_ids::LAUNCH;
+    use mast_proto::StandingRoleKind;
+    if let Some(project) = snapshot.items.iter_mut().find(|item| item.id == LAUNCH) {
+        project.is_project = true;
+    }
+    snapshot.standing_roles.push(mast_proto::StandingRole {
+        id: mast_proto::standing_role_id(StandingRoleKind::Manager, LAUNCH),
+        role: StandingRoleKind::Manager,
+        scope_item_id: LAUNCH.into(),
+        current_chat_id: Some("preview-manager".into()),
+        chain: vec!["preview-manager".into()],
+        fallback_chain: Vec::new(),
+        state: mast_proto::StandingRoleState::Idle,
+        worker_model: None,
+        read_only: None,
+    });
+    snapshot
+}
+
+/// The global Needs you list with one request of each answerable kind from
+/// chats with models and branches, wide enough for the origin column.
+pub fn needs_you_fixture(cx: &mut App) -> Entity<impl Render + use<>> {
+    use crate::work_outline::required_actions::{RequestScope, SpaceSnapshot};
+    use crate::work_outline::required_actions_view::RequiredActionsList;
+    use crate::work_outline::store::fixture_ids::{API, API_AUTH, CHAT_API, CHAT_AUTH, CHAT_UI, UI};
+    use mast_proto::work_outline_user_actions::{RequestOption, UserActionKind, UserActionPriority};
+    let mut snapshot = crate::work_outline::store::fixture_snapshot("s1");
+    let now = crate::artifacts::model::now_ms();
+    let request = |id: &str, item: &str, chat: &str, kind, priority, text: &str, options: Vec<RequestOption>, ago: i64| mast_proto::UserActionRequestView {
+        id: id.into(),
+        space_id: "s1".into(),
+        work_item_id: item.into(),
+        chat_id: chat.into(),
+        text: text.into(),
+        state: mast_proto::UserActionRequestState::Open,
+        options,
+        kind: Some(kind),
+        priority,
+        origin_kind: Default::default(),
+        message_id: None,
+        tool_call_id: None,
+        info: None,
+        links: Vec::new(),
+        facts: Vec::new(),
+        dedupe_key: None,
+        created_by: None,
+        created_at: now - ago,
+        resolution: None,
+        deduped: false,
+        origin_chat_available: true,
+    };
+    let option = |id: &str, label: &str, recommended| RequestOption { id: id.into(), label: label.into(), detail: None, recommended };
+    snapshot.user_action_requests = vec![
+        request("ny-choose", UI, CHAT_UI, UserActionKind::Choose, Some(UserActionPriority::Blocking), "Which empty state should the Items table show?",
+            vec![option("short", "One line", true), option("guide", "A line and a Start Chat button", false)], 9 * 60_000),
+        request("ny-ask", API, CHAT_API, UserActionKind::Ask, Some(UserActionPriority::Blocking), "Should the v2 endpoints keep the v1 error codes?", Vec::new(), 4 * 60_000),
+        request("ny-handoff", API_AUTH, CHAT_AUTH, UserActionKind::Handoff, None, "Auth endpoints are ready to merge", Vec::new(), 3 * 3_600_000),
+        request("ny-notice", API, CHAT_API, UserActionKind::Notice, None, "Release tests passed on slot b", Vec::new(), 30 * 60_000),
+    ];
+    let state = directives_state(snapshot.clone(), None, cx);
+    let list = cx.new(|cx| RequiredActionsList::new(state, RequestScope::Global, true, cx));
+    list.update(cx, |list, _| {
+        list.set_data(
+            vec![SpaceSnapshot { space_id: "s1".into(), label: "Project".into(), snapshot: Arc::new(snapshot) }],
+            Arc::new(item_page_preview_chats()),
+        );
+        list.set_panel_width(1100.0);
+    });
+    cx.new(|_| NeedsYouFixture { list, width: 1100.0 })
+}
+
 struct NeedsYouFixture {
     list: Entity<crate::work_outline::required_actions_view::RequiredActionsList>,
+    width: f32,
 }
 
 impl gpui::Render for NeedsYouFixture {
     fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
         use gpui::{div, prelude::*, px};
-        div().size_full().p(px(20.)).flex().child(div().w(px(740.)).child(self.list.clone()))
+        div().size_full().p(px(20.)).flex().child(div().w(px(self.width)).child(self.list.clone()))
     }
 }
 
@@ -1965,7 +2074,7 @@ pub fn needs_you_directives_fixture(cx: &mut App) -> Entity<impl Render + use<>>
             Arc::new(Vec::new()),
         )
     });
-    cx.new(|_| NeedsYouFixture { list })
+    cx.new(|_| NeedsYouFixture { list, width: 740.0 })
 }
 
 struct DiffFixture {

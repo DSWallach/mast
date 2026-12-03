@@ -442,6 +442,10 @@ pub(crate) struct RequiredActionsList {
     /// The list being drawn has exactly one open row.
     single_open: bool,
     selected_request: Option<String>,
+    /// The kind filter over the global list (R13).
+    needs_filter: required_actions::NeedsFilter,
+    /// The width the list is shown at; the origin column needs room.
+    panel_width: f32,
     scroll: gpui::ScrollHandle,
     pub(crate) history_open: bool,
     /// One operation id per request, reused across retries of the same note.
@@ -565,6 +569,8 @@ impl RequiredActionsList {
             info_visibility: HashMap::new(),
             single_open: false,
             selected_request: None,
+            needs_filter: required_actions::NeedsFilter::All,
+            panel_width: 0.0,
             scroll: gpui::ScrollHandle::new(),
             history_open: false,
             ops: HashMap::new(),
@@ -582,6 +588,11 @@ impl RequiredActionsList {
     }
 
     /// Fed by the host every frame it renders the list.
+    /// The width the surface shows the list at (the origin column needs 760 px).
+    pub(crate) fn set_panel_width(&mut self, width: f32) {
+        self.panel_width = width;
+    }
+
     pub(crate) fn set_data(&mut self, spaces: Vec<SpaceSnapshot>, chats: Arc<Vec<OutlineChat>>) {
         self.spaces = spaces;
         self.chats = chats;
@@ -2211,6 +2222,9 @@ impl RequiredActionsList {
                             cx.stop_propagation();
                         }
             }))
+            .when(open && theme.ui_style.behavior.labels == crate::ui_style::LabelMode::All, |el| {
+                el.child(crate::components::needs_kind_label(format!("{} · {}", required_actions::kind_word(row.kind), row.group.label()), theme).pl(px(18.0)))
+            })
             .child(
                 div()
                     .flex()
@@ -2457,6 +2471,74 @@ impl RequiredActionsList {
     }
 
     /// The list body: open rows and proposals, then the collapsed history.
+    /// The kind filter chips with their counts (R13). Compact offers the
+    /// kinds that block a worker; native inputs count as Asks.
+    fn render_filter_strip(&self, open: &[RequiredActionRow], native: usize, theme: &Theme, cx: &mut Context<Self>) -> gpui::Div {
+        use required_actions::NeedsFilter;
+        let kinds: Vec<_> = open.iter().map(|row| row.kind).collect();
+        let filters: &[NeedsFilter] = if theme.ui_style.behavior.side_column { &NeedsFilter::ALL } else { &NeedsFilter::COMPACT };
+        let chips = filters.iter().map(|filter| {
+            let filter = *filter;
+            let native = if matches!(filter, NeedsFilter::All | NeedsFilter::Asks) { native } else { 0 };
+            let selector = format!("needs-you-filter-{}", filter.label().replace(' ', "-").to_lowercase());
+            crate::components::needs_filter_chip(selector, filter.label(), filter.count(&kinds) + native, self.needs_filter == filter, theme)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.needs_filter = filter;
+                    cx.notify();
+                }))
+        });
+        crate::components::needs_filter_strip(theme)
+            .children(chips)
+            .when(theme.ui_style.behavior.labels == crate::ui_style::LabelMode::All, |el| {
+                el.child(crate::components::key_hint("1–9", "pick an option", theme))
+            })
+    }
+
+    /// The origin column beside the global list (R13): the chat that asked
+    /// the selected (or first) request, its item, model and branch, with
+    /// Open chat and Open item. Only in a layout with a side column and when
+    /// the surface is wide enough.
+    fn render_origin_column(&self, open: &[RequiredActionRow], theme: &Theme, cx: &mut Context<Self>) -> Option<Vec<AnyElement>> {
+        use crate::components::{glance_row, glance_value, side_card, side_card_note};
+        if !(self.global && theme.ui_style.behavior.side_column && self.panel_width >= 760.0) {
+            return None;
+        }
+        let shown: Vec<&RequiredActionRow> = open.iter().filter(|row| self.needs_filter.admits(row.kind) && !row.system).collect();
+        let row = self
+            .selected_request
+            .as_ref()
+            .and_then(|id| shown.iter().find(|row| &row.request_id == id))
+            .or_else(|| shown.first())?;
+        let chat = self.chats.iter().find(|chat| chat.id == row.chat_id);
+        let guided = theme.ui_style.behavior.labels == crate::ui_style::LabelMode::All;
+        let age = required_actions::age_label(row.created_at, chrono::Utc::now());
+        let chat_id = row.chat_id.clone();
+        let (space_id, item_id) = (row.space_id.clone(), row.work_item_id.clone());
+        let mut card = side_card("needs-you-origin", format!("Origin: {}", row.chat_label), theme)
+            .child(glance_row("Waiting", theme).child(glance_value(age, false, theme)))
+            .child(glance_row("Item", theme).child(glance_value(row.path.clone(), false, theme)))
+            .child(glance_row("Model", theme).child(glance_value(chat.and_then(|chat| chat.harness.clone()).unwrap_or_else(|| "—".into()), false, theme)))
+            .child(glance_row("Branch", theme).child(glance_value(chat.and_then(|chat| chat.branch.clone()).unwrap_or_else(|| "—".into()), true, theme)));
+        if guided {
+            card = card.child(side_card_note("The chat's latest messages are not in the outline yet; open the chat to read them.", theme));
+        }
+        card = card.child(
+            div()
+                .flex()
+                .gap(px(6.0))
+                .pt(px(6.0))
+                .when(row.chat_available, |el| {
+                    el.child(Self::button("needs-you-origin-open-chat", "Open chat", true, theme)
+                        .debug_selector(|| "needs-you-origin-open-chat".into())
+                        .on_click(cx.listener(move |_, _, _, cx| cx.emit(RequiredActionsEvent::OpenChat(chat_id.clone())))))
+                })
+                .child(Self::button("needs-you-origin-open-item", "Open item", true, theme)
+                    .debug_selector(|| "needs-you-origin-open-item".into())
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(RequiredActionsEvent::OpenItem { space_id: space_id.clone(), item_id: item_id.clone() })))),
+        );
+        Some(vec![card.into_any_element()])
+    }
+
     fn render_body(
         &mut self,
         rows: RequiredActionRows,
@@ -2483,6 +2565,12 @@ impl RequiredActionsList {
                     .child("Nothing needs you right now"),
             );
         }
+        let filter = self.needs_filter;
+        if self.global && (rows.open.len() + pending.len()) > 0 {
+            body = body.child(self.render_filter_strip(&rows.open, pending.len(), theme, cx));
+        }
+        let pending: Vec<NativeInputRow> = if matches!(filter, required_actions::NeedsFilter::All | required_actions::NeedsFilter::Asks) { pending } else { Vec::new() };
+        let proposal_count = if filter == required_actions::NeedsFilter::All { proposal_count } else { 0 };
         if self.global && !pending.is_empty() {
             body = body.child(group_heading(ActionGroup::Native, pending.len(), theme));
         }
@@ -2596,6 +2684,7 @@ impl RequiredActionsList {
             self.info_visibility.remove(&row.request_id);
         }
         let mut open_rows = rows.open;
+        open_rows.retain(|row| filter.admits(row.kind));
         if let Some(id) = &self.selected_request
             && let Some(index) = open_rows.iter().position(|row| &row.request_id == id) {
                 let selected = open_rows.remove(index);
@@ -2776,20 +2865,21 @@ enum ActionGroup {
 /// "Blocking · 2" over a run of rows.
 fn group_heading(group: ActionGroup, count: usize, theme: &Theme) -> gpui::Div {
     let attention = chips::attention_color(theme);
-    let (label, color) = match group {
-        ActionGroup::Native => ("Awaiting input", attention),
-        ActionGroup::Selected => ("Selected request", attention),
+    let (label, displayed, color) = match group {
+        ActionGroup::Native => ("Awaiting input", "Awaiting input", attention),
+        ActionGroup::Selected => ("Selected request", "Selected request", attention),
         ActionGroup::Request(group) => (
             group.label(),
+            group.heading(),
             match group {
                 NeedsGroup::Blocking => attention,
                 NeedsGroup::ReadyToMerge => theme.success,
                 NeedsGroup::Fyi => theme.text_muted,
             },
         ),
-        ActionGroup::Proposals => ("Proposed instructions", attention),
+        ActionGroup::Proposals => ("Proposed instructions", "Proposed instructions", attention),
     };
-    crate::components::outline_needs_heading(label, count, color, theme)
+    crate::components::outline_needs_heading(label, displayed, count, color, theme)
 }
 
 impl Render for RequiredActionsList {
@@ -2825,11 +2915,14 @@ impl Render for RequiredActionsList {
                 crate::components::outline_required_header(count, chips::attention_color(&theme), &theme)
                     .child(close),
             )
-            .child(
-                crate::components::outline_required_body(&theme)
-                    .track_scroll(&self.scroll)
-                    .child(self.render_body(rows, pending, &theme, window, cx)),
-            )
+            .child({
+                let origin = self.render_origin_column(&rows.open, &theme, cx);
+                let body = self.render_body(rows, pending, &theme, window, cx).into_any_element();
+                crate::components::outline_required_body(&theme).track_scroll(&self.scroll).child(match origin {
+                    Some(origin) => crate::components::page_with_side_column(vec![body], origin, &theme).into_any_element(),
+                    None => body,
+                })
+            })
     }
 }
 

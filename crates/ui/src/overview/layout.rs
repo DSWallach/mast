@@ -279,8 +279,11 @@ impl Overview {
         } else if let Some(list) = self.required_actions_panel.clone() {
             let spaces = self.required_action_spaces(cx);
             let chats = self.outline_chats.clone();
-            list.update(cx, |list, _| list.set_data(spaces, chats));
             let width = self.shown_details_width();
+            list.update(cx, |list, _| {
+                list.set_data(spaces, chats);
+                list.set_panel_width(width);
+            });
             let panel = self.details_slot(list.into_any_element(), width, &theme, cx);
             (Some(panel), width)
         } else {
