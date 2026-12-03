@@ -616,17 +616,12 @@ pub(crate) fn input_cursor(theme: &Theme) -> gpui::Div {
 }
 
 pub(crate) fn search_frame(theme: &Theme) -> gpui::Div {
-    let frame = div()
+    div()
         .px(px(6.0))
         .py(px(3.0))
         .rounded(px(theme.ui_style.radius_roles().control.unwrap_or(4.0)))
         .border_1()
-        .border_color(theme.border);
-    if super::is_horizon(theme) || super::is_industrial(theme) {
-        super::toolbar_control(frame, theme, false)
-    } else {
-        frame
-    }
+        .border_color(theme.border)
 }
 
 pub(crate) fn header_icon(
@@ -714,7 +709,7 @@ pub(crate) fn section_header(
     focused: bool,
     theme: &Theme,
 ) -> gpui::Stateful<gpui::Div> {
-    let header = div()
+    div()
         .id(SharedString::from(selector.clone()))
         .debug_selector(move || selector.clone())
         .mt(px(6.0 * super::layout_spacing(theme)))
@@ -744,12 +739,7 @@ pub(crate) fn section_header(
             .size(px(10.0))
             .text_color(theme.text_muted),
         )
-        .child(SharedString::from(label));
-    if super::is_horizon(theme) {
-        super::toolbar_control(header, theme, false)
-    } else {
-        header
-    }
+        .child(SharedString::from(label))
 }
 
 /// Action in Linear connection settings.

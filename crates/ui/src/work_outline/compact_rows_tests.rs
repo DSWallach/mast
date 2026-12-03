@@ -420,31 +420,6 @@ fn sidebar_quiet_tree_space_group_and_warning_rows_keep_two_lines(cx: &mut gpui:
 }
 
 #[gpui::test]
-fn industrial_outline_renders_in_both_appearances(cx: &mut gpui::TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
-    let (_overview, _outline, _calls, _events, vcx) = compact_overview(
-        cx,
-        dir.path(),
-        crate::work_outline::store::fixture_snapshot("s1"),
-    );
-    vcx.update(|window, cx| {
-        crate::appearance::init(
-            crate::appearance::AppearanceMode::Light,
-            Default::default(),
-            Default::default(),
-            Default::default(),
-            cx,
-        );
-        crate::ui_style::set_style(crate::ui_style::UiStyleId::Industrial, window, cx);
-        crate::appearance::set_mode(crate::appearance::AppearanceMode::Light, cx);
-        window.draw(cx).clear();
-        crate::appearance::set_mode(crate::appearance::AppearanceMode::Dark, cx);
-        window.draw(cx).clear();
-    });
-    assert!(shown(vcx, &item_key(UI)));
-}
-
-#[gpui::test]
 fn a_single_chat_item_renders_one_row_with_the_chat_state(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (_overview, _outline, _calls, _events, vcx) = compact_overview(
@@ -859,30 +834,3 @@ fn status_glyph_click_opens_details_and_the_row_still_opens_the_chat(
     assert!(calls.lock().unwrap().is_empty());
 }
 
-#[gpui::test]
-fn horizon_outline_nesting_tracks_depth_selection_and_collapse(cx: &mut gpui::TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
-    let (_overview, outline, _calls, _events, vcx) = compact_overview(
-        cx, dir.path(), crate::work_outline::store::fixture_snapshot("s1"),
-    );
-    use crate::ui_style::UiStyleId::{Horizon};
-    vcx.update(|window, cx| crate::ui_style::set_style(Horizon, window, cx));
-    draw(vcx);
-    let launch = item_key(LAUNCH);
-    let api = item_key(API);
-    let auth = item_key(API_AUTH);
-    let root = row_bounds(vcx, format!("outline-row-{launch}")).unwrap();
-    let child = row_bounds(vcx, format!("outline-row-{api}")).unwrap();
-    let grandchild = row_bounds(vcx, format!("outline-row-{auth}")).unwrap();
-    assert_eq!(child.left() - root.left(), px(20.));
-    assert_eq!(grandchild.left() - child.left(), px(20.));
-    assert!(row_bounds(vcx, format!("horizon-outline-nesting-{auth}-1")).is_some());
-    assert!(row_bounds(vcx, format!("horizon-outline-nesting-{auth}-2")).is_some());
-    select_key(&outline, vcx, &api);
-    assert_eq!(selected_key(&outline, vcx).as_deref(), Some(api.as_str()));
-    assert_eq!(row_bounds(vcx, format!("outline-row-{api}")).unwrap().left(), child.left());
-    press_keys(vcx, "left");
-    draw(vcx);
-    assert!(!shown(vcx, &auth), "collapsed branch hides descendants");
-    assert!(shown(vcx, &api));
-}

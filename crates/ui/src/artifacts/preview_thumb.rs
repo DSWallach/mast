@@ -164,7 +164,7 @@ pub(crate) fn thumbnail<V: 'static>(
     let mut fragment_theme = FragmentTheme::from_theme(theme);
     // The host document paints the viewport background into the snapshot.
     // Match the card so the preview has no contrasting letterbox.
-    let card_variable = if crate::components::is_horizon(theme) { "--accent" } else { "--secondary" };
+    let card_variable = "--secondary";
     let card_background = fragment_theme.vars.iter().find(|(name, _)| *name == card_variable).map(|(_, value)| value.clone());
     if let Some(background) = card_background {
         if let Some((_, value)) = fragment_theme.vars.iter_mut().find(|(name, _)| *name == "--background") {

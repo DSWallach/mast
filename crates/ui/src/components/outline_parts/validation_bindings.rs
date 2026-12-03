@@ -310,8 +310,7 @@ pub fn outline_artifact_menu_entry(id: &str, label: &'static str, theme: &Theme)
         ))
         .text_color(theme.text)
         .hover(|el| el.bg(theme.element_hover));
-    crate::surface_chrome::segmented_key(button, theme, false)
-        .when(super::is_horizon(theme), |el| el.rounded_full())
+    button
         .child(label)
 }
 
@@ -402,33 +401,8 @@ pub fn outline_details_attention(
         .text_size(crate::typography::ui_rems(
             11.0 + super::layout_type_adjustment(theme),
         ))
-        .text_color(if super::is_horizon(theme) {
-            theme.accent
-        } else {
-            color
-        })
-        .when(super::is_horizon(theme), |el| {
-            el.child(SharedString::from(suffix.clone()))
-        })
-        .when(
-            !super::is_horizon(theme)
-                && theme.ui_style.status_indicator == crate::ui_style::StatusIndicator::Dot,
-            |el| {
-                el.flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(crate::status_style::indicator_for_theme(
-                        crate::status_style::Status::Waiting,
-                        theme,
-                    ))
-                    .child(SharedString::from(suffix.clone()))
-            },
-        )
-        .when(
-            !super::is_horizon(theme)
-                && theme.ui_style.status_indicator != crate::ui_style::StatusIndicator::Dot,
-            |el| el.child(SharedString::from(format!("{glyph} {suffix}"))),
-        )
+        .text_color(color)
+        .child(SharedString::from(format!("{glyph} {suffix}")))
 }
 
 /// Editable item description.

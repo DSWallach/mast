@@ -372,7 +372,7 @@ impl Render for ComponentMatrix {
                         .into_any_element(),
                     10 => c::section_header(&theme, "Section", Some("Helpful guidance"))
                         .into_any_element(),
-                    11 => c::section_card_with_label(&theme, "PANEL")
+                    11 => c::section_card(&theme)
                         .mt(px(0.))
                         .child("Card")
                         .into_any_element(),
@@ -385,7 +385,7 @@ impl Render for ComponentMatrix {
                     15 => {
                         c::status_indicator(&theme, c::Status::Success, "Ready").into_any_element()
                     }
-                    16 => c::display(&theme).child("MODEL").into_any_element(),
+                    16 => div().child("MODEL").into_any_element(),
                     17 => c::user_message_bubble(
                         &theme,
                         theme.identity_color(""),
@@ -434,7 +434,7 @@ pub fn render_component_matrix(
         UiStyleId::Default,
         UiLayout::Minimal,
         appearance,
-        move |window, cx| {
+        move |_window, cx| {
             initialize(
                 &data_dir,
                 UiStyleId::Default,

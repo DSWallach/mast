@@ -1,9 +1,8 @@
 import SwiftUI
 
 struct ContentView: View {
-    @AppStorage("mastStyleChoice") private var styleChoice = "match"
     @AppStorage("mastAppearanceChoice") private var appearanceChoice = "system"
-    private var style: MastStyle { MastStyle(id: MastStyleID(rawValue: styleChoice == "match" ? model.macAppearance.style : styleChoice) ?? .default, lightTheme: styleChoice == "match" ? model.macAppearance.lightTheme : nil, darkTheme: styleChoice == "match" ? model.macAppearance.darkTheme : nil) }
+    private let style = MastStyle()
     private var chosenScheme: ColorScheme? { appearanceChoice == "light" ? .light : appearanceChoice == "dark" ? .dark : nil }
     private var effectiveScheme: ColorScheme { chosenScheme ?? scheme }
     @State private var link: CompanionLink?
@@ -101,7 +100,7 @@ struct ArtifactScreen: View {
         if let metadata, let data {
             if model.demo || model.canView(spaceId: metadata.spaceId) {
                 switch artifactDisplayKind(metadata.kind) {
-                case "markdown": HorizonScroll { MarkdownReply(text: String(decoding: data, as: UTF8.self), linkColor: style.action(scheme)).padding(22) }
+                case "markdown": MastScroll { MarkdownReply(text: String(decoding: data, as: UTF8.self), linkColor: style.action(scheme)).padding(22) }
                 case "image": if let image = UIImage(data: data) { if snapshot { Image(uiImage: image).resizable().scaledToFit() } else { ScrollView([.horizontal, .vertical]) { Image(uiImage: image).resizable().scaledToFit().scaleEffect(zoom).gesture(MagnificationGesture().onChanged { zoom = max(1, min($0, 5)) }) } } } else { Text("Image unavailable") }
                 case "html": if snapshot { Text("HTML preview").frame(maxWidth: .infinity, maxHeight: .infinity) } else { SandboxedHTML(html: String(decoding: data, as: UTF8.self)) }
                 default: VStack(spacing: 12) { Text("Open on Mac"); Text(metadata.title).foregroundStyle(style.muted(scheme)) }

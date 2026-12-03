@@ -6,8 +6,8 @@ struct InboxScreen: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.snapshotRendering) private var snapshot
     var body: some View {
-        HorizonScroll { VStack(alignment: .leading, spacing: 18) {
-            HorizonHeader(title: "Needs you", count: model.demo || model.hasLoaded ? model.visibleRequests.count : nil).overlay(alignment: .topTrailing) { if model.isLoading && model.hasLoaded { Text("Updating…").font(.system(size: 11)).foregroundStyle(style.muted(scheme)) } }
+        MastScroll { VStack(alignment: .leading, spacing: 18) {
+            MastHeader(title: "Needs you", count: model.demo || model.hasLoaded ? model.visibleRequests.count : nil).overlay(alignment: .topTrailing) { if model.isLoading && model.hasLoaded { Text("Updating…").font(.system(size: 11)).foregroundStyle(style.muted(scheme)) } }
             if model.demo { Text("DEMO MODE").font(.system(size: 10, weight: .semibold)).tracking(1.3).foregroundStyle(style.muted(scheme)) }
             if !model.demo && (model.loadState == .idle || model.loadState == .loading) { LoadingPlaceholder() }
             else if !model.demo && model.loadState == .offline { OfflineScreen(model: model) }
@@ -33,5 +33,5 @@ struct RequestCard: View {
             HStack { Text([request.space, request.item].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "  ›  ")); Spacer(); TimelineView(.periodic(from: .now, by: 60)) { _ in Text(style.relative(request.createdAt)) } }
             VStack(alignment: .leading) { Text([request.space, request.item].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "  ›  ")); TimelineView(.periodic(from: .now, by: 60)) { _ in Text(style.relative(request.createdAt)) } }
         }.font(.system(size: contextSize)).foregroundStyle(style.muted(scheme))
-    }.padding(16).frame(maxWidth: .infinity, alignment: .leading).background(style.slate.opacity(scheme == .dark ? 0.13 : 0.10), in: RoundedRectangle(cornerRadius: style.panelRadius)).overlay { if style.id == .industrial { Rectangle().stroke(style.rule(scheme), lineWidth: 1) } } }
+    }.padding(16).frame(maxWidth: .infinity, alignment: .leading).background(style.slate.opacity(scheme == .dark ? 0.13 : 0.10), in: RoundedRectangle(cornerRadius: style.panelRadius)) }
 }

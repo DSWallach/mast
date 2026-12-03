@@ -1066,7 +1066,7 @@ pub fn render_block(
                                 div()
                                     .ml(px(1.0))
                                     .size(crate::typography::ui_rems(
-                                        crate::components::conversation_markdown_bullet_size(theme),
+                                        crate::components::conversation_markdown_bullet_size(),
                                     ))
                                     .rounded_full()
                                     .bg(crate::components::conversation_markdown_bullet_color(theme)),

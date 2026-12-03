@@ -283,7 +283,7 @@ Reference:
 
 ## Credits
 
-Mast began as a fork of [Zeron](https://github.com/zeronsh/zeron), created by Wing and contributors. Zeron provided the engine, Loro-based sync and documents, agent adapters, and chat UI. Mast builds on that foundation with the Work Outline, Overview, Needs you, PR review, Linear integration, Horizon styles, and a new iOS companion (replacing Zeron's iOS app).
+Mast began as a fork of [Zeron](https://github.com/zeronsh/zeron), created by Wing and contributors. Zeron provided the engine, Loro-based sync and documents, agent adapters, and chat UI. Mast builds on that foundation with the Work Outline, Overview, Needs you, PR review, Linear integration, and a new iOS companion (replacing Zeron's iOS app).
 
 [Tod](https://github.com/mentics/tod) inspired parts of the outline keyboard navigation and Linear integration. Those ideas were reimplemented; no Tod code was copied.
 

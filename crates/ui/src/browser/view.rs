@@ -289,9 +289,7 @@ impl BrowserSurface {
                                     this.focus_address(window, cx);
                                 }
                             }))
-                            .child(crate::components::browser_parts::browser_action_label(
-                                if has_error { "Try again" } else { "Enter an address" }, theme,
-                            ))
+                            .child(if has_error { "Try again" } else { "Enter an address" })
                             .when(!has_error, |el| {
                                 el.child(
                                     div()

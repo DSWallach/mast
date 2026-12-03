@@ -879,8 +879,8 @@ pub fn question_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<crate::shell:
              walkthrough screens afterwards, since they reuse the sidebar captions. If the \
              caption row still looks cramped at the narrowest width, add one pixel of top \
              padding rather than a new token, and leave a note in the design doc so the next \
-             change to the spacing scale accounts for it.\n\nOne more thing: the industrial \
-             style draws a border around each caption, so check that the extra pixel doesn't \
+             change to the spacing scale accounts for it.\n\nOne more thing: the guided \
+             layout draws a border around each caption, so check that the extra pixel doesn't \
              double up with it, and run the preview in both themes before you hand it back.",
             cx,
         )

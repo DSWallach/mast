@@ -44,7 +44,7 @@ struct RequestDetail: View {
     }
     private var canAnswer: Bool { model.replyEnabled && model.canPerform(spaceId: request.spaceId, level: "answer") && !sending && pending == nil && !request.text.hasPrefix("Review proposed approval rule: ") && ["ask", "approve", "choose"].contains(request.kind.lowercased()) }
     private func heading(_ text: String) -> some View { Text(text.uppercased()).font(.system(size: 10, weight: .bold)).tracking(1.3).foregroundStyle(style.muted(scheme)) }
-    var body: some View { Group { if !model.canView(spaceId: request.spaceId) { Text("Space is unavailable or no longer shared.").foregroundStyle(style.muted(scheme)).padding(22).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).background(style.surface(scheme)) } else { HorizonScroll { VStack(alignment: .leading, spacing: 24) {
+    var body: some View { Group { if !model.canView(spaceId: request.spaceId) { Text("Space is unavailable or no longer shared.").foregroundStyle(style.muted(scheme)).padding(22).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).background(style.surface(scheme)) } else { MastScroll { VStack(alignment: .leading, spacing: 24) {
         Text(request.kind.uppercased()).font(.system(size: 10, weight: .bold)).tracking(1.3).foregroundStyle(style.muted(scheme))
         Text(markdownInline(request.text, linkColor: style.action(scheme))).font(.system(size: 30, weight: .bold)).fixedSize(horizontal: false, vertical: true)
         Text([request.space, request.item].compactMap { $0 }.joined(separator: "  ›  ")).font(.system(size: 14)).foregroundStyle(style.muted(scheme))

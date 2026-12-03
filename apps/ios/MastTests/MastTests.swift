@@ -133,11 +133,6 @@ final class MastTests: XCTestCase {
         XCTAssertNil(parsePairingQR("mast-companion://pair?url=http%3A%2F%2Fevil.example&code=x"))
         XCTAssertNil(parsePairingQR("mast-companion://pair?url=https%3A%2F%2Fexample.ts.net&code=x&code=y"))
     }
-    func testBundledDesktopFonts() {
-        XCTAssertNotNil(UIFont(name: "EBGaramond-Regular", size: 17.5))
-        XCTAssertNotNil(UIFont(name: "Geist-Regular", size: 13))
-        XCTAssertNotNil(UIFont(name: "Geist-SemiBold", size: 13))
-    }
     func testDemoFixturesAndDecoding() throws {
         XCTAssertFalse(Demo.requests.isEmpty)
         XCTAssertFalse(Demo.chats.isEmpty)
@@ -372,11 +367,11 @@ import SwiftUI
 
 private struct MarkdownPreview: View {
     @Environment(\.colorScheme) private var scheme
-    var body: some View { MarkdownReply(text: "# Release notes\n\nA **bold** and *italic* reply with `code` and a [link](https://example.com).\n\n- First item\n- Second item\n1. Numbered item\n\n```swift\nlet value = 1\n``` ", linkColor: MastStyle(id: .horizon).provider(Demo.chats[0], scheme)).padding(22).foregroundStyle(MastStyle(id: .horizon).provider(Demo.chats[0], scheme)) }
+    var body: some View { MarkdownReply(text: "# Release notes\n\nA **bold** and *italic* reply with `code` and a [link](https://example.com).\n\n- First item\n- Second item\n1. Numbered item\n\n```swift\nlet value = 1\n``` ", linkColor: MastStyle().provider(Demo.chats[0], scheme)).padding(22).foregroundStyle(MastStyle().provider(Demo.chats[0], scheme)) }
 }
 
 @MainActor
-final class HorizonSnapshotTests: XCTestCase {
+final class StyleSnapshotTests: XCTestCase {
     func testRenderStyleMatrix() throws {
         let model = Companion(credential: MemoryCredential())
         let fixtureImage = UIGraphicsImageRenderer(size: CGSize(width: 120, height: 80)).pngData { context in UIColor.systemGreen.setFill(); context.fill(CGRect(x: 0, y: 0, width: 120, height: 80)) }
@@ -388,12 +383,12 @@ final class HorizonSnapshotTests: XCTestCase {
             ("request-markdown", AnyView(RequestDetail(request: ActionRequest(id: "r", space: "Mast", kind: "ask", text: "Review [plan](mast-artifact:fixture)", detail: "See the **design**: [open](mast-artifact:fixture)", options: [], facts: ["Status: **ready**"], links: [], origin: "Chat"), model: model))),("chat", AnyView(ChatDetail(chat: Demo.chats[0], model: model, initialMessages: Demo.messages))), ("inbox", AnyView(InboxScreen(model: model))), ("chats", AnyView(ChatsScreen(model: model)))]
         let directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("build/style-snapshots")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        for id in MastStyleID.allCases { for scheme in [ColorScheme.light, .dark] { for (name, screen) in screens {
-            let style = MastStyle(id: id)
+        for scheme in [ColorScheme.light, .dark] { for (name, screen) in screens {
+            let style = MastStyle()
             let renderer = ImageRenderer(content: screen.environment(\.mastStyle, style).environment(\.colorScheme, scheme).environment(\.snapshotRendering, true).frame(width: 393, height: 852, alignment: .topLeading).background(style.surface(scheme)))
             renderer.scale = 1
-            try XCTUnwrap(try XCTUnwrap(renderer.uiImage).pngData()).write(to: directory.appendingPathComponent("\(name)-\(id.rawValue)-\(scheme == .dark ? "dark" : "light").png"))
-        } } }
+            try XCTUnwrap(try XCTUnwrap(renderer.uiImage).pngData()).write(to: directory.appendingPathComponent("\(name)-\(scheme == .dark ? "dark" : "light").png"))
+        } }
     }
     func testRenderScreens() throws {
         let model = Companion(credential: MemoryCredential())
@@ -431,7 +426,7 @@ final class HorizonSnapshotTests: XCTestCase {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         for scheme in [ColorScheme.light, .dark] {
             for (name, screen) in screens {
-                let renderer = ImageRenderer(content: screen.environment(\.colorScheme, scheme).environment(\.snapshotRendering, true).frame(width: 393, height: 852, alignment: .topLeading).background(MastStyle(id: .horizon).surface(scheme)))
+                let renderer = ImageRenderer(content: screen.environment(\.colorScheme, scheme).environment(\.snapshotRendering, true).frame(width: 393, height: 852, alignment: .topLeading).background(MastStyle().surface(scheme)))
                 renderer.scale = 1
                 let png = try XCTUnwrap(try XCTUnwrap(renderer.uiImage).pngData())
                 try png.write(to: directory.appendingPathComponent("\(name)-\(scheme == .dark ? "dark" : "light").png"))

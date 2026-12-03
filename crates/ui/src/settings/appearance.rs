@@ -2569,27 +2569,6 @@ impl Render for AppearancePage {
             })
             .collect::<Vec<_>>();
 
-        let style_cards = crate::ui_style::UiStyleId::ALL
-            .iter()
-            .copied()
-            .map(|id| {
-                let label = id.label();
-                let preview = crate::components::settings_style_preview(&theme, id);
-                widgets::option_card(
-                    &theme,
-                    icons::MONITOR,
-                    label,
-                    ui_settings.ui_style == id,
-                    preview,
-                )
-                .id(SharedString::from(format!("style-{label}")))
-                .on_click(cx.listener(move |_, _, window, cx| {
-                    crate::ui_style::set_style(id, window, cx);
-                    cx.notify();
-                }))
-            })
-            .collect::<Vec<_>>();
-
         let layout_cards = crate::ui_style::UiLayout::ALL
             .iter()
             .copied()
@@ -2613,10 +2592,6 @@ impl Render for AppearancePage {
             })
             .collect::<Vec<_>>();
 
-        let style = ui_settings.ui_style;
-        let recommended = style.recommended_themes();
-        let show_recommended_action = theme.variant_id.as_ref() != recommended.0
-            && theme.variant_id.as_ref() != recommended.1;
         let mut theme_rows = Vec::new();
         for (index, appearance_kind) in [Appearance::Light, Appearance::Dark]
             .into_iter()
@@ -3124,27 +3099,6 @@ impl Render for AppearancePage {
                                     .gap(px(12.0))
                                     .child(widgets::field_label(&theme, "Appearance"))
                                     .child(widgets::option_card_row().children(cards)),
-                            )
-                            .child(
-                                div()
-                                    .mt(px(24.0))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(12.0))
-                                    .child(div().flex().items_center().justify_between()
-                                        .child(widgets::field_label(&theme, "Style"))
-                                        .when(show_recommended_action, |row| row.child(
-                                            crate::components::settings_ghost_action(&theme)
-                                                .id("use-style-colours")
-                                                .child(SharedString::from(format!("Use {} colours", style.label())))
-                                                .on_click(cx.listener(move |_, _, _, cx| {
-                                                    appearance::set_theme(Appearance::Light, recommended.0, cx);
-                                                    appearance::set_theme(Appearance::Dark, recommended.1, cx);
-                                                    cx.notify();
-                                                }))
-                                        )))
-                                    .child(widgets::option_card_row().children(style_cards))
-                                    .child(widgets::meta_line(&theme, vec![div().child("Style, layout and theme combine independently.").into_any_element()])),
                             )
                             .child(div().mt(px(24.0)).flex().flex_col().gap(px(12.0))
                                 .child(widgets::field_label(&theme, "Layout"))

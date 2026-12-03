@@ -23,7 +23,7 @@ test("default deny, hidden IDs, immediate unshare, and moved chats", async () =>
   let moveDuringTranscript = false, downgradeBeforeDispatch = false;
   const backend = { requests: async () => [{ id: "request", spaceId: "personal" }, { id: "hidden-request", spaceId: "work" }], chats: async () => [{ id: "chat", spaceId: chatSpace }, { id: "hidden", spaceId: "work" }], chat: async (id, spaceId) => ({ id, spaceId, title: "Fixture", status: "idle", space: "Personal" }), transcript: async () => { if (moveDuringTranscript) chatSpace = "work"; return { messages: ["fixture"] }; }, send: async (_id, _text, _spaceId, guard) => { if (downgradeBeforeDispatch) { await shared.set("personal", true, "view"); await guard(); } sent++; return { delivery: "accepted" }; }, interrupt: async () => { stopped++; } };
   const replies = { answer: async () => { answered++; return { phase: "sent", resolveOnly: false }; }, retryResolve: async () => { answered++; return { phase: "resolved", resolveOnly: false }; } };
-  const bridge = createBridge(backend, fakeTokens(), new PairingChallenge("fixture", Date.now()), replies, access, { append: async event => events.push(event) }, undefined, undefined, undefined, 100);
+  const bridge = createBridge(backend, fakeTokens(), new PairingChallenge("fixture", Date.now()), replies, access, { append: async event => events.push(event) }, undefined, undefined, 100);
   await new Promise(resolve => bridge.listen(0, "127.0.0.1", resolve));
   try {
     const base = `http://127.0.0.1:${bridge.address().port}`;

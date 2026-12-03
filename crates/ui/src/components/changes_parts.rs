@@ -36,7 +36,6 @@ pub(crate) fn review_draft_label<T: Styled + FluentBuilder>(element: T, theme: &
 pub(crate) fn review_card<T: Styled + FluentBuilder>(element: T, theme: &Theme) -> T {
     element.bg(theme.surface_raised).rounded(px(theme.ui_style.tokens.panel_radius.unwrap_or(8.0)))
         .border_1().border_color(theme.border)
-        .when(super::is_horizon(theme), |card| card.bg(theme.bg).border_color(gpui::transparent_black()))
 }
 
 pub(crate) fn hunk_header<T: Styled + FluentBuilder>(element: T) -> T {
@@ -47,60 +46,23 @@ pub(crate) fn changes_body_text<T: Styled>(element: T) -> T {
     element.text_size(crate::typography::ui_rems(12.0))
 }
 
-#[cfg(test)]
-#[test]
-fn review_card_uses_page_surface_only_in_horizon() {
-    for style in crate::ui_style::UiStyleId::ALL {
-        for dark in [false, true] {
-            let theme = if dark { Theme::dark() } else { Theme::light() }
-                .with_ui_style(crate::ui_style::UiStyle::resolve(*style, crate::ui_style::UiLayout::Minimal));
-            let mut card = review_card(div(), &theme);
-            let mut expected = div().bg(if *style == crate::ui_style::UiStyleId::Horizon { theme.bg } else { theme.surface_raised });
-            assert_eq!(card.style().background, expected.style().background);
-            let mut with_border = review_card(div(), &theme).border_color(theme.border);
-            assert_eq!(card.style() == with_border.style(), *style != crate::ui_style::UiStyleId::Horizon);
-        }
-    }
-}
-
-pub(crate) fn review_action_label(label: &'static str, theme: &Theme) -> gpui::SharedString {
-    if super::is_industrial(theme) {
-        crate::popover::tracked_upper(label).into()
-    } else {
-        label.into()
-    }
+pub(crate) fn review_action_label(label: &'static str, _theme: &Theme) -> gpui::SharedString {
+    label.into()
 }
 
 pub(crate) fn file_toolbar_selection<T: Styled + FluentBuilder>(
     element: T,
-    theme: &Theme,
+    _theme: &Theme,
     selected: bool,
 ) -> T {
-    element
-        .when(selected, |element| element.bg(crate::theme::wash(0.1)))
-        .when(selected && super::is_industrial(theme), |element| {
-            element.bg(theme.industrial_colors().pressed)
-        })
-        .when(selected && super::is_horizon(theme), |element| {
-            element.bg(theme.accent.opacity(0.18))
-        })
+    element.when(selected, |element| element.bg(crate::theme::wash(0.1)))
 }
 
 pub(crate) fn review_text_action<T: Styled + ParentElement + FluentBuilder>(
     element: T,
-    theme: &Theme,
+    _theme: &Theme,
 ) -> T {
-    let element = element.when(super::is_industrial(theme), |element| {
-        element.px(px(8.0)).py(px(4.0))
-    });
-    let element = super::segmented_key(element, theme, false);
-    element.when(super::is_horizon(theme), |element| {
-        element
-            .px(px(8.0))
-            .py(px(4.0))
-            .rounded_full()
-            .bg(theme.accent.opacity(0.10))
-    })
+    element
 }
 
 pub(crate) fn changes_revision_label<T: Styled + FluentBuilder>(element: T, theme: &Theme) -> T {
@@ -111,40 +73,16 @@ pub(crate) fn changes_revision_label<T: Styled + FluentBuilder>(element: T, them
             .chip_radius
             .unwrap_or(crate::surface_chrome::CONTROL_RADIUS)))
         .bg(crate::theme::ink(0.05))
-        .when(super::is_industrial(theme), |element| {
-            element
-                .bg(theme.surface_raised)
-                .border_1()
-                .border_color(theme.border)
-        })
-        .when(super::is_horizon(theme), |element| {
-            element.rounded_full().bg(theme.accent.opacity(0.10))
-        })
 }
 
 pub(crate) fn changes_tooltip<T: Styled + FluentBuilder>(element: T, theme: &Theme) -> T {
     element
         .rounded(px(theme.ui_style.tokens.control_radius.unwrap_or(6.0)))
-        .when(super::is_industrial(theme), |element| {
-            element.bg(theme.surface_raised).border_color(theme.border)
-        })
-        .when(super::is_horizon(theme), |element| {
-            element.rounded_full().bg(crate::theme::flatten(
-                theme.accent.opacity(0.10),
-                theme.surface_raised,
-            ))
-        })
 }
 
 pub(crate) fn file_drag_ghost<T: Styled + FluentBuilder>(element: T, theme: &Theme) -> T {
     element
         .rounded(px(theme.ui_style.tokens.control_radius.unwrap_or(6.0)))
-        .when(super::is_horizon(theme), |element| {
-            element.rounded_full().bg(crate::theme::flatten(
-                theme.accent.opacity(0.10),
-                theme.surface_raised,
-            ))
-        })
 }
 
 pub(crate) fn file_editor_tooltip(label: gpui::SharedString, theme: &Theme) -> impl IntoElement {
@@ -160,37 +98,16 @@ pub(crate) fn file_editor_tooltip(label: gpui::SharedString, theme: &Theme) -> i
         .font_family(theme.font_sans.clone())
         .text_size(px(10.5))
         .text_color(theme.text_muted)
-        .child(label)
-        .when(super::is_horizon(theme), |element| {
-            element.bg(crate::theme::flatten(
-                theme.accent.opacity(0.10),
-                theme.surface_raised,
-            ))
-        });
+        .child(label);
     crate::frost::frosted(radius, crate::frost::MENU_BLUR, card)
 }
 
-pub(crate) fn walkthrough_heading(label: &str, theme: &Theme) -> gpui::SharedString {
-    if super::is_industrial(theme) {
-        crate::popover::tracked_upper(label).into()
-    } else {
-        label.to_owned().into()
-    }
+pub(crate) fn walkthrough_heading(label: &str, _theme: &Theme) -> gpui::SharedString {
+    label.to_owned().into()
 }
 
-pub(crate) fn walkthrough_section_label(label: &'static str, theme: &Theme) -> gpui::SharedString {
-    if super::is_horizon(theme) {
-        match label {
-            "HIGHLIGHTS" => "Highlights",
-            "QUESTIONS" => "Questions",
-            _ => label,
-        }
-        .into()
-    } else if super::is_industrial(theme) {
-        crate::popover::tracked_upper(label).into()
-    } else {
-        label.into()
-    }
+pub(crate) fn walkthrough_section_label(label: &'static str, _theme: &Theme) -> gpui::SharedString {
+    label.into()
 }
 
 pub(crate) fn file_save_status<T: Styled + FluentBuilder>(element: T, theme: &Theme) -> T {
@@ -200,15 +117,6 @@ pub(crate) fn file_save_status<T: Styled + FluentBuilder>(element: T, theme: &Th
             .tokens
             .control_radius
             .unwrap_or(crate::surface_chrome::CONTROL_RADIUS)))
-        .when(super::is_industrial(theme), |element| {
-            element
-                .bg(theme.surface_raised)
-                .border_1()
-                .border_color(theme.border)
-        })
-        .when(super::is_horizon(theme), |element| {
-            element.rounded_full().bg(theme.accent.opacity(0.08))
-        })
 }
 
 pub(crate) enum ChangesWarning {
@@ -229,10 +137,6 @@ pub(crate) fn changes_warning_badge<T: Styled + FluentBuilder>(
         .rounded(px(theme.ui_style.tokens.chip_radius.unwrap_or(radius)))
         .bg(theme.warning.opacity(0.08))
         .text_color(theme.warning.opacity(opacity))
-        .when(super::is_industrial(theme), |element| {
-            element.border_1().border_color(theme.border)
-        })
-        .when(super::is_horizon(theme), |element| element.rounded_full())
 }
 
 pub(crate) fn changes_suggested_badge<T: Styled + FluentBuilder>(element: T, theme: &Theme) -> T {
@@ -240,10 +144,6 @@ pub(crate) fn changes_suggested_badge<T: Styled + FluentBuilder>(element: T, the
         .rounded(px(theme.ui_style.tokens.chip_radius.unwrap_or(4.0)))
         .bg(theme.accent.opacity(0.14))
         .text_color(theme.accent)
-        .when(super::is_industrial(theme), |element| {
-            element.border_1().border_color(theme.border)
-        })
-        .when(super::is_horizon(theme), |element| element.rounded_full())
 }
 
 pub(crate) enum FileCommentAction {
@@ -258,17 +158,8 @@ pub(crate) fn file_comment_action<T: Styled + ParentElement + FluentBuilder>(
 ) -> T {
     let element = element.rounded(px(theme.ui_style.tokens.control_radius.unwrap_or(4.0)));
     match action {
-        FileCommentAction::Add => element
-            .bg(theme.solid)
-            .when(super::is_horizon(theme), |element| {
-                element.rounded_full().bg(theme.accent)
-            }),
-        FileCommentAction::Remove => {
-            let element = super::segmented_key(element, theme, false);
-            element.when(super::is_horizon(theme), |element| {
-                element.rounded_full().bg(theme.accent.opacity(0.10))
-            })
-        }
+        FileCommentAction::Add => element.bg(theme.solid),
+        FileCommentAction::Remove => element,
     }
 }
 
@@ -278,9 +169,6 @@ pub(crate) fn file_comment_input<T: Styled + FluentBuilder>(element: T, theme: &
         .border_1()
         .border_color(theme.border)
         .bg(theme.input_glass_bg())
-        .when(super::is_industrial(theme), |element| {
-            element.bg(theme.input_bg)
-        })
 }
 
 pub(crate) enum FileAction {
@@ -297,11 +185,7 @@ pub(crate) fn file_action<T: Styled + ParentElement + FluentBuilder>(
         FileAction::Retry => 7.0,
         FileAction::Refresh => 5.0,
     };
-    let element = element.rounded(px(theme.ui_style.tokens.control_radius.unwrap_or(radius)));
-    let element = super::segmented_key(element, theme, false);
-    element.when(super::is_horizon(theme), |element| {
-        element.rounded_full().bg(theme.accent.opacity(0.10))
-    })
+    element.rounded(px(theme.ui_style.tokens.control_radius.unwrap_or(radius)))
 }
 
 pub(crate) fn changes_repository_chip<T: Styled + ParentElement + FluentBuilder>(
@@ -309,43 +193,19 @@ pub(crate) fn changes_repository_chip<T: Styled + ParentElement + FluentBuilder>
     theme: &Theme,
     active: bool,
 ) -> T {
-    let element = element
+    element
         .rounded(px(theme.ui_style.tokens.chip_radius.unwrap_or(4.0)))
         .border_1()
         .border_color(if active { theme.accent } else { theme.border })
-        .when(active, |element| element.bg(theme.accent.opacity(0.08)));
-    let element = super::segmented_key(element, theme, active);
-    element.when(super::is_horizon(theme), |element| {
-        element
-            .rounded_full()
-            .bg(theme.accent.opacity(if active { 0.18 } else { 0.06 }))
-    })
+        .when(active, |element| element.bg(theme.accent.opacity(0.08)))
 }
 
 pub(crate) fn changes_diff_header<T: Styled + StatefulInteractiveElement + FluentBuilder>(
     element: T,
-    theme: &Theme,
+    _theme: &Theme,
     default_hover: gpui::Hsla,
 ) -> T {
-    let horizon_background = crate::theme::flatten(theme.accent.opacity(0.08), theme.surface);
-    let horizon_hover = crate::theme::flatten(theme.accent.opacity(0.14), theme.surface);
-    let industrial_background = theme.surface_raised;
-    let hover = if super::is_industrial(theme) {
-        theme.element_hover
-    } else if super::is_horizon(theme) {
-        horizon_hover
-    } else {
-        default_hover
-    };
-    element
-        .when(super::is_industrial(theme), |element| {
-            element
-                .bg(industrial_background)
-                .border_b_1()
-                .border_color(theme.border)
-        })
-        .when(super::is_horizon(theme), |element| element.bg(horizon_background))
-        .hover(move |style| style.bg(hover))
+    element.hover(move |style| style.bg(default_hover))
 }
 
 pub(crate) enum ChangesSelector {
@@ -363,34 +223,18 @@ pub(crate) fn changes_selector<T: Styled + ParentElement + FluentBuilder>(
         ChangesSelector::Scope | ChangesSelector::Reference => 6.0,
         ChangesSelector::Target => 5.0,
     };
-    let element = element.rounded(px(theme.ui_style.tokens.control_radius.unwrap_or(fallback)));
-    let element = super::segmented_key(element, theme, false);
-    element.when(super::is_horizon(theme), |element| {
-        element.rounded_full().bg(theme.accent.opacity(0.10))
-    })
+    element.rounded(px(theme.ui_style.tokens.control_radius.unwrap_or(fallback)))
 }
 
 pub(crate) fn file_search_row<T: Styled + StatefulInteractiveElement + FluentBuilder>(
     element: T,
-    theme: &Theme,
+    _theme: &Theme,
     selected: bool,
 ) -> T {
-    let element = element
+    element
         .when(selected, |element| element.bg(crate::theme::wash(0.1)))
         .when(!selected, |element| {
             element.hover(|style| style.bg(crate::theme::wash(0.055)))
-        });
-    element
-        .when(super::is_industrial(theme) && selected, |element| {
-            element
-                .bg(theme.surface_raised)
-                .border_l_2()
-                .border_color(theme.accent)
-        })
-        .when(super::is_horizon(theme), |element| {
-            element
-                .rounded_full()
-                .when(selected, |element| element.bg(theme.accent.opacity(0.16)))
         })
 }
 
@@ -401,20 +245,10 @@ pub(crate) fn changes_file_row<T: Styled + StatefulInteractiveElement + FluentBu
     let hover = theme.element_hover;
     element
         .hover(move |style| style.bg(hover))
-        .when(super::is_industrial(theme), |element| {
-            element.w_full().border_b_1().border_color(theme.border)
-        })
-        .when(super::is_horizon(theme), |element| element.rounded_full())
 }
 
-pub(crate) fn changes_file_list<T: Styled + FluentBuilder>(element: T, theme: &Theme) -> T {
+pub(crate) fn changes_file_list<T: Styled + FluentBuilder>(element: T, _theme: &Theme) -> T {
     element
-        .when(super::is_industrial(theme), |element| {
-            element.bg(theme.surface)
-        })
-        .when(super::is_horizon(theme), |element| {
-            element.bg(theme.accent.opacity(0.06))
-        })
 }
 
 pub(crate) fn file_reveal<T: Styled + InteractiveElement>(
@@ -427,28 +261,16 @@ pub(crate) fn file_reveal<T: Styled + InteractiveElement>(
 
 pub(crate) fn file_tree_row<T: Styled + StatefulInteractiveElement + FluentBuilder>(
     element: T,
-    theme: &Theme,
+    _theme: &Theme,
     selected: bool,
     focused: bool,
 ) -> T {
-    let element = element
+    element
         .when(selected, |element| {
             element.bg(crate::theme::wash(if focused { 0.12 } else { 0.08 }))
         })
         .when(!selected, |element| {
             element.hover(|style| style.bg(crate::theme::wash(0.055)))
-        });
-    element
-        .when(super::is_industrial(theme) && selected, |element| {
-            element
-                .bg(theme.surface_raised)
-                .border_l_2()
-                .border_color(theme.accent)
-        })
-        .when(super::is_horizon(theme), |element| {
-            element
-                .rounded_full()
-                .when(selected, |element| element.bg(theme.accent.opacity(0.16)))
         })
 }
 
@@ -461,9 +283,6 @@ pub(crate) fn file_toolbar_button(
     gpui::div()
         .id(id)
         .size(px(crate::surface_chrome::CONTROL_SIZE))
-        .when(super::is_industrial(theme), |element| {
-            element.size(px(theme.ui_style.tokens.control_size))
-        })
         .flex_none()
         .when(guided, |element| {
             element
@@ -488,12 +307,6 @@ pub(crate) fn file_toolbar_button(
             .tokens
             .control_radius
             .unwrap_or(crate::surface_chrome::CONTROL_RADIUS)))
-        .when(true, |element| {
-            crate::surface_chrome::icon_key(element, theme, false)
-        })
-        .when(super::is_horizon(theme), |element| {
-            element.rounded_full().bg(theme.accent.opacity(0.08))
-        })
         .flex()
         .items_center()
         .justify_center()
@@ -513,21 +326,13 @@ pub(crate) fn changes_loading(
     owner: gpui::EntityId,
     cx: &mut gpui::App,
 ) -> gpui::AnyElement {
-    if theme.ui_style.status_indicator == crate::ui_style::StatusIndicator::Dot {
-        crate::status_style::indicator_for_theme(crate::status_style::Status::Working, theme)
-            .into_any_element()
-    } else {
-        crate::loaders::gradient_spinner(id, theme, 2.0, owner, cx).into_any_element()
-    }
+    crate::loaders::gradient_spinner(id, theme, 2.0, owner, cx).into_any_element()
 }
 
 pub(crate) fn explanation_trigger<T: Styled + FluentBuilder>(element: T, theme: &Theme) -> T {
     element
         .rounded(px(theme.ui_style.tokens.control_radius.unwrap_or(6.0)))
         .bg(theme.surface_raised)
-        .when(super::is_industrial(theme), |element| {
-            element.border_1().border_b_2().border_color(theme.border)
-        })
 }
 
 pub(crate) fn walkthrough_title<T: Styled>(element: T, theme: &Theme) -> T {
@@ -540,9 +345,6 @@ pub(crate) fn walkthrough_chip<T: Styled + FluentBuilder>(element: T, theme: &Th
     element
         .rounded(px(theme.ui_style.tokens.chip_radius.unwrap_or(6.0)))
         .bg(theme.surface_raised)
-        .when(super::is_horizon(theme), |element| {
-            element.rounded_full().bg(theme.accent.opacity(0.12))
-        })
 }
 
 pub(crate) fn walkthrough_guidance<T: FluentBuilder>(
@@ -564,164 +366,52 @@ pub(crate) fn walkthrough_hints<T: FluentBuilder>(
     )
 }
 
-pub(crate) fn walkthrough_note_more<T: Styled + FluentBuilder>(element: T, theme: &Theme) -> T {
+pub(crate) fn walkthrough_note_more<T: Styled + FluentBuilder>(element: T, _theme: &Theme) -> T {
     element
-        .when(super::is_industrial(theme), |element| {
-            element
-                .px(px(8.0))
-                .py(px(4.0))
-                .bg(theme.surface_raised)
-                .rounded(px(theme.ui_style.tokens.control_radius.unwrap_or(4.0)))
-                .border_1()
-                .border_color(theme.border)
-        })
-        .when(super::is_horizon(theme), |element| {
-            element
-                .self_start()
-                .px(px(8.0))
-                .py(px(4.0))
-                .rounded_full()
-                .bg(theme.accent.opacity(0.10))
-        })
 }
 
 pub(crate) fn walkthrough_note_more_visible(
-    theme: &Theme,
-    expanded: bool,
-    height: f32,
-    limit: f32,
+    _theme: &Theme,
+    _expanded: bool,
+    _height: f32,
+    _limit: f32,
 ) -> bool {
-    !super::is_industrial(theme) || expanded || height > limit + 0.5
+    true
 }
 
 pub(crate) fn walkthrough_note_content(
     what: String,
     why: String,
     risk: String,
-    measured: std::rc::Rc<std::cell::Cell<f32>>,
-    owner: gpui::EntityId,
+    _measured: std::rc::Rc<std::cell::Cell<f32>>,
+    _owner: gpui::EntityId,
     theme: &Theme,
 ) -> gpui::AnyElement {
     let why = format!("Why: {why}");
-    if super::is_industrial(theme) {
-        let what = super::code_block::inline_code(&what, theme, theme.text);
-        let why = super::code_block::inline_code(&why, theme, theme.text_muted);
-        let risk = super::code_block::inline_code(&risk, theme, theme.text_muted);
-        let layouts = [
-            what.layout().clone(),
-            why.layout().clone(),
-            risk.layout().clone(),
-        ];
-        gpui::div()
-            .relative()
-            .child(
-                gpui::canvas(
-                    |_, _, _| (),
-                    move |_, _, _, cx| {
-                        let height = layouts
-                            .iter()
-                            .map(|layout| {
-                                let lines: usize = layout
-                                    .line_layouts()
-                                    .iter()
-                                    .map(|line| line.wrap_boundaries.len() + 1)
-                                    .sum();
-                                lines.max(1) as f32 * f32::from(layout.line_height())
-                            })
-                            .sum::<f32>()
-                            + 8.0;
-                        if (measured.get() - height).abs() > 0.5 {
-                            measured.set(height);
-                            cx.notify(owner);
-                        }
-                    },
-                )
-                .absolute()
-                .inset_0(),
-            )
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(what)
-            .child(gpui::div().text_color(theme.text_muted).child(why))
-            .child(gpui::div().text_color(theme.text_muted).child(risk))
-            .into_any_element()
-    } else {
-        gpui::div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(super::code_block::inline_code(&what, theme, theme.text))
-            .child(gpui::div().text_color(theme.text_muted).child(super::code_block::inline_code(&why, theme, theme.text_muted)))
-            .child(gpui::div().text_color(theme.text_muted).child(super::code_block::inline_code(&risk, theme, theme.text_muted)))
-            .into_any_element()
-    }
-}
-
-pub(crate) fn walkthrough_empty_decoration(theme: &Theme, empty: bool) -> Option<gpui::Div> {
-    (empty && super::is_industrial(theme)).then(|| crate::surface_chrome::grille(theme))
+    gpui::div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(super::code_block::inline_code(&what, theme, theme.text))
+        .child(gpui::div().text_color(theme.text_muted).child(super::code_block::inline_code(&why, theme, theme.text_muted)))
+        .child(gpui::div().text_color(theme.text_muted).child(super::code_block::inline_code(&risk, theme, theme.text_muted)))
+        .into_any_element()
 }
 
 pub(crate) fn walkthrough_review_action<T: Styled + ParentElement + FluentBuilder>(
     element: T,
-    theme: &Theme,
-    reviewed: bool,
+    _theme: &Theme,
+    _reviewed: bool,
 ) -> T {
-    let industrial = super::is_industrial(theme);
-    let element = element.when(industrial, |element| {
-        element
-            .self_start()
-            .flex()
-            .items_center()
-            .gap(px(8.0))
-            .px(px(16.0))
-            .py(px(8.0))
-    });
-    let element = crate::surface_chrome::segmented_key(element, theme, reviewed);
     element
-        .when(!reviewed && industrial, |element| {
-            let foreground = if crate::theme::contrast_ratio(theme.text, theme.accent)
-                >= crate::theme::contrast_ratio(theme.bg, theme.accent)
-            {
-                theme.text
-            } else {
-                theme.bg
-            };
-            element.bg(theme.accent).text_color(foreground)
-        })
-        .when(super::is_horizon(theme), |element| {
-            element
-                .self_start()
-                .px(px(12.0))
-                .py(px(6.0))
-                .rounded_full()
-                .bg(theme.accent.opacity(0.16))
-        })
-        .children(crate::surface_chrome::active_key_dot(theme, reviewed))
 }
 
-pub(crate) fn walkthrough_progress<T: Styled + FluentBuilder>(element: T, theme: &Theme) -> T {
+pub(crate) fn walkthrough_progress<T: Styled + FluentBuilder>(element: T, _theme: &Theme) -> T {
     element
-        .when(super::is_industrial(theme), |element| {
-            element.font_family(theme.font_mono.clone())
-        })
-        .when(super::is_horizon(theme), |element| {
-            element
-                .px(px(8.0))
-                .py(px(4.0))
-                .rounded_full()
-                .bg(theme.accent.opacity(0.12))
-        })
 }
 
-pub(crate) fn walkthrough_progress_label(progress: String, theme: &Theme) -> gpui::AnyElement {
-    if super::is_industrial(theme) {
-        crate::surface_chrome::display(theme)
-            .child(progress)
-            .into_any_element()
-    } else {
-        gpui::div().child(progress).into_any_element()
-    }
+pub(crate) fn walkthrough_progress_label(progress: String, _theme: &Theme) -> gpui::AnyElement {
+    gpui::div().child(progress).into_any_element()
 }
 
 pub(crate) fn walkthrough_mode<T: Styled + FluentBuilder>(element: T, theme: &Theme) -> T {
@@ -731,23 +421,6 @@ pub(crate) fn walkthrough_mode<T: Styled + FluentBuilder>(element: T, theme: &Th
         .rounded(px(theme.ui_style.tokens.control_radius.unwrap_or(6.0)))
         .bg(theme.surface_raised)
         .text_color(theme.text)
-        .when(super::is_industrial(theme), |element| {
-            element
-                .px(px(8.0))
-                .py(px(4.0))
-                .rounded(px(theme.ui_style.tokens.control_radius.unwrap_or(4.0)))
-                .bg(theme.surface_raised)
-                .border_1()
-                .border_b_2()
-                .border_color(theme.border)
-        })
-        .when(super::is_horizon(theme), |element| {
-            element
-                .px(px(8.0))
-                .py(px(4.0))
-                .rounded_full()
-                .bg(theme.accent.opacity(0.12))
-        })
 }
 
 pub(crate) fn walkthrough_segment<T: Styled + FluentBuilder>(element: T, theme: &Theme, selected: bool) -> T {
@@ -763,52 +436,15 @@ pub(crate) fn walkthrough_step_row<T: Styled + FluentBuilder>(
     selected: bool,
 ) -> T {
     element
-        .when(super::is_industrial(theme), |row| {
-            row.px(px(8.0))
-                .py(px(8.0))
-                .border_b_1()
-                .border_color(theme.border)
-        })
         .when(selected, |row| row.bg(theme.element_active))
-        .when(super::is_horizon(theme), |row| {
-            row.rounded_full()
-                .when(selected, |row| row.bg(theme.accent.opacity(0.16)))
-        })
 }
 
-pub(crate) fn walkthrough_navigation<T: Styled + FluentBuilder>(element: T, theme: &Theme) -> T {
+pub(crate) fn walkthrough_navigation<T: Styled + FluentBuilder>(element: T, _theme: &Theme) -> T {
     element
-        .when(
-            theme.ui_style.surface == crate::ui_style::SurfaceModel::Opaque
-                && theme.ui_style.id != crate::ui_style::UiStyleId::Horizon,
-            |element| {
-                element
-                    .bg(theme.surface)
-                    .p(px(8.0))
-                    .border_r_1()
-                    .border_color(theme.border)
-            },
-        )
-        .when(super::is_horizon(theme), |element| {
-            element.bg(theme.accent.opacity(0.06))
-        })
 }
 
-pub(crate) fn walkthrough_notes<T: Styled + FluentBuilder>(element: T, theme: &Theme) -> T {
+pub(crate) fn walkthrough_notes<T: Styled + FluentBuilder>(element: T, _theme: &Theme) -> T {
     element
-        .when(
-            theme.ui_style.surface == crate::ui_style::SurfaceModel::Opaque,
-            |element| {
-                element
-                    .bg(theme.surface)
-                    .p(px(8.0))
-                    .border_l_1()
-                    .border_color(theme.border)
-            },
-        )
-        .when(super::is_horizon(theme), |element| {
-            element.bg(theme.accent.opacity(0.06))
-        })
 }
 
 /// Icon action in the changes pane header.
@@ -840,13 +476,6 @@ pub(crate) fn changes_header_toggle(
                 ))
                 .on_hover(crate::motion::hover_listener(id))
             }
-        })
-        .when(super::is_industrial(theme), |el| {
-            super::toolbar_control(el, theme, active)
-        })
-        .when(super::is_horizon(theme), |el| {
-            el.rounded_full()
-                .when(active, |el| el.bg(theme.accent.opacity(0.18)))
         })
         .occlude()
         .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
@@ -893,13 +522,7 @@ pub(crate) fn file_comment_button(
                 .on_hover(crate::motion::hover_listener(id))
         })
         .when(true, |element| {
-            super::segmented_key(element, theme, primary)
-        })
-        .when(super::is_horizon(theme), |element| {
             element
-                .rounded_full()
-                .bg(theme.accent.opacity(if primary { 0.20 } else { 0.08 }))
-                .text_color(theme.text)
         })
         .child(gpui::SharedString::from(label))
 }

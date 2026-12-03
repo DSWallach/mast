@@ -406,7 +406,7 @@ impl Changes {
                 })
                 .when(selected == map, |el| el.bg(theme.element_hover))
                 .when(true, |el| {
-                    crate::components::segmented_key(el, theme, selected == map)
+                    el
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.set_scope_map_selected(map, cx);
@@ -419,9 +419,8 @@ impl Changes {
             .flex()
             .flex_col()
             .min_h_0()
-            .when(!crate::components::is_horizon(theme), |element| {
-                element.border_r_1().border_color(theme.border)
-            })
+            .border_r_1()
+            .border_color(theme.border)
             .when(true, |element| {
                 crate::components::changes_file_list(element, theme)
             })

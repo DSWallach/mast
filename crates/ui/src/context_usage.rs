@@ -58,21 +58,13 @@ fn render(
     theme: &Theme,
 ) -> gpui::Stateful<gpui::Div> {
     let fraction = usage.and_then(ContextUsage::fraction);
-    let industrial = theme.ui_style.controls == crate::ui_style::ControlVariant::Key;
-    let display_text = theme.text_muted;
     let color = match fraction {
         Some(f) if f >= 0.9 => theme.danger,
         Some(f) if f >= 0.75 => theme.warning,
-        Some(_) if industrial => display_text,
-        None if industrial => display_text.opacity(0.7),
         Some(_) => theme.text_muted,
         None => theme.text_faint,
     };
-    let track = if industrial {
-        display_text.opacity(0.25)
-    } else {
-        theme.text_faint.opacity(0.25)
-    };
+    let track = theme.text_faint.opacity(0.25);
     let ring = canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
@@ -117,7 +109,6 @@ fn render(
         .rounded(px(6.0))
         .text_size(px(11.0))
         .text_color(color)
-        .when(industrial, |el| el.font_family(theme.font_mono.clone()))
         .hover(|s| s.bg(crate::theme::ink(0.05)))
         .child(ring)
         .child(

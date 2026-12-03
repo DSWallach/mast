@@ -338,7 +338,7 @@ impl Shell {
         } else {
             spaces::status_dot_color(status, theme)
         };
-        let (resolved_status, status_label) = match sidebar_delivery_status(queued, undelivered) {
+        let (_, status_label) = match sidebar_delivery_status(queued, undelivered) {
             Some((status, label)) => (status, Some(label)),
             None => (
                 status.into(),
@@ -389,101 +389,6 @@ impl Shell {
             status_color
         };
         let status_label: Option<&str> = job_label.as_deref().or(status_label);
-        let identity = {
-            let config = chat.and_then(|chat| chat.config.as_ref());
-            theme.agent_identity_color(
-                config.map(|config| config.harness).or(harness),
-                config
-                    .and_then(|config| config.model.as_deref())
-                    .or_else(|| chat.and_then(|chat| chat.actual_model.as_deref())),
-            )
-        };
-        let horizon_hovered =
-            !preview && self.chat_status_hover.as_deref() == Some(row_id.as_str());
-        let archive_id = id.clone();
-        if let Some(row) = crate::components::shell_parts::horizon_sidebar_chat_row(
-            theme,
-            row_id.clone(),
-            &id,
-            identity,
-            title.clone(),
-            resolved_status,
-            status_label.unwrap_or("Idle"),
-            selected,
-            search_query.is_some(),
-            self.state.read(cx).chat_account_badge(&id),
-            change_request.clone(),
-            jump_label.clone(),
-            preview,
-            horizon_hovered,
-            archived,
-            cx.listener(move |this, _, _, cx| {
-                this.set_chat_archived(archive_id.clone(), !archived, cx)
-            }),
-        ) {
-            let select_id = id.clone();
-            let menu_id = id.clone();
-            return row
-                .debug_selector({
-                    let selector = row_id.clone();
-                    move || selector
-                })
-                .role(gpui::Role::Button)
-                .aria_label(title.clone())
-                .aria_selected(selected)
-                .when(!preview, |el| {
-                    el.cursor_pointer()
-                        .on_hover({
-                            let hover_id = row_id.clone();
-                            cx.listener(move |this, hovered: &bool, window, cx| {
-                                this.update_chat_row_hover(
-                                    &hover_id,
-                                    &format!("{hover_id}-hover"),
-                                    *hovered,
-                                    window,
-                                    cx,
-                                );
-                            })
-                        })
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.open_chat(select_id.clone(), cx)
-                            }),
-                        )
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                                let closeable = crate::chat_closeout::is_closeout_candidate(
-                                    this.state
-                                        .read(cx)
-                                        .chats
-                                        .iter()
-                                        .find(|chat| chat.id == menu_id)
-                                        .and_then(|chat| chat.cwd.as_deref()),
-                                );
-                                this.chat_menu.open(ChatMenuState {
-                                    chat_id: menu_id.clone(),
-                                    position: event.position,
-                                    page: ChatMenuPage::Root,
-                                    closeable,
-                                });
-                                this.load_branch_review_target(menu_id.clone(), cx);
-                                cx.notify();
-                            }),
-                        )
-                })
-                .when_some(drag, |el, payload| {
-                    let shell = cx.entity();
-                    el.on_drag(payload, move |payload, point, window, cx| {
-                        shell.update(cx, |shell, cx| {
-                            shell.begin_sidebar_session_transfer(payload, point, window, cx)
-                        });
-                        cx.stop_propagation();
-                        cx.new(|_| DragGhost)
-                    })
-                })
-                .into_any_element();
-        }
         let compact = search_query.is_none() && self.settings.sidebar_compact;
         let show_label = search_query.is_some() || self.settings.sidebar_show_project_label;
         let remote = chat.is_some_and(|chat| {
@@ -635,8 +540,8 @@ impl Shell {
                 .into_any_element()
         };
         let mut corner = Some(corner);
-        let (text, selected_wash, identity_dot) =
-            crate::components::shell_parts::sidebar_row_colors(theme, identity, selected);
+        let (text, selected_wash) =
+            crate::components::shell_parts::sidebar_row_colors(theme, selected);
         let hover = theme.glass_hover();
         let subline = if search_query.is_some() {
             theme.text_muted
@@ -767,7 +672,6 @@ impl Shell {
                 } else {
                     SIDEBAR_ACTIVE_HARNESS_TITLE_GAP
                 }))
-                .children(identity_dot)
                 .children(compact_status)
                 .when_some(
                     harness.map(crate::pickers::harness_brand_icon),
