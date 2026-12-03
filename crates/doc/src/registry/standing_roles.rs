@@ -393,6 +393,15 @@ impl RegistryDoc {
         let replay = self
             .standing_role_by_id(&standing_role_id(role, scope_item_id))
             .is_some_and(|existing| existing.current_chat_id.as_deref() == Some(chat_id));
+        // The caller checked the chat before taking the launch gate; check
+        // again in this batch, so a chat that gained a parent or became a
+        // side chat since is refused rather than re-parented.
+        if !replay {
+            let chat = self.chat(chat_id).map_err(|error| error.to_string())?.ok_or("the chat does not exist")?;
+            if chat.parent_chat_id.is_some() || chat.side_of.is_some() {
+                return Err("the chat now reports to another chat or is a side chat; choose a top-level chat".into());
+            }
+        }
         let adopted = self.adopt_standing_role_inner(role, scope_item_id, chat_id, &[], false)?;
         if !replay && let Some(parent) = parent_chat_id {
             self.write(KIND_CHATS, chat_id, OpKind::Update, fields([("parentChatId", json!(parent))]));

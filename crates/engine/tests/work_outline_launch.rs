@@ -8575,6 +8575,29 @@ async fn a_project_has_at_most_four_leads_and_a_released_slot_is_reusable() {
     rig.core.shutdown().await;
 }
 
+/// "Use an existing chat" for a project's own Coordinator follows the same
+/// mode rule as a start: accepted only in Coordinator mode, with no parent;
+/// refused in Off and Manager modes, leaving the slot and the chat as they were.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_existing_chat_becomes_a_projects_coordinator_only_in_coordinator_mode() {
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let chat = ordinary_chat(&rig, "adopt-top-ordinary").await;
+    for (op, mode) in [("off", json!({"kind": "off"})), ("manager", json!({"kind": "manager", "delegate": false}))] {
+        set_coordination(&rig, &format!("adopt-top-coordination-{op}"), mode).await.unwrap();
+        let refused = adopt_item_role(&rig, &rig.item.clone(), &chat, "coordinator", &format!("adopt-top-{op}")).await.unwrap_err();
+        assert!(refused.to_string().contains("Coordinator"), "{op}: {refused}");
+        assert!(rig.core.workspace.standing_role_chat(Coordinator, &rig.item).is_none(), "{op}");
+        assert!(rig.core.workspace.chat(&chat).unwrap().unwrap().parent_chat_id.is_none(), "{op}");
+    }
+    set_coordination(&rig, "adopt-top-coordination-coordinator", json!({"kind": "coordinator"})).await.unwrap();
+    let reply = adopt_item_role(&rig, &rig.item.clone(), &chat, "coordinator", "adopt-top-coordinator").await.unwrap();
+    assert_eq!(reply["replayed"], false);
+    assert_eq!(rig.core.workspace.standing_role_chat(Coordinator, &rig.item).as_deref(), Some(chat.as_str()));
+    assert!(rig.core.workspace.chat(&chat).unwrap().unwrap().parent_chat_id.is_none(), "the project's Coordinator reports to no role");
+    rig.core.shutdown().await;
+}
+
 async fn adopt_item_role(rig: &Rig, item: &str, chat: &str, role: &str, op: &str) -> Result<Value, mast_rpc::RpcError> {
     rig.client
         .call(
@@ -8704,7 +8727,7 @@ async fn a_parented_manager_runs_its_own_lead_tier_from_depth_zero() {
     // The limit still applies below the Lead.
     let deeper = lead_item(&rig, "Nested deeper", Some(&slice), json!({})).await;
     let refused = start_worker(&rig, &deeper, "nested-deeper", &worker).await.unwrap_err();
-    assert!(refused.message.contains("depth 3 is over the limit of 2"), "{}", refused.message);
+    assert!(refused.message.contains("depth 4 is over the limit of 3"), "{}", refused.message);
     // A Manager the user moved under another Manager behaves the same.
     let other = child_project(&rig, "moved-child").await;
     let mut moved = manager_params(&rig, "moved-manager", "Manage the other child");
@@ -8720,7 +8743,7 @@ async fn a_parented_manager_runs_its_own_lead_tier_from_depth_zero() {
     let worker = start_worker(&rig, &leaf, "moved-leaf", &lead).await.unwrap();
     let deeper = lead_item(&rig, "Moved deeper", Some(&slice), json!({})).await;
     let refused = start_worker(&rig, &deeper, "moved-deeper", &worker).await.unwrap_err();
-    assert!(refused.message.contains("depth 3 is over the limit of 2"), "{}", refused.message);
+    assert!(refused.message.contains("depth 4 is over the limit of 3"), "{}", refused.message);
     rig.core.shutdown().await;
 }
 
