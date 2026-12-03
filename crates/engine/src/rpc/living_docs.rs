@@ -17,15 +17,7 @@ type Boxed<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<RpcRe
 /// repository has it.
 /// `rev` is `HEAD` or a hex id ([`hex_id`]), never an option.
 fn resolve_commit(dir: &std::path::Path, rev: &str) -> Option<String> {
-    let _permit = crate::git_gate::acquire_blocking("living_docs:rpc");
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["rev-parse", "--verify", "--quiet", &format!("{rev}^{{commit}}")])
-        .env("LC_ALL", "C")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .ok()?;
+    let out = crate::living_docs::land::git(dir, &["rev-parse", "--verify", "--quiet", &format!("{rev}^{{commit}}")]).ok()?;
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
