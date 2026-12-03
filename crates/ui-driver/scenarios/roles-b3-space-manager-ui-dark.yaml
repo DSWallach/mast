@@ -60,9 +60,13 @@ steps:
     caption: Back to the asks.
   # SM-C-1: the buttons.
   - click: "#space-briefing-ask-1-action-0"
+    caption: Click Approve on the first ask.
+  - expect:
+      text: "Approve the search release [release-search]"
+      within: "#transcript-region"
+      timeout_ms: 10000
     criterion: SM-C-1.ask.dark
     caption: Approve sends the Space Manager chat "Approve · Approve the search release [release-search]" and opens that chat.
-  - settle
   - key: "mod-,"
     caption: Back to Settings.
   - click: "#settings-nav-Space Manager"
@@ -70,9 +74,12 @@ steps:
   - click: "#space-manager-open-status"
     caption: Open the Space status again.
   - click: "#space-briefing-ask-1-project"
+    caption: Click the ask's Features chip.
+  - expect:
+      text: "View documentation inventory"
+      timeout_ms: 10000
     criterion: SM-C-1.project-chip.dark
     caption: The project chip opens the Features item.
-  - settle
   # The off state.
   - key: "mod-,"
     caption: Back to Settings.
