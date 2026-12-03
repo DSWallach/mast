@@ -279,6 +279,7 @@ fn role_key(kind: mast_proto::StandingRoleKind) -> mast_theme::RoleColorKey {
     match kind {
         mast_proto::StandingRoleKind::Coordinator => mast_theme::RoleColorKey::Coordinator,
         mast_proto::StandingRoleKind::Lead => mast_theme::RoleColorKey::Lead,
+        mast_proto::StandingRoleKind::SpaceManager => mast_theme::RoleColorKey::SpaceManager,
         _ => mast_theme::RoleColorKey::ProjectManager,
     }
 }

@@ -59,6 +59,7 @@ fn managed_fixture() -> WorkOutlineSnapshot {
         state: mast_proto::StandingRoleState::Idle,
         worker_model: None,
         read_only: None,
+        disabled_at_ms: None,
     });
     snapshot
 }
@@ -301,6 +302,7 @@ fn set_role_popover_shows_an_engine_refusal_inline(cx: &mut gpui::TestAppContext
         state: mast_proto::StandingRoleState::Idle,
         worker_model: None,
         read_only: None,
+        disabled_at_ms: None,
     });
     // A live child under the Coordinator's item.
     snapshot.items.iter_mut().find(|item| item.id == API_AUTH).unwrap().status = mast_proto::WorkItemStatus::Active;
