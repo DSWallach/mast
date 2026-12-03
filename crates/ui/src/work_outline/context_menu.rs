@@ -100,7 +100,7 @@ pub(crate) enum MenuAction {
     /// Open a side chat of this Chat in its right pane.
     AskOnSide(String),
     /// Open the Set Manager / Set Coordinator dialog for the selected item.
-    SetRole(super::set_role::RoleChoice),
+    SetRole(crate::work_outline::set_role::RoleChoice),
     /// Hide the Space from the Outline (device-local).
     HideSpace(String),
     UnhideSpace(String),
@@ -754,8 +754,8 @@ impl OutlineView {
         // Manager or Coordinator. A refusal disables the entry and explains.
         if !snapshot.and_then(|s| s.item(&item.item_id)).is_some_and(|i| i.is_project) {
             for (id, choice) in [
-                ("set-manager", super::set_role::RoleChoice::Manager),
-                ("set-coordinator", super::set_role::RoleChoice::Coordinator),
+                ("set-manager", crate::work_outline::set_role::RoleChoice::Manager),
+                ("set-coordinator", crate::work_outline::set_role::RoleChoice::Coordinator),
             ] {
                 let mut entry = MenuEntry::new(
                     id,
@@ -763,7 +763,7 @@ impl OutlineView {
                     icons::SHIELD,
                     MenuAction::SetRole(choice),
                 )
-                .disabled(super::set_role::refusal(snapshot, &item.item_id, choice));
+                .disabled(crate::work_outline::set_role::refusal(snapshot, &item.item_id, choice));
                 if id == "set-manager" {
                     entry = entry.separated();
                 }

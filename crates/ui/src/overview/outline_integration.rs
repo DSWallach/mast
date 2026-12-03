@@ -88,6 +88,8 @@ impl Overview {
                 compact_single_chat: false,
                 // Likewise: the view applies the setting to its own pins.
                 pinned_always_visible: false,
+                // Likewise: the view applies the setting itself.
+                combine_role_with_item: false,
             },
         };
         self.outline

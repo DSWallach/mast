@@ -4,7 +4,9 @@
 //! it never creates or reparents a role itself.
 use super::*;
 
-use crate::work_outline::actions::{AdoptManagerChatParams, new_operation_id};
+use super::work_outline_ui::WorkOutlineModal;
+use crate::work_outline::actions::new_operation_id;
+use mast_proto::AdoptManagerChatParams;
 use crate::work_outline::set_role::{self, RoleChoice, RolePacket};
 
 const MAX_CANDIDATES: usize = 8;
