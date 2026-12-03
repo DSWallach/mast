@@ -267,3 +267,17 @@ When the Manager lands those branches, the merge is already in, so it lands clea
 - **T4b deviations, to T9:** no Scheduled definition pane fill or artifact contents rail yet. Those panes arrive with T9, and T9 must give them `--pane` or the page background per the D-70 rule. Toolbar, walkthrough and artifact roots are transparent.
 - **T4b review follow-ups:** remove the dead `details_page_surface` toggle (crates/ui/src/settings/design_panel.rs:411/597/683). Also, the `page_colour=false` override makes resting Sidebar and Outline rows paint `inset_bg`; resting rows should stay unpainted.
 - **T4 follow-up:** cache the role accents (lead, coordinator and the others) per theme instead of recomputing them per row per frame. This needs Theme fields that every accent and `with_*` call refreshes.
+
+## Workers (2026-12-03, started by the Masts Manager, reporting through it)
+
+| Ticket | Worker chat | Item | Branch |
+|---|---|---|---|
+| T4 | 36b2496a | b4f5b14c | work/uio-t4-r4 |
+| T4b | d3e1d971 | 1eef841d | work/uio-t4b-pane-fill |
+| T5 | 3196d09a | a1dd3558 | work/uio-t5-compact-dock |
+| T6 | 4613bb7d | c796de53 | work/uio-t6-workspace |
+| T7 | 99285c5f | 5da49068 | work/uio-t7-item-needs-you |
+| T9 | 0d7d11c8 | b5fe05f8 | work/uio-t9-tool-pages (includes the Scheduled and Review docks, the Scheduled definition pane and the artifact rail) |
+| T12b | 6fad7665 | 3cc3c8f3 | work/uio-t12b-living-docs-ui |
+
+T8, T10 and T11 are held until T4 lands.
