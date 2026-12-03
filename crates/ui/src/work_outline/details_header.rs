@@ -211,7 +211,7 @@ impl WorkItemDetails {
             .child(side_card_note("Behind main, quota and 7-day spend are not reported to the app yet.", theme));
         let now = chrono::Utc::now();
         let mut recent: Vec<_> = rows.into_iter().filter(|row| row.activity > 0).collect();
-        recent.sort_by(|a, b| b.activity.cmp(&a.activity));
+        recent.sort_by_key(|row| std::cmp::Reverse(row.activity));
         let activity = side_card("work-item-activity", "Activity", theme)
             .when(recent.is_empty(), |el| el.child(side_card_note("No chat activity yet.", theme)))
             .children(recent.into_iter().take(4).map(|row| {

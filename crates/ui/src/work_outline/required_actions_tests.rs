@@ -277,7 +277,7 @@ fn completion_reply(params: &serde_json::Value) -> Result<serde_json::Value, mas
 fn waiting_control_sends_a_deadline(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (overview, calls, vcx) = m4_overview(cx, dir.path(), m4::snapshot("s1"), completion_reply);
-    let _details = open_details(&overview, vcx, UI);
+    let _details = open_details_expanded(&overview, vcx, UI);
     draw(vcx);
     assert!(row_bounds(vcx, "work-item-waiting-control".into()).is_some());
     click(vcx, "waiting-tomorrow".into());
@@ -1244,6 +1244,8 @@ fn container_template_button_shows_and_applies_proposal(cx: &mut gpui::TestAppCo
     snapshot.instruction_proposals = vec![proposal];
     let (overview, calls, vcx) = m4_overview(cx, dir.path(), snapshot, proposal_reply);
     overview.update(vcx, |o, cx| o.open_work_item_details("s1".into(), LAUNCH.into(), cx));
+    let details = overview.read_with(vcx, |o, _| o.work_item_details.clone().unwrap());
+    details.update(vcx, |d, cx| d.set_all_sections_for_test(true, cx));
     vcx.run_until_parked();
     draw(vcx);
     assert!(row_bounds(vcx, "work-item-template-proposals-inline".into()).is_none());

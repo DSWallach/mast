@@ -358,11 +358,15 @@ mod tests {
     #[test]
     fn section_defaults_match_first_visit_rules() {
         let open: Vec<&str> = registry(DetailKind::Project).iter().filter(|s| s.default_open).map(|s| s.id).collect();
-        assert_eq!(open, ["chats", "queue"], "a project opens only chats and queue");
+        assert_eq!(open, ["chats", "items", "models"], "a project opens the Work it changes hourly and its roles (R12)");
         assert!(registry(DetailKind::SpaceRoot).iter().all(|s| !s.default_open), "the Space root starts closed");
         assert!(!default_open(DetailKind::Item, "directives"), "a plain item has no such section");
         assert!(!default_open(DetailKind::Item, "instructions"));
         assert!(default_open(DetailKind::Item, "chats"), "a plain item keeps its defaults");
+        assert!(!default_open(DetailKind::Item, "artifacts"), "Context reads closed with its summary");
+        assert!(layout_default_open(DetailKind::Item, "models", true));
+        assert!(!layout_default_open(DetailKind::Item, "models", false), "Compact reads the roles table closed");
+        assert!(layout_default_open(DetailKind::Item, "chats", false));
         assert!(!default_open(DetailKind::Item, "no-such-section"));
     }
 

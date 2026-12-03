@@ -2837,7 +2837,7 @@ fn changed_marker_shows_in_details_and_outline_and_clears(cx: &mut gpui::TestApp
         );
         o.set_mode(OverviewMode::Outline, cx);
     });
-    let _details = open_details(&overview, vcx, API);
+    let _details = open_details_expanded(&overview, vcx, API);
     let outline = format!("outline-artifacts-changed-{}", row_key::item("s1", API));
     let marked = |vcx: &mut gpui::VisualTestContext, n: u8| {
         row_bounds(vcx, format!("work-item-artifact-changed-{}", id(n))).is_some()
@@ -2928,7 +2928,7 @@ fn work_item_details_list_artifacts_and_the_outline_counts_them(cx: &mut gpui::T
         .is_none()
     );
 
-    let details = open_details(&overview, vcx, API);
+    let details = open_details_expanded(&overview, vcx, API);
     let y = |vcx: &mut gpui::VisualTestContext, n: u8| {
         row_bounds(vcx, format!("work-item-artifact-{}", id(n)))
             .unwrap_or_else(|| panic!("artifact {n} row"))
@@ -3808,7 +3808,7 @@ fn details_chat_association_toasts_drift_instead_of_confirming(cx: &mut gpui::Te
 
     // Disassociating chat-ui from Launch loses its instructions: toast
     // with Undo that re-assigns it.
-    let details = open_details(&overview, vcx, UI);
+    let details = open_details_expanded(&overview, vcx, UI);
     click(vcx, "work-item-chat-remove-0");
     assert!(details.read_with(vcx, |d, _| d.captured_drift.is_none()));
     assert_eq!(

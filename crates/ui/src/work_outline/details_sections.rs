@@ -41,7 +41,7 @@ impl WorkItemDetails {
         let dir = self.state.read(cx).data_dir.clone();
         self.sections.ensure_loaded(dir.as_deref());
         let kind = self.detail_kind();
-        let side_column = crate::theme::Theme::of(cx).ui_style.behavior.side_column;
+        let side_column = cx.try_global::<crate::theme::Theme>().is_none_or(|theme| theme.ui_style.behavior.side_column);
         self.sections.is_open_in_layout(kind, id, forced_open, side_column)
     }
 
@@ -69,7 +69,7 @@ impl WorkItemDetails {
         let dir = self.state.read(cx).data_dir.clone();
         self.sections.ensure_loaded(dir.as_deref());
         let kind = self.detail_kind();
-        let side_column = crate::theme::Theme::of(cx).ui_style.behavior.side_column;
+        let side_column = cx.try_global::<crate::theme::Theme>().is_none_or(|theme| theme.ui_style.behavior.side_column);
         let was_open: Vec<&'static str> = if open {
             Vec::new()
         } else {
