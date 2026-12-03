@@ -102,6 +102,7 @@ const PROJECT_SECTIONS: &[SectionSpec] = &[
     spec("items", Work, false),
     spec("queue", Work, true),
     spec("swarm", Work, false),
+    spec("living-docs", Work, false),
     spec("waiting", Work, false),
     spec("models", Models, false),
     spec("description", Context, false),

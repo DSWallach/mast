@@ -1244,6 +1244,8 @@ pub fn outline_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<impl Render + 
 enum DetailsPreview {
     Plain,
     Swarm,
+    /// A project with the Living docs ledger open (R23).
+    LivingDocs,
     /// A project's Manager section with Hand Off asking for confirmation.
     Tracker,
     /// A project with the Queue, Manager and Models sections open.
@@ -1279,7 +1281,7 @@ impl DetailsPreview {
             Self::ModelsSpace | Self::ModelsEditor | Self::ModelsSpaceEditor => &["models"],
             Self::Collapsed => &[],
             Self::Directives => &["directives"],
-            Self::Plain | Self::Swarm | Self::Tracker => return None,
+            Self::Plain | Self::Swarm | Self::LivingDocs | Self::Tracker => return None,
         };
         Some((if matches!(self, Self::ModelsSpace | Self::ModelsSpaceEditor) { SpaceRoot } else { Project }, open))
     }
@@ -1288,6 +1290,7 @@ impl DetailsPreview {
         match self {
             Self::Plain => "plain",
             Self::Swarm => "swarm",
+            Self::LivingDocs => "living-docs",
             Self::Tracker => "tracker",
             Self::Project => "project",
             Self::ModelsSpace => "models-space",
@@ -1450,6 +1453,12 @@ pub fn swarm_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<impl Render + us
     outline_fixture_with(data_dir, DetailsPreview::Swarm, cx)
 }
 
+/// The Work Outline fixture with the project's Living docs ledger open: one
+/// row of each status, the owed row chosen, and the Register form.
+pub fn living_docs_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<impl Render + use<>> {
+    outline_fixture_with(data_dir, DetailsPreview::LivingDocs, cx)
+}
+
 fn outline_fixture_with(data_dir: PathBuf, preview: DetailsPreview, cx: &mut App) -> Entity<impl Render + use<>> {
     use crate::work_outline::{
         model::{OutlineChat, OutlineSpace},
@@ -1459,6 +1468,7 @@ fn outline_fixture_with(data_dir: PathBuf, preview: DetailsPreview, cx: &mut App
     // The shell below would otherwise start the host's tray, which blocks on D-Bus.
     crate::status_light::NATIVE_CHROME_SUPPRESSED.store(true, std::sync::atomic::Ordering::Relaxed);
     let swarm = preview == DetailsPreview::Swarm;
+    let living_docs = preview == DetailsPreview::LivingDocs;
     let tracker = preview == DetailsPreview::Tracker;
     // The Models previews carry their own snapshot (defaults at the Space and the project) in the
     // state, the outline and the panel, and open the sections they show from a preseeded file.
@@ -1472,7 +1482,7 @@ fn outline_fixture_with(data_dir: PathBuf, preview: DetailsPreview, cx: &mut App
             snapshot.user_action_requests.clear();
             Some(snapshot)
         }
-        DetailsPreview::Plain | DetailsPreview::Swarm | DetailsPreview::Tracker => None,
+        DetailsPreview::Plain | DetailsPreview::Swarm | DetailsPreview::LivingDocs | DetailsPreview::Tracker => None,
     };
     let sections_dir = preview.open_sections().map(|(kind, open)| {
         let dir = data_dir.join(format!("details-sections-{}", preview.scene()));
@@ -1561,6 +1571,7 @@ fn outline_fixture_with(data_dir: PathBuf, preview: DetailsPreview, cx: &mut App
             {
                 ""
             } else if swarm
+                || living_docs
                 || preview.on_project()
                 || std::env::var("MAST_PREVIEW_QUEUE").as_deref() == Ok("project")
                 || std::env::var_os("MAST_PREVIEW_RESYNC").is_some()
@@ -1577,13 +1588,16 @@ fn outline_fixture_with(data_dir: PathBuf, preview: DetailsPreview, cx: &mut App
         if swarm {
             details.set_preview_swarm(cx);
         }
+        if living_docs {
+            details.set_preview_living_docs(cx);
+        }
         if tracker {
             details.set_preview_manager();
         }
         details.set_data(
             Some(Arc::new(if let Some(snapshot) = variant {
                 snapshot
-            } else if swarm {
+            } else if swarm || living_docs {
                 crate::work_outline::details_panel::swarm_preview_snapshot(outline_with_requests("s1"))
             } else if tracker {
                 crate::work_outline::details_panel::manager_preview_snapshot(outline_with_requests("s1"))

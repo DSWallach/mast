@@ -61,6 +61,8 @@ mod friction_section;
 
 #[path = "details_swarm.rs"]
 mod swarm_section;
+#[path = "details_living_docs.rs"]
+mod living_docs_section;
 #[cfg(feature = "snapshot")]
 pub(crate) use swarm_section::preview_snapshot as swarm_preview_snapshot;
 
@@ -420,6 +422,8 @@ pub(crate) struct WorkItemDetails {
     manager: manager_section::ManagerState,
     /// The collapsed Swarm section of a project item (W5-T4).
     pub(crate) swarm: swarm_section::SwarmState,
+    /// The Living docs ledger of a project item (R23, `details_living_docs.rs`).
+    pub(crate) living_docs: living_docs_section::LivingDocsState,
     /// Per-role model defaults: the table, its editor and the Undo toast (`details_models.rs`).
     models: models_section::ModelsState,
     /// Cached model price status and the re-fetch control (`details_pricing.rs`).
@@ -716,6 +720,7 @@ impl WorkItemDetails {
             directives: Default::default(),
             manager: Default::default(),
             swarm: Default::default(),
+            living_docs: Default::default(),
             models: Default::default(),
             pricing: Default::default(),
             context_profile: context_profile_section::ContextProfileState::new(
@@ -1355,6 +1360,7 @@ impl Render for WorkItemDetails {
             self.render_items_section(&item, &snapshot, &theme, cx),
             self.render_queue_section(&item, &snapshot, &theme, cx),
             self.render_swarm_section(&snapshot, &theme, cx),
+            self.render_living_docs_section(&snapshot, &theme, cx),
             self.render_waiting_section(&item, &snapshot, &theme, window, cx),
         ];
         let models = vec![self.render_models_section(Some(&item), &snapshot, &theme, cx)];

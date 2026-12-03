@@ -139,7 +139,7 @@ Phase A (data and RPCs) is done on `work/uio-t12a-living-docs-data`. Phase B (th
 - **Exempt a commit:** `ExemptLivingDocCommit {spaceId, projectId, docId, commit, reason}` returns `{docId, commit, applies, releasedLand}`.
   - A short id is resolved in the Space repository. A full id is also accepted for a commit that repository does not have.
   - `applies: false` means the commit already landed, so the exemption does not clear existing debt.
-- **Check drift now:** `CheckLivingDocDrift {spaceId, projectId}` returns `{commit, changes [{docId, from, to}]}`. It checks the commit checked out in the Space folder.
+- **Check drift now:** `CheckLivingDocDrift {spaceId, projectId}` returns `{commit, changes [{docId, from, to}]}`. It checks the project's last landed commit; the commit checked out in the Space folder is used only before anything has landed.
 - **Dismiss:** `DismissOwedUpdate`. This is unchanged and only applies to owed updates that have a key.
 - **Update in a chat:** `CreateChatForWorkItem` with the row's owner item. The owed update's summary goes in the first prompt.
 

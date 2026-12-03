@@ -1158,6 +1158,12 @@ impl Shell {
         );
         self.set_right_active(RightSurface::File(id), cx);
     }
+    /// [`Self::open_workspace_file_link`] for callers outside the shell; a
+    /// target that does not resolve leaves the shell unchanged.
+    pub(crate) fn open_workspace_file(&mut self, target: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.open_workspace_file_link(target, window, cx)
+    }
+
     pub(super) fn open_workspace_file_link(
         &mut self,
         target: &str,

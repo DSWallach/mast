@@ -502,6 +502,23 @@ impl Shell {
         }
     }
 
+    /// [`Self::open_start_chat_or_notice`] with `prompt` already in the
+    /// dialog's input (the living-docs ledger's "Update in a chat").
+    pub(crate) fn open_start_chat_with_prompt(
+        &mut self,
+        space_id: &str,
+        item_id: &str,
+        prompt: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_start_chat_or_notice(space_id, item_id, cx);
+        if let Some(dialog) = self.start_chat_dialog() {
+            let input = dialog.input.clone();
+            input.update(cx, |input, cx| input.set_text(prompt, cx));
+            self.validate_start_chat(cx);
+        }
+    }
+
     /// [`Self::open_start_manager`], showing a failure as the sidebar notice.
     pub(crate) fn open_start_manager_or_notice(
         &mut self,
