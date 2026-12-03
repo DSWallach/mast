@@ -10378,14 +10378,14 @@ fn parent_of(rig: &Rig, chat: &str) -> Option<String> {
 
 fn final_status_wakes(core: &EngineCore, chat: &str) -> usize {
     let status = core.orchestrator_wakes.status(chat);
-    status.held.iter().chain(&status.recent).filter(|e| e.key.starts_with("role-complete:")).count()
+    status.held.iter().chain(&status.recent).filter(|e| e.summary.contains("Your item is complete")).count()
 }
 
 fn held_report(core: &EngineCore, chat: &str, text: &str) -> bool {
     core.orchestrator_wakes.status(chat).held.iter().any(|e| e.report.as_deref() == Some(text))
 }
 
-async fn call_tool(rig: &Rig, chat: &str, key: &str, tool: &str, arguments: Value) -> Result<Value, String> {
+async fn role_tool(rig: &Rig, chat: &str, key: &str, tool: &str, arguments: Value) -> Result<Value, String> {
     let lease = rig.core.sessions.agent_tokens().mint(chat, key, SPACE, &rig.core.device_id);
     rig.client
         .call(mast_proto::agent_tools::TOOL_CALL_METHOD, json!({ "token": lease.token(), "tool": tool, "arguments": arguments }))
@@ -10568,15 +10568,15 @@ async fn an_agent_cannot_archive_a_role_holder_before_its_item_completes() {
     let slice = lead_item(&rig, "Slice", None, json!({})).await;
     let lead = start_lead(&rig, &slice, "lead", Some(&manager)).await.unwrap();
     for (key, args) in [("plain", json!({ "chatId": lead })), ("forced", json!({ "chatId": lead, "force": true, "reason": "done" }))] {
-        let refused = call_tool(&rig, &manager, key, mast_proto::agent_tools::tools::CHAT_ARCHIVE, args).await.unwrap_err();
+        let refused = role_tool(&rig, &manager, key, mast_proto::agent_tools::tools::CHAT_ARCHIVE, args).await.unwrap_err();
         assert!(refused.contains("hand off instead"), "{refused}");
     }
     assert!(!rig.core.workspace.chat(&lead).unwrap().unwrap().archived);
     // The info path (and so the finished-worker sweep, which shares the rule) says the same.
-    let info = call_tool(&rig, &manager, "info", mast_proto::agent_tools::tools::CHAT_ARCHIVE_INFO, json!({ "chatIds": [lead] })).await.unwrap();
+    let info = role_tool(&rig, &manager, "info", mast_proto::agent_tools::tools::CHAT_ARCHIVE_INFO, json!({ "chatIds": [lead] })).await.unwrap();
     assert_eq!(info["chats"][&lead]["archivable"], false, "{info}");
     complete_item(&rig, &slice, "complete-slice").await;
-    call_tool(&rig, &manager, "after", mast_proto::agent_tools::tools::CHAT_ARCHIVE, json!({ "chatId": lead })).await.unwrap();
+    role_tool(&rig, &manager, "after", mast_proto::agent_tools::tools::CHAT_ARCHIVE, json!({ "chatId": lead })).await.unwrap();
     assert!(rig.core.workspace.chat(&lead).unwrap().unwrap().archived, "archivable once the item completes");
     rig.core.shutdown().await;
 }
@@ -10592,7 +10592,7 @@ async fn a_role_reaches_its_own_subtree_and_a_sibling_subtree_is_refused() {
     let leaf_b = lead_item(&rig, "Leaf B", Some(&b), json!({})).await;
     let worker_a = start_worker(&rig, &leaf_a, "leaf-a", &lead_a).await.unwrap();
     let worker_b = start_worker(&rig, &leaf_b, "leaf-b", &lead_b).await.unwrap();
-    let info = call_tool(
+    let info = role_tool(
         &rig,
         &lead_a,
         "reach",
