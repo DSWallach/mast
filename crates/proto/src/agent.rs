@@ -1493,7 +1493,7 @@ pub mod agent_tools {
         pub const APPROVED_BUILDS: [&str; 2] = [APPROVED_BUILD_VERDICT, APPROVED_BUILD_CONTROL];
 
         /// The Work Outline tools, in catalog order.
-        pub const WORK_OUTLINE: [&str; 28] = [
+        pub const WORK_OUTLINE: [&str; 29] = [
             READ_CURRENT,
             READ_SUBTREE,
             HEALTH,
