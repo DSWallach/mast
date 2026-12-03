@@ -245,10 +245,7 @@ pub enum InstallKind {
 
 impl InstallKind {
     pub fn supports_desktop_update(&self) -> bool {
-        match self {
-            Self::MacApp { .. } => true,
-            _ => false,
-        }
+        matches!(self, Self::MacApp { .. })
     }
 
     pub async fn stage_desktop(
@@ -574,6 +571,7 @@ pub fn relaunch_binary_after_exit(exe: &Path, args: &[std::ffi::OsString]) {
 
 pub(crate) fn relaunch_binary_after_pid(pid: u32, exe: &Path, args: &[std::ffi::OsString]) {
     use std::os::unix::process::CommandExt as _;
+    #[allow(clippy::disallowed_methods)] // absolute /bin/sh; runs after the engine is gone, outside the mast_harness gate
     let mut command = std::process::Command::new("/bin/sh");
     command
         .arg("-c")
@@ -1068,6 +1066,7 @@ mod tests {
         std::fs::write(&script, "#!/bin/sh\ntouch \"$1\"\n").unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
+        #[allow(clippy::disallowed_methods)] // test: absolute /bin/sh
         let mut child = std::process::Command::new("/bin/sh")
             .args(["-c", "sleep 0.1"])
             .spawn()

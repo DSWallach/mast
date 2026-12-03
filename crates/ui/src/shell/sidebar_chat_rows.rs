@@ -224,6 +224,7 @@ impl Render for SidebarPane {
 }
 
 impl Shell {
+    #[allow(clippy::too_many_arguments)] // flat parameters; a params struct would reshape every caller
     pub(super) fn render_chat_row(
         &self,
         id: String,
@@ -389,7 +390,7 @@ impl Shell {
             status_color
         };
         let status_label: Option<&str> = job_label.as_deref().or(status_label);
-        let compact = search_query.is_none() && self.settings.sidebar_compact;
+        let compact = search_query.is_none();
         let show_label = search_query.is_some() || self.settings.sidebar_show_project_label;
         let remote = chat.is_some_and(|chat| {
             self.state.read(cx).local_device_id.as_deref() != Some(chat.device_id.as_str())

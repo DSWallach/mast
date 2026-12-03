@@ -488,6 +488,7 @@ fn file_tree_rows(
     indices: &[usize],
     collapsed: &std::collections::HashSet<String>,
 ) -> (Vec<FileTreeRow>, Vec<String>) {
+    #[allow(clippy::too_many_arguments)] // flat parameters; a params struct would reshape every caller
     fn visit(
         files: &[FileDiff],
         indices: &[usize],

@@ -297,11 +297,10 @@ impl PrMergedWakes {
             status.merged_at.as_deref().and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok()).map(|at| at.timestamp_millis())
         } else { None };
         let first_merge = previous.is_none() && merge_at.is_some();
-        if transition {
-            if let Err(error) = self.resolve_merged_handoffs(&url, status) {
-                tracing::warn!(%error, "failed to resolve merged PR handoffs");
-                return;
-            }
+        if transition
+            && let Err(error) = self.resolve_merged_handoffs(&url, status) {
+            tracing::warn!(%error, "failed to resolve merged PR handoffs");
+            return;
         }
         let mut enabled_spaces = None;
         if status.state.eq_ignore_ascii_case("merged") && (transition || first_merge || (observed_merge.is_some() && checkout.is_some())) {

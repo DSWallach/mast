@@ -11,12 +11,16 @@ Read this before you start. These rules are in force, and the plan is `docs/plan
 - **GUI**: never start a nested compositor or a GUI app on the laptop.
 
 ## Desktop builds (D-25 gate)
-1. Check the gate first. Memory must be at most 75% used and CPU at most 95% busy over 30 s:
-   `ssh -o BatchMode=yes desktop 'free | awk "/Mem/{printf \"mem %.0f%%\n\", (\$2-\$7)/\$2*100}"; vmstat 30 2 | tail -1 | awk "{print \"cpu busy\", 100-\$15 \"%\"}"; df -h /mnt/rust-builds | tail -1'`
-   If either limit is exceeded, wait a few minutes and check again. Never fall back to the laptop.
+1. Check the gate first, using the live D-25 gate script on the desktop:
+   `ssh -o BatchMode=yes desktop '~/.local/libexec/mast/desktop-gate.sh --local 30'`
+   The desktop counts as busy when CPU is above 190% of its 12 cores (95% of its 24 threads; I/O wait counts as idle) or memory is above 75%. If it's busy, wait a few minutes and check again. Never fall back to the laptop.
 2. Push your branch to origin, then make the desktop see the commit:
    `ssh -o BatchMode=yes desktop 'git -C ~/Work/mast fetch -q origin <your-branch>'`
-3. Start on a free slot, trying a, b, c and d first; use e or f only if a–d are all busy and the gate passes:
+3. Start on a free slot under the D-73 slot policy:
+   - Use slots a, b and c by default; their targets are on /mnt/rust-builds.
+   - Use slot d or e when /mnt/rust-builds lacks disk, or (D-75) whenever a, b and c are all busy and CPU and memory pass the gate. Their targets are on /home.
+   - Never use slot f.
+   - Report any refusal on d or e to the Manager with the exact text.
    ```
    sha=$(git rev-parse HEAD); s=a; name=uio-<ticket>-<what>-$(date +%H%M%S)
    scripts/remote-cargo.sh start --admit --checkout Work/mast $sha Work/mast-target-$s 1 desktop Work/mast-wt-build-$s $s $name -- cargo nextest run -p mast-ui --no-fail-fast

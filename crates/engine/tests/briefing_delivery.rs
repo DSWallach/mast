@@ -274,6 +274,7 @@ async fn the_wired_notice_stays_off_until_the_setting_is_on() {
     rig.core.shutdown().await;
 }
 
+#[allow(clippy::disallowed_methods)] // test fixture repository
 fn git(dir: &std::path::Path, args: &[&str]) {
     assert!(
         Command::new("git")

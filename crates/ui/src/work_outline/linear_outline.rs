@@ -308,6 +308,7 @@ pub(crate) fn issue_row_tooltip(issue: &LinearIssueSummary) -> String {
 /// assignee and the rest in the tooltip). Click opens the issue per the
 /// web-link preference. The details panel keeps the full text chip
 /// ([`issue_chip`]).
+#[allow(clippy::too_many_arguments)] // flat parameters; a params struct would reshape every caller
 pub(crate) fn issue_row_icons(
     id: String,
     identifier: &str,

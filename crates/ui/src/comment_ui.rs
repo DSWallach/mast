@@ -181,6 +181,7 @@ fn comment_accent_bar(color: gpui::Hsla) -> gpui::Div {
 }
 
 /// Fixed height, so an open draft never fights the fold tween.
+#[allow(clippy::too_many_arguments)] // flat parameters; a params struct would reshape every caller
 pub(crate) fn render_comment_draft<T: 'static>(
     path: &str,
     line: u32,

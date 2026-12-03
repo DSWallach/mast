@@ -201,6 +201,7 @@ pub(crate) fn fixture_actor() -> WorkOutlineActor {
     }
 }
 
+#[allow(clippy::too_many_arguments)] // flat parameters; a params struct would reshape every caller
 pub(crate) fn fixture_item(
     id: &str,
     space_id: &str,

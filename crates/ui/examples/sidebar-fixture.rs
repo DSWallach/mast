@@ -1,4 +1,4 @@
-//! Isolated native sidebar review fixture. MAST_SIDEBAR_COMPACT / MAST_SIDEBAR_HIDE_LABEL select layout.
+//! Isolated native sidebar review fixture. MAST_SIDEBAR_HIDE_LABEL hides the project label.
 use gpui::{AppContext, Bounds, WindowBounds, WindowOptions, px, size};
 use mast_ui::*;
 
@@ -12,7 +12,6 @@ fn main() -> anyhow::Result<()> {
         gpui_tokio::init(cx); gpui_base::init(cx);
         let mut settings = settings::UiSettings::default();
         settings.sidebar_show_branch = true;
-        settings.sidebar_compact = mast_proto::env::var_os("MAST_SIDEBAR_COMPACT").is_some();
         settings.sidebar_show_project_label = mast_proto::env::var_os("MAST_SIDEBAR_HIDE_LABEL").is_none();
         settings.sidebar_organization = settings::SidebarOrganization::InOneList;
         settings.sidebar_width = 310.0;

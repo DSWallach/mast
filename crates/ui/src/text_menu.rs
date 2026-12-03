@@ -10,6 +10,7 @@ use gpui::{
 pub(crate) struct Entry {
     label: &'static str,
     enabled: bool,
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     run: Rc<dyn Fn(&mut Window, &mut App)>,
 }
 
@@ -148,10 +149,9 @@ impl RenderOnce for TextMenu {
                     gpui::canvas(
                         move |_, window, cx| {
                             mount.update(cx, |state, cx| {
-                                if std::mem::take(&mut state.pending_focus) {
-                                    if let Some(index) = first {
-                                        window.focus(&state.focus[index], cx);
-                                    }
+                                if std::mem::take(&mut state.pending_focus)
+                                    && let Some(index) = first {
+                                    window.focus(&state.focus[index], cx);
                                 }
                             });
                         },

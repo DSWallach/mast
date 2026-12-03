@@ -41,6 +41,8 @@
 //! non-forced lists in between; after that, and after a restart, the last
 //! fresh reading up to 30 minutes old.
 
+#![allow(clippy::result_large_err)] // ProbeError is returned by value across the probe/broker APIs; boxing it reshapes every caller
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -547,11 +549,10 @@ impl AgentAccounts {
             }
             HarnessId::Antigravity => {
                 if mast_harness::antigravity_cli_path().is_some() {
-                    if detect_antigravity_email().is_some() {
-                        LocalSignInStatus::SignedIn
-                    } else if mast_harness::antigravity_home()
-                        .map(|h| h.join("antigravity-cli").exists())
-                        .unwrap_or(false)
+                    if detect_antigravity_email().is_some()
+                        || mast_harness::antigravity_home()
+                            .map(|h| h.join("antigravity-cli").exists())
+                            .unwrap_or(false)
                     {
                         LocalSignInStatus::SignedIn
                     } else {
@@ -2512,10 +2513,9 @@ impl AgentAccounts {
 
     async fn antigravity_usage(&self) -> Option<UsageSnapshot> {
         #[cfg(test)]
-        if let Ok(fake_json) = std::env::var("MAST_TEST_ANTIGRAVITY_USAGE_JSON") {
-            if let Ok(val) = serde_json::from_str(&fake_json) {
-                return parse_antigravity_usage(&val);
-            }
+        if let Ok(fake_json) = std::env::var("MAST_TEST_ANTIGRAVITY_USAGE_JSON")
+            && let Ok(val) = serde_json::from_str(&fake_json) {
+            return parse_antigravity_usage(&val);
         }
 
         if crate::driver_hooks::fake_usage().is_some() {
@@ -2523,6 +2523,7 @@ impl AgentAccounts {
         }
 
         let exe = mast_harness::antigravity_cli_path()?;
+        #[allow(clippy::disallowed_methods)] // absolute path from mast_harness::antigravity_cli_path
         let mut cmd = tokio::process::Command::new(exe);
         cmd.args(["--output-format", "json", "--print", "/usage"]);
         let child = cmd.output();

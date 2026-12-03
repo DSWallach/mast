@@ -399,7 +399,6 @@ impl WorkItemDetails {
             .as_ref()
             .map(|snapshot| {
                 required_actions::proposals_for(snapshot, scope_item)
-                    .into_iter()
                     .filter(|p| required_actions::is_pending(p))
                     .cloned()
                     .collect()

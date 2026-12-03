@@ -37,6 +37,7 @@
 //! `state::tests::change_request_retry_*` in `mast-ui`; the schedule replayed
 //! here comes from the same `mast_harness::backoff` helper.
 #![allow(clippy::disallowed_methods)] // fixture git commands are tests (post-mortem P3)
+#![allow(clippy::doc_overindented_list_items)] // the budget formula above is aligned on purpose
 
 #[cfg(test)]
 #[path = "../../../test_support/isolation.rs"]

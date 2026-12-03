@@ -45,7 +45,7 @@ impl Render for ContextIndicator {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx);
         if has_window(self.usage) {
-            render(self.usage, cx.entity(), &theme).into_any_element()
+            render(self.usage, cx.entity(), theme).into_any_element()
         } else {
             div().into_any_element()
         }

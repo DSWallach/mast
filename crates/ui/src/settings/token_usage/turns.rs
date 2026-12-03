@@ -162,6 +162,7 @@ fn groups(
                 g.turns
             )
         };
+        #[allow(clippy::manual_checked_ops)] // zero branch shows its own message
         let requests = if g.requests == 0 {
             "Request counts unreported".to_owned()
         } else {

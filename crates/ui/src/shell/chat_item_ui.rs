@@ -342,7 +342,8 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let item = facts.item.as_ref()?;
-        let (trimmed, segments) = item.trimmed_path(2);
+        let (trimmed, segments) =
+            item.trimmed_path(crate::components::breadcrumb_depth(theme));
         let full: SharedString = item
             .path
             .iter()
@@ -897,6 +898,7 @@ impl Shell {
 
     /// One accordion row: icon, label, a one-line summary and a chevron; the
     /// `body` shows only while the row is open.
+    #[allow(clippy::too_many_arguments)] // flat parameters; a params struct would reshape every caller
     pub(super) fn item_accordion(
         &mut self,
         name: &'static str,

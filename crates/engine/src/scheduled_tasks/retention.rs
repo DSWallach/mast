@@ -99,6 +99,7 @@ pub(crate) struct Facts<'a> {
 }
 
 /// A verdict for every chat, in input order.
+#[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
 pub(crate) fn assess(
     facts: &Facts<'_>,
     policy: Policy,

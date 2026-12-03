@@ -9,7 +9,6 @@ struct ConnectScreen: View {
     @Environment(\.snapshotRendering) private var snapshot
     @AppStorage("lockTimeoutSeconds") private var lockTimeout = 0
     @AppStorage("quickActions") private var quickActions = false
-    @AppStorage("mastStyleChoice") private var styleChoice = "match"
     @AppStorage("mastAppearanceChoice") private var appearanceChoice = "system"
     @State private var scanning = false
     @State private var forgetError = ""
@@ -17,8 +16,8 @@ struct ConnectScreen: View {
     @State private var confirmChange = false
     @State private var scanAfterChange = false
     @State private var scanError = ""
-    var body: some View { HorizonScroll { VStack(alignment: .leading, spacing: 24) {
-        HorizonHeader(title: "Connect")
+    var body: some View { MastScroll { VStack(alignment: .leading, spacing: 24) {
+        MastHeader(title: "Connect")
         Text("Connect to Mast on your Mac to see your chats and requests.").font(.system(size: 16)).lineSpacing(4).foregroundStyle(style.muted(scheme))
         VStack(alignment: .leading, spacing: 9) { Text("BRIDGE URL").font(.system(size: 10, weight: .bold)).tracking(1.3).foregroundStyle(style.muted(scheme)); Group { if snapshot { Text(model.address).frame(maxWidth: .infinity, alignment: .leading) } else { TextField("Bridge URL", text: $model.address).frame(minHeight: 44).contentShape(Rectangle()).disabled(model.isPaired).textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL) } }.padding(16).background(style.slate.opacity(0.12), in: RoundedRectangle(cornerRadius: style.controlRadius)) }
         VStack(alignment: .leading, spacing: 9) { Text("PAIRING CODE").font(.system(size: 10, weight: .bold)).tracking(1.3).foregroundStyle(style.muted(scheme)); Group { if snapshot { Text("Enter code from your Mac").foregroundStyle(style.muted(scheme)).frame(maxWidth: .infinity, alignment: .leading) } else { SecureField("Enter code from your Mac", text: $model.pairingCode).frame(minHeight: 44).contentShape(Rectangle()).textInputAutocapitalization(.never).autocorrectionDisabled() } }.padding(16).background(style.slate.opacity(0.12), in: RoundedRectangle(cornerRadius: style.controlRadius)) }
@@ -30,7 +29,6 @@ struct ConnectScreen: View {
                 .frame(maxWidth: .infinity, minHeight: 52).background(style.muted(scheme), in: RoundedRectangle(cornerRadius: style.controlRadius)).contentShape(Rectangle())
         }.buttonStyle(MastTapTargetStyle()).disabled(model.pairingInProgress || model.pairingCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty).accessibilityIdentifier("connect-button")
         if let error = model.pairingError { Text(error).font(.system(size: 13)).foregroundStyle(style.ink(scheme)).accessibilityIdentifier("pairing-error") }
-        Picker("Style", selection: $styleChoice) { Text("Match Mac").tag("match"); Text("Default").tag("default"); Text("Industrial").tag("industrial"); Text("Horizon").tag("horizon") }.tint(style.muted(scheme))
         Picker("Appearance", selection: $appearanceChoice) { Text("System").tag("system"); Text("Light").tag("light"); Text("Dark").tag("dark") }.tint(style.muted(scheme))
         HStack { Circle().fill(model.connection.hasPrefix("Connected") ? Color.green : style.slate).frame(width: 7, height: 7); Text(model.connection); Spacer(); Button("Disconnect") { model.forget() } }.font(.system(size: 13)).foregroundStyle(style.muted(scheme))
         if model.isPaired { Button("Forget this Mac") { confirmForget = true }.foregroundStyle(style.muted(scheme)); if !forgetError.isEmpty { Text(forgetError).font(.system(size: 12)) } }

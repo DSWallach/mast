@@ -51,7 +51,7 @@ use crate::settings::notifications::{NotificationsEvent, NotificationsPage};
 use crate::settings::shortcuts::{ShortcutsEvent, ShortcutsPage};
 use crate::settings::{
     self, CHAT_PANEL_MIN, ComposerSendBehavior, JUMP_SLOTS, KeymapConfig, RIGHT_PANE_DEFAULT,
-    RIGHT_PANE_MIN, SIDEBAR_DEFAULT, SIDEBAR_MAX, SIDEBAR_MIN, SavePolicy, ShortcutId,
+    RIGHT_PANE_MIN, SIDEBAR_MAX, SIDEBAR_MIN, SavePolicy, ShortcutId,
     SidebarOrganization, SidebarSort, TERMINAL_DEFAULT_HEIGHT, TERMINAL_MAX_VH,
     TERMINAL_MIN_HEIGHT, UiSettings, badge_combo, jump_hints_visible, modifier_send_hint_visible,
     platform_combo, sidebar_pin_profile_key,
@@ -835,6 +835,7 @@ pub struct Shell {
     /// existing multi-PR `CHAT_LINK_STATUS` endpoint.
     chat_header_links: std::collections::HashMap<String, ChatHeaderLinkCache>,
     board_links_revision: u64,
+    #[allow(dead_code)] // the board-links request path has no caller yet
     board_links_generation: u64,
     board_link_versions: std::collections::HashMap<String, u64>,
     /// Chats whose link status changed since the last Tracker rebuild; one
@@ -1945,10 +1946,10 @@ impl Shell {
     fn sidebar_shown_width(&self) -> f32 {
         if self.sidebar_is_overlay() {
             self.settings
-                .sidebar_width
+                .rail_width()
                 .min((self.viewport_width - 24.0).max(0.0))
         } else {
-            sidebar_width_for_viewport(self.settings.sidebar_width, self.viewport_width)
+            sidebar_width_for_viewport(self.settings.rail_width(), self.viewport_width)
         }
     }
 
@@ -2096,6 +2097,7 @@ impl Shell {
     /// The picker's Diffs card / the `+` menu's Diff row: every click opens a
     /// FRESH diff tab with its own scope/base selection (multiple diff
     /// panels, user request).
+    #[allow(dead_code)] // no caller yet
     pub(crate) fn open_chat_changes(&mut self, chat_id: String, cx: &mut Context<Self>) {
         self.open_chat(chat_id, cx);
         // `open_chat` changes AppState selection immediately, while the
@@ -2130,6 +2132,7 @@ impl Shell {
     /// Fetch a finished subagent's frozen transcript blob
     /// (`{chat_id}/{doc_id}`); on ANY failure fall back to watching the doc
     /// — the blob upload is best-effort engine-side.
+    #[allow(dead_code)] // no caller yet
     fn spawn_subagent_snapshot_fetch(
         &self,
         chat_id: &str,
@@ -2695,6 +2698,14 @@ impl Shell {
                             }
                             AppearanceSettingsEvent::CodeFontSizeChanged(size) => {
                                 this.set_code_font_size(size, cx);
+                            }
+                            AppearanceSettingsEvent::LiveAppIconChanged(value) => {
+                                this.settings.live_app_icon = value;
+                                // The Notifications page holds its own copy.
+                                this.notifications_page = None;
+                                this.sync_status_light(cx);
+                                this.schedule_save(cx);
+                                cx.notify();
                             }
                         },
                     ));
@@ -4447,7 +4458,7 @@ impl Render for Shell {
                     PaneResizeKind::Sidebar,
                     || SidebarResize,
                     |shell, _| {
-                        shell.settings.sidebar_width = SIDEBAR_DEFAULT;
+                        shell.settings.reset_rail_width();
                         shell.sidebar_edge_bounce = None;
                     },
                     cx,

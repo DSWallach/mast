@@ -392,7 +392,7 @@ impl Shell {
             return;
         }
         if event.keystroke.key == "escape" && self.work_outline_menu.is_open() {
-            self.dismiss_work_outline_menu(window, cx);
+            self.escape_work_outline_menu(window, cx);
             cx.stop_propagation();
             return;
         }

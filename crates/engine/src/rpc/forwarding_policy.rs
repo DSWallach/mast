@@ -20,22 +20,6 @@ pub(super) fn forward_deadline(method: &str) -> std::time::Duration {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_forwarded_price_refetch_outlasts_the_fetch_timeout() {
-        assert!(forward_deadline(methods::REFETCH_PRICING) > crate::pricing::FETCH_TIMEOUT);
-    }
-
-    #[test]
-    fn model_recommendations_is_forwardable_like_model_stats() {
-        assert!(forwardable(methods::GET_MODEL_RECOMMENDATIONS));
-        assert!(forwardable(methods::GET_MODEL_STATS));
-    }
-}
-
 /// ControlRpc methods that honor `targetDeviceId` (feature-inventory §2.1). Extend this
 /// list (plus [`is_stream_method`] for streams) to make more of the surface
 /// device-addressable — the handlers themselves need no changes.
@@ -213,4 +197,20 @@ pub(super) fn is_stream_method(method: &str) -> bool {
             | methods::SEARCH_WORKSPACE_CONTENT
             | methods::UPDATE_STATUS
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_forwarded_price_refetch_outlasts_the_fetch_timeout() {
+        assert!(forward_deadline(methods::REFETCH_PRICING) > crate::pricing::FETCH_TIMEOUT);
+    }
+
+    #[test]
+    fn model_recommendations_is_forwardable_like_model_stats() {
+        assert!(forwardable(methods::GET_MODEL_RECOMMENDATIONS));
+        assert!(forwardable(methods::GET_MODEL_STATS));
+    }
 }

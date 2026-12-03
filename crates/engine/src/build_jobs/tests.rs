@@ -2,6 +2,7 @@
 //! network. The detached supervisor is exercised for real: the test binary re-enters itself as
 //! `build-job-supervise <id>` (see [`supervisor_entry`]).
 
+#![allow(clippy::cloned_ref_to_slice_refs)] // assert_eq! against one-element array literals
 #![allow(clippy::disallowed_methods)] // test repositories are built with plain `git`
 
 use super::*;

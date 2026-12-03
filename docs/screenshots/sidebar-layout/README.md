@@ -3,7 +3,7 @@ chats, icons and PR metadata are synthetic; no engine or account is connected.
 
 ```sh
 cargo run -p mast-ui --example sidebar-fixture --features project-palette-fixture
-MAST_SIDEBAR_COMPACT=1 cargo run -p mast-ui --example sidebar-fixture --features project-palette-fixture
+cargo run -p mast-ui --example sidebar-fixture --features project-palette-fixture
 ```
 
 Set `MAST_SIDEBAR_HIDE_LABEL=1` to start with the project/device label hidden.

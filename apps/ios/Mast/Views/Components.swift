@@ -2,20 +2,20 @@ import SwiftUI
 
 private struct SnapshotRenderingKey: EnvironmentKey { static let defaultValue = false }
 extension EnvironmentValues { var snapshotRendering: Bool { get { self[SnapshotRenderingKey.self] } set { self[SnapshotRenderingKey.self] = newValue } } }
-struct HorizonScroll<Content: View>: View {
+struct MastScroll<Content: View>: View {
     @Environment(\.mastStyle) private var style
     @Environment(\.snapshotRendering) private var snapshot
     @ViewBuilder var content: Content
     var body: some View { if snapshot { content.fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top) } else { ScrollView { content } } }
 }
-struct HorizonHeader: View {
+struct MastHeader: View {
     @Environment(\.mastStyle) private var style
     let title: String
     var count: Int? = nil
     @Environment(\.colorScheme) private var scheme
     @ScaledMetric(relativeTo: .largeTitle) private var titleSize = 34
     var body: some View { VStack(alignment: .leading, spacing: 16) {
-        Text("Mast").font(style.serif(26)).foregroundStyle(style.muted(scheme)).accessibilityAddTraits(.isHeader)
+        Text("Mast").font(style.ui(26)).foregroundStyle(style.muted(scheme)).accessibilityAddTraits(.isHeader)
         HStack(alignment: .firstTextBaseline, spacing: 10) { Text(title).font(style.semibold(24)); if let count { Text("\(count)").font(style.ui(14)).foregroundStyle(style.muted(scheme)) }; Spacer() }.foregroundStyle(style.ink(scheme))
     } }
 }

@@ -341,18 +341,17 @@ impl ScheduledTasks {
             _ => None,
         };
         let mutates = operation.is_some();
-        if let Some(operation) = operation {
-            if self.0.store.replay(operation, &input)? {
-                response.tasks = self
-                    .0
-                    .store
-                    .tasks()?
-                    .into_iter()
-                    .filter(|t| !t.deleted)
-                    .collect();
-                response.runs = self.listed_runs()?;
-                return Ok(response);
-            }
+        if let Some(operation) = operation
+            && self.0.store.replay(operation, &input)? {
+            response.tasks = self
+                .0
+                .store
+                .tasks()?
+                .into_iter()
+                .filter(|t| !t.deleted)
+                .collect();
+            response.runs = self.listed_runs()?;
+            return Ok(response);
         }
         match request {
             ScheduledTasksRequest::List => {}

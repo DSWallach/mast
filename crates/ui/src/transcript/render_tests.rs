@@ -164,6 +164,7 @@ fn live_frame_statistics_count_only_valid_live_rows(cx: &mut gpui::TestAppContex
     if std::env::var_os(CHILD).is_none() {
         let module = module_path!().split_once("::").unwrap().1;
         let test = format!("{module}::live_frame_statistics_count_only_valid_live_rows");
+        #[allow(clippy::disallowed_methods)] // test helper spawns the process directly
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &test, "--nocapture"])
             .env(CHILD, "1").env("MAST_FRAME_STATS", "1").output().unwrap();

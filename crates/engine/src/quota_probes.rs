@@ -14,6 +14,8 @@
 //! gate ([`QuotaLaunchGate`]) is what dispatches worker launches through the
 //! broker.
 
+#![allow(clippy::result_large_err)] // ProbeError is returned by value across the probe/broker APIs; boxing it reshapes every caller
+
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};

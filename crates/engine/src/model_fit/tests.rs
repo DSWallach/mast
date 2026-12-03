@@ -1315,7 +1315,7 @@ fn seeded_probes_are_deterministic_and_near_ten_percent() {
 /// Floor raised to Medium, cooldown over (so a canary would be eligible), and
 /// `haiku` and `flash` demoted for the class.
 fn canary_ready_rig() -> Rig {
-    let mut rig = rig(0.0);
+    let rig = rig(0.0);
     raise_floor_to_medium(rig.router.ledger());
     rig.clock.set(T0 + 7 * DAY);
     rig

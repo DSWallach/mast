@@ -52,6 +52,7 @@ impl Shell {
             })
             .collect();
         let ordered = {
+            #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
             let mut groups: Vec<(Option<(String, String)>, Vec<mast_proto::Chat>)> = Vec::new();
             for chat in chats {
                 let key = sidebar_group_key(self.settings.sidebar_organization, &chat)
@@ -231,7 +232,7 @@ impl Shell {
             .iter()
             .map(|row| {
                 sidebar_row_height(
-                    self.settings.sidebar_compact,
+                    true,
                     self.settings.sidebar_show_project_label,
                     row.branch.is_some(),
                     row.change_request.is_some(),
@@ -257,6 +258,7 @@ impl Shell {
                 )
             })
             .collect();
+        #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
         let mut regular_groups: Vec<(Option<(String, String)>, Vec<ActiveChatRow>)> = Vec::new();
         for row in regular_rows {
             if let Some(index) = custom_sections
@@ -314,7 +316,7 @@ impl Shell {
                 };
                 drag.source_index = index;
                 drag.row_height = sidebar_row_height(
-                    self.settings.sidebar_compact,
+                    true,
                     self.settings.sidebar_show_project_label,
                     rows[index].branch.is_some(),
                     rows[index].change_request.is_some(),
@@ -477,7 +479,7 @@ impl Shell {
             for (group_index, row) in rows.into_iter().enumerate() {
                 if omit_closed_rows {
                     let height = sidebar_row_height(
-                        self.settings.sidebar_compact,
+                        true,
                         self.settings.sidebar_show_project_label,
                         row.branch.is_some(),
                         row.change_request.is_some(),
@@ -508,7 +510,7 @@ impl Shell {
                     .then(|| chat.config.as_ref().map(|c| c.harness))
                     .flatten();
                 let height = sidebar_row_height(
-                    self.settings.sidebar_compact,
+                    true,
                     self.settings.sidebar_show_project_label,
                     branch.is_some(),
                     change_request.is_some(),
@@ -1092,26 +1094,23 @@ impl Shell {
         let shown = self.archived_shown.max(INITIAL);
         let visible_count = total.min(shown);
         let has_more = total > shown;
-        // "Show more" matches the row slot: compact rows are 29px, so the
-        // button shrinks with them instead of towering over the list.
-        let more_height = if self.settings.sidebar_compact {
-            super::sidebar_row_height(
-                true,
-                true,
-                false,
-                false,
-                crate::ui_style::current(cx).tokens,
-            )
-        } else {
-            36.0
-        };
+        // "Show more" matches the row slot, which follows the layout's row
+        // height, so the button shrinks with it instead of towering over the
+        // list.
+        let more_height = super::sidebar_row_height(
+            true,
+            true,
+            false,
+            false,
+            crate::ui_style::current(cx).tokens,
+        );
         let body_height = SIDEBAR_DISCLOSURE_BODY_INSET
             + rows
                 .iter()
                 .take(shown)
                 .map(|row| {
                     sidebar_row_height(
-                        self.settings.sidebar_compact,
+                        true,
                         self.settings.sidebar_show_project_label,
                         row.branch.is_some(),
                         row.change_request.is_some(),
@@ -1467,7 +1466,7 @@ impl Shell {
             let harness = self.settings.sidebar_show_harness
                 .then(|| chat.config.as_ref().map(|c| c.harness)).flatten();
             let height = sidebar_row_height(
-                self.settings.sidebar_compact, self.settings.sidebar_show_project_label,
+                true, self.settings.sidebar_show_project_label,
                 row.branch.is_some(), row.change_request.is_some(), theme.ui_style.tokens,
             );
             self.cached_chat_row(ChatRowArgs {

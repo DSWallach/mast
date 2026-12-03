@@ -812,8 +812,7 @@ pub fn conversation_markdown_gap(theme: &Theme, fallback: f32) -> f32 {
     theme.ui_style.tokens.grid.unwrap_or(fallback)
 }
 
-pub fn conversation_markdown_bullet_size(theme: &Theme) -> f32 {
-    let _ = theme;
+pub fn conversation_markdown_bullet_size() -> f32 {
     5.0
 }
 

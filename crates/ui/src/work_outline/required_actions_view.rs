@@ -1148,6 +1148,7 @@ impl RequiredActionsList {
     }
 
     /// Send one resolve (the request is already marked in flight).
+    #[allow(clippy::too_many_arguments)] // flat parameters; a params struct would reshape every caller
     fn send_resolve(
         &mut self,
         request_id: String,

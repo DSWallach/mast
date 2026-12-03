@@ -12,7 +12,7 @@ pub(crate) use settings_parts::{
     settings_autosave_choice, settings_background_thumbnail, settings_choice,
     settings_compact_action, settings_destination, settings_device_switcher,
     settings_error_strip, settings_ghost_action, settings_import_close,
-    settings_import_error, settings_import_mode, settings_import_warning, settings_layout_preview,
+    settings_import_error, settings_import_mode, settings_import_warning, settings_layout_card,
     settings_meta_line, settings_option_card, settings_page_header, settings_page_subtitle,
     settings_picker, settings_report_panel, settings_row_tile, settings_row_tile_tinted,
     settings_row_title, settings_send_behavior_group, settings_send_behavior_option,
@@ -21,6 +21,8 @@ pub(crate) use settings_parts::{
     settings_theme_miniature, settings_unarchive_action, settings_warning_strip,
 };
 
+mod help_card_parts;
+pub use help_card_parts::help_card;
 mod outline_parts;
 mod changes_parts;
 pub(crate) use changes_parts::*;
@@ -96,7 +98,8 @@ fn layout_type_adjustment(theme: &Theme) -> f32 {
     match theme.ui_style.layout {
         crate::ui_style::UiLayout::Minimal => 0.0,
         crate::ui_style::UiLayout::Compact => -1.0,
-        crate::ui_style::UiLayout::Guided => 1.0,
+        // Guided keeps Minimal's type; it adds labels and hints, not size.
+        crate::ui_style::UiLayout::Guided => 0.0,
     }
 }
 
@@ -168,7 +171,7 @@ fn button_full(
     let (spacing_scale, font_adjustment, height) = match theme.ui_style.layout {
         crate::ui_style::UiLayout::Minimal => (1.0, 0.0, None),
         crate::ui_style::UiLayout::Compact => (0.75, -1.0, Some(24.0)),
-        crate::ui_style::UiLayout::Guided => (1.0, 1.0, Some(34.0)),
+        crate::ui_style::UiLayout::Guided => (1.0, 0.0, Some(30.0)),
     };
     let button = div()
         .id(id)
@@ -429,6 +432,16 @@ pub fn status_dot(theme: &Theme, status: Status) -> Div {
     div().size(px(7.0)).rounded_full().bg(color)
 }
 
+/// How many path titles a header breadcrumb shows: Guided shows the whole
+/// path, the other layouts the last two.
+pub fn breadcrumb_depth(theme: &Theme) -> usize {
+    if theme.ui_style.behavior.full_breadcrumbs {
+        usize::MAX
+    } else {
+        2
+    }
+}
+
 /// Status dot with the word revealed by the active layout.
 pub fn status_indicator(theme: &Theme, status: Status, label: &'static str) -> Div {
     div()
@@ -498,6 +511,7 @@ pub fn user_message_bubble(
 }
 
 /// Wrap the assistant reply when design overrides ask for a surface.
+#[allow(clippy::too_many_arguments)] // flat parameters; a params struct would reshape every caller
 pub fn agent_message_bubble(
     theme: &Theme,
     _identity: gpui::Hsla,
@@ -568,7 +582,9 @@ pub fn section_header(
         .flex()
         .flex_col()
         .child(field_label(theme, label))
-        .when(theme.ui_style.behavior.help_cards, |el| {
+        .when(
+            theme.ui_style.behavior.hints == crate::ui_style::HintMode::Inline,
+            |el| {
             el.when_some(help, |el, help| {
                 el.child(
                     div()
@@ -613,6 +629,8 @@ mod tests {
         let base = Theme::dark().with_ui_style(UiStyle::resolve(UiStyleId::Default, UiLayout::Minimal));
         let changed = Theme::dark().with_ui_style(overrides.apply(base.ui_style));
         assert_ne!(toolbar_control(div(), &base, true).style(), toolbar_control(div(), &changed, true).style());
+        // The default composer border already is `theme.border`, so start from another colour to see the override replace it.
+        assert_ne!(conversation_parts::conversation_input_surface(div(), &base, base.accent, 8.0, base.accent).style(), conversation_parts::conversation_input_surface(div(), &changed, base.accent, 8.0, base.accent).style());
         assert_ne!(conversation_parts::conversation_tool_chip_frame(false, 32.0, 28.0, 4.0, 1.0, &base).style(), conversation_parts::conversation_tool_chip_frame(false, 32.0, 28.0, 4.0, 1.0, &changed).style());
         assert_ne!(conversation_parts::conversation_code_frame("base".into(), None, vec![], div().into_any_element(), &base).style(), conversation_parts::conversation_code_frame("changed".into(), None, vec![], div().into_any_element(), &changed).style());
     }

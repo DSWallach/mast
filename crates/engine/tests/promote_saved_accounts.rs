@@ -113,6 +113,7 @@ async fn set_live(rig: &Rig, key: &str) {
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)] // test-only; holding the guard across the await is intended
 async fn promoting_writes_the_homes_own_keychain_item_and_marks_the_slot() {
     let rig = rig(false);
     write_slot(rig.tmp.path(), "claude-code", SLOT_A, "acct-a", claude_creds("tok-a"));
