@@ -707,6 +707,9 @@ pub struct UiSettings {
     /// Submit using Enter or the platform modifier plus Enter.
     pub composer_send_behavior: ComposerSendBehavior,
     pub sidebar_width: f32,
+    /// Overview rail width in the Compact layout, which keeps its own width
+    /// (232 px by default) so the other layouts' width is untouched.
+    pub compact_sidebar_width: f32,
     pub changes_file_list_width: f32,
     pub changes_scope_map: bool,
     pub sidebar_collapsed: bool,
@@ -720,7 +723,6 @@ pub struct UiSettings {
     /// Optional harness branding and repository metadata shown below each
     /// session title.
     pub sidebar_show_project_label: bool,
-    pub sidebar_compact: bool,
     pub sidebar_outline_groups: bool,
     pub team_tab_visibility: TeamTabVisibility,
     pub compact_single_chat: bool,
@@ -932,6 +934,8 @@ where
     settings.remove("openWebLinksInZeron");
     settings.remove("sidebarOverview");
     settings.remove("sidebarSectionsByProfile");
+    // Retired when the layout took over sidebar row density.
+    settings.remove("sidebarCompact");
     Ok(settings)
 }
 
@@ -975,6 +979,7 @@ impl Default for UiSettings {
             profile_at_migration: None,
             window_geometry: None,
             sidebar_width: SIDEBAR_DEFAULT,
+            compact_sidebar_width: crate::ui_style::COMPACT_RAIL_WIDTH,
             changes_file_list_width: 240.0,
             changes_scope_map: false,
             sidebar_collapsed: false,
@@ -982,7 +987,6 @@ impl Default for UiSettings {
             sidebar_organization: SidebarOrganization::InOneList,
             sidebar_sort: SidebarSort::LastUpdated,
             sidebar_show_project_label: true,
-            sidebar_compact: true,
             sidebar_outline_groups: true,
             team_tab_visibility: TeamTabVisibility::Auto,
             compact_single_chat: true,
@@ -1116,6 +1120,39 @@ impl UiSettings {
             }
     }
 
+    /// The Overview rail's default width in the chosen layout.
+    fn layout_rail_default(&self) -> Option<f32> {
+        crate::ui_style::UiStyle::resolve(crate::ui_style::UiStyleId::Default, self.ui_layout)
+            .tokens
+            .rail_width
+    }
+
+    /// The Overview rail width for the chosen layout: Compact keeps its own.
+    pub fn rail_width(&self) -> f32 {
+        if self.layout_rail_default().is_some() {
+            self.compact_sidebar_width
+        } else {
+            self.sidebar_width
+        }
+    }
+
+    /// Store a dragged rail width for the chosen layout only.
+    pub fn set_rail_width(&mut self, width: f32) {
+        if self.layout_rail_default().is_some() {
+            self.compact_sidebar_width = width;
+        } else {
+            self.sidebar_width = width;
+        }
+    }
+
+    /// Reset the chosen layout's rail to its default width.
+    pub fn reset_rail_width(&mut self) {
+        match self.layout_rail_default() {
+            Some(width) => self.compact_sidebar_width = width,
+            None => self.sidebar_width = SIDEBAR_DEFAULT,
+        }
+    }
+
     /// Clamp widths into their legal ranges (also heals NaN to defaults).
     pub fn clamped(mut self) -> Self {
         self.transcript_width = normalize_transcript_width(self.transcript_width);
@@ -1126,6 +1163,12 @@ impl UiSettings {
             SIDEBAR_MIN,
             SIDEBAR_MAX,
             SIDEBAR_DEFAULT,
+        );
+        self.compact_sidebar_width = clamp_or(
+            self.compact_sidebar_width,
+            SIDEBAR_MIN,
+            SIDEBAR_MAX,
+            crate::ui_style::COMPACT_RAIL_WIDTH,
         );
         // The right pane has no persisted upper bound: its live drag clamps
         // against the current window, which is unavailable while loading.

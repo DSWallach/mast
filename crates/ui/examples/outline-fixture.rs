@@ -5,8 +5,7 @@
 //!
 //! `cargo run -p mast-ui --example outline-fixture`
 //!
-//! MAST_PALETTE_LIGHT selects the light appearance; MAST_SIDEBAR_COMPACT the
-//! compact row density.
+//! MAST_PALETTE_LIGHT selects the light appearance.
 use gpui::{AppContext, Bounds, WindowBounds, WindowOptions, px, size};
 use mast_ui::*;
 
@@ -32,7 +31,6 @@ fn main() -> anyhow::Result<()> {
         gpui_tokio::init(cx);
         gpui_base::init(cx);
         let mut settings = settings::UiSettings::default();
-        settings.sidebar_compact = mast_proto::env::var_os("MAST_SIDEBAR_COMPACT").is_some();
         settings.surface = mast_theme::SurfacePreference::Frosted;
         settings.save(&data).unwrap();
         settings::init(settings.clone(), data.clone(), cx);

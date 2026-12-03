@@ -1112,8 +1112,9 @@ impl Render for Walkthrough {
             .text_color(theme.text)
             // No fill: the host paints it (the pane fill in the right pane,
             // the page background full width; D-70).
-            .children(crate::ui_style::help_card(
+            .children(crate::components::help_card(
                 "review-walkthrough",
+                "Walkthrough",
                 "Follow each step to understand the change, then mark it reviewed.",
                 &theme,
                 cx,

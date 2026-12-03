@@ -342,7 +342,8 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let item = facts.item.as_ref()?;
-        let (trimmed, segments) = item.trimmed_path(2);
+        let (trimmed, segments) =
+            item.trimmed_path(crate::components::breadcrumb_depth(theme));
         let full: SharedString = item
             .path
             .iter()

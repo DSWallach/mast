@@ -2424,7 +2424,7 @@ mod tests {
                     }
                 }
                 // Compact has no right pane: whatever shows there sits on the page.
-                let compact = theme.clone().with_ui_style(UiStyle::DENSE);
+                let compact = theme.clone().with_ui_style(UiStyle::COMPACT);
                 assert_eq!(compact.pane_bg(), compact.page_bg(), "{id} Compact");
             }
         }
