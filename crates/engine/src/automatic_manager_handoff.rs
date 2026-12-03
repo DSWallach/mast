@@ -105,6 +105,9 @@ fn start_inner(
         let mut retries = HashMap::<String, tokio::time::Instant>::new();
         let mut failures = HashMap::<String, u32>::new();
         let mut rechecked_parked = HashSet::new();
+        // When each pending intent's successor was first seen started while
+        // its source was not at a quiet point (by operation).
+        let mut started_waits = HashMap::<String, tokio::time::Instant>::new();
         let mut rescan_all = true;
         // Role-less chats judged not to be coordinators, by the turn judged. A
         // change to what the judgement reads (a role adopted, a worker started
@@ -208,13 +211,16 @@ fn start_inner(
                 } else {
                     crate::coordinator_handoff::at_quiet_point(&sessions, &wakes, &handle, intent.critical)
                 };
-                // Once the successor's first turn started it acts on the
-                // role: commit now instead of waiting for the source to fall
-                // quiet (which a busy source may never do), so the scope moves
-                // to the successor and the source is stopped and retired.
-                if !committed && launch.automatic_handoff_still_owned(intent) && !ready
-                    && !launch.automatic_successor_started(intent)
-                {
+                // Once the successor's first turn started it acts on the role,
+                // so the wait for a quiet source is bounded: the source's
+                // current turn ending, or STARTED_SUCCESSOR_WAIT, whichever is
+                // first. A user who keeps writing to the source cannot hold
+                // the commit off; what they sent is forwarded once it lands.
+                let waited_out = !committed && !ready && launch.automatic_successor_started(intent) && {
+                    let since = *started_waits.entry(intent.request.operation_id.clone()).or_insert(now);
+                    !sessions.turn_in_flight(&intent.source) || now.duration_since(since) >= STARTED_SUCCESSOR_WAIT
+                };
+                if !committed && launch.automatic_handoff_still_owned(intent) && !ready && !waited_out {
                     continue;
                 }
                 if tokens.manager_status().test_hook("automatic_handoff_attempt", &intent.source) {
@@ -310,6 +316,7 @@ fn start_inner(
                 }
             }
             retries.retain(|source, _| pending_sources.contains(source.as_str()));
+            started_waits.retain(|operation, _| pending.iter().any(|intent| intent.request.operation_id == *operation));
             // A deferred-only pass does not visit every session. Do not mark
             // a concurrently arrived watch version seen until a full pass.
             let rows: Vec<Session> = if rescan_all { rx.borrow_and_update().clone() } else { rx.borrow().clone() };
@@ -837,6 +844,10 @@ pub(crate) fn source_ready(sessions: &SessionsEngine, handle: &crate::doc_host::
         && handle.doc().read_commands().is_ok_and(|commands| commands.iter()
             .all(|command| command.status != mast_doc::SessionCommandStatus::Pending))
 }
+
+/// How long a started automatic successor waits for its busy source to reach
+/// a quiet point before the hand-off commits anyway.
+const STARTED_SUCCESSOR_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn notify_handoff_retry(
     source: &crate::doc_host::ChatDocHandle, operation: &str, message: &str,

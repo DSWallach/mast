@@ -1262,7 +1262,11 @@ impl WorkItemLaunchService {
                     .automatic_intent(source, &reserved.operation_id)
                     .filter(|intent| intent.parked)
             {
-                self.cancel_automatic_handoff(&parked, wakes, "a manual hand-off replaced it")?;
+                self.cancel_automatic_handoff(
+                    &parked,
+                    wakes,
+                    &format!("a manual hand-off to chat {requested_successor} replaced it"),
+                )?;
             }
             let pending = self.workspace.part_done_hand_off_from(source);
             if let Some(manager) = manager
@@ -2147,11 +2151,14 @@ impl WorkItemLaunchService {
         tokens.pending_handoffs.settle_automatic(&intent.source, operation, false)
             .map_err(|err| engine_error(err.into()))?;
         wakes.finish_automatic_manager_handoff(&successor, operation);
+        let holder = self.workspace.standing_role_of_chat(&intent.source)
+            .and_then(|role| role.current_chat_id)
+            .unwrap_or_else(|| intent.source.clone());
         self.notify_chat(
             &intent.source,
             &derive_id(operation, "automatic-handoff-cancelled"),
             &format!(
-                "[Mast system message: Automatic handoff {operation} to chat {successor} was cancelled: {reason}. This chat keeps its role; it can hand off again.]"
+                "[Mast system message: Automatic handoff {operation} to chat {successor} was cancelled: {reason}. Chat {holder} holds the Manager role; it can hand off again.]"
             ),
         )?;
         self.doc_host.kick_drains();
@@ -2726,7 +2733,15 @@ No active workers.");
                 // A Lead and a Manager keep the parent that started them (the Manager above); a launch from the UI has none.
                 keeps_parent: true,
             }),
-            hand_off.is_some(),
+            // A hand-off successor follows its source's current parent (or
+            // that parent's hand-off successor), re-derived now: the parent
+            // frozen in the request may since have handed off.
+            hand_off
+                .and_then(|(_, source, _, _)| {
+                    let source = self.workspace.chat(source).ok().flatten()?;
+                    self.workspace.live_parent(&source.id).or(source.parent_chat_id)
+                })
+                .as_deref(),
         )?;
         // A Work Outline launch has no Run worktree directive, so stamp the
         // branch needed for opted-in PR tracking here. This launch-time lookup
@@ -3095,8 +3110,10 @@ No active workers.");
                     }
                 }
             } else if self.workspace.superseded_by(source).is_some() {
-                // An automatic hand-off's source is idle: record its stop so
-                // the successor is not held.
+                // An automatic hand-off's source is idle, or (a started
+                // successor's bounded wait ran out) still in a turn: end it,
+                // forward what it was sent and record its stop, so the
+                // successor is not held.
                 self.doc_host.confirm_handed_off_stopped_soon(source);
             }
         }
@@ -3773,20 +3790,19 @@ No active workers.");
         config: Option<ChatConfig>,
         parent_chat_id: Option<&str>,
         role: Option<ProvisionalRole>,
-        parent_may_move: bool,
+        current_parent: Option<&str>,
     ) -> Result<(), WorkOutlineError> {
         match self.workspace.chat(chat_id).map_err(engine_error)? {
             Some(chat) => {
                 if chat.space_id.as_deref() != Some(space_id) {
                     return Err(conflict("The launch's Chat belongs to another Space"));
                 }
-                // A hand-off successor's id is derived from its operation, so
-                // it is this launch's chat; its parent may since have been
-                // moved (by the user, or by its own parent's hand-off), and a
-                // retry keeps that move instead of failing on it forever.
-                if !parent_may_move
-                    && parent_chat_id.is_some()
+                // A hand-off successor may since have moved with its source's
+                // parent (that parent handed off): it may sit under the
+                // parent re-derived from the source now, and nowhere else.
+                if parent_chat_id.is_some()
                     && chat.parent_chat_id.as_deref() != parent_chat_id
+                    && (current_parent.is_none() || chat.parent_chat_id.as_deref() != current_parent)
                 {
                     return Err(conflict("The launch's Chat has another parent Chat"));
                 }
