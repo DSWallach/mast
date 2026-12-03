@@ -1,10 +1,12 @@
-//! UI overhaul colour rule R4 (D-68), enforced over the UI sources.
+//! UI overhaul colour rule R4 (D-68, D-72), enforced over the UI sources.
 //!
 //! - The role stripe (`outline_role_stripe`) is painted only on chat and
 //!   work-item rows in the Overview rail, and role colours
 //!   (`Theme::role_stripe`, `manager_accent`, `manager_wash`, `lead_accent`,
 //!   `space_manager_accent`, `coordinator_accent`) appear nowhere else but
 //!   those rows.
+//! - D-72: the stripe is drawn at the row's indent (`role_stripe_x`), not at
+//!   the rail edge.
 //!
 //! Each allowed site is listed with its exact count, so a new use fails here
 //! and has to be justified against the rule.
@@ -128,6 +130,32 @@ fn role_stripe_and_role_colours_stay_on_their_rows() {
         counts.stripe,
         allowed(ROLE_STRIPE_ALLOWED),
         "D-68: the role stripe is painted only on chat and work-item rows in the Overview rail"
+    );
+}
+
+/// D-72: every stripe call in the Overview rail takes its x from the row's
+/// indent (`role_stripe_x(row.depth)`), never a fixed offset at the rail edge.
+#[test]
+fn role_stripe_is_drawn_at_the_row_indent() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let source = code_only(
+        &fs::read_to_string(root.join("work_outline/outline_view.rs")).expect("read outline view"),
+    );
+    let calls: Vec<&str> = source.split("outline_role_stripe(").skip(1).collect();
+    assert_eq!(calls.len(), 1, "one stripe call site");
+    for call in calls {
+        let args = &call[..call.find("theme.role_stripe").unwrap_or(call.len())];
+        assert!(
+            args.contains("role_stripe_x(row.depth)"),
+            "D-72: the stripe x is the row's indent: {args}"
+        );
+    }
+    let guides = code_only(
+        &fs::read_to_string(root.join("work_outline/tree_guides.rs")).expect("read tree guides"),
+    );
+    assert!(
+        guides.contains("indent(depth) - ROLE_STRIPE_WIDTH"),
+        "D-72: role_stripe_x is derived from the row indent"
     );
 }
 

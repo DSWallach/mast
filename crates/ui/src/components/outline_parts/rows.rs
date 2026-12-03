@@ -20,18 +20,19 @@ pub fn outline_overview_header(theme: &Theme) -> Div {
         )
 }
 
-/// D-68: the 3 px stripe on the left edge of a chat or work-item row in the
-/// Overview rail, in the row's role colour ([`Theme::role_stripe`]). The row
-/// must be `relative`. Only those rows may paint it (colour_rules_lint).
-pub fn outline_role_stripe(selector: String, colour: gpui::Hsla) -> Div {
+/// D-68: the role stripe on a chat or work-item row in the Overview rail, in
+/// the row's role colour ([`Theme::role_stripe`]), drawn at `left` (D-72: the
+/// row's indent, from `tree_guides::role_stripe_x`). The row must be
+/// `relative`. Only those rows may paint it (colour_rules_lint).
+pub fn outline_role_stripe(selector: String, left: f32, width: f32, colour: gpui::Hsla) -> Div {
     div()
         .debug_selector(move || selector.clone())
         .absolute()
-        .left_0()
+        .left(px(left))
         .top_0()
         .bottom_0()
-        .w(px(3.0))
-        .rounded_l(px(2.0))
+        .w(px(width))
+        .rounded(px(width / 2.0))
         .bg(colour)
 }
 

@@ -3327,6 +3327,8 @@ impl OutlineView {
         let stripe = self.model.row_role(row).map(|role| {
             crate::components::outline_role_stripe(
                 format!("outline-role-stripe-{key}"),
+                super::tree_guides::role_stripe_x(row.depth),
+                super::tree_guides::ROLE_STRIPE_WIDTH,
                 theme.role_stripe(role),
             )
         });

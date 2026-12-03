@@ -2735,6 +2735,46 @@ fn outline_renders_compact_rows_with_stable_selectors(cx: &mut gpui::TestAppCont
     );
 }
 
+/// D-72: the role stripe sits at the row's indent (just left of its content,
+/// after the guide arm), not at the rail edge, at every depth and in every
+/// layout.
+#[gpui::test]
+fn role_stripes_sit_at_the_row_indent_in_every_layout(cx: &mut gpui::TestAppContext) {
+    use crate::work_outline::tree_guides::{INDENT_STEP, ROLE_STRIPE_WIDTH, role_stripe_x};
+    let dir = tempfile::tempdir().unwrap();
+    let (overview, _state, vcx) = outline_overview(cx, dir.path());
+    overview.update(vcx, |o, cx| o.set_mode(OverviewMode::Outline, cx));
+    for layout in crate::ui_style::UiLayout::ALL.iter().copied() {
+        vcx.update(|_, cx| {
+            let style =
+                crate::ui_style::UiStyle::resolve(crate::ui_style::UiStyleId::Default, layout);
+            cx.set_global(Theme::default().with_ui_style(style));
+        });
+        draw(vcx);
+        let mut depths = Vec::new();
+        for id in [LAUNCH, API, API_AUTH] {
+            let key = row_key::item("s1", id);
+            let depth = overview.read_with(vcx, |o, cx| {
+                o.outline.read(cx).model().row(&key).unwrap().depth
+            });
+            let row = row_bounds(vcx, format!("outline-row-{key}")).unwrap();
+            let stripe = row_bounds(vcx, format!("outline-role-stripe-{key}")).unwrap();
+            assert_eq!(
+                f32::from(stripe.origin.x - row.origin.x),
+                role_stripe_x(depth),
+                "{layout:?} {key} at depth {depth}"
+            );
+            assert_eq!(f32::from(stripe.size.width), ROLE_STRIPE_WIDTH);
+            depths.push((depth, f32::from(stripe.origin.x)));
+        }
+        // Depth 0, 1 and 2 relative to the first, one indent step apart.
+        for pair in depths.windows(2) {
+            assert_eq!(pair[1].0, pair[0].0 + 1, "{layout:?}");
+            assert_eq!(pair[1].1 - pair[0].1, INDENT_STEP, "{layout:?}");
+        }
+    }
+}
+
 /// The "Updated since you last viewed" dot shows in the Details list and on
 /// the Outline row after a new revision, and clears once the last-viewed
 /// record catches up (what opening the artifact does).
