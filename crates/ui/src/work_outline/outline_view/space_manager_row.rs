@@ -141,6 +141,8 @@ impl OutlineView {
                     .child(
                         div()
                             .id("outline-space-manager-state")
+                            .role(gpui::Role::Group)
+                            .aria_label(SharedString::from(self.space_manager_state(row)))
                             .debug_selector(|| "outline-space-manager-state".into())
                             .truncate()
                             .text_size(crate::typography::ui_rems(crate::typography::CAPTION_SIZE))

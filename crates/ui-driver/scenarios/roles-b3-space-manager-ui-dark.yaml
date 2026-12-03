@@ -41,6 +41,7 @@ steps:
     caption: The chat's Details tab shows the Space Manager, then Required Actions and the instructions.
   - expect:
       visible: "#detail-section-space-manager-projects-summary"
+      within: "#detail-section-space-manager-projects-toggle"
       text: "watching 2 projects"
     criterion: SM-C-3.projects.dark
     caption: All projects comes last and counts the same 2 projects as Space settings.
