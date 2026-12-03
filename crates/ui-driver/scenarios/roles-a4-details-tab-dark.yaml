@@ -63,6 +63,8 @@ steps:
     criterion: DET-C-2.dark
     caption: Coordination is still unfolded; the toggle is kept for this item.
   # Leaving the tab with an unsaved edit asks first.
+  - click: "#detail-section-coordination-toggle"
+    caption: Fold Coordination again so Instructions is on screen.
   - click: "#detail-section-instructions-toggle"
     caption: Unfold Instructions.
   - click: "#work-item-instruction-add"
