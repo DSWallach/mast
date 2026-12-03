@@ -12,7 +12,7 @@ pub fn outline_required_panel(theme: &Theme) -> Stateful<Div> {
         .flex_col()
         .border_l_1()
         .border_color(theme.border)
-        .bg(theme.surface)
+        .bg(theme.page_bg())
 }
 pub fn outline_required_close(theme: &Theme) -> Stateful<Div> {
     div()
@@ -111,7 +111,7 @@ pub fn outline_resolve_input(
         .rounded(px(theme.ui_style.tokens.control_radius.unwrap_or(4.0)))
         .border_1()
         .border_color(theme.accent)
-        .bg(theme.surface)
+        .bg(theme.inset_bg())
         .child(input)
 }
 

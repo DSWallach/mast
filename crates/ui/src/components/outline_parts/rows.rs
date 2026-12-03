@@ -8,7 +8,7 @@ pub fn outline_tree(theme: &Theme) -> Stateful<Div> {
         .debug_selector(|| "work-outline".into())
         .when_some(
             theme.ui_style.design_roles.outline_page_surface,
-            |el, page| el.bg(if page { theme.bg } else { theme.surface }),
+            |el, page| el.when(page, |el| el.bg(theme.page_bg())),
         )
 }
 
@@ -16,8 +16,48 @@ pub fn outline_overview_header(theme: &Theme) -> Div {
     div()
         .when_some(
             theme.ui_style.design_roles.outline_page_surface,
-            |el, page| el.bg(if page { theme.bg } else { theme.surface }),
+            |el, page| el.when(page, |el| el.bg(theme.page_bg())),
         )
+}
+
+/// Width of the D-68 role stripe, in px.
+pub const ROLE_STRIPE_WIDTH: f32 = 3.0;
+
+/// D-72 geometry of the role stripe in `layout`: how far before the row's
+/// content it starts, and its inset from the row's top and bottom, in px.
+pub fn outline_role_stripe_geometry(layout: crate::ui_style::UiLayout) -> (f32, f32) {
+    match layout {
+        crate::ui_style::UiLayout::Compact => (5.0, 3.0),
+        crate::ui_style::UiLayout::Minimal | crate::ui_style::UiLayout::Guided => (4.0, 4.0),
+    }
+}
+
+/// The row-local x of the role stripe on a row whose content starts at
+/// `content_x` (its indent): right of the tree guide, just left of the content.
+pub fn outline_role_stripe_x(content_x: f32, layout: crate::ui_style::UiLayout) -> f32 {
+    content_x - outline_role_stripe_geometry(layout).0
+}
+
+/// D-68: the role stripe on a chat or work-item row in the Overview rail, in
+/// the row's role colour ([`Theme::role_stripe`]). D-72: it is indented with
+/// the row, drawn just left of the content at `content_x`. The row must be
+/// `relative`. Only those rows may paint it (colour_rules_lint).
+pub fn outline_role_stripe(
+    selector: String,
+    content_x: f32,
+    colour: gpui::Hsla,
+    theme: &Theme,
+) -> Div {
+    let (_, inset) = outline_role_stripe_geometry(theme.ui_style.layout);
+    div()
+        .debug_selector(move || selector.clone())
+        .absolute()
+        .left(px(outline_role_stripe_x(content_x, theme.ui_style.layout)))
+        .top(px(inset))
+        .bottom(px(inset))
+        .w(px(ROLE_STRIPE_WIDTH))
+        .rounded(px(2.0))
+        .bg(colour)
 }
 
 /// Row chrome; selection, drag handling and content remain with the caller.

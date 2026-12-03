@@ -37,8 +37,8 @@ use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use gpui::{App, Global, Hsla, SharedString, hsla};
 use mast_syntax::HighlightKind;
 use mast_theme::{
-    AccentPreset, AccentSelection, Color as ModelColor, SurfacePreference, SurfaceTreatment,
-    ThemeRegistry, ThemeVariant,
+    AccentPreset, AccentSelection, Color as ModelColor, RoleColour, SurfacePreference,
+    SurfaceTreatment, ThemeRegistry, ThemeVariant,
 };
 use serde::{Deserialize, Serialize};
 
@@ -592,6 +592,42 @@ fn git_graph_tone(mut color: Hsla) -> Hsla {
     color
 }
 
+/// Smallest hue distances a role colour keeps from the pinned accent and from
+/// danger and warning.
+#[derive(Clone, Copy)]
+struct RoleGaps {
+    pinned: f32,
+    status: f32,
+}
+
+/// The Manager row is filled with its wash, so it keeps well clear of the
+/// pinned accent.
+const MANAGER_GAPS: RoleGaps = RoleGaps {
+    pinned: 0.12,
+    status: 0.08,
+};
+/// Other roles show only as a stripe or badge; the mockups' Lead blue and
+/// Space Manager pink sit this close to the Mast accent and danger.
+const ROLE_GAPS: RoleGaps = RoleGaps {
+    pinned: 0.06,
+    status: 0.05,
+};
+/// The least hue gap between two role colours. The mockups' Lead blue and
+/// Manager cyan sit 0.07 apart in dark and 0.079 in light.
+const ROLE_HUE_APART: f32 = 0.06;
+
+/// The role a chat or work-item row's left stripe is coloured for (D-68),
+/// in order of precedence when one item holds several roles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RoleStripe {
+    Manager,
+    SpaceManager,
+    Coordinator,
+    Lead,
+    /// A worker, a plain chat, or an item no role runs: the accent.
+    Plain,
+}
+
 /// The app theme. Two concrete instances — [`Theme::dark`] and [`Theme::light`].
 #[derive(Debug, Clone)]
 pub struct Theme {
@@ -826,24 +862,84 @@ impl Theme {
         self.accent
     }
 
-    /// Manager rows take the first ANSI hue of the active palette that stays
-    /// clear of the pinned accent and the danger and warning roles, so the
-    /// two never read alike after a palette or accent change.
+    /// Manager rows wear the D-68 Manager cyan ([`RoleColour`]). When that
+    /// reads too close to the pinned accent, danger or warning, they take the
+    /// first ANSI hue of the active palette that stays clear of them instead,
+    /// so the two never read alike after a palette or accent change.
     pub fn manager_accent(&self) -> Hsla {
-        let pinned = self.pinned_accent();
-        let clear = |color: Hsla, other: Hsla, gap: f32| {
-            let distance = (color.h - other.h).abs();
-            other.s < 0.15 || distance.min(1.0 - distance) > gap
+        self.role_colour(RoleColour::Manager, &[6, 5, 4, 2, 3], &[], MANAGER_GAPS)
+    }
+
+    /// Space Manager rows: pink, clear of the Manager hue.
+    pub fn space_manager_accent(&self) -> Hsla {
+        self.role_colour(
+            RoleColour::SpaceManager,
+            &[5, 3, 6, 4, 2],
+            &[self.manager_accent()],
+            ROLE_GAPS,
+        )
+    }
+
+    /// Coordinator rows: green, clear of the Manager and Space Manager hues.
+    pub fn coordinator_accent(&self) -> Hsla {
+        self.role_colour(
+            RoleColour::Coordinator,
+            &[2, 6, 4, 5, 3],
+            &[self.manager_accent(), self.space_manager_accent()],
+            ROLE_GAPS,
+        )
+    }
+
+    /// Lead rows: blue, clear of the other role hues.
+    pub fn lead_accent(&self) -> Hsla {
+        self.role_colour(
+            RoleColour::Lead,
+            &[4, 6, 2, 5, 3],
+            &[
+                self.manager_accent(),
+                self.space_manager_accent(),
+                self.coordinator_accent(),
+            ],
+            ROLE_GAPS,
+        )
+    }
+
+    /// D-68: the left stripe on a chat or work-item row in the Overview rail,
+    /// in the colour of the row's role. Rows without a role take the accent.
+    pub fn role_stripe(&self, role: RoleStripe) -> Hsla {
+        match role {
+            RoleStripe::Manager => self.manager_accent(),
+            RoleStripe::SpaceManager => self.space_manager_accent(),
+            RoleStripe::Coordinator => self.coordinator_accent(),
+            RoleStripe::Lead => self.lead_accent(),
+            RoleStripe::Plain => self.accent,
+        }
+    }
+
+    /// The role's D-68 colour, or when it reads too close to the pinned
+    /// accent, danger, warning or a hue in `taken`, the first clear ANSI hue
+    /// in `order`.
+    fn role_colour(
+        &self,
+        role: RoleColour,
+        order: &[usize],
+        taken: &[Hsla],
+        gaps: RoleGaps,
+    ) -> Hsla {
+        let dark = if self.appearance.is_dark() {
+            mast_theme::Appearance::Dark
+        } else {
+            mast_theme::Appearance::Light
         };
-        [5, 6, 4, 2, 3]
-            .into_iter()
-            .map(|index| flatten(self.terminal.ansi[index], self.bg))
-            .find(|color| {
-                color.s >= 0.15
-                    && clear(*color, pinned, 0.12)
-                    && clear(*color, self.danger, 0.08)
-                    && clear(*color, self.warning, 0.08)
-            })
+        let token: Hsla = gpui::rgb(role.hex(dark)).into();
+        if self.role_hue_clear(token, taken, gaps) {
+            return token;
+        }
+        let pinned = self.pinned_accent();
+        order
+            .iter()
+            .map(|index| flatten(self.terminal.ansi[*index], self.bg))
+            .find(|color| self.role_hue_clear(*color, taken, gaps))
             .unwrap_or_else(|| {
                 // A monochrome palette: the neutral furthest from the accent.
                 let neutrals = [
@@ -856,6 +952,18 @@ impl Theme {
                     .max_by(|a, b| gap(a).total_cmp(&gap(b)))
                     .unwrap_or(self.text)
             })
+    }
+
+    fn role_hue_clear(&self, color: Hsla, taken: &[Hsla], gaps: RoleGaps) -> bool {
+        let clear = |other: Hsla, gap: f32| {
+            let distance = (color.h - other.h).abs();
+            other.s < 0.15 || distance.min(1.0 - distance) > gap
+        };
+        color.s >= 0.15
+            && clear(flatten(self.pinned_accent(), self.bg), gaps.pinned)
+            && clear(self.danger, gaps.status)
+            && clear(self.warning, gaps.status)
+            && taken.iter().all(|other| clear(*other, ROLE_HUE_APART))
     }
 
     /// Low-emphasis Manager row fill, at the weight of [`Self::accent_wash`].
@@ -999,13 +1107,54 @@ impl Theme {
         self.glass().a < 1.0
     }
 
-    /// Shared background for the editor host and the adjacent Files column.
+    /// Shared background for the right pane: its frame, the editor host,
+    /// the adjacent Files column and the Item tab. This is [`Self::pane_bg`].
     pub fn panel_bg(&self) -> Hsla {
-        if self.is_glass() {
-            self.bg.opacity(0.4)
+        self.pane_bg()
+    }
+
+    /// The right pane's own fill (`--pane`, D-70): the accent mixed 8% into
+    /// the page background (10% in dark), so the pane reads apart from both
+    /// the main window and the rail. Derived from the current accent, so it
+    /// follows accent changes, and always opaque, so a frosted window keeps
+    /// its glass on the rail only. Layouts without a right pane (Compact,
+    /// [`crate::ui_style::StyleBehavior::pane_fill`] off) paint the page
+    /// background instead.
+    pub fn pane_bg(&self) -> Hsla {
+        if self.ui_style.behavior.pane_fill {
+            self.pane_tint()
         } else {
-            self.bg
+            self.page_bg()
         }
+    }
+
+    /// The `--pane` tint itself, whatever the layout.
+    pub fn pane_tint(&self) -> Hsla {
+        let amount = if self.appearance.is_dark() { 0.10 } else { 0.08 };
+        let accent = hsla(self.accent.h, self.accent.s, self.accent.l, 1.0);
+        crate::motion::mix(self.page_bg(), accent, amount)
+    }
+
+    /// The page background (`--bg`) for every panel except the Overview rail:
+    /// main content, the right pane, settings navigation, review and
+    /// walkthrough lists, the artifact contents rail, popover header and
+    /// footer strips and the title bar. Always opaque, so a frosted window
+    /// keeps its glass only on the rail ([`Self::rail_bg`]).
+    pub fn page_bg(&self) -> Hsla {
+        hsla(self.bg.h, self.bg.s, self.bg.l, 1.0)
+    }
+
+    /// The Overview rail of chats and work items: the only panel on the
+    /// sidebar grey (`--shell`), frosted when the window is glass (D-61).
+    pub fn rail_bg(&self) -> Hsla {
+        self.glass()
+    }
+
+    /// Inset fill (`--inset`, the mockup's hover tint) for user bubbles,
+    /// answer inputs, callouts, code blocks and menu cards. These used the
+    /// sidebar grey before the rail became its only owner.
+    pub fn inset_bg(&self) -> Hsla {
+        self.element_hover
     }
 
     /// Whether FLOATING surfaces (popovers, the composer pill) paint their
@@ -2182,6 +2331,142 @@ mod tests {
         );
         assert_eq!(opaque_mast.surface_treatment, SurfaceTreatment::Opaque);
         assert_eq!(opaque_mast.glass(), opaque_mast.surface);
+    }
+
+    #[test]
+    fn role_stripes_read_apart_and_plain_rows_take_the_accent() {
+        let hue_gap = |a: Hsla, b: Hsla| {
+            let distance = (a.h - b.h).abs();
+            distance.min(1.0 - distance)
+        };
+        let registry = ThemeRegistry::builtin();
+        for variant in registry.families.iter().flat_map(|family| &family.variants) {
+            let theme = Theme::from_variant(
+                variant,
+                AccentSelection::ThemeDefault,
+                SurfacePreference::Opaque,
+            );
+            assert_eq!(theme.role_stripe(RoleStripe::Plain), theme.accent);
+            assert_eq!(
+                theme.role_stripe(RoleStripe::Manager),
+                theme.manager_accent()
+            );
+            let roles = [
+                theme.role_stripe(RoleStripe::Manager),
+                theme.role_stripe(RoleStripe::SpaceManager),
+                theme.role_stripe(RoleStripe::Coordinator),
+                theme.role_stripe(RoleStripe::Lead),
+            ];
+            for (i, a) in roles.iter().enumerate() {
+                for b in &roles[i + 1..] {
+                    if a.s >= 0.15 && b.s >= 0.15 {
+                        assert!(
+                            hue_gap(*a, *b) > ROLE_HUE_APART,
+                            "{}: two roles share a hue",
+                            variant.id
+                        );
+                    }
+                }
+            }
+        }
+        // The Mast palettes show the mockups' colours unchanged.
+        for (appearance, id, model) in [
+            (
+                Appearance::Light,
+                "mast-light",
+                mast_theme::Appearance::Light,
+            ),
+            (Appearance::Dark, "mast-dark", mast_theme::Appearance::Dark),
+        ] {
+            let theme = Theme::for_selection(
+                appearance,
+                id,
+                AccentSelection::ThemeDefault,
+                SurfacePreference::Opaque,
+            );
+            for (stripe, role) in [
+                (RoleStripe::Manager, RoleColour::Manager),
+                (RoleStripe::SpaceManager, RoleColour::SpaceManager),
+                (RoleStripe::Coordinator, RoleColour::Coordinator),
+                (RoleStripe::Lead, RoleColour::Lead),
+            ] {
+                let token: Hsla = gpui::rgb(role.hex(model)).into();
+                assert_eq!(theme.role_stripe(stripe), token, "{id} {role:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_right_pane_wears_an_accent_tint_in_minimal_and_guided_only() {
+        use crate::ui_style::UiStyle;
+        let rgb = |c: Hsla| {
+            let c = gpui::Rgba::from(c);
+            [c.r, c.g, c.b]
+        };
+        for (appearance, id, amount) in [
+            (Appearance::Light, "mast-light", 0.08),
+            (Appearance::Dark, "mast-dark", 0.10),
+        ] {
+            for preference in SurfacePreference::ALL {
+                let theme = Theme::for_selection(appearance, id, AccentSelection::ThemeDefault, preference);
+                for style in [UiStyle::MINIMAL, UiStyle::GUIDED] {
+                    let theme = theme.clone().with_ui_style(style);
+                    let pane = theme.pane_bg();
+                    assert_eq!(pane, theme.pane_tint(), "{id} {:?}", style.layout);
+                    assert_eq!(pane.a, 1.0, "{id}: the pane is opaque under {preference:?}");
+                    assert_ne!(pane, theme.page_bg(), "{id}: pane and main window differ");
+                    assert_ne!(pane, theme.surface, "{id}: pane and rail differ");
+                    assert_eq!(theme.panel_bg(), pane);
+                    // color-mix(in srgb, accent N%, bg)
+                    let (page, accent) = (rgb(theme.page_bg()), rgb(theme.accent));
+                    for ((p, b), a) in rgb(pane).iter().zip(page).zip(accent) {
+                        assert!((p - (b + (a - b) * amount)).abs() < 0.005, "{id}: {amount} mix");
+                    }
+                }
+                // Compact has no right pane: whatever shows there sits on the page.
+                let compact = theme.clone().with_ui_style(UiStyle::COMPACT);
+                assert_eq!(compact.pane_bg(), compact.page_bg(), "{id} Compact");
+            }
+        }
+        // The tint follows the accent.
+        let pick = |preset| {
+            Theme::for_selection(Appearance::Light, "mast-light", AccentSelection::Preset(preset), SurfacePreference::Opaque)
+                .with_ui_style(UiStyle::MINIMAL)
+                .pane_bg()
+        };
+        assert_ne!(pick(mast_theme::AccentPreset::Green), pick(mast_theme::AccentPreset::Pink));
+    }
+
+    #[test]
+    fn only_the_rail_wears_the_sidebar_grey_and_glass() {
+        let registry = ThemeRegistry::builtin();
+        for variant in registry.families.iter().flat_map(|family| &family.variants) {
+            for preference in SurfacePreference::ALL {
+                let theme = Theme::from_variant(variant, AccentSelection::ThemeDefault, preference);
+                let page = theme.page_bg();
+                assert_eq!(page.a, 1.0, "{}: content stays opaque under {preference:?}", variant.id);
+                assert_eq!((page.h, page.s, page.l), (theme.bg.h, theme.bg.s, theme.bg.l));
+                assert_eq!(theme.panel_bg(), theme.pane_bg(), "{}: the right pane wears the pane fill", variant.id);
+                assert_eq!(theme.pane_bg().a, 1.0, "{}: the pane stays opaque under {preference:?}", variant.id);
+                assert_eq!(theme.rail_bg(), theme.glass(), "{}: the rail keeps its glass", variant.id);
+                assert_eq!(theme.inset_bg(), theme.element_hover, "{}: inset fills are the hover tint", variant.id);
+            }
+        }
+        // Translucency still works where it is on: the rail is glass, the page
+        // is not.
+        let frosted = Theme::for_selection(
+            Appearance::Dark,
+            "mast-dark",
+            AccentSelection::ThemeDefault,
+            SurfacePreference::Frosted,
+        );
+        if frosted.is_glass() {
+            assert!(frosted.rail_bg().a < 1.0);
+        }
+        assert_eq!(frosted.page_bg().a, 1.0);
+        for theme in [Theme::light(), Theme::dark()] {
+            assert_ne!(theme.page_bg(), theme.surface, "page and rail must differ");
+        }
     }
 
     #[test]

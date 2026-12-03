@@ -3690,11 +3690,16 @@ impl Shell {
         // it, so a hardcoded default here left hover washes stopping short of
         // the sidebar's right edge (user-reported). Device identity lives on
         // the Accounts page now — the one surface where the device matters.
+        // Settings navigation is not the Overview rail: it covers the rail
+        // tone with the page background and keeps the 1 px seam (D-61).
         div()
             .w(px(self.sidebar_shown_width()))
             .h_full()
             .flex()
             .flex_col()
+            .bg(theme.page_bg())
+            .border_r_1()
+            .border_color(theme.border)
             .child(
                 div()
                     .flex_1()

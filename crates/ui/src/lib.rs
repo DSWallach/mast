@@ -39,6 +39,8 @@ pub mod stories;
 #[cfg(test)]
 mod component_lint;
 #[cfg(test)]
+mod colour_rules_lint;
+#[cfg(test)]
 mod first_run_test;
 #[cfg(test)]
 mod cached_view_reuse_tests;

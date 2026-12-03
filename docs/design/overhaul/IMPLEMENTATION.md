@@ -54,7 +54,34 @@ Deviations:
 - The default Minimal and Guided rail width stays 360 px (the mockup draws 300).
 
 ## Colour rules (R3, R4)
-Not started. Today the window root is painted with `theme.surface` (the shell grey) in `shell.rs`, so panes without a fill show it.
+R4 built on `work/uio-t4-r4`; R3 built on `work/uio-t4b-pane-fill` (D-70 approved 2026-12-03). The role and status rules apply in Minimal, Compact and Guided alike.
+
+**Panel fills (R3, D-70).** Three backgrounds, all from `crate::theme::Theme`:
+- `rail_bg` (the sidebar grey `--shell`, glass when the window is translucent or frosted) is the Overview rail of chats and work items only. The floating Overview rail keeps the grey, opaque.
+- `pane_bg` (`--pane`) is the right pane's own fill in Minimal and Guided: the accent mixed 8% into the page background in sRGB (10% in dark), computed from the current accent (`pane_tint`), so it follows accent changes, and always opaque. It paints the pane frame (`components::shell_parts::right_panel_frame`, via `panel_bg`), the Files column (`shell/files_panel.rs`), the Item tab (`WorkItemDetails::panel_surface`) and the tab strip's edge fades (`shell/right_tab_strip.rs`). Surfaces hosted in the pane (Review and its walkthrough, artifacts, files, browser chrome, side chats) no longer paint a fill of their own, and `surface_chrome::toolbar` strips take their host's fill, so they sit on the tint in the pane and on the page background in the main window or a pop-out. The layout switch is `StyleBehavior::pane_fill` (on in Minimal and Guided, off in Compact), so no `layout == Compact` check is needed: in Compact `pane_bg` is the page background until T5 replaces the right pane with the dock.
+- `page_bg` (`--bg`, always opaque) is everything else: the main window (`main_panel`, transcript, pages, chat header), settings navigation (with a 1 px right border), the review file list (`changes_file_list`), the Needs-you panel, the chat-type page, pop-outs and the Linear panel. The title bar is a transparent overlay, so it shows the page or pane beneath it.
+- Inset fills (user bubbles, answer inputs, callouts, code blocks, menu cards) use `inset_bg`, the hover tint (`--inset`), instead of the sidebar grey.
+
+Translucent and frosted windows: only the rail is glass; `page_bg` and `pane_bg` are opaque in every surface preference (theme tests `only_the_rail_wears_the_sidebar_grey_and_glass` and `the_right_pane_wears_an_accent_tint_in_minimal_and_guided_only`).
+
+R3 deviations and gaps: the app has no Scheduled definition pane and no artifact contents rail yet (the Scheduled page swaps its list for the editor in place, and artifacts have no table of contents); T9 builds them, and they should use `pane_bg` and `page_bg` behind a border respectively. Popover header and footer strips already sit on the popover card. The Appearance Layout card previews (`components/settings_parts.rs`) still draw a right pane in every layout; that redraw is the batched follow-up.
+
+**Role stripe (D-68).**
+- Every chat and work-item row in the Overview rail carries a 3 px stripe (`components::outline_role_stripe`, painted in `work_outline/outline_view.rs`) in its role colour from `Theme::role_stripe`: Manager cyan, Space Manager pink, Coordinator green, Lead blue, and a worker or plain row the app accent. A work item takes the colour of the role that runs it (`OutlineModel::row_role`; Manager wins when an item has several). Project headers, the Unassociated group, scheduled tasks and placeholders get no stripe.
+- D-72: the stripe is indented with the row, right of its tree guide and just left of its content: 3 px wide, 2 px radius, starting 4 px before the content and inset 4 px top and bottom (Compact: 5 px before, inset 3 px), from `components::outline_role_stripe_geometry`. Selection and hover fills stay full width. The app's tree indent is 8 + 14 px per level in every layout, so the stripe x is 4 + 14 px per level (Compact 3 + 14 px), not the mockups' 2 + 16 px (Compact 1 + 12 px); the 14 px tree step is final in every layout (confirmed by the UI overhaul Manager), so the mockups' 16 / 12 px steps and Compact's 6 px padding are not followed. `colour_rules_lint` pins the x at depth 0, 1 and 2 per layout.
+- Colours come from `mast_theme::RoleColour` (light and dark tokens from the mockups, `--lead` included, defined in `crates/theme` only). On the Mast palette they are used exactly; on other palettes a token that would sit too close in hue to the accent, pinned accent or status colours falls back to a clear ANSI colour.
+- Role colours must sit at least `ROLE_HUE_APART` = 0.06 of hue (about 22°) from each other (`Theme::role_hue_clear`), lowered from 0.08 so the D-68 Lead blue is used as drawn: it sits 0.079 from Manager cyan in light and 0.070 in dark, and at 0.08 Lead fell back to an ANSI purple. No other Mast role pair is affected; the next closest is Manager and Coordinator, at 0.141 light and 0.128 dark. On other palettes, a role or ANSI fallback colour 0.06 to 0.08 from another role is now accepted where it was skipped before; the gaps to the pinned accent (0.06, Manager 0.12) and to danger and warning (0.05, Manager 0.08) are unchanged.
+- `StandingRoleKind::Assistant` (the Space root's assistant) takes the Space Manager colour (confirmed by the UI overhaul Manager). The Coordinator colour is defined, but no row uses it until the roles-a2 Coordinator role data lands.
+- Beyond the stripe, role colours stay on the role row (the Manager wash in `outline_view.rs` and the label in `outline_view/quiet_tree.rs`).
+
+**Status colours.**
+- Queued and Building render as a hollow accent ring (`status_style::in_flight_ring`, colour `in_flight_color` = accent): on sidebar chat rows (delivery and build queue, label in accent) and on Builds panel rows (`build_watch`, `PanelRow::in_flight`).
+- Needs-you card edges: a 3 px left edge from `status_style::needs_you_edge`: warning for Ask and Choose, accent for Approve and Review, success for Handoff, faint for Notice. Request rows and the directive review card use it; these edges never use role colours.
+- Pinned rows keep `pinned_accent` (unchanged).
+
+**Enforcement.** `crates/ui/src/colour_rules_lint.rs` counts role-colour calls and `outline_role_stripe` per file against an allowlist with a reason for each entry, so a new use outside chat and work-item rows fails.
+
+**Deviations.** The stripe is on the Overview rail rows only; the flat session list and command palette rows have none. Role colours are recomputed per row on each frame (a few hue comparisons each); caching them per theme is a follow-up.
 
 ## Settings (R5, R15)
 Appearance page built (ticket T3, R5) in `crates/ui/src/settings/appearance.rs`. Order: help card, Theme (mode cards, theme and library rows), Accent, Fonts, Layout, Overview, Background effect, Status light, Panels. There is no Style row.

@@ -122,6 +122,45 @@ pub(crate) fn dot_color(status: Status, theme: &crate::theme::Theme) -> gpui::Hs
     status_style(status, theme.appearance).color
 }
 
+/// Queued and Building wear a hollow accent ring (the mockup's
+/// `.dot.queued`): in flight, but not yet the agent's own work.
+pub(crate) fn in_flight_ring(theme: &crate::theme::Theme) -> Div {
+    div()
+        .flex_none()
+        .size(px(10.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .size(px(8.0))
+                .rounded_full()
+                .border_2()
+                .border_color(in_flight_color(theme)),
+        )
+}
+
+/// The ring and label colour for Queued and Building.
+pub(crate) fn in_flight_color(theme: &crate::theme::Theme) -> gpui::Hsla {
+    theme.accent
+}
+
+/// The left edge of a Needs-you card is the status colour of what it asks:
+/// amber to answer or choose, accent to approve or review, green when work
+/// is ready to hand off, grey for a notice.
+pub(crate) fn needs_you_edge(
+    kind: mast_proto::work_outline_user_actions::UserActionKind,
+    theme: &crate::theme::Theme,
+) -> gpui::Hsla {
+    use mast_proto::work_outline_user_actions::UserActionKind;
+    match kind {
+        UserActionKind::Ask | UserActionKind::Choose => theme.warning,
+        UserActionKind::Approve | UserActionKind::Review => theme.accent,
+        UserActionKind::Handoff => theme.success,
+        UserActionKind::Notice => theme.text_faint,
+    }
+}
+
 /// Animate working markers with the shared, throttled activity loader.
 pub(crate) fn animated_indicator(
     status: Status,
@@ -148,6 +187,38 @@ pub(crate) fn animated_indicator(
 mod tests {
     use super::*;
     use crate::theme::{AccentColor, Theme};
+
+    #[test]
+    fn needs_you_edges_use_status_colours() {
+        use mast_proto::work_outline_user_actions::UserActionKind;
+        for theme in [Theme::light(), Theme::dark()] {
+            assert_eq!(needs_you_edge(UserActionKind::Ask, &theme), theme.warning);
+            assert_eq!(
+                needs_you_edge(UserActionKind::Choose, &theme),
+                theme.warning
+            );
+            assert_eq!(
+                needs_you_edge(UserActionKind::Approve, &theme),
+                theme.accent
+            );
+            assert_eq!(needs_you_edge(UserActionKind::Review, &theme), theme.accent);
+            assert_eq!(
+                needs_you_edge(UserActionKind::Handoff, &theme),
+                theme.success
+            );
+            assert_eq!(
+                needs_you_edge(UserActionKind::Notice, &theme),
+                theme.text_faint
+            );
+        }
+    }
+
+    #[test]
+    fn queued_and_building_are_a_hollow_accent_ring() {
+        for theme in [Theme::light(), Theme::dark()] {
+            assert_eq!(in_flight_color(&theme), theme.accent);
+        }
+    }
 
 
     #[test]
