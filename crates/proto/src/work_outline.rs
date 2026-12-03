@@ -2448,6 +2448,7 @@ pub struct SetLinearAssignedDestinationParams {
 /// `{"op":"moveWorkItem","workItemId":"…","placement":{"type":"last"},"operationId":"…"}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase")]
+#[allow(clippy::large_enum_variant)] // wire enum: boxing variants would change every constructor and match site
 pub enum WorkOutlineMutation {
     CreateWorkItem(CreateWorkItemParams),
     UpdateWorkItem(UpdateWorkItemParams),
