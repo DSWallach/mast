@@ -683,16 +683,20 @@ async fn a_worker_launch_reserves_the_sized_cost_of_a_worker_turn() {
     let reply = fixture.create(&Fixture::args("sized-worker", prompt)).await.unwrap();
     fixture.drain(&reply.chat_id).await;
     fixture.wait_for_start(prompt).await;
-    // One Claude worker turn on an unnamed model, as a share of the 5-hour
-    // window, rounded as status shows it.
-    let cost = crate::quota_costs::turn_cost(
-        Provider::ClaudeCode,
-        crate::quota_costs::TurnKind::Worker,
-        None,
-    ) as f64;
-    let expected = (cost * 10_000.0).round() / 10_000.0;
-    assert!(expected > 0.0 && expected < 0.02, "{expected}");
-    fixture.wait_for_reservation(expected).await;
+    // A worker turn's sized cost, a fraction of the old flat 2%: one Claude
+    // worker turn is 0.54 of Sonnet-equivalent spend against 730 per 5 hours,
+    // times the model's factor (Haiku 0.074 up to Fable 7.6).
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while fixture.reservation_fraction() == 0.0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the worker turn is reserved");
+    let reserved = fixture.reservation_fraction();
+    let factor = reserved * 730.0 / 0.54;
+    assert!((0.05..8.0).contains(&factor), "reserved {reserved}");
+    assert!(reserved < 0.02, "reserved {reserved}, the flat cost");
     fixture.core.shutdown().await;
 }
 

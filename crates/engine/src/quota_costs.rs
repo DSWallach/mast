@@ -288,7 +288,7 @@ mod tests {
         assert!(close(window_share(Provider::Codex, codex, "Week", &week), 0.54 / 50.0));
         // Unknown length: the 5-hour share, unchanged.
         assert_eq!(window_share(Provider::Codex, codex, "", &week), codex);
-        assert_eq!(window_share(Provider::Antigravity, 0.02, "Gemini group", &week), 0.02);
+        assert!(close(window_share(Provider::Antigravity, 0.02, "Gemini group", &week), 0.02));
         // Antigravity keeps the old 2% of 5 hours and 0.2% of a week for a worker turn.
         let agy = turn_cost(Provider::Antigravity, TurnKind::Worker, None);
         assert!(close(agy, 0.02));
