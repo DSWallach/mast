@@ -94,10 +94,10 @@ steps:
   - click: "button[name='Features']"
     caption: Open the Features project, whose Details hold its Manager.
   - expect:
-      visible: "button[name='Pause auto-start']"
+      visible: "#detail-section-queue-toggle"
       timeout_ms: 10000
     caption: The project's Details are open.
-  - scroll: { at: "button[name='Pause auto-start']", dy: -2000 }
+  - scroll: { at: "#detail-section-queue-toggle", dy: -2000 }
     caption: Scroll the Details down to the Manager section.
   - expect:
       visible: "#detail-section-manager-toggle"
