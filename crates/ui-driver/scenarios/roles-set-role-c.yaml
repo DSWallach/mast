@@ -86,11 +86,12 @@ steps:
       not_visible: "button[name='Keyboard navigation']"
       timeout_ms: 10000
     caption: The plain item row is gone; it is now a Coordinator role row, named by its chat.
-  # The Coordinator row of "Keyboard navigation" (item 4) at seed 1: the
-  # selector is the outline row's own key, so the opened chat's header can't match.
+  # The outline row of "Keyboard navigation" (item 4) at seed 1. The role is
+  # combined with its item, so the row keeps the item's key; scoping to it means
+  # the opened chat's header can't match.
   - expect:
       text: "Retry after failure"
-      within: "#outline-row-coordinator:space-910a2dec89025cc1:495afbc3700b56ba237eb520ec762944"
+      within: "#outline-row-item:space-910a2dec89025cc1:495afbc3700b56ba237eb520ec762944"
       timeout_ms: 10000
     criterion: SR-C-2
     caption: The item is now a Coordinator role row, named by its chat like the other role rows.
