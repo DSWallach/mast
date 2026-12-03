@@ -384,6 +384,7 @@ fn render_preview(request: Option<&serde_json::Value>) -> anyhow::Result<std::pa
     Ok(manifest_path)
 }
 
+#[cfg(feature = "snapshot")]
 fn preview_width() -> u32 {
     std::env::var("MAST_PREVIEW_WIDTH")
         .ok()
