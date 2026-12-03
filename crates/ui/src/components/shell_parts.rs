@@ -337,7 +337,7 @@ pub(crate) fn chat_header_frame(theme: &Theme) -> gpui::Stateful<gpui::Div> {
         .py(px(4.0))
         .border_b_1()
         .border_color(theme.border.opacity(0.7))
-        .bg(theme.surface.opacity(0.94))
+        .bg(theme.page_bg().opacity(0.94))
 }
 
 pub(crate) fn chat_header_title(theme: &Theme, title: String) -> gpui::Div {
@@ -593,8 +593,11 @@ pub(crate) fn instruction_entry(theme: &Theme, entry: &str) -> gpui::Div {
         .child(SharedString::from(format!("• {entry}")))
 }
 
-pub(crate) fn main_panel(_theme: &Theme, main: AnyElement) -> AnyElement {
+pub(crate) fn main_panel(theme: &Theme, main: AnyElement) -> AnyElement {
+    // Main content sits on the opaque page background; only the Overview
+    // rail keeps the sidebar grey and its glass (D-61).
     div()
+        .bg(theme.page_bg())
         .flex_1()
         .min_w_0()
         .flex()

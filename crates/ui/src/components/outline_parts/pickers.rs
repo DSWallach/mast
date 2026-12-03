@@ -53,7 +53,7 @@ pub fn outline_editor_frame(submitting: bool, theme: &Theme) -> Div {
         .rounded(px(theme.ui_style.tokens.control_radius.unwrap_or(4.0)))
         .border_1()
         .border_color(theme.accent)
-        .bg(theme.surface)
+        .bg(theme.inset_bg())
         .overflow_hidden()
         .when(submitting, |el| el.opacity(0.6))
 }

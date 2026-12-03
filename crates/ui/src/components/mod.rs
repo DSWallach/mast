@@ -111,7 +111,7 @@ fn layout_spacing(theme: &Theme) -> f32 {
 pub(crate) fn design_surface<T: gpui::Styled>(mut element: T, theme: &Theme, surface: crate::style_overrides::DesignSurface) -> T {
     let roles = theme.ui_style.design_roles.surface(surface);
     if let Some(visible) = roles.border { element = if visible { element.border_1().border_color(theme.border) } else { element.border_color(gpui::transparent_black()) }; }
-    if let Some(page) = roles.page_colour { element = element.bg(if page { theme.bg } else { theme.surface }); }
+    if let Some(page) = roles.page_colour { element = element.bg(if page { theme.page_bg() } else { theme.inset_bg() }); }
     element
 }
 

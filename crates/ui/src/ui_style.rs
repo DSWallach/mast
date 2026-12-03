@@ -152,6 +152,9 @@ pub struct StyleBehavior {
     /// Compact drops them: the palette's Items group, the popover's log tail
     /// and finished rows, the rail row's hover actions (R9, R10, R19).
     pub secondary_surfaces: bool,
+    /// D-70: the right pane wears its own accent-tinted fill (`--pane`).
+    /// Minimal and Guided only; Compact has no right pane.
+    pub pane_fill: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -202,6 +205,7 @@ impl UiStyle {
             outline_columns: false,
             walkthrough_rail: false,
             secondary_surfaces: true,
+            pane_fill: true,
         },
     };
     pub const COMPACT: Self = Self {
@@ -243,6 +247,7 @@ impl UiStyle {
             outline_columns: true,
             walkthrough_rail: true,
             secondary_surfaces: false,
+            pane_fill: false,
         },
     };
     pub const GUIDED: Self = Self {
@@ -283,6 +288,7 @@ impl UiStyle {
             outline_columns: false,
             walkthrough_rail: false,
             secondary_surfaces: true,
+            pane_fill: true,
         },
     };
     pub const fn of(id: UiStyleId) -> Self {
@@ -872,6 +878,7 @@ mod tests {
                 outline_columns: false,
                 walkthrough_rail: false,
                 secondary_surfaces: true,
+                pane_fill: true,
             }
         );
     }
