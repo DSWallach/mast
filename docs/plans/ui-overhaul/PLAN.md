@@ -1,0 +1,74 @@
+# Mast UI overhaul: plan and verification matrix
+
+Work item 4faa6e21 (Mast-UI-Overhaul) · feature branch `work/mast-ui-overhaul` (origin) · base `origin/main` v0.3.4 `a2802b782`, which already carries the D-44 quota fix.
+
+Design source: the approved revision 2 mockups in `docs/design/overhaul/`, 11 pages each drawn in Minimal, Compact and Guided (request aa17477a, approved 2026-12-03; summary mast-artifact:49d09a86). David approved them as drawn, so the open questions take the drawn answers:
+- Compact shows the right pane as an icon rail with a drawer.
+- Minimal uses icon-only buttons with tooltips.
+- Row height follows the layout, and the dense toggle is gone.
+- The six directive routes are kept.
+
+## How the work runs
+
+- **Leads** own page areas (table below). Until Mast grants this chat the project's manager scope (friction 815122e9), the Manager plays every Lead and runs workers as in-session subagents. Each worker gets its own worktree and a `work/uio-<ticket>` branch cut from the feature branch head.
+- **Workers** build and test only on the desktop slots, through `scripts/remote-cargo.sh start --admit --checkout`, under the D-25 gate (memory ≤75%, CPU ≤95%; slots a–d first). There is no Cargo on the laptop. A worker pushes its branch to origin, then runs `git -C ~/Work/mast fetch origin` on the desktop so the slot can check the commit out. Pushes go to `origin` only, never `fedora`.
+- **Review**: each ticket gets an independent review. Sonnet high reviews UI and feature work; Opus medium reviews proto, engine, concurrency or quota changes.
+- **Landing**: after review passes, the Manager merges the ticket into `work/mast-ui-overhaul` and pushes to origin straight away (D-53). The matrix row moves to Verified.
+- **UI evidence**: every ticket publishes a light-only preview from `scripts/ui-preview.sh --light-only` for its screens, plus a `scripts/ui-flow.sh` storyboard for interactive changes.
+- **Release**: the PR to main carries in-app screenshots of every page in all three layouts. David approves it before merge (D-54), the merge is a release with a version bump, and the Masts Manager coordinates it. Manager-UI lands first as 0.3.5, then main is merged into this branch.
+- **Living document**: `docs/design/overhaul/IMPLEMENTATION.md` records what is built, where it lives and any deviation from the mockups. Every ticket updates it.
+
+## Leads
+
+| Lead | Area | REQs |
+|---|---|---|
+| F · Foundations | Styles, layout tokens, colour rules, Appearance | R1–R6 |
+| W · Workspace and Overview | Pages 1–2, Compact pane drawer and status bar, Move under… | R7–R11 |
+| I · Items and Needs you | Pages 3–5 | R12–R14 |
+| T · Tool pages | Pages 6–9 | R15–R18 |
+| S · Status, Swarm and docs | Pages 10–11 | R19–R23 |
+| M · Manager (final) | Guided explainers, screenshots, PR | R24–R25 |
+
+## Tickets (dispatch order)
+
+1. **T1 · 3e17c796**: remove Industrial and Horizon (R1). Runs first because it touches every components file.
+2. **T2 · a696f7c1**: Move under… submenu (R11). Independent, runs in parallel with T1.
+3. **T3**: layout tokens and behaviours, plus the Appearance Layout chooser (R2, R5, R6). Starts after T1.
+4. **T4**: colour rules (R3, R4). Starts after T1.
+5. **T5**: Compact right-pane icon rail and drawer, and the Compact status bar (R7, R8).
+6. **T6–T9**: page tickets, one per page group, each against its mockup (R9, R10, R12–R19).
+7. **T10–T12**: page 11. Directive routes (R20), Swarm and matrix (R21, R22), living-docs ledger (R23; needs engine data, scoped at dispatch).
+8. **T13**: Guided explainers (R24), which is David's deferred "update to the demo pages", built into the real UI instead of the mockups.
+9. **T14**: final in-app screenshots and the PR (R25).
+
+## Verification matrix
+
+State values: Not started · In progress · In review · Verified · Gap.
+
+| REQ | Requirement | Ticket | Acceptance | Doc | Lead | State |
+|---|---|---|---|---|---|---|
+| R1 | Industrial and Horizon styles gone: `UiStyleId` variants, `ConversationVariant`, theme families, Appearance Style row. Old `uiStyle` and theme ids migrate silently to the Mast default with the matching layout. | T1 | `cargo nextest run -p mast-ui -p mast-theme`; migration tests for industrial/horizon/area values; component_lint baseline lowered; Appearance preview | IMPLEMENTATION §Styles | F | Not started |
+| R2 | Layout tokens: rows 30/24/32 px; Compact 12 px type and 232 px rail; dense toggle removed | T3 | ui_style unit tests for the presets; preview of chat + overview-column in the three layouts | §Layouts | F | Not started |
+| R3 | Sidebar grey only on the Overview rail. Right pane, settings nav, review file list, contents rail, popover headers and title bar sit on the page background behind a border; inset fills use the hover tint | T4 | theme tests; light-only previews of chat, appearance, walkthrough, artifact | §Colour rules | F | Not started |
+| R4 | Role colour only on role rows, badge avatars and role chips; Queued/Building is a hollow accent ring; Needs-you card edges use status colours | T4 | previews overview-column, needs-you | §Colour rules | F | Not started |
+| R5 | Appearance: Theme, Accent, Fonts, Layout chooser, Overview options, Status light; no Style row | T3 | appearance preview ×3 layouts | §Settings | F | Not started |
+| R6 | Minimal: dots, icon-only controls with tooltips, no hints. Guided: status words, labels, hints, dismissible help card per page | T3 | previews ×3 layouts; ui-flow dismissing a help card | §Layouts | F | Not started |
+| R7 | Compact right pane is a 40 px icon rail that opens a drawer; editor panes (Scheduled definition, Review walkthrough) stay open at 280–300 px | T5 | ui-flow open/close the drawer; preview chat Compact | §Workspace | W | Not started |
+| R8 | Compact status bar: running, needs you, build, branch, quota | T5 | preview Compact; unit test for status-bar model | §Workspace | W | Not started |
+| R9 | Workspace (01): rail, chat with folded tool rows, composer, Item pane | T6 | preview chat ×3 | §Workspace | W | Not started |
+| R10 | Overview rail (02): row anatomy per layout, hover actions, view options | T6 | preview overview-column ×3 | §Overview | W | Not started |
+| R11 | Move under… is one row-menu line opening a pop-up grouped by project; the current parent is greyed; filter box; keys → / ↩ open, ← / esc close; scrolls; positioned on screen; both themes | T2 | unit tests for target grouping/filter; ui-flow storyboard | §Overview | W | Not started |
+| R12 | Work item page (03): header facts, Work group open, Context and Project closed with summary chips, glance rail | T7 | preview details ×3 | §Item page | I | Not started |
+| R13 | Needs you (04): cards grouped by consequence, every kind answerable in place, origin chat tail beside | T7 | preview needs-you ×3; ui-flow answer in place | §Needs you | I | Not started |
+| R14 | Dialogs (05): Start Chat, New item, Hand off with the directives strip (Accept all on by default) | T8 | previews hand-off-directives, start chat ×3 | §Dialogs | I | Not started |
+| R15 | Settings (06): Token usage ledger, Accounts with caps | T9 | previews token-usage, settings-accounts ×3 | §Settings | T | Not started |
+| R16 | Scheduled tasks (07): table with next and last run, definition and run-history pane | T9 | preview scheduled ×3 | §Scheduled | T | Not started |
+| R17 | Review (08): viewed state, diff threads and suggestions, walkthrough, checks, submit | T9 | preview walkthrough ×3 | §Review | T | Not started |
+| R18 | Artifacts (09): plan with questions in place and contents rail; options side by side | T9 | preview artifact ×3 | §Artifacts | T | Not started |
+| R19 | Status surfaces (10): command palette, running chats popover with Builds, menu bar item | T6 | previews builds ×3 | §Status | S | Not started |
+| R20 | Directive changes reach David by six routes: bell FYI count apart from blocking, header and Manager top-bar chip, Compact status bar and menu bar count, hand-off strip, per-project confirm/lapse notice, item Directives entry. Also the Hand-off contents card and Open diff table | T10 | previews needs-you-directives, hand-off-directives ×3 | §Directives | S | Not started |
+| R21 | Swarm: Active Leads table, quota per provider window with burn per Lead and projection, Guided S0–S7 strip | T11 | preview details-swarm ×3 | §Swarm | S | Not started |
+| R22 | Verification matrix table: filters All/Gaps/Blocked/Docs owed, progress bar, gap row expands with actions | T11 | preview details-swarm; ui-flow expand gap | §Swarm | S | Not started |
+| R23 | Living-docs ledger: status, class, owner, linked REQs, owed/drift/pending filters, detail pane with owed updates, drift findings, exempt form, watch paths, history, register form (Guided) | T12 | engine tests for any new data; preview ×3 | §Living docs | S | Not started |
+| R24 | Guided explainers: explainer blocks beside each feature and the What / How / Use strip on pages 1, 3, 4, 7, 8, 9, 10, with text from the mockups; Guided only | T13 | previews Guided vs Minimal of every screen | §Guided help | M | Not started |
+| R25 | In-app light and dark screenshots of every page in the three layouts; PR to main; David approves (D-54) | T14 | screenshot set published | — | M | Not started |
