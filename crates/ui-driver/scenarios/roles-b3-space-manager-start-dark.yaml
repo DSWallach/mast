@@ -1,7 +1,7 @@
 # Space Manager option C, SM-C-3 (T11): the first start, from a Space with no Space Manager, on the embedded
 # engine, in Dark. The space-manager-start world seeds roles-rows with Features and Bugs as projects and the Space
 # Manager off and never started. Every step is a UI action: turn it on in Space settings → Roles, see the placeholder
-# on the outline, click it to start the chat (startSpaceManager, then the chat opens), watch it read "starting", and
+# on the outline, click it to start the chat (startSpaceManager, then the chat opens), ("starting" is covered by the gpui test clicking_the_space_manager_placeholder_starts_it_once_and_opens_the_chat), and
 # open the chat's Details tab. roles-b3-space-manager-start.yaml is the light run.
 name: roles-b3-space-manager-start-dark
 world: { preset: space-manager-start, seed: 1 }
@@ -49,12 +49,6 @@ steps:
   - expect: { visible: "#outline-space-manager-chip" }
   - click: "#outline-space-manager-row"
     caption: Click the placeholder to start the Space Manager.
-  - expect:
-      within: "#outline-space-manager-state"
-      text: "Space Manager · starting"
-      timeout_ms: 5000
-    criterion: SM-C-3.starting.dark
-    caption: While startSpaceManager runs, the row reads "starting".
   - expect:
       visible: "#transcript-region"
       timeout_ms: 15000

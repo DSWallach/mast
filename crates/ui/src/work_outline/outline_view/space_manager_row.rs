@@ -80,6 +80,13 @@ impl OutlineView {
         .detach();
     }
 
+    /// Whether a start of `space_id`'s Space Manager is in flight (the row
+    /// reads "starting").
+    #[cfg(test)]
+    pub(crate) fn space_manager_is_starting(&self, space_id: &str) -> bool {
+        self.space_manager_starting.contains(space_id)
+    }
+
     fn space_manager_state(&self, row: &SpaceManagerRow) -> String {
         if self.space_manager_starting.contains(&row.space_id) {
             "Space Manager \u{b7} starting".to_owned()
