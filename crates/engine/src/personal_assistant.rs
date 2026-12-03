@@ -1,10 +1,21 @@
-//! The device's personal assistant chat: the device-local designation store.
+//! The device's Mast Manager (formerly the personal assistant): the
+//! device-local designation store, in `personal-assistant.json`. Never
+//! synced.
 //!
-//! User RPCs set or clear the designation and can move it during a hand-off.
-//! Authenticate re-reads it on every agent
-//! call, so a clear takes effect immediately.
+//! User RPCs set, clear, enable, disable or start it, and a hand-off can move
+//! it. Authenticate re-reads it on every agent call, so a clear or a disable
+//! takes effect at the next call.
+//!
+//! `enabled` is tri-state. `None` is a file from before the switch: the
+//! Mast Manager is on when there is a designation and off without one.
+//! `Some(_)` is the user's choice. Turning it off parks the designation in
+//! `parked` and leaves `roles` null, so an older binary sees no designation.
+//!
+//! A file that exists but cannot be read leaves the store off in memory, and
+//! nothing but a user change writes over it (see [`HandoffRoleFile`]).
 
 use crate::handoff_role_file::HandoffRoleFile;
+use std::collections::HashSet;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -12,7 +23,7 @@ use std::sync::Mutex;
 use mast_proto::{Chat, PersonalAssistant};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) struct StoredAssistant {
     #[serde(flatten)]
     assistant: PersonalAssistant,
@@ -20,11 +31,131 @@ pub(crate) struct StoredAssistant {
     revision: Option<String>,
 }
 
+impl StoredAssistant {
+    fn new(chat: &Chat) -> Self {
+        Self {
+            assistant: PersonalAssistant::for_chat(chat, chrono::Utc::now().timestamp_millis()),
+            revision: Some(crate::new_id()),
+        }
+    }
+}
+
+/// A `StartMastManager` between its journal write and its designation. The
+/// chat id is derived from the key, so a retry or the startup reconcile
+/// reaches the same chat.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PendingStart {
+    key: String,
+    observed_generation: String,
+    chat_id: String,
+}
+
+/// The file. `roles`, `completedHandoffs` and `generation` are what older
+/// binaries read; they ignore the rest.
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Snapshot {
+    roles: Option<StoredAssistant>,
+    completed_handoffs: HashSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    generation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parked: Option<StoredAssistant>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_start: Option<PendingStart>,
+}
+
 #[derive(Default)]
 struct State {
+    /// The live designation. Always `None` while turned off.
     current: Option<StoredAssistant>,
+    /// The designation kept while turned off.
+    parked: Option<StoredAssistant>,
+    enabled: Option<bool>,
+    pending_start: Option<PendingStart>,
     generation: String,
     store: HandoffRoleFile,
+}
+
+impl State {
+    fn is_enabled(&self) -> bool {
+        !self.store.load_failed() && self.enabled.unwrap_or(self.current.is_some())
+    }
+
+    /// Off by the user's choice, or because the file could not be read.
+    fn is_disabled(&self) -> bool {
+        self.store.load_failed() || self.enabled == Some(false)
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            roles: self.current.clone(),
+            completed_handoffs: self.store.completed().clone(),
+            generation: Some(self.generation.clone()),
+            enabled: self.enabled,
+            parked: self.parked.clone(),
+            pending_start: self.pending_start.clone(),
+        }
+    }
+
+    /// An automatic save: a no-op while the file could not be read.
+    fn save(&self) -> io::Result<()> {
+        self.store.write(&self.snapshot())
+    }
+
+    /// A save the user asked for: backs up an unreadable file first.
+    fn save_user(&mut self) -> io::Result<()> {
+        self.store.prepare_user_write()?;
+        self.save()
+    }
+}
+
+/// Why `StartMastManager` was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartRefusal {
+    /// Turned off (or the file could not be read).
+    Disabled,
+    /// Never turned on, and nothing designated.
+    NotEnabled,
+    /// The designation has an unarchived chat on some device.
+    AlreadyDesignated,
+    /// Another Start with a different key has not finished.
+    InProgress,
+    /// A user change landed between the journal and the designation.
+    Superseded,
+    Io(String),
+}
+
+impl std::fmt::Display for StartRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Disabled => f.write_str("MastManagerDisabled: turn the Mast Manager on first"),
+            Self::NotEnabled => f.write_str("MastManagerNotEnabled: turn the Mast Manager on first"),
+            Self::AlreadyDesignated => f.write_str("MastManagerDesignated: the Mast Manager already has a chat"),
+            Self::InProgress => f.write_str("StartInProgress: another Mast Manager start has not finished"),
+            Self::Superseded => f.write_str("StartSuperseded: the Mast Manager changed while this start ran"),
+            Self::Io(error) => write!(f, "could not save the Mast Manager: {error}"),
+        }
+    }
+}
+
+impl From<io::Error> for StartRefusal {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error.to_string())
+    }
+}
+
+/// What [`PersonalAssistantStore::begin_start`] decided.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartPlan {
+    /// Create this chat (it may exist already), then
+    /// [`PersonalAssistantStore::finish_start`].
+    Create(String),
+    /// A same-key retry of a start that already finished.
+    Done(String),
 }
 
 #[derive(Default)]
@@ -38,68 +169,234 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 impl PersonalAssistantStore {
     /// Persist at `path` (device-local) and load the saved designation.
+    /// Loading never writes: an old file stays as it is until a change.
     pub fn set_store(&self, path: PathBuf) {
         let mut state = lock(&self.state);
-        if let Some((saved, generation)) = state.store.load_with_generation::<Option<StoredAssistant>>(path) {
+        let store = std::mem::take(&mut state.store);
+        *state = State { store, ..State::default() };
+        let Ok(Some(bytes)) = state.store.read(path) else {
+            return;
+        };
+        if let Ok(saved) = serde_json::from_slice::<Snapshot>(&bytes) {
+            state.store.set_completed(saved.completed_handoffs);
+            state.current = saved.roles;
+            state.parked = saved.parked;
+            state.enabled = saved.enabled;
+            state.pending_start = saved.pending_start;
+            state.generation = saved.generation.unwrap_or_default();
+            if state.enabled == Some(false)
+                && let Some(current) = state.current.take()
+            {
+                state.parked.get_or_insert(current);
+            }
+        } else if let Ok(saved) = serde_json::from_slice::<Option<StoredAssistant>>(&bytes) {
+            // The earliest files hold just the designation.
             state.current = saved;
-            state.generation = generation.unwrap_or_default();
-        }
-    }
-
-    fn persist(state: &State) {
-        if let Err(error) = state.store.save_with_generation(&state.current, Some(&state.generation)) {
-            tracing::warn!(%error, "could not save personal assistant designation");
+        } else {
+            state.store.mark_load_failed();
         }
     }
 
     /// Persist the empty designation's generation before recording a launch.
     /// A later user set or clear invalidates this observation, even if the
-    /// designation is empty again when recovery runs.
+    /// designation is empty again when recovery runs. `None` while there is
+    /// a designation or while the Mast Manager is turned off: the launch
+    /// then goes ahead as an ordinary chat.
     pub(crate) fn observe_empty_generation(&self) -> io::Result<Option<String>> {
         let mut state = lock(&self.state);
-        if state.current.is_some() { return Ok(None); }
+        if state.current.is_some() || state.is_disabled() { return Ok(None); }
         if state.generation.is_empty() { state.generation = crate::new_id(); }
-        state.store.save_with_generation(&state.current, Some(&state.generation))?;
+        state.save()?;
         Ok(Some(state.generation.clone()))
     }
 
     pub(crate) fn set_if_empty_generation(&self, chat: &Chat, observed: &str) -> io::Result<bool> {
         let mut state = lock(&self.state);
-        if state.current.is_some() || state.generation != observed { return Ok(false); }
-        let current = Some(StoredAssistant {
-            assistant: PersonalAssistant::for_chat(chat, chrono::Utc::now().timestamp_millis()),
-            revision: Some(crate::new_id()),
-        });
+        if state.current.is_some() { return Ok(false); }
+        Self::set_if_generation_locked(&mut state, chat, observed)
+    }
+
+    /// Designate `chat` only if nothing changed the store since `observed`
+    /// was read. A user set, clear, enable or disable in between wins.
+    pub(crate) fn set_if_generation(&self, chat: &Chat, observed: &str) -> io::Result<bool> {
+        Self::set_if_generation_locked(&mut lock(&self.state), chat, observed)
+    }
+
+    fn set_if_generation_locked(state: &mut State, chat: &Chat, observed: &str) -> io::Result<bool> {
+        if state.is_disabled() || state.generation != observed { return Ok(false); }
+        let mut snapshot = state.snapshot();
         let generation = crate::new_id();
-        state.store.save_with_generation(&current, Some(&generation))?;
-        state.current = current;
+        snapshot.roles = Some(StoredAssistant::new(chat));
+        snapshot.parked = None;
+        snapshot.enabled = Some(true);
+        snapshot.generation = Some(generation.clone());
+        state.store.write(&snapshot)?;
+        state.current = snapshot.roles;
+        state.parked = None;
+        state.enabled = Some(true);
         state.generation = generation;
         Ok(true)
     }
 
     /// Designate `chat` (and its scheduled task, if it is a run), replacing
-    /// any previous assistant.
-    pub fn set(&self, chat: &Chat) -> PersonalAssistant {
-        let assistant =
-            PersonalAssistant::for_chat(chat, chrono::Utc::now().timestamp_millis());
+    /// any previous one, a parked one included, and turn the Mast Manager on.
+    pub fn set(&self, chat: &Chat) -> io::Result<PersonalAssistant> {
+        let stored = StoredAssistant::new(chat);
+        let assistant = stored.assistant.clone();
         let mut state = lock(&self.state);
-        state.current = Some(StoredAssistant {
-            assistant: assistant.clone(),
-            revision: Some(crate::new_id()),
-        });
+        state.current = Some(stored);
+        state.parked = None;
+        state.enabled = Some(true);
         state.generation = crate::new_id();
-        Self::persist(&state);
-        assistant
+        state.save_user()?;
+        Ok(assistant)
     }
 
+    /// Clear the designation. Turned off, that is the parked one, and the
+    /// Mast Manager stays off. Otherwise it stays on, with no chat.
+    pub fn clear(&self) -> io::Result<()> {
+        let mut state = lock(&self.state);
+        if state.enabled == Some(false) {
+            state.parked = None;
+        } else if state.is_enabled() {
+            state.current = None;
+            state.enabled = Some(true);
+        }
+        state.generation = crate::new_id();
+        state.save_user()
+    }
+
+    /// Turn the Mast Manager on or off. Off parks the designation; on brings
+    /// it back with its chain. Either way the generation moves, so a pending
+    /// launch or start that observed the old state does not designate.
+    pub fn set_enabled(&self, enabled: bool) -> io::Result<()> {
+        let mut state = lock(&self.state);
+        if enabled {
+            if state.enabled == Some(false) && state.current.is_none() {
+                state.current = state.parked.take();
+            }
+            state.parked = None;
+        } else if let Some(current) = state.current.take() {
+            state.parked = Some(current);
+        }
+        state.enabled = Some(enabled);
+        state.generation = crate::new_id();
+        state.save_user()
+    }
+
+    /// Whether the Mast Manager is on for this device.
+    pub fn is_enabled(&self) -> bool {
+        lock(&self.state).is_enabled()
+    }
+
+    /// Plan a `StartMastManager` with `key`: refuse it, or journal it and
+    /// name the chat to create. `chats` is every chat this device knows, on
+    /// every device: a designation with an unarchived chat anywhere refuses.
+    pub fn begin_start(&self, key: &str, chats: &[Chat]) -> Result<StartPlan, StartRefusal> {
+        let chat_id = mast_proto::derive_id(key, mast_proto::work_outline::roles::CHAT);
+        let mut state = lock(&self.state);
+        if let Some(pending) = &state.pending_start {
+            return if pending.key == key {
+                Ok(StartPlan::Create(pending.chat_id.clone()))
+            } else {
+                Err(StartRefusal::InProgress)
+            };
+        }
+        if state.current.as_ref().is_some_and(|entry| entry.assistant.chat_id == chat_id) {
+            return Ok(StartPlan::Done(chat_id));
+        }
+        if state.is_disabled() {
+            return Err(StartRefusal::Disabled);
+        }
+        if !state.is_enabled() {
+            return Err(StartRefusal::NotEnabled);
+        }
+        if state.current.as_ref().is_some_and(|entry| {
+            entry.assistant.current(chats).is_some_and(|chat| !chat.archived)
+        }) {
+            return Err(StartRefusal::AlreadyDesignated);
+        }
+        if state.generation.is_empty() {
+            state.generation = crate::new_id();
+        }
+        state.pending_start = Some(PendingStart {
+            key: key.to_owned(),
+            observed_generation: state.generation.clone(),
+            chat_id: chat_id.clone(),
+        });
+        if let Err(error) = state.save_user() {
+            state.pending_start = None;
+            return Err(error.into());
+        }
+        Ok(StartPlan::Create(chat_id))
+    }
+
+    /// Designate the chat a start created, if the generation it observed is
+    /// still current, and drop the journal either way.
+    pub fn finish_start(&self, key: &str, chat: &Chat) -> Result<(), StartRefusal> {
+        let mut state = lock(&self.state);
+        let Some(pending) = state.pending_start.clone().filter(|p| p.key == key && p.chat_id == chat.id) else {
+            return match &state.current {
+                Some(entry) if entry.assistant.chat_id == chat.id => Ok(()),
+                _ => Err(StartRefusal::Superseded),
+            };
+        };
+        state.pending_start = None;
+        let designated = match Self::set_if_generation_locked(&mut state, chat, &pending.observed_generation) {
+            Ok(true) => true,
+            Ok(false) => state.save().map(|()| false)?,
+            Err(error) => {
+                state.pending_start = Some(pending);
+                return Err(error.into());
+            }
+        };
+        if designated { Ok(()) } else { Err(StartRefusal::Superseded) }
+    }
+
+    /// The journaled start, for the startup reconcile: `Some((key, chat))`
+    /// when it can still designate. A journal the generation has moved past
+    /// is dropped here.
+    pub fn pending_start(&self) -> Option<(String, String)> {
+        let mut state = lock(&self.state);
+        let pending = state.pending_start.clone()?;
+        if pending.observed_generation == state.generation && !state.is_disabled() {
+            return Some((pending.key, pending.chat_id));
+        }
+        state.pending_start = None;
+        if let Err(error) = state.save() {
+            tracing::warn!(%error, "could not drop a stale Mast Manager start");
+        }
+        None
+    }
+
+    /// Finish a start a crash interrupted: create its chat and designate it,
+    /// unless a user change moved the generation since (then the journal is
+    /// dropped).
+    pub(crate) fn reconcile_start(&self, workspace: &crate::WorkspaceHost) {
+        let Some((key, chat_id)) = self.pending_start() else {
+            return;
+        };
+        let finished = create_start_chat(workspace, &chat_id)
+            .map_err(|error| error.to_string())
+            .and_then(|chat| self.finish_start(&key, &chat).map_err(|refusal| refusal.to_string()));
+        if let Err(error) = finished {
+            tracing::warn!(%error, chat_id, "could not finish the interrupted Mast Manager start");
+        }
+    }
+
+    /// The live designation, or a parked one, that covers `from`.
     pub(crate) fn observe_hand_off(&self, from: &Chat, chats: &[Chat]) -> Option<StoredAssistant> {
-        lock(&self.state)
-            .current
-            .as_ref()
-            .filter(|entry| entry.assistant.covers(from, chats))
+        let state = lock(&self.state);
+        [&state.current, &state.parked]
+            .into_iter()
+            .flatten()
+            .find(|entry| entry.assistant.covers(from, chats))
             .cloned()
     }
 
+    /// Move the designation (live or parked) that `observed` saw on `from`
+    /// to `successor`, recording `from` in its chain. While the file could
+    /// not be read this succeeds and moves nothing.
     pub(crate) fn transfer_for_hand_off(
         &self,
         from: &Chat,
@@ -108,30 +405,39 @@ impl PersonalAssistantStore {
         observed: Option<&StoredAssistant>,
     ) -> io::Result<()> {
         let mut state = lock(&self.state);
-        if state.store.contains(successor) {
+        if state.store.load_failed() || state.store.contains(successor) {
             return Ok(());
         }
         let mut current = state.current.clone();
-        if current.as_ref() == observed
-            && let Some(current) = &mut current
-            && current.assistant.covers(from, chats)
-        {
-            current.assistant.chat_id = successor.to_owned();
-            current.assistant.scheduled_task = None;
-            current.revision = Some(crate::new_id());
+        let mut parked = state.parked.clone();
+        for slot in [&mut current, &mut parked] {
+            if slot.as_ref() == observed
+                && let Some(entry) = slot
+                && entry.assistant.covers(from, chats)
+            {
+                entry.assistant.push_chain(&from.id);
+                entry.assistant.chat_id = successor.to_owned();
+                entry.assistant.scheduled_task = None;
+                entry.revision = Some(crate::new_id());
+                break;
+            }
         }
-        let generation = if current != state.current { crate::new_id() } else { state.generation.clone() };
-        state.store.complete_with_generation(successor, &current, Some(&generation))?;
+        let generation = if current != state.current || parked != state.parked {
+            crate::new_id()
+        } else {
+            state.generation.clone()
+        };
+        let mut snapshot = state.snapshot();
+        snapshot.roles = current.clone();
+        snapshot.parked = parked.clone();
+        snapshot.generation = Some(generation.clone());
+        snapshot.completed_handoffs.insert(successor.to_owned());
+        state.store.write(&snapshot)?;
+        state.store.set_completed(snapshot.completed_handoffs);
         state.current = current;
+        state.parked = parked;
         state.generation = generation;
         Ok(())
-    }
-
-    pub fn clear(&self) {
-        let mut state = lock(&self.state);
-        state.current = None;
-        state.generation = crate::new_id();
-        Self::persist(&state);
     }
 
     pub fn get(&self) -> Option<PersonalAssistant> {
@@ -141,8 +447,8 @@ impl PersonalAssistantStore {
             .map(|entry| entry.assistant.clone())
     }
 
-    /// `chat` is the assistant. `chats` is read only for a scheduled run the
-    /// designation does not match directly (a merged imported task).
+    /// `chat` is the Mast Manager. `chats` is read only for a scheduled run
+    /// the designation does not match directly (a merged imported task).
     pub fn is_assistant(&self, chat: &Chat, chats: impl FnOnce() -> Vec<Chat>) -> bool {
         let Some(assistant) = self.get() else {
             return false;
@@ -152,6 +458,19 @@ impl PersonalAssistantStore {
                 && chat.scheduled_task_info.is_some()
                 && assistant.covers(chat, &chats()))
     }
+}
+
+/// Create the chat a start named: no Space, on this device. An existing
+/// chat (a retry, or the startup reconcile) is kept as it is.
+pub(crate) fn create_start_chat(
+    workspace: &crate::WorkspaceHost,
+    chat_id: &str,
+) -> Result<Chat, crate::EngineError> {
+    workspace.create_chat(chat_id, None, Some(workspace.device_id()), None, None)?;
+    workspace.persist_registry_now()?;
+    workspace
+        .chat(chat_id)?
+        .ok_or_else(|| crate::EngineError::Other("the Mast Manager chat is missing".into()))
 }
 
 #[cfg(test)]
@@ -180,7 +499,7 @@ mod tests {
         drop(store);
         let reopened = PersonalAssistantStore::default();
         reopened.set_store(path.clone());
-        reopened.clear();
+        reopened.clear().unwrap();
         drop(reopened);
         let recovered = PersonalAssistantStore::default();
         recovered.set_store(path);
@@ -200,7 +519,7 @@ mod tests {
         let path = dir.path().join("personal-assistant.json");
         let store = PersonalAssistantStore::default();
         store.set_store(path.clone());
-        store.set(&chat("assistant", None));
+        store.set(&chat("assistant", None)).unwrap();
         let legacy: LegacySnapshot = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         assert_eq!(legacy.roles.unwrap().assistant.chat_id, "assistant");
         assert!(legacy.completed_handoffs.is_empty());
@@ -226,8 +545,8 @@ mod tests {
         let path = dir.path().join("personal-assistant.json");
         let store = PersonalAssistantStore::default();
         store.set_store(path.clone());
-        store.set(&chat("a", None));
-        store.set(&chat("b", Some("t1")));
+        store.set(&chat("a", None)).unwrap();
+        store.set(&chat("b", Some("t1"))).unwrap();
         assert!(!store.is_assistant(&chat("a", None), Vec::new));
         assert!(store.is_assistant(&chat("b", Some("t1")), Vec::new));
         // A later run of the same task is the assistant too.
@@ -238,7 +557,7 @@ mod tests {
         assert_eq!(reloaded.get().map(|a| a.chat_id), Some("b".into()));
         assert!(reloaded.is_assistant(&chat("c", Some("t1")), Vec::new));
 
-        reloaded.clear();
+        reloaded.clear().unwrap();
         let cleared = PersonalAssistantStore::default();
         cleared.set_store(path);
         assert_eq!(cleared.get(), None);
@@ -247,7 +566,7 @@ mod tests {
     #[test]
     fn a_native_run_of_a_merged_designated_task_is_the_assistant() {
         let store = PersonalAssistantStore::default();
-        store.set(&chat("imported", Some("legacy")));
+        store.set(&chat("imported", Some("legacy"))).unwrap();
         let mut merged = chat("imported", Some("native"));
         merged.scheduled_task_info.as_mut().unwrap().legacy_task_id = Some("legacy".into());
         let native_run = chat("native-run", Some("native"));
@@ -256,5 +575,299 @@ mod tests {
         assert!(!store.is_assistant(&chat("other", Some("other")), || chats.clone()));
         // A direct match never reads the chat list.
         assert!(store.is_assistant(&chat("imported", None), || unreachable!()));
+    }
+
+    fn opened(path: &std::path::Path) -> PersonalAssistantStore {
+        let store = PersonalAssistantStore::default();
+        store.set_store(path.to_owned());
+        store
+    }
+
+    fn file(path: &std::path::Path) -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    fn archived(id: &str) -> Chat {
+        let mut chat = chat(id, None);
+        chat.archived = true;
+        chat
+    }
+
+    const LEGACY_DESIGNATED: &str = r#"{"roles":{"chatId":"old","designatedAtMs":5,"revision":"r"},"completedHandoffs":[],"generation":"g"}"#;
+
+    // F1: an old file with a designation reads as on, and is not rewritten
+    // until the user changes something.
+    #[test]
+    fn mast_manager_migration_maps_designation_to_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("personal-assistant.json");
+        std::fs::write(&path, LEGACY_DESIGNATED).unwrap();
+        let store = opened(&path);
+        assert!(store.is_enabled());
+        assert_eq!(store.get().map(|a| a.chat_id), Some("old".into()));
+        assert!(store.is_assistant(&chat("old", None), Vec::new));
+        assert_eq!(store.observe_empty_generation().unwrap(), None);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), LEGACY_DESIGNATED, "no rewrite on load");
+        store.set_enabled(true).unwrap();
+        assert_eq!(file(&path)["enabled"], true);
+        assert_eq!(file(&path)["roles"]["chatId"], "old");
+    }
+
+    // F2: an old file without a designation reads as off; a standing
+    // Assistant launch may still designate, which turns it on, and while
+    // the user has turned it off a launch designates nothing.
+    #[test]
+    fn mast_manager_without_designation_is_off_until_a_launch_designates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("personal-assistant.json");
+        std::fs::write(&path, r#"{"roles":null,"completedHandoffs":[]}"#).unwrap();
+        let store = opened(&path);
+        assert!(!store.is_enabled());
+        let observed = store.observe_empty_generation().unwrap().unwrap();
+        assert!(file(&path).get("enabled").is_none(), "an automatic save keeps the legacy state");
+        assert!(store.set_if_empty_generation(&chat("assistant", None), &observed).unwrap());
+        assert!(store.is_enabled());
+        assert_eq!(file(&path)["enabled"], true);
+
+        store.set_enabled(false).unwrap();
+        assert_eq!(store.observe_empty_generation().unwrap(), None);
+        assert!(!store.set_if_empty_generation(&chat("other", None), &observed).unwrap());
+    }
+
+    // F3: turned off, an older binary reads no designation.
+    #[test]
+    fn disabled_designation_invisible_to_legacy_reader() {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct LegacySnapshot {
+            roles: Option<StoredAssistant>,
+            #[allow(dead_code)]
+            completed_handoffs: HashSet<String>,
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("personal-assistant.json");
+        let store = opened(&path);
+        store.set(&chat("assistant", None)).unwrap();
+        store.set_enabled(false).unwrap();
+        let legacy: LegacySnapshot = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(legacy.roles.is_none());
+        assert_eq!(file(&path)["parked"]["chatId"], "assistant");
+    }
+
+    // F5: an unparsable file is kept: the store is off in memory and
+    // automatic saves do nothing.
+    #[test]
+    fn corrupt_store_is_not_overwritten_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("personal-assistant.json");
+        std::fs::write(&path, b"{ not json").unwrap();
+        let store = opened(&path);
+        assert!(!store.is_enabled());
+        assert_eq!(store.get(), None);
+        assert_eq!(store.observe_empty_generation().unwrap(), None);
+        assert_eq!(store.begin_start("k", &[]), Err(StartRefusal::Disabled));
+        assert_eq!(std::fs::read(&path).unwrap(), b"{ not json");
+        assert!(!dir.path().join("personal-assistant.json.corrupt").exists());
+    }
+
+    #[test]
+    fn unreadable_store_is_off_and_not_written() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory in the file's place: a read error other than NotFound.
+        let path = dir.path().join("personal-assistant.json");
+        std::fs::create_dir(&path).unwrap();
+        let store = opened(&path);
+        assert!(!store.is_enabled());
+        assert_eq!(store.observe_empty_generation().unwrap(), None);
+        assert!(path.is_dir());
+    }
+
+    #[test]
+    fn corrupt_store_backed_up_before_user_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("personal-assistant.json");
+        std::fs::write(&path, b"{ not json").unwrap();
+        let store = opened(&path);
+        store.set(&chat("assistant", None)).unwrap();
+        assert_eq!(std::fs::read(dir.path().join("personal-assistant.json.corrupt")).unwrap(), b"{ not json");
+        assert_eq!(file(&path)["roles"]["chatId"], "assistant");
+        assert!(opened(&path).is_assistant(&chat("assistant", None), Vec::new));
+    }
+
+    #[test]
+    fn handoff_completes_while_store_load_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("personal-assistant.json");
+        std::fs::write(&path, b"{ not json").unwrap();
+        let store = opened(&path);
+        let from = chat("from", None);
+        let observed = store.observe_hand_off(&from, &[]);
+        assert!(observed.is_none());
+        store.transfer_for_hand_off(&from, "successor", &[], observed.as_ref()).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"{ not json");
+    }
+
+    // F7: turning it back on restores the parked designation with its chain.
+    #[test]
+    fn reenable_restores_parked_designation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("personal-assistant.json");
+        let store = opened(&path);
+        let first = chat("first", None);
+        store.set(&first).unwrap();
+        let observed = store.observe_hand_off(&first, &[]);
+        store.transfer_for_hand_off(&first, "second", &[], observed.as_ref()).unwrap();
+        store.set_enabled(false).unwrap();
+        assert!(!store.is_assistant(&chat("second", None), Vec::new));
+        let store = opened(&path);
+        assert!(!store.is_enabled());
+        store.set_enabled(true).unwrap();
+        let restored = store.get().unwrap();
+        assert_eq!(restored.chat_id, "second");
+        assert_eq!(restored.chain, vec!["first".to_owned()]);
+        assert!(file(&path).get("parked").is_none());
+    }
+
+    // F11: a hand-off moves the live or the parked designation, appends the
+    // source to the chain once, and a repeated completion moves nothing.
+    #[test]
+    fn handoff_keeps_mast_manager_designation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("personal-assistant.json");
+        let store = opened(&path);
+        let a = chat("a", None);
+        store.set(&a).unwrap();
+        let observed = store.observe_hand_off(&a, &[]);
+        store.transfer_for_hand_off(&a, "b", &[], observed.as_ref()).unwrap();
+        store.transfer_for_hand_off(&a, "b", &[], observed.as_ref()).unwrap();
+        assert_eq!(store.get().unwrap().chain, vec!["a".to_owned()]);
+
+        // Parked: the hand-off moves it while off, and it comes back moved.
+        store.set_enabled(false).unwrap();
+        let b = chat("b", None);
+        let observed = store.observe_hand_off(&b, &[]);
+        assert!(observed.is_some(), "the parked designation is observed");
+        store.transfer_for_hand_off(&b, "c", &[], observed.as_ref()).unwrap();
+        assert_eq!(store.get(), None);
+        assert_eq!(file(&path)["parked"]["chatId"], "c");
+        store.set_enabled(true).unwrap();
+        let moved = store.get().unwrap();
+        assert_eq!(moved.chat_id, "c");
+        assert_eq!(moved.chain, vec!["a".to_owned(), "b".to_owned()]);
+
+        // An observation another change replaced moves nothing.
+        let c = chat("c", None);
+        let stale = store.observe_hand_off(&c, &[]);
+        store.set(&c).unwrap();
+        store.transfer_for_hand_off(&c, "d", &[], stale.as_ref()).unwrap();
+        assert_eq!(store.get().unwrap().chat_id, "c");
+    }
+
+    // F8/F10: the journal survives a crash, and a user change in between wins.
+    #[test]
+    fn start_recovery_respects_intervening_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("personal-assistant.json");
+        let store = opened(&path);
+        store.set_enabled(true).unwrap();
+        let StartPlan::Create(chat_id) = store.begin_start("key", &[]).unwrap() else { panic!() };
+        store.clear().unwrap();
+        assert_eq!(store.finish_start("key", &chat(&chat_id, None)), Err(StartRefusal::Superseded));
+        assert_eq!(store.get(), None);
+        assert!(file(&path).get("pendingStart").is_none());
+
+        // The same after a restart: the stale journal is dropped.
+        store.begin_start("key-2", &[]).unwrap();
+        store.set_enabled(false).unwrap();
+        let reopened = opened(&path);
+        assert_eq!(reopened.pending_start(), None);
+        assert!(file(&path).get("pendingStart").is_none());
+    }
+
+    #[test]
+    fn start_journal_reconciled_at_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("personal-assistant.json");
+        let store = opened(&path);
+        store.set_enabled(true).unwrap();
+        let StartPlan::Create(chat_id) = store.begin_start("key", &[]).unwrap() else { panic!() };
+        assert_eq!(chat_id, mast_proto::derive_id("key", mast_proto::work_outline::roles::CHAT));
+        drop(store);
+        let reopened = opened(&path);
+        assert_eq!(reopened.pending_start(), Some(("key".into(), chat_id.clone())));
+        // Another key waits; the same key resumes the same chat.
+        assert_eq!(reopened.begin_start("other", &[]), Err(StartRefusal::InProgress));
+        assert_eq!(reopened.begin_start("key", &[]), Ok(StartPlan::Create(chat_id.clone())));
+        reopened.finish_start("key", &chat(&chat_id, None)).unwrap();
+        assert_eq!(reopened.get().map(|a| a.chat_id), Some(chat_id.clone()));
+        assert_eq!(reopened.pending_start(), None);
+        // A retry after it finished returns the same chat.
+        assert_eq!(reopened.begin_start("key", &[]), Ok(StartPlan::Done(chat_id)));
+    }
+
+    // F9.
+    #[test]
+    fn start_refused_when_designated_or_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = opened(&dir.path().join("personal-assistant.json"));
+        let live = chat("live", None);
+        store.set(&live).unwrap();
+        assert_eq!(store.begin_start("k", std::slice::from_ref(&live)), Err(StartRefusal::AlreadyDesignated));
+        store.set_enabled(false).unwrap();
+        assert_eq!(store.begin_start("k", std::slice::from_ref(&live)), Err(StartRefusal::Disabled));
+    }
+
+    #[test]
+    fn start_refused_until_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = opened(&dir.path().join("personal-assistant.json"));
+        assert_eq!(store.begin_start("k", &[]), Err(StartRefusal::NotEnabled));
+        store.set_enabled(true).unwrap();
+        assert!(matches!(store.begin_start("k", &[]), Ok(StartPlan::Create(_))));
+    }
+
+    // F15: an archived or missing designated chat is replaced, by a
+    // compare-and-set on the generation the start observed.
+    #[test]
+    fn start_replaces_archived_designation_by_generation_cas() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = opened(&dir.path().join("personal-assistant.json"));
+        store.set(&chat("gone", None)).unwrap();
+        let chats = [archived("gone")];
+        let StartPlan::Create(chat_id) = store.begin_start("k", &chats).unwrap() else { panic!() };
+        store.finish_start("k", &chat(&chat_id, None)).unwrap();
+        assert_eq!(store.get().map(|a| a.chat_id), Some(chat_id));
+
+        // A missing chat too, but a user Set in between wins.
+        store.set(&chat("missing", None)).unwrap();
+        let StartPlan::Create(chat_id) = store.begin_start("k2", &[]).unwrap() else { panic!() };
+        store.set(&chat("picked", None)).unwrap();
+        assert_eq!(store.finish_start("k2", &chat(&chat_id, None)), Err(StartRefusal::Superseded));
+        assert_eq!(store.get().map(|a| a.chat_id), Some("picked".into()));
+    }
+
+    // F13: Set discards a parked designation and turns it on; Clear while
+    // off clears the parked one and stays off; Clear while on stays on.
+    #[test]
+    fn set_and_clear_follow_the_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("personal-assistant.json");
+        let store = opened(&path);
+        store.set(&chat("a", None)).unwrap();
+        store.set_enabled(false).unwrap();
+        store.set(&chat("b", None)).unwrap();
+        assert!(store.is_enabled());
+        assert!(file(&path).get("parked").is_none());
+
+        store.set_enabled(false).unwrap();
+        store.clear().unwrap();
+        assert!(!store.is_enabled());
+        store.set_enabled(true).unwrap();
+        assert_eq!(store.get(), None, "the parked designation was cleared");
+
+        store.set(&chat("c", None)).unwrap();
+        store.clear().unwrap();
+        assert!(store.is_enabled());
+        assert_eq!(file(&path)["enabled"], true);
     }
 }

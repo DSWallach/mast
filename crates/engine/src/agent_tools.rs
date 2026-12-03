@@ -267,6 +267,7 @@ impl AgentGrant {
             device_id: self.device_id.clone(),
             admin_space_id: None,
             personal_assistant: false,
+            mast_manager_enabled: false,
             manager_scope_item_id: None,
             space_manager_space_id: None,
             catalog_role: None,
@@ -1686,6 +1687,7 @@ impl AgentToolsService {
         let mut origin = context.grant.origin();
         origin.admin_space_id = context.admin_space.clone();
         origin.personal_assistant = context.personal_assistant;
+        origin.mast_manager_enabled = self.tokens.personal_assistant().is_enabled();
         origin.manager_scope_item_id = context.manager_scope.clone();
         origin.space_manager_space_id = context.space_manager_space.clone();
         origin.catalog_role = self.catalog_role(context);
@@ -1762,7 +1764,13 @@ impl AgentToolsService {
             .ok()
             .flatten()
             .ok_or_else(AgentToolError::unauthenticated)?;
-        if chat.space_id.as_deref() != Some(grant.space_id.as_str()) {
+        // A token with no Space belongs to a spaceless Mast Manager chat on
+        // this device; it stays valid only while that chat is the Mast
+        // Manager (checked below, with the designation).
+        let spaceless = grant.space_id.is_empty()
+            && chat.space_id.as_deref().is_none_or(str::is_empty)
+            && chat.device_id == self.workspace.device_id();
+        if !spaceless && chat.space_id.as_deref() != Some(grant.space_id.as_str()) {
             return Err(AgentToolError::unauthenticated());
         }
         // Counted before the check: a call that passes it before a hand-off
@@ -1788,6 +1796,10 @@ impl AgentToolsService {
             .tokens
             .personal_assistant()
             .is_assistant(&chat, || self.workspace.read_chats().unwrap_or_default());
+        if spaceless && !personal_assistant {
+            // Cleared, turned off or handed on: the next call is refused.
+            return Err(AgentToolError::unauthenticated());
+        }
         // A Space Manager administers its own Space, read from the live role
         // row on every call, so turning it off or handing it on ends the
         // rights at the next call. A user's admin grant outranks it.
