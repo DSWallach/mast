@@ -2516,7 +2516,20 @@ mod tests {
     /// Built-in themes where a role colour misses the hue floor, each with
     /// the fallback it paints instead: (theme id, check, fallback).
     /// `check` is "<Role> grey", "<Role>~<Role>" or "<Role>~<alert>".
-    const ROLE_HUE_EXCEPTIONS: &[(&str, &str, &str)] = &[];
+    // Every exception is in the four roles that keep today's look (REQ-34):
+    // Manager, Lead, pinned and Coordinator. The later roles have none.
+    const ROLE_HUE_EXCEPTIONS: &[(&str, &str, &str)] = &[
+        ("tokyo-night-light", "Lead grey", "Lead is the Manager hue at 60% over the page; a muted Manager fades it below a hue, so it reads as the lighter Manager strip"),
+        ("nord", "Lead grey", "Lead is the Manager hue at 60% over the page; a muted Manager fades it below a hue, so it reads as the lighter Manager strip"),
+        ("ayu-light", "Pinned~warning", "Pinned is the theme accent, which shares the warning hue; it keeps the accent"),
+        ("ayu-dark", "Pinned~warning", "Pinned is the theme accent, which shares the warning hue; it keeps the accent"),
+        ("ayu-mirage", "Pinned~warning", "Pinned is the theme accent, which shares the warning hue; it keeps the accent"),
+        ("shades-of-purple", "Pinned~warning", "Pinned is the theme accent, which shares the warning hue; it keeps the accent"),
+        ("cobalt2", "Pinned~warning", "Pinned is the theme accent, which shares the warning hue; it keeps the accent"),
+        ("tokyo-night-light", "Coordinator~warning", "the palette has no ANSI hue clear of Manager, pinned and warning; Coordinator keeps the roomiest ANSI hue"),
+        ("tokyo-night", "Coordinator~warning", "the palette has no ANSI hue clear of Manager, pinned and warning; Coordinator keeps the roomiest ANSI hue"),
+        ("synthwave-84", "Coordinator~warning", "the palette has no ANSI hue clear of Manager, pinned and warning; Coordinator keeps the roomiest ANSI hue"),
+    ];
 
     /// Every role colour as painted (pinned, Manager, Lead, Coordinator,
     /// Verifier, Reviewer, Space Manager, and Worker with its toggle on) is
