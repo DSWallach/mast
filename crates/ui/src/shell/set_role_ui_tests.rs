@@ -25,7 +25,7 @@ fn placement_sits_beside_the_row_when_it_fits() {
     // In the lower half it grows up from the row, keeping the connector on it.
     let row = bounds(240.0, 700.0, 360.0, 28.0);
     assert_eq!(
-        placement(Some(row), gpui::size(px(1400.0), px(900.0))),
+        super::placement(Some(row), gpui::size(px(1400.0), px(900.0))),
         Placement::Beside {
             origin: point(px(612.0), px(742.0)),
             connector: point(px(600.0), px(714.0)),
