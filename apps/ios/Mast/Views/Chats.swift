@@ -6,8 +6,8 @@ struct ChatsScreen: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.snapshotRendering) private var snapshot
     private func group(_ chat: Chat) -> String { let status = chat.status.lowercased(); return status.hasPrefix("working") ? "Running" : (status.contains("awaiting") || status.contains("waiting") ? "Waiting" : "Idle") }
-    var body: some View { HorizonScroll { VStack(alignment: .leading, spacing: 25) {
-        HorizonHeader(title: "Chats").overlay(alignment: .topTrailing) { if model.isLoading && model.hasLoaded { Text("Updating…").font(.system(size: 11)).foregroundStyle(style.muted(scheme)) } }
+    var body: some View { MastScroll { VStack(alignment: .leading, spacing: 25) {
+        MastHeader(title: "Chats").overlay(alignment: .topTrailing) { if model.isLoading && model.hasLoaded { Text("Updating…").font(.system(size: 11)).foregroundStyle(style.muted(scheme)) } }
         if !model.demo && (model.loadState == .idle || model.loadState == .loading) { LoadingPlaceholder() }
         else if !model.demo && model.loadState == .offline { OfflineScreen(model: model) }
         else if model.noSpacesShared { Text("No Spaces shared — run `spaces share` on your Mac").foregroundStyle(style.muted(scheme)) }

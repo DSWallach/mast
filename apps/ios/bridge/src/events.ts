@@ -3,14 +3,13 @@ import type { ServerResponse } from "node:http";
 import type { SpaceAccess } from "./shared-spaces.js";
 
 /** Streams only invalidations, never raw engine frames or unshared identifiers. */
-export async function streamEvents(response: ServerResponse, url: string, access: SpaceAccess, chatId?: string, authorized: () => Promise<boolean> = async () => true, appearance: () => Promise<unknown> = async () => null, onClose: () => void = () => {}): Promise<void> {
+export async function streamEvents(response: ServerResponse, url: string, access: SpaceAccess, chatId?: string, authorized: () => Promise<boolean> = async () => true, onClose: () => void = () => {}): Promise<void> {
   const spaces = await access.spaces();
   const ids = new Set(spaces.map(space => space.id));
   const levels = new Map(spaces.map(space => [space.id, space.allow ?? "view"]));
   if (chatId && !(await access.chatAllowed(chatId))) { response.writeHead(403); response.end(); onClose(); return; }
   response.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store", "Connection": "keep-alive", "X-Accel-Buffering": "no" });
   response.write(": connected\n\n");
-  let appearanceValue = JSON.stringify(await appearance());
   let closed = false;
   let chatSpaces = new Map<string, string>();
   const sockets: WebSocket[] = [];
@@ -20,8 +19,6 @@ export async function streamEvents(response: ServerResponse, url: string, access
     if (!(await authorized())) return close();
     const current = await access.spaces();
     if (current.length !== ids.size || current.some(space => !ids.has(space.id) || levels.get(space.id) !== (space.allow ?? "view")) || (chatId && !(await access.chatAllowed(chatId)))) return close();
-    const nextAppearance = JSON.stringify(await appearance());
-    if (nextAppearance !== appearanceValue) { appearanceValue = nextAppearance; response.write("event: appearance\ndata: {}\n\n"); }
     response.write(": heartbeat\n\n");
   })().catch(close); }, 5000);
   function watch(method: string, params: object, filter: (item: any) => Promise<unknown>, event: string) {

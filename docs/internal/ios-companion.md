@@ -48,7 +48,7 @@ List devices with `node dist/cli.js devices`, revoke one by ID or unique label w
 - The app uses LocalAuthentication device-owner authentication (Face ID or passcode), locks on cold launch and on the configured background timeout (default immediately), and covers content when inactive. Only a device without a configured passcode can explicitly continue without authentication; this exception lasts only for the session. Keychain uses `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`: it requires the device to be unlocked without a separate user-presence prompt on each refresh. Send, stop and answer require a device-owner-authenticated app unlock in the current session; continuing without a passcode remains read-only. The app permits HTTPS or loopback HTTP and refuses redirects; the local-network ATS exception is present only in Debug builds.
 - The CLI strips inherited Mast agent tokens and IPC port overrides before starting its unscoped MCP process. Fixture tests and this self-review do not replace live compatibility, environment approval or real-device security testing.
 
-## Horizon design pass
+## Design pass
 
 The iOS 17.5 iPhone 15 Pro Max simulator (`E50FC8FD-69AB-4633-B2C5-49A34B1B6299`) ran six passing unit tests, including ImageRenderer fixture output, with:
 
@@ -58,7 +58,7 @@ xcodebuild -project apps/ios/Mast.xcodeproj -scheme Mast -destination 'platform=
 
 The bridge suite has 10 passing tests, including message author classification, transcript paging and participation caching. Headless light/dark PNGs are generated in `apps/ios/build/snapshots/` and ignored by git. ImageRenderer does not render UIKit-backed scroll containers, navigation or input controls in isolation, so snapshots render the same content without those containers and use static representations for inputs. The long-chat image renders a tail fixture; it does not verify interactive scrolling. QA should check opening at the most recent message, Load earlier, scrolling after a send, collapsed system/relay rows, and the Show worker chats toggle. The bridge must be restarted after pulling this branch to serve the updated transcript and visibility contract.
 
-## Horizon design pass 2
+## Design pass 2
 
 The source is split by app, model, networking, view and theme; the pre-change snapshot hashes matched immediately after that split. Replies render inline Markdown and simple block headings, lists and fenced code. Tool summaries come from `read_chat` and omit tool output; MCP folds text and tool summaries into each message, so their original interleaving within one message is not available. The official repository icon and light/dark Mast marks are used without recolouring. Offline/empty/loading states, ticking relative times and local send status pills are included. An error during send can leave the delivery outcome unknown: inspect the chat before tapping Retry.
 
@@ -81,11 +81,11 @@ The bridge uses authenticated SSE (`/events`) as an invalidation stream. It subs
 Photo attachments remain unimplemented. The desktop stages chunked `UploadChunk` / `UploadCommit` into engine-managed durable files, then uses different local/remote and queued transfer semantics (`pending://` references and `transfers`), while MCP `send_message` accepts text only. A safe companion implementation needs a bounded, independently validated image decoder/re-encoder on the bridge (not just a phone-supplied MIME type or phone-side EXIF stripping), per-chunk authorization, cleanup of abandoned or revoked uploads, and tested host-capability/queue handling with lost acknowledgements. The exposed IPC upload/commit contract does not provide a documented cleanup/rollback operation for a committed upload. Without those guarantees a paired client could persist arbitrary bytes or metadata into engine storage even after a failed send, and retry could duplicate delivery. Do not expose a generic upload or raw path endpoint; implement this once those lifecycle and delivery guarantees are established, with fake IPC tests for malformed images, limits, revocation, remote host and failures. No attachment data is accepted by this bridge.
 
 
-## Style selection
+## Appearance
 
-Connect offers Match Mac (default), Default, Industrial and Horizon, plus System/Light/Dark appearance. Match Mac requests `/appearance` with the paired token. The bridge reads `ui-settings.json` briefly and returns only `uiStyle`, `uiLayout` and supported light/dark theme IDs, never the other settings. It uses `MAST_DATA_DIR`, then `~/.mast`; a custom desktop launch using a different environment must start the bridge with the same data-dir setting. Missing, invalid or unsupported settings fall back to Default/Mast themes. The stream checks for changes at its heartbeat. Layout is reported but phone layouts are adapted rather than reproducing desktop density exactly. Explicit phone style choices use their corresponding desktop theme families. UI style selection does not write the Mac settings. Fixture tests do not read the live settings file.
+The app has one style, matching the desktop Default style. Connect offers System, Light and Dark appearance. The Industrial and Horizon styles, the Match Mac style choice, the bridge `/appearance` endpoint and the `appearance` stream event were removed with the desktop styles (UI overhaul R1); the bridge no longer reads `ui-settings.json`. A phone that still stores an old style choice ignores it.
 
-The iOS ImageRenderer style matrix and desktop comparison PNGs are ignored outputs in `apps/ios/build/style-snapshots/` and `apps/ios/build/style-comparisons/`. The desktop reference uses the nearest available outline details view for Needs-you and the chat sidebar for chats; it is not a pixel-equivalent mobile layout. Check selections, appearance changes, typography, scrolling and accessibility in the simulator. Attach and Ask remain non-interactive visual labels.
+The iOS ImageRenderer style snapshots are ignored outputs in `apps/ios/build/style-snapshots/`. Check appearance changes, typography, scrolling and accessibility in the simulator. Attach and Ask remain non-interactive visual labels.
 
 ## Artifact links and viewer
 
