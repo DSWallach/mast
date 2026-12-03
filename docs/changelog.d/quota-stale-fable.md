@@ -6,3 +6,5 @@
 - Quota: "Earliest room" in a held launch's note no longer shows a time in the past. While a rate-limited reading is aged it counts the staleness margin, and launches kept past their reservation time count until the next poll.
 - Quota: a fresh reading from one login ends the extra reservation hold that an aged reading from another login on the same account kept.
 - Quota: a Claude model-scoped weekly limit named with a version ("Opus 4") or only by id ("claude-fable-5-1") is read as its family ("Opus Week", "Fable Week"), so it caps every version of that family.
+- Quota: a steer is reserved on the account its running turn was admitted on, not on the chat's pinned or default login.
+- Quota: a message sent anyway over the cap, whose send stopped before delivery (the running turn would not stop, or queued messages were being recovered), keeps its claim, so the retry goes out instead of being dropped as a replay.

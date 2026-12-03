@@ -1835,6 +1835,7 @@ impl QuotaBroker {
         &self,
         provider: Provider,
         source: &Source,
+        account: Option<ProbeAccount>,
         model: Option<&str>,
         cost: f32,
     ) -> u64 {
@@ -1844,7 +1845,14 @@ impl QuotaBroker {
             .entry(provider, source)
             .and_then(|entry| entry.reading.as_ref())
             .map_or(ReservationScope::All, |reading| resolve_model_scope(reading, model).0);
-        Self::reserve_locked(&mut state, provider, source, scope, cost, now)
+        let id = Self::reserve_locked(&mut state, provider, source, scope, cost, now);
+        // The account the work actually runs on, when it is known, owns it.
+        if let Some(account) = account
+            && let Some(reservation) = state.reservations.get_mut(&id)
+        {
+            reservation.pool = Some(account.pool);
+        }
+        id
     }
 
     /// A no-op for a reservation already released, aged out or expired.
@@ -3553,6 +3561,34 @@ mod tests {
         assert_eq!(admitted, Decision::Dispatch(Provider::Codex));
         assert!(reservation.is_some());
         assert_eq!(broker.effective_fraction(Provider::Antigravity), Some(0.01));
+    }
+
+    #[test]
+    fn an_unchecked_reservation_counts_on_the_run_account_pool() {
+        let clock = Arc::new(MockClock::new(Utc::now()));
+        let now = clock.now();
+        let login = ProbeAccount::new([1; 32], [2; 32]);
+        let other = ProbeAccount::new([4; 32], [5; 32]);
+        let reading = ProbeReading {
+            windows: vec![window(0.5, Some(now + chrono::TimeDelta::hours(2)))],
+            credit_budget_fraction: None,
+        };
+        let broker = QuotaBroker::new(
+            BrokerConfig::default(),
+            Box::new(SharedClock(clock.clone())),
+            Box::new(BoundClaudeProbe(Arc::new(Mutex::new((reading, Some(login)))))),
+            Box::new(FakeFallback(None)),
+        )
+        .unwrap();
+        broker.set_orchestration_active(true);
+        broker.poll_due();
+        let provider = Provider::ClaudeCode;
+        let before = broker.effective_fraction(provider).unwrap();
+        // A steer into a run admitted on another account leaves Default alone.
+        broker.reserve_unchecked(provider, &Source::Default, Some(other), None, 0.05);
+        assert_eq!(broker.effective_fraction(provider), Some(before));
+        broker.reserve_unchecked(provider, &Source::Default, Some(login), None, 0.05);
+        assert!(broker.effective_fraction(provider).unwrap() > before);
     }
 
     #[test]

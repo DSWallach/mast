@@ -102,3 +102,17 @@ model is 0.54 × 2 / 730 = 0.15% of the 5-hour window. On Fable it is
 - Antigravity is not calibrated.
 - A steer goes into an admitted turn and is never held. It is reserved after
   delivery, so the next admission counts it.
+
+## Follow-ups
+
+Deferred from the review of this change:
+
+1. Sources without an account (no probe login) all share the pool `None`, so
+   their reservations and aged-reading retention count together
+   (`quota_broker.rs`, `pool_of`).
+2. While a reading is rate-limited, "Earliest room" at `next_poll` leaves out
+   the staleness margin.
+3. In-flight is now shown as the window's share, rounded to 4 decimal places.
+   Check each consumer of that figure (UI, receipts, the Manager's quota
+   summary) still reads it as a share of the window and not of the 5-hour
+   window.

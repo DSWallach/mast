@@ -268,6 +268,9 @@ struct Inner {
     // Removed runs hand off under the transition fence; only the queue host
     // retires these entries after a checked flush under its drain lock.
     queued_steer_recovery: Mutex<HashMap<String, Vec<QueuedSteer>>>,
+    /// Claimed user-turn attempts whose message was never sent; see
+    /// `keep_undelivered_claim`.
+    undelivered_claims: Mutex<HashSet<String>>,
     /// Message outcomes currently crossing the fenced publication boundary.
     outcome_finalizing: Mutex<HashSet<(String, String)>>,
     /// chat_id → broadcast hub (retained across runs so subscribers survive turns).
@@ -554,6 +557,7 @@ impl SessionsEngine {
                 transitions: Mutex::new(HashMap::new()),
                 status_publication: Mutex::new(()),
                 queued_steer_recovery: Mutex::new(HashMap::new()),
+                undelivered_claims: Mutex::new(HashSet::new()),
                 outcome_finalizing: Mutex::new(HashSet::new()),
                 hubs: Mutex::new(HashMap::new()),
                 statuses: Mutex::new(HashMap::new()),
@@ -1781,7 +1785,12 @@ impl SessionsEngine {
                 if quota.is_some() && active && !mid_turn {
                     return Err(EngineError::ProviderTurnBusy);
                 }
-                let permit = if let Some(quota) = quota.filter(|_| !mid_turn) {
+                let undelivered = quota.is_some()
+                    && !mid_turn
+                    && self.inner.take_undelivered_claim(command_id.as_deref().unwrap_or(&user_id));
+                let permit = if undelivered {
+                    None
+                } else if let Some(quota) = quota.filter(|_| !mid_turn) {
                     quota.claim_scoped(
                         SubmissionAttempt {
                             attempt_id: command_id.as_deref().unwrap_or(&user_id),
@@ -1807,6 +1816,7 @@ impl SessionsEngine {
                     .then(|| command_id.as_deref().unwrap_or(&user_id).to_owned());
                 if quota.is_some()
                     && !mid_turn
+                    && !undelivered
                     && crate::quota_probes::provider_untracked(harness_id)
                 {
                     self.inner.note_provider_untracked(
@@ -1868,6 +1878,7 @@ impl SessionsEngine {
                             harness_id,
                             request.model.as_deref(),
                             self.chat_account_pin(chat_id, harness_id).filter(|pin| !pin.is_empty()).as_deref(),
+                            warm_account,
                             self.token_usage(),
                         );
                     }
@@ -1884,13 +1895,16 @@ impl SessionsEngine {
             let interrupted = self.interrupt(chat_id).await;
             if interrupted.is_err() || self.is_live(chat_id, &run_id) {
                 if let Some(attempt) = carried_claim.take() {
-                    self.inner.discard_user_quota_warning(&attempt);
+                    self.inner.keep_undelivered_claim(attempt);
                 }
                 interrupted?;
                 return Err(EngineError::Other("The previous run has not stopped".into()));
             }
         }
         if queued.is_some() && self.has_queued_steer_recovery(chat_id) {
+            if let Some(attempt) = carried_claim.take() {
+                self.inner.keep_undelivered_claim(attempt);
+            }
             return Err(EngineError::Other("Queued messages are still being recovered for review".into()));
         }
 
@@ -2363,6 +2377,16 @@ impl SessionsEngine {
         self.inner.agent_tokens.manager_status().test_hook("after_steer_fence", chat_id);
         self.inner.mirror_status(chat_id);
         Ok(true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn keep_undelivered_claim(&self, attempt_id: &str) {
+        self.inner.keep_undelivered_claim(attempt_id.to_owned());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_undelivered_claim(&self, attempt_id: &str) -> bool {
+        self.inner.take_undelivered_claim(attempt_id)
     }
 
     pub(crate) fn has_queued_steer_recovery(&self, chat_id: &str) -> bool {
@@ -3272,6 +3296,20 @@ impl Inner {
 
     /// Drop the pending warning of a user turn that was admitted but never
     /// went out, so the map does not keep it.
+    /// Keep a claim whose message went out on none of the send paths (the
+    /// live run would not stop, or queued messages were being recovered).
+    /// The attempt stays claimed in the store, so the retry must go out on it
+    /// instead of claiming again, which reads as a replay and drops it. Its
+    /// "sent anyway" warning stays for the retry to show.
+    fn keep_undelivered_claim(&self, attempt_id: String) {
+        lock(&self.undelivered_claims).insert(attempt_id);
+    }
+
+    /// Whether `attempt_id` is a kept claim, consuming it.
+    fn take_undelivered_claim(&self, attempt_id: &str) -> bool {
+        lock(&self.undelivered_claims).remove(attempt_id)
+    }
+
     fn discard_user_quota_warning(&self, attempt_id: &str) {
         if let Some(gate) = self.turn_gate() {
             let _ = gate.take_user_warning(attempt_id);
@@ -5117,7 +5155,8 @@ async fn drive_run(
                 })
             });
             let overridden = inner.quota_overridden(&chat_id);
-            let admitted = if start.claimed_attempt.is_some() {
+            let carried = start.claimed_attempt.is_some() || inner.take_undelivered_claim(attempt_id);
+            let admitted = if carried {
                 Ok(None)
             } else {
                 start.gate.claim_scoped(
@@ -5140,7 +5179,7 @@ async fn drive_run(
             match admitted {
                 Ok(admitted) => {
                     permit = admitted;
-                    if start.claimed_attempt.is_none() && crate::quota_probes::provider_untracked(harness_id) {
+                    if !carried && crate::quota_probes::provider_untracked(harness_id) {
                         inner.note_provider_untracked(&chat_id, attempt_id, harness_id);
                     }
                 }

@@ -919,7 +919,8 @@ impl TurnGate {
         }
     }
 
-    /// Reserve a steer's cost on the chat's route. A steer goes into a turn
+    /// Reserve a steer's cost on the chat's route, charged to `run_account`
+    /// (the account the live run was admitted on) when known. A steer goes into a turn
     /// that was already admitted, so it is never held; the reservation keeps
     /// the next admission from missing its spend until a reading covers it.
     pub(crate) fn reserve_steer(
@@ -927,6 +928,7 @@ impl TurnGate {
         harness_id: HarnessId,
         model: Option<&str>,
         account_id: Option<&str>,
+        run_account: Option<ProbeAccount>,
         usage: Option<TokenUsage>,
     ) -> Option<u64> {
         if harness_id == HarnessId::Mock || self.service.0.offline.get().is_some() {
@@ -935,7 +937,13 @@ impl TurnGate {
         let provider = provider_of(harness_id)?;
         let broker = self.service.broker(&self.accounts, usage, &self.store_root).ok()?;
         let source = account_id.map_or(Source::Default, |id| Source::Managed(id.to_owned()));
-        Some(broker.reserve_unchecked(provider, &source, model, self.service.turn_cost(provider, TurnKind::Steer, model)))
+        Some(broker.reserve_unchecked(
+            provider,
+            &source,
+            run_account,
+            model,
+            self.service.turn_cost(provider, TurnKind::Steer, model),
+        ))
     }
 
     /// The warning for a user-typed turn that went out past a cap, once.

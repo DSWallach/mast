@@ -1754,6 +1754,35 @@ async fn an_overridden_launch_is_never_rerouted_off_its_capped_provider() {
 }
 
 #[tokio::test]
+async fn a_claimed_user_message_that_was_not_sent_is_kept_for_its_retry() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::BalancedFailover).await;
+    fixture.reading(Provider::ClaudeCode, 0.99);
+    fixture.poll();
+    let gate = fixture.gate();
+    let attempt = || SubmissionAttempt {
+        attempt_id: "kept-message",
+        operation_id: "kept-message",
+        chat_id: "kept-chat",
+        command_id: None,
+        origin: mast_proto::TurnOrigin::User,
+        job: crate::quota_costs::TurnKind::UserMessage,
+    };
+    // Over the cap a user message is sent anyway, and its attempt is claimed.
+    gate.claim(attempt(), HarnessId::ClaudeCode, None, None, None, None)
+        .await
+        .expect("a user message over the cap is sent anyway");
+    // Claiming it again reads as a replay, which drops the message. So a send
+    // that returned before delivering it keeps the claim for the retry.
+    let again = gate.claim(attempt(), HarnessId::ClaudeCode, None, None, None, None).await;
+    assert!(matches!(again, Err(EngineError::QuotaAlreadyClaimed)));
+    let sessions = &fixture.core.sessions;
+    sessions.keep_undelivered_claim("kept-message");
+    assert!(sessions.take_undelivered_claim("kept-message"));
+    assert!(!sessions.take_undelivered_claim("kept-message"), "the retry consumes it once");
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_capped_pinned_reviewer_is_held_by_the_gate_and_not_rerouted() {
     let fixture = Fixture::new(ProviderQuotaPolicy::BalancedFailover).await;
     // Claude is past its hard cap while Codex has plenty of room.
