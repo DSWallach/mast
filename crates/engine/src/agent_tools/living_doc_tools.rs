@@ -103,6 +103,7 @@ impl AgentToolsService {
             linked_req_ids: args.linked_req_ids,
             watch_globs: args.watch_globs,
             operation_id,
+            ..Default::default()
         };
         let reply = register::apply(&store, &env, &params)
             .map_err(|message| refuse(AgentToolErrorCode::Invalid, message))?;

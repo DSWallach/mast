@@ -64,6 +64,8 @@ pub(super) fn forwardable(method: &str) -> bool {
             | methods::SAVE_SPACE_CONTEXT_PROFILE
             | methods::GET_LIVING_DOCS
             | methods::REGISTER_LIVING_DOC
+            | methods::EXEMPT_LIVING_DOC_COMMIT
+            | methods::CHECK_LIVING_DOC_DRIFT
             | methods::GET_MODEL_STATS
             | methods::GET_MODEL_RECOMMENDATIONS
             | methods::GET_PRICING_STATUS

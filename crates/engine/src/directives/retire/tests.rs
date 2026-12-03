@@ -226,6 +226,14 @@ fn stale_wording_is_found_whatever_the_whitespace() {
 }
 
 #[test]
+fn stale_wording_line_is_where_the_wording_starts() {
+    assert_eq!(stale_wording_line("# T\n\nUse at most two\n  heavy jobs.\n", "at most two heavy jobs"), Some(3));
+    assert_eq!(stale_wording_line("a\n(One job   per\nslot)", "One job per slot"), Some(2));
+    assert_eq!(stale_wording_line("Desktop slots a–f", "One job per slot"), None);
+    assert_eq!(stale_wording_line("anything", " "), None);
+}
+
+#[test]
 fn the_banner_names_the_terminal_and_its_state() {
     let live = wanted_for(&target("dir-3", TerminalState::InForce), 1_790_000_000_000);
     assert!(live.banner.starts_with("SUPERSEDED 20"));

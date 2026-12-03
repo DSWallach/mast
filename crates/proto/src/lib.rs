@@ -73,7 +73,12 @@ pub use admin::*;
 pub use agent::*;
 pub use build_jobs::*;
 pub use model_fit::*;
-pub use project_document_inventory::{DocDeltaRef, DocDriftStatus, DocLedgerSummary, LivingDocClass, LivingDocRow, RegisterLivingDocParams, RegisterLivingDocReply};
+pub use project_document_inventory::{
+    CheckLivingDocDriftParams, CheckLivingDocDriftReply, DocDeltaRef, DocDriftStatus, DocLedgerSummary,
+    ExemptLivingDocCommitParams, ExemptLivingDocCommitReply, GetLivingDocsReply, LivingDocClass, LivingDocDetail,
+    LivingDocEvent, LivingDocEventKind, LivingDocExemption, LivingDocFinding, LivingDocLedgerStatus, LivingDocRow,
+    LivingDocSince, LivingDocStatusChange, RegisterLivingDocParams, RegisterLivingDocReply,
+};
 pub use quota_policy::*;
 pub use artifacts::{
     ArtifactAddCommentParams, ArtifactAddCommentReply, ArtifactAnswerQuestionParams,

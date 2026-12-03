@@ -10,6 +10,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use mast_proto::project_document_inventory::LivingDocEvent;
+
 use super::{
     ARTIFACT_PREFIX, DocDeltaRef, DocDriftStatus, DocStatusChange, DriftFinding, DriftKind,
     FILE_PREFIX, KnownSymbols, LivingDocClass, LivingDocRow, RepoTree, check_markdown, repo_path,
@@ -42,6 +44,12 @@ pub struct ProjectLedger {
     pub proposed_rules: Vec<String>,
     /// What the last dreaming pass did, for the hand-off.
     pub last_dream: Option<super::dreaming::DreamRecord>,
+    /// Each row's history, newest last, bounded (see [`super::history`]).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub history: BTreeMap<String, Vec<LivingDocEvent>>,
+    /// The commit the last structural drift check read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drift_checked_commit: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -204,17 +212,19 @@ impl LivingDocStore {
         state.projects.get(project).cloned().unwrap_or_default()
     }
 
-    /// Change one project's ledger and persist it.
+    /// Change one project's ledger and persist it. What changed is appended
+    /// to the rows' history in the same write.
     pub fn update<T>(
         &self,
         project: &str,
         change: impl FnOnce(&mut ProjectLedger) -> T,
     ) -> Result<T, String> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let before = state.projects.get(project).cloned();
-        let mut ledger = before.clone().unwrap_or_default();
+        let before = state.projects.get(project).cloned().unwrap_or_default();
+        let mut ledger = before.clone();
         let result = change(&mut ledger);
-        if ledger != before.unwrap_or_default() {
+        if ledger != before {
+            super::history::record(&before, &mut ledger, super::history::now_ms());
             let mut next = state.clone();
             next.projects.insert(project.to_owned(), ledger);
             self.write(&next)?;
@@ -352,6 +362,21 @@ impl LivingDocStore {
         key: &str,
         summary: &str,
     ) -> Result<bool, String> {
+        self.owe_update_at(project, doc_id, owner_scope_item_id, key, summary, None)
+    }
+
+    /// [`Self::owe_update`], noting the 1-based `line` where the stale text
+    /// was found. `None` (the document could not be read) keeps any line
+    /// recorded earlier.
+    pub fn owe_update_at(
+        &self,
+        project: &str,
+        doc_id: &str,
+        owner_scope_item_id: &str,
+        key: &str,
+        summary: &str,
+        line: Option<u32>,
+    ) -> Result<bool, String> {
         if doc_id.is_empty() || key.is_empty() {
             return Err("an owed update needs a document and a key".to_owned());
         }
@@ -367,16 +392,19 @@ impl LivingDocStore {
                 return false;
             };
             match row.pending_deltas.iter_mut().find(|delta| delta.key == key) {
-                Some(existing) if existing.summary == summary => false,
                 Some(existing) => {
+                    let line = line.or(existing.line);
+                    let changed = existing.summary != summary || existing.line != line;
                     existing.summary = summary.to_owned();
-                    true
+                    existing.line = line;
+                    changed
                 }
                 None => {
                     row.pending_deltas.push(DocDeltaRef {
                         work_item_id: owner_scope_item_id.to_owned(),
                         summary: summary.to_owned(),
                         key: key.to_owned(),
+                        line,
                     });
                     true
                 }
@@ -522,6 +550,9 @@ impl LivingDocStore {
         read_doc: impl Fn(&str) -> Option<String>,
     ) -> Result<Vec<DocStatusChange>, String> {
         self.update(project, |ledger| {
+            if !commit_sha.is_empty() {
+                ledger.drift_checked_commit = Some(commit_sha.to_owned());
+            }
             let mut changes = Vec::new();
             for row in &mut ledger.rows {
                 if row.class == LivingDocClass::Changelog {
@@ -917,7 +948,7 @@ mod tests {
         track(
             &store,
             LivingDocRow {
-                pending_deltas: vec![DocDeltaRef { work_item_id: "w".into(), summary: "note".into(), key: String::new() }],
+                pending_deltas: vec![DocDeltaRef { work_item_id: "w".into(), summary: "note".into(), ..Default::default() }],
                 ..doc("repo:a.md")
             },
         );

@@ -540,6 +540,11 @@ async fn a_document_copy_owes_one_update_that_clears_when_the_document_is_fixed(
     assert_eq!(rig.copies(&old)[0].state.kind, mast_proto::directives::CopyStateKind::Owed);
     let key = delta_key(&old);
     assert_eq!(rig.doc_delta_keys(&old, "repo:docs/slots.md"), std::slice::from_ref(&key));
+    let space = rig.host.read_spaces().unwrap().remove(0);
+    let view = rig.view(&old);
+    let project = ledger_project(&rig.host, &space, &view, &view.copies[0]);
+    let row = rig.living.ledger(&project).rows.into_iter().find(|r| r.doc_id == "repo:docs/slots.md").unwrap();
+    assert_eq!(row.pending_deltas[0].line, Some(3), "the delta says where the stale wording is");
     // Another pass, or a restart, adds no second delta.
     rig.pass();
     rig.restarted().run_pass(now());
