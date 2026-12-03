@@ -363,6 +363,9 @@ impl WorkItemDetails {
             }
         });
         let line: Vec<String> = summary.iter().map(|chip| chip.label.to_string()).collect();
+        // Screen readers (and the UI driver) read the header as one button:
+        // its title, then its summary.
+        let label = if line.is_empty() { title.to_owned() } else { format!("{title}: {}", line.join(", ")) };
         let counts: Vec<SharedString> = summary
             .iter()
             .filter(|chip| matches!(chip.tone, crate::components::SummaryTone::Attention))
@@ -395,6 +398,8 @@ impl WorkItemDetails {
             .px(px(12.0))
             .py(px(9.0))
             .cursor_pointer()
+            .role(gpui::Role::Button)
+            .aria_label(SharedString::from(label))
             .hover(|el| el.bg(theme.element_hover))
             .track_focus(&focus)
             .on_key_down(on_key)

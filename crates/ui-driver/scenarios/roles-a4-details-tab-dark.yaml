@@ -35,13 +35,13 @@ steps:
     caption: The old Item tab now reads Chat.
   # Details C: what needs attention opens, the rest folds to one line.
   - expect:
-      visible: "#work-item-required-actions"
-      text: "Approve the search plan?"
+      visible: "#required-actions-resolve-*"
+      text: "Required actions: 1 open"
     criterion: REQ-31.required-action.dark
-    caption: The open Required Action's section opens by itself and lists it.
+    caption: The section holding "Approve the search plan?" opens by itself, with the request's actions in reach.
   - expect:
       visible: "#detail-section-coordination-summary"
-      text: "4 roles"
+      text: "Coordination: Manager, 4 roles"
     criterion: DET-C-1.dark
     caption: Calm sections are accordion cards folded to a one-line summary; Coordination reads Manager, 4 roles.
   - click: "#detail-section-coordination-toggle"
@@ -97,7 +97,7 @@ steps:
     caption: Dismiss "Approve the search plan?" from the tab.
   - expect:
       visible: "#detail-section-required-actions-summary"
-      text: "0 open"
+      text: "Required actions: 0 open"
       timeout_ms: 10000
     criterion: DET-C-4.dark
     caption: The request resolves and its section folds to "0 open".
