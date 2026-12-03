@@ -907,8 +907,19 @@ impl Theme {
         best.map_or_else(|| flatten(self.text_muted, self.bg), |(color, _)| color)
     }
 
+    /// The Lead strip as painted: the lighter Manager strip over the
+    /// background, whose hue drifts on tinted backgrounds.
+    fn lead_paint(&self) -> Hsla {
+        flatten(self.manager_accent().opacity(0.6), self.bg)
+    }
+
     fn verifier_accent(&self) -> Hsla {
-        let taken = [self.manager_accent(), self.pinned_accent(), self.coordinator_accent()];
+        let taken = [
+            self.manager_accent(),
+            self.lead_paint(),
+            self.pinned_accent(),
+            self.coordinator_accent(),
+        ];
         self.extra_role_accent(&taken)
             .unwrap_or_else(|| flatten(self.text_muted.opacity(0.75), self.bg))
     }
@@ -916,6 +927,7 @@ impl Theme {
     fn reviewer_accent(&self) -> Hsla {
         let taken = [
             self.manager_accent(),
+            self.lead_paint(),
             self.pinned_accent(),
             self.coordinator_accent(),
             self.verifier_accent(),
@@ -929,6 +941,7 @@ impl Theme {
     fn worker_accent(&self) -> Hsla {
         let taken = [
             self.manager_accent(),
+            self.lead_paint(),
             self.pinned_accent(),
             self.coordinator_accent(),
             self.verifier_accent(),
