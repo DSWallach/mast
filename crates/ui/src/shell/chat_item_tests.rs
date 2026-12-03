@@ -5566,3 +5566,19 @@ fn a_zero_count_appears_only_after_its_source_loaded(cx: &mut TestAppContext) {
     assert!(!has(vcx, "tracker-pr-pending") && !has(vcx, "tracker-section-pr-details-unavailable"));
     assert!(has(vcx, "tracker-stage-Ready to merge-true"));
 }
+
+#[test]
+fn header_status_words_and_elapsed() {
+    use mast_proto::ChatIndicator;
+    let now = Utc::now();
+    let since = now - chrono::Duration::minutes(2);
+    assert_eq!(
+        super::chat_item_ui::header_status(ChatIndicator::Working, Some(since), now),
+        Some(("Working", Some("2m".to_owned())))
+    );
+    assert_eq!(
+        super::chat_item_ui::header_status(ChatIndicator::AwaitingInput, None, now),
+        Some(("Needs you", None))
+    );
+    assert_eq!(super::chat_item_ui::header_status(ChatIndicator::Idle, Some(since), now), None);
+}
