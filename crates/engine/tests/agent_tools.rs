@@ -10016,6 +10016,34 @@ async fn only_a_manager_starts_or_adopts_a_manager_and_only_for_a_project_strict
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_manager_started_by_a_manager_takes_the_manager_default_model() {
+    let (rig, p) = manager_rig().await;
+    let sub = create_item(&rig, "mdm-sub", "Sub project", Some(&p.planning)).await;
+    update_item(&rig, "mdm-sub-mark", &sub, json!({ "isProject": true })).await.unwrap();
+    for (role, model) in [("worker", "model-worker"), ("manager", "model-manager")] {
+        rig.client
+            .call(methods::WORK_OUTLINE_MUTATE, json!({
+                "op": "setRoleModelDefault", "spaceId": SPACE, "role": role,
+                "model": { "value": { "harness": "mock", "model": model } },
+                "operationId": format!("mdm-{role}"),
+            }))
+            .await
+            .unwrap();
+    }
+    let (_lease, token) = mint_token(&rig, CHAT);
+    let args = json!({
+        "idempotencyKey": "mdm-launch", "workItemId": sub, "prompt": "go",
+        "standingRole": "manager", "harnessOmitted": true, "modelOmitted": true,
+        "config": { "harness": "mock", "model": null, "reasoning": null,
+                    "modelOptions": {}, "sandbox": "read-only", "autoApprove": false },
+    });
+    let launched = tool(&rig, &token, "chat_launch_child_for_item", args).await.unwrap();
+    let chat = launched["chatId"].as_str().unwrap();
+    let config = rig.core.workspace.chat_config(chat).unwrap();
+    assert_eq!(config.model.as_deref(), Some("model-manager"), "{launched}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_read_only_manager_cannot_start_commands_until_the_project_turns_it_off() {
     let (rig, p) = manager_rig().await;
     let (_lease, token) = mint_token(&rig, CHAT);

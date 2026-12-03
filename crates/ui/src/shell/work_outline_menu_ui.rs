@@ -282,7 +282,7 @@ impl Shell {
         if !chat.archived {
             for (parent, title) in self.reparent_targets(&chat_id, cx) {
                 menu.entries.push(MenuEntry::new(
-                    "move-under-chat",
+                    move_under_id(&parent),
                     format!("Move under {title}"),
                     icons::CHAT_ROUND_LINE,
                     MenuAction::ReparentChat(chat_id.clone(), Some(parent)),
@@ -833,6 +833,22 @@ fn menu_row(
             }))
             .into_any_element(),
     }
+}
+
+/// The menu id of one "Move under" row, `move-under-chat-<parent id>`, so each
+/// target has its own selector. Interned: each distinct id leaks once.
+fn move_under_id(parent: &str) -> &'static str {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static IDS: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    let id = format!("move-under-chat-{parent}");
+    let mut ids = IDS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(known) = ids.get(id.as_str()) {
+        return known;
+    }
+    let leaked: &'static str = Box::leak(id.into_boxed_str());
+    ids.insert(leaked);
+    leaked
 }
 
 #[cfg(test)]

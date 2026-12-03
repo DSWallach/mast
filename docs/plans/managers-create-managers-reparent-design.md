@@ -31,7 +31,7 @@ Rules common to every path: same Space; neither chat archived; the moved chat is
   - `adopt_manager {projectId, chatId}` calls `adopt_manager_chat` with `Actor::Chat`.
   - `reparent_chat {chatId, parentChatId|null}`. Manager: scope-checked in `check_manager_scope`. Admin: classified as an *ownership change*.
 - New RPC `ReparentChat {chatId, parentChatId?, operationId, targetDeviceId?}` → `{parentChatId, replayed}` for the UI. Capability-gated and routed to the chat's host like `AdoptManagerChat`; the arm in `rpc.rs` stays thin, logic in `manager_controls.rs::reparent_chat(actor, p)` (same `Actor` enum).
-- Proto: `ReparentChatParams/Reply`, `ReparentRefusal` (NotInScope, Cycle, Archived, OtherSpace, NeedsApproval, ...).
+- Proto: `ReparentChatParams/Reply`, `ReparentRefusal` (NotInScope, Cycle, Archived, OtherSpace, ...; admin approval is the `work_outline_admin` bulk-approval path, not a refusal).
 
 ## 4. Cycle detection
 `chat_parent_cycle`: starting at `new_parent`, follow `parentChatId`; refuse if `chat_id` is met, if `new_parent == chat_id`, or the walk exceeds the chat count (an existing cycle). Also refuse a new parent that is archived. Checked inside the registry transaction right before the write, so a racing reparent cannot create a loop.

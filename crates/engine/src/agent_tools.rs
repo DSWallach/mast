@@ -4505,7 +4505,13 @@ impl AgentToolsService {
                 mast_proto::resolve(
                     &snapshot,
                     &args.work_item_id,
-                    mast_proto::LaunchRole::Worker,
+                    // A Manager child takes the project's Manager default,
+                    // not the Worker one.
+                    if args.standing_role == Some(mast_proto::StandingRoleKind::Manager) {
+                        mast_proto::LaunchRole::Manager
+                    } else {
+                        mast_proto::LaunchRole::Worker
+                    },
                     &mast_proto::ExplicitChoice::default(),
                 )
                 .model

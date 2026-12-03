@@ -9,9 +9,9 @@ steps:
   - right_click: "button[name='Retry after failure']"
     caption: Open the row menu of the worker that sits under the Manager.
   - expect:
-      visible: "#outline-menu-move-under-chat"
+      visible: "#outline-menu-move-under-chat-chat-f893a2eefb32555e"
     criterion: reparent-chat.1
-    caption: The menu offers Move under the Lead, the one Manager or Lead that is not its parent.
+    caption: The menu offers Move under the Lead (its row id names the Lead chat), the one Manager or Lead that is not its parent.
   - expect:
       visible: "#outline-menu-detach-from-parent"
     criterion: reparent-chat.3
@@ -25,10 +25,10 @@ steps:
   - right_click: "#outline-row-manager:space-910a2dec89025cc1:d927b2df6cedf5cd1de2bec17f695966"
     caption: Open the Manager's row menu.
   - expect:
-      visible: "#outline-menu-move-under-chat"
+      visible: "#outline-menu-move-under-chat-chat-f893a2eefb32555e"
       not_visible: "#outline-menu-detach-from-parent"
     caption: The Manager has no parent, so it can only be moved under the Lead.
-  - click: "#outline-menu-move-under-chat"
+  - click: "#outline-menu-move-under-chat-chat-f893a2eefb32555e"
     caption: Move the Manager chat under the Lead.
   - right_click: "#outline-row-manager:space-910a2dec89025cc1:d927b2df6cedf5cd1de2bec17f695966"
     caption: Open the Manager's menu again.
@@ -40,7 +40,7 @@ steps:
     caption: Put the Manager back at the top.
   - right_click: "button[name='Fresh chat']"
     caption: Open the menu of the chat that lives on another device.
-  - click: "#outline-menu-move-under-chat"
+  - click: "#outline-menu-move-under-chat-chat-beeb8da1658eec67"
     caption: Try to move it under the Manager.
   - expect:
       visible: "#shell-notice"

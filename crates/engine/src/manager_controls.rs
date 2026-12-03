@@ -37,14 +37,17 @@ pub fn adopt_manager_chat(
     if !snapshot.item(&p.project_item_id).is_some_and(|item| item.is_project) {
         return Err(AdoptRefusal::NotAProject);
     }
+    // The acting Manager's own project, when a chat acts.
+    let mut caller_scope = None;
     if let Actor::Chat(caller) = actor {
         // Only the current Manager of a strictly enclosing project: never the
         // project's own Manager, and never a worker or another Manager.
         let held = workspace.standing_role_of_chat(caller).filter(|role| role.role == StandingRoleKind::Manager);
-        let ancestor = held.is_some_and(|role| role.scope_item_id != p.project_item_id && snapshot.is_within(&role.scope_item_id, &p.project_item_id));
+        let ancestor = held.as_ref().is_some_and(|role| role.scope_item_id != p.project_item_id && snapshot.is_within(&role.scope_item_id, &p.project_item_id));
         if !ancestor {
             return Err(AdoptRefusal::NotAncestor);
         }
+        caller_scope = held.map(|role| (caller, role.scope_item_id));
     }
     let current = workspace.standing_role(StandingRoleKind::Manager, &p.project_item_id);
     if let Some(role) = current.filter(|role| role.current_chat_id.as_deref() == Some(p.chat_id.as_str())) {
@@ -54,9 +57,21 @@ pub fn adopt_manager_chat(
     if chat.space_id.as_deref() != Some(space_id.as_str()) {
         return Err(AdoptRefusal::OtherSpace);
     }
-    // A Manager may adopt a chat it parents (one it started); the new Manager
-    // keeps that parent and reports to it.
-    let parented_by_actor = matches!(actor, Actor::Chat(caller) if chat.parent_chat_id.as_deref() == Some(caller));
+    // A Manager may adopt only a chat below it (its child or a descendant), or
+    // one assigned inside its own project. The new Manager keeps its parent.
+    let mut parented_by_actor = false;
+    if let Some((caller, scope)) = &caller_scope {
+        parented_by_actor = descends_from(workspace, &chat, caller);
+        let assigned_in_scope = snapshot
+            .assignments
+            .iter()
+            .find(|a| a.chat_id == p.chat_id)
+            .and_then(|a| a.work_item_id.as_deref())
+            .is_some_and(|item| snapshot.is_within(scope, item));
+        if !parented_by_actor && !assigned_in_scope {
+            return Err(AdoptRefusal::NotInCallerScope);
+        }
+    }
     if (chat.parent_chat_id.is_some() && !parented_by_actor)
         || chat.side_of.is_some()
         || chat.scheduled_task.is_some()
@@ -69,6 +84,20 @@ pub fn adopt_manager_chat(
         .adopt_standing_role(StandingRoleKind::Manager, &p.project_item_id, &p.chat_id, &[])
         .map_err(AdoptRefusal::Other)?;
     Ok(AdoptManagerChatReply { role, replayed: false })
+}
+
+/// True when `caller` is on `chat`'s parent chain (bounded, so a damaged
+/// chain with a loop ends).
+fn descends_from(workspace: &WorkspaceHost, chat: &mast_proto::Chat, caller: &str) -> bool {
+    let mut parent = chat.parent_chat_id.clone();
+    for _ in 0..256 {
+        match parent {
+            Some(id) if id == caller => return true,
+            Some(id) => parent = workspace.chat(&id).ok().flatten().and_then(|c| c.parent_chat_id),
+            None => return false,
+        }
+    }
+    false
 }
 
 /// Reparent `p.chat_id` under `p.parent_chat_id`. The user and an approved

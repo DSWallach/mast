@@ -42,6 +42,9 @@ pub enum AdoptRefusal {
     OtherSpace,
     NotOrdinary,
     NotAncestor,
+    /// A Manager tried to adopt a chat that is neither below it nor assigned
+    /// inside its own project.
+    NotInCallerScope,
     Other(String),
 }
 
@@ -53,6 +56,7 @@ impl std::fmt::Display for AdoptRefusal {
             Self::OtherSpace => f.write_str("the chat belongs to another Space"),
             Self::NotOrdinary => f.write_str("only an ordinary chat can become the Manager: not a worker, side chat, scheduled run, or a chat that holds a role"),
             Self::NotAncestor => f.write_str("unauthorized: only the user, or the Manager of an enclosing project, can put a chat into this project's Manager slot"),
+            Self::NotInCallerScope => f.write_str("unauthorized: a Manager can adopt only a chat below it or a chat assigned inside its own project"),
             Self::Other(message) => f.write_str(message),
         }
     }
@@ -90,8 +94,6 @@ pub enum ReparentRefusal {
     /// The caller is not the user and the chat or the new parent is outside
     /// its scope.
     NotInScope,
-    /// An admin chat changing ownership needs the user's approval first.
-    NeedsApproval,
     Other(String),
 }
 
@@ -100,7 +102,6 @@ impl std::fmt::Display for ReparentRefusal {
         match self {
             Self::ChatMissing => f.write_str("chat does not exist"),
             Self::NotInScope => f.write_str("unauthorized: a Manager can only reparent chats inside its own project, under itself or another chat of that project"),
-            Self::NeedsApproval => f.write_str("changing chat ownership as an admin needs the user's approval"),
             Self::Other(message) => f.write_str(message),
         }
     }

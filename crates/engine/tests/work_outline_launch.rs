@@ -8885,6 +8885,21 @@ async fn only_the_manager_of_an_enclosing_project_may_adopt_for_a_descendant() {
     }
     assert_eq!(ask(Actor::Chat(&parent_manager), &rig.item, &target).unwrap_err(), mast_proto::AdoptRefusal::NotAncestor);
     assert!(rig.core.workspace.standing_role(mast_proto::StandingRoleKind::Manager, &child).and_then(|role| role.current_chat_id).is_none());
+    // Refused for the enclosing Manager: an unparented, unassigned chat of the Space, and a chat
+    // of another project. Allowed: the Manager's own child, which keeps it as its parent.
+    rig.core.workspace.create_chat("adopt-loose", Some(SPACE), None, None, None).unwrap();
+    assert_eq!(ask(Actor::Chat(&parent_manager), &child, "adopt-loose").unwrap_err(), mast_proto::AdoptRefusal::NotInCallerScope);
+    let mut elsewhere = params(&rig, "adopt-elsewhere", "Chat of another project");
+    elsewhere.work_item_id = unrelated.clone();
+    let elsewhere = launch(&rig, &elsewhere).await.unwrap().chat_id;
+    assert_eq!(ask(Actor::Chat(&parent_manager), &child, &elsewhere).unwrap_err(), mast_proto::AdoptRefusal::NotInCallerScope);
+    rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({ "op": "createWorkItem", "spaceId": SPACE, "title": "Second child project", "parentWorkItemId": rig.item, "operationId": "adopt-child-2" })).await.unwrap();
+    let child_2 = derive_id("adopt-child-2", roles::ITEM);
+    rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({ "op": "updateWorkItem", "workItemId": child_2, "changes": { "isProject": true }, "operationId": "adopt-mark-child-2" })).await.unwrap();
+    rig.core.workspace.create_chat_with_parent("adopt-own-child", Some(SPACE), None, None, None, Some(parent_manager.clone())).unwrap();
+    let reply = ask(Actor::Chat(&parent_manager), &child_2, "adopt-own-child").unwrap();
+    assert_eq!(reply.role.current_chat_id.as_deref(), Some("adopt-own-child"));
+    assert_eq!(rig.core.workspace.chat("adopt-own-child").unwrap().unwrap().parent_chat_id.as_deref(), Some(parent_manager.as_str()));
     // Allowed: the enclosing project's Manager, and the user.
     let reply = ask(Actor::Chat(&parent_manager), &child, &target).unwrap();
     assert!(!reply.replayed);
