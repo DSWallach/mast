@@ -152,10 +152,10 @@ impl SpecWorld for World {
         Ok(self.with(|w| w.plan.clone()).unwrap_or_else(|| plan(true)))
     }
     async fn execute(&self, req_ids: &[String], gaps: &[String], scale: ExecutionScale) -> Result<Executed, String> {
+        self.with(|w| w.execute_calls += 1);
         if let Some(gate) = self.with(|w| w.gate.clone()) {
             gate.notified().await;
         }
-        self.with(|w| w.execute_calls += 1);
         if self.with(|w| w.fail_execute) {
             return Err("the harness is not signed in".into());
         }
