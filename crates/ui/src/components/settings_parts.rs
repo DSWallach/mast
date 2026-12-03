@@ -23,42 +23,124 @@ pub(crate) fn settings_ghost_action(theme: &Theme) -> gpui::Div {
 }
 
 /// Illustrates the spacing and guidance selected by a layout.
-pub(crate) fn settings_layout_preview(
+/// The one-line description under each Layout chooser card.
+pub(crate) fn settings_layout_description(layout: crate::ui_style::UiLayout) -> &'static str {
+    match layout {
+        crate::ui_style::UiLayout::Minimal => {
+            "Icons and dots, no helper text. Comfortable 30 px rows."
+        }
+        crate::ui_style::UiLayout::Compact => {
+            "For 13–14 inch screens: 24 px rows, 12 px text, narrow rail."
+        }
+        crate::ui_style::UiLayout::Guided => {
+            "Labels, status words, hints and dismissible help cards. 32 px rows."
+        }
+    }
+}
+
+/// A Layout chooser card: a small preview of the window at that layout's
+/// proportions, the name with a check when chosen, and the description.
+/// Selectors: `layout-card-<name>`.
+pub(crate) fn settings_layout_card(
     theme: &Theme,
     layout: crate::ui_style::UiLayout,
-) -> gpui::AnyElement {
-    let (description, gap) = match layout {
-        crate::ui_style::UiLayout::Minimal => ("Current spacing", 4.0),
-        crate::ui_style::UiLayout::Compact => ("More on screen", 2.0),
-        crate::ui_style::UiLayout::Guided => ("More labels and guidance", 6.0),
+    selected: bool,
+) -> gpui::Stateful<gpui::Div> {
+    // Rail and right-pane fractions, rail line count and line gap, per mockup.
+    let (rail, right, rail_lines, gap) = match layout {
+        crate::ui_style::UiLayout::Minimal => (0.28, 0.24, 6, 3.0),
+        crate::ui_style::UiLayout::Compact => (0.22, 0.08, 8, 2.0),
+        crate::ui_style::UiLayout::Guided => (0.28, 0.24, 4, 5.0),
     };
+    let lines = |count: usize, opacity: f32, width: f32| {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(gap))
+            .p(px(5.0))
+            .children((0..count).map(move |_| {
+                div()
+                    .h(px(4.0))
+                    .w(gpui::relative(width))
+                    .rounded(px(2.0))
+                    .bg(theme.text_faint.opacity(opacity))
+            }))
+    };
+    let preview = div()
+        .h(px(54.0))
+        .w_full()
+        .flex()
+        .overflow_hidden()
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.bg)
+        // The miniature rail is drawn in the rail colour it depicts.
+        .child(
+            lines(rail_lines, 0.5, 1.0)
+                .w(gpui::relative(rail))
+                .h_full()
+                .bg(theme.surface)
+                .border_r_1()
+                .border_color(theme.border),
+        )
+        .child(lines(4, 0.35, 0.7).flex_1().min_w_0())
+        .child(
+            lines(if right > 0.1 { 3 } else { 0 }, 0.35, 1.0)
+                .w(gpui::relative(right))
+                .h_full()
+                .border_l_1()
+                .border_color(theme.border),
+        );
+    let name = layout.label();
     div()
-        .size_full()
+        .id(SharedString::from(format!("layout-card-{name}")))
+        .debug_selector(move || format!("layout-card-{name}"))
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .px(px(12.0))
+        .py(px(10.0))
         .rounded(px(theme
             .ui_style
             .radius_roles()
             .panel
             .unwrap_or(crate::settings::widgets::OPTION_CARD_RADIUS)))
-        .bg(theme.surface)
-        .p(px(16.0))
-        .flex()
-        .flex_col()
-        .gap(px(gap))
-        .children((0..4).map(|_| {
-            div()
-                .h(px(12.0))
-                .w_full()
-                .rounded(px(3.0))
-                .bg(theme.surface_raised)
-        }))
+        .border_1()
+        .border_color(if selected { theme.accent } else { theme.border })
+        .when(selected, |el| el.shadow(vec![gpui::BoxShadow {
+            color: theme.accent_wash,
+            offset: gpui::point(px(0.0), px(0.0)),
+            blur_radius: px(0.0),
+            spread_radius: px(2.0),
+            inset: false,
+        }]))
+        .bg(theme.bg)
+        .cursor_pointer()
+        .text_size(crate::typography::ui_rems(12.0))
+        .text_color(theme.text_muted)
+        .child(preview)
         .child(
             div()
-                .mt(px(8.0))
-                .text_size(crate::typography::ui_rems(11.0))
-                .text_color(theme.text_muted)
-                .child(description),
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .text_size(crate::typography::ui_rems(13.0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme.text)
+                .when(selected, |el| {
+                    el.child(
+                        crate::icons::icon(crate::icons::CHECK)
+                            .size(px(14.0))
+                            .flex_none()
+                            .text_color(theme.accent),
+                    )
+                })
+                .child(name),
         )
-        .into_any_element()
+        .child(settings_layout_description(layout))
 }
 
 pub(crate) fn settings_page_header(theme: &Theme, title: &str, count: Option<usize>) -> gpui::Div {

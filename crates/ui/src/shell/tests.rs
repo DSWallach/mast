@@ -881,7 +881,7 @@ fn header_buttons_render_for_each_style(cx: &mut gpui::TestAppContext) {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             let styles = [
                 crate::ui_style::UiStyle::MINIMAL,
-                crate::ui_style::UiStyle::DENSE,
+                crate::ui_style::UiStyle::COMPACT,
                 crate::ui_style::UiStyle::GUIDED,
             ];
             div()
@@ -922,18 +922,18 @@ fn guided_header_labels_collapse_when_space_is_limited(cx: &mut gpui::TestAppCon
     let wide = vcx.debug_bounds("guided-wide").unwrap();
     let narrow = vcx.debug_bounds("guided-narrow").unwrap();
     assert!(wide.size.width > narrow.size.width);
-    assert_eq!(narrow.size.width, px(34.0));
+    assert_eq!(narrow.size.width, px(30.0));
 }
 
 #[test]
 fn sidebar_style_metrics_preserve_minimal_and_keep_rows_positive() {
     let minimal = crate::ui_style::UiStyle::MINIMAL.tokens;
-    assert_eq!(sidebar_row_height(true, true, false, false, minimal), 29.0);
+    assert_eq!(sidebar_row_height(true, true, false, false, minimal), 30.0);
     assert_eq!(sidebar_row_height(false, true, false, false, minimal), 45.0);
     assert_eq!(sidebar_row_height(false, false, true, false, minimal), 45.0);
     for style in [
         crate::ui_style::UiStyle::MINIMAL,
-        crate::ui_style::UiStyle::DENSE,
+        crate::ui_style::UiStyle::COMPACT,
         crate::ui_style::UiStyle::GUIDED,
     ] {
         let compact = sidebar_row_height(true, true, false, false, style.tokens);

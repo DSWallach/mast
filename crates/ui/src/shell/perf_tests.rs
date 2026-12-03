@@ -701,7 +701,6 @@ fn bench_sidebar_redraw_with_many_sessions(cx: &mut TestAppContext) {
                 cx,
             );
             shell.settings.sidebar_organization = SidebarOrganization::InOneList;
-            shell.settings.sidebar_compact = true;
             shell.state.update(cx, |state, _| {
                 state.workspace_scope = Some(mast_proto::WorkspaceScope::Local);
                 state.local_device_id = Some("local".into());

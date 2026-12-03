@@ -32,7 +32,7 @@ pub fn outline(theme: &Theme) -> Div {
     let row = |label: &'static str, depth: f32, selected: bool| {
         let row = components::outline_row(
             label.into(),
-            29.0 + style.tokens.outline_row_delta,
+            28.0 + style.tokens.outline_row_delta,
             12.0 + depth * 20.0,
             theme,
         )
