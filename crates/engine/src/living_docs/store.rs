@@ -869,7 +869,10 @@ mod tests {
         store
             .check_drift("p", "c2", &KnownSymbols::default(), &tree, text)
             .unwrap();
-        assert_eq!(store.ledger("p"), before);
+        // Only the checked commit moves on.
+        let after = store.ledger("p");
+        assert_eq!(after.drift_checked_commit.as_deref(), Some("c2"));
+        assert_eq!(ProjectLedger { drift_checked_commit: before.drift_checked_commit.clone(), ..after }, before);
     }
 
     #[test]
