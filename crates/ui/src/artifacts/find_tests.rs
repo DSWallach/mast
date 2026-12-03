@@ -909,3 +909,18 @@ fn alt_arrows_step_through_a_plan_short_enough_to_need_no_scrolling(cx: &mut Tes
     press(vcx, "alt-up alt-up alt-up");
     assert_eq!(section(&tab, vcx), Some(0));
 }
+
+#[gpui::test]
+fn the_contents_rail_sits_right_and_lists_the_questions(cx: &mut TestAppContext) {
+    let _dir = init_ui(cx);
+    let source = "# Plan\n\nIntro.\n\n## Steps\n\n> [!question] Q-1 · Which density?\n\
+> blocking: true\n> status: open\n\n## Risks\n\n> [!question] Q-2 · All Spaces?\n\
+> status: resolved\n> decision: no\n\n### Detail\n\nEnd.\n";
+    let (_tab, _probe, vcx) = open(cx, ArtifactKind::Markdown, source);
+    let rail = vcx.debug_bounds("artifact-index").expect("rail");
+    let row = vcx.debug_bounds("artifact-index-row-0").expect("section row");
+    assert!(rail.origin.x > gpui::px(200.0), "the rail is on the right");
+    assert!(row.origin.x >= rail.origin.x);
+    assert!(vcx.debug_bounds("artifact-rail-question-Q-1").is_some());
+    assert!(vcx.debug_bounds("artifact-rail-question-Q-2").is_some());
+}

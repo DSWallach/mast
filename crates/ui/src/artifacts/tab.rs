@@ -28,6 +28,7 @@ use mast_proto::{
 };
 
 pub(crate) mod comments_view;
+mod contents_rail;
 pub(crate) mod compare_view;
 pub(crate) mod find_view;
 mod export_view;
@@ -1581,6 +1582,20 @@ impl gpui::Render for ArtifactTab {
         self.track_questions(&artifact, window, cx);
         let badges = self.render_badges(&artifact, &theme, cx);
         let plan_linear = self.render_plan_linear(&artifact, &theme, cx);
+        // Help-card slot on a pinned plan (R18); the copy is a TODO until
+        // the help text is written.
+        let plan_help = artifact
+            .pinned_as_plan
+            .then(|| {
+                crate::components::help_card(
+                    "artifact-plan",
+                    "TODO: Plan help",
+                    "TODO: what a pinned plan is, its questions and the contents rail.",
+                    &theme,
+                    cx,
+                )
+            })
+            .flatten();
         let header = self.render_header(&artifact, &theme, cx);
         let toolbar = self.render_toolbar(&artifact, &theme, cx);
         let picker = self.render_picker(&artifact, &theme, cx);
@@ -1616,7 +1631,7 @@ impl gpui::Render for ArtifactTab {
         });
         let body = self.render_body(&theme, window, cx);
         let find_bar = self.render_find_bar(&theme, cx);
-        let body = self.with_section_index(body, &theme, window, cx);
+        let body = self.with_section_index(body, &artifact, &theme, window, cx);
         let body = self.with_comments_panel(body, &artifact, &theme, cx);
         let question_batch_bar = self.render_question_batch_bar(&artifact, &theme, cx);
         self.with_find_keys(root, cx)
@@ -1638,6 +1653,7 @@ impl gpui::Render for ArtifactTab {
             .child(header)
             .children(badges)
             .children(plan_linear)
+            .children(plan_help)
             .child(toolbar)
             .children(picker)
             .children(notice)
@@ -1652,8 +1668,8 @@ pub(crate) fn snapshot_fixture(window: &mut Window, cx: &mut App) -> Entity<impl
     let id = "00000000000000000000000000000001".to_owned();
     let artifact = ArtifactView {
         id: id.clone(), space_id: "fixture-space".into(), device_id: "fixture-device".into(),
-        title: "Workspace review".into(), kind: ArtifactKind::HtmlPage,
-        stored_path: "/fixture/review.html".into(), current_revision: 2,
+        title: "Mast UI overhaul · plan".into(), kind: ArtifactKind::Markdown,
+        stored_path: ".mast/artifacts/fixture/plan.md".into(), current_revision: 2, pinned_as_plan: true,
         revisions: vec![mast_proto::ArtifactRevision { id: 2, by: mast_proto::WorkOutlineActor { kind: mast_proto::WorkOutlineActorKind::Agent, ..Default::default() }, ..Default::default() }, mast_proto::ArtifactRevision { id: 1, ..Default::default() }],
         ..Default::default()
     };
@@ -1677,8 +1693,26 @@ pub(crate) fn snapshot_fixture(window: &mut Window, cx: &mut App) -> Entity<impl
     cx.new(|cx| {
         let mut tab = ArtifactTab::new(state, None, id, BrowserWebHost::factory(), window, cx);
         tab._load = None;
-        tab.loading = false;
-        tab.body = Some(ArtifactBody::Text("Review the workspace\n\nAll checks passed.".into()));
+        // A pinned plan with sections and questions, so the contents rail
+        // (R18) shows its index, questions and (Guided) revisions.
+        let content = "# Mast UI overhaul\n\n## 1. Goals\n\nOne shell, three columns.\n\n\
+## 2. Pages\n\nWorkspace, Overview sidebar, item page.\n\n\
+> [!question] Q-1 · Which density is the default?\n> blocking: true\n> status: open\n\n\
+## 3. Tickets\n\n| ID | Ticket |\n| --- | --- |\n| T1 | Baseline screenshots |\n\n\
+> [!question] Q-2 · Should Needs you list all Spaces?\n> status: open\n\n\
+## 4. Acceptance\n\nEvery page has a screenshot in light and dark.\n";
+        let reply = mast_proto::ArtifactContentReply {
+            artifact_id: tab.artifact_id.clone(),
+            kind: ArtifactKind::Markdown,
+            revision: 2,
+            hash: "fixture".into(),
+            mime_type: "text/markdown".into(),
+            encoding: mast_proto::ArtifactContentEncoding::Utf8,
+            content: content.into(),
+            size_bytes: content.len() as u64,
+            wrapper_html: None,
+        };
+        tab.loaded(Ok(reply), window, cx);
         tab
     })
 }

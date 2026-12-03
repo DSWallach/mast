@@ -1,0 +1,162 @@
+//! The contents rail's index sections (R18, mockup 09): under the section
+//! list, the plan's questions and the comments, and in Guided the revisions
+//! and where the artifact is stored. The rail sits on the right of the
+//! document on the page background behind a border; Compact folds it away.
+use gpui::{AnyElement, SharedString, div, prelude::*, px};
+use mast_proto::ArtifactView;
+use mast_proto::PlanQuestionStatus;
+
+use super::ArtifactTab;
+use crate::artifacts::comments::CommentState;
+use crate::theme::Theme;
+
+/// Whether the rail is open: the toggle flips the layout's default, and
+/// Compact (`pane_dock`) starts folded.
+pub(super) fn rail_open(toggled_open: bool, fold_by_default: bool) -> bool {
+    toggled_open != fold_by_default
+}
+
+/// A rail row's text: the first line, cut to `max` characters.
+pub(super) fn short_line(text: &str, max: usize) -> String {
+    let line = text.lines().next().unwrap_or("").trim();
+    if line.chars().count() <= max {
+        return line.to_string();
+    }
+    let cut: String = line.chars().take(max.saturating_sub(1)).collect();
+    format!("{}…", cut.trim_end())
+}
+
+impl ArtifactTab {
+    /// Questions, Comments and (Guided) Revisions and Stored, for the rail.
+    pub(super) fn rail_extras(
+        &mut self,
+        artifact: &ArtifactView,
+        theme: &Theme,
+    ) -> Vec<AnyElement> {
+        let guided = theme.ui_style.behavior.detail_columns;
+        let header = |label: &'static str| {
+            div()
+                .pt(px(10.0))
+                .px(px(8.0))
+                .pb(px(2.0))
+                .text_size(crate::typography::ui_rems(10.5))
+                .text_color(theme.text_faint)
+                .child(label)
+                .into_any_element()
+        };
+        let row = |selector: String,
+                   text: String,
+                   mark: Option<(&'static str, gpui::Hsla)>,
+                   muted: bool| {
+            div()
+                .debug_selector(move || selector.clone())
+                .px(px(8.0))
+                .h(px(22.0))
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .text_size(crate::typography::ui_rems(11.0))
+                .text_color(if muted {
+                    theme.text_faint
+                } else {
+                    theme.text_muted
+                })
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .child(SharedString::from(text)),
+                )
+                .children(
+                    mark.map(|(glyph, color)| div().flex_none().text_color(color).child(glyph)),
+                )
+                .into_any_element()
+        };
+        let mut out = Vec::new();
+        let questions = self.plan_questions(artifact.kind);
+        if !questions.is_empty() {
+            out.push(header("Questions"));
+            for question in &questions {
+                let open = question.status == PlanQuestionStatus::Open;
+                let mark = (open && question.blocking).then_some(("!", theme.danger));
+                out.push(row(
+                    format!("artifact-rail-question-{}", question.id),
+                    format!("{} {}", question.id, short_line(&question.text, 28)),
+                    mark,
+                    !open,
+                ));
+            }
+        }
+        let comments = self.comment_rows(artifact);
+        if !comments.is_empty() {
+            out.push(header("Comments"));
+            for comment in &comments {
+                let state = match comment.state {
+                    CommentState::Open => None,
+                    CommentState::Outdated => Some(("outdated", theme.warning)),
+                    CommentState::Resolved => Some(("addressed", theme.text_faint)),
+                };
+                out.push(row(
+                    format!("artifact-rail-comment-{}", comment.comment.id),
+                    short_line(&comment.comment.text, 28),
+                    state,
+                    comment.state == CommentState::Resolved,
+                ));
+            }
+        }
+        if guided {
+            if !artifact.revisions.is_empty() {
+                out.push(header("Revisions"));
+                for revision in artifact.revisions.iter().take(5) {
+                    let note = short_line(&revision.note, 20);
+                    let text = if note.is_empty() {
+                        format!("rev {}", revision.id)
+                    } else {
+                        format!("rev {} · {note}", revision.id)
+                    };
+                    out.push(row(
+                        format!("artifact-rail-revision-{}", revision.id),
+                        text,
+                        None,
+                        revision.id != artifact.current_revision,
+                    ));
+                }
+            }
+            out.push(header("Stored"));
+            out.push(
+                div()
+                    .debug_selector(|| "artifact-rail-stored".into())
+                    .px(px(8.0))
+                    .text_size(crate::typography::ui_rems(10.5))
+                    .text_color(theme.text_faint)
+                    .child(SharedString::from(format!(
+                        "{} · not in git",
+                        artifact.stored_path
+                    )))
+                    .into_any_element(),
+            );
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_starts_folded_and_the_toggle_flips_it() {
+        assert!(rail_open(true, false));
+        assert!(!rail_open(false, false));
+        assert!(!rail_open(true, true));
+        assert!(rail_open(false, true));
+    }
+
+    #[test]
+    fn rail_rows_keep_the_first_line_and_cut_long_text() {
+        assert_eq!(short_line("Which density?\nmore", 28), "Which density?");
+        assert_eq!(short_line("abcdefghij", 5), "abcd…");
+        assert_eq!(short_line("", 5), "");
+    }
+}
