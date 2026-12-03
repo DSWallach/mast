@@ -63,14 +63,14 @@ fn launch_roles(pairs: &[(&str, &str)]) -> HashMap<String, TreeRole> {
     pairs.iter().filter_map(|(id, name)| Some(((*id).to_owned(), tree_role_for_launch(name)?))).collect()
 }
 
-fn reviewer() -> HashMap<String, TreeRole> {
+fn review_roles() -> HashMap<String, TreeRole> {
     launch_roles(&[("c-review", "reviewer")])
 }
 
 #[test]
 fn details_role_tree_draws_connectors_to_depth_three() {
     let (snapshot, chats) = three_levels();
-    let nodes = role_tree_nodes(&snapshot, API, &[], &chats, &reviewer(), Some("c-lead"));
+    let nodes = role_tree_nodes(&snapshot, API, &[], &chats, &review_roles(), Some("c-lead"));
     let shape: Vec<_> = nodes.iter().map(|node| (node.depth, node.role)).collect();
     assert_eq!(
         shape,
@@ -137,20 +137,20 @@ fn reviewer_and_verifier_come_from_the_launch_role() {
 #[test]
 fn a_failing_or_reviewing_node_needs_attention() {
     let (snapshot, mut chats) = three_levels();
-    let nodes = role_tree_nodes(&snapshot, API, &[], &chats, &reviewer(), None);
+    let nodes = role_tree_nodes(&snapshot, API, &[], &chats, &review_roles(), None);
     let reviewer = nodes.iter().find(|node| node.role == TreeRole::Reviewer).unwrap();
     assert!(reviewer.review_due(), "a working reviewer means a review is due");
     assert!(!nodes.iter().any(RoleTreeNode::needs_attention));
 
     chats.iter_mut().find(|chat| chat.id == "c-coord").unwrap().status = ChatIndicator::Errored;
-    let nodes = role_tree_nodes(&snapshot, API, &[], &chats, &reviewer(), None);
+    let nodes = role_tree_nodes(&snapshot, API, &[], &chats, &review_roles(), None);
     let coordinator = nodes.iter().find(|node| node.role == TreeRole::Coordinator).unwrap();
     assert_eq!(coordinator.state, "failing");
     assert!(coordinator.needs_attention());
 
     let mut digest = mast_proto::LeadDigest::from_report(API, "c-lead", "Stuck on auth.");
     digest.blockers = vec!["token refresh".into()];
-    let nodes = role_tree_nodes(&snapshot, API, &[digest], &chats, &reviewer(), None);
+    let nodes = role_tree_nodes(&snapshot, API, &[digest], &chats, &review_roles(), None);
     assert_eq!(nodes.iter().find(|node| node.role == TreeRole::Lead).unwrap().blockers, 1);
 }
 
