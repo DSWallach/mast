@@ -224,7 +224,9 @@ impl EngineRpc {
                      Request sandbox read-only explicitly for a read-only child, or omit autoApprove to reuse or continue the item's existing worker",
                 ));
             }
-            return self.launch.create_chat_for_work_item(&launch).await;
+            // Boxed: the launch workflow future is large, and built inline it would sit in this
+            // frame on the debug worker stack (see the STACK RULE on `handle`).
+            return Box::pin(self.launch.create_chat_for_work_item(&launch)).await;
         };
         let source_config = source_chat.config.as_ref();
         let source_sandbox = source_config.map_or(mast_proto::SandboxLevel::WorkspaceWrite, |c| c.sandbox);
