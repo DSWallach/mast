@@ -60,7 +60,7 @@ fn render_preview(request: Option<&serde_json::Value>) -> anyhow::Result<std::pa
         anyhow::ensure!(
             object.keys().all(|key| matches!(
                 key.as_str(),
-                "screens" | "styles" | "layouts" | "themes" | "lightOnly"
+                "screens" | "layouts" | "themes" | "lightOnly"
             )),
             "unknown request field"
         );
@@ -172,16 +172,12 @@ fn render_preview(request: Option<&serde_json::Value>) -> anyhow::Result<std::pa
         !screens.is_empty() && screens.iter().all(|s| all_screens.contains(&s.as_str())),
         "invalid or empty screen selection"
     );
+    // Industrial and Horizon are gone, so the default style is the only one.
     let style_names: Vec<String> = UiStyleId::ALL
         .iter()
         .map(|s| s.label().to_ascii_lowercase())
         .collect();
-    let defaults: Vec<&str> = style_names.iter().map(String::as_str).collect();
-    let styles = selection(request, "styles", "MAST_PREVIEW_STYLES", &defaults)?;
-    anyhow::ensure!(
-        !styles.is_empty() && styles.iter().all(|s| style_names.contains(s)),
-        "invalid or empty style selection"
-    );
+    let styles = style_names.clone();
     let layout_names: Vec<String> = UiLayout::ALL
         .iter()
         .map(|layout| layout.label().to_ascii_lowercase())

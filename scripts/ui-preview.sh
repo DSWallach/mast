@@ -66,7 +66,7 @@ for arg do
 done
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --themes|--screens|--styles|--layouts)
+        --themes|--screens|--layouts)
             option=$1
             if [ "$#" -lt 2 ] || [ -z "$2" ]; then
                 echo "Missing value for $option" >&2
@@ -75,14 +75,13 @@ while [ "$#" -gt 0 ]; do
             case "$option" in
                 --themes) MAST_PREVIEW_THEMES=$2; export MAST_PREVIEW_THEMES ;;
                 --screens) MAST_PREVIEW_SCREENS=$2; export MAST_PREVIEW_SCREENS ;;
-                --styles) MAST_PREVIEW_STYLES=$2; export MAST_PREVIEW_STYLES ;;
                 --layouts) MAST_PREVIEW_LAYOUTS=$2; export MAST_PREVIEW_LAYOUTS ;;
             esac
             shift 2
             ;;
         --light-only) MAST_PREVIEW_LIGHT_ONLY=1; export MAST_PREVIEW_LIGHT_ONLY; shift ;;
         -h|--help)
-            echo 'Usage: scripts/ui-preview.sh [--light-only] [--themes a,b] [--screens chat,details,...] [--styles default,...] [--layouts minimal,...] | --serve REQUEST_DIRECTORY'
+            echo 'Usage: scripts/ui-preview.sh [--light-only] [--themes a,b] [--screens chat,details,...] [--layouts minimal,...] | --serve REQUEST_DIRECTORY'
             exit 0
             ;;
         *) echo "Unknown option: $1" >&2; exit 2 ;;
