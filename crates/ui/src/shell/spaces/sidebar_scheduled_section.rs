@@ -324,7 +324,7 @@ impl Shell {
             .collect();
         let summary = scheduled_overview_summary(open, total, total - shown.len());
         let height = crate::work_outline::outline_view::sidebar_row_height(
-            self.settings.sidebar_compact,
+            true,
             crate::ui_style::current(cx).tokens,
             cx,
         );
@@ -528,7 +528,7 @@ impl Shell {
             .filter(|(_, outside)| !**outside)
             .map(|(row, _)| {
                 sidebar_row_height(
-                    self.settings.sidebar_compact,
+                    true,
                     self.settings.sidebar_show_project_label,
                     row.branch.is_some(),
                     row.change_request.is_some(),

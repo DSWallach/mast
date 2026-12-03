@@ -407,7 +407,6 @@ impl Render for SidebarViewOptionsTooltip {
 
 #[derive(Clone, Copy)]
 enum SidebarViewRow {
-    Compact,
     ShowProjectLabel,
     LastUpdated,
     Created,

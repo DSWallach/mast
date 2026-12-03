@@ -2657,7 +2657,7 @@ impl OutlineView {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let theme = Theme::of(cx).clone();
-        let compact = crate::settings::current(cx).sidebar_compact;
+        let compact = true;
         let create = match self.editing.as_ref().map(|edit| &edit.kind) {
             Some(EditKind::Create { anchor, .. }) => Some(create_slot(&self.model, anchor)),
             _ => None,
@@ -4395,8 +4395,9 @@ impl Render for OutlineView {
                         .child(SharedString::from(notice)),
                 )
             })
-            .children(crate::ui_style::help_card(
+            .children(crate::components::help_card(
                 "outline",
+                "Work outline",
                 "Group work items and chats here to share context and instructions.",
                 &theme,
                 cx,
@@ -4421,10 +4422,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn minimal_outline_row_heights_match_existing_values() {
-        let tokens = crate::ui_style::UiStyle::MINIMAL.tokens;
-        assert_eq!(OutlineView::row_height(true, tokens), 24.0);
-        assert_eq!(OutlineView::row_height(false, tokens), 28.0);
+    fn outline_row_heights_follow_the_layout() {
+        // Regular list rows are 30 / 24 / 32 px; compact rows sit 4 px under.
+        for (style, row) in [
+            (crate::ui_style::UiStyle::MINIMAL, 30.0),
+            (crate::ui_style::UiStyle::COMPACT, 24.0),
+            (crate::ui_style::UiStyle::GUIDED, 32.0),
+        ] {
+            assert_eq!(OutlineView::row_height(false, style.tokens), row);
+            assert_eq!(OutlineView::row_height(true, style.tokens), row - 4.0);
+        }
     }
 
     #[test]

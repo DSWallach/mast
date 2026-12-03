@@ -1111,8 +1111,9 @@ impl Render for Walkthrough {
             .when(true, crate::components::changes_body_text)
             .text_color(theme.text)
             .bg(theme.bg)
-            .children(crate::ui_style::help_card(
+            .children(crate::components::help_card(
                 "review-walkthrough",
+                "Walkthrough",
                 "Follow each step to understand the change, then mark it reviewed.",
                 &theme,
                 cx,

@@ -318,8 +318,9 @@ impl Shell {
             .children(assistant_section)
             .child(filter_row)
             .children(self.render_overview_filter_notice(theme, cx))
-            .children(crate::ui_style::help_card(
+            .children(crate::components::help_card(
                 "sidebar",
+                "Overview",
                 "Chats show current activity and items needing your attention.",
                 theme,
                 cx,

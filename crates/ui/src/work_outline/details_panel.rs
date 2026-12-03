@@ -1286,7 +1286,7 @@ impl Render for WorkItemDetails {
         let shell_frame = crate::components::outline_details_frame(&theme)
             .when(self.panel_surface, |el| el.bg(theme.panel_bg()))
             .track_focus(&self.focus)
-            .children(crate::ui_style::help_card("item-details", "Use item details to manage instructions, references, and work status.", &theme, cx))
+            .children(crate::components::help_card("item-details", "Item details", "Use item details to manage instructions, references, and work status.", &theme, cx))
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 if event.keystroke.key != "escape" {
                     return;
