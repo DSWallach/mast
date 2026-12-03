@@ -1907,6 +1907,9 @@ async fn role_rig(prefix: &str) -> (Rig, String) {
 async fn role_rig_in(rig: Rig, prefix: &str) -> (Rig, String) {
     use mast_proto::StandingRoleKind;
     let item = create_item(&rig, &format!("{prefix}-item"), "Manager", None).await;
+    // Only a project can have a Manager, and handoff recovery checks it.
+    rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({"op":"updateWorkItem", "workItemId":item,
+        "changes":{"isProject":true}, "operationId":format!("{prefix}-mark-project")})).await.unwrap();
     assign_chat(&rig, &format!("{prefix}-assignment"), CHAT, &item).await;
     rig.client.call(methods::MUTATE, json!({"op":"createChat", "chatId":format!("{prefix}-worker"), "spaceId":SPACE,
         "deviceId":rig.core.device_id, "parentChatId":CHAT})).await.unwrap();

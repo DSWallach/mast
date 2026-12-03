@@ -1087,8 +1087,8 @@ impl WorkItemLaunchService {
                 standing_role: None,
                 launch_role: None,
             };
-            self.create_orchestrator_successor_locked(&params, wakes, source,
-                HandOffOrigin::User { archive: Some(true), observed_roles: &observed, automatic: true }, Some((&run.snapshot, generation.as_deref())), true).await
+            Box::pin(self.create_orchestrator_successor_locked(&params, wakes, source,
+                HandOffOrigin::User { archive: Some(true), observed_roles: &observed, automatic: true }, Some((&run.snapshot, generation.as_deref())), true)).await
                 .map_err(|e| EngineError::Other(e.message))?;
         } else if target == candidate && current.is_none() {
             let params = CreateChatForWorkItemParams {
@@ -1106,7 +1106,7 @@ impl WorkItemLaunchService {
                 standing_role: Some(role),
                 launch_role: None,
             };
-            self.launch_chat_for_work_item_locked(&params, None, None, Some((&run.snapshot, generation.as_deref())), false).await
+            Box::pin(self.launch_chat_for_work_item_locked(&params, None, None, Some((&run.snapshot, generation.as_deref())), false)).await
                 .map_err(|e| EngineError::Other(e.message))?;
         } else {
             // The Manager hand-off path takes the source drain lock before the
@@ -1160,7 +1160,7 @@ impl WorkItemLaunchService {
         });
         let reply = {
             let _gate = self.gate.lock().await;
-            self.create_orchestrator_successor_locked(p, wakes, source, origin, None, true).await
+            Box::pin(self.create_orchestrator_successor_locked(p, wakes, source, origin, None, true)).await
         };
         // A recovery can return from the saved command before entering the
         // regular launch. A prepared tool call still needs to leave its source.
@@ -1272,14 +1272,13 @@ impl WorkItemLaunchService {
                         if p.operation_id != *op {
                             self.claim_manager_recovery(&p.operation_id, &submitted_hash, op)?;
                         }
-                        return self
-                            .finish_saved_manager_handoff(
-                                manager,
-                                &reserved,
-                                &requested_successor,
-                                wakes,
-                            )
-                            .await;
+                        return Box::pin(self.finish_saved_manager_handoff(
+                            manager,
+                            &reserved,
+                            &requested_successor,
+                            wakes,
+                        ))
+                        .await;
                     }
                     // An older launch could move workers before saving its
                     // first command. A fresh manual request may supply the
@@ -1324,6 +1323,14 @@ impl WorkItemLaunchService {
                         });
                         successor.config = stored.config;
                     }
+                } else if self
+                    .workspace
+                    .ledger_holds(&ledger_launch_inputs_key(&submitted_hash, op))
+                {
+                    // The reservation was saved but neither the transfer
+                    // record nor the first turn: the same inputs under a
+                    // fresh operation id finish the reserved launch.
+                    successor.operation_id = op.clone();
                 }
             } else if let Some(pending) = pending
                 && self.workspace.ledger_holds(&ledger_launch_inputs_key(
@@ -1343,13 +1350,13 @@ impl WorkItemLaunchService {
             None if legacy_recovery => HandOffOrigin::Agent,
             None => origin,
         };
-        self.launch_chat_for_work_item_locked(
+        Box::pin(self.launch_chat_for_work_item_locked(
             &successor,
             Some((wakes, source, origin, &requested_successor)),
             None,
             scheduled,
             legacy_recovery,
-        )
+        ))
         .await
     }
 
@@ -1635,8 +1642,7 @@ impl WorkItemLaunchService {
                 continue;
             }
             let result = match self.has_handoff_turn(&pending) {
-                Ok(true) => self
-                    .finish_saved_manager_handoff(&role, &pending, to, wakes)
+                Ok(true) => Box::pin(self.finish_saved_manager_handoff(&role, &pending, to, wakes))
                     .await
                     .map(drop),
                 Ok(false) if self.workspace.hand_off_recorded(from, to) => self
@@ -1753,18 +1759,18 @@ impl WorkItemLaunchService {
             // The stalled chat's account pin is always dropped, on its own harness
             // too: a successor never inherits it.
             request.account_id = None;
-            let reply = self.launch_chat_for_work_item_locked(&request, None, None, None, false).await?;
+            let reply = Box::pin(self.launch_chat_for_work_item_locked(&request, None, None, None, false)).await?;
             self.mark_continued(&reply.chat_id, stalled);
             return Ok(reply);
         };
         let observed = crate::handoff_roles::RoleObservations::capture(
             &self.workspace, &self.sessions.agent_tokens(), &source_chat,
         );
-        let reply = self.create_orchestrator_successor_locked(
+        let reply = Box::pin(self.create_orchestrator_successor_locked(
             &request, wakes, stalled,
             HandOffOrigin::User { archive: Some(false), observed_roles: &observed, automatic: false },
             None, false,
-        ).await?;
+        )).await?;
         self.mark_continued(&reply.chat_id, stalled);
         Ok(reply)
     }
@@ -2160,7 +2166,7 @@ No active workers.");
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         let _gate = self.gate.lock().await;
-        self.launch_chat_for_work_item_locked(p, hand_off, automatic, None, false).await
+        Box::pin(self.launch_chat_for_work_item_locked(p, hand_off, automatic, None, false)).await
     }
 
     async fn launch_chat_for_work_item_locked(
