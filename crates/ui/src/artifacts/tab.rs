@@ -1552,8 +1552,9 @@ impl gpui::Render for ArtifactTab {
             .id("artifact-tab")
             .size_full()
             .flex()
-            .flex_col()
-            .bg(theme.bg);
+            .flex_col();
+        // No fill: the host paints it (the pane fill in the right pane, the
+        // page background in a pop-out; D-70).
         let Some(artifact) = artifact else {
             let text = match self.state.read(cx).artifacts().space_ids().next() {
                 _ if self

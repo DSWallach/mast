@@ -116,8 +116,8 @@ pub(crate) fn design_surface<T: gpui::Styled>(mut element: T, theme: &Theme, sur
     // Rows rest unpainted: turning page colour off must not fill every resting row.
     let row = matches!(surface, crate::style_overrides::DesignSurface::SidebarRow | crate::style_overrides::DesignSurface::OutlineRow);
     match roles.page_colour {
-        Some(true) => element = element.bg(theme.bg),
-        Some(false) if !row => element = element.bg(theme.surface),
+        Some(true) => element = element.bg(theme.page_bg()),
+        Some(false) if !row => element = element.bg(theme.inset_bg()),
         _ => {}
     }
     element

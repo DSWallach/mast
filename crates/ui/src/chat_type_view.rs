@@ -887,7 +887,7 @@ impl Render for ChatTypeView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(theme.surface)
+            .bg(theme.page_bg())
             .child(
                 div()
                     .flex_none()

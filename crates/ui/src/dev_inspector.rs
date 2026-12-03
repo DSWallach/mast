@@ -171,7 +171,7 @@ pub fn init(cx: &mut App) {
             .flex()
             .flex_col()
             .gap(px(10.))
-            .bg(theme.surface)
+            .bg(theme.page_bg())
             .text_color(theme.text)
             .text_size(px(12.))
             .child("Inspector — toggle to pick again")
