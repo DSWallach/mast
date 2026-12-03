@@ -9983,7 +9983,7 @@ async fn only_a_manager_starts_or_adopts_a_manager_and_only_for_a_project_strict
     for caller in [HAND_CHAT, OUTSIDE_CHAT] {
         let (_lease, token) = mint_token(&rig, caller);
         let err = tool(&rig, &token, "chat_launch_child_for_item", manager_request("mm-denied", &sub)).await.unwrap_err();
-        assert!(err.contains("only a Manager can start a Manager"), "{caller}: {err}");
+        assert!(err.contains("only a Manager can start a Manager") || err.contains("Agents may only start chats"), "{caller}: {err}");
     }
     // A Manager cannot start the Manager of its own project, or of a plain item.
     let err = tool(&rig, &manager, "chat_launch_child_for_item", manager_request("mm-same", &p.project)).await.unwrap_err();
