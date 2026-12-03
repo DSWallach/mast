@@ -3808,7 +3808,7 @@ fn details_chat_association_toasts_drift_instead_of_confirming(cx: &mut gpui::Te
 
     // Disassociating chat-ui from Launch loses its instructions: toast
     // with Undo that re-assigns it.
-    let details = open_details_expanded(&overview, vcx, UI);
+    let details = open_details(&overview, vcx, UI);
     click(vcx, "work-item-chat-remove-0");
     assert!(details.read_with(vcx, |d, _| d.captured_drift.is_none()));
     assert_eq!(
