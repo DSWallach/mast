@@ -125,9 +125,11 @@ mod tests {
             account(HarnessId::ClaudeCode, false, &[("5h", 0.10)]),
             account(HarnessId::Antigravity, true, &[("daily", 0.9)]),
         ];
-        let mut caps = QuotaSettings::default();
-        caps.hard_cap = 0.85;
-        caps.freeze_cap = 0.95;
+        let mut caps = QuotaSettings {
+            hard_cap: 0.85,
+            freeze_cap: 0.95,
+            ..Default::default()
+        };
         caps.provider_hard_caps.insert("antigravity".into(), 0.8);
         let tiles = window_tiles(&accounts, Some(&caps), Utc::now());
         assert_eq!(tiles.len(), 3, "the inactive account's window is left out");
