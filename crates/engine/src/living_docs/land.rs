@@ -562,7 +562,7 @@ mod tests {
     }
 
     #[test]
-    fn the_queue_applies_the_land_and_checks_drift_on_its_own_thread_in_order() {
+    fn the_queue_checks_drift_on_its_own_thread_in_land_order() {
         let (repo, _data, store) = fixture();
         let store = Arc::new(store);
         struct ResetSymbols;
@@ -576,7 +576,10 @@ mod tests {
         let bad = commit(repo.path(), &[("docs/mcp.md", "# MCP\n\n`mcp__mast-agent__queue_missing`\n")], "bad doc");
         let fixed = commit(repo.path(), &[("docs/mcp.md", "# MCP\n\n`mcp__mast-agent__whoami`\n")], "fixed doc");
         let queue = LandQueue::start(store.clone());
+        // The hook applies each land synchronously and queues only its drift check.
+        apply_landed_commit(&store, "p", repo.path(), &bad).unwrap();
         queue.enqueue("p", repo.path(), &bad);
+        apply_landed_commit(&store, "p", repo.path(), &fixed).unwrap();
         queue.enqueue("p", repo.path(), &fixed);
         // Order matters: the drift from the first land must not outlive the second.
         let fixed_blob = blob_at(repo.path(), &fixed, "docs/mcp.md").unwrap().unwrap();

@@ -14301,24 +14301,35 @@ async fn completing_a_project_or_item_is_refused_while_its_docs_are_owed() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn creating_an_item_already_completed_is_held_like_completing_it() {
+    use mast_engine::living_docs::debt_gate::completion_refusal;
+    use mast_proto::{CreateWorkItemParams, WorkOutlineActor, WorkOutlineActorKind, WorkOutlineMutation};
     let (rig, p) = living_doc_rig().await;
     let store = rig.core.sessions.agent_tokens().test_living_docs().expect("ledger");
     store.update(&p.project, |ledger| ledger.rows.push(owed_row("artifact:arch", &p.ticket))).unwrap();
-    extra_chat(&rig, "chat-dg-create", &p.bystander).await;
-    rig.core.sessions.agent_tokens().admin().grant("chat-dg-create", SPACE, Some(600), true);
-    let (_l, manager) = mint_token(&rig, "chat-dg-create");
-    let titles = |rig: &Rig| snapshot(rig).items.iter().map(|item| item.title.clone()).collect::<Vec<_>>();
-    // Under the owning ticket, the container above it and the project: refused, nothing created.
-    for (parent, key) in [(&p.ticket, "cr-item"), (&p.tickets, "cr-container"), (&p.project, "cr-project")] {
-        let err = admin(&rig, &manager, json!({ "idempotencyKey": key, "steps": [{ "op": "create", "parentId": parent, "title": "Sneaky", "status": "completed" }] })).await.unwrap_err();
-        assert!(err.contains("artifact:arch") && err.contains("no override"), "{parent}: {err}");
+    let snap = snapshot(&rig);
+    let create = |parent: &str, status: Option<mast_proto::WorkItemStatus>| {
+        WorkOutlineMutation::CreateWorkItem(CreateWorkItemParams {
+            space_id: SPACE.into(),
+            parent_work_item_id: Some(parent.to_owned()),
+            placement: Default::default(),
+            title: "Sneaky".into(),
+            description: None,
+            status,
+            operation_id: "op-create".into(),
+        })
+    };
+    let done = Some(mast_proto::WorkItemStatus::Completed);
+    let system = WorkOutlineActor { kind: WorkOutlineActorKind::System, ..Default::default() };
+    let user = WorkOutlineActor { kind: WorkOutlineActorKind::User, ..Default::default() };
+    // Under the owning ticket, the container above it and the project: refused.
+    for parent in [&p.ticket, &p.tickets, &p.project] {
+        let text = completion_refusal(&store, &snap, &create(parent, done), &system).unwrap_or_else(|| panic!("{parent} not held"));
+        assert!(text.contains("artifact:arch") && text.contains("no override"), "{parent}: {text}");
     }
-    assert!(!titles(&rig).iter().any(|title| title == "Sneaky"));
-    // An open item is fine, and so is a completed one outside the owner's line.
-    admin(&rig, &manager, json!({ "idempotencyKey": "cr-open", "steps": [{ "op": "create", "parentId": p.ticket, "title": "Open child" }] })).await.unwrap();
-    admin(&rig, &manager, json!({ "idempotencyKey": "cr-free", "steps": [{ "op": "create", "parentId": p.planning, "title": "Done elsewhere", "status": "completed" }] })).await.unwrap();
-    let titles = titles(&rig);
-    assert!(titles.iter().any(|t| t == "Open child") && titles.iter().any(|t| t == "Done elsewhere"));
+    // The user is exempt, an open item is no completion, and a line the owner is not in is free.
+    assert!(completion_refusal(&store, &snap, &create(&p.ticket, done), &user).is_none());
+    assert!(completion_refusal(&store, &snap, &create(&p.ticket, None), &system).is_none());
+    assert!(completion_refusal(&store, &snap, &create(&p.planning, done), &system).is_none());
 }
 
 #[tokio::test(flavor = "multi_thread")]
