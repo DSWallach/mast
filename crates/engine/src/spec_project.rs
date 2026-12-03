@@ -36,6 +36,69 @@ pub struct OutlineProject {
     /// `None` on an engine without a merge queue: no Lead lanes, and no
     /// integrated commit to read.
     pub merge_queue: Option<MergeQueue>,
+    /// Live turn state, so closeout never archives a chat mid-turn.
+    pub activity: Arc<dyn ChatActivity>,
+}
+
+/// A chat's live turn state, as the worker archive sweep reads it.
+pub trait ChatActivity: Send + Sync {
+    /// The chat's dispatch lock, held while closeout archives it. `None` while
+    /// a turn is being dispatched.
+    fn lock_dispatch(&self, chat_id: &str) -> Option<Box<dyn Send>>;
+    /// `Working` or `AwaitingInput` from the live session; `None` otherwise.
+    fn live_indicator(&self, chat_id: &str) -> Option<mast_proto::ChatIndicator>;
+    /// Whether the chat has a turn queued.
+    fn queued(&self, chat_id: &str) -> bool;
+    /// After the chat is archived: cancel its queued builds.
+    fn archived(&self, chat_id: &str);
+}
+
+/// No live sessions, queue or builds (an engine without them, and tests).
+pub struct NoActivity;
+
+impl ChatActivity for NoActivity {
+    fn lock_dispatch(&self, _: &str) -> Option<Box<dyn Send>> {
+        Some(Box::new(()))
+    }
+    fn live_indicator(&self, _: &str) -> Option<mast_proto::ChatIndicator> {
+        None
+    }
+    fn queued(&self, _: &str) -> bool {
+        false
+    }
+    fn archived(&self, _: &str) {}
+}
+
+/// The engine's sessions, turn queue and build queue.
+pub struct EngineChatActivity {
+    pub workspace: WorkspaceHost,
+    pub sessions: crate::sessions::SessionsEngine,
+    pub doc_host: crate::doc_host::DocHost,
+    pub build_jobs: Option<crate::build_jobs::BuildJobs>,
+}
+
+impl ChatActivity for EngineChatActivity {
+    fn lock_dispatch(&self, chat_id: &str) -> Option<Box<dyn Send>> {
+        self.sessions.try_lock_dispatch(chat_id).map(|guard| Box::new(guard) as Box<dyn Send>)
+    }
+    fn live_indicator(&self, chat_id: &str) -> Option<mast_proto::ChatIndicator> {
+        self.sessions.session_status(chat_id).and_then(|session| match session.status {
+            mast_proto::SessionStatus::Working => Some(mast_proto::ChatIndicator::Working),
+            mast_proto::SessionStatus::AwaitingInput => Some(mast_proto::ChatIndicator::AwaitingInput),
+            _ => None,
+        })
+    }
+    fn queued(&self, chat_id: &str) -> bool {
+        self.doc_host.queued_count(chat_id) > 0
+    }
+    fn archived(&self, chat_id: &str) {
+        // As the archive sweep: not when a hand-off successor took the work.
+        if let Some(jobs) = &self.build_jobs
+            && self.workspace.archived_without_successor(chat_id)
+        {
+            jobs.cancel_for_archived_chat(chat_id);
+        }
+    }
 }
 
 impl OutlineProject {
@@ -102,7 +165,37 @@ impl OutlineProject {
         Ok(in_use)
     }
 
+    /// One open request per key: a repeat returns the open one whatever its
+    /// text; once the user resolved it, the next call raises a fresh one.
     fn request(&self, project_id: &str, key: &str, text: &str, kind: Option<UserActionKind>) -> Result<String, String> {
+        for _ in 0..8 {
+            let snapshot = self.work_outline.snapshot(&self.space_id);
+            let mine: Vec<_> = snapshot
+                .user_action_requests
+                .iter()
+                .filter(|r| r.work_item_id == project_id && r.dedupe_key.as_deref() == Some(key))
+                .collect();
+            if let Some(open) = mine.iter().find(|r| r.is_open() && !r.deduped) {
+                return Ok(open.id.clone());
+            }
+            // Derived from the key and the requests raised under it so far, so a
+            // retry of the same call replays and a later one is new.
+            match self.raise(project_id, key, mine.len(), text, kind) {
+                Err(e) if e.code == mast_proto::WorkOutlineErrorCode::OperationConflict => continue,
+                other => return other.map_err(|e| e.message),
+            }
+        }
+        Err(format!("could not raise the request {key}: its operation ids kept conflicting"))
+    }
+
+    fn raise(
+        &self,
+        project_id: &str,
+        key: &str,
+        generation: usize,
+        text: &str,
+        kind: Option<UserActionKind>,
+    ) -> Result<String, mast_proto::WorkOutlineError> {
         let actor = mast_proto::WorkOutlineActor {
             kind: mast_proto::WorkOutlineActorKind::System,
             device_id: self.workspace.device_id().to_owned(),
@@ -120,15 +213,18 @@ impl OutlineProject {
             text: text.to_owned(),
             info: None,
             dedupe_key: Some(key.to_owned()),
-            // Derived from the key: a repeat replays the same request.
-            operation_id: derive_id(&format!("spec-loop:{key}"), roles::REQUEST),
+            operation_id: derive_id(&format!("spec-loop:{key}:{generation}"), roles::REQUEST),
         });
-        self.workspace
-            .work_outline_mutate(&mutation, &actor, &[])
-            .map_err(|e| e.message)?
-            .user_action_request_id
-            .ok_or_else(|| "the request was not created".to_owned())
+        self.workspace.work_outline_mutate(&mutation, &actor, &[])?.user_action_request_id.ok_or_else(|| mast_proto::WorkOutlineError {
+            code: mast_proto::WorkOutlineErrorCode::Invalid,
+            message: "the request was not created".into(),
+        })
     }
+}
+
+/// Whether a live chat uses `worktree` or a directory inside it.
+fn used_within(in_use: &HashSet<String>, worktree: &str) -> bool {
+    in_use.iter().any(|used| Path::new(used).starts_with(worktree))
 }
 
 /// `path` with symlinks resolved, or as given when it does not exist.
@@ -203,15 +299,15 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Sen
 /// The commit, among `candidates` (all on `main`), that holds every other one.
 /// `None` when no single one does (two lines of work met only in a later merge).
 fn containing_commit(repo: &Path, candidates: &[String]) -> Result<Option<String>, String> {
-    'next: for c in candidates {
-        for other in candidates {
-            if other != c && !is_ancestor(repo, other, c)? {
-                continue 'next;
-            }
-        }
-        return Ok(Some(c.clone()));
-    }
-    Ok(None)
+    // The candidates no other one reaches: exactly one when it holds them all.
+    let mut args = vec!["merge-base", "--independent"];
+    args.extend(candidates.iter().map(String::as_str));
+    let heads = git_ok(repo, &args)?;
+    let heads: Vec<&str> = heads.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    Ok(match heads.as_slice() {
+        [one] => Some((*one).to_owned()),
+        _ => None,
+    })
 }
 
 /// The Leads (of `(repo, integration ref, lead)`) whose integration branch
@@ -354,17 +450,26 @@ impl ProjectPort for OutlineProject {
         let (snapshot, chats) = self.project_chats(project_id)?;
         let sessions: HashMap<String, mast_proto::Session> =
             self.workspace.read_sessions().map_err(|e| e.to_string())?.into_iter().map(|s| (s.chat_id.clone(), s)).collect();
+        let activity = self.activity.clone();
         let now = chrono::Utc::now();
         let mut closed = Closeout::default();
         for chat in &chats {
             let item = |snapshot: &WorkOutlineSnapshot, id: &str| {
                 snapshot.assignments.iter().find(|a| a.chat_id == id).and_then(|a| a.work_item_id.clone())
             };
-            let indicator = mast_proto::chat_indicator(chat, sessions.get(&chat.id));
+            // As the archive sweep: hold the dispatch lock, read the live
+            // session and the turn queue, so no turn starts or waits mid-archive.
+            let Some(_dispatch) = activity.lock_dispatch(&chat.id) else {
+                closed.kept_chats.push((chat.id.clone(), "a turn is being dispatched".into()));
+                continue;
+            };
+            let indicator =
+                activity.live_indicator(&chat.id).unwrap_or_else(|| mast_proto::chat_indicator(chat, sessions.get(&chat.id)));
+            let queued = activity.queued(&chat.id);
             let verdict = reconcile(&ArchivableInput {
                 chat,
                 indicator,
-                queued: false,
+                queued,
                 item: item(&snapshot, &chat.id).as_deref().and_then(|id| snapshot.item(id)),
                 requests: requests_of(&snapshot, &chat.id),
                 pr_states: Vec::new(),
@@ -382,7 +487,7 @@ impl ProjectPort for OutlineProject {
                     reconcile(&ArchivableInput {
                         chat: current,
                         indicator,
-                        queued: false,
+                        queued,
                         item: id.as_deref().and_then(|id| current_snapshot.item(id)),
                         requests: requests_of(current_snapshot, &current.id),
                         pr_states: Vec::new(),
@@ -392,6 +497,7 @@ impl ProjectPort for OutlineProject {
                 })
                 .map_err(|e| e.to_string())?;
             if archived {
+                activity.archived(&chat.id);
                 closed.archived_chats.push(chat.id.clone());
             } else {
                 closed.kept_chats.push((chat.id.clone(), "changed while closing out".into()));
@@ -403,7 +509,7 @@ impl ProjectPort for OutlineProject {
         let archived: HashSet<&str> = closed.archived_chats.iter().map(String::as_str).collect();
         let mut prune = Vec::new();
         for chat in chats.iter().filter(|c| archived.contains(c.id.as_str())) {
-            prune.extend(self.chat_worktrees(chat)?.into_iter().filter(|p| !in_use.contains(p)));
+            prune.extend(self.chat_worktrees(chat)?.into_iter().filter(|p| !used_within(&in_use, p)));
         }
         prune.sort();
         prune.dedup();
@@ -570,6 +676,7 @@ mod tests {
             work_outline: Arc::new(WorkOutlineService::new(workspace.clone())),
             space_id: "space".into(),
             merge_queue: None,
+            activity: Arc::new(NoActivity),
         }
     }
 
@@ -588,6 +695,41 @@ mod tests {
         assert_eq!(open.len(), 2);
         let ready = open.iter().find(|r| r.id == handoff).unwrap();
         assert_eq!(ready.effective_kind(), UserActionKind::Handoff);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_key_raised_again_with_new_text_returns_the_open_request_and_a_fresh_one_after_it_is_resolved() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = host(dir.path());
+        let project = item(&workspace, "project", None, WorkItemStatus::Active);
+        let port = port(&workspace);
+        let first = port.raise_required_action(&project, "k", "worktree a is dirty").await.unwrap();
+        // The text changed (a rerun's counts, a new error): still the open request.
+        assert_eq!(port.raise_ready_to_merge(&project, "k", "worktree b is dirty").await.unwrap(), first);
+        let user = WorkOutlineActor { kind: WorkOutlineActorKind::User, device_id: "device".into(), chat_id: None, message_id: None };
+        workspace
+            .work_outline_mutate(
+                &WorkOutlineMutation::ResolveUserActionRequest(mast_proto::ResolveUserActionRequestParams {
+                    outcome: None,
+                    values: None,
+                    via: None,
+                    user_action_request_id: first.clone(),
+                    note: None,
+                    answer: None,
+                    operation_id: "resolve-1".into(),
+                }),
+                &user,
+                &[],
+            )
+            .unwrap();
+        // Once resolved, the same key raises a fresh request, and a repeat returns that one.
+        let second = port.raise_required_action(&project, "k", "worktree b is dirty").await.unwrap();
+        assert_ne!(second, first);
+        assert_eq!(port.raise_required_action(&project, "k", "worktree c is dirty").await.unwrap(), second);
+        let snapshot = port.work_outline.snapshot("space");
+        let open: Vec<_> = snapshot.user_action_requests.iter().filter(|r| r.work_item_id == project && r.is_open()).collect();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].text, "worktree b is dirty");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -648,6 +790,82 @@ mod tests {
         assert!(closed.pruned_worktrees.is_empty() && path.join("scratch").exists());
         assert_eq!(closed.kept_worktrees.len(), 1, "{closed:?}");
         assert!(closed.kept_worktrees[0].1.contains("uncommitted"));
+    }
+
+    /// A fake turn state: chats with a queued turn, and chats mid-dispatch.
+    #[derive(Default)]
+    struct Busy {
+        queued: HashSet<String>,
+        dispatching: HashSet<String>,
+        archived: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl ChatActivity for Busy {
+        fn lock_dispatch(&self, chat_id: &str) -> Option<Box<dyn Send>> {
+            (!self.dispatching.contains(chat_id)).then(|| Box::new(()) as Box<dyn Send>)
+        }
+        fn live_indicator(&self, _: &str) -> Option<mast_proto::ChatIndicator> {
+            None
+        }
+        fn queued(&self, chat_id: &str) -> bool {
+            self.queued.contains(chat_id)
+        }
+        fn archived(&self, chat_id: &str) {
+            self.archived.lock().unwrap().push(chat_id.to_owned());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn closeout_never_archives_a_chat_with_a_queued_or_dispatching_turn_nor_removes_its_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_repo_dir, repo) = repo();
+        let workspace = host(dir.path());
+        let project = item(&workspace, "project", None, WorkItemStatus::Active);
+        let done = item(&workspace, "done", Some(&project), WorkItemStatus::Completed);
+        let worktree = |name: &str| {
+            let path = repo.parent().unwrap().join(name);
+            run(&repo, &["worktree", "add", "-q", "-b", name, path.to_str().unwrap()]);
+            path
+        };
+        let (queued_wt, dispatch_wt, idle_wt) = (worktree("queued-wt"), worktree("dispatch-wt"), worktree("idle-wt"));
+        chat(&workspace, "queued", &done, Some(&queued_wt));
+        chat(&workspace, "dispatching", &done, Some(&dispatch_wt));
+        chat(&workspace, "idle", &done, Some(&idle_wt));
+        let busy = Arc::new(Busy {
+            queued: HashSet::from(["queued".to_owned()]),
+            dispatching: HashSet::from(["dispatching".to_owned()]),
+            ..Default::default()
+        });
+        let port = OutlineProject { activity: busy.clone(), ..port(&workspace) };
+        let closed = port.closeout(&project).await.unwrap();
+        assert_eq!(closed.archived_chats, ["idle"]);
+        let mut kept: Vec<&str> = closed.kept_chats.iter().map(|(id, _)| id.as_str()).collect();
+        kept.sort();
+        assert_eq!(kept, ["dispatching", "queued"]);
+        assert_eq!(*busy.archived.lock().unwrap(), ["idle"], "builds are cancelled for the archived chat only");
+        assert_eq!(closed.pruned_worktrees, [canonical(&idle_wt.display().to_string())]);
+        assert!(queued_wt.exists() && dispatch_wt.exists());
+        for id in ["queued", "dispatching"] {
+            assert!(!workspace.chat(id).unwrap().unwrap().archived);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_live_chat_in_a_subdirectory_keeps_the_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_repo_dir, repo) = repo();
+        let workspace = host(dir.path());
+        let project = item(&workspace, "project", None, WorkItemStatus::Active);
+        let done = item(&workspace, "done", Some(&project), WorkItemStatus::Completed);
+        let path = repo.parent().unwrap().join("nested-wt");
+        run(&repo, &["worktree", "add", "-q", "-b", "nested", path.to_str().unwrap()]);
+        let sub = path.join("crates");
+        std::fs::create_dir(&sub).unwrap();
+        chat(&workspace, "worker", &done, Some(&path));
+        workspace.create_chat("elsewhere", Some("space"), Some("device"), None, Some(sub.display().to_string())).unwrap();
+        let closed = port(&workspace).closeout(&project).await.unwrap();
+        assert_eq!(closed.archived_chats, ["worker"]);
+        assert!(closed.pruned_worktrees.is_empty() && path.exists(), "{closed:?}");
     }
 
     fn bind(workspace: &WorkspaceHost, chat: &str, path: &Path) {

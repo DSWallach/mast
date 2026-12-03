@@ -74,16 +74,21 @@ Closeout (`S7`) works on the unarchived chats assigned to items below the projec
 project's own chats (its Manager). `worktrees` is each such chat's bound worktrees (`bind_chat_worktree`
 or the Changes pane), or its `cwd` when it bound none, measured against `main`.
 Each chat `archivable::reconcile` calls finished (its item completed, idle, no open Required Action)
-is archived, judged again under the archive lock; the rest are kept with the reason. Then each
+is archived, judged again under the archive lock. As in the worker archive sweep, closeout holds the
+chat's dispatch lock while it does so, reads the live session and the turn queue (`ChatActivity`),
+and cancels the archived chat's queued builds; a chat with a queued or dispatching turn is kept, so
+its worktree stays too; the rest are kept with the reason. Then each
 linked worktree of a chat it archived is removed with `git worktree remove` (no `--force`) after it
 is checked clean and landed once more, unless any unarchived chat (in any project, the Manager, or
-one with no item) still has it as `cwd` or a bound worktree. A repository's main checkout is never
+one with no item) still has it, or a directory inside it, as `cwd` or a bound worktree. A repository's main checkout is never
 removed. A worktree that cannot be removed is listed with the reason (`kept_worktrees`, counted in
 the hand-off) and is not an error. A repeat archives and removes nothing new.
 
-`raise_required_action` and `raise_ready_to_merge` create a system-origin request on the project
-item with the key as `dedupeKey` and an operation id derived from it, so a repeat returns the same
-request. Ready to merge is a `handoff` request.
+`raise_required_action` and `raise_ready_to_merge` keep one open system-origin request per key on
+the project item (`dedupeKey`). A repeat returns the open request, whatever its text now (counts and
+errors change between runs). Once the user resolves it, the next call raises a fresh one. The
+operation id is derived from the key and the number of requests raised under it, so a retry of the
+same call replays. Ready to merge is a `handoff` request.
 
 **Not wired yet.** The audit port is `UnwiredAudit` (answers "no independent auditor") until the
 production port is wired with the report source (ticket 525247f0), so `S6` blocks and never passes.
@@ -116,8 +121,9 @@ hand-back of gaps to `S3` stay in `SpecOrchestrator::audit`.
 task per project, stop between stages, halted row refused, resume, a pending audit kept at `S6` and
 asked again, a stop waking that wait, a start or a stop racing the end of a stage, Lead branches off
 `main` blocking `S4`), `src/spec_project.rs` unit tests (Lead lanes against `main`, the integrated
-commit, requests once per key, closeout archiving and removing only clean worktrees of finished
-chats, read from bound worktrees and kept while the Manager or any live chat uses them), `tests/work_outline_launch.rs` spec-audit dispatch (a `Claimed` record finished or replaced,
+commit, one open request per key (new text, after a resolution), closeout archiving and removing only clean worktrees of finished
+chats, read from bound worktrees and kept while the Manager or any live chat, even in a subdirectory, uses
+them, and never a chat with a queued or dispatching turn), `tests/work_outline_launch.rs` spec-audit dispatch (a `Claimed` record finished or replaced,
 a started audit named with no auditor signed in) and `tests/agent_tools.rs`
 `spec_loop_is_the_managers_explicit_start_and_never_starts_by_itself` (the tool end to end: role gate,
 start, stop mid-stage, resume).

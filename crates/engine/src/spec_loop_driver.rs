@@ -352,6 +352,7 @@ pub fn engine_driver(
     ledger: Option<Arc<crate::living_docs::LivingDocStore>>,
     audit: Arc<dyn crate::spec_world::SpecAuditPort>,
     merge_queue: Option<crate::merge_queue::MergeQueue>,
+    activity: Arc<dyn crate::spec_project::ChatActivity>,
 ) -> Option<Arc<SpecLoopDriver>> {
     let ledger = ledger?;
     let store: Arc<dyn StateStore> = Arc::new(workspace.clone());
@@ -367,6 +368,7 @@ pub fn engine_driver(
                 work_outline: work_outline.clone(),
                 space_id: space_id.to_owned(),
                 merge_queue: merge_queue.clone(),
+                activity: activity.clone(),
             }),
             ledger: ledger.clone(),
         };

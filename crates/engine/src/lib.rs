@@ -1159,6 +1159,12 @@ impl EngineCore {
         let spec_loop = spec_loop_driver::engine_driver(
             &workspace, &artifacts, sessions.agent_tokens().pending_handoffs.living_docs(),
             std::sync::Arc::new(spec_world::UnwiredAudit), merge_queue.clone(),
+            std::sync::Arc::new(spec_project::EngineChatActivity {
+                workspace: workspace.clone(),
+                sessions: sessions.clone(),
+                doc_host: doc_host.clone(),
+                build_jobs: build_queue.as_ref().ok().cloned(),
+            }),
         );
         Ok(Self {
             scheduled_tasks,
