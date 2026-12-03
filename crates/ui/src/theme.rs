@@ -793,6 +793,19 @@ pub struct Theme {
     /// Explicit system fallbacks, for callers that want to skip the lookup.
     pub font_sans_fallback: SharedString,
     pub font_mono_fallback: SharedString,
+    /// The D-68 role colours, worked out once per theme: every constructor
+    /// ends in [`Theme::with_role_accents`]. Code that changes the accent,
+    /// background, danger, warning or ANSI palette afterwards calls it again.
+    role_accents: RoleAccents,
+}
+
+/// The cached role colours behind [`Theme::manager_accent`] and its siblings.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct RoleAccents {
+    manager: Hsla,
+    space_manager: Hsla,
+    coordinator: Hsla,
+    lead: Hsla,
 }
 
 #[derive(Debug, Clone)]
@@ -867,41 +880,33 @@ impl Theme {
     /// first ANSI hue of the active palette that stays clear of them instead,
     /// so the two never read alike after a palette or accent change.
     pub fn manager_accent(&self) -> Hsla {
-        self.role_colour(RoleColour::Manager, &[6, 5, 4, 2, 3], &[], MANAGER_GAPS)
+        self.role_accents.manager
     }
 
     /// Space Manager rows: pink, clear of the Manager hue.
     pub fn space_manager_accent(&self) -> Hsla {
-        self.role_colour(
-            RoleColour::SpaceManager,
-            &[5, 3, 6, 4, 2],
-            &[self.manager_accent()],
-            ROLE_GAPS,
-        )
+        self.role_accents.space_manager
     }
 
     /// Coordinator rows: green, clear of the Manager and Space Manager hues.
     pub fn coordinator_accent(&self) -> Hsla {
-        self.role_colour(
-            RoleColour::Coordinator,
-            &[2, 6, 4, 5, 3],
-            &[self.manager_accent(), self.space_manager_accent()],
-            ROLE_GAPS,
-        )
+        self.role_accents.coordinator
     }
 
     /// Lead rows: blue, clear of the other role hues.
     pub fn lead_accent(&self) -> Hsla {
-        self.role_colour(
-            RoleColour::Lead,
-            &[4, 6, 2, 5, 3],
-            &[
-                self.manager_accent(),
-                self.space_manager_accent(),
-                self.coordinator_accent(),
-            ],
-            ROLE_GAPS,
-        )
+        self.role_accents.lead
+    }
+
+    /// Work out the role colours for this theme's palette and accent once,
+    /// so rows read them instead of comparing hues on every frame.
+    pub fn with_role_accents(mut self) -> Self {
+        let manager = self.role_colour(RoleColour::Manager, &[6, 5, 4, 2, 3], &[], MANAGER_GAPS);
+        let space_manager = self.role_colour(RoleColour::SpaceManager, &[5, 3, 6, 4, 2], &[manager], ROLE_GAPS);
+        let coordinator = self.role_colour(RoleColour::Coordinator, &[2, 6, 4, 5, 3], &[manager, space_manager], ROLE_GAPS);
+        let lead = self.role_colour(RoleColour::Lead, &[4, 6, 2, 5, 3], &[manager, space_manager, coordinator], ROLE_GAPS);
+        self.role_accents = RoleAccents { manager, space_manager, coordinator, lead };
+        self
     }
 
     /// D-68: the left stripe on a chat or work-item row in the Overview rail,
@@ -1328,7 +1333,9 @@ impl Theme {
             terminal_font_size: crate::typography::TERMINAL_FONT_SIZE_DEFAULT,
             font_sans_fallback: system_sans().into(),
             font_mono_fallback: system_mono().into(),
+            role_accents: RoleAccents::default(),
         }
+        .with_role_accents()
     }
 
     /// Build the light theme.
@@ -1428,7 +1435,9 @@ impl Theme {
             terminal_font_size: crate::typography::TERMINAL_FONT_SIZE_DEFAULT,
             font_sans_fallback: system_sans().into(),
             font_mono_fallback: system_mono().into(),
+            role_accents: RoleAccents::default(),
         }
+        .with_role_accents()
     }
 
     /// Build the theme for an appearance.
@@ -1593,7 +1602,7 @@ impl Theme {
                 Some(safe_text),
             ));
         }
-        theme
+        theme.with_role_accents()
     }
 
     /// Install the theme for `appearance` as the gpui global and point the
@@ -2306,6 +2315,12 @@ mod tests {
                 SurfacePreference::Opaque,
             );
             assert_eq!(theme.role_stripe(RoleStripe::Plain), theme.accent);
+            assert_eq!(
+                theme.clone().with_role_accents().role_accents,
+                theme.role_accents,
+                "{}: the cached role colours match the finished theme",
+                variant.id
+            );
             assert_eq!(
                 theme.role_stripe(RoleStripe::Manager),
                 theme.manager_accent()

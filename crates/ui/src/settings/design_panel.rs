@@ -171,8 +171,6 @@ impl DesignPanel {
             .or_default();
         if index == 0 {
             entry.tokens.details_border = value;
-        } else if index == 1 {
-            entry.tokens.details_page_surface = value;
         } else if index == 2 {
             entry.tokens.outline_page_surface = value;
         } else {
@@ -181,8 +179,6 @@ impl DesignPanel {
         if let Some(layout) = entry.layouts.get_mut(layout_name(style.layout)) {
             if index == 0 {
                 layout.details_border = None;
-            } else if index == 1 {
-                layout.details_page_surface = None;
             } else if index == 2 {
                 layout.outline_page_surface = None;
             } else {
@@ -397,7 +393,6 @@ impl Render for DesignPanel {
         }
         for (index, label) in [
             (0, "Details border"),
-            (1, "Details uses page colour"),
             (2, "Outline uses page colour"),
             (3, "Sidebar separator"),
         ] {
@@ -406,10 +401,6 @@ impl Render for DesignPanel {
                 roles
                     .details_border
                     .unwrap_or(true)
-            } else if index == 1 {
-                roles
-                    .details_page_surface
-                    .unwrap_or(false)
             } else if index == 2 {
                 roles
                     .outline_page_surface
@@ -594,13 +585,6 @@ impl Render for DesignPanel {
                                 value
                             ));
                         }
-                        if let Some(value) = tokens.details_page_surface {
-                            patch.push_str(&format!(
-                                "Details uses page colour: {} → {}\n",
-                                false,
-                                value
-                            ));
-                        }
                         if let Some(value) = tokens.sidebar_border {
                             patch.push_str(&format!(
                                 "Sidebar separator: {} → {}\n",
@@ -677,10 +661,6 @@ impl Render for DesignPanel {
                                     (
                                         "Details border",
                                         values.details_border.map(|v| v.to_string()),
-                                    ),
-                                    (
-                                        "Details uses page colour",
-                                        values.details_page_surface.map(|v| v.to_string()),
                                     ),
                                     (
                                         "Sidebar separator",
