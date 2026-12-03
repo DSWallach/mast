@@ -116,3 +116,7 @@ Deferred from the review of this change:
    Check each consumer of that figure (UI, receipts, the Manager's quota
    summary) still reads it as a share of the window and not of the 5-hour
    window.
+4. In `SessionsEngine::send`, the `?` returns after the queued-recovery check
+   (`checked_resume_for`, `harness_for_chat_account`, `doc_handle`) still drop a
+   carried "sent anyway" claim. Keep it there with `keep_undelivered_claim`
+   too, as the not-stopped and recovery returns do.
