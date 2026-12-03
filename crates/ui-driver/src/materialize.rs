@@ -708,9 +708,7 @@ pub(crate) async fn materialize_engine(
             .create_chat(
                 &chat.id,
                 Some(&chat.space_id),
-                (world.preset == SmallWorld::REPARENT
-                    && world.chats.iter().position(|c| c.id == chat.id) == Some(SmallWorld::REPARENT_REMOTE_CHAT))
-                .then_some("other-device"),
+                None,
                 None,
                 Some(cwd.to_string_lossy().into_owned()),
             )
@@ -911,6 +909,12 @@ async fn seed_reparent(
         .adopt_standing_role(mast_proto::StandingRoleKind::Lead, &lead_item.id, chat(SmallWorld::REPARENT_LEAD_CHAT), &[])?;
     core.workspace
         .set_chat_parent(chat(SmallWorld::REPARENT_WORKER_CHAT), Some(chat(SmallWorld::REPARENT_MANAGER_CHAT)), "fixture", world.clock_ms)?;
+    // The row as another device's sync would deliver it: hosted elsewhere.
+    let remote = core.workspace.chat(chat(SmallWorld::REPARENT_REMOTE_CHAT)).map_err(|e| e.to_string())?
+        .ok_or("the remote chat row is missing")?;
+    core.workspace
+        .import_chat_row(&mast_doc::Chat { device_id: "other-device".into(), ..remote })
+        .map_err(|e| e.to_string())?;
     core.workspace
         .set_chat_parent(chat(SmallWorld::REPARENT_REMOTE_CHAT), Some(chat(SmallWorld::REPARENT_LEAD_CHAT)), "fixture", world.clock_ms)?;
     Ok(())
