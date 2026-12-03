@@ -484,8 +484,12 @@ fn existing_chats(dialog: &SetRoleDialog, theme: &Theme, cx: &mut Context<Shell>
 
 /// An inline notice: the engine's refusal for the picked role, or a host
 /// error. A warning edge and icon, never a wash.
-fn notice(theme: &Theme, selector: &'static str, text: String) -> Div {
+/// An inline warning, read out as an alert with its text.
+fn notice(theme: &Theme, selector: &'static str, text: String) -> gpui::Stateful<Div> {
     div()
+        .id(selector)
+        .role(gpui::Role::Alert)
+        .aria_label(SharedString::from(text.clone()))
         .debug_selector(|| selector.into())
         .flex()
         .flex_row()
