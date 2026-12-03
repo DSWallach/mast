@@ -88,9 +88,39 @@ fn replace_unknown<T: Serialize + DeserializeOwned>(
 pub struct LivingDocStore {
     path: PathBuf,
     state: Mutex<LedgerFile>,
+    /// (project, landed commit) of lands whose document debt is not recorded
+    /// yet. In memory only: the merge queue keeps the durable copy and
+    /// rebuilds this on startup. The completion gate refuses while any is set.
+    pending_applies: Mutex<std::collections::BTreeSet<(String, String)>>,
 }
 
 impl LivingDocStore {
+    /// Note a land whose rows are not applied yet. Cheap: no git, no file.
+    pub fn mark_apply_pending(&self, project: &str, landed: &str) {
+        self.pending_applies
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert((project.to_owned(), landed.to_owned()));
+    }
+
+    pub fn clear_apply_pending(&self, project: &str, landed: &str) {
+        self.pending_applies
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&(project.to_owned(), landed.to_owned()));
+    }
+
+    /// The commits landed in `project` whose document debt is still being worked out.
+    pub fn apply_pending(&self, project: &str) -> Vec<String> {
+        self.pending_applies
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|(p, _)| p == project)
+            .map(|(_, sha)| sha.clone())
+            .collect()
+    }
+
     /// Load `dir/living-docs.json`; a missing file is an empty ledger. A file
     /// that cannot be read or parsed is an error, and is left in place.
     pub fn open(dir: &Path) -> Result<Self, String> {
@@ -104,6 +134,7 @@ impl LivingDocStore {
         Ok(Self {
             path,
             state: Mutex::new(state),
+            pending_applies: Mutex::default(),
         })
     }
 

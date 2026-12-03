@@ -7,7 +7,7 @@ use std::process::Output;
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 
 use super::{DocStatusChange, KnownSymbols, LivingDocStore, REPO_PREFIX, RepoTree};
-use crate::merge_queue::LandHook;
+use crate::merge_queue::{LandHook, LandMarker, LandedRecord, MergeQueue};
 
 fn git(dir: &Path, args: &[&str]) -> Result<Output, String> {
     let mut command = mast_harness::git_command();
@@ -226,15 +226,37 @@ pub fn process_landed(
 }
 
 struct LandJob {
+    request_id: String,
     project: String,
     repo: PathBuf,
     landed: String,
 }
 
-/// The structural drift check for one land, on the background worker. The
-/// land's row changes were already applied by the hook, so a failure here is
-/// logged: the rows are current and the next land runs the check again.
-fn run_job(store: &LivingDocStore, job: &LandJob) {
+/// One land on the background worker: apply its row changes (git and the
+/// store), then drop its pending marker, then run the structural drift check.
+///
+/// The in-memory marker clears whether or not the apply worked, so a land
+/// whose apply fails (for example a failed blob lookup) cannot block the
+/// project forever; that land's debt is then not recorded (known loss). The
+/// durable marker clears only after a successful apply, so a restart tries
+/// the failed land again. A drift-check failure only logs: the rows are
+/// current and the next land runs the check again.
+fn run_job(store: &LivingDocStore, clear_durable: &(dyn Fn(&str) + Send + Sync), job: &LandJob) {
+    match apply_landed_commit(store, &job.project, &job.repo, &job.landed) {
+        Ok(_) => {
+            clear_durable(&job.request_id);
+            store.clear_apply_pending(&job.project, &job.landed);
+        }
+        Err(error) => {
+            store.clear_apply_pending(&job.project, &job.landed);
+            tracing::warn!(
+                project = %job.project,
+                commit = %job.landed,
+                %error,
+                "living documents were not updated for a landed commit"
+            );
+        }
+    }
     let known = known_symbols();
     if let Err(error) = check_drift_at_commit(store, &job.project, &job.repo, &job.landed, &known) {
         tracing::warn!(
@@ -246,43 +268,67 @@ fn run_job(store: &LivingDocStore, job: &LandJob) {
     }
 }
 
-/// A [`MergeQueue`](crate::merge_queue::MergeQueue) land hook that keeps
-/// `store` current. The land's row changes are applied synchronously, before
-/// the queue reports the land, so the doc debt is recorded (and persisted)
-/// by the time anything can ask whether the project may close; the completion
-/// gate relies on that. Only the structural drift check runs on a background
-/// thread, in land order. A failure is logged, never raised: the land has
-/// happened.
-pub fn merge_queue_hook(store: Arc<LivingDocStore>) -> LandHook {
-    let queue = LandQueue::start(store.clone());
-    Arc::new(move |request, landed| {
-        let repo = Path::new(&request.repo);
-        if let Err(error) = apply_landed_commit(&store, &landed.project_id, repo, &landed.landed_sha) {
-            tracing::warn!(
-                project = %landed.project_id,
-                commit = %landed.landed_sha,
-                %error,
-                "living documents were not updated for a landed commit"
-            );
+struct DocMarker(Arc<LivingDocStore>);
+
+impl LandMarker for DocMarker {
+    fn mark(&self, landing: &LandedRecord) {
+        self.0.mark_apply_pending(&landing.project_id, &landing.landed_sha);
+    }
+    fn unmark(&self, landing: &LandedRecord) {
+        self.0.clear_apply_pending(&landing.project_id, &landing.landed_sha);
+    }
+}
+
+/// Wire `queue` to keep `store` current, and return the land hook.
+///
+/// - `mark_landed` marks the land pending in `store` (in memory, no git) and
+///   saves a durable marker in the same transaction as the land. While any
+///   marker is pending for a project, the doc debt gate refuses.
+/// - The hook, on the delivery thread, only hands the land to one background
+///   worker (`living-docs-land`): no git, no store write runs there. The
+///   worker applies the land's row changes, then clears the marker, then runs
+///   the drift check, in land order.
+/// - Lands whose marker survived a restart are queued again here, and gated
+///   until applied.
+///
+/// The in-memory marker is not durable: it is rebuilt from the durable one
+/// when this runs. A failure is logged, never raised: the land has happened.
+pub fn merge_queue_hook(queue: &MergeQueue, store: Arc<LivingDocStore>) -> LandHook {
+    let worker = Arc::new(LandQueue::start(store.clone(), queue.doc_apply_clearer()));
+    queue.set_land_marker(Arc::new(DocMarker(store.clone())));
+    match queue.pending_doc_applies() {
+        Ok(pending) => {
+            for landing in pending {
+                store.mark_apply_pending(&landing.project_id, &landing.landed_sha);
+                worker.enqueue(&landing.request_id, &landing.project_id, Path::new(&landing.repo), &landing.landed_sha);
+            }
         }
-        queue.enqueue(&landed.project_id, repo, &landed.landed_sha);
+        Err(error) => tracing::warn!(%error, "pending living-document applies could not be read"),
+    }
+    Arc::new(move |request, landed| {
+        worker.enqueue(&landed.request_id, &landed.project_id, Path::new(&request.repo), &landed.landed_sha);
     })
 }
 
 /// Lands waiting for the background worker, which ends when this is dropped.
 struct LandQueue {
+    store: Arc<LivingDocStore>,
     sender: Mutex<mpsc::Sender<LandJob>>,
 }
 
 impl LandQueue {
-    fn start(store: Arc<LivingDocStore>) -> Self {
+    fn start(store: Arc<LivingDocStore>, clear_durable: Arc<dyn Fn(&str) + Send + Sync>) -> Self {
         let (sender, receiver) = mpsc::channel::<LandJob>();
+        let worker_store = store.clone();
         let worker = std::thread::Builder::new()
             .name("living-docs-land".into())
             .spawn(move || {
                 for job in receiver {
-                    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job(&store, &job)));
+                    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        run_job(&worker_store, clear_durable.as_ref(), &job)
+                    }));
                     if run.is_err() {
+                        worker_store.clear_apply_pending(&job.project, &job.landed);
                         tracing::error!(project = %job.project, commit = %job.landed, "living documents land job panicked");
                     }
                 }
@@ -290,16 +336,18 @@ impl LandQueue {
         if let Err(error) = worker {
             tracing::error!(%error, "living documents land worker did not start; lands will not be recorded");
         }
-        Self { sender: Mutex::new(sender) }
+        Self { store, sender: Mutex::new(sender) }
     }
 
-    fn enqueue(&self, project: &str, repo: &Path, landed: &str) {
+    fn enqueue(&self, request_id: &str, project: &str, repo: &Path, landed: &str) {
         let job = LandJob {
+            request_id: request_id.to_owned(),
             project: project.to_owned(),
             repo: repo.to_owned(),
             landed: landed.to_owned(),
         };
         if self.sender.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_err() {
+            self.store.clear_apply_pending(project, landed);
             tracing::warn!(project, commit = landed, "living documents were not updated for a landed commit");
         }
     }
@@ -562,7 +610,7 @@ mod tests {
     }
 
     #[test]
-    fn the_queue_checks_drift_on_its_own_thread_in_land_order() {
+    fn the_queue_applies_the_land_and_checks_drift_on_its_own_thread_in_order() {
         let (repo, _data, store) = fixture();
         let store = Arc::new(store);
         struct ResetSymbols;
@@ -575,19 +623,22 @@ mod tests {
         set_known_symbols(known_for(&["whoami"], &["daemon"]));
         let bad = commit(repo.path(), &[("docs/mcp.md", "# MCP\n\n`mcp__mast-agent__queue_missing`\n")], "bad doc");
         let fixed = commit(repo.path(), &[("docs/mcp.md", "# MCP\n\n`mcp__mast-agent__whoami`\n")], "fixed doc");
-        let queue = LandQueue::start(store.clone());
-        // The hook applies each land synchronously and queues only its drift check.
-        apply_landed_commit(&store, "p", repo.path(), &bad).unwrap();
-        queue.enqueue("p", repo.path(), &bad);
-        apply_landed_commit(&store, "p", repo.path(), &fixed).unwrap();
-        queue.enqueue("p", repo.path(), &fixed);
+        let queue = LandQueue::start(store.clone(), Arc::new(|_: &str| {}));
+        store.mark_apply_pending("p", &bad);
+        store.mark_apply_pending("p", &fixed);
+        queue.enqueue("r1", "p", repo.path(), &bad);
+        queue.enqueue("r2", "p", repo.path(), &fixed);
         // Order matters: the drift from the first land must not outlive the second.
         let fixed_blob = blob_at(repo.path(), &fixed, "docs/mcp.md").unwrap().unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         loop {
             let ledger = store.ledger("p");
             let row = ledger.rows.iter().find(|r| r.doc_id == "repo:docs/mcp.md").unwrap();
-            if row.current_hash == fixed_blob && row.drift_status == DocDriftStatus::Fresh && ledger.findings.is_empty() {
+            if row.current_hash == fixed_blob
+                && row.drift_status == DocDriftStatus::Fresh
+                && ledger.findings.is_empty()
+                && store.apply_pending("p").is_empty()
+            {
                 break;
             }
             assert!(std::time::Instant::now() < deadline, "the worker did not finish both lands");

@@ -375,6 +375,8 @@ struct Inner {
     changes: Mutex<Changes>,
     /// Called after each landing is saved.
     land_hook: Mutex<Option<LandHook>>,
+    /// Called inside each landing's critical section, before it is saved.
+    land_marker: Mutex<Option<Arc<dyn LandMarker>>>,
     /// Called once per terminal transition; see [`terminal`].
     terminal_sink: Mutex<Option<Arc<dyn TerminalSink>>>,
     model_fit_sink: Mutex<Option<tokio::sync::mpsc::UnboundedSender<LandRequest>>>,
@@ -437,6 +439,15 @@ impl Drop for ChangeGuard<'_> {
 /// Runs after a landing is recorded and its change lock is released, in commit
 /// order. It may call back into the queue. A hook cannot fail the land.
 pub type LandHook = Arc<dyn Fn(&LandRequest, &LandedRecord) + Send + Sync>;
+
+/// Told of a land inside `mark_landed`, before the land is saved, so a gate
+/// can treat the project as "a land is still being processed" from the first
+/// moment the land can be seen. `unmark` undoes it when the save fails. Both
+/// must be cheap: no git, no waiting.
+pub trait LandMarker: Send + Sync {
+    fn mark(&self, landing: &LandedRecord);
+    fn unmark(&self, landing: &LandedRecord);
+}
 
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -521,6 +532,7 @@ impl MergeQueue {
                 builds,
                 changes: Mutex::new(Changes::default()),
                 land_hook: Mutex::new(None),
+                land_marker: Mutex::new(None),
                 terminal_sink: Mutex::new(None),
                 model_fit_sink: Mutex::new(None),
                 ticking: std::sync::atomic::AtomicBool::new(false),
@@ -538,6 +550,34 @@ impl MergeQueue {
             .land_hook
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(hook);
+    }
+
+    /// Mark every landing from now on, inside its critical section.
+    pub fn set_land_marker(&self, marker: Arc<dyn LandMarker>) {
+        *self
+            .inner
+            .land_marker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(marker);
+    }
+
+    /// Lands whose document debt has not been recorded (saved with the land,
+    /// so it survives a restart), oldest first.
+    pub fn pending_doc_applies(&self) -> Result<Vec<LandedRecord>, MergeQueueError> {
+        self.inner.store.pending_doc_applies()
+    }
+
+    /// Clear one land's pending marker once its owed rows are persisted. Holds
+    /// the queue weakly, so a worker holding it does not keep the queue alive.
+    pub fn doc_apply_clearer(&self) -> Arc<dyn Fn(&str) + Send + Sync> {
+        let inner = Arc::downgrade(&self.inner);
+        Arc::new(move |request_id| {
+            if let Some(inner) = inner.upgrade()
+                && let Err(error) = inner.store.clear_doc_apply(request_id)
+            {
+                tracing::warn!(request = request_id, %error, "merge queue: could not clear a pending doc apply");
+            }
+        })
     }
 
     /// A receiver whose value changes after each landing is saved and its
@@ -1678,7 +1718,21 @@ impl MergeQueue {
             landed_at: request.updated_at,
         };
         request.save_terminal(TerminalOutcome::Landed, Some(landing.landed_sha.clone()));
-        self.inner.store.save_landed(request, &landing)?;
+        let marker = self
+            .inner
+            .land_marker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(marker) = &marker {
+            marker.mark(&landing);
+        }
+        if let Err(error) = self.inner.store.save_landed(request, &landing) {
+            if let Some(marker) = &marker {
+                marker.unmark(&landing);
+            }
+            return Err(error);
+        }
         self.emit_terminal(changes, request);
         changes.push(Pending::Landed(Box::new((request.clone(), landing))));
         self.clean_up(request);

@@ -144,7 +144,8 @@ pub fn open_merge_queue(
     ledger: Arc<LivingDocStore>,
 ) -> Result<MergeQueue, MergeQueueError> {
     let queue = MergeQueue::open(&data_dir.join("merge-queue"), builds)?;
-    queue.set_land_hook(merge_queue_hook(ledger));
+    let hook = merge_queue_hook(&queue, ledger);
+    queue.set_land_hook(hook);
     Ok(queue)
 }
 
@@ -217,6 +218,11 @@ pub trait SpecWorld: Send + Sync {
     /// settled and audited.
     async fn consolidate_docs(&self, integrated: &Integrated) -> Result<(), String>;
     async fn living_docs(&self) -> Result<Vec<LivingDocRow>, String>;
+    /// Whether a land is still being checked for doc debt, so `living_docs`
+    /// may not show everything it owes yet.
+    async fn doc_applies_pending(&self) -> Result<bool, String> {
+        Ok(false)
+    }
     /// Run the cross-family auditor on `integrated` against `spec`.
     async fn audit(&self, spec: &str, req_ids: &[String], integrated: &Integrated) -> Result<AuditResult, String>;
     /// Tell the user something blocks the loop and only they can fix it.
@@ -455,6 +461,9 @@ impl SpecOrchestrator {
                 return Ok(Some(format!("documentation patches did not apply: {}", stuck.join("; "))));
             }
         }
+        if self.world.doc_applies_pending().await? {
+            return Ok(Some(crate::living_docs::debt_gate::pending_text("the spec audit")));
+        }
         let rows = self.world.living_docs().await?;
         Ok(crate::living_docs::debt_gate::refusal("the spec audit", &rows))
     }
@@ -506,6 +515,9 @@ impl SpecOrchestrator {
     async fn closeout(&self, state: &mut OrchestrationState) -> Result<Step, String> {
         let spec = self.pinned_spec(state).await?;
         let integrated = self.world.integrate().await?;
+        if self.world.doc_applies_pending().await? {
+            return Ok(Step::Blocked(crate::living_docs::debt_gate::pending_text("project closeout")));
+        }
         let rows = self.world.living_docs().await?;
         if let Some(refusal) = crate::living_docs::debt_gate::refusal("project closeout", &rows) {
             return Ok(Step::Blocked(refusal));

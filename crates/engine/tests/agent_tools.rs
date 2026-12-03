@@ -14300,6 +14300,34 @@ async fn completing_a_project_or_item_is_refused_while_its_docs_are_owed() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn completing_is_refused_while_a_land_is_pending_its_doc_apply() {
+    use mast_proto::WorkItemStatus::Completed;
+    let (rig, p) = living_doc_rig().await;
+    let store = rig.core.sessions.agent_tokens().test_living_docs().expect("ledger");
+    extra_chat(&rig, "chat-dg-pend", &p.bystander).await;
+    rig.core.sessions.agent_tokens().admin().grant("chat-dg-pend", SPACE, Some(600), true);
+    let (_l, manager) = mint_token(&rig, "chat-dg-pend");
+    let set = |key: &'static str, target: String| {
+        let (rig, manager) = (&rig, manager.clone());
+        async move { tool(rig, &manager, "work_outline_set_status", json!({ "workItemId": target, "status": "completed", "idempotencyKey": key })).await }
+    };
+    // A land is marked but its debt is not recorded: no row owes anything, yet every item is held.
+    store.mark_apply_pending(&p.project, "abc123");
+    for (target, key) in [(&p.planning, "pd-plan"), (&p.ticket, "pd-item"), (&p.project, "pd-project")] {
+        let err = set(key, target.clone()).await.unwrap_err();
+        assert!(err.contains("still being checked for doc debt") && err.contains("retry shortly"), "{target}: {err}");
+        assert_ne!(status_of(&rig, target), Completed);
+    }
+    // Once the apply has recorded the debt and cleared the marker, the ordinary gate applies.
+    store.update(&p.project, |ledger| ledger.rows.push(owed_row("artifact:arch", &p.ticket))).unwrap();
+    store.clear_apply_pending(&p.project, "abc123");
+    let err = set("pd-after", p.ticket.clone()).await.unwrap_err();
+    assert!(err.contains("artifact:arch") && err.contains("no override"), "{err}");
+    set("pd-free", p.planning.clone()).await.unwrap();
+    assert_eq!(status_of(&rig, &p.planning), Completed);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn creating_an_item_already_completed_is_held_like_completing_it() {
     use mast_engine::living_docs::debt_gate::completion_refusal;
     use mast_proto::{CreateWorkItemParams, WorkOutlineActor, WorkOutlineActorKind, WorkOutlineMutation};

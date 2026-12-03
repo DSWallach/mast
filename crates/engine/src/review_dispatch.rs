@@ -652,8 +652,8 @@ impl ReviewDispatcher {
             ));
         }
         if let Some(store) = &self.living_docs
-            && let Some(refusal) =
-                crate::living_docs::debt_gate::refusal("the spec audit", &store.ledger(&request.project_item_id).rows)
+            && let Some(refusal) = crate::living_docs::debt_gate::pending_refusal("the spec audit", store, &request.project_item_id)
+                .or_else(|| crate::living_docs::debt_gate::refusal("the spec audit", &store.ledger(&request.project_item_id).rows))
         {
             return Err(SpecAuditError::DocsOwed(refusal));
         }

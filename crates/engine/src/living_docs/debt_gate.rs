@@ -56,6 +56,9 @@ pub fn completion_refusal(
         return None;
     }
     let project = snapshot.project_root(target)?.id.clone();
+    if let Some(pending) = pending_refusal("completing this work item", store, &project) {
+        return Some(pending);
+    }
     let rows: Vec<LivingDocRow> = store
         .ledger(&project)
         .rows
@@ -63,6 +66,21 @@ pub fn completion_refusal(
         .filter(|row| project == target || row.owner_scope_item_id == target || in_subtree(snapshot, target, &row.owner_scope_item_id))
         .collect();
     refusal("completing this work item", &rows)
+}
+
+/// The refusal while a land in `project` is still being checked for doc debt:
+/// the debt for it may not be recorded yet, so nothing can be told to be clear.
+pub fn pending_refusal(action: &str, store: &LivingDocStore, project: &str) -> Option<String> {
+    let pending = store.apply_pending(project);
+    if pending.is_empty() {
+        return None;
+    }
+    Some(pending_text(action))
+}
+
+/// The same refusal for a caller that only knows whether a land is pending.
+pub fn pending_text(action: &str) -> String {
+    format!("Refused: {action} is blocked: a land is still being checked for doc debt; retry shortly.")
 }
 
 /// Rows that block the audit and closeout: documentation still owed or drifted.

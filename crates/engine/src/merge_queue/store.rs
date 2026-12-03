@@ -75,6 +75,8 @@ impl Store {
                    request_id TEXT PRIMARY KEY, work_item_id TEXT NOT NULL,
                    landed_at INTEGER NOT NULL, data TEXT NOT NULL);
                  CREATE INDEX IF NOT EXISTS landings_item ON landings(work_item_id, landed_at);
+                 CREATE TABLE IF NOT EXISTS doc_apply_pending(
+                   request_id TEXT PRIMARY KEY, data TEXT NOT NULL);
                  CREATE TABLE IF NOT EXISTS completion_attempts(
                    operation_id TEXT PRIMARY KEY, request_id TEXT NOT NULL);
                  CREATE TABLE IF NOT EXISTS autoland_arm(
@@ -224,7 +226,39 @@ impl Store {
                     record
                 ],
             )?;
+            // The land's doc-apply marker is part of the land itself: it is
+            // there or the land is not, and it stays until the owed rows are
+            // persisted (or a restart finds it and applies them again).
+            tx.execute(
+                "INSERT OR REPLACE INTO doc_apply_pending(request_id, data) VALUES(?1,?2)",
+                params![landing.request_id, record],
+            )?;
             tx.commit()
+        })
+    }
+
+    /// Lands whose document debt has not been recorded yet, oldest first.
+    pub fn pending_doc_applies(&self) -> Result<Vec<LandedRecord>, MergeQueueError> {
+        self.with(|c| {
+            let mut stmt = c.prepare(
+                "SELECT p.data FROM doc_apply_pending p JOIN landings l ON l.request_id = p.request_id
+                 ORDER BY l.landed_at, p.request_id",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for row in rows {
+                if let Ok(record) = serde_json::from_str::<LandedRecord>(&row?) {
+                    out.push(record);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn clear_doc_apply(&self, request_id: &str) -> Result<(), MergeQueueError> {
+        self.with(|c| {
+            c.execute("DELETE FROM doc_apply_pending WHERE request_id=?1", [request_id])
+                .map(|_| ())
         })
     }
 
