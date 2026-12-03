@@ -9501,6 +9501,55 @@ async fn an_oversized_spec_audit_starts_one_read_only_auditor_per_shard() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_spec_audit_port_waits_for_reports_then_resolves_one_verdict() {
+    use async_trait::async_trait;
+    use mast_engine::review_dispatch::{ReviewerCandidate, SpecAuditRequest};
+    use mast_engine::spec_audit::{AuditReportSource, ReviewerSpecAuditPort, SpecAuditPort};
+    use mast_engine::spec_orchestrator::AuditResult;
+    use mast_proto::HarnessId;
+    use std::sync::{Arc, Mutex};
+    struct Reports(Mutex<Option<String>>);
+    #[async_trait]
+    impl AuditReportSource for Reports {
+        async fn report(&self, _chat: &str) -> Result<Option<String>, String> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+    }
+    let rig = rig().await;
+    let (manager, item, _worker) = manager_with_worker(&rig, "sp").await;
+    let request = |review: &str| SpecAuditRequest {
+        project_item_id: item.clone(),
+        manager_chat_id: manager.clone(),
+        integrated_sha: "abcdef1".into(),
+        spec_text: "REQ-1".into(),
+        req_ids: vec!["REQ-1".into()],
+        diff_range: "base..abcdef1".into(),
+        updated_docs: vec![],
+        pr_review_evidence: review.into(),
+        implementer_harness: HarnessId::Mock,
+        implementer_model: Some("gpt-test".into()),
+        candidates: vec![ReviewerCandidate { harness: HarnessId::Mock, model: Some("claude-test".into()) }],
+        packet: Default::default(),
+    };
+    let reports = Arc::new(Reports(Mutex::new(None)));
+    let port = ReviewerSpecAuditPort { dispatcher: Arc::new(records_at(&rig, None)), reports: reports.clone(), living_docs: None };
+    let before = all_chats(&rig);
+    assert!(matches!(port.audit(request("pr-review: CLEAR")).await.unwrap(), AuditResult::Pending(_)));
+    assert!(matches!(port.audit(request("pr-review: CLEAR")).await.unwrap(), AuditResult::Pending(_)));
+    assert_eq!(all_chats(&rig), before + 1, "asking again starts no second auditor");
+    *reports.0.lock().unwrap() = Some("VERDICT: CLEAR".into());
+    match port.audit(request("pr-review: CLEAR")).await.unwrap() {
+        AuditResult::Verdict(v) => assert!(v.clear),
+        other => panic!("{other:?}"),
+    }
+    match port.audit(request("pr-review: CHANGES REQUESTED")).await.unwrap() {
+        AuditResult::Verdict(v) => assert!(!v.clear && v.gaps[0].starts_with("pr-review:")),
+        other => panic!("{other:?}"),
+    }
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_spec_audit_is_never_started_without_an_independent_family() {
     use mast_engine::review_dispatch::{ReviewerCandidate, SpecAuditError, SpecAuditRequest};
     use mast_proto::HarnessId;

@@ -183,6 +183,9 @@ pub enum AuditResult {
     /// No auditor from another model family could be started. The stage waits
     /// and the user is told; a same-family audit is never accepted.
     NoIndependentAuditor(String),
+    /// The auditors are running and have not all reported. The stage keeps
+    /// S6 and the next step asks again; dispatch is idempotent.
+    Pending(String),
 }
 
 /// What closeout did with the project's chats and worktrees.
@@ -488,6 +491,7 @@ impl SpecOrchestrator {
         }
         let verdict = match self.world.audit(&spec, &state.req_ids, &integrated).await? {
             AuditResult::Verdict(verdict) => verdict,
+            AuditResult::Pending(why) => return Ok(Step::Blocked(format!("spec audit in progress: {why}"))),
             AuditResult::NoIndependentAuditor(reason) => {
                 let key = format!("spec-audit-independent:{}:{}", state.project_id, integrated.sha);
                 let text = format!(

@@ -12,7 +12,15 @@
 use mast_proto::LivingDocRow;
 use mast_proto::artifacts::content_hash;
 
-use crate::review_dispatch::{AuditVerdict, parse_audit_verdict};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+
+use crate::living_docs::LivingDocStore;
+use crate::review_dispatch::{
+    AuditVerdict, ReviewDispatcher, SpecAuditError, SpecAuditRequest, parse_audit_verdict,
+};
+use crate::spec_orchestrator::AuditResult;
 use crate::spec_orchestrator::blocking_doc_rows;
 
 /// Default model window when the caller gives none.
@@ -212,6 +220,58 @@ pub fn resolve_audit(
         gaps.push(format!("doc drift: {} is owed or drifted", row.doc_id));
     }
     AuditVerdict { clear: gaps.is_empty(), gaps }
+}
+
+/// S6 as the spec-loop driver sees it. `SpecWorld::audit` builds the request
+/// (project, Manager chat, integrated sha, verbatim spec, diff range, matrix,
+/// pr-review evidence, candidates) and forwards it here.
+///
+/// Each call is safe to repeat: dispatch is idempotent per commit and shard.
+/// - `Ok(Verdict)`: every auditor reported; clear only per [`resolve_audit`].
+///   A non-clear verdict's gaps are what the orchestrator loops back to S3.
+/// - `Ok(Pending)`: auditors are running; call again later.
+/// - `Ok(NoIndependentAuditor)`: no other-family model is signed in.
+/// - `Err`: owed documents, a spec that is not the pinned one, an oversized
+///   spec or a failed launch; the stage stops with the text.
+#[async_trait]
+pub trait SpecAuditPort: Send + Sync {
+    async fn audit(&self, request: SpecAuditRequest) -> Result<AuditResult, String>;
+}
+
+/// Where an auditor chat's `report_to_parent` text is read from.
+#[async_trait]
+pub trait AuditReportSource: Send + Sync {
+    /// The auditor's report, or `None` while it has not reported.
+    async fn report(&self, auditor_chat_id: &str) -> Result<Option<String>, String>;
+}
+
+/// The production port: dispatches through [`ReviewDispatcher`] and resolves
+/// the verdict from the reports and the project's document ledger.
+pub struct ReviewerSpecAuditPort {
+    pub dispatcher: Arc<ReviewDispatcher>,
+    pub reports: Arc<dyn AuditReportSource>,
+    pub living_docs: Option<Arc<LivingDocStore>>,
+}
+
+#[async_trait]
+impl SpecAuditPort for ReviewerSpecAuditPort {
+    async fn audit(&self, request: SpecAuditRequest) -> Result<AuditResult, String> {
+        let started = match self.dispatcher.dispatch_spec_audit_shards(&request).await {
+            Ok(started) => started,
+            Err(SpecAuditError::NoIndependentAuditor(reason)) => return Ok(AuditResult::NoIndependentAuditor(reason)),
+            Err(other) => return Err(other.to_string()),
+        };
+        let mut reports = Vec::with_capacity(started.len());
+        for dispatch in &started {
+            reports.push(self.reports.report(&dispatch.chat_id).await?);
+        }
+        if reports.iter().any(Option::is_none) {
+            let waiting = reports.iter().filter(|r| r.is_none()).count();
+            return Ok(AuditResult::Pending(format!("{waiting} of {} auditor(s) have not reported", reports.len())));
+        }
+        let rows = self.living_docs.as_ref().map(|s| s.ledger(&request.project_item_id).rows).unwrap_or_default();
+        Ok(AuditResult::Verdict(resolve_audit(&reports, &request.pr_review_evidence, &rows)))
+    }
 }
 
 #[cfg(test)]
