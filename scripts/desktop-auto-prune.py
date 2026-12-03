@@ -7,7 +7,7 @@ Usage: scripts/desktop-auto-prune.py [--dry-run] [--min-free-gib 100] [--target-
 Runs from a systemd --user timer on the desktop every 10 minutes (scripts/systemd/). It checks two
 volumes in turn, each with its own thresholds (slot policy D-73: slots a b c build on
 /mnt/rust-builds by default, the overflow slots d and e keep their targets on /home):
-  - /mnt/rust-builds (--slots, default a-f; --min-free-gib 100, --target-free-gib 200),
+  - /mnt/rust-builds (--slots, default a-e; f is retired; --min-free-gib 100, --target-free-gib 200),
   - /home (--home-slots, default "d e"; --home-min-free-gib 100, --home-target-free-gib 150).
 A volume with at least its minimum free is left alone. Otherwise the run walks that volume's slot
 targets ~/Work/mast-target-<slot>, biggest first, and stops as soon as its target is free, checking
@@ -346,7 +346,7 @@ def main():
     parser.add_argument("--target-free-gib", type=float, default=200)
     parser.add_argument("--quiet-minutes", type=int, default=30)
     parser.add_argument("--stale-profile-hours", type=int, default=24)
-    parser.add_argument("--slots", default="a b c d e f")
+    parser.add_argument("--slots", default="a b c d e")
     parser.add_argument("--home-min-free-gib", type=float, default=100)
     parser.add_argument("--home-target-free-gib", type=float, default=150)
     parser.add_argument("--home-slots", default="d e", help='"" turns the /home pass off')

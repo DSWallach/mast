@@ -216,7 +216,7 @@ A Linux machine can build and test for your main machine: the main machine's eng
 
    `mast status` should report `Engine: running` and `IPC: listening on 127.0.0.1:27654` (or your port). Logs are in `journalctl --user -u mast.service`. Then pair from the main machine ([peer link](docs/internal/peer-link.md)): run `mast peer pair` here, `mast peer add <name> ws://<address>:<port>` there, and check that `mast peer list` on the main machine shows the peer and `list_devices` in an agent chat includes it. A loopback listener needs an SSH tunnel or a tailnet address to be reachable.
 
-7. **Send builds to it.** The main machine runs Cargo here through `scripts/remote-cargo.sh`. Each job runs in a slot (`a` to `e` by default; `f` only when `REMOTE_CARGO_SLOTS` in `~/Work/mast-remote-cargo.conf` lists it) with its own checkout (`~/Work/mast-wt-build-<slot>`) and its own target directory (`~/Work/mast-target-<slot>`). The script accepts exactly that target path, so on a build disk make each one a symlink:
+7. **Send builds to it.** The main machine runs Cargo here through `scripts/remote-cargo.sh`. Each job runs in a slot (`a` to `e`; `f`, `g` and `h` are retired) with its own checkout (`~/Work/mast-wt-build-<slot>`) and its own target directory (`~/Work/mast-target-<slot>`). The script accepts exactly that target path, so on a build disk make each one a symlink:
 
    ```bash
    mkdir -p /mnt/rust-builds/mast-target-<slot>
