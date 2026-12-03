@@ -131,7 +131,7 @@ impl Changes {
     }
 
     /// Full-diff identities for `head`, if known.
-    #[allow(dead_code)] // no caller in Linux builds
+    #[allow(dead_code)] // no caller yet
     pub(super) fn full_identities_for(&self, head: &str) -> Option<&Vec<Vec<String>>> {
         self.full_identities
             .as_ref()

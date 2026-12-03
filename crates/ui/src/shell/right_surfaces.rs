@@ -1610,7 +1610,7 @@ impl Shell {
                 || crate::popout::all_flushed(cx))
     }
 
-    #[allow(dead_code)] // no caller in Linux builds
+    #[cfg_attr(not(test), allow(dead_code))] // only tests call this
     pub(super) fn all_file_edits_flushed(&self, cx: &App) -> bool {
         self.file_surfaces
             .values()

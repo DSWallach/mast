@@ -1249,7 +1249,7 @@ pub fn take_events() -> Option<futures::channel::mpsc::UnboundedReceiver<MenuEve
     platform::take_events()
 }
 
-#[allow(dead_code)] // no caller in Linux builds
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // used by the macOS menu bar and by tests
 fn glyph_png(glyph: Glyph) -> Vec<u8> {
     let mut out = Vec::new();
     let mut encoder = png::Encoder::new(&mut out, glyph_width(glyph), GLYPH_PX);
@@ -1272,7 +1272,7 @@ fn glyph_png(glyph: Glyph) -> Vec<u8> {
 /// that differ nearly every tick; the menu is therefore rebuilt only while it
 /// is open or when it next opens, never while it is closed.
 #[derive(Debug, Default)]
-#[allow(dead_code)] // no caller in Linux builds
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // used by the macOS menu bar and by tests
 pub(crate) struct MenuSync {
     glyph: Option<Glyph>,
     tooltip: Option<String>,
@@ -1283,14 +1283,14 @@ pub(crate) struct MenuSync {
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
-#[allow(dead_code)] // no caller in Linux builds
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // used by the macOS menu bar and by tests
 pub(crate) struct SyncPlan {
     pub set_icon: bool,
     pub set_tooltip: bool,
     pub rebuild_menu: bool,
 }
 
-#[allow(dead_code)] // no caller in Linux builds
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // used by the macOS menu bar and by tests
 impl MenuSync {
     pub(crate) fn apply(&mut self, view: &MenuView) -> SyncPlan {
         let set_icon = self.glyph != Some(view.glyph);

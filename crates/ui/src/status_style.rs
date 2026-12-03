@@ -57,7 +57,7 @@ impl From<crate::running_chats::RunState> for Status {
 
 pub(crate) struct StatusStyle {
     pub color: gpui::Hsla,
-    #[allow(dead_code)] // no caller in Linux builds
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // used by the macOS menu bar and by tests
     pub rgb: [u8; 3],
     pub glyph: &'static str,
 }

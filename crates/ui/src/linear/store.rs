@@ -116,7 +116,7 @@ impl LinearStore {
         total ^ (self.in_flight.len() as u64).rotate_left(17)
     }
 
-    #[allow(dead_code)] // no caller in Linux builds
+    #[cfg_attr(not(test), allow(dead_code))] // only tests call this
     pub(crate) fn issue(&self, identifier: &str) -> Option<&IssueEntry> {
         self.issue_in_scope("default", identifier)
     }
