@@ -1497,7 +1497,7 @@ impl PeerGate {
         let command: mast_doc::SessionCommandPayload = serde_json::from_value(params["command"].clone())
             .map_err(|_| ceiling_err())?;
         let (request_id, answers) = match command {
-            mast_doc::SessionCommandPayload::RespondInput { request_id, answers }
+            mast_doc::SessionCommandPayload::RespondInput { request_id, answers, .. }
             | mast_doc::SessionCommandPayload::RespondLiveInput { request_id, answers } => (request_id, answers),
             _ => return Err(ceiling_err()),
         };

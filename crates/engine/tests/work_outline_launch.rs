@@ -489,7 +489,9 @@ fn applications_of(rig: &Rig, chat: &str) -> Vec<mast_doc::RegistryRow> {
 }
 
 fn run_request(prompt: &str, cwd: &str) -> RunRequest {
-    RunRequest { scheduled_task: None, scheduled_notion_writes: None, approval_rules: false,
+    RunRequest {
+        origin: Default::default(),
+        scheduled_task: None, scheduled_notion_writes: None, approval_rules: false,
         prompt: prompt.into(),
         harness: Some(HarnessId::Mock),
         model: None,
@@ -4489,6 +4491,7 @@ async fn model_fit_records_one_handoff_for_same_successor_across_replay_and_rest
 
 fn left_behind(id: &str, text: &str) -> mast_doc::QueuedMessage {
     mast_doc::QueuedMessage {
+        origin: Default::default(),
         id: id.into(),
         text: text.into(),
         attachments: Vec::new(),
@@ -9587,7 +9590,15 @@ async fn a_spec_audit_starts_one_read_only_cross_family_auditor_per_commit() {
     let before = all_chats(&rig);
     let first = dispatcher.dispatch_spec_audit(&request("abcdef1")).await.unwrap();
     assert!(!first.replayed && first.choice.is_cross_family());
-    assert_eq!(first.operation_id, dispatch_operation_id(DispatchKind::SpecAudit, &item, "abcdef1"));
+    let shard = mast_engine::spec_audit::AuditShard {
+        index: 0,
+        total: 1,
+        req_ids: vec!["REQ-1".into()],
+        matrix: vec![],
+        test_logs: String::new(),
+    };
+    let key = shard.sha_key("abcdef1");
+    assert_eq!(first.operation_id, dispatch_operation_id(DispatchKind::SpecAudit, &item, &key));
     assert_eq!(all_chats(&rig), before + 1);
     wait_for(|| turns_with(&rig, "You are the spec auditor").len() == 1, "the auditor's first turn").await;
     let prompt = &turns_with(&rig, "You are the spec auditor")[0].prompt;
@@ -9609,6 +9620,121 @@ async fn a_spec_audit_starts_one_read_only_cross_family_auditor_per_commit() {
     // A new integrated commit is a new audit.
     assert!(!restarted.dispatch_spec_audit(&request("abcdef2")).await.unwrap().replayed);
     assert_eq!(restarted.records_for_item(&item).len(), 2);
+    rig.core.shutdown().await;
+}
+
+fn spec_audit_request(item: &str, manager: &str, auditors: &[&str]) -> mast_engine::review_dispatch::SpecAuditRequest {
+    use mast_engine::review_dispatch::{ReviewerCandidate, SpecAuditRequest};
+    SpecAuditRequest {
+        project_item_id: item.into(),
+        manager_chat_id: manager.into(),
+        integrated_sha: "abcdef1".into(),
+        spec_text: "REQ-1 orders list.".into(),
+        req_ids: vec!["REQ-1".into()],
+        diff_range: "base..abcdef1".into(),
+        updated_docs: vec![],
+        pr_review_evidence: "pr-review: CLEAR".into(),
+        implementer_harness: mast_proto::HarnessId::Mock,
+        implementer_model: Some("gpt-test".into()),
+        candidates: auditors
+            .iter()
+            .map(|model| ReviewerCandidate { harness: mast_proto::HarnessId::Mock, model: Some((*model).into()) })
+            .collect(),
+        packet: mast_engine::spec_audit::SpecAuditPacket { window_tokens: 200_000, ..Default::default() },
+    }
+}
+
+fn audit_model(record: &mast_proto::DispatchRecord) -> Option<String> {
+    record.launch.as_ref().and_then(|l| l.config.as_ref()).and_then(|c| c.model.clone())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spec_audit_left_claimed_finishes_its_recorded_launch_and_starts_one_auditor() {
+    use mast_proto::DispatchState;
+    let rig = rig().await;
+    let (manager, item, _worker) = manager_with_worker(&rig, "sc").await;
+    let launch = service(&rig);
+    let path = rig.root.join("spec-audit-claimed.json");
+    let dispatcher = mast_engine::review_dispatch::ReviewDispatcher::new(rig.core.workspace.clone(), launch.clone(), Some(path.clone()));
+    let before = all_chats(&rig);
+    // The launch claims its inputs and then fails, as a crash would: the record stays Claimed.
+    launch.inject_fault(Some(LaunchStep::Validated));
+    assert!(dispatcher.dispatch_spec_audit(&spec_audit_request(&item, &manager, &["claude-test"])).await.is_err());
+    let records = dispatcher.records_for_item(&item);
+    assert_eq!((records.len(), records[0].state.clone()), (1, DispatchState::Claimed));
+    // A retry with the same auditor (here after a restart) finishes the
+    // recorded launch: the record is not overwritten and one auditor starts.
+    let restarted = mast_engine::review_dispatch::ReviewDispatcher::new(rig.core.workspace.clone(), launch.clone(), Some(path));
+    let started = restarted.dispatch_spec_audit(&spec_audit_request(&item, &manager, &["claude-test"])).await.unwrap();
+    assert!(!started.replayed);
+    let records = restarted.records_for_item(&item);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].state, DispatchState::Started { chat_id: started.chat_id.clone() });
+    assert_eq!((records[0].attempt, audit_model(&records[0]).as_deref()), (0, Some("claude-test")));
+    assert_eq!(all_chats(&rig), before + 1);
+    // Once started, the audit is named again even with no independent auditor
+    // signed in any more: the pending poll never blocks a running audit.
+    let polled = restarted.dispatch_spec_audit(&spec_audit_request(&item, &manager, &[])).await.unwrap();
+    assert!(polled.replayed && polled.chat_id == started.chat_id);
+    assert_eq!(polled.choice.model.as_deref(), Some("claude-test"));
+    assert_eq!(all_chats(&rig), before + 1);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spec_audit_whose_launch_made_a_chat_keeps_its_auditor_after_a_sign_out() {
+    use mast_proto::DispatchState;
+    let rig = rig().await;
+    let (manager, item, _worker) = manager_with_worker(&rig, "sk").await;
+    let launch = service(&rig);
+    let dispatcher = mast_engine::review_dispatch::ReviewDispatcher::new(rig.core.workspace.clone(), launch.clone(), None);
+    let before = all_chats(&rig);
+    // The launch made the auditor's chat and then failed before the record saw it.
+    launch.inject_fault(Some(LaunchStep::ChatCreated));
+    assert!(dispatcher.dispatch_spec_audit(&spec_audit_request(&item, &manager, &["claude-test"])).await.is_err());
+    assert_eq!(dispatcher.records_for_item(&item)[0].state, DispatchState::Claimed);
+    assert_eq!(all_chats(&rig), before + 1);
+    // Its auditor signed out (no candidate at all, so the gates would refuse),
+    // but the chat exists: finish that launch, ahead of the gates.
+    let started = dispatcher.dispatch_spec_audit(&spec_audit_request(&item, &manager, &[])).await.unwrap();
+    assert_eq!(started.choice.model.as_deref(), Some("claude-test"), "the auditor that runs");
+    let records = dispatcher.records_for_item(&item);
+    assert_eq!((records[0].attempt, audit_model(&records[0]).as_deref()), (0, Some("claude-test")));
+    assert_eq!(records[0].state, DispatchState::Started { chat_id: started.chat_id.clone() });
+    assert_eq!(all_chats(&rig), before + 1);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_spec_audit_launch_with_no_chat_is_replaced_by_the_auditor_chosen_now() {
+    use mast_proto::DispatchState;
+    let rig = rig().await;
+    let (manager, item, _worker) = manager_with_worker(&rig, "sr").await;
+    let launch = service(&rig);
+    let path = rig.root.join("spec-audit-replaced.json");
+    let dispatcher = mast_engine::review_dispatch::ReviewDispatcher::new(rig.core.workspace.clone(), launch.clone(), Some(path.clone()));
+    let before = all_chats(&rig);
+    launch.inject_fault(Some(LaunchStep::Validated));
+    assert!(dispatcher.dispatch_spec_audit(&spec_audit_request(&item, &manager, &["claude-test"])).await.is_err());
+    let first_launch = dispatcher.records_for_item(&item)[0].launch.clone().expect("recorded launch");
+    // The recorded auditor signed out and no chat was made: the auditor chosen
+    // now replaces the record, under a launch operation of its own.
+    let restarted = mast_engine::review_dispatch::ReviewDispatcher::new(rig.core.workspace.clone(), launch.clone(), Some(path));
+    let started = restarted.dispatch_spec_audit(&spec_audit_request(&item, &manager, &["claude-other"])).await.unwrap();
+    assert!(!started.replayed);
+    assert_eq!(started.choice.model.as_deref(), Some("claude-other"), "the auditor that runs");
+    let records = restarted.records_for_item(&item);
+    assert_eq!(records.len(), 1);
+    assert_eq!((records[0].attempt, audit_model(&records[0]).as_deref()), (1, Some("claude-other")));
+    assert_eq!(records[0].reviewer.as_ref().and_then(|r| r.model.as_deref()), Some("claude-other"));
+    assert_ne!(records[0].launch.as_ref().unwrap().operation_id, first_launch.operation_id);
+    assert_eq!(records[0].state, DispatchState::Started { chat_id: started.chat_id.clone() });
+    assert_eq!(all_chats(&rig), before + 1);
+    // A repeat names that auditor and starts nothing.
+    let again = restarted.dispatch_spec_audit(&spec_audit_request(&item, &manager, &["claude-test"])).await.unwrap();
+    assert!(again.replayed && again.chat_id == started.chat_id);
+    assert_eq!(again.choice.model.as_deref(), Some("claude-other"));
+    assert_eq!(all_chats(&rig), before + 1);
     rig.core.shutdown().await;
 }
 
@@ -9720,6 +9846,53 @@ async fn the_spec_audit_port_waits_for_reports_then_resolves_one_verdict() {
     }
     match port.audit(request("pr-review: CHANGES REQUESTED")).await.unwrap() {
         AuditResult::Verdict(v) => assert!(!v.clear && v.gaps[0].starts_with("pr-review:")),
+        other => panic!("{other:?}"),
+    }
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_spec_audit_reads_the_auditors_own_report_to_parent() {
+    use mast_engine::review_dispatch::{ReviewerCandidate, SpecAuditRequest};
+    use mast_engine::spec_audit::{ReviewerSpecAuditPort, SpecAuditPort};
+    use mast_engine::spec_orchestrator::AuditResult;
+    use mast_proto::HarnessId;
+    use std::sync::Arc;
+    let rig = rig().await;
+    let (manager, item, _worker) = manager_with_worker(&rig, "sr").await;
+    let request = SpecAuditRequest {
+        project_item_id: item.clone(),
+        manager_chat_id: manager.clone(),
+        integrated_sha: "abcdef2".into(),
+        spec_text: "REQ-1".into(),
+        req_ids: vec!["REQ-1".into()],
+        diff_range: "base..abcdef2".into(),
+        updated_docs: vec![],
+        pr_review_evidence: "pr-review: CLEAR".into(),
+        implementer_harness: HarnessId::Mock,
+        implementer_model: Some("gpt-test".into()),
+        candidates: vec![ReviewerCandidate { harness: HarnessId::Mock, model: Some("claude-test".into()) }],
+        packet: mast_engine::spec_audit::SpecAuditPacket { window_tokens: 200_000, ..Default::default() },
+    };
+    let wakes = &rig.core.orchestrator_wakes;
+    let dispatcher = Arc::new(records_at(&rig, None));
+    let port = ReviewerSpecAuditPort { dispatcher: dispatcher.clone(), reports: Arc::new(wakes.latest_reports()), living_docs: None };
+    assert!(matches!(port.audit(request.clone()).await.unwrap(), AuditResult::Pending(_)));
+    let auditor = dispatcher.dispatch_spec_audit_shards(&request).await.unwrap()[0].chat_id.clone();
+    // A progress note is not a verdict: still pending.
+    let _ = wakes.report_to_parent(&auditor, "reading the diff").await;
+    assert!(matches!(port.audit(request.clone()).await.unwrap(), AuditResult::Pending(_)));
+    // The verdict comes from the report as sent, past the parent's 4 KiB cap.
+    let long = format!("{}\nVERDICT: CLEAR", "checked.\n".repeat(1_000));
+    let _ = wakes.report_to_parent(&auditor, &long).await;
+    match port.audit(request.clone()).await.unwrap() {
+        AuditResult::Verdict(v) => assert!(v.clear, "{v:?}"),
+        other => panic!("{other:?}"),
+    }
+    // The newest report replaces the last.
+    let _ = wakes.report_to_parent(&auditor, "GAP REQ-1: no test\nVERDICT: GAPS").await;
+    match port.audit(request).await.unwrap() {
+        AuditResult::Verdict(v) => assert_eq!(v.gaps, ["REQ-1: no test"]),
         other => panic!("{other:?}"),
     }
     rig.core.shutdown().await;
@@ -13503,3 +13676,7 @@ async fn a_space_manager_cannot_force_an_archive() {
     assert!(!rig.core.workspace.chat(&helper).unwrap().unwrap().archived);
     rig.core.shutdown().await;
 }
+
+// Reviewer and Verifier item roles (T5b).
+#[path = "work_outline_launch/review_roles.rs"]
+mod review_roles;

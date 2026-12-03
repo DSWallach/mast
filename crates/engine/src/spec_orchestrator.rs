@@ -165,6 +165,9 @@ pub enum LeadMerge {
     Merged,
     /// A subtree needs more work; run another execution round.
     MoreWork(String),
+    /// The subtrees are done but not merged yet (a Lead's integration branch is
+    /// not on `main`): the stage waits, with the reason.
+    Waiting(String),
 }
 
 /// What `S5` produced.
@@ -194,6 +197,8 @@ pub struct Closeout {
     pub archived_chats: Vec<String>,
     pub kept_chats: Vec<(String, String)>,
     pub pruned_worktrees: Vec<String>,
+    /// Worktrees closeout meant to remove but could not, with the reason.
+    pub kept_worktrees: Vec<(String, String)>,
 }
 
 /// The loop's effects. Each call may be repeated after a restart.
@@ -271,6 +276,9 @@ pub enum Step {
     Advanced(SpecStage),
     /// The loop cannot go on until something outside changes.
     Blocked(String),
+    /// The stage started work that finishes by itself (the spec auditors are
+    /// running). The stage is kept; a running driver asks again after a pause.
+    Pending(String),
     /// Closeout is complete.
     Finished,
 }
@@ -343,7 +351,7 @@ impl SpecOrchestrator {
         let outcome = self.run_stage(&mut state).await;
         state.updated_at = (self.now_ms)();
         match &outcome {
-            Ok(Step::Blocked(reason)) => state.blocked = Some(reason.clone()),
+            Ok(Step::Blocked(reason) | Step::Pending(reason)) => state.blocked = Some(reason.clone()),
             Ok(_) => state.blocked = None,
             // A failed effect is not a decision: keep the stage, say why.
             Err(error) => state.blocked = Some(error.clone()),
@@ -445,6 +453,7 @@ impl SpecOrchestrator {
         match self.world.merge_leads().await? {
             LeadMerge::Merged => Self::advance(state, SpecStage::S5ProjectIntegrate),
             LeadMerge::MoreWork(_) => Self::advance(state, SpecStage::S3ExecuteAndTrack),
+            LeadMerge::Waiting(why) => Ok(Step::Blocked(why)),
         }
     }
 
@@ -491,7 +500,8 @@ impl SpecOrchestrator {
         }
         let verdict = match self.world.audit(&spec, &state.req_ids, &integrated).await? {
             AuditResult::Verdict(verdict) => verdict,
-            AuditResult::Pending(why) => return Ok(Step::Blocked(format!("spec audit in progress: {why}"))),
+            // Not a remediation loop: the same audit is asked again.
+            AuditResult::Pending(why) => return Ok(Step::Pending(format!("spec audit in progress: {why}"))),
             AuditResult::NoIndependentAuditor(reason) => {
                 let key = format!("spec-audit-independent:{}:{}", state.project_id, integrated.sha);
                 let text = format!(
@@ -554,11 +564,13 @@ impl SpecOrchestrator {
             // restart or a rotation returns the hand-off it already raised.
             let key = format!("ready-to-merge:{}:{}:{}", state.project_id, content_hash(spec.as_bytes()), integrated.sha);
             let summary = format!(
-                "Spec audit CLEAR at {} after {} remediation loop(s); {} chat(s) archived, {} kept; {} requirement(s) traced.",
+                "Spec audit CLEAR at {} after {} remediation loop(s); {} chat(s) archived, {} kept; {} worktree(s) removed, {} left in place; {} requirement(s) traced.",
                 integrated.sha,
                 state.audit_loops,
                 closed.archived_chats.len(),
                 closed.kept_chats.len(),
+                closed.pruned_worktrees.len(),
+                closed.kept_worktrees.len(),
                 state.req_ids.len()
             );
             state.ready_handoff_id = Some(self.world.raise_ready_to_merge(&key, &summary).await?);

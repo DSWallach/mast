@@ -34,7 +34,9 @@ async fn main() {
         context_profile: None,
         approval: None,
     };
-    let request = RunRequest { scheduled_task: None, scheduled_notion_writes: None, approval_rules: false,
+    let request = RunRequest {
+        origin: Default::default(),
+        scheduled_task: None, scheduled_notion_writes: None, approval_rules: false,
         prompt: "Use spawn_subagent to launch ONE subagent of type general with description \
                  'Viz probe' and prompt: 'Run the terminal command: echo viz-probe-ok && sleep 3. \
                  Then reply with the word finished.'. Wait for it with \

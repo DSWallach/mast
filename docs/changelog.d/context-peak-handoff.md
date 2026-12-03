@@ -1,3 +1,0 @@
-- Automatic hand-off: a coordinating chat's context is judged at the most its harness session has reported, so a Claude chat that compacts mid-turn at its chosen window (about 87 percent of it) no longer compacts forever without handing off. A chat that compacts after its status request is handed off at once.
-- Context windows: a Claude worker, reviewer or role chat started without a Context Window choice now runs at 250k instead of the 1M window it inherited.
-- Sidebar: a pinned chat stays pinned when a Manager hands it off with `sourceChat`, or when a scheduled task rotates its chat. The pin moves to the successor.

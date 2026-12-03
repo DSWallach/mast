@@ -383,7 +383,9 @@ async fn wait_for<F: FnMut() -> bool>(mut predicate: F, what: &str) {
 
 fn run_command(prompt: &str, cwd: &str) -> SessionCommandPayload {
     SessionCommandPayload::Run {
-        request: RunRequest { scheduled_task: None, scheduled_notion_writes: None, approval_rules: false,
+        request: RunRequest {
+            origin: Default::default(),
+            scheduled_task: None, scheduled_notion_writes: None, approval_rules: false,
             prompt: prompt.into(),
             harness: Some(HarnessId::Mock),
             model: None,
@@ -3183,6 +3185,7 @@ async fn health_archive_keeps_a_standing_role_chat_and_a_chat_with_a_queued_mess
     // for review stays queued, which is the state under test.
     let worker = rig.core.doc_host.open(HAND_CHAT).unwrap();
     worker.doc().push_queued(&mast_doc::QueuedMessage {
+        origin: Default::default(),
         id: "ha-queued-message".into(), text: "Follow up".into(), attachments: vec![], hold_for_turn_end: false,
         issued_by: rig.core.device_id.clone(), issued_at: 1, edited_at: None,
         delivery_gate: Some(mast_doc::QueueDeliveryGate::ReviewRequired {
@@ -5954,7 +5957,13 @@ async fn final_handback_receipt_requires_recipient_transcript() {
         assert!(tokio::time::Instant::now() < deadline, "receipt was not saved: {after}");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    // A newer note, then a retry of the delivered hand-back at the same clock
+    // tick: the retry checks its receipt before keeping anything, so the
+    // newer note stays the chat's latest report.
+    let _ = wakes.report_to_parent(ARCHIVE_CHILD, "newer note").await;
+    assert_eq!(wakes.latest_reports().latest(ARCHIVE_CHILD).unwrap().unwrap().text, "newer note");
     assert_eq!(wakes.report_final_handback(&intent).await.unwrap().delivery, "delivered");
+    assert_eq!(wakes.latest_reports().latest(ARCHIVE_CHILD).unwrap().unwrap().text, "newer note");
 }
 
 async fn await_handback_receipt(core: &EngineCore, data_dir: &Path, operation_id: &str) {
@@ -6023,6 +6032,7 @@ async fn final_handback_rpc_recovers_held_report_and_archives_once() {
 
     let worker = core.doc_host.open(ARCHIVE_CHILD).unwrap();
     worker.doc().push_queued(&mast_doc::QueuedMessage {
+        origin: Default::default(),
         id: "pending-worker-message".into(),
         text: "Queued follow-up pending review".into(),
         attachments: vec![],
@@ -16040,6 +16050,7 @@ mod mast_manager {
         let respond = serde_json::to_value(SessionCommandPayload::RespondInput {
             request_id: "req-1".into(),
             answers: Vec::new(),
+            origin: Default::default(),
         })
         .unwrap();
         for (what, command) in [("interrupt", &interrupt), ("respond", &respond)] {
@@ -16157,3 +16168,7 @@ mod mast_manager {
     }
 
 }
+
+// Reviewer and Verifier item roles (T5b): no status on the checked item.
+#[path = "agent_tools/review_roles.rs"]
+mod review_roles;

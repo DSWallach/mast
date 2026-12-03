@@ -479,6 +479,7 @@ impl Fixture {
             id: id.into(),
             payload: mast_doc::SessionCommandPayload::Run {
                 request: RunRequest {
+                    origin: Default::default(),
                     scheduled_task: None,
                     scheduled_notion_writes: None,
                     approval_rules: false,
@@ -1625,6 +1626,7 @@ async fn an_overridden_claim_starts_a_capped_provider_without_a_reservation() {
         operation_id: id,
         chat_id: "override-chat",
         command_id: None,
+        origin: mast_proto::TurnOrigin::Agent,
     };
     // Without the override the capped provider holds the turn.
     let held = gate.claim(attempt("no-override"), HarnessId::ClaudeCode, None, None, None, None).await;
@@ -1733,6 +1735,7 @@ async fn a_capped_pinned_reviewer_is_held_by_the_gate_and_not_rerouted() {
         operation_id: "pinned-reviewer",
         chat_id: "pinned-reviewer-chat",
         command_id: None,
+        origin: mast_proto::TurnOrigin::Agent,
     };
     // The reviewer is pinned to Claude: the gate holds it, and no reservation
     // is taken on Codex's room instead.
@@ -1757,6 +1760,7 @@ async fn a_warm_steer_after_a_mid_run_token_refresh_admits_on_the_same_pool_only
             operation_id: id,
             chat_id: "warm-chat",
             command_id: None,
+            origin: mast_proto::TurnOrigin::Agent,
         }
     }
     let started = gate
@@ -1867,6 +1871,7 @@ async fn a_changed_pin_holds_and_names_the_login() {
                 operation_id: "pin-1",
                 chat_id: "unpinned-chat",
                 command_id: None,
+                origin: mast_proto::TurnOrigin::Agent,
             },
             HarnessId::ClaudeCode,
             None,
@@ -1893,6 +1898,7 @@ fn plain_attempt(id: &str) -> SubmissionAttempt<'_> {
         operation_id: id,
         chat_id: "untracked-chat",
         command_id: None,
+        origin: mast_proto::TurnOrigin::Agent,
     }
 }
 
@@ -2141,6 +2147,7 @@ async fn an_attempt_id_reused_for_another_chat_is_a_mismatch_not_a_replay() {
         operation_id: "reused-operation",
         chat_id,
         command_id: None,
+        origin: mast_proto::TurnOrigin::Agent,
     };
     // No reading yet: the first claim holds, and the hold belongs to chat one.
     let first = gate
@@ -2358,6 +2365,7 @@ async fn retiring_a_held_queue_row_drops_its_hold() {
                 operation_id: &row,
                 chat_id: &chat,
                 command_id: None,
+                origin: mast_proto::TurnOrigin::Agent,
             },
             HarnessId::ClaudeCode,
             None,
@@ -2424,6 +2432,7 @@ async fn emptying_a_held_queued_message_drops_its_hold() {
                 operation_id: &row,
                 chat_id: &chat,
                 command_id: None,
+                origin: mast_proto::TurnOrigin::Agent,
             },
             HarnessId::ClaudeCode,
             None,
@@ -2484,6 +2493,7 @@ async fn finishing_a_queue_edit_with_blank_text_or_discard_drops_the_hold() {
                     operation_id: &row,
                     chat_id: &chat,
                     command_id: None,
+                    origin: mast_proto::TurnOrigin::Agent,
                 },
                 HarnessId::ClaudeCode,
                 None,
@@ -2929,4 +2939,423 @@ async fn claude_reviewer_starts_during_rate_limit_and_ignores_worker_current_pro
     fixture.wait_for_start(review_prompt).await;
     assert_eq!(fixture.starts(review_prompt), [HarnessId::ClaudeCode]);
     fixture.core.shutdown().await;
+}
+
+/// A chat whose first turn finished, then the quota reading rises to `used`.
+async fn chat_at(fixture: &Fixture, operation: &str, used: f32) -> String {
+    fixture.reading(Provider::ClaudeCode, 0.30);
+    let chat = fixture
+        .create(&Fixture::args(operation, &format!("quota fixture {operation} first")))
+        .await
+        .unwrap()
+        .chat_id;
+    fixture.wait_for_first_completion(&chat).await;
+    fixture.reading(Provider::ClaudeCode, used);
+    fixture.clock.advance(Duration::from_secs(90));
+    fixture.poll();
+    chat
+}
+
+fn hold_notices(fixture: &Fixture, chat: &str) -> Vec<String> {
+    fixture
+        .core
+        .doc_host
+        .open(chat)
+        .unwrap()
+        .doc()
+        .read_entries()
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.id)
+        .filter(|id| id.starts_with("provider-quota-hold:"))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_user_typed_queue_row_goes_out_at_the_hard_cap_and_the_freeze_cap() {
+    for (used, operation) in [(1.0, "user-at-hard"), (1.5, "user-at-freeze")] {
+        let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+        let chat = chat_at(&fixture, operation, used).await;
+        let text = format!("quota fixture user row {operation}");
+        let host = &fixture.core.doc_host;
+        host.queue_message_from(
+            &chat, Some("u1"), &text, Vec::new(), true, None, mast_proto::TurnOrigin::User,
+        )
+        .await
+        .unwrap();
+        let handle = host.open(&chat).unwrap();
+        host.drain_queue(&handle).await;
+        fixture.wait_for_start(&text).await;
+        // On the chat's own route, never rerouted, never held.
+        assert_eq!(fixture.starts(&text), [HarnessId::ClaudeCode]);
+        assert!(hold_notices(&fixture, &chat).is_empty());
+        assert!(handle.doc().read_queue().unwrap().is_empty());
+        fixture.core.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn a_user_turn_relayed_from_the_composer_goes_out_at_the_cap() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    let chat = chat_at(&fixture, "user-relay", 1.0).await;
+    let prompt = "quota fixture composer run at the cap";
+    let mut entry = fixture.relayed_run("composer-run", prompt);
+    if let mast_doc::SessionCommandPayload::Run { request, .. } = &mut entry.payload {
+        request.origin = mast_proto::TurnOrigin::User;
+    }
+    assert_ne!(fixture.relay(&chat, &entry).await["outcome"], "held");
+    fixture.wait_for_start(prompt).await;
+    assert_eq!(fixture.starts(prompt), [HarnessId::ClaudeCode]);
+    assert!(hold_notices(&fixture, &chat).is_empty());
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_reply_continuing_an_idle_chat_goes_out_at_the_cap_only_when_the_user_wrote_it() {
+    for origin in [Some("user"), None] {
+        let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+        let label = origin.unwrap_or("agent");
+        let chat = chat_at(&fixture, &format!("continue-{label}"), 1.0).await;
+        let prompt = format!("quota fixture continued reply from {label}");
+        let mut params = json!({
+            "chatId": chat.as_str(),
+            "prompt": {"text": prompt.as_str()},
+            "operationId": format!("continue-{label}-reply"),
+        });
+        if let Some(origin) = origin {
+            params["origin"] = json!(origin);
+        }
+        let reply = fixture
+            .client
+            .call(methods::CONTINUE_CHAT_FOR_WORK_ITEM, params)
+            .await
+            .unwrap();
+        if origin.is_some() {
+            // Required Actions "Reply & resolve" and plan answers to an idle
+            // chat: the user's own turn, on the chat's own route.
+            fixture.wait_for_start(&prompt).await;
+            assert_eq!(fixture.starts(&prompt), [HarnessId::ClaudeCode]);
+            assert!(hold_notices(&fixture, &chat).is_empty());
+        } else {
+            fixture
+                .wait_for_verdict(reply["commandId"].as_str().unwrap(), "capped")
+                .await;
+            assert!(fixture.starts(&prompt).is_empty(), "agent continuation held");
+        }
+        fixture.core.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn a_user_turn_without_quota_authority_goes_out_with_a_note() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    // The offline fixture reports no authority for a harness past its cap.
+    let offline_root = tempfile::tempdir().unwrap();
+    let offline = OfflineQuotaFixture::new(offline_root.path());
+    offline.set_reading(HarnessId::ClaudeCode, 1.0, 0.95);
+    let gate = TurnGate { service: offline.0.clone(), ..fixture.gate() };
+    let attempt = |id, origin| SubmissionAttempt {
+        attempt_id: id,
+        operation_id: id,
+        chat_id: "no-authority-chat",
+        command_id: None,
+        origin,
+    };
+    let held = gate
+        .claim(attempt("agent-turn", mast_proto::TurnOrigin::Agent), HarnessId::ClaudeCode, None, None, None, None)
+        .await;
+    assert!(matches!(held, Err(EngineError::QuotaHeld(_))));
+    assert!(gate.take_user_warning("agent-turn").is_none());
+    let sent = gate
+        .claim(attempt("user-turn", mast_proto::TurnOrigin::User), HarnessId::ClaudeCode, None, None, None, None)
+        .await;
+    assert!(matches!(sent, Ok(None)));
+    let note = gate.take_user_warning("user-turn").expect("a non-blocking note");
+    assert!(note.contains("could not check claude-code's quota"), "{note}");
+    assert!(note.contains("sent anyway"), "{note}");
+    assert!(gate.take_user_warning("user-turn").is_none(), "written once");
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_agent_send_message_at_the_cap_is_still_held_even_if_it_claims_user() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    let chat = chat_at(&fixture, "agent-note", 1.0).await;
+    let text = "quota fixture note from another chat";
+    // A sender chat makes the row agent-led, whatever the caller says.
+    fixture
+        .core
+        .doc_host
+        .queue_message_from(
+            &chat, Some("a1"), text, Vec::new(), true, Some("mgr".into()),
+            mast_proto::TurnOrigin::User,
+        )
+        .await
+        .unwrap();
+    let handle = fixture.core.doc_host.open(&chat).unwrap();
+    for _ in 0..50 {
+        fixture.core.doc_host.drain_queue(&handle).await;
+        if !hold_notices(&fixture, &chat).is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(hold_notices(&fixture, &chat), ["provider-quota-hold:a1"]);
+    assert!(fixture.starts(text).is_empty());
+
+    // The same for a relayed command that carries a sender chat.
+    let prompt = "quota fixture relayed agent run";
+    let mut entry = fixture.relayed_run("agent-run", prompt);
+    entry.source_chat_id = Some("mgr".into());
+    if let mast_doc::SessionCommandPayload::Run { request, .. } = &mut entry.payload {
+        request.origin = mast_proto::TurnOrigin::User;
+    }
+    assert_eq!(fixture.relay(&chat, &entry).await["outcome"], "held");
+    assert!(fixture.starts(prompt).is_empty());
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_wake_message_at_the_cap_is_still_held() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    let chat = chat_at(&fixture, "wake-held", 1.0).await;
+    let text = "quota fixture worker updates wake";
+    fixture.core.doc_host.queue_event_message(&chat, text, "wake1").unwrap();
+    let handle = fixture.core.doc_host.open(&chat).unwrap();
+    for _ in 0..50 {
+        fixture.core.doc_host.drain_queue(&handle).await;
+        if !hold_notices(&fixture, &chat).is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(hold_notices(&fixture, &chat), ["provider-quota-hold:wake1"]);
+    assert!(fixture.starts(text).is_empty());
+    fixture.core.shutdown().await;
+}
+
+#[test]
+fn an_auto_continue_message_is_agent_led_even_if_its_request_says_user() {
+    let fixture_entry = |payload| mast_doc::SessionCommandEntry {
+        id: "e".into(),
+        payload,
+        issued_by: "dev".into(),
+        issued_at: 0,
+        based_on: None,
+        expires_at: None,
+        status: SessionCommandStatus::Pending,
+        resolution: None,
+        source_chat_id: None,
+    };
+    let user_request = || {
+        RunRequest {
+            origin: mast_proto::TurnOrigin::User,
+            scheduled_task: None,
+            scheduled_notion_writes: None,
+            approval_rules: false,
+            prompt: "p".into(),
+            harness: Some(HarnessId::ClaudeCode),
+            model: None,
+            reasoning: None,
+            model_options: Default::default(),
+            cwd: "/tmp".into(),
+            sandbox: SandboxLevel::WorkspaceWrite,
+            auto_approve: false,
+            attachments: Vec::new(),
+            worktree: None,
+            resume: None,
+            fork_from: None,
+            instructions: None,
+        }
+    };
+    let auto = fixture_entry(mast_doc::SessionCommandPayload::AutoMessage {
+        request: user_request(),
+        message_id: "m".into(),
+        instructions: None,
+    });
+    let forced = crate::doc_host::agent_led_entry(&auto).expect("auto messages are forced");
+    assert!(matches!(&forced.payload, mast_doc::SessionCommandPayload::AutoMessage { request, .. } if request.origin.is_agent()));
+    // A composer run with no sender stays a user turn; one with a sender does not.
+    let mut run = fixture_entry(mast_doc::SessionCommandPayload::Run { request: user_request(), message_id: "m".into() });
+    assert!(crate::doc_host::agent_led_entry(&run).is_none());
+    run.source_chat_id = Some("mgr".into());
+    assert!(crate::doc_host::agent_led_entry(&run).is_some());
+}
+
+fn user_run_request(prompt: &str) -> RunRequest {
+    RunRequest {
+        origin: mast_proto::TurnOrigin::User,
+        scheduled_task: None,
+        scheduled_notion_writes: None,
+        approval_rules: false,
+        prompt: prompt.into(),
+        harness: Some(HarnessId::ClaudeCode),
+        model: None,
+        reasoning: None,
+        model_options: Default::default(),
+        cwd: "/tmp".into(),
+        sandbox: SandboxLevel::WorkspaceWrite,
+        auto_approve: false,
+        attachments: Vec::new(),
+        worktree: None,
+        resume: None,
+        fork_from: None,
+        instructions: None,
+    }
+}
+
+fn command_entry(payload: mast_doc::SessionCommandPayload, source: Option<&str>) -> mast_doc::SessionCommandEntry {
+    mast_doc::SessionCommandEntry {
+        id: "e".into(),
+        payload,
+        issued_by: "dev".into(),
+        issued_at: 0,
+        based_on: None,
+        expires_at: None,
+        status: SessionCommandStatus::Pending,
+        resolution: None,
+        source_chat_id: source.map(str::to_owned),
+    }
+}
+
+#[test]
+fn an_answer_to_a_question_is_the_users_only_from_the_question_ui() {
+    let respond = |origin| mast_doc::SessionCommandPayload::RespondInput {
+        request_id: "q".into(),
+        answers: Vec::new(),
+        origin,
+    };
+    // An agent's respond_to_input (no origin on the wire) is agent-led.
+    let wire: mast_doc::SessionCommandPayload =
+        serde_json::from_value(json!({"kind": "respondInput", "requestId": "q", "answers": []})).unwrap();
+    assert_eq!(wire, respond(mast_proto::TurnOrigin::Agent));
+    // The question UI's answer says User and keeps it without a sender chat.
+    let user = command_entry(respond(mast_proto::TurnOrigin::User), None);
+    assert!(crate::doc_host::agent_led_entry(&user).is_none());
+    // A sender chat claiming User is forced back to agent-led.
+    let relayed = command_entry(respond(mast_proto::TurnOrigin::User), Some("mgr"));
+    let forced = crate::doc_host::agent_led_entry(&relayed).expect("a sender chat is agent-led");
+    assert_eq!(forced.payload, respond(mast_proto::TurnOrigin::Agent));
+}
+
+#[test]
+fn a_requeued_run_keeps_its_origin_unless_another_chat_sent_it() {
+    let request = user_run_request("requeue");
+    let payload = || mast_doc::SessionCommandPayload::Run { request: request.clone(), message_id: "m".into() };
+    let user = command_entry(payload(), None);
+    assert_eq!(crate::doc_host::queued_origin(&user, &request), mast_proto::TurnOrigin::User);
+    let sent = command_entry(payload(), Some("mgr"));
+    assert_eq!(crate::doc_host::queued_origin(&sent, &request), mast_proto::TurnOrigin::Agent);
+}
+
+#[tokio::test]
+async fn a_user_run_requeued_while_the_turn_was_busy_goes_out_at_the_cap() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    let chat = chat_at(&fixture, "user-busy-requeue", 1.0).await;
+    let text = "quota fixture user run requeued while busy";
+    // The row the busy-turn and revision-change paths write for a user Run.
+    let request = user_run_request(text);
+    let entry = command_entry(
+        mast_doc::SessionCommandPayload::Run { request: request.clone(), message_id: "u-busy".into() },
+        None,
+    );
+    let handle = fixture.core.doc_host.open(&chat).unwrap();
+    handle
+        .doc()
+        .push_queued(&mast_doc::QueuedMessage {
+            origin: crate::doc_host::queued_origin(&entry, &request),
+            ..mast_doc::QueuedMessage::new("u-busy", text, "dev")
+        })
+        .unwrap();
+    fixture.core.doc_host.drain_queue(&handle).await;
+    fixture.wait_for_start(text).await;
+    assert_eq!(fixture.starts(text), [HarnessId::ClaudeCode]);
+    assert!(hold_notices(&fixture, &chat).is_empty());
+    fixture.core.shutdown().await;
+}
+
+#[test]
+fn the_user_warning_names_a_cap_only_when_it_is_one() {
+    let admission = |verdict| AccountAdmission {
+        verdict,
+        checked_at: Utc::now(),
+        polled_at: None,
+        probe_outcome: None,
+        account_matched: true,
+        estimated_attempt_fraction: 0.0,
+        usage_fraction: None,
+        limiting_source: None,
+        limiting_reset_at: None,
+        pending_fraction: None,
+        policy: ProviderQuotaPolicy::PinnedFreeze,
+        cap: 1.0,
+        reservation: None,
+        reading_detail: None,
+    };
+    let capped = crate::quota_probes::user_warning("claude-code", &admission(AdmissionVerdict::Capped));
+    assert!(capped.contains("past Mast's 100% quota cap"), "{capped}");
+    for verdict in [AdmissionVerdict::NeedsSignIn, AdmissionVerdict::TokenExpired, AdmissionVerdict::ReadingStale] {
+        let text = crate::quota_probes::user_warning("claude-code", &admission(verdict));
+        assert!(!text.contains("cap"), "{text}");
+        assert!(text.contains("could not check") && text.contains("sent anyway"), "{text}");
+    }
+}
+
+fn agent_attempt<'a>(id: &'a str, chat: &'a str) -> SubmissionAttempt<'a> {
+    SubmissionAttempt {
+        attempt_id: id,
+        operation_id: id,
+        chat_id: chat,
+        command_id: None,
+        origin: mast_proto::TurnOrigin::Agent,
+    }
+}
+
+#[tokio::test]
+async fn an_active_override_lets_an_agent_turn_through_at_the_cap_and_enforces_again_without_it() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    let chat = chat_at(&fixture, "override-agent", 0.97).await;
+    let claim = |id: &'static str, overridden: bool| {
+        let gate = fixture.gate();
+        let chat = chat.clone();
+        async move {
+            gate.claim_scoped(
+                agent_attempt(id, &chat),
+                HarnessId::ClaudeCode,
+                None,
+                None,
+                None,
+                None,
+                overridden,
+            )
+            .await
+        }
+    };
+    // No override: the agent turn is held past the cap.
+    assert!(matches!(claim("agent-no-override", false).await, Err(EngineError::QuotaHeld(_))));
+    // An active override: the same agent turn proceeds, and nothing is reserved.
+    let permit = claim("agent-override", true).await.expect("override admits an agent turn");
+    drop(permit);
+    // The override expires: enforcement resumes for the next agent turn.
+    assert!(matches!(claim("agent-expired", false).await, Err(EngineError::QuotaHeld(_))));
+    fixture.core.shutdown().await;
+}
+
+#[test]
+fn an_override_is_active_only_until_its_expiry() {
+    use crate::quota_settings::{OverrideScope, QuotaOverride};
+    let now = Utc::now();
+    let scope = OverrideScope::Space { space_id: "space".into() };
+    let mut settings = QuotaSettings::default();
+    settings.overrides.push(QuotaOverride {
+        scope: scope.clone(),
+        until: Some(now + chrono::Duration::minutes(30)),
+    });
+    let resolve = |at| crate::quota_override::for_chat(&settings, "space", "chat", || unreachable!(), at);
+    assert!(resolve(now).is_some(), "active before its expiry");
+    assert!(resolve(now + chrono::Duration::minutes(31)).is_none(), "enforced again once expired");
+    assert!(
+        crate::quota_override::for_chat(&settings, "other-space", "chat", || unreachable!(), now).is_none(),
+        "another Space is not covered"
+    );
 }

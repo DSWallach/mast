@@ -1,1 +1,0 @@
-- Let a Lead and its Workers read the project's pinned plan and Living Docs: `artifact_get_plan` falls back to the nearest ancestor's pinned plan (`inheritedFromItemId`) and returns the project's ledger rows as `livingDocs` (all rows for a Lead, Manager or admin; rows owned by the caller's item or an ancestor for other roles). Registering stays Manager, Lead or admin.

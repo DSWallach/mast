@@ -216,6 +216,8 @@ impl Shell {
             mast_proto::StandingRoleKind::Lead => "Lead",
             mast_proto::StandingRoleKind::Coordinator => "Coordinator",
             mast_proto::StandingRoleKind::SpaceManager => "Space Manager",
+            mast_proto::StandingRoleKind::Reviewer => "Reviewer",
+            mast_proto::StandingRoleKind::Verifier => "Verifier",
         };
         Some((parent_id, parent.title.clone().unwrap_or_else(|| "New session".to_owned()), kind))
     }

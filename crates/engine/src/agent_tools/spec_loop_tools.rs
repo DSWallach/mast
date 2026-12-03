@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{AgentToolError, AgentToolErrorCode, AgentToolsService, CallContext, non_empty, parse_args};
-use crate::spec_loop_driver::{LoopStatus, Started};
+use crate::spec_loop_driver::{LoopError, LoopStatus, Started};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -20,6 +20,15 @@ struct Args {
 
 fn refuse(code: AgentToolErrorCode, message: impl Into<String>) -> AgentToolError {
     AgentToolError::refused(code, message.into())
+}
+
+/// A bad call is `invalid`; a store or runtime failure is `internal`, so the
+/// caller retries instead of changing its arguments.
+fn driver_error(error: LoopError) -> AgentToolError {
+    match error {
+        LoopError::Invalid(message) => refuse(AgentToolErrorCode::Invalid, message),
+        LoopError::Internal(message) => refuse(AgentToolErrorCode::Internal, message),
+    }
 }
 
 fn view(status: &LoopStatus, note: &str) -> Value {
@@ -62,11 +71,10 @@ impl AgentToolsService {
         let driver = super::lock(&self.spec_loop)
             .clone()
             .ok_or_else(|| refuse(AgentToolErrorCode::Unsupported, "the spec loop is not available on this engine"))?;
-        let invalid = |message: String| refuse(AgentToolErrorCode::Invalid, message);
         match args.op.trim() {
             "start" => {
                 let spec = non_empty(args.spec_artifact_id);
-                match driver.start(&space, &project, spec.as_deref()).map_err(invalid)? {
+                match driver.start(&space, &project, spec.as_deref()).map_err(driver_error)? {
                     Started::Started(state) => {
                         let status = LoopStatus { running: true, state: Some(state) };
                         Ok(view(&status, "started"))
@@ -79,8 +87,8 @@ impl AgentToolsService {
                     }
                 }
             }
-            "stop" => Ok(view(&driver.stop(&project).map_err(invalid)?, "stop requested")),
-            "status" => Ok(view(&driver.status(&project).map_err(invalid)?, "status")),
+            "stop" => Ok(view(&driver.stop(&project).map_err(driver_error)?, "stop requested")),
+            "status" => Ok(view(&driver.status(&project).map_err(driver_error)?, "status")),
             other => Err(refuse(AgentToolErrorCode::Invalid, format!("unknown op {other:?}; use start, stop or status"))),
         }
     }

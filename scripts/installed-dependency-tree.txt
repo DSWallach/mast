@@ -1,4 +1,4 @@
-mast v0.3.0 (<workspace>/apps/mast) []
+mast v0.3.1 (<workspace>/apps/mast) []
 ├── anyhow v1.0.104 [default,std]
 ├── clap v4.6.6 [color,default,derive,error-context,help,std,suggestions,usage]
 │   ├── clap_builder v4.6.6 [color,error-context,help,std,suggestions,usage]
@@ -950,7 +950,7 @@ mast v0.3.0 (<workspace>/apps/mast) []
 │           └── windows-sys v0.59.0 [Win32,Win32_Foundation,Win32_NetworkManagement,Win32_NetworkManagement_IpHelper,Win32_Networking,Win32_Networking_WinSock,Win32_Security,Win32_Storage,Win32_Storage_FileSystem,Win32_System,Win32_System_Diagnostics,Win32_System_Diagnostics_Debug,Win32_System_Registry,Win32_System_Threading,Win32_System_Time,default]
 │               └── windows-targets v0.52.6 [] (*)
 ├── libc v0.2.189 [default,extra_traits,std]
-├── mast-engine v0.3.0 (<workspace>/crates/engine) []
+├── mast-engine v0.3.1 (<workspace>/crates/engine) []
 │   ├── anyhow v1.0.104 [default,std]
 │   ├── async-trait v0.1.92 (proc-macro) []
 │   │   ├── proc-macro2 v1.0.107 [default,proc-macro] (*)
@@ -1257,10 +1257,10 @@ mast v0.3.0 (<workspace>/apps/mast) []
 │   │   ├── loro-kv-store v1.17.0 [] (*)
 │   │   ├── rustc-hash v2.1.3 [default,std]
 │   │   └── tracing v0.1.44 [attributes,default,log,std,tracing-attributes] (*)
-│   ├── mast-doc v0.3.0 (<workspace>/crates/doc) []
+│   ├── mast-doc v0.3.1 (<workspace>/crates/doc) []
 │   │   ├── chrono v0.4.45 [alloc,clock,default,iana-time-zone,js-sys,now,oldtime,serde,std,wasm-bindgen,wasmbind,winapi,windows-link] (*)
 │   │   ├── loro v1.17.1 [counter,default] (*)
-│   │   ├── mast-proto v0.3.0 (<workspace>/crates/proto) []
+│   │   ├── mast-proto v0.3.1 (<workspace>/crates/proto) []
 │   │   │   ├── chrono v0.4.45 [alloc,clock,default,iana-time-zone,js-sys,now,oldtime,serde,std,wasm-bindgen,wasmbind,winapi,windows-link] (*)
 │   │   │   ├── pulldown-cmark v0.12.2 [default,getopts,html,pulldown-cmark-escape]
 │   │   │   │   ├── bitflags v2.13.1 [serde,serde_core,std] (*)
@@ -1305,7 +1305,7 @@ mast v0.3.0 (<workspace>/apps/mast) []
 │   │   ├── thiserror v2.0.20 [default,std] (*)
 │   │   ├── tracing v0.1.44 [attributes,default,log,std,tracing-attributes] (*)
 │   │   └── uuid v1.24.0 [default,js,rng,serde,sha1,std,v4,v5,v7] (*)
-│   ├── mast-harness v0.3.0 (<workspace>/crates/harness) []
+│   ├── mast-harness v0.3.1 (<workspace>/crates/harness) []
 │   │   ├── anyhow v1.0.104 [default,std]
 │   │   ├── async-trait v0.1.92 (proc-macro) [] (*)
 │   │   ├── base64 v0.22.1 [alloc,default,std]
@@ -1313,7 +1313,7 @@ mast v0.3.0 (<workspace>/apps/mast) []
 │   │   │   └── serde v1.0.229 [alloc,default,derive,rc,serde_derive,std] (*)
 │   │   ├── futures v0.3.34 [alloc,async-await,default,executor,futures-executor,std] (*)
 │   │   ├── libc v0.2.189 [default,extra_traits,std]
-│   │   ├── mast-proto v0.3.0 (<workspace>/crates/proto) [] (*)
+│   │   ├── mast-proto v0.3.1 (<workspace>/crates/proto) [] (*)
 │   │   ├── reqwest v0.12.28 [__rustls,__rustls-ring,__tls,json,rustls-tls,rustls-tls-webpki-roots,rustls-tls-webpki-roots-no-provider,stream]
 │   │   │   ├── base64 v0.22.1 [alloc,default,std]
 │   │   │   ├── bytes v1.12.1 [default,std]
@@ -1481,7 +1481,7 @@ mast v0.3.0 (<workspace>/apps/mast) []
 │   │       ├── indexmap v2.14.0 [default,serde,std] (*)
 │   │       ├── memchr v2.8.3 [alloc,default,std]
 │   │       └── typed-path v0.12.3 [default,std]
-│   ├── mast-preview v0.3.0 (<workspace>/crates/preview) []
+│   ├── mast-preview v0.3.1 (<workspace>/crates/preview) []
 │   │   ├── anyhow v1.0.104 [default,std]
 │   │   ├── async-trait v0.1.92 (proc-macro) [] (*)
 │   │   ├── bytes v1.12.1 [default,std]
@@ -1491,8 +1491,8 @@ mast v0.3.0 (<workspace>/apps/mast) []
 │   │   ├── hyper v1.11.0 [client,default,http1,server] (*)
 │   │   ├── hyper-util v0.1.20 [client,client-legacy,client-proxy,default,http1,tokio] (*)
 │   │   ├── libc v0.2.189 [default,extra_traits,std]
-│   │   ├── mast-harness v0.3.0 (<workspace>/crates/harness) [] (*)
-│   │   ├── mast-proto v0.3.0 (<workspace>/crates/proto) [] (*)
+│   │   ├── mast-harness v0.3.1 (<workspace>/crates/harness) [] (*)
+│   │   ├── mast-proto v0.3.1 (<workspace>/crates/proto) [] (*)
 │   │   ├── reqwest v0.12.28 [__rustls,__rustls-ring,__tls,json,rustls-tls,rustls-tls-webpki-roots,rustls-tls-webpki-roots-no-provider,stream] (*)
 │   │   ├── serde v1.0.229 [alloc,default,derive,rc,serde_derive,std] (*)
 │   │   ├── serde_json v1.0.151 [alloc,default,float_roundtrip,indexmap,preserve_order,raw_value,std] (*)
@@ -1905,13 +1905,13 @@ mast v0.3.0 (<workspace>/apps/mast) []
 │   │       │   ├── unicase v2.9.0 []
 │   │       │   └── url v2.5.8 [default,std] (*)
 │   │       └── tokio v1.53.1 [bytes,default,fs,full,io-std,io-util,libc,macros,mio,net,parking_lot,process,rt,rt-multi-thread,signal,signal-hook-registry,socket2,sync,time,tokio-macros,windows-sys] (*)
-│   ├── mast-proto v0.3.0 (<workspace>/crates/proto) [] (*)
-│   ├── mast-rpc v0.3.0 (<workspace>/crates/rpc) []
+│   ├── mast-proto v0.3.1 (<workspace>/crates/proto) [] (*)
+│   ├── mast-rpc v0.3.1 (<workspace>/crates/rpc) []
 │   │   ├── anyhow v1.0.104 [default,std]
 │   │   ├── async-trait v0.1.92 (proc-macro) [] (*)
 │   │   ├── futures v0.3.34 [alloc,async-await,default,executor,futures-executor,std] (*)
-│   │   ├── mast-proto v0.3.0 (<workspace>/crates/proto) [] (*)
-│   │   ├── mast-sync v0.3.0 (<workspace>/crates/sync) []
+│   │   ├── mast-proto v0.3.1 (<workspace>/crates/proto) [] (*)
+│   │   ├── mast-sync v0.3.1 (<workspace>/crates/sync) []
 │   │   │   ├── block2 v0.6.2 [alloc,default,std]
 │   │   │   │   └── objc2 v0.6.4 [alloc,default,disable-encoding-assertions,exception,std]
 │   │   │   │       ├── objc2-encode v4.1.0 [alloc,std]
@@ -1921,7 +1921,7 @@ mast v0.3.0 (<workspace>/apps/mast) []
 │   │   │   ├── futures v0.3.34 [alloc,async-await,default,executor,futures-executor,std] (*)
 │   │   │   ├── loro v1.17.1 [counter,default] (*)
 │   │   │   ├── loro-protocol v0.3.0 [default]
-│   │   │   ├── mast-doc v0.3.0 (<workspace>/crates/doc) [] (*)
+│   │   │   ├── mast-doc v0.3.1 (<workspace>/crates/doc) [] (*)
 │   │   │   ├── rusqlite v0.32.1 [bundled,modern_sqlite]
 │   │   │   │   ├── bitflags v2.13.1 [serde,serde_core,std] (*)
 │   │   │   │   ├── fallible-iterator v0.3.0 [alloc,default]
@@ -1949,8 +1949,8 @@ mast v0.3.0 (<workspace>/apps/mast) []
 │   │   ├── tokio-tungstenite v0.24.0 [__rustls-tls,connect,default,handshake,rustls,rustls-pki-types,rustls-tls-webpki-roots,stream,tokio-rustls,webpki-roots] (*)
 │   │   ├── tracing v0.1.44 [attributes,default,log,std,tracing-attributes] (*)
 │   │   └── uuid v1.24.0 [default,js,rng,serde,sha1,std,v4,v5,v7] (*)
-│   ├── mast-sync v0.3.0 (<workspace>/crates/sync) [] (*)
-│   ├── mast-syntax v0.3.0 (<workspace>/crates/syntax) []
+│   ├── mast-sync v0.3.1 (<workspace>/crates/sync) [] (*)
+│   ├── mast-syntax v0.3.1 (<workspace>/crates/syntax) []
 │   │   ├── im v15.1.0 [serde] (*)
 │   │   ├── serde v1.0.229 [alloc,default,derive,rc,serde_derive,std] (*)
 │   │   ├── thiserror v2.0.20 [default,std] (*)
@@ -2067,11 +2067,11 @@ mast v0.3.0 (<workspace>/apps/mast) []
 │   │       └── tree-sitter-language v0.1.7 []
 │   │       [build-dependencies]
 │   │       └── cc v1.2.67 [] (*)
-│   ├── mast-update v0.3.0 (<workspace>/crates/update) []
+│   ├── mast-update v0.3.1 (<workspace>/crates/update) []
 │   │   ├── anyhow v1.0.104 [default,std]
 │   │   ├── futures v0.3.34 [alloc,async-await,default,executor,futures-executor,std] (*)
-│   │   ├── mast-harness v0.3.0 (<workspace>/crates/harness) [] (*)
-│   │   ├── mast-proto v0.3.0 (<workspace>/crates/proto) [] (*)
+│   │   ├── mast-harness v0.3.1 (<workspace>/crates/harness) [] (*)
+│   │   ├── mast-proto v0.3.1 (<workspace>/crates/proto) [] (*)
 │   │   ├── reqwest v0.12.28 [__rustls,__rustls-ring,__tls,json,rustls-tls,rustls-tls-webpki-roots,rustls-tls-webpki-roots-no-provider,stream] (*)
 │   │   ├── serde v1.0.229 [alloc,default,derive,rc,serde_derive,std] (*)
 │   │   ├── serde_json v1.0.151 [alloc,default,float_roundtrip,indexmap,preserve_order,raw_value,std] (*)
@@ -2164,25 +2164,25 @@ mast v0.3.0 (<workspace>/apps/mast) []
 │   ├── tokio-util v0.7.19 [default,futures-util,io,io-util,rt] (*)
 │   ├── tracing v0.1.44 [attributes,default,log,std,tracing-attributes] (*)
 │   └── uuid v1.24.0 [default,js,rng,serde,sha1,std,v4,v5,v7] (*)
-├── mast-harness v0.3.0 (<workspace>/crates/harness) [] (*)
-├── mast-mcp v0.3.0 (<workspace>/crates/mcp) []
+├── mast-harness v0.3.1 (<workspace>/crates/harness) [] (*)
+├── mast-mcp v0.3.1 (<workspace>/crates/mcp) []
 │   ├── anyhow v1.0.104 [default,std]
 │   ├── async-trait v0.1.92 (proc-macro) [] (*)
 │   ├── base64 v0.22.1 [alloc,default,std]
 │   ├── chrono v0.4.45 [alloc,clock,default,iana-time-zone,js-sys,now,oldtime,serde,std,wasm-bindgen,wasmbind,winapi,windows-link] (*)
 │   ├── futures v0.3.34 [alloc,async-await,default,executor,futures-executor,std] (*)
-│   ├── mast-doc v0.3.0 (<workspace>/crates/doc) [] (*)
-│   ├── mast-harness v0.3.0 (<workspace>/crates/harness) [] (*)
-│   ├── mast-proto v0.3.0 (<workspace>/crates/proto) [] (*)
-│   ├── mast-rpc v0.3.0 (<workspace>/crates/rpc) [] (*)
+│   ├── mast-doc v0.3.1 (<workspace>/crates/doc) [] (*)
+│   ├── mast-harness v0.3.1 (<workspace>/crates/harness) [] (*)
+│   ├── mast-proto v0.3.1 (<workspace>/crates/proto) [] (*)
+│   ├── mast-rpc v0.3.1 (<workspace>/crates/rpc) [] (*)
 │   ├── serde v1.0.229 [alloc,default,derive,rc,serde_derive,std] (*)
 │   ├── serde_json v1.0.151 [alloc,default,float_roundtrip,indexmap,preserve_order,raw_value,std] (*)
 │   ├── tokio v1.53.1 [bytes,default,fs,full,io-std,io-util,libc,macros,mio,net,parking_lot,process,rt,rt-multi-thread,signal,signal-hook-registry,socket2,sync,time,tokio-macros,windows-sys] (*)
 │   ├── tracing v0.1.44 [attributes,default,log,std,tracing-attributes] (*)
 │   └── uuid v1.24.0 [default,js,rng,serde,sha1,std,v4,v5,v7] (*)
-├── mast-proto v0.3.0 (<workspace>/crates/proto) [] (*)
-├── mast-rpc v0.3.0 (<workspace>/crates/rpc) [] (*)
-├── mast-ui v0.3.0 (<workspace>/crates/ui) []
+├── mast-proto v0.3.1 (<workspace>/crates/proto) [] (*)
+├── mast-rpc v0.3.1 (<workspace>/crates/rpc) [] (*)
+├── mast-ui v0.3.1 (<workspace>/crates/ui) []
 │   ├── alacritty_terminal v0.26.0 [default,serde]
 │   │   ├── base64 v0.22.1 [alloc,default,std]
 │   │   ├── bitflags v2.13.1 [serde,serde_core,std] (*)
@@ -3219,13 +3219,13 @@ mast v0.3.0 (<workspace>/apps/mast) []
 │   ├── image v0.25.10 [bmp,dds,exr,ff,gif,hdr,ico,jpeg,png,pnm,qoi,rayon,tga,tiff,webp] (*)
 │   ├── libc v0.2.189 [default,extra_traits,std]
 │   ├── lsp-types v0.97.0 [default,proposed] (*)
-│   ├── mast-doc v0.3.0 (<workspace>/crates/doc) [] (*)
-│   ├── mast-engine v0.3.0 (<workspace>/crates/engine) [] (*)
-│   ├── mast-harness v0.3.0 (<workspace>/crates/harness) [] (*)
-│   ├── mast-proto v0.3.0 (<workspace>/crates/proto) [] (*)
-│   ├── mast-rpc v0.3.0 (<workspace>/crates/rpc) [] (*)
-│   ├── mast-syntax v0.3.0 (<workspace>/crates/syntax) [] (*)
-│   ├── mast-theme v0.3.0 (<workspace>/crates/theme) []
+│   ├── mast-doc v0.3.1 (<workspace>/crates/doc) [] (*)
+│   ├── mast-engine v0.3.1 (<workspace>/crates/engine) [] (*)
+│   ├── mast-harness v0.3.1 (<workspace>/crates/harness) [] (*)
+│   ├── mast-proto v0.3.1 (<workspace>/crates/proto) [] (*)
+│   ├── mast-rpc v0.3.1 (<workspace>/crates/rpc) [] (*)
+│   ├── mast-syntax v0.3.1 (<workspace>/crates/syntax) [] (*)
+│   ├── mast-theme v0.3.1 (<workspace>/crates/theme) []
 │   │   ├── anyhow v1.0.104 [default,std]
 │   │   ├── clap v4.6.6 [color,default,derive,error-context,help,std,suggestions,usage] (*)
 │   │   ├── json5 v0.4.1 []
@@ -3242,7 +3242,7 @@ mast v0.3.0 (<workspace>/apps/mast) []
 │   │   ├── serde_json v1.0.151 [alloc,default,float_roundtrip,indexmap,preserve_order,raw_value,std] (*)
 │   │   ├── sha2 v0.10.9 [default,std] (*)
 │   │   └── thiserror v2.0.20 [default,std] (*)
-│   ├── mast-update v0.3.0 (<workspace>/crates/update) [] (*)
+│   ├── mast-update v0.3.1 (<workspace>/crates/update) [] (*)
 │   ├── mermaid-rs-renderer v0.3.1 []
 │   │   ├── anyhow v1.0.104 [default,std]
 │   │   ├── fontdb v0.23.0 [default,fontconfig,fontconfig-parser,fs,memmap,memmap2,std] (*)
@@ -3664,7 +3664,7 @@ mast v0.3.0 (<workspace>/apps/mast) []
 │   │   └── x11rb-protocol v0.14.0 [std]
 │   ├── zbus v5.19.0 [async-executor,async-fs,async-io,async-lock,async-process,async-task,blocking,blocking-api,default,p2p] (*)
 │   └── zvariant v5.14.0 [default,enumflags2,gvariant,serde_bytes] (*)
-├── mast-update v0.3.0 (<workspace>/crates/update) [] (*)
+├── mast-update v0.3.1 (<workspace>/crates/update) [] (*)
 ├── mimalloc v0.1.52 [default,v2]
 │   └── libmimalloc-sys v0.1.49 [v2]
 │       [build-dependencies]

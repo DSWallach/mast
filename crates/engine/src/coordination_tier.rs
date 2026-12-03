@@ -42,6 +42,17 @@ pub enum LeadRefusal {
     LeadNeedsManager,
     /// A Coordinator never has role children.
     CoordinatorHasNoSubRoles,
+    /// A Reviewer or Verifier is a leaf: nothing can be set under it.
+    CheckRoleHasNoSubRoles,
+    /// The item already has a live holder of this check role (Reviewer or Verifier).
+    CheckRoleTaken { kind: StandingRoleKind },
+    /// A chat with live Workers under it cannot become a Reviewer or
+    /// Verifier: a check role is a leaf, and its Workers would keep running
+    /// outside the role's limits.
+    CheckRoleHasWorkers { kind: StandingRoleKind },
+    /// A Reviewer or Verifier reports to the item's nearest live Manager,
+    /// Lead or Coordinator, and `parent` is not that chat (or there is none).
+    CheckRoleParent,
     /// A sub-role's item must sit strictly inside its parent role's scope.
     ParentScopeMismatch,
     /// The parent role already has [`MAX_SUB_ROLES_PER_ROLE`] sub-roles.
@@ -67,7 +78,20 @@ impl std::fmt::Display for LeadRefusal {
             Self::LeadNeedsManager => {
                 write!(f, "A Lead or Coordinator must be started by the project's Manager or a Lead")
             }
-            Self::CoordinatorHasNoSubRoles => write!(f, "A Coordinator cannot start sub-roles"),
+            Self::CoordinatorHasNoSubRoles => {
+                write!(f, "{LEAF_REFUSAL}. A Coordinator cannot start sub-roles")
+            }
+            Self::CheckRoleHasNoSubRoles => write!(f, "{LEAF_REFUSAL}"),
+            Self::CheckRoleTaken { kind } => write!(f, "This item already has a {}", check_role_name(*kind)),
+            Self::CheckRoleHasWorkers { kind } => write!(
+                f,
+                "This chat has live Workers, so it cannot be the {}. Finish or archive them first",
+                check_role_name(*kind)
+            ),
+            Self::CheckRoleParent => write!(
+                f,
+                "A Reviewer or Verifier reports to the item's nearest live Manager, Lead or Coordinator"
+            ),
             Self::ParentScopeMismatch => {
                 write!(f, "A sub-role's item must be inside its parent role's item, not the same item or outside it")
             }
@@ -96,6 +120,17 @@ impl std::fmt::Display for LeadRefusal {
     }
 }
 
+/// The leaf rule, in the words the Set Role popover shows.
+pub const LEAF_REFUSAL: &str = "Nothing can be set under a Reviewer, Verifier or Coordinator";
+
+/// The display name of a check role (Reviewer or Verifier).
+pub fn check_role_name(kind: StandingRoleKind) -> &'static str {
+    match kind {
+        StandingRoleKind::Verifier => "Verifier",
+        _ => "Reviewer",
+    }
+}
+
 /// Ancestors of `chat` (nearest first), stopping at a missing node or a cycle.
 fn ancestors(chat: &str, node: &dyn Fn(&str) -> Option<ChatNode>) -> Vec<(String, ChatNode)> {
     let mut out: Vec<(String, ChatNode)> = Vec::new();
@@ -111,9 +146,24 @@ fn ancestors(chat: &str, node: &dyn Fn(&str) -> Option<ChatNode>) -> Vec<(String
     out
 }
 
+/// The depth a new role would sit at under the Lead `parent`: the Lead's
+/// ancestors up to and including the nearest Manager (depth 0 whatever its
+/// own parent), plus one for the new role and one for a paired Manager.
+fn role_depth_under(parent: &str, found: &ChatNode, node: &dyn Fn(&str) -> Option<ChatNode>) -> usize {
+    let mut chain = ancestors(parent, node);
+    // A Manager is depth 0 whatever its own parent: a Manager under a role
+    // chat runs its own tier.
+    if let Some(manager) = chain.iter().position(|(_, n)| n.role == Some(StandingRoleKind::Manager)) {
+        chain.truncate(manager + 1);
+    }
+    let remote = found.remote_parent || chain.iter().any(|(_, n)| n.remote_parent);
+    chain.len() + 1 + usize::from(remote)
+}
+
 /// A role's parent must hold the Manager role or be a Lead
 /// shallow enough to take a sub-role. The caller checks scope containment
-/// (needs the outline) and the sub-role count.
+/// (needs the outline) and the sub-role count. The Set Role popover runs
+/// this same check over its own chat list, so both give one verdict.
 pub fn check_role_parent(
     parent: Option<&str>,
     node: &dyn Fn(&str) -> Option<ChatNode>,
@@ -122,17 +172,39 @@ pub fn check_role_parent(
     match node(parent) {
         Some(ChatNode { role: Some(StandingRoleKind::Manager), .. }) => Ok(()),
         Some(found @ ChatNode { role: Some(StandingRoleKind::Lead), .. }) => {
-            let chain = ancestors(parent, node);
-            let remote = found.remote_parent || chain.iter().any(|(_, n)| n.remote_parent);
             // The new role sits one level below its parent; Workers need one more.
-            let depth = chain.len() + 1 + usize::from(remote);
+            let depth = role_depth_under(parent, &found, node);
             if depth >= usize::from(MAX_LEAD_HIERARCHY_DEPTH) {
                 return Err(LeadRefusal::TooDeep { depth: depth + 1 });
             }
             Ok(())
         }
         Some(ChatNode { role: Some(StandingRoleKind::Coordinator), .. }) => Err(LeadRefusal::CoordinatorHasNoSubRoles),
+        Some(ChatNode { role: Some(StandingRoleKind::Reviewer | StandingRoleKind::Verifier), .. }) => {
+            Err(LeadRefusal::CheckRoleHasNoSubRoles)
+        }
         _ => Err(LeadRefusal::LeadNeedsManager),
+    }
+}
+
+/// A Reviewer or Verifier's parent: `expected` is the chat holding the
+/// item's nearest live Manager, Lead or Coordinator (see
+/// [`deepest_live_role`], the item itself included), and `parent` must be
+/// that chat. A check role never counts toward the sub-role, project or
+/// Worker caps, so there is no depth or count check here.
+pub fn check_check_role_parent(
+    parent: Option<&str>,
+    expected: Option<&str>,
+    node: &dyn Fn(&str) -> Option<ChatNode>,
+) -> Result<(), LeadRefusal> {
+    if let Some(found) = parent.and_then(node)
+        && found.role.is_some_and(StandingRoleKind::is_check_role)
+    {
+        return Err(LeadRefusal::CheckRoleHasNoSubRoles);
+    }
+    match (parent, expected) {
+        (Some(parent), Some(expected)) if parent == expected => Ok(()),
+        _ => Err(LeadRefusal::CheckRoleParent),
     }
 }
 
@@ -159,7 +231,8 @@ pub fn check_lead_count(live_leads: usize) -> Result<(), LeadRefusal> {
     (live_leads < MAX_LEADS_PER_PROJECT).then_some(()).ok_or(LeadRefusal::TooManyLeads)
 }
 
-/// Admit a Worker launched under `parent`. Returns the Lead chat the Worker
+/// Admit a Worker launched under `parent`. A Reviewer or Verifier parent is
+/// refused outright. Returns the Lead chat the Worker
 /// belongs to, or `None` when no Lead is in its ancestry (a plain Manager's
 /// Worker, which this tier does not touch). Depth counts from the nearest
 /// Manager, which is depth 0 whatever its own parent: a Manager started or
@@ -173,6 +246,12 @@ pub fn check_worker_parent(
     live_workers_of_parent: usize,
 ) -> Result<Option<String>, LeadRefusal> {
     let Some(parent_node) = node(parent) else { return Ok(None) };
+    // A Reviewer or Verifier is a leaf whatever role it reports to: it
+    // starts no Worker, so nothing it starts can change the status of the
+    // item it checks.
+    if parent_node.role.is_some_and(StandingRoleKind::is_check_role) {
+        return Err(LeadRefusal::CheckRoleHasNoSubRoles);
+    }
     if parent_node.role == Some(StandingRoleKind::Manager) {
         return Ok(None);
     }
@@ -272,9 +351,22 @@ pub fn admit_child(workspace: &WorkspaceHost, parent: &str, new_chat: &str) -> R
         .unwrap_or_default()
         .iter()
         .filter(|chat| chat.parent_chat_id.as_deref() == Some(parent) && !chat.archived && chat.id != new_chat)
-        // A sub-role counts as one of its parent's Workers.
+        // A sub-role counts as one of its parent's Workers; a Reviewer or
+        // Verifier does not.
+        .filter(|chat| !is_check_role_chat(workspace, chat))
         .count();
     check_worker_parent(parent, &|id| chat_node(workspace, id), live_workers)
+}
+
+/// Whether `chat` holds a Reviewer or Verifier role, or is the provisional
+/// first start of one: such a chat takes none of its parent's Worker slots.
+pub fn is_check_role_chat(workspace: &WorkspaceHost, chat: &mast_proto::Chat) -> bool {
+    workspace.standing_role_of_chat(&chat.id).is_some_and(|role| role.role.is_check_role())
+        || chat.standing_role_provisional().is_some_and(|tag| {
+            [StandingRoleKind::Reviewer, StandingRoleKind::Verifier]
+                .iter()
+                .any(|kind| tag.starts_with(&mast_proto::standing_role_provisional_tag(*kind, "")))
+        })
 }
 
 /// A Lead's prompt is its context packet: refuse one over the cap.
@@ -390,6 +482,10 @@ pub fn digest_with_notice(notice: &str, digest: &str) -> String {
     }
     format!("{notice}\n{}…", &digest[..end])
 }
+
+#[cfg(test)]
+#[path = "coordination_tier_tests.rs"]
+mod check_role_tests;
 
 #[cfg(test)]
 mod tests {

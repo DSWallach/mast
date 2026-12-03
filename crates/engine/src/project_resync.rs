@@ -305,6 +305,7 @@ fn harness_model_step_with(
             let harness = registry.resolve(HarnessId::ClaudeCode).map_err(|e| e.to_string())?;
             let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
             let request = RunRequest {
+                origin: Default::default(),
                 scheduled_task: None,
                 scheduled_notion_writes: None,
                 approval_rules: false,

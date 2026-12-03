@@ -1,1 +1,0 @@
-- Claude workers, reviewers and role chats started for a work item now default to a 200K context window instead of 250K, so they need no 1M model, avoid long-context pricing and their subagents stay at 200K. Choose 250K or more with `contextWindow` or the Context Window picker; 200K is now listed there.

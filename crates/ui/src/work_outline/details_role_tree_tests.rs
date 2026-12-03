@@ -149,6 +149,34 @@ fn reviewer_and_verifier_come_from_the_launch_role() {
 }
 
 #[test]
+fn a_standing_reviewer_or_verifier_is_a_leaf_under_its_nearest_role() {
+    let (mut snapshot, mut chats) = three_levels();
+    // A Reviewer on the Lead's own item sits one level under the Lead.
+    snapshot.standing_roles.push(role(StandingRoleKind::Reviewer, API, "c-rev-standing"));
+    chats.push(chat("c-rev-standing", Some("c-lead"), "Review the API", ChatIndicator::Idle));
+    // A Verifier on an item with no Manager, Lead or Coordinator sits level
+    // with where that role would be: under the Lead above.
+    snapshot.standing_roles.retain(|role| role.role != StandingRoleKind::Coordinator);
+    snapshot.standing_roles.push(role(StandingRoleKind::Verifier, API_AUTH, "c-ver-standing"));
+    chats.push(chat("c-ver-standing", Some("c-lead"), "Verify auth", ChatIndicator::Idle));
+    let nodes = role_tree_nodes(&snapshot, API, &[], &chats, &HashMap::new(), None);
+    let found = |id: &str| {
+        nodes.iter().filter(|node| node.chat_id.as_deref() == Some(id)).map(|node| (node.depth, node.role)).collect::<Vec<_>>()
+    };
+    assert_eq!(found("c-lead"), [(1, TreeRole::Lead)]);
+    assert_eq!(found("c-rev-standing"), [(2, TreeRole::Reviewer)], "under the item's Lead, shown once");
+    assert_eq!(found("c-ver-standing"), [(2, TreeRole::Verifier)], "under the Lead above, never a level of its own");
+
+    chats.iter_mut().find(|chat| chat.id == "c-rev-standing").unwrap().archived = true;
+    let nodes = role_tree_nodes(&snapshot, API, &[], &chats, &HashMap::new(), None);
+    assert!(
+        !nodes.iter().any(|node| node.chat_id.as_deref() == Some("c-rev-standing")),
+        "an archived holder has left its item, though the registry still names it"
+    );
+    assert!(nodes.iter().any(|node| node.role == TreeRole::Verifier), "the live Verifier stays");
+}
+
+#[test]
 fn a_failing_or_reviewing_node_needs_attention() {
     let (snapshot, mut chats) = three_levels();
     let nodes = role_tree_nodes(&snapshot, API, &[], &chats, &review_roles(), None);

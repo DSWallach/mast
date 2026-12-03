@@ -349,9 +349,10 @@ impl EngineRpc {
         Box::pin(async move {
             let item_role = match p.role {
                 None | Some(mast_proto::StandingRoleKind::Manager) => false,
-                Some(kind) if crate::coordination_tier::is_item_role(kind) => true,
-                Some(_) => return Err(RpcError::Failed("Only a Manager, Lead or Coordinator slot can take an existing chat".into())),
+                Some(kind) if crate::coordination_tier::is_item_role(kind) || kind.is_check_role() => true,
+                Some(_) => return Err(RpcError::Failed("Only a Manager, Lead, Coordinator, Reviewer or Verifier slot can take an existing chat".into())),
             };
+            let check_role = p.role.is_some_and(mast_proto::StandingRoleKind::is_check_role);
             let chat = self.workspace.chat(&p.chat_id).map_err(|e| RpcError::Failed(e.to_string()))?;
             // Only the chat's own host adopts it; any other device forwards.
             if let Some(chat) = chat.filter(|chat| chat.device_id != self.workspace.device_id()) {
@@ -363,7 +364,10 @@ impl EngineRpc {
                 // An older host ignores `role`: send an item role only where it is read.
                 let item_supported = !item_role
                     || self.workspace.read_devices().ok().and_then(|devices| devices.into_iter().find(|device| device.id == chat.device_id))
-                        .is_some_and(|device| device.supports(mast_proto::capabilities::ITEM_ROLE_ADOPT_V1));
+                        .is_some_and(|device| {
+                            device.supports(mast_proto::capabilities::ITEM_ROLE_ADOPT_V1)
+                                && (!check_role || device.supports(mast_proto::capabilities::REVIEW_ROLES_V1))
+                        });
                 if !supported || !item_supported {
                     let role = if item_role { "in this role" } else { "as the Manager" };
                     return Err(RpcError::Failed(format!("Update Mast on {} and reconnect to use this chat {role}.", self.device_label(&chat.device_id))));
@@ -2011,6 +2015,16 @@ impl EngineRpc {
             if p.standing_role == Some(mast_proto::StandingRoleKind::Coordinator) {
                 self.launch.precheck_lead(&p).await.map_err(fail)?;
             }
+            // An older owner would reject the Reviewer or Verifier kind, or run
+            // it as a plain chat that may set its item's status.
+            if p.standing_role.is_some_and(mast_proto::StandingRoleKind::is_check_role)
+                && !device.supports(mast_proto::capabilities::REVIEW_ROLES_V1)
+            {
+                return Err(blocked(ExecutionValidationError::HostUnsupported {
+                    device_id: owner,
+                    capability: mast_proto::capabilities::REVIEW_ROLES_V1.into(),
+                }));
+            }
             // An older owner would run a Manager unrestricted and without its role.
             if p.standing_role == Some(mast_proto::StandingRoleKind::Manager)
                 && !device.supports(mast_proto::capabilities::MANAGER_ROLE_V1)
@@ -3344,7 +3358,7 @@ impl RpcService for EngineRpc {
                             "a held note needs a message id, a sending chat and no attachments".into())),
                     }
                 } else {
-                    self.doc_host.queue_user_message(&p.chat_id, p.message_id.as_deref(), &p.text, p.attachments, p.hold_for_turn_end, p.source_chat_id).await
+                    Box::pin(self.doc_host.queue_message_from(&p.chat_id, p.message_id.as_deref(), &p.text, p.attachments, p.hold_for_turn_end, p.source_chat_id, p.origin)).await
                 };
                 let id = queued
                     .map_err(|e| {
