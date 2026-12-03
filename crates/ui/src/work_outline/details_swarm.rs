@@ -439,6 +439,9 @@ pub(crate) enum ReqState {
     DocsOwed,
     Blocked,
     Gap,
+    /// The Living Docs read is loading or failed, so the row's docs have no
+    /// status yet. Never shown as Traced: unread drift would be hidden.
+    DocsNotRead,
 }
 
 impl ReqState {
@@ -448,12 +451,14 @@ impl ReqState {
             Self::DocsOwed => "Docs owed",
             Self::Blocked => "Blocked",
             Self::Gap => "Gap",
+            Self::DocsNotRead => "Not read",
         }
     }
 }
 
 /// One doc proof of a REQ. `status` is `None` when the doc is not a
-/// registered Living Doc (or the docs read has not answered).
+/// registered Living Doc, or when the docs read has not answered (see
+/// `ReqRow::docs_read`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DocProof {
     pub doc: String,
@@ -468,23 +473,14 @@ pub(crate) struct ReqRow {
     pub tickets: Vec<TicketProof>,
     pub commands: Vec<String>,
     pub docs: Vec<DocProof>,
+    /// The Living Docs read answered, so a doc without a status is not a
+    /// Living Doc rather than not read.
+    pub docs_read: bool,
     pub state: ReqState,
     /// Why the row is not Traced, one reason per entry.
     pub reasons: Vec<String>,
     /// Plan questions blocking its tickets, in order, without repeats.
     pub questions: Vec<String>,
-}
-
-impl ReqRow {
-    pub(crate) fn blocked(&self) -> bool {
-        !self.questions.is_empty()
-    }
-
-    pub(crate) fn docs_owed(&self) -> bool {
-        self.docs
-            .iter()
-            .any(|doc| doc.status.is_some_and(|s| s != DocDriftStatus::Fresh))
-    }
 }
 
 /// Whether a Living Doc is the doc a REQ names: the same id, or the same path
@@ -499,7 +495,10 @@ fn names_doc(row: &LivingDocRow, doc: &str) -> bool {
 
 /// Resolve each REQ's docs against the Living Docs and work out its state.
 /// A Living Doc that links a REQ (`linkedReqIds`) joins its docs too.
+/// `docs` is `None` while the Living Docs read is loading or has failed: a row
+/// that would otherwise be Traced or Docs owed is then `DocsNotRead`.
 pub(crate) fn req_rows(rows: &[MatrixRow], docs: Option<&[LivingDocRow]>) -> Vec<ReqRow> {
+    let docs_read = docs.is_some();
     let docs = docs.unwrap_or_default();
     rows.iter()
         .map(|row| {
@@ -577,10 +576,15 @@ pub(crate) fn req_rows(rows: &[MatrixRow], docs: Option<&[LivingDocRow]>) -> Vec
             if !owed.is_empty() {
                 reasons.push(format!("update owed: {}", owed.join(", ")));
             }
+            if !docs_read && !proofs.is_empty() {
+                reasons.push("doc status not read".to_owned());
+            }
             let state = if gap {
                 ReqState::Gap
             } else if !questions.is_empty() {
                 ReqState::Blocked
+            } else if !docs_read {
+                ReqState::DocsNotRead
             } else if !owed.is_empty() {
                 ReqState::DocsOwed
             } else {
@@ -592,6 +596,7 @@ pub(crate) fn req_rows(rows: &[MatrixRow], docs: Option<&[LivingDocRow]>) -> Vec
                 tickets: row.tickets.clone(),
                 commands: row.commands.clone(),
                 docs: proofs,
+                docs_read,
                 state,
                 reasons,
                 questions,
@@ -636,14 +641,25 @@ impl MatrixFilter {
         match self {
             Self::All => true,
             Self::Gaps => row.state == ReqState::Gap,
-            Self::Blocked => row.blocked(),
-            Self::DocsOwed => row.docs_owed(),
+            Self::Blocked => row.state == ReqState::Blocked,
+            Self::DocsOwed => row.state == ReqState::DocsOwed,
         }
     }
 
     /// Secondary filters drop in Compact, like the mockup's `.mg` chips.
     pub(crate) fn secondary(self) -> bool {
         matches!(self, Self::Blocked | Self::DocsOwed)
+    }
+
+    /// The filter in force: a secondary filter chosen in Minimal or Guided
+    /// has no chip in Compact, so Compact shows every row instead of
+    /// filtering by a chip it hides.
+    pub(crate) fn effective(self, secondary_columns: bool) -> Self {
+        if self.secondary() && !secondary_columns {
+            Self::All
+        } else {
+            self
+        }
     }
 }
 
@@ -654,6 +670,7 @@ pub(crate) struct ReqCounts {
     pub docs_owed: usize,
     pub blocked: usize,
     pub gap: usize,
+    pub docs_not_read: usize,
 }
 
 impl ReqCounts {
@@ -665,6 +682,7 @@ impl ReqCounts {
                 ReqState::DocsOwed => out.docs_owed += 1,
                 ReqState::Blocked => out.blocked += 1,
                 ReqState::Gap => out.gap += 1,
+                ReqState::DocsNotRead => out.docs_not_read += 1,
             }
         }
         out
@@ -678,6 +696,38 @@ pub(crate) fn filter_count(rows: &[ReqRow], filter: MatrixFilter) -> usize {
 
 /// Compact shows this many matrix rows until "Show all".
 pub(crate) const COMPACT_MATRIX_ROWS: usize = 8;
+
+/// The rows the matrix draws under `filter`, and how many match it. Compact
+/// (`limited`) draws the first `COMPACT_MATRIX_ROWS` until `show_all`.
+pub(crate) fn matrix_page(
+    rows: &[ReqRow],
+    filter: MatrixFilter,
+    limited: bool,
+    show_all: bool,
+) -> (Vec<&ReqRow>, usize) {
+    let matching: Vec<&ReqRow> = rows.iter().filter(|row| filter.matches(row)).collect();
+    let total = matching.len();
+    let limit = if limited && !show_all {
+        COMPACT_MATRIX_ROWS
+    } else {
+        usize::MAX
+    };
+    (matching.into_iter().take(limit).collect(), total)
+}
+
+/// The matrix note while doc freshness is not known, so no row reads as
+/// Traced on an unread ledger; `None` once the Living Docs have answered.
+pub(crate) fn docs_not_read_note(docs: &Load<Vec<LivingDocRow>>) -> Option<&'static str> {
+    match docs {
+        Load::Idle | Load::Loading => Some(
+            "Reading doc freshness\u{2026} Doc status not read yet, so no requirement counts as traced.",
+        ),
+        Load::Failed => Some(
+            "Doc freshness unavailable: doc status not read, so no requirement counts as traced.",
+        ),
+        Load::Ready(_) => None,
+    }
+}
 
 /// Where a read of the Swarm section stands. A read that has not answered is
 /// never shown as an empty result.
@@ -721,6 +771,27 @@ pub(crate) struct SwarmState {
     pub expanded: Option<String>,
     /// Compact: every matrix row is shown, not only the first eight.
     pub show_all: bool,
+    /// The matrix rows resolved against the docs, kept so a render does not
+    /// rebuild them; `refresh_reqs` updates it whenever `matrix` or `docs`
+    /// changes. `None` until the plan's matrix is read.
+    pub reqs: Option<Vec<ReqRow>>,
+}
+
+impl SwarmState {
+    /// Rebuild `reqs` from `matrix` and `docs`. Docs that are loading or
+    /// failed resolve as not read.
+    pub(crate) fn refresh_reqs(&mut self) {
+        self.reqs = match &self.matrix {
+            MatrixState::Ready(rows) => Some(req_rows(
+                rows,
+                match &self.docs {
+                    Load::Ready(docs) => Some(docs.as_slice()),
+                    _ => None,
+                },
+            )),
+            _ => None,
+        };
+    }
 }
 
 fn percent(fraction: f32) -> String {
@@ -819,6 +890,7 @@ impl WorkItemDetails {
     fn load_swarm_matrix(&mut self, cx: &mut Context<Self>) {
         let Some(artifact_id) = self.pinned_plan_id(&self.item_id, cx) else {
             self.swarm.matrix = MatrixState::NoPinnedPlan;
+            self.swarm.refresh_reqs();
             return;
         };
         let target_device_id = self
@@ -831,6 +903,7 @@ impl WorkItemDetails {
             target_device_id,
         });
         self.swarm.matrix = MatrixState::Loading;
+        self.swarm.refresh_reqs();
         let project = self.item_id.clone();
         cx.spawn(async move |this, cx| {
             let reply = call.await;
@@ -843,6 +916,7 @@ impl WorkItemDetails {
                             None => MatrixState::NoRequirements,
                         },
                     };
+                    this.swarm.refresh_reqs();
                 }
                 cx.notify();
             })
@@ -857,6 +931,7 @@ impl WorkItemDetails {
     fn load_swarm_docs(&mut self, cx: &mut Context<Self>) {
         let Some(engine) = self.state.read(cx).engine().cloned() else {
             self.swarm.docs = Load::Failed;
+            self.swarm.refresh_reqs();
             return;
         };
         let owner = self
@@ -866,6 +941,7 @@ impl WorkItemDetails {
             .map(|space| space.device_id.as_str());
         let params = living_docs_params(&self.space_id, &self.item_id, owner);
         self.swarm.docs = Load::Loading;
+        self.swarm.refresh_reqs();
         let project = self.item_id.clone();
         cx.spawn(async move |this, cx| {
             let result = engine.client().call(mast_rpc::methods::GET_LIVING_DOCS, params).await;
@@ -876,6 +952,7 @@ impl WorkItemDetails {
                         .and_then(|reply| reply.get("rows").cloned())
                         .and_then(|rows| serde_json::from_value(rows).ok())
                         .map_or(Load::Failed, Load::Ready);
+                    this.swarm.refresh_reqs();
                 }
                 cx.notify();
             })
@@ -928,12 +1005,7 @@ impl WorkItemDetails {
             Vec::new()
         } else {
             let leads = lead_rows(snapshot, &self.item_id, &self.swarm.digests, &self.chats).len();
-            let reqs = match (&self.swarm.matrix, &self.swarm.docs) {
-                (MatrixState::Ready(rows), Load::Ready(docs)) => Some(req_rows(rows, Some(docs))),
-                (MatrixState::Ready(rows), _) => Some(req_rows(rows, None)),
-                _ => None,
-            };
-            view::swarm_summary(leads, reqs.as_deref())
+            view::swarm_summary(leads, self.swarm.reqs.as_deref())
         };
         Some(
             self.section("swarm", "Swarm", summary, false, theme, cx, |this, cx| {
@@ -1121,6 +1193,7 @@ impl WorkItemDetails {
             ]),
             ..SwarmState::default()
         };
+        self.swarm.refresh_reqs();
         cx.notify();
     }
 }

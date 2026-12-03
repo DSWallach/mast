@@ -346,9 +346,14 @@ fn req_states_follow_gap_then_blocked_then_docs_owed() {
     assert_eq!(reqs[3].reasons, ["maps to no acceptance command"]);
     assert_eq!(reqs[4].reasons, ["T9 is not in the plan"]);
     assert_eq!(reqs[5].reasons, ["docs/drift.md drifted"]);
+    assert_eq!(
+        reqs[6].questions,
+        ["Q-3"],
+        "a gap keeps its blocking questions"
+    );
     assert!(
-        reqs[6].blocked(),
-        "a gap can also be blocked; the Blocked filter still finds it"
+        MatrixFilter::Gaps.matches(&reqs[6]) && !MatrixFilter::Blocked.matches(&reqs[6]),
+        "a gap that is also blocked counts once, under Gaps, as the header does"
     );
     assert_eq!(
         reqs[1].docs[0].status,
@@ -358,7 +363,7 @@ fn req_states_follow_gap_then_blocked_then_docs_owed() {
 }
 
 #[test]
-fn a_req_without_the_docs_read_keeps_its_docs_unresolved() {
+fn a_req_without_the_docs_read_is_not_read_never_traced() {
     let reqs = req_rows(
         &[matrix_row(
             "REQ-1",
@@ -375,7 +380,9 @@ fn a_req_without_the_docs_read_keeps_its_docs_unresolved() {
             status: None
         }]
     );
-    assert_eq!(reqs[0].state, ReqState::Traced);
+    assert_eq!(reqs[0].state, ReqState::DocsNotRead);
+    assert!(!reqs[0].docs_read);
+    assert_eq!(reqs[0].reasons, ["doc status not read"]);
     let empty = req_rows(&[matrix_row("REQ-2", Vec::new(), &[], &[])], None);
     assert_eq!(empty[0].state, ReqState::Gap);
     assert_eq!(
@@ -438,6 +445,21 @@ fn filters_count_their_rows_and_compact_drops_the_secondary_ones() {
             &["a.md"],
         ),
         matrix_row("REQ-3", Vec::new(), &["c"], &["owed.md"]),
+        matrix_row(
+            "REQ-4",
+            vec![proof("T4", TicketState::Buildable)],
+            &["c"],
+            &["owed.md"],
+        ),
+        matrix_row(
+            "REQ-5",
+            vec![proof(
+                "T5",
+                TicketState::BlockedByQuestions(vec!["Q-2".into()]),
+            )],
+            &["c"],
+            &["owed.md"],
+        ),
     ];
     let docs = [
         living("a.md", DocDriftStatus::Fresh, &[]),
@@ -448,15 +470,26 @@ fn filters_count_their_rows_and_compact_drops_the_secondary_ones() {
         .iter()
         .map(|f| filter_count(&reqs, *f))
         .collect();
-    assert_eq!(counts, [3, 1, 1, 1]);
+    assert_eq!(counts, [5, 1, 2, 1]);
+    let header = ReqCounts::of(&reqs);
     assert_eq!(
-        ReqCounts::of(&reqs),
+        header,
         ReqCounts {
             traced: 1,
-            docs_owed: 0,
-            blocked: 1,
-            gap: 1
+            docs_owed: 1,
+            blocked: 2,
+            gap: 1,
+            docs_not_read: 0
         }
+    );
+    assert_eq!(
+        [
+            filter_count(&reqs, MatrixFilter::Gaps),
+            filter_count(&reqs, MatrixFilter::Blocked),
+            filter_count(&reqs, MatrixFilter::DocsOwed),
+        ],
+        [header.gap, header.blocked, header.docs_owed],
+        "the chips count what the header and the bar count"
     );
     let primary: Vec<_> = MatrixFilter::ALL
         .iter()
@@ -465,6 +498,136 @@ fn filters_count_their_rows_and_compact_drops_the_secondary_ones() {
         .collect();
     assert_eq!(primary, ["All", "Gaps"]);
     assert_eq!(MatrixFilter::Gaps.selector(), "swarm-filter-gaps");
+}
+
+#[test]
+fn a_secondary_filter_is_dropped_in_compact_not_hidden() {
+    for filter in [MatrixFilter::Blocked, MatrixFilter::DocsOwed] {
+        assert_eq!(filter.effective(true), filter);
+        assert_eq!(
+            filter.effective(false),
+            MatrixFilter::All,
+            "Compact has no {} chip, so it shows every row",
+            filter.label()
+        );
+    }
+    for filter in [MatrixFilter::All, MatrixFilter::Gaps] {
+        assert_eq!(filter.effective(false), filter);
+    }
+}
+
+#[test]
+fn compact_shows_eight_rows_until_show_all() {
+    let rows: Vec<_> = (1..=11)
+        .map(|n| {
+            matrix_row(
+                &format!("REQ-{n}"),
+                if n % 2 == 0 {
+                    Vec::new()
+                } else {
+                    vec![proof("T1", TicketState::Buildable)]
+                },
+                &["c"],
+                &["a.md"],
+            )
+        })
+        .collect();
+    let docs = [living("a.md", DocDriftStatus::Fresh, &[])];
+    let reqs = req_rows(&rows, Some(&docs));
+    let ids = |page: &[&ReqRow]| page.iter().map(|r| r.req_id.clone()).collect::<Vec<_>>();
+
+    let (page, total) = matrix_page(&reqs, MatrixFilter::All, true, false);
+    assert_eq!((page.len(), total), (COMPACT_MATRIX_ROWS, 11));
+    assert_eq!(ids(&page)[..2], ["REQ-1", "REQ-2"]);
+
+    let (page, total) = matrix_page(&reqs, MatrixFilter::All, true, true);
+    assert_eq!((page.len(), total), (11, 11), "Show all lifts the limit");
+
+    let (page, total) = matrix_page(&reqs, MatrixFilter::All, false, false);
+    assert_eq!(
+        (page.len(), total),
+        (11, 11),
+        "Minimal and Guided show every row"
+    );
+
+    let (page, total) = matrix_page(&reqs, MatrixFilter::Gaps, true, false);
+    assert_eq!(
+        (page.len(), total),
+        (5, 5),
+        "the limit applies after the filter"
+    );
+    assert_eq!(ids(&page), ["REQ-2", "REQ-4", "REQ-6", "REQ-8", "REQ-10"]);
+}
+
+#[test]
+fn while_the_docs_load_or_fail_no_req_reads_traced() {
+    let rows = vec![
+        matrix_row(
+            "REQ-1",
+            vec![proof("T1", TicketState::Buildable)],
+            &["c"],
+            &["a.md"],
+        ),
+        matrix_row(
+            "REQ-2",
+            vec![proof("T2", TicketState::Buildable)],
+            &["c"],
+            &["drift.md"],
+        ),
+    ];
+    let docs = vec![
+        living("a.md", DocDriftStatus::Fresh, &[]),
+        living("drift.md", DocDriftStatus::DriftDetected, &[]),
+    ];
+    for (load, note) in [
+        (Load::Loading, Some("Reading doc freshness")),
+        (Load::Failed, Some("Doc freshness unavailable")),
+    ] {
+        let mut swarm = SwarmState {
+            matrix: MatrixState::Ready(rows.clone()),
+            docs: load.clone(),
+            ..SwarmState::default()
+        };
+        swarm.refresh_reqs();
+        let reqs = swarm.reqs.as_deref().expect("the matrix is read");
+        assert!(
+            reqs.iter().all(|r| r.state == ReqState::DocsNotRead),
+            "{load:?}: {:?}",
+            reqs.iter().map(|r| r.state).collect::<Vec<_>>()
+        );
+        let counts = ReqCounts::of(reqs);
+        assert_eq!((counts.traced, counts.docs_not_read), (0, 2));
+        let text = docs_not_read_note(&swarm.docs).unwrap();
+        assert!(text.starts_with(note.unwrap()), "{text}");
+        assert!(text.contains("doc status not read"), "{text}");
+        assert!(
+            reqs[1].docs.iter().all(|d| d.status.is_none()) && !reqs[1].docs_read,
+            "the detail says status not read, not \"not a Living Doc\""
+        );
+        let labels: Vec<_> = view::swarm_summary(0, Some(reqs))
+            .into_iter()
+            .map(|c| c.label.to_string())
+            .collect();
+        assert_eq!(labels, ["0 Leads", "0 / 2 REQ traced", "docs not read"]);
+    }
+
+    let mut swarm = SwarmState {
+        matrix: MatrixState::Ready(rows),
+        docs: Load::Ready(docs),
+        ..SwarmState::default()
+    };
+    swarm.refresh_reqs();
+    let states: Vec<_> = swarm.reqs.unwrap().iter().map(|r| r.state).collect();
+    assert_eq!(
+        states,
+        [ReqState::Traced, ReqState::Gap],
+        "once read, the drift shows"
+    );
+    assert_eq!(docs_not_read_note(&swarm.docs), None);
+
+    let mut swarm = SwarmState::default();
+    swarm.refresh_reqs();
+    assert_eq!(swarm.reqs, None, "no matrix, no rows");
 }
 
 #[test]
@@ -489,7 +652,7 @@ fn the_header_summary_counts_leads_traced_reqs_and_gaps() {
     };
     assert_eq!(
         labels(view::swarm_summary(2, Some(&reqs))),
-        ["2 Leads", "1 / 2 REQ traced", "1 gap"]
+        ["2 Leads", "0 / 2 REQ traced", "1 gap", "docs not read"]
     );
     assert_eq!(labels(view::swarm_summary(1, None)), ["1 Lead"]);
 }

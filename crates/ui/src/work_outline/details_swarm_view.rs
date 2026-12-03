@@ -45,6 +45,7 @@ pub(super) fn state_color(state: ReqState, theme: &Theme) -> Hsla {
         ReqState::Traced => theme.accent,
         ReqState::DocsOwed | ReqState::Blocked => theme.warning,
         ReqState::Gap => theme.danger,
+        ReqState::DocsNotRead => theme.text_muted,
     }
 }
 
@@ -64,6 +65,9 @@ pub(super) fn swarm_summary(leads: usize, reqs: Option<&[ReqRow]>) -> Vec<Summar
         )));
         if counts.gap > 0 {
             chips.push(SummaryChip::attention(plural(counts.gap, "gap", "gaps")));
+        }
+        if counts.docs_not_read > 0 {
+            chips.push(SummaryChip::neutral("docs not read"));
         }
     }
     chips
@@ -256,18 +260,14 @@ impl WorkItemDetails {
     fn render_matrix(&self, theme: &Theme, cx: &mut Context<Self>) -> Div {
         let behavior = theme.ui_style.behavior;
         let header = swarm_block_header("Verification matrix".into(), theme);
-        let MatrixState::Ready(rows) = &self.swarm.matrix else {
+        let (MatrixState::Ready(_), Some(reqs)) = (&self.swarm.matrix, self.swarm.reqs.as_deref())
+        else {
             let line = matrix_empty_line(&self.swarm.matrix).unwrap_or_default();
             return swarm_block("swarm-matrix", theme)
                 .child(header)
                 .child(swarm_note(line, theme));
         };
-        let docs = match &self.swarm.docs {
-            Load::Ready(docs) => Some(docs.as_slice()),
-            _ => None,
-        };
-        let reqs = req_rows(rows, docs);
-        let counts = ReqCounts::of(&reqs);
+        let counts = ReqCounts::of(reqs);
         let header = header
             .when(behavior.detail_columns, |h| {
                 h.child(
@@ -309,9 +309,17 @@ impl WorkItemDetails {
                     false,
                     theme,
                 ))
+            })
+            .when(counts.docs_not_read > 0, |h| {
+                h.child(swarm_chip(
+                    format!("{} not read", counts.docs_not_read),
+                    theme.text_muted,
+                    false,
+                    theme,
+                ))
             });
 
-        let filter = self.swarm.filter;
+        let filter = self.swarm.filter.effective(behavior.secondary_columns);
         let mut filters = swarm_block_strip(theme)
             .border_b_1()
             .border_color(theme.border);
@@ -323,7 +331,7 @@ impl WorkItemDetails {
                 swarm_filter_chip(
                     chip.selector(),
                     chip.label(),
-                    filter_count(&reqs, chip),
+                    filter_count(reqs, chip),
                     chip == filter,
                     theme,
                 )
@@ -335,19 +343,23 @@ impl WorkItemDetails {
         }
         filters = filters.child(div().flex_1());
         if behavior.secondary_columns {
-            let tip = format!(
+            let mut tip = format!(
                 "{} traced \u{00b7} {} docs owed \u{00b7} {} blocked \u{00b7} {}",
                 counts.traced,
                 counts.docs_owed,
                 counts.blocked,
                 plural(counts.gap, "gap", "gaps")
             );
+            if counts.docs_not_read > 0 {
+                tip.push_str(&format!(" \u{00b7} {} not read", counts.docs_not_read));
+            }
             filters = filters.child(swarm_segment_bar(
                 &[
                     (counts.traced, theme.accent),
                     (counts.docs_owed, theme.warning.opacity(0.6)),
                     (counts.blocked, theme.warning),
                     (counts.gap, theme.danger),
+                    (counts.docs_not_read, theme.text_faint),
                 ],
                 tip.into(),
                 theme,
@@ -382,34 +394,42 @@ impl WorkItemDetails {
             .child(swarm_cell(20.0));
         let mut block = swarm_block("swarm-matrix", theme)
             .child(header)
+            .when_some(docs_not_read_note(&self.swarm.docs), |b, note| {
+                b.child(
+                    swarm_note(note, theme)
+                        .debug_selector(|| "swarm-docs-not-read".into())
+                        .border_b_1()
+                        .border_color(theme.border),
+                )
+            })
             .child(filters)
             .child(head);
 
-        let shown: Vec<&ReqRow> = reqs.iter().filter(|row| filter.matches(row)).collect();
-        let limit = if behavior.secondary_columns || self.swarm.show_all {
-            usize::MAX
-        } else {
-            COMPACT_MATRIX_ROWS
-        };
+        let (shown, matching) = matrix_page(
+            reqs,
+            filter,
+            !behavior.secondary_columns,
+            self.swarm.show_all,
+        );
         if shown.is_empty() {
             block = block.child(swarm_note(
                 format!("No requirements match {}.", filter.label()),
                 theme,
             ));
         }
-        for (ix, row) in shown.iter().take(limit).enumerate() {
+        for (ix, row) in shown.iter().enumerate() {
             let expanded = self.swarm.expanded.as_deref() == Some(row.req_id.as_str());
             block = block.child(self.render_req_row(ix, row, expanded, theme, cx));
             if expanded {
                 block = block.child(self.render_req_detail(row, theme, cx));
             }
         }
-        if shown.len() > limit {
+        if matching > shown.len() {
             block = block.child(
                 swarm_block_strip(theme).child(
                     button(
                         "swarm-show-all",
-                        format!("Show all {}", shown.len()),
+                        format!("Show all {matching}"),
                         ButtonVariant::Ghost,
                         ButtonSize::Sm,
                         theme,
@@ -575,7 +595,8 @@ impl WorkItemDetails {
                 .iter()
                 .map(|d| match d.status {
                     Some(status) => format!("{} ({})", d.doc, doc_status_word(status)),
-                    None => format!("{} (not a Living Doc)", d.doc),
+                    None if row.docs_read => format!("{} (not a Living Doc)", d.doc),
+                    None => format!("{} (status not read)", d.doc),
                 })
                 .collect::<Vec<_>>()
                 .join(" \u{00b7} ")

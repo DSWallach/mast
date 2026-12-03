@@ -32,6 +32,10 @@ steps:
   - expect:
       visible: "#swarm-leads"
     caption: Active Leads lists the Lead on Keyboard navigation.
+  - expect:
+      not_visible: "#swarm-docs-not-read"
+      timeout_ms: 10000
+    caption: The Living Docs have answered, so the matrix states include doc freshness.
   - click: "#swarm-filter-gaps"
     caption: Filter the matrix to its gaps.
   - expect:
