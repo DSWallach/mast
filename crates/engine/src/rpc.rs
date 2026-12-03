@@ -111,6 +111,7 @@ const FILE_SEARCH_RPC_TIMEOUT: Duration = Duration::from_secs(6);
 const FILE_SEARCH_FEATURED_PATHS: usize = 32;
 const MY_OPEN_PRS_INITIAL_WAIT: Duration = Duration::from_secs(5);
 
+#[allow(clippy::too_many_arguments)] // flat parameters; a params struct would reshape every caller
 async fn hand_off_config(
     registry: &HarnessRegistry,
     data_dir: &std::path::Path,

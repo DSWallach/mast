@@ -434,6 +434,7 @@ mod tests {
     fn changed_since_lists_commits_edits_and_untracked_files() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
+        #[allow(clippy::disallowed_methods)] // test fixture repository
         let git = |args: &[&str]| {
             assert!(std::process::Command::new("git").args(args).current_dir(root)
                 .env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@example.invalid")

@@ -270,7 +270,7 @@ impl Store {
                 }
                 let job = get_job(&tx, &job_id)
                     .map_err(store_error)?
-                    .ok_or_else(|| BuildJobError::NotFound(job_id))?;
+                    .ok_or(BuildJobError::NotFound(job_id))?;
                 let position = position_of(&tx, &job).map_err(store_error)?;
                 // A replay links the job, in whatever state it is in, and creates nothing.
                 if let Some(row_id) = extras.link_row {
@@ -420,7 +420,7 @@ impl Store {
             }
             let job = get_job(&tx, &job_id)
                 .map_err(store_error)?
-                .ok_or_else(|| BuildJobError::NotFound(job_id))?;
+                .ok_or(BuildJobError::NotFound(job_id))?;
             let position = position_of(&tx, &job).map_err(store_error)?;
             tx.commit().map_err(store_error)?;
             Ok(Enqueued {

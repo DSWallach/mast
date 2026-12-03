@@ -405,6 +405,7 @@ pub enum CancelOutcome {
 }
 
 /// A notification waiting for the change lock to be released.
+#[allow(clippy::large_enum_variant)] // short-lived in-process value; boxing only reshapes construction and matches
 enum Pending {
     Terminal(TerminalResult),
     ModelFit(Box<LandRequest>),

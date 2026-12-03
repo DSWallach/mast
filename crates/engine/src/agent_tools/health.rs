@@ -224,8 +224,8 @@ impl AgentToolsService {
         let sessions = lock(&self.sessions).clone();
         let target_views = lock(&self.diff_sync).as_ref().map(|sync| {
             let receiver = sync.watch_chat_diff_targets();
-            let views = receiver.borrow().clone();
-            views
+            
+            receiver.borrow().clone()
         }).unwrap_or_default();
         let target_views: HashMap<_, _> = target_views.iter().map(|view| (view.chat_id.as_str(), view)).collect();
         let mut unknown_prs = false;

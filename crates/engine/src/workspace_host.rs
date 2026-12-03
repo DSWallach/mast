@@ -221,8 +221,10 @@ struct WorkspaceHostInner {
     reg: Arc<Mutex<RegistryDoc>>,
     chats_tx: watch::Sender<Vec<Chat>>,
     /// Runs before a locally archived chat is restored, while it is still archived.
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     before_chat_unarchive: Mutex<Option<Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>>>,
     /// Test hook: runs at the start of `ensure_chat_work_item` to simulate per-workspace assignment failure.
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     before_ensure_chat_work_item: Mutex<Option<Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>>>,
     chat_archive_transition: Mutex<()>,
     devices_tx: watch::Sender<Vec<Device>>,
@@ -1845,7 +1847,7 @@ impl WorkspaceHost {
             if !valid {
                 return Err(mast_proto::WorkOutlineError::new(mast_proto::WorkOutlineErrorCode::Invalid, "Inventory destination is no longer in the live project"));
             }
-            let reply = doc.apply_work_outline_mutation(mutation, actor, now).map_err(mast_proto::WorkOutlineError::from)?;
+            let reply = doc.apply_work_outline_mutation(mutation, actor, now)?;
             lock(&self.inner.pending_ledger_marks).extend(ledger_keys.iter().cloned());
             Ok(reply)
         })
@@ -1875,6 +1877,7 @@ impl WorkspaceHost {
     /// private copy. If a live write unexpectedly fails, compensate in reverse
     /// order while still holding the lock and report any compensation failures.
     /// Callers authorize the actor: the user, or an agent holding an admin grant.
+    #[allow(clippy::too_many_arguments)] // flat parameters; a params struct would reshape every caller
     pub(crate) fn apply_workflow_pack_batch(
         &self,
         space_id: &str,
@@ -1986,22 +1989,20 @@ impl WorkspaceHost {
         // Hashing reads the checkout, so it runs before the registry lock.
         let mut fresh_digest = None;
         let mut not_host_error = None;
-        if let mast_proto::WorkOutlineMutation::SetApprovalRule(params) = &prepared {
-            if actor.kind == mast_proto::WorkOutlineActorKind::User {
-                if let Some(script) = params.rule.constraints.as_ref().and_then(|policy| policy.repository_executable.as_ref()) {
-                    let hosted = self.space(&params.space_id).ok().flatten().map(|space| space.device_id);
-                    if hosted.as_deref() != Some(self.inner.config.device_id.as_str()) {
-                        let host = hosted.and_then(|id| self.read_devices().ok()?.into_iter().find(|device| device.id == id).map(|device| device.name)).unwrap_or_else(|| "the device that hosts this Space".into());
-                        // Only a save that needs a fingerprint is refused; a toggle
-                        // that keeps the stored digest is fine from any device.
-                        not_host_error = Some(mast_proto::WorkOutlineError::new(mast_proto::WorkOutlineErrorCode::Invalid,
-                            format!("Approve a repository executable on {host}; only the Space's host can fingerprint it")));
-                    }
-                    let scope = params.rule.cwd_scope.as_deref();
-                    if not_host_error.is_none() { fresh_digest = scope.and_then(|scope| crate::approval_commands::fingerprint_repository_executable(scope, &script.path)); }
-                }
-            }
+        if let mast_proto::WorkOutlineMutation::SetApprovalRule(params) = &prepared
+            && actor.kind == mast_proto::WorkOutlineActorKind::User
+            && let Some(script) = params.rule.constraints.as_ref().and_then(|policy| policy.repository_executable.as_ref()) {
+        let hosted = self.space(&params.space_id).ok().flatten().map(|space| space.device_id);
+        if hosted.as_deref() != Some(self.inner.config.device_id.as_str()) {
+            let host = hosted.and_then(|id| self.read_devices().ok()?.into_iter().find(|device| device.id == id).map(|device| device.name)).unwrap_or_else(|| "the device that hosts this Space".into());
+            // Only a save that needs a fingerprint is refused; a toggle
+            // that keeps the stored digest is fine from any device.
+            not_host_error = Some(mast_proto::WorkOutlineError::new(mast_proto::WorkOutlineErrorCode::Invalid,
+                format!("Approve a repository executable on {host}; only the Space's host can fingerprint it")));
         }
+        let scope = params.rule.cwd_scope.as_deref();
+        if not_host_error.is_none() { fresh_digest = scope.and_then(|scope| crate::approval_commands::fingerprint_repository_executable(scope, &script.path)); }
+    }
         // A user save of a rule still marked agent-made (Accepting a card) needs the host's
         // record of the proposal, whatever else the save changes. The Settings editor takes a
         // rule over by saving it as `user`, which is the user's own edit and is not checked.
@@ -2020,28 +2021,26 @@ impl WorkspaceHost {
             }
         }
         self.mutate(|doc| {
-            if let mast_proto::WorkOutlineMutation::SetApprovalRule(params) = &mut prepared {
-                if actor.kind == mast_proto::WorkOutlineActorKind::User {
-                    if let Some(script) = params.rule.constraints.as_mut().and_then(|policy| policy.repository_executable.as_mut()) {
-                        let invalid = || mast_proto::WorkOutlineError::new(mast_proto::WorkOutlineErrorCode::Invalid, "Select an executable inside the checkout to approve it");
-                        let snapshot = doc.work_outline_snapshot(&params.space_id, synced);
-                        let previous = snapshot.space_settings.approval_rules.iter().find(|rule| rule.id == params.rule.id)
-                            .and_then(|rule| rule.constraints.as_ref()).and_then(|policy| policy.repository_executable.as_ref());
-                        // An absent digest is an explicit save: pin the file as it is now.
-                        // A digest the rule already stores (a toggle) is kept; a new one
-                        // must match the file the user was shown.
-                        match script.sha256.as_deref() {
-                            None => {
-                                if let Some(error) = not_host_error.clone() { return Err(error); }
-                                script.sha256 = Some(fresh_digest.clone().ok_or_else(invalid)?);
-                            }
-                            Some(sent) if previous.is_some_and(|existing| existing.path == script.path && existing.sha256.as_deref() == Some(sent)) => {}
-                            Some(sent) if fresh_digest.as_deref() == Some(sent) => {}
-                            Some(_) => return Err(not_host_error.clone().unwrap_or_else(invalid)),
-                        }
-                    }
+            if let mast_proto::WorkOutlineMutation::SetApprovalRule(params) = &mut prepared
+                && actor.kind == mast_proto::WorkOutlineActorKind::User
+                && let Some(script) = params.rule.constraints.as_mut().and_then(|policy| policy.repository_executable.as_mut()) {
+            let invalid = || mast_proto::WorkOutlineError::new(mast_proto::WorkOutlineErrorCode::Invalid, "Select an executable inside the checkout to approve it");
+            let snapshot = doc.work_outline_snapshot(&params.space_id, synced);
+            let previous = snapshot.space_settings.approval_rules.iter().find(|rule| rule.id == params.rule.id)
+                .and_then(|rule| rule.constraints.as_ref()).and_then(|policy| policy.repository_executable.as_ref());
+            // An absent digest is an explicit save: pin the file as it is now.
+            // A digest the rule already stores (a toggle) is kept; a new one
+            // must match the file the user was shown.
+            match script.sha256.as_deref() {
+                None => {
+                    if let Some(error) = not_host_error.clone() { return Err(error); }
+                    script.sha256 = Some(fresh_digest.clone().ok_or_else(invalid)?);
                 }
+                Some(sent) if previous.is_some_and(|existing| existing.path == script.path && existing.sha256.as_deref() == Some(sent)) => {}
+                Some(sent) if fresh_digest.as_deref() == Some(sent) => {}
+                Some(_) => return Err(not_host_error.clone().unwrap_or_else(invalid)),
             }
+        }
             // After the digest checks above, so a wrong digest still reports itself. Saving an
             // agent-made rule again with only its toggle changed needs no proposal.
             if let (Some(params), mast_proto::WorkOutlineMutation::SetApprovalRule(saved)) = (&vouched_rule, &prepared) {
@@ -2069,12 +2068,11 @@ impl WorkspaceHost {
                 }
                 _ => None,
             };
-            if let (Some(store), Some(item)) = (debt_store, gated_item) {
-                if let Some(space) = doc.work_item_space(item) {
-                    let snapshot = doc.work_outline_snapshot(&space, synced);
-                    if let Some(refusal) = crate::living_docs::debt_gate::completion_refusal(&store, &snapshot, &prepared, actor) {
-                        return Err(mast_proto::WorkOutlineError::new(mast_proto::WorkOutlineErrorCode::Invalid, refusal));
-                    }
+            if let (Some(store), Some(item)) = (debt_store, gated_item)
+                && let Some(space) = doc.work_item_space(item) {
+                let snapshot = doc.work_outline_snapshot(&space, synced);
+                if let Some(refusal) = crate::living_docs::debt_gate::completion_refusal(&store, &snapshot, &prepared, actor) {
+                    return Err(mast_proto::WorkOutlineError::new(mast_proto::WorkOutlineErrorCode::Invalid, refusal));
                 }
             }
             let before = doc.work_outline_inputs_generation();
@@ -2096,7 +2094,7 @@ impl WorkspaceHost {
                     if let Some(guard) = guard {
                         guard.refund(charge);
                     }
-                    return Err(error.into());
+                    return Err(error);
                 }
             };
             let changed = doc.work_outline_inputs_generation() != before;
@@ -2246,6 +2244,7 @@ impl WorkspaceHost {
         self.read(|doc| doc.friction_reports(space_id))
     }
 
+    #[allow(clippy::too_many_arguments)] // flat parameters; a params struct would reshape every caller
     pub fn mast_friction_reports(&self, space_id: &str, kind: Option<mast_proto::FrictionKind>, status: Option<mast_proto::FrictionStatus>, since: Option<i64>, limit: usize, harness: Option<&str>, model: Option<&str>) -> Vec<mast_proto::FrictionReport> {
         let mut rows = self.read(|doc| doc.friction_report_candidates(kind, status, since, harness, model));
         rows.retain(|report| report.provenance.space_id == space_id || mast_proto::friction_is_about_mast(report));
@@ -3634,11 +3633,13 @@ impl WorkspaceHost {
         Ok(self.mutate(|doc| doc.set_chat_room_gen(chat_id, room_gen))?)
     }
 
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     pub(crate) fn set_before_chat_unarchive(&self, hook: Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>) {
         *lock(&self.inner.before_chat_unarchive) = Some(hook);
     }
 
     #[doc(hidden)]
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     pub fn set_before_ensure_chat_work_item(
         &self,
         hook: std::sync::Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>,
@@ -3695,11 +3696,11 @@ impl WorkspaceHost {
             doc.chat_archived_by_final_handback(chat_id)
                 && doc.chat(chat_id).ok().flatten().is_some_and(|chat| chat.device_id == self.device_id())
         };
-        if !self.read(&eligible) {
+        if !self.read(eligible) {
             return Ok(());
         }
         let _transition = lock(&self.inner.chat_archive_transition);
-        if !self.read(&eligible) {
+        if !self.read(eligible) {
             return Ok(());
         }
         let hook = lock(&self.inner.before_chat_unarchive).clone();
@@ -3754,7 +3755,7 @@ impl WorkspaceHost {
             }
             Ok(Status::Candidate)
         };
-        match self.read(&status)? {
+        match self.read(status)? {
             Status::Done => return Ok(true),
             Status::Blocked => return Ok(false),
             Status::Candidate => {}
@@ -5327,6 +5328,7 @@ pub enum ManagerClaim {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)] // moving the module would conflict with open branches
 mod tests {
     use super::{ChatLinkKind, WorkspaceHost, device_name_on_boot, linked_worktree_root};
 
@@ -5345,9 +5347,9 @@ mod tests {
         let other = session_row("a", "remote", Working);
         let own_registry = session_row("c", "device", Working);
         let mut index = MergedSessionIndex::default();
-        assert!(index.update("device", &[remote.clone(), other.clone(), own_registry], &[local.clone()]));
+        assert!(index.update("device", &[remote.clone(), other.clone(), own_registry], std::slice::from_ref(&local)));
         assert_eq!(index.snapshot(), vec![other.clone(), local.clone()]);
-        assert!(!index.update("device", &[remote.clone(), other.clone()], &[local.clone()]));
+        assert!(!index.update("device", &[remote.clone(), other.clone()], std::slice::from_ref(&local)));
         assert!(index.update("device", &[remote.clone(), other.clone()], &[]));
         assert_eq!(index.snapshot(), vec![other, remote]);
         assert!(index.update("device", &[], &[]));
@@ -6600,7 +6602,7 @@ mod tests {
         let blocked_wt = repo.join(".worktrees/blocked");
         link_worktree(&repo.join(".git"), &blocked_wt);
 
-        let store = Arc::new(DocsStore::open(&dir.path().join("store")).unwrap());
+        let store = Arc::new(DocsStore::open(dir.path().join("store")).unwrap());
         let mut doc = RegistryDoc::new("test-device");
         let prompts = mast_proto::PrReviewPrompts::neutral();
         for (id, path) in [

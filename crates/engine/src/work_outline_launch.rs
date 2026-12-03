@@ -1931,10 +1931,9 @@ impl WorkItemLaunchService {
         let parent_rules = p.parent_chat_id.as_deref()
             .and_then(|id| self.workspace.chat_config(id))
             .is_some_and(|config| config.approval_rules && !config.auto_approve);
-        if let Some(config) = filled.config.as_mut().filter(|_| parent_rules) {
-            if !config.auto_approve {
-                config.approval_rules = true;
-            }
+        if let Some(config) = filled.config.as_mut().filter(|_| parent_rules)
+            && !config.auto_approve {
+            config.approval_rules = true;
         }
         Ok((filled, notes))
     }

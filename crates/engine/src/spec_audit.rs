@@ -399,7 +399,7 @@ mod tests {
         assert!(!missing.clear && missing.gaps[0].contains("shard 2/2"), "{missing:?}");
         let gap = resolve_audit(&[Some("GAP REQ-2: no export\nVERDICT: GAPS".into())], "pr-review: CLEAR", &[]);
         assert_eq!(gap.gaps, ["REQ-2: no export"]);
-        let review = resolve_audit(&[clear.clone()], "pr-review: CHANGES REQUESTED", &[]);
+        let review = resolve_audit(std::slice::from_ref(&clear), "pr-review: CHANGES REQUESTED", &[]);
         assert!(review.gaps[0].starts_with("pr-review:"));
         let drift = resolve_audit(&[clear], "pr-review: CLEAR", &[owed]);
         assert!(drift.gaps[0].starts_with("doc drift: repo:a.md"));

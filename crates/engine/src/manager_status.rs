@@ -143,12 +143,14 @@ pub struct StatusTracker {
     queue: Mutex<Option<QueueProbe>>,
     wake: Arc<Notify>,
     recheck: Mutex<Option<Duration>>,
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     test_hook: Mutex<Option<Arc<dyn Fn(&str, &str) -> bool + Send + Sync>>>,
 }
 
 impl StatusTracker {
     /// Install a deterministic lifecycle hook for integration tests.
     #[doc(hidden)]
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     pub fn set_test_hook(&self, hook: Option<Arc<dyn Fn(&str, &str) -> bool + Send + Sync>>) {
         *self.test_hook.lock().unwrap_or_else(|e| e.into_inner()) = hook;
     }

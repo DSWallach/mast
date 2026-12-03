@@ -11,6 +11,7 @@
 //! - a [`DiffSidecar`] JSON `POST {edge}/diff/{chatId}` for every syncing chat of
 //!   the checkout (bearer = engine edge token), so "review pending changes while
 //!   the host sleeps" works;
+//!
 //! Checkout snapshots remain live checkout state. Conversation branch identity
 //! is captured by the command host and is never rewritten from this watcher;
 //! otherwise one checkout change would relabel every chat sharing that folder.
@@ -1964,8 +1965,8 @@ fn repository_tips(inner: &DiffSyncInner, git_dir: &Path) -> Arc<Vec<String>> {
     let entry = caches.entry(common_dir.clone()).or_insert_with(|| RepositoryTips {
         cache: None,
     });
-    let tips = crate::provenance::TipsCache::refresh(&mut entry.cache, &common_dir);
-    tips
+    
+    crate::provenance::TipsCache::refresh(&mut entry.cache, &common_dir)
 }
 
 /// Compare the captured HEAD with the last one seen for this checkout. A change
@@ -3936,7 +3937,7 @@ mod watch_budget_tests {
 
     #[test]
     fn submodule_metadata_budget_is_shared_and_hard_capped() {
-        assert!(MAX_EXPANDED_SUBMODULES <= 8);
+        const { assert!(MAX_EXPANDED_SUBMODULES <= 8) };
         let mut budget = SubmoduleBudget {
             remaining_patch: 100,
             remaining_metadata: MAX_SUBMODULE_METADATA_BYTES,
@@ -4210,6 +4211,7 @@ mod repository_ref_budget_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // test-only; holding the guard across the await is intended
     async fn shared_repository_ref_read_budget() {
         let _guard = lock(&REF_BUDGET_TEST_LOCK);
         let temp = tempfile::tempdir().unwrap();
@@ -4288,6 +4290,7 @@ mod repository_ref_budget_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // test-only; holding the guard across the await is intended
     async fn prior_tips_remain_specific_to_each_checkout() {
         let _guard = lock(&REF_BUDGET_TEST_LOCK);
         let _pause = CheckoutDiffSync::pause_watch_setups_for_test().await;

@@ -604,7 +604,7 @@ impl ProjectPort for OutlineProject {
         for item in Self::descendants(&snapshot, project_id) {
             landings.extend(queue.landings(&item).map_err(|e| e.to_string())?);
         }
-        landings.sort_by(|a, b| b.landed_at.cmp(&a.landed_at));
+        landings.sort_by_key(|landing| std::cmp::Reverse(landing.landed_at));
         let reviews: Vec<LandingReview> = landings
             .into_iter()
             .map(|landing| {
@@ -776,6 +776,7 @@ mod tests {
     use super::*;
     use mast_proto::{WorkItemStatus, WorkOutlineActor, WorkOutlineActorKind, WorkOutlineMutation};
 
+    #[allow(clippy::disallowed_methods)] // test fixture repository
     fn run(dir: &Path, args: &[&str]) -> String {
         let out = std::process::Command::new("git")
             .current_dir(dir)

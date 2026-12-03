@@ -381,7 +381,8 @@ async fn git_bytes(root: &Path, args: &[&str], max: usize) -> Result<Vec<u8>, St
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| e.to_string())?;
-    let result = tokio::time::timeout(GIT_TIMEOUT, async {
+    
+    tokio::time::timeout(GIT_TIMEOUT, async {
         let mut bytes = Vec::new();
         let mut stdout = child.stdout.take().ok_or("no stdout")?.take(max as u64 + 1);
         stdout.read_to_end(&mut bytes).await.map_err(|e| e.to_string())?;
@@ -393,8 +394,7 @@ async fn git_bytes(root: &Path, args: &[&str], max: usize) -> Result<Vec<u8>, St
         status.success().then_some(bytes).ok_or_else(|| "git failed".to_string())
     })
     .await
-    .map_err(|_| "git timed out".to_string())?;
-    result
+    .map_err(|_| "git timed out".to_string())?
 }
 
 /// Commits of `rev-list --max-count=200 <rev_args>`, oldest first.
@@ -698,7 +698,7 @@ mod tests {
 
     fn fixture() -> Fixture {
         let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(DocsStore::open(&dir.path().join("store")).unwrap());
+        let store = Arc::new(DocsStore::open(dir.path().join("store")).unwrap());
         let workspace = WorkspaceHost::open(
             store,
             WorkspaceHostConfig {
