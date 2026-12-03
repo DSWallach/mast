@@ -55,13 +55,13 @@ steps:
     caption: Turning the setting on folds the role rows back into their items.
   - right_click: "button[name='Keyboard navigation']"
     caption: Open the menu of "Keyboard navigation", an item under the Lead.
-  - click: "#outline-menu-set-lead"
-    caption: Choose Set Lead.
+  - click: "#outline-menu-set-role"
+    caption: Choose Set Role….
   - expect:
       visible: "#set-role-dialog"
       timeout_ms: 10000
     criterion: REQ-23.set-role
-    caption: The Set role dialog opens with the Manager and Coordinator cards.
+    caption: The Set role dialog opens with the Lead and Coordinator cards.
   - expect:
       visible: "#set-role-packet"
     caption: It shows the context packet the role would start with.
