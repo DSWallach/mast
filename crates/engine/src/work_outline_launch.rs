@@ -1245,6 +1245,25 @@ impl WorkItemLaunchService {
         {
             successor.operation_id = operation;
         } else if !swap {
+            // A parked automatic hand-off cannot finish by itself. A manual
+            // hand-off the user asked for replaces it: the parked one is
+            // cancelled (role kept, reservation released, unused successor
+            // archived, Workers back on the source) before this one reserves.
+            let manual = !matches!(origin, HandOffOrigin::User { automatic: true, .. });
+            if manual
+                && let Some(manager) = manager
+                && let Some(reserved) = self
+                    .workspace
+                    .pending_standing_hand_off(manager.role, &manager.scope_item_id)
+                && reserved.from_chat_id == source
+                && reserved.operation_id != successor.operation_id
+                && let Some(parked) = tokens
+                    .pending_handoffs
+                    .automatic_intent(source, &reserved.operation_id)
+                    .filter(|intent| intent.parked)
+            {
+                self.cancel_automatic_handoff(&parked, wakes, "a manual hand-off replaced it")?;
+            }
             let pending = self.workspace.part_done_hand_off_from(source);
             if let Some(manager) = manager
                 && let Some(reserved) = self
@@ -2070,6 +2089,93 @@ impl WorkItemLaunchService {
         Ok(reply.state)
     }
 
+    /// Whether the automatic successor's first turn has started. From then on
+    /// the successor acts on the role, so the hand-off must commit at once:
+    /// waiting for the source to fall quiet again would leave two live chats
+    /// on one role.
+    pub(crate) fn automatic_successor_started(&self, intent: &AutomaticHandoff) -> bool {
+        let operation = &intent.request.operation_id;
+        let successor = derive_id(operation, roles::CHAT);
+        self.turn_state(&successor, &derive_id(operation, roles::MESSAGE))
+            .is_ok_and(|(state, _)| state == WorkItemLaunchState::Started)
+    }
+
+    /// Cancel an automatic hand-off that has not committed and cannot (or must
+    /// not) finish: the role stays with the source, an uncommitted reservation
+    /// of this operation is released, its unused successor is archived and
+    /// stopped, Workers and wakes it took go back to the source, and the
+    /// intent and its saved role transfer are dropped. The source is told why.
+    /// Refused for a committed hand-off.
+    pub(crate) fn cancel_automatic_handoff(
+        &self,
+        intent: &AutomaticHandoff,
+        wakes: &crate::orchestrator_wakes::OrchestratorWakes,
+        reason: &str,
+    ) -> Result<(), WorkOutlineError> {
+        if self.automatic_handoff_committed(intent) {
+            return Err(conflict("The automatic handoff already committed"));
+        }
+        if intent.coordinator {
+            return Err(conflict("A coordinator hand-off holds no role reservation to cancel"));
+        }
+        let operation = &intent.request.operation_id;
+        let successor = derive_id(operation, roles::CHAT);
+        let own_reservation = self.workspace.standing_role_of_chat(&intent.source)
+            .and_then(|role| self.workspace.pending_standing_hand_off(role.role, &role.scope_item_id))
+            .is_some_and(|pending| pending.from_chat_id == intent.source
+                && pending.to_chat_id == successor && pending.operation_id == *operation);
+        let successor_live = self.workspace.chat(&successor).map_err(engine_error)?
+            .is_some_and(|chat| !chat.archived && self.workspace.standing_role_of_chat(&successor).is_none());
+        if own_reservation {
+            let workers = self.workspace
+                .abandon_standing_role_hand_off(&intent.source, &successor, operation)
+                .map_err(conflict)?;
+            wakes.undo_orchestrator_hand_off(&intent.source, &successor, &workers)
+                .map_err(|detail| error(WorkOutlineErrorCode::Invalid, detail))?;
+        } else if successor_live {
+            // No reservation left (another hand-off replaced it): the
+            // successor never took the role, so it is only archived.
+            self.workspace.set_chat_archived(&successor, true).map_err(engine_error)?;
+        }
+        self.workspace.persist_registry_now().map_err(engine_error)?;
+        if successor_live || own_reservation {
+            self.doc_host.end_handed_off_turn_soon(&successor);
+        }
+        let tokens = self.sessions.agent_tokens();
+        tokens.pending_handoffs.discard(&intent.source, &successor)
+            .map_err(|err| engine_error(err.into()))?;
+        tokens.pending_handoffs.settle_automatic(&intent.source, operation, false)
+            .map_err(|err| engine_error(err.into()))?;
+        wakes.finish_automatic_manager_handoff(&successor, operation);
+        self.notify_chat(
+            &intent.source,
+            &derive_id(operation, "automatic-handoff-cancelled"),
+            &format!(
+                "[Mast system message: Automatic handoff {operation} to chat {successor} was cancelled: {reason}. This chat keeps its role; it can hand off again.]"
+            ),
+        )?;
+        self.doc_host.kick_drains();
+        Ok(())
+    }
+
+    /// [`Self::cancel_automatic_handoff`] for the watcher: under the launch
+    /// gate, and only while the intent is still saved (a concurrent manual
+    /// hand-off may have cancelled it first).
+    pub(crate) async fn cancel_saved_automatic_handoff(
+        &self,
+        intent: &AutomaticHandoff,
+        wakes: &crate::orchestrator_wakes::OrchestratorWakes,
+        reason: &str,
+    ) -> Result<(), WorkOutlineError> {
+        let _gate = self.gate.lock().await;
+        let saved = self.sessions.agent_tokens().pending_handoffs
+            .automatic_intent(&intent.source, &intent.request.operation_id);
+        match saved {
+            Some(saved) => self.cancel_automatic_handoff(&saved, wakes, reason),
+            None => Ok(()),
+        }
+    }
+
     pub(crate) fn automatic_handoff_still_owned(&self, intent: &AutomaticHandoff) -> bool {
         let successor = derive_id(&intent.request.operation_id, roles::CHAT);
         self.check_automatic_handoff(intent, &successor).is_ok()
@@ -2620,6 +2726,7 @@ No active workers.");
                 // A Lead and a Manager keep the parent that started them (the Manager above); a launch from the UI has none.
                 keeps_parent: true,
             }),
+            hand_off.is_some(),
         )?;
         // A Work Outline launch has no Run worktree directive, so stamp the
         // branch needed for opted-in PR tracking here. This launch-time lookup
@@ -3666,13 +3773,21 @@ No active workers.");
         config: Option<ChatConfig>,
         parent_chat_id: Option<&str>,
         role: Option<ProvisionalRole>,
+        parent_may_move: bool,
     ) -> Result<(), WorkOutlineError> {
         match self.workspace.chat(chat_id).map_err(engine_error)? {
             Some(chat) => {
                 if chat.space_id.as_deref() != Some(space_id) {
                     return Err(conflict("The launch's Chat belongs to another Space"));
                 }
-                if parent_chat_id.is_some() && chat.parent_chat_id.as_deref() != parent_chat_id {
+                // A hand-off successor's id is derived from its operation, so
+                // it is this launch's chat; its parent may since have been
+                // moved (by the user, or by its own parent's hand-off), and a
+                // retry keeps that move instead of failing on it forever.
+                if !parent_may_move
+                    && parent_chat_id.is_some()
+                    && chat.parent_chat_id.as_deref() != parent_chat_id
+                {
                     return Err(conflict("The launch's Chat has another parent Chat"));
                 }
                 if !same_path(chat.cwd.as_deref().unwrap_or(""), execution_root) {

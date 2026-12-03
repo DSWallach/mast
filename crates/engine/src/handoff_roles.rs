@@ -331,6 +331,31 @@ impl PendingHandoffs {
             .map(|entry| (entry.intent.archive, entry.roles.clone(), entry.automatic))
     }
 
+    /// Drop every saved role transfer from `source` to `successor`: the
+    /// hand-off was abandoned and must never be reconciled into a transfer.
+    pub(crate) fn discard(&self, source: &str, successor: &str) -> io::Result<()> {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let matches = |entry: &PendingRoleTransfer| {
+            entry.intent.source == source && entry.intent.requested_successor == successor
+        };
+        if !state.pending.iter().any(matches) {
+            return Ok(());
+        }
+        let pending = state.pending.iter().filter(|entry| !matches(entry)).cloned().collect();
+        state.replace(pending)
+    }
+
+    /// The saved automatic intent of `source` under `operation`, if any.
+    pub(crate) fn automatic_intent(&self, source: &str, operation: &str) -> Option<AutomaticHandoff> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .automatic
+            .iter()
+            .find(|intent| intent.source == source && intent.request.operation_id == operation)
+            .cloned()
+    }
+
     pub(crate) fn automatic_successor(&self, source: &str, operation: &str) -> bool {
         self.0
             .lock()

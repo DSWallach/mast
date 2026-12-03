@@ -156,11 +156,17 @@ fn start_inner(
                     }
                     continue;
                 }
+                // A parked intent still holding a Manager's reservation gets
+                // one more try per run: the conflict that parked it may be
+                // gone (a successor moved under another parent resumes). If
+                // it conflicts again, a non-credit intent is cancelled below
+                // rather than left holding the role half handed off.
                 let resume_parked = intent.parked && !committed
                     && workspace.standing_role_of_chat(&intent.source)
                         .is_some_and(|role| role.role == StandingRoleKind::Manager)
-                    && workspace.part_done_hand_off_from(&intent.source)
+                    && (workspace.part_done_hand_off_from(&intent.source)
                         .is_some_and(|pending| pending.operation_id == intent.request.operation_id)
+                        || (intent.credit_entry.is_none() && launch.automatic_handoff_still_owned(intent)))
                     && !rechecked_parked.contains(&intent.request.operation_id);
                 if intent.parked && !committed && !resume_parked {
                     // A parked intent whose source lost the role, or no
@@ -202,7 +208,13 @@ fn start_inner(
                 } else {
                     crate::coordinator_handoff::at_quiet_point(&sessions, &wakes, &handle, intent.critical)
                 };
-                if !committed && launch.automatic_handoff_still_owned(intent) && !ready {
+                // Once the successor's first turn started it acts on the
+                // role: commit now instead of waiting for the source to fall
+                // quiet (which a busy source may never do), so the scope moves
+                // to the successor and the source is stopped and retired.
+                if !committed && launch.automatic_handoff_still_owned(intent) && !ready
+                    && !launch.automatic_successor_started(intent)
+                {
                     continue;
                 }
                 if tokens.manager_status().test_hook("automatic_handoff_attempt", &intent.source) {
@@ -213,6 +225,19 @@ fn start_inner(
                 let operation = &intent.request.operation_id;
                 if resume_parked && result.as_ref().is_err_and(|error| error.code == WorkOutlineErrorCode::OperationConflict) {
                     rechecked_parked.insert(operation.clone());
+                    if intent.credit_entry.is_none()
+                        && !intent.coordinator
+                        && !launch.automatic_handoff_committed(intent)
+                        && let Err(error) = &result
+                    {
+                        // Parked twice: it cannot finish. Cancel it so the
+                        // Manager keeps a whole role and can hand off again.
+                        match launch.cancel_saved_automatic_handoff(intent, &wakes, &error.message).await {
+                            Ok(()) => { failures.remove(&intent.source); }
+                            Err(cancel) => tracing::warn!(chat = %intent.source, %cancel, "parked automatic handoff could not be cancelled"),
+                        }
+                        continue;
+                    }
                 }
                 match result {
                     Ok(WorkItemLaunchState::Started) => {
