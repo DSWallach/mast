@@ -383,7 +383,7 @@ fn reconcile_class(evidence: &[&ClassEvidence]) -> Option<TaskClass> {
         .all(|other| {
             other.class.domain == class.domain && other.class.complexity == class.complexity
         })
-        .then(|| class.clone())
+        .then_some(*class)
 }
 
 fn known(value: &Option<String>) -> Option<&str> {

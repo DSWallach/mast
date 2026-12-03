@@ -954,6 +954,7 @@ pub fn flatten_rows(
     (rows, ranges)
 }
 
+#[allow(clippy::too_many_arguments)] // flat parameters; a params struct would reshape every caller
 fn flatten_diff_tree(
     files: &[FileDiff],
     groups: &[SubmoduleGroup],

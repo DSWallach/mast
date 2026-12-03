@@ -976,10 +976,9 @@ impl PeerRegistry {
     pub fn remote_parents(&self, peer_id: &str) -> Vec<String> {
         let mut parents: Vec<String> = Vec::new();
         for chat in self.state_or_deny_all().chats.iter().rev().filter(|c| c.peer_id == peer_id) {
-            if let Some(parent) = &chat.remote_parent {
-                if !parents.contains(parent) && parents.len() < 50 {
-                    parents.push(parent.clone());
-                }
+            if let Some(parent) = &chat.remote_parent
+                && !parents.contains(parent) && parents.len() < 50 {
+                parents.push(parent.clone());
             }
         }
         parents
@@ -1234,6 +1233,7 @@ fn is_peer_only(method: &str) -> bool {
 const NOT_YOURS: &str = "that chat was not created by this paired peer";
 
 impl PeerGate {
+    #[allow(clippy::new_ret_no_self)] // returns the gate already wrapped as the RpcService it decorates
     pub fn new(inner: Arc<dyn RpcService>) -> Arc<dyn RpcService> {
         Arc::new(Self { inner, local_device: OnceCell::new(), peer: None, last_touch: Mutex::new(0), client: PeerClient::EngineLink })
     }
@@ -1745,6 +1745,7 @@ impl PeerGate {
                 let access = registry.access(&peer_id).ok_or_else(|| failed("peer no longer paired".into()))?;
                 let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(|| registry.data_dir.clone());
                 let dir = target.ancestors().find(|p| p.is_dir()).unwrap_or(&registry.data_dir);
+                #[allow(clippy::disallowed_methods)] // absolute /bin/df
                 let output = tokio::process::Command::new("/bin/df").arg("-Pk").arg(dir).env("LC_ALL", "C").output().await
                     .map_err(|e| failed(format!("disk capacity unavailable: {e}")))?;
                 let bytes = output.status.success().then(|| String::from_utf8_lossy(&output.stdout))

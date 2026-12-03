@@ -210,124 +210,6 @@ fn reconcile(inner: &Arc<SpacesSyncInner>, spaces: &[Space]) {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use crate::repos::{is_automatic_access_blocked, is_broad_workspace_root};
-    use std::path::Path;
-
-    #[test]
-    fn native_watch_skips_the_live_home_root() {
-        let home = crate::repos::home_dir();
-        assert!(is_broad_workspace_root(&home));
-        assert!(is_automatic_access_blocked(&home.join("Music")));
-        assert!(is_automatic_access_blocked(
-            &home.join("Pictures").join("Photos Library.photoslibrary")
-        ));
-        assert!(is_automatic_access_blocked(
-            &home.join("Documents").join("project")
-        ));
-        assert!(is_broad_workspace_root(Path::new("/")));
-        assert!(is_broad_workspace_root(Path::new("relative/project")));
-    }
-
-    /// A worktree at `wt` linked to `<repo>/.git` the way `git worktree add`
-    /// lays it out.
-    fn link_worktree(repo: &Path, wt: &Path) {
-        let admin = repo.join(".git/worktrees").join(wt.file_name().unwrap());
-        std::fs::create_dir_all(&admin).unwrap();
-        std::fs::write(admin.join("commondir"), "../..\n").unwrap();
-        std::fs::create_dir_all(wt).unwrap();
-        let admin = std::fs::canonicalize(&admin).unwrap();
-        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
-    }
-
-    #[tokio::test]
-    async fn repair_folds_worktree_spaces_and_rehomes_their_orphans_only_when_allowed() {
-        use crate::workspace_host::{WorkspaceHost, WorkspaceHostConfig};
-        use mast_doc::{REGISTRY_DOC_ID, RegistryDoc};
-        use std::sync::Arc;
-
-        let dir = tempfile::tempdir().unwrap();
-        let base = std::fs::canonicalize(dir.path()).unwrap();
-        let repo = base.join("repo");
-        let wt = repo.join(".worktrees/feature");
-        link_worktree(&repo, &wt);
-        let space = |id: &str, path: &Path| mast_proto::Space {
-            id: id.into(),
-            device_id: "dev".into(),
-            path: path.to_string_lossy().into_owned(),
-            name: None,
-            git_detected: true,
-            git_checked_at: None,
-            checkout_id: None,
-            created_at: chrono::Utc::now(),
-        };
-        let mut doc = RegistryDoc::new("dev");
-        let prompts = mast_proto::PrReviewPrompts::neutral();
-        doc.create_space_with_pr_prompts(&space("repo", &repo), &prompts)
-            .unwrap();
-        doc.create_space_with_pr_prompts(&space("wt", &wt), &prompts)
-            .unwrap();
-        let now = chrono::Utc::now();
-        doc.claim_chat("in-wt", wt.to_str(), Some("wt"), now);
-        doc.claim_chat("orphan-wt", wt.to_str(), Some("gone"), now);
-        doc.claim_chat("orphan-plain", base.to_str(), Some("gone"), now);
-        let store = Arc::new(mast_sync::DocsStore::open(&dir.path().join("store")).unwrap());
-        store
-            .save_snapshot(REGISTRY_DOC_ID, &doc.to_bytes().unwrap())
-            .unwrap();
-        let host = WorkspaceHost::open(
-            store,
-            WorkspaceHostConfig {
-                device_id: "dev".into(),
-                device_name: "Test".into(),
-                platform: "macos".into(),
-                org_id: "org".into(),
-                user_id: "user".into(),
-                edge: None,
-            },
-        )
-        .unwrap();
-        let space_of = |chat: &str| host.chat(chat).unwrap().map(|c| c.space_id.unwrap());
-        let spaces = || {
-            let mut ids: Vec<String> = host
-                .read_spaces()
-                .unwrap()
-                .into_iter()
-                .map(|s| s.id)
-                .collect();
-            ids.sort();
-            ids
-        };
-
-        let none = std::collections::HashSet::new();
-        // Not synced: nothing at all, not even the orphan deletes.
-        super::repair_spaces(&host, "dev", false, false, Some(&none));
-        assert_eq!(spaces(), ["repo", "wt"]);
-        assert_eq!(space_of("orphan-plain").as_deref(), Some("gone"));
-
-        // Outline writes switched off: no fold, but orphans still resolve.
-        super::repair_spaces(&host, "dev", true, true, Some(&none));
-        assert_eq!(spaces(), ["repo", "wt"]);
-        assert_eq!(space_of("in-wt").as_deref(), Some("wt"));
-        assert_eq!(space_of("orphan-wt").as_deref(), Some("repo"));
-        assert_eq!(space_of("orphan-plain"), None);
-
-        // Held Spaces unknown, or a scheduled task still launching into the
-        // worktree Space: no fold.
-        super::repair_spaces(&host, "dev", true, false, None);
-        assert_eq!(spaces(), ["repo", "wt"]);
-        let held = std::collections::HashSet::from(["wt".to_string()]);
-        super::repair_spaces(&host, "dev", true, false, Some(&held));
-        assert_eq!(spaces(), ["repo", "wt"]);
-        assert_eq!(space_of("in-wt").as_deref(), Some("wt"));
-
-        super::repair_spaces(&host, "dev", true, false, Some(&none));
-        assert_eq!(spaces(), ["repo"]);
-        assert_eq!(space_of("in-wt").as_deref(), Some("repo"));
-    }
-}
-
 /// Per-space task: trailing-debounce kicks, then recheck git presence.
 async fn entry_task(
     inner: Weak<SpacesSyncInner>,
@@ -514,5 +396,123 @@ async fn spaces_task(
                 sweep_orphans(&inner);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::repos::{is_automatic_access_blocked, is_broad_workspace_root};
+    use std::path::Path;
+
+    #[test]
+    fn native_watch_skips_the_live_home_root() {
+        let home = crate::repos::home_dir();
+        assert!(is_broad_workspace_root(&home));
+        assert!(is_automatic_access_blocked(&home.join("Music")));
+        assert!(is_automatic_access_blocked(
+            &home.join("Pictures").join("Photos Library.photoslibrary")
+        ));
+        assert!(is_automatic_access_blocked(
+            &home.join("Documents").join("project")
+        ));
+        assert!(is_broad_workspace_root(Path::new("/")));
+        assert!(is_broad_workspace_root(Path::new("relative/project")));
+    }
+
+    /// A worktree at `wt` linked to `<repo>/.git` the way `git worktree add`
+    /// lays it out.
+    fn link_worktree(repo: &Path, wt: &Path) {
+        let admin = repo.join(".git/worktrees").join(wt.file_name().unwrap());
+        std::fs::create_dir_all(&admin).unwrap();
+        std::fs::write(admin.join("commondir"), "../..\n").unwrap();
+        std::fs::create_dir_all(wt).unwrap();
+        let admin = std::fs::canonicalize(&admin).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+    }
+
+    #[tokio::test]
+    async fn repair_folds_worktree_spaces_and_rehomes_their_orphans_only_when_allowed() {
+        use crate::workspace_host::{WorkspaceHost, WorkspaceHostConfig};
+        use mast_doc::{REGISTRY_DOC_ID, RegistryDoc};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let repo = base.join("repo");
+        let wt = repo.join(".worktrees/feature");
+        link_worktree(&repo, &wt);
+        let space = |id: &str, path: &Path| mast_proto::Space {
+            id: id.into(),
+            device_id: "dev".into(),
+            path: path.to_string_lossy().into_owned(),
+            name: None,
+            git_detected: true,
+            git_checked_at: None,
+            checkout_id: None,
+            created_at: chrono::Utc::now(),
+        };
+        let mut doc = RegistryDoc::new("dev");
+        let prompts = mast_proto::PrReviewPrompts::neutral();
+        doc.create_space_with_pr_prompts(&space("repo", &repo), &prompts)
+            .unwrap();
+        doc.create_space_with_pr_prompts(&space("wt", &wt), &prompts)
+            .unwrap();
+        let now = chrono::Utc::now();
+        doc.claim_chat("in-wt", wt.to_str(), Some("wt"), now);
+        doc.claim_chat("orphan-wt", wt.to_str(), Some("gone"), now);
+        doc.claim_chat("orphan-plain", base.to_str(), Some("gone"), now);
+        let store = Arc::new(mast_sync::DocsStore::open(dir.path().join("store")).unwrap());
+        store
+            .save_snapshot(REGISTRY_DOC_ID, &doc.to_bytes().unwrap())
+            .unwrap();
+        let host = WorkspaceHost::open(
+            store,
+            WorkspaceHostConfig {
+                device_id: "dev".into(),
+                device_name: "Test".into(),
+                platform: "macos".into(),
+                org_id: "org".into(),
+                user_id: "user".into(),
+                edge: None,
+            },
+        )
+        .unwrap();
+        let space_of = |chat: &str| host.chat(chat).unwrap().map(|c| c.space_id.unwrap());
+        let spaces = || {
+            let mut ids: Vec<String> = host
+                .read_spaces()
+                .unwrap()
+                .into_iter()
+                .map(|s| s.id)
+                .collect();
+            ids.sort();
+            ids
+        };
+
+        let none = std::collections::HashSet::new();
+        // Not synced: nothing at all, not even the orphan deletes.
+        super::repair_spaces(&host, "dev", false, false, Some(&none));
+        assert_eq!(spaces(), ["repo", "wt"]);
+        assert_eq!(space_of("orphan-plain").as_deref(), Some("gone"));
+
+        // Outline writes switched off: no fold, but orphans still resolve.
+        super::repair_spaces(&host, "dev", true, true, Some(&none));
+        assert_eq!(spaces(), ["repo", "wt"]);
+        assert_eq!(space_of("in-wt").as_deref(), Some("wt"));
+        assert_eq!(space_of("orphan-wt").as_deref(), Some("repo"));
+        assert_eq!(space_of("orphan-plain"), None);
+
+        // Held Spaces unknown, or a scheduled task still launching into the
+        // worktree Space: no fold.
+        super::repair_spaces(&host, "dev", true, false, None);
+        assert_eq!(spaces(), ["repo", "wt"]);
+        let held = std::collections::HashSet::from(["wt".to_string()]);
+        super::repair_spaces(&host, "dev", true, false, Some(&held));
+        assert_eq!(spaces(), ["repo", "wt"]);
+        assert_eq!(space_of("in-wt").as_deref(), Some("wt"));
+
+        super::repair_spaces(&host, "dev", true, false, Some(&none));
+        assert_eq!(spaces(), ["repo"]);
+        assert_eq!(space_of("in-wt").as_deref(), Some("repo"));
     }
 }

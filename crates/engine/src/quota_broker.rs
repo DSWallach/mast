@@ -18,6 +18,8 @@
 //! Admission requires a current, authoritative reading. A local estimate is
 //! available for display after a failed probe and cannot authorize work.
 
+#![allow(clippy::result_large_err)] // ProbeError is returned by value across the probe/broker APIs; boxing it reshapes every caller
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Duration;

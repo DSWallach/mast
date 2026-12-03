@@ -1,7 +1,7 @@
 //! A dedicated action tool. Manual external-run registration never calls it.
 
 use super::*;
-use crate::external_runs::launcher::{self, Action, Dispatch};
+use crate::external_runs::launcher::{Action, Dispatch};
 use crate::permission_rules::{PermissionRequest, RuleDecision};
 use mast_proto::{UserActionKind, WorkOutlineActorKind};
 

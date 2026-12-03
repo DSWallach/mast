@@ -207,6 +207,7 @@ fn tracker_select_rows(facts: &mut TeamFacts, snapshot: Option<&mast_proto::Work
     (other_chats, additional_chats)
 }
 
+#[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
 fn tracker_reconcile_project(
     snapshot: &mast_proto::WorkOutlineSnapshot,
     root: &str,
@@ -1093,12 +1094,15 @@ impl Shell {
         }).detach();
     }
 
+    #[allow(dead_code)] // the board-links request path has no caller yet
     pub(crate) fn board_links_revision(&self) -> u64 { self.board_links_revision }
 
+    #[allow(dead_code)] // the board-links request path has no caller yet
     pub(crate) fn board_link_versions(&self, ids: &[String]) -> Vec<u64> {
         ids.iter().map(|id| self.board_link_versions.get(id).copied().unwrap_or(0)).collect()
     }
 
+    #[allow(dead_code)] // the board-links request path has no caller yet
     pub(crate) fn board_link_statuses(&self, ids: &[String]) -> std::collections::HashMap<String, mast_engine::pr_ticket_cache::ChatLinkStatus> {
         ids.iter().filter_map(|id| Some((id.clone(), self.chat_header_links.get(id)?.status.clone()?))).collect()
     }
@@ -1110,6 +1114,7 @@ impl Shell {
         }).cloned().collect()
     }
 
+    #[allow(dead_code)] // the board-links request path has no caller yet
     pub(super) fn board_links_due(&self, ids: &[String], cx: &App) -> Vec<String> {
         let mut due = self.board_links_due_all(ids, cx);
         due.truncate(8usize.saturating_sub(self.chat_header_links_pending.len()));
@@ -1129,6 +1134,7 @@ impl Shell {
         }
     }
 
+    #[allow(dead_code)] // the board-links request path has no caller yet
     pub(crate) fn request_board_links(&mut self, ids: &[String], cx: &mut Context<Self>) {
         let ids = self.board_links_due(ids, cx);
         self.board_links_generation = self.board_links_generation.wrapping_add(1);
@@ -1142,6 +1148,7 @@ impl Shell {
         }).detach();
     }
 
+    #[allow(dead_code)] // the board-links request path has no caller yet
     pub(crate) fn cancel_board_links(&mut self) { self.board_links_generation = self.board_links_generation.wrapping_add(1); }
 
     #[cfg(feature = "snapshot")]

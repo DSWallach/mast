@@ -774,7 +774,7 @@ fn an_unpinned_manager_hand_off_pins_nothing() {
     let (mut doc, item) = role_doc(&["first", "second"]);
     doc.adopt_standing_role(StandingRoleKind::Manager, &item, "first", &[]).unwrap();
     doc.rotate_standing_role_for_chat("first", "second").unwrap().unwrap();
-    assert!(doc.sidebar_preferences().map_or(true, |p| p.pinned_session_ids.is_empty()));
+    assert!(doc.sidebar_preferences().is_none_or(|p| p.pinned_session_ids.is_empty()));
 }
 
 #[test]

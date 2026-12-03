@@ -1933,8 +1933,10 @@ mod tests {
         .unwrap();
         host.update(cx, |shell, window, cx| {
             shell.close_workspace_search(window, cx);
-            let mut map = KeymapConfig::default();
-            map.quick_open = "mod-alt-o".into();
+            let map = KeymapConfig {
+                quick_open: "mod-alt-o".into(),
+                ..Default::default()
+            };
             apply_keymap(cx, &map, ComposerSendBehavior::default());
         })
         .unwrap();

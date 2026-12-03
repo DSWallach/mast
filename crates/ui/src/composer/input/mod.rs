@@ -2,7 +2,7 @@ use super::*;
 
 /// Shaping inputs excluding mutable viewport and selection geometry.
 #[derive(Clone, PartialEq)]
-struct InputLayoutKey {
+pub(super) struct InputLayoutKey {
     width: Pixels,
     font: gpui::Font,
     font_size: Pixels,
@@ -1862,7 +1862,7 @@ struct ComposerTextElement {
     max_content_height: f32,
 }
 
-struct MentionPathTooltip {
+pub(super) struct MentionPathTooltip {
     path: SharedString,
     /// Stable for one `Waiting → Visible` promotion; a later activation gets
     /// a new key and therefore exactly one fresh fade-in.

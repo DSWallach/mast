@@ -2730,6 +2730,7 @@ impl Transcript {
             .map(|(_, ix)| *ix);
         let row_key = row_id.clone();
         let entity = cx.weak_entity();
+        #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
         let handler: Rc<dyn Fn(usize, SharedString, &mut Window, &mut gpui::App)> =
             Rc::new(move |ix, code, _window, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(code.to_string()));
@@ -2875,6 +2876,7 @@ impl Transcript {
 /// run when there are none), with the same selection machinery as rendered
 /// markdown — the element registers into the frame's document-ordered
 /// registry, so drags select, span into adjacent rows, and Cmd+C copies.
+#[allow(clippy::too_many_arguments)] // flat parameters; a params struct would reshape every caller
 fn user_bubble_text(
     row_id: &SharedString,
     text: SharedString,
@@ -3218,18 +3220,17 @@ fn user_bubble_text(
                             .aria_label(label)
                             .focus_visible(|style| style.border_1().border_color(theme.accent))
                             .on_key_down(move |event: &gpui::KeyDownEvent, window, cx| {
-                                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                    if let Some(chat_id) = focus_chat.clone() {
-                                        code_refs::activate(
-                                            reference.as_ref().clone(),
-                                            focus_state.clone(),
-                                            chat_id,
-                                            focus_link.clone(),
-                                            window,
-                                            cx,
-                                        );
-                                        cx.stop_propagation();
-                                    }
+                                if matches!(event.keystroke.key.as_str(), "enter" | "space")
+                                    && let Some(chat_id) = focus_chat.clone() {
+                                    code_refs::activate(
+                                        reference.as_ref().clone(),
+                                        focus_state.clone(),
+                                        chat_id,
+                                        focus_link.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                    cx.stop_propagation();
                                 }
                             })
                             .on_a11y_action(gpui::AccessibleAction::Click, move |_, window, cx| {
@@ -4158,6 +4159,7 @@ fn activity_ribbon(path: &mut PathBuilder, points: &[Point<Pixels>]) {
 }
 
 /// A plain activity row, or a card for a subagent without a linked document.
+#[allow(clippy::too_many_arguments)] // flat parameters; a params struct would reshape every caller
 fn tool_chip(
     tool: &ToolItem,
     rail: bool,

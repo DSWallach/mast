@@ -492,9 +492,7 @@ impl WakeCore {
             let source = event.worker_chat_id.clone();
             o.held.retain(|e| !(e.advisory && e.worker_chat_id == source));
         }
-        if o.held.iter().all(is_quiet) && !is_quiet(&event) {
-            o.window_start_ms = Some(now);
-        } else if o.held.is_empty() {
+        if (o.held.iter().all(is_quiet) && !is_quiet(&event)) || o.held.is_empty() {
             o.window_start_ms = Some(now);
         }
         o.held.push(event);

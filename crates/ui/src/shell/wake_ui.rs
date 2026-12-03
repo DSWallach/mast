@@ -171,6 +171,7 @@ impl Shell {
             .unwrap_or_default()
     }
 
+    #[allow(clippy::too_many_arguments)] // flat parameters; a params struct would reshape every caller
     fn wake_toggle_chip(
         &self,
         chat_id: &str,

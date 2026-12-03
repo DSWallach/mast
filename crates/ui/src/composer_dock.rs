@@ -246,6 +246,7 @@ impl DockState {
         } else {
             // A click after an idle window is the START of the new motion,
             // not elapsed animation time. Keep the last painted velocity.
+            #[allow(clippy::unnecessary_unwrap)] // guarded unwrap kept; an if-let would reshape the branch chain
             let dt = if docked != self.frame.docked {
                 0.0
             } else {

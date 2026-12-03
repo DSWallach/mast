@@ -39,7 +39,7 @@ fn main() {
     let revision = std::env::var("MAST_USAGE_BUILD_REVISION")
         .ok()
         .filter(|s| valid_explicit_revision(s))
-        .or_else(|| git(&["rev-parse", "HEAD"]).map(|sha| stamp_dirty(sha)))
+        .or_else(|| git(&["rev-parse", "HEAD"]).map(stamp_dirty))
         .unwrap_or_else(|| "unknown".into());
     println!("cargo:rustc-env=MAST_USAGE_BUILD_REVISION={revision}");
     for path in ["HEAD", "packed-refs"] {

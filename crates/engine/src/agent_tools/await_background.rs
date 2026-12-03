@@ -88,6 +88,7 @@ fn probe_job(host: &str, name: &str) -> Probe {
     if host == "local" {
         return probe_local(name, &std::env::var("MAST_JOB_RECEIPT_DIR").unwrap_or_else(|_| "/tmp".into()));
     }
+    #[allow(clippy::disallowed_methods)] // pre-existing bare `ssh` spawn; moving it behind mast_harness is a behaviour change
     let out = std::process::Command::new("ssh")
         .args([
             "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
@@ -110,6 +111,7 @@ fn unknown_counts(local: bool, now_ms: i64, since_ms: i64) -> bool {
 }
 
 fn probe_local(name: &str, dir: &str) -> Probe {
+    #[allow(clippy::disallowed_methods)] // pre-existing bare `sh` spawn; moving it behind mast_harness is a behaviour change
     let out = std::process::Command::new("sh").arg("-c").arg(REMOTE_PROBE).arg("sh").arg(name).arg(dir).output();
     match out {
         Ok(out) if out.status.success() => parse_probe(&String::from_utf8_lossy(&out.stdout)),

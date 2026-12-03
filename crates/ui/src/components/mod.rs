@@ -498,6 +498,7 @@ pub fn user_message_bubble(
 }
 
 /// Wrap the assistant reply when design overrides ask for a surface.
+#[allow(clippy::too_many_arguments)] // flat parameters; a params struct would reshape every caller
 pub fn agent_message_bubble(
     theme: &Theme,
     _identity: gpui::Hsla,

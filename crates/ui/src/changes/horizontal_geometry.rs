@@ -38,6 +38,7 @@ thread_local! {
 }
 
 thread_local! {
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     static CH_ADVANCE_CACHE: std::cell::RefCell<Option<((u32, u32, u32, SharedString), f32)>> =
         const { std::cell::RefCell::new(None) };
 }

@@ -209,6 +209,7 @@ impl Composer {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)] // flat parameters; a params struct would reshape every caller
     async fn queue_send(
         send: &PreparedSend,
         this: &gpui::WeakEntity<Composer>,
@@ -239,7 +240,7 @@ impl Composer {
                 .zip(&attachment_paths)
                 .map(|(attachment, path)| (attachment.id.clone(), path.clone()))
                 .collect();
-            let queue_body = appshots::with_appshots(&text, &staged_appshots, &appshot_paths);
+            let queue_body = appshots::with_appshots(text, staged_appshots, &appshot_paths);
             let queue_text = if !clean_queue_attachment_text {
                 content.as_str()
             } else if queue_body.trim().is_empty() && !attachment_paths.is_empty() {
@@ -310,7 +311,7 @@ impl Composer {
         // or IPC), but a deferred engine handle can park forever.
         *dispatch_attempted = true;
         let queued = attachments::call_with_timeout(
-            &engine,
+            engine,
             cx.background_executor(),
             methods::QUEUE_COMMAND,
             params,
@@ -435,7 +436,7 @@ impl Composer {
             let mut plan_reply: Option<wc::PlanReply> = None;
             if choice.first_step() == wc::PreSendStep::Plan {
                 let planned = attachments::call_with_timeout(
-                    &engine,
+                    engine,
                     cx.background_executor(),
                     wc::PLAN_CHAT_WORKSPACE,
                     serde_json::json!({ "message": workspace_message, "cwd": repo_path }),
@@ -456,13 +457,13 @@ impl Composer {
             }
             if create {
                 let created = attachments::call_with_timeout(
-                    &engine,
+                    engine,
                     cx.background_executor(),
                     wc::CREATE_CHAT_WORKTREE,
                     serde_json::json!({
                         "chatId": chat_id,
                         "repoPath": repo_path,
-                        "name": wc::worktree_name(&worktree_name_source),
+                        "name": wc::worktree_name(worktree_name_source),
                     }),
                     wc::CREATE_TIMEOUT,
                 )
@@ -604,7 +605,7 @@ impl Composer {
                 object.insert("followupOf".into(), serde_json::Value::String(run.clone()));
             }
             if let Err(err) = attachments::call_with_timeout(
-                &engine,
+                engine,
                 cx.background_executor(),
                 methods::MUTATE,
                 mutate,
@@ -678,7 +679,7 @@ impl Composer {
             }
             for (att, upload_id) in staged.iter().zip(upload_ids) {
                 if let Err(err) = attachments::upload_attachment(
-                    &engine,
+                    engine,
                     cx.background_executor(),
                     None,
                     upload_id,
@@ -713,7 +714,7 @@ impl Composer {
             }
             for (att, upload_id) in staged.iter().zip(upload_ids) {
                 match attachments::upload_attachment(
-                    &engine,
+                    engine,
                     cx.background_executor(),
                     host_device_id.as_deref(),
                     upload_id,
@@ -739,7 +740,7 @@ impl Composer {
             for (path, att) in attachment_paths.iter().zip(staged) {
                 attachments::seed_attachment(&seed_device, path, &att.name, att.image.clone());
                 if seed_device != *device_id {
-                    attachments::seed_attachment(&device_id, path, &att.name, att.image.clone());
+                    attachments::seed_attachment(device_id, path, &att.name, att.image.clone());
                 }
             }
             let appshot_paths: HashMap<String, String> = staged
@@ -748,7 +749,7 @@ impl Composer {
                 .map(|(attachment, path)| (attachment.id.clone(), path.clone()))
                 .collect();
             content = attachments::with_attachments(
-                &appshots::with_appshots(&text, &staged_appshots, &appshot_paths),
+                &appshots::with_appshots(text, staged_appshots, &appshot_paths),
                 &attachment_paths,
             );
             // A normal send already has an optimistic echo: refresh it
@@ -771,7 +772,7 @@ impl Composer {
                 let echo_chat_id = chat_id.clone();
                 this.update(cx, |composer, cx| {
                     composer.state.update(cx, |s, cx| {
-                        s.remove_echo(&echo_chat_id, &message_id);
+                        s.remove_echo(&echo_chat_id, message_id);
                         s.push_echo(&echo_chat_id, refreshed);
                         cx.notify();
                     });
@@ -1187,6 +1188,7 @@ impl Composer {
         })
     }
 
+    #[allow(clippy::ptr_arg)] // callers hold Strings; signature kept
     fn publish_send_echo(
         &mut self,
         is_new: bool,
@@ -1207,11 +1209,11 @@ impl Composer {
                 s.select_chat(Some(chat_id.clone()), cx);
             }
             if should_publish_optimistic_echo(queue) {
-                s.push_echo(&chat_id, echo);
+                s.push_echo(chat_id, echo);
                 // Working overlay until the host executes the queued command —
                 // without it a remote send flashed Completed (and could ring
                 // the done-chime) in the queue→drain→sync gap.
-                s.begin_pending_send(&chat_id, &message_id, chrono::Utc::now());
+                s.begin_pending_send(chat_id, message_id, chrono::Utc::now());
             }
             cx.notify();
         });

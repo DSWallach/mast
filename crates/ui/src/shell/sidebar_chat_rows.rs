@@ -224,6 +224,7 @@ impl Render for SidebarPane {
 }
 
 impl Shell {
+    #[allow(clippy::too_many_arguments)] // flat parameters; a params struct would reshape every caller
     pub(super) fn render_chat_row(
         &self,
         id: String,

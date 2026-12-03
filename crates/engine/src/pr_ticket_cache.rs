@@ -54,6 +54,7 @@ const PR_RETRY_CEILING: Duration = Duration::from_secs(15 * 60);
 
 /// What one throttled sweep lookup found.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)] // short-lived in-process value; boxing only reshapes construction and matches
 pub(crate) enum PrLookup {
     Found(PrStatus),
     /// `gh` said the PR does not exist.
@@ -755,7 +756,7 @@ impl PrTicketCache {
             _ => None,
         };
         if let Some(key) = branch_key {
-            let mut refresh = false;
+            let refresh;
             {
                 let cache = lock(&self.inner.pr_cache);
                 match cache.get(&key) {
