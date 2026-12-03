@@ -91,11 +91,29 @@ pub struct ScheduledFixture {
     pub pinned: bool,
 }
 
+/// The `review-dock` walkthrough: a `mast.review/v1` sidecar for PR #312.
+const REVIEW_DOCK_SIDECAR: &str = r#"{
+  "schema": "mast.review/v1",
+  "pr": {"repo": "fixture/space-0", "number": 312, "headSha": "a683ce9f00000000000000000000000000000000", "baseSha": "9f1e2c0000000000000000000000000000000000"},
+  "summary": "Role rows and the combine setting.",
+  "steps": [
+    {"id": "s1", "title": "Combine-with-item setting", "file": "src/settings.rs", "hunks": [{"newStart": 1, "newEnd": 4}], "what": "Adds the setting.", "why": "Rows fold pinned chats.", "risk": "low", "riskNote": "", "tags": []},
+    {"id": "s2", "title": "Role rows render with rail and badge", "file": "src/rows.rs", "hunks": [{"newStart": 1, "newEnd": 8}], "what": "Draws the role rail.", "why": "Roles read at a glance.", "risk": "none", "riskNote": "", "tags": []},
+    {"id": "s3", "title": "Combined row hoisting", "file": "src/rows.rs", "hunks": [{"newStart": 20, "newEnd": 30}], "what": "Keeps only the combined kids.", "why": "A collapsed ancestor hoists the row.", "risk": "high", "riskNote": "Check the early return.", "tags": []}
+  ],
+  "highlights": [],
+  "questions": [],
+  "suggestedComments": []
+}"#;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArtifactFixture {
     pub item: usize,
     pub title: &'static str,
     pub body: &'static str,
+    /// Index in `chats` of the chat a Review artifact belongs to; `None`
+    /// registers an ordinary artifact on `item`.
+    pub review_chat: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,6 +135,9 @@ impl SmallWorld {
     pub const PRESET: &'static str = "small";
     pub const SCHEDULED_PINS: &'static str = "scheduled-pins";
     pub const WORK_ITEM_REVIEW: &'static str = "work-item-review";
+    /// The small world with a review walkthrough on chat 0, "Review the
+    /// workspace" (R17): three steps, one of them a risk.
+    pub const REVIEW_DOCK: &'static str = "review-dock";
     /// The small world with a build queue (see `materialize::attach_build_queue`).
     pub const BUILDS: &'static str = "builds";
     /// A composer queue with a reply, an agent relay, and an automated row needing review.
@@ -158,6 +179,7 @@ impl SmallWorld {
             Self::PRESET => Ok(Self::PRESET),
             Self::SCHEDULED_PINS => Ok(Self::SCHEDULED_PINS),
             Self::WORK_ITEM_REVIEW => Ok(Self::WORK_ITEM_REVIEW),
+            Self::REVIEW_DOCK => Ok(Self::REVIEW_DOCK),
             Self::BUILDS => Ok(Self::BUILDS),
             Self::COMPOSER_QUEUE => Ok(Self::COMPOSER_QUEUE),
             Self::ITEM_MODEL_DEFAULTS => Ok(Self::ITEM_MODEL_DEFAULTS),
@@ -188,6 +210,15 @@ impl SmallWorld {
                     item: 3,
                     title: "Search acceptance notes",
                     body: "# Search acceptance notes\n\nOpen search from the sidebar.",
+                    review_chat: None,
+                });
+            }
+            Self::REVIEW_DOCK => {
+                world.artifacts.push(ArtifactFixture {
+                    item: 3,
+                    title: "Review fixture",
+                    body: REVIEW_DOCK_SIDECAR,
+                    review_chat: Some(0),
                 });
             }
             Self::HANDOFF_DIRECTIVES => {

@@ -14,6 +14,8 @@ use mast_proto::{
 
 use crate::theme::Theme;
 
+mod pane;
+
 actions!(
     review_walkthrough,
     [
@@ -86,6 +88,11 @@ pub(crate) struct ReviewHost {
 }
 
 impl ReviewHost {
+    /// The loaded walkthrough, for the shell's ⌘J and esc routing.
+    pub(crate) fn walkthrough(&self) -> Option<&Entity<Walkthrough>> {
+        self.view.as_ref()
+    }
+
     pub(crate) fn new(
         state: Entity<crate::state::AppState>,
         chat_id: String,
@@ -370,6 +377,7 @@ pub(crate) struct Walkthrough {
     step_panel: Option<super::explanation::ExplanationPanel>,
     step_task: Option<Task<()>>,
     step_cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pane: pane::PaneState,
 }
 
 /// Presentation data independent of whether the review targets a PR or branch.
@@ -380,6 +388,8 @@ struct TourReview {
     suggested_comments: Vec<mast_proto::ReviewSuggestedComment>,
     head: String,
     target_key: String,
+    /// The pane header's target: `PR #312` or the branch name.
+    label: String,
 }
 
 #[derive(serde::Deserialize)]
@@ -414,6 +424,10 @@ impl ReviewDocument {
             }
         };
         let target_key = target.state_key();
+        let label = match &target {
+            ReviewTarget::PullRequest { number, .. } => format!("PR #{number}"),
+            ReviewTarget::Branch { branch, .. } => branch.clone().unwrap_or_else(|| "Branch".into()),
+        };
         Ok((
             target,
             TourReview {
@@ -423,6 +437,7 @@ impl ReviewDocument {
                 suggested_comments: self.suggested_comments,
                 head,
                 target_key,
+                label,
             },
         ))
     }
@@ -597,6 +612,7 @@ impl Walkthrough {
             step_panel: None,
             step_task: None,
             step_cancelled: None,
+            pane: Default::default(),
         }
     }
 
@@ -731,6 +747,7 @@ impl Render for Walkthrough {
             .as_ref()
             .map(|changes| changes.update(cx, |changes, cx| changes.render_header_controls(cx)));
         let mut draft_count = 0;
+        let mut drafts: Vec<mast_proto::ReviewDraft> = Vec::new();
         if let Some(changes) = &self.changes {
             changes.update(cx, |changes, cx| changes.ensure_content(cx));
             let changes = changes.read(cx);
@@ -748,7 +765,10 @@ impl Render for Walkthrough {
             }
             self.target_selected =
                 changes.review_target.as_deref() == Some(self.review.target_key.as_str());
-            if self.target_selected { draft_count = changes.local_review_drafts.get(&self.review.target_key).map_or(0, Vec::len); }
+            if self.target_selected {
+                drafts = changes.local_review_drafts.get(&self.review.target_key).cloned().unwrap_or_default();
+                draft_count = drafts.len();
+            }
             self.viewed = changes
                 .review_state
                 .as_ref()
@@ -776,8 +796,14 @@ impl Render for Walkthrough {
             self.file_progress.as_ref().map_or(0, |(_, _, count)| *count),
             self.files.len(), draft_count, if draft_count == 1 { "draft" } else { "drafts" }
         );
-        let mut steps = div().id("review-steps").flex().flex_col().gap_1();
+        let behavior = theme.ui_style.behavior;
+        // Compact lists only the current step (mockup 08).
+        let listed = pane::listed_steps(self.review.steps.len(), self.selected, behavior.pane_dock);
+        let mut steps = div().id("review-steps").debug_selector(|| "review-steps".into()).flex().flex_col().gap_1();
         for (index, step) in self.review.steps.iter().enumerate() {
+            if !listed.contains(&index) {
+                continue;
+            }
             let selected = index == self.selected;
             let hunks = &coverage.steps[index];
             let reviewed = coverage.complete[index]
@@ -842,6 +868,21 @@ impl Render for Walkthrough {
                             .child("•"),
                     ),
             );
+            // Guided: the step's note under every step, with its hunk count.
+            if behavior.detail_columns {
+                steps = steps.child(
+                    div()
+                        .id(("review-step-detail", index))
+                        .pl(px(22.0))
+                        .text_size(crate::typography::ui_rems(11.0))
+                        .text_color(theme.text_faint)
+                        .child(format!(
+                            "{}{}",
+                            pane::count_label(hunks.len(), "hunk", "hunks", true),
+                            if step.what.trim().is_empty() { String::new() } else { format!(" · {}", step.what.trim()) }
+                        )),
+                );
+            }
         }
         let mut uncovered = div()
             .id("review-uncovered")
@@ -1087,6 +1128,130 @@ impl Render for Walkthrough {
                         .on_click(cx.listener(|this, _, _, cx| this.mark_step(cx))),
                 )
         });
+        let stale = self.stale_head.clone().map(|head| {
+            div()
+                .id("review-stale")
+                .debug_selector(|| "review-stale".into())
+                .p_2()
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(theme.warning)
+                .text_color(theme.warning)
+                .child(pane::stale_text(&self.review.head, &head, behavior.detail_columns))
+        });
+        let hints = crate::components::walkthrough_hints(div(), &theme, |view| {
+            let keymap = crate::settings::current(cx).keymap;
+            view.child(
+                div().flex().gap(px(Theme::SPACE_SM)).children(
+                    [
+                        (crate::settings::ShortcutId::ReviewPreviousStep, "Previous"),
+                        (crate::settings::ShortcutId::ReviewNextStep, "Next"),
+                        (crate::settings::ShortcutId::ReviewMarkReviewed, "Reviewed"),
+                    ]
+                    .into_iter()
+                    .filter_map(|(id, label)| {
+                        crate::work_outline::hints::shortcut_combo(&keymap, id).map(|combo| {
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(Theme::SPACE_XS))
+                                .child(crate::work_outline::hints::kbd_chip(&theme, &combo))
+                                .child(label)
+                        })
+                    }),
+                ),
+            )
+        });
+        let progress_row = div()
+            .id("review-progress")
+            .debug_selector(|| "review-progress".into())
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .text_color(theme.text_muted)
+            .when(true, |el| crate::components::walkthrough_progress(el, &theme))
+            .child(
+                div()
+                    .flex().items_center()
+                    .child(div().id("review-mode-tour").cursor_pointer().when(true, |el| crate::components::walkthrough_segment(el, &theme, self.tour)).child("Tour")
+                        .on_click(cx.listener(|this, _, window, cx| { window.focus(&this.focus, cx); if !this.tour { this.toggle_mode(cx); } })))
+                    .child(div().id("review-mode").cursor_pointer().when(true, |el| crate::components::walkthrough_segment(el, &theme, !self.tour)).child("All changes")
+                        .on_click(cx.listener(|this, _, window, cx| { window.focus(&this.focus, cx); if this.tour { this.toggle_mode(cx); } }))),
+            )
+            .child(crate::components::walkthrough_progress_label(progress, &theme));
+        let words = behavior.detail_columns;
+        let walkthrough_header = div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .text_size(crate::typography::ui_rems(11.0))
+            .text_color(theme.text_faint)
+            .child("Walkthrough")
+            .child(crate::components::table_parts::chip(
+                &theme,
+                pane::count_label(self.review.steps.len(), "step", "steps", words),
+                None,
+            ))
+            .child(crate::components::table_parts::chip(
+                &theme,
+                pane::count_label(pane::risk_count(&self.review.steps), "risk", "risks", words),
+                Some(theme.warning),
+            ));
+        let pane_header = self.pane_header(&theme, cx);
+        let sections = self.review_sections(&drafts, &theme);
+        let pane_body = div()
+            .id("review-pane-body")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p(px(12.0))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .children(crate::components::help_card(
+                "review-walkthrough",
+                "Walkthrough",
+                "Follow each step to understand the change, then mark it reviewed.",
+                &theme,
+                cx,
+            ))
+            .when(!self.target_selected && self.changes.is_some(), |view| {
+                view.child(
+                    div().flex().flex_col().gap(px(Theme::SPACE_MD))
+                        .text_color(theme.text_muted)
+                        .child("Select the review target in Changes to track progress."),
+                )
+            })
+            .children(stale)
+            .child(progress_row)
+            .when(self.tour, |el| {
+                el.child(walkthrough_header)
+                    .child(steps)
+                    .children(note)
+                    .child(uncovered)
+            })
+            .child(hints)
+            .children(sections);
+        let pane = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(pane_header)
+            .child(pane_body)
+            .into_any_element();
+        let diff = self.changes.clone().map(|changes| {
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .when_some(controls, |view, controls| {
+                    view.child(crate::surface_chrome::toolbar(&theme).child(controls))
+                })
+                .child(div().flex_1().min_h_0().child(changes))
+                .into_any_element()
+        });
+        let layout = self.layout(diff, pane, &theme, cx);
         div()
             .id("review-walkthrough")
             .track_focus(&self.focus)
@@ -1105,134 +1270,11 @@ impl Render for Walkthrough {
                 }),
             )
             .size_full()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .p_2()
             .when(true, crate::components::changes_body_text)
             .text_color(theme.text)
-            // No fill: the host paints it (the pane fill in the right pane,
-            // the page background full width; D-70).
-            .children(crate::components::help_card(
-                "review-walkthrough",
-                "Walkthrough",
-                "Follow each step to understand the change, then mark it reviewed.",
-                &theme,
-                cx,
-            ))
-            .when(!self.target_selected && self.changes.is_some(), |view| {
-                view.child(
-                    div().flex().flex_col().gap(px(Theme::SPACE_MD))
-                        .text_color(theme.text_muted)
-                        .child("Select the review target in Changes to track progress."),
-                )
-            })
-            .when_some(self.stale_head.clone(), |view, head| {
-                let before: String = self.review.head.chars().take(7).collect();
-                let after: String = head.chars().take(7).collect();
-                view.child(
-                    div()
-                        .id("review-stale")
-                        .debug_selector(|| "review-stale".into())
-                        .p_2()
-                        .bg(theme.surface_raised)
-                        .text_color(theme.warning)
-                        .child(format!("Stale review: head moved {before} → {after}")),
-                )
-            })
-            .when_some(controls, |view, controls| {
-                view.child(crate::surface_chrome::toolbar(&theme).child(controls))
-            })
-            .when(true, |view| crate::components::walkthrough_hints(view, &theme, |view| {
-                    let keymap = crate::settings::current(cx).keymap;
-                    view.child(
-                        div().flex().gap(px(Theme::SPACE_SM)).children(
-                            [
-                                (crate::settings::ShortcutId::ReviewPreviousStep, "Previous"),
-                                (crate::settings::ShortcutId::ReviewNextStep, "Next"),
-                                (crate::settings::ShortcutId::ReviewMarkReviewed, "Reviewed"),
-                            ]
-                            .into_iter()
-                            .filter_map(|(id, label)| {
-                                crate::work_outline::hints::shortcut_combo(&keymap, id).map(
-                                    |combo| {
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(Theme::SPACE_XS))
-                                            .child(crate::work_outline::hints::kbd_chip(
-                                                &theme, &combo,
-                                            ))
-                                            .child(label)
-                                    },
-                                )
-                            }),
-                        ),
-                    )
-                }))
-            .child(
-                div()
-                    .id("review-progress")
-                    .debug_selector(|| "review-progress".into())
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .text_color(theme.text_muted)
-                    .when(true, |el| crate::components::walkthrough_progress(el, &theme))
-                    .child(
-                        div()
-                            .flex().items_center()
-                            .child(div().id("review-mode-tour").cursor_pointer().when(true, |el| crate::components::walkthrough_segment(el, &theme, self.tour)).child("Tour")
-                                .on_click(cx.listener(|this, _, window, cx| { window.focus(&this.focus, cx); if !this.tour { this.toggle_mode(cx); } })))
-                            .child(div().id("review-mode").cursor_pointer().when(true, |el| crate::components::walkthrough_segment(el, &theme, !self.tour)).child("All changes")
-                                .on_click(cx.listener(|this, _, window, cx| { window.focus(&this.focus, cx); if this.tour { this.toggle_mode(cx); } }))),
-                    )
-                    .child(crate::components::walkthrough_progress_label(progress, &theme)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .gap_3()
-                    .when(self.tour, |row| {
-                        row.child(
-                            div()
-                                .id("review-navigation")
-                                .w(px(180.))
-                                .min_h_0()
-                                .overflow_y_scroll()
-                                .flex()
-                                .flex_col()
-                                .gap_3()
-                                .when(true, |el| crate::components::walkthrough_navigation(el, &theme))
-                                .child(steps)
-                                .child(uncovered),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .gap_3()
-                            .when_some(self.changes.clone(), |row, changes| {
-                                row.child(div().flex_1().min_w_0().child(changes))
-                            })
-                            .when(self.tour, |row| {
-                                row.child(
-                                    div()
-                                        .id("review-notes")
-                                        .when(self.changes.is_some(), |el| el.w(px(240.)).min_w(px(200.)).max_w(px(280.)))
-                                        .when(self.changes.is_none(), |el| el.flex_1().max_w(px(800.)).mx_auto())
-                                        .min_h_0()
-                                        .overflow_y_scroll()
-                                        .when(true, |el| crate::components::walkthrough_notes(el, &theme))
-                                        .children(note),
-                                )
-                            }),
-                    ),
-            )
+            // No fill: the host paints the page background; the pane paints
+            // its own fill (D-70).
+            .child(layout)
     }
 }
 
@@ -1309,7 +1351,7 @@ pub(crate) fn snapshot_fixture_with_changes(populated: bool, cx: &mut App) -> En
         selected: 0, note_expanded: false, note_height: Rc::new(Cell::new(0.0)), tour: true, stale_head: None,
         focus: cx.focus_handle(), changes, _changes_observer: None,
         step_input: None, _step_input_events: None, step_panel: None,
-        step_task: None, step_cancelled: None,
+        step_task: None, step_cancelled: None, pane: Default::default(),
     })
 }
 
@@ -1328,6 +1370,7 @@ mod tests {
                 suggested_comments: sidecar.suggested_comments,
                 head: sidecar.pr.head_sha,
                 target_key: "pr:o/r#1".into(),
+                label: "PR #1".into(),
             }
         }
     }
@@ -1546,6 +1589,7 @@ mod tests {
             step_panel: None,
             step_task: None,
             step_cancelled: None,
+            pane: Default::default(),
         });
         vcx.update(|window, cx| window.draw(cx).clear());
         view.read_with(vcx, |view, _| {
@@ -1679,6 +1723,7 @@ mod tests {
             step_panel: None,
             step_task: None,
             step_cancelled: None,
+            pane: Default::default(),
         });
         vcx.update(|window, cx| {
             let focus = view.read(cx).focus.clone();

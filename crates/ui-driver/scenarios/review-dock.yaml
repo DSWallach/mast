@@ -1,0 +1,82 @@
+# Review (R17, D-70): in Minimal the review pane (walkthrough, agent review,
+# checks, your review) sits on the right beside the diff; in Compact the pane
+# takes the window and the diff docks below it, ⌘J expands the dock, and esc
+# gives the diff the window back.
+name: review-dock
+world: { preset: review-dock, seed: 1 }
+screenshot: every-step
+steps:
+  - open: { chat: "Review the workspace" }
+    caption: Open Review the workspace, which has a review walkthrough.
+  - key: "mod-r"
+    caption: Open the right sidebar.
+  - click: "button[name='Review']"
+    caption: Select the Review tab.
+  - click: "#review-placement"
+    caption: Open the review full width.
+  - expect:
+      visible: "#review-pane"
+      not_visible: "#review-diff-dock"
+      timeout_ms: 10000
+    criterion: review-dock.side-pane
+    caption: Minimal shows the review pane beside the diff, not in a dock.
+  - expect: { visible: "#review-steps" }
+    criterion: review-dock.walkthrough
+    caption: The pane lists the walkthrough steps.
+  - expect: { visible: "#review-agent-empty" }
+    criterion: review-dock.agent-gap
+    caption: Agent review shows an empty state; no verdict reaches this page yet.
+  - expect: { visible: "#review-checks-empty" }
+    criterion: review-dock.checks-gap
+    caption: Checks shows an empty state; no check results reach this page yet.
+  - click: "#review-pane-close"
+    caption: Close the review pane.
+  - expect:
+      visible: "#review-pane-open"
+      not_visible: "#review-pane"
+    criterion: review-dock.close
+    caption: The diff takes the page; a Review bar reopens the pane.
+  - click: "#review-pane-open"
+    caption: Reopen the pane.
+  - expect: { visible: "#review-pane" }
+    caption: The pane is back beside the diff.
+  - key: "mod-,"
+    caption: Open Settings.
+  - click: "#settings-nav-Appearance"
+    caption: Open Appearance.
+  - scroll: { at: "#appearance-page", dy: -600 }
+    caption: Scroll down to the Layout chooser.
+  - click: "#layout-card-Compact"
+    caption: Pick the Compact layout.
+  - click: "#settings-back"
+    caption: Leave Settings.
+  - click: "#review-placement"
+    caption: Open the review full width again.
+  - expect:
+      visible: "#review-pane"
+      timeout_ms: 10000
+    criterion: review-dock.pane-is-main
+    caption: In Compact the review pane is the main window.
+  - expect:
+      visible: "#review-diff-dock"
+    criterion: review-dock.docked
+    caption: The diff docks along the bottom under a Diff ⌘J header.
+  - key: "mod-j"
+    caption: Press ⌘J to expand the dock.
+  - expect:
+      visible: "#review-diff-dock"
+      not_visible: "#review-pane"
+    criterion: review-dock.expand
+    caption: The diff fills the page; the pane is hidden.
+  - key: "mod-j"
+    caption: Press ⌘J again to collapse the dock.
+  - expect: { visible: "#review-pane" }
+    criterion: review-dock.collapse
+    caption: The pane is back above the dock.
+  - key: "escape"
+    caption: Press esc.
+  - expect:
+      visible: "#review-pane-open"
+      not_visible: "#review-diff-dock"
+    criterion: review-dock.esc-closes
+    caption: esc shuts the pane and the diff gets the whole page back.

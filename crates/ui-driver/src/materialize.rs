@@ -987,13 +987,24 @@ async fn materialize_feature_data(
         }
     }
     for (index, artifact) in world.artifacts.iter().enumerate() {
-        let path = repo.join(format!("fixture-artifact-{index}.md"));
+        let extension = if artifact.review_chat.is_some() { "json" } else { "md" };
+        let path = repo.join(format!("fixture-artifact-{index}.{extension}"));
         std::fs::write(&path, artifact.body).map_err(|e| e.to_string())?;
+        let (work_item_id, chat_id, kind) = match artifact.review_chat {
+            Some(chat) => (
+                None,
+                Some(world.chats[chat].id.clone()),
+                Some(mast_proto::ArtifactKind::Review),
+            ),
+            None => (Some(world.items[artifact.item].id.clone()), None, None),
+        };
         core.artifacts.register(&ArtifactRegisterParams {
             space_id: space.id.clone(),
-            work_item_id: Some(world.items[artifact.item].id.clone()),
+            work_item_id,
+            chat_id,
             path: path.to_string_lossy().into_owned(),
             title: Some(artifact.title.into()),
+            kind,
             ..Default::default()
         }).map_err(|e| e.to_string())?;
     }

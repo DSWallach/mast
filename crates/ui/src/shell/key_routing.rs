@@ -449,6 +449,15 @@ impl Shell {
         }
         if event.keystroke.key == "escape"
             && !modifiers.modified()
+            && !self.overlay_owns_keyboard(cx)
+            && let Some(view) = self.review_dock_page(cx)
+        {
+            view.update(cx, |view, cx| view.close_pane(cx));
+            cx.stop_propagation();
+            return;
+        }
+        if event.keystroke.key == "escape"
+            && !modifiers.modified()
             && self.dock_owns_keys(cx)
             && !self.overlay_owns_keyboard(cx)
         {
