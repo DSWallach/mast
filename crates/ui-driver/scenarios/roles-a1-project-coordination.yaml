@@ -61,12 +61,8 @@ steps:
   - expect:
       not_visible: "#project-coordination"
     caption: The project's details are gone.
-  - scroll: { at: "button[name='Design review']", dy: -400 }
-    caption: Scroll the outline down to the Review the workspace chat.
-  - click: "button[name='Review the workspace']"
-    caption: Open the Review the workspace chat again.
-  - click: "#chat-header-crumb-1"
-    caption: Select the project from the breadcrumb.
+  - click: "#chat-header-crumb-0"
+    caption: Click the project in Design review's breadcrumb, which selects it in the outline again.
   - key: "mod-i"
     caption: Reopen the project's details.
   - expect:
