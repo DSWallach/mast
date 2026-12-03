@@ -1188,6 +1188,7 @@ impl Composer {
         })
     }
 
+    #[allow(clippy::ptr_arg)] // callers hold Strings; signature kept
     fn publish_send_echo(
         &mut self,
         is_new: bool,

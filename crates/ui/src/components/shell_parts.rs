@@ -3023,8 +3023,8 @@ mod tests {
     }
 
     impl Render for HorizonRow {
+        #[allow(clippy::field_reassign_with_default)] // field set after default; kept as written
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            #[allow(clippy::field_reassign_with_default)] // field set after default; kept as written
             let mut theme = Theme::default();
             theme.ui_style = crate::ui_style::UiStyle::resolve(
                 crate::ui_style::UiStyleId::Horizon,
