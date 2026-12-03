@@ -95,6 +95,16 @@ steps:
     caption: The pinned Manager keeps the pinned accent outline beside its Manager rail and label.
   - click: "button[name='Features']"
     caption: Open the Features project, whose Details hold its Manager.
+  - expect:
+      visible: "#detail-section-manager-toggle"
+      timeout_ms: 10000
+    caption: The project's Details show a Manager section.
+  - click: "#detail-section-manager-toggle"
+    caption: Open the Manager section.
+  - expect:
+      visible: "#project-manager-hand-off"
+      timeout_ms: 10000
+    caption: The Manager section offers Hand Off.
   - click: "#project-manager-hand-off"
     caption: Choose Hand Off for the Manager.
   - click: "#project-manager-hand-off-confirm"
