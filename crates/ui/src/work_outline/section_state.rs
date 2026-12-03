@@ -75,35 +75,40 @@ use SectionGroup::{
 };
 
 /// Sections of a plain item.
+///
+/// R12 (page 03): Chats and Items, the Work that changes hourly, and the
+/// Launch roles table open; Queue and Waiting, Context and Project read
+/// closed, with their summary chips as the summary. Required actions opens
+/// itself while a request is open (`forced_open`).
 const ITEM_SECTIONS: &[SectionSpec] = &[
     spec("required-actions", Work, false),
     spec("chats", Work, true),
     spec("items", Work, true),
-    spec("queue", Work, true),
-    spec("waiting", Work, true),
+    spec("queue", Work, false),
+    spec("waiting", Work, false),
     spec("models", Models, true),
     spec("description", Context, false),
     spec("instructions", Context, false),
     spec("proposals", Context, false),
     spec("effective", Context, false),
-    spec("artifacts", Context, true),
-    spec("documentation", Context, true),
+    spec("artifacts", Context, false),
+    spec("documentation", Context, false),
     spec("references", Context, false),
-    spec("integrations", Context, true),
-    spec("project", Project, true),
+    spec("integrations", Context, false),
+    spec("project", Project, false),
     spec("execution", Project, false),
-    spec("container-template", Project, true),
+    spec("container-template", Project, false),
 ];
 
 /// Sections of a project: a plain item's, plus the project-only ones.
 const PROJECT_SECTIONS: &[SectionSpec] = &[
     spec("required-actions", Work, false),
     spec("chats", Work, true),
-    spec("items", Work, false),
-    spec("queue", Work, true),
+    spec("items", Work, true),
+    spec("queue", Work, false),
     spec("swarm", Work, false),
     spec("waiting", Work, false),
-    spec("models", Models, false),
+    spec("models", Models, true),
     spec("description", Context, false),
     spec("instructions", Context, false),
     spec("directives", Context, false),
@@ -154,6 +159,12 @@ pub(crate) fn registry(kind: DetailKind) -> &'static [SectionSpec] {
 /// The default of `id` for `kind`; a section the registry does not list is closed.
 pub(crate) fn default_open(kind: DetailKind, id: &str) -> bool {
     registry(kind).iter().find(|spec| spec.id == id).is_some_and(|spec| spec.default_open)
+}
+
+/// The default for the current layout. A page without a side column
+/// (Compact) reads the Launch roles table closed, as page 03 draws it.
+pub(crate) fn layout_default_open(kind: DetailKind, id: &str, side_column: bool) -> bool {
+    default_open(kind, id) && (side_column || id != "models")
 }
 
 fn in_any_registry(id: &str) -> bool {
@@ -264,6 +275,11 @@ impl SectionStore {
     /// Whether the section is open: forced open, else the user's choice, else its default.
     pub(crate) fn is_open(&self, kind: DetailKind, id: &str, forced_open: bool) -> bool {
         forced_open || self.choice(kind, id).unwrap_or_else(|| default_open(kind, id))
+    }
+
+    /// [`Self::is_open`] with the layout's default ([`layout_default_open`]).
+    pub(crate) fn is_open_in_layout(&self, kind: DetailKind, id: &str, forced_open: bool, side_column: bool) -> bool {
+        forced_open || self.choice(kind, id).unwrap_or_else(|| layout_default_open(kind, id, side_column))
     }
 
     /// Open a section for this session only, for example to show a result.

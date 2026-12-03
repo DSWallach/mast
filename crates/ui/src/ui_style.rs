@@ -148,6 +148,10 @@ pub struct StyleBehavior {
     pub status_bar: bool,
     pub outline_columns: bool,
     pub walkthrough_rail: bool,
+    /// Pages keep a side column beside their main list: the item page's
+    /// glance rail and the origin-chat column on Needs you. Compact drops it
+    /// and folds what it holds into the page header or behind a button.
+    pub side_column: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -197,6 +201,7 @@ impl UiStyle {
             status_bar: false,
             outline_columns: false,
             walkthrough_rail: false,
+            side_column: true,
         },
     };
     pub const COMPACT: Self = Self {
@@ -237,6 +242,7 @@ impl UiStyle {
             status_bar: true,
             outline_columns: true,
             walkthrough_rail: true,
+            side_column: false,
         },
     };
     pub const GUIDED: Self = Self {
@@ -276,6 +282,7 @@ impl UiStyle {
             status_bar: false,
             outline_columns: false,
             walkthrough_rail: false,
+            side_column: true,
         },
     };
     pub const fn of(id: UiStyleId) -> Self {
@@ -864,6 +871,7 @@ mod tests {
                 status_bar: false,
                 outline_columns: false,
                 walkthrough_rail: false,
+                side_column: true,
             }
         );
     }

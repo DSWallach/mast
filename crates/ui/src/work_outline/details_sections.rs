@@ -41,7 +41,8 @@ impl WorkItemDetails {
         let dir = self.state.read(cx).data_dir.clone();
         self.sections.ensure_loaded(dir.as_deref());
         let kind = self.detail_kind();
-        self.sections.is_open(kind, id, forced_open)
+        let side_column = crate::theme::Theme::of(cx).ui_style.behavior.side_column;
+        self.sections.is_open_in_layout(kind, id, forced_open, side_column)
     }
 
     /// Open a section for this session only (not stored).
@@ -68,13 +69,14 @@ impl WorkItemDetails {
         let dir = self.state.read(cx).data_dir.clone();
         self.sections.ensure_loaded(dir.as_deref());
         let kind = self.detail_kind();
+        let side_column = crate::theme::Theme::of(cx).ui_style.behavior.side_column;
         let was_open: Vec<&'static str> = if open {
             Vec::new()
         } else {
             crate::work_outline::section_state::registry(kind)
                 .iter()
                 .map(|spec| spec.id)
-                .filter(|id| self.sections.is_open(kind, id, false) && !self.forced_sections.contains(id))
+                .filter(|id| self.sections.is_open_in_layout(kind, id, false, side_column) && !self.forced_sections.contains(id))
                 .collect()
         };
         self.sections.set_all(kind, open, dir.as_deref());
