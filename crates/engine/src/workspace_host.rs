@@ -1991,8 +1991,13 @@ impl WorkspaceHost {
                 }
             }
             let debt_store = lock(&self.inner.doc_debt).clone();
-            if let (Some(store), mast_proto::WorkOutlineMutation::UpdateWorkItem(params)) = (debt_store, &prepared) {
-                if let Some(space) = doc.work_item_space(&params.work_item_id) {
+            let gated_item = match &prepared {
+                mast_proto::WorkOutlineMutation::UpdateWorkItem(params) => Some(params.work_item_id.as_str()),
+                mast_proto::WorkOutlineMutation::CreateWorkItem(params) => params.parent_work_item_id.as_deref(),
+                _ => None,
+            };
+            if let (Some(store), Some(item)) = (debt_store, gated_item) {
+                if let Some(space) = doc.work_item_space(item) {
                     let snapshot = doc.work_outline_snapshot(&space, synced);
                     if let Some(refusal) = crate::living_docs::debt_gate::completion_refusal(&store, &snapshot, &prepared, actor) {
                         return Err(mast_proto::WorkOutlineError::new(mast_proto::WorkOutlineErrorCode::Invalid, refusal));

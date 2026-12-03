@@ -1104,14 +1104,6 @@ fn a_forced_cancel_does_not_hide_a_landing_it_could_not_save() {
     f.assert_clean();
 }
 
-fn wait_until(what: &str, ready: impl Fn() -> bool) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    while !ready() {
-        assert!(std::time::Instant::now() < deadline, "timed out waiting: {what}");
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-}
-
 #[test]
 fn landing_mcp_tool_code_without_docs_mcp_owes_the_doc() {
     use mast_engine::living_docs::land::merge_queue_hook;
@@ -1152,11 +1144,17 @@ fn landing_mcp_tool_code_without_docs_mcp_owes_the_doc() {
     f.drive();
     let landed = f.state(&request);
     assert_eq!(landed.state, LandState::Landed, "{:?}", landed.reason);
-    // The land hook hands the land to a background thread.
-    wait_until("the hook applied the land", || docs(&store).drift_status == DocDriftStatus::OwedUpdate);
+    // The hook applies the land before the queue reports it, so the debt is
+    // recorded the moment the land is visible, with no waiting.
     let row = docs(&store);
     assert_eq!(row.drift_status, DocDriftStatus::OwedUpdate);
     assert_eq!(row.owed_since_commit, landed.candidate_sha);
+    // So the completion gate refuses straight after the land.
+    let refusal = mast_engine::living_docs::debt_gate::refusal("completing this work item", &store.ledger("proj").rows);
+    assert!(refusal.is_some_and(|text| text.contains("repo:docs/mcp.md") && text.contains("no override")));
+    // And the debt is on disk: a reopened store still owes it.
+    let reopened = LivingDocStore::open(data.path()).unwrap();
+    assert_eq!(docs(&reopened).drift_status, DocDriftStatus::OwedUpdate);
 }
 
 // ---- the typed terminal result (W3-T5b) ------------------------------------
@@ -2417,8 +2415,8 @@ fn concurrent_landings_drain_in_commit_order_even_when_a_hook_reenters() {
         ]
     );
     assert_eq!(*landings.borrow_and_update(), 2);
-    // Lands are applied on a background thread, in land order: wait for the
-    // second land (the doc) to be recorded.
+    // Lands are applied before the queue reports them, in land order, so the
+    // second land (the doc) is already recorded.
     let doc_hash = git(&f.repo, &["rev-parse", &format!("{doc}:docs/mcp.md")]);
     let ledger_doc = || {
         store
@@ -2428,7 +2426,7 @@ fn concurrent_landings_drain_in_commit_order_even_when_a_hook_reenters() {
             .find(|row| row.doc_id == "repo:docs/mcp.md")
             .unwrap()
     };
-    wait_until("the doc land was recorded", || ledger_doc().current_hash == doc_hash);
+    assert_eq!(ledger_doc().current_hash, doc_hash);
     assert_eq!(ledger_doc().drift_status, DocDriftStatus::Fresh);
 }
 

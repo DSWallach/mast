@@ -231,27 +231,41 @@ struct LandJob {
     landed: String,
 }
 
+/// The structural drift check for one land, on the background worker. The
+/// land's row changes were already applied by the hook, so a failure here is
+/// logged: the rows are current and the next land runs the check again.
 fn run_job(store: &LivingDocStore, job: &LandJob) {
     let known = known_symbols();
-    if let Err(error) = process_landed(store, &job.project, &job.repo, &job.landed, &known) {
+    if let Err(error) = check_drift_at_commit(store, &job.project, &job.repo, &job.landed, &known) {
         tracing::warn!(
             project = %job.project,
             commit = %job.landed,
             %error,
-            "living documents were not updated for a landed commit"
+            "the drift check did not run for a landed commit"
         );
     }
 }
 
 /// A [`MergeQueue`](crate::merge_queue::MergeQueue) land hook that keeps
-/// `store` current: the land's row changes, then the drift check. The hook
-/// runs on the thread that delivers a landing, which may be an async worker,
-/// so it only queues the land; one background thread works the queue in land
-/// order. A failure is logged, never raised: the land has happened.
+/// `store` current. The land's row changes are applied synchronously, before
+/// the queue reports the land, so the doc debt is recorded (and persisted)
+/// by the time anything can ask whether the project may close; the completion
+/// gate relies on that. Only the structural drift check runs on a background
+/// thread, in land order. A failure is logged, never raised: the land has
+/// happened.
 pub fn merge_queue_hook(store: Arc<LivingDocStore>) -> LandHook {
-    let queue = LandQueue::start(store);
+    let queue = LandQueue::start(store.clone());
     Arc::new(move |request, landed| {
-        queue.enqueue(&landed.project_id, Path::new(&request.repo), &landed.landed_sha);
+        let repo = Path::new(&request.repo);
+        if let Err(error) = apply_landed_commit(&store, &landed.project_id, repo, &landed.landed_sha) {
+            tracing::warn!(
+                project = %landed.project_id,
+                commit = %landed.landed_sha,
+                %error,
+                "living documents were not updated for a landed commit"
+            );
+        }
+        queue.enqueue(&landed.project_id, repo, &landed.landed_sha);
     })
 }
 

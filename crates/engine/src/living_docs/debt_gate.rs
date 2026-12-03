@@ -44,11 +44,17 @@ pub fn completion_refusal(
     mutation: &WorkOutlineMutation,
     actor: &WorkOutlineActor,
 ) -> Option<String> {
-    let WorkOutlineMutation::UpdateWorkItem(params) = mutation else { return None };
-    if params.changes.status != Some(WorkItemStatus::Completed) || user_status_change_is_exempt(actor) {
+    // An item created already completed is a completion too, made inside its
+    // parent: it is held by whatever would hold the parent's line, so creating
+    // it completed is no way around the gate.
+    let target = match mutation {
+        WorkOutlineMutation::UpdateWorkItem(params) if params.changes.status == Some(WorkItemStatus::Completed) => params.work_item_id.as_str(),
+        WorkOutlineMutation::CreateWorkItem(params) if params.status == Some(WorkItemStatus::Completed) => params.parent_work_item_id.as_deref()?,
+        _ => return None,
+    };
+    if user_status_change_is_exempt(actor) {
         return None;
     }
-    let target = params.work_item_id.as_str();
     let project = snapshot.project_root(target)?.id.clone();
     let rows: Vec<LivingDocRow> = store
         .ledger(&project)
