@@ -166,6 +166,20 @@ fn space_manager_adoption_racing_a_turn_off_does_not_bring_a_holder_back() {
 }
 
 #[test]
+fn turning_off_a_role_that_was_never_on_writes_nothing() {
+    let mut doc = doc_with(&[]);
+    doc.take_pushable();
+    let off = doc.set_space_manager_enabled(SPACE, false, "off-none").unwrap();
+    assert!(!off.changed);
+    assert!(doc.space_manager(SPACE).is_none(), "no placeholder row");
+    let missing = doc.set_space_manager_enabled("no-such-space", false, "off-missing").unwrap();
+    assert!(!missing.changed);
+    assert!(doc.space_manager("no-such-space").is_none());
+    assert!(role_ops(&mut doc).is_empty(), "nothing to sync");
+    assert!(doc.space_manager_disables_pending("dev-a").is_empty());
+}
+
+#[test]
 fn space_manager_turn_off_waits_for_a_pending_hand_off() {
     // F4 and F9: a turn-off mid hand-off is refused and retryable; the
     // rotation moves the rights to the successor.

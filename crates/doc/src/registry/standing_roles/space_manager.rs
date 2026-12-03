@@ -133,8 +133,9 @@ impl RegistryDoc {
     /// chat, or clears `disabledAtMs` on an existing one; the chain stays. Off
     /// sets `disabledAtMs` and clears the holder; the chain stays, and the
     /// Space owner then clears the old holder's wakes and tells it. Refused:
-    /// a missing Space (on), and turning off while a hand-off is pending. A
-    /// repeated operation id applies nothing, even after a later change.
+    /// a missing Space (on), and turning off while a hand-off is pending.
+    /// Turning off a role that has no row writes nothing. A repeated
+    /// operation id applies nothing, even after a later change.
     pub fn set_space_manager_enabled(
         &mut self,
         space_id: &str,
@@ -164,7 +165,10 @@ impl RegistryDoc {
             )?;
             return Ok(SpaceManagerToggle { changed: true, previous_holder: None });
         }
-        if existing.as_ref().is_some_and(|role| role.disabled_at_ms.is_some()) {
+        // Off with no row (or no Space) leaves nothing behind: no
+        // placeholder is written for a role that was never on.
+        let Some(existing) = existing else { return Ok(unchanged) };
+        if existing.disabled_at_ms.is_some() {
             self.write_space_manager_fields(space_id, operation_id, BTreeMap::new())?;
             return Ok(unchanged);
         }
@@ -174,7 +178,7 @@ impl RegistryDoc {
                 pending.to_chat_id
             ));
         }
-        let previous_holder = existing.and_then(|role| role.current_chat_id);
+        let previous_holder = existing.current_chat_id;
         // Later than the previous turn-off, so two in one millisecond are
         // still two events.
         let previous_disable = self

@@ -2689,6 +2689,13 @@ No active workers.");
         }
 
         self.check_space_manager_worker(p, &space_id)?;
+        // Test seam: a Space Manager's worker held between its two
+        // coordination checks, so a test can change coordination meanwhile.
+        while p.parent_chat_id.is_some()
+            && self.sessions.agent_tokens().manager_status().test_hook("space_manager_worker_hold", &p.operation_id)
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         // ── 3. Chat ──
         self.ensure_chat(
             &chat_id,

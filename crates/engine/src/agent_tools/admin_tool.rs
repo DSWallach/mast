@@ -1162,6 +1162,15 @@ impl AgentToolsService {
             });
         let item = match manager_item.clone().or(space_manager_item) {
             Some(root) => root,
+            // Every target is a `$ref` (or none is named): there is no
+            // existing item to file the approval on.
+            None if context.space_manager_space.is_some() && context.current_item_id().is_none() => {
+                return Err(invalid(
+                    "this bulk change names no existing work item to file its approval on: name an \
+                     existing parent (for example create the new items under an existing item), or \
+                     split it into batches of at most 10 changes",
+                ));
+            }
             None => context.require_item("requesting approval for a bulk change")?,
         };
         let mut detail = preview
@@ -1203,7 +1212,9 @@ impl AgentToolsService {
             } else {
                 format!("Approve bulk change: {count} outline changes")
             },
-            if context.admin_space.is_some() {
+            if context.space_manager_space.is_some() {
+                crate::admin::space_manager_attribution(&context.chat_title)
+            } else if context.admin_space.is_some() {
                 crate::admin::attribution(&context.chat_title)
             } else {
                 crate::admin::manager_attribution(&context.chat_title)
