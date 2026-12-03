@@ -76,7 +76,7 @@ steps:
     caption: Approve sends the Space Manager chat "Approve · Approve the search release [release-search]" and opens that chat.
   - click: "#outline-space-root-entry"
     caption: Back to Space settings.
-  - scroll: { at: "#detail-section-space-manager-toggle", dy: -2000 }
+  - scroll: { at: "#detail-section-instructions-toggle", dy: -4000 }
     caption: Scroll to Roles → Space Manager, still open.
   - click: "#space-manager-open-status"
     caption: Open the Space status again.
@@ -90,7 +90,7 @@ steps:
   # The off state.
   - click: "#outline-space-root-entry"
     caption: Back to Space settings.
-  - scroll: { at: "#detail-section-space-manager-toggle", dy: -2000 }
+  - scroll: { at: "#detail-section-instructions-toggle", dy: -4000 }
     caption: Scroll to Roles → Space Manager, still open.
   - click: "#space-manager-switch"
     caption: Turn the Space Manager off.
