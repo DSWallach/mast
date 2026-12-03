@@ -43,7 +43,7 @@ Design source: the approved revision 2 mockups in `docs/design/overhaul/`, 11 pa
 
 ## Verification matrix
 
-The pinned plan (mast-artifact:7d663702, rev 2) is the structured form `plan.json` beside this file; its REQ-n is Rn here.
+The pinned plan (mast-artifact:94bedc59, which replaced 7d663702 on 2026-12-03) is the structured form `plan.json` beside this file; its REQ-n is Rn here.
 
 State values: Not started · In progress · In review · Verified · Gap.
 
