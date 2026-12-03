@@ -421,7 +421,6 @@ impl WorkItemDetails {
     pub(super) fn set_all_tab_sections(&mut self, open: bool, cx: &mut Context<Self>) {
         let dir = self.state.read(cx).data_dir.clone();
         self.sections.ensure_loaded(dir.as_deref());
-        let mut keys = Vec::new();
         for &id in TAB_ACCORDION {
             let forced = self.forced_sections.contains(id);
             if forced && HELD_OPEN_WHEN_FORCED.contains(&id) {
@@ -430,10 +429,9 @@ impl WorkItemDetails {
             if !open && self.tab_section_open(id, forced, cx) {
                 self.collapse_nested(id, cx);
             }
-            keys.push(self.tab_key(id, forced, cx));
+            let key = self.tab_key(id, forced, cx);
+            self.sections.set(DetailKind::Item, &key, open, dir.as_deref());
         }
-        // One write to the section file for the whole set.
-        self.sections.set_many(DetailKind::Item, &keys, open, dir.as_deref());
         cx.notify();
     }
 
@@ -452,16 +450,43 @@ impl WorkItemDetails {
         // The Required Actions episode is its open requests: feed the list
         // before pruning, or a fresh tab would prune the real episode's fold.
         self.feed_required_actions(snapshot, cx);
-        self.prune_tab_episodes(cx);
+        self.prune_tab_episodes(item, snapshot, cx);
         nodes
     }
 
+    /// Whether a section's episode can be trusted for pruning: Required
+    /// Actions has open requests, coordination has chats and a role needing
+    /// attention, items has every child loaded and one waiting on the user.
+    fn episode_inputs_loaded(
+        &self,
+        id: &str,
+        item: &WorkItemView,
+        snapshot: &WorkOutlineSnapshot,
+        cx: &Context<Self>,
+    ) -> bool {
+        match id {
+            "required-actions" => !self.required_actions.read(cx).rows().open.is_empty(),
+            "coordination" => !self.chats.is_empty() && self.tab_attention.contains("coordination"),
+            "items" => {
+                item.child_ids.iter().all(|child| snapshot.item(child).is_some())
+                    && self.tab_attention.contains("items")
+            }
+            _ => false,
+        }
+    }
+
     /// Forget the stored folds of this item's attention episodes other than
-    /// the current one, so they do not pile up in the section file.
-    fn prune_tab_episodes(&mut self, cx: &Context<Self>) {
+    /// the current one, so they do not pile up in the section file. A
+    /// section is pruned only once every input to its episode has loaded and
+    /// it has a live episode: never against an empty or unknown list, so a
+    /// first render before the data arrives keeps the fold.
+    fn prune_tab_episodes(&mut self, item: &WorkItemView, snapshot: &WorkOutlineSnapshot, cx: &Context<Self>) {
         let dir = self.state.read(cx).data_dir.clone();
         self.sections.ensure_loaded(dir.as_deref());
         for &id in TAB_EPISODIC {
+            if !self.episode_inputs_loaded(id, item, snapshot, cx) {
+                continue;
+            }
             let prefix = format!("{}/attention/", tab_section_key(&self.item_id, id, None));
             let keep = tab_section_key(&self.item_id, id, Some(self.attention_episode(id, cx)));
             self.sections.prune_prefix(DetailKind::Item, &prefix, &keep, dir.as_deref());

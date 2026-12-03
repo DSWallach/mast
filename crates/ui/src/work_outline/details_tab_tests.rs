@@ -386,21 +386,28 @@ fn tab_expand_collapse_and_reveal_use_the_tabs_own_keys(cx: &mut gpui::TestAppCo
 }
 
 /// A section's folds from past attention episodes are dropped from the
-/// section file, and the current episode's when the attention clears.
+/// section file once its inputs have loaded; a calm or still-loading section
+/// is never pruned, so its fold survives until the data arrives.
 #[gpui::test]
 fn past_attention_episodes_are_pruned(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let state = state_in(dir.path(), cx);
+    let snapshot = fixture_snapshot("space-1");
+    let launch = snapshot.item(LAUNCH).unwrap().clone();
+    let mut loading = launch.clone();
+    loading.child_ids.push("not-loaded-yet".into());
     let tab = surface_on(&state, LAUNCH, cx);
-    let key = |episode| tab_section_key(LAUNCH, "coordination", Some(episode));
+    let key = |episode| tab_section_key(LAUNCH, "items", Some(episode));
     tab.update(cx, |tab, cx| {
-        tab.tab_attention.insert("coordination");
+        tab.tab_attention.insert("items");
         for episode in 1..=3 {
-            tab.tab_episode.insert("coordination", episode);
-            tab.toggle_tab_section("coordination", false, cx);
+            tab.tab_episode.insert("items", episode);
+            tab.toggle_tab_section("items", false, cx);
         }
         tab.toggle_tab_section("description", false, cx);
-        tab.prune_tab_episodes(cx);
+        tab.prune_tab_episodes(&loading, &snapshot, cx);
+        assert_eq!(tab.sections.choice(DetailKind::Item, &key(1)), Some(false), "a child still loading: no prune");
+        tab.prune_tab_episodes(&launch, &snapshot, cx);
     });
     let fresh = surface_on(&state, LAUNCH, cx);
     fresh.update(cx, |tab, cx| {
@@ -408,18 +415,19 @@ fn past_attention_episodes_are_pruned(cx: &mut gpui::TestAppContext) {
         assert_eq!(tab.sections.choice(DetailKind::Item, &key(1)), None, "a past episode is pruned");
         assert_eq!(tab.sections.choice(DetailKind::Item, &key(2)), None);
         assert_eq!(tab.sections.choice(DetailKind::Item, &key(3)), Some(false), "the current one stays");
-        tab.prune_tab_episodes(cx);
-        assert_eq!(tab.sections.choice(DetailKind::Item, &key(3)), None, "calm again: its episode goes too");
+        // A fresh tab before its first attention pass: nothing is known yet.
+        tab.prune_tab_episodes(&launch, &snapshot, cx);
+        assert_eq!(tab.sections.choice(DetailKind::Item, &key(3)), Some(false), "never pruned against an empty list");
     });
     let after = surface_on(&state, LAUNCH, cx);
     after.update(cx, |tab, cx| {
         assert!(tab.tab_section_open("description", false, cx));
-        assert_eq!(tab.sections.choice(DetailKind::Item, &key(3)), None, "and the file forgets it");
+        assert_eq!(tab.sections.choice(DetailKind::Item, &key(3)), Some(false), "and the file keeps it");
     });
 }
 
-/// A fresh tab gives Required Actions its requests before it prunes, so a
-/// fold made while a request is open survives reopening the tab or a restart.
+/// A fold made while a request is open survives reopening the tab, and a
+/// restart where the requests arrive after the first render.
 #[gpui::test]
 fn a_required_actions_fold_survives_a_fresh_tab(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -446,10 +454,28 @@ fn a_required_actions_fold_survives_a_fresh_tab(cx: &mut gpui::TestAppContext) {
         tab.toggle_tab_section("required-actions", true, cx);
         assert!(!tab.tab_section_open("required-actions", true, cx));
     });
+    // Reopening the tab: a first render before any section draws.
     let fresh = open_tab(cx);
     fresh.update(cx, |tab, cx| {
-        // What a first render does before any section draws.
         tab.prepare_tab_attention(&launch, &snapshot, cx);
         assert!(!tab.tab_section_open("required-actions", true, cx), "the fold holds while the request is open");
+    });
+
+    // A restart: the first render comes before the requests arrive, so the
+    // Required Actions list is empty and nothing may be pruned against it.
+    let early = Arc::new(fixture_snapshot("space-1"));
+    let restarted = cx.new(|cx| {
+        let mut details =
+            WorkItemDetails::new_embedded(state.clone(), gpui::WeakEntity::new_invalid(), "space-1".into(), LAUNCH.into(), "chat-1".into(), cx);
+        details.set_data(Some(early.clone()), Arc::default());
+        details
+    });
+    restarted.update(cx, |tab, cx| {
+        tab.prepare_tab_attention(&launch, &early, cx);
+        assert!(tab.required_actions.read(cx).rows().open.is_empty(), "the requests have not arrived");
+        tab.set_data(Some(snapshot.clone()), Arc::default());
+        tab.prepare_tab_attention(&launch, &snapshot, cx);
+        assert_eq!(tab.required_actions.read(cx).rows().open.len(), 1, "now they have");
+        assert!(!tab.tab_section_open("required-actions", true, cx), "the fold survives the late data");
     });
 }
