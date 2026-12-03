@@ -90,6 +90,35 @@ pub fn refuse_send(
     check_message(workspace, &source, &target)
 }
 
+/// Refuse the live Mast Manager `source_chat_id` starting a chat with a
+/// first turn in `space_id`, another Space than its own. Checked before the
+/// chat exists, so a refusal leaves nothing behind: a new child there is a
+/// plain Worker, which the Mast Manager may not message.
+pub fn refuse_new_chat(
+    workspace: &WorkspaceHost,
+    store: &PersonalAssistantStore,
+    source_chat_id: &str,
+    space_id: &str,
+) -> Result<(), String> {
+    let Some(source) = workspace.chat(source_chat_id).ok().flatten() else {
+        return Ok(());
+    };
+    if space_id.is_empty() || own_space(&source) == Some(space_id) || !is_live_mast_manager(workspace, store, &source) {
+        return Ok(());
+    }
+    let space_name = workspace
+        .space(space_id)
+        .ok()
+        .flatten()
+        .and_then(|space| space.name.filter(|name| !name.trim().is_empty()))
+        .unwrap_or_else(|| space_id.to_owned());
+    Err(format!(
+        "refused: the Mast Manager messages only role holders (Coordinator, Manager, Lead, Space Manager) in another Space, \
+         and a new chat with a prompt in Space \"{space_name}\" would be a plain worker. No chat was created. {}",
+        go_through(workspace, None, space_id),
+    ))
+}
+
 /// Whether the Mast Manager `mast_manager` may message `target`. `Err` is
 /// the refusal, naming who to go through.
 pub fn check_message(workspace: &WorkspaceHost, mast_manager: &Chat, target: &Chat) -> Result<(), String> {
@@ -110,14 +139,14 @@ pub fn check_message(workspace: &WorkspaceHost, mast_manager: &Chat, target: &Ch
         "refused: the Mast Manager messages only role holders (Coordinator, Manager, Lead, Space Manager) in another Space, \
          and chat {} is a plain worker in Space \"{space_name}\". {}",
         short(&target.id),
-        go_through(workspace, target, target_space),
+        go_through(workspace, target.parent_chat_id.clone(), target_space),
     ))
 }
 
 /// Who to message instead of `target`: its nearest role-holding ancestor,
 /// else its Space's Space Manager.
-fn go_through(workspace: &WorkspaceHost, target: &Chat, space_id: &str) -> String {
-    let mut next = target.parent_chat_id.clone();
+fn go_through(workspace: &WorkspaceHost, parent: Option<String>, space_id: &str) -> String {
+    let mut next = parent;
     for _ in 0..MAX_PARENT_HOPS {
         let Some(id) = next.take() else { break };
         let Some(chat) = workspace.chat(&id).ok().flatten() else { break };

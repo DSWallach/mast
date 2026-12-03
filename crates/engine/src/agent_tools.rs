@@ -1284,6 +1284,13 @@ struct ClaimChildArgs {
     /// launch whose reply was lost across an upgrade is not stranded.
     #[serde(default)]
     legacy_inputs_hash: Option<String>,
+    /// The Space a new chat would be created in, and whether it gets a first
+    /// turn: a Mast Manager's first turn in another Space is refused here,
+    /// before the chat exists.
+    #[serde(default)]
+    space_id: Option<String>,
+    #[serde(default)]
+    first_turn: bool,
 }
 
 /// Ledger keys binding a `create_chat` operation to its inputs (the same
@@ -4264,6 +4271,12 @@ impl AgentToolsService {
     ) -> Result<Value, AgentToolError> {
         let operation_id = context.operation_id(arguments)?;
         let mut args: ClaimChildArgs = parse_args(arguments)?;
+        if args.first_turn
+            && let Some(space_id) = args.space_id.as_deref()
+        {
+            crate::mast_manager_authority::refuse_new_chat(&self.workspace, self.tokens.personal_assistant(), &context.grant.chat_id, space_id)
+                .map_err(|reason| AgentToolError::refused(AgentToolErrorCode::Forbidden, reason))?;
+        }
         let hash = args.inputs_hash.trim();
         if hash.is_empty() || hash.len() > 128 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
             return Err(AgentToolError::invalid("inputsHash must be a hex digest"));

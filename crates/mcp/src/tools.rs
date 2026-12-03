@@ -1567,7 +1567,11 @@ impl Tools {
                             "harness": harness, "accountId": pins.account_id,
                             "requestedSandbox": requested_sandbox,
                             "requestedAutoApprove": args.auto_approve,
-                            "legacyInputsHash": legacy_inputs_hash }),
+                            "legacyInputsHash": legacy_inputs_hash,
+                            // The engine refuses a Mast Manager's first turn in
+                            // another Space before any chat is created.
+                            "spaceId": space.as_ref().map(|s| &s.id),
+                            "firstTurn": args.prompt.as_deref().is_some_and(|p| !p.trim().is_empty()) }),
                     )
                     .await?;
                 let operation_id = agent_tools::operation_id(&origin.chat_id, key);

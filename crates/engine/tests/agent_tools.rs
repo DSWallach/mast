@@ -16065,6 +16065,25 @@ mod mast_manager {
         .await
         .expect_err("first turn");
         assert!(first.contains("plain worker"), "{first}");
+        // create_chat claims its key before the chat exists: a first turn in
+        // another Space is refused there, so no chat is left behind.
+        let claim_key = "mm-claim";
+        let claim = |first_turn: bool| {
+            let (rig, token) = (&rig, lease.token().to_owned());
+            async move {
+                tool(rig, &token, mast_proto::agent_tools::tools::CLAIM_CHILD_CHAT, json!({
+                    "idempotencyKey": claim_key, "inputsHash": "abcd",
+                    "spaceId": OTHER_SPACE, "firstTurn": first_turn,
+                }))
+                .await
+            }
+        };
+        let refused = claim(true).await.expect_err("claim with a first turn");
+        assert!(refused.contains("plain worker") && refused.contains("No chat was created"), "{refused}");
+        let unclaimed = derive_id(&mast_proto::agent_tools::operation_id(PROJECTLESS, claim_key), roles::CHAT);
+        assert!(rig.core.workspace.chat(&unclaimed).unwrap().is_none());
+        // Without a first turn nothing is sent, so the claim goes ahead.
+        claim(false).await.expect("claim without a first turn");
         rig.core.shutdown().await;
     }
 
