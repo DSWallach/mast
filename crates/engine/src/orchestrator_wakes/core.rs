@@ -337,6 +337,21 @@ impl WakeCore {
         taken
     }
 
+    /// When `orch`'s open batch window started, if one is open.
+    pub fn window_start(&self, orch: &str) -> Option<i64> {
+        self.orchs.get(orch).and_then(|o| o.window_start_ms)
+    }
+
+    /// Keep a batch window that opened at `start` open from then, not from a
+    /// later event that replaced the one that opened it: a source that keeps
+    /// replacing its held event must not push the wake back forever.
+    pub fn keep_window_start(&mut self, orch: &str, start: Option<i64>) {
+        let (Some(o), Some(start)) = (self.orchs.get_mut(orch), start) else { return };
+        if !o.held.is_empty() {
+            o.window_start_ms = Some(o.window_start_ms.map_or(start, |now| now.min(start)));
+        }
+    }
+
     /// Put events taken with [`Self::take_held_with_prefix`] back as held.
     pub fn put_held(&mut self, orch: &str, events: Vec<WakeEvent>, now: i64) {
         if events.is_empty() {
