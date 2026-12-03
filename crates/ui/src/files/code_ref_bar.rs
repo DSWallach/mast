@@ -1,6 +1,7 @@
 use gpui::{AnyElement, div, prelude::*, px};
 use crate::work_outline::hints::{HintKey, WithHint};
 
+#[allow(clippy::too_many_arguments)] // flat parameters; a params struct would reshape every caller
 pub(super) fn pinned_view(
     reference: &crate::code_ref::StagedCodeRef,
     moved_to: Option<mast_proto::CodeRefRange>,

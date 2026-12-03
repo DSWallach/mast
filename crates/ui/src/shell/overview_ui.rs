@@ -74,6 +74,7 @@ impl Shell {
         (div().w(px(0.0)).flex_none().into_any_element(), floating)
     }
 
+    #[allow(clippy::needless_bool)] // the early return only exists under cfg(test)
     pub(super) fn sidebar_shows_overview(&self) -> bool {
         #[cfg(test)]
         if self.legacy_sessions_for_test {

@@ -93,6 +93,7 @@ pub(super) struct DriftDialog {
     on_decision: Option<ConfirmCallback>,
 }
 
+#[allow(clippy::large_enum_variant)] // short-lived in-process value; boxing reshapes every constructor and match
 pub(super) enum WorkOutlineModal {
     CreateItem(super::create_item_ui::CreateItemDialog),
     Confirm(ConfirmDialog),
@@ -3096,7 +3097,8 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let (_shell, overview, outline, cx) = toggle_shell(cx, dir.path());
-        for mode in [OverviewMode::Outline] {
+        {
+            let mode = OverviewMode::Outline;
             set_mode(&overview, mode, cx);
             cx.simulate_keystrokes(&find_key());
             cx.simulate_keystrokes("z q");

@@ -167,6 +167,7 @@ pub(crate) enum ZoomInput {
 pub(crate) struct ZoomSurface {
     level: f32,
     scale_text: bool,
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     on_zoom: std::rc::Rc<dyn Fn(ZoomInput, &mut Window, &mut App)>,
     child: gpui::AnyElement,
 }

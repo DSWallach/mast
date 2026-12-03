@@ -487,6 +487,7 @@ impl FilesSurface {
     }
 
     #[cfg(test)]
+    #[allow(clippy::too_many_arguments)] // flat parameters; a params struct would reshape every caller
     pub fn new(
         state: Entity<AppState>,
         chat_id: String,
@@ -511,6 +512,7 @@ impl FilesSurface {
         )
     }
 
+    #[allow(clippy::too_many_arguments)] // flat parameters; a params struct would reshape every caller
     pub fn new_editor(
         state: Entity<AppState>,
         chat_id: String,
@@ -536,6 +538,7 @@ impl FilesSurface {
         )
     }
 
+    #[allow(clippy::too_many_arguments)] // flat parameters; a params struct would reshape every caller
     fn new_with_presentation(
         state: Entity<AppState>,
         chat_id: String,

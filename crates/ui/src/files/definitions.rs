@@ -263,6 +263,121 @@ pub(super) fn definition_order(source: &str, target: &str, line: u32) -> (u8, us
     (if source == target { 0 } else if source_dir == target_dir { 1 } else { 2 }, distance, target.to_owned(), line)
 }
 
+struct DefinitionLookup {
+    path: String,
+    name: String,
+    cursor: usize,
+    source: String,
+    context: super::client::FilesRequestContext,
+    index_ready: bool,
+    status: Option<tokio::sync::watch::Receiver<Option<Result<u64, String>>>>,
+}
+
+impl super::FilesSurface {
+    pub(super) fn show_definition_notice(&mut self, message: String, temporary: bool, cx: &mut gpui::Context<Self>) {
+        self.definition_notice_generation = self.definition_notice_generation.wrapping_add(1);
+        let generation = self.definition_notice_generation;
+        self.definition_notice = Some(message.into());
+        cx.notify();
+        if temporary {
+            cx.spawn(async move |surface, cx| {
+                cx.background_executor().timer(Duration::from_secs(3)).await;
+                let _ = surface.update(cx, |surface, cx| {
+                    if surface.definition_notice_generation == generation { surface.definition_notice = None; cx.notify(); }
+                });
+            }).detach();
+        }
+    }
+
+    pub(super) fn go_to_definition(&mut self, cx: &mut gpui::Context<Self>) {
+        let Some(path) = self.preview.active.clone() else { return; };
+        let Some(editor) = self.preview.documents.get(&path).and_then(|document| document.editor.clone()) else { return; };
+        let editor = editor.read(cx);
+        let source = editor.value();
+        let cursor = editor.cursor();
+        let Some(range) = super::editor::identifier_at_cursor(source.as_ref(), cursor, &path) else { return; };
+        let name = source[range].to_string();
+        let original_source = source.to_string();
+        let Some(context) = self.request_context.clone() else { return; };
+        let Some(engine) = self.state.read(cx).engine().cloned() else { return; };
+        let client = WorkspaceFilesClient::new(engine, context.clone());
+        let provider = self.definition_providers.get(&path).cloned();
+        let index_ready = provider.as_ref().is_some_and(|provider| !provider.is_indexing());
+        let status = provider.and_then(|provider| {
+            provider.start_watch(cx);
+            let shared = provider.shared.borrow();
+            shared.watch.as_ref().map(|_| shared.status.subscribe())
+        });
+        self.start_definition_lookup(client, DefinitionLookup { path, name, cursor, source: original_source, context, index_ready, status }, cx);
+    }
+
+    fn start_definition_lookup(&mut self, client: WorkspaceFilesClient, lookup: DefinitionLookup, cx: &mut gpui::Context<Self>) {
+        let DefinitionLookup { path, name, cursor, source: original_source, context, index_ready, status } = lookup;
+        self.definition_notice_generation = self.definition_notice_generation.wrapping_add(1);
+        let notice_generation = self.definition_notice_generation;
+        self.definition_notice = None;
+        let snapshot_ready = Rc::new(std::cell::Cell::new(index_ready));
+        let notice_ready = snapshot_ready.clone();
+        cx.spawn(async move |surface, cx| {
+            cx.background_executor().timer(Duration::from_millis(150)).await;
+            if notice_ready.get() { return; }
+            let _ = surface.update(cx, |surface, cx| {
+                if surface.definition_notice_generation == notice_generation {
+                    surface.show_definition_notice("Indexing…".into(), false, cx);
+                }
+            });
+        }).detach();
+        self.definition_task = Some(cx.spawn(async move |surface, cx| {
+            let result = async {
+                if let Some(mut status) = status {
+                    loop {
+                        let current = status.borrow_and_update().clone();
+                        match current {
+                            Some(Ok(_)) => break,
+                            Some(Err(error)) => return Err(error),
+                            None => status.changed().await.map_err(|_| "Symbol index disconnected".to_string())?,
+                        }
+                    }
+                } else {
+                    let mut stream = client.watch_symbols().await.map_err(|error| error.to_string())?;
+                    loop {
+                        let Some(frame) = stream.recv().await else { return Err("Symbol index disconnected".to_string()); };
+                        if let Some(error) = frame.get("error").and_then(|value| value.as_str()) { return Err(error.to_string()); }
+                        if frame.get("revision").and_then(|value| value.as_u64()).is_some() { break; }
+                    }
+                }
+                snapshot_ready.set(true);
+                client.query_definitions(name.clone(), path.clone()).await.map_err(|error| error.to_string())
+            }.await;
+            snapshot_ready.set(true);
+            let _ = surface.update(cx, |surface, cx| {
+                let current = surface.preview.documents.get(&path).and_then(|document| document.editor.as_ref()).is_some_and(|editor| {
+                    let editor = editor.read(cx);
+                    editor.cursor() == cursor && editor.value().as_ref() == original_source
+                });
+                if surface.request_context.as_ref() != Some(&context) || surface.preview.active.as_deref() != Some(&path) || !current {
+                    surface.definition_task = None;
+                    surface.definition_notice = None;
+                    cx.notify();
+                    return;
+                }
+                surface.definition_task = None;
+                match result {
+                    Ok(result) if result.matches.is_empty() => surface.show_definition_notice(format!("No definition found for {name}"), true, cx),
+                    Ok(result) => {
+                        let mut definitions: Vec<_> = result.matches.into_iter().map(|entry| (entry.path, entry.symbol)).collect();
+                        definitions.sort_by_key(|(target, symbol)| definition_order(&path, target, symbol.start_line));
+                        surface.definition_notice = None;
+                        cx.emit(super::FilesEvent::DefinitionCandidates { from_path: path.clone(), from_line: surface.current_code_line(cx), definitions });
+                        cx.notify();
+                    }
+                    Err(error) => surface.show_definition_notice(error, true, cx),
+                }
+            });
+        }));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -338,8 +453,10 @@ mod tests {
     fn cached_identifier_ranges_reject_comments_strings_and_line_end() {
         let source = "fn value() {} // value\nlet s = \"value\";";
         let ranges = Rc::new(mast_syntax::symbols::identifier_ranges(source, "a.rs"));
-        let mut state = DefinitionState::default();
-        state.parsed = Some((0, ranges));
+        let state = DefinitionState {
+            parsed: Some((0, ranges)),
+            ..Default::default()
+        };
         let contains = |offset: usize| state.parsed.as_ref().unwrap().1.iter().any(|range| range.contains(&offset));
         assert!(contains(source.find("value").unwrap()));
         assert!(!contains(source.find("// value").unwrap() + 3));
@@ -634,120 +751,5 @@ mod tests {
         let mut paths = ["tests/test.rs", "src/other.rs", "src/module/other.rs", source];
         paths.sort_by_key(|path| definition_order(source, path, 1));
         assert_eq!(paths, [source, "src/module/other.rs", "src/other.rs", "tests/test.rs"]);
-    }
-}
-
-struct DefinitionLookup {
-    path: String,
-    name: String,
-    cursor: usize,
-    source: String,
-    context: super::client::FilesRequestContext,
-    index_ready: bool,
-    status: Option<tokio::sync::watch::Receiver<Option<Result<u64, String>>>>,
-}
-
-impl super::FilesSurface {
-    pub(super) fn show_definition_notice(&mut self, message: String, temporary: bool, cx: &mut gpui::Context<Self>) {
-        self.definition_notice_generation = self.definition_notice_generation.wrapping_add(1);
-        let generation = self.definition_notice_generation;
-        self.definition_notice = Some(message.into());
-        cx.notify();
-        if temporary {
-            cx.spawn(async move |surface, cx| {
-                cx.background_executor().timer(Duration::from_secs(3)).await;
-                let _ = surface.update(cx, |surface, cx| {
-                    if surface.definition_notice_generation == generation { surface.definition_notice = None; cx.notify(); }
-                });
-            }).detach();
-        }
-    }
-
-    pub(super) fn go_to_definition(&mut self, cx: &mut gpui::Context<Self>) {
-        let Some(path) = self.preview.active.clone() else { return; };
-        let Some(editor) = self.preview.documents.get(&path).and_then(|document| document.editor.clone()) else { return; };
-        let editor = editor.read(cx);
-        let source = editor.value();
-        let cursor = editor.cursor();
-        let Some(range) = super::editor::identifier_at_cursor(source.as_ref(), cursor, &path) else { return; };
-        let name = source[range].to_string();
-        let original_source = source.to_string();
-        let Some(context) = self.request_context.clone() else { return; };
-        let Some(engine) = self.state.read(cx).engine().cloned() else { return; };
-        let client = WorkspaceFilesClient::new(engine, context.clone());
-        let provider = self.definition_providers.get(&path).cloned();
-        let index_ready = provider.as_ref().is_some_and(|provider| !provider.is_indexing());
-        let status = provider.and_then(|provider| {
-            provider.start_watch(cx);
-            let shared = provider.shared.borrow();
-            shared.watch.as_ref().map(|_| shared.status.subscribe())
-        });
-        self.start_definition_lookup(client, DefinitionLookup { path, name, cursor, source: original_source, context, index_ready, status }, cx);
-    }
-
-    fn start_definition_lookup(&mut self, client: WorkspaceFilesClient, lookup: DefinitionLookup, cx: &mut gpui::Context<Self>) {
-        let DefinitionLookup { path, name, cursor, source: original_source, context, index_ready, status } = lookup;
-        self.definition_notice_generation = self.definition_notice_generation.wrapping_add(1);
-        let notice_generation = self.definition_notice_generation;
-        self.definition_notice = None;
-        let snapshot_ready = Rc::new(std::cell::Cell::new(index_ready));
-        let notice_ready = snapshot_ready.clone();
-        cx.spawn(async move |surface, cx| {
-            cx.background_executor().timer(Duration::from_millis(150)).await;
-            if notice_ready.get() { return; }
-            let _ = surface.update(cx, |surface, cx| {
-                if surface.definition_notice_generation == notice_generation {
-                    surface.show_definition_notice("Indexing…".into(), false, cx);
-                }
-            });
-        }).detach();
-        self.definition_task = Some(cx.spawn(async move |surface, cx| {
-            let result = async {
-                if let Some(mut status) = status {
-                    loop {
-                        let current = status.borrow_and_update().clone();
-                        match current {
-                            Some(Ok(_)) => break,
-                            Some(Err(error)) => return Err(error),
-                            None => status.changed().await.map_err(|_| "Symbol index disconnected".to_string())?,
-                        }
-                    }
-                } else {
-                    let mut stream = client.watch_symbols().await.map_err(|error| error.to_string())?;
-                    loop {
-                        let Some(frame) = stream.recv().await else { return Err("Symbol index disconnected".to_string()); };
-                        if let Some(error) = frame.get("error").and_then(|value| value.as_str()) { return Err(error.to_string()); }
-                        if frame.get("revision").and_then(|value| value.as_u64()).is_some() { break; }
-                    }
-                }
-                snapshot_ready.set(true);
-                client.query_definitions(name.clone(), path.clone()).await.map_err(|error| error.to_string())
-            }.await;
-            snapshot_ready.set(true);
-            let _ = surface.update(cx, |surface, cx| {
-                let current = surface.preview.documents.get(&path).and_then(|document| document.editor.as_ref()).is_some_and(|editor| {
-                    let editor = editor.read(cx);
-                    editor.cursor() == cursor && editor.value().as_ref() == original_source
-                });
-                if surface.request_context.as_ref() != Some(&context) || surface.preview.active.as_deref() != Some(&path) || !current {
-                    surface.definition_task = None;
-                    surface.definition_notice = None;
-                    cx.notify();
-                    return;
-                }
-                surface.definition_task = None;
-                match result {
-                    Ok(result) if result.matches.is_empty() => surface.show_definition_notice(format!("No definition found for {name}"), true, cx),
-                    Ok(result) => {
-                        let mut definitions: Vec<_> = result.matches.into_iter().map(|entry| (entry.path, entry.symbol)).collect();
-                        definitions.sort_by_key(|(target, symbol)| definition_order(&path, target, symbol.start_line));
-                        surface.definition_notice = None;
-                        cx.emit(super::FilesEvent::DefinitionCandidates { from_path: path.clone(), from_line: surface.current_code_line(cx), definitions });
-                        cx.notify();
-                    }
-                    Err(error) => surface.show_definition_notice(error, true, cx),
-                }
-            });
-        }));
     }
 }

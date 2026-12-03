@@ -961,8 +961,10 @@ fn obsolete_steering_preference_does_not_reset_other_settings() {
 
 #[test]
 fn changes_file_list_width_is_clamped_and_serialized() {
-    let mut settings = UiSettings::default();
-    settings.changes_file_list_width = 1000.0;
+    let mut settings = UiSettings {
+        changes_file_list_width: 1000.0,
+        ..Default::default()
+    };
     assert_eq!(settings.clone().clamped().changes_file_list_width, 600.0);
     settings.changes_file_list_width = 10.0;
     assert_eq!(settings.clone().clamped().changes_file_list_width, 160.0);

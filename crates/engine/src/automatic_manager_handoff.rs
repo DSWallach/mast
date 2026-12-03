@@ -68,6 +68,7 @@ pub(crate) fn start_with_timer_paused(
     (start_inner(workspace, host, sessions, artifacts, wakes, launch, None, Some((selected, paused))), selected_rx, resume)
 }
 
+#[allow(clippy::too_many_arguments)] // flat parameters; a params struct would reshape every caller
 fn start_inner(
     workspace: WorkspaceHost, host: DocHost, sessions: SessionsEngine,
     artifacts: ArtifactsService, wakes: OrchestratorWakes, launch: WorkItemLaunchService,
@@ -303,14 +304,13 @@ fn start_inner(
                         {
                             crate::credit_fallback::report_stuck(&workspace, &launch, &intent.source, entry, &error.message);
                         }
-                        if error.code == WorkOutlineErrorCode::OperationConflict && !launch.automatic_handoff_committed(intent) {
-                            if notify_handoff_retry(&handle, operation,
-                                &format!("Automatic handoff paused. {}", error.message)).is_ok()
-                                && host.persist_chat_now(&intent.source).is_ok()
-                                && let Err(error) = tokens.pending_handoffs.settle_automatic(&intent.source, operation, true)
-                            {
-                                tracing::warn!(chat = %intent.source, %error, "automatic handoff could not be parked");
-                            }
+                        if error.code == WorkOutlineErrorCode::OperationConflict && !launch.automatic_handoff_committed(intent)
+                            && notify_handoff_retry(&handle, operation,
+                            &format!("Automatic handoff paused. {}", error.message)).is_ok()
+                            && host.persist_chat_now(&intent.source).is_ok()
+                            && let Err(error) = tokens.pending_handoffs.settle_automatic(&intent.source, operation, true)
+                        {
+                            tracing::warn!(chat = %intent.source, %error, "automatic handoff could not be parked");
                         }
                     }
                 }

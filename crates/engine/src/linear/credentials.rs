@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+#[cfg(target_os = "macos")]
 use std::time::{Duration, Instant};
 
 /// Keychain service and account of the stored key.
@@ -16,6 +17,7 @@ pub const KEYCHAIN_ACCOUNT: &str = "api-key";
 /// Stable identifier for the existing device credential.
 pub const DEFAULT_ACCOUNT_ID: &str = "default";
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // the keychain paths are macOS-only
 fn keychain_account(account_id: &str) -> &str {
     if account_id == DEFAULT_ACCOUNT_ID {
         KEYCHAIN_ACCOUNT

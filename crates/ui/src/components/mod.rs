@@ -996,6 +996,7 @@ pub fn user_message_bubble(
 }
 
 /// Apply the assistant faceplate for the active conversation treatment.
+#[allow(clippy::too_many_arguments)] // flat parameters; a params struct would reshape every caller
 pub fn agent_message_bubble(
     theme: &Theme,
     identity: gpui::Hsla,

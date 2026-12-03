@@ -62,6 +62,7 @@ fn isolated_home_and_temp_dir_are_removed_at_process_exit() {
     std::fs::write(&inherited_sentinel, b"keep inherited fixture").unwrap();
     let inherited_home = test_home().unwrap();
 
+    #[allow(clippy::disallowed_methods)] // test re-executes its own binary
     let status = Command::new(std::env::current_exe().unwrap())
         .args([PROBE_TEST, "--exact", "--nocapture"])
         .env(EXIT_PROBE_ROOT, &root)

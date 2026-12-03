@@ -923,7 +923,7 @@ pub fn materialize_work_outline(space_id: &str, inputs: &WorkOutlineInputs) -> W
             // A mixed-version writer may have changed the assignment without
             // updating this additive field. Never treat the old value as
             // evidence for that newer assignment.
-            generation: (row.clocks.get("generation").is_some()
+            generation: (row.clocks.contains_key("generation")
                 && row.clocks.get("generation") == row.clocks.get("workItemId"))
                 .then(|| str_field(row, "generation"))
                 .flatten()

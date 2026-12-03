@@ -2410,7 +2410,7 @@ mod tests {
         use crate::commands::SessionCommandPayload;
         #[derive(Deserialize)]
         #[serde(tag = "kind", rename_all = "camelCase")]
-        #[allow(dead_code)]
+        #[allow(dead_code, clippy::large_enum_variant)] // decode-only legacy shape
         enum OldPayload {
             #[serde(rename_all = "camelCase")]
             Run {

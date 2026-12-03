@@ -1460,6 +1460,7 @@ pub struct AgentToolsService {
     health_branches: crate::work_outline_health::DefaultBranchCache,
     /// Agent archives, for Recent changes / undo in the UI.
     archive_log: crate::archivable::AgentArchiveLog,
+    #[allow(dead_code)] // constructed with the tools; no reader yet
     command_runs: command_run::CommandRuns,
     /// The engine's build queue, or why there is none.
     build_jobs: Mutex<Result<crate::build_jobs::BuildJobs, String>>,
@@ -1501,7 +1502,7 @@ impl AgentToolsService {
             archive_log: crate::archivable::AgentArchiveLog::default(),
             diff_targets: Mutex::new(None),
             diff_sync: Mutex::new(None),
-            command_runs: command_run::CommandRuns::default(),
+            command_runs: command_run::CommandRuns,
             build_jobs: Mutex::new(Err("no build queue is attached to this engine".into())),
             peer_data_dir: None,
         }
@@ -2640,15 +2641,14 @@ impl AgentToolsService {
                 value["spaceName"] = json!(space_name);
             }
             if let Some(reason) = reason { value["dismissalReason"] = reason; }
-            if !full {
-                if let Some(object) = value.as_object_mut() {
-                    object.remove("occurrenceHistory");
-                    for key in ["whatHappened", "workaround", "suggestion"] {
-                        let cut = object.get(key).and_then(Value::as_str).filter(|t| t.chars().count() > FRICTION_TEXT_CAP).map(|t| t.chars().take(FRICTION_TEXT_CAP).collect::<String>());
-                        if let Some(cut) = cut {
-                            object.insert(key.into(), json!(cut));
-                            object.insert(format!("{key}Truncated"), json!(true));
-                        }
+            if !full
+                && let Some(object) = value.as_object_mut() {
+                object.remove("occurrenceHistory");
+                for key in ["whatHappened", "workaround", "suggestion"] {
+                    let cut = object.get(key).and_then(Value::as_str).filter(|t| t.chars().count() > FRICTION_TEXT_CAP).map(|t| t.chars().take(FRICTION_TEXT_CAP).collect::<String>());
+                    if let Some(cut) = cut {
+                        object.insert(key.into(), json!(cut));
+                        object.insert(format!("{key}Truncated"), json!(true));
                     }
                 }
             }
@@ -3873,7 +3873,7 @@ impl AgentToolsService {
 
     /// Every chat assigned inside the caller's managed project, or that held a
     /// standing role scoped inside it (live or archived, never the caller), or none when the caller manages nothing.
-    pub(crate) fn manager_scope_chats(&self, context: &CallContext) -> Vec<String> {
+    fn manager_scope_chats(&self, context: &CallContext) -> Vec<String> {
         let Some(root) = context.role_scope.as_deref() else {
             return Vec::new();
         };
@@ -4113,13 +4113,12 @@ impl AgentToolsService {
         if arguments.get("repositoryExecutable").is_some() && script.is_none() {
             return Err(AgentToolError::invalid("repositoryExecutable must be a relative path"));
         }
-        if let Some(path) = script {
-            if !mast_proto::work_outline::repository_executable_path(path) || cwd.is_none()
+        if let Some(path) = script
+            && (!mast_proto::work_outline::repository_executable_path(path) || cwd.is_none()
                 || regex.is_none_or(|pattern| !pattern.starts_with('^') || !pattern.ends_with('$') || mast_proto::work_outline::has_top_level_alternation(pattern))
-                || words.first().and_then(Value::as_str).is_some_and(|word| word != path)
-            {
-                return Err(AgentToolError::invalid("A repository executable requires a relative path, checkout scope, and anchored command regex"));
-            }
+                || words.first().and_then(Value::as_str).is_some_and(|word| word != path))
+        {
+            return Err(AgentToolError::invalid("A repository executable requires a relative path, checkout scope, and anchored command regex"));
         }
         // Before the card exists: a card whose proposal cannot be recorded could never be accepted.
         self.workspace.approval_proposals().ready().map_err(AgentToolError::invalid)?;

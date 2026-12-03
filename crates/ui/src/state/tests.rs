@@ -3013,6 +3013,7 @@ fn version_triple_parses_and_gates_device_features() {
 }
 
 #[test]
+#[allow(clippy::field_reassign_with_default)] // field set after default; kept as written
 fn explicit_capabilities_distinguish_same_version_builds() {
     let mut state = AppState::default();
     state.devices = vec![
@@ -3046,8 +3047,10 @@ fn explicit_capabilities_distinguish_same_version_builds() {
 fn delivery_degradation_and_queued_sends_tell_the_truth() {
     use mast_proto::{ChatConnectivity, ConnectivityState};
     let now = Utc::now();
-    let mut s = AppState::default();
-    s.local_device_id = Some("local".into());
+    let mut s = AppState {
+        local_device_id: Some("local".into()),
+        ..Default::default()
+    };
     let mut remote = chat("c-remote", 0, None);
     remote.device_id = "remote".into();
     let mut local = chat("c-local", 0, None);

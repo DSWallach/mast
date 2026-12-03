@@ -305,6 +305,7 @@ pub fn restamp_device_capabilities(
 /// host must understand instruction envelopes and advertise the harness
 /// token. Unknown devices count as unsupported. The refusal is typed
 /// (`instructionHostUnsupported`) with an actionable message.
+#[allow(clippy::result_large_err)] // typed rejection returned by value to existing callers
 pub fn remote_host_preflight(
     host: Option<&mast_proto::Device>,
     host_id: &str,

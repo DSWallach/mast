@@ -469,10 +469,9 @@ impl OutlineView {
         if let Some(model) = &chat.harness {
             tip.push_str(&format!(" · {model}"));
         }
-        if let Some(failures) = &chat.tool_failures {
-            if !failures.tools.is_empty() {
-                tip.push_str(&format!(" · Failed tools: {}", failures.tools.join(", ")));
-            }
+        if let Some(failures) = &chat.tool_failures
+            && !failures.tools.is_empty() {
+            tip.push_str(&format!(" · Failed tools: {}", failures.tools.join(", ")));
         }
         let tip: SharedString = tip.into();
         let selector = format!("outline-drift-{key}");

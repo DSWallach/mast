@@ -1572,6 +1572,7 @@ enum QuestionState {
     Dismissed,
 }
 
+#[allow(clippy::large_enum_variant)] // short-lived in-process value; boxing only reshapes construction and matches
 enum Begun {
     Done(ResyncView),
     Resume(String),

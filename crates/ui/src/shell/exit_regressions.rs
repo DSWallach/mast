@@ -418,6 +418,7 @@ fn opening_terminals_focuses_the_terminal_once(cx: &mut TestAppContext) {
                 panel
             })
             .unwrap();
+        #[allow(clippy::unnecessary_unwrap)] // guarded unwrap kept; an if-let would reshape the branch chain
         let terminal_window = if !embedded && drawer_window.is_some() {
             drawer_window.unwrap()
         } else {

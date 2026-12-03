@@ -456,6 +456,7 @@ impl Writer<'_> {
     }
 
     /// One node: flags, instructions, then its child nodes.
+    #[allow(clippy::only_used_in_recursion)] // `mode` is threaded through for the recursive calls; dropping it reshapes the walk
     fn fill(
         &mut self,
         item_id: &str,

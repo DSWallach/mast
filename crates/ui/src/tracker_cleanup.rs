@@ -212,7 +212,7 @@ fn chat_group_row(group: ChatGroup, ctx: &CleanupContext<'_>) -> CleanupRow {
         _ => String::new(),
     };
     let eligible: Vec<String> = chats.iter().filter(|chat| chat.kept.is_none()).map(|chat| chat.id.clone()).collect();
-    let fix = (kind.archives_chats() && !eligible.is_empty()).then(|| CleanupFix::ArchiveChats(eligible));
+    let fix = (kind.archives_chats() && !eligible.is_empty()).then_some(CleanupFix::ArchiveChats(eligible));
     CleanupRow {
         kind,
         key: format!("{kind:?}\u{1f}{}\u{1f}{title}", container.as_deref().unwrap_or("")),
@@ -467,7 +467,7 @@ pub(crate) fn clean_all_plan(rows: &[CleanupRow], ctx: &CleanupContext<'_>) -> C
                     continue;
                 }
                 // The most recently active chat stays; the first one wins a tie.
-                let newest = row.chats.iter().enumerate().min_by_key(|(index, chat)| (idle(*chat).unwrap_or(i64::MAX), *index)).map(|(index, _)| index);
+                let newest = row.chats.iter().enumerate().min_by_key(|(index, chat)| (idle(chat).unwrap_or(i64::MAX), *index)).map(|(index, _)| index);
                 for (index, chat) in row.chats.iter().enumerate() {
                     if Some(index) == newest {
                         skips.add("Chats kept (newest on their task)", 1);

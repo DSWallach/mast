@@ -1021,6 +1021,7 @@ impl Overview {
 
     /// Tests: set (or clear) the List selection.
     #[cfg(test)]
+    #[allow(dead_code)] // test helper with no caller yet
     pub(crate) fn set_list_selection_for_test(
         &mut self,
         id: Option<String>,
@@ -1038,6 +1039,7 @@ impl Overview {
 
     /// Tests: the keyboard-selected List row and the rendered row order.
     #[cfg(test)]
+    #[allow(dead_code)] // test helper with no caller yet
     pub(crate) fn list_selection_for_test(&self) -> (Option<String>, Vec<String>) {
         (
             self.list_selected.clone(),

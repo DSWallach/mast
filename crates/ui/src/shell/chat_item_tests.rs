@@ -2981,7 +2981,7 @@ fn tracker_cleanup_heading_keeps_its_open_state_across_tabs_and_restart(cx: &mut
     });
     draw(vcx);
     // A profile saved before the setting existed starts with Cleanup closed.
-    shell.read_with(vcx, |shell, _| assert!(shell.settings.tracker_sections.get("cleanup").is_none()));
+    shell.read_with(vcx, |shell, _| assert!(!shell.settings.tracker_sections.contains_key("cleanup")));
     assert!(!has(vcx, "tracker-cleanup"));
     click_selector(vcx, "tracker-cleanup-heading");
     assert!(has(vcx, "tracker-cleanup"));

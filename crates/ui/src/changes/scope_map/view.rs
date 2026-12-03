@@ -30,6 +30,7 @@ pub(in crate::changes) struct State {
     progress_scans: usize,
 }
 
+#[allow(clippy::items_after_test_module)] // tests sit beside the view they cover
 #[cfg(test)]
 mod tests {
     use super::*;

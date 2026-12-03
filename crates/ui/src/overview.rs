@@ -898,6 +898,7 @@ struct DiffStat {
 /// What of a landed link status feeds `OverviewRow`/grouping/search — a
 /// refetch whose fingerprint is unchanged must not dirty rows (badges/detail
 /// read `link_status` live at render).
+#[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
 fn link_fingerprint(
     status: &OverviewLinkStatus,
 ) -> (Option<String>, Vec<(String, u64, Option<String>)>) {
@@ -1685,6 +1686,7 @@ pub struct Overview {
     _github_panel_events: Option<Subscription>,
     /// Tests run without a Shell: PR review starts land here.
     #[cfg(test)]
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     pub(crate) captured_pr_review: Option<(
         mast_proto::PullRequestRef,
         Option<(String, String)>,

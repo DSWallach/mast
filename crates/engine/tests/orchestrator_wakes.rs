@@ -2980,6 +2980,7 @@ async fn edits_outside_owned_paths_are_flagged_in_the_report_and_never_reverted(
     let rig = Rig::new().await;
     let repo = tempfile::tempdir().unwrap();
     let root = repo.path();
+    #[allow(clippy::disallowed_methods)] // test fixture repository
     let git = |args: &[&str]| {
         assert!(std::process::Command::new("git").args(args).current_dir(root)
             .env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@example.invalid")

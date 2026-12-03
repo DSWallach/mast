@@ -32,10 +32,10 @@
         setup_with_saved_settings(cx, None)
     }
 
-    fn setup_with_saved_settings<'a>(
-        cx: &'a mut TestAppContext,
+    fn setup_with_saved_settings(
+        cx: &mut TestAppContext,
         saved: Option<serde_json::Value>,
-    ) -> (tempfile::TempDir, Entity<Shell>, &'a mut VisualTestContext) {
+    ) -> (tempfile::TempDir, Entity<Shell>, &mut VisualTestContext) {
         let dir = tempfile::tempdir().unwrap();
         let ui_settings = if let Some(saved) = saved {
             std::fs::write(settings::UiSettings::path(dir.path()), saved.to_string()).unwrap();

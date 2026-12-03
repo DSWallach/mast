@@ -48,6 +48,7 @@ fn repo_file_hash(root: &Path, rel: &str) -> Result<Option<String>, String> {
     if !file.starts_with(&root) || !file.is_file() {
         return Ok(None);
     }
+    #[allow(clippy::disallowed_methods)] // pre-existing bare `git` spawn; routing it through the git gate is a behaviour change
     let out = Command::new("git")
         .arg("-C")
         .arg(&root)

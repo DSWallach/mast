@@ -369,7 +369,7 @@ fn command_text(command: &Value) -> Option<String> {
             .iter()
             .map(|p| p.as_str().map(str::to_owned))
             .collect::<Option<Vec<_>>>()
-            .map(|argv| shell_words::join(argv)),
+            .map(shell_words::join),
         _ => None,
     }
 }
@@ -487,6 +487,7 @@ pub fn rule_covers(rule: &str, request: &PermissionRequest) -> Result<bool, Stri
 /// The settings file, re-read whenever it changes on disk.
 pub struct PermissionRules {
     path: PathBuf,
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     cache: Mutex<Option<(Option<SystemTime>, u64, Arc<RuleSet>)>>,
     write: Mutex<()>,
 }
@@ -513,10 +514,9 @@ impl PermissionRules {
         let stamp = meta.as_ref().and_then(|m| m.modified().ok());
         let len = meta.as_ref().map_or(0, |m| m.len());
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((cached_stamp, cached_len, set)) = cache.as_ref() {
-            if *cached_stamp == stamp && *cached_len == len {
-                return set.clone();
-            }
+        if let Some((cached_stamp, cached_len, set)) = cache.as_ref()
+            && *cached_stamp == stamp && *cached_len == len {
+            return set.clone();
         }
         let set = Arc::new(match std::fs::read_to_string(&self.path) {
             Ok(text) => RuleSet::parse(&text),

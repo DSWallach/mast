@@ -439,6 +439,7 @@ impl AdminGrants {
 
     /// Append one action (and its inverse) to the turn `turn_id`, creating
     /// the turn on first use.
+    #[allow(clippy::too_many_arguments)] // flat parameters; a params struct would reshape every caller
     pub fn record_action(
         &self,
         turn_id: &str,

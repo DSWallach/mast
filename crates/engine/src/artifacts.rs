@@ -753,6 +753,7 @@ struct Inner {
     /// record, so two concurrent publishes cannot both pass the check.
     agent_publish_serial: Mutex<()>,
     manager_publish_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     manager_commit_hook: Mutex<Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>>,
     /// Told of every review a chat publishes, after the artifact is stored.
     review_published_hook: Mutex<Option<ReviewPublishedHook>>,
@@ -762,6 +763,7 @@ struct Inner {
     /// artifacts) with the artifact-rows generation it was built at. The watcher polls
     /// every [`WATCH_INTERVAL`]; decoding every row (revision lists included) each time
     /// just to `stat` their files was the idle engine's top steady allocator.
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     watch_index: Mutex<Option<(u64, Vec<(String, String)>)>>,
     /// How many times `watch_index` was rebuilt (budget test).
     watch_index_builds: std::sync::atomic::AtomicU64,
@@ -853,6 +855,7 @@ impl ArtifactsService {
 
     /// Test seam for the guarded status commit.
     #[doc(hidden)]
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     pub fn set_manager_commit_hook(&self, hook: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>) {
         *lock(&self.inner.manager_commit_hook) = hook;
     }
@@ -3782,7 +3785,7 @@ impl ArtifactsService {
             owned_paths: &scope.owned_paths,
             profile_slice: None,
             task_slice: &task_slice,
-        }, |headroom| profile(headroom));
+        }, profile);
         object.insert("scope".to_owned(), json!("worker-packet"));
         // Parse problems are reported even when no slice results, so a bad
         // tag or bad TOML is not silent.

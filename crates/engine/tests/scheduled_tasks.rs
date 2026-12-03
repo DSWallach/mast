@@ -1,3 +1,4 @@
+#![allow(clippy::cloned_ref_to_slice_refs)] // assert_eq! against one-element array literals
 #[cfg(test)]
 #[path = "../../../test_support/isolation.rs"]
 mod test_isolation;
@@ -2777,7 +2778,7 @@ async fn a_background_run_may_publish_its_results_once_and_never_as_the_plan() {
 
     let ok = publish(&results.title, &results.role, "k1", false).unwrap();
     assert_eq!(ok["artifactId"], results.artifact_id);
-    assert!(core.workspace.artifact(&results.artifact_id).unwrap().pinned_as_plan == false);
+    assert!(!core.workspace.artifact(&results.artifact_id).unwrap().pinned_as_plan);
     // A retry with the same key replays; a new key is a second publish.
     publish(&results.title, &results.role, "k1", false).unwrap();
     std::fs::write(root.join("results.md"), "Run: again").unwrap();
@@ -3063,7 +3064,7 @@ async fn runs_archived_before_upgrade_start_their_clock_when_first_seen() {
     core.scheduled_tasks.reconcile_run_identities(seen).unwrap();
     let stamp = core.workspace.chat_retention_stamps()[&older];
     assert_eq!((stamp.archived_at, stamp.archive_observed), (Some(seen), true));
-    assert!(core.workspace.chat_retention_stamps().get(&newer).is_none(), "live chats get no clock");
+    assert!(!core.workspace.chat_retention_stamps().contains_key(&newer), "live chats get no clock");
     assert!(candidates(true, seen + 14 * RETENTION_DAY - 1).is_empty(), "a full interval from first sight");
     assert_eq!(candidates(true, seen + 14 * RETENTION_DAY), [older.clone()]);
     assert!(candidates(false, far).is_empty(), "unless observed archives are excluded");

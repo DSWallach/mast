@@ -961,10 +961,9 @@ impl Shell {
             return;
         }
         let key = self.workspace_recent_key(cx);
-        if !self.file_navigation.contains_key(&key) && self.file_navigation.len() >= 32 {
-            if let Some(oldest) = self.file_navigation.keys().next().cloned() {
-                self.file_navigation.remove(&oldest);
-            }
+        if !self.file_navigation.contains_key(&key) && self.file_navigation.len() >= 32
+            && let Some(oldest) = self.file_navigation.keys().next().cloned() {
+            self.file_navigation.remove(&oldest);
         }
         let history = self.file_navigation.entry(key).or_default();
         if let Some(from) = from {
@@ -1622,6 +1621,7 @@ impl Shell {
                 || crate::popout::all_flushed(cx))
     }
 
+    #[cfg_attr(not(test), allow(dead_code))] // only tests call this
     pub(super) fn all_file_edits_flushed(&self, cx: &App) -> bool {
         self.file_surfaces
             .values()

@@ -169,6 +169,7 @@ fn route(
 
 /// Answer one request. Public for tests and for embedding the dispatcher
 /// behind another transport.
+#[cfg_attr(not(test), allow(dead_code))] // only the tests call it in this binary
 pub async fn handle_request(tools: &Tools, id: Value, method: &str, params: Value) -> Value {
     handle_request_with_catalog(tools, ToolCatalogProfile::Full, id, method, params).await
 }

@@ -614,6 +614,7 @@ mod tests {
     fn each_lamp_logo_renders_its_own_lens_colour() {
         let renderer = gpui::SvgRenderer::new(std::sync::Arc::new(crate::icons::Assets));
         // A strongly saturated lens pixel of each lamp's hue (Cofactr palette).
+        #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
         let hue: [(AppLight, fn(&[u8]) -> bool); 4] = [
             // clover green
             (AppLight::Working, |p| {

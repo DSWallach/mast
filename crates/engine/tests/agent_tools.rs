@@ -36,6 +36,7 @@ const OTHER_CHAT: &str = "chat-other";
 const PROJECTLESS: &str = "chat-projectless";
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)] // prompts are kept for Debug output in assertion failures
 enum Spawn {
     Plain {
         prompt: String,
@@ -1220,6 +1221,7 @@ async fn user_created_chats_own_an_item_and_retries_preserve_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::await_holding_lock)] // test-only; holding the guard across the await is intended
 async fn folderless_user_chat_hands_off_in_its_own_scratch_directory() {
     let rig = rig().await;
     for id in ["personal-one", "personal-two"] {
@@ -7806,9 +7808,8 @@ async fn external_linked_worktree_requires_selected_checkout_and_scoped_rule() {
     let mut signals = rig.core.sessions.watch_worker_signals();
     rig.core.doc_host.queue_command(OTHER_CHAT, run).unwrap();
     let input = loop {
-        if let mast_engine::sessions::WorkerSignal::Input { chat_id, input } = tokio::time::timeout(Duration::from_secs(10), signals.recv()).await.unwrap().unwrap() {
-            if chat_id == OTHER_CHAT { break input; }
-        }
+        if let mast_engine::sessions::WorkerSignal::Input { chat_id, input } = tokio::time::timeout(Duration::from_secs(10), signals.recv()).await.unwrap().unwrap()
+            && chat_id == OTHER_CHAT { break input; }
     };
     assert_eq!(input.questions[0].id, "approval");
     rig.harness.release.notify_waiters();
@@ -7857,9 +7858,8 @@ async fn configured_command_rule_survives_restart_and_disable_applies_live() {
     let mut signals = core.sessions.watch_worker_signals();
     core.doc_host.queue_command(OTHER_CHAT, run).unwrap();
     let input = loop {
-        if let mast_engine::sessions::WorkerSignal::Input { chat_id, input, .. } = tokio::time::timeout(Duration::from_secs(10), signals.recv()).await.unwrap().unwrap() {
-            if chat_id == OTHER_CHAT { break input; }
-        }
+        if let mast_engine::sessions::WorkerSignal::Input { chat_id, input, .. } = tokio::time::timeout(Duration::from_secs(10), signals.recv()).await.unwrap().unwrap()
+            && chat_id == OTHER_CHAT { break input; }
     };
     assert_eq!(input.questions[0].id, "approval");
     harness.release.notify_waiters();
@@ -7893,9 +7893,8 @@ async fn removing_environment_assignment_prompts_on_next_request() {
     let mut signals = rig.core.sessions.watch_worker_signals();
     rig.core.doc_host.queue_command(OTHER_CHAT, run).unwrap();
     let input = loop {
-        if let mast_engine::sessions::WorkerSignal::Input { chat_id, input } = tokio::time::timeout(Duration::from_secs(10), signals.recv()).await.unwrap().unwrap() {
-            if chat_id == OTHER_CHAT { break input; }
-        }
+        if let mast_engine::sessions::WorkerSignal::Input { chat_id, input } = tokio::time::timeout(Duration::from_secs(10), signals.recv()).await.unwrap().unwrap()
+            && chat_id == OTHER_CHAT { break input; }
     };
     assert_eq!(input.questions[0].id, "approval");
     rig.harness.release.notify_waiters();
@@ -9618,7 +9617,7 @@ async fn startup_failure_recovers_direct_steer_and_warm_run_for_one_reviewed_dis
         .await.unwrap()["outcome"], "committed");
     assert!(host.send_queued_now(CHAT, direct_id).await.unwrap());
     wait_for(|| !warm.received.lock().unwrap().is_empty(), "reviewed follow-up to dispatch").await;
-    assert_eq!(&*warm.received.lock().unwrap(), &[expected.clone()]);
+    assert_eq!(&*warm.received.lock().unwrap(), std::slice::from_ref(&expected));
     assert_eq!(requests.lock().unwrap().last().unwrap().attachments, attachments);
     let entries = handle.doc().read_entries().unwrap();
     let mut canonical = entries.iter().filter(|entry| entry.id == direct_id);
@@ -9940,7 +9939,7 @@ async fn a_chat_that_is_not_a_manager_is_never_reminded() {
         .await
         .unwrap();
     rig.harness.release.notify_one();
-    let tokens = rig.core.sessions.agent_tokens();
+    let _tokens = rig.core.sessions.agent_tokens();
 
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(rig.harness.spawns.lock().unwrap().len(), 1);

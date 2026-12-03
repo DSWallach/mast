@@ -575,6 +575,7 @@ impl RegistryDoc {
     }
 
     /// Resolution writes for every open request in `requests` (one op each).
+    #[allow(clippy::too_many_arguments)] // flat planner inputs; a params struct would reshape every caller
     fn plan_resolutions<'a>(
         requests: impl IntoIterator<Item = &'a UserActionRequestView>,
         actor: &WorkOutlineActor,

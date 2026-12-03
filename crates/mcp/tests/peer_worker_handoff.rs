@@ -8,6 +8,8 @@
 //! `create_chat`, `peer_fetch_branch`); the worker's through the same MCP
 //! server an agent gets on B, authenticated by an engine-minted token.
 
+#![allow(clippy::cloned_ref_to_slice_refs)] // assert_eq! against one-element array literals
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

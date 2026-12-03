@@ -196,8 +196,10 @@ mod tests {
             }),
             instance_id: 0,
         };
-        let mut style = gpui::StyleRefinement::default();
-        style.border_color = Some(gpui::rgb(0x123456).into());
+        let style = gpui::StyleRefinement {
+            border_color: Some(gpui::rgb(0x123456).into()),
+            ..Default::default()
+        };
         let state = DivInspectorState {
             base_style: Box::new(style),
             bounds: Default::default(),

@@ -175,6 +175,7 @@ pub(crate) struct MarkdownPreview {
     diagram_task: Option<Task<()>>,
     diagram_style: u32,
     diagram_edits: HashMap<String, DiagramEdit>,
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     pub on_save_markdown: Option<Rc<dyn Fn(String, &mut Window, &mut gpui::App)>>,
     source_visible: HashSet<String>,
     /// Resolved question cards the reader expanded (by question id).
@@ -185,6 +186,7 @@ pub(crate) struct MarkdownPreview {
     zoom_source: Option<crate::image_media::MediaImage>,
     zoom_render: Option<crate::image_media::MediaImage>,
     preview_focus: FocusHandle,
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     open_file: Rc<dyn Fn(String, &mut gpui::App)>,
     open_web_link: Option<WebLinkHandler>,
     /// Consulted first for non-web links (`path:line`, `mast-file:`); a
@@ -370,6 +372,7 @@ impl MarkdownPreview {
         elements
     }
 
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     pub fn new(
         path: String,
         open_file: Rc<dyn Fn(String, &mut gpui::App)>,
@@ -844,6 +847,7 @@ impl MarkdownPreview {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     fn save_diagram_edit(
         &mut self,
         id: &str,
@@ -1806,7 +1810,7 @@ fn format_code_block_replacement(original: &str, lang: Option<&str>, new_code: &
     let fence_char = if trimmed.starts_with('~') { '~' } else { '`' };
     let fence_len = trimmed.chars().take_while(|&c| c == fence_char).count().max(3);
     let indent = &first_line[..first_line.len() - trimmed.len()];
-    let fence: String = std::iter::repeat(fence_char).take(fence_len).collect();
+    let fence: String = std::iter::repeat_n(fence_char, fence_len).collect();
     let lang_str = lang.unwrap_or("mermaid");
     let mut out = format!("{indent}{fence}{lang_str}\n");
     if !new_code.is_empty() {

@@ -16,8 +16,8 @@ use mast_doc::{MessagePart, MessageRole, SessionCommandPayload};
 use mast_engine::{EngineCore, HarnessRegistry};
 use mast_harness::{Harness, HarnessError, RunControls};
 use mast_proto::{
-    AbsorbSideChatReply, AgentEvent, DoneStatus, HarnessId, Model, ReasoningLevel, RunRequest,
-    SandboxLevel, SideChatDelivery, SteeringMode, UserInputQuestion,
+    AgentEvent, DoneStatus, HarnessId, Model, ReasoningLevel, RunRequest,
+    SandboxLevel, SteeringMode, UserInputQuestion,
 };
 
 const RUN: &str = "chat-run";
@@ -139,6 +139,7 @@ struct Rig {
     harness: Arc<TurnHarness>,
     client: mast_rpc::RpcClient,
     cwd: String,
+    #[allow(dead_code)] // keeps the data path beside the rig for debugging
     data: std::path::PathBuf,
 }
 

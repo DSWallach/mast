@@ -4899,7 +4899,7 @@ impl DocHost {
         let removed = handle.doc.remove_queued(id)?;
         let discarded = handle.doc.was_discarded_steer(id);
         if discarded {
-            self.persist_recovered_steer_disposition(&handle)?;
+            self.persist_recovered_steer_disposition(handle)?;
         }
         if removed || discarded {
             self.discard_quota_hold(id);
@@ -5080,6 +5080,7 @@ impl DocHost {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)] // flat parameters; a params struct would reshape every caller
     pub async fn finish_queued_message_edit_with_attachments(
         &self,
         chat_id: &str,
@@ -5405,7 +5406,7 @@ impl DocHost {
             Ok(None) => None,
             Err(error) => {
                 self.note_dispatch_failed(&handle.chat_id, id);
-                return Err(error.into());
+                return Err(error);
             }
         }) else {
             self.note_dispatch_failed(&handle.chat_id, id);
@@ -5494,7 +5495,7 @@ impl DocHost {
             Ok(None) => None,
             Err(error) => {
                 self.note_dispatch_failed(&handle.chat_id, id);
-                return Err(error.into());
+                return Err(error);
             }
         }) else {
             self.note_dispatch_failed(&handle.chat_id, id);
@@ -8205,7 +8206,7 @@ impl DocHost {
     /// own, and held notes): each lands in the transcript as its own user
     /// message, then this message, and the provider gets one prompt with the
     /// rows first.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::ptr_arg)] // ptr_arg: the body clones message_id into an owned String
     async fn execute_run_folded(
         &self,
         sessions: &SessionsEngine,
@@ -9159,7 +9160,7 @@ impl DocHost {
         sessions: &SessionsEngine,
         chat_id: &str,
         harness: HarnessId,
-        mut request: mast_proto::RunRequest,
+        request: mast_proto::RunRequest,
         message_id: Option<String>,
     ) -> Result<String, EngineError> {
         self.dispatch_unchecked_with_guard(sessions, chat_id, harness, request, message_id, None).await

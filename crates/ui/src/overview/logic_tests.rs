@@ -2793,7 +2793,6 @@ fn changed_marker_shows_in_details_and_outline_and_clears(cx: &mut gpui::TestApp
     assert!(row_bounds(vcx, outline.clone()).is_none());
 
     // A new revision of the plan brings the marker back.
-    let mut plan = plan;
     plan.current_revision = 3;
     state.update(vcx, |state, _| {
         state.set_test_artifacts(artifacts_snapshot(vec![plan, flow, notes]));
