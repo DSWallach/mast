@@ -1,9 +1,8 @@
 # Role rows on the embedded engine. The roles-rows world seeds engine data only: "Features" is a
 # project whose Manager is "Review the workspace", "Add search to the sidebar" has a Lead
 # ("Design review") and "Dark theme polish" a Coordinator ("Verify the changes"). Every step below
-# is a UI action.
-# UNVERIFIED until the first desktop run: item rows are found by their button name, the same way
-# chat rows are, and role rows by the outline row-id prefixes manager: and coordinator:.
+# is a UI action. Item rows are found by their button name and role rows by the outline row-id
+# prefixes manager: and coordinator:. Set Role is covered by the Set Role scenarios.
 name: roles-a3-combined-rows
 world: { preset: roles-rows, seed: 1 }
 screenshot: every-step
@@ -53,30 +52,3 @@ steps:
       timeout_ms: 10000
     criterion: REQ-24
     caption: Turning the setting on folds the role rows back into their items.
-  - right_click: "button[name='Keyboard navigation']"
-    caption: Open the menu of "Keyboard navigation", an item under the Lead.
-  - click: "#outline-menu-set-lead"
-    caption: Choose Set Lead.
-  - expect:
-      visible: "#set-role-dialog"
-      timeout_ms: 10000
-    criterion: REQ-23.set-role
-    caption: The Set role dialog opens with the Manager and Coordinator cards.
-  - expect:
-      visible: "#set-role-packet"
-    caption: It shows the context packet the role would start with.
-  - click: "#set-role-mode-existing"
-    caption: Pick Use an existing chat.
-  - expect:
-      visible: "#set-role-existing"
-    criterion: REQ-23.adopt-existing
-    caption: It lists the Space's ordinary chats that can take the role.
-  - click: "#set-role-mode-new"
-    caption: Back to Start a new chat.
-  - click: "#set-role-submit"
-    caption: Start the new chat.
-  - expect:
-      visible: "[role='dialog']"
-      timeout_ms: 10000
-    criterion: REQ-23.start
-    caption: Start Chat opens for the item's Lead, reporting to the Lead above it.
