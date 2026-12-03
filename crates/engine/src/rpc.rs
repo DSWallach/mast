@@ -387,7 +387,8 @@ impl EngineRpc {
                         .await
                         .map_err(|e| RpcError::Failed(e.to_string()))?
                         .map_err(RpcError::Failed)?;
-                    RpcReply::value(&serde_json::Value::Null)
+                    // Not `null`: a unary reply of `null` reads as no reply.
+                    RpcReply::value(&serde_json::json!({ "ok": true }))
                 }
                 _ => {
                     let p: mast_proto::StartSpaceManagerParams = parse_params(params)?;
