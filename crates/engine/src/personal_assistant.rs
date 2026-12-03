@@ -111,6 +111,32 @@ impl State {
         self.store.prepare_user_write()?;
         self.save()
     }
+
+    /// A user change: save the new designation, parked one and switch with a
+    /// new generation and no pending start, then adopt them. A failed save
+    /// changes nothing in memory, so it leaves no authority behind.
+    fn commit_user(
+        &mut self,
+        current: Option<StoredAssistant>,
+        parked: Option<StoredAssistant>,
+        enabled: Option<bool>,
+    ) -> io::Result<()> {
+        let generation = crate::new_id();
+        let mut snapshot = self.snapshot();
+        snapshot.roles = current.clone();
+        snapshot.parked = parked.clone();
+        snapshot.enabled = enabled;
+        snapshot.generation = Some(generation.clone());
+        snapshot.pending_start = None;
+        self.store.prepare_user_write()?;
+        self.store.write(&snapshot)?;
+        self.current = current;
+        self.parked = parked;
+        self.enabled = enabled;
+        self.generation = generation;
+        self.pending_start = None;
+        Ok(())
+    }
 }
 
 /// Why `StartMastManager` was refused.
@@ -239,12 +265,7 @@ impl PersonalAssistantStore {
     pub fn set(&self, chat: &Chat) -> io::Result<PersonalAssistant> {
         let stored = StoredAssistant::new(chat);
         let assistant = stored.assistant.clone();
-        let mut state = lock(&self.state);
-        state.current = Some(stored);
-        state.parked = None;
-        state.enabled = Some(true);
-        state.generation = crate::new_id();
-        state.save_user()?;
+        lock(&self.state).commit_user(Some(stored), None, Some(true))?;
         Ok(assistant)
     }
 
@@ -252,14 +273,14 @@ impl PersonalAssistantStore {
     /// Mast Manager stays off. Otherwise it stays on, with no chat.
     pub fn clear(&self) -> io::Result<()> {
         let mut state = lock(&self.state);
-        if state.enabled == Some(false) {
-            state.parked = None;
+        let (mut current, mut parked, mut enabled) = (state.current.clone(), state.parked.clone(), state.enabled);
+        if enabled == Some(false) {
+            parked = None;
         } else if state.is_enabled() {
-            state.current = None;
-            state.enabled = Some(true);
+            current = None;
+            enabled = Some(true);
         }
-        state.generation = crate::new_id();
-        state.save_user()
+        state.commit_user(current, parked, enabled)
     }
 
     /// Turn the Mast Manager on or off. Off parks the designation; on brings
@@ -267,17 +288,16 @@ impl PersonalAssistantStore {
     /// launch or start that observed the old state does not designate.
     pub fn set_enabled(&self, enabled: bool) -> io::Result<()> {
         let mut state = lock(&self.state);
+        let (mut current, mut parked) = (state.current.clone(), state.parked.clone());
         if enabled {
-            if state.enabled == Some(false) && state.current.is_none() {
-                state.current = state.parked.take();
+            if state.enabled == Some(false) && current.is_none() {
+                current = parked.take();
             }
-            state.parked = None;
-        } else if let Some(current) = state.current.take() {
-            state.parked = Some(current);
+            parked = None;
+        } else if let Some(live) = current.take() {
+            parked = Some(live);
         }
-        state.enabled = Some(enabled);
-        state.generation = crate::new_id();
-        state.save_user()
+        state.commit_user(current, parked, Some(enabled))
     }
 
     /// Whether the Mast Manager is on for this device.
@@ -895,6 +915,69 @@ mod tests {
         assert!(file(&path).get("pendingStart").is_none());
         store.set_enabled(true).unwrap();
         assert!(matches!(store.begin_start("k3", "dev", &[]), Ok(StartPlan::Create(_))));
+    }
+
+    // A same-key retry of a journal a Clear moved past starts afresh at the
+    // new generation: it designates its chat instead of ending Superseded.
+    #[test]
+    fn same_key_retry_of_stale_journal_designates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("personal-assistant.json");
+        let store = opened(&path);
+        store.set_enabled(true).unwrap();
+        let StartPlan::Create(chat_id) = store.begin_start("k", "dev", &[]).unwrap() else { panic!() };
+        store.clear().unwrap();
+        assert!(file(&path).get("pendingStart").is_none(), "Clear drops the journal");
+        assert_eq!(store.begin_start("k", "dev", &[]), Ok(StartPlan::Create(chat_id.clone())));
+        store.finish_start("k", &chat(&chat_id, None)).unwrap();
+        assert_eq!(store.get().map(|a| a.chat_id), Some(chat_id));
+    }
+
+    // Set, Clear and the switch each drop a pending start.
+    #[test]
+    fn user_changes_drop_pending_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("personal-assistant.json");
+        let store = opened(&path);
+        store.set_enabled(true).unwrap();
+        store.begin_start("k1", "dev", &[]).unwrap();
+        store.set(&chat("picked", None)).unwrap();
+        assert!(file(&path).get("pendingStart").is_none());
+        store.clear().unwrap();
+        store.begin_start("k2", "dev", &[]).unwrap();
+        store.set_enabled(true).unwrap();
+        assert!(file(&path).get("pendingStart").is_none());
+        assert_eq!(store.pending_start(), None);
+    }
+
+    // A user change whose save fails leaves memory as it was: no authority
+    // is granted that the file does not hold.
+    #[test]
+    fn failed_user_save_grants_no_authority() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("personal-assistant.json");
+        let store = opened(&path);
+        // A directory where the file goes: every save fails.
+        std::fs::create_dir(&path).unwrap();
+        assert!(store.set(&chat("c", None)).is_err());
+        assert_eq!(store.get(), None);
+        assert!(!store.is_enabled());
+        assert!(store.set_enabled(true).is_err());
+        assert!(!store.is_enabled());
+
+        // With a parked designation, a failed enable keeps it parked.
+        std::fs::remove_dir(&path).unwrap();
+        store.set(&chat("c", None)).unwrap();
+        store.set_enabled(false).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(store.set_enabled(true).is_err());
+        assert_eq!(store.get(), None);
+        assert!(!store.is_enabled());
+        assert!(store.clear().is_err());
+        std::fs::remove_dir(&path).unwrap();
+        store.set_enabled(true).unwrap();
+        assert_eq!(store.get().map(|a| a.chat_id), Some("c".into()), "the failed Clear kept the parked chat");
     }
 
     // The start chat id is namespaced by device, so a key that is some

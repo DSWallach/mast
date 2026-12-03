@@ -15255,6 +15255,31 @@ mod mast_manager {
         assert!(rig.core.workspace.chat(&start_id(&rig, "mm-other")).unwrap().is_none());
     }
 
+    /// F8: a start journaled before a crash is finished when the engine
+    /// starts: its chat is created with no Space on this device and designated.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn startup_reconciles_journaled_start_to_spaceless_chat() {
+        const JOURNALED: &str = "mm-journaled-chat";
+        let rig = rig_in_data_dir(GatedHarness::default(), |data| {
+            std::fs::write(
+                data.join("personal-assistant.json"),
+                json!({
+                    "roles": null, "completedHandoffs": [], "generation": "g1", "enabled": true,
+                    "pendingStart": { "key": "mm-crash", "observedGeneration": "g1", "chatId": JOURNALED }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        })
+        .await;
+        let reply = call(&rig, methods::GET_MAST_MANAGER, json!({})).await.unwrap();
+        assert_eq!(assistant_chat(&reply), Some(JOURNALED));
+        let chat = rig.core.workspace.chat(JOURNALED).unwrap().unwrap();
+        assert!(chat.space_id.as_deref().is_none_or(str::is_empty), "{chat:?}");
+        assert_eq!(chat.device_id, rig.core.device_id);
+        assert!(rig.core.sessions.agent_tokens().personal_assistant().pending_start().is_none());
+    }
+
     /// F12: a designated scheduled run resolves to the task's latest
     /// unarchived run; the designation shows until every run is archived.
     #[tokio::test(flavor = "multi_thread")]
