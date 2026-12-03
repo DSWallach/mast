@@ -9677,6 +9677,53 @@ async fn the_spec_audit_port_waits_for_reports_then_resolves_one_verdict() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_spec_audit_reads_the_auditors_own_report_to_parent() {
+    use mast_engine::review_dispatch::{ReviewerCandidate, SpecAuditRequest};
+    use mast_engine::spec_audit::{ReviewerSpecAuditPort, SpecAuditPort};
+    use mast_engine::spec_orchestrator::AuditResult;
+    use mast_proto::HarnessId;
+    use std::sync::Arc;
+    let rig = rig().await;
+    let (manager, item, _worker) = manager_with_worker(&rig, "sr").await;
+    let request = SpecAuditRequest {
+        project_item_id: item.clone(),
+        manager_chat_id: manager.clone(),
+        integrated_sha: "abcdef2".into(),
+        spec_text: "REQ-1".into(),
+        req_ids: vec!["REQ-1".into()],
+        diff_range: "base..abcdef2".into(),
+        updated_docs: vec![],
+        pr_review_evidence: "pr-review: CLEAR".into(),
+        implementer_harness: HarnessId::Mock,
+        implementer_model: Some("gpt-test".into()),
+        candidates: vec![ReviewerCandidate { harness: HarnessId::Mock, model: Some("claude-test".into()) }],
+        packet: mast_engine::spec_audit::SpecAuditPacket { window_tokens: 200_000, ..Default::default() },
+    };
+    let wakes = &rig.core.orchestrator_wakes;
+    let dispatcher = Arc::new(records_at(&rig, None));
+    let port = ReviewerSpecAuditPort { dispatcher: dispatcher.clone(), reports: Arc::new(wakes.latest_reports()), living_docs: None };
+    assert!(matches!(port.audit(request.clone()).await.unwrap(), AuditResult::Pending(_)));
+    let auditor = dispatcher.dispatch_spec_audit_shards(&request).await.unwrap()[0].chat_id.clone();
+    // A progress note is not a verdict: still pending.
+    let _ = wakes.report_to_parent(&auditor, "reading the diff").await;
+    assert!(matches!(port.audit(request.clone()).await.unwrap(), AuditResult::Pending(_)));
+    // The verdict comes from the report as sent, past the parent's 4 KiB cap.
+    let long = format!("{}\nVERDICT: CLEAR", "checked.\n".repeat(1_000));
+    let _ = wakes.report_to_parent(&auditor, &long).await;
+    match port.audit(request.clone()).await.unwrap() {
+        AuditResult::Verdict(v) => assert!(v.clear, "{v:?}"),
+        other => panic!("{other:?}"),
+    }
+    // The newest report replaces the last.
+    let _ = wakes.report_to_parent(&auditor, "GAP REQ-1: no test\nVERDICT: GAPS").await;
+    match port.audit(request).await.unwrap() {
+        AuditResult::Verdict(v) => assert_eq!(v.gaps, ["REQ-1: no test"]),
+        other => panic!("{other:?}"),
+    }
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_spec_audit_is_never_started_without_an_independent_family() {
     use mast_engine::review_dispatch::{ReviewerCandidate, SpecAuditError, SpecAuditRequest};
     use mast_proto::HarnessId;

@@ -698,6 +698,8 @@ struct Inner {
     remote_reports: std::sync::OnceLock<Arc<dyn crate::peer_link::RemoteReportSink>>,
     model_fit: std::sync::OnceLock<crate::model_fit::ModelFitLedger>,
     pending_model_fit_usage: Mutex<HashSet<String>>,
+    /// Each chat's latest `report_to_parent` text (the spec audit reads it).
+    latest_reports: crate::chat_reports::ChatReportStore,
 }
 
 /// What became of a report a paired device collected (see [`OrchestratorWakes::report_from_peer`]).
@@ -991,6 +993,7 @@ impl OrchestratorWakes {
             let pending: Vec<_> = lock(&event_turns.persistence).as_ref().map(|p| p.generations.keys().chain(p.legacy_receipts.keys()).chain(p.retired_generations.keys()).chain(p.legacy_retired.keys()).cloned().collect()).unwrap_or_default();
             for (chat, message) in pending { event_turns.schedule_prune(&chat, &message); }
         }
+        let latest_reports = crate::chat_reports::ChatReportStore::beside(store.as_deref());
         Self {
             inner: Arc::new(Inner {
                 state: Mutex::new(state),
@@ -1006,6 +1009,7 @@ impl OrchestratorWakes {
                 remote_reports: std::sync::OnceLock::new(),
                 model_fit: std::sync::OnceLock::new(),
                 pending_model_fit_usage: Mutex::new(HashSet::new()),
+                latest_reports,
             }),
         }
     }
@@ -3043,6 +3047,26 @@ impl OrchestratorWakes {
         Ok(())
     }
 
+    /// The durable store of each chat's latest report (the spec audit's
+    /// [`crate::spec_audit::AuditReportSource`]).
+    pub fn latest_reports(&self) -> crate::chat_reports::ChatReportStore {
+        self.inner.latest_reports.clone()
+    }
+
+    /// Keep `from`'s report as sent (not the parent's capped copy), whether
+    /// or not it can be delivered. A failed save is logged, never fatal.
+    async fn record_latest_report(&self, from: &str, text: &str, done: bool) {
+        if self.inner.workspace.chat(from).ok().flatten().is_none() {
+            return;
+        }
+        let (store, chat, text, now) = (self.inner.latest_reports.clone(), from.to_owned(), text.to_owned(), self.now());
+        match tokio::task::spawn_blocking(move || store.record(&chat, &text, done, now)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, chat = %from, "could not keep the latest report"),
+            Err(error) => tracing::warn!(%error, chat = %from, "latest-report writer failed"),
+        }
+    }
+
     async fn report_to_parent_inner(
         &self,
         from: &str,
@@ -3055,6 +3079,7 @@ impl OrchestratorWakes {
         if text.is_empty() {
             return Err("text is empty".into());
         }
+        self.record_latest_report(from, text, done).await;
         let (parent_id, truncated) = {
             let mut state = lock(&self.inner.state);
             if let Some(intent) = final_intent {
