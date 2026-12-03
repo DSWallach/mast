@@ -218,6 +218,12 @@ pub(crate) fn reviewer_default(
     harness_of(&model).map(|harness| (harness, model.model))
 }
 
+/// The Worker model the Space and project role settings give `item_id`,
+/// `None` when nothing is configured.
+pub(crate) fn worker_default(snapshot: &WorkOutlineSnapshot, item_id: &str) -> Option<StandingRoleModel> {
+    resolve_layers(&role_layers(snapshot, item_id, LaunchRole::Worker, false), &ExplicitChoice::default()).model.value
+}
+
 /// What a harness supports: its reasoning levels, or `None` when it is not
 /// registered on this host.
 pub(crate) type HarnessLevels<'a> = &'a dyn Fn(HarnessId) -> Option<Vec<ReasoningLevel>>;

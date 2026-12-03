@@ -1595,20 +1595,26 @@ impl OrchestratorWakes {
                 }
                 let this = self.clone();
                 let (kind, scope) = (role.role, role.scope_item_id.clone());
-                let _ = tokio::task::spawn_blocking(move || this.inner.workspace.set_standing_role_completion_notified(kind, &scope, false)).await;
+                match tokio::task::spawn_blocking(move || this.inner.workspace.set_standing_role_completion_notified(kind, &scope, false)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => tracing::warn!(%error, scope = %role.scope_item_id, "could not clear the completion marker"),
+                    Err(error) => tracing::warn!(%error, scope = %role.scope_item_id, "could not clear the completion marker"),
+                }
             }
             if !done || notified {
                 continue;
             }
             // A holder the router has not heard of yet waits for the next
-            // pass, so the marker is never set before the move could run.
-            let known_and_live = {
+            // pass, so the marker is never set before the move could run. An
+            // archived holder's work still moves up; only its final-status
+            // wake is skipped.
+            let archived = {
                 let state = lock(&self.inner.state);
-                state.chats.get(holder).is_some_and(|info| !info.archived)
+                match state.chats.get(holder) {
+                    Some(info) => info.archived,
+                    None => continue,
+                }
             };
-            if !known_and_live {
-                continue;
-            }
             let coordinators: HashSet<String> = roles.iter()
                 .filter(|r| r.role == mast_proto::StandingRoleKind::Coordinator)
                 .filter_map(|r| r.current_chat_id.clone())
@@ -1634,11 +1640,24 @@ impl OrchestratorWakes {
             if let Some(target) = target {
                 let this = self.clone();
                 let (from, to) = (holder.to_owned(), target.clone());
-                let moved = tokio::task::spawn_blocking(move || this.inner.workspace.reparent_chat_children(&from, &to)).await;
-                if let Ok(Ok(moved)) = moved {
+                let moved = match tokio::task::spawn_blocking(move || this.inner.workspace.reparent_chat_children(&from, &to)).await {
+                    Ok(Ok(moved)) => moved,
+                    // Nothing moves and the marker stays unset, so a later
+                    // pass or a restart retries.
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, holder, target = %target, "could not re-parent a completed role's children; retrying on a later pass");
+                        continue;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, holder, target = %target, "could not re-parent a completed role's children; retrying on a later pass");
+                        continue;
+                    }
+                };
+                {
                     let sub_roles = roles.iter()
                         .filter(|r| crate::coordination_tier::is_item_role(r.role))
                         .filter_map(|r| r.current_chat_id.as_deref())
+                        .filter(|id| *id != holder)
                         .filter(|id| !lock(&self.inner.state).chats.get(*id).is_some_and(|c| c.archived))
                         .filter(|id| state_parent_is(self, id, &target, &moved))
                         .count();
@@ -1658,7 +1677,7 @@ impl OrchestratorWakes {
                 }
                 recorded.insert(target);
             }
-            let held = {
+            let held = !archived && {
                 let mut state = lock(&self.inner.state);
                 let event = make_event(
                     &mut state,
@@ -1679,7 +1698,11 @@ impl OrchestratorWakes {
             // expired wake dedupe cannot send the final-status wake again.
             let this = self.clone();
             let (kind, scope) = (role.role, role.scope_item_id.clone());
-            let _ = tokio::task::spawn_blocking(move || this.inner.workspace.set_standing_role_completion_notified(kind, &scope, true)).await;
+            match tokio::task::spawn_blocking(move || this.inner.workspace.set_standing_role_completion_notified(kind, &scope, true)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::warn!(%error, scope = %role.scope_item_id, "could not record the completion pass"),
+                Err(error) => tracing::warn!(%error, scope = %role.scope_item_id, "could not record the completion pass"),
+            }
         }
         if !recorded.is_empty() {
             self.after_ingest(recorded).await;
