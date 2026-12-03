@@ -465,6 +465,8 @@ fn project_row(project: &ProjectRowView, theme: &Theme, on_action: &OnAction) ->
         .border_l_4()
         .border_color(edge)
         .flex()
+        // Narrow panels wrap the digest below the name rather than squeezing it to nothing.
+        .flex_wrap()
         .items_center()
         .gap(px(20.0))
         .px(px(18.0))
@@ -495,7 +497,7 @@ fn project_row(project: &ProjectRowView, theme: &Theme, on_action: &OnAction) ->
         .child(
             div()
                 .flex_1()
-                .min_w_0()
+                .min_w(px(240.0))
                 .flex()
                 .flex_col()
                 .gap(px(7.0))
