@@ -141,7 +141,11 @@ fn render_row<V: 'static>(
     cx: &mut Context<V>,
     on: fn(&mut V, PanelAction, &mut Window, &mut Context<V>),
 ) -> AnyElement {
-    let color = tone_color(row.tone, theme);
+    let color = if row.in_flight {
+        crate::status_style::in_flight_color(theme)
+    } else {
+        tone_color(row.tone, theme)
+    };
     let job_id = row.job_id.clone();
     let open_log = log.filter(|log| log.job_id == row.job_id);
     let (chat_id, cancel_id, log_id) =
@@ -171,6 +175,9 @@ fn render_row<V: 'static>(
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
+                .when(row.in_flight, |el| {
+                    el.child(crate::status_style::in_flight_ring(theme))
+                })
                 .child(
                     div()
                         .debug_selector({
