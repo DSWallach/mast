@@ -618,6 +618,8 @@ pub struct Theme {
     /// Whether the base theme or a user preset owns interactive identity.
     pub accent_selection: AccentSelection,
     role_colors: Arc<BTreeMap<RoleColorKey, RoleColors>>,
+    /// Whether Worker rows wear the Worker colour; off by default.
+    worker_colour: bool,
     /// The persisted policy that resolved [`Self::surface_treatment`].
     pub surface_preference: SurfacePreference,
     /// The effective treatment after applying [`Self::surface_preference`] to
@@ -905,6 +907,99 @@ impl Theme {
         best.map_or_else(|| flatten(self.text_muted, self.bg), |(color, _)| color)
     }
 
+    /// The Lead strip as painted: the lighter Manager strip over the
+    /// background, whose hue drifts on tinted backgrounds.
+    fn lead_paint(&self) -> Hsla {
+        flatten(self.manager_accent().opacity(0.6), self.bg)
+    }
+
+    /// A true grey (no hue for the similarity check to trip on) at the
+    /// lightness of the muted text blended `weight` over the background.
+    fn role_grey(&self, weight: f32) -> Hsla {
+        hsla(0.0, 0.0, flatten(self.text_muted.opacity(weight), self.bg).l, 1.0)
+    }
+
+    fn verifier_accent(&self) -> Hsla {
+        let taken = [
+            self.manager_accent(),
+            self.lead_paint(),
+            self.pinned_accent(),
+            self.coordinator_accent(),
+        ];
+        self.extra_role_accent(&taken)
+            .unwrap_or_else(|| self.role_grey(0.85))
+    }
+
+    fn reviewer_accent(&self) -> Hsla {
+        let taken = [
+            self.manager_accent(),
+            self.lead_paint(),
+            self.pinned_accent(),
+            self.coordinator_accent(),
+            self.verifier_accent(),
+        ];
+        self.extra_role_accent(&taken)
+            .unwrap_or_else(|| self.role_grey(0.7))
+    }
+
+    /// Workers are the plainest role: a hue clear of every other role when the
+    /// palette has one left, otherwise a quiet neutral.
+    fn worker_accent(&self) -> Hsla {
+        let taken = [
+            self.manager_accent(),
+            self.lead_paint(),
+            self.pinned_accent(),
+            self.coordinator_accent(),
+            self.verifier_accent(),
+            self.reviewer_accent(),
+        ];
+        self.extra_role_accent(&taken)
+            .unwrap_or_else(|| self.role_grey(0.55))
+    }
+
+    /// A default for a role added after the Manager, pinned and Coordinator
+    /// hues: the hue with the most room from every `taken` role hue, kept
+    /// clear of danger and warning. ANSI hues of the palette win unless a hue
+    /// in the palette's own saturation and lightness has clearly more room.
+    /// `None` when no hue can stay clear of the Role colours similarity check.
+    fn extra_role_accent(&self, taken: &[Hsla]) -> Option<Hsla> {
+        const GAP: f32 = 0.12;
+        const ANSI_BONUS: f32 = 0.04;
+        let saturated: Vec<Hsla> = taken.iter().copied().filter(|color| color.s >= 0.15).collect();
+        let room = |color: Hsla| {
+            saturated
+                .iter()
+                .map(|other| hue_distance(color, *other))
+                .fold(0.5_f32, f32::min)
+        };
+        let usable = |color: Hsla| {
+            color.s >= 0.15
+                && room(color) > GAP
+                && hue_clear(color, self.danger, 0.08)
+                && hue_clear(color, self.warning, 0.08)
+        };
+        let reference = saturated.first().copied().unwrap_or_else(|| {
+            let l = if self.appearance.is_dark() { 0.62 } else { 0.42 };
+            hsla(0.0, 0.6, l, 1.0)
+        });
+        let ansi = [5, 6, 4, 2, 3]
+            .into_iter()
+            .map(|index| flatten(self.terminal.ansi[index], self.bg))
+            .filter(|&color| usable(color))
+            .map(|color| (color, room(color) + ANSI_BONUS));
+        let synthesized = (0..72)
+            .map(|step| hsla(step as f32 / 72.0, reference.s.max(0.45), reference.l, 1.0))
+            .filter(|&color| usable(color))
+            .map(|color| (color, room(color)));
+        // Stable: the first of equally roomy candidates wins.
+        ansi.chain(synthesized)
+            .fold(None::<(Hsla, f32)>, |best, candidate| match best {
+                Some(best) if best.1 >= candidate.1 => Some(best),
+                _ => Some(candidate),
+            })
+            .map(|(color, _)| color)
+    }
+
     pub fn role_colors(&self, key: RoleColorKey) -> RoleColors {
         self.role_colors.get(&key).copied().unwrap_or_default()
     }
@@ -929,6 +1024,9 @@ impl Theme {
     /// a solid edge, never a wash behind the text; a role with no strip is
     /// fully transparent.
     pub fn role_strip(&self, key: RoleColorKey) -> Hsla {
+        if key == RoleColorKey::Worker && !self.worker_colour_enabled() {
+            return hsla(0.0, 0.0, 0.0, 0.0);
+        }
         if let Some(color) = self.resolve_outline_color(self.role_colors(key).highlight) {
             return color;
         }
@@ -937,11 +1035,17 @@ impl Theme {
             RoleColorKey::ProjectManager | RoleColorKey::SpaceManager => self.manager_accent(),
             RoleColorKey::Lead => self.manager_accent().opacity(0.6),
             RoleColorKey::Coordinator => self.coordinator_accent(),
+            RoleColorKey::Verifier => self.verifier_accent(),
+            RoleColorKey::Reviewer => self.reviewer_accent(),
+            RoleColorKey::Worker => self.worker_accent(),
             RoleColorKey::MastManager => hsla(0.0, 0.0, 0.0, 0.0),
         }
     }
 
     pub fn role_border(&self, key: RoleColorKey) -> Option<Hsla> {
+        if key == RoleColorKey::Worker && !self.worker_colour_enabled() {
+            return None;
+        }
         match self.role_colors(key).border {
             OutlineColor::ThemeDefault if key == RoleColorKey::SpaceManager => {
                 Some(self.manager_accent())
@@ -984,11 +1088,35 @@ impl Theme {
         else {
             return;
         };
-        if *theme.role_colors != settings.role_colors {
+        let worker_colour = settings.worker_role_colour;
+        if *theme.role_colors != settings.role_colors || theme.worker_colour != worker_colour {
             let role_colors = Arc::new(settings.role_colors.clone());
-            cx.global_mut::<Theme>().role_colors = role_colors;
+            let theme = cx.global_mut::<Theme>();
+            theme.role_colors = role_colors;
+            theme.worker_colour = worker_colour;
             cx.refresh_windows();
         }
+    }
+
+    fn configured_worker_colour(cx: &App) -> bool {
+        crate::settings::current_ref(cx).is_some_and(|settings| settings.worker_role_colour)
+    }
+
+    /// Whether Worker rows get a role rail. Off by default; Settings →
+    /// Appearance → Role colours turns it on.
+    pub fn worker_colour_enabled(&self) -> bool {
+        self.worker_colour
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_worker_colour(mut self, enabled: bool) -> Self {
+        self.worker_colour = enabled;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_role_colors_for_test(&mut self, key: RoleColorKey, colors: RoleColors) {
+        Arc::make_mut(&mut self.role_colors).insert(key, colors);
     }
 
     fn configured_role_colors(cx: &App) -> Arc<BTreeMap<RoleColorKey, RoleColors>> {
@@ -1295,6 +1423,7 @@ impl Theme {
             family_id: "mast".into(),
             accent_selection: AccentSelection::Preset(accent_color.into()),
             role_colors: Arc::default(),
+            worker_colour: false,
             surface_preference: SurfacePreference::ThemeDefault,
             surface_treatment: SurfaceTreatment::Frosted,
             accent_color,
@@ -1377,6 +1506,7 @@ impl Theme {
             family_id: "mast".into(),
             accent_selection: AccentSelection::Preset(accent_color.into()),
             role_colors: Arc::default(),
+            worker_colour: false,
             surface_preference: SurfacePreference::ThemeDefault,
             surface_treatment: SurfaceTreatment::Frosted,
             accent_color,
@@ -1658,6 +1788,7 @@ impl Theme {
             .with_terminal_font_size(crate::typography::terminal_font_size(cx))
             .with_ui_style(crate::ui_style::current(cx));
         next.role_colors = Self::configured_role_colors(cx);
+        next.worker_colour = Self::configured_worker_colour(cx);
         sync_gpui_base_scrollbar(&next, cx);
         cx.set_global(next);
         // An accent-only swap leaves CURRENT_APPEARANCE unchanged, but cached
@@ -1722,6 +1853,7 @@ impl Theme {
                 .with_terminal_font_size(crate::typography::terminal_font_size(cx))
                 .with_ui_style(crate::ui_style::current(cx));
         next.role_colors = Self::configured_role_colors(cx);
+        next.worker_colour = Self::configured_worker_colour(cx);
         let changed = cx.try_global::<Theme>().is_some_and(|theme| {
             theme.variant_id != next.variant_id
                 || theme.accent_selection != next.accent_selection
@@ -2221,20 +2353,35 @@ mod tests {
         }
     }
 
-    const ALL_ROLE_KEYS: [RoleColorKey; 6] = [
+    const ALL_ROLE_KEYS: [RoleColorKey; 9] = [
         RoleColorKey::Pinned,
         RoleColorKey::ProjectManager,
         RoleColorKey::Lead,
         RoleColorKey::Coordinator,
         RoleColorKey::SpaceManager,
         RoleColorKey::MastManager,
+        RoleColorKey::Verifier,
+        RoleColorKey::Reviewer,
+        RoleColorKey::Worker,
+    ];
+
+    /// The seven entries the Role colours section lists.
+    const SECTION_ROLE_KEYS: [RoleColorKey; 7] = [
+        RoleColorKey::Coordinator,
+        RoleColorKey::ProjectManager,
+        RoleColorKey::Lead,
+        RoleColorKey::Verifier,
+        RoleColorKey::Reviewer,
+        RoleColorKey::Worker,
+        RoleColorKey::Pinned,
     ];
 
     #[test]
     fn every_role_colour_key_resolves_in_light_and_dark() {
         for appearance in [mast_theme::Appearance::Light, mast_theme::Appearance::Dark] {
             for variant in ThemeRegistry::builtin().variants_for(appearance) {
-                let theme = Theme::from_variant(variant, AccentSelection::ThemeDefault, SurfacePreference::Opaque);
+                let theme = Theme::from_variant(variant, AccentSelection::ThemeDefault, SurfacePreference::Opaque)
+                    .with_worker_colour(true);
                 for key in ALL_ROLE_KEYS {
                     let strip = theme.role_strip(key);
                     assert!((0.0..=1.0).contains(&strip.a), "{} {key:?}", variant.id);
@@ -2256,27 +2403,81 @@ mod tests {
         use RoleColorKey::*;
         for appearance in [mast_theme::Appearance::Light, mast_theme::Appearance::Dark] {
             for variant in ThemeRegistry::builtin().variants_for(appearance) {
-                let theme = Theme::from_variant(variant, AccentSelection::ThemeDefault, SurfacePreference::Opaque);
-                // Manager-family keys share one hue by design; every other pair differs.
-                let alias = |a: RoleColorKey, b: RoleColorKey| {
-                    let family = [ProjectManager, Lead, SpaceManager];
-                    family.contains(&a) && family.contains(&b)
-                };
-                for (i, a) in ALL_ROLE_KEYS.iter().enumerate() {
-                    for b in &ALL_ROLE_KEYS[i + 1..] {
-                        if alias(*a, *b) || *a == MastManager || *b == MastManager {
-                            continue;
+                let selections = std::iter::once(AccentSelection::ThemeDefault)
+                    .chain(AccentPreset::ALL.map(AccentSelection::Preset));
+                for selection in selections {
+                    let theme = Theme::from_variant(variant, selection, SurfacePreference::Opaque)
+                        .with_worker_colour(true);
+                    // Manager and Lead share one hue by design (Lead is the
+                    // lighter strip); every other pair of entries differs.
+                    for (i, a) in SECTION_ROLE_KEYS.iter().enumerate() {
+                        let fill = theme.role_strip(*a);
+                        assert!(fill.a > 0.0, "{} {selection:?} {a:?} has no strip", variant.id);
+                        for b in &SECTION_ROLE_KEYS[i + 1..] {
+                            assert_ne!(
+                                flatten(fill, theme.bg),
+                                flatten(theme.role_strip(*b), theme.bg),
+                                "{} {selection:?} {a:?} vs {b:?}",
+                                variant.id
+                            );
+                            // Today's four keep today's look (REQ-34); the new
+                            // roles must also stay clear in hue of every entry
+                            // as it is painted.
+                            let todays = [ProjectManager, Lead, Pinned, Coordinator];
+                            if todays.contains(a) && todays.contains(b) {
+                                continue;
+                            }
+                            let (fa, fb) = (flatten(fill, theme.bg), flatten(theme.role_strip(*b), theme.bg));
+                            if fa.s >= 0.15 && fb.s >= 0.15 {
+                                assert!(
+                                    super::hue_distance(fa, fb) >= 0.12,
+                                    "{} {selection:?} {a:?} vs {b:?} hues too close",
+                                    variant.id
+                                );
+                            }
                         }
-                        assert_ne!(
-                            flatten(theme.role_strip(*a), theme.bg),
-                            flatten(theme.role_strip(*b), theme.bg),
-                            "{} {a:?} vs {b:?}",
-                            variant.id
-                        );
                     }
+                    assert_eq!(theme.role_strip(MastManager).a, 0.0);
                 }
-                assert_eq!(theme.role_strip(MastManager).a, 0.0);
             }
+        }
+    }
+
+    #[test]
+    fn worker_colour_off_by_default_and_toggles() {
+        for appearance in [Appearance::Light, Appearance::Dark] {
+            let theme = Theme::for_appearance(appearance);
+            assert!(!theme.worker_colour_enabled());
+            assert_eq!(theme.role_strip(RoleColorKey::Worker).a, 0.0);
+            assert_eq!(theme.role_border(RoleColorKey::Worker), None);
+            let mut painted = theme.clone();
+            painted.role_colors = Arc::new(BTreeMap::from([(
+                RoleColorKey::Worker,
+                RoleColors { highlight: OutlineColor::Preset(AccentPreset::Pink), border: OutlineColor::Preset(AccentPreset::Pink) },
+            )]));
+            // A saved Worker colour still stays off until the toggle is on.
+            assert_eq!(painted.role_strip(RoleColorKey::Worker).a, 0.0);
+            assert_eq!(painted.role_border(RoleColorKey::Worker), None);
+            let on = theme.with_worker_colour(true);
+            assert!(on.worker_colour_enabled());
+            assert_eq!(on.role_strip(RoleColorKey::Worker).a, 1.0);
+            let painted = painted.with_worker_colour(true);
+            assert_eq!(painted.role_strip(RoleColorKey::Worker).a, 1.0);
+            assert!(painted.role_border(RoleColorKey::Worker).is_some());
+        }
+    }
+
+    #[test]
+    fn item_manager_key_loads_as_lead() {
+        let key: RoleColorKey = serde_json::from_str("\"itemManager\"").unwrap();
+        assert_eq!(key, RoleColorKey::Lead);
+        assert_eq!(serde_json::to_string(&RoleColorKey::Lead).unwrap(), "\"lead\"");
+        for (name, key) in [
+            ("verifier", RoleColorKey::Verifier),
+            ("reviewer", RoleColorKey::Reviewer),
+            ("worker", RoleColorKey::Worker),
+        ] {
+            assert_eq!(serde_json::from_str::<RoleColorKey>(&format!("\"{name}\"")).unwrap(), key);
         }
     }
 
