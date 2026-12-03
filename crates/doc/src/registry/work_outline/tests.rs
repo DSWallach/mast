@@ -179,7 +179,7 @@ fn remark(id: &str, op: &str, coordination: Option<mast_proto::ProjectCoordinati
     })
 }
 
-fn space_chat(doc: &mut RegistryDoc, id: &str, parent: Option<&str>) {
+fn live_space_chat(doc: &mut RegistryDoc, id: &str, parent: Option<&str>) {
     let mut holder = chat(id, "dev-a");
     holder.space_id = Some(SPACE.into());
     holder.parent_chat_id = parent.map(str::to_owned);
@@ -197,7 +197,7 @@ fn re_marking_a_project_with_a_live_manager_keeps_it_or_says_why_not() {
     let mut doc = doc_with_spaces("dev-a");
     let id = create(&mut doc, "remark-project", None, "Project");
     apply(&mut doc, remark(&id, "mark", None)).unwrap();
-    space_chat(&mut doc, "manager", None);
+    live_space_chat(&mut doc, "manager", None);
     doc.adopt_standing_role(StandingRoleKind::Manager, &id, "manager", &[]).unwrap();
     // An older peer's demotion, written without today's checks.
     doc.write(KIND_WORK_ITEMS, &id, OpKind::Update, [("isProject".to_owned(), json!(false))].into());
@@ -226,7 +226,7 @@ fn marking_an_item_with_a_running_coordinator_as_a_project() {
 
     let mut doc = doc_with_spaces("dev-a");
     let kept = create(&mut doc, "coordinator-kept", None, "Kept");
-    space_chat(&mut doc, "coordinator", None);
+    live_space_chat(&mut doc, "coordinator", None);
     doc.adopt_standing_role(StandingRoleKind::Coordinator, &kept, "coordinator", &[]).unwrap();
     for (op, mode) in [("as-default", None), ("as-manager", Some(ProjectCoordination::Manager { delegate: false }))] {
         let refused = apply(&mut doc, remark(&kept, op, mode)).unwrap_err();
@@ -240,8 +240,8 @@ fn marking_an_item_with_a_running_coordinator_as_a_project() {
     assert_eq!(role.current_chat_id.as_deref(), Some("coordinator"));
 
     let nested = create(&mut doc, "coordinator-nested", None, "Nested");
-    space_chat(&mut doc, "lead", None);
-    space_chat(&mut doc, "nested-coordinator", Some("lead"));
+    live_space_chat(&mut doc, "lead", None);
+    live_space_chat(&mut doc, "nested-coordinator", Some("lead"));
     doc.adopt_standing_role(StandingRoleKind::Coordinator, &nested, "nested-coordinator", &[]).unwrap();
     let refused = apply(&mut doc, remark(&nested, "nested-as-coordinator", Some(ProjectCoordination::Coordinator))).unwrap_err();
     assert!(refused.message.contains("reports to a role above"), "{}", refused.message);
