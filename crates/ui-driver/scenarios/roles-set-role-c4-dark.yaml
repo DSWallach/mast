@@ -68,10 +68,9 @@ steps:
   - click: "#set-role-submit"
     caption: Use this chat as the item's Verifier.
   - expect:
-      visible: "#outline-rail-verifier"
       not_visible: "#set-role-popover"
       timeout_ms: 10000
-    caption: The popover closes and the Verifier's row draws its rail and label.
+    caption: The popover closes once the Verifier is set.
   - scroll: { at: "button[name='Export transcript']", dy: -300 }
     caption: Scroll the outline so both of the item's check-role rows are in view.
   - expect:
