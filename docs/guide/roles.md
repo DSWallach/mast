@@ -20,6 +20,8 @@ An authorized admin chat or the Personal Assistant can use `setProjectCoordinati
 
 ## Colours
 
-In **Settings → Appearance → Role colours**, choose a highlight (a slim accent strip along the row edge) and border for pinned chats, Project Managers, Leads, and Coordinators. Use the theme defaults, choose a preset, or enter custom hex colours. Custom colours can have separate light and dark values. Turn on **Same for both** to share one value.
+In **Settings → Appearance → Role colours**, choose a highlight (a slim accent strip along the row edge) and border for each role: Coordinator, Manager, Lead, Verifier, Reviewer and Worker, plus pinned chats. Each role starts on a distinct theme colour. Use the theme defaults, choose a preset, or enter custom hex colours. Custom colours can have separate light and dark values. Turn on **Same for both** to share one value.
 
-Choose **Off** to remove a border. A pinned role keeps its role highlight and uses the pinned border when enabled. The preview updates in the current appearance and flags similar highlights and low-contrast borders. **Reset to defaults** clears all role colour overrides.
+Choose **Off** to remove a border. A pinned role keeps its role highlight and uses the pinned border when enabled. The preview updates in the current appearance and flags similar highlights and low-contrast borders. A role's **Reset** clears that role's overrides; **Reset to defaults** clears all of them and turns the Worker colour off.
+
+Worker rows stay plain by default. Turn on **Worker colour** in the Worker entry to give them a rail; the setting persists. Settings saved with the old Item Manager key load as Lead.

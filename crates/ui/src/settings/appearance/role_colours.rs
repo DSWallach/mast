@@ -4,11 +4,15 @@ use mast_theme::{Color, OutlineColor, RoleColorKey, RoleColors};
 use crate::settings::{self, SavePolicy};
 use crate::theme::{contrast_ratio, hue_distance};
 
-const VISIBLE_ROLES: [RoleColorKey; 4] = [
-    RoleColorKey::Pinned,
+/// Every role in the role list, then Pinned, in the order the section lists them.
+pub(super) const VISIBLE_ROLES: [RoleColorKey; 7] = [
+    RoleColorKey::Coordinator,
     RoleColorKey::ProjectManager,
     RoleColorKey::Lead,
-    RoleColorKey::Coordinator,
+    RoleColorKey::Verifier,
+    RoleColorKey::Reviewer,
+    RoleColorKey::Worker,
+    RoleColorKey::Pinned,
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -60,16 +64,18 @@ fn action(
     id: impl Into<gpui::ElementId>,
     label: impl Into<SharedString>,
 ) -> gpui::Stateful<gpui::Div> {
+    let label: SharedString = label.into();
     widgets::ghost_action(theme)
         .id(id)
         .role(gpui::Role::Button)
+        .aria_label(label.clone())
         .tab_index(0)
         .focus(|style| style.bg(theme.element_active))
         .hover(|style| widgets::ghost_hover(theme, style))
-        .child(label.into())
+        .child(label)
 }
 
-/// Project Managers and Leads share the Manager hue by design.
+/// Managers and Leads share the Manager hue by design.
 fn shares_manager_hue(a: RoleColorKey, b: RoleColorKey) -> bool {
     let family = [RoleColorKey::ProjectManager, RoleColorKey::Lead];
     family.contains(&a) && family.contains(&b)
@@ -115,6 +121,8 @@ impl AppearancePage {
             .into_iter()
             .map(|key| {
                 let mut colors = theme.role_colors(key);
+                let worker_off = key == RoleColorKey::Worker && !theme.worker_colour_enabled();
+                let customised = colors != RoleColors::default();
                 let controls =
                     [Channel::Highlight, Channel::Border].map(|channel| {
                         let selected = *channel.value(&mut colors);
@@ -154,8 +162,28 @@ impl AppearancePage {
                             .items_center()
                             .justify_between()
                             .child(widgets::row_title(theme, key.label()))
-                            .child(div().flex().flex_wrap().children(controls)),
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .when(key == RoleColorKey::Worker, |el| {
+                                        el.child(self.render_worker_toggle(theme, cx))
+                                    })
+                                    .when(!worker_off, |el| el.children(controls))
+                                    .when(customised && !worker_off, |el| {
+                                        el.child(self.render_role_reset(theme, key, cx))
+                                    }),
+                            ),
                     )
+                    .when(worker_off, |row| {
+                        row.child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(theme.text_muted)
+                                .child("Worker rows stay plain. Turn on the Worker colour to give them a rail."),
+                        )
+                    })
                     .when_some(
                         self.role_colour_picker
                             .as_ref()
@@ -189,7 +217,13 @@ impl AppearancePage {
                         |el, strip| el.child(strip),
                     )
                     .text_color(theme.text)
-                    .child(key.label())
+                    .child(
+                        if key == RoleColorKey::Worker && !theme.worker_colour_enabled() {
+                            SharedString::from("Worker · plain")
+                        } else {
+                            SharedString::from(key.label())
+                        },
+                    )
             }));
         let warnings = role_colour_warnings(theme);
 
@@ -214,6 +248,7 @@ impl AppearancePage {
                                 this.role_colour_picker = None;
                                 settings::update(SavePolicy::Immediate, cx, |settings| {
                                     settings.role_colors.clear();
+                                    settings.worker_role_colour = false;
                                 });
                                 cx.notify();
                             })),
@@ -227,6 +262,52 @@ impl AppearancePage {
                     .into_iter()
                     .map(|message| widgets::warning_strip(theme, message)),
             )
+    }
+
+    fn render_worker_toggle(&self, theme: &Theme, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let on = theme.worker_colour_enabled();
+        widgets::ghost_action(theme)
+            .id("role-colour-worker-toggle")
+            .debug_selector(|| "role-colour-worker-toggle".into())
+            .role(gpui::Role::Switch)
+            .aria_label("Worker colour")
+            .aria_toggled(if on {
+                gpui::Toggled::True
+            } else {
+                gpui::Toggled::False
+            })
+            .tab_index(0)
+            .focus(|style| style.bg(theme.element_active))
+            .hover(|style| widgets::ghost_hover(theme, style))
+            .gap(px(8.0))
+            .child("Worker colour")
+            .child(widgets::toggle_switch(theme, on))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.role_colour_picker
+                    .take_if(|picker| picker.key == RoleColorKey::Worker);
+                settings::update(SavePolicy::Immediate, cx, |settings| {
+                    settings.worker_role_colour = !on;
+                });
+                cx.notify();
+            }))
+    }
+
+    fn render_role_reset(
+        &self,
+        theme: &Theme,
+        key: RoleColorKey,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let id = format!("role-colour-{key:?}-reset");
+        action(theme, SharedString::from(id.clone()), "Reset")
+            .debug_selector(move || id.clone())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.role_colour_picker.take_if(|picker| picker.key == key);
+                settings::update(SavePolicy::Immediate, cx, |settings| {
+                    settings.role_colors.remove(&key);
+                });
+                cx.notify();
+            }))
     }
 
     fn render_role_colour_picker(
@@ -430,7 +511,7 @@ impl AppearancePage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mast_theme::{AccentSelection, SurfacePreference, ThemeRegistry};
+    use mast_theme::{AccentPreset, AccentSelection, SurfacePreference, ThemeRegistry};
 
     #[test]
     fn default_role_colours_show_no_similar_highlight_warning() {
@@ -441,8 +522,72 @@ mod tests {
                     AccentSelection::ThemeDefault,
                     SurfacePreference::Opaque,
                 );
-                let warnings = role_colour_warnings(&theme);
-                assert!(warnings.is_empty(), "{}: {warnings:?}", variant.id);
+                for worker_colour in [false, true] {
+                    let theme = theme.clone().with_worker_colour(worker_colour);
+                    let warnings = role_colour_warnings(&theme);
+                    assert!(
+                        warnings.is_empty(),
+                        "{} worker colour {worker_colour}: {warnings:?}",
+                        variant.id
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn worker_colour_setting_reads_off_from_older_files_and_persists() {
+        use crate::settings::UiSettings;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            UiSettings::path(dir.path()),
+            r##"{"roleColors":{"itemManager":{"highlight":{"preset":"pink"}}}}"##,
+        )
+        .unwrap();
+        let mut settings = UiSettings::load(dir.path());
+        assert!(!settings.worker_role_colour);
+        assert_eq!(
+            settings.role_colors[&RoleColorKey::Lead].highlight,
+            OutlineColor::Preset(AccentPreset::Pink)
+        );
+        settings.save(dir.path()).unwrap();
+        let saved = std::fs::read_to_string(UiSettings::path(dir.path())).unwrap();
+        assert!(!saved.contains("workerRoleColour"), "off is not written: {saved}");
+
+        settings.worker_role_colour = true;
+        settings.save(dir.path()).unwrap();
+        assert!(UiSettings::load(dir.path()).worker_role_colour);
+    }
+
+    #[test]
+    fn role_colours_section_lists_every_role() {
+        let labels = VISIBLE_ROLES.map(RoleColorKey::label);
+        assert_eq!(
+            labels,
+            ["Coordinator", "Manager", "Lead", "Verifier", "Reviewer", "Worker", "Pinned"]
+        );
+        // Each entry gets a light and a dark value from every preset.
+        for key in VISIBLE_ROLES {
+            for appearance in [mast_theme::Appearance::Light, mast_theme::Appearance::Dark] {
+                let theme = Theme::from_variant(
+                    ThemeRegistry::builtin()
+                        .variants_for(appearance)
+                        .next()
+                        .expect("a built-in variant"),
+                    AccentSelection::ThemeDefault,
+                    SurfacePreference::Opaque,
+                )
+                .with_worker_colour(true);
+                for preset in AccentPreset::ALL {
+                    let mut painted = theme.clone();
+                    painted.set_role_colors_for_test(key, RoleColors {
+                        highlight: OutlineColor::Preset(preset),
+                        border: OutlineColor::Preset(preset),
+                    });
+                    assert_eq!(painted.role_strip(key).a, 1.0, "{key:?} {preset:?}");
+                    assert!(painted.role_border(key).is_some(), "{key:?} {preset:?}");
+                }
             }
         }
     }

@@ -935,6 +935,9 @@ pub struct UiSettings {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub role_colors: BTreeMap<mast_theme::RoleColorKey, mast_theme::RoleColors>,
+    /// Whether Worker rows wear the Worker role colour. Off by default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub worker_role_colour: bool,
     /// Glass policy, independent from the selected appearance, theme, and accent.
     pub surface: mast_theme::SurfacePreference,
     /// Optional device-local artwork behind the blank new-thread composer.
@@ -1121,6 +1124,7 @@ impl Default for UiSettings {
             files_show_all: false,
             accent: mast_theme::AccentSelection::default(),
             role_colors: BTreeMap::new(),
+            worker_role_colour: false,
             surface: mast_theme::SurfacePreference::default(),
             new_thread_composer_background: None,
             new_thread_background_effect: NewThreadBackgroundEffect::None,
