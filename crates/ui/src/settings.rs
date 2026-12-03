@@ -723,7 +723,6 @@ pub struct UiSettings {
     /// Optional harness branding and repository metadata shown below each
     /// session title.
     pub sidebar_show_project_label: bool,
-    pub sidebar_compact: bool,
     pub sidebar_outline_groups: bool,
     pub team_tab_visibility: TeamTabVisibility,
     pub compact_single_chat: bool,
@@ -986,7 +985,6 @@ impl Default for UiSettings {
             sidebar_organization: SidebarOrganization::InOneList,
             sidebar_sort: SidebarSort::LastUpdated,
             sidebar_show_project_label: true,
-            sidebar_compact: true,
             sidebar_outline_groups: true,
             team_tab_visibility: TeamTabVisibility::Auto,
             compact_single_chat: true,

@@ -215,7 +215,6 @@ fn current_session_beneath_assistant_follows_selection_and_filters(cx: &mut gpui
     });
     shell.update(cx, |shell, cx| {
         shell.settings.space_filter = Some("elsewhere".into());
-        shell.settings.sidebar_compact = true;
         cx.notify();
     });
     assert!(
@@ -1234,17 +1233,12 @@ fn pinned_disclosure_click_collapses_and_restores_rows(cx: &mut gpui::TestAppCon
 
 #[gpui::test]
 fn session_section_drops_preserve_live_activity_order(cx: &mut gpui::TestAppContext) {
-    exercise_session_section_drops(cx, false, true);
-}
-
-#[gpui::test]
-fn compact_sidebar_section_drops_follow_pointer(cx: &mut gpui::TestAppContext) {
-    exercise_session_section_drops(cx, true, false);
+    exercise_session_section_drops(cx, true);
 }
 
 #[gpui::test]
 fn hidden_label_sidebar_section_drops_follow_pointer(cx: &mut gpui::TestAppContext) {
-    exercise_session_section_drops(cx, false, false);
+    exercise_session_section_drops(cx, false);
 }
 
 #[test]
@@ -1317,7 +1311,6 @@ fn sidebar_culls_offscreen_session_rows(cx: &mut gpui::TestAppContext) {
             );
             shell.legacy_sessions_for_test = true;
             shell.settings.sidebar_organization = SidebarOrganization::InOneList;
-            shell.settings.sidebar_compact = true;
             shell.state.update(cx, |state, _| {
                 state.workspace_scope = Some(WorkspaceScope::Local);
                 state.local_device_id = Some("local".into());
@@ -1508,7 +1501,7 @@ fn sidebar_chat_row_shows_account_pill_only_for_managed_pins(cx: &mut gpui::Test
     assert!(cx.debug_bounds("chat-pinned").is_some());
 }
 
-fn exercise_session_section_drops(cx: &mut gpui::TestAppContext, compact: bool, show_label: bool) {
+fn exercise_session_section_drops(cx: &mut gpui::TestAppContext, show_label: bool) {
     use super::*;
 
     struct SidebarHost(Entity<Shell>);
@@ -1560,7 +1553,6 @@ fn exercise_session_section_drops(cx: &mut gpui::TestAppContext, compact: bool, 
             shell.legacy_sessions_for_test = true;
             shell.settings.sidebar_organization = SidebarOrganization::InOneList;
             shell.settings.sidebar_show_branch = true;
-            shell.settings.sidebar_compact = compact;
             shell.settings.sidebar_show_project_label = show_label;
             shell.state.update(cx, |state, _| {
                 state.workspace_scope = Some(WorkspaceScope::Local);
@@ -1594,17 +1586,13 @@ fn exercise_session_section_drops(cx: &mut gpui::TestAppContext, compact: bool, 
     let active = cx.debug_bounds("chat-older").unwrap();
     let archived = cx.debug_bounds("chat-archived").unwrap();
     assert_eq!(active.size, archived.size);
-    assert_eq!(cx.debug_bounds("chat-branch-archived").is_some(), !compact);
-    assert_eq!(
-        cx.debug_bounds("chat-device-archived").is_some(),
-        !compact && show_label
-    );
-    if compact {
-        assert!(cx.debug_bounds("chat-status-archived").is_some());
-        let time = cx.debug_bounds("chat-time-archived").unwrap();
-        cx.simulate_mouse_move(archived.center(), None, gpui::Modifiers::default());
-        assert_eq!(cx.debug_bounds("chat-time-archived").unwrap(), time);
-    }
+    // Sidebar rows are always compact: one line, no branch or device line.
+    assert!(cx.debug_bounds("chat-branch-archived").is_none());
+    assert!(cx.debug_bounds("chat-device-archived").is_none());
+    assert!(cx.debug_bounds("chat-status-archived").is_some());
+    let time = cx.debug_bounds("chat-time-archived").unwrap();
+    cx.simulate_mouse_move(archived.center(), None, gpui::Modifiers::default());
+    assert_eq!(cx.debug_bounds("chat-time-archived").unwrap(), time);
 
     // Sessions owns all unpinned rows, including their keyboard traversal.
     for open in [false, true] {
@@ -1625,17 +1613,15 @@ fn exercise_session_section_drops(cx: &mut gpui::TestAppContext, compact: bool, 
             cx.notify();
         });
     }
-    if compact {
-        let status = cx.debug_bounds("chat-status-older").unwrap();
-        let time = cx.debug_bounds("chat-time-older").unwrap();
-        assert!(status.right() < time.left());
-        let row = cx.debug_bounds("chat-older").unwrap();
-        let title = cx.debug_bounds("chat-title-older").unwrap();
-        cx.simulate_mouse_move(row.center(), None, gpui::Modifiers::default());
-        assert!(cx.debug_bounds("chat-title-older").unwrap().size.width < title.size.width);
-        assert_eq!(cx.debug_bounds("chat-status-older").unwrap(), status);
-        assert_eq!(cx.debug_bounds("chat-time-older").unwrap(), time);
-    }
+    let status = cx.debug_bounds("chat-status-older").unwrap();
+    let time = cx.debug_bounds("chat-time-older").unwrap();
+    assert!(status.right() < time.left());
+    let row = cx.debug_bounds("chat-older").unwrap();
+    let title = cx.debug_bounds("chat-title-older").unwrap();
+    cx.simulate_mouse_move(row.center(), None, gpui::Modifiers::default());
+    assert!(cx.debug_bounds("chat-title-older").unwrap().size.width < title.size.width);
+    assert_eq!(cx.debug_bounds("chat-status-older").unwrap(), status);
+    assert_eq!(cx.debug_bounds("chat-time-older").unwrap(), time);
 
     // Dragging a regular session over another regular session is a no-op.
     let source_bounds = cx.debug_bounds("chat-older").unwrap();
@@ -1653,7 +1639,7 @@ fn exercise_session_section_drops(cx: &mut gpui::TestAppContext, compact: bool, 
     assert_eq!(
         f32::from(dragged_card.size.height),
         super::super::sidebar_row_height(
-            compact,
+            true,
             show_label,
             true,
             false,

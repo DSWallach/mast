@@ -2657,7 +2657,7 @@ impl OutlineView {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let theme = Theme::of(cx).clone();
-        let compact = crate::settings::current(cx).sidebar_compact;
+        let compact = true;
         let create = match self.editing.as_ref().map(|edit| &edit.kind) {
             Some(EditKind::Create { anchor, .. }) => Some(create_slot(&self.model, anchor)),
             _ => None,

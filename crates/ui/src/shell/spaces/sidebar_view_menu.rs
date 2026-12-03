@@ -37,9 +37,6 @@ impl Shell {
             SidebarViewRow::ShowProjectLabel => {
                 self.settings.sidebar_show_project_label = !self.settings.sidebar_show_project_label
             }
-            SidebarViewRow::Compact => {
-                self.settings.sidebar_compact = !self.settings.sidebar_compact
-            }
             SidebarViewRow::LastUpdated => self.settings.sidebar_sort = SidebarSort::LastUpdated,
             SidebarViewRow::Created => self.settings.sidebar_sort = SidebarSort::Created,
             SidebarViewRow::ShowBranch => {
@@ -164,7 +161,7 @@ impl Shell {
                     );
                 } else {
                     menu.active =
-                        popover::menu_step(menu.active, SIDEBAR_VIEW_GROUPS.len() + 1, delta);
+                        popover::menu_step(menu.active, SIDEBAR_VIEW_GROUPS.len(), delta);
                 }
                 cx.notify();
             }
@@ -178,11 +175,7 @@ impl Shell {
                     }
                 } else {
                     let group = menu.active.unwrap_or(0);
-                    if group == SIDEBAR_VIEW_GROUPS.len() {
-                        if key != "right" && !event.is_held {
-                            self.activate_sidebar_view_row(SidebarViewRow::Compact, cx);
-                        }
-                    } else if key != "space" {
+                    if key != "space" {
                         self.open_sidebar_view_submenu(group, true, cx);
                     }
                 }
@@ -405,53 +398,6 @@ impl Shell {
                     .into_any_element(),
             );
         }
-        groups.push(popover::menu_separator(theme).into_any_element());
-        groups.push(
-            div()
-                .id("sidebar-view-compact-hover")
-                .on_hover(cx.listener(|this, hovered: &bool, window, cx| {
-                    if *hovered {
-                        this.hover_sidebar_view_group(
-                            SIDEBAR_VIEW_GROUPS.len(),
-                            window.mouse_position(),
-                            false,
-                            cx,
-                        );
-                    } else if let Some(menu) = this.sidebar_view_menu.open_mut() {
-                        menu.hover_intent.leave(&SIDEBAR_VIEW_GROUPS.len());
-                    }
-                }))
-                .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
-                    this.hover_sidebar_view_group(
-                        SIDEBAR_VIEW_GROUPS.len(),
-                        event.position,
-                        true,
-                        cx,
-                    );
-                }))
-                .child(
-                    popover::menu_row_nav(
-                        theme,
-                        false,
-                        active == Some(SIDEBAR_VIEW_GROUPS.len()),
-                        "sidebar-view-compact",
-                    )
-                    .id("sidebar-view-compact")
-                    .h(px(30.0))
-                    .py(px(0.0))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.open_sidebar_view_submenu(SIDEBAR_VIEW_GROUPS.len(), false, cx);
-                        this.activate_sidebar_view_row(SidebarViewRow::Compact, cx);
-                        cx.stop_propagation();
-                    }))
-                    .child(div().flex_1().child("Compact"))
-                    .child(crate::settings::widgets::toggle_switch(
-                        theme,
-                        self.settings.sidebar_compact,
-                    )),
-                )
-                .into_any_element(),
-        );
         popover::popover_card(theme)
             .w(px(self.settings.rail_width() - 2.0 * Theme::SPACE_SM))
             .track_focus(&focus)

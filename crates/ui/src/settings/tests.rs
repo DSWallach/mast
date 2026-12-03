@@ -940,7 +940,6 @@ fn round_trip() {
         sidebar_grouped: true,
         sidebar_organization: SidebarOrganization::ByDevice,
         sidebar_sort: SidebarSort::Created,
-        sidebar_compact: true,
         sidebar_outline_groups: true,
         team_tab_visibility: TeamTabVisibility::Auto,
         compact_single_chat: true,
@@ -1204,12 +1203,10 @@ fn show_scheduled_tasks_in_overview_defaults_on_and_persists() {
 #[test]
 fn sidebar_display_defaults_and_preferences_round_trip() {
     let settings: UiSettings = serde_json::from_str("{}").unwrap();
-    assert!(settings.sidebar_compact);
     assert!(settings.sidebar_outline_groups);
     assert!(settings.sidebar_show_project_icon);
     assert!(settings.sidebar_show_project_label);
     let customized = UiSettings {
-        sidebar_compact: false,
         sidebar_outline_groups: false,
         sidebar_show_project_icon: false,
         sidebar_show_project_label: false,
@@ -1219,6 +1216,25 @@ fn sidebar_display_defaults_and_preferences_round_trip() {
     let restored: UiSettings =
         serde_json::from_str(&serde_json::to_string(&customized).unwrap()).unwrap();
     assert_eq!(restored.clamped(), customized);
+}
+
+#[test]
+fn removed_sidebar_compact_setting_loads_silently_and_is_dropped() {
+    // Sidebar density now follows the layout; an older settings file's
+    // "Compact rows" value must neither fail to load nor be written back.
+    for value in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            UiSettings::path(dir.path()),
+            serde_json::json!({ "sidebarCompact": value, "sidebarShowBranch": false }).to_string(),
+        )
+        .unwrap();
+        let settings = UiSettings::load_for_startup(dir.path());
+        assert!(!settings.sidebar_show_branch);
+        settings.save(dir.path()).unwrap();
+        let saved = std::fs::read_to_string(UiSettings::path(dir.path())).unwrap();
+        assert!(!saved.contains("sidebarCompact"), "{saved}");
+    }
 }
 
 #[test]

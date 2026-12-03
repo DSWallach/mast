@@ -43,6 +43,8 @@ Behaviour (`StyleBehavior`). These components read the flags:
 
 Help cards: one component, `components::help_card(page, title, body, theme, cx)`. It renders only when the layout has help cards and the page id isn't in `UiSettings.dismissed_help_cards`. "Dismiss" calls `ui_style::dismiss_help_card` (saved immediately); Settings → Appearance → Layout → "Show help cards again" calls `ui_style::show_help_cards_again`. Pages with a card: Appearance (`appearance`), review walkthrough (`review-walkthrough`), Overview sidebar (`sidebar`), item details (`item-details`), work outline (`outline`). Selectors: `help-card-<page>`, `dismiss-help-<page>`.
 
+Sidebar density: the layout is the only density control. The sidebar View menu's "Compact rows" toggle and `UiSettings.sidebar_compact` are removed; Overview sidebar rows are always one line at the layout's row height (search results keep their two-line rows). An older settings file's `sidebarCompact` value loads silently, is ignored and isn't written back (`removed_sidebar_compact_setting_loads_silently_and_is_dropped`).
+
 Not in this ticket: the Compact status bar and right-pane drawer (T5). `StyleBehavior.status_bar`, `outline_columns`, `walkthrough_rail` and `reveal` still have no readers.
 
 Deviations:
@@ -50,7 +52,6 @@ Deviations:
 - Compact applies both the 12/13 type scale and the existing −1 px component adjustment.
 - The mockup brings help cards back after a layout switch. Here dismissals persist until "Show help cards again".
 - The default Minimal and Guided rail width stays 360 px (the mockup draws 300).
-- The sidebar "Compact rows" toggle (`sidebar_compact`) is unchanged and still independent of the layout.
 
 ## Colour rules (R3, R4)
 Not started. Today the window root is painted with `theme.surface` (the shell grey) in `shell.rs`, so panes without a fill show it.
