@@ -105,31 +105,6 @@ fn role_colour_warnings(theme: &Theme) -> Vec<SharedString> {
     warnings
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use mast_theme::{AccentSelection, SurfacePreference, ThemeRegistry};
-
-    #[test]
-    fn default_role_colours_show_no_similar_highlight_warning() {
-        for appearance in [mast_theme::Appearance::Light, mast_theme::Appearance::Dark] {
-            for variant in ThemeRegistry::builtin().variants_for(appearance) {
-                let theme = Theme::from_variant(
-                    variant,
-                    AccentSelection::ThemeDefault,
-                    SurfacePreference::Opaque,
-                );
-                let warnings = role_colour_warnings(&theme);
-                assert!(
-                    !warnings.iter().any(|w| w.contains("Project Manager and Item Manager")),
-                    "{}: {warnings:?}",
-                    variant.id
-                );
-            }
-        }
-    }
-}
-
 impl AppearancePage {
     pub(super) fn render_role_colours(
         &self,
@@ -449,5 +424,30 @@ impl AppearancePage {
         });
         self.role_colour_picker = None;
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mast_theme::{AccentSelection, SurfacePreference, ThemeRegistry};
+
+    #[test]
+    fn default_role_colours_show_no_similar_highlight_warning() {
+        for appearance in [mast_theme::Appearance::Light, mast_theme::Appearance::Dark] {
+            for variant in ThemeRegistry::builtin().variants_for(appearance) {
+                let theme = Theme::from_variant(
+                    variant,
+                    AccentSelection::ThemeDefault,
+                    SurfacePreference::Opaque,
+                );
+                let warnings = role_colour_warnings(&theme);
+                assert!(
+                    !warnings.iter().any(|w| w.contains("Project Manager and Item Manager")),
+                    "{}: {warnings:?}",
+                    variant.id
+                );
+            }
+        }
     }
 }
