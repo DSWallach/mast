@@ -12046,6 +12046,122 @@ async fn completion_during_a_hand_off_moves_wakes_and_reparents() {
     rig.core.shutdown().await;
 }
 
+/// A worker under a handed-off Lead, with a report held for the successor
+/// and a snapshot of the chats read before anything below moves it.
+struct StaleRig {
+    rig: Rig,
+    manager: String,
+    slice: String,
+    worker: String,
+    successor: String,
+    before: Vec<mast_proto::Chat>,
+}
+
+async fn stale_rig(report: &str) -> StaleRig {
+    let (rig, manager) = lead_rig().await;
+    let slice = lead_item(&rig, "Slice", None, json!({})).await;
+    let lead = start_lead(&rig, &slice, "lead", Some(&manager)).await.unwrap();
+    settle(&rig, &lead).await;
+    let leaf = lead_item(&rig, "Leaf", Some(&slice), json!({})).await;
+    let worker = start_worker(&rig, &leaf, "leaf", &lead).await.unwrap();
+    rig.client
+        .call(methods::HAND_OFF_ORCHESTRATOR, json!({ "chatId": lead, "summary": "Continue", "operationId": "lead-handoff" }))
+        .await
+        .unwrap();
+    wait_for(|| rig.core.workspace.standing_role_chat(Lead, &slice).is_some_and(|chat| chat != lead), "Lead successor").await;
+    let successor = rig.core.workspace.standing_role_chat(Lead, &slice).unwrap();
+    // The rows carry their launch roles, so recording one republishes the chats.
+    rig.core.workspace.set_chat_launch_role_if_absent(&worker, mast_proto::LaunchRole::Worker).unwrap();
+    rig.core.workspace.set_chat_launch_role_if_absent(&successor, mast_proto::LaunchRole::Lead).unwrap();
+    let before = rig.core.workspace.read_chats().unwrap();
+    let role_of = |id: &str| before.iter().find(|chat| chat.id == id).and_then(|chat| chat.launch_role);
+    assert!(role_of(&worker).is_some() && role_of(&successor).is_some());
+    rig.core.orchestrator_wakes.ingest_chats(&before).await;
+    rig.core.orchestrator_wakes.report_to_parent(&worker, report).await.unwrap();
+    assert!(held_report(&rig.core, &successor, report));
+    StaleRig { rig, manager, slice, worker, successor, before }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_chat_snapshot_never_moves_a_held_report_back_after_a_hand_off() {
+    let StaleRig { rig, manager, slice, worker, successor, before } = stale_rig("REPORT-BEFORE-STALE").await;
+    complete_item(&rig, &slice, "complete-slice").await;
+    wake_pass(&rig).await;
+    assert_eq!(parent_of(&rig, &worker).as_deref(), Some(manager.as_str()));
+    assert!(held_report(&rig.core, &manager, "REPORT-BEFORE-STALE"));
+    // A watcher's snapshot from before the re-parent arrives late.
+    rig.core.orchestrator_wakes.ingest_chats(&before).await;
+    assert!(held_report(&rig.core, &manager, "REPORT-BEFORE-STALE"), "a stale snapshot moved the report back");
+    assert!(!held_report(&rig.core, &successor, "REPORT-BEFORE-STALE"));
+    // The current rows still apply.
+    rig.core.orchestrator_wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
+    assert!(held_report(&rig.core, &manager, "REPORT-BEFORE-STALE"));
+    rig.core.shutdown().await;
+}
+
+/// A parent written by another device (a synced row) or by a direct
+/// re-parent applies even when the next ingest carries an older snapshot,
+/// and moving A to B and back to A leaves the report with A.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_synced_re_parent_applies_through_a_stale_snapshot_and_a_to_b_to_a_settles_on_a() {
+    let StaleRig { rig, manager, worker, successor, before, .. } = stale_rig("REPORT-SYNCED").await;
+    let at = || chrono::Utc::now().timestamp_millis();
+    // The row changes under the engine as a merged write from a peer would.
+    assert!(rig.core.workspace.set_chat_parent(&worker, Some(&manager), "peer-device", at()).unwrap());
+    rig.core.orchestrator_wakes.ingest_chats(&before).await;
+    assert!(held_report(&rig.core, &manager, "REPORT-SYNCED"), "the synced re-parent was skipped");
+    assert!(!held_report(&rig.core, &successor, "REPORT-SYNCED"));
+    // A to B and back to A, each followed by the same stale snapshot.
+    assert!(rig.core.workspace.set_chat_parent(&worker, Some(&successor), "peer-device", at()).unwrap());
+    rig.core.orchestrator_wakes.ingest_chats(&before).await;
+    assert!(held_report(&rig.core, &successor, "REPORT-SYNCED"));
+    assert!(rig.core.workspace.set_chat_parent(&worker, Some(&manager), "peer-device", at()).unwrap());
+    rig.core.orchestrator_wakes.ingest_chats(&before).await;
+    assert!(held_report(&rig.core, &manager, "REPORT-SYNCED"));
+    assert!(!held_report(&rig.core, &successor, "REPORT-SYNCED"));
+    // The engine's own watchers converge on the same answer.
+    wake_pass(&rig).await;
+    assert!(held_report(&rig.core, &manager, "REPORT-SYNCED"));
+    rig.core.shutdown().await;
+}
+
+/// A stale snapshot cannot roll back a title or an archive: a late
+/// snapshot that still shows the old title and a live chat changes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_chat_snapshot_never_rolls_back_a_title_or_an_archive() {
+    let StaleRig { rig, worker, before, .. } = stale_rig("REPORT-ARCHIVE").await;
+    let old = before.iter().find(|chat| chat.id == worker).unwrap();
+    assert!(!old.archived);
+    assert_ne!(old.title.as_deref(), Some("Renamed worker"));
+    rig.core.workspace.rename_chat(&worker, "Renamed worker").unwrap();
+    rig.core.workspace.set_chat_archived(&worker, true).unwrap();
+    rig.core.orchestrator_wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
+    rig.core.orchestrator_wakes.ingest_chats(&before).await;
+    let (title, _, archived) = rig.core.orchestrator_wakes.ingested_chat(&worker).unwrap();
+    assert!(archived, "a stale snapshot un-archived the chat");
+    assert_eq!(title.as_deref(), Some("Renamed worker"), "a stale snapshot restored the old title");
+    rig.core.shutdown().await;
+}
+
+/// Recording a launch role that is already recorded writes nothing, so it
+/// does not wake the chat watchers again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeated_launch_role_write_does_not_republish() {
+    let StaleRig { rig, worker, .. } = stale_rig("REPORT-NO-OP").await;
+    let changes = rig.core.workspace.watch_changes();
+    // Background work can bump the counter at any moment; a no-op write
+    // must leave it alone at least once in a few tries, a real write never.
+    let quiet = (0..20).any(|_| {
+        let before = *changes.borrow();
+        let wrote = rig.core.workspace.set_chat_launch_role_if_absent(&worker, mast_proto::LaunchRole::Reviewer).unwrap();
+        assert!(!wrote, "the first launch role wins");
+        *changes.borrow() == before
+    });
+    assert!(quiet, "a no-op launch role write bumped the change counter");
+    assert!(!rig.core.workspace.set_chat_launch_role_if_absent("no-such-chat", mast_proto::LaunchRole::Worker).unwrap());
+    rig.core.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restart_never_sends_a_second_final_status_wake() {
     let (rig, manager) = lead_rig().await;

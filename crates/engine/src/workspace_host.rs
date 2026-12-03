@@ -3136,6 +3136,12 @@ impl WorkspaceHost {
     /// Record how the chat was launched, once. Later calls leave the first
     /// value in place. Returns whether this call wrote it.
     pub fn set_chat_launch_role_if_absent(&self, chat_id: &str, role: mast_proto::LaunchRole) -> Result<bool, EngineError> {
+        // A no-op write would still bump the change counter and wake every
+        // list watcher; only a missing row or a recorded role is skipped.
+        let row = self.registry_row(mast_doc::KIND_CHATS, chat_id);
+        if row.as_ref().is_none_or(|row| row.fields.contains_key("launchRole")) {
+            return Ok(false);
+        }
         Ok(self.mutate(|doc| doc.set_chat_launch_role_if_absent(chat_id, role.as_str()))?)
     }
 
