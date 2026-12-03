@@ -440,6 +440,15 @@ impl Shell {
         // it can stop the agent; the next esc reaches the agent as before.
         if event.keystroke.key == "escape"
             && !modifiers.modified()
+            && !self.overlay_owns_keyboard(cx)
+            && let Some(page) = self.scheduled_dock_page(cx)
+        {
+            page.update(cx, |page, cx| page.close_pane(cx));
+            cx.stop_propagation();
+            return;
+        }
+        if event.keystroke.key == "escape"
+            && !modifiers.modified()
             && self.dock_owns_keys(cx)
             && !self.overlay_owns_keyboard(cx)
         {

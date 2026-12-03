@@ -32,6 +32,7 @@ pub(crate) mod dock_parts;
 pub(crate) mod shell_parts;
 pub(crate) mod side_chat_parts;
 pub(crate) mod scheduled_task_parts;
+pub(crate) mod table_parts;
 pub(crate) mod quota_parts;
 
 use crate::motion;
