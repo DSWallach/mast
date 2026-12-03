@@ -539,6 +539,9 @@ impl LivingDocStore {
     /// known set is empty its check does not run, and what it found earlier
     /// stays. Call this after [`Self::on_landed`] with the same commit.
     ///
+    /// A landed commit that a newer land has superseded is refused, so a
+    /// slow check never overwrites a newer one's result.
+    ///
     /// This blocks on file reads while holding the store lock: call it off
     /// async threads. `tree` and `read_doc` must not call back in.
     pub fn check_drift(
@@ -550,6 +553,11 @@ impl LivingDocStore {
         read_doc: impl Fn(&str) -> Option<String>,
     ) -> Result<Vec<DocStatusChange>, String> {
         self.update(project, |ledger| {
+            if ledger.landed_commits.last().is_some_and(|last| last != commit_sha)
+                && ledger.landed_commits.iter().any(|landed| landed == commit_sha)
+            {
+                return Err(format!("{commit_sha} is no longer the newest landed commit; check again"));
+            }
             if !commit_sha.is_empty() {
                 ledger.drift_checked_commit = Some(commit_sha.to_owned());
             }
@@ -600,8 +608,8 @@ impl LivingDocStore {
                     });
                 }
             }
-            changes
-        })
+            Ok(changes)
+        })?
     }
 
     fn write(&self, state: &LedgerFile) -> Result<(), String> {
@@ -873,6 +881,22 @@ mod tests {
         let after = store.ledger("p");
         assert_eq!(after.drift_checked_commit.as_deref(), Some("c2"));
         assert_eq!(ProjectLedger { drift_checked_commit: before.drift_checked_commit.clone(), ..after }, before);
+    }
+
+    #[test]
+    fn a_check_of_a_superseded_land_is_refused_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LivingDocStore::open(dir.path()).unwrap();
+        track(&store, doc("repo:a.md"));
+        store.update("p", |ledger| ledger.landed_commits.extend(["c1".to_owned(), "c2".to_owned()])).unwrap();
+        let tree = FsRepoTree::new(dir.path());
+        let text = |_: &str| Some("[gone](gone.md)".to_owned());
+        let before = store.ledger("p");
+        let err = store.check_drift("p", "c1", &KnownSymbols::default(), &tree, text).unwrap_err();
+        assert!(err.contains("no longer the newest"), "{err}");
+        assert_eq!(store.ledger("p"), before);
+        assert_eq!(store.check_drift("p", "c2", &KnownSymbols::default(), &tree, text).unwrap().len(), 1);
+        assert_eq!(store.ledger("p").drift_checked_commit.as_deref(), Some("c2"));
     }
 
     #[test]

@@ -24,9 +24,10 @@ fn resolve_commit(dir: &std::path::Path, rev: &str) -> Option<String> {
         .filter(|sha| !sha.is_empty())
 }
 
-/// A commit id or a prefix of one: 4 to 64 hex digits.
+/// A commit id or a prefix of one: 7 to 64 hex digits (7, as releasing a
+/// failed land matches a prefix of at least 7).
 fn hex_id(commit: &str) -> bool {
-    (4..=64).contains(&commit.len()) && commit.bytes().all(|b| b.is_ascii_hexdigit())
+    (7..=64).contains(&commit.len()) && commit.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn full_hex_id(commit: &str) -> bool {
@@ -78,7 +79,7 @@ impl EngineRpc {
                     None if full_hex_id(&commit) => commit.to_ascii_lowercase(),
                     None => {
                         return Err(RpcError::BadParams(format!(
-                            "{commit} is not a commit of this project's repository; give the full commit id"
+                            "{commit} is not a unique commit of this project's repository; give the full commit id"
                         )));
                     }
                 };
@@ -93,15 +94,21 @@ impl EngineRpc {
     }
 
     /// `CheckLivingDocDrift`: run the structural drift check now against the
-    /// commit checked out in the Space folder, as a land does.
+    /// project's newest landed commit, as a land does; the commit checked out
+    /// in the Space folder is used only before anything has landed. A land
+    /// that arrives during the check wins: the store refuses the older commit.
     pub(super) fn check_living_doc_drift(&self, params: serde_json::Value) -> Boxed<'_> {
         Box::pin(async move {
             let p: CheckLivingDocDriftParams = parse_params(params)?;
             let (space, store) = self.hosted_ledger(&p.space_id, &p.project_id)?;
             let reply = tokio::task::spawn_blocking(move || -> Result<CheckLivingDocDriftReply, RpcError> {
                 let repo = std::path::Path::new(&space.path);
-                let commit = resolve_commit(repo, "HEAD")
-                    .ok_or_else(|| RpcError::Failed("the Space folder has no commit checked out".into()))?;
+                let landed = store.ledger(&p.project_id).landed_commits.last().cloned();
+                let commit = match landed {
+                    Some(landed) => landed,
+                    None => resolve_commit(repo, "HEAD")
+                        .ok_or_else(|| RpcError::Failed("the Space folder has no commit checked out".into()))?,
+                };
                 let known = crate::living_docs::land::known_symbols();
                 let changes = crate::living_docs::land::check_drift_at_commit(&store, &p.project_id, repo, &commit, &known)
                     .map_err(RpcError::Failed)?;

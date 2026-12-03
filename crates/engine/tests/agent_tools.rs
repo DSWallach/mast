@@ -14710,7 +14710,15 @@ async fn living_doc_ledger_rpcs_check_drift_exempt_and_edit_globs_and_survive_a_
         "removing globs on an unregister"
     );
 
-    // Check drift now: the link to a missing file is found at its line.
+    // Check drift now reads the newest landed commit, not what the Space folder
+    // has checked out: here a feature commit that fixes the link.
+    let store = rig.core.sessions.agent_tokens().test_living_docs().expect("ledger");
+    store.update(&p.project, |ledger| ledger.landed_commits.push(head.clone())).unwrap();
+    git(&space, &["checkout", "-q", "-b", "feature"]);
+    std::fs::write(space.join("docs/a.md"), "# A\n\nSee the engine.\n").unwrap();
+    git(&space, &["commit", "-q", "-am", "fix the link"]);
+    assert_ne!(git(&space, &["rev-parse", "HEAD"]), head);
+    // The link to a missing file is found at its line.
     let drift = rig.client.call(methods::CHECK_LIVING_DOC_DRIFT, json!({ "spaceId": SPACE, "projectId": p.project })).await.unwrap();
     assert_eq!(drift["commit"], head);
     assert_eq!(drift["changes"][0]["docId"], "repo:docs/a.md", "{drift}");
@@ -14724,10 +14732,10 @@ async fn living_doc_ledger_rpcs_check_drift_exempt_and_edit_globs_and_survive_a_
     };
     let reply = exempt(&head[..8]).await.unwrap();
     assert_eq!((reply["commit"].as_str(), reply["docId"].as_str()), (Some(head.as_str()), Some("repo:docs/a.md")));
-    assert_eq!(reply["applies"], true);
+    assert_eq!(reply["applies"], false, "the commit already landed");
     let unknown_full = "ab".repeat(20);
     assert_eq!(exempt(&unknown_full).await.unwrap()["commit"], unknown_full, "a full id the repo lacks is kept");
-    for bad in ["zzzz", "abc", "abcdef1", "--all"] {
+    for bad in ["zzzz", "abcdef", "abcdef1", "--all"] {
         assert!(exempt(bad).await.is_err(), "{bad} is refused");
     }
     let other_doc = rig.client.call(
