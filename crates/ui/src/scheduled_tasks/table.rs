@@ -684,7 +684,7 @@ impl ScheduledTasksPage {
 
     /// The unsaved-edits guard over the definition: Discard goes where the
     /// click or key asked; Keep editing (or esc) stays.
-    fn render_leave_guard(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<Div> {
+    fn render_leave_guard(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let to = self.leaving.as_ref()?;
         let question = match to {
             Leave::Open(task) => format!("Discard unsaved changes and open {}?", task.draft.name),
