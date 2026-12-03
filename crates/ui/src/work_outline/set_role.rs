@@ -214,7 +214,7 @@ pub(crate) fn nearest_check_parent(
             .iter()
             .filter(|role| role.scope_item_id == item.id && is_check_parent(role.role) && role_live(snapshot, chats, role))
             .filter_map(|role| parent_role(snapshot, role))
-            .last()
+            .next_back()
     })
 }
 
@@ -1009,7 +1009,9 @@ mod tests {
         let parent = |snapshot: &WorkOutlineSnapshot, item| nearest_check_parent(snapshot, None, item).map(|p| p.chat_id);
         // The Manager on API is the nearest role for API itself and its child.
         assert_eq!(parent(&snapshot, API_AUTH).as_deref(), Some(CHAT_API));
-        // A role on the item itself is deeper, so it wins.
+        // A role on the item itself is deeper, so it wins. The fixture has
+        // API_AUTH Completed, where an item role is not live.
+        snapshot.items.iter_mut().find(|i| i.id == API_AUTH).unwrap().status = mast_proto::WorkItemStatus::Active;
         snapshot.standing_roles.push(role(StandingRoleKind::Lead, API_AUTH, "lead"));
         assert_eq!(parent(&snapshot, API_AUTH).as_deref(), Some("lead"));
         assert_eq!(parent(&snapshot, API).as_deref(), Some(CHAT_API), "a role below the item is not above it");

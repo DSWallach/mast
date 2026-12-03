@@ -73,3 +73,25 @@ steps:
       timeout_ms: 10000
     criterion: SR-C-4.outline.light
     caption: The outline shows a Reviewer row and a Verifier row, each with its rail and label.
+  # DET-C-5: the Manager's Details tab draws the standing Reviewer and Verifier as leaves in the role
+  # tree, level with where a Lead on "Export transcript" would sit, in their role colours.
+  - click: "button[name='Review the workspace']"
+    caption: Open the Manager's chat.
+  - key: "mod-r"
+    caption: Open the right pane.
+  - click: "#right-surface-details-tab"
+    caption: Choose the Details tab.
+  - scroll: { at: "#details-tab", dy: -2400 }
+    caption: Scroll down to Coordination, the last section.
+  - click: "#detail-section-coordination-toggle"
+    caption: Unfold Coordination.
+  - scroll: { at: "#detail-section-coordination-toggle", dy: -2400 }
+    caption: Scroll down so the whole role tree is in view.
+  - expect:
+      visible: "#details-role-node-reviewer-*"
+      timeout_ms: 10000
+    caption: The item's Reviewer is a node in the Reviewer colour, under the Manager it reports to.
+  - expect:
+      visible: "#details-role-node-verifier-*"
+    criterion: DET-C-5.light
+    caption: The Verifier sits beside it in the Verifier colour; neither has anything under it.
