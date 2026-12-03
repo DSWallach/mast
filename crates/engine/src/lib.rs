@@ -81,6 +81,7 @@ mod worker_swap;
 mod stale_needs_you;
 pub mod quota_admission;
 pub mod quota_broker;
+pub mod quota_costs;
 pub mod quota_probes;
 mod quota_override;
 pub mod quota_settings;
