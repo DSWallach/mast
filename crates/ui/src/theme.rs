@@ -2272,7 +2272,12 @@ const ALERT_HUE_FLOOR: f32 = 0.05;
 /// (role gap, danger and warning gap) tiers a later role default tries in
 /// order. The last tier is the floor the role-colour test holds every
 /// default to, outside its listed exceptions.
-const ROLE_HUE_TIERS: [(f32, f32); 3] = [(ROLE_HUE_GAP, 0.08), (0.08, 0.06), (0.06, ALERT_HUE_FLOOR)];
+const ROLE_HUE_TIERS: [(f32, f32); 4] = [
+    (ROLE_HUE_GAP, 0.08),
+    (ROLE_HUE_GAP, ALERT_HUE_FLOOR),
+    (0.08, ALERT_HUE_FLOOR),
+    (0.06, ALERT_HUE_FLOOR),
+];
 
 fn hue_clear(color: Hsla, other: Hsla, gap: f32) -> bool {
     other.s < 0.15 || hue_distance(color, other) > gap
@@ -2548,6 +2553,9 @@ mod tests {
                             continue;
                         }
                         let distance = super::hue_distance(fa, fb);
+                        if distance < super::ROLE_HUE_GAP {
+                            eprintln!("SOFT {} {a:?}~{b:?} {distance:.3}", variant.id);
+                        }
                         if distance < floor {
                             miss(format!("{a:?}~{b:?}"), format!("{distance:.3}"));
                         }
