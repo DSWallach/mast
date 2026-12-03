@@ -108,12 +108,20 @@ steps:
       visible: "#start-chat-start"
       timeout_ms: 10000
     caption: The start-chat dialog opens for the Manager.
+  - type: { into: "multilinetextinput[name='What should the agent do?']", text: "Coordinate the search work." }
+    caption: Say what the Manager should do.
   - click: "#start-chat-start"
     caption: Start the chat.
   - expect:
-      visible: "#outline-row-manager:*"
-      not_text: "Start Manager"
-      within: "#outline-row-manager:*"
+      not_visible: "#start-chat-start"
+      timeout_ms: 20000
+    caption: The dialog closes once the Manager starts.
+  - expect:
+      visible: "#project-manager-open"
       timeout_ms: 20000
     criterion: CP-B-2.start
-    caption: The placeholder becomes the live Manager row.
+    caption: The project now has a live Manager, and its row stays under the project.
+  - expect:
+      visible: "#outline-row-manager:*"
+    criterion: CP-B-2.start
+    caption: The Manager row is in the outline.
