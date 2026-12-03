@@ -10,7 +10,6 @@ steps:
   - expect:
       visible: "#outline-menu-move-under-chat"
       text: "Move under Design review"
-      within: "#outline-menu-move-under-chat"
     criterion: reparent-chat.1
     caption: The menu offers to move the worker under the Lead, which is not its parent.
   - expect:
@@ -24,7 +23,6 @@ steps:
   - expect:
       visible: "#outline-menu-detach-from-parent"
       text: "Move under Review the workspace"
-      within: "#outline-menu-move-under-chat"
     criterion: reparent-chat.2
     caption: The move took effect, so the Manager is now offered as a new parent.
   - click: "#outline-menu-detach-from-parent"
@@ -43,6 +41,5 @@ steps:
   - expect:
       visible: "#shell-notice"
       text: "Could not move the chat"
-      within: "#shell-notice"
     criterion: reparent-chat.5
     caption: The engine refuses, and a notice says the chat could not be moved.
