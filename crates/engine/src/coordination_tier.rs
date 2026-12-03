@@ -179,7 +179,7 @@ pub fn check_worker_parent(
     let depth = chain.len() + 1 + usize::from(remote);
     // A Worker of a Worker under an item role stays refused, whatever the depth.
     if depth > usize::from(MAX_LEAD_HIERARCHY_DEPTH) || (!parent_is_lead && lead_above) {
-        return Err(LeadRefusal::TooDeep { depth: depth.max(3) });
+        return Err(LeadRefusal::TooDeep { depth: depth.max(usize::from(MAX_LEAD_HIERARCHY_DEPTH) + 1) });
     }
     if live_workers_of_parent >= MAX_WORKERS_PER_LEAD {
         return Err(LeadRefusal::TooManyWorkers);
@@ -449,7 +449,7 @@ mod tests {
     #[test]
     fn worker_of_worker_under_a_role_stays_refused() {
         let t = tree(&[("m", None, Some(Manager)), ("l", Some("m"), Some(Lead)), ("w", Some("l"), None)]);
-        assert_eq!(check_worker_parent("w", &lookup(&t), 0), Err(LeadRefusal::TooDeep { depth: 3 }));
+        assert_eq!(check_worker_parent("w", &lookup(&t), 0), Err(LeadRefusal::TooDeep { depth: 4 }));
     }
 
     fn snap(items: &[(&str, Option<&str>, mast_proto::WorkItemStatus)]) -> WorkOutlineSnapshot {
@@ -525,7 +525,9 @@ mod tests {
     fn a_lead_must_hang_off_the_manager() {
         let t = tree(&[("m", None, Some(Manager)), ("l", Some("m"), Some(Lead)), ("w", Some("l"), None)]);
         assert_eq!(check_lead_parent(Some("m"), &lookup(&t)), Ok(()));
-        for bad in [Some("l"), Some("w"), Some("gone"), None] {
+        // A Lead may now also hang off another Lead (a sub-role); a Worker or a gap may not.
+        assert_eq!(check_lead_parent(Some("l"), &lookup(&t)), Ok(()));
+        for bad in [Some("w"), Some("gone"), None] {
             assert_eq!(check_lead_parent(bad, &lookup(&t)), Err(LeadRefusal::LeadNeedsManager));
         }
     }
@@ -540,7 +542,7 @@ mod tests {
             ("sub", Some("plain"), None),
         ]);
         assert_eq!(check_worker_parent("l", &lookup(&t), 0), Ok(Some("l".into())));
-        assert_eq!(check_worker_parent("w", &lookup(&t), 0), Err(LeadRefusal::TooDeep { depth: 3 }));
+        assert_eq!(check_worker_parent("w", &lookup(&t), 0), Err(LeadRefusal::TooDeep { depth: 4 }));
         // A Manager's own Workers, with no Lead above, are not this tier's business.
         assert_eq!(check_worker_parent("m", &lookup(&t), 0), Ok(None));
         assert_eq!(check_worker_parent("plain", &lookup(&t), 0), Ok(None));

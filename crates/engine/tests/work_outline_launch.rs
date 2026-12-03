@@ -7407,10 +7407,12 @@ async fn lead_launch_is_read_only_under_the_manager_and_refused_elsewhere() {
     // A project is not a Lead's slice.
     let project = start_lead(&rig, &rig.item.clone(), "lead-project", Some(&manager)).await.unwrap_err();
     assert!(project.message.contains("not the project"), "{}", project.message);
-    // A Lead cannot start a Lead.
+    // A Lead may start a sub-role inside its own item, never outside it.
     let nested = lead_item(&rig, "Nested", Some(&item), json!({})).await;
-    let refused = start_lead(&rig, &nested, "lead-nested", Some(&lead)).await.unwrap_err();
-    assert!(refused.message.contains("must be started by the project's Manager"), "{}", refused.message);
+    start_lead(&rig, &nested, "lead-nested", Some(&lead)).await.unwrap();
+    let outside = lead_item(&rig, "Outside", None, json!({})).await;
+    let refused = start_lead(&rig, &outside, "lead-outside", Some(&lead)).await.unwrap_err();
+    assert!(refused.message.contains("must be inside its parent role's item"), "{}", refused.message);
     rig.core.shutdown().await;
 }
 
@@ -7470,7 +7472,7 @@ async fn a_lead_runs_six_workers_and_depth_three_is_refused() {
     // Depth 3: a Worker of a Worker of a Lead.
     let deeper = lead_item(&rig, "Deeper", Some(&slice), json!({})).await;
     let refused = start_worker(&rig, &deeper, "deeper", &workers[0]).await.unwrap_err();
-    assert!(refused.message.contains("depth 3 is over the limit of 2"), "{}", refused.message);
+    assert!(refused.message.contains("depth 4 is over the limit of 3"), "{}", refused.message);
     // An archived Worker frees its place.
     rig.core.workspace.set_chat_archived(&workers[0], true).unwrap();
     start_worker(&rig, &seventh, "leaf-6", &lead).await.unwrap();
@@ -7635,7 +7637,7 @@ async fn a_lead_can_start_workers_through_create_chat_only_within_the_caps() {
     let seventh = format!("{:?}", make("plain-6".into(), lead.clone()).await.unwrap_err());
     assert!(seventh.contains("already has 6 Workers"), "{seventh}");
     let deeper = format!("{:?}", make("plain-deep".into(), "plain-0".into()).await.unwrap_err());
-    assert!(deeper.contains("depth 3 is over the limit of 2"), "{deeper}");
+    assert!(deeper.contains("depth 4 is over the limit of 3"), "{deeper}");
     // A Manager's plain children are not a Lead's concern.
     make("under-manager".into(), manager.clone()).await.unwrap();
     rig.core.shutdown().await;
@@ -8149,7 +8151,7 @@ async fn only_the_manager_can_start_a_peer_lead_not_a_lead_or_a_worker_under_one
     // A Lead reaches the engine's admission and is refused there; a depth-2
     // Worker is turned away by its role. Neither starts anything on the peer.
     let refused = peer_lead(&rig, &lead, "by-lead", &other).await.unwrap_err();
-    assert!(refused.contains("must be started by the project's Manager"), "{refused}");
+    assert!(refused.contains("must be inside its parent role's item"), "{refused}");
     let refused = peer_lead(&rig, &worker, "by-worker", &other).await.unwrap_err();
     assert!(refused.contains("not available to this role") || refused.contains("must be started by the project's Manager"), "{refused}");
     assert!(peer_lead_chats(&b).is_empty());
