@@ -280,5 +280,8 @@ When the Manager lands those branches, the merge is already in, so it lands clea
 | T9a | 0d7d11c8 | b5fe05f8 | work/uio-t9-tool-pages: Settings token usage and Accounts, the Scheduled table, 24h strip and definition pane, and the Compact Tasks dock. Lands after T5. |
 | T9b | 0d7d11c8 (after T9a) | b5fe05f8 | work/uio-t9b-review-artifacts: Review viewed state, threads and walkthrough, the Diff dock, and the Artifacts contents rail and options |
 | T12b | 6fad7665 | 3cc3c8f3 | work/uio-t12b-living-docs-ui |
+| T8 | f70619af | 9471d3bf | work/uio-t8-dialogs |
+| T10 | 427df61f | 876f132b | work/uio-t10-directives |
+| T11 | 43a7450b | d873acfa | work/uio-t11-swarm-matrix |
 
-T8, T10 and T11 are held until T4 lands. Merge order: T4, T4b, T5, T9a, then the rest as they clear.
+T4 and T4b are merged (4beac82f9, 970d8bb70). Merge order: T4, T4b, T5, T9a, then the rest as they clear.
