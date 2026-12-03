@@ -571,11 +571,11 @@ fn sanitize_text(text: &str, out: &mut String, links: &mut Links) {
             i += 1;
             continue;
         }
-        if c == b'[' || (c == b'!' && rest.as_bytes().get(1) == Some(&b'[')) {
-            if let Some(consumed) = handle_md_link(rest, out, links) {
-                i += consumed;
-                continue;
-            }
+        if (c == b'[' || (c == b'!' && rest.as_bytes().get(1) == Some(&b'[')))
+            && let Some(consumed) = handle_md_link(rest, out, links)
+        {
+            i += consumed;
+            continue;
         }
         if (c == b'h' || c == b'H' || c == b'm') && at_word_start(text, i)
             && let Some(len) = bare_url_len(rest)
@@ -753,7 +753,9 @@ fn attr_value(attrs: &str, name: &str) -> Option<String> {
         let value = attrs[value_start..].trim_start();
         let parsed = match value.chars().next() {
             Some(q @ ('"' | '\'')) => value[1..].split(q).next().unwrap_or("").to_string(),
-            _ => value.split(|c: char| c.is_whitespace() || c == '/').next().unwrap_or("").to_string(),
+            // Unquoted: up to whitespace. `/` stays, so `url=https://x` survives;
+            // a self-closing `href=x/>` keeps its slash, which is harmless.
+            _ => value.split(char::is_whitespace).next().unwrap_or("").to_string(),
         };
         return Some(decode_entities(&parsed));
     }
@@ -879,6 +881,8 @@ pub fn plain_text(text: &str) -> String {
             }
             b'*' | b'`' => i += 1,
             b'_' if rest.starts_with("__") => i += 2,
+            // `_emphasis_` delimiters, not snake_case: an underscore at a word edge.
+            b'_' if !(i > 0 && bytes[i - 1].is_ascii_alphanumeric()) || !bytes.get(i + 1).is_some_and(u8::is_ascii_alphanumeric) => i += 1,
             _ => {
                 let ch = rest.chars().next().unwrap_or(' ');
                 out.push(ch);

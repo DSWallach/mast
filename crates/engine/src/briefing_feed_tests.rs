@@ -297,6 +297,7 @@ fn plain_text_conversion() {
         ("> quoted &amp; escaped &lt;tag&gt;", "quoted & escaped <tag>"),
         ("1. __Numbered__ item", "Numbered item"),
         ("- [x] done task", "done task"),
+        ("_em_ and snake_case_name (_x_)", "em and snake_case_name (x)"),
         ("see <https://e.test/x>", "see https://e.test/x"),
     ];
     for (input, expected) in cases {
