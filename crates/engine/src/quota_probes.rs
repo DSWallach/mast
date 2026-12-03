@@ -28,8 +28,9 @@ use crate::EngineError;
 use crate::agent_accounts::{AgentAccounts, lock};
 use crate::quota_admission::{AccountRoute, SubmissionAttempt, SubmissionQuota, claim_submission};
 use crate::quota_broker::{
-    AdmissionVerdict, BrokerConfig, Clock, Decision, LocalUsageFallback, ProbeAccount, ProbeError,
-    ProbeReading, Provider, QuotaBroker, Source, SystemClock, UsageProbe,
+    AccountAdmission, AdmissionVerdict, BrokerConfig, Clock, Decision, LocalUsageFallback,
+    ProbeAccount, ProbeError, ProbeReading, Provider, QuotaBroker, Source, SystemClock,
+    UsageProbe,
 };
 use crate::quota_settings::{self, QuotaSettings};
 use crate::token_usage::TokenUsage;
@@ -312,6 +313,9 @@ struct Inner {
     held_sources: OnceLock<HeldSources>,
     held_targets: OnceLock<HeldTargets>,
     last_dispatch: Mutex<Option<Instant>>,
+    /// Non-blocking cap warnings for user-typed turns that went out anyway,
+    /// by attempt id, until the session writes them to the chat.
+    user_warnings: Mutex<HashMap<String, String>>,
     offline: Arc<OnceLock<OfflineReadings>>,
     /// Per-project accounts, shared with the probe.
     managed: Arc<OnceLock<crate::managed_accounts::ManagedAccounts>>,
@@ -806,7 +810,7 @@ impl TurnGate {
             return self.record_untracked(&attempt, harness_id);
         }
         let Some(provider) = provider_of(harness_id) else {
-            return self.hold_unavailable(&attempt, harness_id, None);
+            return self.unavailable(&attempt, harness_id, None);
         };
         if overridden {
             // "Ignore quota limits" turns quota management off for this scope:
@@ -820,11 +824,11 @@ impl TurnGate {
             return if room {
                 self.record_untracked(&attempt, harness_id)
             } else {
-                self.hold_unavailable(&attempt, harness_id, Some(provider))
+                self.unavailable(&attempt, harness_id, Some(provider))
             };
         }
         let Ok(broker) = self.service.broker(&self.accounts, usage, &self.store_root) else {
-            return self.hold_unavailable(&attempt, harness_id, Some(provider));
+            return self.unavailable(&attempt, harness_id, Some(provider));
         };
         let source = account_id.map_or(Source::Default, |id| Source::Managed(id.to_owned()));
         if self
@@ -833,7 +837,7 @@ impl TurnGate {
             .await
             .is_err()
         {
-            return self.hold_unavailable(&attempt, harness_id, Some(provider));
+            return self.unavailable(&attempt, harness_id, Some(provider));
         }
         let route = self
             .route(provider, Some(attempt.chat_id), account_id, warm_account)
@@ -859,35 +863,7 @@ impl TurnGate {
                 }))
             }
             SubmissionQuota::Hold(admission) => {
-                let reason: String = match admission.verdict {
-                    AdmissionVerdict::AccountUnverified => "the account could not be verified".into(),
-                    AdmissionVerdict::AccountMismatch => {
-                        "the reading belongs to a different login".into()
-                    }
-                    AdmissionVerdict::NeedsSignIn => "sign-in is required".into(),
-                    AdmissionVerdict::ReadingMissing => "no quota reading is available".into(),
-                    AdmissionVerdict::ReadingIncomplete => {
-                        // The plan and the windows that did arrive say what the
-                        // provider sent, so a hold is diagnosable from its text.
-                        match admission.reading_detail.as_deref() {
-                            Some(detail) => {
-                                format!("the quota reading lacks a required window ({detail})")
-                            }
-                            None => "the quota reading lacks a required window".into(),
-                        }
-                    }
-                    AdmissionVerdict::ReadingStale => "the quota reading is stale".into(),
-                    AdmissionVerdict::Capped => {
-                        "the next request would exceed the effective cap".into()
-                    }
-                    AdmissionVerdict::Reserved => "the submission could not be reserved".into(),
-                    AdmissionVerdict::TokenExpired => "the login's access token expired".into(),
-                    AdmissionVerdict::KeychainUnreadable => {
-                        "the login's credentials could not be read".into()
-                    }
-                    AdmissionVerdict::AccountRemoved => "the chat's login was removed".into(),
-                    AdmissionVerdict::PinCleared => "the chat's login changed".into(),
-                };
+                let reason = hold_reason(&admission);
                 let recovery = admission.verdict.recovery().map(|step| {
                     format!(
                         " Login: {}. {step}",
@@ -901,8 +877,44 @@ impl TurnGate {
                     recovery.unwrap_or_default(),
                 )))
             }
+            SubmissionQuota::UserOverride(admission) => {
+                // The user's own message goes out on the chat's own route. The
+                // cap only earns a warning; the provider refuses if it must.
+                lock(&self.service.0.user_warnings).insert(
+                    attempt.attempt_id.to_owned(),
+                    user_warning(provider.harness_id(), &admission),
+                );
+                Ok(None)
+            }
             SubmissionQuota::AlreadyClaimed => Err(EngineError::QuotaAlreadyClaimed),
         }
+    }
+
+    /// The warning for a user-typed turn that went out past a cap, once.
+    pub(crate) fn take_user_warning(&self, attempt_id: &str) -> Option<String> {
+        lock(&self.service.0.user_warnings).remove(attempt_id)
+    }
+
+    /// No quota authority for this route. An agent-led turn is held; a turn
+    /// the user typed is sent, recorded as unchecked, with a non-blocking note.
+    fn unavailable(
+        &self,
+        attempt: &SubmissionAttempt<'_>,
+        harness: HarnessId,
+        provider: Option<Provider>,
+    ) -> Result<Option<TurnPermit>, EngineError> {
+        if attempt.origin == mast_proto::TurnOrigin::User {
+            let permit = self.record_untracked(attempt, harness)?;
+            let name = provider.map_or_else(|| format!("{harness:?}"), |p| p.harness_id().to_owned());
+            lock(&self.service.0.user_warnings).insert(
+                attempt.attempt_id.to_owned(),
+                format!(
+                    "Mast could not check {name}'s quota (no quota authority is available). Your message was sent anyway; the provider refuses it if its own limit is reached."
+                ),
+            );
+            return Ok(permit);
+        }
+        self.hold_unavailable(attempt, harness, provider)
     }
 
     /// Admission for optional provider work such as title generation. A
@@ -1052,6 +1064,55 @@ impl TurnGate {
             mast_sync::QuotaWrite::AlreadyClaimed => EngineError::QuotaAlreadyClaimed,
             mast_sync::QuotaWrite::Mismatch => EngineError::QuotaMismatch,
         })
+    }
+}
+
+/// The non-blocking notice for a user turn that went out although an agent
+/// turn would have been held. Only a cap is a cap; a login or reading problem
+/// says what it is.
+pub(crate) fn user_warning(harness: &str, admission: &AccountAdmission) -> String {
+    let reason = hold_reason(admission);
+    match admission.verdict {
+        AdmissionVerdict::Capped | AdmissionVerdict::Reserved => format!(
+            "{harness} is past Mast's {:.0}% quota cap ({reason}). Your message was sent anyway.",
+            admission.cap * 100.0,
+        ),
+        _ => format!(
+            "Mast could not check {harness}'s quota ({reason}). Your message was sent anyway; the provider refuses it if its own limit is reached."
+        ),
+    }
+}
+
+/// The human reason a submission is held, or a user-typed one warned about.
+fn hold_reason(admission: &AccountAdmission) -> String {
+    match admission.verdict {
+        AdmissionVerdict::AccountUnverified => "the account could not be verified".into(),
+        AdmissionVerdict::AccountMismatch => {
+            "the reading belongs to a different login".into()
+        }
+        AdmissionVerdict::NeedsSignIn => "sign-in is required".into(),
+        AdmissionVerdict::ReadingMissing => "no quota reading is available".into(),
+        AdmissionVerdict::ReadingIncomplete => {
+            // The plan and the windows that did arrive say what the
+            // provider sent, so a hold is diagnosable from its text.
+            match admission.reading_detail.as_deref() {
+                Some(detail) => {
+                    format!("the quota reading lacks a required window ({detail})")
+                }
+                None => "the quota reading lacks a required window".into(),
+            }
+        }
+        AdmissionVerdict::ReadingStale => "the quota reading is stale".into(),
+        AdmissionVerdict::Capped => {
+            "the next request would exceed the effective cap".into()
+        }
+        AdmissionVerdict::Reserved => "the submission could not be reserved".into(),
+        AdmissionVerdict::TokenExpired => "the login's access token expired".into(),
+        AdmissionVerdict::KeychainUnreadable => {
+            "the login's credentials could not be read".into()
+        }
+        AdmissionVerdict::AccountRemoved => "the chat's login was removed".into(),
+        AdmissionVerdict::PinCleared => "the chat's login changed".into(),
     }
 }
 

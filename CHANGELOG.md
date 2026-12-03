@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.2]
+
+- Fix: Mast's quota caps never stop a message you type. At 100% of the hard cap, or past the freeze cap, a message you send from the composer or the side chat (or queue from them), a Required Actions "Reply & resolve" and an answer to a plan question all go out on the chat's own route instead of showing "Provider request held"; the chat gets a non-blocking note (also when Mast cannot check the quota at all), and a refusal from the provider itself is shown as its own error. The caps still hold agent-led work: notes and `send_message` from other chats, auto-continue nudges, orchestrator wakes, worker launches and swaps, reviewer dispatch, scheduled runs and Required Action auto-replies. A turn now carries an explicit origin (`user` or `agent`); one that does not say is agent-led, and anything another chat sent or an automatic message stays agent-led whatever it claims.
+
 ## [0.3.1]
 
 ### Highlights

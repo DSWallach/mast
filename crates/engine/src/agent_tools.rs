@@ -3838,7 +3838,7 @@ impl AgentToolsService {
         let mut delivered = false;
         if !delivered_before && let Some(origin) = origin_chat.as_ref() {
             doc_host
-                .queue_message(
+                .queue_user_authored_message(
                     &origin.id,
                     &mast_proto::user_reply_message(&request.text, &text),
                     Vec::new(),
@@ -5126,7 +5126,9 @@ fn child_run_request(
     attachments: Vec<String>,
 ) -> RunRequest {
     let config = chat.config.as_ref();
-    RunRequest { scheduled_task: None, scheduled_notion_writes: None, approval_rules: config.is_some_and(|c| c.approval_rules),
+    RunRequest {
+        origin: Default::default(),
+        scheduled_task: None, scheduled_notion_writes: None, approval_rules: config.is_some_and(|c| c.approval_rules),
         prompt,
         harness: config.map(|c| c.harness),
         model: config.and_then(|c| c.model.clone()),

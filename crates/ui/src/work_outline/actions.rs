@@ -846,6 +846,8 @@ impl WorkOutlineActions {
             "text": text,
             "attachments": [],
             "holdForTurnEnd": true,
+            // The composer's own send: never held by a quota cap.
+            "origin": "user",
         });
         // A caller-chosen id makes a retry after a lost reply replay the
         // host's earlier row instead of queueing the text again.

@@ -489,7 +489,9 @@ fn applications_of(rig: &Rig, chat: &str) -> Vec<mast_doc::RegistryRow> {
 }
 
 fn run_request(prompt: &str, cwd: &str) -> RunRequest {
-    RunRequest { scheduled_task: None, scheduled_notion_writes: None, approval_rules: false,
+    RunRequest {
+        origin: Default::default(),
+        scheduled_task: None, scheduled_notion_writes: None, approval_rules: false,
         prompt: prompt.into(),
         harness: Some(HarnessId::Mock),
         model: None,
@@ -4442,6 +4444,7 @@ async fn model_fit_records_one_handoff_for_same_successor_across_replay_and_rest
 
 fn left_behind(id: &str, text: &str) -> mast_doc::QueuedMessage {
     mast_doc::QueuedMessage {
+        origin: Default::default(),
         id: id.into(),
         text: text.into(),
         attachments: Vec::new(),
