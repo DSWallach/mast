@@ -3181,14 +3181,17 @@ impl RpcService for EngineRpc {
             }
             // User actions only: IPC-only, never forwarded, and not in the
             // `mast_manage` catalog, so no agent tool reaches them.
-            methods::GET_MAST_MANAGER
-            | methods::SET_MAST_MANAGER
-            | methods::CLEAR_MAST_MANAGER
-            | methods::SET_MAST_MANAGER_ENABLED
-            | methods::START_MAST_MANAGER
-            | methods::GET_PERSONAL_ASSISTANT
-            | methods::SET_PERSONAL_ASSISTANT
-            | methods::CLEAR_PERSONAL_ASSISTANT => {
+            // One pattern per line: the routing completeness test reads them.
+            methods::GET_MAST_MANAGER | methods::GET_PERSONAL_ASSISTANT => {
+                Box::pin(self.mast_manager_rpc(method, params)).await
+            }
+            methods::SET_MAST_MANAGER | methods::SET_PERSONAL_ASSISTANT => {
+                Box::pin(self.mast_manager_rpc(method, params)).await
+            }
+            methods::CLEAR_MAST_MANAGER | methods::CLEAR_PERSONAL_ASSISTANT => {
+                Box::pin(self.mast_manager_rpc(method, params)).await
+            }
+            methods::SET_MAST_MANAGER_ENABLED | methods::START_MAST_MANAGER => {
                 Box::pin(self.mast_manager_rpc(method, params)).await
             }
             methods::ADMIN_AUDIT_LIST => {
