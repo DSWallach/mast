@@ -13,27 +13,30 @@ pub(super) struct DetailsTab {
     _subscription: Subscription,
 }
 
-/// Whether roles combine with their items. TODO(A3): read the
-/// `combineRoleWithItem` setting once work/roles-a3-rows lands; until then
-/// the tab is on for every role chat.
-pub(super) fn combine_role_with_item(_cx: &App) -> bool {
-    true
+/// `(space, item)` of the role `chat_id` holds, if any.
+fn role_held_by(state: &AppState, chat_id: &str) -> Option<(String, String)> {
+    let space_id = state.chats.iter().find(|chat| chat.id == chat_id)?.space_id.clone()?;
+    let snapshot = state.work_outline(&space_id).snapshot()?;
+    let role = snapshot.standing_roles.iter().find(|role| role.current_chat_id.as_deref() == Some(chat_id))?;
+    Some((space_id, role.scope_item_id.clone()))
+}
+
+/// Whether `chat_id` is a role chat shown combined with its item. A chat that
+/// holds no role is never combined. TODO(A3): also read the
+/// `combineRoleWithItem` setting once work/roles-a3-rows lands; until then a
+/// role chat is always combined.
+pub(super) fn combine_role_with_item(state: &AppState, chat_id: &str) -> bool {
+    role_held_by(state, chat_id).is_some()
 }
 
 impl Shell {
     /// `(space, item)` of the role the active chat holds, when the tab applies.
     pub(super) fn details_tab_target(&self, cx: &App) -> Option<(String, String)> {
-        if self.active_chat.is_empty() || !combine_role_with_item(cx) {
+        let state = self.state.read(cx);
+        if self.active_chat.is_empty() || !combine_role_with_item(state, &self.active_chat) {
             return None;
         }
-        let state = self.state.read(cx);
-        let space_id = state.chats.iter().find(|chat| chat.id == self.active_chat)?.space_id.clone()?;
-        let snapshot = state.work_outline(&space_id).snapshot()?;
-        let role = snapshot
-            .standing_roles
-            .iter()
-            .find(|role| role.current_chat_id.as_deref() == Some(self.active_chat.as_str()))?;
-        Some((space_id, role.scope_item_id.clone()))
+        role_held_by(state, &self.active_chat)
     }
 
     pub(super) fn details_tab_present(&self, cx: &App) -> bool {
@@ -55,7 +58,7 @@ impl Shell {
 
     /// The tab's item Details for the active chat's role, created on first use
     /// and dropped when the chat or role changes (or the tab goes away).
-    fn ensure_details_tab(&mut self, cx: &mut Context<Self>) -> Option<Entity<WorkItemDetails>> {
+    pub(super) fn ensure_details_tab(&mut self, cx: &mut Context<Self>) -> Option<Entity<WorkItemDetails>> {
         let Some((space_id, item_id)) = self.details_tab_target(cx) else {
             self.details_tab = None;
             return None;
@@ -95,8 +98,9 @@ impl Shell {
             )
         };
         details.update(cx, |details, cx| {
-            details.set_data(snapshot, chats);
-            cx.notify();
+            if details.set_data(snapshot, chats) {
+                cx.notify();
+            }
         });
         div()
             .id("details-tab")
@@ -149,14 +153,39 @@ impl Shell {
         true
     }
 
+    /// Switching to another chat with an unsaved Details edit asks first.
+    /// The selection has already moved, so it goes back to the chat the draft
+    /// belongs to while "Keep Editing / Discard" is asked; Discard repeats the
+    /// switch. `true` = the switch is held back.
+    pub(super) fn guard_switching_chat(&mut self, to: &str, cx: &mut Context<Self>) -> bool {
+        let Some(details) = self.details_tab.as_ref().map(|tab| tab.details.clone()) else {
+            return false;
+        };
+        if self.active_chat.is_empty() || !details.read(cx).has_unsaved_draft(cx) {
+            return false;
+        }
+        let (from, to) = (self.active_chat.clone(), to.to_owned());
+        let shell = cx.weak_entity();
+        let state = self.state.clone();
+        cx.defer(move |cx| {
+            state.update(cx, |state, cx| state.select_chat(Some(from), cx));
+            details.update(cx, |details, cx| {
+                details.confirm_discard(cx, move |cx| {
+                    shell.update(cx, |shell, cx| shell.open_chat(to, cx)).ok();
+                });
+            });
+        });
+        true
+    }
+
     /// "Reports to: <role chat>" for a chat that sits under a role chat.
     pub(super) fn reports_to(&self, chat_id: &str, cx: &App) -> Option<(String, String, &'static str)> {
-        if !combine_role_with_item(cx) {
-            return None;
-        }
         let state = self.state.read(cx);
         let chat = state.chats.iter().find(|chat| chat.id == chat_id)?;
         let parent_id = chat.parent_chat_id.clone()?;
+        if !combine_role_with_item(state, &parent_id) {
+            return None;
+        }
         let space_id = chat.space_id.as_deref()?;
         let snapshot = state.work_outline(space_id).snapshot()?;
         let role = snapshot

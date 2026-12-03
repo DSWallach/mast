@@ -59,6 +59,19 @@ impl WorkItemDetails {
         details
     }
 
+    /// Open an instruction editor holding `text` that differs from where it
+    /// started (shell tests need a dirty draft).
+    #[cfg(test)]
+    pub(crate) fn start_dirty_instruction(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.instruction_draft = Some(InstructionDraft {
+            instruction_id: None,
+            original: String::new(),
+            op: Default::default(),
+        });
+        self.set_instruction_text(text, cx);
+        self.sync_shared_draft(cx);
+    }
+
     pub(crate) fn is_embedded(&self) -> bool {
         self.embedded
     }

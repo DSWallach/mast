@@ -725,9 +725,18 @@ impl WorkItemDetails {
         &mut self,
         snapshot: Option<Arc<WorkOutlineSnapshot>>,
         chats: Arc<Vec<OutlineChat>>,
-    ) {
-        self.snapshot = snapshot;
-        self.chats = chats;
+    ) -> bool {
+        let same_snapshot = match (&self.snapshot, &snapshot) {
+            (Some(old), Some(new)) => Arc::ptr_eq(old, new),
+            (None, None) => true,
+            _ => false,
+        };
+        let changed = !same_snapshot || *self.chats != *chats;
+        if changed {
+            self.snapshot = snapshot;
+            self.chats = chats;
+        }
+        changed
     }
 
     pub(crate) fn details_focus(&self) -> &FocusHandle {

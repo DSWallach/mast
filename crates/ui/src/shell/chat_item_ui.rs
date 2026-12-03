@@ -78,36 +78,41 @@ fn section_icon(name: &str) -> &'static str {
     }
 }
 
+/// The Item tab's chip: "Chat" while the Details tab leads the strip.
+pub(super) fn item_tab_label(details_present: bool) -> &'static str {
+    if details_present { "Chat" } else { "Item" }
+}
+
 /// Every chat as the work-outline components read it.
 pub(super) fn outline_chats(state: &AppState) -> Vec<OutlineChat> {
     let now = chrono::Utc::now();
     state
-                .chats
-                .iter()
-                .map(|chat| OutlineChat {
-                    id: chat.id.clone(),
-                    space_id: chat.space_id.clone(),
-                    parent_chat_id: chat.parent_chat_id.clone(),
-                    title: chat
-                        .title
-                        .clone()
-                        .unwrap_or_else(|| "New session".to_owned()),
-                    status: state.display_status_for(chat, now),
-                    archived: chat.archived,
-                    stale: false,
-                    branch: chat.branch.clone(),
-                    harness: None,
-                    pr_number: None,
-                    visible: !crate::state::chat_hidden_by_standing_role(chat),
-                    activity: chat
-                        .last_message_at
-                        .unwrap_or(chat.created_at)
-                        .timestamp_millis(),
-                    tool_failures: state
-                        .session_for(&chat.id)
-                        .and_then(|s| s.last_turn_tool_failures.clone()),
-                })
-                .collect()
+        .chats
+        .iter()
+        .map(|chat| OutlineChat {
+            id: chat.id.clone(),
+            space_id: chat.space_id.clone(),
+            parent_chat_id: chat.parent_chat_id.clone(),
+            title: chat
+                .title
+                .clone()
+                .unwrap_or_else(|| "New session".to_owned()),
+            status: state.display_status_for(chat, now),
+            archived: chat.archived,
+            stale: false,
+            branch: chat.branch.clone(),
+            harness: None,
+            pr_number: None,
+            visible: !crate::state::chat_hidden_by_standing_role(chat),
+            activity: chat
+                .last_message_at
+                .unwrap_or(chat.created_at)
+                .timestamp_millis(),
+            tool_failures: state
+                .session_for(&chat.id)
+                .and_then(|s| s.last_turn_tool_failures.clone()),
+        })
+        .collect()
 }
 
 /// The Item tab's embedded Needs-you list (the Details panel's Required
@@ -798,7 +803,7 @@ impl Shell {
             .and_then(|facts| facts.item)
             .is_some_and(|item| item.attention_count() + item.question_count() > 0);
         // "Chat" while the Details tab leads the strip.
-        let label = if self.details_tab_present(cx) { "Chat" } else { "Item" };
+        let label = item_tab_label(self.details_tab_present(cx));
         crate::components::shell_parts::panel_tab(&theme, "right-surface-item-tab", label, label.into(), active)
             .on_click(cx.listener(|this, _, _, cx| {
                 cx.stop_propagation();

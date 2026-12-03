@@ -89,9 +89,11 @@ mod branch_review_ui;
 mod chat_item_tests;
 mod chat_item_ui;
 mod closeout_ui;
-mod details_tab_ui;
 mod command_palette;
 mod create_item_ui;
+#[cfg(test)]
+mod details_tab_tests;
+mod details_tab_ui;
 mod file_navigation;
 mod files_panel;
 mod github_ui;
@@ -1868,6 +1870,9 @@ impl Shell {
             self.last_appshot_chat = Some(selected.clone());
         }
         if selected != self.active_chat {
+            if self.guard_switching_chat(&selected, cx) {
+                return;
+            }
             self.suspend_file_images(cx);
             self.active_chat = selected;
             // Route history: a chat switch is a navigation. The very first

@@ -497,8 +497,6 @@ impl WorkItemDetails {
         .detach();
     }
 
-    /// The Swarm section of a project item; `None` for anything else, so a
-    /// plain item does no work here.
     /// The role tree: one row per role, indented by level, each with an accent
     /// strip for its kind, its state, last digest and blockers. A row with a
     /// chat opens it. `None` when nothing holds a role around the item.
@@ -557,6 +555,8 @@ impl WorkItemDetails {
         Some(tree.into_any_element())
     }
 
+    /// The Swarm section of a project item; `None` for anything else, so a
+    /// plain item does no work here.
     pub(super) fn render_swarm_section(
         &mut self,
         snapshot: &WorkOutlineSnapshot,
