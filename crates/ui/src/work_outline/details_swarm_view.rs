@@ -602,12 +602,8 @@ impl WorkItemDetails {
                 .on_click(cx.listener(|this, _, window, cx| this.open_swarm_plan(window, cx))),
             );
         }
-        div()
+        swarm_block_body(3.0, theme)
             .debug_selector(move || selector.clone())
-            .flex()
-            .flex_col()
-            .gap(px(3.0))
-            .px(px(10.0))
             .py(px(8.0))
             .border_b_1()
             .border_color(theme.border)
@@ -643,12 +639,7 @@ impl WorkItemDetails {
             "Quota"
         };
         let mut header = swarm_block_header(title.into(), theme);
-        let mut block_rows = div()
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .px(px(10.0))
-            .py(px(6.0));
+        let mut block_rows = swarm_block_body(4.0, theme);
         match &self.swarm.headroom {
             Load::Idle | Load::Loading => {
                 block_rows = block_rows.child(swarm_note("Reading quota\u{2026}", theme).px_0())
@@ -720,7 +711,8 @@ impl WorkItemDetails {
                                     r.child(
                                         div()
                                             .flex_none()
-                                            .w(px(44.0))
+                                            .w(px(52.0))
+                                            .whitespace_nowrap()
                                             .text_color(theme.text_faint)
                                             .children(reset.map(SharedString::from)),
                                     )
@@ -759,12 +751,7 @@ impl WorkItemDetails {
     fn render_docs_block(&self, theme: &Theme) -> Div {
         let behavior = theme.ui_style.behavior;
         let mut header = swarm_block_header("Living docs".into(), theme);
-        let body = div()
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .px(px(10.0))
-            .py(px(6.0));
+        let body = swarm_block_body(2.0, theme);
         let body = match &self.swarm.docs {
             Load::Ready(rows) if !rows.is_empty() => {
                 let docs = doc_freshness(rows);

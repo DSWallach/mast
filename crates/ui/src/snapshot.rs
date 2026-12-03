@@ -1279,7 +1279,8 @@ impl DetailsPreview {
             Self::ModelsSpace | Self::ModelsEditor | Self::ModelsSpaceEditor => &["models"],
             Self::Collapsed => &[],
             Self::Directives => &["directives"],
-            Self::Plain | Self::Swarm | Self::Tracker => return None,
+            Self::Swarm => &["swarm"],
+            Self::Plain | Self::Tracker => return None,
         };
         Some((if matches!(self, Self::ModelsSpace | Self::ModelsSpaceEditor) { SpaceRoot } else { Project }, open))
     }

@@ -262,3 +262,15 @@ pub(crate) fn swarm_note(text: impl Into<SharedString>, theme: &Theme) -> Div {
         .text_color(theme.text_muted)
         .child(text.into())
 }
+
+/// A block's padded body at table type size, for the quota and docs lines.
+pub(crate) fn swarm_block_body(gap: f32, theme: &Theme) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(gap))
+        .px(px(10.0))
+        .py(px(6.0))
+        .text_size(table_text(theme))
+        .text_color(theme.text)
+}
