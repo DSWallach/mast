@@ -1,1 +1,0 @@
-- Claude chats now run with at most 2 subagents at once and 8 per session, so a worker or reviewer can no longer fan out into dozens of full-context subagents. Set `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` or `CLAUDE_CODE_MAX_SUBAGENTS_PER_SESSION` in Mast's environment to change them. Review prompts Mast writes now tell the reviewer not to start subagents.

@@ -32,6 +32,17 @@ Artifact render checks now cap replies at 4 KiB and return local PNG paths with 
 
 Autonomous Tier-1 workers now get guidance on sliced plan and state reads, bounded source reads, diff summaries, and delegated exploration.
 
+- Context profiles: a Space can keep `.mast/AGENTS.md` and `.mast/context.toml`. Mast splits `AGENTS.md` into tagged sections, selects them per role, tier and owned paths within a token budget, and puts the result at the head of the worker packet's third layer. Sections left out stay readable with `context_read_slice` (`agents:<heading>`). Interactive chats receive nothing extra unless the Space opts in. See `docs/guide/context-profiles.md`.
+- Context profiles: `[profile.<role>]` in `.mast/context.toml` now sets launch preferences (capabilities, MCP servers, settings sources, memory index) for Claude Code, and for Codex, Cursor and ACP harnesses where each has an equivalent. A name a harness cannot honour, including an unknown capability, is logged once and ignored; it never fails the launch. Per-section bytes of each compile are recorded in the usage diagnostics for the active turn and replaced on recompile.
+- Context profiles panel: **Settings → Context profiles** shows each role's compiled slice and token count and edits the Space's `.mast/AGENTS.md` and `.mast/context.toml` in place. Saves are atomic, refuse a file that changed on disk since it was loaded, and are read-only for files that are oversize or not UTF-8, and refused for symlinks and directories.
+- Autonomous worker and review runs now compact early on Codex as well as Claude Code, at 85% of the selected context window. Harnesses without a native compaction setting are unchanged.
+- Autonomous Claude workers now compact early at 85% of the effective window whatever window is selected (the default 200k included), and Codex workers with no selected window use the model's default window.
+- UI: the right sidebar "+" menu has a **Work item** entry that opens the chat's work item as a full item view in a right-sidebar tab. A second choice focuses the existing tab instead of opening a duplicate, and the entry is hidden for a chat with no work item. Tabs do not persist across a restart, and a reassigned item opens a second tab.
+- UI: the right-sidebar Work item tab now paints the same panel background as the other right-sidebar tabs instead of the page surface.
+- `create_chat` takes a context window in any spelling a harness lists (`200k`, `200K`, `250k`, `1m`, `200000`) and stores the model's own choice id (Claude Code `200k`, Codex `200000`); sizes the model does not offer are still refused, listing what it does.
+- `create_chat` no longer hides a quota failover: the result carries `requested` (harness and model asked for), the actual `harness` and `model`, `failedOver`, and a `failover` object with the reason. The chat row records the move (`launchFailover`), and a replay of the same key reports it again.
+- A Lead (always read-only) now starts workers with workspace-write by default, on any harness including Antigravity, so balanced failover can pick Antigravity under a Lead. The Lead stays read-only, there is no setting, and every other parent keeps the "no wider than parent" rule.
+
 ## [0.3.0]
 
 - Work queue: items whose completion is a landed commit now read as done in `work_queue_read` and the health probe once their merge commit is on the target branch.

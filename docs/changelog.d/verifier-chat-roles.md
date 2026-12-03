@@ -1,1 +1,0 @@
-- Dispatched reviewers, spec audits and their hand-off successors now get the Verifier tool list from the chat's own stored role, even on a Worker's item. `create_chat` takes an optional `role` of `verifier` or `reviewer` to start a narrowed review chat.

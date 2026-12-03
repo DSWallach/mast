@@ -1,1 +1,0 @@
-- Mast now recognizes Claude Team seats when verifying quota. A Team member with available usage can start or resume work on their assigned Claude login.
