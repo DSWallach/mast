@@ -1,0 +1,408 @@
+<!doctype html>
+<html lang="en" data-home="../index.html">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Space Manager: outline row, Details tab and Space status</title>
+<link rel="stylesheet" href="../_shared/mast-tokens.css">
+<style>
+/* Space Manager hue: magenta, clear of accent (violet), manager (cyan), coordinator (green), danger and warning. */
+:root{--sm:var(--space-manager);--sm-wash:var(--space-manager-wash);--sm-wash2:rgba(190,24,93,.06);--on-sm:#fff;
+  --st-building:var(--accent);--st-blocked:var(--danger);--st-review:var(--warning);--st-idle:var(--faint);--st-wait:var(--manager)}
+[data-theme="dark"]{--sm:var(--space-manager);--sm-wash:var(--space-manager-wash);--sm-wash2:rgba(244,114,182,.10);--on-sm:#1a0612}
+body{overflow-x:auto}
+[hidden]{display:none!important}
+.chip{flex:none}
+.strip{grid-template-columns:repeat(4,minmax(0,1fr))!important}.nb{min-width:0;overflow-wrap:anywhere}
+.lanes{grid-template-columns:repeat(3,minmax(0,1fr))!important}
+.stage{min-width:1680px}
+.win{width:1600px}
+.win-body{height:940px;min-height:0}
+.sec-h{width:1600px;display:flex;align-items:baseline;gap:14px;margin:0}
+.sec-h h2{margin:0;font-size:var(--fs-heading)}
+.sec-h p{margin:0;color:var(--muted)}
+svg.i{width:1em;height:1em;flex:none;stroke:currentColor;fill:none;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round;vertical-align:-.14em}
+.col{display:flex;flex-direction:column}.row{display:flex;align-items:center}
+.grow{flex:1;min-width:0}.mut{color:var(--muted)}.fnt{color:var(--faint)}
+.trunc{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+/* ---------- outline (left pane) ---------- */
+.outline{width:290px;padding:12px 10px;display:flex;flex-direction:column;gap:2px;overflow:auto}
+.ol-h{display:flex;align-items:center;gap:8px;padding:2px 8px 10px;font-size:var(--fs-small);color:var(--muted);font-weight:600;letter-spacing:.02em}
+.ol-h .sp{flex:1}
+.ol-row{display:flex;align-items:center;gap:9px;padding:7px 9px;border-radius:var(--r-control);font-size:var(--fs-body);min-height:34px}
+.ol-row:hover{background:var(--hover)}
+.ol-row.lvl1{padding-left:26px}.ol-row.lvl2{padding-left:44px;font-size:var(--fs-small);color:var(--muted)}
+.ol-row .ti{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--faint);flex:none}
+.dot.live{background:var(--success);box-shadow:0 0 0 3px var(--success-wash)}
+.dot.await{background:var(--warning);box-shadow:0 0 0 3px var(--warning-wash)}
+.dot.sm{background:var(--sm);box-shadow:0 0 0 3px var(--sm-wash)}
+.rchip{display:inline-flex;align-items:center;gap:4px;padding:1px 7px;border-radius:var(--r-pill);font-size:12px;font-weight:600;line-height:18px;flex:none}
+.rchip.mgr{background:var(--manager-wash);color:var(--manager)}
+.rchip.crd{background:var(--coordinator-wash);color:var(--coordinator)}
+.rchip.pin{background:var(--pinned-wash);color:var(--pinned)}
+.rchip.sm{background:var(--sm-wash);color:var(--sm)}
+.rchip.off{background:var(--hover);color:var(--muted)}
+.ol-sec{margin:12px 8px 4px;font-size:12px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--faint)}
+/* combined Space + Space Manager rows */
+.sp-plain{background:transparent}
+.spA{background:var(--sm-wash);box-shadow:inset 3px 0 0 var(--sm);border-radius:var(--r-control);padding:9px 10px 9px 12px;gap:10px}
+.spA .av{width:30px;height:30px;border-radius:8px;background:var(--sm);color:var(--on-sm);display:grid;place-items:center;font-size:16px;flex:none}
+.spA b{font-size:var(--fs-title)}
+.spB{background:var(--card);border:1px solid var(--border);border-top:3px solid var(--sm);border-radius:var(--r-panel);padding:11px 12px;margin-bottom:6px;display:flex;flex-direction:column;gap:8px;box-shadow:0 1px 0 var(--border)}
+.spB .ring{width:34px;height:34px;border-radius:50%;display:grid;place-items:center;color:var(--sm);background:var(--sm-wash);box-shadow:0 0 0 2px var(--bg),0 0 0 4px var(--sm);font-size:17px;flex:none}
+.spB .mini{display:flex;gap:6px;flex-wrap:wrap}
+.mc{display:inline-flex;gap:5px;align-items:center;font-size:12px;font-weight:600;padding:2px 8px;border-radius:var(--r-pill);background:var(--raised);color:var(--muted)}
+.mc.w{background:var(--danger-wash);color:var(--danger)}.mc.a{background:var(--warning-wash);color:var(--warning)}
+.spC{border-radius:var(--r-control);background:linear-gradient(90deg,var(--sm-wash),transparent 85%);padding:8px 8px 8px 10px;display:flex;align-items:center;gap:9px;min-height:40px}
+.spC .sbar{width:4px;align-self:stretch;border-radius:4px;background:var(--sm)}
+.spC .sub{font-size:12px;color:var(--muted)}
+
+/* ---------- buttons / chips ---------- */
+.btn{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--border-strong);background:var(--card);padding:6px 12px;border-radius:var(--r-control);font-size:var(--fs-small);font-weight:600;cursor:pointer;white-space:nowrap}
+.btn:hover{background:var(--hover)}
+.btn.pri{background:var(--sm);border-color:var(--sm);color:var(--on-sm)}.btn.pri:hover{filter:brightness(1.08)}
+.btn.ghost{border-color:transparent;background:transparent;color:var(--muted)}
+.btn.sm{padding:3px 9px;font-size:12px}
+.chip{display:inline-flex;align-items:center;gap:5px;padding:2px 9px;border-radius:var(--r-pill);font-size:12px;font-weight:600;line-height:18px;white-space:nowrap}
+.chip.building{background:var(--accent-wash);color:var(--accent)}
+.chip.blocked{background:var(--danger-wash);color:var(--danger)}
+.chip.review{background:var(--warning-wash);color:var(--warning)}
+.chip.idle{background:var(--hover);color:var(--muted)}
+.chip.wait{background:var(--manager-wash);color:var(--manager)}
+.chip.done{background:var(--success-wash);color:var(--success)}
+.chip.mgr{background:var(--manager-wash);color:var(--manager)}.chip.crd{background:var(--coordinator-wash);color:var(--coordinator)}
+.chip.off{background:var(--hover);color:var(--muted)}
+.chip.rq{background:var(--warning-wash);color:var(--warning)}
+.chip.stale{background:var(--danger-wash);color:var(--danger)}
+.chip.sm{background:var(--sm-wash);color:var(--sm)}
+.bar{height:6px;border-radius:6px;background:var(--raised);overflow:hidden}.bar>i{display:block;height:100%;border-radius:6px;background:var(--accent)}
+.spark{display:flex;align-items:flex-end;gap:2px;height:26px}.spark i{width:6px;border-radius:2px;background:var(--accent);opacity:.85;min-height:2px}
+.spark i.z{background:var(--border-strong);opacity:1}
+
+/* ---------- centre: artifact view ---------- */
+.main{flex:1;min-width:0;display:flex;flex-direction:column;background:var(--bg)}
+.tabs{display:flex;align-items:center;gap:2px;padding:0 14px;height:42px;border-bottom:1px solid var(--border);background:var(--shell);flex:none}
+.tab{display:flex;gap:7px;align-items:center;padding:0 12px;height:100%;font-size:var(--fs-small);color:var(--muted);font-weight:600;border-bottom:2px solid transparent}
+.tab.on{color:var(--text);border-bottom-color:var(--sm)}
+.art{flex:1;overflow:auto;padding:26px 30px 40px}
+.art-head{display:flex;align-items:flex-start;gap:16px;margin-bottom:22px}
+.art-head h1{margin:0;font-size:var(--fs-display);letter-spacing:-.01em;line-height:1.15}
+.art-head .sub{color:var(--muted);margin-top:4px;font-size:var(--fs-body)}
+.kpis{display:grid;grid-template-columns:repeat(5,1fr);gap:12px;margin-bottom:24px}
+.kpi{background:var(--card);border:1px solid var(--border);border-radius:var(--r-panel);padding:13px 15px;display:flex;gap:12px;align-items:center}
+.kpi .ic{width:38px;height:38px;border-radius:10px;display:grid;place-items:center;font-size:19px;flex:none}
+.kpi b{font-size:var(--fs-display);line-height:1;display:block}.kpi span{font-size:var(--fs-small);color:var(--muted)}
+.h2{display:flex;align-items:center;gap:10px;margin:0 0 12px;font-size:var(--fs-title);font-weight:700}
+.h2 .n{font-size:12px;font-weight:700;padding:1px 8px;border-radius:var(--r-pill);background:var(--sm);color:var(--on-sm)}
+.h2 .sp{flex:1}
+.panel{background:var(--card);border:1px solid var(--border);border-radius:var(--r-panel)}
+
+/* needs david */
+.need{display:flex;gap:14px;padding:14px 16px;align-items:flex-start;border-bottom:1px solid var(--border)}
+.need:last-child{border-bottom:0}
+.need .ic{width:34px;height:34px;border-radius:9px;display:grid;place-items:center;font-size:17px;flex:none}
+.need .t{font-weight:650;font-size:var(--fs-body)}.need .d{color:var(--muted);font-size:var(--fs-small);margin-top:2px}
+.need .acts{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap}
+.ic.k-block{background:var(--danger-wash);color:var(--danger)}.ic.k-tidy{background:var(--warning-wash);color:var(--warning)}.ic.k-route{background:var(--accent-wash);color:var(--accent)}.ic.k-bulk{background:var(--manager-wash);color:var(--manager)}
+.needbox{background:var(--sm-wash2);border:1px solid var(--sm);border-radius:var(--r-panel);overflow:hidden}
+.needbox .need{border-bottom-color:var(--border)}
+
+/* project cards */
+.pgrid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.pc{background:var(--card);border:1px solid var(--border);border-radius:var(--r-panel);padding:16px 18px;display:flex;flex-direction:column;gap:12px;position:relative;overflow:hidden}
+.pc::before{content:"";position:absolute;left:0;top:0;bottom:0;width:4px;background:var(--stc,var(--faint))}
+.pc.building{--stc:var(--st-building)}.pc.blocked{--stc:var(--st-blocked)}.pc.review{--stc:var(--st-review)}.pc.idle{--stc:var(--st-idle)}.pc.wait{--stc:var(--st-wait)}
+.pc h3{margin:0;font-size:var(--fs-title);line-height:1.25}
+.pc .meta{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.pc .dig{background:var(--shell);border-radius:var(--r-control);padding:9px 12px;font-size:var(--fs-small);color:var(--text);line-height:1.5}
+.pc .dig small{display:block;color:var(--faint);font-size:12px;margin-bottom:2px;font-weight:600}
+.pc .blk{display:flex;gap:8px;font-size:var(--fs-small);color:var(--danger);background:var(--danger-wash);padding:7px 10px;border-radius:var(--r-control)}
+.pc .ok{display:flex;gap:8px;font-size:var(--fs-small);color:var(--muted);padding:2px 0}
+.pc .foot{display:flex;align-items:center;gap:10px;font-size:var(--fs-small);color:var(--muted);border-top:1px solid var(--border);padding-top:10px;margin-top:2px}
+.pc .foot .sp{flex:1}
+.chat-pill{flex-wrap:wrap;display:inline-flex;align-items:center;gap:7px;font-size:var(--fs-small);color:var(--text);font-weight:600}
+.empty{padding:60px 30px;text-align:center;color:var(--muted)}
+.empty .big{width:64px;height:64px;border-radius:18px;background:var(--raised);display:grid;place-items:center;margin:0 auto 14px;font-size:30px;color:var(--faint)}
+
+/* Option B board */
+.strip{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:26px}
+.nb{background:var(--card);border:1px solid var(--border);border-top:3px solid var(--sm);border-radius:var(--r-panel);padding:13px 14px;display:flex;flex-direction:column;gap:8px}
+.nb .t{font-weight:650;font-size:var(--fs-body);line-height:1.3}.nb .d{font-size:var(--fs-small);color:var(--muted)}
+.lanes{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;align-items:start}
+.lane{background:var(--shell);border:1px solid var(--border);border-radius:12px;padding:12px;display:flex;flex-direction:column;gap:12px}
+.lane-h{display:flex;align-items:center;gap:8px;font-weight:700;font-size:var(--fs-body);padding:2px 4px}
+.lane-h .n{margin-left:auto;font-size:12px;color:var(--muted);background:var(--card);border-radius:var(--r-pill);padding:1px 9px;border:1px solid var(--border)}
+.pc.compact{padding:13px 14px;gap:10px}
+
+/* Option C briefing */
+.brief{max-width:860px;margin:0 auto}
+.greet{font-size:var(--fs-display);font-weight:700;letter-spacing:-.01em;line-height:1.2;margin:0 0 6px}
+.greet em{font-style:normal;color:var(--sm)}
+.lead{color:var(--muted);font-size:var(--fs-title);margin:0 0 24px;line-height:1.5}
+.big-need{display:flex;gap:16px;background:var(--card);border:1px solid var(--border);border-radius:14px;padding:18px 20px;margin-bottom:12px;box-shadow:0 1px 2px rgba(0,0,0,.04)}
+.big-need .num{width:34px;height:34px;border-radius:50%;background:var(--sm);color:var(--on-sm);display:grid;place-items:center;font-weight:800;flex:none}
+.big-need .t{font-size:var(--fs-title);font-weight:700;line-height:1.3}.big-need .d{color:var(--muted);margin-top:4px}
+.prow{display:grid;grid-template-columns:230px 1fr 190px;gap:20px;align-items:center;background:var(--card);border:1px solid var(--border);border-radius:12px;padding:16px 18px;margin-bottom:10px}
+.prow h3{margin:0 0 6px;font-size:var(--fs-title)}
+.prow .mid{display:flex;flex-direction:column;gap:7px;font-size:var(--fs-small);min-width:0}
+.prow .rt{display:flex;flex-direction:column;gap:6px;align-items:flex-end;font-size:var(--fs-small);color:var(--muted)}
+.prow .spark{height:34px}.prow .spark i{width:8px}
+.prow.blocked{border-left:4px solid var(--danger)}.prow.review{border-left:4px solid var(--warning)}.prow.idle{border-left:4px solid var(--border-strong)}.prow.building{border-left:4px solid var(--accent)}.prow.wait{border-left:4px solid var(--manager)}
+
+/* ---------- right: Details tab ---------- */
+.rp{width:390px;display:flex;flex-direction:column;background:var(--shell);border-left:1px solid var(--border)}
+.rp-tabs{display:flex;padding:0 10px;height:42px;border-bottom:1px solid var(--border);align-items:stretch}
+.rp-tabs .tab.on{border-bottom-color:var(--sm)}
+.rp-body{flex:1;overflow:auto;padding:14px;display:flex;flex-direction:column;gap:14px}
+.who{display:flex;gap:12px;align-items:center;background:var(--sm-wash);border-radius:var(--r-panel);padding:12px 14px}
+.who .av{width:40px;height:40px;border-radius:11px;background:var(--sm);color:var(--on-sm);display:grid;place-items:center;font-size:20px}
+.card{background:var(--card);border:1px solid var(--border);border-radius:var(--r-panel)}
+.card>summary,.card>.ch{list-style:none;display:flex;align-items:center;gap:8px;padding:11px 13px;font-weight:700;font-size:var(--fs-body);cursor:pointer}
+.card>summary::-webkit-details-marker{display:none}
+.card>summary .sp,.card>.ch .sp{flex:1}
+.card .cb{padding:2px 13px 13px}
+.instr{font-size:var(--fs-small);line-height:1.55;color:var(--text);background:var(--shell);border:1px solid var(--border);border-radius:var(--r-control);padding:10px 12px}
+.instr li{margin:3px 0}.instr ul{margin:4px 0 0;padding-left:18px}
+.ra{display:flex;gap:10px;padding:10px 0;border-top:1px solid var(--border);font-size:var(--fs-small)}
+.ra:first-child{border-top:0;padding-top:2px}
+.ra .t{font-weight:600;line-height:1.35}.ra .p{color:var(--muted);margin-top:3px;display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.tree{font-size:var(--fs-small);display:flex;flex-direction:column;gap:2px}
+.tn{display:flex;align-items:center;gap:8px;padding:5px 6px;border-radius:6px}.tn:hover{background:var(--hover)}
+.tn.l1{padding-left:28px}.tn.l0{font-weight:650}
+.tn .ti{flex:1;min-width:0}
+.seg2{display:flex;background:var(--raised);border-radius:8px;padding:3px;gap:3px}
+.seg2 span{flex:1;text-align:center;padding:5px 6px;border-radius:6px;font-size:13px;font-weight:600;color:var(--muted)}
+.seg2 span.on{background:var(--card);color:var(--text);box-shadow:0 1px 2px rgba(0,0,0,.12)}
+.sechead{font-size:13px;font-weight:700;color:var(--sm);letter-spacing:.04em;text-transform:uppercase;display:flex;align-items:center;gap:8px;margin:2px 2px -4px}
+
+/* ---------- enable section ---------- */
+.pair{width:1600px;display:grid;grid-template-columns:1fr 1fr;gap:24px}
+.mini-win{background:var(--bg);border:1px solid var(--border-strong);border-radius:12px;overflow:hidden;box-shadow:var(--shadow)}
+.mini-win .win-title b{font-size:13px}
+.set{padding:22px 26px;display:flex;flex-direction:column;gap:6px}
+.set h3{margin:14px 0 4px;font-size:12px;letter-spacing:.07em;text-transform:uppercase;color:var(--faint)}
+.setrow{display:flex;align-items:center;gap:14px;padding:12px 0;border-bottom:1px solid var(--border)}
+.setrow .tx{flex:1}.setrow .tx b{display:block;font-size:var(--fs-body)}.setrow .tx span{font-size:var(--fs-small);color:var(--muted);line-height:1.45}
+.setrow.hi{background:var(--sm-wash2);border:1px solid var(--sm);border-radius:var(--r-panel);padding:14px 16px;margin:6px 0}
+.sw{width:44px;height:26px;border-radius:26px;background:var(--border-strong);position:relative;cursor:pointer;flex:none;transition:.15s;border:0;padding:0}
+.sw::after{content:"";position:absolute;top:3px;left:3px;width:20px;height:20px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.3);transition:.15s}
+.sw[aria-checked=true]{background:var(--sm)}.sw[aria-checked=true]::after{left:21px}
+.sw:focus-visible{outline:2px solid var(--sm);outline-offset:2px}
+.perks{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px}
+.perk{display:flex;gap:9px;font-size:var(--fs-small);color:var(--muted);align-items:flex-start;line-height:1.4}.perk .i{color:var(--sm);margin-top:2px}
+.perk b{color:var(--text);font-weight:600}
+.kicker{font-size:12px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--faint)}
+.hint{font-size:13px;color:var(--faint);padding:4px 2px}
+</style>
+</head>
+<body>
+<div class="stage">
+  <div class="caption" style="width:1600px;max-width:none">
+    <h2>Space Manager</h2>
+    <p>Opt-in role, one per Space. Full Space-wide rights, read-only sandbox, never does project work: it reports on every project and keeps the Space tidy. Three layouts for the outline row, the Details tab and the <b>Space status</b> report. Try the switches in the settings panels; <kbd>1</kbd>–<kbd>3</kbd> switch option, <kbd>d</kbd> toggles dark. The Space Manager hue is magenta so it is distinct from Manager (cyan), Coordinator (green) and Pinned (accent).</p>
+  </div>
+  <div id="root" style="display:contents"></div>
+</div>
+
+<script>
+/* ===== icons (24px stroke set) ===== */
+var P={
+ alert:'<path d="M12 3 2.5 20h19L12 3Z"/><path d="M12 10v4M12 17.2v.1"/>',
+ clock:'<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+ user:'<circle cx="12" cy="8" r="4"/><path d="M4 21c1-4 4-6 8-6s7 2 8 6"/>',
+ check:'<path d="m4 12.5 5 5L20 6.5"/>',
+ layers:'<path d="m12 3 9 5-9 5-9-5 9-5Z"/><path d="m3 13 9 5 9-5"/>',
+ shield:'<path d="M12 3 4 6v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V6l-8-3Z"/><path d="m8.5 12 2.5 2.5 4.5-5"/>',
+ users:'<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.8-3.5 3.3-5 6.5-5s5.700 1.500 6.500 5"/><path d="M16 4.800a3.500 3.500 0 0 1 0 6.400M18 15c2 .6 3.200 2.200 3.500 5"/>',
+ folder:'<path d="M3 6.500A1.500 1.500 0 0 1 4.500 5H9l2 2.500h8.500A1.500 1.500 0 0 1 21 9v9.500a1.500 1.500 0 0 1-1.500 1.500h-15A1.500 1.500 0 0 1 3 18.500v-12Z"/>',
+ flag:'<path d="M5 21V4M5 4h11l-2 4 2 4H5"/>',
+ archive:'<rect x="3" y="4" width="18" height="5" rx="1"/><path d="M5 9v10h14V9M10 13h4"/>',
+ chev:'<path d="m9 6 6 6-6 6"/>',
+ down:'<path d="m6 9 6 6 6-6"/>',
+ gear:'<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.200 4.200l2.100 2.100M17.700 17.700l2.100 2.100M2 12h3M19 12h3M4.200 19.800l2.100-2.100M17.700 6.300l2.100-2.100"/>',
+ spark:'<path d="M12 3v4M12 17v4M3 12h4M17 12h4M6 6l2.500 2.500M15.500 15.500 18 18M18 6l-2.500 2.500M8.500 15.500 6 18"/>',
+ route:'<circle cx="6" cy="18" r="2.500"/><circle cx="18" cy="6" r="2.500"/><path d="M8.500 18H15a3 3 0 0 0 0-6H9a3 3 0 0 1 0-6h6.500"/>',
+ broom:'<path d="M14 4 20 10M13 5l-8 8 6 6 8-8M7 11l6 6M4 20l3-3"/>',
+ git:'<circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="9" r="2"/><path d="M6 7v10M18 11c0 4-6 3-12 6"/>',
+ bolt:'<path d="M13 2 4 14h7l-1 8 9-12h-7l1-8Z"/>',
+ eye:'<path d="M2 12s3.500-7 10-7 10 7 10 7-3.500 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/>',
+ plus:'<path d="M12 5v14M5 12h14"/>',
+ ext:'<path d="M14 4h6v6M20 4l-9 9M18 14v5H5V6h5"/>',
+ doc:'<path d="M6 3h8l5 5v13H6V3Z"/><path d="M14 3v5h5M9 13h6M9 17h6"/>',
+ lock:'<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>'
+};
+function ic(n,s){return '<svg class="i" viewBox="0 0 24 24"'+(s?' style="font-size:'+s+'px"':'')+'>'+P[n]+'</svg>'}
+
+/* ===== sample data ===== */
+var STATE={building:'Building',blocked:'Blocked',review:'In review',idle:'Idle',wait:'Waiting on slot'};
+var PROJ=[
+ {n:'Manager chat UX',slug:'manager-ux',mode:'Coordinator',chat:'Coordinator',cs:'live',state:'building',done:7,total:12,
+  dig:'R1 items A1–A4 landed; A5 colour rows in review. B3 starts once the Space Manager decision is in.',dt:'12 min ago',blk:[],ra:1,stale:null,act:[2,3,5,4,6,5,7,6,8,9,7,8,10,9],roles:[['Coordinator','crd','live'],['Manager','mgr','live']]},
+ {n:'Quota and cap holds',slug:'quota',mode:'Manager',chat:'Manager',cs:'live',state:'review',done:9,total:10,
+  dig:'Cap-holds base merged. Reservation tests settled; one reviewer pass left before landing.',dt:'2 h ago',blk:[],ra:0,stale:null,act:[4,6,8,9,7,8,6,5,7,6,4,5,3,4],roles:[['Manager','mgr','live']]},
+ {n:'Sync protocol v4',slug:'sync-v4',mode:'Coordinator',chat:'Coordinator',cs:'await',state:'blocked',done:4,total:11,
+  dig:'Snapshot decode works on the new peer. Older-peer fixture disagrees with the golden file.',dt:'6 h ago',blk:['Peer fixture mismatch: needs a decision on regenerating the golden file'],ra:2,stale:null,act:[5,6,4,3,5,2,3,1,2,2,1,1,0,1],roles:[['Coordinator','crd','await'],['Manager','mgr','idle']]},
+ {n:'Antigravity parity',slug:'agy',mode:'Manager',chat:'Manager',cs:'live',state:'building',done:5,total:8,
+  dig:'report_to_parent parity verified. Model-tier mapping under test on slot b.',dt:'40 min ago',blk:[],ra:1,stale:null,act:[1,2,3,3,4,5,4,6,5,6,7,6,7,8],roles:[['Manager','mgr','live']]},
+ {n:'Release 0.3.1 verification',slug:'verify',mode:'Coordinator',chat:'Coordinator',cs:'idle',state:'wait',done:2,total:6,
+  dig:'Holding for every item to land. Staging runs only at the final head.',dt:'1 day ago',blk:['Waiting for slots a–d to pass the D-25 gate'],ra:0,stale:null,act:[0,1,1,2,1,0,1,1,0,1,0,1,1,0],roles:[['Coordinator','crd','idle']]},
+ {n:'Docs and guide refresh',slug:'docs',mode:'Off',chat:null,cs:'none',state:'idle',done:3,total:9,
+  dig:'No digest: coordination is off for this project.',dt:'16 days ago',blk:[],ra:0,stale:'16 days',act:[3,2,1,0,0,0,0,0,0,0,0,0,0,0],roles:[]}
+];
+var NEED=[
+ {k:'block',ic:'alert',t:'Sync protocol v4 is blocked on a fixture decision',d:'The older-peer golden file disagrees with the new snapshot. Regenerate it, or hold the change back for a compat shim?',a:['Regenerate golden file','Add compat shim','Open Coordinator'],p:'Sync protocol v4'},
+ {k:'bulk',ic:'archive',t:'Approve archiving 23 finished chats across 4 projects',d:'Every report is in and every item is Completed. More than 10 items, so this needs your preview.',a:['Preview changes','Approve','Skip'],p:'Whole Space'},
+ {k:'tidy',ic:'broom',t:'Close “Docs and guide refresh”? No activity for 16 days',d:'3 of 9 items done. Closing archives its 2 open chats; reopening restores them.',a:['Close project','Keep open','Snooze 7 days'],p:'Docs and guide refresh'},
+ {k:'route',ic:'route',t:'New request belongs to no project: markdown table contrast in dark mode',d:'Proposed home: a new project “Theme polish”. Closest existing match is Manager chat UX (A5).',a:['Create “Theme polish”','Add to Manager chat UX'],p:'Unrouted'}
+];
+var RAS=[
+ {t:'Pick a fix for the older-peer fixture mismatch',p:'Sync protocol v4',n:2,age:'6 h'},
+ {t:'Preview the 23-chat archive pass',p:'Whole Space',n:1,age:'1 h'},
+ {t:'Confirm the Space Manager role is still wanted',p:'Manager chat UX',n:1,age:'12 min'},
+ {t:'Review quota override expiry (2026-12-03)',p:'Quota and cap holds',n:1,age:'2 d'}
+];
+var INSTR=['Report: keep the Space status artifact fresh on every digest and at least daily.','Tidy: archive finished chats; flag items idle for 14 days; never touch role holders before completion.','Coordinate: route requests that belong to no project. Never do project work.'];
+var KP={'Coordinator':'crd','Manager':'mgr','Off':'off'};
+var ON=true;try{ON=sessionStorage.getItem('smOff')!=='1'}catch(e){}
+
+/* ===== shared pieces ===== */
+function modeChip(m){return '<span class="chip '+KP[m]+'">'+ic(m==='Off'?'lock':m==='Manager'?'eye':'users',13)+' '+(m==='Off'?'Coordination off':m)+'</span>'}
+function stChip(p){return '<span class="chip '+p.state+'">'+STATE[p.state]+'</span>'}
+function csDot(s){return '<span class="dot '+(s==='live'?'live':s==='await'?'await':'')+'"></span>'}
+function chatPill(p){return p.chat?'<span class="chat-pill">'+csDot(p.cs)+p.chat+' chat<span class="fnt" style="font-weight:500">'+({live:'working',await:'needs input',idle:'idle'}[p.cs])+'</span></span>':'<span class="chat-pill fnt">'+ic('lock',13)+' No role chat</span>'}
+function spark(a,stale){return '<div class="spark" title="Activity, last 14 days">'+a.map(function(v){return '<i class="'+(v?'':'z')+'" style="height:'+(v?Math.max(3,v*2.6):2)+'px;'+(stale&&v?'background:var(--danger)':'')+'"></i>'}).join('')+'</div>'}
+function pct(p){return Math.round(p.done/p.total*100)}
+function counts(){var b=PROJ.filter(function(p){return p.blk.length}).length,r=PROJ.reduce(function(a,p){return a+p.ra},0),s=PROJ.filter(function(p){return p.stale}).length;return{b:b,r:r,s:s}}
+
+function outline(v){
+  var c=counts(),h='';
+  h+='<div class="ol-h">'+ic('layers',15)+' Outline<span class="sp"></span><span class="fnt">'+ic('plus',15)+'</span></div>';
+  if(!ON){
+    h+='<div class="ol-row sp-plain" style="font-weight:650">'+ic('chev',13)+ic('folder',16)+'<span class="ti">Mast</span><span class="chip off">Space</span></div>';
+  }else if(v==='A'){
+    h+='<div class="ol-row spA">'+'<span class="av">'+ic('shield',17)+'</span><div class="grow"><b class="trunc" style="display:block">Mast</b><div class="row" style="gap:6px;font-size:12px;color:var(--sm);font-weight:600"><span class="dot sm"></span>Space Manager · reporting</div></div><span class="chip sm" title="Needs David">'+NEED.length+'</span></div>';
+  }else if(v==='B'){
+    h+='<div class="spB"><div class="row" style="gap:11px"><span class="ring">'+ic('shield',17)+'</span><div class="grow"><b style="font-size:var(--fs-title)">Mast</b><div style="font-size:12px;color:var(--muted)">Space · Space Manager awake 4 min ago</div></div></div><div class="mini"><span class="mc w">'+ic('alert',12)+' '+c.b+' blocked</span><span class="mc a">'+ic('flag',12)+' '+c.r+' actions</span><span class="mc">'+ic('clock',12)+' '+c.s+' stale</span></div></div>';
+  }else{
+    h+='<div class="spC"><span class="sbar"></span>'+ic('folder',17)+'<div class="grow"><b class="trunc" style="display:block;font-size:var(--fs-title)">Mast</b><div class="sub">Space Manager · idle</div></div><span class="rchip sm">'+ic('shield',12)+' SM</span></div>';
+  }
+  PROJ.forEach(function(p,i){
+    h+='<div class="ol-row lvl1">'+ic('chev',12)+'<span class="ti" style="color:var(--text)">'+p.n+'</span>'+(p.ra?'<span class="chip rq">'+p.ra+'</span>':'')+'</div>';
+    if(i<2||p.slug==='sync-v4')p.roles.forEach(function(r){h+='<div class="ol-row lvl2"><span class="dot '+(r[2]==='live'?'live':r[2]==='await'?'await':'')+'"></span><span class="ti">'+r[0]+' chat</span><span class="rchip '+r[1]+'">'+r[0].slice(0,5)+'</span></div>'});
+  });
+  h+='<div class="ol-sec">Unassociated chats</div><div class="ol-row lvl1"><span class="dot"></span><span class="ti">Quick question: colour tokens</span></div>';
+  h+='<div class="ol-row lvl1" style="color:var(--muted)"><span class="dot"></span><span class="ti">Scratch: sync notes</span></div>';
+  return '<aside class="pane outline">'+h+'</aside>';
+}
+
+function details(v){
+  var raHtml=RAS.map(function(r){return '<div class="ra"><span class="chip rq" style="align-self:flex-start">'+r.n+'</span><div class="grow"><div class="t">'+r.t+'</div><div class="p">'+ic('folder',12)+r.p+' · '+r.age+' ago</div></div></div>'}).join('');
+  var instr='<div class="instr"><b style="font-size:12px;color:var(--faint);letter-spacing:.05em">BUILT-IN</b><ul>'+INSTR.map(function(x){return '<li>'+x+'</li>'}).join('')+'</ul></div><div class="instr" style="margin-top:8px"><b style="font-size:12px;color:var(--faint);letter-spacing:.05em">YOURS</b><div style="margin-top:4px">Ping me only for blockers and approvals. Group chat archives into one pass per day.</div></div><div style="margin-top:8px"><button class="btn sm">'+ic('doc',12)+' Edit instructions</button></div>';
+  var tree='<div class="tree"><div class="tn l0">'+ic('folder',15)+'<span class="ti">Mast</span><span class="rchip sm">'+ic('shield',11)+' Space Manager</span></div>'+
+    PROJ.map(function(p){return '<div class="tn l1">'+ic('chev',11)+'<span class="ti trunc">'+p.n+'</span>'+(p.mode==='Off'?'<span class="rchip off">off</span>':'<span class="rchip '+KP[p.mode]+'">'+p.mode.slice(0,5)+'</span>')+csDot(p.cs)+'</div>'}).join('')+'</div>';
+  var who='<div class="who"><span class="av">'+ic('shield',21)+'</span><div class="grow"><div style="font-weight:700;font-size:var(--fs-title)">Space Manager</div><div style="font-size:13px;color:var(--muted)">Mast · read-only sandbox · Space-wide rights</div></div><span class="chip done"><span class="dot live"></span>Live</span></div>';
+  var tabs='<div class="rp-tabs"><div class="tab">Chat</div><div class="tab on">'+ic('gear',14)+' Details</div><div class="tab">Files</div></div>';
+  var body='';
+  if(v==='A'){
+    body=who+
+     '<details class="card" open><summary>'+ic('doc',16)+' Space instructions<span class="sp"></span><span class="fnt">'+ic('down',14)+'</span></summary><div class="cb">'+instr+'</div></details>'+
+     '<details class="card" open><summary>'+ic('flag',16)+' Required Actions<span class="chip rq">'+RAS.length+'</span><span class="sp"></span><span class="fnt">'+ic('down',14)+'</span></summary><div class="cb">'+raHtml+'</div></details>'+
+     '<details class="card" open><summary>'+ic('users',16)+' Role tree<span class="sp"></span><span class="fnt">'+PROJ.length+' projects</span></summary><div class="cb">'+tree+'</div></details>';
+  }else if(v==='B'){
+    body=who+'<div class="seg2"><span>Instructions</span><span class="on">Actions · '+RAS.length+'</span><span>Role tree</span></div>'+
+     '<div class="card"><div class="cb" style="padding-top:12px">'+raHtml+'<div style="margin-top:8px"><button class="btn sm">Open all in Needs You '+ic('ext',12)+'</button></div></div></div>'+
+     '<div class="hint">Segments swap the section; the role tree and instructions are one click away and remember your last choice.</div>';
+  }else{
+    body=who+'<div class="sechead">'+ic('flag',14)+' Required Actions for the Space</div><div class="card"><div class="cb" style="padding-top:12px">'+raHtml+'</div></div>'+
+     '<div class="sechead">'+ic('users',14)+' All projects</div><div class="card"><div class="cb" style="padding-top:10px">'+tree+'</div></div>'+
+     '<div class="sechead">'+ic('doc',14)+' Instructions</div><div class="card"><div class="cb" style="padding-top:12px">'+instr+'</div></div>';
+  }
+  return '<aside class="rp">'+tabs+'<div class="rp-body">'+body+'</div></aside>';
+}
+
+function projCard(p,compact){
+  var h='<article class="pc '+p.state+(compact?' compact':'')+'">';
+  h+='<div class="row" style="gap:10px;align-items:flex-start"><div class="grow"><h3>'+p.n+'</h3><div class="meta" style="margin-top:7px">'+stChip(p)+modeChip(p.mode)+(p.ra?'<span class="chip rq">'+ic('flag',12)+' '+p.ra+' open action'+(p.ra>1?'s':'')+'</span>':'')+(p.stale?'<span class="chip stale">'+ic('clock',12)+' stale '+p.stale+'</span>':'')+'</div></div>'+(compact?'':spark(p.act,!!p.stale))+'</div>';
+  h+='<div class="dig"><small>Last digest · '+p.dt+'</small>'+p.dig+'</div>';
+  if(p.blk.length)h+='<div class="blk">'+ic('alert',15)+'<span>'+p.blk[0]+'</span></div>';else h+='<div class="ok">'+ic('check',15)+'No blockers</div>';
+  h+='<div class="row" style="gap:10px"><div class="bar grow"><i style="width:'+pct(p)+'%;background:var(--'+(p.state==='blocked'?'danger':p.state==='review'?'warning':'accent')+')"></i></div><span style="font-size:13px;color:var(--muted)">'+p.done+'/'+p.total+' items</span></div>';
+  h+='<div class="foot">'+chatPill(p)+'<span class="sp"></span><button class="btn sm ghost">Open '+ic('ext',12)+'</button></div></article>';
+  return h;
+}
+function needRow(n){return '<div class="need"><span class="ic k-'+n.k+'">'+ic(n.ic,18)+'</span><div class="grow"><div class="t">'+n.t+'</div><div class="d">'+n.d+'</div><div class="acts">'+n.a.map(function(a,i){return '<button class="btn sm'+(i===0?' pri':'')+'">'+a+'</button>'}).join('')+'</div></div><span class="chip off" style="align-self:flex-start">'+n.p+'</span></div>'}
+
+function head(sub){return '<div class="art-head"><div class="grow"><div class="kicker" style="color:var(--sm)">'+ic('shield',13)+' Space status</div><h1 style="margin-top:4px">Mast · '+sub+'</h1><div class="sub">Updated 4 minutes ago by the Space Manager · refreshed on every digest and at least daily</div></div><button class="btn">'+ic('bolt',14)+' Refresh now</button></div>'}
+function kpis(){var c=counts();var k=[['layers','Projects',PROJ.length,'accent'],['bolt','In flight',PROJ.filter(function(p){return p.state==='building'||p.state==='review'}).length,'success'],['alert','Blocked',c.b,'danger'],['flag','Open actions',c.r,'warning'],['clock','Stale (14d+)',c.s,'danger']];
+  return '<div class="kpis">'+k.map(function(x){return '<div class="kpi"><span class="ic" style="background:var(--'+x[3]+'-wash);color:var(--'+x[3]+')">'+ic(x[0],19)+'</span><div><b>'+x[2]+'</b><span>'+x[1]+'</span></div></div>'}).join('')+'</div>'}
+
+function emptyStatus(){return '<div class="art"><div class="empty"><div class="big">'+ic('shield',30)+'</div><h2 style="margin:0 0 6px;color:var(--text)">Space Manager is off</h2><p>Turn it on in the Space settings below to get a status report for every project.</p></div></div>'}
+
+function centre(v){
+  if(!ON)return '<section class="main"><div class="tabs"><div class="tab on">Welcome</div></div>'+emptyStatus()+'</section>';
+  var h='<section class="main"><div class="tabs"><div class="tab">'+ic('users',14)+' Space Manager chat</div><div class="tab on">'+ic('doc',14)+' Space status</div><div class="tab">Mast.md</div></div><div class="art">';
+  if(v==='A'){
+    h+=head('3 projects moving, 4 need you')+kpis();
+    h+='<div class="h2">'+ic('user',17)+' Needs David <span class="n">'+NEED.length+'</span><span class="sp"></span><span class="fnt" style="font-weight:500;font-size:13px">Newest first · deduped per topic</span></div><div class="needbox" style="margin-bottom:26px">'+NEED.map(needRow).join('')+'</div>';
+    h+='<div class="h2">'+ic('folder',17)+' Projects</div><div class="pgrid">'+PROJ.map(function(p){return projCard(p)}).join('')+'</div>';
+  }else if(v==='B'){
+    h+=head('what needs you, and where things stand');
+    h+='<div class="h2">'+ic('user',17)+' Needs David <span class="n">'+NEED.length+'</span></div><div class="strip">'+NEED.map(function(n){return '<div class="nb"><div class="row" style="gap:9px"><span class="ic k-'+n.k+'" style="width:30px;height:30px;border-radius:8px;display:grid;place-items:center">'+ic(n.ic,16)+'</span><span class="chip off">'+n.p+'</span></div><div class="t">'+n.t+'</div><div class="d">'+n.d.split('. ')[0]+'.</div><div class="row" style="gap:6px;margin-top:2px"><button class="btn sm pri">'+n.a[0]+'</button></div></div>'}).join('')+'</div>';
+    var lanes=[['Needs attention','alert','danger',function(p){return p.state==='blocked'||p.stale}],['In flight','bolt','accent',function(p){return (p.state==='building'||p.state==='review')&&!p.stale}],['Waiting','clock','manager',function(p){return p.state==='wait'}]];
+    h+='<div class="lanes">'+lanes.map(function(l){var ps=PROJ.filter(l[3]);return '<div class="lane"><div class="lane-h"><span style="color:var(--'+l[2]+')">'+ic(l[1],16)+'</span>'+l[0]+'<span class="n">'+ps.length+'</span></div>'+ps.map(function(p){return projCard(p,true)}).join('')+'</div>'}).join('')+'</div>';
+  }else{
+    var c=counts();
+    h+='<div class="brief"><div class="kicker" style="color:var(--sm);margin-bottom:8px">'+ic('shield',13)+' Space status · Wednesday 2 December</div>';
+    h+='<h1 class="greet">Good afternoon, David. <em>'+NEED.length+' things</em> need you.</h1><p class="lead">'+PROJ.filter(function(p){return p.state==='building'||p.state==='review'}).length+' of '+PROJ.length+' projects are moving. '+c.b+' is blocked, '+c.s+' has gone quiet, and '+c.r+' Required Actions are open across the Space.</p>';
+    h+=NEED.map(function(n,i){return '<div class="big-need"><span class="num">'+(i+1)+'</span><div class="grow"><div class="t">'+n.t+'</div><div class="d">'+n.d+'</div><div class="row" style="gap:8px;margin-top:12px;flex-wrap:wrap">'+n.a.map(function(a,j){return '<button class="btn'+(j===0?' pri':'')+'">'+a+'</button>'}).join('')+'<span class="grow"></span><span class="chip off">'+n.p+'</span></div></div></div>'}).join('');
+    h+='<div class="h2" style="margin-top:30px">'+ic('folder',17)+' Every project</div>';
+    h+=PROJ.map(function(p){return '<div class="prow '+p.state+'"><div><h3>'+p.n+'</h3><div class="meta" style="display:flex;gap:6px;flex-wrap:wrap">'+stChip(p)+modeChip(p.mode)+'</div></div><div class="mid"><div class="mut"><b style="color:var(--text);font-weight:600">'+p.dt+':</b> '+p.dig+'</div>'+(p.blk.length?'<div style="color:var(--danger);display:flex;gap:7px">'+ic('alert',15)+p.blk[0]+'</div>':'')+'<div class="row" style="gap:12px;flex-wrap:wrap">'+chatPill(p)+(p.ra?'<span class="chip rq">'+ic('flag',12)+' '+p.ra+' open</span>':'')+(p.stale?'<span class="chip stale">'+ic('clock',12)+' stale '+p.stale+'</span>':'')+'</div></div><div class="rt">'+spark(p.act,!!p.stale)+'<span>'+p.done+' of '+p.total+' items done</span></div></div>'}).join('')+'</div>';
+  }
+  return h+'</div></section>';
+}
+
+function windowFor(v){
+  return '<div class="win"><div class="win-title"><span class="dots"><i></i><i></i><i></i></span><b>Mast · Mast Space</b><span class="mut" style="font-size:12px">Space Manager '+(ON?'on':'off')+'</span></div><div class="win-body">'+outline(v)+centre(v)+(ON?details(v):'<aside class="rp"><div class="rp-tabs"><div class="tab on">Details</div></div><div class="rp-body"><div class="hint" style="padding:20px">Select a chat or item. Enable the Space Manager to see its Details here.</div></div></aside>')+'</div></div>';
+}
+
+function sw(id){return '<button class="sw" role="switch" aria-checked="'+ON+'" data-sw aria-label="Space Manager"></button>'}
+function perks(){return '<div class="perks">'+[['eye','<b>Reports</b> on every project, with a “Needs David” list'],['broom','<b>Tidies</b> finished chats and duplicate actions'],['lock','<b>Read-only</b> sandbox: never edits files or lands'],['shield','<b>Full Space rights</b>, bulk changes still need a preview']].map(function(x){return '<div class="perk"><span class="i">'+ic(x[0],15)+'</span><span>'+x[1]+'</span></div>'}).join('')+'</div>'}
+
+function settingsPair(v){
+  var s1='<div class="mini-win"><div class="win-title"><span class="dots"><i></i><i></i><i></i></span><b>Space settings · Mast</b></div><div class="set"><h3>General</h3>'+
+   '<div class="setrow"><div class="tx"><b>Space name</b><span>Mast</span></div><button class="btn sm">Rename</button></div>'+
+   '<h3>Roles</h3>'+
+   '<div class="setrow hi"><span class="rchip sm" style="padding:8px">'+ic('shield',20)+'</span><div class="tx"><b>Space Manager</b><span>One per Space. Reports on every project and keeps the Space tidy. Never does project work.</span></div>'+sw()+'</div>'+
+   (ON?'<div style="padding:0 4px 6px">'+perks()+'</div><div class="setrow"><div class="tx"><b>Skip bulk confirmation</b><span>Allow tidy passes over 10 items without a preview. Off by default.</span></div><button class="sw" role="switch" aria-checked="false" aria-label="Skip bulk"></button></div>':'<div class="hint">Off by default. Turning it on creates a placeholder row at the top of the outline; the chat starts when you first open it.</div>')+
+   '<div class="setrow"><div class="tx"><b>Combine role chats with their item</b><span>Show the Space Manager on the Space row.</span></div><button class="sw" role="switch" aria-checked="true" style="background:var(--accent)" aria-label="Combine"></button></div></div></div>';
+  var s2='<div class="mini-win"><div class="win-title"><span class="dots"><i></i><i></i><i></i></span><b>Details · Mast (Space root)</b></div><div class="set">'+
+   '<div class="row" style="gap:12px;margin-bottom:6px"><span class="ring" style="width:44px;height:44px;border-radius:12px;background:var(--sm-wash);color:var(--sm);display:grid;place-items:center">'+ic('folder',22)+'</span><div class="grow"><div style="font-size:var(--fs-heading);font-weight:700">Mast</div><div class="mut" style="font-size:13px">Space · '+PROJ.length+' projects · 31 chats</div></div></div>'+
+   (v==='B'?'<div class="card" style="margin-top:10px"><div class="cb" style="padding:16px"><div class="row" style="gap:12px"><span style="color:var(--sm);font-size:22px">'+ic('shield',22)+'</span><div class="grow"><b>Space Manager</b><div class="mut" style="font-size:13px">'+(ON?'Live · last report 4 min ago':'Off')+'</div></div>'+sw()+'</div>'+(ON?'<div class="row" style="gap:8px;margin-top:12px"><button class="btn sm pri">Open chat</button><button class="btn sm">Space status</button><button class="btn sm ghost">Pause</button></div>':'')+'</div></div>'
+    :v==='C'?'<div class="setrow hi" style="margin-top:12px"><div class="tx"><b>'+(ON?'Space Manager is watching 6 projects':'Add a Space Manager')+'</b><span>'+(ON?'Next report due after the next digest.':'A role for the whole Space, with its own chat and Space status report.')+'</span></div>'+(ON?'<button class="btn sm">Open</button>':'')+sw()+'</div>'
+    :'<div class="setrow hi" style="margin-top:12px"><span class="rchip sm" style="padding:8px">'+ic('shield',20)+'</span><div class="tx"><b>Space Manager</b><span>'+(ON?'Live. Reports on every project and keeps the Space tidy.':'Not enabled for this Space.')+'</span></div>'+sw()+'</div>')+
+   '<h3>Required Actions for the Space</h3>'+(ON?RAS.slice(0,2).map(function(r){return '<div class="setrow"><span class="chip rq">'+r.n+'</span><div class="tx"><b style="font-weight:600;font-size:var(--fs-small)">'+r.t+'</b><span>'+r.p+'</span></div></div>'}).join(''):'<div class="hint">Shown per project until the Space Manager is on.</div>')+
+   '</div></div>';
+  return '<div class="pair">'+s1+s2+'</div>';
+}
+
+var OPTS=[
+ ['A','Dashboard cards','Combined row with colour band · KPI strip, Needs David panel, two-column project cards · accordion Details.'],
+ ['B','Triage board','Space row as a stat card · Needs David as action tiles, projects sorted into Needs attention / In flight / Waiting · segmented Details.'],
+ ['C','Morning briefing','Slim gradient Space row · a written summary, numbered asks, then wide project rows with activity strips · stacked Details.']
+];
+function render(){
+  var h='';
+  OPTS.forEach(function(o){
+    h+='<div data-option="'+o[0]+'" data-option-label="'+o[1]+'" style="display:flex;flex-direction:column;gap:22px;align-items:center">';
+    h+='<div class="caption sec-h" style="max-width:none"><h2>Option '+o[0]+' · '+o[1]+'</h2><p>'+o[2]+'</p></div>'+windowFor(o[0])+
+       '<div class="caption sec-h" style="max-width:none;margin-top:10px"><h2 style="font-size:var(--fs-title)">Turning it on</h2><p>Space settings and the Space root Details page. The switch is live.</p></div>'+settingsPair(o[0])+'</div>';
+  });
+  document.getElementById('root').innerHTML=h;
+  [].forEach.call(document.querySelectorAll('[data-sw]'),function(b){b.addEventListener('click',function(){try{sessionStorage.setItem('smOff',ON?'1':'0')}catch(e){}location.reload()})});
+}
+render();
+</script>
+<script src="../_shared/mockup-shell.js"></script>
+</body>
+</html>
