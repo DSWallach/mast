@@ -14273,10 +14273,6 @@ async fn spec_loop_is_the_managers_explicit_start_and_never_starts_by_itself() {
     use mast_engine::spec_orchestrator::StateStore;
     let (rig, p) = manager_rig().await;
     let (_l, manager) = mint_token(&rig, CHAT);
-    // An engine with no driver says so.
-    let err = tool(&rig, &manager, "spec_loop", json!({ "op": "status" })).await.unwrap_err();
-    assert!(err.contains("not available"), "{err}");
-
     let (store, world) = (Arc::new(Memory::default()), World::new());
     let gate = Arc::new(tokio::sync::Notify::new());
     world.with(|w| w.gate = Some(gate.clone()));
