@@ -1180,6 +1180,69 @@ fn export_menu_matches_the_artifact_kind(cx: &mut TestAppContext) {
     }
 }
 
+/// A Space Manager ask button is disabled while its send is in flight, so a
+/// second click can't queue the same ask twice; it comes back once the send
+/// settles.
+#[gpui::test]
+fn a_briefing_ask_is_sent_once_while_in_flight(cx: &mut TestAppContext) {
+    let _dir = init_ui(cx);
+    let content = r#"{"updatedAtMs": 1765000000000, "summary": "One ask.", "projects": [],
+        "asks": [{"title": "Approve the release", "actions": ["Approve"], "dedupeKey": "release"}]}"#;
+    let reply: Reply = Arc::new(move |method, _| {
+        if method == mast_rpc::methods::QUEUE_MESSAGE {
+            Ok(serde_json::json!({"id": "q1"}))
+        } else {
+            Ok(content_reply(ArtifactKind::Markdown, 2, content, ArtifactContentEncoding::Utf8))
+        }
+    });
+    let mut status = artifact(&id(1), "Space status", ArtifactKind::Markdown);
+    status.role = Some("space-status".into());
+    let (tab, calls, _, vcx) = open_tab(cx, status, reply);
+    let role: mast_proto::StandingRole = serde_json::from_value(serde_json::json!({
+        "id": "spaceManager:space", "role": "spaceManager", "scopeItemId": "space",
+        "currentChatId": "sm-chat", "chain": [], "fallbackChain": [], "state": "idle"
+    }))
+    .unwrap();
+    let state = tab.read_with(vcx, |tab, _| tab.state_for_tests());
+    vcx.update(|_, cx| {
+        state.update(cx, |state, _| {
+            state.set_work_outline_for_test(mast_proto::WorkOutlineSnapshot {
+                space_id: SPACE.into(),
+                standing_roles: vec![role],
+                ..Default::default()
+            })
+        });
+    });
+    let redraw = |vcx: &mut VisualTestContext| {
+        vcx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear();
+        })
+    };
+    let queued = |calls: &Calls| {
+        calls.lock().unwrap().iter().filter(|(method, _)| method == mast_rpc::methods::QUEUE_MESSAGE).count()
+    };
+    let click = |vcx: &mut VisualTestContext| {
+        let button = vcx.debug_bounds("space-briefing-ask-1-action-0").expect("ask button");
+        vcx.simulate_click(button.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+    };
+    redraw(vcx);
+    click(vcx);
+    assert_eq!(queued(&calls), 1);
+    assert!(!tab.read_with(vcx, |tab, _| tab.briefing_ask_pending()), "settled sends re-enable the buttons");
+
+    tab.update(vcx, |tab, _| tab.set_briefing_ask_pending(true));
+    redraw(vcx);
+    click(vcx);
+    assert_eq!(queued(&calls), 1, "an ask in flight isn't sent again");
+
+    tab.update(vcx, |tab, _| tab.set_briefing_ask_pending(false));
+    redraw(vcx);
+    click(vcx);
+    assert_eq!(queued(&calls), 2);
+}
+
 mod space_status_body {
     use mast_proto::{ArtifactContentEncoding, ArtifactContentReply, ArtifactKind};
 

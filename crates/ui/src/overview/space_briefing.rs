@@ -607,7 +607,7 @@ pub(crate) fn render_notice(notice: &BriefingNotice, theme: &Theme, on_action: O
         BriefingNotice::Off => (
             "space-briefing-off",
             "The Space Manager is off".to_owned(),
-            "Turn it on in the Space's Details, under Roles. It reads every project, sends a briefing like this one each morning and asks you only what needs you.".to_owned(),
+            "Turn it on in Space settings \u{2192} Roles: select the Space at the top of the outline. It reads every project, sends a briefing like this one each morning and asks you only what needs you.".to_owned(),
             false,
         ),
         BriefingNotice::NotYet => (

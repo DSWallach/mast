@@ -1,4 +1,4 @@
-# Space Manager option C (T11, Phase 1) on the embedded engine. The space-manager world seeds engine
+# Space Manager option C (T11, Phase 1, in Space settings → Roles) on the embedded engine. The space-manager world seeds engine
 # data only: roles-rows, plus the Space Manager turned on with chat 3 holding it and one Space status
 # published (two asks, Features building, Bugs blocked and stale). Every step below is a UI action.
 # roles-b3-space-manager-ui-dark.yaml repeats this in Dark (one flow each keeps the storyboard under the texture limit).
@@ -7,18 +7,20 @@ world: { preset: space-manager, seed: 1 }
 screenshot: every-step
 steps:
   - settle
-  - key: "mod-,"
-    caption: Open Settings.
-  - click: "#settings-nav-Space Manager"
-    caption: Open Settings → Space Manager.
-  # Settings → Space Manager (Phase 1 placement; Space root Details hosting is Phase 2).
+  - click: "#outline-space-root-entry"
+    caption: Open the Space root page (Space settings).
+  - scroll: { at: "#detail-section-instructions-toggle", dy: -2000 }
+    caption: Scroll to the Roles group, last in Space settings.
+  - click: "#detail-section-space-manager-toggle"
+    caption: Open Roles → Space Manager.
+  # Space settings → Roles → Space Manager (David's pick C).
   - expect:
       visible: "#space-manager-row"
       within: "#space-manager-headline"
       text: "Space Manager · watching 2 projects"
       timeout_ms: 10000
     criterion: SM-C-1.settings.light
-    caption: Settings → Space Manager shows the row in magenta, on, watching both projects.
+    caption: Space settings → Roles → Space Manager shows the row in magenta, on, watching both projects.
   - expect: { visible: "#space-manager-perks" }
     caption: The perk grid lists Reports, Tidies, Read-only and Full Space rights.
   - expect: { visible: "#space-manager-open" }
@@ -70,10 +72,10 @@ steps:
       timeout_ms: 10000
     criterion: SM-C-1.ask.light
     caption: Approve sends the Space Manager chat "Approve · Approve the search release [release-search]" and opens that chat.
-  - key: "mod-,"
-    caption: Back to Settings.
-  - click: "#settings-nav-Space Manager"
-    caption: Open Settings → Space Manager.
+  - click: "#outline-space-root-entry"
+    caption: Back to Space settings.
+  - scroll: { at: "#detail-section-instructions-toggle", dy: -2000 }
+    caption: Scroll to Roles → Space Manager, still open.
   - click: "#space-manager-open-status"
     caption: Open the Space status again.
   - click: "#space-briefing-ask-1-project"
@@ -84,10 +86,10 @@ steps:
     criterion: SM-C-1.project-chip.light
     caption: The project chip opens the Features item.
   # The off state.
-  - key: "mod-,"
-    caption: Back to Settings.
-  - click: "#settings-nav-Space Manager"
-    caption: Open Settings → Space Manager.
+  - click: "#outline-space-root-entry"
+    caption: Back to Space settings.
+  - scroll: { at: "#detail-section-instructions-toggle", dy: -2000 }
+    caption: Scroll to Roles → Space Manager, still open.
   - click: "#space-manager-switch"
     caption: Turn the Space Manager off.
   - expect:

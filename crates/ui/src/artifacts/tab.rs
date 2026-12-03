@@ -307,6 +307,10 @@ pub(crate) struct ArtifactTab {
     _export: Option<Task<()>>,
     notice: Option<String>,
     busy: bool,
+    /// A briefing ask is on its way to the Space Manager: the Ask buttons
+    /// stay disabled until it is delivered or fails, so a double click
+    /// doesn't send it twice.
+    briefing_ask_pending: bool,
     web: Option<Box<dyn ArtifactWebHost>>,
     web_factory: WebHostFactory,
     markdown: Option<Entity<crate::files::markdown_preview::MarkdownPreview>>,
@@ -469,6 +473,7 @@ impl ArtifactTab {
             _export: None,
             notice: None,
             busy: false,
+            briefing_ask_pending: false,
             web: None,
             web_factory,
             markdown: None,
@@ -548,6 +553,18 @@ impl ArtifactTab {
         matches!(self.presenter(), Presenter::Web(_))
             || self.compare_shows_web()
             || self.side_shows_web()
+    }
+
+    /// Tests: whether a briefing ask is on its way (Ask buttons disabled).
+    #[cfg(test)]
+    pub(crate) fn briefing_ask_pending(&self) -> bool {
+        self.briefing_ask_pending
+    }
+
+    /// Tests: hold a briefing ask in flight, as if its send hadn't settled.
+    #[cfg(test)]
+    pub(crate) fn set_briefing_ask_pending(&mut self, pending: bool) {
+        self.briefing_ask_pending = pending;
     }
 
     /// The component the body renders with right now.
@@ -1672,27 +1689,39 @@ impl ArtifactTab {
         let shell = self.shell.clone();
         let app_state = self.state.clone();
         let this = cx.entity().downgrade();
-        let can_ask = holder.is_some();
+        let can_ask = holder.is_some() && !self.briefing_ask_pending;
         let on_action = Rc::new(move |action: BriefingAction, window: &mut Window, cx: &mut App| {
             let shell = shell.as_ref().and_then(|shell| shell.upgrade());
             match action {
                 BriefingAction::Ask { message } => {
                     let Some(chat_id) = holder.clone() else { return };
                     let state = app_state.clone();
-                    this.update(cx, |_, cx| {
-                        let delivery = send_briefing_ask(state, chat_id.clone(), message, cx);
-                        cx.spawn(async move |this, cx| {
-                            if let Err(error) = delivery.await {
+                    let sent = this
+                        .update(cx, |tab, cx| {
+                            if tab.briefing_ask_pending {
+                                return false;
+                            }
+                            tab.briefing_ask_pending = true;
+                            cx.notify();
+                            let delivery = send_briefing_ask(state, chat_id.clone(), message, cx);
+                            cx.spawn(async move |this, cx| {
+                                let result = delivery.await;
                                 this.update(cx, |tab, cx| {
-                                    tab.notice = Some(format!("The Space Manager wasn\u{2019}t told: {error}"));
+                                    tab.briefing_ask_pending = false;
+                                    if let Err(error) = result {
+                                        tab.notice = Some(format!("The Space Manager wasn\u{2019}t told: {error}"));
+                                    }
                                     cx.notify();
                                 })
                                 .ok();
-                            }
+                            })
+                            .detach();
+                            true
                         })
-                        .detach();
-                    })
-                    .ok();
+                        .unwrap_or(false);
+                    if !sent {
+                        return;
+                    }
                     if let Some(shell) = shell {
                         shell.update(cx, |shell, cx| shell.open_chat(chat_id, cx));
                     }

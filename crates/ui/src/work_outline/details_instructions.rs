@@ -1192,6 +1192,7 @@ impl WorkItemDetails {
         let templates = self.render_templates_section(&snapshot, theme, cx);
         let friction = self.render_friction_section(theme, cx);
         let approval_rules = self.render_approval_rules(&snapshot, theme, cx);
+        let space_manager = self.render_space_manager_section(&snapshot, theme, cx);
         let attention = section_group(
             "details-group-attention",
             "Attention",
@@ -1233,6 +1234,8 @@ impl WorkItemDetails {
             vec![one(Some(linear)), one(Some(pr_sync))],
             theme,
         );
+        // Roles stays last (D-52), after every other group.
+        let roles = section_group("details-group-roles", "Roles", vec![one(Some(space_manager))], theme);
         frame.child(header).child(
             crate::components::outline_details_body(theme)
                 .debug_selector(|| "space-root-details".into())
@@ -1241,8 +1244,33 @@ impl WorkItemDetails {
                 .children(instruction_group)
                 .children(automation)
                 .children(models_review)
-                .children(integrations),
+                .children(integrations)
+                .children(roles),
         )
+    }
+
+    /// Space settings → Roles → Space Manager: the on/off row, its chat, the
+    /// latest Space status and "Skip bulk confirmation", hosted from the
+    /// Shell so the card keeps its state across redraws.
+    fn render_space_manager_section(
+        &mut self,
+        snapshot: &mast_proto::WorkOutlineSnapshot,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let summary = crate::settings::space_manager::summary(snapshot);
+        let chip = crate::components::SummaryChip::neutral(if summary.enabled { "on" } else { "off" }.to_owned());
+        self.section("space-manager", "Space Manager", vec![chip], false, theme, cx, |this, cx| {
+            let space_id = this.space_id.clone();
+            let card = this
+                .shell
+                .upgrade()
+                .map(|shell| shell.update(cx, |shell, cx| shell.space_manager_card(&space_id, cx)));
+            div()
+                .debug_selector(|| "space-root-space-manager".into())
+                .children(card)
+                .into_any_element()
+        })
     }
 }
 

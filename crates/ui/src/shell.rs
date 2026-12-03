@@ -686,7 +686,8 @@ pub struct Shell {
     pub(crate) pr_dash_script: Option<crate::pr_page::PrDashScript>,
     archived_page: Option<Entity<ArchivedPage>>,
     workflow_pack_page: Option<Entity<crate::settings::workflow_pack::WorkflowPackPage>>,
-    /// Settings → Space Manager, for the Space it was made for.
+    /// The Space Manager card in Space settings → Roles, for the Space it
+    /// was made for.
     space_manager_page: Option<Entity<crate::settings::space_manager::SpaceManagerSettings>>,
     token_usage_page: Option<Entity<crate::settings::token_usage::TokenUsagePage>>,
     token_usage_sub: Option<Subscription>,
@@ -1169,7 +1170,6 @@ impl Shell {
             Some("settings/archived") => Route::Settings(SettingsSection::Archived),
             Some("settings/token-usage") => Route::Settings(SettingsSection::TokenUsage),
             Some("settings/workflow-pack") => Route::Settings(SettingsSection::WorkflowPack),
-            Some("settings/space-manager") => Route::Settings(SettingsSection::SpaceManager),
             Some("pr-reviews") | Some("pr-review-chats") => Route::PrReviewChats,
             // `new` pins the new-chat canvas (suppresses boot auto-select).
             Some("new") => {
@@ -2919,7 +2919,6 @@ impl Shell {
                 }
             }
             SettingsSection::Linear => self.linear_settings_outlet(cx),
-            SettingsSection::SpaceManager => self.space_manager_settings_outlet(cx),
             SettingsSection::Archived => {
                 if self.archived_page.is_none() {
                     let state = self.state.clone();
@@ -3632,7 +3631,6 @@ impl Shell {
             SettingsSection::Appshots => icons::MONITOR,
             SettingsSection::Archived => icons::ARCHIVE_MINIMALISTIC,
             SettingsSection::WorkflowPack => icons::DOCUMENT_ADD,
-            SettingsSection::SpaceManager => icons::SUN,
         };
         // Match the user's dragged sidebar width — the pane container clips to
         // it, so a hardcoded default here left hover washes stopping short of
