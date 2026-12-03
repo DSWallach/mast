@@ -4611,7 +4611,7 @@ impl Render for Shell {
                 let (card, right) = if docked {
                     let column =
                         (self.viewport_height - status_h - Theme::TITLEBAR_HEIGHT).max(0.0);
-                    let key: SharedString = crate::settings::keymap::display_combo(
+                    let key: SharedString = crate::settings::display_combo(
                         self.settings.keymap.get(ShortcutId::ToggleTerminal),
                     )
                     .into();
