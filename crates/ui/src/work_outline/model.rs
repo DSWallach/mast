@@ -685,8 +685,13 @@ pub(crate) fn flatten(
             }
             // A role's chat belongs to the role's scope item, wherever an
             // ordinary assignment may have moved it: the Manager row is its
-            // one place.
+            // one place. A Space-scoped role (the Space Manager) has no item
+            // row: its chat keeps its ordinary home, with its children, and
+            // the Space row links to it.
             for role in &snapshot.standing_roles {
+                if role.scope_item_id == space.id {
+                    continue;
+                }
                 if let Some(chat_id) = role.current_chat_id.as_deref() {
                     map.insert(chat_id, role.scope_item_id.as_str());
                 }
@@ -1827,7 +1832,9 @@ pub(crate) mod tests {
             assert!(model.space_managers.is_empty());
         }
 
-        // Held: the Space row stands for the chat, which is never a row of its own.
+        // Held (adopted): the Space row links to the chat, and the chat and
+        // its children keep their ordinary rows instead of vanishing under
+        // an item row the Space id never renders.
         let mut held = fixture_snapshot("s1");
         held.standing_roles.push(space_manager_role("s1", Some("chat-sm")));
         let mut other = fixture_snapshot("s2");
@@ -1837,12 +1844,18 @@ pub(crate) mod tests {
         let mut sm_chat = chat("chat-sm", Some("s1"));
         sm_chat.status = ChatIndicator::Working;
         chats.push(sm_chat);
+        let mut worker = chat("chat-sm-worker", Some("s1"));
+        worker.parent_chat_id = Some("chat-sm".into());
+        chats.push(worker);
         let model = flatten(&spaces, &chats, &HashSet::new(), &opts());
         assert!(model.row(&row_key::space("s1")).is_some_and(|row| row.space_id() == Some("s1")));
         let sm = &model.space_managers["s1"];
         assert_eq!((sm.chat_id.as_deref(), sm.state_label()), (Some("chat-sm"), "working"));
         assert!(model.space_managers["s2"].is_placeholder());
-        assert!(model.row(&row_key::chat("chat-sm")).is_none());
+        let sm_row = model.position(&row_key::chat("chat-sm")).expect("the adopted chat keeps its row");
+        let worker_row = model.position(&row_key::chat("chat-sm-worker")).expect("its child too");
+        assert_eq!(model.rows[worker_row].parent, Some(sm_row));
+        assert!(model.row(&row_key::item("s1", "s1")).is_none());
         let searched = OutlineOptions { query: "zzz".into(), ..opts() };
         let model = flatten(&spaces, &chats, &HashSet::new(), &searched);
         assert!(model.space_managers.contains_key("s1") && !model.space_managers.contains_key("s2"));
@@ -1852,7 +1865,7 @@ pub(crate) mod tests {
         let spaces = [ready("s1", "Repo", held)];
         let model = flatten(&spaces, &chats, &HashSet::new(), &opts());
         assert!(model.space_managers.is_empty());
-        assert!(model.row(&row_key::chat("chat-sm")).is_none());
+        assert!(model.row(&row_key::chat("chat-sm")).is_some());
     }
 
     #[test]

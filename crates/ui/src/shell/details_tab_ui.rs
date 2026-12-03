@@ -25,7 +25,8 @@ fn role_held_by(state: &AppState, chat_id: &str) -> Option<(String, String)> {
             .is_enabled_space_manager()
             .then(|| (space_id, crate::work_outline::details_panel::SPACE_ROOT_ITEM_ID.to_owned()));
     }
-    Some((space_id, role.scope_item_id.clone()))
+    // Any other Space-scoped role has no item to combine with.
+    (role.scope_item_id != space_id).then(|| (space_id, role.scope_item_id.clone()))
 }
 
 /// Whether `chat_id` is a role chat shown combined with its item: the
