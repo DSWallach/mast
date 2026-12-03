@@ -236,9 +236,11 @@ impl WorkItemDetails {
             .filter_map(|(command, what)| {
                 let keys = crate::work_outline::hints::hint_keys(&keymap, crate::work_outline::hints::HintKey::Command(command))?;
                 Some(key_hint(keys, what, theme))
-            });
-            side_card("work-item-keys", "Keys", theme).children(bound).into_any_element()
-        });
+            })
+            .collect::<Vec<_>>();
+            // A keymap with none of these bound draws no Keys card at all.
+            (!bound.is_empty()).then(|| side_card("work-item-keys", "Keys", theme).children(bound).into_any_element())
+        }).flatten();
         Some([glance.into_any_element(), activity.into_any_element()].into_iter().chain(keys).collect())
     }
 }

@@ -47,9 +47,15 @@ fn table_cell_frame(column: &TableColumn, theme: &Theme) -> Div {
         .gap(px(4.0 * scale))
         .min_w_0()
         .overflow_hidden();
+    // Text columns give way before the flexible one drops below its floor;
+    // numbers, dots and actions keep their width.
     let cell = match column.width {
+        Some(width) if !column.numeric && !column.label.is_empty() => cell
+            .flex_shrink()
+            .flex_basis(px(width * scale))
+            .min_w(px(48.0 * scale)),
         Some(width) => cell.flex_none().w(px(width * scale)),
-        None => cell.flex_1(),
+        None => cell.flex_1().min_w(px(120.0 * scale)),
     };
     if column.numeric {
         cell.justify_end()
