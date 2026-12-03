@@ -609,6 +609,42 @@ mod tests {
         assert_eq!(file(&path)["roles"]["chatId"], "old");
     }
 
+    // F4: an older Mast keeps only the legacy fields when it saves. The
+    // next load migrates again: a designation reads as on, and a chat
+    // parked while the Manager was off is lost (accepted).
+    #[test]
+    fn legacy_writer_round_trip_remigrates() {
+        let legacy_write = |path: &std::path::Path| {
+            let current = file(path);
+            let mut roles = current["roles"].clone();
+            if let Some(roles) = roles.as_object_mut() {
+                roles.retain(|key, _| ["chatId", "designatedAtMs", "scheduledTask"].contains(&key.as_str()));
+            }
+            let legacy = serde_json::json!({
+                "roles": roles,
+                "completedHandoffs": current["completedHandoffs"],
+                "generation": current["generation"],
+            });
+            std::fs::write(path, legacy.to_string()).unwrap();
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("personal-assistant.json");
+        let store = opened(&path);
+        store.set(&chat("on", None)).unwrap();
+        legacy_write(&path);
+        let reopened = opened(&path);
+        assert!(reopened.is_enabled());
+        assert_eq!(reopened.get().map(|a| a.chat_id), Some("on".into()));
+
+        reopened.set_enabled(false).unwrap();
+        assert!(file(&path)["parked"].is_object());
+        legacy_write(&path);
+        let reopened = opened(&path);
+        assert!(!reopened.is_enabled());
+        reopened.set_enabled(true).unwrap();
+        assert_eq!(reopened.get(), None, "the parked chat did not survive the older write");
+    }
+
     // F2: an old file without a designation reads as off; a standing
     // Assistant launch may still designate, which turns it on, and while
     // the user has turned it off a launch designates nothing.

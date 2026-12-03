@@ -15342,14 +15342,10 @@ mod mast_manager {
     }
 
     /// F16: a spaceless Mast Manager chat's runs get agent tools with a
-    /// Space-less token; once cleared, its next run gets none.
+    /// Space-less token, which stops authenticating once it is cleared.
     #[tokio::test(flavor = "multi_thread")]
     async fn spaceless_mast_manager_chat_gets_agent_tools() {
         let rig = rig().await;
-        // Keep the chat spaceless: no Personal Space on its first command.
-        rig.core
-            .workspace
-            .set_before_ensure_chat_work_item(Arc::new(|_| Err("kept spaceless".into())));
         call(&rig, methods::SET_MAST_MANAGER, json!({ "chatId": PROJECTLESS })).await.unwrap();
         rig.core.doc_host.queue_command(PROJECTLESS, run_command("manage", "~")).unwrap();
         wait_for(|| !rig.harness.spawns.lock().unwrap().is_empty(), "manager run").await;
@@ -15358,17 +15354,33 @@ mod mast_manager {
         assert_eq!(origin["chatId"], PROJECTLESS);
         assert!(designated(&origin), "{origin}");
         assert!(origin.get("spaceId").and_then(Value::as_str).unwrap_or("").is_empty(), "{origin}");
-        let chat = rig.core.workspace.chat(PROJECTLESS).unwrap().unwrap();
-        assert!(chat.space_id.as_deref().is_none_or(str::is_empty), "{chat:?}");
-        rig.harness.release.notify_one();
-        let tokens = rig.core.sessions.agent_tokens();
-        wait_for(|| tokens.live_count() == 0, "token revocation").await;
 
         call(&rig, methods::CLEAR_MAST_MANAGER, json!({})).await.unwrap();
-        rig.core.doc_host.queue_command(PROJECTLESS, run_command("plain", "~")).unwrap();
-        wait_for(|| rig.harness.spawns.lock().unwrap().len() == 2, "plain run").await;
-        let spawn = rig.harness.spawns.lock().unwrap()[1].clone();
-        assert!(matches!(spawn, Spawn::Plain { .. }), "{spawn:?}");
+        let err = authenticate(&rig, &token).await.unwrap_err();
+        assert!(err.contains("agent-tools/unauthenticated"), "{err}");
+        rig.harness.release.notify_one();
+    }
+
+    /// REQ-59: a started Mast Manager is not tied to a Space. Its first
+    /// command gives it no Personal Space and no work item.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn start_mast_manager_chat_stays_spaceless_after_first_command() {
+        let rig = rig().await;
+        call(&rig, methods::SET_MAST_MANAGER_ENABLED, json!({ "enabled": true })).await.unwrap();
+        call(&rig, methods::START_MAST_MANAGER, json!({ "idempotencyKey": "mm-first" })).await.unwrap();
+        let chat_id = derive_id("mm-first", roles::CHAT);
+        rig.core.doc_host.queue_command(&chat_id, run_command("first", "~")).unwrap();
+        wait_for(|| !rig.harness.spawns.lock().unwrap().is_empty(), "manager run").await;
+        let spawn = rig.harness.spawns.lock().unwrap()[0].clone();
+        assert!(matches!(&spawn, Spawn::WithTools { prompt, .. } if prompt == "first"), "{spawn:?}");
+        let chat = rig.core.workspace.chat(&chat_id).unwrap().unwrap();
+        assert!(chat.space_id.as_deref().is_none_or(str::is_empty), "{chat:?}");
+        assert_eq!(
+            rig.core.workspace.registry_row_state(mast_doc::KIND_WORK_ITEM_CHAT_ASSIGNMENTS, &chat_id),
+            mast_doc::RowState::Absent
+        );
+        let token = spawned_token(&rig, 0);
+        assert!(designated(&authenticate(&rig, &token).await.unwrap()));
         rig.harness.release.notify_one();
     }
 }

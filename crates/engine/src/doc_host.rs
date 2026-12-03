@@ -8297,8 +8297,20 @@ impl DocHost {
         if let Some(ws) = self.workspace() {
             ws.claim_chat(chat_id, Some(&request.cwd))?;
             // Do not reattach a chat the user explicitly removed from its item.
+            // The spaceless Mast Manager is not tied to a Space: it gets no
+            // Personal Space and no work item, like a Space Manager.
+            let spaceless_mast_manager = || {
+                ws.chat(chat_id).ok().flatten().is_some_and(|chat| {
+                    chat.space_id.as_deref().is_none_or(str::is_empty)
+                        && sessions
+                            .agent_tokens()
+                            .personal_assistant()
+                            .is_assistant(&chat, || ws.read_chats().unwrap_or_default())
+                })
+            };
             if ws.registry_row_state(mast_doc::KIND_WORK_ITEM_CHAT_ASSIGNMENTS, chat_id) == mast_doc::RowState::Absent
                 && !crate::work_outline::writes_disabled()
+                && !spaceless_mast_manager()
             {
                 ws.ensure_chat_work_item_best_effort(chat_id);
             }
