@@ -1033,14 +1033,14 @@ impl WorkItemLaunchService {
         // A Reviewer or Verifier is a leaf: a chat that already runs Workers
         // cannot become one, or those Workers would keep their wider configs
         // and their own way to set the item's status.
-        if check_role {
-            if chats.iter().any(|child| {
+        if check_role
+            && chats.iter().any(|child| {
                 !child.archived
                     && child.parent_chat_id.as_deref() == Some(chat_id)
                     && !lead_role::is_check_role_chat(&self.workspace, child)
-            }) {
-                return Err(conflict(lead_role::LeadRefusal::CheckRoleHasWorkers { kind }.to_string()));
-            }
+            })
+        {
+            return Err(conflict(lead_role::LeadRefusal::CheckRoleHasWorkers { kind }.to_string()));
         }
         // An adopted Reviewer or Verifier is narrowed as a launched one is,
         // before it takes the role. A chat with no stored config has run
