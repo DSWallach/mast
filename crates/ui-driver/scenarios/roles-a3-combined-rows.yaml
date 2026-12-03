@@ -24,7 +24,7 @@ steps:
     caption: Scroll to the bottom of Appearance.
   - scroll: { at: "#appearance-page", dy: 1100 }
     caption: Scroll back up to the outline settings card.
-  - click: "#combine-role-with-item-toggle"
+  - click: "#combine-role-with-item-toggle-on"
     caption: Turn Combine role chats with their item off.
   - expect:
       visible: "#combine-role-with-item-toggle-off"
@@ -48,7 +48,7 @@ steps:
     caption: Scroll to the bottom of Appearance.
   - scroll: { at: "#appearance-page", dy: 1100 }
     caption: Scroll back up to the outline settings card.
-  - click: "#combine-role-with-item-toggle"
+  - click: "#combine-role-with-item-toggle-off"
     caption: Turn the setting back on.
   - expect:
       visible: "#combine-role-with-item-toggle-on"
