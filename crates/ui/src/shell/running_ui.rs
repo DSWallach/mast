@@ -665,6 +665,8 @@ impl Shell {
             list =
                 list.child(self.render_running_section(section, selected.as_deref(), &theme, cx));
         }
+        let builds = self.render_builds_block(&theme, cx);
+        let has_builds = builds.is_some();
         let card = popover::popover_card(&theme)
             .w(px(CARD_WIDTH))
             .flex()
@@ -685,9 +687,12 @@ impl Shell {
                     .text_color(theme.text_muted)
                     .child(SharedString::from(snapshot.headline())),
             )
+            // Builds come first (R10): the queue is the popover's busiest
+            // question, then restarts, interruptions and the chat list.
+            .children(builds)
             .children(self.render_restart_banner(&snapshot, &theme, cx))
             .children(self.render_interrupted_block(&theme, cx))
-            .children(self.render_builds_block(&theme, cx))
+            .when(has_builds, |card| card.child(running_group_header(&theme, "Chats")))
             .child(list)
             .child(running_key_hints(&theme));
         Some(popover::menu_at(
@@ -701,7 +706,12 @@ impl Shell {
     /// The Space Builds panel: the device's build queue, with cancel, log and the owning chat.
     /// Absent while nothing has ever queued a build (no jobs, no quiet window).
     fn render_builds_block(&mut self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let model = self.builds_model(cx)?;
+        let mut model = self.builds_model(cx)?;
+        // Compact keeps the live queue only; finished builds stay in Minimal
+        // and Guided.
+        if !theme.ui_style.behavior.secondary_surfaces {
+            model.recent.clear();
+        }
         Some(build_watch::panel::render(
             &model,
             self.running.builds_log.as_ref(),
@@ -1422,6 +1432,20 @@ fn running_key_hints(theme: &Theme) -> AnyElement {
         .into_any_element()
 }
 
+/// A group header inside the running popover, matching the Builds block's
+/// title (R10).
+fn running_group_header(theme: &Theme, label: &'static str) -> gpui::Div {
+    div()
+        .debug_selector(move || format!("running-group-{label}"))
+        .px(px(8.0))
+        .pt(px(8.0))
+        .pb(px(2.0))
+        .text_size(crate::typography::ui_rems(11.0))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(theme.text_faint)
+        .child(label)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2130,3 +2154,4 @@ mod tests {
         );
     }
 }
+

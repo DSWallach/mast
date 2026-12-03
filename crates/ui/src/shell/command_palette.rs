@@ -195,6 +195,17 @@ impl Shell {
         }
     }
 
+    /// Preview: the palette open on "review", so all three groups show.
+    #[cfg(feature = "snapshot")]
+    pub(crate) fn fixture_snapshot_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_command_palette(window, cx);
+        if let Some(palette) = &self.command_palette {
+            palette
+                .search
+                .update(cx, |search, cx| search.set_text("review", cx));
+        }
+    }
+
     pub(super) fn toggle_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.command_palette.is_some() {
             self.close_command_palette(window, cx);

@@ -551,6 +551,7 @@ impl Transcript {
                         .toggled_at
                         .is_some_and(|at| at.elapsed() < FOLD_TWEEN_WINDOW);
                 let toggle_key = key.clone();
+                let row_selector = format!("tool-row-{}", tool.part_id);
                 // Edit chips should disclose the actual change in one click.
                 // The replicated row usually carries only stats + a sidecar
                 // ref, so opening the chip starts that diff fetch immediately
@@ -573,6 +574,7 @@ impl Transcript {
                     .child(
                         div()
                             .id(key.clone())
+                            .debug_selector(move || row_selector.clone())
                             .h(px(if collapses {
                                 CHIP_CARD_HEIGHT
                             } else {

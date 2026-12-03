@@ -162,6 +162,7 @@ fn render_preview(request: Option<&serde_json::Value>) -> anyhow::Result<std::pa
         "walkthrough",
         "handoff",
         "builds",
+        "palette",
         "appearance",
         "controls",
         "components",

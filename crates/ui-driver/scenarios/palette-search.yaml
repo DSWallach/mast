@@ -1,0 +1,31 @@
+# The command palette (R19): search groups results into Actions, Chats and
+# Items & artifacts; ↩ opens a chat, ⌘↩ opens it in the right pane.
+name: palette-search
+world: { preset: small, seed: 1 }
+screenshot: on-fail
+steps:
+  - key: "mod-k"
+    caption: Open the command palette.
+  - type: { into: "#palette-search-input", text: "review" }
+    caption: Search for review.
+  - expect:
+      visible: "#command-group-Actions"
+      text: "Design review"
+    criterion: palette-groups
+    caption: Results are grouped, actions first, then chats.
+  - key: "down"
+    caption: Move past the first action.
+  - type: { into: "#palette-search-input", text: " design" }
+    caption: Narrow the search to Design review.
+  - expect:
+      visible: "#command-group-Chats"
+      not_visible: "#command-group-Actions"
+    caption: Only the Chats group is left.
+  - key: "mod-enter"
+    caption: Press ⌘↩ on Design review.
+  - expect:
+      not_visible: "#command-palette"
+      text: "Walk me through the design."
+      timeout_ms: 8000
+    criterion: palette-open-in-pane
+    caption: The palette closes and the chat opens in the right pane.
