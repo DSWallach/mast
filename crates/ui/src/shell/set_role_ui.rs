@@ -569,12 +569,7 @@ fn set_role_card(dialog: &SetRoleDialog, viewport_height: f32, theme: &Theme, cx
     };
     let submit = popover::btn_primary(theme, &submit_label)
         .id("set-role-submit")
-        .debug_selector(|| "set-role-submit".into())
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(8.0))
-        .when(!blocked, |el| el.child(popover::kbd_hint(theme, "\u{21b5}")));
+        .debug_selector(|| "set-role-submit".into());
     let submit = if blocked {
         submit.opacity(0.45).cursor_default()
     } else {
