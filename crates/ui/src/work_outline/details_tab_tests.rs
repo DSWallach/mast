@@ -512,3 +512,49 @@ fn a_required_actions_fold_survives_a_fresh_tab(cx: &mut gpui::TestAppContext) {
         assert!(!tab.tab_section_open("required-actions", true, cx), "the fold survives the late data");
     });
 }
+
+/// Required Actions is the tab's first section and Coordination its last;
+/// at the bottom, a role in trouble still opens Coordination by default.
+#[gpui::test]
+fn coordination_at_the_bottom_still_opens_when_a_role_is_in_trouble(cx: &mut gpui::TestAppContext) {
+    assert_eq!(TAB_SECTION_ORDER[1], "required-actions", "first under the header");
+    assert_eq!(TAB_SECTION_ORDER.last(), Some(&"coordination"));
+    assert_eq!(TAB_ACCORDION.first(), Some(&"required-actions"));
+    assert_eq!(TAB_ACCORDION.last(), Some(&"coordination"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_in(dir.path(), cx);
+    let mut snapshot = fixture_snapshot("space-1");
+    snapshot.standing_roles.retain(|role| role.scope_item_id != LAUNCH);
+    snapshot.standing_roles.push(role(StandingRoleKind::Lead, LAUNCH, Some("chat-lead")));
+    let snapshot = Arc::new(snapshot);
+    let chats = Arc::new(vec![crate::work_outline::model::OutlineChat {
+        id: "chat-lead".into(),
+        space_id: Some("space-1".into()),
+        parent_chat_id: None,
+        title: "Lead".into(),
+        status: mast_proto::ChatIndicator::Errored,
+        archived: false,
+        stale: false,
+        branch: None,
+        harness: None,
+        pr_number: None,
+        visible: true,
+        activity: 0,
+        tool_failures: None,
+        launch_role: None,
+    }]);
+    let tab = cx.new(|cx| {
+        let mut details =
+            WorkItemDetails::new_embedded(state.clone(), gpui::WeakEntity::new_invalid(), "space-1".into(), LAUNCH.into(), "chat-1".into(), cx);
+        details.set_data(Some(snapshot.clone()), chats.clone());
+        details
+    });
+    let launch = snapshot.item(LAUNCH).unwrap().clone();
+    tab.update(cx, |tab, cx| {
+        let nodes = tab.prepare_tab_attention(&launch, &snapshot, cx);
+        assert!(nodes.iter().any(|node| node.state == "failing"), "the Lead's chat errored");
+        assert!(tab.tab_section_open("coordination", false, cx), "Coordination opens by default");
+        assert!(!tab.tab_section_open("description", false, cx), "a calm section still folds");
+    });
+}

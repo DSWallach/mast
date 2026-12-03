@@ -38,7 +38,9 @@ steps:
       visible: "#required-actions-resolve-*"
       text: "Required actions: 1 open"
     criterion: REQ-31.required-action.dark
-    caption: The section holding "Approve the search plan?" opens by itself, with the request's actions in reach.
+    caption: The section holding "Approve the search plan?" opens by itself, first under the header, with the request's actions in reach.
+  - scroll: { at: "#detail-section-required-actions-toggle", dy: -2400 }
+    caption: Scroll down to Coordination, the last section.
   - expect:
       visible: "#detail-section-coordination-summary"
       text: "Coordination: Manager, 5 roles"
@@ -46,6 +48,8 @@ steps:
     caption: Calm sections are accordion cards folded to a one-line summary; Coordination reads Manager, 5 roles.
   - click: "#detail-section-coordination-toggle"
     caption: Unfold Coordination.
+  - scroll: { at: "#detail-section-coordination-toggle", dy: -2400 }
+    caption: Scroll down so the whole role tree is in view.
   - expect:
       visible: "#details-role-elbow-d2-*"
     caption: The role tree joins Manager, Lead, and the Reviewer, Verifier and Coordinator under the Lead with elbow connectors, three levels deep.
@@ -72,13 +76,17 @@ steps:
     caption: The Chat tab opens, with no question since nothing was edited.
   - click: "#right-surface-details-tab"
     caption: Back to the Details tab.
+  - scroll: { at: "#details-tab-header", dy: -2400 }
+    caption: Scroll down to Coordination.
   - expect:
       visible: "#details-role-tree"
     criterion: DET-C-2.dark
     caption: Coordination is still unfolded; the toggle is kept for this item.
   # Leaving the tab with an unsaved edit asks first.
   - click: "#detail-section-coordination-toggle"
-    caption: Fold Coordination again so Instructions is on screen.
+    caption: Fold Coordination again.
+  - scroll: { at: "#detail-section-coordination-toggle", dy: 2400 }
+    caption: Scroll back up to Instructions.
   - click: "#detail-section-instructions-toggle"
     caption: Unfold Instructions.
   - click: "#work-item-instruction-add"
@@ -108,6 +116,8 @@ steps:
   # Resolve the Required Action from the tab.
   - click: "#right-surface-details-tab"
     caption: Back to the Details tab.
+  - scroll: { at: "#details-tab-header", dy: 2400 }
+    caption: Scroll to the top, where Required Actions is.
   - click: "#required-actions-resolve-*"
     caption: Dismiss "Approve the search plan?" from the tab.
   - expect:
