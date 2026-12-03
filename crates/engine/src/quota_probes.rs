@@ -634,7 +634,8 @@ pub(crate) struct TurnGate {
 
 pub(crate) struct TurnPermit {
     broker: Arc<QuotaBroker>,
-    /// `None` under a quota override, which reserves nothing.
+    /// The reservation this permit releases. An override creates no permit,
+    /// so a permit always comes from an admitted check that reserved.
     reservation: Option<u64>,
     pub(crate) account: ProbeAccount,
 }
