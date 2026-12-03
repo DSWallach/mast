@@ -96,6 +96,10 @@ pub(super) struct StartChatDialog {
     pub(super) worktrees: Option<Result<Vec<ExecutionWorktreeIdentity>, String>>,
     pub(super) pick: WorktreePick,
     pub(super) validation: ValidationState,
+    /// Preview only: the engine's answers were filled in by the scene, so late
+    /// replies (the preview has no engine, they fail) leave them alone.
+    #[cfg(feature = "snapshot")]
+    preview_pinned: bool,
     effective: Vec<EffectiveInstructionEntry>,
     pub(super) instructions_changed: bool,
     pub(super) instructions_open: bool,
@@ -132,6 +136,18 @@ pub(super) struct StartChatDialog {
 }
 
 impl StartChatDialog {
+    /// Whether a preview scene filled in the engine's answers (always false outside previews).
+    fn preview_pinned(&self) -> bool {
+        #[cfg(feature = "snapshot")]
+        {
+            self.preview_pinned
+        }
+        #[cfg(not(feature = "snapshot"))]
+        {
+            false
+        }
+    }
+
     pub(super) fn input_focus(&self, cx: &App) -> FocusHandle {
         self.input.read(cx).focus_handle(cx)
     }
@@ -453,6 +469,8 @@ impl Shell {
             worktrees: None,
             pick: WorktreePick::SpaceWorkspace,
             validation: ValidationState::Idle,
+            #[cfg(feature = "snapshot")]
+            preview_pinned: false,
             effective: effective.entries,
             instructions_changed,
             instructions_open: instructions_changed,
@@ -642,6 +660,8 @@ impl Shell {
             worktrees: None,
             pick: WorktreePick::SpaceWorkspace,
             validation: ValidationState::Idle,
+            #[cfg(feature = "snapshot")]
+            preview_pinned: false,
             effective: Vec::new(),
             instructions_changed: false,
             instructions_open: false,
@@ -843,13 +863,14 @@ impl Shell {
     }
 
     /// Preview only: the open dialog as it looks once the engine answered, with the
-    /// target's worktrees listed and validation passed. The preview has no engine,
-    /// so the real calls never return and cannot overwrite this.
+    /// target's worktrees listed and validation passed. The preview has no engine, so
+    /// the real calls fail; the dialog is pinned so their replies are dropped.
     #[cfg(feature = "snapshot")]
     pub(crate) fn preview_start_chat_ready(&mut self, cx: &mut Context<Self>) {
         let Some(dialog) = self.start_chat_dialog() else {
             return;
         };
+        dialog.preview_pinned = true;
         let root = dialog.target.describe_path().unwrap_or_default().to_owned();
         dialog.worktrees = Some(Ok(["dialogs-polish", "outline-rail"]
             .into_iter()
@@ -891,7 +912,7 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
-                let Some(dialog) = this.start_chat_dialog().filter(|d| d.item_id == item_id) else {
+                let Some(dialog) = this.start_chat_dialog().filter(|d| d.item_id == item_id && !d.preview_pinned()) else {
                     return;
                 };
                 dialog.validation = match result {
@@ -925,7 +946,7 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
-                let Some(dialog) = this.start_chat_dialog().filter(|d| d.item_id == item_id) else {
+                let Some(dialog) = this.start_chat_dialog().filter(|d| d.item_id == item_id && !d.preview_pinned()) else {
                     return;
                 };
                 match result {
