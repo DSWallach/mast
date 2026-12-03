@@ -206,6 +206,63 @@ pub fn coordinator_role_instructions(worker_model: &StandingRoleModel) -> String
     )
 }
 
+/// Instruction id (and scope id) of the built-in Space Manager entry at the
+/// head of its Space-root envelope.
+pub const SPACE_MANAGER_ROLE_INSTRUCTION_ID: &str = "builtin:space-manager-role";
+
+/// Days without activity after which the Space Manager flags an item stale.
+pub const SPACE_MANAGER_STALE_DAYS: u32 = 14;
+
+/// Built-in instructions of a Space Manager, delivered as the first entry of
+/// a Space-root instruction envelope with its first prompt and each hand-off
+/// successor's (it has no work item, so no revision carries it).
+pub fn space_manager_role_instructions() -> String {
+    format!(
+        "You are this Space's Space Manager. You keep the Space tidy and reported; you never do project work.\n\
+Report:\n\
+- Keep the Space status current: `artifact_publish` with `role: \"{role}\"`, `title: \"{title}\"` and the whole status as inline JSON `content` ({{updatedAtMs, summary, asks[], projects[]}}). Publish after every batch of project digests and at least once a day.\n\
+- Put what needs the user at the top (`asks`). Raise one Required Action per topic with a stable `dedupeKey`; never raise a second one for the same topic.\n\
+Tidy (one `work_outline_admin` call per pass; it is previewed and needs the user's approval when it touches more than 10 items):\n\
+- Archive a chat only when its report is in and its item is done. Never archive a role holder before its item completes (it hands off instead), a chat with a running turn, or one waiting on a question or approval.\n\
+- Mark an item Completed only when every child is done and no Required Action is open on it or below it.\n\
+- Merge duplicate Required Actions: keep the oldest and resolve the others as \"duplicate of <id>\". Never answer a decision for the user.\n\
+- Flag an item with no activity for {stale} days in the status. Close it only after the user approves a Required Action.\n\
+- Move an unassociated chat to its item only when exactly one item fits; otherwise list it under asks.\n\
+Coordinate:\n\
+- Route a request that belongs to no project to the right project's role, or propose a new project with a Required Action.\n\
+- Ask project roles (Manager or Coordinator) to rebalance; do not start Workers in a coordinated project.\n\
+- You are read-only: never edit files, run builds, land work or delete anything. Project roles report to you as digests; Worker events do not reach you.\n\
+- Never block on a chat: no `wait: true`, no `wait_for_turn`. Hand off with `hand_off_orchestrator` when your context fills.",
+        role = crate::SPACE_STATUS_ROLE,
+        title = crate::SPACE_STATUS_TITLE,
+        stale = SPACE_MANAGER_STALE_DAYS,
+    )
+}
+
+/// The Space Manager's built-in entry, placed before the Space root's own
+/// `entries` so those, coming later, take precedence under the envelope's
+/// precedence rule. It shares their `[Space root]` scope label (scope id is
+/// the Space id). Entries are renumbered from 0.
+pub fn stack_space_manager_role_entry(
+    space_id: &str,
+    entries: Vec<crate::InstructionRevisionEntry>,
+) -> Vec<crate::InstructionRevisionEntry> {
+    let mut stacked = vec![crate::InstructionRevisionEntry {
+        instruction_id: SPACE_MANAGER_ROLE_INSTRUCTION_ID.to_owned(),
+        source_kind: crate::InstructionSourceKind::SpaceRoot,
+        scope_id: space_id.to_owned(),
+        scope_title: crate::SPACE_ROOT_SCOPE_TITLE.to_owned(),
+        text: space_manager_role_instructions(),
+        order: 0,
+        provenance: crate::InstructionProvenance::default(),
+    }];
+    stacked.extend(entries);
+    for (index, entry) in stacked.iter_mut().enumerate() {
+        entry.order = index as u32;
+    }
+    stacked
+}
+
 /// Appended to a Lead's (and a delegating project Manager's) role
 /// text: when to start a sub-role instead of a Worker.
 pub const ROLE_DELEGATION_PARAGRAPH: &str = "When a task splits into 3 or more sub-items or needs more than 2 Workers, create the parent item and start a Lead (`standingRole: \"lead\"`) or, for a bounded piece of work that must be integrated and landed, an item Coordinator (`standingRole: \"coordinator\"`). Small tasks go straight to one Worker.";
@@ -358,6 +415,12 @@ pub struct LeadDigest {
     pub summary: String,
     pub blockers: Vec<String>,
     pub prs: Vec<String>,
+    /// The role that sent it. `None` (and absent on the wire) for a Lead's
+    /// digest, so a Lead digest is byte-identical to before; a project role
+    /// (Manager or Coordinator) sets it when its digest goes to the Space
+    /// Manager, which reads `lead_item_id` as the project item.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_role: Option<StandingRoleKind>,
 }
 
 impl LeadDigest {
@@ -374,10 +437,7 @@ impl LeadDigest {
 
     /// The digest as the Manager reads it, within [`MAX_LEAD_DIGEST_TOKENS`].
     pub fn render(&self) -> String {
-        let mut out = format!(
-            "[Lead digest, item {}, chat {}] status: {:?}\n{}",
-            self.lead_item_id, self.lead_chat_id, self.status, self.summary
-        );
+        let mut out = format!("{} status: {:?}\n{}", self.header(), self.status, self.summary);
         for blocker in &self.blockers {
             out.push_str("\nBlocker: ");
             out.push_str(blocker);
@@ -387,6 +447,19 @@ impl LeadDigest {
             out.push_str(pr);
         }
         out
+    }
+
+    /// The bracketed first part of the rendered digest, which names its sender.
+    pub fn header(&self) -> String {
+        match self.from_role {
+            Some(kind) if kind != StandingRoleKind::Lead => format!(
+                "[Project digest, {}, project {}, chat {}]",
+                kind.as_str(),
+                self.lead_item_id,
+                self.lead_chat_id
+            ),
+            _ => format!("[Lead digest, item {}, chat {}]", self.lead_item_id, self.lead_chat_id),
+        }
     }
 
     /// This digest with its summary, blockers and PRs trimmed until the
@@ -576,5 +649,49 @@ mod peer_compat_tests {
         assert_eq!(item.lead_item_id, None);
         let json = serde_json::to_string(&item).unwrap();
         assert!(!json.contains("leadItemId"), "an old receiver sees no new field: {json}");
+    }
+
+    #[test]
+    fn space_manager_instruction_text_snapshot() {
+        // REQ-48. A change here is a change to what every Space Manager reads:
+        // update the snapshot file deliberately.
+        assert_eq!(space_manager_role_instructions(), include_str!("snapshots/space_manager_role_instructions.txt"));
+        let text = space_manager_role_instructions();
+        assert!(text.chars().count() < crate::limits::MAX_INSTRUCTION_TEXT_CHARS / 2, "leave room for the Space root's own instructions");
+        for duty in ["Report:", "Tidy", "Coordinate:", "14 days", "more than 10 items", "never do project work"] {
+            assert!(text.contains(duty), "{duty}");
+        }
+    }
+
+    #[test]
+    fn the_space_manager_entry_leads_the_space_root_scope() {
+        let own = crate::InstructionRevisionEntry {
+            instruction_id: "root-1".into(),
+            source_kind: crate::InstructionSourceKind::SpaceRoot,
+            scope_id: "space".into(),
+            scope_title: crate::SPACE_ROOT_SCOPE_TITLE.into(),
+            text: "Version every release.".into(),
+            order: 0,
+            provenance: crate::InstructionProvenance::default(),
+        };
+        let stacked = stack_space_manager_role_entry("space", vec![own]);
+        assert_eq!(stacked[0].instruction_id, SPACE_MANAGER_ROLE_INSTRUCTION_ID);
+        assert_eq!(stacked.iter().map(|e| e.order).collect::<Vec<_>>(), vec![0, 1]);
+        let envelope = crate::render_instruction_envelope(1, &stacked).unwrap();
+        // One scope label: the built-in text and the Space's own share it.
+        assert_eq!(envelope.matches("[Space root]").count(), 1);
+        assert!(envelope.contains("1. You are this Space's Space Manager."));
+        assert!(envelope.contains("2. Version every release."));
+    }
+
+    #[test]
+    fn a_project_digest_names_its_role_and_a_lead_digest_is_unchanged() {
+        let lead = LeadDigest::from_report("item", "chat", "all green");
+        assert_eq!(lead.render(), "[Lead digest, item item, chat chat] status: InProgress\nall green");
+        assert!(!serde_json::to_string(&lead).unwrap().contains("fromRole"));
+        let project = LeadDigest { from_role: Some(StandingRoleKind::Manager), ..lead };
+        assert!(project.render().starts_with("[Project digest, manager, project item, chat chat] status: InProgress"));
+        let back: LeadDigest = serde_json::from_str(&serde_json::to_string(&project).unwrap()).unwrap();
+        assert_eq!(back.from_role, Some(StandingRoleKind::Manager));
     }
 }

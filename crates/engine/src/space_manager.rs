@@ -10,6 +10,8 @@
 //! so a turn-off, a hand-off or a deleted Space takes them away at the next
 //! call.
 
+pub mod digest;
+
 use mast_proto::{
     SetSpaceManagerBulkConfirmationParams, SetSpaceManagerEnabledParams,
     SetSpaceManagerEnabledReply, StartSpaceManagerParams, StartSpaceManagerReply,

@@ -12924,3 +12924,166 @@ async fn space_manager_cannot_reach_another_space_or_a_guessed_id() {
     assert!(!rig.core.workspace.chat("other-chat").unwrap().unwrap().archived);
     rig.core.shutdown().await;
 }
+
+// ---------------------------------------------------------------------------
+// Space Manager B2: project digests
+// ---------------------------------------------------------------------------
+
+/// A started Space Manager past its first turn, known to the wake router.
+async fn live_space_manager(rig: &Rig) -> String {
+    space_manager_enabled(rig, true, "sm-on").await;
+    let sm = start_space_manager(rig, "sm-start").await.unwrap()["chatId"].as_str().unwrap().to_owned();
+    wait_for_first_role_turn(rig, &sm).await;
+    rig.core.orchestrator_wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
+    sm
+}
+
+/// A second top-level project with its own Manager.
+async fn second_project_manager(rig: &Rig, op: &str) -> (String, String) {
+    rig.client
+        .call(methods::WORK_OUTLINE_MUTATE, json!({ "op": "createWorkItem", "spaceId": SPACE, "title": op, "operationId": op }))
+        .await
+        .unwrap();
+    let item = derive_id(op, roles::ITEM);
+    rig.client
+        .call(methods::WORK_OUTLINE_MUTATE, json!({ "op": "updateWorkItem", "workItemId": item, "changes": { "isProject": true }, "operationId": format!("{op}-mark") }))
+        .await
+        .unwrap();
+    let mut p = manager_params(rig, &format!("{op}-manager"), "Manage the other project");
+    p.work_item_id = item.clone();
+    let manager = launch(rig, &p).await.unwrap().chat_id;
+    wait_for(|| rig.core.workspace.standing_role_chat(mast_proto::StandingRoleKind::Manager, &item).as_deref() == Some(manager.as_str()), "second Manager role").await;
+    settle(rig, &manager).await;
+    (item, manager)
+}
+
+fn held_reports(rig: &Rig, chat: &str) -> Vec<String> {
+    rig.core.orchestrator_wakes.status(chat).held.iter().filter_map(|e| e.report.clone()).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn digest_routing_with_and_without_space_manager() {
+    // REQ-49
+    let (rig, manager) = lead_rig().await;
+    rig.core.orchestrator_wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
+    // No Space Manager: a top-level Manager has nobody to report to, as before.
+    let refused = rig.core.orchestrator_wakes.report_to_parent(&manager, "PROJ-A before").await.unwrap_err();
+    assert!(refused.contains("no parent chat"), "{refused}");
+
+    let sm = live_space_manager(&rig).await;
+    let sent = rig.core.orchestrator_wakes.report_to_parent(&manager, "PROJ-A release cut").await.unwrap();
+    assert_eq!(sent.parent_chat_id, sm);
+    assert_eq!(sent.delivery, "queuedForParent");
+    let held = held_reports(&rig, &sm);
+    assert_eq!(held.len(), 1, "{held:?}");
+    let header = format!("[Project digest, manager, project {}, chat {manager}] status: InProgress", rig.item);
+    assert!(held[0].starts_with(&header), "{}", held[0]);
+    assert!(held[0].contains("PROJ-A release cut"));
+    // A long report arrives bounded.
+    let long = format!("PROJ-A long\n{}", "detail ".repeat(3_000));
+    let sent = rig.core.orchestrator_wakes.report_to_parent(&manager, &long).await.unwrap();
+    assert!(sent.truncated);
+    let held = held_reports(&rig, &sm);
+    assert_eq!(held.len(), 1, "the newer digest replaces the older: {held:?}");
+    assert!(mast_proto::approx_tokens(&held[0]) <= mast_proto::MAX_LEAD_DIGEST_TOKENS);
+
+    // A Lead still reports to its Manager, never to the Space Manager.
+    let slice = lead_item(&rig, "Slice", None, json!({})).await;
+    let lead = start_lead(&rig, &slice, "lead", Some(&manager)).await.unwrap();
+    rig.core.orchestrator_wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
+    let sent = rig.core.orchestrator_wakes.report_to_parent(&lead, "LEAD-NOTE slice green").await.unwrap();
+    assert_eq!(sent.parent_chat_id, manager);
+    assert!(held_reports(&rig, &sm).iter().all(|r| !r.contains("LEAD-NOTE")));
+
+    // Turned off: back to the behaviour without one.
+    space_manager_enabled(&rig, false, "sm-off").await;
+    let refused = rig.core.orchestrator_wakes.report_to_parent(&manager, "PROJ-A after").await.unwrap_err();
+    assert!(refused.contains("no parent chat"), "{refused}");
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn worker_event_never_reaches_space_manager() {
+    // REQ-50
+    let (rig, manager) = lead_rig().await;
+    let sm = live_space_manager(&rig).await;
+    let slice = lead_item(&rig, "Slice", None, json!({})).await;
+    let lead = start_lead(&rig, &slice, "lead", Some(&manager)).await.unwrap();
+    let leaf = lead_item(&rig, "Leaf", Some(&slice), json!({})).await;
+    let leaf_worker = start_worker(&rig, &leaf, "leaf", &lead).await.unwrap();
+    let plain = lead_item(&rig, "Plain", None, json!({})).await;
+    let plain_worker = start_worker(&rig, &plain, "plain", &manager).await.unwrap();
+    rig.core.orchestrator_wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
+    let workers = [&leaf_worker, &plain_worker];
+    for worker in workers {
+        rig.core.orchestrator_wakes.report_to_parent(worker, "LEAF-NOISE tests green").await.unwrap();
+        rig.core.orchestrator_wakes.ingest_sessions(&[leaf_session(worker, mast_proto::SessionStatus::Errored)]).await;
+    }
+    // Even with every role above them archived, nothing falls through.
+    for chat in [&lead, &manager] {
+        rig.core.workspace.set_chat_archived(chat, true).unwrap();
+    }
+    wake_pass(&rig).await;
+    for worker in workers {
+        let _ = rig.core.orchestrator_wakes.report_to_parent(worker, "LEAF-NOISE again").await;
+        rig.core.orchestrator_wakes.ingest_sessions(&[leaf_session(worker, mast_proto::SessionStatus::Idle)]).await;
+        rig.core.orchestrator_wakes.ingest_sessions(&[leaf_session(worker, mast_proto::SessionStatus::Errored)]).await;
+    }
+    for worker in workers {
+        assert_manager_hears_nothing_of(&rig, &sm, worker);
+    }
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn space_manager_wakes_once_per_digest_batch() {
+    // REQ-51: two projects report within one window; one wake carries both.
+    let (rig, manager_a) = lead_rig().await;
+    let (_, manager_b) = second_project_manager(&rig, "project-b").await;
+    let sm = live_space_manager(&rig).await;
+    let turns_before = rig.mock.turns().len();
+    let wakes = &rig.core.orchestrator_wakes;
+    wakes.report_to_parent(&manager_a, "PROJ-A-FIRST draft").await.unwrap();
+    wakes.report_to_parent(&manager_b, "PROJ-B-ONLY merged").await.unwrap();
+    wakes.report_to_parent(&manager_a, "PROJ-A-SECOND release cut").await.unwrap();
+    let held = held_reports(&rig, &sm);
+    assert_eq!(held.len(), 2, "one digest per project: {held:?}");
+    assert!(held.iter().any(|r| r.contains("PROJ-A-SECOND")) && held.iter().any(|r| r.contains("PROJ-B-ONLY")));
+    assert!(held.iter().all(|r| !r.contains("PROJ-A-FIRST")), "replaced: {held:?}");
+    // Nothing is said inside the window.
+    wakes.evaluate(&sm, false).await;
+    assert!(rig.mock.turns()[turns_before..].iter().all(|t| !t.prompt.contains("PROJ-")));
+
+    wakes.test_advance_clock(WAKE_WINDOW_MS + 1_000);
+    wakes.evaluate(&sm, false).await;
+    wait_for(|| rig.mock.turns().iter().any(|t| t.prompt.contains("PROJ-A-SECOND")), "the Space Manager's wake").await;
+    settle(&rig, &sm).await;
+    wakes.evaluate(&sm, false).await;
+    let turns = rig.mock.turns();
+    let woken: Vec<_> = turns[turns_before..].iter().filter(|t| t.prompt.contains("PROJ-")).collect();
+    assert_eq!(woken.len(), 1, "one wake for the batch");
+    assert!(woken[0].prompt.contains("PROJ-B-ONLY"), "{}", woken[0].prompt);
+    assert!(!woken[0].prompt.contains("PROJ-A-FIRST"), "{}", woken[0].prompt);
+    assert!(held_reports(&rig, &sm).is_empty());
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_space_manager_publishes_the_space_status() {
+    let (rig, manager) = lead_rig().await;
+    let sm = live_space_manager(&rig).await;
+    let status = json!({
+        "updatedAtMs": 1_700_000_000_000_i64, "summary": "Two projects moving",
+        "asks": [{ "topic": "release", "title": "Approve the release", "dedupeKey": "release-1", "futureField": 1 }],
+        "projects": [{ "itemId": rig.item, "name": "Project A", "coordination": "manager", "state": "active", "done": 1, "total": 3 }],
+    })
+    .to_string();
+    let args = |content: &str| json!({ "title": "Space status", "role": "space-status", "content": content });
+    let published = role_tool(&rig, &sm, "sm-status", "artifact_publish", args(&status)).await.unwrap();
+    assert!(published.to_string().contains("artifactId"), "{published}");
+    let refused = role_tool(&rig, &manager, "mgr-status", "artifact_publish", args(&status)).await.unwrap_err();
+    assert!(refused.contains("only this Space's Space Manager"), "{refused}");
+    let bad = role_tool(&rig, &sm, "sm-bad", "artifact_publish", args("{\"updatedAtMs\":0}")).await.unwrap_err();
+    assert!(bad.contains("updatedAtMs"), "{bad}");
+    rig.core.shutdown().await;
+}

@@ -26,6 +26,10 @@ The Space Manager never edits files or lands work. Its own runs and every worker
 
 Turning the role off takes its rights away at the chat's next call, drops its pending wakes, and tells the chat once. Workers it started keep running. Turning the role on again starts with no chat and continues the same chain. A chat that ever held the role stays read-only. A Space hosted on an older device cannot start a Space Manager. A Space Manager needs a harness with a read-only mode, so Antigravity cannot hold the role.
 
+The Space Manager reads its duties from built-in instructions placed ahead of your Space root instructions: report, tidy and coordinate. It keeps a **Space status** current, with one ask per topic and one line per project. It tidies the outline: it archives finished chats whose reports are in, completes items whose children are all done, merges duplicate Required Actions, and flags items idle for 14 days, closing them only with your approval. It routes requests that belong to no project and never does project work.
+
+While the Space Manager is on and its chat is live, each project's Manager or Coordinator reports to it as a short project digest, whatever chat started that role. Digests that arrive together wake it once, and a newer digest from the same project replaces the older one. Workers' events never reach it; it hears about a project only through that project's digest. With the role off, project reports go where they did before.
+
 ## Colours
 
 In **Settings → Appearance → Role colours**, choose a highlight (a slim accent strip along the row edge) and border for each role: Coordinator, Manager, Lead, Verifier, Reviewer and Worker, plus pinned chats. Each role starts on a distinct theme colour. Use the theme defaults, choose a preset, or enter custom hex colours. Custom colours can have separate light and dark values. Turn on **Same for both** to share one value.

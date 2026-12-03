@@ -3226,6 +3226,10 @@ impl ArtifactsService {
             let _serial = lock(&self.inner.agent_publish_serial);
             return self.publish_coordinator_status(caller, &args, operation_id);
         }
+        if args.role.as_deref().is_some_and(mast_proto::is_space_status_role) {
+            let _serial = lock(&self.inner.agent_publish_serial);
+            return self.publish_space_status(caller, &args, operation_id);
+        }
         if args.content.is_some()
             || args.role.as_deref().is_some_and(mast_proto::is_manager_status_role)
         {
@@ -3364,6 +3368,65 @@ impl ArtifactsService {
             "url": reply.url,
             "storedPath": reply.stored_path,
             "note": "Manager status recorded. An unchanged document records no new revision.",
+        }), inserted))
+    }
+
+    /// The Space status, published by the Space's Space Manager as inline
+    /// JSON (a [`mast_proto::SpaceStatus`]): fixed title and role, on the
+    /// Space root (no work item). Only the chat holding the Space Manager role
+    /// right now may publish it.
+    fn publish_space_status(
+        &self,
+        caller: &AgentCaller,
+        args: &PublishArgs,
+        operation_id: String,
+    ) -> Outcome<(Value, Option<u32>)> {
+        let invalid = |message: &str| ArtifactError::invalid(message.to_owned());
+        let Some(content) = args.content.as_deref() else {
+            return Err(invalid("the Space status is published as inline `content`, not a file path"));
+        };
+        if !args.path.trim().is_empty() {
+            return Err(invalid("send either `path` or `content`, not both"));
+        }
+        if mast_proto::artifacts::normalize_title(&args.title)
+            != mast_proto::artifacts::normalize_title(mast_proto::SPACE_STATUS_TITLE)
+        {
+            return Err(invalid("the Space status has the title \"Space status\" with role \"space-status\""));
+        }
+        if args.pin_as_plan {
+            return Err(invalid("the Space status is not a plan; publish it without pinAsPlan"));
+        }
+        if self.workspace().space_manager_space_of_chat(&caller.chat_id).as_deref() != Some(caller.space_id.as_str()) {
+            return Err(invalid("only this Space's Space Manager publishes the Space status"));
+        }
+        mast_proto::validate_space_status(content).map_err(ArtifactError::invalid)?;
+        let dir = tempfile::tempdir().map_err(|e| ArtifactError::io(e.to_string()))?;
+        let source = dir.path().join("space-status.md");
+        std::fs::write(&source, content)
+            .map_err(|e| ArtifactError::invalid(format!("could not stage the status document: {e}")))?;
+        let recorded = self.record_with_receipt(PublishRequest {
+            space_id: caller.space_id.clone(),
+            work_item_id: None,
+            chat_id: Some(caller.chat_id.clone()),
+            source,
+            title: mast_proto::SPACE_STATUS_TITLE.to_owned(),
+            kind: Some(ArtifactKind::Markdown),
+            role: Some(mast_proto::SPACE_STATUS_ROLE.to_owned()),
+            note: args.note.clone().unwrap_or_default(),
+            pin_as_plan: false,
+            operation_id: Some(operation_id),
+            expected_base: None,
+            by: caller.actor(),
+        });
+        drop(dir);
+        let (reply, inserted) = recorded?;
+        Ok((json!({
+            "artifactId": reply.artifact_id,
+            "revision": reply.revision,
+            "changed": reply.changed,
+            "url": reply.url,
+            "storedPath": reply.stored_path,
+            "note": "Space status recorded. An unchanged document records no new revision.",
         }), inserted))
     }
 
