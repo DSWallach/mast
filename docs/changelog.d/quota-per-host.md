@@ -1,1 +1,0 @@
-- Provider quota is now enforced per host and per login. Turns on a per-project login are admitted against that login's own usage instead of always being held, a different login on the same host keeps its own budget, and a held turn names the login and what to do. An expired access token is held with its own reason and resumes after a fresh usage check succeeds.

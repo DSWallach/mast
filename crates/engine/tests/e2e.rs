@@ -26,7 +26,9 @@ const CHAT: &str = "chat-e2e";
 const VIEWER: &str = "viewer-device";
 
 fn run_request(prompt: &str) -> RunRequest {
-    RunRequest { scheduled_task: None, scheduled_notion_writes: None, approval_rules: false,
+    RunRequest {
+        origin: Default::default(),
+        scheduled_task: None, scheduled_notion_writes: None, approval_rules: false,
         prompt: prompt.into(),
         harness: None,
         model: None,
@@ -1234,7 +1236,7 @@ async fn claude_multiple_questions_resolve_through_command_queue() {
     assert_eq!(input.questions.len(), 3);
     let answers = input.questions.iter().zip([vec!["B"], vec!["C", "D"], vec!["custom response"]])
         .map(|(q, labels)| mast_proto::UserInputAnswer { question_id: q.id.clone(), labels: labels.into_iter().map(str::to_owned).collect() }).collect();
-    queue_as_viewer(handle.doc(), "cmd-multi-answer", SessionCommandPayload::RespondInput { request_id: input.request_id, answers });
+    queue_as_viewer(handle.doc(), "cmd-multi-answer", SessionCommandPayload::RespondInput { request_id: input.request_id, answers, origin: Default::default() });
     let response_path = dir.path().join("multi-question-response.json");
     wait_for(|| response_path.exists(), "Claude response").await;
     let response: serde_json::Value = serde_json::from_slice(&std::fs::read(response_path).unwrap()).unwrap();
@@ -1334,6 +1336,7 @@ async fn custom_approval_reply_interrupts_and_delivers_new_instruction() {
     let input = core.sessions.session_status(CHAT).unwrap().awaiting_input.unwrap();
     let correction = "Use the existing checkout instead";
     queue_as_viewer(handle.doc(), "cmd-correction", SessionCommandPayload::RespondInput {
+        origin: Default::default(),
         request_id: input.request_id.clone(),
         answers: vec![mast_proto::UserInputAnswer {
             question_id: input.questions[0].id.clone(), labels: vec![correction.into()],
@@ -1482,6 +1485,7 @@ async fn respond_input_resolves_pending_question() {
         handle.doc(),
         "cmd-answer-1",
         SessionCommandPayload::RespondInput {
+            origin: Default::default(),
             request_id,
             answers: vec![mast_proto::UserInputAnswer {
                 question_id: "unknown".into(),
@@ -1628,6 +1632,7 @@ async fn wrong_id_respond_is_rejected_and_correct_answer_still_resumes() {
         handle.doc(),
         "cmd-answer-bogus",
         SessionCommandPayload::RespondInput {
+            origin: Default::default(),
             request_id: "bogus-id".into(),
             answers: vec![mast_proto::UserInputAnswer {
                 question_id: "q1".into(),
@@ -1675,6 +1680,7 @@ async fn wrong_id_respond_is_rejected_and_correct_answer_still_resumes() {
         handle.doc(),
         "cmd-answer-right",
         SessionCommandPayload::RespondInput {
+            origin: Default::default(),
             request_id,
             answers: vec![mast_proto::UserInputAnswer {
                 question_id: "q1".into(),
@@ -2009,6 +2015,7 @@ async fn harness_emitted_input_twin_is_dropped_and_answer_resumes() {
         handle.doc(),
         "cmd-answer-twin",
         SessionCommandPayload::RespondInput {
+            origin: Default::default(),
             request_id,
             answers: vec![mast_proto::UserInputAnswer {
                 question_id: "q1".into(),
@@ -2260,7 +2267,9 @@ async fn real_claude_sees_uploaded_image_inline() {
          what solid color is this image? Reply with exactly one lowercase word.\n\n\
          Attached images (local files — open them to view):\n- {path}"
     );
-    let request = RunRequest { scheduled_task: None, scheduled_notion_writes: None, approval_rules: false,
+    let request = RunRequest {
+        origin: Default::default(),
+        scheduled_task: None, scheduled_notion_writes: None, approval_rules: false,
         prompt,
         harness: None,
         model: Some("haiku".into()),

@@ -253,6 +253,8 @@ impl Composer {
                 "text": queue_text,
                 "attachments": attachment_paths,
                 "holdForTurnEnd": true,
+                // Typed in the composer: never held by a quota cap.
+                "origin": "user",
             });
             let reply = engine
                 .client()
@@ -275,6 +277,8 @@ impl Composer {
             .is_some();
         let command = SessionCommandPayload::Run {
             request: RunRequest {
+                // A message typed in the composer is never held by a quota cap.
+                origin: mast_proto::TurnOrigin::User,
                 approval_rules: resolved.approval_rules,
                 scheduled_task: None,
                 scheduled_notion_writes: None,

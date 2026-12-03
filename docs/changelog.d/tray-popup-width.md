@@ -1,1 +1,0 @@
-- The Linux tray menu now stays within the screen. Long labels are shortened to 40 columns and a submenu shows at most 12 rows, with the rest on further pages, so the menu is not split into columns on small screens. Menu items keep their identity when the menu refreshes.

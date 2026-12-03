@@ -21,12 +21,18 @@ pub struct SubmissionAttempt<'a> {
     pub operation_id: &'a str,
     pub chat_id: &'a str,
     pub command_id: Option<&'a str>,
+    /// Who started the turn. A `User` turn is never held by a cap.
+    pub origin: mast_proto::TurnOrigin,
 }
 
 #[derive(Debug, PartialEq)]
 pub enum SubmissionQuota {
     Proceed { reservation: Option<u64> },
     Hold(AccountAdmission),
+    /// A user-typed turn the broker would have held. It is claimed and sent
+    /// on the chat's own route; the admission says what was overridden, so
+    /// the caller can show a non-blocking warning.
+    UserOverride(AccountAdmission),
     AlreadyClaimed,
 }
 
@@ -89,6 +95,9 @@ pub fn claim_submission(
         model,
         estimated_share,
     );
+    // A turn the user typed is never held: with no reservation it is claimed
+    // all the same and goes out on its own route.
+    let user_turn = attempt.origin == mast_proto::TurnOrigin::User;
     let write = || -> Result<QuotaWrite, EngineError> {
         let receipt = serde_json::to_string(&Receipt {
             provider: provider.slug(),
@@ -105,7 +114,7 @@ pub fn claim_submission(
             chat_id: attempt.chat_id,
             receipt: &receipt,
         };
-        if checked.admitted() {
+        if checked.admitted() || user_turn {
             Ok(store.claim_quota_attempt_checked(&record, attempt.command_id)?)
         } else {
             Ok(store.save_quota_hold_checked(&record)?)
@@ -116,6 +125,9 @@ pub fn claim_submission(
         (Ok(QuotaWrite::Written), reservation) if checked.admitted() => {
             Ok(SubmissionQuota::Proceed { reservation })
         }
+        // Not admitted, so the broker reserved nothing; the user's turn is
+        // claimed all the same and the caller shows a warning.
+        (Ok(QuotaWrite::Written), _) if user_turn => Ok(SubmissionQuota::UserOverride(checked)),
         (Ok(QuotaWrite::Written), _) => Ok(SubmissionQuota::Hold(checked)),
         (refused, reservation) => {
             if let Some(reservation) = reservation {
@@ -184,12 +196,14 @@ mod tests {
             operation_id: "operation",
             chat_id: "same-chat",
             command_id: Some("command"),
+            origin: mast_proto::TurnOrigin::Agent,
         };
         let new_turn = SubmissionAttempt {
             attempt_id: "new-attempt",
             operation_id: "new-operation",
             chat_id: first.chat_id,
             command_id: Some("new-command"),
+            origin: mast_proto::TurnOrigin::Agent,
         };
         let submit = |store: &DocsStore, attempt: &SubmissionAttempt<'_>| {
             claim_submission(

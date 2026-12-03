@@ -54,6 +54,10 @@ pub struct QueuedMessage {
     /// are never folded into a later note.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_chat_id: Option<String>,
+    /// Who started this row's turn. Written by the sender, never inferred
+    /// from `source_chat_id`; absent on older rows, which are agent-led.
+    #[serde(default, skip_serializing_if = "mast_proto::TurnOrigin::is_agent")]
+    pub origin: mast_proto::TurnOrigin,
 }
 
 /// Most queued rows one delivery may fold in ahead of a new note from the
@@ -158,6 +162,7 @@ impl QueuedMessage {
             edited_at: None,
             delivery_gate: None,
             source_chat_id: None,
+            origin: mast_proto::TurnOrigin::Agent,
         }
     }
 }
@@ -1186,6 +1191,9 @@ fn write_queued_map(map: &loro::LoroMap, item: &QueuedMessage) -> Result<(), Doc
     if let Some(source) = &item.source_chat_id {
         map.insert("sourceChatId", source.as_str())?;
     }
+    if item.origin == mast_proto::TurnOrigin::User {
+        map.insert("turnOrigin", "user")?;
+    }
     Ok(())
 }
 
@@ -1234,6 +1242,10 @@ fn queued_from_json(v: serde_json::Value) -> Option<QueuedMessage> {
             .and_then(|value| value.as_str())
             .filter(|value| !value.is_empty())
             .map(str::to_owned),
+        origin: match v.get("turnOrigin").and_then(|value| value.as_str()) {
+            Some("user") => mast_proto::TurnOrigin::User,
+            _ => mast_proto::TurnOrigin::Agent,
+        },
     })
 }
 
@@ -1481,6 +1493,7 @@ mod tests {
 
     fn item(id: &str, text: &str) -> QueuedMessage {
         QueuedMessage {
+            origin: Default::default(),
             id: id.into(),
             text: text.into(),
             attachments: Vec::new(),
@@ -1495,6 +1508,7 @@ mod tests {
 
     fn from_sender(id: &str, text: &str, sender: &str) -> QueuedMessage {
         QueuedMessage {
+            origin: Default::default(),
             source_chat_id: Some(sender.into()),
             ..item(id, text)
         }
@@ -1555,6 +1569,7 @@ mod tests {
 
     fn held(id: &str, text: &str, sender: &str) -> QueuedMessage {
         QueuedMessage {
+            origin: Default::default(),
             delivery_gate: Some(QueueDeliveryGate::HeldUntilWork { since_ms: 7 }),
             ..from_sender(id, text, sender)
         }

@@ -302,6 +302,9 @@ pub(crate) fn deliver_user_message_checked<T: 'static>(
                 attachments: Vec::new(),
             },
             operation_id,
+            // The user's own reply: never held by a quota cap, the same as
+            // the busy-Chat path through `queue_message`.
+            origin: mast_proto::TurnOrigin::User,
         };
         // The id an earlier busy-Chat send of this operation held its row under.
         let held_id = derive_id(&params.operation_id, mast_proto::work_outline::roles::MESSAGE);
