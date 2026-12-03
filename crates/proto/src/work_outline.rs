@@ -4062,7 +4062,7 @@ mod tests {
         assert_eq!(limits::MAX_DESCRIPTION_CHARS, 8_000);
         assert_eq!(limits::MAX_CHILDREN_PER_PARENT, 2_000);
         assert_eq!(limits::MAX_ORDER_KEY_LEN, 64);
-        assert!(limits::MAX_OP_UTF16_UNITS < 16 * 1024);
+        const { assert!(limits::MAX_OP_UTF16_UNITS < 16 * 1024) };
     }
 
     #[test]
