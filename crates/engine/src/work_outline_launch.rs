@@ -3781,6 +3781,7 @@ No active workers.");
 
     /// Create the Chat row, or verify the existing one is this launch's
     /// (same Space, same execution root). Never retargets.
+    #[allow(clippy::too_many_arguments)] // flat parameters; a params struct would reshape every caller
     fn ensure_chat(
         &self,
         chat_id: &str,
