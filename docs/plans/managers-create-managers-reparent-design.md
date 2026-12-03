@@ -61,3 +61,8 @@ Design leaves hooks for delegated sub-managers: the Manager-creates-Manager chec
 
 ## Open questions
 None blocking. Assumption to flag: reparent across projects is refused for non-admin actors; admin and UI may cross projects within a Space.
+
+## Roles audit (e585c460) folded in
+- B/C tiers, `AdoptManagerChat` and the Manager UI are built on v0.3.1 and are reused as-is. This work only widens who may call `adopt_manager_chat` (a Manager may adopt a chat it parents), adds `standingRole: manager` to `create_chat`, and adds the reparent operation. No second adoption or hand-off path.
+- A1 (`ProjectCoordination`, branch work/roles-a1-coordination 8d0c5de70) is **not** reimplemented and not depended on. "Make it a project" here means the existing `isProject` flag (`project` / `convert_to_project` admin steps), which exists on swarm-fix today. If A1 lands later and gates the Manager row/slot behind coordination Off/Manager, `check_manager_launch` and `adopt_manager` must also require coordination = Manager. That is one extra condition in `manager_may_create_manager_in`; flagged for the A1 landing, not stubbed now.
+- Sequencing: v0.3.1 lands on main before swarm-fix and swarm-fix will merge origin/v0.3.1 (174 commits) after T5. This branch is rebased onto the new swarm-fix tip before completion, and the engine/proto call sites listed above are re-checked against the v0.3.1 versions of `manager_controls.rs`, `standing_roles.rs` and `admin_tool.rs` then.
