@@ -1648,13 +1648,22 @@ impl ArtifactTab {
                     let Some(chat_id) = holder.clone() else { return };
                     let state = app_state.clone();
                     this.update(cx, |_, cx| {
-                        crate::work_outline::required_actions_view::deliver_user_message(
+                        let delivery = crate::work_outline::required_actions_view::deliver_user_message(
                             state,
                             chat_id.clone(),
                             message,
                             crate::work_outline::actions::new_operation_id(),
                             cx,
-                        )
+                        );
+                        cx.spawn(async move |this, cx| {
+                            if let Err(error) = delivery.await {
+                                this.update(cx, |tab, cx| {
+                                    tab.notice = Some(format!("The Space Manager wasn\u{2019}t told: {error}"));
+                                    cx.notify();
+                                })
+                                .ok();
+                            }
+                        })
                         .detach();
                     })
                     .ok();
