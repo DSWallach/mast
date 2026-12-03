@@ -14,7 +14,8 @@ impl Shell {
         let state = self.state.read(cx);
         let mut open = 0;
         for space in &state.spaces {
-            let Some(outline) = state.work_outline(&space.id).snapshot() else {
+            let load = state.work_outline(&space.id);
+            let Some(outline) = load.snapshot() else {
                 continue;
             };
             open += outline
