@@ -145,41 +145,116 @@ fn coordination_label(wire: &str) -> String {
     }
 }
 
-/// Items of `project_id`'s subtree (the project included) touched on each of
-/// the last [`SPARK_DAYS`] days, oldest first.
-pub(crate) fn activity(snapshot: &WorkOutlineSnapshot, project_id: &str, now_ms: i64) -> Vec<u32> {
-    let mut days = vec![0; SPARK_DAYS];
-    for item in &snapshot.items {
-        let mut cursor = Some(item);
-        let mut inside = false;
-        // The outline is shallow; the bound stops a malformed cycle.
-        for _ in 0..64 {
-            let Some(current) = cursor else { break };
-            if current.id == project_id {
-                inside = true;
-                break;
-            }
-            cursor = current.parent_work_item_id.as_deref().and_then(|parent| snapshot.item(parent));
-        }
-        if !inside {
-            continue;
-        }
-        let age = (now_ms - item.updated_at).max(0) / DAY_MS;
-        if let Ok(age) = usize::try_from(age)
-            && age < SPARK_DAYS
-        {
-            days[SPARK_DAYS - 1 - age] += 1;
+/// An id → position index over one outline snapshot, with each item's
+/// parent position, so ancestor walks cost one step per level instead of a
+/// scan of the whole outline. Build it once per snapshot revision
+/// ([`OutlineIndex::is_for`]) and reuse it across renders.
+#[derive(Debug, Default)]
+pub(crate) struct OutlineIndex {
+    space_id: String,
+    revision: u64,
+    len: usize,
+    position: std::collections::HashMap<String, usize>,
+    parent: Vec<Option<usize>>,
+}
+
+impl OutlineIndex {
+    pub(crate) fn new(snapshot: &WorkOutlineSnapshot) -> Self {
+        let position: std::collections::HashMap<String, usize> = snapshot
+            .items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| (item.id.clone(), index))
+            .collect();
+        let parent = snapshot
+            .items
+            .iter()
+            .map(|item| item.parent_work_item_id.as_deref().and_then(|id| position.get(id).copied()))
+            .collect();
+        Self {
+            space_id: snapshot.space_id.clone(),
+            revision: snapshot.revision,
+            len: snapshot.items.len(),
+            position,
+            parent,
         }
     }
-    days
+
+    /// `id`'s item in `snapshot`, by the index when it is for `snapshot`.
+    pub(crate) fn item<'a>(&self, snapshot: &'a WorkOutlineSnapshot, id: &str) -> Option<&'a mast_proto::WorkItemView> {
+        if !self.is_for(snapshot) {
+            return snapshot.item(id);
+        }
+        self.position.get(id).and_then(|index| snapshot.items.get(*index))
+    }
+
+    /// Whether this index was built from `snapshot`'s revision.
+    pub(crate) fn is_for(&self, snapshot: &WorkOutlineSnapshot) -> bool {
+        self.space_id == snapshot.space_id && self.revision == snapshot.revision && self.len == snapshot.items.len()
+    }
+
+    /// Items of each project's subtree (the project included) touched on
+    /// each of the last [`SPARK_DAYS`] days, oldest first, for every id in
+    /// `project_ids` in one pass over the outline. The second value counts
+    /// ancestor steps, so a test can pin the cost to items × depth.
+    pub(crate) fn activity(
+        &self,
+        snapshot: &WorkOutlineSnapshot,
+        project_ids: &[&str],
+        now_ms: i64,
+    ) -> (std::collections::HashMap<String, Vec<u32>>, usize) {
+        let mut days: std::collections::HashMap<String, Vec<u32>> = project_ids
+            .iter()
+            .map(|id| ((*id).to_owned(), vec![0; SPARK_DAYS]))
+            .collect();
+        let wanted: std::collections::HashMap<usize, &str> = project_ids
+            .iter()
+            .filter_map(|id| self.position.get(*id).map(|index| (*index, *id)))
+            .collect();
+        let mut steps = 0;
+        if wanted.is_empty() || !self.is_for(snapshot) {
+            return (days, steps);
+        }
+        for (index, item) in snapshot.items.iter().enumerate() {
+            let age = (now_ms - item.updated_at).max(0) / DAY_MS;
+            let Some(slot) = usize::try_from(age).ok().filter(|age| *age < SPARK_DAYS).map(|age| SPARK_DAYS - 1 - age)
+            else {
+                continue;
+            };
+            let mut cursor = Some(index);
+            // The outline is shallow; the bound stops a malformed cycle.
+            for _ in 0..64 {
+                let Some(current) = cursor else { break };
+                steps += 1;
+                if let Some(project) = wanted.get(&current)
+                    && let Some(counts) = days.get_mut(*project)
+                {
+                    counts[slot] += 1;
+                }
+                cursor = self.parent[current];
+            }
+        }
+        (days, steps)
+    }
+}
+
+/// Items of `project_id`'s subtree (the project included) touched on each of
+/// the last [`SPARK_DAYS`] days, oldest first.
+#[cfg(test)]
+pub(crate) fn activity(snapshot: &WorkOutlineSnapshot, project_id: &str, now_ms: i64) -> Vec<u32> {
+    let (mut days, _) = OutlineIndex::new(snapshot).activity(snapshot, &[project_id], now_ms);
+    days.remove(project_id).unwrap_or_else(|| vec![0; SPARK_DAYS])
 }
 
 /// The briefing for `status` at `now_ms`. `chat_title` names a role chat;
 /// `snapshot` (when loaded) supplies project names for asks and activity.
+/// `index` is the snapshot's [`OutlineIndex`] when the caller keeps one;
+/// without it (or when it is for another revision) one is built here.
 pub(crate) fn briefing_view(
     status: &SpaceStatus,
     now_ms: i64,
     snapshot: Option<&WorkOutlineSnapshot>,
+    index: Option<&OutlineIndex>,
     chat_title: &dyn Fn(&str) -> Option<String>,
 ) -> BriefingView {
     let local = Local.timestamp_millis_opt(status.updated_at_ms).single();
@@ -191,6 +266,15 @@ pub(crate) fn briefing_view(
         .single()
         .map(|at| at.hour())
         .unwrap_or(9);
+    let built;
+    let index = match (snapshot, index) {
+        (Some(snapshot), Some(index)) if index.is_for(snapshot) => Some(index),
+        (Some(snapshot), _) => {
+            built = OutlineIndex::new(snapshot);
+            Some(&built)
+        }
+        (None, _) => None,
+    };
     let project_name = |id: &str| {
         status
             .projects
@@ -198,7 +282,12 @@ pub(crate) fn briefing_view(
             .find(|project| project.item_id == id)
             .map(|project| project.name.clone())
             .filter(|name| !name.trim().is_empty())
-            .or_else(|| snapshot.and_then(|s| s.item(id)).map(|item| item.title.clone()))
+            .or_else(|| {
+                snapshot
+                    .zip(index)
+                    .and_then(|(snapshot, index)| index.item(snapshot, id))
+                    .map(|item| item.title.clone())
+            })
             .unwrap_or_else(|| "A project no longer in this Space".to_owned())
     };
     let asks = status
@@ -224,6 +313,11 @@ pub(crate) fn briefing_view(
         0 => "Nothing needs you.".to_owned(),
         1 => "1 thing needs you.".to_owned(),
         count => format!("{count} things need you."),
+    };
+    let project_ids = status.projects.iter().map(|project| project.item_id.as_str()).collect::<Vec<_>>();
+    let mut activity = match (snapshot, index) {
+        (Some(snapshot), Some(index)) => index.activity(snapshot, &project_ids, now_ms).0,
+        _ => Default::default(),
     };
     let projects = status
         .projects
@@ -258,9 +352,7 @@ pub(crate) fn briefing_view(
                 .stale_since_ms
                 .map(|since| format!("stale {}", ago(now_ms, since).trim_end_matches(" ago"))),
             progress: format!("{} of {} items done", project.done, project.total),
-            activity: snapshot
-                .map(|snapshot| activity(snapshot, &project.item_id, now_ms))
-                .unwrap_or_default(),
+            activity: activity.remove(&project.item_id).unwrap_or_default(),
         })
         .collect();
     BriefingView {
@@ -731,7 +823,7 @@ mod tests {
     fn space_manager_briefing_renders_summary_and_numbered_asks() {
         let snapshot = snapshot();
         let title = |id: &str| (id == "c1").then(|| "Mast Manager chat".to_owned());
-        let view = briefing_view(&status(), NOW, Some(&snapshot), &title);
+        let view = briefing_view(&status(), NOW, Some(&snapshot), None, &title);
         assert!(view.kicker.starts_with("Space status \u{b7} "), "{}", view.kicker);
         assert_eq!(view.need_line, "2 things need you.");
         assert_eq!(view.summary, "Two of three projects are moving.");
@@ -759,9 +851,68 @@ mod tests {
         assert_eq!(docs.role_chat, None);
     }
 
+    /// F1: ten projects of 2,000 items each. Activity for every project is
+    /// one pass over the outline with ancestor walks through the index, so
+    /// the work is bounded by items × depth, not items² × projects.
+    #[test]
+    fn briefing_activity_stays_linear_over_a_large_outline() {
+        const PROJECTS: usize = 10;
+        const PER_PROJECT: usize = 2_000;
+        let mut items = Vec::with_capacity(PROJECTS * (PER_PROJECT + 1));
+        for project in 0..PROJECTS {
+            let project_id = format!("p{project}");
+            items.push(WorkItemView {
+                updated_at: NOW - 10 * DAY_MS,
+                ..fixture_item(&project_id, "space", None, &project_id, "Project", WorkItemStatus::Active, &[], &[])
+            });
+            for child in 0..PER_PROJECT {
+                // Four levels: every 10th item hangs under the one before it.
+                let parent = if child % 10 == 0 || child % 4 == 0 {
+                    project_id.clone()
+                } else {
+                    format!("{project_id}-{}", child - 1)
+                };
+                let id = format!("{project_id}-{child}");
+                items.push(WorkItemView {
+                    updated_at: NOW - (child % SPARK_DAYS) as i64 * DAY_MS - 1,
+                    ..fixture_item(&id, "space", Some(&parent), &id, "Item", WorkItemStatus::Active, &[], &[])
+                });
+            }
+        }
+        let snapshot = WorkOutlineSnapshot { space_id: "space".into(), revision: 7, items, ..Default::default() };
+        let total = snapshot.items.len();
+        let index = OutlineIndex::new(&snapshot);
+        assert!(index.is_for(&snapshot));
+        let ids = (0..PROJECTS).map(|project| format!("p{project}")).collect::<Vec<_>>();
+        let id_refs = ids.iter().map(String::as_str).collect::<Vec<_>>();
+        let (days, steps) = index.activity(&snapshot, &id_refs, NOW);
+        assert!(steps <= total * 5, "{steps} ancestor steps for {total} items: not linear");
+        for id in &ids {
+            assert_eq!(days[id].iter().sum::<u32>() as usize, PER_PROJECT, "{id}: every child counted once");
+        }
+
+        let status = SpaceStatus {
+            updated_at_ms: NOW,
+            projects: ids
+                .iter()
+                .map(|id| SpaceProjectStatus { item_id: id.clone(), ..Default::default() })
+                .collect(),
+            ..Default::default()
+        };
+        let view = briefing_view(&status, NOW, Some(&snapshot), Some(&index), &|_| None);
+        assert_eq!(view.projects.len(), PROJECTS);
+        assert!(view.projects.iter().all(|row| row.activity.iter().sum::<u32>() as usize == PER_PROJECT));
+        assert_eq!(view.projects[3].name, "Project", "a nameless project's title comes through the index");
+
+        let moved = WorkOutlineSnapshot { revision: 8, ..snapshot.clone() };
+        assert!(!index.is_for(&moved), "a new revision needs a new index");
+        let rebuilt = briefing_view(&status, NOW, Some(&moved), Some(&index), &|_| None);
+        assert_eq!(rebuilt.projects, view.projects, "a stale index is rebuilt, not trusted");
+    }
+
     #[test]
     fn an_ask_button_sends_action_title_and_key() {
-        let view = briefing_view(&status(), NOW, None, &|_| None);
+        let view = briefing_view(&status(), NOW, None, None, &|_| None);
         let ask = &view.asks[0];
         assert_eq!(ask.project_id.as_deref(), Some("p1"));
         assert_eq!(
@@ -775,7 +926,7 @@ mod tests {
     fn an_unknown_project_reads_as_a_sentence_not_its_id() {
         let mut status = status();
         status.asks[0].project = Some("p-gone".into());
-        let view = briefing_view(&status, NOW, None, &|_| None);
+        let view = briefing_view(&status, NOW, None, None, &|_| None);
         assert_eq!(view.asks[0].project.as_deref(), Some("A project no longer in this Space"));
         assert_eq!(view.asks[0].project_id.as_deref(), Some("p-gone"));
     }
@@ -784,9 +935,9 @@ mod tests {
     fn the_headline_counts_one_and_none() {
         let mut one = status();
         one.asks.truncate(1);
-        assert_eq!(briefing_view(&one, NOW, None, &|_| None).need_line, "1 thing needs you.");
+        assert_eq!(briefing_view(&one, NOW, None, None, &|_| None).need_line, "1 thing needs you.");
         let none = SpaceStatus { updated_at_ms: NOW, ..Default::default() };
-        let view = briefing_view(&none, NOW, None, &|_| None);
+        let view = briefing_view(&none, NOW, None, None, &|_| None);
         assert_eq!(view.need_line, "Nothing needs you.");
         assert!(view.asks.is_empty() && view.projects.is_empty());
         assert_eq!(view.updated, "Updated just now");

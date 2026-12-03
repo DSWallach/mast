@@ -1011,7 +1011,7 @@ fn space_children(space: &OutlineSpace, ctx: &mut Ctx<'_>, root_matched: bool) -
 /// ordinary home: combined with the Space row, the chat's children come
 /// first under the Space; not combined, the Space Manager's own row comes
 /// first, with the chat's children under it. Filtered and searched views
-/// show the row only for children that match.
+/// show the row only when its own chat or one of its children matches.
 fn space_manager_nodes(
     space_id: &str,
     snapshot: &WorkOutlineSnapshot,
@@ -1022,6 +1022,13 @@ fn space_manager_nodes(
         return Vec::new();
     };
     let mut kids = Vec::new();
+    // The held chat itself passes the attention filter and the search the
+    // way any chat row does: it is visible (the filters' verdict) and its
+    // title or branch matches the query.
+    let own_match = row.chat_id.as_deref().and_then(|id| ctx.chats.get(id)).is_some_and(|chat| {
+        chat.visible
+            && (root_matched || text_matches(&ctx.options.query, &[Some(&chat.title), chat.branch.as_deref()]))
+    });
     if let Some(chat_id) = row.chat_id.as_deref() {
         for list in ctx.by_home.values_mut() {
             list.retain(|chat| chat.id != chat_id);
@@ -1033,7 +1040,7 @@ fn space_manager_nodes(
             .collect();
     }
     let filtering = ctx.options.attention_only || !ctx.options.query.is_empty();
-    if ctx.options.combine_role_with_item || (filtering && kids.is_empty()) {
+    if ctx.options.combine_role_with_item || (filtering && kids.is_empty() && !own_match) {
         return kids;
     }
     vec![Node {
@@ -2016,6 +2023,28 @@ pub(crate) mod tests {
         let model = flatten(&spaces, &chats, &HashSet::new(), &searched);
         assert!(model.row(&row_key::space_manager("s1")).is_none());
         assert!(model.row(&row_key::space_manager("s2")).is_none());
+
+        // A held row whose own chat needs the user stays under the
+        // attention filter, and a search matching its chat's title keeps it,
+        // even with no matching children.
+        let mut needs_you = chats.clone();
+        for chat in &mut needs_you {
+            chat.visible = chat.id == "chat-sm";
+        }
+        let filtered = OutlineOptions { attention_only: true, ..opts() };
+        let model = flatten(&spaces, &needs_you, &HashSet::new(), &filtered);
+        assert!(model.row(&row_key::space_manager("s1")).is_some(), "its own chat needs you");
+        assert!(model.row(&row_key::space_manager("s2")).is_none(), "the placeholder stays out");
+        let title = chats.iter().find(|chat| chat.id == "chat-sm").unwrap().title.clone();
+        let searched = OutlineOptions { query: title, ..opts() };
+        let model = flatten(&spaces, &chats, &HashSet::new(), &searched);
+        assert!(model.row(&row_key::space_manager("s1")).is_some(), "its chat's title matches");
+        let mut quiet = chats.clone();
+        for chat in &mut quiet {
+            chat.visible = false;
+        }
+        let model = flatten(&spaces, &quiet, &HashSet::new(), &filtered);
+        assert!(model.row(&row_key::space_manager("s1")).is_none(), "nothing needs you");
 
         // A single Space: the row is the first root.
         let spaces = [ready("s1", "Repo", held.clone())];

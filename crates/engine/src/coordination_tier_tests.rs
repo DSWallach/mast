@@ -161,3 +161,16 @@ fn check_roles_are_never_routing_targets() {
     assert_eq!(pick("a"), Some("cl".into()));
     assert!(!is_item_role(Reviewer) && !is_item_role(Verifier));
 }
+
+/// Two Manager, Lead or Coordinator roles on one item: the pick is the
+/// greater role id, never the registry order.
+#[test]
+fn a_tie_at_one_depth_never_depends_on_registry_order() {
+    let s = snap(&[("p", None), ("x", Some("p"))]);
+    let mut roles = vec![role(Manager, "p", "cm"), role(Lead, "x", "cl"), role(Coordinator, "x", "cc")];
+    let live = |_: &str| true;
+    let pick = |roles: &[mast_proto::StandingRole]| deepest_live_role(roles, &s, &live, "x", None).and_then(|r| r.current_chat_id);
+    assert_eq!(pick(&roles), Some("cl".into()));
+    roles.reverse();
+    assert_eq!(pick(&roles), Some("cl".into()));
+}

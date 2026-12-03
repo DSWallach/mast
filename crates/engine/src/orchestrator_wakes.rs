@@ -707,6 +707,10 @@ struct Inner {
     clock: Clock,
     #[cfg(debug_assertions)]
     test_clock_offset_ms: std::sync::atomic::AtomicI64,
+    /// Runs once inside a chat ingest, after it re-read the stored rows and
+    /// before it applies them (see [`OrchestratorWakes::test_pause_next_ingest`]).
+    #[cfg(debug_assertions)]
+    test_ingest_pause: Mutex<Option<(String, Box<dyn FnOnce() + Send>)>>,
     store: Option<PathBuf>,
     /// Ends the watchers: they hold the sessions/doc-host graph alive.
     cancel: tokio_util::sync::CancellationToken,
@@ -1024,6 +1028,8 @@ impl OrchestratorWakes {
                 clock,
                 #[cfg(debug_assertions)]
                 test_clock_offset_ms: std::sync::atomic::AtomicI64::new(0),
+                #[cfg(debug_assertions)]
+                test_ingest_pause: Mutex::new(None),
                 store,
                 cancel: tokio_util::sync::CancellationToken::new(),
                 remote_reports: std::sync::OnceLock::new(),
@@ -1160,6 +1166,15 @@ impl OrchestratorWakes {
     #[doc(hidden)]
     pub fn test_advance_clock(&self, by_ms: i64) {
         self.inner.test_clock_offset_ms.fetch_add(by_ms, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Run `pause` once in the next chat ingest that carries `chat_id`,
+    /// between its read of the stored rows and their apply, with the ingest
+    /// lock held. A test blocks there to interleave another step.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn test_pause_next_ingest(&self, chat_id: &str, pause: impl FnOnce() + Send + 'static) {
+        *lock(&self.inner.test_ingest_pause) = Some((chat_id.to_owned(), Box::new(pause)));
     }
 
     pub(crate) fn spawn_watchers(&self) {
@@ -2628,6 +2643,19 @@ impl OrchestratorWakes {
                 HashMap::new()
             }
         };
+        #[cfg(debug_assertions)]
+        {
+            let pause = {
+                let mut slot = lock(&self.inner.test_ingest_pause);
+                match slot.as_ref() {
+                    Some((id, _)) if chats.iter().any(|chat| &chat.id == id) => slot.take().map(|(_, pause)| pause),
+                    _ => None,
+                }
+            };
+            if let Some(pause) = pause {
+                pause();
+            }
+        }
         let now = self.now();
         let mut recorded: HashSet<String> = HashSet::new();
         let mut archived = Vec::new();

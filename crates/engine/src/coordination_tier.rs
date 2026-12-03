@@ -324,7 +324,14 @@ pub fn deepest_live_role(
         .filter(|role| skip_scope != Some(role.scope_item_id.as_str()))
         .filter(|role| snapshot.is_within(&role.scope_item_id, item))
         .filter(|role| role_is_live(role, snapshot, chat_live))
-        .max_by_key(|role| item_depth(snapshot, &role.scope_item_id))
+        // Deepest scope wins. Should one item hold two such roles, the
+        // greater role id wins, so the pick never depends on registry order
+        // (the Set Role popover's `nearest_check_parent` mirrors this).
+        .max_by(|a, b| {
+            item_depth(snapshot, &a.scope_item_id)
+                .cmp(&item_depth(snapshot, &b.scope_item_id))
+                .then_with(|| a.id.cmp(&b.id))
+        })
         .cloned()
 }
 

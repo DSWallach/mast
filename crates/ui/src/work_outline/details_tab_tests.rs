@@ -608,6 +608,10 @@ fn the_space_manager_tab_ends_with_its_role_tree(cx: &mut gpui::TestAppContext) 
         vcx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is drawn")).top()
     };
     assert!(vcx.debug_bounds("space-root-details").is_none(), "not the Space settings page");
+    assert!(
+        vcx.debug_bounds("resolve-merged-handoffs").is_none(),
+        "the read-only Details leave the Space's handoff setting to Space settings"
+    );
     let header = top(vcx, "space-manager-details-header");
     let built_in = top(vcx, "detail-section-space-manager-instructions-toggle");
     let instructions = top(vcx, "detail-section-instructions-toggle");

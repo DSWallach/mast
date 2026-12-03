@@ -351,6 +351,10 @@ fn refuse_assistant_directive_write(method: &str, params: &serde_json::Value) ->
     Ok(())
 }
 
+fn template_node_sets_coordination(node: &mast_proto::TemplateNode) -> bool {
+    node.coordination.is_some() || node.children.iter().any(template_node_sets_coordination)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -405,8 +409,4 @@ mod tests {
             serde_json::from_value::<MutateParams>(example.clone()).unwrap();
         }
     }
-}
-
-fn template_node_sets_coordination(node: &mast_proto::TemplateNode) -> bool {
-    node.coordination.is_some() || node.children.iter().any(template_node_sets_coordination)
 }

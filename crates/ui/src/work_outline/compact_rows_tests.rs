@@ -1037,3 +1037,48 @@ fn clicking_the_space_manager_placeholder_starts_it_once_and_opens_the_chat(cx: 
     assert!(!outline.read_with(vcx, |outline, _| outline.space_manager_is_starting("s1")));
     assert!(opened(&events), "the new chat opens");
 }
+
+/// F2: a single-Space outline has no Space row, so the Space Manager's
+/// entry carries the selection when its chat is open in the chat panel.
+#[gpui::test]
+fn the_single_space_manager_entry_is_selected_while_its_chat_is_open(cx: &mut gpui::TestAppContext) {
+    use mast_proto::StandingRoleKind;
+    let mut snapshot = crate::work_outline::store::fixture_snapshot("s1");
+    snapshot.standing_roles.push(mast_proto::StandingRole {
+        id: mast_proto::standing_role_id(StandingRoleKind::SpaceManager, "s1"),
+        role: StandingRoleKind::SpaceManager,
+        scope_item_id: "s1".into(),
+        current_chat_id: Some("chat-sm".into()),
+        chain: Vec::new(),
+        fallback_chain: Vec::new(),
+        state: mast_proto::StandingRoleState::Idle,
+        worker_model: None,
+        read_only: None,
+        disabled_at_ms: None,
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let (overview, state, vcx) = outline_overview(cx, dir.path());
+    overview.update(vcx, |o, cx| {
+        o.set_outline_loads(fixture_loads(Some(snapshot)), cx);
+        o.set_mode(OverviewMode::Outline, cx);
+    });
+    let outline = overview.read_with(vcx, |o, _| o.outline.clone());
+    outline.update(vcx, |outline, cx| outline.set_combine_role_with_item(true, cx));
+    draw(vcx);
+    assert!(row_bounds(vcx, "outline-space-manager-row".to_owned()).is_some(), "the entry shows");
+    assert!(row_bounds(vcx, "outline-space-manager-row-selected".to_owned()).is_none(), "not selected yet");
+    state.update(vcx, |state, _| state.selected_chat = Some("chat-sm".into()));
+    overview.update(vcx, |o, cx| {
+        o.chat_panel_open = true;
+        cx.notify();
+    });
+    draw(vcx);
+    assert!(row_bounds(vcx, "outline-space-manager-row-selected".to_owned()).is_some(), "selected while open");
+    state.update(vcx, |state, _| state.selected_chat = Some("other".into()));
+    overview.update(vcx, |o, cx| {
+        o.chat_panel_open = true;
+        cx.notify();
+    });
+    draw(vcx);
+    assert!(row_bounds(vcx, "outline-space-manager-row-selected".to_owned()).is_none(), "cleared when another chat opens");
+}

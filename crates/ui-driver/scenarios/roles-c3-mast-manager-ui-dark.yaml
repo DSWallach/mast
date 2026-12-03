@@ -15,35 +15,35 @@ steps:
   - expect:
       visible: "#overview-mast-manager-off"
       timeout_ms: 10000
-    criterion: MM-A-1.off
+    criterion: MM-A-1.off-dark
     caption: With no Mast Manager set, the Overview's top card reads "Mast Manager is off".
   - click: "#overview-mast-manager-settings"
     caption: Click Settings on the card.
   - expect:
       visible: "#settings-mast-manager"
       timeout_ms: 10000
-    criterion: MM-A-1.settings-general
+    criterion: MM-A-1.settings-general-dark
     caption: Settings opens on General, which holds only the Mast Manager row.
   - click: "#settings-mast-manager-toggle"
     caption: Turn the Mast Manager on.
   - expect:
       visible: "#settings-mast-manager-none"
       timeout_ms: 10000
-    criterion: MM-A-2.settings-none
+    criterion: MM-A-2.settings-none-dark
     caption: With no chat yet, General offers Start and Change chat.
   - click: "#settings-back"
     caption: Leave Settings.
   - expect:
       visible: "#overview-mast-manager-none"
       timeout_ms: 10000
-    criterion: MM-A-2.no-chat
+    criterion: MM-A-2.no-chat-dark
     caption: The card reads "No Mast Manager chat yet".
   - click: "#overview-mast-manager-start"
     caption: Click Start Mast Manager.
   - expect:
       visible: "#overview-assistant"
       timeout_ms: 15000
-    criterion: MM-A-2.enabled
+    criterion: MM-A-2.enabled-dark
     caption: The card now shows the new Mast Manager chat in the Manager colour.
   - key: "mod-,"
     caption: Open Settings again.
@@ -52,7 +52,7 @@ steps:
   - expect:
       visible: "#settings-mast-manager-holder"
       timeout_ms: 10000
-    criterion: MM-A-3.settings-holder
+    criterion: MM-A-3.settings-holder-dark
     caption: General shows the holder chat with Open and Change chat.
   - click: "#settings-mast-manager-toggle"
     caption: Turn the Mast Manager off.
@@ -61,5 +61,5 @@ steps:
   - expect:
       visible: "#overview-mast-manager-off"
       timeout_ms: 10000
-    criterion: MM-A-3.off-again
+    criterion: MM-A-3.off-again-dark
     caption: The card is back to "Mast Manager is off".

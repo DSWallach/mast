@@ -95,6 +95,17 @@ impl OutlineView {
         }
     }
 
+    /// Whether the single-Space entry is the open selection: its chat is in
+    /// the chat panel, or Details shows its row. A single-Space outline has
+    /// no Space row to highlight, so the entry carries the highlight.
+    pub(crate) fn space_manager_entry_selected(&self, row: &SpaceManagerRow) -> bool {
+        row.chat_id
+            .as_deref()
+            .is_some_and(|id| self.panel_chat.as_deref() == Some(id))
+            || self.details_key.as_deref()
+                == Some(super::super::model::row_key::space_manager(&row.space_id).as_str())
+    }
+
     /// The single-Space entry: the Space's name over the sub-line, the rail
     /// and the chip.
     pub(super) fn render_space_manager_entry(
@@ -106,9 +117,19 @@ impl OutlineView {
     ) -> AnyElement {
         let colour = theme.role_strip(RoleColorKey::SpaceManager);
         let open = row.clone();
+        let selected = self.space_manager_entry_selected(row);
         div()
             .id("outline-space-manager-row")
             .debug_selector(|| "outline-space-manager-row".into())
+            // A marker a flow can find: the entry is the open selection.
+            .when(selected, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .size_0()
+                        .debug_selector(|| "outline-space-manager-row-selected".into()),
+                )
+            })
             .role(gpui::Role::Button)
             .aria_label(SharedString::from(format!("{label}, {}", sub_line(row))))
             .relative()
@@ -123,6 +144,12 @@ impl OutlineView {
             .gap(px(6.0))
             .cursor_pointer()
             .rounded(px(theme.ui_style.tokens.panel_radius.unwrap_or(4.0)))
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .when(selected, |el| {
+                el.bg(theme.element_hover)
+                    .border_color(crate::components::outline_row_highlight(theme))
+            })
             .hover(|el| el.bg(theme.element_hover))
             .children(
                 crate::components::role_accent_strip(colour, theme)

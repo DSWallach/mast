@@ -629,7 +629,9 @@ impl WorkItemDetails {
             crate::components::SummaryChip::neutral("0 open")
         };
         let resolve_merged = snapshot.space_settings.resolve_merged_handoffs;
-        let is_space_root = self.item_id == SPACE_ROOT_ITEM_ID;
+        // The Space Manager's read-only Details (the embedded Space root)
+        // leaves the Space setting out; it lives on the Space root page.
+        let is_space_root = self.item_id == SPACE_ROOT_ITEM_ID && !self.embedded;
         let section = self.section(
             "required-actions",
             "Required actions",

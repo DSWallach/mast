@@ -12542,6 +12542,51 @@ async fn stale_rig(report: &str) -> StaleRig {
     StaleRig { rig, manager, slice, worker, successor, before }
 }
 
+/// MUI-v035: an ingest that read the stored rows before a completion's
+/// re-parent, and applies them after it, would take the worker's old parent
+/// for a move and send its held report back to the completed Lead. The
+/// re-parent waits for the ingest under the chat ingest lock, so the report
+/// stays with the Manager.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ingest_read_before_a_completion_reparent_never_moves_the_report_back() {
+    let StaleRig { rig, manager, slice, worker, successor, .. } = stale_rig("REPORT-INTERLEAVED").await;
+    let (read_tx, read_rx) = std::sync::mpsc::channel::<()>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    rig.core.orchestrator_wakes.test_pause_next_ingest(&worker, move || {
+        let _ = read_tx.send(());
+        let _ = go_rx.recv_timeout(std::time::Duration::from_secs(30));
+    });
+    // An ingest carrying the worker reads the rows (the worker still under
+    // the successor) and stops before applying them. Completing the item
+    // only after that read keeps any watcher's completion pass behind it.
+    let wakes = rig.core.orchestrator_wakes.clone();
+    let rows = rig.core.workspace.read_chats().unwrap();
+    let ingest = tokio::spawn(async move { wakes.ingest_chats(&rows).await });
+    tokio::task::spawn_blocking(move || read_rx.recv_timeout(std::time::Duration::from_secs(30)))
+        .await
+        .unwrap()
+        .expect("the ingest read the rows");
+    complete_item(&rig, &slice, "complete-slice").await;
+    // The completion pass runs meanwhile. Without the lock it re-parents and
+    // moves the report now; with it, the re-parent waits for the ingest.
+    let wakes = rig.core.orchestrator_wakes.clone();
+    let snapshot = outline(&rig);
+    let completion = tokio::spawn(async move { wakes.ingest_snapshot(&snapshot).await });
+    for _ in 0..50 {
+        if completion.is_finished() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    go_tx.send(()).unwrap();
+    ingest.await.unwrap();
+    completion.await.unwrap();
+    assert_eq!(parent_of(&rig, &worker).as_deref(), Some(manager.as_str()));
+    assert!(held_report(&rig.core, &manager, "REPORT-INTERLEAVED"), "the late ingest moved the report back");
+    assert!(!held_report(&rig.core, &successor, "REPORT-INTERLEAVED"));
+    rig.core.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stale_chat_snapshot_never_moves_a_held_report_back_after_a_hand_off() {
     let StaleRig { rig, manager, slice, worker, successor, before } = stale_rig("REPORT-BEFORE-STALE").await;

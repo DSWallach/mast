@@ -311,6 +311,9 @@ pub(crate) struct ArtifactTab {
     /// stay disabled until it is delivered or fails, so a double click
     /// doesn't send it twice.
     briefing_ask_pending: bool,
+    /// The briefing's id → item index, kept for one outline snapshot
+    /// revision so a render doesn't rescan the outline per project.
+    briefing_index: std::cell::RefCell<Option<Rc<crate::overview::space_briefing::OutlineIndex>>>,
     web: Option<Box<dyn ArtifactWebHost>>,
     web_factory: WebHostFactory,
     markdown: Option<Entity<crate::files::markdown_preview::MarkdownPreview>>,
@@ -474,6 +477,7 @@ impl ArtifactTab {
             notice: None,
             busy: false,
             briefing_ask_pending: false,
+            briefing_index: Default::default(),
             web: None,
             web_factory,
             markdown: None,
@@ -1679,7 +1683,7 @@ impl ArtifactTab {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         use crate::overview::space_briefing::{
-            BriefingAction, BriefingNotice, briefing_view, render_briefing, render_notice,
+            BriefingAction, BriefingNotice, OutlineIndex, briefing_view, render_briefing, render_notice,
         };
         let space_id = self.artifact(cx).map(|artifact| artifact.space_id).unwrap_or_default();
         let state = self.state.read(cx);
@@ -1700,7 +1704,16 @@ impl ArtifactTab {
             Err(error) => Some(BriefingNotice::Error(error.clone())),
             Ok(_) => None,
         };
-        let view = status.ok().map(|status| briefing_view(status, model::now_ms(), snapshot.as_deref(), &title));
+        let index = snapshot.as_deref().map(|snapshot| {
+            let mut cached = self.briefing_index.borrow_mut();
+            match cached.as_ref() {
+                Some(index) if index.is_for(snapshot) => index.clone(),
+                _ => cached.insert(Rc::new(OutlineIndex::new(snapshot))).clone(),
+            }
+        });
+        let view = status
+            .ok()
+            .map(|status| briefing_view(status, model::now_ms(), snapshot.as_deref(), index.as_deref(), &title));
         let shell = self.shell.clone();
         let app_state = self.state.clone();
         let this = cx.entity().downgrade();

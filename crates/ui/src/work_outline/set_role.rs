@@ -233,8 +233,8 @@ fn parent_role(snapshot: &WorkOutlineSnapshot, role: &mast_proto::StandingRole) 
 /// (`max_by_key(item_depth)`) among those whose scope contains the item.
 /// Walking the item's path from the item itself upward and stopping at the
 /// first item with a live role finds that same depth. Should one item hold
-/// two such roles, `max_by_key` keeps the last in registry order, so this
-/// keeps the last too.
+/// two such roles, both take the one with the greater role id, so the pick
+/// never depends on registry order.
 pub(crate) fn nearest_check_parent(
     snapshot: &WorkOutlineSnapshot,
     chats: Option<&[mast_proto::Chat]>,
@@ -246,8 +246,8 @@ pub(crate) fn nearest_check_parent(
             .standing_roles
             .iter()
             .filter(|role| role.scope_item_id == item.id && is_check_parent(role.role) && role_live(snapshot, chats, role))
-            .filter_map(|role| parent_role(snapshot, role))
-            .next_back()
+            .max_by(|a, b| a.id.cmp(&b.id))
+            .and_then(|role| parent_role(snapshot, role))
     })
 }
 
@@ -1064,9 +1064,12 @@ mod tests {
         snapshot.standing_roles.push(role(StandingRoleKind::Lead, API_AUTH, "lead"));
         assert_eq!(parent(&snapshot, API_AUTH).as_deref(), Some("lead"));
         assert_eq!(parent(&snapshot, API).as_deref(), Some(CHAT_API), "a role below the item is not above it");
-        // Two at one depth: the engine's max_by_key keeps the last, and so does this.
+        // Two at one depth: the greater role id wins ("lead:" over
+        // "coordinator:"), as in the engine, whatever the registry order.
         snapshot.standing_roles.push(role(StandingRoleKind::Coordinator, API_AUTH, "coord"));
-        assert_eq!(parent(&snapshot, API_AUTH).as_deref(), Some("coord"));
+        assert_eq!(parent(&snapshot, API_AUTH).as_deref(), Some("lead"));
+        snapshot.standing_roles.reverse();
+        assert_eq!(parent(&snapshot, API_AUTH).as_deref(), Some("lead"), "registry order does not matter");
     }
 
     #[test]
