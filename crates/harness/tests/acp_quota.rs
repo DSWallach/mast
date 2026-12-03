@@ -51,6 +51,7 @@ fn agent(dir: &Path) -> AcpHarness {
 
 fn request(prompt: &str, sandbox: SandboxLevel) -> RunRequest {
     RunRequest {
+        origin: Default::default(),
         scheduled_task: None,
         scheduled_notion_writes: None,
         approval_rules: false,

@@ -172,8 +172,9 @@ pub async fn adopt_item_role_chat(
 /// An adopted chat that was assigned to another item (a Worker's task) is
 /// moved to the project it now manages, as a started Manager is: it no longer
 /// holds the Worker's item. An unassigned chat stays unassigned. A replay
-/// repeats the write with the same derived `operationId`, so it repairs one
-/// that did not happen and is a no-op otherwise.
+/// finds the chat already on the project and writes nothing; that check, not
+/// the derived `operationId` (assignments are not deduplicated by it), is what
+/// makes a replay a no-op. A replay after a write that did not happen repairs it.
 fn assign_to_project(workspace: &WorkspaceHost, actor: Actor<'_>, p: &AdoptManagerChatParams, space_id: &str) -> Result<(), AdoptRefusal> {
     use mast_proto::work_outline::{derive_id, roles};
     let Some(item) = workspace.chat_assigned_work_item(&p.chat_id, space_id) else { return Ok(()) };

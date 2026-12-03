@@ -409,6 +409,7 @@ impl Composer {
         let command = SessionCommandPayload::RespondInput {
             request_id: request_id.clone(),
             answers,
+            origin: mast_proto::TurnOrigin::User,
         };
         let failure_chat = chat_id.clone();
         let params = match serde_json::to_value(&command) {

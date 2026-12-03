@@ -72,7 +72,9 @@ fn start(core: &EngineCore, cwd: &std::path::Path, prompt: String) {
             CHAT,
             SessionCommandPayload::Run {
                 message_id: uuid::Uuid::new_v4().to_string(),
-                request: RunRequest { scheduled_task: None, scheduled_notion_writes: None, approval_rules: false,
+                request: RunRequest {
+                    origin: Default::default(),
+                    scheduled_task: None, scheduled_notion_writes: None, approval_rules: false,
                     prompt,
                     harness: Some(HarnessId::Cursor),
                     model: Some("muse-spark-1.3".into()),

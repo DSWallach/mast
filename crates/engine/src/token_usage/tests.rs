@@ -3,6 +3,7 @@ use mast_proto::{HarnessId, SandboxLevel};
 
 fn request() -> RunRequest {
     RunRequest {
+        origin: Default::default(),
         prompt: "test".into(),
         harness: Some(HarnessId::ClaudeCode),
         model: None,

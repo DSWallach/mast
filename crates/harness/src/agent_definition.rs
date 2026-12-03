@@ -521,6 +521,7 @@ mod tests {
     #[test]
     fn only_harnesses_with_named_agents_accept_the_option() {
         let mut request = RunRequest {
+            origin: Default::default(),
             prompt: "p".into(),
             harness: None,
             model: None,

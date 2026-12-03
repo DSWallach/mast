@@ -131,13 +131,12 @@ impl SideChatPane {
             cx.notify();
             return;
         };
-        let params = serde_json::json!({
-            "chatId": self.chat_id,
-            "messageId": uuid::Uuid::new_v4().to_string(),
-            "text": text,
-            "holdForTurnEnd": true,
-            "targetDeviceId": self.host(cx),
-        });
+        let params = queue_params(
+            &self.chat_id,
+            &uuid::Uuid::new_v4().to_string(),
+            &text,
+            self.host(cx),
+        );
         self.input.update(cx, |input, cx| input.set_text("", cx));
         self.sending = true;
         self.notice = None;
@@ -510,9 +509,36 @@ impl Shell {
     }
 }
 
+/// The `QueueMessage` params for a question typed into the pane. The user
+/// wrote it, so a quota cap never holds it.
+fn queue_params(
+    chat_id: &str,
+    message_id: &str,
+    text: &str,
+    host: Option<String>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "chatId": chat_id,
+        "messageId": message_id,
+        "text": text,
+        "holdForTurnEnd": true,
+        "targetDeviceId": host,
+        "origin": "user",
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_typed_side_chat_question_is_queued_as_the_users_own_turn() {
+        let params = queue_params("side", "m1", "why?", Some("desk".into()));
+        assert_eq!(params["origin"], "user");
+        assert_eq!(params["chatId"], "side");
+        assert_eq!(params["text"], "why?");
+        assert_eq!(params["targetDeviceId"], "desk");
+    }
     use mast_doc::{MessagePart, MessageRole, MessageStatus, SessionMessageEntry};
 
     fn entry(

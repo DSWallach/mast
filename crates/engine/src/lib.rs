@@ -42,6 +42,7 @@ pub mod change_requests;
 pub mod chat2_host;
 mod chat_links;
 mod chat_persistence;
+pub mod chat_reports;
 pub mod build_jobs;
 pub mod chat_workspace_plan;
 pub mod context_profile;
@@ -109,6 +110,7 @@ pub mod review_dispatch;
 pub mod spec_loop_driver;
 pub mod spec_audit;
 pub mod spec_orchestrator;
+pub mod spec_project;
 pub mod spec_world;
 pub mod review_sidecar;
 pub mod rpc;
@@ -1164,7 +1166,20 @@ impl EngineCore {
         }
         let spec_loop = spec_loop_driver::engine_driver(
             &workspace, &artifacts, sessions.agent_tokens().pending_handoffs.living_docs(),
-            std::sync::Arc::new(spec_world::UnwiredAudit),
+            // S6: auditors dispatched like reviews; verdicts read from each
+            // auditor's latest `report_to_parent`.
+            std::sync::Arc::new(spec_audit::ReviewerSpecAuditPort {
+                dispatcher: std::sync::Arc::new(review_dispatch.clone()),
+                reports: std::sync::Arc::new(orchestrator_wakes.latest_reports()),
+                living_docs: sessions.agent_tokens().pending_handoffs.living_docs(),
+            }),
+            merge_queue.clone(),
+            std::sync::Arc::new(spec_project::EngineChatActivity {
+                workspace: workspace.clone(),
+                sessions: sessions.clone(),
+                doc_host: doc_host.clone(),
+                build_jobs: build_queue.as_ref().ok().cloned(),
+            }),
         );
         Ok(Self {
             scheduled_tasks,

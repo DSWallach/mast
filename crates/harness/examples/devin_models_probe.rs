@@ -37,7 +37,9 @@ async fn main() -> anyhow::Result<()> {
         context_profile: None,
         approval: None,
     };
-    let request = RunRequest { scheduled_task: None, scheduled_notion_writes: None, approval_rules: false,
+    let request = RunRequest {
+        origin: Default::default(),
+        scheduled_task: None, scheduled_notion_writes: None, approval_rules: false,
         prompt: "Reply with exactly: Devin model discovery verified. Do not use tools.".into(),
         harness: None,
         model: Some(model.clone()),

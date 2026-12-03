@@ -3358,7 +3358,7 @@ impl RpcService for EngineRpc {
                             "a held note needs a message id, a sending chat and no attachments".into())),
                     }
                 } else {
-                    self.doc_host.queue_user_message(&p.chat_id, p.message_id.as_deref(), &p.text, p.attachments, p.hold_for_turn_end, p.source_chat_id).await
+                    Box::pin(self.doc_host.queue_message_from(&p.chat_id, p.message_id.as_deref(), &p.text, p.attachments, p.hold_for_turn_end, p.source_chat_id, p.origin)).await
                 };
                 let id = queued
                     .map_err(|e| {
