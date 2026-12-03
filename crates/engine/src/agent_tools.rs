@@ -1066,10 +1066,11 @@ fn check_child_config(
     parent_is_lead: bool,
 ) -> Result<(), AgentToolError> {
     let parent_auto = parent.is_some_and(|c| c.auto_approve);
-    let cap = match parent {
-        Some(_) if parent_is_lead => SandboxLevel::WorkspaceWrite,
-        Some(c) => c.sandbox,
-        None => SandboxLevel::WorkspaceWrite,
+    // A Lead's cap is plain workspace-write: its own Auto does not lift it to full access.
+    let cap_rank = match parent {
+        Some(_) if parent_is_lead => sandbox_rank(SandboxLevel::WorkspaceWrite),
+        Some(c) => effective_rank(c.sandbox, parent_auto),
+        None => effective_rank(SandboxLevel::WorkspaceWrite, parent_auto),
     };
     check_child_auto_approve(parent, child.auto_approve)?;
     let parent_rules = parent.is_some_and(|c| c.approval_rules);
@@ -1080,7 +1081,7 @@ fn check_child_config(
              Rules or Auto (never wider than its parent)",
         ));
     }
-    if effective_rank(child.sandbox, child.auto_approve) > effective_rank(cap, parent_auto) {
+    if effective_rank(child.sandbox, child.auto_approve) > cap_rank {
         return Err(AgentToolError::refused(
             AgentToolErrorCode::Forbidden,
             "a child chat can never have a wider sandbox than its parent (only a Lead's workers may exceed their read-only parent, up to workspace-write)",
@@ -5492,6 +5493,25 @@ mod tests {
         assert!(check_child_config(Some(&lead), &cfg(DangerFullAccess, false), true).is_err());
         assert!(check_child_config(Some(&lead), &cfg(WorkspaceWrite, true), true).is_err());
         assert!(check_child_config(Some(&lead), &cfg(ReadOnly, false), true).is_ok());
+    }
+
+    #[test]
+    fn an_auto_lead_still_caps_its_children_at_workspace_write() {
+        use SandboxLevel::*;
+        // An Auto Lead is read-only with Auto on: its own Auto must not lift the cap to full access.
+        let auto_lead = cfg(ReadOnly, true);
+        assert!(check_child_config(Some(&auto_lead), &cfg(WorkspaceWrite, false), true).is_ok());
+        assert!(check_child_config(Some(&auto_lead), &cfg(ReadOnly, false), true).is_ok());
+        let err = check_child_config(Some(&auto_lead), &cfg(DangerFullAccess, false), true).unwrap_err();
+        assert!(format!("{err:?}").contains("wider sandbox"), "{err:?}");
+        // An Auto child runs full access unless it is read-only, so it is refused too; a read-only Auto child is not wider.
+        assert!(check_child_config(Some(&auto_lead), &cfg(WorkspaceWrite, true), true).is_err());
+        assert!(check_child_config(Some(&auto_lead), &cfg(DangerFullAccess, true), true).is_err());
+        assert!(check_child_config(Some(&auto_lead), &cfg(ReadOnly, true), true).is_ok());
+        // A non-Lead Auto parent keeps its Auto reach.
+        assert!(check_child_config(Some(&cfg(WorkspaceWrite, true)), &cfg(DangerFullAccess, true), false).is_ok());
+        // A Lead that is not on Auto cannot start an Auto child at all.
+        assert!(check_child_config(Some(&cfg(ReadOnly, false)), &cfg(ReadOnly, true), true).is_err());
     }
 
     #[test]

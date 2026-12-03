@@ -2782,11 +2782,6 @@ fn check_existing_posture(chat: &Chat, args: &CreateChatArgs) -> anyhow::Result<
     Ok(())
 }
 
-/// Permissiveness order of sandbox levels.
-/// The harness's own spelling of the requested context window. `200k`,
-/// `200000` and `200K` are one size; Claude Code lists `200k` and Codex
-/// `200000`, so the request is matched by tokens and the catalog's choice id
-/// is what is stored. `None` when the model does not offer that size.
 /// The `contextWindow` model option for a request, checked against the model's
 /// catalog (see [`resolve_context_window`]). Out of `create_chat` for the same
 /// stack-frame reason as [`add_failover_report`].
@@ -2851,6 +2846,10 @@ fn add_failover_report(
     }
 }
 
+/// The harness's own spelling of the requested context window. `200k`,
+/// `200000` and `200K` are one size; Claude Code lists `200k` and Codex
+/// `200000`, so the request is matched by tokens and the catalog's choice id
+/// is what is stored. `None` when the model does not offer that size.
 fn resolve_context_window(requested: &str, choices: &[&str]) -> Option<String> {
     if let Some(exact) = choices.iter().find(|c| **c == requested) {
         return Some((*exact).to_owned());
@@ -2862,6 +2861,7 @@ fn resolve_context_window(requested: &str, choices: &[&str]) -> Option<String> {
         .map(|c| (*c).to_owned())
 }
 
+/// Permissiveness order of sandbox levels.
 fn sandbox_rank(level: SandboxLevel) -> u8 {
     match level {
         SandboxLevel::ReadOnly => 0,
