@@ -200,18 +200,33 @@ fn set_chat_link_params_parse_the_documented_wire_shape() {
     assert_eq!(remove.operation.as_deref(), Some("remove"));
 }
 
+/// F17: the Mast Manager is the user's to set, clear, switch and start.
+/// None of its RPCs (or their `*PersonalAssistant` aliases) is relay-forwarded,
+/// and none is in the `mast_manage` catalog the Manager itself can call.
+#[test]
+fn mast_manager_rpcs_not_agent_callable() {
+    let catalog = mast_proto::mast_management::operations();
+    for method in [
+        methods::GET_MAST_MANAGER,
+        methods::SET_MAST_MANAGER,
+        methods::CLEAR_MAST_MANAGER,
+        methods::SET_MAST_MANAGER_ENABLED,
+        methods::START_MAST_MANAGER,
+        methods::GET_PERSONAL_ASSISTANT,
+        methods::SET_PERSONAL_ASSISTANT,
+        methods::CLEAR_PERSONAL_ASSISTANT,
+    ] {
+        assert!(!forwardable(method), "{method} is forwardable");
+        assert!(catalog.get(method).is_none(), "{method} is in the mast_manage catalog");
+        assert!(!catalog.to_string().contains(method), "{method} is named in the catalog");
+    }
+}
+
 /// `CHAT_LINK_STATUS`/`SET_CHAT_LINK` are both device-local (`gh`/CLI
 /// state, or a workspace-doc write scoped to this device's chat rows) —
 /// neither method is in `forwardable`'s allow-list, so both default to
 /// IPC-only. A silent future addition to that list would relay-forward a
 /// method whose doc comment explicitly promises otherwise.
-#[test]
-fn personal_assistant_methods_are_ipc_only() {
-    assert!(!forwardable(methods::GET_PERSONAL_ASSISTANT));
-    assert!(!forwardable(methods::SET_PERSONAL_ASSISTANT));
-    assert!(!forwardable(methods::CLEAR_PERSONAL_ASSISTANT));
-}
-
 #[test]
 fn chat_link_methods_are_ipc_only() {
     assert!(!forwardable(methods::CHAT_LINK_STATUS));
