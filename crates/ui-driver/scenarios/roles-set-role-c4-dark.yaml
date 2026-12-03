@@ -83,6 +83,8 @@ steps:
     caption: The outline shows a Reviewer row and a Verifier row, each with its rail and label.
   # DET-C-5: the Manager's Details tab draws the standing Reviewer and Verifier as leaves in the role
   # tree, level with where a Lead on "Export transcript" would sit, in their role colours.
+  - scroll: { at: "#outline-rail-reviewer", dy: 2400 }
+    caption: Scroll the outline back up to the Manager's row.
   - click: "button[name='Review the workspace']"
     caption: Open the Manager's chat.
   - key: "mod-r"
