@@ -167,7 +167,7 @@ impl Walkthrough {
                 .flex()
                 .items_center()
                 .gap(px(6.0))
-                .text_size(crate::typography::ui_rems(11.0))
+                .text_size(crate::typography::ui_rems(crate::typography::CAPTION_SIZE))
                 .text_color(theme.text_faint)
                 .child(label)
                 .children(chip.map(|chip| crate::components::table_parts::chip(theme, chip, None)))
@@ -209,7 +209,7 @@ impl Walkthrough {
             sections.push(
                 div()
                     .text_color(theme.text_faint)
-                    .text_size(crate::typography::ui_rems(11.0))
+                    .text_size(crate::typography::ui_rems(crate::typography::CAPTION_SIZE))
                     .child(format!(
                         "Submit review… in the diff toolbar posts the drafts as one review against head {}. Nothing reaches GitHub until then.",
                         self.review.head.chars().take(7).collect::<String>()

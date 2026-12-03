@@ -220,3 +220,22 @@ pub(crate) fn pane_section_header(
         )
         .child(title.into())
 }
+
+/// A side rail's group heading (the Artifacts contents rail): small faint
+/// type with room above it to separate groups.
+pub(crate) fn rail_label(theme: &Theme) -> Div {
+    div()
+        .pt(px(10.0))
+        .px(px(8.0))
+        .pb(px(2.0))
+        .text_size(crate::typography::ui_rems(10.5))
+        .text_color(theme.text_faint)
+}
+
+/// A side rail's footnote line, in the heading's small faint type.
+pub(crate) fn rail_note(theme: &Theme) -> Div {
+    div()
+        .px(px(8.0))
+        .text_size(crate::typography::ui_rems(10.5))
+        .text_color(theme.text_faint)
+}

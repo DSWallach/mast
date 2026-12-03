@@ -874,7 +874,7 @@ impl Render for Walkthrough {
                     div()
                         .id(("review-step-detail", index))
                         .pl(px(22.0))
-                        .text_size(crate::typography::ui_rems(11.0))
+                        .text_size(crate::typography::ui_rems(crate::typography::CAPTION_SIZE))
                         .text_color(theme.text_faint)
                         .child(format!(
                             "{}{}",
@@ -1133,7 +1133,7 @@ impl Render for Walkthrough {
                 .id("review-stale")
                 .debug_selector(|| "review-stale".into())
                 .p_2()
-                .rounded(px(4.0))
+                .rounded(px(theme.ui_style.tokens.control_radius.unwrap_or(crate::surface_chrome::CONTROL_RADIUS)))
                 .border_1()
                 .border_color(theme.warning)
                 .text_color(theme.warning)
@@ -1185,7 +1185,7 @@ impl Render for Walkthrough {
             .flex()
             .items_center()
             .gap(px(6.0))
-            .text_size(crate::typography::ui_rems(11.0))
+            .text_size(crate::typography::ui_rems(crate::typography::CAPTION_SIZE))
             .text_color(theme.text_faint)
             .child("Walkthrough")
             .child(crate::components::table_parts::chip(

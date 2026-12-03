@@ -35,12 +35,7 @@ impl ArtifactTab {
     ) -> Vec<AnyElement> {
         let guided = theme.ui_style.behavior.detail_columns;
         let header = |label: &'static str| {
-            div()
-                .pt(px(10.0))
-                .px(px(8.0))
-                .pb(px(2.0))
-                .text_size(crate::typography::ui_rems(10.5))
-                .text_color(theme.text_faint)
+            crate::components::table_parts::rail_label(&theme)
                 .child(label)
                 .into_any_element()
         };
@@ -55,7 +50,7 @@ impl ArtifactTab {
                 .flex()
                 .items_center()
                 .gap(px(6.0))
-                .text_size(crate::typography::ui_rems(11.0))
+                .text_size(crate::typography::ui_rems(crate::typography::CAPTION_SIZE))
                 .text_color(if muted {
                     theme.text_faint
                 } else {
@@ -125,11 +120,8 @@ impl ArtifactTab {
             }
             out.push(header("Stored"));
             out.push(
-                div()
+                crate::components::table_parts::rail_note(&theme)
                     .debug_selector(|| "artifact-rail-stored".into())
-                    .px(px(8.0))
-                    .text_size(crate::typography::ui_rems(10.5))
-                    .text_color(theme.text_faint)
                     .child(SharedString::from(format!(
                         "{} · not in git",
                         artifact.stored_path
