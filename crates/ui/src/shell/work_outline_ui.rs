@@ -1358,12 +1358,13 @@ impl Shell {
             WorkOutlineModal::StartChat(dialog) => super::start_chat_ui::start_chat_card(
                 dialog,
                 self,
+                f32::from(viewport.width),
                 f32::from(viewport.height),
                 &theme,
                 cx,
             ),
             WorkOutlineModal::HandOff(dialog) => {
-                super::hand_off_ui::hand_off_card(dialog, f32::from(viewport.height), &theme, cx)
+                super::hand_off_ui::hand_off_card(dialog, self, viewport, &theme, cx)
             }
             WorkOutlineModal::DirectiveDiff(view) => view.clone().into_any_element(),
             WorkOutlineModal::Shortcuts => shortcuts_card(&theme, viewport, cx),

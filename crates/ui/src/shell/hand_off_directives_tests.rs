@@ -214,7 +214,7 @@ fn assert_dialog_fits(cx: &mut gpui::TestAppContext, height: f32, crowded: bool)
     if crowded {
         shell.update(vcx, |shell, cx| {
             if let Some(WorkOutlineModal::HandOff(dialog)) = shell.work_outline_modal.as_mut() {
-                dialog.workers = (0..12).map(|n| format!("Worker {n}: finishing a long running task")).collect();
+                dialog.workers = (0..12).map(|n| crate::shell::hand_off_ui::HandOffWorker { title: format!("Worker {n}: finishing a long running task"), status: None, requests: Some(0) }).collect();
                 dialog.error = Some(long.clone());
             }
             cx.notify();

@@ -21,6 +21,7 @@ pub(crate) use settings_parts::{
     settings_theme_miniature, settings_unarchive_action, settings_warning_strip,
 };
 
+pub(crate) mod dialog_parts;
 mod help_card_parts;
 pub use help_card_parts::help_card;
 mod outline_parts;

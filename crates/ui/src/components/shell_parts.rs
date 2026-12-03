@@ -2073,7 +2073,7 @@ pub(crate) fn start_chat_prompt(theme: &Theme) -> gpui::Div {
 pub(crate) fn start_chat_instructions_toggle(
     theme: &Theme,
     open: bool,
-    count: usize,
+    label: SharedString,
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id("start-chat-instructions-toggle")
@@ -2096,9 +2096,7 @@ pub(crate) fn start_chat_instructions_toggle(
             .size(px(10.0))
             .text_color(theme.text_muted),
         )
-        .child(SharedString::from(format!(
-            "Effective instructions ({count})"
-        )))
+        .child(label)
 }
 
 pub(crate) fn start_chat_instruction(
