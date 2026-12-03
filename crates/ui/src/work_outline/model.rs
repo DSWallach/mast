@@ -454,6 +454,12 @@ impl OutlineRow {
     /// the role folded into a combined item row, else the role marker of the
     /// Chat the row opens (its launch role). A Chat in a work item with no
     /// marker is a Worker; a projectless Chat has no role.
+    ///
+    /// Coordinator, Manager and Lead come only from the standing role, never
+    /// from a launch role: `launch_role` is set once and kept for the stats
+    /// ledger, so a hand-off source or a holder replaced through Set Role
+    /// still carries it. A plain Chat row with such a marker reads as
+    /// unmarked: a Worker in a work item, else no role.
     pub(crate) fn row_role(&self) -> Option<RowRole> {
         if let Some(role) = self.role() {
             return Some(RowRole::of_kind(role.kind));
@@ -462,9 +468,13 @@ impl OutlineRow {
             return Some(RowRole::of_kind(role.kind));
         }
         let chat = self.open_chat().filter(|chat| !chat.dangling)?;
+        let unmarked = || chat.work_item.is_some().then_some(RowRole::Worker);
         match chat.chat.launch_role {
-            Some(role) => RowRole::of_launch_role(role),
-            None => chat.work_item.is_some().then_some(RowRole::Worker),
+            None => unmarked(),
+            Some(role) => match RowRole::of_launch_role(role)? {
+                RowRole::Coordinator | RowRole::Manager | RowRole::Lead => unmarked(),
+                row @ (RowRole::Reviewer | RowRole::Verifier | RowRole::Worker) => Some(row),
+            },
         }
     }
 

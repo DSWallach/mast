@@ -70,6 +70,9 @@ fn marker(id: &str) -> Option<LaunchRole> {
         "reviewer" => Some(LaunchRole::Reviewer),
         "verifier" => Some(LaunchRole::Verifier),
         "assistant" => Some(LaunchRole::Assistant),
+        "former-coordinator" => Some(LaunchRole::Coordinator),
+        "former-manager" | "successor" => Some(LaunchRole::Manager),
+        "former-lead" => Some(LaunchRole::Lead),
         _ => None,
     }
 }
@@ -117,33 +120,78 @@ fn outline_role_rows_draw_rail_and_label_lead() {
     }
 }
 
+/// An item row that folds in `role`, held by the Chat `holder`.
+fn combined_row(role: RoleRow, holder: &str) -> OutlineRow {
+    row(OutlineRowKind::Item(ItemRow {
+        space_id: "s1".into(),
+        item_id: "item".into(),
+        title: "Item".into(),
+        waiting_until: None,
+        status: Default::default(),
+        effective_status: Default::default(),
+        unresolved_actions: 0,
+        chat_count: 1,
+        has_references: false,
+        execution_exceptions: 0,
+        template_changed: None,
+        follows_template: false,
+        rollup: Default::default(),
+        pending_proposals: 0,
+        archived: false,
+        kept_for_descendants: false,
+        compact_chat: None,
+        combined_role: Some(Box::new(role)),
+        combined_chat: Some(Box::new(chat(holder, true))),
+        combined_kid_keys: Vec::new(),
+    }))
+}
+
 #[test]
 fn outline_role_rows_draw_rail_and_label_on_a_combined_row() {
     // An item row that folds its Manager in keeps the Manager's rail.
     for theme in themes() {
-        let outline_row = row(OutlineRowKind::Item(ItemRow {
-            space_id: "s1".into(),
-            item_id: "item".into(),
-            title: "Item".into(),
-            waiting_until: None,
-            status: Default::default(),
-            effective_status: Default::default(),
-            unresolved_actions: 0,
-            chat_count: 1,
-            has_references: false,
-            execution_exceptions: 0,
-            template_changed: None,
-            follows_template: false,
-            rollup: Default::default(),
-            pending_proposals: 0,
-            archived: false,
-            kept_for_descendants: false,
-            compact_chat: None,
-            combined_role: Some(Box::new(role_row(RoleRowKind::ProjectManager))),
-            combined_chat: Some(Box::new(chat("role-chat", true))),
-            combined_kid_keys: Vec::new(),
-        }));
+        let outline_row = combined_row(role_row(RoleRowKind::ProjectManager), "role-chat");
         assert_rail_and_label(&theme, &outline_row, RowRole::Manager);
+    }
+}
+
+#[test]
+fn standing_launch_role_on_a_plain_chat_row_draws_no_standing_rail() {
+    // A Chat launched as Coordinator, Manager or Lead keeps that launch role
+    // after it hands off or is replaced through Set Role. Its own row then
+    // reads as unmarked: a Worker in a work item, else no role.
+    for theme in themes() {
+        for id in ["former-coordinator", "former-manager", "former-lead"] {
+            let in_item = row(OutlineRowKind::Chat(chat(id, true)));
+            assert_eq!(in_item.row_role(), Some(RowRole::Worker), "{id}");
+            assert_eq!(row_paint(&theme, in_item.row_role(), false).label, None, "{id}");
+            let loose = row(OutlineRowKind::Chat(chat(id, false)));
+            assert_eq!(loose.row_role(), None, "{id}");
+        }
+    }
+}
+
+#[test]
+fn combined_row_shows_manager_on_successor_after_hand_off() {
+    // After a hand-off the successor (launched as Manager) holds the role and
+    // the combined item row draws the Manager rail and label for it; the
+    // archived predecessor's row draws no Manager rail.
+    for theme in themes() {
+        let mut held = role_row(RoleRowKind::ProjectManager);
+        held.chat_id = Some("successor".into());
+        let combined = combined_row(held, "successor");
+        assert_rail_and_label(&theme, &combined, RowRole::Manager);
+        let holder = combined
+            .item()
+            .and_then(|item| item.combined_chat.as_deref())
+            .map(|chat| chat.chat.id.as_str());
+        assert_eq!(holder, Some("successor"));
+
+        let mut predecessor = chat("former-manager", true);
+        predecessor.chat.archived = true;
+        let predecessor = row(OutlineRowKind::Chat(predecessor));
+        assert_ne!(predecessor.row_role(), Some(RowRole::Manager));
+        assert_eq!(row_paint(&theme, predecessor.row_role(), false).label, None);
     }
 }
 
