@@ -1240,6 +1240,12 @@ impl WorkspaceHost {
         self.mutate(|doc| doc.reserve_standing_role_hand_off(from, to, operation_id, to_space))
     }
 
+    /// Abandon the uncommitted hand-off `from -> to`. See
+    /// `RegistryDoc::abandon_standing_role_hand_off`.
+    pub fn abandon_standing_role_hand_off(&self, from: &str, to: &str, operation_id: &str) -> Result<Vec<String>, String> {
+        self.mutate(|doc| doc.abandon_standing_role_hand_off(from, to, operation_id))
+    }
+
     /// The part-done hand-off from the role chat `from`, if workers already moved.
     pub fn part_done_hand_off_from(&self, from: &str) -> Option<mast_proto::PendingStandingHandOff> {
         self.read(|doc| doc.part_done_hand_off_from(from))

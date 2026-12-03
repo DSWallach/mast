@@ -106,6 +106,9 @@ fn start_inner(
         let mut retries = HashMap::<String, tokio::time::Instant>::new();
         let mut failures = HashMap::<String, u32>::new();
         let mut rechecked_parked = HashSet::new();
+        // When each pending intent's successor was first seen started while
+        // its source was not at a quiet point (by operation).
+        let mut started_waits = HashMap::<String, tokio::time::Instant>::new();
         let mut rescan_all = true;
         // Role-less chats judged not to be coordinators, by the turn judged. A
         // change to what the judgement reads (a role adopted, a worker started
@@ -157,11 +160,17 @@ fn start_inner(
                     }
                     continue;
                 }
+                // A parked intent still holding a Manager's reservation gets
+                // one more try per run: the conflict that parked it may be
+                // gone (a successor moved under another parent resumes). If
+                // it conflicts again, a non-credit intent is cancelled below
+                // rather than left holding the role half handed off.
                 let resume_parked = intent.parked && !committed
                     && workspace.standing_role_of_chat(&intent.source)
                         .is_some_and(|role| role.role == StandingRoleKind::Manager)
-                    && workspace.part_done_hand_off_from(&intent.source)
+                    && (workspace.part_done_hand_off_from(&intent.source)
                         .is_some_and(|pending| pending.operation_id == intent.request.operation_id)
+                        || (intent.credit_entry.is_none() && launch.automatic_handoff_still_owned(intent)))
                     && !rechecked_parked.contains(&intent.request.operation_id);
                 if intent.parked && !committed && !resume_parked {
                     // A parked intent whose source lost the role, or no
@@ -203,7 +212,16 @@ fn start_inner(
                 } else {
                     crate::coordinator_handoff::at_quiet_point(&sessions, &wakes, &handle, intent.critical)
                 };
-                if !committed && launch.automatic_handoff_still_owned(intent) && !ready {
+                // Once the successor's first turn started it acts on the role,
+                // so the wait for a quiet source is bounded: the source's
+                // current turn ending, or STARTED_SUCCESSOR_WAIT, whichever is
+                // first. A user who keeps writing to the source cannot hold
+                // the commit off; what they sent is forwarded once it lands.
+                let waited_out = !committed && !ready && launch.automatic_successor_started(intent) && {
+                    let since = *started_waits.entry(intent.request.operation_id.clone()).or_insert(now);
+                    !sessions.turn_in_flight(&intent.source) || now.duration_since(since) >= STARTED_SUCCESSOR_WAIT
+                };
+                if !committed && launch.automatic_handoff_still_owned(intent) && !ready && !waited_out {
                     continue;
                 }
                 if tokens.manager_status().test_hook("automatic_handoff_attempt", &intent.source) {
@@ -214,6 +232,19 @@ fn start_inner(
                 let operation = &intent.request.operation_id;
                 if resume_parked && result.as_ref().is_err_and(|error| error.code == WorkOutlineErrorCode::OperationConflict) {
                     rechecked_parked.insert(operation.clone());
+                    if intent.credit_entry.is_none()
+                        && !intent.coordinator
+                        && !launch.automatic_handoff_committed(intent)
+                        && let Err(error) = &result
+                    {
+                        // Parked twice: it cannot finish. Cancel it so the
+                        // Manager keeps a whole role and can hand off again.
+                        match launch.cancel_saved_automatic_handoff(intent, &wakes, &error.message).await {
+                            Ok(()) => { failures.remove(&intent.source); }
+                            Err(cancel) => tracing::warn!(chat = %intent.source, %cancel, "parked automatic handoff could not be cancelled"),
+                        }
+                        continue;
+                    }
                 }
                 match result {
                     Ok(WorkItemLaunchState::Started) => {
@@ -285,6 +316,7 @@ fn start_inner(
                 }
             }
             retries.retain(|source, _| pending_sources.contains(source.as_str()));
+            started_waits.retain(|operation, _| pending.iter().any(|intent| intent.request.operation_id == *operation));
             // A deferred-only pass does not visit every session. Do not mark
             // a concurrently arrived watch version seen until a full pass.
             let rows: Vec<Session> = if rescan_all { rx.borrow_and_update().clone() } else { rx.borrow().clone() };
@@ -812,6 +844,10 @@ pub(crate) fn source_ready(sessions: &SessionsEngine, handle: &crate::doc_host::
         && handle.doc().read_commands().is_ok_and(|commands| commands.iter()
             .all(|command| command.status != mast_doc::SessionCommandStatus::Pending))
 }
+
+/// How long a started automatic successor waits for its busy source to reach
+/// a quiet point before the hand-off commits anyway.
+const STARTED_SUCCESSOR_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn notify_handoff_retry(
     source: &crate::doc_host::ChatDocHandle, operation: &str, message: &str,
