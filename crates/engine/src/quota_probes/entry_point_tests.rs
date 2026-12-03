@@ -1651,7 +1651,7 @@ async fn an_overridden_chat_is_admitted_and_the_providers_own_error_reaches_it_u
         scope: crate::quota_settings::OverrideScope::Space { space_id: "quota-space".into() },
         until: None,
     });
-    crate::quota_settings::save(fixture.core.workspace.store_root(), &settings).unwrap();
+    crate::quota_settings::save(&fixture.core.workspace.store_root(), &settings).unwrap();
 
     let mut states = fixture.core.sessions.watch_sessions();
     // The harness answers this prompt with its own startup error.
