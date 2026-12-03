@@ -48,7 +48,10 @@ impl Shell {
                 },
             ))
             .on_action(cx.listener(|this, _: &ToggleTerminal, window, cx| {
-                if matches!(this.route, Route::Chat) {
+                // Compact with a pane open (D-70): ⌘J expands the docked chat.
+                if this.dock_owns_keys(cx) {
+                    this.toggle_dock_expand(cx)
+                } else if matches!(this.route, Route::Chat) {
                     this.toggle_terminal(window, cx)
                 }
             }))

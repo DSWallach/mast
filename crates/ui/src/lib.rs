@@ -77,6 +77,7 @@ mod orchestrator_wakes;
 pub mod overview;
 pub mod overview_grouping;
 pub mod overview_positions;
+mod pane_dock;
 #[cfg(test)]
 mod perf;
 pub(crate) mod personal_assistant;
@@ -110,6 +111,7 @@ static COUNTING_ALLOC: perf::CountingAlloc = perf::CountingAlloc;
 pub mod snapshot;
 pub mod sound;
 pub mod state;
+mod status_bar;
 pub mod status_light;
 mod status_style;
 pub(crate) mod surface_chrome;

@@ -110,6 +110,7 @@ fn render_preview(request: Option<&serde_json::Value>) -> anyhow::Result<std::pa
     )?;
     let all_screens = [
         "chat",
+        "chat-item",
         "overview-column",
         "create-item",
         "outline-shortcuts",

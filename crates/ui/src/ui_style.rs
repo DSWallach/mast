@@ -150,8 +150,13 @@ pub struct StyleBehavior {
     pub full_breadcrumbs: bool,
     /// Closed item sections show only their first summary chip.
     pub single_summary_chip: bool,
+    /// A status bar along the window's bottom edge: running, needs you, the
+    /// active build, branch and quota (R8).
     pub status_bar: bool,
     pub outline_columns: bool,
+    /// No right pane (D-70): an opened right-pane surface becomes the main
+    /// window and the page's own content docks along the bottom (R7).
+    pub pane_dock: bool,
     pub walkthrough_rail: bool,
     /// Pages keep a side column beside their main list: the item page's
     /// glance rail and the origin-chat column on Needs you. Compact drops it
@@ -210,6 +215,7 @@ impl UiStyle {
             single_summary_chip: true,
             status_bar: false,
             outline_columns: false,
+            pane_dock: false,
             walkthrough_rail: false,
             side_column: true,
             pane_fill: true,
@@ -254,6 +260,7 @@ impl UiStyle {
             single_summary_chip: false,
             status_bar: true,
             outline_columns: true,
+            pane_dock: true,
             walkthrough_rail: true,
             side_column: false,
             pane_fill: false,
@@ -297,6 +304,7 @@ impl UiStyle {
             single_summary_chip: false,
             status_bar: false,
             outline_columns: false,
+            pane_dock: false,
             walkthrough_rail: false,
             side_column: true,
             pane_fill: true,
@@ -899,6 +907,7 @@ mod tests {
                 single_summary_chip: true,
                 status_bar: false,
                 outline_columns: false,
+                pane_dock: false,
                 walkthrough_rail: false,
                 side_column: true,
                 pane_fill: true,
