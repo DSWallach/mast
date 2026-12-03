@@ -141,6 +141,7 @@ mod tests {
             timing: String::new(),
             detail: None,
             can_cancel: false,
+            in_flight: false,
         }
     }
 
