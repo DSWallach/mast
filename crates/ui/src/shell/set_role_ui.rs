@@ -43,6 +43,8 @@ pub(super) struct SetRoleDialog {
     /// "Use an existing chat" is picked: the chats it may use, and the pick.
     use_existing: bool,
     candidates: Vec<(String, String)>,
+    /// Candidates with live Workers: hidden under Reviewer and Verifier.
+    with_workers: Vec<String>,
     picked: Option<String>,
     submitting: bool,
     error: Option<String>,
@@ -57,11 +59,24 @@ impl SetRoleDialog {
         self.refusals[self.choice.index()].as_deref()
     }
 
+    /// The candidates the picked role may use: a check role is a leaf, so a
+    /// chat that runs Workers is not offered for it.
+    fn shown_candidates(&self) -> impl Iterator<Item = &(String, String)> {
+        let check_role = self.choice.standing_kind().is_check_role();
+        self.candidates.iter().filter(move |(id, _)| !check_role || !self.with_workers.contains(id))
+    }
+
+    /// The picked chat, while the picked role still offers it.
+    fn picked_shown(&self) -> Option<String> {
+        let picked = self.picked.as_deref()?;
+        self.shown_candidates().any(|(id, _)| id == picked).then(|| picked.to_owned())
+    }
+
     /// Why Start would do nothing now, if so.
     fn blocked(&self) -> bool {
         self.refusal().is_some()
             || (self.packet.over() && !self.use_existing)
-            || (self.use_existing && self.picked.is_none())
+            || (self.use_existing && self.picked_shown().is_none())
     }
 }
 
@@ -124,6 +139,17 @@ impl Shell {
             .as_deref()
             .map(|snapshot| set_role::adoptable_role_chats(snapshot, &self.state.read(cx).chats, space_id))
             .unwrap_or_default();
+        let with_workers = snapshot
+            .as_deref()
+            .map(|snapshot| {
+                let chats = &self.state.read(cx).chats;
+                candidates
+                    .iter()
+                    .filter(|(id, _)| set_role::runs_live_workers(snapshot, chats, id))
+                    .map(|(id, _)| id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
         let refusals = self.set_role_refusals(space_id, item_id, None, cx);
         let (item_title, packet, chains) = match snapshot.as_deref() {
             Some(snapshot) => {
@@ -158,6 +184,7 @@ impl Shell {
                 refusals,
                 use_existing: false,
                 candidates,
+                with_workers,
                 picked: None,
                 submitting: false,
                 error: None,
@@ -182,7 +209,7 @@ impl Shell {
         let (space_id, item_id) = (dialog.space_id.clone(), dialog.item_id.clone());
         let kind = dialog.choice.standing_kind();
         if dialog.use_existing {
-            let Some(chat_id) = dialog.picked.clone() else {
+            let Some(chat_id) = dialog.picked_shown() else {
                 return;
             };
             dialog.submitting = true;
@@ -288,7 +315,7 @@ fn refresh_set_role_refusals(shell: &mut Shell, cx: &mut Context<Shell>) {
     let Some(WorkOutlineModal::SetRole(dialog)) = shell.work_outline_modal.as_ref() else {
         return;
     };
-    let adopting = dialog.use_existing.then(|| dialog.picked.clone()).flatten();
+    let adopting = dialog.use_existing.then(|| dialog.picked_shown()).flatten();
     let refusals = shell.set_role_refusals(&dialog.space_id, &dialog.item_id, adopting.as_deref(), cx);
     with_dialog(shell, cx, |dialog| dialog.refusals = refusals);
 }
@@ -514,7 +541,7 @@ fn existing_chats(dialog: &SetRoleDialog, theme: &Theme, cx: &mut Context<Shell>
         .flex_wrap()
         .gap(px(4.0))
         .debug_selector(|| "set-role-existing".into());
-    if dialog.candidates.is_empty() {
+    if dialog.shown_candidates().next().is_none() {
         existing = existing.child(
             div()
                 .debug_selector(|| "set-role-existing-none".into())
@@ -523,7 +550,7 @@ fn existing_chats(dialog: &SetRoleDialog, theme: &Theme, cx: &mut Context<Shell>
                 .child(set_role::ITEM_ROLE_NO_CANDIDATES),
         );
     }
-    for (ix, (id, title)) in dialog.candidates.iter().enumerate() {
+    for (ix, (id, title)) in dialog.shown_candidates().enumerate() {
         let selector = format!("set-role-adopt:{id}");
         let picked = dialog.picked.as_deref() == Some(id.as_str());
         let id = id.clone();

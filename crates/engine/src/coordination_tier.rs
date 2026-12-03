@@ -46,6 +46,10 @@ pub enum LeadRefusal {
     CheckRoleHasNoSubRoles,
     /// The item already has a live holder of this check role (Reviewer or Verifier).
     CheckRoleTaken { kind: StandingRoleKind },
+    /// A chat with live Workers under it cannot become a Reviewer or
+    /// Verifier: a check role is a leaf, and its Workers would keep running
+    /// outside the role's limits.
+    CheckRoleHasWorkers { kind: StandingRoleKind },
     /// A Reviewer or Verifier reports to the item's nearest live Manager,
     /// Lead or Coordinator, and `parent` is not that chat (or there is none).
     CheckRoleParent,
@@ -79,6 +83,11 @@ impl std::fmt::Display for LeadRefusal {
             }
             Self::CheckRoleHasNoSubRoles => write!(f, "{LEAF_REFUSAL}"),
             Self::CheckRoleTaken { kind } => write!(f, "This item already has a {}", check_role_name(*kind)),
+            Self::CheckRoleHasWorkers { kind } => write!(
+                f,
+                "This chat has live Workers, so it cannot be the {}. Finish or archive them first",
+                check_role_name(*kind)
+            ),
             Self::CheckRoleParent => write!(
                 f,
                 "A Reviewer or Verifier reports to the item's nearest live Manager, Lead or Coordinator"

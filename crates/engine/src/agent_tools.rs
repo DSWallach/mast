@@ -1082,13 +1082,25 @@ pub(crate) fn narrow_reviewer_config(
     parent: Option<&mast_proto::ChatConfig>,
     parent_is_lead: bool,
 ) -> mast_proto::ChatConfig {
-    let rank = effective_rank(config.sandbox, config.auto_approve)
-        .min(sandbox_rank(SandboxLevel::WorkspaceWrite))
-        .min(child_cap_rank(parent, parent_is_lead));
     let mut narrowed = config.clone();
     narrowed.auto_approve = false;
-    narrowed.sandbox = if rank == 0 { SandboxLevel::ReadOnly } else { SandboxLevel::WorkspaceWrite };
+    narrowed.sandbox = narrow_reviewer_sandbox(config.sandbox, config.auto_approve, parent, parent_is_lead);
     narrowed
+}
+
+/// The sandbox a Reviewer asking for `sandbox` (on Auto if `auto_approve`)
+/// runs under `parent`: Auto resolved, then at most workspace-write and the
+/// parent's child cap. Its run never takes Auto.
+pub(crate) fn narrow_reviewer_sandbox(
+    sandbox: SandboxLevel,
+    auto_approve: bool,
+    parent: Option<&mast_proto::ChatConfig>,
+    parent_is_lead: bool,
+) -> SandboxLevel {
+    let rank = effective_rank(sandbox, auto_approve)
+        .min(sandbox_rank(SandboxLevel::WorkspaceWrite))
+        .min(child_cap_rank(parent, parent_is_lead));
+    if rank == 0 { SandboxLevel::ReadOnly } else { SandboxLevel::WorkspaceWrite }
 }
 
 /// A child chat's config may never be wider than its parent's. Auto (full

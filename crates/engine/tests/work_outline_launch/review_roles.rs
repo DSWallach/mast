@@ -225,3 +225,54 @@ async fn a_half_started_reviewer_refuses_a_second_start_in_check_role_words() {
     assert_eq!(rig.core.workspace.standing_role_chat(Reviewer, &item).as_deref(), Some(derive_id("half", roles::CHAT).as_str()));
     rig.core.shutdown().await;
 }
+
+/// A Reviewer or Verifier is a leaf, so a chat that runs live Workers is
+/// refused it: those Workers would keep their wider configs and their own
+/// way to set the item's status. Once they are archived, it may take it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_with_live_workers_cannot_become_a_reviewer_or_verifier() {
+    let (rig, _manager) = lead_rig().await;
+    let item = lead_item(&rig, "Checked", None, json!({})).await;
+    let chat = ordinary_chat(&rig, "busy-ordinary").await;
+    let worker = "busy-worker";
+    rig.core.workspace.create_chat_with_parent(worker, Some(SPACE), None, None, None, Some(chat.clone())).unwrap();
+    for (role, op) in [("reviewer", "busy-reviewer"), ("verifier", "busy-verifier")] {
+        let refused = adopt_item_role(&rig, &item, &chat, role, op).await.unwrap_err();
+        assert!(refused.to_string().contains("This chat has live Workers"), "{refused}");
+    }
+    assert!(rig.core.workspace.standing_role_chat(Reviewer, &item).is_none(), "a refusal fills no slot");
+    assert!(rig.core.workspace.standing_role_chat(Verifier, &item).is_none());
+    assert!(rig.core.workspace.chat(&chat).unwrap().unwrap().parent_chat_id.is_none(), "a refusal moves nothing");
+    // An archived Worker no longer counts.
+    rig.core.workspace.set_chat_archived(worker, true).unwrap();
+    adopt_item_role(&rig, &item, &chat, "reviewer", "idle-reviewer").await.unwrap();
+    assert_eq!(rig.core.workspace.standing_role_chat(Reviewer, &item).as_deref(), Some(chat.as_str()));
+    rig.core.shutdown().await;
+}
+
+/// An adopted Reviewer with no stored config has nothing to narrow when it
+/// takes the role, so its first send is narrowed instead: the run, and the
+/// config that send stamps, are no wider than the parent lets a child run,
+/// whatever the send asked (workspace-write on Auto here).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_adopted_reviewer_with_no_config_runs_its_first_send_within_its_parent() {
+    let (rig, manager) = lead_rig().await;
+    let mut read_only = rig.core.workspace.chat(&manager).unwrap().unwrap().config.unwrap();
+    read_only.sandbox = SandboxLevel::ReadOnly;
+    read_only.auto_approve = false;
+    rig.core.workspace.set_chat_config(&manager, &read_only).unwrap();
+    let item = lead_item(&rig, "Checked", None, json!({})).await;
+    let chat = "config-less-reviewer";
+    rig.core.workspace.create_chat(chat, Some(SPACE), None, None, None).unwrap();
+    assert!(rig.core.workspace.chat_config(chat).is_none(), "the chat starts with no config");
+    adopt_item_role(&rig, &item, chat, "reviewer", "config-less-adopt").await.unwrap();
+    assert_eq!(rig.core.workspace.chat(chat).unwrap().unwrap().parent_chat_id.as_deref(), Some(manager.as_str()));
+
+    let cwd = rig.repo.to_string_lossy().into_owned();
+    queue_run(&rig, chat, "first review", &cwd);
+    wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains("first review")), "the first run").await;
+    settle(&rig, chat).await;
+    assert_eq!(follow_up_run(&rig, "first review").sandbox, SandboxLevel::ReadOnly, "the run is capped at the parent");
+    assert_eq!(sandbox_of(&rig, chat), (SandboxLevel::ReadOnly, false), "the stamped config keeps the cap");
+    rig.core.shutdown().await;
+}

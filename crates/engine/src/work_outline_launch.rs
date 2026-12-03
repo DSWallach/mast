@@ -1030,9 +1030,27 @@ impl WorkItemLaunchService {
             launch_role: None,
         };
         self.admit_lead_tier(&p, chat_id, &snapshot, &inputs, item, true, false)?;
+        // A Reviewer or Verifier is a leaf: a chat that already runs Workers
+        // cannot become one, or those Workers would keep their wider configs
+        // and their own way to set the item's status.
+        if check_role {
+            let check_chats: std::collections::HashSet<String> = self
+                .workspace
+                .standing_roles()
+                .into_iter()
+                .filter(|role| role.role.is_check_role())
+                .filter_map(|role| role.current_chat_id)
+                .collect();
+            if chats.iter().any(|child| {
+                !child.archived && child.parent_chat_id.as_deref() == Some(chat_id) && !check_chats.contains(&child.id)
+            }) {
+                return Err(conflict(lead_role::LeadRefusal::CheckRoleHasWorkers { kind }.to_string()));
+            }
+        }
         // An adopted Reviewer is narrowed as a launched one is, before it
         // takes the role. A chat with no stored config has run nothing yet:
-        // its first send picks one.
+        // every run it dispatches is narrowed (DocHost::restrict_manager_request),
+        // and its first send's backfilled config keeps the narrowed sandbox.
         if kind == mast_proto::StandingRoleKind::Reviewer
             && let Some(config) = self.workspace.chat_config(chat_id)
         {

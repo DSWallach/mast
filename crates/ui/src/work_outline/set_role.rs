@@ -64,6 +64,25 @@ pub(crate) fn adoptable_role_chats(
         .collect()
 }
 
+/// Whether `chat_id` has a live child that is not a Reviewer or Verifier:
+/// such a chat runs Workers, so it cannot take a check role (the host refuses
+/// it too). "Use an existing chat" hides it under Reviewer and Verifier.
+pub(crate) fn runs_live_workers(
+    snapshot: &mast_proto::WorkOutlineSnapshot,
+    chats: &[mast_proto::Chat],
+    chat_id: &str,
+) -> bool {
+    let holds_check_role = |id: &str| {
+        snapshot
+            .standing_roles
+            .iter()
+            .any(|role| role.role.is_check_role() && role.current_chat_id.as_deref() == Some(id))
+    };
+    chats
+        .iter()
+        .any(|child| !child.archived && child.parent_chat_id.as_deref() == Some(chat_id) && !holds_check_role(&child.id))
+}
+
 /// The reason the entries show while [`ITEM_ROLES_SUPPORTED`] is off.
 pub(crate) const ITEM_ROLES_PENDING: &str = "Available once item roles are enabled";
 
@@ -817,6 +836,17 @@ mod tests {
         let adopt = |adopting| refusal_with_chats(Some(&snapshot), &chats, API_AUTH, adopting, RoleChoice::Lead);
         assert!(adopt(None).is_some(), "a new chat would be one Worker too many");
         assert_eq!(adopt(Some("w0")), None, "the adopted Worker is already counted");
+    }
+
+    #[test]
+    fn a_chat_with_live_workers_is_flagged_for_check_roles() {
+        let mut snapshot = tier_snapshot(&[]);
+        snapshot.standing_roles.push(role(StandingRoleKind::Reviewer, API, "rev"));
+        let busy = |chats: &[mast_proto::Chat]| runs_live_workers(&snapshot, chats, "host");
+        assert!(!busy(&[chat("host", None, false)]), "no children");
+        assert!(busy(&[chat("host", None, false), chat("w", Some("host"), false)]), "a live Worker");
+        assert!(!busy(&[chat("host", None, false), chat("w", Some("host"), true)]), "an archived Worker");
+        assert!(!busy(&[chat("host", None, false), chat("rev", Some("host"), false)]), "a check-role child");
     }
 
     #[test]
