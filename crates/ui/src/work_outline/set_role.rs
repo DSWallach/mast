@@ -77,6 +77,26 @@ pub(crate) fn runs_live_workers(
     })
 }
 
+/// The Verifier card's hint when the item's Verifier would run read-only:
+/// its parent (the nearest live Manager, Lead or Coordinator) is stored
+/// read-only and is not a Lead (whose cap is workspace-write), so the
+/// Verifier cannot build.
+pub(crate) const VERIFIER_BUILDS_UNAVAILABLE: &str = "Parent is read-only; builds unavailable";
+
+/// Whether a Verifier on `item_id` would run read-only under its parent.
+pub(crate) fn verifier_runs_read_only(
+    snapshot: &WorkOutlineSnapshot,
+    chats: &[mast_proto::Chat],
+    item_id: &str,
+) -> bool {
+    nearest_check_parent(snapshot, Some(chats), item_id).is_some_and(|parent| {
+        parent.kind != StandingRoleKind::Lead
+            && chats.iter().find(|chat| chat.id == parent.chat_id).and_then(|chat| chat.config.as_ref()).is_some_and(
+                |config| config.sandbox == mast_proto::SandboxLevel::ReadOnly,
+            )
+    })
+}
+
 /// The reason the entries show while [`ITEM_ROLES_SUPPORTED`] is off.
 pub(crate) const ITEM_ROLES_PENDING: &str = "Available once item roles are enabled";
 
@@ -1047,5 +1067,31 @@ mod tests {
         // Two at one depth: the engine's max_by_key keeps the last, and so does this.
         snapshot.standing_roles.push(role(StandingRoleKind::Coordinator, API_AUTH, "coord"));
         assert_eq!(parent(&snapshot, API_AUTH).as_deref(), Some("coord"));
+    }
+
+    #[test]
+    fn a_verifier_under_a_read_only_parent_that_is_not_a_lead_cannot_build() {
+        let configured = |id: &str, sandbox| {
+            let mut row = chat(id, None, false);
+            row.config = Some(mast_proto::ChatConfig {
+                harness: mast_proto::HarnessId::ClaudeCode,
+                model: None,
+                reasoning: None,
+                model_options: Default::default(),
+                sandbox,
+                auto_approve: false,
+                approval_rules: false,
+            });
+            row
+        };
+        let (ro, ww) = (mast_proto::SandboxLevel::ReadOnly, mast_proto::SandboxLevel::WorkspaceWrite);
+        let mut snapshot = snapshot();
+        // Under the Manager on API: read-only means no builds, workspace-write builds.
+        assert!(verifier_runs_read_only(&snapshot, &[configured(CHAT_API, ro)], API_AUTH));
+        assert!(!verifier_runs_read_only(&snapshot, &[configured(CHAT_API, ww)], API_AUTH));
+        // A read-only Lead's cap is workspace-write: its Verifier still builds.
+        snapshot.items.iter_mut().find(|i| i.id == API_AUTH).unwrap().status = mast_proto::WorkItemStatus::Active;
+        snapshot.standing_roles.push(role(StandingRoleKind::Lead, API_AUTH, "lead"));
+        assert!(!verifier_runs_read_only(&snapshot, &[configured(CHAT_API, ro), configured("lead", ro)], API_AUTH));
     }
 }

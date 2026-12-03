@@ -45,6 +45,8 @@ pub(super) struct SetRoleDialog {
     candidates: Vec<(String, String)>,
     /// Candidates with live Workers: hidden under Reviewer and Verifier.
     with_workers: Vec<String>,
+    /// A Verifier here would run read-only under its parent: no builds.
+    verifier_read_only: bool,
     picked: Option<String>,
     submitting: bool,
     error: Option<String>,
@@ -150,6 +152,9 @@ impl Shell {
                     .collect()
             })
             .unwrap_or_default();
+        let verifier_read_only = snapshot
+            .as_deref()
+            .is_some_and(|snapshot| set_role::verifier_runs_read_only(snapshot, &self.state.read(cx).chats, item_id));
         let refusals = self.set_role_refusals(space_id, item_id, None, cx);
         let (item_title, packet, chains) = match snapshot.as_deref() {
             Some(snapshot) => {
@@ -185,6 +190,7 @@ impl Shell {
                 use_existing: false,
                 candidates,
                 with_workers,
+                verifier_read_only,
                 picked: None,
                 submitting: false,
                 error: None,
@@ -347,8 +353,9 @@ fn small_label(theme: &Theme, text: &'static str) -> Div {
 }
 
 /// What a role does, in a few words, for its card.
-fn card_hint(choice: RoleChoice) -> &'static str {
+fn card_hint(dialog: &SetRoleDialog, choice: RoleChoice) -> &'static str {
     match choice {
+        RoleChoice::Verifier if dialog.verifier_read_only => set_role::VERIFIER_BUILDS_UNAVAILABLE,
         RoleChoice::Lead => "Plans and delegates",
         RoleChoice::Coordinator => "Writes and lands",
         RoleChoice::Reviewer => "Reviews, never commits",
@@ -412,7 +419,7 @@ fn role_card_row(dialog: &SetRoleDialog, row: &[RoleChoice], theme: &Theme, cx: 
                         div()
                             .text_size(crate::typography::ui_rems(theme.ui_style.type_roles().secondary.unwrap_or(12.0)))
                             .text_color(theme.text_muted)
-                            .child(card_hint(choice)),
+                            .child(card_hint(dialog, choice)),
                     ),
             )
             // A refused role can still be picked: the popover then says why.

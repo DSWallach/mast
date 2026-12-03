@@ -1042,18 +1042,19 @@ impl WorkItemLaunchService {
                 return Err(conflict(lead_role::LeadRefusal::CheckRoleHasWorkers { kind }.to_string()));
             }
         }
-        // An adopted Reviewer is narrowed as a launched one is, before it
-        // takes the role. A chat with no stored config has run nothing yet:
-        // every run it dispatches is narrowed (DocHost::restrict_manager_request),
-        // and its first send's backfilled config keeps the narrowed sandbox.
-        if kind == mast_proto::StandingRoleKind::Reviewer
+        // An adopted Reviewer or Verifier is narrowed as a launched one is,
+        // before it takes the role. A chat with no stored config has run
+        // nothing yet: every run it dispatches is narrowed
+        // (DocHost::restrict_manager_request), and its first send's
+        // backfilled config keeps the narrowed values.
+        if check_role
             && let Some(config) = self.workspace.chat_config(chat_id)
         {
-            let narrowed = self.narrow_reviewer(&config, parent_chat_id.as_deref());
+            let narrowed = self.narrow_check_role(kind, &config, parent_chat_id.as_deref());
             if narrowed != config {
                 self.workspace
                     .set_chat_config(chat_id, &narrowed)
-                    .map_err(|e| error(WorkOutlineErrorCode::Invalid, format!("Could not narrow the Reviewer's sandbox: {e}")))?;
+                    .map_err(|e| error(WorkOutlineErrorCode::Invalid, format!("Could not narrow the {kind:?}'s sandbox: {e}")))?;
             }
         }
         let role = self
@@ -2395,27 +2396,26 @@ No active workers.");
         } else {
             p
         };
-        // A Reviewer is never wider than workspace-write (its role text
-        // forbids commits) nor than its parent allows a child: Auto is
-        // resolved and dropped, then the sandbox narrowed. A narrower request,
-        // such as read-only, is kept. A hand-off successor of a Reviewer (it
-        // carries no standing role of its own) is narrowed the same way; with
-        // no config asked, it starts from its predecessor's stored one.
-        let reviewer_source = hand_off
-            .map(|(_, source, _, _)| source)
-            .filter(|source| self.chat_holds_reviewer(source));
-        let reviewer_launch = p.standing_role == Some(mast_proto::StandingRoleKind::Reviewer) || reviewer_source.is_some();
-        let reviewer_config;
-        let p = match p.config.clone().or_else(|| reviewer_source.and_then(|source| self.workspace.chat_config(source))) {
-            Some(config) if reviewer_launch => {
-                let narrowed = self.narrow_reviewer(&config, p.parent_chat_id.as_deref());
+        // A Reviewer or Verifier is never wider than its parent allows a
+        // child (agent_tools::narrow_check_role_run): a Reviewer is also never
+        // wider than workspace-write and never on Auto (its role text forbids
+        // commits); a Verifier keeps Auto only under an Auto parent. A
+        // narrower request, such as read-only, is kept. A hand-off successor
+        // (it carries no standing role of its own) is narrowed as the role it
+        // replaces; with no config asked, it starts from its predecessor's.
+        let check_source = hand_off.and_then(|(_, source, _, _)| self.check_role_held(source).map(|kind| (source, kind)));
+        let check_kind = p.standing_role.filter(|kind| kind.is_check_role()).or(check_source.map(|(_, kind)| kind));
+        let check_config;
+        let p = match (p.config.clone().or_else(|| check_source.and_then(|(source, _)| self.workspace.chat_config(source))), check_kind) {
+            (Some(config), Some(kind)) => {
+                let narrowed = self.narrow_check_role(kind, &config, p.parent_chat_id.as_deref());
                 if p.config.as_ref() == Some(&narrowed) {
                     p
                 } else {
                     let mut params = p.clone();
                     params.config = Some(narrowed);
-                    reviewer_config = params;
-                    &reviewer_config
+                    check_config = params;
+                    &check_config
                 }
             }
             _ => p,
@@ -3562,16 +3562,21 @@ No active workers.");
         Some(holder)
     }
 
-    /// `config` narrowed for a Reviewer under `parent`
-    /// ([`crate::agent_tools::narrow_reviewer_config`]): the parent's stored
-    /// config sets the cap, as it does for an agent's `create_chat`.
-    fn narrow_reviewer(&self, config: &mast_proto::ChatConfig, parent: Option<&str>) -> mast_proto::ChatConfig {
+    /// `config` narrowed for a Reviewer or Verifier under `parent`
+    /// ([`crate::agent_tools::narrow_check_role_config`]): the parent's stored
+    /// config is the cap, and a Lead parent's read-only runs don't lower it.
+    fn narrow_check_role(
+        &self,
+        kind: mast_proto::StandingRoleKind,
+        config: &mast_proto::ChatConfig,
+        parent: Option<&str>,
+    ) -> mast_proto::ChatConfig {
         let parent_config = parent.and_then(|id| self.workspace.chat_config(id));
         let parent_is_lead = parent.is_some_and(|id| {
             self.workspace.standing_role_of_chat(id).is_some_and(|role| role.role == mast_proto::StandingRoleKind::Lead)
                 || self.workspace.peer_lead_item(id).is_some()
         });
-        crate::agent_tools::narrow_reviewer_config(config, parent_config.as_ref(), parent_is_lead)
+        crate::agent_tools::narrow_check_role_config(kind, config, parent_config.as_ref(), parent_is_lead)
     }
 
     /// A Lead or Coordinator here, or a Lead a paired Manager started on this device.
@@ -3580,10 +3585,10 @@ No active workers.");
             || self.workspace.peer_lead_item(chat).is_some()
     }
 
-    /// Whether `chat` holds a Reviewer: its hand-off successor is narrowed
-    /// like the Reviewer it replaces.
-    fn chat_holds_reviewer(&self, chat: &str) -> bool {
-        self.workspace.standing_role_of_chat(chat).is_some_and(|role| role.role == mast_proto::StandingRoleKind::Reviewer)
+    /// The check role (Reviewer or Verifier) `chat` holds: its hand-off
+    /// successor is narrowed like the chat it replaces.
+    fn check_role_held(&self, chat: &str) -> Option<mast_proto::StandingRoleKind> {
+        self.workspace.standing_role_of_chat(chat).map(|role| role.role).filter(|kind| kind.is_check_role())
     }
 
     /// A Lead here, or one a paired Manager started on this device: its

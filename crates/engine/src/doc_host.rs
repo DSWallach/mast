@@ -8139,10 +8139,10 @@ impl DocHost {
         // restriction, so turning the setting off can loosen it later.
         let mut requested_sandbox = request.sandbox;
         self.restrict_manager_request(chat_id, &mut request);
-        // A Reviewer's narrowing is its role, not a setting that can be turned
-        // off, so its backfilled config keeps the narrowed sandbox.
+        // A Reviewer's or Verifier's narrowing is its role, not a setting
+        // that can be turned off, so its backfilled config keeps it.
         if self.workspace().is_some_and(|ws| {
-            ws.standing_role_of_chat(chat_id).is_some_and(|role| role.role == mast_proto::StandingRoleKind::Reviewer)
+            ws.standing_role_of_chat(chat_id).is_some_and(|role| role.role.is_check_role())
         }) {
             requested_sandbox = request.sandbox;
         }
@@ -8977,26 +8977,25 @@ impl DocHost {
         let Some(workspace) = self.workspace() else { return };
         if workspace.manager_runs_read_only(chat_id) || workspace.chat_is_lead(chat_id) {
             request.restrict_to_read_only();
-        } else if workspace
-            .standing_role_of_chat(chat_id)
-            .is_some_and(|role| role.role == mast_proto::StandingRoleKind::Reviewer)
+        } else if let Some(kind) =
+            workspace.standing_role_of_chat(chat_id).map(|role| role.role).filter(|kind| kind.is_check_role())
         {
-            // A Reviewer runs at most workspace-write, never wider than its
-            // parent lets a child run and never on Auto, whatever the send
-            // asked: this also caps the first send of an adopted chat that
-            // had no stored config to narrow.
+            // A Reviewer or Verifier never runs wider than its parent lets a
+            // child run (a Reviewer at most workspace-write and never on
+            // Auto), whatever the send asked: this also caps the first send of
+            // an adopted chat that had no stored config to narrow.
             let parent = workspace
                 .live_parent(chat_id)
                 .or_else(|| workspace.chat(chat_id).ok().flatten().and_then(|chat| chat.parent_chat_id));
             let parent_config = parent.as_deref().and_then(|id| workspace.chat_config(id));
             let parent_is_lead = parent.as_deref().is_some_and(|id| workspace.chat_is_lead(id));
-            request.sandbox = crate::agent_tools::narrow_reviewer_sandbox(
+            (request.sandbox, request.auto_approve) = crate::agent_tools::narrow_check_role_run(
+                kind,
                 request.sandbox,
                 request.auto_approve,
                 parent_config.as_ref(),
                 parent_is_lead,
             );
-            request.auto_approve = false;
         }
     }
 

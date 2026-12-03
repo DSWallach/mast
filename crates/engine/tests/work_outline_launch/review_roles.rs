@@ -182,22 +182,26 @@ async fn a_reviewer_hand_off_successor_is_never_wider_than_its_parent() {
     read_only.sandbox = SandboxLevel::ReadOnly;
     read_only.auto_approve = false;
     rig.core.workspace.set_chat_config(&manager, &read_only).unwrap();
-    let item = lead_item(&rig, "Handed check", None, json!({})).await;
-    let reviewer = start_check(&rig, Reviewer, &item, "reviewer", Some(&manager)).await.unwrap();
-    settle(&rig, &reviewer).await;
-    // The predecessor's stored config is wider than its parent allows.
-    let mut wide = rig.core.workspace.chat(&reviewer).unwrap().unwrap().config.unwrap();
-    wide.sandbox = SandboxLevel::WorkspaceWrite;
-    wide.auto_approve = true;
-    rig.core.workspace.set_chat_config(&reviewer, &wide).unwrap();
-    rig.client
-        .call(methods::HAND_OFF_ORCHESTRATOR, json!({ "chatId": reviewer, "summary": "Continue the review", "operationId": "reviewer-handoff" }))
-        .await
-        .unwrap();
-    wait_for(|| rig.core.workspace.standing_role_chat(Reviewer, &item).is_some_and(|chat| chat != reviewer), "Reviewer successor").await;
-    let successor = rig.core.workspace.standing_role_chat(Reviewer, &item).unwrap();
-    assert_eq!(rig.core.workspace.chat(&successor).unwrap().unwrap().parent_chat_id.as_deref(), Some(manager.as_str()));
-    assert_eq!(sandbox_of(&rig, &successor), (SandboxLevel::ReadOnly, false), "the successor is narrowed to the parent");
+    // A Verifier's successor is capped the same way, though it has no
+    // workspace-write ceiling of its own.
+    for (kind, name) in [(Reviewer, "reviewer"), (Verifier, "verifier")] {
+        let item = lead_item(&rig, &format!("Handed {name}"), None, json!({})).await;
+        let holder = start_check(&rig, kind, &item, name, Some(&manager)).await.unwrap();
+        settle(&rig, &holder).await;
+        // The predecessor's stored config is wider than its parent allows.
+        let mut wide = rig.core.workspace.chat(&holder).unwrap().unwrap().config.unwrap();
+        wide.sandbox = SandboxLevel::DangerFullAccess;
+        wide.auto_approve = true;
+        rig.core.workspace.set_chat_config(&holder, &wide).unwrap();
+        rig.client
+            .call(methods::HAND_OFF_ORCHESTRATOR, json!({ "chatId": holder, "summary": "Continue the check", "operationId": format!("{name}-handoff") }))
+            .await
+            .unwrap();
+        wait_for(|| rig.core.workspace.standing_role_chat(kind, &item).is_some_and(|chat| chat != holder), "check-role successor").await;
+        let successor = rig.core.workspace.standing_role_chat(kind, &item).unwrap();
+        assert_eq!(rig.core.workspace.chat(&successor).unwrap().unwrap().parent_chat_id.as_deref(), Some(manager.as_str()));
+        assert_eq!(sandbox_of(&rig, &successor), (SandboxLevel::ReadOnly, false), "the {name} successor is narrowed to the parent");
+    }
     rig.core.shutdown().await;
 }
 
@@ -287,6 +291,66 @@ async fn an_adopted_reviewer_with_no_config_runs_its_first_send_within_its_paren
     wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains("first review")), "the first run").await;
     settle(&rig, chat).await;
     assert_eq!(follow_up_run(&rig, "first review").sandbox, SandboxLevel::ReadOnly, "the run is capped at the parent");
+    assert_eq!(sandbox_of(&rig, chat), (SandboxLevel::ReadOnly, false), "the stamped config keeps the cap");
+    rig.core.shutdown().await;
+}
+
+/// A Verifier is never wider than its parent allows a child, on adopt, at
+/// dispatch and on its first send, with no workspace-write ceiling (it
+/// builds): a full-access chat adopted under a read-only Manager runs
+/// read-only, and under a workspace-write one runs workspace-write.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_access_chat_adopted_as_verifier_runs_within_its_parent() {
+    let (rig, manager) = lead_rig().await;
+    let mut parent = rig.core.workspace.chat(&manager).unwrap().unwrap().config.unwrap();
+    parent.auto_approve = false;
+    for (op, parent_sandbox) in [("ro", SandboxLevel::ReadOnly), ("ww", SandboxLevel::WorkspaceWrite)] {
+        parent.sandbox = parent_sandbox;
+        rig.core.workspace.set_chat_config(&manager, &parent).unwrap();
+        let item = lead_item(&rig, &format!("Verified {op}"), None, json!({})).await;
+        let chat = ordinary_chat(&rig, &format!("verifier-{op}-ordinary")).await;
+        let mut full = rig.core.workspace.chat_config(&chat).unwrap();
+        full.sandbox = SandboxLevel::DangerFullAccess;
+        full.auto_approve = false;
+        rig.core.workspace.set_chat_config(&chat, &full).unwrap();
+        adopt_item_role(&rig, &item, &chat, "verifier", &format!("verifier-{op}-adopt")).await.unwrap();
+        assert_eq!(sandbox_of(&rig, &chat), (parent_sandbox, false), "adopt narrows to the {op} parent");
+        // A send asking for workspace-write on Auto (full access) still runs within the parent.
+        let prompt = format!("verify {op}");
+        let cwd = rig.repo.to_string_lossy().into_owned();
+        queue_run(&rig, &chat, &prompt, &cwd);
+        wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains(&prompt)), "the Verifier's run").await;
+        settle(&rig, &chat).await;
+        assert_eq!(follow_up_run(&rig, &prompt).sandbox, parent_sandbox, "the run is capped at the {op} parent");
+    }
+    rig.core.shutdown().await;
+}
+
+/// A Verifier launched, or adopted with no stored config, under a
+/// read-only Manager runs read-only on its first send, and its stamped
+/// config keeps the cap. (Its hand-off successor: see
+/// `a_reviewer_hand_off_successor_is_never_wider_than_its_parent`.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_verifier_is_capped_on_launch_and_first_send() {
+    let (rig, manager) = lead_rig().await;
+    let mut read_only = rig.core.workspace.chat(&manager).unwrap().unwrap().config.unwrap();
+    read_only.sandbox = SandboxLevel::ReadOnly;
+    read_only.auto_approve = false;
+    rig.core.workspace.set_chat_config(&manager, &read_only).unwrap();
+    // Launch: a full-access request is capped.
+    let launched = lead_item(&rig, "Launched verify", None, json!({})).await;
+    let verifier = start_check_in(&rig, Verifier, &launched, "verifier-launch", Some(&manager), Some(SandboxLevel::DangerFullAccess)).await.unwrap();
+    assert_eq!(sandbox_of(&rig, &verifier), (SandboxLevel::ReadOnly, false), "launch narrows to the parent");
+    // Adopt with no stored config: the first send is capped and stamped.
+    let item = lead_item(&rig, "Adopted verify", None, json!({})).await;
+    let chat = "config-less-verifier";
+    rig.core.workspace.create_chat(chat, Some(SPACE), None, None, None).unwrap();
+    adopt_item_role(&rig, &item, chat, "verifier", "config-less-verifier-adopt").await.unwrap();
+    let cwd = rig.repo.to_string_lossy().into_owned();
+    queue_run(&rig, chat, "first verify", &cwd);
+    wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains("first verify")), "the first run").await;
+    settle(&rig, chat).await;
+    assert_eq!(follow_up_run(&rig, "first verify").sandbox, SandboxLevel::ReadOnly, "the run is capped at the parent");
     assert_eq!(sandbox_of(&rig, chat), (SandboxLevel::ReadOnly, false), "the stamped config keeps the cap");
     rig.core.shutdown().await;
 }
