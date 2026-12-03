@@ -61,6 +61,8 @@ steps:
   - expect:
       not_visible: "#project-coordination"
     caption: The project's details are gone.
+  - scroll: { at: "button[name='Design review']", dy: -400 }
+    caption: Scroll the outline down to the Review the workspace chat.
   - click: "button[name='Review the workspace']"
     caption: Open the Review the workspace chat again.
   - click: "#chat-header-crumb-1"
