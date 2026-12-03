@@ -7,7 +7,7 @@ use crate::personal_assistant::{self as mast_manager, MastManagerSlot};
 use mast_theme::RoleColorKey;
 
 /// Most Spaces the digest card lists a blocker for.
-const DIGEST_BLOCKER_SPACES: usize = 4;
+const DIGEST_BLOCKER_SPACES: usize = 3;
 
 /// Whether the Mast Manager slot's digest card shows: while the slot or the
 /// card itself is hovered (`pinned` holds it open for previews).
@@ -132,9 +132,11 @@ impl Overview {
         needs_you_count(&spaces, native.len())
     }
 
-    /// Each Space's oldest open Required Action, as `(Space, request)`.
-    fn mast_manager_blockers(&self, cx: &gpui::App) -> Vec<(String, String)> {
-        self.required_action_spaces(cx)
+    /// Each Space's oldest open Required Action, as `(Space, request)`,
+    /// oldest first, for at most [`DIGEST_BLOCKER_SPACES`] Spaces.
+    pub(crate) fn mast_manager_blockers(&self, cx: &gpui::App) -> Vec<(String, String)> {
+        let mut blockers: Vec<_> = self
+            .required_action_spaces(cx)
             .into_iter()
             .filter_map(|space| {
                 let request = space
@@ -144,11 +146,17 @@ impl Overview {
                     .filter(|request| request.is_unresolved())
                     .min_by_key(|request| request.created_at)?;
                 Some((
+                    request.created_at,
                     space.label.clone(),
                     crate::transcript::single_line(&request.text).to_string(),
                 ))
             })
+            .collect();
+        blockers.sort_by_key(|(at, _, _)| *at);
+        blockers
+            .into_iter()
             .take(DIGEST_BLOCKER_SPACES)
+            .map(|(_, space, text)| (space, text))
             .collect()
     }
 
@@ -316,15 +324,21 @@ impl Overview {
                 el.child(parts::mast_manager_badge("Current", false, theme))
             })
             .children(mast_manager::need_you_tag(need_you).map(|tag| {
+                let tip = SharedString::from(mast_manager::need_you_tooltip(need_you));
                 parts::mast_manager_need_tag("overview-mast-manager-need-you", tag, theme)
                     .debug_selector(|| "overview-mast-manager-need-you".into())
+                    .tooltip(move |_, cx| {
+                        cx.new(|_| TextTooltip(tip.clone()))
+                            .into()
+                    })
             }))
             .child(full_button)
             .children(digest)
             .into_any_element()
     }
 
-    /// The latest digest (the holder's newest message), each Space's top
+    /// The holder's latest message (labelled "Latest", since it need not
+    /// be a digest), each Space's top
     /// blocker, and Open chat.
     fn render_mast_manager_digest(
         &self,
@@ -339,7 +353,7 @@ impl Overview {
             .as_deref()
             .map(crate::transcript::single_line)
             .map(|text| text.to_string())
-            .unwrap_or_else(|| "No digest yet.".to_string());
+            .unwrap_or_else(|| "No messages yet.".to_string());
         let blockers = self.mast_manager_blockers(cx);
         let open_id = chat.id.clone();
         let card = parts::mast_manager_digest_card(theme)

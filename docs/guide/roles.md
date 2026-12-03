@@ -55,7 +55,7 @@ The Mast Manager is one chat per device that oversees every Space. You designate
 
 **Role instructions.** The Mast Manager's own role instructions come with its first turn after you start it, with its next turn after you make an existing chat the Mast Manager, and with a hand-off successor's first turn. They come once, not every turn.
 
-**In the app.** The Mast Manager has the fixed card at the top of the Overview. When it is on and has a chat, the card shows the chat's title in the Manager colour, with an amber tag counting what needs you. Hover the card to see the latest digest, the top blocker in each Space and an Open chat button. When it is off, the card says "Mast Manager is off" and links to Settings. When it is on with no chat, the card offers Start Mast Manager. In Sessions, the Mast Manager has its own group above Current. Its row shows how old the latest digest is and how many items need you, and its badge reads "Mast Manager · Current" while that chat is open.
+**In the app.** The Mast Manager has the fixed card at the top of the Overview. When it is on and has a chat, the card shows the chat's title in the Manager colour, with an amber tag counting what needs you across all Spaces. Hover the card to see its latest message, the oldest blocker in up to three Spaces and an Open chat button. When it is off, the card says "Mast Manager is off" and links to Settings. When it is on with no chat, the card offers Start Mast Manager. In Sessions, the Mast Manager has its own group above Current. Its row shows how old its latest message is and how many items need you, and its badge reads "Mast Manager · Current" while that chat is open.
 
 ## Outline
 

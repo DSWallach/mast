@@ -816,6 +816,50 @@
     }
 
     #[gpui::test]
+    fn mast_manager_blockers_list_the_three_oldest_spaces_oldest_first(cx: &mut TestAppContext) {
+        use crate::work_outline::required_actions::fixture::{NOW, request};
+        use crate::work_outline::store::{WorkOutlineLoad, fixture_ids::UI, fixture_snapshot};
+        let (_dir, shell, vcx) = setup(cx);
+        let ids = ["s-new", "s-oldest", "s-mid", "s-old"];
+        let overview = shell.update(vcx, |shell, cx| {
+            shell.state.update(cx, |state, cx| {
+                state.spaces = ids
+                    .into_iter()
+                    .map(|id| {
+                        serde_json::from_value(serde_json::json!({
+                            "id": id, "deviceId": "local", "path": format!("/work/{id}"),
+                            "createdAt": "2026-11-01T00:00:00Z"
+                        }))
+                        .unwrap()
+                    })
+                    .collect();
+                cx.notify();
+            });
+            shell.ensure_overview_page(cx)
+        });
+        overview.update(vcx, |overview, cx| {
+            let loads = ids
+                .into_iter()
+                .zip([40_i64, 10, 30, 20])
+                .map(|(id, age)| {
+                    let mut snapshot = fixture_snapshot(id);
+                    snapshot.user_action_requests.clear();
+                    let mut newer = request(&format!("{id}-b"), id, UI, "c", &format!("{id} newer"));
+                    newer.created_at = NOW + age + 5;
+                    let mut oldest = request(&format!("{id}-a"), id, UI, "c", &format!("{id} oldest"));
+                    oldest.created_at = NOW + age;
+                    snapshot.user_action_requests.extend([newer, oldest]);
+                    (id.to_string(), WorkOutlineLoad::Ready(snapshot.into()))
+                })
+                .collect();
+            overview.set_outline_loads(loads, cx);
+        });
+        let blockers = overview.read_with(vcx, |overview, cx| overview.mast_manager_blockers(cx));
+        let texts: Vec<_> = blockers.iter().map(|(_, text)| text.as_str()).collect();
+        assert_eq!(texts, ["s-oldest oldest", "s-old oldest", "s-mid oldest"]);
+    }
+
+    #[gpui::test]
     fn fixed_full_chat_link_preserves_drafts_until_discard_then_opens_the_chat(
         cx: &mut TestAppContext,
     ) {

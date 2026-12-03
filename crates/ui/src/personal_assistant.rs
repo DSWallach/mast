@@ -42,8 +42,17 @@ pub(crate) fn need_you_tag(need_you: usize) -> Option<String> {
     (need_you > 0).then(|| format!("{need_you} need you"))
 }
 
-/// The Sessions row subtitle: the digest's age, then the need-you count.
-/// The latest digest is the holder chat's newest message.
+/// The tooltip on the need-you tag: the count covers every Space.
+pub(crate) fn need_you_tooltip(need_you: usize) -> String {
+    match need_you {
+        1 => "1 item needs you, counted across all Spaces".to_string(),
+        n => format!("{n} items need you, counted across all Spaces"),
+    }
+}
+
+/// The Sessions row subtitle: the age of the holder chat's latest message
+/// (not necessarily a digest, so it is labelled "Latest"), then the
+/// need-you count.
 pub(crate) fn digest_subtitle(
     chat: &Chat,
     need_you: usize,
@@ -51,10 +60,10 @@ pub(crate) fn digest_subtitle(
 ) -> String {
     let age = match chat.last_message_at {
         Some(at) => match mast_proto::view::format_time_ago(at, now).as_str() {
-            "now" => "Digest just now".to_string(),
-            ago => format!("Digest {ago} ago"),
+            "now" => "Latest · just now".to_string(),
+            ago => format!("Latest · {ago} ago"),
         },
-        None => "No digest yet".to_string(),
+        None => "No messages yet".to_string(),
     };
     match need_you_tag(need_you) {
         Some(tag) => format!("{age} · {tag}"),
@@ -341,16 +350,17 @@ mod tests {
     }
 
     #[test]
-    fn the_digest_subtitle_reads_age_then_need_you() {
+    fn the_subtitle_reads_latest_age_then_need_you() {
         let now = chrono::Utc::now();
         let mut held = chat("c1");
-        assert_eq!(digest_subtitle(&held, 0, now), "No digest yet");
+        assert_eq!(digest_subtitle(&held, 0, now), "No messages yet");
         held.last_message_at = Some(now - chrono::Duration::minutes(4));
-        assert_eq!(digest_subtitle(&held, 2, now), "Digest 4m ago · 2 need you");
+        assert_eq!(digest_subtitle(&held, 2, now), "Latest · 4m ago · 2 need you");
         held.last_message_at = Some(now);
-        assert_eq!(digest_subtitle(&held, 0, now), "Digest just now");
+        assert_eq!(digest_subtitle(&held, 0, now), "Latest · just now");
         assert_eq!(need_you_tag(0), None);
         assert_eq!(need_you_tag(1).as_deref(), Some("1 need you"));
+        assert!(need_you_tooltip(2).ends_with("across all Spaces"));
     }
 
     #[test]
