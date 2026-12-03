@@ -20,6 +20,10 @@ steps:
     caption: Open Settings.
   - click: "#settings-nav-Appearance"
     caption: Open Appearance, which holds the Combine role chats setting.
+  - scroll: { at: "#appearance-page", dy: -4000 }
+    caption: Scroll to the bottom of Appearance.
+  - scroll: { at: "#appearance-page", dy: 1100 }
+    caption: Scroll back up to the outline settings card.
   - click: "#combine-role-with-item-toggle"
     caption: Turn Combine role chats with their item off.
   - expect:
@@ -40,6 +44,10 @@ steps:
     caption: Open Settings again.
   - click: "#settings-nav-Appearance"
     caption: Open Appearance.
+  - scroll: { at: "#appearance-page", dy: -4000 }
+    caption: Scroll to the bottom of Appearance.
+  - scroll: { at: "#appearance-page", dy: 1100 }
+    caption: Scroll back up to the outline settings card.
   - click: "#combine-role-with-item-toggle"
     caption: Turn the setting back on.
   - expect:

@@ -22,6 +22,10 @@ steps:
     caption: Open Appearance.
   - click: "#appearance-Dark"
     caption: Switch to the Dark appearance.
+  - scroll: { at: "#appearance-page", dy: -4000 }
+    caption: Scroll to the bottom of Appearance.
+  - scroll: { at: "#appearance-page", dy: 1100 }
+    caption: Scroll back up to the outline settings card.
   - click: "#combine-role-with-item-toggle"
     caption: Turn Combine role chats with their item off, so each role gets its own row.
   - expect:
@@ -62,6 +66,10 @@ steps:
     caption: Open Settings again.
   - click: "#settings-nav-Appearance"
     caption: Open Appearance.
+  - scroll: { at: "#appearance-page", dy: -4000 }
+    caption: Scroll to the bottom of Appearance.
+  - scroll: { at: "#appearance-page", dy: 1100 }
+    caption: Scroll back up to the outline settings card.
   - click: "#combine-role-with-item-toggle"
     caption: Turn Combine role chats back on.
   - expect:
