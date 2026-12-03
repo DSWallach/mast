@@ -1499,6 +1499,34 @@ mod tests {
         );
     }
 
+    /// A chat with a parent offers "Detach from parent chat"; a refused move
+    /// shows the engine's reason as a notice instead of failing silently.
+    #[gpui::test]
+    fn detaching_a_chat_shows_the_refusal_as_a_notice(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = crate::work_outline::store::fixture_snapshot("s1");
+        let (shell, _outline, _calls, cx) = menu_shell(cx, dir.path(), fixture);
+        shell.update(cx, |shell, cx| {
+            shell.state.update(cx, |state, cx| {
+                for chat in state.chats.iter_mut().filter(|chat| chat.id == CHAT_UI) {
+                    chat.parent_chat_id = Some(CHAT_API.into());
+                }
+                state.work_outline_actions_override = Some(WorkOutlineActions::scripted(Arc::new(|method, _| {
+                    assert_eq!(method, mast_rpc::methods::REPARENT_CHAT);
+                    Err(mast_rpc::RpcError::Failed("that chat is outside your project".into()))
+                })));
+                cx.notify();
+            })
+        });
+        right_click(cx, &row_key::chat(CHAT_UI));
+        assert!(ids(&shell, cx).contains(&"detach-from-parent"));
+        click(cx, "detach-from-parent");
+        cx.run_until_parked();
+        redraw(cx);
+        let text = shell.read_with(cx, |shell, _| shell.notice.as_ref().map(|notice| notice.text.to_string()));
+        assert_eq!(text.as_deref(), Some("Could not move the chat: that chat is outside your project"));
+    }
+
     /// Each entry shows its action's current binding and follows a rebind.
     #[gpui::test]
     fn entries_show_live_bindings_and_follow_a_rebind(cx: &mut gpui::TestAppContext) {
