@@ -226,6 +226,7 @@ impl Overview {
                     parts::mast_manager_start_button(
                         "overview-mast-manager-start",
                         mast_manager::START_LABEL,
+                        crate::components::ButtonSize::Sm,
                         theme,
                     )
                 }

@@ -250,6 +250,7 @@ impl Render for GeneralPage {
                     parts::mast_manager_start_button(
                         "settings-mast-manager-start",
                         mast_manager::START_LABEL,
+                        crate::components::ButtonSize::Md,
                         &theme,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {

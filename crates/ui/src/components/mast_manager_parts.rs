@@ -70,6 +70,7 @@ pub(crate) fn mast_manager_slot_frame(
 pub(crate) fn mast_manager_start_button(
     id: &'static str,
     label: &'static str,
+    size: crate::components::ButtonSize,
     theme: &Theme,
 ) -> Stateful<Div> {
     let hue = mast_manager_hue(theme);
@@ -77,7 +78,7 @@ pub(crate) fn mast_manager_start_button(
         id,
         label,
         crate::components::ButtonVariant::Primary,
-        crate::components::ButtonSize::Sm,
+        size,
         theme,
         hue,
     )
