@@ -25,7 +25,7 @@ fn role(kind: StandingRoleKind, scope: &str, chat: Option<&str>) -> StandingRole
 fn the_tab_orders_its_sections_as_the_plan_does() {
     assert_eq!(
         TAB_SECTION_ORDER,
-        ["title-status", "coordination", "required-actions", "artifacts", "description", "instructions", "children", "references"]
+        ["title-status", "required-actions", "artifacts", "description", "instructions", "children", "references", "coordination"]
     );
 }
 
@@ -174,4 +174,387 @@ fn the_header_strip_takes_the_items_role_colour() {
     let api = snapshot.item(API).unwrap();
     assert_eq!(header_strip_key(&snapshot, api, Some("c4")), Some(RoleColorKey::Coordinator));
     assert_eq!(header_strip_key(&snapshot, api, Some("c1")), Some(RoleColorKey::ProjectManager));
+}
+
+fn surface_on(state: &gpui::Entity<AppState>, item: &str, cx: &mut gpui::TestAppContext) -> gpui::Entity<WorkItemDetails> {
+    let (state, item) = (state.clone(), item.to_owned());
+    cx.new(|cx| {
+        let mut details =
+            WorkItemDetails::new_embedded(state, gpui::WeakEntity::new_invalid(), "space-1".into(), item, "chat-1".into(), cx);
+        details.set_data(Some(Arc::new(fixture_snapshot("space-1"))), Arc::default());
+        details
+    })
+}
+
+fn state_in(dir: &std::path::Path, cx: &mut gpui::TestAppContext) -> gpui::Entity<AppState> {
+    let state = cx.new(|_| AppState::new());
+    let dir = dir.to_path_buf();
+    state.update(cx, |state, _| state.data_dir = Some(dir));
+    state
+}
+
+/// Details C: what needs attention opens (open Required Actions, a blocked or
+/// failing role, a due review, a child waiting on the user); the rest folds
+/// to its one-line summary.
+#[gpui::test]
+fn details_accordion_opens_sections_needing_attention(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_in(dir.path(), cx);
+    let tab = surface_on(&state, LAUNCH, cx);
+    tab.update(cx, |tab, cx| {
+        assert!(tab.tab_section_open("required-actions", true, cx), "open Required Actions open the section");
+        assert!(!tab.tab_section_open("required-actions", false, cx), "none open: it folds");
+        assert!(!tab.tab_section_open("description", false, cx), "a calm section folds");
+        assert!(!tab.tab_section_open("coordination", false, cx));
+        tab.tab_attention.insert("coordination");
+        assert!(tab.tab_section_open("coordination", false, cx), "a blocked role opens Coordination");
+        assert!(tab.tab_section_open("instructions", true, cx), "a draft holds Instructions open");
+        tab.toggle_tab_section("instructions", true, cx);
+        assert!(tab.tab_section_open("instructions", true, cx), "a draft cannot be folded away");
+    });
+
+    // The rules behind `tab_attention`.
+    use super::super::role_tree_section::{RoleTreeNode, TreeRole};
+    let mut snapshot = fixture_snapshot("space-1");
+    let node = |role, state| RoleTreeNode {
+        depth: 0,
+        role,
+        title: "t".into(),
+        chat_id: None,
+        state,
+        summary: String::new(),
+        blockers: 0,
+        is_self: false,
+    };
+    // Start calm: no child waits on the user.
+    for item in &mut snapshot.items {
+        item.rollup.unresolved_user_action_count = 0;
+        item.effective_status = mast_proto::WorkItemEffectiveStatus::Active;
+    }
+    let launch = snapshot.item(LAUNCH).unwrap().clone();
+    assert!(tab_attention(&launch, &snapshot, &[node(TreeRole::Lead, "in progress")]).is_empty());
+    assert!(tab_attention(&launch, &snapshot, &[node(TreeRole::Lead, "blocked")]).contains("coordination"));
+    assert!(tab_attention(&launch, &snapshot, &[node(TreeRole::Coordinator, "failing")]).contains("coordination"));
+    assert!(tab_attention(&launch, &snapshot, &[node(TreeRole::Reviewer, "working")]).contains("coordination"), "a review is due");
+    assert!(tab_attention(&launch, &snapshot, &[node(TreeRole::Reviewer, "done")]).is_empty());
+    let child = launch.child_ids.first().cloned().expect("the fixture project has children");
+    snapshot.items.iter_mut().find(|item| item.id == child).unwrap().effective_status =
+        mast_proto::WorkItemEffectiveStatus::UserActionRequired;
+    assert!(tab_attention(&launch, &snapshot, &[]).contains("items"), "a child waiting on the user opens Items");
+}
+
+/// A fold or unfold sticks to the item: a fresh tab on the same item shows
+/// it, another item keeps its own state, and folding a section while it
+/// needs attention does not hide the next time it needs attention.
+#[gpui::test]
+fn details_accordion_toggle_persists_per_item(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_in(dir.path(), cx);
+    let tab = surface_on(&state, LAUNCH, cx);
+    tab.update(cx, |tab, cx| {
+        tab.toggle_tab_section("description", false, cx);
+        assert!(tab.tab_section_open("description", false, cx));
+        tab.toggle_tab_section("required-actions", true, cx);
+        assert!(!tab.tab_section_open("required-actions", true, cx), "the user can fold open requests");
+    });
+
+    let again = surface_on(&state, LAUNCH, cx);
+    again.update(cx, |tab, cx| {
+        assert!(tab.tab_section_open("description", false, cx), "the unfold survives a new tab");
+        assert!(!tab.tab_section_open("required-actions", true, cx), "so does the fold");
+        assert!(!tab.tab_section_open("required-actions", false, cx), "a fold made while calm is kept apart");
+    });
+
+    let other = surface_on(&state, API, cx);
+    other.update(cx, |tab, cx| {
+        assert!(!tab.tab_section_open("description", false, cx), "another item keeps its own state");
+        assert!(tab.tab_section_open("required-actions", true, cx));
+    });
+
+    // A fold made during attention belongs to that episode: a later blocker
+    // opens the section again.
+    let tab = surface_on(&state, LAUNCH, cx);
+    tab.update(cx, |tab, cx| {
+        tab.tab_attention.insert("coordination");
+        tab.tab_episode.insert("coordination", 1);
+        tab.toggle_tab_section("coordination", false, cx);
+        assert!(!tab.tab_section_open("coordination", false, cx), "the fold holds while the episode lasts");
+        tab.tab_episode.insert("coordination", 2);
+        assert!(tab.tab_section_open("coordination", false, cx), "a later blocker opens again");
+    });
+
+    // The overview page's own section state is untouched.
+    let page = surface(&state, false, cx);
+    page.update(cx, |page, cx| {
+        let kind = page.detail_kind();
+        assert_eq!(page.sections.choice(kind, "description"), None);
+        let _ = cx;
+    });
+}
+
+/// REQ-88: folding a section while it needs attention does not outlast that
+/// attention, even when it ends while the tab shows another item or the app
+/// restarts; the episode is the set of roles that need attention and why.
+#[gpui::test]
+fn a_fold_during_attention_does_not_outlast_it(cx: &mut gpui::TestAppContext) {
+    use super::super::role_tree_section::{RoleTreeNode, TreeRole};
+    let node = |chat: &str, state: &'static str| RoleTreeNode {
+        depth: 1,
+        role: TreeRole::Lead,
+        title: "Lead".into(),
+        chat_id: Some(chat.into()),
+        state,
+        summary: String::new(),
+        blockers: 0,
+        is_self: false,
+    };
+    let snapshot = fixture_snapshot("s");
+    let launch = snapshot.item(LAUNCH).unwrap().clone();
+    let first = tab_episodes(&launch, &snapshot, &[node("c-a", "blocked")])["coordination"];
+    assert_eq!(first, tab_episodes(&launch, &snapshot, &[node("c-a", "blocked")])["coordination"], "stable across frames");
+    assert_ne!(first, tab_episodes(&launch, &snapshot, &[node("c-b", "blocked")])["coordination"], "another role is a new episode");
+    assert_ne!(first, tab_episodes(&launch, &snapshot, &[node("c-a", "failing")])["coordination"], "a new reason is too");
+    assert_ne!(first, tab_episodes(&launch, &snapshot, &[node("c-a", "idle")])["coordination"], "calm is not the episode");
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_in(dir.path(), cx);
+    let tab = surface_on(&state, LAUNCH, cx);
+    tab.update(cx, |tab, cx| {
+        tab.tab_attention.insert("coordination");
+        tab.tab_episode.insert("coordination", first);
+        tab.toggle_tab_section("coordination", false, cx);
+        assert!(!tab.tab_section_open("coordination", false, cx));
+    });
+    // The episode ends and a new one starts while nothing renders this item.
+    let again = surface_on(&state, LAUNCH, cx);
+    again.update(cx, |tab, cx| {
+        tab.tab_attention.insert("coordination");
+        tab.tab_episode.insert("coordination", first);
+        assert!(!tab.tab_section_open("coordination", false, cx), "the same episode stays folded in a new tab");
+        let next = tab_episodes(&launch, &snapshot, &[node("c-b", "blocked")])["coordination"];
+        tab.tab_episode.insert("coordination", next);
+        assert!(tab.tab_section_open("coordination", false, cx), "the next blocker opens");
+        tab.tab_attention.clear();
+        assert!(!tab.tab_section_open("coordination", false, cx), "calm, it keeps its own fold");
+    });
+}
+
+/// Expand all and Collapse all on the tab set the tab's own sections and
+/// leave the Overview page's folds alone, and the page's buttons leave the
+/// tab alone; a reveal opens a tab section for the session only.
+#[gpui::test]
+fn tab_expand_collapse_and_reveal_use_the_tabs_own_keys(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_in(dir.path(), cx);
+    let page = |cx: &mut gpui::TestAppContext| {
+        let state = state.clone();
+        cx.new(|cx| {
+            let mut details = WorkItemDetails::new(state, gpui::WeakEntity::new_invalid(), "space-1".into(), API.into(), cx);
+            details.set_data(Some(Arc::new(fixture_snapshot("space-1"))), Arc::default());
+            details
+        })
+    };
+    let tab = surface_on(&state, API, cx);
+    tab.update(cx, |tab, cx| {
+        tab.set_all_sections_for_test(true, cx);
+        for id in ["coordination", "description", "references"] {
+            assert!(tab.tab_section_open(id, false, cx), "Expand all opens {id}");
+        }
+        tab.set_all_sections_for_test(false, cx);
+        for id in ["coordination", "description", "references"] {
+            assert!(!tab.tab_section_open(id, false, cx), "Collapse all folds {id}");
+        }
+        tab.reveal_section_for_test("description", cx);
+        assert!(tab.tab_section_open("description", false, cx), "a reveal opens the tab section");
+    });
+
+    let overview = page(cx);
+    overview.update(cx, |page, cx| {
+        page.section_open("description", false, cx); // loads the section file
+        let kind = page.detail_kind();
+        for spec in crate::work_outline::section_state::registry(kind) {
+            assert_eq!(page.sections.choice(kind, spec.id), None, "the tab left the page's {} alone", spec.id);
+        }
+        page.set_all_sections_for_test(true, cx);
+    });
+
+    let again = surface_on(&state, API, cx);
+    again.update(cx, |tab, cx| {
+        assert!(!tab.tab_section_open("description", false, cx), "the reveal was for the session; the page's Expand all is not the tab's");
+        assert!(!tab.tab_section_open("references", false, cx));
+    });
+}
+
+/// A section's folds from past attention episodes are dropped from the
+/// section file once its inputs have loaded; a calm or still-loading section
+/// is never pruned, so its fold survives until the data arrives.
+#[gpui::test]
+fn past_attention_episodes_are_pruned(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_in(dir.path(), cx);
+    let snapshot = fixture_snapshot("space-1");
+    let launch = snapshot.item(LAUNCH).unwrap().clone();
+    let mut loading = launch.clone();
+    loading.child_ids.push("not-loaded-yet".into());
+    let tab = surface_on(&state, LAUNCH, cx);
+    let key = |episode| tab_section_key(LAUNCH, "items", Some(episode));
+    tab.update(cx, |tab, cx| {
+        tab.tab_attention.insert("items");
+        for episode in 1..=3 {
+            tab.tab_episode.insert("items", episode);
+            tab.toggle_tab_section("items", false, cx);
+        }
+        tab.toggle_tab_section("description", false, cx);
+        tab.prune_tab_episodes(&loading, &snapshot, cx);
+        assert_eq!(tab.sections.choice(DetailKind::Item, &key(1)), Some(false), "a child still loading: no prune");
+        tab.prune_tab_episodes(&launch, &snapshot, cx);
+    });
+    let fresh = surface_on(&state, LAUNCH, cx);
+    fresh.update(cx, |tab, cx| {
+        assert!(tab.tab_section_open("description", false, cx), "loads the file; the calm unfold stays");
+        assert_eq!(tab.sections.choice(DetailKind::Item, &key(1)), None, "a past episode is pruned");
+        assert_eq!(tab.sections.choice(DetailKind::Item, &key(2)), None);
+        assert_eq!(tab.sections.choice(DetailKind::Item, &key(3)), Some(false), "the current one stays");
+        // Calm, but a child is still loading: the inputs are unknown.
+        tab.prune_tab_episodes(&loading, &snapshot, cx);
+        assert_eq!(tab.sections.choice(DetailKind::Item, &key(3)), Some(false), "never pruned against an unknown list");
+        // Calm with every input loaded: the episode is over.
+        tab.prune_tab_episodes(&launch, &snapshot, cx);
+        assert_eq!(tab.sections.choice(DetailKind::Item, &key(3)), None, "calm again: its episode goes too");
+    });
+    let after = surface_on(&state, LAUNCH, cx);
+    after.update(cx, |tab, cx| {
+        assert!(tab.tab_section_open("description", false, cx));
+        assert_eq!(tab.sections.choice(DetailKind::Item, &key(3)), None, "and the file forgets it");
+    });
+}
+
+/// Blocked, folded, unblocked, then blocked again with the same episode
+/// hash: the second block is a new episode, so the section opens again.
+#[gpui::test]
+fn a_section_blocked_again_with_the_same_hash_opens(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_in(dir.path(), cx);
+    let snapshot = fixture_snapshot("space-1");
+    let launch = snapshot.item(LAUNCH).unwrap().clone();
+    let tab = surface_on(&state, LAUNCH, cx);
+    tab.update(cx, |tab, cx| {
+        let block = |tab: &mut WorkItemDetails| {
+            tab.tab_attention.insert("items");
+            tab.tab_episode.insert("items", 7);
+        };
+        block(tab);
+        assert!(tab.tab_section_open("items", false, cx), "blocked: it opens");
+        tab.toggle_tab_section("items", false, cx);
+        assert!(!tab.tab_section_open("items", false, cx), "folded by hand");
+        tab.prune_tab_episodes(&launch, &snapshot, cx);
+        assert!(!tab.tab_section_open("items", false, cx), "the fold holds while the block lasts");
+
+        tab.tab_attention.remove("items");
+        tab.tab_episode.insert("items", 0);
+        tab.prune_tab_episodes(&launch, &snapshot, cx);
+
+        block(tab);
+        assert!(tab.tab_section_open("items", false, cx), "blocked again with the same hash: it opens");
+    });
+}
+
+/// A fold made while a request is open survives reopening the tab, and a
+/// restart where the requests arrive after the first render.
+#[gpui::test]
+fn a_required_actions_fold_survives_a_fresh_tab(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_in(dir.path(), cx);
+    let mut snapshot = fixture_snapshot("space-1");
+    snapshot.user_action_requests =
+        vec![crate::work_outline::required_actions::fixture::request("req-1", "space-1", LAUNCH, "", "Approve the plan?")];
+    let snapshot = Arc::new(snapshot);
+    let open_tab = |cx: &mut gpui::TestAppContext| {
+        let (state, snapshot) = (state.clone(), snapshot.clone());
+        cx.new(|cx| {
+            let mut details =
+                WorkItemDetails::new_embedded(state, gpui::WeakEntity::new_invalid(), "space-1".into(), LAUNCH.into(), "chat-1".into(), cx);
+            details.set_data(Some(snapshot), Arc::default());
+            details
+        })
+    };
+    let launch = snapshot.item(LAUNCH).unwrap().clone();
+
+    let tab = open_tab(cx);
+    tab.update(cx, |tab, cx| {
+        tab.prepare_tab_attention(&launch, &snapshot, cx);
+        assert_eq!(tab.required_actions.read(cx).rows().open.len(), 1, "the request is open");
+        tab.toggle_tab_section("required-actions", true, cx);
+        assert!(!tab.tab_section_open("required-actions", true, cx));
+    });
+    // Reopening the tab: a first render before any section draws.
+    let fresh = open_tab(cx);
+    fresh.update(cx, |tab, cx| {
+        tab.prepare_tab_attention(&launch, &snapshot, cx);
+        assert!(!tab.tab_section_open("required-actions", true, cx), "the fold holds while the request is open");
+    });
+
+    // A restart: the first render comes before the requests arrive, so the
+    // Required Actions list is empty and nothing may be pruned against it.
+    let early = Arc::new(fixture_snapshot("space-1"));
+    let restarted = cx.new(|cx| {
+        let mut details =
+            WorkItemDetails::new_embedded(state.clone(), gpui::WeakEntity::new_invalid(), "space-1".into(), LAUNCH.into(), "chat-1".into(), cx);
+        details.set_data(Some(early.clone()), Arc::default());
+        details
+    });
+    restarted.update(cx, |tab, cx| {
+        tab.prepare_tab_attention(&launch, &early, cx);
+        assert!(tab.required_actions.read(cx).rows().open.is_empty(), "the requests have not arrived");
+        tab.set_data(Some(snapshot.clone()), Arc::default());
+        tab.prepare_tab_attention(&launch, &snapshot, cx);
+        assert_eq!(tab.required_actions.read(cx).rows().open.len(), 1, "now they have");
+        assert!(!tab.tab_section_open("required-actions", true, cx), "the fold survives the late data");
+    });
+}
+
+/// Required Actions is the tab's first section and Coordination its last;
+/// at the bottom, a role in trouble still opens Coordination by default.
+#[gpui::test]
+fn coordination_at_the_bottom_still_opens_when_a_role_is_in_trouble(cx: &mut gpui::TestAppContext) {
+    assert_eq!(TAB_SECTION_ORDER[1], "required-actions", "first under the header");
+    assert_eq!(TAB_SECTION_ORDER.last(), Some(&"coordination"));
+    assert_eq!(TAB_ACCORDION.first(), Some(&"required-actions"));
+    assert_eq!(TAB_ACCORDION.last(), Some(&"coordination"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_in(dir.path(), cx);
+    let mut snapshot = fixture_snapshot("space-1");
+    snapshot.standing_roles.retain(|role| role.scope_item_id != LAUNCH);
+    snapshot.standing_roles.push(role(StandingRoleKind::Lead, LAUNCH, Some("chat-lead")));
+    let snapshot = Arc::new(snapshot);
+    let chats = Arc::new(vec![crate::work_outline::model::OutlineChat {
+        id: "chat-lead".into(),
+        space_id: Some("space-1".into()),
+        parent_chat_id: None,
+        title: "Lead".into(),
+        status: mast_proto::ChatIndicator::Errored,
+        archived: false,
+        stale: false,
+        branch: None,
+        harness: None,
+        pr_number: None,
+        visible: true,
+        activity: 0,
+        tool_failures: None,
+        launch_role: None,
+    }]);
+    let tab = cx.new(|cx| {
+        let mut details =
+            WorkItemDetails::new_embedded(state.clone(), gpui::WeakEntity::new_invalid(), "space-1".into(), LAUNCH.into(), "chat-1".into(), cx);
+        details.set_data(Some(snapshot.clone()), chats.clone());
+        details
+    });
+    let launch = snapshot.item(LAUNCH).unwrap().clone();
+    tab.update(cx, |tab, cx| {
+        let nodes = tab.prepare_tab_attention(&launch, &snapshot, cx);
+        assert!(nodes.iter().any(|node| node.state == "failing"), "the Lead's chat errored");
+        assert!(tab.tab_section_open("coordination", false, cx), "Coordination opens by default");
+        assert!(!tab.tab_section_open("description", false, cx), "a calm section still folds");
+    });
 }
