@@ -19,9 +19,11 @@ steps:
       timeout_ms: 10000
     caption: The project's details are open.
   - click: "#details-collapse-all"
-    caption: Collapse every section, so the Swarm section's rows stay on screen.
+    caption: Collapse the sections that collapse, so less sits above Swarm.
   - click: "#detail-section-swarm-toggle"
     caption: Open the Swarm section.
+  - scroll: { at: "#details-swarm", dy: -500 }
+    caption: Scroll the details down to the Swarm section; Required actions stays open above it.
   - expect:
       visible: "#swarm-req-REQ-1"
       timeout_ms: 10000
