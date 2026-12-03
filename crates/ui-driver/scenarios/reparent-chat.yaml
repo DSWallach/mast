@@ -22,7 +22,7 @@ steps:
       not_visible: "button[name='Retry after failure']"
     criterion: reparent-chat.4
     caption: The worker has no parent or work item now, so its row no longer nests under the Manager.
-  - right_click: "button[name='Review the workspace']"
+  - right_click: "#outline-row-manager:space-910a2dec89025cc1:d927b2df6cedf5cd1de2bec17f695966"
     caption: Open the Manager's row menu.
   - expect:
       visible: "#outline-menu-move-under-chat"
@@ -30,7 +30,7 @@ steps:
     caption: The Manager has no parent, so it can only be moved under the Lead.
   - click: "#outline-menu-move-under-chat"
     caption: Move the Manager chat under the Lead.
-  - right_click: "button[name='Review the workspace']"
+  - right_click: "#outline-row-manager:space-910a2dec89025cc1:d927b2df6cedf5cd1de2bec17f695966"
     caption: Open the Manager's menu again.
   - expect:
       visible: "#outline-menu-detach-from-parent"
