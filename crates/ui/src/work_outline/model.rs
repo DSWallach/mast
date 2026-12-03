@@ -1882,14 +1882,18 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn with_the_setting_off_the_role_keeps_its_own_row() {
+    fn setting_off_gives_separate_role_row() {
         let (spaces, chats) = combined_fixture();
         let model = flatten(&spaces, &chats, &HashSet::new(), &opts());
         let project = model.position(&row_key::item("s1", API)).unwrap();
-        assert!(model.rows[project].item().unwrap().combined_role.is_none());
+        let item = model.rows[project].item().unwrap();
+        assert!(item.combined_role.is_none() && item.combined_chat.is_none());
+        assert!(item.combined_kid_keys.is_empty());
         let role = model.position(&row_key::manager("s1", API)).unwrap();
         assert_eq!(role, project + 1);
         assert_eq!(model.rows[role].role().unwrap().chat_id.as_deref(), Some(CHAT_API));
+        // The role's sub-chat stays under the role row, as before the setting existed.
+        assert_eq!(model.rows[model.position(&row_key::chat("sub")).unwrap()].parent, Some(role));
     }
 
     #[test]

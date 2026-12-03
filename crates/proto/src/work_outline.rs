@@ -3714,6 +3714,63 @@ mod tests {
         assert!(a.same_content_as(&same));
     }
 
+    fn project_manager_role(chain: &[&str]) -> crate::StandingRole {
+        crate::StandingRole {
+            id: "manager:p".into(),
+            role: crate::StandingRoleKind::Manager,
+            scope_item_id: "p".into(),
+            current_chat_id: chain.last().map(|chat| (*chat).to_owned()),
+            chain: chain.iter().map(|chat| (*chat).to_owned()).collect(),
+            fallback_chain: Vec::new(),
+            state: crate::StandingRoleState::Idle,
+            worker_model: None,
+            read_only: None,
+        }
+    }
+
+    #[test]
+    fn project_coordination_inference_table() {
+        let project: WorkItemView =
+            serde_json::from_value(json!({"id": "p", "spaceId": "s", "isProject": true})).unwrap();
+        let mut snapshot = WorkOutlineSnapshot::unavailable("s", true, 1);
+        // No role, or a role that never had a chat: Off.
+        assert_eq!(project.effective_coordination(&snapshot), ProjectCoordination::Off);
+        snapshot.standing_roles = vec![project_manager_role(&[])];
+        assert_eq!(project.effective_coordination(&snapshot), ProjectCoordination::Off);
+        // A role with a chain: Manager, without delegation.
+        snapshot.standing_roles = vec![project_manager_role(&["c1", "c2"])];
+        assert_eq!(project.effective_coordination(&snapshot), ProjectCoordination::Manager { delegate: false });
+        // An explicit mode wins over the role, Off included.
+        for explicit in [
+            ProjectCoordination::Off,
+            ProjectCoordination::Coordinator,
+            ProjectCoordination::Manager { delegate: true },
+        ] {
+            let chosen = WorkItemView { coordination: Some(explicit), ..project.clone() };
+            assert_eq!(chosen.effective_coordination(&snapshot), explicit, "{explicit:?}");
+        }
+        // A plain item is Off whatever it stores.
+        let plain = WorkItemView { is_project: false, coordination: Some(ProjectCoordination::Coordinator), ..project };
+        assert_eq!(plain.effective_coordination(&snapshot), ProjectCoordination::Off);
+    }
+
+    #[test]
+    fn older_peer_decodes_project_coordination_snapshot() {
+        let mut project: WorkItemView =
+            serde_json::from_value(json!({"id": "p", "spaceId": "s", "isProject": true})).unwrap();
+        project.coordination = Some(ProjectCoordination::Coordinator);
+        let mut snapshot = WorkOutlineSnapshot::unavailable("s", true, 1);
+        snapshot.items = vec![project];
+        snapshot.standing_roles = vec![project_manager_role(&["c1"])];
+        let mut wire = serde_json::to_value(&snapshot).unwrap();
+        assert_eq!(wire["items"][0]["coordination"], json!({"kind": "coordinator"}));
+        // A peer from before project coordination sends no `coordination`.
+        wire["items"][0].as_object_mut().unwrap().remove("coordination");
+        let old: WorkOutlineSnapshot = serde_json::from_value(wire).unwrap();
+        assert_eq!(old.items[0].coordination, None);
+        assert_eq!(old.items[0].effective_coordination(&old), ProjectCoordination::Manager { delegate: false });
+    }
+
     #[test]
     fn unavailable_snapshot_serializes_empty_lists() {
         let value = serde_json::to_value(WorkOutlineSnapshot::unavailable("s", false, 3)).unwrap();
