@@ -319,6 +319,26 @@ impl SectionStore {
         }
     }
 
+    /// Record one choice for several ids with a single write to the file.
+    pub(crate) fn set_many(&mut self, kind: DetailKind, ids: &[String], open: bool, data_dir: Option<&Path>) {
+        for id in ids {
+            self.revealed.remove(&(kind, id.clone()));
+            apply_choice(&mut self.entries, kind, id, open);
+        }
+        match (self.loaded, data_dir) {
+            (true, Some(dir)) => update_file(dir, |set| {
+                for id in ids {
+                    apply_choice(set, kind, id, open);
+                }
+            }),
+            _ => {
+                for id in ids {
+                    self.pending.insert((kind, id.clone()), open);
+                }
+            }
+        }
+    }
+
     /// Expand all or Collapse all: an explicit entry for every section of the kind.
     pub(crate) fn set_all(&mut self, kind: DetailKind, open: bool, data_dir: Option<&Path>) {
         for spec in registry(kind) {

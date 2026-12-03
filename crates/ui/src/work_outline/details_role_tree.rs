@@ -96,6 +96,22 @@ impl TreeRole {
     }
 }
 
+/// Width of the keyboard focus ring.
+const FOCUS_RING_W: f32 = 2.0;
+
+/// The keyboard focus ring of a role node or an accordion header: the theme's
+/// focus border (`border_strong`), drawn as an inset ring so focus moves no
+/// content and reads apart from the thin accent edge that marks "this chat".
+pub(crate) fn focus_ring(theme: &Theme) -> Vec<gpui::BoxShadow> {
+    vec![gpui::BoxShadow {
+        color: theme.border_strong,
+        offset: gpui::point(px(0.0), px(0.0)),
+        blur_radius: px(0.0),
+        spread_radius: px(FOCUS_RING_W),
+        inset: true,
+    }]
+}
+
 /// The tree role for a chat's launch role, if it is one the tree shows as a
 /// chat node: a Reviewer or a Verifier. Standing roles (Manager, Lead,
 /// Coordinator) come from the snapshot instead.
@@ -437,13 +453,12 @@ impl WorkItemDetails {
             .child(div().flex_none().w(px(RAIL_W)).bg(colour.unwrap_or(theme.border)))
             .child(body);
         if let Some(chat) = node.chat_id.clone() {
-            let ring = theme.border_strong;
+            let ring = focus_ring(theme);
             card = card
                 .role(gpui::Role::Button)
                 .aria_label(SharedString::from(format!("Open chat, {label}")))
                 .tab_index(0)
-                // The theme's focus border, heavier than the accent edge on "this chat".
-                .focus_visible(move |style| style.border_2().border_color(ring))
+                .focus_visible(move |style| style.shadow(ring.clone()))
                 .cursor_pointer()
                 .hover(|el| el.bg(theme.surface_raised_hover))
                 .on_click(cx.listener(move |_, _, _, cx| cx.emit(super::DetailsEvent::OpenChat(chat.clone()))));

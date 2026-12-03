@@ -417,3 +417,39 @@ fn past_attention_episodes_are_pruned(cx: &mut gpui::TestAppContext) {
         assert_eq!(tab.sections.choice(DetailKind::Item, &key(3)), None, "and the file forgets it");
     });
 }
+
+/// A fresh tab gives Required Actions its requests before it prunes, so a
+/// fold made while a request is open survives reopening the tab or a restart.
+#[gpui::test]
+fn a_required_actions_fold_survives_a_fresh_tab(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_in(dir.path(), cx);
+    let mut snapshot = fixture_snapshot("space-1");
+    snapshot.user_action_requests =
+        vec![crate::work_outline::required_actions::fixture::request("req-1", "space-1", LAUNCH, "", "Approve the plan?")];
+    let snapshot = Arc::new(snapshot);
+    let open_tab = |cx: &mut gpui::TestAppContext| {
+        let (state, snapshot) = (state.clone(), snapshot.clone());
+        cx.new(|cx| {
+            let mut details =
+                WorkItemDetails::new_embedded(state, gpui::WeakEntity::new_invalid(), "space-1".into(), LAUNCH.into(), "chat-1".into(), cx);
+            details.set_data(Some(snapshot), Arc::default());
+            details
+        })
+    };
+    let launch = snapshot.item(LAUNCH).unwrap().clone();
+
+    let tab = open_tab(cx);
+    tab.update(cx, |tab, cx| {
+        tab.prepare_tab_attention(&launch, &snapshot, cx);
+        assert_eq!(tab.required_actions.read(cx).rows().open.len(), 1, "the request is open");
+        tab.toggle_tab_section("required-actions", true, cx);
+        assert!(!tab.tab_section_open("required-actions", true, cx));
+    });
+    let fresh = open_tab(cx);
+    fresh.update(cx, |tab, cx| {
+        // What a first render does before any section draws.
+        tab.prepare_tab_attention(&launch, &snapshot, cx);
+        assert!(!tab.tab_section_open("required-actions", true, cx), "the fold holds while the request is open");
+    });
+}

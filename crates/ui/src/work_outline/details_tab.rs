@@ -148,12 +148,7 @@ impl WorkItemDetails {
                     .bg(strip_key.map_or(theme.border, |key| theme.role_strip(key))),
             )
             .child(div().flex_1().min_w_0().flex().flex_col().gap(px(8.0)).child(title).child(chips).child(actions));
-        // Attention is worked out before any section renders: `section()`
-        // reads it to decide what opens.
-        let nodes = self.tab_role_nodes(snapshot, cx);
-        self.tab_attention = tab_attention(item, snapshot, &nodes);
-        self.tab_episode = tab_episodes(item, snapshot, &nodes);
-        self.prune_tab_episodes(cx);
+        let nodes = self.prepare_tab_attention(item, snapshot, cx);
         let coordination = self.render_coordination_item(&nodes, theme, cx);
         let sections = vec![
             coordination,
@@ -222,6 +217,10 @@ const TAB_ACCORDION: &[&str] = &[
     "items",
     "references",
 ];
+
+/// The tab sections whose attention changes episode by episode, so their
+/// folds are stored per episode and pruned.
+const TAB_EPISODIC: &[&str] = &["coordination", "items", "required-actions"];
 
 /// An accordion header: the gap between its parts, its vertical padding, its
 /// icon badge and the badge's icon, and the chevron.
@@ -422,19 +421,39 @@ impl WorkItemDetails {
     pub(super) fn set_all_tab_sections(&mut self, open: bool, cx: &mut Context<Self>) {
         let dir = self.state.read(cx).data_dir.clone();
         self.sections.ensure_loaded(dir.as_deref());
+        let mut keys = Vec::new();
         for &id in TAB_ACCORDION {
             let forced = self.forced_sections.contains(id);
             if forced && HELD_OPEN_WHEN_FORCED.contains(&id) {
                 continue;
             }
-            let was_open = self.tab_section_open(id, forced, cx);
-            let key = self.tab_key(id, forced, cx);
-            self.sections.set(DetailKind::Item, &key, open, dir.as_deref());
-            if was_open && !open {
+            if !open && self.tab_section_open(id, forced, cx) {
                 self.collapse_nested(id, cx);
             }
+            keys.push(self.tab_key(id, forced, cx));
         }
+        // One write to the section file for the whole set.
+        self.sections.set_many(DetailKind::Item, &keys, open, dir.as_deref());
         cx.notify();
+    }
+
+    /// Work out attention before any section renders (`section()` reads it to
+    /// decide what opens), then prune past episodes' folds. Returns the role
+    /// tree's nodes.
+    pub(super) fn prepare_tab_attention(
+        &mut self,
+        item: &WorkItemView,
+        snapshot: &Arc<WorkOutlineSnapshot>,
+        cx: &mut Context<Self>,
+    ) -> Vec<super::role_tree_section::RoleTreeNode> {
+        let nodes = self.tab_role_nodes(snapshot, cx);
+        self.tab_attention = tab_attention(item, snapshot, &nodes);
+        self.tab_episode = tab_episodes(item, snapshot, &nodes);
+        // The Required Actions episode is its open requests: feed the list
+        // before pruning, or a fresh tab would prune the real episode's fold.
+        self.feed_required_actions(snapshot, cx);
+        self.prune_tab_episodes(cx);
+        nodes
     }
 
     /// Forget the stored folds of this item's attention episodes other than
@@ -442,7 +461,7 @@ impl WorkItemDetails {
     fn prune_tab_episodes(&mut self, cx: &Context<Self>) {
         let dir = self.state.read(cx).data_dir.clone();
         self.sections.ensure_loaded(dir.as_deref());
-        for &id in TAB_ACCORDION {
+        for &id in TAB_EPISODIC {
             let prefix = format!("{}/attention/", tab_section_key(&self.item_id, id, None));
             let keep = tab_section_key(&self.item_id, id, Some(self.attention_episode(id, cx)));
             self.sections.prune_prefix(DetailKind::Item, &prefix, &keep, dir.as_deref());
@@ -545,9 +564,8 @@ impl WorkItemDetails {
             .aria_label(SharedString::from(label))
             .hover(|el| el.bg(theme.element_hover))
             .track_focus(&focus)
-            // The focus ring is the theme's focus border, drawn heavier than the
-            // accent edge that marks "this chat".
-            .focus_visible(|style| style.border_2().border_color(theme.border_strong))
+            // The focus ring: the theme's focus border, inset so nothing moves.
+            .focus_visible(|style| style.shadow(super::role_tree_section::focus_ring(theme)))
             .on_key_down(on_key)
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_tab_section(id, forced_open, cx)))
             .child(
