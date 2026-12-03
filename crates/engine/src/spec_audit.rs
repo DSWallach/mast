@@ -23,8 +23,6 @@ use crate::review_dispatch::{
 use crate::spec_orchestrator::AuditResult;
 use crate::spec_orchestrator::blocking_doc_rows;
 
-/// Default model window when the caller gives none.
-pub const DEFAULT_WINDOW_TOKENS: u64 = 200_000;
 /// Share of the window one auditor's packet may use.
 pub const AUDIT_WINDOW_PERCENT: u64 = 40;
 /// Share of one shard's budget the test logs may take.
@@ -56,7 +54,8 @@ pub struct SpecAuditPacket {
     /// One line per living document: `doc id: status`.
     pub manifest: Vec<String>,
     pub test_logs: String,
-    /// The auditor's model window; 0 means [`DEFAULT_WINDOW_TOKENS`].
+    /// The auditor model's real context window in tokens. The engine has no
+    /// per-model window table at dispatch, so the caller supplies it; 0 fails closed.
     pub window_tokens: u64,
 }
 
@@ -84,6 +83,10 @@ pub enum PacketError {
     HashMismatch { expected: String, actual: String },
     /// The spec and fixed text alone exceed the budget; nothing can shard that.
     SpecTooLarge { tokens: u64, budget: u64 },
+    /// One requirement alone (with the fixed text) exceeds the budget; it cannot be split further.
+    RequirementTooLarge { req_id: String, tokens: u64, budget: u64 },
+    /// No window was given, so the 40% budget cannot be computed.
+    WindowUnknown,
 }
 
 impl std::fmt::Display for PacketError {
@@ -95,6 +98,10 @@ impl std::fmt::Display for PacketError {
             Self::SpecTooLarge { tokens, budget } => {
                 write!(f, "the spec and fixed audit text take {tokens} tokens, over the {budget}-token budget")
             }
+            Self::RequirementTooLarge { req_id, tokens, budget } => {
+                write!(f, "{req_id} alone needs {tokens} tokens, over the {budget}-token budget; split the requirement")
+            }
+            Self::WindowUnknown => f.write_str("the auditor model's context window is not known; set window_tokens"),
         }
     }
 }
@@ -129,7 +136,10 @@ pub fn plan_shards(
             return Err(PacketError::HashMismatch { expected: expected.clone(), actual });
         }
     }
-    let window = if packet.window_tokens == 0 { DEFAULT_WINDOW_TOKENS } else { packet.window_tokens };
+    let window = packet.window_tokens;
+    if window == 0 {
+        return Err(PacketError::WindowUnknown);
+    }
     let budget = window * AUDIT_WINDOW_PERCENT / 100;
     let fixed = estimate_tokens(spec) + estimate_tokens(fixed_text);
     if fixed >= budget {
@@ -156,6 +166,10 @@ pub fn plan_shards(
     let mut used = fixed + logs_cap.min(estimate_tokens(&packet.test_logs));
     for row in rows {
         let cost = row_cost(&row);
+        let alone = fixed + logs_cap.min(estimate_tokens(&packet.test_logs)) + cost;
+        if alone > budget {
+            return Err(PacketError::RequirementTooLarge { req_id: row.req_id, tokens: alone, budget });
+        }
         let current = groups.last_mut().expect("a group");
         if !current.is_empty() && used + cost > budget {
             groups.push(vec![row]);
@@ -289,7 +303,7 @@ mod tests {
 
     #[test]
     fn a_small_packet_is_one_shard_and_a_wrong_hash_is_refused() {
-        let packet = SpecAuditPacket { matrix: vec![row("REQ-1", "a", 100)], ..Default::default() };
+        let packet = SpecAuditPacket { window_tokens: 200_000, matrix: vec![row("REQ-1", "a", 100)], ..Default::default() };
         let shards = plan_shards("spec", &ids(&["REQ-1"]), &packet, "").unwrap();
         assert_eq!((shards.len(), shards[0].req_ids.clone(), shards[0].sha_key("abc")), (1, ids(&["REQ-1"]), "abc".into()));
         let pinned = SpecAuditPacket { spec_sha256: Some(content_hash(b"spec")), ..packet.clone() };
@@ -317,6 +331,11 @@ mod tests {
         // A spec that alone fills the budget cannot be sharded.
         let huge = "x".repeat(2000);
         assert!(matches!(plan_shards(&huge, &reqs, &packet, ""), Err(PacketError::SpecTooLarge { .. })));
+        // One requirement over the budget by itself is refused, and no window fails closed.
+        let lone = SpecAuditPacket { window_tokens: 1000, matrix: vec![row("REQ-1", "a", 900)], ..Default::default() };
+        assert!(matches!(plan_shards("spec", &ids(&["REQ-1"]), &lone, ""), Err(PacketError::RequirementTooLarge { .. })));
+        let none = SpecAuditPacket { matrix: vec![row("REQ-1", "a", 1)], ..Default::default() };
+        assert_eq!(plan_shards("spec", &ids(&["REQ-1"]), &none, ""), Err(PacketError::WindowUnknown));
     }
 
     #[test]

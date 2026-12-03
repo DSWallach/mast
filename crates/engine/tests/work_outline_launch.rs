@@ -9409,7 +9409,7 @@ async fn a_spec_audit_starts_one_read_only_cross_family_auditor_per_commit() {
         implementer_harness: HarnessId::Mock,
         implementer_model: Some("gpt-test".into()),
         candidates: vec![ReviewerCandidate { harness: HarnessId::Mock, model: Some("claude-test".into()) }],
-        packet: Default::default(),
+        packet: mast_engine::spec_audit::SpecAuditPacket { window_tokens: 200_000, ..Default::default() },
     };
     let dispatcher = records_at(&rig, Some(rig.root.join("spec-audit-test.json")));
     let before = all_chats(&rig);
@@ -9488,10 +9488,14 @@ async fn an_oversized_spec_audit_starts_one_read_only_auditor_per_shard() {
         let config = record.launch.as_ref().and_then(|l| l.config.as_ref()).expect("a launch config");
         assert_eq!(config.sandbox, SandboxLevel::ReadOnly);
     }
-    // A repeat starts nothing; the single-auditor entry point refuses a sharded audit.
+    // A repeat starts nothing.
     assert!(dispatcher.dispatch_spec_audit_shards(&request).await.unwrap().iter().all(|d| d.replayed));
-    assert!(dispatcher.dispatch_spec_audit(&request).await.is_err());
     assert_eq!(all_chats(&rig), before + 2);
+    // The single-auditor entry point refuses a fresh sharded audit before launching any shard.
+    let mut fresh = request.clone();
+    fresh.integrated_sha = "abcdef2".into();
+    assert!(dispatcher.dispatch_spec_audit(&fresh).await.is_err());
+    assert_eq!(all_chats(&rig), before + 2, "no shard launched by the single-auditor call");
     // A spec that is not the pinned one is refused before anything starts.
     let mut tampered = request.clone();
     tampered.spec_text = "REQ-1 weakened.".into();
@@ -9529,7 +9533,7 @@ async fn the_spec_audit_port_waits_for_reports_then_resolves_one_verdict() {
         implementer_harness: HarnessId::Mock,
         implementer_model: Some("gpt-test".into()),
         candidates: vec![ReviewerCandidate { harness: HarnessId::Mock, model: Some("claude-test".into()) }],
-        packet: Default::default(),
+        packet: mast_engine::spec_audit::SpecAuditPacket { window_tokens: 200_000, ..Default::default() },
     };
     let reports = Arc::new(Reports(Mutex::new(None)));
     let port = ReviewerSpecAuditPort { dispatcher: Arc::new(records_at(&rig, None)), reports: reports.clone(), living_docs: None };
@@ -9570,7 +9574,7 @@ async fn a_spec_audit_is_never_started_without_an_independent_family() {
             .iter()
             .map(|m| ReviewerCandidate { harness: HarnessId::Mock, model: Some((*m).into()) })
             .collect(),
-        packet: Default::default(),
+        packet: mast_engine::spec_audit::SpecAuditPacket { window_tokens: 200_000, ..Default::default() },
     };
     let dispatcher = records_at(&rig, None);
     let before = all_chats(&rig);
@@ -9604,7 +9608,7 @@ async fn spec_audit_dispatch_is_refused_while_docs_are_owed() {
         implementer_harness: HarnessId::Mock,
         implementer_model: Some("gpt-test".into()),
         candidates: vec![ReviewerCandidate { harness: HarnessId::Mock, model: Some("claude-test".into()) }],
-        packet: Default::default(),
+        packet: mast_engine::spec_audit::SpecAuditPacket { window_tokens: 200_000, ..Default::default() },
     };
     let dir = tempfile::tempdir().unwrap();
     let store = std::sync::Arc::new(LivingDocStore::open(dir.path()).unwrap());
