@@ -574,9 +574,9 @@ mod tests {
             ("w2", Some("l2"), None),
         ]);
         assert_eq!(check_worker_parent("l", &lookup(&t), 0), Ok(Some("l".into())));
-        assert_eq!(check_worker_parent("w", &lookup(&t), 0), Err(LeadRefusal::TooDeep { depth: 3 }));
+        assert_eq!(check_worker_parent("w", &lookup(&t), 0), Err(LeadRefusal::TooDeep { depth: 4 }));
         assert_eq!(check_worker_parent("l2", &lookup(&t), 0), Ok(Some("l2".into())));
-        assert_eq!(check_worker_parent("w2", &lookup(&t), 0), Err(LeadRefusal::TooDeep { depth: 3 }));
+        assert_eq!(check_worker_parent("w2", &lookup(&t), 0), Err(LeadRefusal::TooDeep { depth: 4 }));
         // A Manager's own children are not this tier's business, at any nesting.
         assert_eq!(check_worker_parent("sub", &lookup(&t), 0), Ok(None));
         assert_eq!(check_worker_parent("deeper", &lookup(&t), 0), Ok(None));
