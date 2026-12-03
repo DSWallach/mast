@@ -759,6 +759,71 @@ impl RegistryDoc {
         self.commit_rows(rows)
     }
 
+    /// Abandon the uncommitted hand-off `from -> to` reserved under
+    /// `operation_id`, in one batch: the role stays with `from` and goes back
+    /// to idle, the unused successor is archived and its recorded hand-off is
+    /// set aside (so no chain or replay follows it), and every chat under the
+    /// successor moves back under `from`. Returns the chats moved back.
+    /// Refused unless that exact reservation is still on the role `from`
+    /// holds, so a committed hand-off or another operation is never undone.
+    pub fn abandon_standing_role_hand_off(
+        &mut self,
+        from: &str,
+        to: &str,
+        operation_id: &str,
+    ) -> Result<Vec<String>, String> {
+        let role = self
+            .standing_role_of_chat(from)
+            .filter(|role| role.current_chat_id.as_deref() == Some(from))
+            .ok_or("the source no longer holds the role")?;
+        let expected = PendingStandingHandOff {
+            from_chat_id: from.to_owned(),
+            to_chat_id: to.to_owned(),
+            operation_id: operation_id.to_owned(),
+        };
+        if self.pending_hand_off_of(&role.id).as_ref() != Some(&expected) {
+            return Err("the role no longer reserves this hand-off".into());
+        }
+        let mut rows = vec![(
+            KIND_STANDING_ROLES,
+            role.id.clone(),
+            OpKind::Update,
+            fields([
+                ("state", json!(StandingRoleState::Idle)),
+                ("pendingHandOff", Value::Null),
+            ]),
+        )];
+        let mut moved = Vec::new();
+        if self.chat(to).map_err(|e| e.to_string())?.is_some() {
+            let mut successor = fields([("archived", json!(true))]);
+            if let Some(provenance) = self
+                .overlay_row(KIND_CHATS, to)
+                .and_then(|row| row.fields.get("orchestratorHandOff").cloned())
+                .filter(|provenance| !provenance.is_null())
+            {
+                successor.insert("orchestratorHandOff".into(), Value::Null);
+                successor.insert(
+                    "abandonedHandOff".into(),
+                    json!({ "operationId": operation_id, "provenance": provenance }),
+                );
+            }
+            rows.push((KIND_CHATS, to.to_owned(), OpKind::Update, successor));
+            for chat in self.read_chats().map_err(|e| e.to_string())? {
+                if chat.id != from && chat.parent_chat_id.as_deref() == Some(to) {
+                    rows.push((
+                        KIND_CHATS,
+                        chat.id.clone(),
+                        OpKind::Update,
+                        fields([("parentChatId", json!(from))]),
+                    ));
+                    moved.push(chat.id);
+                }
+            }
+        }
+        self.commit_rows(rows)?;
+        Ok(moved)
+    }
+
     /// The part-done hand-off reserved on the role `from` holds: workers
     /// already moved to its successor, the role has not. A new request from
     /// `from` that carries the same inputs resumes this operation.

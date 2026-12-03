@@ -1911,6 +1911,29 @@ impl OrchestratorWakes {
         }
     }
 
+    /// Give `from` back the wakes and Workers an abandoned, uncommitted
+    /// hand-off moved to `to` (the registry already moved the Workers' rows
+    /// back as `workers`). Reports addressed to `to` route to `from` from now
+    /// on. A no-op when wakes were never moved from `from` to `to`.
+    pub(crate) fn undo_orchestrator_hand_off(&self, from: &str, to: &str, workers: &[String]) -> Result<(), String> {
+        let mut state = lock(&self.inner.state);
+        if state.handed_off_to.get(from).map(String::as_str) == Some(to) {
+            state.handed_off_to.remove(from);
+            self.transfer_wakes(&mut state, to, from);
+        }
+        for worker in workers {
+            if let Some(info) = state.chats.get_mut(worker) {
+                info.parent = Some(from.to_owned());
+            }
+        }
+        state.hand_off_pending.remove(to);
+        state.automatic_handoff_pending.remove(to);
+        if let Some(persistence) = lock(&self.inner.event_turns.persistence).as_mut() {
+            persistence.write().map_err(|error| format!("could not save transferred wake events: {error}"))?;
+        }
+        self.persist_checked(&state).map_err(|error| format!("could not save wake settings: {error}"))
+    }
+
     pub(crate) fn finish_orchestrator_hand_off(&self, to: &str) {
         lock(&self.inner.state).hand_off_pending.remove(to);
     }

@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.3.6]
+
+- Manager hand-off: an automatic hand-off whose successor starts late now still moves the Manager role. It commits when the original chat's turn ends, or after 30 s, and the original chat's queued messages go to the successor. Moving the role and archiving the original chat happen in one step, so one item can no longer have two live Managers.
+- Manager hand-off: a manual hand-off cancels a parked automatic one instead of being refused. A parked hand-off resumes after the successor's parent has itself handed off. If it still can't finish, it is cancelled with a notice naming the chat that holds the role: the reservation is released, the unused successor archived, and Workers go back to the original chat.
+
 ## [0.3.5]
 
 - Quota: when Claude's usage endpoint is rate-limited, a reading up to an hour old still admits launches if it fits under the hard cap with a staleness margin (10% of a 5-hour window per hour of age, scaled to the window). It no longer holds every launch once it is 10 minutes old. Launches taken since that reading stay counted until a new reading arrives, and the reroute note gives the reading's age and the margin.
