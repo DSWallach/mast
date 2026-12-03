@@ -218,10 +218,6 @@ impl PersonalAssistantStore {
 
     /// Designate `chat` only if nothing changed the store since `observed`
     /// was read. A user set, clear, enable or disable in between wins.
-    pub(crate) fn set_if_generation(&self, chat: &Chat, observed: &str) -> io::Result<bool> {
-        Self::set_if_generation_locked(&mut lock(&self.state), chat, observed)
-    }
-
     fn set_if_generation_locked(state: &mut State, chat: &Chat, observed: &str) -> io::Result<bool> {
         if state.is_disabled() || state.generation != observed { return Ok(false); }
         let mut snapshot = state.snapshot();
