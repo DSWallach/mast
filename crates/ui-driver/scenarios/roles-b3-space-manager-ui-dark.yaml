@@ -32,6 +32,11 @@ steps:
       timeout_ms: 10000
     criterion: SM-C-3.adopted-open.dark
     caption: The Space Manager chat opens.
+  - expect:
+      not_text: "Mock harness reporting in."
+      within: "#transcript-region"
+    criterion: SM-C-1.turn-before.dark
+    caption: Before any ask, the Space Manager chat has run no turn, so the reply checked after the ask is that ask's turn.
   - key: "mod-r"
     caption: Open the right pane.
   - expect:
@@ -104,11 +109,11 @@ steps:
   - click: "#space-briefing-ask-1-action-0"
     caption: Click Approve on the first ask.
   - expect:
-      text: "ack 0"
+      text: "Mock harness reporting in."
       within: "#transcript-region"
       timeout_ms: 15000
     criterion: SM-C-1.turn.dark
-    caption: Once the ask is delivered the Space Manager chat opens, and its turn for the ask runs and replies (the mock harness answers "ack 0").
+    caption: Once the ask is delivered the Space Manager chat opens, and its turn for the ask runs and replies (the mock harness ends its turn with "Mock harness reporting in.", absent before the ask).
   - scroll: { at: "#transcript-region", dy: 400 }
     caption: Scroll up to the message the ask sent.
   - expect:
