@@ -560,10 +560,12 @@ fn coordination_at_the_bottom_still_opens_when_a_role_is_in_trouble(cx: &mut gpu
 }
 
 /// The Space Manager's chat shows the Space root as its Details tab: the
-/// role's header, Required Actions first, the instructions, and last (D-52)
-/// every watched project, counted as Space settings counts them.
+/// role's header, Required Actions first, its built-in instructions (folded,
+/// read-only) above the Space-root ones, every watched project counted as
+/// Space settings counts them, and last (D-52) Coordination: the connector
+/// tree with the Space Manager at its root and each project's role beneath.
 #[gpui::test]
-fn the_space_manager_tab_lists_watched_projects_last(cx: &mut gpui::TestAppContext) {
+fn the_space_manager_tab_ends_with_its_role_tree(cx: &mut gpui::TestAppContext) {
     cx.update(|cx| {
         gpui_base::init(cx);
         cx.set_global(crate::theme::Theme::default());
@@ -575,6 +577,7 @@ fn the_space_manager_tab_lists_watched_projects_last(cx: &mut gpui::TestAppConte
         item.is_project = item.id == API || item.id == LAUNCH;
     }
     snapshot.standing_roles.push(role(StandingRoleKind::SpaceManager, "space-1", Some("chat-sm")));
+    snapshot.standing_roles.push(role(StandingRoleKind::Manager, LAUNCH, Some("chat-launch-manager")));
     let watching = crate::settings::space_manager::summary(&snapshot).watching;
     assert_eq!(watching, 2);
     let (tab, vcx) = cx.add_window_view({
@@ -606,12 +609,29 @@ fn the_space_manager_tab_lists_watched_projects_last(cx: &mut gpui::TestAppConte
     };
     assert!(vcx.debug_bounds("space-root-details").is_none(), "not the Space settings page");
     let header = top(vcx, "space-manager-details-header");
+    let built_in = top(vcx, "detail-section-space-manager-instructions-toggle");
     let instructions = top(vcx, "detail-section-instructions-toggle");
     let projects = top(vcx, "detail-section-space-manager-projects-toggle");
-    assert!(header < instructions && instructions < projects, "header, instructions, then projects last");
+    let coordination = top(vcx, "detail-section-coordination-toggle");
+    assert!(
+        header < built_in && built_in < instructions && instructions < projects && projects < coordination,
+        "header, built-in then Space-root instructions, projects, and Coordination last"
+    );
     if let Some(actions) = vcx.debug_bounds("detail-section-required-actions-toggle") {
-        assert!(header < actions.top() && actions.top() < instructions, "Required Actions first");
+        assert!(header < actions.top() && actions.top() < built_in, "Required Actions first");
     }
+    assert!(vcx.debug_bounds("space-manager-instructions-text").is_none(), "built-in instructions start folded");
+    let at = vcx.debug_bounds("detail-section-space-manager-instructions-toggle").unwrap().center();
+    vcx.simulate_click(at, gpui::Modifiers::default());
+    draw(vcx);
+    assert!(vcx.debug_bounds("space-manager-instructions-text").is_some(), "they open read-only");
+    let at = vcx.debug_bounds("detail-section-coordination-toggle").unwrap().center();
+    vcx.simulate_click(at, gpui::Modifiers::default());
+    draw(vcx);
+    let root = vcx.debug_bounds("details-role-node-space-manager-0").expect("the Space Manager is the root");
+    let manager = vcx.debug_bounds("details-role-node-manager-1").expect("the project's Manager is beneath it");
+    assert!(root.top() < manager.top() && root.left() < manager.left());
+    assert!(vcx.debug_bounds("details-role-elbow-d1-1").is_some(), "a connector joins them");
     let summary = vcx.debug_bounds("detail-section-space-manager-projects-summary");
     assert!(summary.is_some(), "the folded section shows its count");
     let at = vcx.debug_bounds("detail-section-space-manager-projects-toggle").unwrap().center();

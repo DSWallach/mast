@@ -202,6 +202,7 @@ const SECTION_LOOKS: &[(&str, &str, SectionTone)] = &[
     ("items", crate::icons::LIST, SectionTone::Success),
     ("references", crate::icons::GLOBAL, SectionTone::Info),
     ("space-manager-projects", crate::icons::FOLDER, SectionTone::Role(mast_theme::RoleColorKey::SpaceManager)),
+    ("space-manager-instructions", crate::icons::SHIELD, SectionTone::Role(mast_theme::RoleColorKey::SpaceManager)),
 ];
 
 /// Every accordion section the tab can draw. Expand all and Collapse all
@@ -213,6 +214,7 @@ const TAB_ACCORDION: &[&str] = &[
     "proposals",
     "artifacts",
     "description",
+    "space-manager-instructions",
     "instructions",
     "effective",
     "items",
@@ -356,7 +358,7 @@ impl WorkItemDetails {
 
     /// The Coordination item: the connector tree, summed up as the root
     /// role, the number of roles and their blockers when folded.
-    fn render_coordination_item(
+    pub(super) fn render_coordination_item(
         &mut self,
         nodes: &[super::role_tree_section::RoleTreeNode],
         theme: &Theme,

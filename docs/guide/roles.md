@@ -51,7 +51,7 @@ Space settings → **Roles** → **Space Manager** holds the role's row. Off, it
 
 With the role off, the briefing says so. An unreadable status shows an error with **Retry**.
 
-The Space Manager's chat has a **Details** tab. It shows the role and the chat's state at the top, then the Space's Required Actions and the Space root instructions. **All projects** comes last: the projects counted in "watching N projects", each with its coordination. Clicking a project opens it.
+The Space Manager's chat has a **Details** tab. It shows the role and the chat's state at the top, then the Space's Required Actions. Next come the built-in Space Manager instructions, folded and read-only, then your Space root instructions. **All projects** lists the projects counted in "watching N projects", each with its coordination; clicking one opens it. **Coordination** comes last: a role tree with the Space Manager at the root, each project's Manager or Coordinator beneath it and their Leads below, joined by connectors in the role colours. Clicking a role opens its chat.
 
 Turning the role off takes its rights away at the chat's next call, drops its pending wakes, and tells the chat once. Workers it started keep running. Turning the role on again starts with no chat and continues the same chain. A chat that ever held the role stays read-only. A Space hosted on an older device cannot start a Space Manager. A Space Manager needs a harness with a read-only mode, so Antigravity cannot hold the role.
 

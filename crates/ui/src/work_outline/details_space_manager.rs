@@ -1,10 +1,52 @@
 //! The Space Manager chat's Details tab (Space Manager option C, stacked):
-//! who holds the role, then Required Actions for the Space, the Space-root
-//! instructions and, last (D-52), every project the role watches. The
-//! project list is the "watching N projects" of Space settings → Roles.
+//! who holds the role, then Required Actions for the Space first, the
+//! built-in Space Manager instructions (read-only, folded) above the
+//! Space-root ones, every project the role watches (the "watching N
+//! projects" of Space settings → Roles) and, last (D-52), Coordination: the
+//! connector role tree (D-47) with the Space Manager at its root.
 
+use super::role_tree_section::{MAX_DEPTH, RoleTreeNode, TreeRole};
 use super::*;
 use mast_theme::RoleColorKey;
+
+/// The Space Manager's role tree: the role at the root, each watched
+/// project's Manager or Coordinator beneath it, and their Leads below.
+/// Workers, Reviewers and Verifiers stay in their project's own tree. Empty
+/// while the Space has no Space Manager.
+pub(crate) fn space_manager_role_nodes(
+    snapshot: &WorkOutlineSnapshot,
+    space_id: &str,
+    title: &str,
+    digests: &[mast_proto::LeadDigest],
+    chats: &[OutlineChat],
+    launch_roles: &HashMap<String, TreeRole>,
+    self_chat: Option<&str>,
+) -> Vec<RoleTreeNode> {
+    let tree = |item_id: &str| {
+        super::role_tree_section::role_tree_nodes(snapshot, item_id, digests, chats, launch_roles, self_chat)
+    };
+    let Some(mut root) = tree(space_id).into_iter().find(|node| node.depth == 0 && node.role == TreeRole::SpaceManager)
+    else {
+        return Vec::new();
+    };
+    root.title = title.to_owned();
+    let mut nodes = vec![root];
+    // A project nested in another lists its parent's roles too; each role
+    // shows once, under the first project that reaches it.
+    let mut seen = HashSet::new();
+    for project in crate::settings::space_manager::watched_projects(snapshot) {
+        for mut node in tree(&project.id) {
+            let kept = matches!(node.role, TreeRole::Manager | TreeRole::Coordinator | TreeRole::Lead);
+            let key = (node.role.slug(), node.chat_id.clone(), node.title.clone());
+            if !kept || node.depth + 1 >= MAX_DEPTH || !seen.insert(key) {
+                continue;
+            }
+            node.depth += 1;
+            nodes.push(node);
+        }
+    }
+    nodes
+}
 
 /// White or black, whichever reads better on the role-coloured avatar.
 fn on_fill(fill: gpui::Hsla) -> gpui::Hsla {
@@ -32,11 +74,22 @@ impl WorkItemDetails {
                 crate::components::outline_detail_text("Loading…".into(), 12.0, theme.text_muted, theme).px(px(16.0)),
             );
         };
-        // Required Actions first, under the header; the projects last (D-52).
+        // Required Actions first, under the header; Coordination last (D-52).
+        let nodes = space_manager_role_nodes(
+            &snapshot,
+            &self.space_id,
+            if label.is_empty() { "Space Manager" } else { &label },
+            &self.swarm.digests,
+            &self.chats,
+            &super::role_tree_section::launch_role_map(&self.state.read(cx).chats),
+            self.role_chat_id.as_deref(),
+        );
         let sections = vec![
             self.render_required_actions_section(&snapshot, theme, cx),
+            Some(self.render_space_manager_instructions(theme, cx)),
             self.render_instructions_section(None, &snapshot, theme, cx),
             Some(self.render_space_manager_projects(&snapshot, theme, cx)),
+            self.render_coordination_item(&nodes, theme, cx),
         ];
         frame.child(
             crate::components::outline_details_body(theme)
@@ -122,6 +175,26 @@ impl WorkItemDetails {
             )
     }
 
+    /// The built-in Space Manager instructions, read-only and folded until
+    /// opened; they come before, and give way to, the Space-root ones.
+    fn render_space_manager_instructions(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let chip = crate::components::SummaryChip::neutral("Built in \u{b7} read-only");
+        self.section("space-manager-instructions", "Space Manager instructions", vec![chip], false, theme, cx, move |_, _| {
+            div()
+                .id("space-manager-instructions-text")
+                .debug_selector(|| "space-manager-instructions-text".into())
+                .role(gpui::Role::Group)
+                .aria_label(SharedString::from("Built-in Space Manager instructions, read-only"))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .children(mast_proto::space_manager_role_instructions().lines().map(|line| {
+                    crate::components::outline_detail_text(line.to_owned(), 12.0, theme.text_muted, theme)
+                }))
+                .into_any_element()
+        })
+    }
+
     /// Every project the role watches (the same list as "watching N
     /// projects"), with its coordination; a click opens the project.
     fn render_space_manager_projects(
@@ -202,5 +275,92 @@ impl WorkItemDetails {
                 }))
                 .into_any_element()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mast_proto::{ChatIndicator, StandingRole, StandingRoleKind, StandingRoleState};
+
+    use super::*;
+    use crate::work_outline::store::{fixture_ids::*, fixture_snapshot};
+
+    fn role(kind: StandingRoleKind, scope: &str, chat: &str) -> StandingRole {
+        StandingRole {
+            id: mast_proto::standing_role_id(kind, scope),
+            role: kind,
+            scope_item_id: scope.into(),
+            current_chat_id: Some(chat.to_owned()),
+            chain: vec![chat.to_owned()],
+            fallback_chain: Vec::new(),
+            state: StandingRoleState::Idle,
+            worker_model: None,
+            read_only: None,
+            disabled_at_ms: None,
+        }
+    }
+
+    fn chat(id: &str, parent: Option<&str>, title: &str) -> OutlineChat {
+        OutlineChat {
+            id: id.into(),
+            space_id: Some("s".into()),
+            parent_chat_id: parent.map(str::to_owned),
+            title: title.into(),
+            status: ChatIndicator::Idle,
+            archived: false,
+            stale: false,
+            branch: None,
+            harness: None,
+            pr_number: None,
+            visible: true,
+            activity: 0,
+            tool_failures: None,
+            launch_role: None,
+        }
+    }
+
+    /// The Space Manager at the root, each project's Manager or Coordinator
+    /// beneath it and the Leads below; nothing deeper, no Workers.
+    #[test]
+    fn the_space_manager_tree_has_the_project_roles_beneath_it() {
+        let mut snapshot = fixture_snapshot("s");
+        for item in snapshot.items.iter_mut() {
+            item.is_project = item.id == LAUNCH || item.id == HOUSEKEEPING;
+        }
+        let mut space_manager = role(StandingRoleKind::SpaceManager, "s", "c-sm");
+        space_manager.read_only = Some(true);
+        snapshot.standing_roles = vec![
+            space_manager,
+            role(StandingRoleKind::Manager, LAUNCH, "c-manager"),
+            role(StandingRoleKind::Lead, API, "c-lead"),
+            role(StandingRoleKind::Coordinator, API_AUTH, "c-deep"),
+            role(StandingRoleKind::Coordinator, HOUSEKEEPING, "c-coord"),
+        ];
+        let chats = vec![
+            chat("c-sm", None, "Space Manager"),
+            chat("c-manager", None, "Launch manager"),
+            chat("c-lead", Some("c-manager"), "API lead"),
+            chat("c-deep", Some("c-lead"), "Auth coordinator"),
+            chat("c-coord", None, "Housekeeping coordinator"),
+            chat("c-worker", Some("c-manager"), "Write the parser"),
+        ];
+        let launch_roles = HashMap::from([("c-worker".to_owned(), TreeRole::Worker)]);
+        let nodes = space_manager_role_nodes(&snapshot, "s", "Acme", &[], &chats, &launch_roles, Some("c-sm"));
+        let shape: Vec<(TreeRole, usize, Option<&str>)> =
+            nodes.iter().map(|node| (node.role, node.depth, node.chat_id.as_deref())).collect();
+        assert_eq!(
+            shape,
+            vec![
+                (TreeRole::SpaceManager, 0, Some("c-sm")),
+                (TreeRole::Manager, 1, Some("c-manager")),
+                (TreeRole::Lead, 2, Some("c-lead")),
+                (TreeRole::Coordinator, 1, Some("c-coord")),
+            ]
+        );
+        assert_eq!(nodes[0].title, "Acme");
+        assert!(nodes[0].is_self && !nodes[1].is_self);
+
+        snapshot.standing_roles.remove(0);
+        assert!(space_manager_role_nodes(&snapshot, "s", "Acme", &[], &chats, &launch_roles, None).is_empty());
     }
 }
