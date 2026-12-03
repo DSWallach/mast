@@ -40,6 +40,26 @@ pub enum DockEvent {
     TabSwitched,
     /// Another chat or route took the window.
     NavigatedAway,
+    /// The layout switched (for one, into or out of a docking layout).
+    LayoutChanged,
+}
+
+/// What changed since the last frame, as one event: a layout switch first,
+/// then navigation, then a tab switch.
+pub fn change_event(
+    layout_changed: bool,
+    navigated: bool,
+    tab_switched: bool,
+) -> Option<DockEvent> {
+    if layout_changed {
+        Some(DockEvent::LayoutChanged)
+    } else if navigated {
+        Some(DockEvent::NavigatedAway)
+    } else if tab_switched {
+        Some(DockEvent::TabSwitched)
+    } else {
+        None
+    }
 }
 
 /// How the shell splits the main column.
@@ -102,7 +122,8 @@ impl PaneDock {
             DockEvent::PaneOpened
             | DockEvent::PaneClosed
             | DockEvent::TabSwitched
-            | DockEvent::NavigatedAway => false,
+            | DockEvent::NavigatedAway
+            | DockEvent::LayoutChanged => false,
         };
         let changed = expanded != self.expanded;
         self.expanded = expanded;
@@ -128,6 +149,36 @@ pub fn owns_keys(enabled: bool, pane_open: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_layout_switch_collapses_the_dock() {
+        let mut dock = PaneDock::default();
+        assert!(dock.apply(DockEvent::ToggleExpand, true));
+        assert_eq!(dock.layout(true, true), DockLayout::Expanded);
+        // Compact -> Minimal: no dock at all, and nothing left expanded.
+        assert!(dock.apply(DockEvent::LayoutChanged, true));
+        assert_eq!(dock.layout(false, true), DockLayout::Full);
+        // Back to Compact with the pane still open: docked, not expanded.
+        assert!(!dock.apply(DockEvent::LayoutChanged, true));
+        assert_eq!(dock.layout(true, true), DockLayout::Docked);
+    }
+
+    #[test]
+    fn a_layout_switch_outranks_navigation_and_tab_switches() {
+        assert_eq!(
+            change_event(true, true, true),
+            Some(DockEvent::LayoutChanged)
+        );
+        assert_eq!(
+            change_event(false, true, true),
+            Some(DockEvent::NavigatedAway)
+        );
+        assert_eq!(
+            change_event(false, false, true),
+            Some(DockEvent::TabSwitched)
+        );
+        assert_eq!(change_event(false, false, false), None);
+    }
 
     #[test]
     fn docked_height_fits_header_three_lines_and_the_composer() {

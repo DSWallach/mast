@@ -1,7 +1,10 @@
 //! The Compact status bar's model (R8): running, needs you, the active build,
-//! branch and quota, one line along the window's bottom edge. It replaces the
-//! sidebar footer, usage pill and build chip in layouts whose
-//! [`StyleBehavior::status_bar`](crate::ui_style::StyleBehavior) is set.
+//! branch and quota, one line along the window's bottom edge, in layouts whose
+//! [`StyleBehavior::status_bar`](crate::ui_style::StyleBehavior) is set. It
+//! replaces the sidebar footer: Settings and the account menu sit at its
+//! right end. The mockup's usage pill and build chip have no in-window
+//! counterpart in the app (usage is in the OS menu bar, builds in the running
+//! popover), so the bar's quota and build items are their in-window home.
 
 use crate::build_watch::jobs::{PanelModel, Tone};
 use crate::menu_bar::UsageAccount;

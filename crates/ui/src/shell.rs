@@ -952,7 +952,10 @@ pub struct Shell {
     /// plus the route, chat and surface it last saw, so navigating or
     /// switching tab collapses it again.
     pane_dock: crate::pane_dock::PaneDock,
-    pane_dock_seen: Option<(Route, String, RightSurface)>,
+    /// Last frame's (docking layout?, route, chat, active pane surface).
+    pane_dock_seen: Option<(bool, Route, String, RightSurface)>,
+    /// The status bar as last derived, with the inputs it came from.
+    status_bar_cache: std::cell::RefCell<Option<status_bar_ui::StatusBarCache>>,
     /// Viewport width stamped each frame at render — the expanded panel's
     /// width target and the physical ceiling for free-form resizing
     /// ([`Self::right_target`] has no `Window`).
@@ -1470,6 +1473,7 @@ impl Shell {
             right_pane_expanded: false,
             pane_dock: crate::pane_dock::PaneDock::default(),
             pane_dock_seen: None,
+            status_bar_cache: Default::default(),
             viewport_width: 1280.0,
             viewport_height: 880.0,
             terminal_tween: None,
@@ -2022,19 +2026,18 @@ impl Shell {
     /// since the last frame.
     fn sync_pane_dock(&mut self, cx: &App) {
         let seen = (
+            crate::ui_style::current(cx).behavior.pane_dock,
             self.route,
             self.active_chat.clone(),
             self.resolved_right_active(cx),
         );
-        let event = match &self.pane_dock_seen {
-            Some((route, chat, _)) if *route != seen.0 || *chat != seen.1 => {
-                Some(crate::pane_dock::DockEvent::NavigatedAway)
-            }
-            Some((_, _, surface)) if *surface != seen.2 => {
-                Some(crate::pane_dock::DockEvent::TabSwitched)
-            }
-            _ => None,
-        };
+        let event = self.pane_dock_seen.as_ref().and_then(|(docks, route, chat, surface)| {
+            crate::pane_dock::change_event(
+                *docks != seen.0,
+                *route != seen.1 || *chat != seen.2,
+                *surface != seen.3,
+            )
+        });
         if let Some(event) = event {
             let open = matches!(self.route, Route::Chat) && self.right_pane_open(cx);
             self.pane_dock.apply(event, open);

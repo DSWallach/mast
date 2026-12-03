@@ -2,43 +2,80 @@
 //! `crate::status_bar` and the element is `components::dock_parts::status_bar`.
 use super::*;
 use crate::status_bar::{StatusBar, StatusBarInput};
+use crate::work_outline::required_actions::{SpaceSnapshot, needs_you_count};
+
+/// What the bar was last derived from. Rendering compares it each frame
+/// and rebuilds the bar only when it differs.
+#[derive(PartialEq)]
+struct StatusBarKey {
+    /// The shell's state fingerprint: chats, running turns, the build queue.
+    state: Option<u64>,
+    /// Each Space's outline snapshot (a new `Arc` per outline change).
+    outlines: Vec<usize>,
+    usage: u64,
+    branch: Option<String>,
+    /// Build rows and running counts can turn on time alone.
+    second: i64,
+}
+
+pub(super) struct StatusBarCache {
+    key: StatusBarKey,
+    bar: StatusBar,
+}
 
 impl Shell {
-    /// The bar for this frame, or `None` in layouts without one.
+    /// The bar for this frame, or `None` in layouts without one. Derived
+    /// only when its inputs change; otherwise the last bar is reused.
     pub(super) fn status_bar_model(&self, cx: &App) -> Option<StatusBar> {
         if !crate::ui_style::current(cx).behavior.status_bar {
             return None;
         }
-        let snapshot = self.running_snapshot(cx);
-        let builds = self.builds_model(cx);
         let state = self.state.read(cx);
-        let mut open = 0;
-        for space in &state.spaces {
-            let load = state.work_outline(&space.id);
-            let Some(outline) = load.snapshot() else {
-                continue;
-            };
-            open += outline
-                .user_action_requests
-                .iter()
-                .filter(|request| request.is_unresolved())
-                .count();
-            open += outline
-                .instruction_proposals
-                .iter()
-                .filter(|proposal| crate::work_outline::required_actions::is_pending(proposal))
-                .count();
-        }
         let branch = state
             .selected_chat_row()
-            .and_then(|chat| chat.branch.as_deref());
-        Some(StatusBar::new(&StatusBarInput {
-            running: snapshot.total.saturating_sub(snapshot.finished),
-            needs_you: open + snapshot.needs_you,
-            builds: builds.as_ref(),
+            .and_then(|chat| chat.branch.clone());
+        let spaces: Vec<SpaceSnapshot> = state
+            .spaces
+            .iter()
+            .filter_map(|space| {
+                let load = state.work_outline(&space.id);
+                let snapshot = load.snapshot()?.clone();
+                Some(SpaceSnapshot {
+                    snapshot,
+                    space_id: space.id.clone(),
+                    label: String::new(),
+                })
+            })
+            .collect();
+        let key = StatusBarKey {
+            state: self.state_fingerprint,
+            outlines: spaces
+                .iter()
+                .map(|space| std::sync::Arc::as_ptr(&space.snapshot) as usize)
+                .collect(),
+            usage: self.menu_bar.usage_revision,
             branch,
+            second: Utc::now().timestamp(),
+        };
+        if let Some(cache) = self.status_bar_cache.borrow().as_ref()
+            && cache.key == key
+        {
+            return Some(cache.bar.clone());
+        }
+        let snapshot = self.running_snapshot(cx);
+        let builds = self.builds_model(cx);
+        let bar = StatusBar::new(&StatusBarInput {
+            running: snapshot.total.saturating_sub(snapshot.finished),
+            needs_you: needs_you_count(&spaces, snapshot.needs_you),
+            builds: builds.as_ref(),
+            branch: key.branch.as_deref(),
             usage: self.menu_bar.usage.as_deref(),
-        }))
+        });
+        *self.status_bar_cache.borrow_mut() = Some(StatusBarCache {
+            key,
+            bar: bar.clone(),
+        });
+        Some(bar)
     }
 
     /// Settings and the account menu at the status bar's right end: the bar

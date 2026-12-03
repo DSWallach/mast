@@ -21,6 +21,8 @@ pub(super) struct MenuBarUi {
     checked_at: Option<std::time::Instant>,
     /// `None` until the first probe answers.
     pub(super) usage: Option<Vec<menu_bar::UsageAccount>>,
+    /// Bumped whenever `usage` changes, so derived views know to refresh.
+    pub(super) usage_revision: u64,
     pub(super) last_accounts_snapshot: Option<mast_proto::AgentAccountsSnapshot>,
     /// Why the last probe failed outright; shown only while there is no data.
     usage_error: Option<menu_bar::StaleReason>,
@@ -287,12 +289,14 @@ impl Shell {
                 reason,
                 Utc::now(),
             ));
+            self.menu_bar.usage_revision += 1;
         } else {
             // Keep what was shown, marked stale; with nothing shown, say why.
             let error = global.err().or(managed.err()).unwrap_or_default();
             let reason = menu_bar::StaleReason::of_error(&error);
             if let Some(shown) = self.menu_bar.usage.as_mut() {
                 self.menu_bar.last_good.failed(shown, reason, Utc::now());
+                self.menu_bar.usage_revision += 1;
             }
             self.menu_bar.usage_error = Some(reason);
         }
