@@ -35,6 +35,8 @@ use std::collections::{HashMap, HashSet};
 
 use mast_proto::{ChatIndicator, StandingRoleKind};
 
+use crate::theme::RoleStripe;
+
 use super::store::{
     WorkItemEffectiveStatus, WorkItemStatus, WorkItemView, WorkOutlineLoad, WorkOutlineSnapshot,
 };
@@ -300,9 +302,29 @@ pub(crate) struct OutlineModel {
     pub multi_space: bool,
     /// Spaces hidden from the Outline (multi-Space only; the toolbar count).
     pub hidden_spaces: usize,
+    /// D-68 stripe roles: each role's current Chat, and the item it runs.
+    chat_roles: HashMap<String, RoleStripe>,
+    item_roles: HashMap<String, RoleStripe>,
 }
 
 impl OutlineModel {
+    /// The role colour of a row's left stripe (D-68): chat and work-item rows
+    /// only, `Plain` (the accent) when no role holds them. Space headers,
+    /// groups and notices have no stripe.
+    pub(crate) fn row_role(&self, row: &OutlineRow) -> Option<RoleStripe> {
+        let role = |roles: &HashMap<String, RoleStripe>, id: &str| {
+            roles.get(id).copied().unwrap_or(RoleStripe::Plain)
+        };
+        match &row.kind {
+            OutlineRowKind::Manager(_) => Some(RoleStripe::Manager),
+            OutlineRowKind::Item(item) => Some(role(&self.item_roles, &item.item_id)),
+            OutlineRowKind::Chat(chat) => Some(role(&self.chat_roles, &chat.chat.id)),
+            OutlineRowKind::Space { .. }
+            | OutlineRowKind::Unassociated { .. }
+            | OutlineRowKind::Notice { .. } => None,
+        }
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.rows.len()
     }
@@ -398,6 +420,8 @@ pub(crate) fn flatten(
 
     // chat id -> item id, per Space, from each ready snapshot.
     let mut associated: HashMap<&str, HashMap<&str, &str>> = HashMap::new();
+    let mut chat_roles = HashMap::new();
+    let mut item_roles = HashMap::new();
     for space in spaces {
         if let Some(snapshot) = ready_snapshot(&space.load) {
             let map = associated.entry(space.id.as_str()).or_default();
@@ -410,8 +434,16 @@ pub(crate) fn flatten(
             // ordinary assignment may have moved it: the Manager row is its
             // one place.
             for role in &snapshot.standing_roles {
+                let stripe = stripe_for(role.role);
+                // An item a Manager runs keeps the Manager's colour even when
+                // a Lead works under it.
+                item_roles
+                    .entry(role.scope_item_id.clone())
+                    .and_modify(|held: &mut RoleStripe| *held = (*held).min(stripe))
+                    .or_insert(stripe);
                 if let Some(chat_id) = role.current_chat_id.as_deref() {
                     map.insert(chat_id, role.scope_item_id.as_str());
+                    chat_roles.insert(chat_id.to_owned(), stripe);
                 }
             }
         }
@@ -498,6 +530,8 @@ pub(crate) fn flatten(
         hidden_completed: ctx.hidden_completed,
         multi_space,
         hidden_spaces: hidden_ids.len(),
+        chat_roles,
+        item_roles,
     };
     let pins = Pins {
         ids: &options.pinned_chats,
@@ -518,6 +552,15 @@ fn is_pinned_session(node: &Node, pins: &HashSet<String>) -> bool {
             ..
         }) => pins.contains(chat_id),
         _ => false,
+    }
+}
+
+fn stripe_for(role: StandingRoleKind) -> RoleStripe {
+    match role {
+        StandingRoleKind::Manager => RoleStripe::Manager,
+        // The Space root's assistant is the Space Manager.
+        StandingRoleKind::Assistant => RoleStripe::SpaceManager,
+        StandingRoleKind::Lead => RoleStripe::Lead,
     }
 }
 
@@ -1391,6 +1434,40 @@ pub(crate) mod tests {
             .is_project = true;
         snapshot.standing_roles.extend(role);
         snapshot
+    }
+
+    #[test]
+    fn rows_take_the_stripe_of_the_role_that_runs_them() {
+        let mut snapshot = project_snapshot(Some(manager_role(API, Some(CHAT_API), &[CHAT_API])));
+        let mut lead = manager_role(API_AUTH, Some(CHAT_AUTH), &[CHAT_AUTH]);
+        lead.role = StandingRoleKind::Lead;
+        lead.id = mast_proto::standing_role_id(StandingRoleKind::Lead, API_AUTH);
+        // A Lead under the Manager's item leaves the item the Manager's colour.
+        let mut lead_on_api = lead.clone();
+        lead_on_api.scope_item_id = API.into();
+        lead_on_api.current_chat_id = None;
+        snapshot.standing_roles.extend([lead, lead_on_api]);
+        let spaces = [ready("s1", "Repo", snapshot)];
+        let model = flatten(&spaces, &fixture_chats("s1"), &HashSet::new(), &opts());
+        let role = |key: &str| model.row_role(model.row(key).expect(key));
+        assert_eq!(
+            role(&row_key::manager("s1", API)),
+            Some(RoleStripe::Manager)
+        );
+        assert_eq!(role(&row_key::item("s1", API)), Some(RoleStripe::Manager));
+        assert_eq!(role(&row_key::item("s1", API_AUTH)), Some(RoleStripe::Lead));
+        assert_eq!(role(&row_key::chat(CHAT_AUTH)), Some(RoleStripe::Lead));
+        assert_eq!(role(&row_key::item("s1", LAUNCH)), Some(RoleStripe::Plain));
+        assert_eq!(role(&row_key::chat(CHAT_UI)), Some(RoleStripe::Plain));
+        for row in &model.rows {
+            let stripe = model.row_role(row);
+            match row.kind {
+                OutlineRowKind::Space { .. }
+                | OutlineRowKind::Unassociated { .. }
+                | OutlineRowKind::Notice { .. } => assert_eq!(stripe, None, "{}", row.key),
+                _ => assert!(stripe.is_some(), "{}", row.key),
+            }
+        }
     }
 
     #[test]

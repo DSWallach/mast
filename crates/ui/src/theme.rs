@@ -37,8 +37,8 @@ use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use gpui::{App, Global, Hsla, SharedString, hsla};
 use mast_syntax::HighlightKind;
 use mast_theme::{
-    AccentPreset, AccentSelection, Color as ModelColor, SurfacePreference, SurfaceTreatment,
-    ThemeRegistry, ThemeVariant,
+    AccentPreset, AccentSelection, Color as ModelColor, RoleColour, SurfacePreference,
+    SurfaceTreatment, ThemeRegistry, ThemeVariant,
 };
 use serde::{Deserialize, Serialize};
 
@@ -592,6 +592,42 @@ fn git_graph_tone(mut color: Hsla) -> Hsla {
     color
 }
 
+/// Smallest hue distances a role colour keeps from the pinned accent and from
+/// danger and warning.
+#[derive(Clone, Copy)]
+struct RoleGaps {
+    pinned: f32,
+    status: f32,
+}
+
+/// The Manager row is filled with its wash, so it keeps well clear of the
+/// pinned accent.
+const MANAGER_GAPS: RoleGaps = RoleGaps {
+    pinned: 0.12,
+    status: 0.08,
+};
+/// Other roles show only as a stripe or badge; the mockups' Lead blue and
+/// Space Manager pink sit this close to the Mast accent and danger.
+const ROLE_GAPS: RoleGaps = RoleGaps {
+    pinned: 0.06,
+    status: 0.05,
+};
+/// The least hue gap between two role colours. The mockups' Lead blue and
+/// Manager cyan sit 0.07 apart in dark and 0.079 in light.
+const ROLE_HUE_APART: f32 = 0.06;
+
+/// The role a chat or work-item row's left stripe is coloured for (D-68),
+/// in order of precedence when one item holds several roles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RoleStripe {
+    Manager,
+    SpaceManager,
+    Coordinator,
+    Lead,
+    /// A worker, a plain chat, or an item no role runs: the accent.
+    Plain,
+}
+
 /// The app theme. Two concrete instances — [`Theme::dark`] and [`Theme::light`].
 #[derive(Debug, Clone)]
 pub struct Theme {
@@ -826,24 +862,84 @@ impl Theme {
         self.accent
     }
 
-    /// Manager rows take the first ANSI hue of the active palette that stays
-    /// clear of the pinned accent and the danger and warning roles, so the
-    /// two never read alike after a palette or accent change.
+    /// Manager rows wear the D-68 Manager cyan ([`RoleColour`]). When that
+    /// reads too close to the pinned accent, danger or warning, they take the
+    /// first ANSI hue of the active palette that stays clear of them instead,
+    /// so the two never read alike after a palette or accent change.
     pub fn manager_accent(&self) -> Hsla {
-        let pinned = self.pinned_accent();
-        let clear = |color: Hsla, other: Hsla, gap: f32| {
-            let distance = (color.h - other.h).abs();
-            other.s < 0.15 || distance.min(1.0 - distance) > gap
+        self.role_colour(RoleColour::Manager, &[6, 5, 4, 2, 3], &[], MANAGER_GAPS)
+    }
+
+    /// Space Manager rows: pink, clear of the Manager hue.
+    pub fn space_manager_accent(&self) -> Hsla {
+        self.role_colour(
+            RoleColour::SpaceManager,
+            &[5, 3, 6, 4, 2],
+            &[self.manager_accent()],
+            ROLE_GAPS,
+        )
+    }
+
+    /// Coordinator rows: green, clear of the Manager and Space Manager hues.
+    pub fn coordinator_accent(&self) -> Hsla {
+        self.role_colour(
+            RoleColour::Coordinator,
+            &[2, 6, 4, 5, 3],
+            &[self.manager_accent(), self.space_manager_accent()],
+            ROLE_GAPS,
+        )
+    }
+
+    /// Lead rows: blue, clear of the other role hues.
+    pub fn lead_accent(&self) -> Hsla {
+        self.role_colour(
+            RoleColour::Lead,
+            &[4, 6, 2, 5, 3],
+            &[
+                self.manager_accent(),
+                self.space_manager_accent(),
+                self.coordinator_accent(),
+            ],
+            ROLE_GAPS,
+        )
+    }
+
+    /// D-68: the left stripe on a chat or work-item row in the Overview rail,
+    /// in the colour of the row's role. Rows without a role take the accent.
+    pub fn role_stripe(&self, role: RoleStripe) -> Hsla {
+        match role {
+            RoleStripe::Manager => self.manager_accent(),
+            RoleStripe::SpaceManager => self.space_manager_accent(),
+            RoleStripe::Coordinator => self.coordinator_accent(),
+            RoleStripe::Lead => self.lead_accent(),
+            RoleStripe::Plain => self.accent,
+        }
+    }
+
+    /// The role's D-68 colour, or when it reads too close to the pinned
+    /// accent, danger, warning or a hue in `taken`, the first clear ANSI hue
+    /// in `order`.
+    fn role_colour(
+        &self,
+        role: RoleColour,
+        order: &[usize],
+        taken: &[Hsla],
+        gaps: RoleGaps,
+    ) -> Hsla {
+        let dark = if self.appearance.is_dark() {
+            mast_theme::Appearance::Dark
+        } else {
+            mast_theme::Appearance::Light
         };
-        [5, 6, 4, 2, 3]
-            .into_iter()
-            .map(|index| flatten(self.terminal.ansi[index], self.bg))
-            .find(|color| {
-                color.s >= 0.15
-                    && clear(*color, pinned, 0.12)
-                    && clear(*color, self.danger, 0.08)
-                    && clear(*color, self.warning, 0.08)
-            })
+        let token: Hsla = gpui::rgb(role.hex(dark)).into();
+        if self.role_hue_clear(token, taken, gaps) {
+            return token;
+        }
+        let pinned = self.pinned_accent();
+        order
+            .iter()
+            .map(|index| flatten(self.terminal.ansi[*index], self.bg))
+            .find(|color| self.role_hue_clear(*color, taken, gaps))
             .unwrap_or_else(|| {
                 // A monochrome palette: the neutral furthest from the accent.
                 let neutrals = [
@@ -856,6 +952,18 @@ impl Theme {
                     .max_by(|a, b| gap(a).total_cmp(&gap(b)))
                     .unwrap_or(self.text)
             })
+    }
+
+    fn role_hue_clear(&self, color: Hsla, taken: &[Hsla], gaps: RoleGaps) -> bool {
+        let clear = |other: Hsla, gap: f32| {
+            let distance = (color.h - other.h).abs();
+            other.s < 0.15 || distance.min(1.0 - distance) > gap
+        };
+        color.s >= 0.15
+            && clear(flatten(self.pinned_accent(), self.bg), gaps.pinned)
+            && clear(self.danger, gaps.status)
+            && clear(self.warning, gaps.status)
+            && taken.iter().all(|other| clear(*other, ROLE_HUE_APART))
     }
 
     /// Low-emphasis Manager row fill, at the weight of [`Self::accent_wash`].
@@ -2182,6 +2290,69 @@ mod tests {
         );
         assert_eq!(opaque_mast.surface_treatment, SurfaceTreatment::Opaque);
         assert_eq!(opaque_mast.glass(), opaque_mast.surface);
+    }
+
+    #[test]
+    fn role_stripes_read_apart_and_plain_rows_take_the_accent() {
+        let hue_gap = |a: Hsla, b: Hsla| {
+            let distance = (a.h - b.h).abs();
+            distance.min(1.0 - distance)
+        };
+        let registry = ThemeRegistry::builtin();
+        for variant in registry.families.iter().flat_map(|family| &family.variants) {
+            let theme = Theme::from_variant(
+                variant,
+                AccentSelection::ThemeDefault,
+                SurfacePreference::Opaque,
+            );
+            assert_eq!(theme.role_stripe(RoleStripe::Plain), theme.accent);
+            assert_eq!(
+                theme.role_stripe(RoleStripe::Manager),
+                theme.manager_accent()
+            );
+            let roles = [
+                theme.role_stripe(RoleStripe::Manager),
+                theme.role_stripe(RoleStripe::SpaceManager),
+                theme.role_stripe(RoleStripe::Coordinator),
+                theme.role_stripe(RoleStripe::Lead),
+            ];
+            for (i, a) in roles.iter().enumerate() {
+                for b in &roles[i + 1..] {
+                    if a.s >= 0.15 && b.s >= 0.15 {
+                        assert!(
+                            hue_gap(*a, *b) > ROLE_HUE_APART,
+                            "{}: two roles share a hue",
+                            variant.id
+                        );
+                    }
+                }
+            }
+        }
+        // The Mast palettes show the mockups' colours unchanged.
+        for (appearance, id, model) in [
+            (
+                Appearance::Light,
+                "mast-light",
+                mast_theme::Appearance::Light,
+            ),
+            (Appearance::Dark, "mast-dark", mast_theme::Appearance::Dark),
+        ] {
+            let theme = Theme::for_selection(
+                appearance,
+                id,
+                AccentSelection::ThemeDefault,
+                SurfacePreference::Opaque,
+            );
+            for (stripe, role) in [
+                (RoleStripe::Manager, RoleColour::Manager),
+                (RoleStripe::SpaceManager, RoleColour::SpaceManager),
+                (RoleStripe::Coordinator, RoleColour::Coordinator),
+                (RoleStripe::Lead, RoleColour::Lead),
+            ] {
+                let token: Hsla = gpui::rgb(role.hex(model)).into();
+                assert_eq!(theme.role_stripe(stripe), token, "{id} {role:?}");
+            }
+        }
     }
 
     #[test]
