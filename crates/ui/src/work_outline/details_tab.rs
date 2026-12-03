@@ -230,8 +230,11 @@ fn tone_colour(tone: SectionTone, theme: &Theme) -> gpui::Hsla {
 }
 
 /// The stored-choice id of a tab section on one item. A section that needs
-/// attention keeps a separate choice, so closing it while calm does not hide
-/// the next blocker, and closing a blocker stays closed while it lasts.
+/// attention keeps a separate choice for the current attention episode:
+/// closing it while calm does not hide a blocker, closing a blocker keeps it
+/// closed while that episode lasts, and the episode's end resets the choice
+/// so the next blocker opens again (`note_attention_episode`). An episode
+/// that ends while the tab shows another item is not seen.
 pub(crate) fn tab_section_key(item_id: &str, id: &str, attention: bool) -> String {
     format!("tab/{item_id}/{id}{}", if attention { "/attention" } else { "" })
 }
@@ -321,6 +324,25 @@ impl WorkItemDetails {
         self.sections.choice(DetailKind::Item, &key).unwrap_or(attention)
     }
 
+    /// Track attention episodes: when a section that needed attention on this
+    /// item is calm again, its attention choice resets to open, so a later
+    /// blocker is not hidden by a fold made during an earlier one.
+    pub(crate) fn note_attention_episode(&mut self, id: &'static str, attention: bool, cx: &Context<Self>) {
+        let seen = (self.item_id.clone(), id);
+        if attention {
+            self.tab_attention_seen.insert(seen);
+            return;
+        }
+        if !self.tab_attention_seen.remove(&seen) {
+            return;
+        }
+        let key = tab_section_key(&self.item_id, id, true);
+        if self.sections.choice(DetailKind::Item, &key) == Some(false) {
+            let dir = self.state.read(cx).data_dir.clone();
+            self.sections.set(DetailKind::Item, &key, true, dir.as_deref());
+        }
+    }
+
     /// Fold or unfold a tab section and remember it for this item.
     pub(crate) fn toggle_tab_section(&mut self, id: &'static str, forced_open: bool, cx: &mut Context<Self>) {
         if forced_open && HELD_OPEN_WHEN_FORCED.contains(&id) {
@@ -352,7 +374,12 @@ impl WorkItemDetails {
         cx: &mut Context<Self>,
         body: impl FnOnce(&mut Self, &mut Context<Self>) -> AnyElement,
     ) -> AnyElement {
+        let attention = forced_open || self.tab_attention.contains(id);
+        self.note_attention_episode(id, attention, cx);
         let open = self.tab_section_open(id, forced_open, cx);
+        // Nested sections fold when a forcing rule (a draft, an open request)
+        // ends, as on the full page.
+        self.note_forced_open(id, forced_open, open, cx);
         let built = open.then(|| body(self, cx));
         let (icon, tone) = section_look(id);
         let tone = tone_colour(tone, theme);

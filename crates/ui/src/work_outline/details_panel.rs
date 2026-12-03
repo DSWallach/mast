@@ -372,6 +372,9 @@ pub(crate) struct WorkItemDetails {
     /// The Details tab's sections that need attention this frame (beyond a
     /// renderer's own forcing rule); they open unless the user closed them.
     tab_attention: HashSet<&'static str>,
+    /// Tab sections seen needing attention, per item, so the end of an
+    /// attention episode can be noticed (Details C).
+    tab_attention_seen: HashSet<(String, &'static str)>,
     /// The draft text this surface last saw in the shared store.
     draft_seen: Option<String>,
     instruction_input: Entity<ComposerInput>,
@@ -690,6 +693,7 @@ impl WorkItemDetails {
             embedded: false,
             role_chat_id: None,
             tab_attention: HashSet::new(),
+            tab_attention_seen: HashSet::new(),
             draft_seen: None,
             instruction_input,
             pr_review_input,

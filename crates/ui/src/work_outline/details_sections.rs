@@ -101,7 +101,7 @@ impl WorkItemDetails {
 
     /// Track a section's forcing rule across renders: when it ends and the
     /// section closes without a toggle, its children fold too.
-    fn note_forced_open(&mut self, id: &'static str, forced_open: bool, open: bool, cx: &mut Context<Self>) {
+    pub(super) fn note_forced_open(&mut self, id: &'static str, forced_open: bool, open: bool, cx: &mut Context<Self>) {
         // A forcing rule recorded on another page says nothing about this one.
         let page = (self.detail_kind(), self.item_id.clone());
         if self.forced_page.as_ref() != Some(&page) {

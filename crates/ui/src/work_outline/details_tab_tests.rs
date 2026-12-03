@@ -271,6 +271,15 @@ fn details_accordion_toggle_persists_per_item(cx: &mut gpui::TestAppContext) {
         assert!(tab.tab_section_open("required-actions", true, cx));
     });
 
+    // Ending the attention episode resets its fold, so the next blocker opens.
+    let tab = surface_on(&state, LAUNCH, cx);
+    tab.update(cx, |tab, cx| {
+        tab.note_attention_episode("required-actions", true, cx);
+        assert!(!tab.tab_section_open("required-actions", true, cx), "the fold holds while the episode lasts");
+        tab.note_attention_episode("required-actions", false, cx);
+        assert!(tab.tab_section_open("required-actions", true, cx), "a new blocker opens again");
+    });
+
     // The overview page's own section state is untouched.
     let page = surface(&state, false, cx);
     page.update(cx, |page, cx| {
