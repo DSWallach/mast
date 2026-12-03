@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use mast_proto::{ChatIndicator, StandingRole, StandingRoleKind, StandingRoleState};
 
 use super::*;
@@ -37,7 +39,7 @@ fn chat(id: &str, parent: Option<&str>, title: &str, status: ChatIndicator) -> O
 }
 
 /// Manager on the project, a Lead on its item, a Coordinator on the item's
-/// child, and a reviewer the Lead started.
+/// child, and a reviewer the Lead started (launch role "reviewer").
 fn three_levels() -> (WorkOutlineSnapshot, Vec<OutlineChat>) {
     let mut snapshot = fixture_snapshot("s");
     snapshot.standing_roles = vec![
@@ -49,16 +51,26 @@ fn three_levels() -> (WorkOutlineSnapshot, Vec<OutlineChat>) {
         chat("c-manager", None, "Launch manager", ChatIndicator::Idle),
         chat("c-lead", Some("c-manager"), "API lead", ChatIndicator::Working),
         chat("c-coord", Some("c-lead"), "Auth coordinator", ChatIndicator::Idle),
-        chat("c-review", Some("c-lead"), "Review work/api", ChatIndicator::Working),
+        chat("c-review", Some("c-lead"), "Check the API", ChatIndicator::Working),
         chat("c-worker", Some("c-lead"), "Write the parser", ChatIndicator::Working),
     ];
     (snapshot, chats)
 }
 
+/// The launch roles the fixture chats carry, as `launch_role_map` will build
+/// them from `Chat.launch_role`.
+fn launch_roles(pairs: &[(&str, &str)]) -> HashMap<String, TreeRole> {
+    pairs.iter().filter_map(|(id, name)| Some(((*id).to_owned(), tree_role_for_launch(name)?))).collect()
+}
+
+fn reviewer() -> HashMap<String, TreeRole> {
+    launch_roles(&[("c-review", "reviewer")])
+}
+
 #[test]
 fn details_role_tree_draws_connectors_to_depth_three() {
     let (snapshot, chats) = three_levels();
-    let nodes = role_tree_nodes(&snapshot, API, &[], &chats, Some("c-lead"));
+    let nodes = role_tree_nodes(&snapshot, API, &[], &chats, &reviewer(), Some("c-lead"));
     let shape: Vec<_> = nodes.iter().map(|node| (node.depth, node.role)).collect();
     assert_eq!(
         shape,
@@ -93,43 +105,52 @@ fn the_tree_stops_at_three_levels() {
     // A reviewer under the Coordinator would be a fourth level.
     chats.push(chat("c-deep", Some("c-coord"), "Reviewer for auth", ChatIndicator::Idle));
     snapshot.standing_roles.push(role(StandingRoleKind::Lead, API_AUTH, "c-auth-lead"));
-    let nodes = role_tree_nodes(&snapshot, API, &[], &chats, None);
+    let roles = launch_roles(&[("c-review", "reviewer"), ("c-deep", "reviewer")]);
+    let nodes = role_tree_nodes(&snapshot, API, &[], &chats, &roles, None);
     assert!(nodes.iter().all(|node| node.depth < MAX_DEPTH));
     assert!(!nodes.iter().any(|node| node.chat_id.as_deref() == Some("c-deep")));
 }
 
 #[test]
-fn reviewer_and_verifier_come_from_the_chat_role_marker() {
-    assert_eq!(chat_role_marker("Review work/mui-t6"), Some(TreeRole::Reviewer));
-    assert_eq!(chat_role_marker("Reviewer: Sonnet"), Some(TreeRole::Reviewer));
-    assert_eq!(chat_role_marker("Verifier for 0.3.2"), Some(TreeRole::Verifier));
-    assert_eq!(chat_role_marker("Verify the release"), Some(TreeRole::Verifier));
-    assert_eq!(chat_role_marker("Reviews are due"), None, "a marker is a whole word");
-    assert_eq!(chat_role_marker("Fix the review bug"), None, "a marker starts the title");
+fn reviewer_and_verifier_come_from_the_launch_role() {
+    assert_eq!(tree_role_for_launch("reviewer"), Some(TreeRole::Reviewer));
+    assert_eq!(tree_role_for_launch("Verifier"), Some(TreeRole::Verifier));
+    assert_eq!(tree_role_for_launch("worker"), None, "a worker is not a tree role");
 
     let (snapshot, mut chats) = three_levels();
+    let titled = chat("c-titled", Some("c-lead"), "Review work/api", ChatIndicator::Working);
+    chats.push(titled);
+    let roles = launch_roles(&[("c-review", "reviewer"), ("c-verify", "verifier")]);
+    chats.push(chat("c-verify", Some("c-lead"), "Run the release checks", ChatIndicator::Idle));
+    let nodes = role_tree_nodes(&snapshot, API, &[], &chats, &roles, None);
+    let found = |id: &str| nodes.iter().find(|node| node.chat_id.as_deref() == Some(id)).map(|node| node.role);
+    assert_eq!(found("c-review"), Some(TreeRole::Reviewer));
+    assert_eq!(found("c-verify"), Some(TreeRole::Verifier));
+    assert_eq!(found("c-titled"), None, "a title alone does not make a reviewer");
+    assert!(launch_role_map(&chats).is_empty(), "no launch roles until Chat.launch_role lands");
+
     chats.iter_mut().find(|chat| chat.id == "c-review").unwrap().archived = true;
-    let nodes = role_tree_nodes(&snapshot, API, &[], &chats, None);
+    let nodes = role_tree_nodes(&snapshot, API, &[], &chats, &roles, None);
     assert!(!nodes.iter().any(|node| node.role == TreeRole::Reviewer), "an archived reviewer leaves the tree");
 }
 
 #[test]
 fn a_failing_or_reviewing_node_needs_attention() {
     let (snapshot, mut chats) = three_levels();
-    let nodes = role_tree_nodes(&snapshot, API, &[], &chats, None);
+    let nodes = role_tree_nodes(&snapshot, API, &[], &chats, &reviewer(), None);
     let reviewer = nodes.iter().find(|node| node.role == TreeRole::Reviewer).unwrap();
     assert!(reviewer.review_due(), "a working reviewer means a review is due");
     assert!(!nodes.iter().any(RoleTreeNode::needs_attention));
 
     chats.iter_mut().find(|chat| chat.id == "c-coord").unwrap().status = ChatIndicator::Errored;
-    let nodes = role_tree_nodes(&snapshot, API, &[], &chats, None);
+    let nodes = role_tree_nodes(&snapshot, API, &[], &chats, &reviewer(), None);
     let coordinator = nodes.iter().find(|node| node.role == TreeRole::Coordinator).unwrap();
     assert_eq!(coordinator.state, "failing");
     assert!(coordinator.needs_attention());
 
     let mut digest = mast_proto::LeadDigest::from_report(API, "c-lead", "Stuck on auth.");
     digest.blockers = vec!["token refresh".into()];
-    let nodes = role_tree_nodes(&snapshot, API, &[digest], &chats, None);
+    let nodes = role_tree_nodes(&snapshot, API, &[digest], &chats, &reviewer(), None);
     assert_eq!(nodes.iter().find(|node| node.role == TreeRole::Lead).unwrap().blockers, 1);
 }
 

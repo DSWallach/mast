@@ -41,9 +41,9 @@ steps:
     caption: The section holding "Approve the search plan?" opens by itself, with the request's actions in reach.
   - expect:
       visible: "#detail-section-coordination-summary"
-      text: "Coordination: Manager, 4 roles"
+      text: "Coordination: Manager, 3 roles"
     criterion: DET-C-1.dark
-    caption: Calm sections are accordion cards folded to a one-line summary; Coordination reads Manager, 4 roles.
+    caption: Calm sections are accordion cards folded to a one-line summary; Coordination reads Manager, 3 roles.
   - click: "#detail-section-coordination-toggle"
     caption: Unfold Coordination.
   - expect:

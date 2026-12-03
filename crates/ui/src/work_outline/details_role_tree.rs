@@ -7,9 +7,11 @@
 //! with a chat opens it.
 //!
 //! Standing roles come from the snapshot (`role_tree_rows`). Reviewers and
-//! Verifiers have no item role yet, so they come from the role marker of a
-//! chat started under a role chat: [`CHAT_ROLE_MARKERS`] maps a title marker
-//! to a kind. Swapping that table for item roles changes nothing else here.
+//! Verifiers are chats started under a role chat with a launch role: the
+//! caller passes a chat id → role map built by [`launch_role_map`], and
+//! [`LAUNCH_ROLE_KINDS`] maps launch-role names to tree roles.
+use std::collections::HashMap;
+
 use gpui::{AnyElement, Context, Hsla, SharedString, div, prelude::*, px};
 use mast_proto::{ChatIndicator, LeadDigest, StandingRoleKind, WorkOutlineSnapshot};
 use mast_theme::RoleColorKey;
@@ -94,19 +96,18 @@ impl TreeRole {
     }
 }
 
-/// Title markers that give a chat started under a role chat its role, until
-/// item roles carry Reviewers and Verifiers. First match wins; a marker must
-/// start the title. "Review <branch>" is the title Mast's own reviewer gets.
-pub(crate) const CHAT_ROLE_MARKERS: &[(&str, TreeRole)] = &[
-    ("Reviewer", TreeRole::Reviewer),
-    ("Review ", TreeRole::Reviewer),
-    ("Verifier", TreeRole::Verifier),
-    ("Verify ", TreeRole::Verifier),
-];
+/// Launch-role names that put a chat in the tree, and the role it shows as.
+pub(crate) const LAUNCH_ROLE_KINDS: &[(&str, TreeRole)] = &[("reviewer", TreeRole::Reviewer), ("verifier", TreeRole::Verifier)];
 
-/// The role a chat's title marks it with, if any.
-pub(crate) fn chat_role_marker(title: &str) -> Option<TreeRole> {
-    CHAT_ROLE_MARKERS.iter().find(|(marker, _)| title.starts_with(marker)).map(|(_, role)| *role)
+/// The tree role for a launch-role name, if it is one the tree shows.
+pub(crate) fn tree_role_for_launch(name: &str) -> Option<TreeRole> {
+    LAUNCH_ROLE_KINDS.iter().find(|(kind, _)| kind.eq_ignore_ascii_case(name)).map(|(_, role)| *role)
+}
+
+/// Chat id → tree role, from each chat's launch role. Chats carry no launch
+/// role until the proto `Chat.launch_role` lands, so this is empty until then.
+pub(crate) fn launch_role_map(_chats: &[OutlineChat]) -> HashMap<String, TreeRole> {
+    HashMap::new()
 }
 
 /// One node: who holds which role, where it sits and how it is doing.
@@ -146,13 +147,14 @@ fn chat_state(status: ChatIndicator) -> &'static str {
 }
 
 /// The tree around `item_id`: its standing roles in `role_tree_rows` order,
-/// each followed by the marked chats started under its chat, one level down.
+/// each followed by the launch-role chats started under its chat, one level down.
 /// Nothing deeper than [`MAX_DEPTH`] levels is listed.
 pub(crate) fn role_tree_nodes(
     snapshot: &WorkOutlineSnapshot,
     item_id: &str,
     digests: &[LeadDigest],
     chats: &[OutlineChat],
+    launch_roles: &HashMap<String, TreeRole>,
     self_chat: Option<&str>,
 ) -> Vec<RoleTreeNode> {
     let holders: std::collections::HashSet<&str> =
@@ -188,7 +190,7 @@ pub(crate) fn role_tree_nodes(
             .collect();
         marked.sort_by_key(|chat| std::cmp::Reverse(chat.activity));
         for chat in marked {
-            let Some(role) = chat_role_marker(&chat.title) else { continue };
+            let Some(role) = launch_roles.get(&chat.id).copied() else { continue };
             nodes.push(RoleTreeNode {
                 depth: depth + 1,
                 role,
@@ -276,10 +278,10 @@ fn state_chip(state: &'static str, theme: &Theme) -> gpui::Div {
         .gap(px(4.0))
         .px(px(7.0))
         .py(px(1.0))
-        .rounded(px(9.0))
+        .rounded_full()
         .border_1()
         .border_color(tone.opacity(0.45))
-        .text_size(crate::typography::ui_rems(10.5))
+        .text_size(crate::typography::ui_rems(crate::typography::CAPTION_SIZE))
         .text_color(tone)
         .child(div().size(px(6.0)).rounded_full().bg(tone))
         .child(SharedString::from(state))
@@ -348,7 +350,7 @@ impl WorkItemDetails {
             .child(
                 div()
                     .flex_none()
-                    .text_size(crate::typography::ui_rems(10.0))
+                    .text_size(crate::typography::ui_rems(crate::typography::CAPTION_SIZE))
                     .font_weight(gpui::FontWeight::BOLD)
                     .text_color(label_colour)
                     .child(SharedString::from(node.role.label().to_uppercase())),
@@ -358,7 +360,7 @@ impl WorkItemDetails {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_size(crate::typography::ui_rems(12.5))
+                    .text_size(crate::typography::ui_rems(crate::settings::widgets::ROW_TITLE_SIZE))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(theme.text)
                     .child(SharedString::from(node.title.clone())),
@@ -368,9 +370,9 @@ impl WorkItemDetails {
                 div()
                     .flex_none()
                     .px(px(6.0))
-                    .rounded(px(8.0))
+                    .rounded(px(Theme::CONTROL_RADIUS))
                     .bg(theme.accent_wash)
-                    .text_size(crate::typography::ui_rems(10.0))
+                    .text_size(crate::typography::ui_rems(crate::typography::CAPTION_SIZE))
                     .text_color(theme.accent)
                     .child("this chat"),
             );
@@ -380,7 +382,7 @@ impl WorkItemDetails {
         if !node.summary.is_empty() {
             body = body.child(
                 div()
-                    .text_size(crate::typography::ui_rems(11.5))
+                    .text_size(crate::typography::ui_rems(crate::typography::CAPTION_SIZE))
                     .text_color(theme.text_muted)
                     .child(SharedString::from(node.summary.lines().next().unwrap_or("").to_owned())),
             );
@@ -390,9 +392,9 @@ impl WorkItemDetails {
                 div()
                     .px(px(7.0))
                     .py(px(3.0))
-                    .rounded(px(6.0))
+                    .rounded(px(Theme::CONTROL_RADIUS))
                     .bg(theme.danger.opacity(0.1))
-                    .text_size(crate::typography::ui_rems(11.0))
+                    .text_size(crate::typography::ui_rems(crate::typography::CAPTION_SIZE))
                     .text_color(theme.danger)
                     .child(SharedString::from(format!(
                         "{} blocker{}",
@@ -409,7 +411,7 @@ impl WorkItemDetails {
             .flex_row()
             .items_stretch()
             .overflow_hidden()
-            .rounded(px(8.0))
+            .rounded(px(Theme::PANEL_RADIUS))
             .border_1()
             .border_color(if node.is_self { theme.accent.opacity(0.6) } else { theme.border })
             .bg(theme.surface_card)

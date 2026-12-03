@@ -267,6 +267,7 @@ impl WorkItemDetails {
             &self.item_id,
             &self.swarm.digests,
             &self.chats,
+            &super::role_tree_section::launch_role_map(&self.chats),
             self.role_chat_id.as_deref(),
         )
     }
@@ -373,7 +374,7 @@ impl WorkItemDetails {
             .collect();
         let mut text = div().flex_1().min_w_0().flex().flex_col().gap(px(1.0)).child(
             div()
-                .text_size(crate::typography::ui_rems(13.0))
+                .text_size(crate::typography::ui_rems(crate::settings::widgets::ROW_TITLE_SIZE))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(theme.text)
                 .child(title),
@@ -383,7 +384,7 @@ impl WorkItemDetails {
                 div()
                     .debug_selector(move || format!("detail-section-{id}-summary"))
                     .truncate()
-                    .text_size(crate::typography::ui_rems(11.5))
+                    .text_size(crate::typography::ui_rems(crate::typography::CAPTION_SIZE))
                     .text_color(theme.text_muted)
                     .child(SharedString::from(line.join(" \u{b7} "))),
             );
@@ -408,7 +409,7 @@ impl WorkItemDetails {
                 div()
                     .flex_none()
                     .size(px(28.0))
-                    .rounded(px(8.0))
+                    .rounded(px(Theme::CONTROL_RADIUS))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -421,9 +422,9 @@ impl WorkItemDetails {
                     .flex_none()
                     .px(px(8.0))
                     .py(px(1.0))
-                    .rounded(px(9.0))
+                    .rounded_full()
                     .bg(tone.opacity(0.14))
-                    .text_size(crate::typography::ui_rems(11.0))
+                    .text_size(crate::typography::ui_rems(crate::typography::CAPTION_SIZE))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(tone)
                     .child(label)
@@ -440,7 +441,7 @@ impl WorkItemDetails {
             .flex_col()
             .flex_none()
             .overflow_hidden()
-            .rounded(px(12.0))
+            .rounded(px(Theme::PANEL_RADIUS))
             .border_1()
             .border_color(if open { theme.accent.opacity(0.35) } else { theme.border })
             .bg(theme.surface_card)

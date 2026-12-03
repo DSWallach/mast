@@ -705,7 +705,7 @@ pub(crate) async fn materialize_engine(
     for (index, chat) in world.chats.iter().enumerate() {
         let cwd = worktree_path(scratch, &chat.worktree);
         // `roles-details-tab`: chat 3 sits under the role chat, so it shows "Reports to", and the
-        // Verifier (chat 2) was started by the Lead.
+        // future Verifier (chat 2, launch role pending T4) was started by the Lead.
         let under_lead = [SmallWorld::ROLES_DETAILS_TAB_REPORT, SmallWorld::ROLES_DETAILS_TAB_VERIFIER];
         let parent = (world.preset == SmallWorld::ROLES_DETAILS_TAB && under_lead.contains(&index))
             .then(|| world.chats[SmallWorld::ROLES_DETAILS_TAB_CHAT].id.clone());
