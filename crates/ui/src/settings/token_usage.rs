@@ -612,7 +612,6 @@ impl Render for TokenUsagePage {
             }
             match self.tab {
                 0 => {
-                    content = content.child(self.agent_breakdown(snapshot, &theme, cx));
                     let ledger = self.render_ledger(snapshot, &theme, cx);
                     let side = self.render_side(snapshot, &theme, cx);
                     content = content.child(
@@ -639,6 +638,7 @@ impl Render for TokenUsagePage {
                             })),
                         )
                     }
+                    content = content.child(self.agent_breakdown(snapshot, &theme, cx));
                     content = content.child(widgets::field_label(
                         &theme,
                         "Contributing runs · newest first",
