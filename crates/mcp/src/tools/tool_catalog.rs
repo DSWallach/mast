@@ -1071,7 +1071,7 @@ impl ToolCatalogProfile {
                 tool.description = "Read the newest 6 messages (up to ~48 KB; use offset: nextOffset to page back). Reads own, child, subtree, project and handoff chats.";
             }
             "send_message" => {
-                tool.description = "Message a non-parent chat (use report_to_parent for your parent). mode: auto, run, queue or steer (redirects work); wait collects the reply. holdUntilWork holds a note.";
+                tool.description = "Message a non-parent chat (report_to_parent for your parent). mode: auto, run, queue or steer (redirects work); wait collects the reply. holdUntilWork holds a note.";
             }
             "report_to_parent" => {
                 tool.description = "Report to parent in at most 5 lines (STATUS / RESULT / NEXT). completion (testedSha, evidence) starts review. finalHandback uses assignmentGeneration + idempotencyKey.";
@@ -1107,13 +1107,13 @@ impl ToolCatalogProfile {
                 tool.description = "Update project work queue (Manager/admin): place (position), remove, prerequisites, completion (reported|landed), offload (reason, waitingUntil), resume. Needs idempotencyKey.";
             }
             agent_tool_names::WORK_QUEUE_PAUSE => {
-                tool.description = "Pause or resume project work-queue auto-start (Manager/admin; Manager must give reason). Needs idempotencyKey.";
+                tool.description = "Pause/resume project work-queue auto-start (Manager/admin; Manager gives reason). Needs idempotencyKey.";
             }
             agent_tool_names::MERGE_QUEUE_ARM => {
-                tool.description = "Arm or disarm auto-landing onto local mast/int/<project>/<lead> (Manager only). Arming needs buildArgv and expectedGeneration.";
+                tool.description = "Arm or disarm auto-landing onto mast/int/<project>/<lead> (Manager only). Arming needs buildArgv, expectedGeneration.";
             }
             agent_tool_names::LIVING_DOC_REGISTER => {
-                tool.description = "Register or unregister a project Living Doc and link pinned-plan REQ ids (Manager/Lead/admin); op exempt (commit, reason) excuses a land from doc debt.";
+                tool.description = "Register/unregister a project Living Doc, link plan REQ ids (Manager/Lead/admin); op exempt (commit, reason) excuses a land.";
                 // The compact catalog is size-bound: the property names say enough.
                 if let Some(properties) = tool.input_schema["properties"].as_object_mut() {
                     for property in properties.values_mut() {
@@ -1127,7 +1127,7 @@ impl ToolCatalogProfile {
                 tool.description = "Create a work item under parentWorkItemId (default: project worker destination or your item). Needs title, idempotencyKey.";
             }
             agent_tool_names::LINK => {
-                tool.description = "Attach one Linear issue, Linear project, or GitHub PR to your work item or a descendant (offline).";
+                tool.description = "Attach a Linear issue, Linear project or GitHub PR to your work item or a descendant (offline).";
             }
             agent_tool_names::EXTERNAL_RUN_UPSERT => {
                 tool.description = "Record or update an external run (e.g. Codespace) by (workItemId, runTag). expectedAlive=false or outcome ends it; reopen resumes.";
@@ -1139,7 +1139,7 @@ impl ToolCatalogProfile {
                 tool.description = "Run Space Codespace playbook (launch, resume, inspect, stop, cleanup); mode requestApproval, execute or status. launch/resume need scope.";
             }
             agent_tool_names::ASSOCIATE_CURRENT_CHAT => {
-                tool.description = "Associate this chat with a Space work item (workItemId, optional idempotencyKey).";
+                tool.description = "Associate this chat with a work item (workItemId, optional idempotencyKey).";
             }
             agent_tool_names::SET_STATUS => {
                 tool.description = "Set item status (active|completed) or waitingUntil (epoch ms)/waitingReason (null clears). Waiting changes need idempotencyKey.";
@@ -1149,7 +1149,7 @@ impl ToolCatalogProfile {
                 tool.input_schema["properties"]["links"]["items"]["properties"]["target"] = json!({"type": "object"});
             }
             agent_tool_names::GET_USER_ACTION_REQUEST => {
-                tool.description = "Read a Required Action in your scope with its kind and resolution (requestId or 6+ char prefix).";
+                tool.description = "Read a Required Action in your scope with kind and resolution (requestId or 6+ char prefix).";
             }
             agent_tool_names::RESOLVE_USER_ACTION_REQUEST => {
                 tool.description = "Resolve an open Required Action (userActionRequestId, resolution, outcome). If the user answered in chat, use answer_user_action_request.";
@@ -1197,7 +1197,7 @@ impl ToolCatalogProfile {
                 tool.description = "Check by artifactId or path after visual edits. Read warnings and open local screenshot paths. Report renderUnavailable.";
             }
             agent_tool_names::RUN_COMMAND => {
-                tool.description = "Start an allowed long command or attach using its idempotencyKey. Returns the log path; end the turn and Mast wakes you on exit. Use command_status to check state.";
+                tool.description = "Start an allowed long command or attach by its idempotencyKey. Returns the log path; end the turn and Mast wakes you on exit. command_status checks state.";
             }
             agent_tool_names::COMMAND_STATUS => {
                 tool.description = "Check state, exit code, log path and failure summary of a run_command started by this chat.";
