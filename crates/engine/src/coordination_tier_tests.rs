@@ -17,30 +17,62 @@ fn lookup(tree: &Tree) -> impl Fn(&str) -> Option<ChatNode> + '_ {
     |id| tree.get(id).cloned()
 }
 
-/// FIX A: a Manager whose own parent is a role chat is depth 0 again, so it
-/// still runs a full tier: Lead (1) → sub-role Lead or Coordinator (2) →
-/// Worker (3), and nothing deeper.
+/// A Manager `m`, then a chain of Leads `l1`.. `l{levels}` under it, each
+/// with a Coordinator `c{k}`. With `above`, the Manager's own parent is a
+/// Lead chat under another Manager.
+fn manager_chain(above: bool, levels: usize) -> HashMap<String, ChatNode> {
+    let node = |parent: Option<&str>, role| ChatNode { parent: parent.map(str::to_owned), role, remote_parent: false };
+    let mut t = HashMap::new();
+    if above {
+        t.insert("root".to_owned(), node(None, Some(Manager)));
+        t.insert("x".to_owned(), node(Some("root"), Some(Lead)));
+        t.insert("m".to_owned(), node(Some("x"), Some(Manager)));
+    } else {
+        t.insert("m".to_owned(), node(None, Some(Manager)));
+    }
+    for k in 1..=levels {
+        let parent = if k == 1 { "m".to_owned() } else { format!("l{}", k - 1) };
+        t.insert(format!("l{k}"), node(Some(&parent), Some(Lead)));
+        t.insert(format!("c{k}"), node(Some(&format!("l{k}")), Some(Coordinator)));
+    }
+    t
+}
+
+/// FIX A, parity: a Manager whose own parent is a role chat allows exactly
+/// the nesting a parentless Manager does, level by level, whatever
+/// `MAX_LEAD_HIERARCHY_DEPTH` is. Before the fix the chain ran on past the
+/// Manager, so the nested one refused a level the parentless one allowed.
 #[test]
-fn a_manager_under_a_role_chat_still_gets_a_full_tier() {
-    let t = tree(&[
-        ("root", None, Some(Manager)),
-        ("x", Some("root"), Some(Lead)),
-        ("m2", Some("x"), Some(Manager)),
-        ("l1", Some("m2"), Some(Lead)),
-        ("l2", Some("l1"), Some(Lead)),
-        ("c", Some("l1"), Some(Coordinator)),
-        ("w", Some("c"), None),
-    ]);
-    let node = lookup(&t);
-    assert_eq!(check_role_parent(Some("m2"), &node), Ok(()));
-    // Before the fix the chain ran on through `x` and `root`, so this sub-role
-    // counted depth 4 and was refused.
-    assert_eq!(check_role_parent(Some("l1"), &node), Ok(()));
-    assert_eq!(check_worker_parent("c", &node, 0), Ok(Some("c".into())));
-    assert_eq!(check_worker_parent("l2", &node, 0), Ok(Some("l2".into())));
-    // The third role level is still over the limit.
-    assert_eq!(check_role_parent(Some("l2"), &node), Err(LeadRefusal::TooDeep { depth: 4 }));
-    assert_eq!(check_worker_parent("w", &node, 0), Err(LeadRefusal::TooDeep { depth: 4 }));
+fn a_manager_under_a_role_chat_nests_roles_exactly_like_a_parentless_one() {
+    let max = usize::from(MAX_LEAD_HIERARCHY_DEPTH);
+    let levels = max + 1;
+    let (flat, nested) = (manager_chain(false, levels), manager_chain(true, levels));
+    let verdicts = |t: &HashMap<String, ChatNode>| {
+        let node = |id: &str| t.get(id).cloned();
+        let mut out = vec![check_role_parent(Some("m"), &node).is_ok()];
+        for k in 1..=levels {
+            out.push(check_role_parent(Some(&format!("l{k}")), &node).is_ok());
+            out.push(check_role_parent(Some(&format!("c{k}")), &node).is_ok());
+            out.push(check_worker_parent(&format!("l{k}"), &node, 0).is_ok());
+            out.push(check_worker_parent(&format!("c{k}"), &node, 0).is_ok());
+        }
+        out
+    };
+    assert_eq!(verdicts(&flat), verdicts(&nested), "both shapes allow and refuse at the same levels");
+    // And those levels follow the constant: a role under the Lead at level k
+    // sits at k + 1, its Workers at k + 2, within `max`.
+    // A Coordinator takes Workers but never a role.
+    let node = |id: &str| nested.get(id).cloned();
+    let mut allowed = 0;
+    for k in 1..=levels {
+        let fits = k + 2 <= max;
+        allowed += usize::from(fits);
+        assert_eq!(check_role_parent(Some(&format!("l{k}")), &node).is_ok(), fits, "role under l{k}");
+        assert_eq!(check_worker_parent(&format!("l{k}"), &node, 0).is_ok(), k < max, "worker under l{k}");
+        assert_eq!(check_worker_parent(&format!("c{k}"), &node, 0).is_ok(), fits, "worker under c{k}");
+        assert_eq!(check_role_parent(Some(&format!("c{k}")), &node), Err(LeadRefusal::CoordinatorHasNoSubRoles));
+    }
+    assert!(allowed > 0 && allowed < levels, "the chain crosses the limit");
 }
 
 #[test]
