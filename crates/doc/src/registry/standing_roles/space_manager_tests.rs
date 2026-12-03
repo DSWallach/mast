@@ -322,3 +322,55 @@ fn older_peer_skips_space_manager_kind() {
     assert_eq!(roles.len(), 1, "the unknown kind is skipped, the known row stays");
     assert_eq!(roles[0].role, StandingRoleKind::SpaceManager);
 }
+
+#[test]
+fn a_former_holder_stays_read_only_after_the_chain_trims_it() {
+    // T9 follow-up: the chain keeps the newest 64 holders; the mark on the
+    // chat's own row keeps the first one read-only after 70 hand-offs.
+    let names: Vec<String> = (0..=70).map(|n| format!("c{n}")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut doc = doc_with(&refs);
+    doc.set_space_manager_enabled(SPACE, true, "on-1").unwrap();
+    doc.adopt_standing_role(StandingRoleKind::SpaceManager, SPACE, "c0", &[]).unwrap();
+    for pair in refs.windows(2) {
+        doc.rotate_standing_role_for_chat(pair[0], pair[1]).unwrap();
+    }
+    let role = doc.space_manager(SPACE).unwrap();
+    assert_eq!(role.chain.len(), 64);
+    assert!(!role.chain.iter().any(|id| id == "c0"), "c0 is trimmed off the chain");
+    for name in &refs {
+        assert!(doc.chat_was_space_manager(name), "{name}");
+        assert!(doc.manager_runs_read_only(name), "{name}");
+    }
+    let row = doc.overlay_row(KIND_CHATS, "c0").unwrap();
+    assert_eq!(row.fields.get(FORMER_SPACE_MANAGER), Some(&json!(SPACE)));
+    // Turned off, its last holder keeps it too.
+    doc.set_space_manager_enabled(SPACE, false, "off-1").unwrap();
+    assert!(doc.chat_was_space_manager("c70"));
+    // A chat that never held it is not marked.
+    let mut other = chat("never", "dev-a");
+    other.space_id = Some(SPACE.into());
+    doc.upsert_chat(&other).unwrap();
+    assert!(!doc.chat_was_space_manager("never"));
+}
+
+#[test]
+fn the_holder_mark_survives_a_later_chat_upsert_and_a_peer_without_it() {
+    let mut doc = doc_with(&["first", "second"]);
+    doc.set_space_manager_enabled(SPACE, true, "on-1").unwrap();
+    doc.adopt_standing_role(StandingRoleKind::SpaceManager, SPACE, "first", &[]).unwrap();
+    assert_eq!(
+        doc.overlay_row(KIND_CHATS, "first").unwrap().fields.get(FORMER_SPACE_MANAGER),
+        Some(&json!(SPACE)),
+        "adoption marks the new holder"
+    );
+    // A later full write of the chat (an older peer's rename) keeps the mark.
+    let mut renamed = chat("first", "dev-a");
+    renamed.space_id = Some(SPACE.into());
+    renamed.title = Some("Renamed".into());
+    doc.upsert_chat(&renamed).unwrap();
+    assert!(doc.overlay_row(KIND_CHATS, "first").unwrap().fields.contains_key(FORMER_SPACE_MANAGER));
+    // Another role's adoption writes no mark.
+    doc.adopt_standing_role(StandingRoleKind::Assistant, SPACE, "second", &[]).ok();
+    assert!(!doc.overlay_row(KIND_CHATS, "second").unwrap().fields.contains_key(FORMER_SPACE_MANAGER));
+}

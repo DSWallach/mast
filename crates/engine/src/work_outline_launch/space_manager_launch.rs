@@ -298,6 +298,15 @@ impl WorkItemLaunchService {
             .chat(chat_id)
             .map_err(engine_error)?
             .ok_or_else(|| error(WorkOutlineErrorCode::NotFound, "Space Manager chat not found"))?;
+        // Its role text and the Space root's instructions, as the envelope
+        // a work item's chat gets, ahead of the first message. A hand-off
+        // successor gets it again, so the role never lives only in a summary.
+        let space_id = chat.space_id.as_deref().unwrap_or_default();
+        let entries = self.workspace.space_manager_instruction_entries(space_id);
+        let text = match mast_proto::render_instruction_envelope(1, &entries) {
+            Ok(envelope) => format!("{envelope}\n{text}"),
+            Err(_) => text,
+        };
         let prompt = WorkItemPrompt { text, attachments: Vec::new() };
         let mut request = prompt_request(&prompt, chat.config.as_ref(), cwd);
         if request.harness.is_none() {
