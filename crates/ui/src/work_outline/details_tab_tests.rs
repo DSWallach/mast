@@ -149,3 +149,21 @@ fn leaving_with_a_dirty_shared_draft_asks_once(cx: &mut gpui::TestAppContext) {
         assert!(tab.instruction_draft.is_some(), "asking leaves the draft alone");
     });
 }
+
+/// The header strip uses the Role colours entry of the item's role, so it
+/// repaints with the Outline row when a preset changes.
+#[test]
+fn the_header_strip_takes_the_items_role_colour() {
+    use mast_theme::RoleColorKey;
+    let mut snapshot = fixture_snapshot("s");
+    snapshot.items.iter_mut().find(|item| item.id == API).unwrap().is_project = true;
+    let key = |snapshot: &WorkOutlineSnapshot, id: &str| header_strip_key(snapshot, snapshot.item(id).unwrap());
+    assert_eq!(key(&snapshot, API_AUTH), None);
+    snapshot.standing_roles = vec![role(StandingRoleKind::Manager, API, Some("c1"))];
+    assert_eq!(key(&snapshot, API), Some(RoleColorKey::ProjectManager));
+    snapshot.standing_roles.push(role(StandingRoleKind::Lead, API_AUTH, Some("c2")));
+    assert_eq!(key(&snapshot, API_AUTH), Some(RoleColorKey::ItemManager));
+    snapshot.standing_roles.pop();
+    snapshot.standing_roles.push(role(StandingRoleKind::Coordinator, API_AUTH, Some("c3")));
+    assert_eq!(key(&snapshot, API_AUTH), Some(RoleColorKey::Coordinator));
+}

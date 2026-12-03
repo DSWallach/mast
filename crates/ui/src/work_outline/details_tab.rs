@@ -151,12 +151,7 @@ impl WorkItemDetails {
     ) -> gpui::Stateful<gpui::Div> {
         let _ = window;
         let variant = roles_variant();
-        let role = snapshot
-            .standing_roles
-            .iter()
-            .filter(|role| role.scope_item_id == item.id)
-            .map(|role| role.role)
-            .next();
+        let strip_key = header_strip_key(snapshot, item);
         let title = self.render_title(item, theme, cx);
         let chips = self.render_header_chips(item, snapshot, theme, cx);
         let actions = self.render_action_bar(item, snapshot, theme, cx);
@@ -175,7 +170,7 @@ impl WorkItemDetails {
                     .flex_none()
                     .w(px(3.0))
                     
-                    .bg(role.map_or(theme.border, |kind| super::swarm_section::role_accent(kind, theme))),
+                    .bg(strip_key.map_or(theme.border, |key| theme.role_strip(key))),
             )
             .child(div().flex_1().min_w_0().flex().flex_col().gap(px(8.0)).child(title).child(chips).child(actions));
         let tree = self.render_role_tree(snapshot, variant >= 3, theme, cx);
@@ -213,3 +208,15 @@ impl WorkItemDetails {
 #[cfg(test)]
 #[path = "details_tab_tests.rs"]
 mod tests;
+
+/// The Role colours entry of the tab's header strip: the role held on the
+/// item (one per item: a project's Manager, or an item's Manager or
+/// Coordinator), so the strip matches that role's row in the Outline.
+pub(crate) fn header_strip_key(snapshot: &WorkOutlineSnapshot, item: &WorkItemView) -> Option<mast_theme::RoleColorKey> {
+    snapshot
+        .standing_roles
+        .iter()
+        .filter(|role| role.scope_item_id == item.id)
+        .find_map(|role| super::model::RoleRowKind::for_role(role.role, item.is_project))
+        .map(super::model::RoleRowKind::color_key)
+}

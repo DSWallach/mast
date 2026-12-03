@@ -165,12 +165,14 @@ fn push_roles_of(
     !roles.is_empty()
 }
 
-/// The accent a role's rows carry: a strip on the edge, never a tint.
-/// TODO(A5): resolve through `RoleColors` once work/roles-a5-colours-v2 lands.
+/// The accent a role's rows carry: a strip on the edge, never a tint. It is
+/// the role's Role colours entry, so it matches the role's Outline row.
 pub(crate) fn role_accent(kind: StandingRoleKind, theme: &Theme) -> gpui::Hsla {
+    use mast_theme::RoleColorKey;
     match kind {
-        StandingRoleKind::Manager => theme.manager_accent(),
-        StandingRoleKind::Lead => theme.accent,
+        StandingRoleKind::Manager => theme.role_strip(RoleColorKey::ProjectManager),
+        StandingRoleKind::Lead => theme.role_strip(RoleColorKey::ItemManager),
+        StandingRoleKind::Coordinator => theme.role_strip(RoleColorKey::Coordinator),
         StandingRoleKind::Assistant => theme.text_muted,
     }
 }

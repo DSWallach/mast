@@ -213,6 +213,8 @@ impl RoleRowKind {
         match (role, is_project) {
             (StandingRoleKind::Manager, true) => Some(Self::ProjectManager),
             (StandingRoleKind::Manager, false) => Some(Self::ItemManager),
+            // An item's Manager is the engine's Lead.
+            (StandingRoleKind::Lead, _) => Some(Self::ItemManager),
             (StandingRoleKind::Coordinator, true) => Some(Self::ProjectCoordinator),
             (StandingRoleKind::Coordinator, false) => Some(Self::ItemCoordinator),
             _ => None,
@@ -853,7 +855,7 @@ fn item_node<'s>(
         item.effective_coordination(snapshot),
         mast_proto::ProjectCoordination::Manager { .. }
     );
-    for role_kind in [StandingRoleKind::Manager, StandingRoleKind::Coordinator] {
+    for role_kind in [StandingRoleKind::Manager, StandingRoleKind::Lead, StandingRoleKind::Coordinator] {
         let Some(kind) = RoleRowKind::for_role(role_kind, is_project) else {
             continue;
         };
@@ -1725,6 +1727,56 @@ pub(crate) mod tests {
             assignment.work_item_id = Some(item.into());
             snapshot.assignments.push(assignment);
             snapshot.items.iter_mut().find(|i| i.id == item).unwrap().chat_ids.push((*id).into());
+        }
+    }
+
+    /// REQ-23: the engine's item roles (a Lead, shown as the item's Manager,
+    /// and a Coordinator) each get a role row of their own kind.
+    #[test]
+    fn item_roles_get_rows() {
+        for (kind, row_kind) in [
+            (StandingRoleKind::Lead, RoleRowKind::ItemManager),
+            (StandingRoleKind::Coordinator, RoleRowKind::ItemCoordinator),
+        ] {
+            let mut snapshot = project_snapshot(Some(manager_role(API, Some(CHAT_API), &[CHAT_API])));
+            let mut role = manager_role(API_AUTH, Some(CHAT_AUTH), &[CHAT_AUTH]);
+            role.role = kind;
+            role.id = mast_proto::standing_role_id(kind, API_AUTH);
+            snapshot.standing_roles.push(role);
+            let spaces = [ready("s1", "Repo", snapshot)];
+            let chats = fixture_chats("s1");
+            let model = flatten(&spaces, &chats, &HashSet::new(), &opts());
+            let row = model
+                .row(&row_key::role(row_kind, "s1", API_AUTH))
+                .unwrap_or_else(|| panic!("no {row_kind:?} row"));
+            let role = row.role().unwrap();
+            assert_eq!(role.kind, row_kind);
+            assert_eq!(role.chat_id.as_deref(), Some(CHAT_AUTH));
+            assert_eq!(row_kind.color_key(), match row_kind {
+                RoleRowKind::ItemManager => mast_theme::RoleColorKey::ItemManager,
+                _ => mast_theme::RoleColorKey::Coordinator,
+            });
+        }
+    }
+
+    /// A1's coordination gate on A3's role rows: a vacant project Manager row
+    /// shows only in Manager mode, and a project in Coordinator mode shows no
+    /// Coordinator placeholder (the engine starts no project Coordinator).
+    #[test]
+    fn placeholder_follows_the_project_coordination_mode() {
+        use mast_proto::ProjectCoordination;
+        for (mode, shows) in [
+            (Some(ProjectCoordination::Manager { delegate: true }), true),
+            (Some(ProjectCoordination::Off), false),
+            (Some(ProjectCoordination::Coordinator), false),
+            (None, false),
+        ] {
+            let mut snapshot = project_snapshot(None);
+            snapshot.items.iter_mut().find(|item| item.id == API).unwrap().coordination = mode;
+            let spaces = [ready("s1", "Repo", snapshot)];
+            let model = flatten(&spaces, &[], &HashSet::new(), &opts());
+            assert_eq!(model.row(&row_key::manager("s1", API)).is_some(), shows, "{mode:?}");
+            assert!(model.row(&row_key::role(RoleRowKind::ProjectCoordinator, "s1", API)).is_none());
         }
     }
 

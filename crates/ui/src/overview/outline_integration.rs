@@ -558,6 +558,12 @@ impl Overview {
                 });
                 self.open_chat_panel(chat_id, cx);
             }
+            DetailsExit::OpenRoleDetails(chat_id) => {
+                self.apply_details_exit(DetailsExit::OpenFullChat(chat_id), cx);
+                if let Some(shell) = self.shell.upgrade() {
+                    cx.defer(move |cx| shell.update(cx, |shell, cx| shell.open_details_tab(cx)));
+                }
+            }
             DetailsExit::OpenTracker(chat_id) => {
                 self.close_work_item_details(cx);
                 if let Some(shell) = self.shell.upgrade() {

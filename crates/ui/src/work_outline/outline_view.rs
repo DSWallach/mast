@@ -163,6 +163,9 @@ pub(crate) enum OutlineEvent {
     RenameChat(String),
     /// Open Work Item Details.
     OpenDetails { space_id: String, item_id: String },
+    /// Open a role chat on its Details tab (a combined role row's status
+    /// glyph): the role's item in the chat's right pane.
+    OpenRoleDetails(String),
     /// Open the Space-root details (Space-root instructions).
     OpenSpaceRoot { space_id: String },
     /// Start a Chat in the work item (Milestone 3).
@@ -3281,13 +3284,20 @@ impl OutlineView {
                         cx.stop_propagation();
                         this.glyph_press = true;
                     });
-                    let open_details = item.folded_chat().map(|_| {
+                    let open_details = item.folded_chat().map(|chat| {
                         let space_id = item.space_id.clone();
                         let item_id = item.item_id.clone();
+                        // A combined role row opens the role chat's Details
+                        // tab; any other compact row opens item Details.
+                        let role_chat = item.combined_role.as_ref().map(|_| chat.chat.id.clone());
                         let open = cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
                             cx.stop_propagation();
-                            if !this.is_editing() {
-                                this.open_item_details(space_id.clone(), item_id.clone(), cx);
+                            if this.is_editing() {
+                                return;
+                            }
+                            match &role_chat {
+                                Some(chat_id) => cx.emit(OutlineEvent::OpenRoleDetails(chat_id.clone())),
+                                None => this.open_item_details(space_id.clone(), item_id.clone(), cx),
                             }
                         });
                         (

@@ -1,15 +1,13 @@
-//! "Set Manager… / Set Coordinator…": a modal front end to the engine calls
-//! that already exist (Start Chat with a standing role, `AdoptManagerChat`).
-//! It lays out role cards, the reports-to chain and the context-packet meter;
-//! it never creates or reparents a role itself.
+//! "Set Manager… / Set Coordinator…": a modal front end to the engine's item
+//! role launch (Start Chat with a Lead or Coordinator role under the nearest
+//! live Manager). It lays out role cards, the reports-to chain and the
+//! context-packet meter; it never creates or reparents a role itself.
+//! `AdoptManagerChat` only fills a project's Manager slot, so "Use an existing
+//! chat" is shown disabled here with the reason.
 use super::*;
 
 use super::work_outline_ui::WorkOutlineModal;
-use crate::work_outline::actions::new_operation_id;
-use mast_proto::AdoptManagerChatParams;
 use crate::work_outline::set_role::{self, RoleChoice, RolePacket};
-
-const MAX_CANDIDATES: usize = 8;
 
 pub(super) struct SetRoleDialog {
     space_id: String,
@@ -20,10 +18,8 @@ pub(super) struct SetRoleDialog {
     /// The reports-to chain per role, by `RoleChoice::index`.
     chains: [Vec<String>; 2],
     refusals: [Option<String>; 2],
-    /// Ordinary chats that could be adopted, newest first.
-    candidates: Vec<(String, String)>,
+    /// "Use an existing chat" is picked; it shows why it is unavailable.
     use_existing: bool,
-    picked: Option<String>,
     submitting: bool,
     error: Option<String>,
 }
@@ -46,44 +42,17 @@ impl Shell {
         choice: RoleChoice,
         cx: &mut Context<Self>,
     ) {
-        let state = self.state.read(cx);
-        let snapshot = state.work_outline(space_id).snapshot().cloned();
+        let snapshot = self.state.read(cx).work_outline(space_id).snapshot().cloned();
         let refusals = [RoleChoice::Manager, RoleChoice::Coordinator]
             .map(|choice| set_role::refusal(snapshot.as_deref(), item_id, choice));
-        let (item_title, packet, chains, candidates) = match snapshot.as_deref() {
-            Some(snapshot) => {
-                let in_a_role = |id: &str| {
-                    snapshot
-                        .standing_roles
-                        .iter()
-                        .any(|role| role.chain.iter().any(|chat| chat == id))
-                };
-                let mut chats: Vec<_> = state
-                    .chats
-                    .iter()
-                    .filter(|chat| {
-                        chat.space_id.as_deref() == Some(space_id)
-                            && !chat.archived
-                            && chat.parent_chat_id.is_none()
-                            && chat.side_of.is_none()
-                            && chat.scheduled_task.is_none()
-                            && !in_a_role(&chat.id)
-                    })
-                    .collect();
-                chats.sort_by_key(|chat| std::cmp::Reverse(chat.last_message_at.unwrap_or(chat.created_at)));
-                (
-                    snapshot.item(item_id).map(|item| item.title.clone()).unwrap_or_default(),
-                    set_role::role_packet(snapshot, item_id),
-                    [RoleChoice::Manager, RoleChoice::Coordinator]
-                        .map(|choice| set_role::reports_to_chain(snapshot, item_id, choice)),
-                    chats
-                        .into_iter()
-                        .take(MAX_CANDIDATES)
-                        .map(|chat| (chat.id.clone(), chat.title.clone().unwrap_or_else(|| "New session".into())))
-                        .collect(),
-                )
-            }
-            None => (String::new(), RolePacket { chars: 0, limit: set_role::PACKET_LIMIT }, [Vec::new(), Vec::new()], Vec::new()),
+        let (item_title, packet, chains) = match snapshot.as_deref() {
+            Some(snapshot) => (
+                snapshot.item(item_id).map(|item| item.title.clone()).unwrap_or_default(),
+                set_role::role_packet(snapshot, item_id),
+                [RoleChoice::Manager, RoleChoice::Coordinator]
+                    .map(|choice| set_role::reports_to_chain(snapshot, item_id, choice)),
+            ),
+            None => (String::new(), RolePacket { chars: 0, limit: set_role::PACKET_LIMIT }, [Vec::new(), Vec::new()]),
         };
         // Start on the first role that is not refused, so the dialog opens on
         // something usable when only one of the two is.
@@ -101,9 +70,7 @@ impl Shell {
                 packet,
                 chains,
                 refusals,
-                candidates,
                 use_existing: false,
-                picked: None,
                 submitting: false,
                 error: None,
             }),
@@ -111,7 +78,7 @@ impl Shell {
         );
     }
 
-    fn submit_set_role(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn submit_set_role(&mut self, cx: &mut Context<Self>) {
         let Some(WorkOutlineModal::SetRole(dialog)) = self.work_outline_modal.as_mut() else {
             return;
         };
@@ -119,49 +86,18 @@ impl Shell {
             return;
         }
         let (space_id, item_id) = (dialog.space_id.clone(), dialog.item_id.clone());
-        let Some(kind) = dialog.choice.standing_kind() else {
-            return;
-        };
-        if !dialog.use_existing {
-            // Start a new chat: the Start Chat dialog replaces this one.
-            if let Err(message) = self.open_start_chat_as(&space_id, &item_id, Some(kind), cx)
-                && let Some(WorkOutlineModal::SetRole(dialog)) = self.work_outline_modal.as_mut()
-            {
-                dialog.error = Some(message.into());
-            }
+        let kind = dialog.choice.standing_kind();
+        if dialog.use_existing {
+            dialog.error = Some(set_role::ITEM_ROLE_ADOPT_UNAVAILABLE.into());
             cx.notify();
             return;
         }
-        let Some(chat_id) = dialog.picked.clone() else {
-            dialog.error = Some("Pick a chat to adopt".into());
-            cx.notify();
-            return;
-        };
-        dialog.submitting = true;
-        dialog.error = None;
-        let task = self.state.read(cx).work_outline_actions().adopt_manager_chat(AdoptManagerChatParams {
-            project_item_id: item_id,
-            chat_id,
-            operation_id: new_operation_id(),
-            target_device_id: None,
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let result = task.await;
-            this.update_in(cx, |this, window, cx| match result {
-                Ok(_) => {
-                    this.resolve_work_outline_modal(false, window, cx);
-                }
-                Err(error) => {
-                    if let Some(WorkOutlineModal::SetRole(dialog)) = this.work_outline_modal.as_mut() {
-                        dialog.submitting = false;
-                        dialog.error = Some(error.message);
-                    }
-                    cx.notify();
-                }
-            })
-            .ok();
-        })
-        .detach();
+        // Start a new chat: the Start Chat dialog replaces this one.
+        if let Err(message) = self.open_start_chat_as(&space_id, &item_id, Some(kind), cx)
+            && let Some(WorkOutlineModal::SetRole(dialog)) = self.work_outline_modal.as_mut()
+        {
+            dialog.error = Some(message.into());
+        }
         cx.notify();
     }
 }
@@ -184,11 +120,10 @@ pub(super) fn set_role_card(dialog: &SetRoleDialog, viewport_height: f32, theme:
     for (ix, choice) in [RoleChoice::Manager, RoleChoice::Coordinator].into_iter().enumerate() {
         let selected = dialog.choice == choice;
         let refused = dialog.refusals[ix].clone();
-        // TODO(A5): theme.role_border(..)
-        let accent = match choice {
-            RoleChoice::Manager => theme.manager_accent(),
-            RoleChoice::Coordinator => theme.success,
-        };
+        let accent = theme.role_strip(match choice {
+            RoleChoice::Manager => mast_theme::RoleColorKey::ItemManager,
+            RoleChoice::Coordinator => mast_theme::RoleColorKey::Coordinator,
+        });
         let selector = format!("set-role-card-{}", choice.name().to_lowercase());
         let mut card = div()
             .id(SharedString::from(selector.clone()))
@@ -268,37 +203,17 @@ pub(super) fn set_role_card(dialog: &SetRoleDialog, viewport_height: f32, theme:
                 with_dialog(this, cx, |dialog| dialog.use_existing = existing);
             }))
     };
-    let mut existing = div().flex().flex_col().gap(px(2.0));
-    if dialog.use_existing {
-        if dialog.candidates.is_empty() {
-            existing = existing.child(div().text_color(theme.text_muted).child("No ordinary chat in this Space can take the role."));
-        }
-        for (ix, (id, title)) in dialog.candidates.iter().enumerate() {
-            let picked = dialog.picked.as_deref() == Some(id.as_str());
-            let id = id.clone();
-            let selector = format!("set-role-candidate-{ix}");
-            existing = existing.child(
-                div()
-                    .id(SharedString::from(selector.clone()))
-                    .debug_selector(move || selector.clone())
-                    .pl(px(16.0))
-                    .cursor_pointer()
-                    .text_color(if picked { theme.text } else { theme.text_muted })
-                    .child(SharedString::from(format!("{} {title}", if picked { "\u{25cf}" } else { "\u{25cb}" })))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let id = id.clone();
-                        with_dialog(this, cx, move |dialog| dialog.picked = Some(id));
-                    })),
-            );
-        }
-    }
+    let existing = div().when(dialog.use_existing, |el| {
+        el.pl(px(16.0))
+            .debug_selector(|| "set-role-existing-unavailable".into())
+            .text_color(theme.text_muted)
+            .child(set_role::ITEM_ROLE_ADOPT_UNAVAILABLE)
+    });
 
     let refusal = dialog.refusal().map(str::to_owned);
-    let blocked = refusal.is_some() || over;
+    let blocked = refusal.is_some() || over || dialog.use_existing;
     let submit_label = if dialog.submitting {
         "Setting…"
-    } else if dialog.use_existing {
-        "Adopt chat"
     } else {
         "Start new chat"
     };
@@ -308,7 +223,7 @@ pub(super) fn set_role_card(dialog: &SetRoleDialog, viewport_height: f32, theme:
     submit = if blocked {
         submit.opacity(0.5)
     } else {
-        submit.on_click(cx.listener(|this, _, window, cx| this.submit_set_role(window, cx)))
+        submit.on_click(cx.listener(|this, _, _, cx| this.submit_set_role(cx)))
     };
 
     popover::dialog_card(theme)

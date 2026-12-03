@@ -89,6 +89,10 @@ impl Overview {
             OutlineEvent::OpenDetails { space_id, item_id } => {
                 this.open_work_item_details(space_id.clone(), item_id.clone(), cx);
             }
+            OutlineEvent::OpenRoleDetails(chat_id) => {
+                this.outline_preview = None;
+                this.leave_work_item_details(DetailsExit::OpenRoleDetails(chat_id.clone()), cx);
+            }
             OutlineEvent::OpenSpaceRoot { space_id } => {
                 this.open_work_item_details(
                     space_id.clone(),

@@ -59,6 +59,9 @@ pub(super) struct StartChatDialog {
     /// Start the project's Manager (its first message creates the role's
     /// Chat) instead of an ordinary Chat in the item.
     pub(super) standing_role: Option<mast_proto::StandingRoleKind>,
+    /// The chat of the role an item role (Lead or Coordinator) starts under:
+    /// the nearest live Manager or item Manager above the item.
+    pub(super) role_parent_chat_id: Option<String>,
     /// PR mode: a review of this PR instead of a work-item launch. The
     /// prompt, the checkout and the PR link come from the host's
     /// `StartPrReview` when Start is confirmed; the dialog adds the agent.
@@ -290,14 +293,7 @@ impl Shell {
         if item.archived_at.is_some() {
             return Err("Restore the work item to start a Chat in it");
         }
-        if standing_role.is_some() && !item.is_project {
-            return Err("Only a project has a Manager");
-        }
-        if standing_role == Some(mast_proto::StandingRoleKind::Manager)
-            && !matches!(item.effective_coordination(&snapshot), mast_proto::ProjectCoordination::Manager { .. })
-        {
-            return Err("Choose Manager in the project's Coordination settings first");
-        }
+        let role_parent_chat_id = role_launch_parent(&snapshot, item, standing_role)?;
         let item_path = model::path_label(
             model::item_path(&snapshot, item_id)
                 .iter()
@@ -347,6 +343,18 @@ impl Shell {
                         })
                         .map(|device| {
                             format!("Update Mast on {} to start a project Manager", device.name)
+                        })
+                        .or_else(|| {
+                            // An owner without Coordinators would refuse the launch.
+                            state
+                                .devices
+                                .iter()
+                                .find(|device| device.id == device_id)
+                                .filter(|device| {
+                                    standing_role == Some(mast_proto::StandingRoleKind::Coordinator)
+                                        && !device.supports(mast_proto::capabilities::COORDINATOR_ROLE_V1)
+                                })
+                                .map(|device| format!("Update Mast on {} to start a Coordinator", device.name))
                         })
                 })
         };
@@ -439,6 +447,7 @@ impl Shell {
             item_id: item_id.to_owned(),
             item_path,
             standing_role,
+            role_parent_chat_id,
             pr: None,
             branch_review: None,
             device_id,
@@ -628,6 +637,7 @@ impl Shell {
             item_id,
             item_path,
             standing_role: None,
+            role_parent_chat_id: None,
             pr,
             branch_review,
             device_id: device_id.clone(),
@@ -1208,7 +1218,7 @@ impl Shell {
             execution_override: None,
             worktree_choice,
             operation_id: String::new(),
-            parent_chat_id: None,
+            parent_chat_id: dialog.role_parent_chat_id.clone(),
             target_device_id: None,
             account_id,
             standing_role: dialog.standing_role,
@@ -1726,10 +1736,10 @@ pub(super) fn start_chat_card(
         }))
         .child(popover::dialog_title(
             theme,
-            if dialog.standing_role.is_some() {
-                "Start Manager"
-            } else {
-                "Start Chat"
+            match dialog.standing_role {
+                Some(mast_proto::StandingRoleKind::Coordinator) => "Start Coordinator",
+                Some(_) => "Start Manager",
+                None => "Start Chat",
             },
         ))
         .child(note(
@@ -2049,6 +2059,39 @@ fn pr_start_chat_card(
                 ),
         )
         .into_any_element()
+}
+
+/// The checks a role start makes before its dialog opens, and the chat of the
+/// role an item role starts under. A project's role is its Manager; an item's
+/// is a Lead (shown as its Manager) or a Coordinator, under the nearest live
+/// Manager or Lead above it.
+pub(super) fn role_launch_parent(
+    snapshot: &WorkOutlineSnapshot,
+    item: &mast_proto::WorkItemView,
+    standing_role: Option<mast_proto::StandingRoleKind>,
+) -> Result<Option<String>, &'static str> {
+    use mast_proto::StandingRoleKind as Kind;
+    match standing_role {
+        None => Ok(None),
+        Some(Kind::Manager) => {
+            if !item.is_project {
+                return Err("Only a project has a Manager");
+            }
+            if !matches!(item.effective_coordination(snapshot), mast_proto::ProjectCoordination::Manager { .. }) {
+                return Err("Choose Manager in the project's Coordination settings first");
+            }
+            Ok(None)
+        }
+        Some(Kind::Lead | Kind::Coordinator) => {
+            if item.is_project {
+                return Err("A project's role is its Manager; set item roles on items inside it");
+            }
+            crate::work_outline::set_role::nearest_live_role(snapshot, &item.id)
+                .map(|parent| Some(parent.chat_id))
+                .ok_or("A running Manager above this item must exist first")
+        }
+        Some(_) => Err("That role can't be started from a work item"),
+    }
 }
 
 #[cfg(test)]
@@ -2505,6 +2548,107 @@ mod tests {
         click(cx, "start-chat-start");
         assert!(calls_to(&calls, mast_rpc::methods::CREATE_CHAT_FOR_WORK_ITEM).is_empty());
         assert!(cx.debug_bounds("start-chat-failure").is_some());
+    }
+
+    /// A3's item "Set Manager…" / "Set Coordinator…" start the engine's item
+    /// roles: a Lead or a Coordinator launched under the nearest live Manager,
+    /// whose chat goes as the parent. Without one, or on a project, the start
+    /// is refused before the dialog opens.
+    #[gpui::test]
+    fn item_role_start_sends_the_role_and_its_parent_role_chat(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (shell, cx) = test_shell(cx, dir.path());
+        let mut snapshot = execution_fixture::snapshot("s1");
+        snapshot.items.iter_mut().find(|item| item.id == LAUNCH).unwrap().is_project = true;
+        let no_manager = snapshot.clone();
+        snapshot.standing_roles.push(mast_proto::StandingRole {
+            id: mast_proto::standing_role_id(mast_proto::StandingRoleKind::Manager, LAUNCH),
+            role: mast_proto::StandingRoleKind::Manager,
+            scope_item_id: LAUNCH.into(),
+            current_chat_id: Some(CHAT_API.into()),
+            chain: vec![CHAT_API.into()],
+            fallback_chain: Vec::new(),
+            state: mast_proto::StandingRoleState::Idle,
+            worker_model: None,
+            read_only: None,
+        });
+        let item = |snapshot: &WorkOutlineSnapshot, id: &str| snapshot.item(id).unwrap().clone();
+        for kind in [mast_proto::StandingRoleKind::Lead, mast_proto::StandingRoleKind::Coordinator] {
+            assert_eq!(role_launch_parent(&snapshot, &item(&snapshot, API), Some(kind)), Ok(Some(CHAT_API.to_owned())));
+            assert!(role_launch_parent(&snapshot, &item(&snapshot, LAUNCH), Some(kind)).is_err());
+            assert_eq!(
+                role_launch_parent(&no_manager, &item(&no_manager, API), Some(kind)),
+                Err("A running Manager above this item must exist first")
+            );
+        }
+        assert_eq!(
+            role_launch_parent(&snapshot, &item(&snapshot, API), Some(mast_proto::StandingRoleKind::Manager)),
+            Err("Only a project has a Manager")
+        );
+
+        let calls = seed(&shell, cx, snapshot, true, validated_ok(), launched("chat-coordinator"));
+        shell
+            .update(cx, |shell, cx| {
+                shell.open_start_chat_as("s1", API, Some(mast_proto::StandingRoleKind::Coordinator), cx)
+            })
+            .unwrap();
+        draw(cx);
+        shell.read_with(cx, |shell, _| {
+            let Some(WorkOutlineModal::StartChat(dialog)) = &shell.work_outline_modal else {
+                panic!("the dialog is open");
+            };
+            assert_eq!(dialog.role_parent_chat_id.as_deref(), Some(CHAT_API));
+        });
+        set_prompt(&shell, cx, "Land the API");
+        click(cx, "start-chat-start");
+        let creates = calls_to(&calls, mast_rpc::methods::CREATE_CHAT_FOR_WORK_ITEM);
+        assert_eq!(creates.len(), 1);
+        assert_eq!(creates[0]["standingRole"], "coordinator");
+        assert_eq!(creates[0]["parentChatId"], CHAT_API);
+        assert_eq!(creates[0]["workItemId"], API);
+    }
+
+    /// "Set Manager…" on an item hands over to Start Chat as the engine's
+    /// Lead under the project's Manager; "Use an existing chat" is blocked
+    /// with its reason, since adoption only fills a project's Manager slot.
+    #[gpui::test]
+    fn set_role_dialog_starts_an_item_manager_as_a_lead(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (shell, cx) = test_shell(cx, dir.path());
+        let mut snapshot = execution_fixture::snapshot("s1");
+        snapshot.items.iter_mut().find(|item| item.id == LAUNCH).unwrap().is_project = true;
+        snapshot.standing_roles.push(mast_proto::StandingRole {
+            id: mast_proto::standing_role_id(mast_proto::StandingRoleKind::Manager, LAUNCH),
+            role: mast_proto::StandingRoleKind::Manager,
+            scope_item_id: LAUNCH.into(),
+            current_chat_id: Some(CHAT_API.into()),
+            chain: vec![CHAT_API.into()],
+            fallback_chain: Vec::new(),
+            state: mast_proto::StandingRoleState::Idle,
+            worker_model: None,
+            read_only: None,
+        });
+        let _calls = seed(&shell, cx, snapshot, true, validated_ok(), launched("chat-lead"));
+        shell.update(cx, |shell, cx| {
+            shell.open_set_role("s1", API, crate::work_outline::set_role::RoleChoice::Manager, cx)
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("set-role-dialog").is_some());
+        click(cx, "set-role-mode-existing");
+        draw(cx);
+        assert!(cx.debug_bounds("set-role-existing-unavailable").is_some());
+        click(cx, "set-role-submit");
+        assert!(matches!(shell.read_with(cx, |shell, _| shell.work_outline_modal.as_ref().map(|m| matches!(m, WorkOutlineModal::SetRole(_)))), Some(true)));
+        click(cx, "set-role-mode-new");
+        click(cx, "set-role-submit");
+        draw(cx);
+        shell.read_with(cx, |shell, _| {
+            let Some(WorkOutlineModal::StartChat(dialog)) = &shell.work_outline_modal else {
+                panic!("Start Chat replaced the Set role dialog");
+            };
+            assert_eq!(dialog.standing_role, Some(mast_proto::StandingRoleKind::Lead));
+            assert_eq!(dialog.role_parent_chat_id.as_deref(), Some(CHAT_API));
+        });
     }
 
     /// Once the role has a chat, its row opens that chat: no dialog, no

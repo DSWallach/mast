@@ -53,8 +53,22 @@ fn a_chat_that_holds_no_role_has_no_details_tab(cx: &mut TestAppContext) {
     let (shell, vcx) = mount(cx, CHAT_LOOSE_A, false, lead_of_api);
     assert!(!is_present(&shell, vcx));
     assert!(shell.update(vcx, |shell, cx| shell.ensure_details_tab(cx)).is_none());
-    let combined = shell.update(vcx, |shell, cx| details_tab_ui::combine_role_with_item(shell.state.read(cx), CHAT_LOOSE_A));
+    let combined = shell.update(vcx, |shell, cx| details_tab_ui::combine_role_with_item(shell.state.read(cx), CHAT_LOOSE_A, true));
     assert!(!combined, "a chat with no role is never combined");
+}
+
+/// A3's "Combine role chats with their item" setting drives the tab: with it
+/// off the role chat keeps its own row, so it has no Details tab.
+#[gpui::test]
+fn the_combine_setting_off_removes_the_details_tab(cx: &mut TestAppContext) {
+    let (shell, vcx) = mount(cx, CHAT_API, false, lead_of_api);
+    assert!(is_present(&shell, vcx));
+    shell.update(vcx, |shell, cx| {
+        shell.settings.combine_role_with_item = false;
+        cx.notify();
+    });
+    assert!(!is_present(&shell, vcx));
+    assert!(shell.update(vcx, |shell, cx| shell.ensure_details_tab(cx)).is_none());
 }
 
 #[gpui::test]

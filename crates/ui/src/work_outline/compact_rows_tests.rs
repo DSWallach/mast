@@ -860,6 +860,39 @@ fn status_glyph_click_opens_details_and_the_row_still_opens_the_chat(
 }
 
 #[gpui::test]
+fn a_combined_role_rows_glyph_opens_the_role_chats_details_tab(cx: &mut gpui::TestAppContext) {
+    use mast_proto::StandingRoleKind;
+    let mut snapshot = crate::work_outline::store::fixture_snapshot("s1");
+    snapshot.items.iter_mut().find(|item| item.id == API).unwrap().is_project = true;
+    snapshot.standing_roles.push(mast_proto::StandingRole {
+        id: mast_proto::standing_role_id(StandingRoleKind::Manager, API),
+        role: StandingRoleKind::Manager,
+        scope_item_id: API.into(),
+        current_chat_id: Some(CHAT_API.into()),
+        chain: vec![CHAT_API.into()],
+        fallback_chain: Vec::new(),
+        state: mast_proto::StandingRoleState::Idle,
+        worker_model: None,
+        read_only: None,
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let (_overview, outline, _calls, events, vcx) = compact_overview(cx, dir.path(), snapshot);
+    outline.update(vcx, |outline, cx| outline.set_combine_role_with_item(true, cx));
+    draw(vcx);
+    events.lock().unwrap().clear();
+    let glyph = row_bounds(vcx, format!("outline-status-{}", item_key(API))).expect("status glyph");
+    vcx.simulate_click(glyph.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
+    assert!(details_events(&events).is_empty(), "no item Details for a role row");
+    assert!(
+        events
+            .lock()
+            .unwrap()
+            .contains(&OutlineEvent::OpenRoleDetails(CHAT_API.into()))
+    );
+}
+
+#[gpui::test]
 fn horizon_outline_nesting_tracks_depth_selection_and_collapse(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (_overview, outline, _calls, _events, vcx) = compact_overview(

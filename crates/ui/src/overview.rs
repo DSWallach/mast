@@ -2348,6 +2348,8 @@ enum DetailsExit {
     OpenChat(String),
     OpenChatFromClick(String),
     OpenFullChat(String),
+    /// The full Chat with its right pane on the Details tab.
+    OpenRoleDetails(String),
     OpenTracker(String),
     OpenItem { space_id: String, item_id: String },
 }

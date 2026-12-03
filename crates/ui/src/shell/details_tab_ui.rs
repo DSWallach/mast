@@ -22,19 +22,18 @@ fn role_held_by(state: &AppState, chat_id: &str) -> Option<(String, String)> {
     Some((space_id, role.scope_item_id.clone()))
 }
 
-/// Whether `chat_id` is a role chat shown combined with its item. A chat that
-/// holds no role is never combined. TODO(A3): also read the
-/// `combineRoleWithItem` setting once work/roles-a3-rows lands; until then a
-/// role chat is always combined.
-pub(super) fn combine_role_with_item(state: &AppState, chat_id: &str) -> bool {
-    role_held_by(state, chat_id).is_some()
+/// Whether `chat_id` is a role chat shown combined with its item: the
+/// "Combine role chats with their item" setting is on and the chat holds a
+/// role. A chat that holds no role is never combined.
+pub(super) fn combine_role_with_item(state: &AppState, chat_id: &str, setting: bool) -> bool {
+    setting && role_held_by(state, chat_id).is_some()
 }
 
 impl Shell {
     /// `(space, item)` of the role the active chat holds, when the tab applies.
     pub(super) fn details_tab_target(&self, cx: &App) -> Option<(String, String)> {
         let state = self.state.read(cx);
-        if self.active_chat.is_empty() || !combine_role_with_item(state, &self.active_chat) {
+        if self.active_chat.is_empty() || !combine_role_with_item(state, &self.active_chat, self.settings.combine_role_with_item) {
             return None;
         }
         role_held_by(state, &self.active_chat)
@@ -193,7 +192,7 @@ impl Shell {
         let state = self.state.read(cx);
         let chat = state.chats.iter().find(|chat| chat.id == chat_id)?;
         let parent_id = chat.parent_chat_id.clone()?;
-        if !combine_role_with_item(state, &parent_id) {
+        if !combine_role_with_item(state, &parent_id, self.settings.combine_role_with_item) {
             return None;
         }
         let space_id = chat.space_id.as_deref()?;

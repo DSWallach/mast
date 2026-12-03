@@ -2,9 +2,10 @@
 //! dialog. Pure functions over the Work Outline snapshot, so the context menu,
 //! the Details button and the dialog all refuse for the same reason.
 //!
-//! The dialog is a front end to engine calls that already exist (Start Chat
-//! with a standing role, `AdoptManagerChat`); nothing here creates, adopts or
-//! reparents a role itself.
+//! The dialog is a front end to the engine's role launch (Start Chat with a
+//! standing role and the parent role's chat); nothing here creates, adopts or
+//! reparents a role itself. An item's "Manager" is the engine's Lead: only a
+//! project has a `StandingRoleKind::Manager`.
 
 use mast_proto::{StandingRoleKind, WorkItemView, WorkOutlineSnapshot};
 
@@ -25,17 +26,15 @@ pub(crate) fn roles_variant() -> u8 {
 pub(crate) const PACKET_LIMIT: usize = 8_000;
 
 /// Whether this host can run Coordinators.
-// TODO(A2): item roles (Lead/Coordinator via create_chat standingRole) come from
-// work/roles-a2-coordinator; the integration pass flips this and wires the Start
-// path in `open_start_chat_as`. True once `StandingRoleKind::Coordinator` and item roles land.
-pub(crate) const COORDINATORS_SUPPORTED: bool = false;
+pub(crate) const COORDINATORS_SUPPORTED: bool = true;
 
-/// Whether this host can start or adopt a role on a non-project item.
-// TODO(A7): wire the dialog's Start / Use existing to the item-role start path
-// A2 exposes (create_chat standingRole lead/coordinator), then flip this.
-// Until then every Set Manager / Set Coordinator entry is disabled, never an
-// entry that always errors.
-pub(crate) const ITEM_ROLES_SUPPORTED: bool = false;
+/// Whether this host can start a role on a non-project item.
+pub(crate) const ITEM_ROLES_SUPPORTED: bool = true;
+
+/// Why "Use an existing chat" is unavailable: `AdoptManagerChat` only fills a
+/// project's Manager slot, and this dialog only sets item roles.
+pub(crate) const ITEM_ROLE_ADOPT_UNAVAILABLE: &str =
+    "An item role starts as a new chat; only a project's Manager can adopt an existing one";
 
 /// The reason the entries show while [`ITEM_ROLES_SUPPORTED`] is off.
 pub(crate) const ITEM_ROLES_PENDING: &str = "Available once item roles are enabled";
@@ -62,12 +61,12 @@ impl RoleChoice {
         }
     }
 
-    /// The standing role this choice maps to, when the host has one.
-    pub(crate) fn standing_kind(self) -> Option<StandingRoleKind> {
+    /// The engine role this choice starts on a non-project item: an item's
+    /// Manager is a Lead.
+    pub(crate) fn standing_kind(self) -> StandingRoleKind {
         match self {
-            Self::Manager => Some(StandingRoleKind::Manager),
-            // TODO(A2): Some(StandingRoleKind::Coordinator)
-            Self::Coordinator => None,
+            Self::Manager => StandingRoleKind::Lead,
+            Self::Coordinator => StandingRoleKind::Coordinator,
         }
     }
 
@@ -117,7 +116,9 @@ pub(crate) fn role_packet(snapshot: &WorkOutlineSnapshot, item_id: &str) -> Role
     RolePacket { chars: total, limit: PACKET_LIMIT }
 }
 
-/// The nearest live role above `item_id`: the role the new one reports to.
+/// The nearest live role above `item_id` that can take a sub-role (a Manager
+/// or an item Manager): the role the new one reports to. A Coordinator has no
+/// role children, so it is passed over.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ParentRole {
     pub kind: StandingRoleKind,
@@ -132,7 +133,7 @@ pub(crate) fn nearest_live_role(snapshot: &WorkOutlineSnapshot, item_id: &str) -
         snapshot
             .standing_roles
             .iter()
-            .filter(|role| role.scope_item_id == ancestor.id)
+            .filter(|role| role.scope_item_id == ancestor.id && can_parent(role.role))
             .find_map(|role| {
                 Some(ParentRole {
                     kind: role.role,
@@ -142,6 +143,10 @@ pub(crate) fn nearest_live_role(snapshot: &WorkOutlineSnapshot, item_id: &str) -
                 })
             })
     })
+}
+
+fn can_parent(kind: StandingRoleKind) -> bool {
+    matches!(kind, StandingRoleKind::Manager | StandingRoleKind::Lead)
 }
 
 /// The reports-to chain, outermost first: the roles above the item, then the
@@ -164,8 +169,10 @@ pub(crate) fn reports_to_chain(
             .iter()
             .filter(|role| role.scope_item_id == item.id && role.current_chat_id.is_some())
         {
+            // A Coordinator above takes no sub-roles: the new role reports
+            // past it, so it is not in the chain.
             let name = match role.role {
-                StandingRoleKind::Manager => "Manager",
+                StandingRoleKind::Manager | StandingRoleKind::Lead => "Manager",
                 _ => continue,
             };
             chain.push(format!("{name} \u{b7} {}", item.title.trim()));
@@ -206,15 +213,16 @@ fn refusal_with(
     if !item_roles {
         return Some(ITEM_ROLES_PENDING.into());
     }
-    let gated = choice == RoleChoice::Coordinator && !COORDINATORS_SUPPORTED;
-    let Some(kind) = choice.standing_kind().filter(|_| !gated) else {
+    if choice == RoleChoice::Coordinator && !COORDINATORS_SUPPORTED {
         return Some(format!("{}s are not available on this host yet", choice.name()));
-    };
-    if snapshot
-        .standing_role(kind, item_id)
-        .is_some_and(|role| role.current_chat_id.is_some())
+    }
+    // One item role per item, whichever kind (the engine refuses a second).
+    if let Some(held) = [StandingRoleKind::Lead, StandingRoleKind::Coordinator]
+        .into_iter()
+        .find(|kind| snapshot.standing_role(*kind, item_id).is_some_and(|role| role.current_chat_id.is_some()))
     {
-        return Some(format!("This item already has a {}", choice.name()));
+        let name = if held == StandingRoleKind::Coordinator { "Coordinator" } else { "Manager" };
+        return Some(format!("This item already has a {name}"));
     }
     if nearest_live_role(snapshot, item_id).is_none() {
         return Some("A running Manager above this item must exist first".into());
@@ -236,10 +244,10 @@ mod tests {
     use crate::work_outline::store::fixture_ids::*;
     use crate::work_outline::store::fixture_snapshot;
 
-    fn manager(item: &str, chat: &str) -> mast_proto::StandingRole {
+    fn role(kind: StandingRoleKind, item: &str, chat: &str) -> mast_proto::StandingRole {
         mast_proto::StandingRole {
-            id: mast_proto::standing_role_id(StandingRoleKind::Manager, item),
-            role: StandingRoleKind::Manager,
+            id: mast_proto::standing_role_id(kind, item),
+            role: kind,
             scope_item_id: item.into(),
             current_chat_id: Some(chat.into()),
             chain: vec![chat.into()],
@@ -248,6 +256,10 @@ mod tests {
             worker_model: None,
             read_only: None,
         }
+    }
+
+    fn manager(item: &str, chat: &str) -> mast_proto::StandingRole {
+        role(StandingRoleKind::Manager, item, chat)
     }
 
     /// `API` is a project holding a running Manager; `API_AUTH` is its child.
@@ -274,10 +286,14 @@ mod tests {
         let mut snapshot = snapshot();
         let reason = |snapshot: &WorkOutlineSnapshot, item: &str, choice| refusal_with(Some(snapshot), item, choice, true).unwrap();
         assert!(reason(&snapshot, API, RoleChoice::Manager).contains("project"));
-        assert!(reason(&snapshot, API_AUTH, RoleChoice::Coordinator).contains("not available"));
         assert_eq!(refusal(None, API_AUTH, RoleChoice::Manager).unwrap(), "This Space's outline is not loaded");
-        snapshot.standing_roles.push(manager(API_AUTH, "other"));
+        // An item Manager is the engine's Lead; one item role per item.
+        snapshot.standing_roles.push(role(StandingRoleKind::Lead, API_AUTH, "other"));
         assert!(reason(&snapshot, API_AUTH, RoleChoice::Manager).contains("already has a Manager"));
+        assert!(reason(&snapshot, API_AUTH, RoleChoice::Coordinator).contains("already has a Manager"));
+        snapshot.standing_roles.retain(|role| role.scope_item_id != API_AUTH);
+        snapshot.standing_roles.push(role(StandingRoleKind::Coordinator, API_AUTH, "other"));
+        assert!(reason(&snapshot, API_AUTH, RoleChoice::Manager).contains("already has a Coordinator"));
         snapshot.standing_roles.retain(|role| role.scope_item_id != API);
         snapshot.standing_roles.retain(|role| role.scope_item_id != API_AUTH);
         assert!(reason(&snapshot, API_AUTH, RoleChoice::Manager).contains("running Manager above"));
@@ -294,11 +310,35 @@ mod tests {
     }
 
     #[test]
-    fn every_item_role_entry_is_disabled_while_item_roles_are_off() {
-        assert!(!ITEM_ROLES_SUPPORTED);
+    fn item_role_entries_are_enabled_and_start_the_engine_item_roles() {
+        assert!(ITEM_ROLES_SUPPORTED && COORDINATORS_SUPPORTED);
         let snapshot = snapshot();
         for choice in [RoleChoice::Manager, RoleChoice::Coordinator] {
-            assert_eq!(refusal(Some(&snapshot), API_AUTH, choice).as_deref(), Some(ITEM_ROLES_PENDING));
+            assert_eq!(refusal(Some(&snapshot), API_AUTH, choice), None);
         }
+        assert_eq!(RoleChoice::Manager.standing_kind(), StandingRoleKind::Lead);
+        assert_eq!(RoleChoice::Coordinator.standing_kind(), StandingRoleKind::Coordinator);
+    }
+
+    #[test]
+    fn a_coordinator_above_is_passed_over_for_the_parent_and_the_chain() {
+        let mut snapshot = snapshot();
+        let item = snapshot.items.iter().find(|i| i.id == API_AUTH).unwrap().clone();
+        let mut child = item.clone();
+        child.id = "auth-child".into();
+        child.title = "Auth child".into();
+        child.parent_work_item_id = Some(API_AUTH.into());
+        child.raw_parent_work_item_id = Some(API_AUTH.into());
+        child.child_ids.clear();
+        snapshot.items.iter_mut().find(|i| i.id == API_AUTH).unwrap().child_ids.push(child.id.clone());
+        snapshot.items.push(child);
+        snapshot.standing_roles.push(role(StandingRoleKind::Coordinator, API_AUTH, "coord"));
+        let parent = nearest_live_role(&snapshot, "auth-child").unwrap();
+        assert_eq!(parent.chat_id, CHAT_API);
+        let chain = reports_to_chain(&snapshot, "auth-child", RoleChoice::Manager);
+        assert_eq!(chain.len(), 2, "{chain:?}");
+        snapshot.standing_roles.push(role(StandingRoleKind::Lead, API_AUTH, "lead"));
+        snapshot.standing_roles.retain(|role| role.role != StandingRoleKind::Coordinator);
+        assert_eq!(nearest_live_role(&snapshot, "auth-child").unwrap().chat_id, "lead");
     }
 }
