@@ -1028,6 +1028,7 @@ fn round_trip() {
         sidebar_sort: SidebarSort::Created,
         sidebar_compact: true,
         sidebar_outline_groups: true,
+        worker_role_colour: true,
         team_tab_visibility: TeamTabVisibility::Auto,
         compact_single_chat: true,
         pinned_always_visible: true,

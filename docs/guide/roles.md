@@ -2,7 +2,13 @@
 
 ## Project coordination
 
-Open a work item's Details and expand **Project** to configure **Coordination**. **Off** is the default when you mark an item as a project. Choose **Manager** to add its launch row, then select the row and send the first message. A new Manager selection saves delegation as enabled.
+Open a work item's Details and expand **Project** to configure **Coordination**. It shows three cards, each saying what it starts:
+
+- **Off**: you start each worker yourself. There is no standing chat and no extra row. This is the default when you mark an item as a project.
+- **Manager**: starts a Manager chat that dispatches one worker per item and reports to you.
+- **Coordinator**: starts a Coordinator chat that dispatches workers and can also land code itself.
+
+The selected card takes its role colour along its edge (see [Colours](#colours)). From the keyboard, Tab to the cards and use the arrow keys to choose the next or previous one. Picking a card on an item that is not yet a project also makes it a project. Choosing **Manager** or **Coordinator** adds a launch row under the project in the outline. Select the row and send the first message, or right-click it and choose **Start Manager** to start its Manager or Coordinator. The Coordinator row's menu entry is also labelled **Start Manager** for now. A new Manager selection saves delegation as enabled.
 
 For older projects with no saved mode, Mast treats a recorded Manager history as Manager with delegation disabled. The setting is synced with the project. Project blueprints carry the stored setting to new projects. Role chats and history belong to the original project.
 
@@ -25,6 +31,8 @@ Choose **New chat** to continue in Start Chat, or **Existing…** to give the ro
 
 ## Colours
 
-In **Settings → Appearance → Role colours**, choose a highlight (a slim accent strip along the row edge) and border for pinned chats, Project Managers, Leads, and Coordinators. Use the theme defaults, choose a preset, or enter custom hex colours. Custom colours can have separate light and dark values. Turn on **Same for both** to share one value.
+In **Settings → Appearance → Role colours**, choose a highlight (a slim accent strip along the row edge) and border for each role: Coordinator, Manager, Lead, Verifier, Reviewer and Worker, plus pinned chats. Each role starts on a distinct theme colour. Use the theme defaults, choose a preset, or enter custom hex colours. Custom colours can have separate light and dark values. Turn on **Same for both** to share one value.
 
-Choose **Off** to remove a border. A pinned role keeps its role highlight and uses the pinned border when enabled. The preview updates in the current appearance and flags similar highlights and low-contrast borders. **Reset to defaults** clears all role colour overrides.
+Choose **Off** to remove a border. A pinned role keeps its role highlight and uses the pinned border when enabled. The preview updates in the current appearance and flags similar highlights and low-contrast borders. A role's **Reset** clears that role's overrides; **Reset to defaults** clears all of them and turns the Worker colour off.
+
+Worker rows stay plain by default. Turn on **Worker colour** in the Worker entry to give them a rail; the setting persists. Settings saved with the old Item Manager key load as Lead.
