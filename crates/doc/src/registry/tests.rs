@@ -362,7 +362,7 @@ fn completion_reparent_moves_children_up_without_provenance_and_is_idempotent() 
     for id in ["w1", "w2"] {
         assert_eq!(doc.chat(id).unwrap().unwrap().parent_chat_id.as_deref(), Some("mgr"));
     }
-    assert!(doc.overlay_row(KIND_CHATS, "mgr").map_or(true, |row| !row.fields.contains_key("orchestratorHandOff")));
+    assert!(doc.overlay_row(KIND_CHATS, "mgr").is_none_or(|row| !row.fields.contains_key("orchestratorHandOff")));
     assert!(doc.reparent_chat_children("role", "mgr").is_empty(), "a repeat finds nothing under the role");
     assert!(doc.reparent_chat_children("mgr", "mgr").is_empty());
 }
