@@ -59,6 +59,7 @@ Not started. Today the window root is painted with `theme.surface` (the shell gr
 Appearance page built (ticket T3, R5) in `crates/ui/src/settings/appearance.rs`. Order: help card, Theme (mode cards, theme and library rows), Accent, Fonts, Layout, Overview, Background effect, Status light, Panels. There is no Style row.
 
 - Layout: three cards from `components::settings_layout_card` (`components/settings_parts.rs`, selector `layout-card-<layout>`), each with a small preview (rail, main and right pane) and the mockup's one-line description (`settings_layout_description`). Under the cards, a "Help cards" row reports how many are dismissed and has "Show help cards again" (`show-help-cards-again`).
+- Layout card previews still draw a right pane for every layout, including Compact. They will be redrawn once David signs off the D-70 panel mockups (8be5aee84). The Compact description already drops the status bar and drawer.
 - Status light: the Live app icon toggle (`appearance-live-app-icon-toggle`), the same `live_app_icon` setting as on the Notifications page.
 - Settings: `UiSettings.dismissed_help_cards` (list of page ids) and `UiSettings.compact_sidebar_width` (new, default 232) round-trip with the rest of the settings file.
 

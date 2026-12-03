@@ -30,7 +30,7 @@ pub(crate) fn settings_layout_description(layout: crate::ui_style::UiLayout) -> 
             "Icons and dots, no helper text. Comfortable 30 px rows."
         }
         crate::ui_style::UiLayout::Compact => {
-            "For 13–14 inch screens: 24 px rows, narrow panes, status bar, right pane as a drawer."
+            "For 13–14 inch screens: 24 px rows, 12 px text, narrow rail."
         }
         crate::ui_style::UiLayout::Guided => {
             "Labels, status words, hints and dismissible help cards. 32 px rows."
