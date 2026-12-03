@@ -1602,6 +1602,38 @@ impl ArtifactTab {
     }
 }
 
+/// Send a briefing ask to the Space Manager holder as a plain chat message:
+/// the composer's `queueMessage` path, which starts a Turn when the chat is
+/// idle and holds the row while it works. Unlike `deliver_user_message` it
+/// needs no Work Outline assignment, which a Space Manager holder lacks.
+/// The error is user-readable.
+pub(crate) fn send_briefing_ask<T: 'static>(
+    state: gpui::Entity<AppState>,
+    chat_id: String,
+    message: String,
+    cx: &mut Context<T>,
+) -> Task<Result<(), String>> {
+    let (supported, actions) = {
+        let state = state.read(cx);
+        let capability = mast_proto::capabilities::MESSAGE_QUEUE_V1;
+        let supported = state.engine().is_none_or(|engine| {
+            engine.engine_info().supports(capability) && state.chat_host_supports(&chat_id, capability)
+        });
+        (supported, state.work_outline_actions())
+    };
+    if !supported {
+        return Task::ready(Err("Update the chat\u{2019}s engine to receive messages from the briefing.".into()));
+    }
+    let message_id = crate::work_outline::actions::new_operation_id();
+    cx.background_spawn(async move {
+        actions
+            .queue_message(&chat_id, &message, Some(&message_id))
+            .await
+            .map(drop)
+            .map_err(|error| crate::composer::instruction_reset::send_failure_text(&error.message))
+    })
+}
+
 impl ArtifactTab {
     /// The Space Manager's briefing. An ask's button sends the Space
     /// Manager holder chat "<action> · <title> [<dedupeKey>]" (disabled with
@@ -1648,13 +1680,7 @@ impl ArtifactTab {
                     let Some(chat_id) = holder.clone() else { return };
                     let state = app_state.clone();
                     this.update(cx, |_, cx| {
-                        let delivery = crate::work_outline::required_actions_view::deliver_user_message(
-                            state,
-                            chat_id.clone(),
-                            message,
-                            crate::work_outline::actions::new_operation_id(),
-                            cx,
-                        );
+                        let delivery = send_briefing_ask(state, chat_id.clone(), message, cx);
                         cx.spawn(async move |this, cx| {
                             if let Err(error) = delivery.await {
                                 this.update(cx, |tab, cx| {
@@ -1943,5 +1969,57 @@ impl ArtifactWebHost for FakeWebHost {
 
     fn forward_escape(&mut self, on: bool, _: &mut App) {
         self.probe.escape_forwarded.set(on);
+    }
+}
+
+#[cfg(test)]
+mod briefing_ask_tests {
+    use futures::FutureExt as _;
+    use gpui::{AppContext as _, IntoElement, ParentElement as _};
+
+    /// The briefing's Approve/Hold reaches a Space Manager holder through
+    /// the plain chat queue, never `continueChatForWorkItem` (which refuses
+    /// a chat with no work item), and a host error comes back readable.
+    #[gpui::test]
+    fn ask_sends_a_plain_chat_message_without_a_work_item(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui_base::init(cx);
+            cx.set_global(crate::theme::Theme::dark());
+        });
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, serde_json::Value)>::new()));
+        let recorded = calls.clone();
+        let state = cx.new(|_| {
+            let mut state = crate::state::AppState::new();
+            state.work_outline_actions_override = Some(crate::work_outline::WorkOutlineActions::scripted(
+                std::sync::Arc::new(move |method, params| {
+                    recorded.lock().unwrap().push((method.to_owned(), params.clone()));
+                    if params["text"] == "fail" {
+                        return Err(mast_rpc::RpcError::Failed("host down".into()));
+                    }
+                    Ok(serde_json::json!({"id": "queued-id"}))
+                }),
+            ));
+            state
+        });
+        struct TestView;
+        impl gpui::Render for TestView {
+            fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                gpui::div().child("")
+            }
+        }
+        let (view, vcx) = cx.add_window_view(|_, _| TestView);
+        let message = "Approve \u{00b7} Merge T7 [sm-ask-1]".to_string();
+        let task = view.update(vcx, |_, cx| super::send_briefing_ask(state.clone(), "sm-chat".into(), message.clone(), cx));
+        vcx.run_until_parked();
+        assert_eq!(task.now_or_never().unwrap(), Ok(()));
+        let task = view.update(vcx, |_, cx| super::send_briefing_ask(state.clone(), "sm-chat".into(), "fail".into(), cx));
+        vcx.run_until_parked();
+        assert!(task.now_or_never().unwrap().unwrap_err().contains("host down"));
+        let calls = calls.lock().unwrap();
+        assert!(calls.iter().all(|(method, _)| method == mast_rpc::methods::QUEUE_MESSAGE));
+        assert_eq!(calls[0].1["chatId"], "sm-chat");
+        assert_eq!(calls[0].1["text"], message.as_str());
+        assert_eq!(calls[0].1["holdForTurnEnd"], true);
+        assert!(calls[0].1["messageId"].as_str().is_some_and(|id| !id.is_empty()));
     }
 }

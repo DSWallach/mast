@@ -913,81 +913,90 @@ impl Theme {
         flatten(self.manager_accent().opacity(0.6), self.bg)
     }
 
-    /// A true grey (no hue for the similarity check to trip on) at the
-    /// lightness of the muted text blended `weight` over the background.
-    fn role_grey(&self, weight: f32) -> Hsla {
-        hsla(0.0, 0.0, flatten(self.text_muted.opacity(weight), self.bg).l, 1.0)
-    }
-
-    fn verifier_accent(&self) -> Hsla {
-        let taken = [
+    /// The four roles every later default must stay clear of: Manager, the
+    /// Lead strip as painted, pinned and Coordinator.
+    fn first_role_accents(&self) -> [Hsla; 4] {
+        [
             self.manager_accent(),
             self.lead_paint(),
             self.pinned_accent(),
             self.coordinator_accent(),
-        ];
-        self.extra_role_accent(&taken)
-            .unwrap_or_else(|| self.role_grey(0.85))
+        ]
     }
 
-    fn reviewer_accent(&self) -> Hsla {
-        let taken = [
-            self.manager_accent(),
-            self.lead_paint(),
-            self.pinned_accent(),
-            self.coordinator_accent(),
-            self.verifier_accent(),
-        ];
-        self.extra_role_accent(&taken)
-            .unwrap_or_else(|| self.role_grey(0.7))
-    }
-
-    /// The Space Manager's magenta (the Pink preset in this appearance), kept
-    /// clear in hue of the six item and project roles. When the palette or
-    /// accent already uses that hue, the roomiest hue left, else a neutral.
+    /// The Space Manager's magenta (the Pink preset in this appearance) when
+    /// it is clear of the first four roles and of danger and warning;
+    /// otherwise it picks first from the hues left, ahead of the Verifier,
+    /// Reviewer and Worker. Never grey.
     pub fn space_manager_accent(&self) -> Hsla {
-        let taken = [
-            self.manager_accent(),
-            self.lead_paint(),
-            self.pinned_accent(),
-            self.coordinator_accent(),
-            self.verifier_accent(),
-            self.reviewer_accent(),
-            self.worker_accent(),
-        ];
+        let taken = self.first_role_accents();
         let clear = |color: Hsla| {
-            taken
-                .iter()
-                .all(|other| other.s < 0.15 || hue_distance(color, *other) > 0.12)
+            taken.iter().all(|other| hue_clear(color, *other, ROLE_HUE_GAP))
+                && hue_clear(color, self.danger, ALERT_HUE_FLOOR)
+                && hue_clear(color, self.warning, ALERT_HUE_FLOOR)
         };
         self.resolve_outline_color(OutlineColor::Preset(AccentPreset::Pink))
             .filter(|&magenta| clear(magenta))
-            .or_else(|| self.extra_role_accent(&taken))
-            .unwrap_or_else(|| self.role_grey(0.75))
+            .unwrap_or_else(|| self.extra_role_accent(&taken))
     }
 
-    /// Workers are the plainest role: a hue clear of every other role when the
-    /// palette has one left, otherwise a quiet neutral.
-    fn worker_accent(&self) -> Hsla {
+    fn verifier_accent(&self) -> Hsla {
+        let [manager, lead, pinned, coordinator] = self.first_role_accents();
+        self.extra_role_accent(&[manager, lead, pinned, coordinator, self.space_manager_accent()])
+    }
+
+    fn reviewer_accent(&self) -> Hsla {
+        let [manager, lead, pinned, coordinator] = self.first_role_accents();
         let taken = [
-            self.manager_accent(),
-            self.lead_paint(),
-            self.pinned_accent(),
-            self.coordinator_accent(),
+            manager,
+            lead,
+            pinned,
+            coordinator,
+            self.space_manager_accent(),
+            self.verifier_accent(),
+        ];
+        self.extra_role_accent(&taken)
+    }
+
+    /// Workers are the plainest role: the hue with the most room left after
+    /// every other role.
+    fn worker_accent(&self) -> Hsla {
+        let [manager, lead, pinned, coordinator] = self.first_role_accents();
+        let taken = [
+            manager,
+            lead,
+            pinned,
+            coordinator,
+            self.space_manager_accent(),
             self.verifier_accent(),
             self.reviewer_accent(),
         ];
         self.extra_role_accent(&taken)
-            .unwrap_or_else(|| self.role_grey(0.55))
     }
 
     /// A default for a role added after the Manager, pinned and Coordinator
     /// hues: the hue with the most room from every `taken` role hue, kept
-    /// clear of danger and warning. ANSI hues of the palette win unless a hue
-    /// in the palette's own saturation and lightness has clearly more room.
-    /// `None` when no hue can stay clear of the Role colours similarity check.
-    fn extra_role_accent(&self, taken: &[Hsla]) -> Option<Hsla> {
-        const GAP: f32 = 0.12;
+    /// clear of danger and warning. It tries [`ROLE_HUE_TIERS`] in order, so
+    /// a crowded palette narrows the gaps before it gives up on them, and
+    /// never falls back to grey: the last resort is the roomiest hue in the
+    /// palette's own saturation and lightness.
+    fn extra_role_accent(&self, taken: &[Hsla]) -> Hsla {
+        let reference = taken.iter().copied().find(|color| color.s >= 0.15).unwrap_or_else(|| {
+            let l = if self.appearance.is_dark() { 0.62 } else { 0.42 };
+            hsla(0.0, 0.6, l, 1.0)
+        });
+        ROLE_HUE_TIERS
+            .iter()
+            .find_map(|&(gap, alert_gap)| self.roomiest_role_hue(taken, gap, alert_gap))
+            .or_else(|| self.roomiest_role_hue(taken, -1.0, -1.0))
+            .unwrap_or(hsla(0.0, reference.s.max(0.45), reference.l, 1.0))
+    }
+
+    /// The candidate hue with the most room from the saturated `taken` hues
+    /// that stays more than `gap` from each of them and more than `alert_gap`
+    /// from danger and warning. ANSI hues of the palette win unless a hue in
+    /// the palette's own saturation and lightness has clearly more room.
+    fn roomiest_role_hue(&self, taken: &[Hsla], gap: f32, alert_gap: f32) -> Option<Hsla> {
         const ANSI_BONUS: f32 = 0.04;
         let saturated: Vec<Hsla> = taken.iter().copied().filter(|color| color.s >= 0.15).collect();
         let room = |color: Hsla| {
@@ -998,9 +1007,9 @@ impl Theme {
         };
         let usable = |color: Hsla| {
             color.s >= 0.15
-                && room(color) > GAP
-                && hue_clear(color, self.danger, 0.08)
-                && hue_clear(color, self.warning, 0.08)
+                && room(color) > gap
+                && hue_clear(color, self.danger, alert_gap)
+                && hue_clear(color, self.warning, alert_gap)
         };
         let reference = saturated.first().copied().unwrap_or_else(|| {
             let l = if self.appearance.is_dark() { 0.62 } else { 0.42 };
@@ -2256,6 +2265,15 @@ pub(crate) fn hue_distance(a: Hsla, b: Hsla) -> f32 {
     distance.min(1.0 - distance)
 }
 
+/// The hue gap the Role colours similarity check asks of two role colours.
+const ROLE_HUE_GAP: f32 = 0.12;
+/// The smallest hue gap a later role default keeps from danger and warning.
+const ALERT_HUE_FLOOR: f32 = 0.05;
+/// (role gap, danger and warning gap) tiers a later role default tries in
+/// order. The last tier is the floor the role-colour test holds every
+/// default to, outside its listed exceptions.
+const ROLE_HUE_TIERS: [(f32, f32); 3] = [(ROLE_HUE_GAP, 0.08), (0.08, 0.06), (0.06, ALERT_HUE_FLOOR)];
+
 fn hue_clear(color: Hsla, other: Hsla, gap: f32) -> bool {
     other.s < 0.15 || hue_distance(color, other) > gap
 }
@@ -2480,6 +2498,73 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Built-in themes where a role colour misses the hue floor, each with
+    /// the fallback it paints instead: (theme id, check, fallback).
+    /// `check` is "<Role> grey", "<Role>~<Role>" or "<Role>~<alert>".
+    const ROLE_HUE_EXCEPTIONS: &[(&str, &str, &str)] = &[];
+
+    /// Every role colour as painted (pinned, Manager, Lead, Coordinator,
+    /// Verifier, Reviewer, Space Manager, and Worker with its toggle on) is
+    /// a hue, never grey, and stays at least the last [`ROLE_HUE_TIERS`] gap
+    /// from every other role, from the accent, and the alert floor from
+    /// danger and warning, in every built-in theme, light and dark. Manager
+    /// and Lead share one hue by design. Misses must be listed in
+    /// [`ROLE_HUE_EXCEPTIONS`].
+    #[test]
+    fn role_colours_are_clear_hues_in_every_builtin_theme() {
+        use RoleColorKey::*;
+        let roles = [Pinned, ProjectManager, Lead, Coordinator, Verifier, Reviewer, SpaceManager, Worker];
+        let floor = super::ROLE_HUE_TIERS[super::ROLE_HUE_TIERS.len() - 1].0;
+        let mut misses = Vec::new();
+        for appearance in [mast_theme::Appearance::Light, mast_theme::Appearance::Dark] {
+            for variant in ThemeRegistry::builtin().variants_for(appearance) {
+                let theme = Theme::from_variant(variant, AccentSelection::ThemeDefault, SurfacePreference::Opaque)
+                    .with_worker_colour(true);
+                let paint = |key| flatten(theme.role_strip(key), theme.bg);
+                let accent = flatten(theme.accent, theme.bg);
+                let mut miss = |check: String, detail: String| {
+                    misses.push((variant.id.to_string(), check, detail));
+                };
+                for (i, &a) in roles.iter().enumerate() {
+                    let fa = paint(a);
+                    if fa.s < 0.15 {
+                        miss(format!("{a:?} grey"), format!("{fa:?}"));
+                        continue;
+                    }
+                    if a != Pinned && accent.s >= 0.15 && super::hue_distance(fa, accent) < floor {
+                        miss(format!("{a:?}~accent"), format!("{:.3}", super::hue_distance(fa, accent)));
+                    }
+                    for (alert, color) in [("danger", theme.danger), ("warning", theme.warning)] {
+                        let color = flatten(color, theme.bg);
+                        if color.s >= 0.15 && super::hue_distance(fa, color) < super::ALERT_HUE_FLOOR {
+                            miss(format!("{a:?}~{alert}"), format!("{:.3}", super::hue_distance(fa, color)));
+                        }
+                    }
+                    for &b in &roles[i + 1..] {
+                        let fb = paint(b);
+                        if matches!((a, b), (ProjectManager, Lead)) || fb.s < 0.15 {
+                            continue;
+                        }
+                        let distance = super::hue_distance(fa, fb);
+                        if distance < floor {
+                            miss(format!("{a:?}~{b:?}"), format!("{distance:.3}"));
+                        }
+                    }
+                }
+            }
+        }
+        let unlisted: Vec<_> = misses
+            .iter()
+            .filter(|(id, check, _)| !ROLE_HUE_EXCEPTIONS.iter().any(|(e_id, e_check, _)| *e_id == id.as_str() && *e_check == check.as_str()))
+            .collect();
+        assert!(unlisted.is_empty(), "unlisted role hue misses:\n{unlisted:#?}");
+        let stale: Vec<_> = ROLE_HUE_EXCEPTIONS
+            .iter()
+            .filter(|(id, check, _)| !misses.iter().any(|(m_id, m_check, _)| m_id.as_str() == *id && m_check.as_str() == *check))
+            .collect();
+        assert!(stale.is_empty(), "exceptions that no longer miss: {stale:?}");
     }
 
     #[test]
