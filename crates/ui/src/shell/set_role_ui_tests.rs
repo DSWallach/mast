@@ -208,6 +208,42 @@ fn set_role_popover_dismisses_on_escape_and_outside_click(cx: &mut gpui::TestApp
     assert!(!is_open(&shell, cx), "an outside click dismisses");
 }
 
+/// Only Set role drops the scrim: other outline modals still sit on one, so a
+/// click on a row behind them neither selects it nor closes the modal.
+#[gpui::test]
+fn other_outline_modals_keep_the_scrim(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (shell, cx) = popover_shell(cx, dir.path(), managed_fixture());
+    let row = row_bounds(cx, UI);
+    let selected = |shell: &Entity<Shell>, cx: &mut gpui::VisualTestContext| {
+        shell.read_with(cx, |shell, cx| {
+            let outline = shell.overview_page.as_ref().unwrap().read(cx).outline_entity();
+            outline.read(cx).selected_key().map(str::to_owned)
+        })
+    };
+    let before = selected(&shell, cx);
+    assert_ne!(before.as_deref(), Some(row_key::item("s1", UI).as_str()));
+    shell.update_in(cx, |shell, window, cx| {
+        shell.open_create_work_item(Some("s1".into()), None, window, cx)
+    });
+    redraw(cx);
+    assert!(cx.debug_bounds("create-work-item-dialog").is_some());
+    cx.simulate_click(row.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    redraw(cx);
+    let still_open =
+        shell.read_with(cx, |shell, _| matches!(shell.work_outline_modal, Some(WorkOutlineModal::CreateItem(_))));
+    assert!(still_open, "the scrim keeps the Create item modal open");
+    assert_eq!(selected(&shell, cx), before, "the scrim swallows the row click");
+    // Control: with no modal the same click selects the row.
+    shell.update_in(cx, |shell, window, cx| shell.cancel_work_outline_modal(window, cx));
+    redraw(cx);
+    cx.simulate_click(row.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    redraw(cx);
+    assert_eq!(selected(&shell, cx).as_deref(), Some(row_key::item("s1", UI).as_str()));
+}
+
 /// Arrow keys move between the role cards; Enter starts the picked role.
 #[gpui::test]
 fn set_role_popover_keys_switch_roles_and_enter_starts(cx: &mut gpui::TestAppContext) {
