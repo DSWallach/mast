@@ -21,6 +21,7 @@ pub(crate) fn scheduled_tasks_page(theme: &Theme) -> Div {
 pub(crate) fn scheduled_tasks_navigation(theme: &Theme) -> gpui::Stateful<Div> {
     div()
         .id("scheduled-tasks-navigation")
+        .debug_selector(|| "scheduled-tasks-navigation".into())
         .size(px(29.0))
         .flex()
         .items_center()

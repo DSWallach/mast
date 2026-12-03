@@ -839,6 +839,27 @@ pub fn scheduled_tasks_briefing_index_fixture(cx: &mut App) -> Entity<impl Rende
     cx.new(|cx| crate::scheduled_tasks::ScheduledTasksPage::offline_list_fixture(state, cx))
 }
 
+/// Offline Scheduled page: five tasks in every state, Morning briefing open
+/// in the definition pane (R16, mockup 07-scheduled).
+pub fn scheduled_fixture(cx: &mut App) -> Entity<impl Render + use<>> {
+    let state = cx.new(|_| {
+        let mut state = crate::state::AppState::new();
+        state.devices.push(
+            serde_json::from_value(serde_json::json!({
+                "id": "local", "name": "laptop", "platform": "linux",
+                "capabilities": [
+                    mast_proto::capabilities::SCHEDULED_TASK_WORK_ITEM_V1,
+                    mast_proto::capabilities::SCHEDULED_TASK_OUTPUT_V1,
+                ],
+            }))
+            .unwrap(),
+        );
+        state.local_device_id = Some("local".into());
+        state
+    });
+    cx.new(|cx| crate::scheduled_tasks::ScheduledTasksPage::offline_table_fixture(state, cx))
+}
+
 /// The editor taller than the preview window, shifted up so its lower controls show.
 struct ScrolledEditorFixture(Entity<crate::scheduled_tasks::ScheduledTasksPage>);
 impl Render for ScrolledEditorFixture {
@@ -1001,6 +1022,14 @@ pub fn model_selector_fixture(data_dir: PathBuf, window: &mut Window, cx: &mut A
     shell.update(cx, |shell, cx| {
         shell.fixture_snapshot_model_selector(matches!(case.as_str(), "window" | "window-250k").then_some("contextWindow"), window, cx)
     });
+    shell
+}
+
+/// The chat fixture with its work item open on the Item tab. In Compact the
+/// Item tab is the main window and the chat docks below it (D-70).
+pub fn chat_item_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<crate::shell::Shell> {
+    let shell = chat_fixture_with(data_dir, |state, _| preview_chat_outline(state), cx);
+    shell.update(cx, |shell, cx| shell.open_item_tab(cx));
     shell
 }
 

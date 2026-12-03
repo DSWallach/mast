@@ -436,6 +436,26 @@ impl Shell {
             cx.stop_propagation();
             return;
         }
+        // Compact (D-70): esc shuts the pane that took the main window before
+        // it can stop the agent; the next esc reaches the agent as before.
+        if event.keystroke.key == "escape"
+            && !modifiers.modified()
+            && !self.overlay_owns_keyboard(cx)
+            && let Some(page) = self.scheduled_dock_page(cx)
+        {
+            page.update(cx, |page, cx| page.close_pane(cx));
+            cx.stop_propagation();
+            return;
+        }
+        if event.keystroke.key == "escape"
+            && !modifiers.modified()
+            && self.dock_owns_keys(cx)
+            && !self.overlay_owns_keyboard(cx)
+        {
+            self.close_docked_pane(window, cx);
+            cx.stop_propagation();
+            return;
+        }
         let selected_chat = self.state.read(cx).selected_chat.clone();
         let indicator = selected_chat
             .as_deref()

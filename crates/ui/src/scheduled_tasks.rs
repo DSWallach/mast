@@ -10,6 +10,8 @@ use mast_proto::*;
 use mast_rpc::methods;
 use std::collections::HashMap;
 
+mod table;
+
 pub enum TaskPageEvent {
     OpenChat(String),
 }
@@ -51,6 +53,14 @@ pub struct ScheduledTasksPage {
     choices: Option<&'static str>,
     task: Option<Task<()>>,
     poll: Option<Task<()>>,
+    /// The table's segmented filter (All, Due, Failing, Paused).
+    filter: table::TaskFilter,
+    /// Compact's docked task table under the definition (⌘J expands it).
+    dock: crate::pane_dock::PaneDock,
+    /// Which of the definition pane's sections are open.
+    sections: table::PaneSections,
+    /// The Runs section lists every run, not the first three or five.
+    show_all_runs: bool,
     _observe: Subscription,
 }
 impl EventEmitter<TaskPageEvent> for ScheduledTasksPage {}
@@ -110,6 +120,10 @@ impl ScheduledTasksPage {
             choices: None,
             task: None,
             poll: None,
+            filter: Default::default(),
+            dock: Default::default(),
+            sections: Default::default(),
+            show_all_runs: false,
             _observe: observe,
         };
         page.refresh(cx);
@@ -559,6 +573,7 @@ impl ScheduledTasksPage {
     }
 
     fn edit(&mut self, task: Option<ScheduledTask>, cx: &mut Context<Self>) {
+        self.show_all_runs = false;
         let (id, revision, draft) = if let Some(t) = task {
             (t.id, t.revision, t.draft)
         } else {
@@ -937,346 +952,13 @@ impl ScheduledTasksPage {
         )
     }
 
-    fn render_task_history(
-        &self,
-        task_id: &str,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let mut content = div()
-            .id("task-run-history")
-            .debug_selector(|| "task-run-history".into())
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .mt(px(16.0))
-            .pt(px(16.0))
-            .border_t_1()
-            .border_color(theme.border)
-            .child(div().text_size(px(16.0)).child("Run history"));
-        let mut chat_by_id: HashMap<_, _> = self
-            .state
-            .read(cx)
-            .chats
-            .iter()
-            .filter(|chat| {
-                chat.scheduled_task_info
-                    .as_ref()
-                    .is_some_and(|info| info.task_id == task_id)
-                    && Some(&chat.device_id) == self.target.as_ref()
-            })
-            .map(|chat| (chat.id.as_str(), chat))
-            .collect();
-        let mut rows: Vec<_> = self
-            .snapshot
-            .runs
-            .iter()
-            .filter(|run| run.task_id == task_id)
-            .map(|run| {
-                let chat = run.chat_id.as_deref().and_then(|id| chat_by_id.remove(id));
-                let order = chat.map_or((run.created_at, run.id.as_str()), task_chat_order);
-                (order, chat, Some(run))
-            })
-            .collect();
-        rows.extend(chat_by_id.into_values().map(|chat| {
-            (task_chat_order(chat), Some(chat), None)
-        }));
-        rows.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-
-        if rows.is_empty() {
-            return content
-                .child(div().text_color(theme.text_muted).child("No runs yet for this task."))
-                .into_any_element();
-        }
-        let mut latest_chat = true;
-        for ((created_at, _), chat, run) in rows {
-            let date = chrono::DateTime::from_timestamp_millis(created_at)
-                .map(|date| date.format("%Y-%m-%d %H:%M UTC").to_string())
-                .unwrap_or_default();
-            let title = chat.and_then(|chat| chat.title.as_deref())
-                .or_else(|| run.map(|run| run.snapshot.name.as_str()))
-                .unwrap_or("Task run");
-            let mut label = format!("{date} · {title}");
-            if let Some(run) = run {
-                label.push_str(" · ");
-                label.push_str(run_state_label(run.state));
-                if let Some(purged_at) = run.purged_at {
-                    // The chat is gone, so the row has no link to follow.
-                    let deleted = chrono::DateTime::from_timestamp_millis(purged_at)
-                        .map(|date| date.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string())
-                        .unwrap_or_default();
-                    label.push_str(&format!(" · Chat deleted {deleted}"));
-                }
-            }
-            if let Some(chat) = chat {
-                if chat.archived {
-                    label.push_str(" · Archived");
-                }
-                if std::mem::take(&mut latest_chat) {
-                    label.push_str(" · Latest");
-                }
-                let id = chat.id.clone();
-                let selector_id = id.clone();
-                content = content.child(
-                    popover::btn_ghost(theme, &label, format!("history-{id}"))
-                        .id(SharedString::from(format!("history-{id}")))
-                        .debug_selector(move || format!("task-run-{selector_id}"))
-                        .on_click(cx.listener(move |p, _, _, cx| p.open_chat(id.clone(), cx))),
-                );
-            } else {
-                content = content.child(div().text_color(theme.text_muted).child(label));
-            }
-        }
-        content.into_any_element()
-    }
-    fn open_chat(&mut self, id: String, cx: &mut Context<Self>) {
-        cx.emit(TaskPageEvent::OpenChat(id));
-    }
-}
-
-/// "cron · timezone" or "Once · date": the task page and Overview task rows.
-pub(crate) fn schedule_label(schedule: &TaskSchedule) -> String {
-    match schedule {
-        TaskSchedule::Cron {
-            expression,
-            timezone,
-        } => format!("{expression} · {timezone}"),
-        TaskSchedule::Once { at } => format!(
-            "Once · {}",
-            chrono::DateTime::from_timestamp_millis(*at)
-                .map(|d| d.to_rfc3339())
-                .unwrap_or_default()
-        ),
-    }
-}
-
-/// "Next: …" in the schedule's own timezone, when the task will run again.
-pub(crate) fn next_run_label(task: &ScheduledTask) -> Option<String> {
-    task.next_due.map(|at| {
-        format!(
-            "Next: {}",
-            mast_engine::scheduled_tasks::evaluator::display_time(&task.draft.schedule, at)
-        )
-    })
-}
-
-fn run_state_label(state: ScheduledRunState) -> &'static str {
-    match state {
-        ScheduledRunState::Launching => "Launching",
-        ScheduledRunState::Queued => "Queued",
-        ScheduledRunState::Running => "Running",
-        ScheduledRunState::AwaitingInput => "Awaiting input",
-        ScheduledRunState::Completed => "Completed",
-        ScheduledRunState::Failed => "Failed",
-        ScheduledRunState::Interrupted => "Interrupted",
-        ScheduledRunState::Cancelled => "Cancelled",
-        ScheduledRunState::Skipped => "Skipped",
-    }
-}
-
-/// The newest run's state and detail (`runs` come newest first).
-pub(crate) fn last_outcome_label(runs: &[ScheduledRun], task_id: &str) -> String {
-    runs.iter()
-        .find(|r| r.task_id == task_id)
-        .map(|r| {
-            format!(
-                "{}{}",
-                run_state_label(r.state),
-                r.detail
-                    .as_ref()
-                    .map(|d| format!(" · {d}"))
-                    .unwrap_or_default()
-            )
-        })
-        .unwrap_or("No sessions yet".into())
-}
-
-/// Retired task identities on `device`, newest run first: (task id, name, runs).
-fn retired_identities<'a>(chats: &'a [Chat], device: &str) -> Vec<(&'a str, &'a str, usize)> {
-    let mut found: Vec<(&str, &str, usize, (i64, &str))> = Vec::new();
-    for chat in chats.iter().filter(|c| c.device_id == device) {
-        let Some(info) = chat.scheduled_task_info.as_ref().filter(|i| i.retired) else {
-            continue;
+    /// The definition form: the open task's fields and its actions.
+    fn render_editor(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let theme = theme.clone();
+        let Some(e) = &self.editor else {
+            return div().into_any_element();
         };
-        let order = mast_proto::task_chat_order(chat);
-        match found.iter_mut().find(|f| f.0 == info.task_id) {
-            Some(entry) => {
-                entry.2 += 1;
-                if order > entry.3 {
-                    entry.1 = &info.task_name;
-                    entry.3 = order;
-                }
-            }
-            None => found.push((&info.task_id, &info.task_name, 1, order)),
-        }
-    }
-    found.sort_by(|a, b| b.3.cmp(&a.3));
-    found
-        .into_iter()
-        .map(|(id, name, n, _)| (id, name, n))
-        .collect()
-}
-
-fn field(theme: &Theme, label: &str, input: Entity<ComposerInput>) -> AnyElement {
-    div()
-        .flex()
-        .flex_col()
-        .w_full()
-        .min_w_0()
-        .flex_shrink_0()
-        .gap(px(6.0))
-        .child(
-            div()
-                .text_size(px(12.0))
-                .text_color(theme.text_muted)
-                .child(SharedString::from(label.to_owned())),
-        )
-        .child(popover::dialog_field(theme, input.into_any_element()))
-        .into_any_element()
-}
-fn run_label(count: usize) -> &'static str {
-    if count == 1 { "run" } else { "runs" }
-}
-
-/// The editor's Context window value: the stored choice, else the model's
-/// default choice. A model that offers none reads "Model default". Claude's
-/// default choice is "Default (set by Claude)", not a window, because a task
-/// cannot know what the CLI will run.
-fn context_window_label<'a>(
-    model: Option<&'a mast_proto::Model>,
-    options: &serde_json::Map<String, serde_json::Value>,
-) -> &'a str {
-    model
-        .and_then(|m| m.options.iter().find(|o| o.id == "contextWindow"))
-        .and_then(|o| {
-            let value = options
-                .get("contextWindow")
-                .and_then(|v| v.as_str())
-                .unwrap_or(&o.default_choice);
-            o.choices
-                .iter()
-                .find(|c| c.id == value)
-                .map(|c| c.label.as_str())
-        })
-        .unwrap_or("Model default")
-}
-
-impl Render for ScheduledTasksPage {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = Theme::of(cx).clone();
-        let mut content = crate::components::shell_parts::scheduled_tasks_page(&theme);
-        let title = if self.editor.is_some() {
-            "Edit scheduled task"
-        } else if self.requested_task.is_some() {
-            "Scheduled task"
-        } else {
-            "Scheduled tasks"
-        };
-        content = content.child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(px(10.0))
-                .child(div().text_size(px(22.0)).child(title))
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap(px(8.0))
-                        .when(
-                            self.editor.is_some() || self.requested_task.is_some(),
-                            |el| {
-                                el.child(
-                                    popover::btn_ghost(&theme, "Manage tasks", "tasks-manage")
-                                        .id("tasks-manage")
-                                        .debug_selector(|| "tasks-manage".into())
-                                        .on_click(cx.listener(|p, _, _, cx| p.show_tasks(cx))),
-                                )
-                            },
-                        )
-                        .child(
-                            popover::btn_ghost(&theme, "Refresh", "tasks-refresh")
-                                .id("tasks-refresh")
-                                .on_click(cx.listener(|p, _, _, cx| p.refresh(cx))),
-                        )
-                        .child(
-                            popover::btn_primary(&theme, "New task")
-                                .id("tasks-new")
-                                .on_click(cx.listener(|p, _, _, cx| {
-                                    if !p.busy {
-                                        p.edit(None, cx)
-                                    }
-                                })),
-                        ),
-                ),
-        );
-        let devices = self.state.read(cx).devices.clone();
-        let device_label = self
-            .target
-            .as_deref()
-            .and_then(|id| self.state.read(cx).device_name(id))
-            .unwrap_or("This device")
-            .to_owned();
-        content = content.child(
-            div()
-                .text_size(px(12.0))
-                .text_color(theme.text_muted)
-                .child(format!(
-                    "Run on {device_label} · Host must be awake with Mast’s engine running"
-                )),
-        );
-        let mut hosts = div().flex().flex_wrap().gap(px(6.0));
-        for d in devices {
-            let id = d.id.clone();
-            hosts = hosts.child(
-                popover::btn_ghost(&theme, &d.name, format!("task-host-{}", d.id))
-                    .id(SharedString::from(format!("task-host-{}", d.id)))
-                    .on_click(cx.listener(move |p, _, _, cx| {
-                        if !p.busy {
-                            p.target = Some(id.clone());
-                            p.editor = None;
-                            p.requested_task = None;
-                            p.snapshot = Default::default();
-                            p.cleanup = None;
-                            p.models.clear();
-                            p.catalogs.clear();
-                            p.harnesses.clear();
-                            p.refresh(cx)
-                        }
-                    })),
-            );
-        }
-        content = content.child(hosts);
-        if let Some(error) = &self.error {
-            content = content.child(
-                div()
-                    .text_color(theme.danger)
-                    .child(SharedString::from(error.clone())),
-            );
-        }
-        if let Some(msg) = &self.message {
-            content = content.child(
-                div()
-                    .text_color(theme.text_muted)
-                    .child(SharedString::from(msg.clone())),
-            );
-        }
-        if let Some(error) = &self.catalog_error {
-            content = content.child(div().text_color(theme.danger).child(error.clone()));
-        }
-        if self.catalog_loading {
-            content = content.child(
-                div()
-                    .text_color(theme.text_muted)
-                    .child("Loading available agents and models…"),
-            );
-        }
-        if self.busy {
-            content = content.child(div().text_color(theme.text_muted).child("Loading…"));
-        }
-        if let Some(e) = &self.editor {
+        let mut content = div().w_full().flex().flex_col().gap(px(10.0));
             let _ = &e.subscriptions;
             content = content
                 .child(field(&theme, "Task name", e.name.clone()))
@@ -1740,11 +1422,7 @@ impl Render for ScheduledTasksPage {
                                 }
                             })),
                     )
-                    .child(
-                        popover::btn_ghost(&theme, "Back to tasks", "task-back")
-                            .id("task-back")
-                            .on_click(cx.listener(|p, _, _, cx| p.show_tasks(cx))),
-                    ),
+                    .children(self.render_task_actions(&e.id, &theme, cx)),
             );
             for at in &self.snapshot.preview {
                 let stamp = self
@@ -1755,274 +1433,459 @@ impl Render for ScheduledTasksPage {
                     .unwrap_or_default();
                 content = content.child(div().text_size(px(12.0)).child(stamp));
             }
-            content = content.child(self.render_task_history(&e.id, &theme, cx));
-        } else if let Some(task_id) = &self.requested_task {
-            if self.busy {
-                content = content.child("Loading task settings…");
-            } else if self.error.is_none() {
-                content = content.child("This schedule is no longer available on this device. Its past runs remain below; use Manage tasks to view or import schedules.");
-                content = content.child(self.render_task_history(task_id, &theme, cx));
+        content.into_any_element()
+    }
+
+    fn render_task_history(
+        &self,
+        task_id: &str,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (ok, failed) = self
+            .snapshot
+            .runs
+            .iter()
+            .filter(|r| r.task_id == task_id)
+            .fold((0, 0), |(ok, failed), r| match r.state {
+                ScheduledRunState::Completed => (ok + 1, failed),
+                ScheduledRunState::Failed | ScheduledRunState::Interrupted => (ok, failed + 1),
+                _ => (ok, failed),
+            });
+        let mut content = div()
+            .id("task-run-history")
+            .debug_selector(|| "task-run-history".into())
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .mt(px(16.0))
+            .pt(px(16.0))
+            .border_t_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .child(div().font_weight(gpui::FontWeight::MEDIUM).child("Runs"))
+                    .child(
+                        div()
+                            .text_color(theme.text_muted)
+                            .child(format!("{ok} ok · {failed} failed")),
+                    ),
+            );
+        let mut chat_by_id: HashMap<_, _> = self
+            .state
+            .read(cx)
+            .chats
+            .iter()
+            .filter(|chat| {
+                chat.scheduled_task_info
+                    .as_ref()
+                    .is_some_and(|info| info.task_id == task_id)
+                    && Some(&chat.device_id) == self.target.as_ref()
+            })
+            .map(|chat| (chat.id.as_str(), chat))
+            .collect();
+        let mut rows: Vec<_> = self
+            .snapshot
+            .runs
+            .iter()
+            .filter(|run| run.task_id == task_id)
+            .map(|run| {
+                let chat = run.chat_id.as_deref().and_then(|id| chat_by_id.remove(id));
+                let order = chat.map_or((run.created_at, run.id.as_str()), task_chat_order);
+                (order, chat, Some(run))
+            })
+            .collect();
+        rows.extend(chat_by_id.into_values().map(|chat| {
+            (task_chat_order(chat), Some(chat), None)
+        }));
+        rows.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+
+        if rows.is_empty() {
+            return content
+                .child(div().text_color(theme.text_muted).child("No runs yet for this task."))
+                .into_any_element();
+        }
+        let mut latest_chat = true;
+        let total = rows.len();
+        let limit = table::history_limit(theme, self.show_all_runs);
+        for ((created_at, _), chat, run) in rows.into_iter().take(limit) {
+            let date = chrono::DateTime::from_timestamp_millis(created_at)
+                .map(|date| date.format("%Y-%m-%d %H:%M UTC").to_string())
+                .unwrap_or_default();
+            let title = chat.and_then(|chat| chat.title.as_deref())
+                .or_else(|| run.map(|run| run.snapshot.name.as_str()))
+                .unwrap_or("Task run");
+            let mut label = format!("{date} · {title}");
+            if let Some(run) = run {
+                label.push_str(" · ");
+                label.push_str(run_state_label(run.state));
+                if let Some(purged_at) = run.purged_at {
+                    // The chat is gone, so the row has no link to follow.
+                    let deleted = chrono::DateTime::from_timestamp_millis(purged_at)
+                        .map(|date| date.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string())
+                        .unwrap_or_default();
+                    label.push_str(&format!(" · Chat deleted {deleted}"));
+                }
             }
-        } else {
+            if let Some(chat) = chat {
+                if chat.archived {
+                    label.push_str(" · Archived");
+                }
+                if std::mem::take(&mut latest_chat) {
+                    label.push_str(" · Latest");
+                }
+                let id = chat.id.clone();
+                let selector_id = id.clone();
+                content = content.child(
+                    popover::btn_ghost(theme, &label, format!("history-{id}"))
+                        .id(SharedString::from(format!("history-{id}")))
+                        .debug_selector(move || format!("task-run-{selector_id}"))
+                        .on_click(cx.listener(move |p, _, _, cx| p.open_chat(id.clone(), cx))),
+                );
+            } else {
+                content = content.child(div().text_color(theme.text_muted).child(label));
+            }
+        }
+        if total > limit {
             content = content.child(
-                popover::btn_ghost(&theme, "Import from Claude…", "tasks-import")
-                    .id("tasks-import")
+                popover::btn_ghost(theme, &format!("Show all {total}"), "task-runs-all")
+                    .id("task-runs-all")
+                    .debug_selector(|| "task-runs-all".into())
                     .on_click(cx.listener(|p, _, _, cx| {
-                        p.call(
-                            ScheduledTasksRequest::ImportPreview {
-                                registry_path: None,
-                                timezone: "America/New_York".into(),
-                                space_id: None,
-                            },
-                            cx,
-                        )
+                        p.show_all_runs = true;
+                        cx.notify();
                     })),
             );
-            if self.target.as_deref().is_some_and(|device| {
-                self.state.read(cx).device_supports(device, capabilities::SCHEDULED_RUN_CLEANUP_V1)
-            }) {
-                content = content.child(
-                    popover::btn_ghost(&theme, "Clean up old runs", "tasks-cleanup-preview")
-                        .id("tasks-cleanup-preview")
-                        .on_click(cx.listener(|p, _, _, cx| {
-                            p.call(ScheduledTasksRequest::Cleanup { mode: ScheduledRunCleanupMode::Preview }, cx);
-                        })),
-                );
+        }
+        content.into_any_element()
+    }
+    fn open_chat(&mut self, id: String, cx: &mut Context<Self>) {
+        cx.emit(TaskPageEvent::OpenChat(id));
+    }
+}
+
+/// "cron · timezone" or "Once · date": the task page and Overview task rows.
+pub(crate) fn schedule_label(schedule: &TaskSchedule) -> String {
+    match schedule {
+        TaskSchedule::Cron {
+            expression,
+            timezone,
+        } => format!("{expression} · {timezone}"),
+        TaskSchedule::Once { at } => format!(
+            "Once · {}",
+            chrono::DateTime::from_timestamp_millis(*at)
+                .map(|d| d.to_rfc3339())
+                .unwrap_or_default()
+        ),
+    }
+}
+
+/// "Next: …" in the schedule's own timezone, when the task will run again.
+pub(crate) fn next_run_label(task: &ScheduledTask) -> Option<String> {
+    task.next_due.map(|at| {
+        format!(
+            "Next: {}",
+            mast_engine::scheduled_tasks::evaluator::display_time(&task.draft.schedule, at)
+        )
+    })
+}
+
+fn run_state_label(state: ScheduledRunState) -> &'static str {
+    match state {
+        ScheduledRunState::Launching => "Launching",
+        ScheduledRunState::Queued => "Queued",
+        ScheduledRunState::Running => "Running",
+        ScheduledRunState::AwaitingInput => "Awaiting input",
+        ScheduledRunState::Completed => "Completed",
+        ScheduledRunState::Failed => "Failed",
+        ScheduledRunState::Interrupted => "Interrupted",
+        ScheduledRunState::Cancelled => "Cancelled",
+        ScheduledRunState::Skipped => "Skipped",
+    }
+}
+
+/// The newest run's state and detail (`runs` come newest first).
+pub(crate) fn last_outcome_label(runs: &[ScheduledRun], task_id: &str) -> String {
+    runs.iter()
+        .find(|r| r.task_id == task_id)
+        .map(|r| {
+            format!(
+                "{}{}",
+                run_state_label(r.state),
+                r.detail
+                    .as_ref()
+                    .map(|d| format!(" · {d}"))
+                    .unwrap_or_default()
+            )
+        })
+        .unwrap_or("No sessions yet".into())
+}
+
+/// Retired task identities on `device`, newest run first: (task id, name, runs).
+fn retired_identities<'a>(chats: &'a [Chat], device: &str) -> Vec<(&'a str, &'a str, usize)> {
+    let mut found: Vec<(&str, &str, usize, (i64, &str))> = Vec::new();
+    for chat in chats.iter().filter(|c| c.device_id == device) {
+        let Some(info) = chat.scheduled_task_info.as_ref().filter(|i| i.retired) else {
+            continue;
+        };
+        let order = mast_proto::task_chat_order(chat);
+        match found.iter_mut().find(|f| f.0 == info.task_id) {
+            Some(entry) => {
+                entry.2 += 1;
+                if order > entry.3 {
+                    entry.1 = &info.task_name;
+                    entry.3 = order;
+                }
             }
-            if self.briefing_index_supported(cx) {
-                let enabled = self.snapshot.briefing_index;
-                content = content.child(
-                    popover::btn_ghost(
-                        &theme,
-                        if enabled { "Briefing index in new chats: On" } else { "Briefing index in new chats: Off" },
-                        "tasks-briefing-index",
+            None => found.push((&info.task_id, &info.task_name, 1, order)),
+        }
+    }
+    found.sort_by(|a, b| b.3.cmp(&a.3));
+    found
+        .into_iter()
+        .map(|(id, name, n, _)| (id, name, n))
+        .collect()
+}
+
+fn field(theme: &Theme, label: &str, input: Entity<ComposerInput>) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
+        .gap(px(6.0))
+        .child(
+            div()
+                .text_size(px(12.0))
+                .text_color(theme.text_muted)
+                .child(SharedString::from(label.to_owned())),
+        )
+        .child(popover::dialog_field(theme, input.into_any_element()))
+        .into_any_element()
+}
+fn run_label(count: usize) -> &'static str {
+    if count == 1 { "run" } else { "runs" }
+}
+
+/// The editor's Context window value: the stored choice, else the model's
+/// default choice. A model that offers none reads "Model default". Claude's
+/// default choice is "Default (set by Claude)", not a window, because a task
+/// cannot know what the CLI will run.
+fn context_window_label<'a>(
+    model: Option<&'a mast_proto::Model>,
+    options: &serde_json::Map<String, serde_json::Value>,
+) -> &'a str {
+    model
+        .and_then(|m| m.options.iter().find(|o| o.id == "contextWindow"))
+        .and_then(|o| {
+            let value = options
+                .get("contextWindow")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&o.default_choice);
+            o.choices
+                .iter()
+                .find(|c| c.id == value)
+                .map(|c| c.label.as_str())
+        })
+        .unwrap_or("Model default")
+}
+
+impl Render for ScheduledTasksPage {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::of(cx).clone();
+        let behavior = theme.ui_style.behavior;
+        let mut content = crate::components::shell_parts::scheduled_tasks_page(&theme)
+            .child(self.render_topbar(&theme, cx));
+        if behavior.detail_columns {
+            let device_label = self
+                .target
+                .as_deref()
+                .and_then(|id| self.state.read(cx).device_name(id))
+                .unwrap_or("This device")
+                .to_owned();
+            content = content.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(theme.text_muted)
+                    .child(format!(
+                        "Run on {device_label} · Host must be awake with Mast’s engine running"
+                    )),
+            );
+        }
+        // T13 writes the card; the mockup draws its slot here in Guided.
+        content = content.children(crate::components::help_card(
+            "scheduled",
+            "TODO: Scheduled tasks help",
+            "TODO: what runs when, and where the results go.",
+            &theme,
+            cx,
+        ));
+        if let Some(error) = &self.error {
+            content = content.child(
+                div()
+                    .text_color(theme.danger)
+                    .child(SharedString::from(error.clone())),
+            );
+        }
+        if let Some(msg) = &self.message {
+            content = content.child(
+                div()
+                    .text_color(theme.text_muted)
+                    .child(SharedString::from(msg.clone())),
+            );
+        }
+        if let Some(error) = &self.catalog_error {
+            content = content.child(div().text_color(theme.danger).child(error.clone()));
+        }
+        if self.catalog_loading {
+            content = content.child(
+                div()
+                    .text_color(theme.text_muted)
+                    .child("Loading available agents and models…"),
+            );
+        }
+        if self.busy {
+            content = content.child(div().text_color(theme.text_muted).child("Loading…"));
+        }
+        content = content.child(self.render_task_table(&theme, cx));
+        if behavior.secondary_columns {
+            content = content.children(self.render_day_strip(&theme));
+        }
+        content = content.child(
+            popover::btn_ghost(&theme, "Import from Claude…", "tasks-import")
+                .id("tasks-import")
+                .on_click(cx.listener(|p, _, _, cx| {
+                    p.call(
+                        ScheduledTasksRequest::ImportPreview {
+                            registry_path: None,
+                            timezone: "America/New_York".into(),
+                            space_id: None,
+                        },
+                        cx,
                     )
-                    .id("tasks-briefing-index")
-                    .on_click(cx.listener(move |p, _, _, cx| {
-                        p.call(ScheduledTasksRequest::SetBriefingIndex { enabled: !enabled }, cx);
+                })),
+        );
+        if self.target.as_deref().is_some_and(|device| {
+            self.state.read(cx).device_supports(device, capabilities::SCHEDULED_RUN_CLEANUP_V1)
+        }) {
+            content = content.child(
+                popover::btn_ghost(&theme, "Clean up old runs", "tasks-cleanup-preview")
+                    .id("tasks-cleanup-preview")
+                    .on_click(cx.listener(|p, _, _, cx| {
+                        p.call(ScheduledTasksRequest::Cleanup { mode: ScheduledRunCleanupMode::Preview }, cx);
                     })),
-                );
-            }
-            if self.retention_supported(cx) {
-                content = content.child(self.render_retention(&theme, cx));
-            }
-            if let Some(cleanup) = self.cleanup.clone() {
-                content = content.child(self.render_cleanup(&cleanup, &theme, cx));
-            }
-            if self.snapshot.tasks.is_empty() {
-                content = content.child(
-                    "No scheduled tasks yet. Create a task or preview your Claude schedules.",
-                );
-            }
-            for task in self.snapshot.tasks.clone() {
-                let edit = task.clone();
-                let toggle = task.clone();
-                let delete = task.clone();
-                let run_id = task.id.clone();
-                let detail = last_outcome_label(&self.snapshot.runs, &task.id);
-                let schedule = schedule_label(&task.draft.schedule);
-                let latest = self
-                    .state
-                    .read(cx)
-                    .chats
-                    .iter()
-                    .filter(|c| {
-                        c.scheduled_task_info
-                            .as_ref()
-                            .is_some_and(|s| s.task_id == task.id)
-                            && c.device_id == task.device_id
-                    })
-                    .max_by_key(|c| mast_proto::task_chat_order(c))
-                    .map(|c| c.id.clone());
-                let mut row = div()
+            );
+        }
+        if self.briefing_index_supported(cx) {
+            let enabled = self.snapshot.briefing_index;
+            content = content.child(
+                popover::btn_ghost(
+                    &theme,
+                    if enabled { "Briefing index in new chats: On" } else { "Briefing index in new chats: Off" },
+                    "tasks-briefing-index",
+                )
+                .id("tasks-briefing-index")
+                .on_click(cx.listener(move |p, _, _, cx| {
+                    p.call(ScheduledTasksRequest::SetBriefingIndex { enabled: !enabled }, cx);
+                })),
+            );
+        }
+        if self.retention_supported(cx) {
+            content = content.child(self.render_retention(&theme, cx));
+        }
+        if let Some(cleanup) = self.cleanup.clone() {
+            content = content.child(self.render_cleanup(&cleanup, &theme, cx));
+        }
+        let retired: Vec<(String, String, usize)> = self
+            .target
+            .as_deref()
+            .map(|device| {
+                retired_identities(&self.state.read(cx).chats, device)
+                    .into_iter()
+                    .map(|(id, name, n)| (id.to_owned(), name.to_owned(), n))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !retired.is_empty() {
+            content = content.child(
+                div()
+                    .id("retired-tasks")
+                    .debug_selector(|| "retired-tasks".into())
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
-                    .py(px(12.0))
+                    .gap(px(6.0))
+                    .mt(px(16.0))
+                    .child(div().text_size(px(16.0)).child("Retired tasks"))
+                    .child(div().text_size(px(12.0)).text_color(theme.text_muted).child(
+                        "Runs of deleted tasks and Claude tasks never imported into Mast. They are hidden from the sidebar, Overview and Work Outline.",
+                    ))
+                    .children(retired.into_iter().map(|(id, name, runs)| {
+                        let open = id.clone();
+                        let selector = id.clone();
+                        popover::btn_ghost(
+                            &theme,
+                            &format!("{name} · {runs} run{}", if runs == 1 { "" } else { "s" }),
+                            format!("retired-{id}"),
+                        )
+                        .id(SharedString::from(format!("retired-{id}")))
+                        .debug_selector(move || format!("retired-task-{selector}"))
+                        .on_click(cx.listener(move |p, _, _, cx| {
+                            let device = p.target.clone();
+                            p.show_task(open.clone(), device, cx)
+                        }))
+                    })),
+            );
+        }
+        for candidate in self.snapshot.candidates.clone() {
+            let draft = candidate.clone();
+            let name = candidate.draft.name.clone();
+            content = content.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .py(px(10.0))
                     .border_b_1()
                     .border_color(theme.border)
-                    .child(div().text_size(px(15.0)).child(task.draft.name.clone()))
-                    .child(
+                    .child(format!(
+                        "{name} · {} in Claude",
+                        if candidate.source_enabled {
+                            "Enabled"
+                        } else {
+                            "Disabled"
+                        }
+                    ))
+                    .children(candidate.warnings.into_iter().map(|w| {
                         div()
                             .text_size(px(12.0))
                             .text_color(theme.text_muted)
-                            .child(format!(
-                                "{} · {schedule} · {detail}{}",
-                                if task.draft.enabled {
-                                    "Enabled"
-                                } else {
-                                    "Paused"
-                                },
-                                next_run_label(&task)
-                                    .map(|next| format!(" · {next}"))
-                                    .unwrap_or_default()
-                            )),
-                    );
-                let mut actions = div().flex().flex_wrap().gap(px(6.0));
-                if let Some(chat) = latest {
-                    actions = actions.child(
-                        popover::btn_ghost(&theme, "Open latest", format!("latest-{}", task.id))
-                            .id(SharedString::from(format!("latest-{}", task.id)))
-                            .on_click(
-                                cx.listener(move |p, _, _, cx| p.open_chat(chat.clone(), cx)),
-                            ),
-                    );
-                }
-                actions = actions
+                            .child(w)
+                    }))
                     .child(
-                        popover::btn_ghost(&theme, "Edit", format!("edit-{}", task.id))
-                            .id(SharedString::from(format!("edit-{}", task.id)))
-                            .debug_selector({
-                                let id = task.id.clone();
-                                move || format!("task-edit-{id}")
-                            })
-                            .on_click(cx.listener(move |p, _, _, cx| {
-                                if !p.busy {
-                                    p.edit(Some(edit.clone()), cx)
-                                }
-                            })),
-                    )
-                    .child(
-                        popover::btn_ghost(&theme, "Run now", format!("run-{}", task.id))
-                            .id(SharedString::from(format!("run-{}", task.id)))
+                        popover::btn_ghost(&theme, "Import paused", format!("import-{name}"))
+                            .id(SharedString::from(format!("import-{name}")))
                             .on_click(cx.listener(move |p, _, _, cx| {
                                 p.call(
-                                    ScheduledTasksRequest::RunNow {
-                                        id: run_id.clone(),
+                                    ScheduledTasksRequest::Import {
+                                        candidate: draft.clone(),
                                         operation_id: uuid::Uuid::new_v4().to_string(),
                                     },
                                     cx,
                                 )
                             })),
-                    )
-                    .child(
-                        popover::btn_ghost(
-                            &theme,
-                            if task.draft.enabled {
-                                "Pause"
-                            } else {
-                                "Enable"
-                            },
-                            format!("toggle-{}", task.id),
-                        )
-                        .id(SharedString::from(format!("toggle-{}", task.id)))
-                        .on_click(cx.listener(move |p, _, _, cx| {
-                            let mut draft = toggle.draft.clone();
-                            draft.enabled = !draft.enabled;
-                            p.call(
-                                ScheduledTasksRequest::Save {
-                                    id: toggle.id.clone(),
-                                    expected_revision: toggle.revision,
-                                    draft,
-                                    operation_id: uuid::Uuid::new_v4().to_string(),
-                                },
-                                cx,
-                            )
-                        })),
-                    )
-                    .child(
-                        popover::btn_ghost(&theme, "Delete", format!("delete-{}", task.id))
-                            .id(SharedString::from(format!("delete-{}", task.id)))
-                            .on_click(cx.listener(move |p, _, _, cx| {
-                                p.call(
-                                    ScheduledTasksRequest::Delete {
-                                        id: delete.id.clone(),
-                                        expected_revision: delete.revision,
-                                        operation_id: uuid::Uuid::new_v4().to_string(),
-                                    },
-                                    cx,
-                                )
-                            })),
-                    );
-                row = row.child(actions);
-                content = content.child(row);
-            }
-            let retired: Vec<(String, String, usize)> = self
-                .target
-                .as_deref()
-                .map(|device| {
-                    retired_identities(&self.state.read(cx).chats, device)
-                        .into_iter()
-                        .map(|(id, name, n)| (id.to_owned(), name.to_owned(), n))
-                        .collect()
-                })
-                .unwrap_or_default();
-            if !retired.is_empty() {
-                content = content.child(
-                    div()
-                        .id("retired-tasks")
-                        .debug_selector(|| "retired-tasks".into())
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.0))
-                        .mt(px(16.0))
-                        .child(div().text_size(px(16.0)).child("Retired tasks"))
-                        .child(div().text_size(px(12.0)).text_color(theme.text_muted).child(
-                            "Runs of deleted tasks and Claude tasks never imported into Mast. They are hidden from the sidebar, Overview and Work Outline.",
-                        ))
-                        .children(retired.into_iter().map(|(id, name, runs)| {
-                            let open = id.clone();
-                            let selector = id.clone();
-                            popover::btn_ghost(
-                                &theme,
-                                &format!("{name} · {runs} run{}", if runs == 1 { "" } else { "s" }),
-                                format!("retired-{id}"),
-                            )
-                            .id(SharedString::from(format!("retired-{id}")))
-                            .debug_selector(move || format!("retired-task-{selector}"))
-                            .on_click(cx.listener(move |p, _, _, cx| {
-                                let device = p.target.clone();
-                                p.show_task(open.clone(), device, cx)
-                            }))
-                        })),
-                );
-            }
-            for candidate in self.snapshot.candidates.clone() {
-                let draft = candidate.clone();
-                let name = candidate.draft.name.clone();
-                content = content.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.0))
-                        .py(px(10.0))
-                        .border_b_1()
-                        .border_color(theme.border)
-                        .child(format!(
-                            "{name} · {} in Claude",
-                            if candidate.source_enabled {
-                                "Enabled"
-                            } else {
-                                "Disabled"
-                            }
-                        ))
-                        .children(candidate.warnings.into_iter().map(|w| {
-                            div()
-                                .text_size(px(12.0))
-                                .text_color(theme.text_muted)
-                                .child(w)
-                        }))
-                        .child(
-                            popover::btn_ghost(&theme, "Import paused", format!("import-{name}"))
-                                .id(SharedString::from(format!("import-{name}")))
-                                .on_click(cx.listener(move |p, _, _, cx| {
-                                    p.call(
-                                        ScheduledTasksRequest::Import {
-                                            candidate: draft.clone(),
-                                            operation_id: uuid::Uuid::new_v4().to_string(),
-                                        },
-                                        cx,
-                                    )
-                                })),
-                        ),
-                );
-            }
+                    ),
+            );
         }
-        div()
+        let list = div()
             .id("scheduled-tasks-page")
             .size_full()
             .overflow_y_scroll()
             .child(content)
+            .into_any_element();
+        self.layout(list, &theme, cx)
     }
 }
 
@@ -2440,7 +2303,7 @@ mod tests {
             "the main view lists tasks, not runs"
         );
         let edit = cx
-            .debug_bounds("task-edit-morning")
+            .debug_bounds("task-row-morning")
             .expect("the task has an edit action")
             .center();
         cx.simulate_click(edit, gpui::Modifiers::default());
@@ -2493,7 +2356,7 @@ mod tests {
             assert_eq!(p.snapshot.tasks.len(), 2);
         });
         let edit_second = cx
-            .debug_bounds("task-edit-weekly")
+            .debug_bounds("task-row-weekly")
             .expect("every configured task is editable")
             .center();
         cx.simulate_click(edit_second, gpui::Modifiers::default());

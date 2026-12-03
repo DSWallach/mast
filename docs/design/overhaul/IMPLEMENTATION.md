@@ -40,12 +40,14 @@ Behaviour (`StyleBehavior`). These components read the flags:
 - `help_cards` (Guided): `components::help_card` (`components/help_card_parts.rs`) and `changes_parts.rs` walkthrough guidance.
 - `full_breadcrumbs` (new, Guided): `components::breadcrumb_depth`, read by the chat header breadcrumb (`shell/chat_item_ui.rs`). Minimal and Compact show the last two path segments.
 - `single_summary_chip` (new, Minimal): `components::visible_summary_chips`, read by `detail_section_keyed` (`components/outline_parts/sections.rs`), so a closed section shows one summary chip.
+- `secondary_columns` (new, T9; Minimal and Guided, the mockups' `.mg`): tables and KPI rows keep their secondary columns. Readers: the Scheduled table's Agent and Run/Open columns, its Paused filter and the next-24-hours strip (`scheduled_tasks/table.rs`); the Token usage Share column and side column beside the ledger (`settings/token_usage/ledger.rs`).
+- `detail_columns` (new, T9; Guided only, the mockups' `.g`): detail columns and fields. Readers: the Scheduled Work item column, `interactive` tag and device note; the Token usage trend bar, the fifth and sixth KPIs and the filter row labels; six account windows instead of four (`settings/accounts/windows.rs`).
 
 Help cards: one component, `components::help_card(page, title, body, theme, cx)`. It renders only when the layout has help cards and the page id isn't in `UiSettings.dismissed_help_cards`. "Dismiss" calls `ui_style::dismiss_help_card` (saved immediately); Settings → Appearance → Layout → "Show help cards again" calls `ui_style::show_help_cards_again`. Pages with a card: Appearance (`appearance`), review walkthrough (`review-walkthrough`), Overview sidebar (`sidebar`), item details (`item-details`), work outline (`outline`). Selectors: `help-card-<page>`, `dismiss-help-<page>`.
 
 Sidebar density: the layout is the only density control. The sidebar View menu's "Compact rows" toggle and `UiSettings.sidebar_compact` are removed; Overview sidebar rows are always one line at the layout's row height (search results keep their two-line rows). An older settings file's `sidebarCompact` value loads silently, is ignored and isn't written back (`removed_sidebar_compact_setting_loads_silently_and_is_dropped`).
 
-Not in this ticket: the Compact status bar and right-pane drawer (T5). `StyleBehavior.status_bar`, `outline_columns`, `walkthrough_rail` and `reveal` still have no readers.
+Not in this ticket: the Compact status bar and right-pane drawer (T5, see Workspace). `StyleBehavior.outline_columns` still has no readers.
 
 Deviations:
 - Guided type is no longer 1/16 larger, and its controls are 30 px rather than 34, matching the mockup's 13 px base and 30 px controls.
@@ -91,10 +93,36 @@ Appearance page built (ticket T3, R5) in `crates/ui/src/settings/appearance.rs`.
 - Status light: the Live app icon toggle (`appearance-live-app-icon-toggle`), the same `live_app_icon` setting as on the Notifications page.
 - Settings: `UiSettings.dismissed_help_cards` (list of page ids) and `UiSettings.compact_sidebar_width` (new, default 232) round-trip with the rest of the settings file.
 
+Token usage and Accounts built (ticket T9a, R15):
+- Token usage (`settings/token_usage.rs`, `settings/token_usage/ledger.rs`): a KPI row (Total tokens, Cache read share, Output, Runs; Guided adds Failed or partial and Findings), then on Overview an activity ledger (`usage-ledger`, rows `usage-activity-<n>`: Activity, Runs, Tokens, Share in Minimal and Guided, a trend bar in Guided) beside a side column (By role, top three Efficiency findings). Compact puts the side column under the ledger. Filter rows lose their labels outside Guided. All six existing tabs stay, so every view is reachable in every layout (D-63).
+- Accounts (`settings/accounts.rs`, `settings/accounts/windows.rs`): under the subtitle, a strip of the active accounts' usage windows (`accounts-windows`): percent used, reset and the cap that applies (hard cap, or freeze cap once past it). Four tiles, six in Guided. A help-card slot (`accounts`) with TODO text for T13. Caps, overrides and headroom stay in the Quota caps section below.
+- Shared parts: `components/table_parts.rs` (data table, header, row, cells, state dot, chip, KPI tile and row, segmented control, page top bar, pane section header).
+
+Data gaps (shown as `—` or left out, not faked): no per-group cost, output or cache figures, so no Cost column or Estimated cost KPI (the engine keeps a price list but sends the UI only its status through `GetPricingStatus`, not per-model prices, and the snapshot has no per-model split to price; engine gap) and no per-activity Agent type, Output or Trend columns; no By model or By token type breakdown; no Headroom KPI on Token usage; no Export CSV; Accounts has no "Used by N chats" count, no reservation list or Release reservation action, and no credit fallback order editor.
+
 Deviations: the mockup puts Layout first; the ticket order (Theme, Accent, Fonts, Layout, Overview, Status light) is used. The mockup's per-state status light toggles don't exist in the app, so the section holds the single Live app icon toggle. Background effect and Panels hold existing rows the mockup doesn't place.
 
 ## Workspace (R7–R9)
-Not started.
+Compact pane dock (ticket T5, R7, D-70). `StyleBehavior.pane_dock` (Compact only) replaces the unread `walkthrough_rail` flag. With it set, Compact has no right pane: opening any right-pane surface on a chat (Item, Team, Changes, a file or artifact tab, Review) makes the pane the main window, and the chat docks below it. The pane's tab strip stays in the titlebar band and carries Close (esc) instead of the expand toggle. The dock has a 28 px header with the `▴ Chat ⌘J` control and the chat title, then the transcript and composer, so typing and sending work while docked.
+- State machine: `crates/ui/src/pane_dock.rs` (`PaneDock`, `DockEvent`, `DockLayout`). It holds only whether ⌘J expanded the dock. Opening or closing a pane, switching tab, navigating to another chat or route, and switching layout all collapse it again. The shell applies these from `set_surfaces_open` and from `sync_pane_dock`, which runs once a frame and compares the layout's `pane_dock` flag, the route, the chat and the active tab (`pane_dock::change_event`).
+- Shell: `dock_layout`, `pane_takeover`, `dock_owns_keys`, `toggle_dock_expand` and `close_docked_pane` in `shell.rs`. The docked layout reuses the takeover width (`pane_takeover` stands in for `right_pane_expanded` in `right_target`, the frame, the resize handle and the bounce), and the root render stacks the pane over the dock in the centre column. The conversation keeps the column's full width, with no rail and no chat header metadata.
+- Keys: ⌘J (the Toggle terminal binding) expands and collapses the dock only while a Compact pane is open; otherwise it still toggles the terminal (`shell/action_bindings.rs`). esc closes the pane before "esc stops the agent" is considered, so a second esc still interrupts (`shell/key_routing.rs`). Overlays keep esc first.
+- Components: `components/dock_parts.rs` (`dock_header`, `dock_expand_control`, `pane_close`, `key_cap`). Selectors: `pane-dock`, `dock-header`, `dock-expand`, `pane-close`.
+- Dock height: `pane_dock::docked_height`, computed rather than fixed. It is the 28 px header + an 8 px top inset + 3 transcript lines at the layout's line height (`transcript::USER_LINE_HEIGHT` × `type_scale`, 20.3 px in Compact) + the composer stack as measured that frame (`bottom_stack`: the pill, its status line and the Worktree/branch row, about 110 px when empty). That is about 207 px in Compact. Why: the mockup's dock is header + last turn + composer, and the 188 px figure left almost no transcript once the composer took its share. Three lines show the end of the last turn. A taller draft grows the dock instead of squeezing the transcript out, and the dock never exceeds the column. David judges the result in the D-54 screenshot review.
+- Minimal and Guided are unchanged: their `pane_dock` is false, so `DockLayout` is always `Full`.
+
+Status bar (R8). `StyleBehavior.status_bar` (Compact) shows a 24 px bar along the window's bottom edge, under the sidebar and the content. Left to right it shows running chats, needs you, the active build, then (right-aligned) the selected chat's branch and quota.
+- Model: `crates/ui/src/status_bar.rs` (`StatusBar::new(StatusBarInput)`).
+  - Running is the running popover's active count.
+  - Needs you is `required_actions::needs_you_count` (unresolved requests plus pending proposals, the Overview's count), with chats waiting on input as its native inputs.
+  - The build is the first building job, else the first queued one, plus "quiet window" when the desktop is in one.
+  - Quota is the Default-login account with the fullest window (managed accounts only when there is none), warning at the provider's hard cap or 90%.
+- Inputs: gathered by `shell/status_bar_ui.rs`, which caches the bar and rebuilds it only when its inputs change: the shell's state fingerprint, each outline snapshot, the usage revision, the branch, or the clock's second. Element: `dock_parts::status_bar` (selector `status-bar`).
+- It replaces the sidebar footer (01-workspace Compact note). With `status_bar` set, the sidebar drops its footer row, and Settings (a gear, `status-bar-settings`) and the account menu (`user-menu`) sit at the bar's right end, so both keep a route (D-63). Minimal and Guided keep the footer. Tests: `shell/sidebar_settings_tests.rs`. The mockup's usage pill (a titlebar quota meter) and build chip have no in-window counterpart in the app: usage lives in the OS menu bar and builds in the running popover, so there is nothing else to remove.
+
+`reveal` keeps its readers (`reveal_on_hover` in comment, history, changes and conversation parts), so it stays.
+
+Not in this ticket: the Scheduled definition and Review panes (T9). The Scheduled page has no definition pane yet, and full-width Review is its own route, so their docks (`▴ Tasks`, `▴ Diff`) aren't wired. Review opened as a right-pane tab on a chat docks the chat like any other surface.
 
 ## Overview (R10, R11)
 Not started. The row menu is in `work_outline/context_menu.rs` and `shell/work_outline_menu_ui.rs`.
@@ -152,7 +180,18 @@ Layout differences are read from two new `StyleBehavior` flags and `labels`, nev
 - Hand off: per-worker toggles (`HandOffOrchestratorParams` has no worker selection), Keep pin, "since generation N", and the summary's provenance.
 
 ## Scheduled (R16)
-Not started.
+Built (ticket T9a) in `crates/ui/src/scheduled_tasks.rs` and `scheduled_tasks/table.rs`.
+- Top bar: device segments (`task-host-<id>`), filter segments All, Due (next run within 24 h), Failing (newest run failed or interrupted) and Paused (Minimal and Guided; `tasks-filter-<name>`), Refresh, New task.
+- Table (`scheduled-task-table`, rows `task-row-<id>`): state dot, Task, Schedule, Next run, Last run (`ok · 6h · 2m 10s`; the state word only in Guided), Agent and Run/Open (Minimal and Guided), Work item (Guided), and the enabled switch (`task-toggle-<id>`). Clicking a row opens its definition.
+- Next 24 hours strip (`scheduled-day-strip`, Minimal and Guided): one mark per enabled task at its first run, `×N` for repeats, counted with the engine's schedule evaluator.
+- Definition pane (`scheduled-task-pane`): name, active or paused chip, run count and Close (`tasks-manage`); sections Definition (the existing editor fields, then Save, Preview, Run now, Pause or Enable, Delete), Last result (the newest results artifact's title and revision, Open run chat) and Runs (`N ok · M failed`; three rows in Compact, five otherwise, then Show all).
+- Minimal and Guided put the pane on the right at 400 px on the pane fill (`pane_bg`). Compact (D-70, `pane_dock`) makes the definition the main window with the table docked under it at 188 px (`scheduled-tasks-dock`, header `▴ Tasks ⌘J`). ⌘J expands the dock and esc closes the definition; the shell routes both to the page while it owns them (`Shell::scheduled_dock_page`).
+- Guided help-card slot (`scheduled`) with TODO text for T13.
+- Tests: view-model units in `scheduled_tasks/table.rs`; ui-driver scenario `scheduled-dock`; preview screen `scheduled`.
+
+Data gaps: no task order field, so no reordering; no per-task account; runs carry no tokens or cost, so the Runs rows show date, title and state only; the page can open a run's chat but not the results artifact itself (`TaskPageEvent` has only `OpenChat`).
+
+Deviations: the import, cleanup, briefing index, retention, retired tasks and import candidates controls stay under the table. The editor keeps every field in every layout so nothing becomes unreachable.
 
 ## Review (R17)
 Not started.

@@ -101,7 +101,7 @@ impl Shell {
         let browser_dragging = cx.has_active_drag();
         #[cfg(target_os = "macos")]
         let browser_resize_inset = if self.right_pane_open(cx)
-            && !self.right_pane_expanded
+            && !self.pane_takeover(cx)
             && !self.tween_active(self.right_tween)
         {
             // The browser starts inside the panel's one-point left border.

@@ -189,6 +189,7 @@ pub fn render(
             initialize(&data_dir, style, layout, appearance, &theme_id, cx);
             let view: AnyView = match screen.as_str() {
                 "chat" => mast_ui::snapshot::chat_fixture(data_dir, cx).into(),
+                "chat-item" => mast_ui::snapshot::chat_item_fixture(data_dir, cx).into(),
                 "outline-shortcuts" => {
                     let shell = mast_ui::snapshot::chat_fixture(data_dir, cx);
                     shell.update(cx, |shell, cx| shell.fixture_snapshot_outline_shortcuts(cx));
@@ -219,6 +220,7 @@ pub fn render(
                 "token-usage-efficiency" => mast_ui::snapshot::token_usage_fixture(4,cx).into(),
                 "token-usage-turns" => mast_ui::snapshot::token_usage_fixture(5,cx).into(),
                 "scheduled-task-editor" => mast_ui::snapshot::scheduled_task_editor_fixture(cx).into(),
+                "scheduled" => mast_ui::snapshot::scheduled_fixture(cx).into(),
                 "scheduled-tasks-briefing-index" => mast_ui::snapshot::scheduled_tasks_briefing_index_fixture(cx).into(),
                 "space-settings" => mast_ui::snapshot::space_settings_fixture(data_dir.clone(), cx).into(),
                 "settings-accounts" => mast_ui::settings::accounts::preview_fixture(cx).into(),

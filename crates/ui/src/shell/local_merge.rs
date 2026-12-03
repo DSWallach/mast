@@ -74,6 +74,20 @@ impl Shell {
         page
     }
 
+    /// The Scheduled page when it owns ⌘J and esc: Compact (D-70), its
+    /// definition open over the docked task table.
+    pub(super) fn scheduled_dock_page(
+        &self,
+        cx: &gpui::App,
+    ) -> Option<Entity<crate::scheduled_tasks::ScheduledTasksPage>> {
+        if !matches!(self.route, Route::ScheduledTasks) {
+            return None;
+        }
+        self.scheduled_tasks_page
+            .clone()
+            .filter(|page| page.read(cx).dock_owns_keys(cx))
+    }
+
     pub(super) fn open_scheduled_tasks(&mut self, history: Option<String>, cx: &mut Context<Self>) {
         self.dismiss_overview_overlay(cx);
         self.route = Route::ScheduledTasks;

@@ -1,0 +1,2 @@
+- UI: Scheduled tasks is now a table with All, Due, Failing and Paused filters and a strip of the next 24 hours. Clicking a task opens its definition beside the table, with its last result and recent runs; in the Compact layout the definition takes the window and the table docks below it (⌘J expands it, esc closes the definition).
+- UI: Token usage opens on a row of key figures and an activity ledger with a side column for roles and efficiency findings. Accounts shows each active account's usage windows with the cap that applies to them.

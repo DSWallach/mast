@@ -1,0 +1,70 @@
+# Scheduled (R16, D-70): in Minimal the task table and the definition pane sit
+# side by side; in Compact the definition takes the window and the table docks
+# below it, ⌘J expands the dock, and esc or Close gives the table the window back.
+name: scheduled-dock
+world: { preset: scheduled-pins, seed: 1 }
+screenshot: every-step
+steps:
+  - click: "#scheduled-tasks-navigation"
+    caption: Open Scheduled tasks from the sidebar clock.
+  - expect:
+      visible: "#scheduled-task-table"
+      not_visible: "#scheduled-task-pane"
+      timeout_ms: 10000
+    criterion: scheduled-dock.table
+    caption: The page opens on the task table with no definition open.
+  - expect: { visible: "#task-row-fixture-task-1-0" }
+    caption: Weekly report has a row.
+  - click: "#task-row-fixture-task-1-0"
+    caption: Open Weekly report.
+  - expect:
+      visible: "#scheduled-task-pane"
+      not_visible: "#scheduled-tasks-dock"
+    criterion: scheduled-dock.side-pane
+    caption: Minimal shows the definition beside the table, not in a dock.
+  - expect: { visible: "#scheduled-task-table" }
+    caption: The table stays visible beside the pane.
+  - click: "#tasks-manage"
+    caption: Close the definition.
+  - key: "mod-,"
+    caption: Open Settings.
+  - click: "#settings-nav-Appearance"
+    caption: Open Appearance.
+  - scroll: { at: "#appearance-page", dy: -600 }
+    caption: Scroll down to the Layout chooser.
+  - click: "#layout-card-Compact"
+    caption: Pick the Compact layout.
+  - click: "#settings-back"
+    caption: Leave Settings.
+  - click: "#scheduled-tasks-navigation"
+    caption: Open Scheduled tasks again.
+  - click: "#task-row-fixture-task-1-1"
+    caption: Open Morning briefing.
+  - expect:
+      visible: "#scheduled-task-pane"
+      timeout_ms: 10000
+    criterion: scheduled-dock.pane-is-main
+    caption: In Compact the definition is the main window.
+  - expect:
+      visible: "#scheduled-tasks-dock"
+    criterion: scheduled-dock.docked
+    caption: The task table docks along the bottom under a Tasks ⌘J header.
+  - key: "mod-j"
+    caption: Press ⌘J to expand the dock.
+  - expect:
+      visible: "#scheduled-task-table"
+      not_visible: "#scheduled-task-pane"
+    criterion: scheduled-dock.expand
+    caption: The dock fills the page; the definition is hidden.
+  - key: "mod-j"
+    caption: Press ⌘J again to collapse the dock.
+  - expect: { visible: "#scheduled-task-pane" }
+    criterion: scheduled-dock.collapse
+    caption: The definition is back above the dock.
+  - key: "escape"
+    caption: Press esc.
+  - expect:
+      visible: "#scheduled-task-table"
+      not_visible: "#scheduled-tasks-dock"
+    criterion: scheduled-dock.esc-closes
+    caption: esc shuts the definition and the table gets the whole page back.
