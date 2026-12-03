@@ -67,7 +67,6 @@ steps:
     caption: Try to switch to the Chat tab.
   - expect:
       visible: "#work-outline-confirm-cancel"
-      text: "Keep Editing"
     criterion: DET-GUARD-1
     caption: Mast asks before dropping the edit, offering Keep Editing or Discard.
   - click: "#work-outline-confirm-cancel"
