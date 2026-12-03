@@ -12961,6 +12961,14 @@ fn held_reports(rig: &Rig, chat: &str) -> Vec<String> {
     rig.core.orchestrator_wakes.status(chat).held.iter().filter_map(|e| e.report.clone()).collect()
 }
 
+/// Reports `chat` holds or was already told, once each. A slow run can pass
+/// the 120 s batch window, so a report may be delivered before it is checked.
+fn reports_seen(rig: &Rig, chat: &str) -> Vec<String> {
+    let status = rig.core.orchestrator_wakes.status(chat);
+    let mut seen = std::collections::HashSet::new();
+    status.held.iter().chain(&status.recent).filter(|e| seen.insert(e.id.clone())).filter_map(|e| e.report.clone()).collect()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn digest_routing_with_and_without_space_manager() {
     // REQ-49
@@ -12993,7 +13001,7 @@ async fn digest_routing_with_and_without_space_manager() {
     rig.core.orchestrator_wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
     let sent = rig.core.orchestrator_wakes.report_to_parent(&lead, "LEAD-NOTE slice green").await.unwrap();
     assert_eq!(sent.parent_chat_id, manager);
-    assert!(held_reports(&rig, &sm).iter().all(|r| !r.contains("LEAD-NOTE")));
+    assert!(reports_seen(&rig, &sm).iter().all(|r| !r.contains("LEAD-NOTE")));
 
     // The Space Manager's own direct child reports to it as any child does.
     let child = launch(&rig, &params(&rig, "sm-child", "Space Manager helper")).await.unwrap().chat_id;
@@ -13001,7 +13009,7 @@ async fn digest_routing_with_and_without_space_manager() {
     rig.core.orchestrator_wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
     let sent = rig.core.orchestrator_wakes.report_to_parent(&child, "SM-CHILD sweep done").await.unwrap();
     assert_eq!(sent.parent_chat_id, sm);
-    assert_eq!(held_reports(&rig, &sm).iter().filter(|r| r.contains("SM-CHILD")).count(), 1);
+    assert_eq!(reports_seen(&rig, &sm).iter().filter(|r| r.contains("SM-CHILD")).count(), 1);
 
     // A live parent keeps the report; the Space Manager gets a digest copy.
     let (_, boss) = second_project_manager(&rig, "project-boss").await;
@@ -13014,7 +13022,7 @@ async fn digest_routing_with_and_without_space_manager() {
         "the parent's report",
     )
     .await;
-    let copies: Vec<String> = held_reports(&rig, &sm).into_iter().filter(|r| r.contains("PROJ-A copied up")).collect();
+    let copies: Vec<String> = reports_seen(&rig, &sm).into_iter().filter(|r| r.contains("PROJ-A copied up")).collect();
     assert_eq!(copies.len(), 1, "{copies:?}");
     assert!(copies[0].starts_with(&header), "{}", copies[0]);
     // The copy does not depend on the parent's own report setting.
@@ -13023,13 +13031,13 @@ async fn digest_routing_with_and_without_space_manager() {
     rig.core.orchestrator_wakes.set_settings(&boss, off).await;
     let sent = rig.core.orchestrator_wakes.report_to_parent(&manager, "PROJ-A quiet parent").await.unwrap();
     assert_eq!((sent.parent_chat_id.as_str(), sent.delivery.as_str()), (boss.as_str(), "parentReportsOff"));
-    assert!(held_reports(&rig, &sm).iter().any(|r| r.starts_with(&header) && r.contains("PROJ-A quiet parent")));
+    assert!(reports_seen(&rig, &sm).iter().any(|r| r.starts_with(&header) && r.contains("PROJ-A quiet parent")));
     // A parent that is the Space Manager itself gets the report once, not a copy too.
     rig.core.workspace.set_chat_parent(&manager, Some(&sm), "user", 3).unwrap();
     rig.core.orchestrator_wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
     let sent = rig.core.orchestrator_wakes.report_to_parent(&manager, "PROJ-A to its parent").await.unwrap();
     assert_eq!(sent.parent_chat_id, sm);
-    let to_sm: Vec<String> = held_reports(&rig, &sm).into_iter().filter(|r| r.contains("PROJ-A to its parent")).collect();
+    let to_sm: Vec<String> = reports_seen(&rig, &sm).into_iter().filter(|r| r.contains("PROJ-A to its parent")).collect();
     assert_eq!(to_sm.len(), 1, "{to_sm:?}");
     assert!(!to_sm[0].starts_with("[Project digest"), "{}", to_sm[0]);
     rig.core.workspace.set_chat_parent(&manager, Some(&boss), "user", 4).unwrap();
@@ -13038,13 +13046,13 @@ async fn digest_routing_with_and_without_space_manager() {
     rig.core.orchestrator_wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
     let sent = rig.core.orchestrator_wakes.report_to_parent(&manager, "PROJ-A orphaned").await.unwrap();
     assert_eq!(sent.parent_chat_id, sm);
-    assert!(held_reports(&rig, &sm).iter().any(|r| r.starts_with(&header) && r.contains("PROJ-A orphaned")));
+    assert!(reports_seen(&rig, &sm).iter().any(|r| r.starts_with(&header) && r.contains("PROJ-A orphaned")));
 
     // Turned off: back to the behaviour without one.
     space_manager_enabled(&rig, false, "sm-off").await;
     let refused = rig.core.orchestrator_wakes.report_to_parent(&manager, "PROJ-A after").await.unwrap_err();
     assert!(refused.contains("archived"), "{refused}");
-    assert!(held_reports(&rig, &sm).iter().all(|r| !r.contains("PROJ-A after")));
+    assert!(reports_seen(&rig, &sm).iter().all(|r| !r.contains("PROJ-A after")));
     rig.core.shutdown().await;
 }
 
@@ -13272,15 +13280,15 @@ async fn a_project_role_with_a_parent_on_another_device_still_digests_to_the_spa
     wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
     let sent = wakes.report_to_parent(&manager, "PROJ-R no link").await.unwrap();
     assert_eq!(sent.parent_chat_id, sm);
-    assert!(held_reports(&rig, &sm).iter().any(|r| r.starts_with(&header) && r.contains("PROJ-R no link")));
+    assert!(reports_seen(&rig, &sm).iter().any(|r| r.starts_with(&header) && r.contains("PROJ-R no link")));
     // Through a peer link: the peer gets the report and the Space Manager a copy.
     wakes.set_remote_reports(Arc::new(RemoteParent(manager.clone())));
     let sent = wakes.report_to_parent(&manager, "PROJ-R via peer").await.unwrap();
     assert_eq!(sent.parent_chat_id, "peer:remote-boss");
-    assert!(held_reports(&rig, &sm).iter().any(|r| r.starts_with(&header) && r.contains("PROJ-R via peer")));
+    assert!(reports_seen(&rig, &sm).iter().any(|r| r.starts_with(&header) && r.contains("PROJ-R via peer")));
     let done = mast_proto::ReportCompletion { tested_sha: "abcdef1".into(), evidence: "green".into(), ..Default::default() };
     wakes.report_to_parent_with(&manager, "PROJ-R peer done", Some(&done)).await.unwrap();
-    let held = held_reports(&rig, &sm);
+    let held = reports_seen(&rig, &sm);
     assert!(held.iter().any(|r| r.contains("PROJ-R peer done") && r.lines().next().unwrap().ends_with("status: Done")), "{held:?}");
     rig.core.shutdown().await;
 }
