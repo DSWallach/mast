@@ -913,6 +913,12 @@ impl Theme {
         flatten(self.manager_accent().opacity(0.6), self.bg)
     }
 
+    /// A true grey (no hue for the similarity check to trip on) at the
+    /// lightness of the muted text blended `weight` over the background.
+    fn role_grey(&self, weight: f32) -> Hsla {
+        hsla(0.0, 0.0, flatten(self.text_muted.opacity(weight), self.bg).l, 1.0)
+    }
+
     fn verifier_accent(&self) -> Hsla {
         let taken = [
             self.manager_accent(),
@@ -921,7 +927,7 @@ impl Theme {
             self.coordinator_accent(),
         ];
         self.extra_role_accent(&taken)
-            .unwrap_or_else(|| flatten(self.text_muted.opacity(0.75), self.bg))
+            .unwrap_or_else(|| self.role_grey(0.75))
     }
 
     fn reviewer_accent(&self) -> Hsla {
@@ -933,7 +939,7 @@ impl Theme {
             self.verifier_accent(),
         ];
         self.extra_role_accent(&taken)
-            .unwrap_or_else(|| flatten(self.text_muted.opacity(0.5), self.bg))
+            .unwrap_or_else(|| self.role_grey(0.5))
     }
 
     /// Workers are the plainest role: a hue clear of every other role when the
@@ -948,7 +954,7 @@ impl Theme {
             self.reviewer_accent(),
         ];
         self.extra_role_accent(&taken)
-            .unwrap_or_else(|| flatten(self.text_muted.opacity(0.3), self.bg))
+            .unwrap_or_else(|| self.role_grey(0.3))
     }
 
     /// A default for a role added after the Manager, pinned and Coordinator
