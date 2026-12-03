@@ -26,6 +26,9 @@ use crate::work_outline::templates::TemplateMenuAction;
 /// Width of the "Move under…" pop-up and of the menu it hangs from.
 const MOVE_UNDER_WIDTH: f32 = 280.0;
 const MENU_WIDTH: f32 = 264.0;
+/// Guided's one-line key help at the foot of the "Move under…" pop-up.
+const MOVE_UNDER_HINT: &str =
+    "\u{2191}\u{2193} move \u{b7} \u{21a9} move here \u{b7} \u{2190} back \u{b7} type to filter. Long lists scroll inside the menu.";
 
 /// The open "Move under…" pop-up: its target model and list scroll.
 pub(super) struct MoveUnderState {
@@ -520,16 +523,11 @@ impl Shell {
                 // Past Back, onto the first status.
                 state.active = state.enabled().get(1).copied();
                 cx.notify();
-                return;
             }
-            MenuAction::Back => {
-                self.work_outline_menu_back(cx);
-                return;
-            }
+            MenuAction::Back => self.work_outline_menu_back(cx),
             MenuAction::MoveUnder(chat_id) => {
                 state.active = Some(ix);
                 self.open_move_under(chat_id, cx);
-                return;
             }
             action => self.finish_work_outline_menu(action, window, cx),
         }
@@ -910,10 +908,10 @@ impl Shell {
         // The pop-up goes left of the menu when the right side has no room.
         let sub_left = f32::from(position.x) + MENU_WIDTH + MOVE_UNDER_WIDTH + 24.0
             > f32::from(window.viewport_size().width);
-        let sub = state.move_under.as_ref().map(|sub| {
-            render_move_under(sub, sub_left, &theme, cx)
-        });
-        let mut sub = sub;
+        let mut sub = state
+            .move_under
+            .as_ref()
+            .map(|sub| render_move_under(sub, sub_left, &theme, cx));
         let mut card = popover::popover_card(&theme)
             .w(px(MENU_WIDTH))
             .flex()
@@ -1014,7 +1012,7 @@ fn render_move_under(
                         .px(px(8.0))
                         .pt(px(6.0))
                         .pb(px(2.0))
-                        .text_size(crate::typography::ui_rems(11.0))
+                        .text_size(crate::typography::ui_rems(crate::typography::CAPTION_SIZE))
                         .text_color(theme.text_muted)
                         .truncate()
                         .child(group),
@@ -1042,7 +1040,7 @@ fn render_move_under(
                     el.bg(gpui::transparent_black())
                         .text_color(theme.text_faint)
                         .cursor_default()
-                        .child(div().flex_none().text_size(crate::typography::ui_rems(11.0)).child("current"))
+                        .child(div().flex_none().text_size(crate::typography::ui_rems(crate::typography::CAPTION_SIZE)).child("current"))
                 } else {
                     el.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                         if *hovered
@@ -1080,12 +1078,24 @@ fn render_move_under(
         .child(
             div()
                 .debug_selector(|| "move-under-filter".into())
+                // The menu card keeps the keyboard; a click on the box only
+                // makes sure it has it.
+                .on_mouse_down(gpui::MouseButton::Left, {
+                    let entity = cx.entity().downgrade();
+                    move |_, window, cx| {
+                        let _ = entity.update(cx, |this, cx| {
+                            if let Some(state) = this.work_outline_menu.get() {
+                                window.focus(&state.focus.clone(), cx);
+                            }
+                        });
+                    }
+                })
                 .flex()
                 .items_center()
                 .gap(px(6.0))
                 .px(px(8.0))
                 .h(px(28.0))
-                .rounded(px(6.0))
+                .rounded(px(Theme::CONTROL_RADIUS))
                 .border_1()
                 .border_color(theme.border)
                 .child(
@@ -1097,6 +1107,19 @@ fn render_move_under(
                 .child(filter),
         )
         .child(list)
+        // Guided explains the keys under the list; the other layouts rely on
+        // the menu's own key hints.
+        .when(theme.ui_style.behavior.help_cards, |card| {
+            card.child(popover::menu_separator(theme)).child(
+                div()
+                    .debug_selector(|| "move-under-hint".into())
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .text_size(crate::typography::ui_rems(crate::typography::CAPTION_SIZE))
+                    .text_color(theme.text_faint)
+                    .child(MOVE_UNDER_HINT),
+            )
+        })
         .relative()
         .child(
             gpui::canvas(
@@ -1761,6 +1784,103 @@ mod tests {
         assert!(cx.debug_bounds("move-under-menu").is_none());
         press(cx, "escape");
         assert!(!menu_open(&shell, cx));
+    }
+
+    /// The pop-up by keyboard: → opens it on the first enabled target, the
+    /// current parent is listed but skipped, typing filters, ← closes it back
+    /// onto the menu line, and ↩ moves the chat.
+    #[gpui::test]
+    fn move_under_pop_up_by_keyboard(cx: &mut gpui::TestAppContext) {
+        let role = |kind: mast_proto::StandingRoleKind, item: &str, chat: &str| mast_proto::StandingRole {
+            id: mast_proto::standing_role_id(kind, item),
+            role: kind,
+            scope_item_id: item.into(),
+            current_chat_id: Some(chat.into()),
+            chain: vec![chat.into()],
+            fallback_chain: Vec::new(),
+            state: mast_proto::StandingRoleState::Idle,
+            worker_model: None,
+            read_only: None,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut fixture = crate::work_outline::instructions::fixture::snapshot("s1");
+        fixture.standing_roles.push(role(mast_proto::StandingRoleKind::Manager, API, CHAT_UI));
+        fixture.standing_roles.push(role(mast_proto::StandingRoleKind::Lead, UI, CHAT_AUTH));
+        let (shell, _outline, _calls, cx) = menu_shell(cx, dir.path(), fixture);
+        let seen: Arc<Mutex<Vec<(String, serde_json::Value)>>> = Arc::default();
+        let sink = seen.clone();
+        shell.update(cx, |shell, cx| {
+            shell.state.update(cx, |state, cx| {
+                for chat in state.chats.iter_mut().filter(|chat| chat.id == CHAT_API) {
+                    chat.parent_chat_id = Some(CHAT_UI.into());
+                }
+                state.work_outline_actions_override =
+                    Some(WorkOutlineActions::scripted(Arc::new(move |method, params| {
+                        sink.lock().unwrap().push((method.to_string(), params.clone()));
+                        Ok(serde_json::json!({}))
+                    })));
+                cx.notify();
+            })
+        });
+        let pop_up = |shell: &Entity<Shell>, cx: &mut gpui::VisualTestContext| {
+            shell.read_with(cx, |shell, _| {
+                let sub = shell.work_outline_menu.get()?.move_under.as_ref()?;
+                Some((
+                    sub.model.targets().iter().map(|t| (t.id.clone(), t.current)).collect::<Vec<_>>(),
+                    sub.model.selected().map(|t| t.id.clone()),
+                ))
+            })
+        };
+
+        right_click(cx, &row_key::chat(CHAT_API));
+        assert!(menu_focused(&shell, cx), "the card owns the keyboard");
+        for _ in 0..rows(&shell, cx).len() {
+            if active(&shell, cx) == Some("move-under") {
+                break;
+            }
+            press(cx, "down");
+        }
+        assert_eq!(active(&shell, cx), Some("move-under"));
+        press(cx, "right");
+        let (targets, selected) = pop_up(&shell, cx).expect("→ opens the pop-up");
+        assert_eq!(
+            targets,
+            [(CHAT_UI.to_string(), true), (CHAT_AUTH.to_string(), false)],
+            "the current parent is listed, marked current"
+        );
+        assert_eq!(selected.as_deref(), Some(CHAT_AUTH), "the cursor skips the current parent");
+        assert!(cx.debug_bounds(selector(format!("move-under-target-{CHAT_UI}"))).is_some());
+        press(cx, "down");
+        assert_eq!(pop_up(&shell, cx).unwrap().1.as_deref(), Some(CHAT_AUTH), "and wraps past it");
+
+        // Typing filters; a filter that keeps only the current parent selects nothing.
+        press(cx, "u i");
+        assert_eq!(pop_up(&shell, cx).unwrap().1, None);
+        assert!(cx.debug_bounds(selector(format!("move-under-target-{CHAT_AUTH}"))).is_none());
+        press(cx, "enter");
+        assert!(menu_open(&shell, cx), "↩ with nothing selected moves nothing");
+        press(cx, "backspace backspace");
+        assert_eq!(pop_up(&shell, cx).unwrap().1.as_deref(), Some(CHAT_AUTH));
+
+        // ← closes the pop-up and leaves the cursor on the menu line.
+        press(cx, "left");
+        assert!(pop_up(&shell, cx).is_none());
+        assert!(menu_open(&shell, cx));
+        assert_eq!(active(&shell, cx), Some("move-under"));
+
+        // ↩ reopens it and ↩ again moves the chat.
+        press(cx, "enter");
+        assert!(pop_up(&shell, cx).is_some(), "↩ opens the pop-up");
+        press(cx, "enter");
+        cx.run_until_parked();
+        assert!(!menu_open(&shell, cx));
+        let seen = seen.lock().unwrap().clone();
+        let (_, params) = seen
+            .iter()
+            .find(|(method, _)| method == mast_rpc::methods::REPARENT_CHAT)
+            .expect("the move is sent");
+        assert_eq!(params["chatId"], CHAT_API);
+        assert_eq!(params["parentChatId"], CHAT_AUTH);
     }
 
     /// Chat rows, the Space root, and the Unassociated group get their own

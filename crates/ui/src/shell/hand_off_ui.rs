@@ -58,7 +58,8 @@ impl Shell {
     }
 
     /// Live Manager and Lead chats of the chat's Space that it could move under:
-    /// not itself, not already its parent, and not one of its own descendants.
+    /// not itself and not one of its own descendants. Its present parent is
+    /// listed too, marked `current`, so the pop-up can show it greyed.
     pub(super) fn reparent_targets(&self, chat_id: &str, cx: &App) -> Vec<crate::work_outline::move_under::MoveTarget> {
         let state = self.state.read(cx);
         let Some(chat) = state.chats.iter().find(|c| c.id == chat_id) else { return Vec::new() };
