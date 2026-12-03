@@ -2425,8 +2425,11 @@ mod tests {
                                 "{} {selection:?} {a:?} vs {b:?}",
                                 variant.id
                             );
-                            let manager_family = [ProjectManager, Lead];
-                            if manager_family.contains(a) && manager_family.contains(b) {
+                            // Today's four keep today's look (REQ-34); the new
+                            // roles must also stay clear in hue of every entry
+                            // as it is painted.
+                            let todays = [ProjectManager, Lead, Pinned, Coordinator];
+                            if todays.contains(a) && todays.contains(b) {
                                 continue;
                             }
                             let (fa, fb) = (flatten(fill, theme.bg), flatten(theme.role_strip(*b), theme.bg));
