@@ -461,6 +461,7 @@ fn project_row(project: &ProjectRowView, theme: &Theme, on_action: &OnAction) ->
     let selector = format!("space-briefing-project-{}", project.item_id);
     card(theme)
         .debug_selector(move || selector.clone())
+        .w_full()
         .border_l_4()
         .border_color(edge)
         .flex()

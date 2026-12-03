@@ -931,7 +931,7 @@ async fn seed_role_rows(core: &EngineCore, client: &mast_rpc::RpcClient, world: 
 }
 
 /// The Space status the `space-manager` preset publishes, with `{features}`, `{bugs}` and
-/// `{manager}` replaced by item and chat ids, and `{now}` by the world clock.
+/// `{manager}` replaced by item and chat ids, and `{now}` by the wall clock.
 pub const SPACE_MANAGER_STATUS: &str = r#"{
   "updatedAtMs": {now},
   "summary": "Features is moving; Bugs is blocked on a crash repro. Two things need you.",
@@ -971,12 +971,18 @@ async fn seed_space_manager(
     core.workspace
         .adopt_standing_role(mast_proto::StandingRoleKind::SpaceManager, &space.id, &chat.id, &[])
         .map_err(|error| format!("adopting the Space Manager role: {error}"))?;
+    // The briefing reads "Updated … ago" against the wall clock, so the status is stamped now
+    // rather than at the fixed world clock (which would read as months old).
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or(world.clock_ms);
     let body = SPACE_MANAGER_STATUS
         .replace("{features}", &world.items[SmallWorld::ROLES_ROWS_PROJECT].id)
         .replace("{bugs}", &bugs.id)
         .replace("{manager}", &world.chats[0].id)
-        .replace("{stale}", &(world.clock_ms - 3 * 24 * 60 * 60 * 1000).to_string())
-        .replace("{now}", &world.clock_ms.to_string());
+        .replace("{stale}", &(now_ms - 3 * 24 * 60 * 60 * 1000).to_string())
+        .replace("{now}", &now_ms.to_string());
     mast_proto::validate_space_status(&body)?;
     let path = main_repo(scratch, world).join("fixture-space-status.md");
     std::fs::write(&path, body).map_err(|e| e.to_string())?;
