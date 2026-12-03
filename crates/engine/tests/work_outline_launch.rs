@@ -2919,7 +2919,7 @@ async fn interrupted_automatic_handoff(
         if event != "automatic_handoff_attempt" || chat != owner || first.swap(false, SeqCst) {
             return false;
         }
-        gate.fetch_update(SeqCst, SeqCst, |left| left.checked_sub(1)).is_err()
+        gate.try_update(SeqCst, SeqCst, |left| left.checked_sub(1)).is_err()
     })));
     rig.core.test_inject_work_item_launch_fault(fault);
     let threshold = format!("Threshold turn for {tag}");
