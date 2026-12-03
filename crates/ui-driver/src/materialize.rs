@@ -924,6 +924,7 @@ async fn seed_role_rows(core: &EngineCore, client: &mast_rpc::RpcClient, world: 
             .adopt_standing_role(role, &world.items[item].id, &world.chats[chat].id, &[])
             .map_err(|error| format!("adopting the {role:?} role: {error}"))?;
     }
+    Ok(())
 }
 
 /// A Manager over project item 3, a Lead over item 4, a worker parented to the Manager and a chat on
