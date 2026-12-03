@@ -1072,8 +1072,14 @@ impl Theme {
             return None;
         }
         match self.role_colors(key).border {
+            // The magenta strip, deepened toward the text colour only as far
+            // as a visible border needs on pale themes (industrial-light).
             OutlineColor::ThemeDefault if key == RoleColorKey::SpaceManager => {
-                Some(self.role_strip(RoleColorKey::SpaceManager))
+                let strip = self.role_strip(RoleColorKey::SpaceManager);
+                (0..=100)
+                    .map(|step| flatten(strip.opacity(1.0 - step as f32 / 100.0), self.text))
+                    .find(|color| contrast_ratio(*color, self.bg) >= 1.6)
+                    .or(Some(strip))
             }
             border => self.resolve_outline_color(border),
         }

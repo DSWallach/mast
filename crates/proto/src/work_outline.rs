@@ -4325,7 +4325,7 @@ mod tests {
         // so the Space Manager's switch shows off.
         let older: WorkOutlineSnapshot = serde_json::from_value(serde_json::json!({
             "spaceId": "space",
-            "standingRoles": [{"id": "spaceManager:space", "role": "spaceManager", "scopeItemId": "space"}],
+            "standingRoles": [{"id": "spaceManager:space", "role": "spaceManager", "scopeItemId": "space", "chain": []}],
         }))
         .unwrap();
         assert!(older.skip_bulk_confirmation.is_empty());
