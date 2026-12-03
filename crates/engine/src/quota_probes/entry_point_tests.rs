@@ -3020,7 +3020,7 @@ async fn a_reply_continuing_an_idle_chat_goes_out_at_the_cap_only_when_the_user_
         let mut params = json!({
             "chatId": chat.as_str(),
             "prompt": {"text": prompt.as_str()},
-            "operationId": format!("continue-{label}"),
+            "operationId": format!("continue-{label}-reply"),
         });
         if let Some(origin) = origin {
             params["origin"] = json!(origin);
