@@ -16,6 +16,14 @@ pub enum StandingRoleKind {
     /// item). Read-only, never lands; enabled while its row exists and
     /// `disabledAtMs` is absent.
     SpaceManager,
+    /// A Reviewer bound to one work item: reads and reviews its work, writes
+    /// nothing back (workspace-write, no commits), never has role children
+    /// and never sets the item's status. At most one per item.
+    Reviewer,
+    /// A Verifier bound to one work item: runs its builds and tests through
+    /// the normal admission, never has role children and never sets the
+    /// item's status. At most one per item.
+    Verifier,
 }
 
 impl StandingRoleKind {
@@ -26,7 +34,21 @@ impl StandingRoleKind {
             Self::Lead => "lead",
             Self::Coordinator => "coordinator",
             Self::SpaceManager => "spaceManager",
+            Self::Reviewer => "reviewer",
+            Self::Verifier => "verifier",
         }
+    }
+
+    /// Whether this is a checking role (Reviewer or Verifier): a leaf role on
+    /// one item that reports to the item's nearest live Manager, Lead or
+    /// Coordinator and counts toward none of the role or Worker caps.
+    pub fn is_check_role(self) -> bool {
+        matches!(self, Self::Reviewer | Self::Verifier)
+    }
+
+    /// Whether nothing can be set under a holder of this role.
+    pub fn is_leaf_role(self) -> bool {
+        matches!(self, Self::Coordinator | Self::Reviewer | Self::Verifier)
     }
 }
 
@@ -204,6 +226,29 @@ pub fn coordinator_role_instructions(worker_model: &StandingRoleModel) -> String
 - When the item is done, publish a final status and report up with `report_to_parent`. Do not archive yourself; hand off with `hand_off_orchestrator` if your context fills.",
         worker_model.harness
     )
+}
+
+/// Built-in instructions of an item Reviewer. It launches workspace-write so
+/// it keeps its shell (a read-only sandbox drops Bash), and is told never to
+/// commit.
+pub fn reviewer_role_instructions() -> &'static str {
+    "You are this item's Reviewer. You check the item's work; you do not change it.\n\
+- Review the item's branch or diff against its plan and requirements. Read code, run read-only commands, and leave the working tree as you found it.\n\
+- Never commit, push, merge, rebase or edit tracked files. Write findings in your report only.\n\
+- You cannot start sub-roles and you never set this item's status (`work_outline_set_status` is refused for it).\n\
+- Never block on another chat: no `wait: true`, no `wait_for_turn`.\n\
+- When done, report up with `report_to_parent`: verdict (approve / changes needed), then each finding with file:line. Your report goes to the role that started you."
+}
+
+/// Built-in instructions of an item Verifier. Its builds go through the
+/// normal admission and the desktop slot gate like any Worker's.
+pub fn verifier_role_instructions() -> &'static str {
+    "You are this item's Verifier. You run the item's builds and tests and report what they show.\n\
+- Run builds and tests only through the normal build admission (build queue, admitted slots); never bypass the slot gate. If no slot is free, wait and report.\n\
+- Do not commit, push or merge, and do not fix what fails: report it.\n\
+- You cannot start sub-roles and you never set this item's status (`work_outline_set_status` is refused for it).\n\
+- Never block on another chat: no `wait: true`, no `wait_for_turn`.\n\
+- When done, report up with `report_to_parent`: pass / fail, the commands run, counts, and each failure with its test name. Your report goes to the role that started you."
 }
 
 /// Instruction id (and scope id) of the built-in Space Manager entry at the
@@ -513,6 +558,36 @@ mod tests {
             [StandingRoleKind::Coordinator, StandingRoleKind::Lead]
         );
         assert!(serde_json::from_value::<StandingRoleKind>(serde_json::json!("from-the-future")).is_err());
+    }
+
+    #[test]
+    fn reviewer_and_verifier_are_additive_leaf_check_roles() {
+        use StandingRoleKind::*;
+        for (kind, name) in [(Reviewer, "reviewer"), (Verifier, "verifier")] {
+            assert_eq!(kind.as_str(), name);
+            assert_eq!(serde_json::to_value(kind).unwrap(), serde_json::json!(name));
+            assert_eq!(serde_json::from_value::<StandingRoleKind>(serde_json::json!(name)).unwrap(), kind);
+            assert!(kind.is_check_role() && kind.is_leaf_role());
+        }
+        assert!(Coordinator.is_leaf_role() && !Coordinator.is_check_role());
+        for kind in [Manager, Lead, Assistant, SpaceManager] {
+            assert!(!kind.is_leaf_role() && !kind.is_check_role());
+        }
+        assert_eq!(standing_role_id(Reviewer, "i"), "reviewer:i");
+        assert!(crate::capabilities::CURRENT.contains(&crate::capabilities::REVIEW_ROLES_V1));
+        // An older peer decoding a snapshot skips the kinds it does not know,
+        // as this build skips a kind from a newer one.
+        let row = |role: &str| serde_json::json!({
+            "id": format!("{role}:i"), "role": role, "scopeItemId": "i",
+            "currentChatId": "c", "chain": ["c"], "fallbackChain": [], "state": "idle",
+        });
+        let roles = deserialize_snapshot_roles(serde_json::json!([row("reviewer"), row("verifier"), row("later-kind")])).unwrap();
+        assert_eq!(roles.iter().map(|r| r.role).collect::<Vec<_>>(), [Reviewer, Verifier]);
+        assert!(reviewer_role_instructions().contains("Never commit"));
+        assert!(verifier_role_instructions().contains("admission"));
+        for text in [reviewer_role_instructions(), verifier_role_instructions()] {
+            assert!(text.contains("work_outline_set_status") && text.contains("report_to_parent"));
+        }
     }
 
     #[test]

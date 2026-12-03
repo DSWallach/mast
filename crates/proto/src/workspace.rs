@@ -145,6 +145,10 @@ pub mod capabilities {
     /// The host runs item Coordinators and depth-3 item roles (a Lead under a
     /// Lead). An older host would run a Coordinator as a plain chat.
     pub const COORDINATOR_ROLE_V1: &str = "coordinator-role-v1";
+    /// The host runs item Reviewers and Verifiers: leaf roles that check an
+    /// item, report to its nearest live Manager, Lead or Coordinator and
+    /// never set its status. An older host would reject the role kind.
+    pub const REVIEW_ROLES_V1: &str = "review-roles-v1";
     /// The host adopts an existing chat into a project's vacant Manager slot
     /// (`AdoptManagerChat`).
     pub const MANAGER_ADOPT_V1: &str = "manager-adopt-v1";
@@ -231,6 +235,7 @@ pub mod capabilities {
         RESPOND_SCOPED_LIVE_INPUT_V1,
         LEAD_TIER_V1,
         COORDINATOR_ROLE_V1,
+        REVIEW_ROLES_V1,
         MANAGER_ADOPT_V1,
         ITEM_ROLE_ADOPT_V1,
         CHAT_REPARENT_V1,
@@ -384,6 +389,7 @@ mod tests {
                     "respond-scoped-live-input-v1",
                     "lead-tier-v1",
                     "coordinator-role-v1",
+                    "review-roles-v1",
                     "manager-adopt-v1",
                     "item-role-adopt-v1",
                     "chat-reparent-v1",

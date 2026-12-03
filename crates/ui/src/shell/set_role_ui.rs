@@ -26,7 +26,10 @@ const ROW_GAP: f32 = 12.0;
 /// up with the role cards' first line.
 const HEADER_LIFT: f32 = 14.0;
 
-const CHOICES: [RoleChoice; 2] = [RoleChoice::Lead, RoleChoice::Coordinator];
+/// The role cards, two to a row: the item roles, then the check roles.
+const CHOICES: [RoleChoice; 4] = RoleChoice::ALL;
+/// Cards per row.
+const CARDS_PER_ROW: usize = 2;
 
 pub(super) struct SetRoleDialog {
     space_id: String,
@@ -35,11 +38,15 @@ pub(super) struct SetRoleDialog {
     choice: RoleChoice,
     packet: RolePacket,
     /// The reports-to chain per role, by `RoleChoice::index`.
-    chains: [Vec<ChainLink>; 2],
-    refusals: [Option<String>; 2],
+    chains: [Vec<ChainLink>; 4],
+    refusals: [Option<String>; 4],
     /// "Use an existing chat" is picked: the chats it may use, and the pick.
     use_existing: bool,
     candidates: Vec<(String, String)>,
+    /// Candidates with live Workers: hidden under Reviewer and Verifier.
+    with_workers: Vec<String>,
+    /// A Verifier here would run read-only under its parent: no builds.
+    verifier_read_only: bool,
     picked: Option<String>,
     submitting: bool,
     error: Option<String>,
@@ -54,11 +61,24 @@ impl SetRoleDialog {
         self.refusals[self.choice.index()].as_deref()
     }
 
+    /// The candidates the picked role may use: a check role is a leaf, so a
+    /// chat that runs Workers is not offered for it.
+    fn shown_candidates(&self) -> impl Iterator<Item = &(String, String)> {
+        let check_role = self.choice.standing_kind().is_check_role();
+        self.candidates.iter().filter(move |(id, _)| !check_role || !self.with_workers.contains(id))
+    }
+
+    /// The picked chat, while the picked role still offers it.
+    fn picked_shown(&self) -> Option<String> {
+        let picked = self.picked.as_deref()?;
+        self.shown_candidates().any(|(id, _)| id == picked).then(|| picked.to_owned())
+    }
+
     /// Why Start would do nothing now, if so.
     fn blocked(&self) -> bool {
         self.refusal().is_some()
             || (self.packet.over() && !self.use_existing)
-            || (self.use_existing && self.picked.is_none())
+            || (self.use_existing && self.picked_shown().is_none())
     }
 }
 
@@ -121,19 +141,40 @@ impl Shell {
             .as_deref()
             .map(|snapshot| set_role::adoptable_role_chats(snapshot, &self.state.read(cx).chats, space_id))
             .unwrap_or_default();
+        let with_workers = snapshot
+            .as_deref()
+            .map(|snapshot| {
+                let chats = &self.state.read(cx).chats;
+                candidates
+                    .iter()
+                    .filter(|(id, _)| set_role::runs_live_workers(snapshot, chats, id))
+                    .map(|(id, _)| id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let verifier_read_only = snapshot
+            .as_deref()
+            .is_some_and(|snapshot| set_role::verifier_runs_read_only(snapshot, &self.state.read(cx).chats, item_id));
         let refusals = self.set_role_refusals(space_id, item_id, None, cx);
         let (item_title, packet, chains) = match snapshot.as_deref() {
-            Some(snapshot) => (
-                snapshot.item(item_id).map(|item| item.title.clone()).unwrap_or_default(),
-                set_role::role_packet(snapshot, item_id),
-                CHOICES.map(|choice| set_role::reports_to_links(snapshot, item_id, choice)),
-            ),
-            None => (String::new(), RolePacket { chars: 0, limit: set_role::PACKET_LIMIT }, [Vec::new(), Vec::new()]),
+            Some(snapshot) => {
+                let chats = &self.state.read(cx).chats;
+                (
+                    snapshot.item(item_id).map(|item| item.title.clone()).unwrap_or_default(),
+                    set_role::role_packet(snapshot, item_id),
+                    CHOICES.map(|choice| set_role::reports_to_links(snapshot, Some(chats), item_id, choice)),
+                )
+            }
+            None => (String::new(), RolePacket { chars: 0, limit: set_role::PACKET_LIMIT }, Default::default()),
         };
-        // Start on the first role that is not refused, so the popover opens on
-        // something usable when only one of the two is.
-        let choice = if refusals[choice.index()].is_some() && refusals[1 - choice.index()].is_none() {
-            CHOICES[1 - choice.index()]
+        // Start on the first role of the same kind (item role or check role)
+        // that is not refused, so the popover opens on something usable when
+        // the one asked for is not.
+        let choice = if refusals[choice.index()].is_some() {
+            CHOICES
+                .into_iter()
+                .find(|other| other.is_check() == choice.is_check() && refusals[other.index()].is_none())
+                .unwrap_or(choice)
         } else {
             choice
         };
@@ -148,6 +189,8 @@ impl Shell {
                 refusals,
                 use_existing: false,
                 candidates,
+                with_workers,
+                verifier_read_only,
                 picked: None,
                 submitting: false,
                 error: None,
@@ -172,7 +215,7 @@ impl Shell {
         let (space_id, item_id) = (dialog.space_id.clone(), dialog.item_id.clone());
         let kind = dialog.choice.standing_kind();
         if dialog.use_existing {
-            let Some(chat_id) = dialog.picked.clone() else {
+            let Some(chat_id) = dialog.picked_shown() else {
                 return;
             };
             dialog.submitting = true;
@@ -226,8 +269,16 @@ impl Shell {
             return;
         }
         match event.keystroke.key.as_str() {
-            "left" | "right" | "up" | "down" | "tab" => {
-                with_dialog(self, cx, |dialog| dialog.choice = CHOICES[1 - dialog.choice.index()]);
+            key @ ("left" | "right" | "up" | "down" | "tab") => {
+                // Cards sit in a grid: Left / Right / Tab step, Up / Down move a row.
+                let step = match key {
+                    "up" => CHOICES.len() - CARDS_PER_ROW,
+                    "down" => CARDS_PER_ROW,
+                    "left" => CHOICES.len() - 1,
+                    "tab" if modifiers.shift => CHOICES.len() - 1,
+                    _ => 1,
+                };
+                with_dialog(self, cx, |dialog| dialog.choice = CHOICES[(dialog.choice.index() + step) % CHOICES.len()]);
                 cx.stop_propagation();
             }
             "enter" if !modifiers.shift => {
@@ -258,7 +309,7 @@ impl Shell {
         item_id: &str,
         adopting: Option<&str>,
         cx: &Context<Self>,
-    ) -> [Option<String>; 2] {
+    ) -> [Option<String>; 4] {
         let state = self.state.read(cx);
         let snapshot = state.work_outline(space_id).snapshot().cloned();
         CHOICES.map(|choice| set_role::refusal_with_chats(snapshot.as_deref(), &state.chats, item_id, adopting, choice))
@@ -270,7 +321,7 @@ fn refresh_set_role_refusals(shell: &mut Shell, cx: &mut Context<Shell>) {
     let Some(WorkOutlineModal::SetRole(dialog)) = shell.work_outline_modal.as_ref() else {
         return;
     };
-    let adopting = dialog.use_existing.then(|| dialog.picked.clone()).flatten();
+    let adopting = dialog.use_existing.then(|| dialog.picked_shown()).flatten();
     let refusals = shell.set_role_refusals(&dialog.space_id, &dialog.item_id, adopting.as_deref(), cx);
     with_dialog(shell, cx, |dialog| dialog.refusals = refusals);
 }
@@ -280,6 +331,8 @@ fn role_key(kind: mast_proto::StandingRoleKind) -> mast_theme::RoleColorKey {
         mast_proto::StandingRoleKind::Coordinator => mast_theme::RoleColorKey::Coordinator,
         mast_proto::StandingRoleKind::Lead => mast_theme::RoleColorKey::Lead,
         mast_proto::StandingRoleKind::SpaceManager => mast_theme::RoleColorKey::SpaceManager,
+        mast_proto::StandingRoleKind::Reviewer => mast_theme::RoleColorKey::Reviewer,
+        mast_proto::StandingRoleKind::Verifier => mast_theme::RoleColorKey::Verifier,
         _ => mast_theme::RoleColorKey::ProjectManager,
     }
 }
@@ -300,16 +353,27 @@ fn small_label(theme: &Theme, text: &'static str) -> Div {
 }
 
 /// What a role does, in a few words, for its card.
-fn card_hint(choice: RoleChoice) -> &'static str {
+fn card_hint(dialog: &SetRoleDialog, choice: RoleChoice) -> &'static str {
     match choice {
+        RoleChoice::Verifier if dialog.verifier_read_only => set_role::VERIFIER_BUILDS_UNAVAILABLE,
         RoleChoice::Lead => "Plans and delegates",
         RoleChoice::Coordinator => "Writes and lands",
+        RoleChoice::Reviewer => "Reviews, never commits",
+        RoleChoice::Verifier => "Builds and tests",
     }
 }
 
 fn role_cards(dialog: &SetRoleDialog, theme: &Theme, cx: &mut Context<Shell>) -> Div {
+    let mut cards = div().flex().flex_col().gap(px(8.0));
+    for row in CHOICES.chunks(CARDS_PER_ROW) {
+        cards = cards.child(role_card_row(dialog, row, theme, cx));
+    }
+    cards
+}
+
+fn role_card_row(dialog: &SetRoleDialog, row: &[RoleChoice], theme: &Theme, cx: &mut Context<Shell>) -> Div {
     let mut cards = div().flex().flex_row().gap(px(8.0));
-    for choice in CHOICES {
+    for &choice in row {
         let selected = dialog.choice == choice;
         let refused = dialog.refusals[choice.index()].is_some();
         let accent = theme.role_strip(role_key(choice.standing_kind()));
@@ -355,7 +419,7 @@ fn role_cards(dialog: &SetRoleDialog, theme: &Theme, cx: &mut Context<Shell>) ->
                         div()
                             .text_size(crate::typography::ui_rems(theme.ui_style.type_roles().secondary.unwrap_or(12.0)))
                             .text_color(theme.text_muted)
-                            .child(card_hint(choice)),
+                            .child(card_hint(dialog, choice)),
                     ),
             )
             // A refused role can still be picked: the popover then says why.
@@ -484,7 +548,7 @@ fn existing_chats(dialog: &SetRoleDialog, theme: &Theme, cx: &mut Context<Shell>
         .flex_wrap()
         .gap(px(4.0))
         .debug_selector(|| "set-role-existing".into());
-    if dialog.candidates.is_empty() {
+    if dialog.shown_candidates().next().is_none() {
         existing = existing.child(
             div()
                 .debug_selector(|| "set-role-existing-none".into())
@@ -493,7 +557,7 @@ fn existing_chats(dialog: &SetRoleDialog, theme: &Theme, cx: &mut Context<Shell>
                 .child(set_role::ITEM_ROLE_NO_CANDIDATES),
         );
     }
-    for (ix, (id, title)) in dialog.candidates.iter().enumerate() {
+    for (ix, (id, title)) in dialog.shown_candidates().enumerate() {
         let selector = format!("set-role-adopt:{id}");
         let picked = dialog.picked.as_deref() == Some(id.as_str());
         let id = id.clone();

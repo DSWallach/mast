@@ -126,8 +126,8 @@ pub async fn adopt_item_role_chat(
     actor: Actor<'_>,
     p: &AdoptManagerChatParams,
 ) -> Result<AdoptManagerChatReply, AdoptRefusal> {
-    let Some(kind) = p.role.filter(|kind| crate::coordination_tier::is_item_role(*kind)) else {
-        return Err(AdoptRefusal::Other("only a Lead or Coordinator slot is filled here".into()));
+    let Some(kind) = p.role.filter(|kind| crate::coordination_tier::is_item_role(*kind) || kind.is_check_role()) else {
+        return Err(AdoptRefusal::Other("only a Lead, Coordinator, Reviewer or Verifier slot is filled here".into()));
     };
     if p.operation_id.trim().is_empty() {
         return Err(AdoptRefusal::Other("operationId is required".into()));
@@ -136,10 +136,14 @@ pub async fn adopt_item_role_chat(
     let space_id = workspace.work_item_space(item_id).ok_or_else(|| AdoptRefusal::Other("the work item does not exist".into()))?;
     let snapshot = outline.snapshot(&space_id);
     if let Actor::Chat(caller) = actor {
-        let held = workspace
-            .standing_role_of_chat(caller)
-            .filter(|role| matches!(role.role, StandingRoleKind::Manager | StandingRoleKind::Lead));
-        if !held.is_some_and(|role| role.scope_item_id != *item_id && snapshot.is_within(&role.scope_item_id, item_id)) {
+        // A Reviewer or Verifier may also be set by a Coordinator, and by the
+        // role on the checked item itself.
+        let check = kind.is_check_role();
+        let held = workspace.standing_role_of_chat(caller).filter(|role| {
+            matches!(role.role, StandingRoleKind::Manager | StandingRoleKind::Lead)
+                || (check && role.role == StandingRoleKind::Coordinator)
+        });
+        if !held.is_some_and(|role| (check || role.scope_item_id != *item_id) && snapshot.is_within(&role.scope_item_id, item_id)) {
             return Err(AdoptRefusal::NotAncestor);
         }
     }

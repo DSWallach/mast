@@ -285,7 +285,9 @@ impl Shell {
         if item.archived_at.is_some() {
             return Err("Restore the work item to start a Chat in it");
         }
-        let role_parent_chat_id = role_launch_parent(&snapshot, item, standing_role)?;
+        // With the Space's chats, a role whose holder chat is archived is not
+        // a parent, as the engine sees it.
+        let role_parent_chat_id = role_launch_parent(&snapshot, Some(&self.state.read(cx).chats), item, standing_role)?;
         let item_path = model::path_label(
             model::item_path(&snapshot, item_id)
                 .iter()
@@ -2075,14 +2077,18 @@ pub(crate) fn check_project_role_start(snapshot: &WorkOutlineSnapshot, item_id: 
     if snapshot.standing_role(kind, item_id).is_some_and(|role| role.current_chat_id.is_some()) {
         return Ok(());
     }
-    role_launch_parent(snapshot, item, Some(kind)).map(|_| ())
+    role_launch_parent(snapshot, None, item, Some(kind)).map(|_| ())
 }
 
 /// The checks a role start makes before its dialog opens, and the chat of the
 /// role an item role starts under. A project's role is its Manager; an item's
-/// is a Lead or a Coordinator, under the nearest live Manager or Lead above it.
+/// is a Lead or a Coordinator, under the nearest live Manager or Lead above it,
+/// or a Reviewer or Verifier, under the nearest live Manager, Lead or
+/// Coordinator on or above it. `chats`, when known, rule out a role whose
+/// holder chat is archived.
 pub(super) fn role_launch_parent(
     snapshot: &WorkOutlineSnapshot,
+    chats: Option<&[mast_proto::Chat]>,
     item: &mast_proto::WorkItemView,
     standing_role: Option<mast_proto::StandingRoleKind>,
 ) -> Result<Option<String>, &'static str> {
@@ -2114,9 +2120,17 @@ pub(super) fn role_launch_parent(
             if item.is_project {
                 return Err("A project's role is its Manager or, in Coordinator mode, its Coordinator; set item roles on items inside it");
             }
-            crate::work_outline::set_role::nearest_live_role(snapshot, &item.id)
+            crate::work_outline::set_role::nearest_live_role(snapshot, chats, &item.id)
                 .map(|parent| Some(parent.chat_id))
                 .ok_or("A running Manager or Lead above this item must exist first")
+        }
+        Some(Kind::Reviewer | Kind::Verifier) => {
+            if item.is_project {
+                return Err("A Reviewer or Verifier is set on an item inside a project");
+            }
+            crate::work_outline::set_role::nearest_check_parent(snapshot, chats, &item.id)
+                .map(|parent| Some(parent.chat_id))
+                .ok_or("A running Manager, Lead or Coordinator on or above this item must exist first")
         }
         Some(_) => Err("That role can't be started from a work item"),
     }
@@ -2604,15 +2618,21 @@ mod tests {
         });
         let item = |snapshot: &WorkOutlineSnapshot, id: &str| snapshot.item(id).unwrap().clone();
         for kind in [mast_proto::StandingRoleKind::Lead, mast_proto::StandingRoleKind::Coordinator] {
-            assert_eq!(role_launch_parent(&snapshot, &item(&snapshot, API), Some(kind)), Ok(Some(CHAT_API.to_owned())));
-            assert!(role_launch_parent(&snapshot, &item(&snapshot, LAUNCH), Some(kind)).is_err());
+            assert_eq!(role_launch_parent(&snapshot, None, &item(&snapshot, API), Some(kind)), Ok(Some(CHAT_API.to_owned())));
+            assert!(role_launch_parent(&snapshot, None, &item(&snapshot, LAUNCH), Some(kind)).is_err());
             assert_eq!(
-                role_launch_parent(&no_manager, &item(&no_manager, API), Some(kind)),
+                role_launch_parent(&no_manager, None, &item(&no_manager, API), Some(kind)),
                 Err("A running Manager or Lead above this item must exist first")
             );
         }
+        // A Reviewer or Verifier starts under the nearest live role on or above its item.
+        for kind in [mast_proto::StandingRoleKind::Reviewer, mast_proto::StandingRoleKind::Verifier] {
+            assert_eq!(role_launch_parent(&snapshot, None, &item(&snapshot, API), Some(kind)), Ok(Some(CHAT_API.to_owned())));
+            assert!(role_launch_parent(&snapshot, None, &item(&snapshot, LAUNCH), Some(kind)).is_err());
+            assert!(role_launch_parent(&no_manager, None, &item(&no_manager, API), Some(kind)).is_err());
+        }
         assert_eq!(
-            role_launch_parent(&snapshot, &item(&snapshot, API), Some(mast_proto::StandingRoleKind::Manager)),
+            role_launch_parent(&snapshot, None, &item(&snapshot, API), Some(mast_proto::StandingRoleKind::Manager)),
             Err("Only a project has a Manager")
         );
 
@@ -2653,7 +2673,7 @@ mod tests {
         ] {
             snapshot.items.iter_mut().find(|item| item.id == LAUNCH).unwrap().coordination = mode;
             let item = snapshot.item(LAUNCH).unwrap().clone();
-            assert_eq!(role_launch_parent(&snapshot, &item, Some(Kind::Manager)).is_ok(), ok, "{mode:?}");
+            assert_eq!(role_launch_parent(&snapshot, None, &item, Some(Kind::Manager)).is_ok(), ok, "{mode:?}");
         }
     }
 
@@ -2705,12 +2725,12 @@ mod tests {
         ] {
             snapshot.items.iter_mut().find(|item| item.id == LAUNCH).unwrap().coordination = Some(mode);
             let item = snapshot.item(LAUNCH).unwrap().clone();
-            let started = role_launch_parent(&snapshot, &item, Some(Kind::Coordinator));
+            let started = role_launch_parent(&snapshot, None, &item, Some(Kind::Coordinator));
             assert_eq!(started.is_ok(), coordinator_ok, "{mode:?}");
             if coordinator_ok {
                 assert_eq!(started, Ok(None), "the project's Coordinator reports to no role");
             }
-            assert!(role_launch_parent(&snapshot, &item, Some(Kind::Lead)).is_err(), "{mode:?}");
+            assert!(role_launch_parent(&snapshot, None, &item, Some(Kind::Lead)).is_err(), "{mode:?}");
             assert_eq!(project_top_role(&snapshot, LAUNCH), top, "{mode:?}");
         }
     }
