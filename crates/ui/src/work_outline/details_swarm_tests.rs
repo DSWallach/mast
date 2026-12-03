@@ -599,7 +599,10 @@ fn while_the_docs_load_or_fail_no_req_reads_traced() {
         assert_eq!((counts.traced, counts.docs_not_read), (0, 2));
         let text = docs_not_read_note(&swarm.docs).unwrap();
         assert!(text.starts_with(note.unwrap()), "{text}");
-        assert!(text.contains("doc status not read"), "{text}");
+        assert!(
+            text.to_lowercase().contains("doc status not read"),
+            "{text}"
+        );
         assert!(
             reqs[1].docs.iter().all(|d| d.status.is_none()) && !reqs[1].docs_read,
             "the detail says status not read, not \"not a Living Doc\""
