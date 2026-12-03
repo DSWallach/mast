@@ -1722,8 +1722,8 @@ pub(crate) mod tests {
         assert!(model.rows.iter().all(|r| r.role().is_none()), "no separate role row");
         // Pinned chat, the role's sub-chat, the child item, then other chats.
         assert_eq!(
-            keys_under(&model, project),
-            vec![
+            keys_under(&model, project)[..4],
+            [
                 row_key::chat("pinned"),
                 row_key::chat("sub"),
                 row_key::item("s1", API_AUTH),

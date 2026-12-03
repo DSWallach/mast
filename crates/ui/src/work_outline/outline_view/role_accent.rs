@@ -37,7 +37,7 @@ pub(super) fn accent_strip(accent: Hsla) -> impl IntoElement {
         .top(px(3.0))
         .bottom(px(3.0))
         .w(px(if roles_variant() == 3 { 4.0 } else { 3.0 }))
-        .rounded(px(2.0))
+        .rounded_full()
         .bg(accent)
 }
 
@@ -56,7 +56,7 @@ pub(super) fn role_chips(
             .debug_selector(move || id.clone())
             .flex_none()
             .px(px(5.0))
-            .rounded(px(4.0))
+            .rounded(px(theme.ui_style.radius_roles().chip.unwrap_or(4.0)))
             .border_1()
             .border_color(match roles_variant() {
                 1 => color.opacity(0.5),

@@ -191,7 +191,7 @@ pub(super) fn set_role_card(dialog: &SetRoleDialog, viewport_height: f32, theme:
         let mut card = div()
             .id(SharedString::from(selector.clone()))
             .debug_selector(move || selector.clone())
-            .when(variant != 1, |el| el.flex_1().p(px(10.0)).rounded(px(6.0)).border_1())
+            .when(variant != 1, |el| el.flex_1().p(px(10.0)).rounded(px(theme.ui_style.radius_roles().panel.unwrap_or(6.0))).border_1())
             .when(variant == 1, |el| el.py(px(2.0)).pl(px(8.0)).border_l_2())
             .border_color(if selected { accent } else if variant == 1 { gpui::transparent_black() } else { theme.border })
             .when(variant == 3 && selected, |el| el.bg(accent.opacity(0.1)))
