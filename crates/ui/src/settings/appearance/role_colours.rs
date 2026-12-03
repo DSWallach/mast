@@ -64,13 +64,15 @@ fn action(
     id: impl Into<gpui::ElementId>,
     label: impl Into<SharedString>,
 ) -> gpui::Stateful<gpui::Div> {
+    let label: SharedString = label.into();
     widgets::ghost_action(theme)
         .id(id)
         .role(gpui::Role::Button)
+        .aria_label(label.clone())
         .tab_index(0)
         .focus(|style| style.bg(theme.element_active))
         .hover(|style| widgets::ghost_hover(theme, style))
-        .child(label.into())
+        .child(label)
 }
 
 /// Managers and Leads share the Manager hue by design.
