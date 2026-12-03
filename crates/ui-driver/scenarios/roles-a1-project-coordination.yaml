@@ -1,6 +1,6 @@
 # A project's Coordination picker (picker B: three role cards), on the embedded engine. Open the project's
 # details and see the three cards with Off selected and no Manager row. Pick Manager: the Manager placeholder
-# row appears, and the choice is still selected after the details are closed and reopened (CP-B-1). Pick Off:
+# row appears, and the choice is still selected after leaving the project and reopening its details (CP-B-1). Pick Off:
 # the placeholder goes. Pick Manager again and start the Manager from its placeholder: the row becomes the
 # live Manager (CP-B-2). The world seeds engine data only; every step below is a UI action. Same preset and
 # navigation as item-model-defaults.yaml: the project is reached through its chat.
@@ -56,17 +56,29 @@ steps:
       timeout_ms: 10000
     criterion: CP-B-1.select
     caption: The Manager card is selected and takes the Manager colour.
-  - click: "#work-item-details-close"
-    caption: Close the details.
+  - click: "button[name='Design review']"
+    caption: Leave the project by opening another chat, which replaces its details.
   - expect:
       not_visible: "#project-coordination"
-    caption: The details are closed.
+    caption: The project's details are gone.
+  - click: "button[name='Review the workspace']"
+    caption: Open the Review the workspace chat again.
+  - click: "#chat-header-crumb-1"
+    caption: Select the project from the breadcrumb.
   - key: "mod-i"
     caption: Reopen the project's details.
   - expect:
       visible: "#work-item-start-chat"
       timeout_ms: 10000
     caption: The project's details are open again.
+  - click: "#details-collapse-all"
+    caption: Collapse every section.
+  - scroll: { at: "#detail-section-items", dy: -800 }
+    caption: Scroll down to the Project section.
+  - click: "#detail-section-project-toggle"
+    caption: Open the Project section.
+  - scroll: { at: "#detail-section-project-toggle", dy: -800 }
+    caption: Bring the cards into view.
   - expect:
       visible: "#project-coordination-manager-selected"
     criterion: CP-B-1.persists
