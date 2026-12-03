@@ -338,3 +338,82 @@ fn a_fold_during_attention_does_not_outlast_it(cx: &mut gpui::TestAppContext) {
         assert!(!tab.tab_section_open("coordination", false, cx), "calm, it keeps its own fold");
     });
 }
+
+/// Expand all and Collapse all on the tab set the tab's own sections and
+/// leave the Overview page's folds alone, and the page's buttons leave the
+/// tab alone; a reveal opens a tab section for the session only.
+#[gpui::test]
+fn tab_expand_collapse_and_reveal_use_the_tabs_own_keys(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_in(dir.path(), cx);
+    let page = |cx: &mut gpui::TestAppContext| {
+        let state = state.clone();
+        cx.new(|cx| {
+            let mut details = WorkItemDetails::new(state, gpui::WeakEntity::new_invalid(), "space-1".into(), API.into(), cx);
+            details.set_data(Some(Arc::new(fixture_snapshot("space-1"))), Arc::default());
+            details
+        })
+    };
+    let tab = surface_on(&state, API, cx);
+    tab.update(cx, |tab, cx| {
+        tab.set_all_sections_for_test(true, cx);
+        for id in ["coordination", "description", "references"] {
+            assert!(tab.tab_section_open(id, false, cx), "Expand all opens {id}");
+        }
+        tab.set_all_sections_for_test(false, cx);
+        for id in ["coordination", "description", "references"] {
+            assert!(!tab.tab_section_open(id, false, cx), "Collapse all folds {id}");
+        }
+        tab.reveal_section_for_test("description", cx);
+        assert!(tab.tab_section_open("description", false, cx), "a reveal opens the tab section");
+    });
+
+    let overview = page(cx);
+    overview.update(cx, |page, cx| {
+        page.section_open("description", false, cx); // loads the section file
+        let kind = page.detail_kind();
+        for spec in crate::work_outline::section_state::registry(kind) {
+            assert_eq!(page.sections.choice(kind, spec.id), None, "the tab left the page's {} alone", spec.id);
+        }
+        page.set_all_sections_for_test(true, cx);
+    });
+
+    let again = surface_on(&state, API, cx);
+    again.update(cx, |tab, cx| {
+        assert!(!tab.tab_section_open("description", false, cx), "the reveal was for the session; the page's Expand all is not the tab's");
+        assert!(!tab.tab_section_open("references", false, cx));
+    });
+}
+
+/// A section's folds from past attention episodes are dropped from the
+/// section file, and the current episode's when the attention clears.
+#[gpui::test]
+fn past_attention_episodes_are_pruned(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_in(dir.path(), cx);
+    let tab = surface_on(&state, LAUNCH, cx);
+    let key = |episode| tab_section_key(LAUNCH, "coordination", Some(episode));
+    tab.update(cx, |tab, cx| {
+        tab.tab_attention.insert("coordination");
+        for episode in 1..=3 {
+            tab.tab_episode.insert("coordination", episode);
+            tab.toggle_tab_section("coordination", false, cx);
+        }
+        tab.toggle_tab_section("description", false, cx);
+        tab.prune_tab_episodes(cx);
+    });
+    let fresh = surface_on(&state, LAUNCH, cx);
+    fresh.update(cx, |tab, cx| {
+        assert!(tab.tab_section_open("description", false, cx), "loads the file; the calm unfold stays");
+        assert_eq!(tab.sections.choice(DetailKind::Item, &key(1)), None, "a past episode is pruned");
+        assert_eq!(tab.sections.choice(DetailKind::Item, &key(2)), None);
+        assert_eq!(tab.sections.choice(DetailKind::Item, &key(3)), Some(false), "the current one stays");
+        tab.prune_tab_episodes(cx);
+        assert_eq!(tab.sections.choice(DetailKind::Item, &key(3)), None, "calm again: its episode goes too");
+    });
+    let after = surface_on(&state, LAUNCH, cx);
+    after.update(cx, |tab, cx| {
+        assert!(tab.tab_section_open("description", false, cx));
+        assert_eq!(tab.sections.choice(DetailKind::Item, &key(3)), None, "and the file forgets it");
+    });
+}

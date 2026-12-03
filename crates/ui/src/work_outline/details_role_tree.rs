@@ -437,12 +437,13 @@ impl WorkItemDetails {
             .child(div().flex_none().w(px(RAIL_W)).bg(colour.unwrap_or(theme.border)))
             .child(body);
         if let Some(chat) = node.chat_id.clone() {
-            let accent = theme.accent;
+            let ring = theme.border_strong;
             card = card
                 .role(gpui::Role::Button)
                 .aria_label(SharedString::from(format!("Open chat, {label}")))
                 .tab_index(0)
-                .focus_visible(move |style| style.border_color(accent))
+                // The theme's focus border, heavier than the accent edge on "this chat".
+                .focus_visible(move |style| style.border_2().border_color(ring))
                 .cursor_pointer()
                 .hover(|el| el.bg(theme.surface_raised_hover))
                 .on_click(cx.listener(move |_, _, _, cx| cx.emit(super::DetailsEvent::OpenChat(chat.clone()))));

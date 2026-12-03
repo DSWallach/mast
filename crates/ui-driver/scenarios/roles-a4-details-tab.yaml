@@ -41,6 +41,7 @@ steps:
   - expect:
       visible: "#details-role-elbow-d2-*"
     caption: The role tree joins Manager, Lead, and the Reviewer, Verifier and Coordinator under the Lead with elbow connectors, three levels deep.
+    criterion: DET-C-3.depth
   - expect:
       visible: "#details-role-node-reviewer-*"
     caption: The Lead's Reviewer, from the role the chat was launched with, edged in the Reviewer colour.

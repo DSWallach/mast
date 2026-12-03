@@ -46,6 +46,10 @@ impl WorkItemDetails {
 
     /// Open a section for this session only (not stored).
     pub(super) fn reveal_section(&mut self, id: &str, cx: &Context<Self>) {
+        // The Details tab keeps its own per-item keys.
+        if self.embedded {
+            return self.reveal_tab_section(id, cx);
+        }
         let dir = self.state.read(cx).data_dir.clone();
         self.sections.ensure_loaded(dir.as_deref());
         let kind = self.detail_kind();
@@ -65,6 +69,9 @@ impl WorkItemDetails {
 
     /// Expand all (`true`) or Collapse all (`false`) for this kind of page.
     pub(super) fn set_all_sections(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.embedded {
+            return self.set_all_tab_sections(open, cx);
+        }
         let dir = self.state.read(cx).data_dir.clone();
         self.sections.ensure_loaded(dir.as_deref());
         let kind = self.detail_kind();

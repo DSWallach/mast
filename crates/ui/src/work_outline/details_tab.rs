@@ -153,6 +153,7 @@ impl WorkItemDetails {
         let nodes = self.tab_role_nodes(snapshot, cx);
         self.tab_attention = tab_attention(item, snapshot, &nodes);
         self.tab_episode = tab_episodes(item, snapshot, &nodes);
+        self.prune_tab_episodes(cx);
         let coordination = self.render_coordination_item(&nodes, theme, cx);
         let sections = vec![
             coordination,
@@ -204,6 +205,22 @@ const SECTION_LOOKS: &[(&str, &str, SectionTone)] = &[
     ("effective", crate::icons::CHECKLIST, SectionTone::Accent),
     ("items", crate::icons::LIST, SectionTone::Success),
     ("references", crate::icons::GLOBAL, SectionTone::Info),
+];
+
+/// Every accordion section the tab can draw. Expand all and Collapse all
+/// set each one; a section this item lacks keeps an unused entry.
+const TAB_ACCORDION: &[&str] = &[
+    "coordination",
+    "manager",
+    "required-actions",
+    "directives",
+    "proposals",
+    "artifacts",
+    "description",
+    "instructions",
+    "effective",
+    "items",
+    "references",
 ];
 
 /// An accordion header: the gap between its parts, its vertical padding, its
@@ -380,8 +397,56 @@ impl WorkItemDetails {
         let attention = forced_open || self.tab_attention.contains(id);
         let dir = self.state.read(cx).data_dir.clone();
         self.sections.ensure_loaded(dir.as_deref());
-        let key = tab_section_key(&self.item_id, id, attention.then(|| self.attention_episode(id, cx)));
+        let key = self.tab_key(id, forced_open, cx);
         self.sections.choice(DetailKind::Item, &key).unwrap_or(attention)
+    }
+
+    /// The key a tab section's choice lives under now: its attention
+    /// episode's while it needs attention, else its calm key.
+    fn tab_key(&self, id: &str, forced_open: bool, cx: &Context<Self>) -> String {
+        let attention = forced_open || self.tab_attention.contains(id);
+        tab_section_key(&self.item_id, id, attention.then(|| self.attention_episode(id, cx)))
+    }
+
+    /// Open a tab section for this session only (not stored), as
+    /// `reveal_section` does on the Overview page.
+    pub(super) fn reveal_tab_section(&mut self, id: &str, cx: &Context<Self>) {
+        let dir = self.state.read(cx).data_dir.clone();
+        self.sections.ensure_loaded(dir.as_deref());
+        let key = self.tab_key(id, self.forced_sections.contains(id), cx);
+        self.sections.reveal(DetailKind::Item, &key);
+    }
+
+    /// Expand all or Collapse all on the tab: every accordion section of this
+    /// item, under the keys the tab reads. The Overview page's folds stay.
+    pub(super) fn set_all_tab_sections(&mut self, open: bool, cx: &mut Context<Self>) {
+        let dir = self.state.read(cx).data_dir.clone();
+        self.sections.ensure_loaded(dir.as_deref());
+        for &id in TAB_ACCORDION {
+            let forced = self.forced_sections.contains(id);
+            if forced && HELD_OPEN_WHEN_FORCED.contains(&id) {
+                continue;
+            }
+            let was_open = self.tab_section_open(id, forced, cx);
+            let key = self.tab_key(id, forced, cx);
+            self.sections.set(DetailKind::Item, &key, open, dir.as_deref());
+            if was_open && !open {
+                self.collapse_nested(id, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Forget the stored folds of this item's attention episodes other than
+    /// the current one, so they do not pile up in the section file.
+    fn prune_tab_episodes(&mut self, cx: &Context<Self>) {
+        let dir = self.state.read(cx).data_dir.clone();
+        self.sections.ensure_loaded(dir.as_deref());
+        for &id in TAB_ACCORDION {
+            let prefix = format!("{}/attention/", tab_section_key(&self.item_id, id, None));
+            let keep = tab_section_key(&self.item_id, id, Some(self.attention_episode(id, cx)));
+            self.sections.prune_prefix(DetailKind::Item, &prefix, &keep, dir.as_deref());
+        }
     }
 
     /// The current attention episode of a tab section: the open requests for
@@ -402,8 +467,7 @@ impl WorkItemDetails {
             return;
         }
         let open = self.tab_section_open(id, forced_open, cx);
-        let attention = forced_open || self.tab_attention.contains(id);
-        let key = tab_section_key(&self.item_id, id, attention.then(|| self.attention_episode(id, cx)));
+        let key = self.tab_key(id, forced_open, cx);
         let dir = self.state.read(cx).data_dir.clone();
         self.sections.set(DetailKind::Item, &key, !open, dir.as_deref());
         if open {
@@ -481,7 +545,9 @@ impl WorkItemDetails {
             .aria_label(SharedString::from(label))
             .hover(|el| el.bg(theme.element_hover))
             .track_focus(&focus)
-            .focus_visible(|style| style.border_1().border_color(theme.accent))
+            // The focus ring is the theme's focus border, drawn heavier than the
+            // accent edge that marks "this chat".
+            .focus_visible(|style| style.border_2().border_color(theme.border_strong))
             .on_key_down(on_key)
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_tab_section(id, forced_open, cx)))
             .child(
