@@ -53,8 +53,8 @@ Deviations:
 - The mockup brings help cards back after a layout switch. Here dismissals persist until "Show help cards again".
 - The default Minimal and Guided rail width stays 360 px (the mockup draws 300).
 
-## Colour rules (R3, R4)
-R4 built on `work/uio-t4-r4`. R3 (panel backgrounds and inset fills) is on hold until David signs off the revised mockups (D-70: in Minimal and Guided the right pane gets its own fill, and Compact has no right pane); this branch changes no panel backgrounds. The rules below apply in Minimal, Compact and Guided alike.
+## Colour rules (R4)
+R4 built on `work/uio-t4-r4`. R3 (panel backgrounds and inset fills) is not done here: it belongs to T4b, after David signs off the revised mockups (D-70: in Minimal and Guided the right pane gets its own fill, and Compact has no right pane). This branch changes no panel backgrounds. The rules below apply in Minimal, Compact and Guided alike.
 
 **Role stripe (D-68).**
 - Every chat and work-item row in the Overview rail carries a 3 px stripe (`components::outline_role_stripe`, painted in `work_outline/outline_view.rs`) in its role colour from `Theme::role_stripe`: Manager cyan, Space Manager pink, Coordinator green, Lead blue, and a worker or plain row the app accent. A work item takes the colour of the role that runs it (`OutlineModel::row_role`; Manager wins when an item has several). Project headers, the Unassociated group, scheduled tasks and placeholders get no stripe.
@@ -71,7 +71,7 @@ R4 built on `work/uio-t4-r4`. R3 (panel backgrounds and inset fills) is on hold 
 
 **Enforcement.** `crates/ui/src/colour_rules_lint.rs` counts role-colour calls and `outline_role_stripe` per file against an allowlist with a reason for each entry, so a new use outside chat and work-item rows fails.
 
-**Deviations.** The stripe is on the Overview rail rows only; the flat session list and command palette rows have none.
+**Deviations.** The stripe is on the Overview rail rows only; the flat session list and command palette rows have none. Role colours are recomputed per row on each frame (a few hue comparisons each); caching them per theme is a follow-up.
 
 ## Settings (R5, R15)
 Appearance page built (ticket T3, R5) in `crates/ui/src/settings/appearance.rs`. Order: help card, Theme (mode cards, theme and library rows), Accent, Fonts, Layout, Overview, Background effect, Status light, Panels. There is no Style row.
