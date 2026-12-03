@@ -1,12 +1,13 @@
-# Outline C on the embedded engine, in Dark. The roles-rows world seeds engine data only: "Features"
-# is a project whose Manager is "Review the workspace", "Add search to the sidebar" has a Lead
-# ("Design review") and "Dark theme polish" an item Coordinator ("Verify the changes"). Every step
-# below is a UI action. Role labels are #outline-role-label-<row key>: item:* on a combined row,
-# manager:* on a Manager or Lead row, coordinator:* on a Coordinator row.
-# OUT-C-2 (Worker rows) and the Reviewer and Verifier rows need chats this world does not seed yet.
+# Outline C on the embedded engine, in Dark. The roles-outline-c world is roles-rows ("Features" a
+# project whose Manager is "Review the workspace", "Add search to the sidebar" with a Lead
+# ("Design review"), "Dark theme polish" with an item Coordinator ("Verify the changes")) plus three
+# Chats in "Add search to the sidebar" launched as Reviewer ("Retry after failure"), Verifier
+# ("Fresh chat") and Worker ("Index the search results"). The world seeds engine data only; every
+# step below is a UI action. A painted rail is #outline-rail-<role>; a role label is
+# #outline-role-label-<row key> (item:* on a combined row, manager:* on a Manager or Lead row).
 # Scenarios start in Light, so the flow switches to Dark first. roles-outline-c.yaml is the light flow.
 name: roles-outline-c-dark
-world: { preset: roles-rows, seed: 1 }
+world: { preset: roles-outline-c, seed: 1 }
 screenshot: every-step
 steps:
   - expect:
@@ -38,12 +39,45 @@ steps:
       timeout_ms: 10000
     criterion: OUT-C-1.dark
     caption: The Manager and Lead rows draw a rail and a label in their role colour, with no row tint.
+  - expect:
+      visible: "#outline-rail-reviewer"
+    criterion: OUT-C-1.reviewer.dark
+    caption: The Reviewer Chat's row draws the Reviewer rail and label.
+  - expect:
+      visible: "#outline-rail-verifier"
+    criterion: OUT-C-1.verifier.dark
+    caption: The Verifier Chat's row draws the Verifier rail and label.
+  - expect:
+      visible: "#outline-row-chat:chat-outline-c-0000000000000001"
+      not_visible: "#outline-rail-worker"
+    criterion: OUT-C-2.plain.dark
+    caption: The Worker Chat's row stays plain while the Worker colour is off.
+  - key: "mod-,"
+    caption: Open Settings again.
+  - click: "#settings-nav-Appearance"
+    caption: Open Appearance.
+  - scroll: { at: "#appearance-page", dy: -4000 }
+    caption: Scroll to the bottom of Appearance.
+  - scroll: { at: "#appearance-page", dy: 1100 }
+    caption: Scroll back up to the outline settings card.
+  - scroll: { at: "#appearance-page", dy: -400 }
+    caption: Scroll down to the Role colours card.
+  - click: "#role-colour-worker-toggle"
+    caption: Turn the Worker colour on.
+  - click: "#settings-back"
+    caption: Close Settings.
+  - expect:
+      visible: "#outline-rail-worker"
+      timeout_ms: 10000
+    criterion: OUT-C-2.dark
+    caption: With the Worker colour on, the Worker row draws its rail and label.
   - scroll: { at: "button[name='Keyboard navigation']", dy: -300 }
     caption: Scroll the outline down to the Dark theme polish item.
   - expect:
-      visible: "#outline-role-label-coordinator:*"
-    caption: The item Coordinator's row draws its own rail and label.
-  - scroll: { at: "#outline-role-label-coordinator:*", dy: 300 }
+      visible: "#outline-rail-coordinator"
+    criterion: OUT-C-5.dark
+    caption: The item Coordinator's row draws the Coordinator rail and label.
+  - scroll: { at: "#outline-rail-coordinator", dy: 300 }
     caption: Scroll the outline back up to the Manager.
   - right_click: "#outline-row-manager:*"
     caption: Open the Manager row's menu.

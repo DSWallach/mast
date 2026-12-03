@@ -1,0 +1,67 @@
+# Role rows on the embedded engine, in Dark. The roles-rows world seeds engine data only: "Features" is a
+# project whose Manager is "Review the workspace", "Add search to the sidebar" has a Lead
+# ("Design review") and "Dark theme polish" a Coordinator ("Verify the changes"). Every step below
+# is a UI action. Item rows are found by their button name and role rows by the outline row-id
+# prefixes manager: and coordinator:. Set Role is covered by the Set Role scenarios.
+# Scenarios start in Light, so the flow switches to Dark first. roles-a3-combined-rows.yaml is the light flow.
+name: roles-a3-combined-rows-dark
+world: { preset: roles-rows, seed: 1 }
+screenshot: every-step
+steps:
+  - expect:
+      visible: "button[name='Keyboard navigation']"
+      timeout_ms: 10000
+    criterion: REQ-23
+    caption: The outline shows the items whose roles fold into their rows.
+  - expect:
+      not_visible: "#outline-row-manager:*"
+    criterion: REQ-19
+    caption: With Combine role chats on (the default) each live role folds into its item's row.
+  - key: "mod-,"
+    caption: Open Settings.
+  - click: "#settings-nav-Appearance"
+    caption: Open Appearance, which holds the Combine role chats setting.
+  - click: "#appearance-Dark"
+    caption: Switch to the Dark appearance.
+  - scroll: { at: "#appearance-page", dy: -4000 }
+    caption: Scroll to the bottom of Appearance.
+  - scroll: { at: "#appearance-page", dy: 1100 }
+    caption: Scroll back up to the outline settings card.
+  - click: "#combine-role-with-item-toggle-on"
+    caption: Turn Combine role chats with their item off.
+  - expect:
+      visible: "#combine-role-with-item-toggle-off"
+    caption: The setting reads off.
+  - click: "#settings-back"
+    caption: Close Settings.
+  - expect:
+      visible: "#outline-row-manager:*"
+      timeout_ms: 10000
+    criterion: REQ-22
+    caption: With the setting off each role is a row of its own again.
+  - scroll: { at: "button[name='Keyboard navigation']", dy: -300 }
+    caption: Scroll the outline down to the Dark theme polish item.
+  - expect:
+      visible: "#outline-row-coordinator:*"
+    criterion: REQ-23
+    caption: The item Coordinator has its own row too.
+  - key: "mod-,"
+    caption: Open Settings again.
+  - click: "#settings-nav-Appearance"
+    caption: Open Appearance.
+  - scroll: { at: "#appearance-page", dy: -4000 }
+    caption: Scroll to the bottom of Appearance.
+  - scroll: { at: "#appearance-page", dy: 1100 }
+    caption: Scroll back up to the outline settings card.
+  - click: "#combine-role-with-item-toggle-off"
+    caption: Turn the setting back on.
+  - expect:
+      visible: "#combine-role-with-item-toggle-on"
+    caption: The setting reads on.
+  - click: "#settings-back"
+    caption: Close Settings.
+  - expect:
+      not_visible: "#outline-row-manager:*"
+      timeout_ms: 10000
+    criterion: REQ-24
+    caption: Turning the setting on folds the role rows back into their items.
