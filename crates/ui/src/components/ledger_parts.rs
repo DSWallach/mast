@@ -27,6 +27,28 @@ pub struct LedgerLayout {
     pub detail_width: f32,
 }
 
+impl LedgerLayout {
+    /// The narrowest the table may get: its fixed columns, their gaps and
+    /// padding, and room for the document name. Below it the detail pane
+    /// wraps under the table instead of the columns squeezing out the name.
+    pub fn table_min_width(&self) -> f32 {
+        let mut fixed = vec![
+            8.0,
+            120.0,
+            if self.long_labels { 150.0 } else { 100.0 },
+            44.0,
+        ];
+        if self.detail_columns {
+            fixed.extend([64.0, 110.0, 40.0]);
+        }
+        if self.since_column {
+            fixed.push(96.0);
+        }
+        let gaps = 8.0 * fixed.len() as f32;
+        fixed.iter().sum::<f32>() + gaps + 12.0 + 100.0
+    }
+}
+
 pub fn ledger_layout(theme: &Theme) -> LedgerLayout {
     let layout = theme.ui_style.layout;
     let guided = layout == UiLayout::Guided;
@@ -261,4 +283,30 @@ pub fn ledger_field(
         )
         .child(input)
         .when_some(hint, |el, hint| el.child(ledger_note(hint, theme)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn layout(guided: bool, compact: bool) -> LedgerLayout {
+        LedgerLayout {
+            since_column: guided,
+            detail_columns: !compact,
+            pending_filter: !compact,
+            long_labels: guided,
+            register_form_open: guided,
+            history_open: !compact,
+            hints: guided,
+            detail_width: if compact { 300.0 } else { 340.0 },
+        }
+    }
+
+    #[test]
+    fn table_min_width_leaves_room_for_the_document_name() {
+        // Fixed columns + 8 px per gap + 12 px padding + 100 px for the name.
+        assert_eq!(layout(false, true).table_min_width(), 272.0 + 32.0 + 112.0);
+        assert_eq!(layout(false, false).table_min_width(), 486.0 + 56.0 + 112.0);
+        assert_eq!(layout(true, false).table_min_width(), 632.0 + 64.0 + 112.0);
+    }
 }

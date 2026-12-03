@@ -744,7 +744,7 @@ impl WorkItemDetails {
         let mut table = div()
             .debug_selector(|| "living-docs-table".into())
             .flex_1()
-            .min_w(px(360.0))
+            .min_w(px(layout.table_min_width()))
             .flex()
             .flex_col()
             .child(header);
@@ -1049,13 +1049,13 @@ impl WorkItemDetails {
                     .flex()
                     .gap(px(4.0))
                     .child(
-                        div().flex_1().child(
+                        div().flex_1().min_w_0().child(
                             outline_input_frame(&inputs.exempt_commit, theme)
                                 .debug_selector(|| "living-docs-exempt-commit".into()),
                         ),
                     )
                     .child(
-                        div().flex_1().child(
+                        div().flex_1().min_w_0().child(
                             outline_input_frame(&inputs.exempt_reason, theme)
                                 .debug_selector(|| "living-docs-exempt-reason".into()),
                         ),
@@ -1260,7 +1260,7 @@ impl WorkItemDetails {
                 .flex()
                 .gap(px(4.0))
                 .child(
-                    div().flex_1().child(
+                    div().flex_1().min_w_0().child(
                         outline_input_frame(&input, theme)
                             .debug_selector(|| "living-docs-pane-input".into()),
                     ),
