@@ -1,0 +1,57 @@
+# A project's Coordination picker, on the embedded engine: open the project's details, see that Off shows no
+# Manager row, switch to Manager and see the Manager placeholder row appear under the project, then start the
+# Manager from it. The world seeds engine data only; every step below is a UI action. Not yet run: it is
+# executed with the flow manifest during the A7 integration and gallery pass on an admitted desktop slot.
+# Same preset and navigation as item-model-defaults.yaml: the project is reached through its chat.
+# Set MAST_ROLES_VARIANT to 1, 2 or 3 to run the picker in each variant (dev-only switch).
+# UNVERIFIED: needs a run on Fedora: the ids below come from the picker's debug selectors
+# (#project-coordination-off, #project-coordination-manager) and the outline's row selector
+# (outline-row-manager:<space>:<project item id>); the project's item id is not known to the scenario, so the
+# placeholder is looked up by the row-id prefix.
+name: project-coordination
+world: { preset: item-model-defaults, seed: 1 }
+screenshot: every-step
+steps:
+  - click: "button[name='Review the workspace']"
+    caption: Open the Review the workspace chat, which belongs to the project.
+  - click: "#chat-header-crumb-1"
+    caption: Click the project in the chat's breadcrumb, which selects it in the Overview's outline.
+  - key: "mod-i"
+    caption: Open the project's details.
+  - expect:
+      visible: "#work-item-start-chat"
+      timeout_ms: 10000
+    caption: The project's details are open.
+  - click: "#details-collapse-all"
+    caption: Collapse every section.
+  - click: "#detail-section-project-toggle"
+    caption: Open the Project section, which holds the Coordination picker.
+  - expect:
+      visible: "#project-coordination-off"
+    criterion: project-coordination.1
+    caption: The picker shows Off and Manager; a project starts on Off.
+  - expect:
+      not_visible: "[id^='outline-row-manager:']"
+    criterion: project-coordination.2
+    caption: With Coordination Off the outline has no Manager row under the project.
+  - click: "#project-coordination-manager"
+    caption: Choose Manager.
+  - expect:
+      visible: "[id^='outline-row-manager:']"
+      timeout_ms: 10000
+    criterion: project-coordination.3
+    caption: The Manager placeholder row appears under the project.
+  - click: "[id^='outline-row-manager:']"
+    caption: Select the Manager placeholder row.
+  - key: "mod-i"
+    caption: Open its details.
+  - expect:
+      visible: "#start-manager"
+    criterion: project-coordination.4
+    caption: The placeholder offers Start Manager.
+  - click: "#start-manager"
+    caption: Start the Manager.
+  - expect:
+      visible: "[role='dialog']"
+      timeout_ms: 10000
+    caption: The start-chat dialog opens for the Manager.

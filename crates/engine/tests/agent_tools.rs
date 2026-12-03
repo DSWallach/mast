@@ -8490,6 +8490,7 @@ async fn adopting_a_manager_does_not_trigger_a_reminder() {
     use mast_proto::StandingRoleKind;
     let rig = rig().await;
     let item = create_item(&rig, "status-first-item", "Manager", None).await;
+    update_item(&rig, "status-first-project", &item, json!({ "isProject": true })).await.unwrap();
     plant_stamped_status(&rig, "status-first-doc", &item, 2).await;
     let first = "first-manager-chat";
     rig.core
@@ -14257,4 +14258,194 @@ async fn the_plan_fallback_does_not_climb_above_a_project_root() {
     let (_l, root) = mint_token(&rig, "chat-gr-root");
     let reply = tool(&rig, &root, "artifact_get_plan", json!({})).await.unwrap();
     assert!(reply["artifactId"].is_null(), "a plan above the project is not the project plan: {reply}");
+}
+
+
+// ── project coordination: the agent approval path ───────────────────────────
+
+mod coordination_approval {
+    use super::*;
+    use mast_proto::ProjectCoordination;
+
+    const MANAGER_ON: ProjectCoordination = ProjectCoordination::Manager { delegate: true };
+
+    async fn assistant_rig() -> (Rig, String, ProjectRig, mast_engine::agent_tools::AgentTokenLease) {
+        let rig = rig().await;
+        let p = project_rig(&rig).await;
+        rig.client.call(methods::SET_PERSONAL_ASSISTANT, json!({"chatId":CHAT})).await.unwrap();
+        let (lease, token) = mint_token(&rig, CHAT);
+        (rig, token, p, lease)
+    }
+
+    async fn manage(rig: &Rig, token: &str, params: Value, message: Option<&str>) -> Result<Value, String> {
+        let mut call = json!({ "method": "WorkOutlineMutate", "params": params });
+        if let Some(message) = message {
+            call["userMessageId"] = json!(message);
+        }
+        tool(rig, token, mast_proto::mast_management::TOOL, call).await
+    }
+
+    fn set(item: &str, op: &str, coordination: Value) -> Value {
+        json!({ "op": "setProjectCoordination", "workItemId": item, "coordination": coordination, "operationId": op })
+    }
+
+    fn manager_json() -> Value {
+        json!({ "kind": "manager", "delegate": true })
+    }
+
+    fn coordination_of(rig: &Rig, item: &str) -> Option<ProjectCoordination> {
+        snapshot(rig).item(item).unwrap().coordination
+    }
+
+    async fn user_resolves(rig: &Rig, request: &str, outcome: &str, op: &str) {
+        rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({
+            "op": "resolveUserActionRequest", "userActionRequestId": request, "outcome": outcome,
+            "note": "decision", "via": "card", "operationId": op,
+        })).await.unwrap();
+    }
+
+    fn command(item: &str) -> String {
+        format!("Set project coordination for {item} to Manager with delegation.")
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_agent_needs_approval_then_retries_after_the_user_approves() {
+        let (rig, token, p, _lease) = assistant_rig().await;
+        let first = manage(&rig, &token, set(&p.project, "agent-set", manager_json()), None).await.unwrap();
+        assert_eq!(first["needsApproval"], true, "{first}");
+        let request = first["requestId"].as_str().unwrap().to_owned();
+        assert_ne!(coordination_of(&rig, &p.project), Some(MANAGER_ON));
+        // Still open: the retry asks again and changes nothing.
+        let again = manage(&rig, &token, set(&p.project, "agent-set", manager_json()), None).await.unwrap();
+        assert_eq!(again["needsApproval"], true, "{again}");
+        assert_ne!(coordination_of(&rig, &p.project), Some(MANAGER_ON));
+        user_resolves(&rig, &request, "approved", "user-approves-coordination").await;
+        manage(&rig, &token, set(&p.project, "agent-set", manager_json()), None).await.unwrap();
+        assert_eq!(coordination_of(&rig, &p.project), Some(MANAGER_ON));
+        rig.core.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_declined_coordination_request_refuses_every_retry() {
+        let (rig, token, p, _lease) = assistant_rig().await;
+        let first = manage(&rig, &token, set(&p.project, "agent-declined", manager_json()), None).await.unwrap();
+        let request = first["requestId"].as_str().unwrap().to_owned();
+        user_resolves(&rig, &request, "declined", "user-declines-coordination").await;
+        let err = manage(&rig, &token, set(&p.project, "agent-declined", manager_json()), None).await.unwrap_err();
+        assert!(err.contains("did not approve"), "{err}");
+        assert_ne!(coordination_of(&rig, &p.project), Some(MANAGER_ON));
+        rig.core.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_agent_cannot_resolve_the_coordination_request_itself() {
+        let (rig, token, p, _lease) = assistant_rig().await;
+        let first = manage(&rig, &token, set(&p.project, "agent-self-approve", manager_json()), None).await.unwrap();
+        let request = first["requestId"].as_str().unwrap().to_owned();
+        let err = manage(&rig, &token, json!({
+            "op": "resolveUserActionRequest", "userActionRequestId": request, "outcome": "approved",
+            "note": "self", "via": "card", "operationId": "agent-resolves",
+        }), None).await.unwrap_err();
+        assert!(err.contains("Only the user can approve"), "{err}");
+        let err = manage(&rig, &token, set(&p.project, "agent-self-approve", manager_json()), None).await.unwrap();
+        assert_eq!(err["needsApproval"], true);
+        assert_ne!(coordination_of(&rig, &p.project), Some(MANAGER_ON));
+        rig.core.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_agent_update_that_carries_coordination_is_refused() {
+        let (rig, token, p, _lease) = assistant_rig().await;
+        let err = manage(&rig, &token, json!({
+            "op": "updateWorkItem", "workItemId": p.project,
+            "changes": { "coordination": manager_json() }, "operationId": "agent-update-coordination",
+        }), None).await.unwrap_err();
+        assert!(err.contains("setProjectCoordination"), "{err}");
+        assert_ne!(coordination_of(&rig, &p.project), Some(MANAGER_ON));
+        rig.core.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_agent_cannot_demote_a_project_with_explicit_coordination() {
+        let (rig, token, p, _lease) = assistant_rig().await;
+        rig.client.call(methods::WORK_OUTLINE_MUTATE, set(&p.project, "user-sets", manager_json())).await.unwrap();
+        let err = manage(&rig, &token, json!({
+            "op": "updateWorkItem", "workItemId": p.project,
+            "changes": { "isProject": false }, "operationId": "agent-demotes",
+        }), None).await.unwrap_err();
+        assert!(err.contains("must demote"), "{err}");
+        assert!(snapshot(&rig).item(&p.project).unwrap().is_project);
+        rig.core.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_agent_template_that_carries_coordination_is_refused() {
+        let (rig, token, p, _lease) = assistant_rig().await;
+        let err = manage(&rig, &token, json!({
+            "op": "setContainerTemplate", "spaceId": SPACE, "workItemId": p.project, "operationId": "agent-container",
+            "template": { "root": { "title": "Child", "isProject": true, "coordination": manager_json() } },
+        }), None).await.unwrap_err();
+        assert!(err.contains("container templates"), "{err}");
+        let err = manage(&rig, &token, json!({
+            "op": "importWorkItemTemplate", "spaceId": SPACE, "name": "Imported", "operationId": "agent-import",
+            "body": { "title": "Root", "children": [ { "title": "Deep", "isProject": true, "coordination": manager_json() } ] },
+        }), None).await.unwrap_err();
+        assert!(err.contains("project templates"), "{err}");
+        rig.core.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_users_latest_message_approves_one_change_once() {
+        let (rig, token, p, _lease) = assistant_rig().await;
+        let now = chrono::Utc::now().timestamp_millis();
+        push_message(&rig, CHAT, "u-1", mast_doc::MessageRole::User, &command(&p.project), now);
+        // Another message that does not match the exact instruction approves nothing.
+        let wrong = manage(&rig, &token, set(&p.project, "agent-wrong", manager_json()), Some("u-missing")).await.unwrap();
+        assert_eq!(wrong["needsApproval"], true);
+        manage(&rig, &token, set(&p.project, "agent-in-chat", manager_json()), Some("u-1")).await.unwrap();
+        assert_eq!(coordination_of(&rig, &p.project), Some(MANAGER_ON));
+        // The user turns it off in the UI; the same message cannot turn it on again, with the
+        // same operation id or a fresh one.
+        rig.client.call(methods::WORK_OUTLINE_MUTATE, set(&p.project, "user-off", json!({ "kind": "off" }))).await.unwrap();
+        for op in ["agent-in-chat", "agent-in-chat-again"] {
+            let _ = manage(&rig, &token, set(&p.project, op, manager_json()), Some("u-1")).await;
+            assert_eq!(coordination_of(&rig, &p.project), Some(ProjectCoordination::Off), "{op}");
+        }
+        rig.core.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_message_that_is_no_longer_the_latest_cannot_approve() {
+        let (rig, token, p, _lease) = assistant_rig().await;
+        let now = chrono::Utc::now().timestamp_millis();
+        push_message(&rig, CHAT, "u-old", mast_doc::MessageRole::User, &command(&p.project), now);
+        push_message(&rig, CHAT, "u-new", mast_doc::MessageRole::User, "Actually, wait.", now + 1_000);
+        let reply = manage(&rig, &token, set(&p.project, "agent-stale", manager_json()), Some("u-old")).await.unwrap();
+        assert_eq!(reply["needsApproval"], true, "{reply}");
+        assert_ne!(coordination_of(&rig, &p.project), Some(MANAGER_ON));
+        rig.core.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_admin_tool_keeps_coordination_to_one_step_inside_the_managers_scope() {
+        let (rig, p) = manager_rig().await;
+        let (_lease, token) = mint_token(&rig, CHAT);
+        let step = |item: &str, op: &str| json!({ "op": "setProjectCoordination", "workItemId": item,
+            "coordination": manager_json(), "operationId": op });
+        // Beside any other step.
+        let err = admin(&rig, &token, json!({ "idempotencyKey": "mixed", "steps": [
+            step(&p.project, "scope-1"), { "op": "rename", "itemId": p.tickets, "title": "Renamed" }
+        ]})).await.unwrap_err();
+        assert!(err.contains("only admin step"), "{err}");
+        // Outside the Manager's project.
+        let err = admin(&rig, &token, json!({ "idempotencyKey": "outside", "steps": [step(&p.other, "scope-2")] }))
+            .await.unwrap_err();
+        assert!(err.contains("outside this Manager"), "{err}");
+        // Inside: asks for approval and changes nothing.
+        let reply = admin(&rig, &token, json!({ "idempotencyKey": "inside", "steps": [step(&p.project, "scope-3")] }))
+            .await.unwrap();
+        assert_eq!(reply["needsApproval"], true, "{reply}");
+        assert_ne!(coordination_of(&rig, &p.project), Some(MANAGER_ON));
+        rig.core.shutdown().await;
+    }
 }

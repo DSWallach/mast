@@ -11,6 +11,9 @@ struct ManagementCall {
     method: Option<String>,
     #[serde(default = "empty_params")]
     params: serde_json::Value,
+    /// The exact user instruction in this chat, for project coordination.
+    #[serde(default, rename = "userMessageId")]
+    user_message_id: Option<String>,
     /// Opt-in projection of the reply; see [`management_view`].
     #[serde(default)]
     view: Option<management_view::ManagementView>,
@@ -60,6 +63,54 @@ impl EngineRpc {
         refuse_assistant_task_spec_write(&method, &args.params)?;
         refuse_assistant_directive_write(&method, &args.params)?;
         self.refuse_manager_loosening_itself(&origin.chat_id, &method, &args.params)?;
+        if method == methods::WORK_OUTLINE_MUTATE {
+            match serde_json::from_value::<mast_proto::WorkOutlineMutation>(args.params.clone()) {
+                Ok(mast_proto::WorkOutlineMutation::SetProjectCoordination(mut change)) => {
+                    mast_doc::registry::work_outline::check_operation_id(&change.operation_id)
+                        .map_err(|error| RpcError::Failed(error.to_wire_message()))?;
+                    change.operation_id = mast_proto::agent_tools::operation_id(&origin.chat_id, &change.operation_id);
+                    let tools = self.agent_tools.clone();
+                    let reply = tokio::task::spawn_blocking(move || {
+                        tools.change_project_coordination(
+                            &origin.chat_id, change, args.user_message_id.as_deref(), None, None,
+                        )
+                    }).await.map_err(|error| RpcError::Failed(error.to_string()))?
+                        .map_err(|error| RpcError::Failed(error.to_wire_message()))?;
+                    return Ok(args.view.unwrap_or_default().apply(reply));
+                }
+                Ok(mast_proto::WorkOutlineMutation::UpdateWorkItem(change))
+                    if change.changes.coordination.is_some() =>
+                {
+                    return Err(RpcError::Failed("Use setProjectCoordination to request this change".into()));
+                }
+                Ok(mast_proto::WorkOutlineMutation::ResolveUserActionRequest(change))
+                    if self.workspace.coordination_approval(&change.user_action_request_id)
+                        .and_then(|request| request.dedupe_key)
+                        .is_some_and(|key| key.starts_with("project-coordination:")) =>
+                {
+                    return Err(RpcError::Failed("Only the user can approve project coordination".into()));
+                }
+                Ok(mast_proto::WorkOutlineMutation::UpdateWorkItem(change))
+                    if change.changes.is_project == Some(false)
+                        && self.workspace.work_item_has_explicit_coordination(&change.work_item_id) =>
+                {
+                    return Err(RpcError::Failed("The user must demote a project with explicit coordination".into()));
+                }
+                Ok(mast_proto::WorkOutlineMutation::SetContainerTemplate(change))
+                    if change.template.as_ref().is_some_and(|template| {
+                        template.root.preorder().iter().any(|(_, node)| node.coordination.is_some())
+                    }) =>
+                {
+                    return Err(RpcError::Failed("The user sets coordination in container templates".into()));
+                }
+                Ok(mast_proto::WorkOutlineMutation::ImportWorkItemTemplate(change))
+                    if template_node_sets_coordination(&change.body) =>
+                {
+                    return Err(RpcError::Failed("The user sets coordination in project templates".into()));
+                }
+                _ => {}
+            }
+        }
         // Reuse the desktop handlers: revision checks, validation, persistence,
         // watch publication and device routing stay in one place. The catalog
         // never includes AgentToolCall, authentication or privilege grants.
@@ -225,4 +276,8 @@ mod tests {
             serde_json::from_value::<MutateParams>(example.clone()).unwrap();
         }
     }
+}
+
+fn template_node_sets_coordination(node: &mast_proto::TemplateNode) -> bool {
+    node.coordination.is_some() || node.children.iter().any(template_node_sets_coordination)
 }

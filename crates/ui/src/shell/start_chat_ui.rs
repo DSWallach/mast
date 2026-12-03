@@ -293,6 +293,11 @@ impl Shell {
         if standing_role.is_some() && !item.is_project {
             return Err("Only a project has a Manager");
         }
+        if standing_role == Some(mast_proto::StandingRoleKind::Manager)
+            && !matches!(item.effective_coordination(&snapshot), mast_proto::ProjectCoordination::Manager { .. })
+        {
+            return Err("Choose Manager in the project's Coordination settings first");
+        }
         let item_path = model::path_label(
             model::item_path(&snapshot, item_id)
                 .iter()
@@ -2395,12 +2400,13 @@ mod tests {
 
     fn project_snapshot() -> WorkOutlineSnapshot {
         let mut snapshot = execution_fixture::snapshot("s1");
-        snapshot
+        let item = snapshot
             .items
             .iter_mut()
             .find(|item| item.id == HOUSEKEEPING)
-            .unwrap()
-            .is_project = true;
+            .unwrap();
+        item.is_project = true;
+        item.coordination = Some(mast_proto::ProjectCoordination::Manager { delegate: true });
         snapshot
     }
 

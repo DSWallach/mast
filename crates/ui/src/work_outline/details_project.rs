@@ -4,7 +4,7 @@
 //! "Tickets"). A child module of `details_panel`, so it uses the surface's
 //! private state directly.
 use gpui::{AnyElement, Context, div, prelude::*, px};
-use mast_proto::{FieldPatch, WorkItemChanges, WorkItemView, WorkOutlineSnapshot};
+use mast_proto::{FieldPatch, ProjectCoordination, WorkItemChanges, WorkItemView, WorkOutlineSnapshot};
 
 use super::WorkItemDetails;
 use crate::components::SummaryChip;
@@ -17,6 +17,25 @@ impl WorkItemDetails {
             "project",
             WorkItemChanges {
                 is_project: Some(is_project),
+                coordination: is_project.then_some(ProjectCoordination::Off),
+                ..Default::default()
+            },
+            cx,
+            |_| {},
+        );
+    }
+
+    fn set_coordination(
+        &mut self,
+        coordination: ProjectCoordination,
+        make_project: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_item(
+            "project-coordination",
+            WorkItemChanges {
+                is_project: make_project.then_some(true),
+                coordination: Some(coordination),
                 ..Default::default()
             },
             cx,
@@ -106,6 +125,7 @@ impl WorkItemDetails {
             for element in this.render_save_template(item, theme, cx) {
                 section = section.child(element);
             }
+            section = section.child(this.render_coordination_picker(item, snapshot, is_project, theme, cx));
             if !is_project {
                 return section
                     .child(crate::components::outline_secondary_text(
@@ -141,5 +161,80 @@ impl WorkItemDetails {
                 .child(buttons)
                 .into_any_element()
         }))
+    }
+}
+
+// TODO(roles-variants): remove after David's pick
+/// Dev-only picker styling switch: `MAST_ROLES_VARIANT` = 1, 2 or 3 (default 1).
+fn roles_variant() -> u8 {
+    static VARIANT: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *VARIANT.get_or_init(|| match std::env::var("MAST_ROLES_VARIANT").ok().as_deref() {
+        Some("2") => 2,
+        Some("3") => 3,
+        _ => 1,
+    })
+}
+
+impl WorkItemDetails {
+    /// The Coordination picker. Variant 1 is the plain button row; 2 adds a one-line
+    /// description per mode and the disabled Coordinator option; 3 also frames the
+    /// picker with a partial accent strip on the raised surface.
+    fn render_coordination_picker(
+        &mut self,
+        item: &WorkItemView,
+        snapshot: &WorkOutlineSnapshot,
+        is_project: bool,
+        theme: &crate::theme::Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let variant = roles_variant();
+        let coordination = item.effective_coordination(snapshot);
+        let mut choices = div().flex().flex_wrap().gap(px(4.0));
+        for (id, label, mode, selected) in [
+            ("project-coordination-off", "Off", ProjectCoordination::Off,
+                coordination == ProjectCoordination::Off),
+            ("project-coordination-manager", "Manager", ProjectCoordination::Manager { delegate: true },
+                matches!(coordination, ProjectCoordination::Manager { .. })),
+        ] {
+            choices = choices.child(
+                crate::work_outline::hints::details_button(id, label, theme)
+                    .when(selected, |button| button.border_color(theme.accent))
+                    .debug_selector(move || id.into())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !is_project || !selected {
+                            this.set_coordination(mode, !is_project, cx);
+                        }
+                    })),
+            );
+        }
+        if coordination == ProjectCoordination::Coordinator {
+            choices = choices.child(crate::components::outline_secondary_text("Coordinator".into(), theme));
+        }
+        let mut picker = div().flex().flex_col().gap(px(4.0))
+            .child(crate::components::outline_secondary_text("Coordination".into(), theme))
+            .child(choices);
+        if variant >= 2 {
+            let blurb = match coordination {
+                ProjectCoordination::Off => "No standing chat. You start workers yourself.",
+                ProjectCoordination::Manager { .. } => "A Manager chat plans and delegates this project's work.",
+                ProjectCoordination::Coordinator => "A Coordinator chat runs this project's work.",
+            };
+            picker = picker
+                .child(crate::components::outline_secondary_text(blurb.into(), theme))
+                .child(crate::components::outline_secondary_text(
+                    "Coordinator: coming with Coordinator role".into(),
+                    theme,
+                ));
+        }
+        if variant >= 3 {
+            let active = coordination != ProjectCoordination::Off;
+            picker = picker
+                .px(px(8.0))
+                .py(px(6.0))
+                .bg(theme.surface_raised)
+                .border_l(px(3.0))
+                .border_color(if active { theme.accent } else { theme.border });
+        }
+        picker.into_any_element()
     }
 }

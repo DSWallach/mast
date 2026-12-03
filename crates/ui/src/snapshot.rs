@@ -1058,6 +1058,7 @@ enum DetailsPreview {
     Tracker,
     /// A project with the Queue, Manager and Models sections open.
     Project,
+    Coordination,
     /// The Space root with only Models open, all seven roles.
     ModelsSpace,
     /// A project with only Models open and the Worker editor open.
@@ -1073,7 +1074,7 @@ enum DetailsPreview {
 impl DetailsPreview {
     /// The previews that show the project the Manager preview is built on.
     fn on_project(self) -> bool {
-        matches!(self, Self::Tracker | Self::Project | Self::ModelsEditor | Self::Collapsed | Self::Directives)
+        matches!(self, Self::Tracker | Self::Project | Self::Coordination | Self::ModelsEditor | Self::Collapsed | Self::Directives)
     }
 
     /// The previews of the Models section, whose host must accept model defaults.
@@ -1086,6 +1087,7 @@ impl DetailsPreview {
         use crate::work_outline::section_state::DetailKind::{Project, SpaceRoot};
         let open: &'static [&'static str] = match self {
             Self::Project => &["queue", "manager", "models"],
+            Self::Coordination => &["project"],
             Self::ModelsSpace | Self::ModelsEditor | Self::ModelsSpaceEditor => &["models"],
             Self::Collapsed => &[],
             Self::Directives => &["directives"],
@@ -1100,6 +1102,7 @@ impl DetailsPreview {
             Self::Swarm => "swarm",
             Self::Tracker => "tracker",
             Self::Project => "project",
+            Self::Coordination => "coordination",
             Self::ModelsSpace => "models-space",
             Self::ModelsEditor => "models-editor",
             Self::ModelsSpaceEditor => "models-space-editor",
@@ -1113,6 +1116,10 @@ impl DetailsPreview {
 /// project, with Queue, Manager and Models open.
 pub fn project_details_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<impl Render + use<>> {
     outline_fixture_with(data_dir, DetailsPreview::Project, cx)
+}
+
+pub fn project_coordination_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<impl Render + use<>> {
+    outline_fixture_with(data_dir, DetailsPreview::Coordination, cx)
 }
 
 /// The Space root with Models open: all seven roles and where each value comes from.
@@ -1273,7 +1280,7 @@ fn outline_fixture_with(data_dir: PathBuf, preview: DetailsPreview, cx: &mut App
     // The Models previews carry their own snapshot (defaults at the Space and the project) in the
     // state, the outline and the panel, and open the sections they show from a preseeded file.
     let variant = match preview {
-        DetailsPreview::Project | DetailsPreview::ModelsEditor | DetailsPreview::Collapsed => Some(project_details_snapshot("s1")),
+        DetailsPreview::Project | DetailsPreview::Coordination | DetailsPreview::ModelsEditor | DetailsPreview::Collapsed => Some(project_details_snapshot("s1")),
         DetailsPreview::Directives => Some(directives_details_snapshot("s1")),
         DetailsPreview::ModelsSpace => Some(model_defaults_snapshot(outline_with_requests("s1"), None)),
         DetailsPreview::ModelsSpaceEditor => {

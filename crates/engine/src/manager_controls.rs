@@ -60,7 +60,7 @@ pub fn adopt_manager_chat(
         return Err(AdoptRefusal::NotOrdinary);
     }
     let role = workspace
-        .adopt_standing_role(StandingRoleKind::Manager, &p.project_item_id, &p.chat_id, &[])
+        .adopt_project_manager(&p.project_item_id, &p.chat_id)
         .map_err(AdoptRefusal::Other)?;
     Ok(AdoptManagerChatReply { role, replayed: false })
 }

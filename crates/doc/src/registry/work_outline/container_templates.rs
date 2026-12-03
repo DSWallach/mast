@@ -262,6 +262,17 @@ impl RegistryDoc {
                     return Err(invalid("Template item ids must be unique"));
                 }
                 for (_, node) in root.preorder() {
+                    if node.coordination.is_some() && !node.is_project {
+                        return Err(invalid("Coordination needs a project template item"));
+                    }
+                    if node.coordination.is_some() && actor.kind == WorkOutlineActorKind::Agent {
+                        return Err(WorkOutlineError::unauthorized(
+                            "Only a user may set coordination in container templates",
+                        ));
+                    }
+                    if node.coordination.is_some() {
+                        self.require_coordination_owner(&p.space_id)?;
+                    }
                     let mut total = 0;
                     for ins in &node.instructions {
                         super::instructions::check_instruction_text(&ins.text)?;
@@ -456,6 +467,16 @@ impl Writer<'_> {
         if node.is_project && !self.world.items.get(item_id).is_some_and(|i| i.is_project) {
             self.patch(item_id, "isProject", json!(true));
         }
+        if let Some(coordination) = node.coordination
+            && (exists || self.patches.contains_key(item_id))
+            && self.world.items.get(item_id).is_none_or(|item| item.coordination.is_none())
+        {
+            if exists {
+                self.doc.require_coordination_owner(self.space_id)?;
+                self.doc.check_project_coordination_change(item_id, node.is_project, Some(coordination))?;
+            }
+            self.patch(item_id, "coordination", json!(coordination));
+        }
         self.plan_instructions(item_id, node, exists)?;
         // Child nodes.
         let existing: Vec<&DecodedItem> = if exists {
@@ -545,6 +566,9 @@ impl Writer<'_> {
             }
             if child.is_project {
                 set.insert("isProject".into(), json!(true));
+            }
+            if let Some(coordination) = child.coordination {
+                set.insert("coordination".into(), json!(coordination));
             }
             self.plan.push(Planned::upsert(KIND_WORK_ITEMS, &derived, set));
             self.created.insert(derived.clone());
@@ -660,7 +684,22 @@ impl Writer<'_> {
             if new_node.is_project != old_node.is_project
                 && item.is_project != new_node.is_project
             {
+                if !new_node.is_project {
+                    self.doc.require_coordination_owner(self.space_id)?;
+                }
+                let coordination = new_node.is_project.then_some(item.coordination).flatten();
+                self.doc.check_project_coordination_change(&item.id, new_node.is_project, coordination)?;
                 self.patch(&item.id, "isProject", json!(new_node.is_project));
+                if item.coordination != coordination {
+                    self.patch(&item.id, "coordination", json!(coordination));
+                }
+            }
+            if let Some(coordination) = new_node.coordination
+                && new_node.coordination != old_node.coordination
+                && new_node.coordination != item.coordination
+            {
+                self.doc.check_project_coordination_change(&item.id, new_node.is_project, Some(coordination))?;
+                self.patch(&item.id, "coordination", json!(coordination));
             }
             for old_ins in &old_node.instructions {
                 let rows = self.world.instructions.iter().filter(|r| {

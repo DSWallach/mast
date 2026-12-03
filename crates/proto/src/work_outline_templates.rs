@@ -10,7 +10,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::work_outline::{WorkItemView, WorkOutlineSnapshot};
+use crate::work_outline::{ProjectCoordination, WorkItemView, WorkOutlineSnapshot};
 
 /// Template limits (the contract amendment lists them).
 pub mod template_limits {
@@ -38,6 +38,8 @@ pub struct TemplateNode {
     /// The item is a project (`isProject`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_project: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordination: Option<ProjectCoordination>,
     /// The item is the worker destination of its project.
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_worker_destination: bool,
@@ -155,6 +157,12 @@ impl TemplateNode {
         Ok(())
     }
 
+    /// All explicit coordination settings belong to project nodes.
+    pub fn has_valid_coordination(&self) -> bool {
+        (self.is_project || self.coordination.is_none())
+            && self.children.iter().all(Self::has_valid_coordination)
+    }
+
     /// Preorder `(path of titles below the root, node)`; the root's path is
     /// empty.
     fn walk<'a>(&'a self, path: &mut Vec<String>, out: &mut Vec<(Vec<String>, &'a TemplateNode)>) {
@@ -217,6 +225,7 @@ fn freeze_node(
         title: item.title.clone(),
         description: item.description.clone().filter(|d| !d.is_empty()),
         is_project: item.is_project,
+        coordination: item.coordination,
         is_worker_destination: is_destination,
         instructions: {
             let mut own: Vec<_> = snapshot
@@ -255,7 +264,11 @@ pub enum InstantiationStep {
     AddInstruction { path_id: String, text: String },
     /// `updateWorkItem { isProject: true }`.
     #[serde(rename_all = "camelCase")]
-    MarkProject { path_id: String },
+    MarkProject {
+        path_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        coordination: Option<ProjectCoordination>,
+    },
     /// `updateWorkItem { workerDestination: <destination item> }` on the
     /// project (after `MarkProject`).
     #[serde(rename_all = "camelCase")]
@@ -323,6 +336,7 @@ pub fn plan_template_instantiation(
         if entry.node.is_project {
             steps.push(InstantiationStep::MarkProject {
                 path_id: entry.id.clone(),
+                coordination: entry.node.coordination,
             });
         }
     }

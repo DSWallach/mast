@@ -247,6 +247,7 @@ pub fn render(
                 "details" => mast_ui::snapshot::outline_fixture(data_dir, cx).into(),
                 "details-swarm" => mast_ui::snapshot::swarm_fixture(data_dir, cx).into(),
                 "details-manager" => mast_ui::snapshot::manager_details_fixture(data_dir, cx).into(),
+                "project-coordination" => mast_ui::snapshot::project_coordination_fixture(data_dir, cx).into(),
                 "details-project" => mast_ui::snapshot::project_details_fixture(data_dir, cx).into(),
                 "details-models-space" => mast_ui::snapshot::models_space_fixture(data_dir, cx).into(),
                 "details-models-editor" => mast_ui::snapshot::models_editor_fixture(data_dir, cx).into(),

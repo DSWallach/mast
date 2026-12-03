@@ -45,7 +45,8 @@ assign_chat{chatId,itemId|null} | instruction_add{itemId|null,text} | \
 instruction_edit{instructionId,text} | instruction_remove{instructionId} | \
 proposal_accept{proposalId,text?,allowStale?} | proposal_dismiss{proposalId,reason?} | \
 resolve_request{requestId,note?} | \
-template_set{itemId,template|null} | template_apply{itemId (a container: all its children; a child: just it)}";
+template_set{itemId,template|null} | template_apply{itemId (a container: all its children; a child: just it)} | \
+setProjectCoordination{workItemId,coordination,operationId,userMessageId?} (single step)";
 
 fn invalid(message: impl Into<String>) -> AgentToolError {
     AgentToolError::invalid(message.into())
@@ -728,6 +729,47 @@ impl AgentToolsService {
         }
         if actions.len() > MAX_STEPS {
             return Err(invalid(format!("at most {MAX_STEPS} steps per call (got {})", actions.len())));
+        }
+        if actions.iter().any(|step| step.get("op").and_then(Value::as_str) == Some("setProjectCoordination")) {
+            if actions.len() != 1 {
+                return Err(invalid("Submit setProjectCoordination as the only admin step"));
+            }
+            let step = &actions[0];
+            let ctx = Ctx {
+                snapshot: &snapshot,
+                space_id: &space,
+                refs: HashMap::new(),
+                dry: false,
+                who: who(),
+            };
+            let item = ctx.item(step, "workItemId")?;
+            if manager_root.as_ref().is_some_and(|root| !snapshot.is_within(root, &item)) {
+                return Err(forbidden("Project is outside this Manager's scope"));
+            }
+            let coordination = serde_json::from_value(step.get("coordination").cloned().unwrap_or_default())
+                .map_err(|error| invalid(format!("Invalid coordination: {error}")))?;
+            let operation_id = text(step, "operationId")?;
+            mast_doc::registry::work_outline::check_operation_id(&operation_id)?;
+            if arguments.get("dryRun").and_then(Value::as_bool) == Some(true) {
+                return Ok(json!({"dryRun": true, "workItemId": item, "coordination": coordination}));
+            }
+            let guard = manager_root.as_ref().map(|root| crate::work_outline::ManagerGuard {
+                chat_id: context.grant.chat_id.clone(),
+                root: root.clone(),
+                inside: vec![item.clone()],
+                ..Default::default()
+            });
+            return self.change_project_coordination(
+                &context.grant.chat_id,
+                mast_proto::SetProjectCoordinationParams {
+                    work_item_id: item,
+                    coordination,
+                    operation_id: agent_tools::operation_id(&context.grant.chat_id, &operation_id),
+                },
+                step.get("userMessageId").and_then(Value::as_str),
+                Some(&space),
+                guard.as_ref(),
+            );
         }
         let manager_targets: Vec<StepTargets> = match &manager_root {
             Some(root) => check_manager_scope(&snapshot, root, &actions)?,

@@ -147,6 +147,7 @@ fn render_preview(request: Option<&serde_json::Value>) -> anyhow::Result<std::pa
         "details-swarm",
         "details-manager",
         "details-project",
+        "project-coordination",
         "details-models-space",
         "details-models-editor",
         "details-models-space-editor",

@@ -2144,6 +2144,12 @@ impl Overview {
         if !item.is_project {
             return Err("Only a project has a Manager");
         }
+        if !matches!(item.effective_coordination(&snapshot), mast_proto::ProjectCoordination::Manager { .. })
+            && snapshot.standing_role(mast_proto::StandingRoleKind::Manager, &item_id)
+                .and_then(|role| role.current_chat_id.as_ref()).is_none()
+        {
+            return Err("Choose Manager in the project's Coordination settings first");
+        }
         #[cfg(test)]
         if self.shell.upgrade().is_none() {
             self.captured_start_manager = Some((space_id, item_id));
@@ -2226,7 +2232,10 @@ impl Overview {
         snapshot.external_references.clear();
         let project = "w-api";
         for item in &mut snapshot.items {
-            item.is_project |= item.id == project || (unselected && item.id == "w-ui");
+            if item.id == project || (unselected && item.id == "w-ui") {
+                item.is_project = true;
+                item.coordination = Some(mast_proto::ProjectCoordination::Manager { delegate: true });
+            }
         }
         if unselected {
             snapshot.standing_roles.push(StandingRole {

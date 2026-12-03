@@ -124,6 +124,13 @@ fn the_project_toggle_and_worker_destination_send_updates_and_are_not_undoable(
     let last = calls.lock().unwrap().last().cloned().unwrap();
     assert_eq!(last["op"], "updateWorkItem");
     assert_eq!(last["changes"]["isProject"], true);
+    assert_eq!(last["changes"]["coordination"], serde_json::json!({"kind":"off"}));
+
+    let at = vcx.debug_bounds("project-coordination-manager").expect("Manager choice").center();
+    vcx.simulate_click(at, gpui::Modifiers::default());
+    vcx.run_until_parked();
+    let last = calls.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(last["changes"]["coordination"], serde_json::json!({"kind":"manager", "delegate":true}));
 
     details.update(vcx, |d, cx| {
         d.set_worker_destination(Some("tickets".into()), cx)

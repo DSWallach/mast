@@ -2651,12 +2651,9 @@ mod tests {
     fn manager_placeholder_context_menu_starts_manager(cx: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let mut fixture = crate::work_outline::store::fixture_snapshot("s1");
-        fixture
-            .items
-            .iter_mut()
-            .find(|item| item.id == API)
-            .unwrap()
-            .is_project = true;
+        let api = fixture.items.iter_mut().find(|item| item.id == API).unwrap();
+        api.is_project = true;
+        api.coordination = Some(mast_proto::ProjectCoordination::Manager { delegate: true });
         let (shell, outline, _calls, cx) = menu_shell(cx, dir.path(), fixture);
 
         let manager_key = row_key::manager("s1", API);

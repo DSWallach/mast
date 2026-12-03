@@ -2033,6 +2033,52 @@ async fn mark_project(rig: &Rig) {
         .unwrap();
 }
 
+async fn set_coordination(rig: &Rig, operation_id: &str, coordination: Value) -> Result<Value, mast_rpc::RpcError> {
+    rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({
+        "op": "setProjectCoordination", "workItemId": rig.item,
+        "coordination": coordination, "operationId": operation_id,
+    })).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn coordination_replay_cannot_undo_a_newer_edit_after_restart() {
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let manager = json!({"kind": "manager", "delegate": true});
+    let off = json!({"kind": "off"});
+    let original = set_coordination(&rig, "coordination-first", manager.clone()).await.unwrap();
+    assert_eq!(set_coordination(&rig, "coordination-first", manager.clone()).await.unwrap(), original);
+    let rig = restarted(rig).await;
+    assert_eq!(set_coordination(&rig, "coordination-first", manager.clone()).await.unwrap(), original);
+    set_coordination(&rig, "coordination-newer", off.clone()).await.unwrap();
+    let rig = restarted(rig).await;
+    assert_eq!(set_coordination(&rig, "coordination-first", manager).await.unwrap(), original);
+    assert_eq!(row_field(&rig, "workItems", &rig.item, "coordination"), Some(off));
+    assert!(set_coordination(&rig, "coordination-first", json!({"kind": "coordinator"})).await.is_err());
+    assert!(launch(&rig, &manager_params(&rig, "manager-while-off", "start")).await.is_err());
+    assert!(manager_chat(&rig).is_none());
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn coordination_cannot_displace_a_reserved_or_running_manager() {
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let manager = json!({"kind": "manager", "delegate": false});
+    set_coordination(&rig, "enable-manager", manager.clone()).await.unwrap();
+    let params = manager_params(&rig, "start-reserved-manager", "start");
+    let service = rig.core.rpc_service();
+    service.inject_launch_fault(Some(LaunchStep::RegistryPersisted));
+    let failing = mast_rpc::memory_client(service);
+    assert!(failing.call(methods::CREATE_CHAT_FOR_WORK_ITEM, serde_json::to_value(&params).unwrap()).await.is_err());
+    assert!(set_coordination(&rig, "off-during-reservation", json!({"kind": "off"})).await.is_err());
+    let chat = launch(&rig, &params).await.unwrap().chat_id;
+    assert!(set_coordination(&rig, "switch-with-holder", json!({"kind": "coordinator"})).await.is_err());
+    assert_eq!(manager_chat(&rig).as_deref(), Some(chat.as_str()));
+    assert_eq!(row_field(&rig, "workItems", &rig.item, "coordination"), Some(manager));
+    rig.core.shutdown().await;
+}
+
 fn manager_params(rig: &Rig, op: &str, prompt: &str) -> CreateChatForWorkItemParams {
     CreateChatForWorkItemParams {
         standing_role: Some(mast_proto::StandingRoleKind::Manager),
@@ -3287,6 +3333,7 @@ async fn scheduled_shutdown_cancels_wait_for_handoff_gate() {
 #[tokio::test(flavor = "multi_thread")]
 async fn manager_send_allows_rowless_chat_but_rejects_incomplete_handoff() {
     let rig = rig().await;
+    mark_project(&rig).await;
     let rowless = "document-only-send";
     assert!(rig.core.workspace.chat(rowless).unwrap().is_none());
     rig.client.call(methods::QUEUE_MESSAGE, json!({ "chatId": rowless, "messageId": "rowless-message", "text": "Document-only message", "attachments": [], "holdForTurnEnd": true })).await.expect("rowless send remains supported");
@@ -5524,6 +5571,27 @@ async fn ordinary_chats_are_not_given_the_role_or_restricted() {
     let envelope = run.instructions.map(|d| d.envelope.rendered).unwrap_or_default();
     assert!(!envelope.contains("Manager"), "{envelope}");
     assert_eq!(run.sandbox, SandboxLevel::WorkspaceWrite);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ordinary_launch_request_is_byte_identical_after_enabling_coordination() {
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let first = launch(&rig, &params(&rig, "ordinary-before-coordination", "Same prompt")).await.unwrap();
+    settle(&rig, &first.chat_id).await;
+    set_coordination(&rig, "manager-with-delegation", json!({"kind": "manager", "delegate": true})).await.unwrap();
+    let second = launch(&rig, &params(&rig, "ordinary-after-coordination", "Same prompt")).await.unwrap();
+    settle(&rig, &second.chat_id).await;
+    let request_bytes = |chat: &str| {
+        commands(&rig, chat).into_iter().find_map(|entry| match entry.payload {
+            SessionCommandPayload::Run { request, .. } => Some((false, serde_json::to_vec(&request).unwrap())),
+            SessionCommandPayload::RunWithInstructions { request, .. } => Some((true, serde_json::to_vec(&request).unwrap())),
+            _ => None,
+        }).expect("ordinary launch queues its first request")
+    };
+    assert_eq!(request_bytes(&first.chat_id), request_bytes(&second.chat_id));
+    assert!(manager_chat(&rig).is_none());
     rig.core.shutdown().await;
 }
 

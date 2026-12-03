@@ -705,6 +705,17 @@ impl WorkOutlineService {
         }
         let operation_id = mutation.operation_id().to_owned();
         let hash = mast_doc::registry::work_outline::inputs_hash(mutation);
+        let persist = || -> Result<(), WorkOutlineError> {
+            if matches!(mutation, WorkOutlineMutation::SetProjectCoordination(_) | WorkOutlineMutation::SetContainerTemplate(_))
+                || matches!(mutation, WorkOutlineMutation::UpdateWorkItem(update)
+                    if update.changes.coordination.is_some() || update.changes.is_project == Some(false))
+            {
+                self.workspace.persist_registry_now().map_err(|error| {
+                    WorkOutlineError::new(WorkOutlineErrorCode::Invalid, error.to_string())
+                })?;
+            }
+            Ok(())
+        };
         let conflict = || {
             WorkOutlineError::new(
                 WorkOutlineErrorCode::OperationConflict,
@@ -714,6 +725,7 @@ impl WorkOutlineService {
         let mut recent = self.gate.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((stored, reply)) = recent.get(&operation_id) {
             return if *stored == hash {
+                persist()?;
                 Ok((reply.clone(), false))
             } else {
                 Err(conflict())
@@ -747,6 +759,7 @@ impl WorkOutlineService {
                 .work_outline_mutate_admin_with_receipt(mutation, actor, admin_space, guard, &keys)?,
         };
         recent.insert(operation_id, hash, reply.0.clone());
+        persist()?;
         Ok(reply)
     }
 
