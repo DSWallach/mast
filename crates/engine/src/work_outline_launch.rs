@@ -2688,6 +2688,7 @@ No active workers.");
             self.check_automatic_handoff(intent, &chat_id)?;
         }
 
+        self.check_space_manager_worker(p, &space_id)?;
         // ── 3. Chat ──
         self.ensure_chat(
             &chat_id,
@@ -2920,6 +2921,7 @@ No active workers.");
         };
 
         // ── 7. first Turn, last ──
+        self.check_space_manager_worker(p, &space_id)?;
         if let Some(kind) = p.standing_role
             && self
                 .workspace

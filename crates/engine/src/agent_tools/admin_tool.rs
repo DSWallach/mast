@@ -734,7 +734,7 @@ impl AgentToolsService {
                 if dry_run {
                     return Ok(json!({ "dryRun": true, "needsApproval": true, "count": ops.len(), "preview": lines }));
                 }
-                return self.open_bulk_approval(context, &exec_key, &preview_hash, ops.len(), &lines, true);
+                return self.open_bulk_approval(context, &exec_key, &preview_hash, ops.len(), &lines, true, None);
             };
             let (request_id, _, _) = admin.peek_approval(&token, caller, &exec_key, &preview_hash).map_err(forbidden)?;
             let snapshot = self.work_outline.snapshot(space);
@@ -921,7 +921,16 @@ impl AgentToolsService {
         let preview = sequence.lines;
         let dry_run = arguments.get("dryRun").and_then(Value::as_bool).unwrap_or(false);
         let grant = admin.live(&context.grant.chat_id);
-        let skip_bulk = grant.as_ref().is_some_and(|g| g.skip_bulk_confirmation);
+        // A user's admin grant outranks the Space Manager role: its own
+        // choice applies. Otherwise a Space Manager reads the user's choice
+        // from the live role row on every call.
+        let skip_bulk = match grant.as_ref() {
+            Some(g) => g.skip_bulk_confirmation,
+            None => context
+                .space_manager_space
+                .as_deref()
+                .is_some_and(|space| self.workspace.space_manager_skips_bulk_confirmation(space)),
+        };
         let weight: usize = sequence.weights.iter().sum();
         let mut claimed_token: Option<String> = None;
         // A manager batch keeps a durable record: its remaining allowance and the
@@ -957,7 +966,7 @@ impl AgentToolsService {
         }
         if bulk {
             match confirm {
-                None => return self.open_bulk_approval(context, &exec_key, &sequence.hash, weight, &preview, false),
+                None => return self.open_bulk_approval(context, &exec_key, &sequence.hash, weight, &preview, false, first_target_item(&actions).as_deref()),
                 Some(token) => {
                     // Checks only: nothing is claimed until the user has approved
                     // and the batch is about to run (not for a dry run).
@@ -1109,11 +1118,22 @@ impl AgentToolsService {
         count: usize,
         preview: &[String],
         ownership: bool,
+        first_target: Option<&str>,
     ) -> Result<Value, AgentToolError> {
         // A manager's approval belongs to the project it manages, wherever
         // the manager chat itself is filed.
         let manager_item = context.manager_scope.clone().filter(|_| context.admin_space.is_none());
-        let item = match manager_item.clone() {
+        // A Space Manager has no item of its own: its approval is filed on
+        // the project of the batch's first target (or that item itself).
+        let space_manager_item = context
+            .space_manager_space
+            .as_deref()
+            .filter(|_| manager_item.is_none() && context.current_item_id().is_none())
+            .and_then(|space| {
+                let target = first_target?;
+                Some(self.workspace.item_ancestry(space, target).1.unwrap_or_else(|| target.to_owned()))
+            });
+        let item = match manager_item.clone().or(space_manager_item) {
             Some(root) => root,
             None => context.require_item("requesting approval for a bulk change")?,
         };
@@ -1240,6 +1260,18 @@ struct Sequence {
     committed: usize,
     /// Digest of the resolved steps and weights: what the user is shown.
     hash: String,
+}
+
+/// The first existing item a batch names, for filing its approval.
+fn first_target_item(actions: &[Map<String, Value>]) -> Option<String> {
+    actions.iter().find_map(|step| {
+        ["itemId", "workItemId", "parentId", "destinationId"]
+            .iter()
+            .find_map(|key| step.get(*key).and_then(Value::as_str))
+            .or_else(|| step.get("itemIds").and_then(Value::as_array).and_then(|ids| ids.first()).and_then(Value::as_str))
+            .filter(|id| !id.is_empty() && !id.starts_with('$'))
+            .map(str::to_owned)
+    })
 }
 
 /// `step` with every `$ref` that an earlier step created replaced by its id.

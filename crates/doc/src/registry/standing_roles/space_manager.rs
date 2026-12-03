@@ -306,3 +306,7 @@ impl RegistryDoc {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "space_manager_tests.rs"]
+mod tests;

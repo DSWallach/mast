@@ -1,0 +1,246 @@
+//! The Space Manager role row: turning it on and off, replays, the chain,
+//! peers racing, hand-offs and the read-only rule.
+
+use super::*;
+use crate::registry::tests::{chat, space};
+use crate::registry::{apply_op, RowOp};
+
+const SPACE: &str = "space";
+
+/// A registry with two Spaces on `dev-a` and the given chats in `space`.
+fn doc_with(chats: &[&str]) -> RegistryDoc {
+    let mut doc = RegistryDoc::new("dev-a");
+    doc.upsert_space(&space(SPACE, "dev-a", "/tmp/space")).unwrap();
+    doc.upsert_space(&space("other-space", "dev-a", "/tmp/other")).unwrap();
+    for id in chats {
+        let mut row = chat(id, "dev-a");
+        row.space_id = Some(SPACE.into());
+        doc.upsert_chat(&row).unwrap();
+    }
+    doc
+}
+
+fn role_ops(doc: &mut RegistryDoc) -> Vec<RowOp> {
+    let id = standing_role_id(StandingRoleKind::SpaceManager, SPACE);
+    doc.take_pushable()
+        .into_iter()
+        .flat_map(|batch| batch.ops)
+        .filter(|op| op.kind == KIND_STANDING_ROLES && op.id == id)
+        .collect()
+}
+
+#[test]
+fn space_manager_enable_placeholder_and_disable_keeps_chain() {
+    let mut doc = doc_with(&["first", "second"]);
+    let on = doc.set_space_manager_enabled(SPACE, true, "on-1").unwrap();
+    assert!(on.changed);
+    let role = doc.space_manager(SPACE).unwrap();
+    assert_eq!(role.id, format!("spaceManager:{SPACE}"));
+    assert_eq!(role.current_chat_id, None, "turning on makes a placeholder with no chat");
+    assert!(role.chain.is_empty());
+    assert!(doc.space_manager_enabled(SPACE));
+
+    doc.adopt_standing_role(StandingRoleKind::SpaceManager, SPACE, "first", &[]).unwrap();
+    assert_eq!(doc.space_manager_space_of_chat("first").as_deref(), Some(SPACE));
+
+    let off = doc.set_space_manager_enabled(SPACE, false, "off-1").unwrap();
+    assert_eq!(off, SpaceManagerToggle { changed: true, previous_holder: Some("first".into()) });
+    let role = doc.space_manager(SPACE).unwrap();
+    assert!(role.disabled_at_ms.is_some());
+    assert_eq!(role.current_chat_id, None);
+    assert_eq!(role.chain, vec!["first".to_owned()], "the chain survives a turn-off");
+    assert!(!doc.space_manager_enabled(SPACE));
+}
+
+#[test]
+fn space_manager_replayed_enable_changes_nothing() {
+    // F1: an old "on" retried after a newer "off" does not undo it.
+    let mut doc = doc_with(&[]);
+    doc.set_space_manager_enabled(SPACE, true, "on-1").unwrap();
+    doc.set_space_manager_enabled(SPACE, false, "off-1").unwrap();
+    let replay = doc.set_space_manager_enabled(SPACE, true, "on-1").unwrap();
+    assert!(!replay.changed);
+    assert!(!doc.space_manager_enabled(SPACE));
+    // A second "off" of a role already off changes nothing either.
+    assert!(!doc.set_space_manager_enabled(SPACE, false, "off-2").unwrap().changed);
+    assert!(doc.set_space_manager_enabled(SPACE, true, "").is_err());
+    assert!(doc.set_space_manager_enabled(SPACE, true, &"x".repeat(129)).is_err());
+}
+
+#[test]
+fn space_manager_reenable_continues_the_chain() {
+    // F2
+    let mut doc = doc_with(&["first", "second"]);
+    doc.set_space_manager_enabled(SPACE, true, "on-1").unwrap();
+    doc.adopt_standing_role(StandingRoleKind::SpaceManager, SPACE, "first", &[]).unwrap();
+    doc.set_space_manager_enabled(SPACE, false, "off-1").unwrap();
+    assert!(
+        doc.adopt_standing_role(StandingRoleKind::SpaceManager, SPACE, "second", &[]).is_err(),
+        "a role that is off takes no holder"
+    );
+    assert!(doc.set_space_manager_enabled(SPACE, true, "on-2").unwrap().changed);
+    doc.adopt_standing_role(StandingRoleKind::SpaceManager, SPACE, "second", &[]).unwrap();
+    let role = doc.space_manager(SPACE).unwrap();
+    assert_eq!(role.chain, vec!["first".to_owned(), "second".to_owned()]);
+    assert_eq!(role.current_chat_id.as_deref(), Some("second"));
+}
+
+#[test]
+fn space_manager_turn_off_is_handled_once() {
+    // F3 (registry half): the owner sees each turn-off once.
+    let mut doc = doc_with(&["first"]);
+    doc.set_space_manager_enabled(SPACE, true, "on-1").unwrap();
+    doc.adopt_standing_role(StandingRoleKind::SpaceManager, SPACE, "first", &[]).unwrap();
+    assert!(doc.space_manager_disables_pending("dev-a").is_empty());
+    doc.set_space_manager_enabled(SPACE, false, "off-1").unwrap();
+    let pending = doc.space_manager_disables_pending("dev-a");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].last_holder.as_deref(), Some("first"));
+    assert!(doc.space_manager_disables_pending("dev-b").is_empty(), "only the Space's owner acts");
+    doc.mark_space_manager_disable_handled(SPACE, pending[0].disabled_at_ms).unwrap();
+    doc.mark_space_manager_disable_handled(SPACE, pending[0].disabled_at_ms).unwrap();
+    assert!(doc.space_manager_disables_pending("dev-a").is_empty());
+}
+
+#[test]
+fn space_manager_turn_off_waits_for_a_pending_hand_off() {
+    // F4 and F9: a turn-off mid hand-off is refused and retryable; the
+    // rotation moves the rights to the successor.
+    let mut doc = doc_with(&["first", "second"]);
+    doc.set_space_manager_enabled(SPACE, true, "on-1").unwrap();
+    doc.adopt_standing_role(StandingRoleKind::SpaceManager, SPACE, "first", &[]).unwrap();
+    doc.reserve_standing_role_hand_off("first", "second", "hand-off-1", Some(SPACE)).unwrap();
+    assert!(doc.chat_is_space_manager("second"), "a reserved successor is read-only from the start");
+    let refused = doc.set_space_manager_enabled(SPACE, false, "off-1").unwrap_err();
+    assert!(refused.contains("handing off"), "{refused}");
+    assert!(doc.space_manager_enabled(SPACE));
+
+    doc.rotate_standing_role_for_chat("first", "second").unwrap();
+    assert_eq!(doc.space_manager_space_of_chat("first"), None);
+    assert_eq!(doc.space_manager_space_of_chat("second").as_deref(), Some(SPACE));
+    // The retry now succeeds.
+    assert!(doc.set_space_manager_enabled(SPACE, false, "off-1").unwrap().changed);
+    assert_eq!(doc.space_manager_space_of_chat("second"), None, "F8: off means no rights");
+}
+
+#[test]
+fn space_manager_peer_race_converges_and_keeps_both_operations() {
+    // F5: one device turns it off while another sets the bulk choice; both
+    // writes survive in either order, and replaying either is a no-op.
+    let mut a = doc_with(&[]);
+    a.set_space_manager_enabled(SPACE, true, "on-1").unwrap();
+    let id = standing_role_id(StandingRoleKind::SpaceManager, SPACE);
+    let base = a.row(KIND_STANDING_ROLES, &id).unwrap();
+    a.take_pushable();
+    let mut b = RegistryDoc::new("dev-b");
+    let _ = b.apply_rows(1, vec![base.clone()]);
+    a.set_space_manager_enabled(SPACE, false, "off-a").unwrap();
+    b.set_space_manager_skip_bulk_confirmation(SPACE, true, "skip-b").unwrap();
+    b.set_space_manager_enabled(SPACE, true, "on-b").unwrap();
+    let from_a = role_ops(&mut a);
+    let from_b = role_ops(&mut b);
+    assert!(!from_a.is_empty() && !from_b.is_empty());
+    let merge = |first: &[RowOp], second: &[RowOp]| {
+        let mut row = Some(base.clone());
+        for op in first.iter().chain(second) {
+            row = apply_op(row.as_ref(), op).0;
+        }
+        row.unwrap()
+    };
+    let ab = merge(&from_a, &from_b);
+    let ba = merge(&from_b, &from_a);
+    assert_eq!(ab.fields, ba.fields);
+    assert!(ab.fields.get("disabledAtMs").is_some_and(|value| !value.is_null()), "b's no-op \"on\" does not undo a's off");
+    assert_eq!(ab.fields.get(SKIP_BULK_CONFIRMATION), Some(&json!(true)));
+    for op in ["on-1", "off-a", "skip-b", "on-b"] {
+        assert!(ab.fields.contains_key(&format!("{OP_FIELD_PREFIX}{op}")), "{op} is recorded");
+    }
+}
+
+#[test]
+fn space_manager_keeps_only_the_newest_operation_markers() {
+    let mut doc = doc_with(&[]);
+    doc.set_space_manager_enabled(SPACE, true, "on-0").unwrap();
+    for n in 0..(KEEP_OPS + 8) {
+        doc.set_space_manager_skip_bulk_confirmation(SPACE, n % 2 == 0, &format!("op-{n}")).unwrap();
+    }
+    let markers = doc
+        .space_manager_row_fields(SPACE)
+        .unwrap()
+        .into_iter()
+        .filter(|(key, value)| key.starts_with(OP_FIELD_PREFIX) && !value.is_null())
+        .count();
+    assert!(markers <= KEEP_OPS, "{markers} markers kept");
+}
+
+#[test]
+fn space_manager_authority_is_space_scoped_and_read_only() {
+    // REQ-44, F10, F12
+    let mut doc = doc_with(&["first", "second"]);
+    let mut foreign = chat("foreign", "dev-a");
+    foreign.space_id = Some("other-space".into());
+    doc.upsert_chat(&foreign).unwrap();
+    doc.set_space_manager_enabled(SPACE, true, "on-1").unwrap();
+    assert!(
+        doc.adopt_standing_role(StandingRoleKind::SpaceManager, SPACE, "foreign", &[]).is_err(),
+        "a chat of another Space cannot hold it"
+    );
+    doc.adopt_standing_role(StandingRoleKind::SpaceManager, SPACE, "first", &[]).unwrap();
+    assert_eq!(doc.space_manager_space_of_chat("first").as_deref(), Some(SPACE));
+    assert_eq!(doc.space_manager_space_of_chat("foreign"), None);
+    assert!(doc.manager_runs_read_only("first"));
+    assert!(!doc.manager_runs_read_only("foreign"));
+
+    doc.rotate_standing_role_for_chat("first", "second").unwrap();
+    assert!(doc.manager_runs_read_only("first"), "a former holder never gains write access");
+    assert!(doc.manager_runs_read_only("second"));
+    doc.set_space_manager_enabled(SPACE, false, "off-1").unwrap();
+    assert!(doc.manager_runs_read_only("second"), "turning it off keeps its last chat read-only");
+    assert!(doc.chat_was_space_manager("second"));
+}
+
+#[test]
+fn the_bulk_choice_needs_the_role_and_defaults_off() {
+    // F11 (registry half)
+    let mut doc = doc_with(&[]);
+    assert!(doc.set_space_manager_skip_bulk_confirmation(SPACE, true, "skip-1").is_err());
+    doc.set_space_manager_enabled(SPACE, true, "on-1").unwrap();
+    assert!(!doc.space_manager_skips_bulk_confirmation(SPACE));
+    doc.set_space_manager_skip_bulk_confirmation(SPACE, true, "skip-1").unwrap();
+    assert!(doc.space_manager_skips_bulk_confirmation(SPACE));
+    // The retry of an old choice does not undo a newer one.
+    doc.set_space_manager_skip_bulk_confirmation(SPACE, false, "skip-2").unwrap();
+    doc.set_space_manager_skip_bulk_confirmation(SPACE, true, "skip-1").unwrap();
+    assert!(!doc.space_manager_skips_bulk_confirmation(SPACE));
+}
+
+#[test]
+fn a_missing_space_makes_the_role_inert() {
+    // F16
+    let mut doc = doc_with(&["first"]);
+    assert!(doc.set_space_manager_enabled("no-such-space", true, "on-x").is_err());
+    doc.set_space_manager_enabled(SPACE, true, "on-1").unwrap();
+    doc.adopt_standing_role(StandingRoleKind::SpaceManager, SPACE, "first", &[]).unwrap();
+    doc.delete_space(SPACE).unwrap();
+    assert!(!doc.space_manager_enabled(SPACE));
+    assert_eq!(doc.space_manager_space_of_chat("first"), None);
+}
+
+#[test]
+fn older_peer_skips_space_manager_kind() {
+    // REQ-46, F6: the row's kind is a new wire value, which a build that
+    // predates it drops like any unknown kind (the mechanism this build
+    // applies to kinds newer than itself).
+    assert_eq!(serde_json::to_value(StandingRoleKind::SpaceManager).unwrap(), json!("spaceManager"));
+    let mut doc = doc_with(&[]);
+    doc.set_space_manager_enabled(SPACE, true, "on-1").unwrap();
+    doc.write(
+        KIND_STANDING_ROLES,
+        "futureRole:space",
+        OpKind::Upsert,
+        fields([("id", json!("futureRole:space")), ("role", json!("futureRole")), ("scopeItemId", json!(SPACE))]),
+    );
+    let roles = doc.standing_roles();
+    assert_eq!(roles.len(), 1, "the unknown kind is skipped, the known row stays");
+    assert_eq!(roles[0].role, StandingRoleKind::SpaceManager);
+}

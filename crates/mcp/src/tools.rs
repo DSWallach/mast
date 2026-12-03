@@ -1184,6 +1184,22 @@ impl Tools {
             None => None,
         };
         let sandbox = Box::pin(self.child_sandbox(origin.is_some(), caller.as_ref(), requested_sandbox)).await?;
+        // A Space Manager reads and organises; it never changes files. Its
+        // workers inherit that: read-only, never Auto, never a role chat, and
+        // never reused (a reused chat would keep its own, wider sandbox).
+        let space_manager = origin.is_some_and(|origin| origin.space_manager_space_id.is_some());
+        if space_manager {
+            if args.auto_approve == Some(true) {
+                anyhow::bail!("autoApprove refused: a Space Manager's workers run read-only and on Ask");
+            }
+            if requested_sandbox.is_some_and(|level| level != SandboxLevel::ReadOnly) {
+                anyhow::bail!("sandbox refused: a Space Manager's workers run read-only; omit sandbox or request read-only");
+            }
+            if args.standing_role.as_deref().map(str::trim).is_some_and(|role| !role.is_empty()) {
+                anyhow::bail!("standingRole refused: a Space Manager does not start Leads, Managers or Coordinators; the user sets a project's coordination");
+            }
+        }
+        let sandbox = if space_manager { SandboxLevel::ReadOnly } else { sandbox };
         // Auto (full access, never asks) is never wider than the parent: only
         // a chat that is itself on Auto may start an Auto child.
         let auto_approve = args.auto_approve.unwrap_or(false);
@@ -1198,7 +1214,7 @@ impl Tools {
             );
         }
         let lead_requested = matches!(args.standing_role.as_deref().map(str::trim), Some("lead" | "coordinator" | "manager"));
-        let may_reuse = !args.new_chat && !lead_requested
+        let may_reuse = !args.new_chat && !lead_requested && !space_manager
             && args.work_item_id.as_deref().is_some_and(|item| !item.trim().is_empty());
         // An item worker can reuse a live chat or continue a stopped one with
         // its stored configuration. The engine checks the sandbox on a fresh

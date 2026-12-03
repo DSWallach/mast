@@ -200,6 +200,62 @@ impl WorkItemLaunchService {
         })
     }
 
+    /// A Space Manager does not start work inside a coordinated project: the
+    /// project's own Manager or Coordinator does. Read from the live outline
+    /// against the nearest project at or above `work_item_id`, so nested
+    /// items count and a coordination change made while the launch ran is
+    /// seen by the second check, just before the first turn is queued. Its
+    /// workers are read-only, on Ask, and never role chats.
+    pub(super) fn check_space_manager_worker(
+        &self,
+        p: &CreateChatForWorkItemParams,
+        space_id: &str,
+    ) -> Result<(), WorkOutlineError> {
+        if !p.parent_chat_id.as_deref().is_some_and(|parent| self.workspace.chat_was_space_manager(parent)) {
+            return Ok(());
+        }
+        let work_item_id = p.work_item_id.as_str();
+        // Its workers inherit its read-only rights, whatever the client sent.
+        if p.standing_role.is_some() {
+            return Err(error(
+                WorkOutlineErrorCode::Invalid,
+                "A Space Manager does not start Leads, Managers or Coordinators",
+            ));
+        }
+        if !p.config.as_ref().is_some_and(|config| config.sandbox == SandboxLevel::ReadOnly && !config.auto_approve) {
+            return Err(error(
+                WorkOutlineErrorCode::Invalid,
+                "A Space Manager's workers run read-only and on Ask",
+            ));
+        }
+        let (_, project) = self.workspace.item_ancestry(space_id, work_item_id);
+        let Some(project) = project else { return Ok(()) };
+        let snapshot = mast_doc::materialize_work_outline(space_id, &self.workspace.work_outline_inputs(space_id));
+        let Some(view) = snapshot.item(&project) else { return Ok(()) };
+        let coordination = view.effective_coordination(&snapshot);
+        if coordination == mast_proto::ProjectCoordination::Off {
+            return Ok(());
+        }
+        let kind = match coordination {
+            mast_proto::ProjectCoordination::Coordinator => StandingRoleKind::Coordinator,
+            _ => StandingRoleKind::Manager,
+        };
+        let holder = snapshot
+            .standing_role(kind, &project)
+            .and_then(|role| role.current_chat_id.clone());
+        let who = match holder {
+            Some(chat) => format!("its {} chat {chat}", kind.as_str()),
+            None => format!("its {}", kind.as_str()),
+        };
+        Err(error(
+            WorkOutlineErrorCode::Invalid,
+            format!(
+                "Project \"{}\" ({project}) is coordinated: ask {who} to start this work, or set the project's coordination to Off first",
+                view.title
+            ),
+        ))
+    }
+
     /// The first turn of a Space Manager chat, from its saved config.
     fn space_manager_turn(
         &self,

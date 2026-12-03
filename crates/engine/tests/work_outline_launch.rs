@@ -12376,3 +12376,109 @@ async fn a_forwarded_coordinator_launch_needs_the_owners_coordinator_capability(
     }
     rig.core.shutdown().await;
 }
+
+// ---------------------------------------------------------------------------
+// Space Manager: start, replay, read-only runs, workers and coordination
+// ---------------------------------------------------------------------------
+
+async fn space_manager_enabled(rig: &Rig, enabled: bool, op: &str) -> Value {
+    rig.client
+        .call(methods::SET_SPACE_MANAGER_ENABLED, json!({ "spaceId": SPACE, "enabled": enabled, "operationId": op }))
+        .await
+        .unwrap()
+}
+
+async fn start_space_manager(rig: &Rig, op: &str) -> Result<Value, mast_rpc::RpcError> {
+    rig.client
+        .call(methods::START_SPACE_MANAGER, json!({ "spaceId": SPACE, "prompt": "Survey the Space", "operationId": op }))
+        .await
+}
+
+/// A launch from the Space Manager `chat` for `item`, read-only and on Ask
+/// unless the caller changes it.
+fn space_manager_worker(rig: &Rig, chat: &str, item: &str, op: &str) -> CreateChatForWorkItemParams {
+    let mut p = params(rig, op, "Read the code");
+    p.work_item_id = item.into();
+    p.parent_chat_id = Some(chat.into());
+    let config = p.config.as_mut().unwrap();
+    config.sandbox = SandboxLevel::ReadOnly;
+    config.auto_approve = false;
+    p
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn space_manager_start_replays_once_and_runs_read_only() {
+    // F15: a retry with the same operation finishes the same start once.
+    let rig = rig().await;
+    assert!(start_space_manager(&rig, "sm-off").await.is_err(), "the role must be on");
+    let on = space_manager_enabled(&rig, true, "sm-on").await;
+    assert_eq!(on["changed"], json!(true));
+    assert_eq!(on["role"]["id"], json!(format!("spaceManager:{SPACE}")));
+    let first = start_space_manager(&rig, "sm-start").await.unwrap();
+    let chat = first["chatId"].as_str().unwrap().to_owned();
+    assert_eq!(first["replayed"], json!(false));
+    let again = start_space_manager(&rig, "sm-start").await.unwrap();
+    assert_eq!(again["chatId"], json!(chat));
+    assert_eq!(again["replayed"], json!(true));
+    let second = start_space_manager(&rig, "sm-start-2").await.unwrap_err().to_string();
+    assert!(second.contains("already runs"), "{second}");
+    wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains("Survey the Space")), "the first turn").await;
+    assert_eq!(
+        rig.mock.turns().iter().filter(|turn| turn.prompt.contains("Survey the Space")).count(),
+        1,
+        "one first turn"
+    );
+    assert_eq!(follow_up_run(&rig, "Survey the Space").sandbox, SandboxLevel::ReadOnly);
+    assert_eq!(row_field(&rig, "chats", &chat, "workItemId"), None, "a Space Manager has no work item");
+
+    // Turning it off keeps the chain; turning it on again takes a new start.
+    let off = space_manager_enabled(&rig, false, "sm-off-1").await;
+    assert_eq!(off["role"]["currentChatId"], Value::Null);
+    assert_eq!(off["role"]["chain"], json!([chat]));
+    space_manager_enabled(&rig, true, "sm-on-2").await;
+    let next = start_space_manager(&rig, "sm-start-3").await.unwrap();
+    let next_chat = next["chatId"].as_str().unwrap().to_owned();
+    let role = space_manager_enabled(&rig, true, "sm-on-3").await;
+    assert_eq!(role["role"]["chain"], json!([chat, next_chat]));
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn space_manager_cannot_start_worker_in_coordinated_project() {
+    // REQ-45, F12, F13
+    let rig = rig().await;
+    rig.client
+        .call(
+            methods::WORK_OUTLINE_MUTATE,
+            json!({ "op": "createWorkItem", "spaceId": SPACE, "parentWorkItemId": rig.item,
+                    "title": "Nested task", "operationId": "op-nested" }),
+        )
+        .await
+        .unwrap();
+    let nested = derive_id("op-nested", roles::ITEM);
+    mark_project(&rig).await;
+    set_coordination(&rig, "sm-coordinated", json!({"kind": "manager", "delegate": true})).await.unwrap();
+    space_manager_enabled(&rig, true, "sm-on").await;
+    let sm = start_space_manager(&rig, "sm-start").await.unwrap()["chatId"].as_str().unwrap().to_owned();
+
+    let refused = launch(&rig, &space_manager_worker(&rig, &sm, &nested, "sm-worker-1")).await.unwrap_err();
+    assert!(refused.message.contains("is coordinated"), "{}", refused.message);
+    assert!(refused.message.contains(&rig.item), "names the project: {}", refused.message);
+
+    set_coordination(&rig, "sm-uncoordinated", json!({"kind": "off"})).await.unwrap();
+    let mut writable = space_manager_worker(&rig, &sm, &nested, "sm-worker-2");
+    writable.config.as_mut().unwrap().sandbox = SandboxLevel::WorkspaceWrite;
+    let refused = launch(&rig, &writable).await.unwrap_err();
+    assert!(refused.message.contains("read-only"), "{}", refused.message);
+    let mut auto = space_manager_worker(&rig, &sm, &nested, "sm-worker-3");
+    auto.config.as_mut().unwrap().auto_approve = true;
+    assert!(launch(&rig, &auto).await.is_err(), "never Auto");
+
+    let worker = launch(&rig, &space_manager_worker(&rig, &sm, &nested, "sm-worker-4")).await.unwrap();
+    assert_eq!(
+        row_field(&rig, "chats", &worker.chat_id, "parentChatId"),
+        Some(json!(sm)),
+        "the worker reports to the Space Manager"
+    );
+    rig.core.shutdown().await;
+}
