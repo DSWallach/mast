@@ -36,4 +36,4 @@ For the final comparison, capture both hosts after the release build is running 
 
 ## Release verdicts (REQ-88)
 
-Every kept workstream (M0, W1, W2, W3, W5, W6, W7, W9, W10) has a verdict and sample size in the table above. None reaches a measured keep: each is **insufficient evidence** after landing, because no build at `88a351157` has run long enough to collect the samples described below. No workstream has evidence of a regression, so every v0.3.1 setting ships at its landed default. W4 and W8 were cancelled on December 2 and are not measured.
+Every kept workstream (M0, W1, W2, W3, W5, W6, W7, W9, W10) has a verdict and sample size in the table above. None reaches a measured keep: each is **insufficient evidence** after landing, because no build at `88a351157` has run long enough to collect the samples described above. No workstream has evidence of a regression, so every v0.3.1 setting ships at its landed default. W4 and W8 were cancelled on December 2 and are not measured.

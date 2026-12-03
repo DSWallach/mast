@@ -2,9 +2,9 @@
 
 A Space can decide what instruction text its worker chats start with. Two files under `<space root>/.mast/` (an item's worktree copy wins over the Space root) hold the rules; no harness loads them by itself, so Mast compiles a slice per chat and delivers it the same way for every provider.
 
-## Settings → Context profiles
+## The Context profiles section
 
-**Settings → Context profiles** shows each role's compiled slice with its token count, and edits the Space's `.mast/AGENTS.md` and `.mast/context.toml` in place. A save is atomic and is refused if the file changed on disk since it was loaded. Files that are oversize or not UTF-8 open read-only; symlinks and directories cannot be edited.
+The **Context profiles** section on the Space root page in the Work Outline shows each role's compiled slice with its token count, and edits the Space's `.mast/AGENTS.md` and `.mast/context.toml` in place. A save is atomic and is refused if the file changed on disk since it was loaded. Files that are oversize or not UTF-8 open read-only; symlinks and directories cannot be edited.
 
 ## `.mast/AGENTS.md`
 
