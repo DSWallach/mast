@@ -8896,6 +8896,12 @@ async fn only_the_manager_of_an_enclosing_project_may_adopt_for_a_descendant() {
     rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({ "op": "createWorkItem", "spaceId": SPACE, "title": "Second child project", "parentWorkItemId": rig.item, "operationId": "adopt-child-2" })).await.unwrap();
     let child_2 = derive_id("adopt-child-2", roles::ITEM);
     rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({ "op": "updateWorkItem", "workItemId": child_2, "changes": { "isProject": true }, "operationId": "adopt-mark-child-2" })).await.unwrap();
+    // A chat hosted on another device is adopted from there, never written here by a Manager.
+    rig.core.workspace.create_chat_with_parent("adopt-remote", Some(SPACE), None, None, None, Some(parent_manager.clone())).unwrap();
+    let local = rig.core.workspace.chat("adopt-remote").unwrap().unwrap();
+    rig.core.workspace.import_chat_row(&mast_proto::Chat { device_id: "other-device".into(), ..local }).unwrap();
+    assert!(matches!(ask(Actor::Chat(&parent_manager), &child_2, "adopt-remote").unwrap_err(), mast_proto::AdoptRefusal::Other(m) if m.contains("another device")));
+    assert!(rig.core.workspace.standing_role(mast_proto::StandingRoleKind::Manager, &child_2).and_then(|role| role.current_chat_id).is_none());
     rig.core.workspace.create_chat_with_parent("adopt-own-child", Some(SPACE), None, None, None, Some(parent_manager.clone())).unwrap();
     let reply = ask(Actor::Chat(&parent_manager), &child_2, "adopt-own-child").unwrap();
     assert_eq!(reply.role.current_chat_id.as_deref(), Some("adopt-own-child"));
@@ -8905,6 +8911,10 @@ async fn only_the_manager_of_an_enclosing_project_may_adopt_for_a_descendant() {
     assert!(!reply.replayed);
     assert_eq!(reply.role.current_chat_id.as_deref(), Some(target.as_str()));
     // The adopting Manager becomes the parent of a chat that had none.
+    assert_eq!(rig.core.workspace.chat(&target).unwrap().unwrap().parent_chat_id.as_deref(), Some(parent_manager.as_str()));
+    // A retry repairs a parent write that did not happen.
+    assert!(rig.core.workspace.set_chat_parent(&target, None, "test", 1).unwrap());
+    assert!(ask(Actor::Chat(&parent_manager), &child, &target).unwrap().replayed);
     assert_eq!(rig.core.workspace.chat(&target).unwrap().unwrap().parent_chat_id.as_deref(), Some(parent_manager.as_str()));
     assert!(ask(Actor::User, &child, &target).unwrap().replayed);
     rig.core.shutdown().await;

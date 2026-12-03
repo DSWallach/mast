@@ -1376,6 +1376,33 @@ mod tests {
         );
     }
 
+    /// "Move under" lists Manager and Lead holders only, never the Assistant.
+    #[gpui::test]
+    fn move_under_offers_a_manager_but_not_the_assistant(cx: &mut gpui::TestAppContext) {
+        let role = |kind: mast_proto::StandingRoleKind, chat: &str| mast_proto::StandingRole {
+            id: mast_proto::standing_role_id(kind, API),
+            role: kind,
+            scope_item_id: API.into(),
+            current_chat_id: Some(chat.into()),
+            chain: vec![chat.into()],
+            fallback_chain: Vec::new(),
+            state: mast_proto::StandingRoleState::Idle,
+            worker_model: None,
+            read_only: None,
+        };
+        let move_under = |shell: &Entity<Shell>, cx: &mut gpui::VisualTestContext| {
+            ids(shell, cx).into_iter().filter(|id| id.starts_with("move-under-chat")).collect::<Vec<_>>()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut fixture = crate::work_outline::instructions::fixture::snapshot("s1");
+        fixture.items.iter_mut().find(|item| item.id == API).unwrap().is_project = true;
+        fixture.standing_roles.push(role(mast_proto::StandingRoleKind::Manager, CHAT_UI));
+        fixture.standing_roles.push(role(mast_proto::StandingRoleKind::Assistant, CHAT_AUTH));
+        let (shell, _outline, _calls, cx) = menu_shell(cx, dir.path(), fixture);
+        right_click(cx, &row_key::chat(CHAT_API));
+        assert_eq!(move_under(&shell, cx), [format!("move-under-chat-{CHAT_UI}")], "the Assistant is no parent target");
+    }
+
     /// Chat rows, the Space root, and the Unassociated group get their own
     /// menus; Chat rows reuse the sidebar Chat menu's actions.
     #[gpui::test]

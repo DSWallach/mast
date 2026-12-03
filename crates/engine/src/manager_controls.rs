@@ -50,10 +50,28 @@ pub fn adopt_manager_chat(
         caller_scope = held.map(|role| (caller, role.scope_item_id));
     }
     let current = workspace.standing_role(StandingRoleKind::Manager, &p.project_item_id);
-    if let Some(role) = current.filter(|role| role.current_chat_id.as_deref() == Some(p.chat_id.as_str())) {
+    let holds_slot = current.as_ref().is_some_and(|role| role.current_chat_id.as_deref() == Some(p.chat_id.as_str()));
+    let chat = match workspace.chat(&p.chat_id).ok().flatten() {
+        Some(chat) => chat,
+        None if holds_slot => return Ok(AdoptManagerChatReply { role: current.unwrap(), replayed: true }),
+        None => return Err(AdoptRefusal::ChatMissing),
+    };
+    // The tool path cannot forward to the chat's host, so it refuses instead
+    // of writing a row that device owns (the UI's RPC forwards there).
+    if caller_scope.is_some() && chat.device_id != workspace.device_id() {
+        return Err(AdoptRefusal::Other("the chat lives on another device; adopt it from there".into()));
+    }
+    if let Some(role) = current.filter(|_| holds_slot) {
+        // A retry repairs a parent write that failed after the adoption. A
+        // chat that already has a parent keeps it.
+        if let Some((caller, _)) = caller_scope
+            && chat.parent_chat_id.is_none()
+        {
+            let now = chrono::Utc::now().timestamp_millis();
+            workspace.set_chat_parent(&p.chat_id, Some(caller), caller, now).map_err(AdoptRefusal::Other)?;
+        }
         return Ok(AdoptManagerChatReply { role, replayed: true });
     }
-    let chat = workspace.chat(&p.chat_id).ok().flatten().ok_or(AdoptRefusal::ChatMissing)?;
     if chat.space_id.as_deref() != Some(space_id.as_str()) {
         return Err(AdoptRefusal::OtherSpace);
     }

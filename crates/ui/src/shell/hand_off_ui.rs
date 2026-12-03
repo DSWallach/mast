@@ -83,6 +83,8 @@ impl Shell {
             for role in &snapshot.standing_roles {
                 let Some(holder) = role.current_chat_id.as_deref() else { continue };
                 if chat.parent_chat_id.as_deref() == Some(holder) || descends_from_chat(holder) { continue; }
+                // Only a Manager or a Lead takes children here, never the Assistant.
+                if !matches!(role.role, mast_proto::StandingRoleKind::Manager | mast_proto::StandingRoleKind::Lead) { continue; }
                 if holds_role && role.role != mast_proto::StandingRoleKind::Manager { continue; }
                 if let Some(target) = state.chats.iter().find(|c| c.id == holder && !c.archived) {
                     let title = target.title.clone().filter(|t| !t.is_empty()).unwrap_or_else(|| holder.to_owned());
