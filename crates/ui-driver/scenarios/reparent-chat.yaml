@@ -10,6 +10,7 @@ steps:
     caption: Open the row menu of the worker that sits under the Manager.
   - expect:
       visible: "#outline-menu-move-under"
+    criterion: reparent-chat.6
     caption: The menu has one Move under line, however many targets there are.
   - click: "#outline-menu-move-under"
     caption: Open the Move under pop-up.
@@ -21,11 +22,13 @@ steps:
     caption: Filter the targets by typing.
   - expect:
       visible: "#move-under-target-chat-f893a2eefb32555e"
+    criterion: reparent-chat.7
     caption: The Lead still matches the filter.
   - key: "escape"
     caption: Escape closes the pop-up and leaves the menu open.
   - expect:
       not_visible: "#move-under-menu"
+    criterion: reparent-chat.8
     caption: The pop-up is closed.
   - expect:
       visible: "#outline-menu-detach-from-parent"

@@ -68,11 +68,6 @@ impl MoveUnder {
         self.active
     }
 
-    /// Whether any target can actually be chosen (not just the current parent).
-    pub(crate) fn has_choice(&self) -> bool {
-        self.targets.iter().any(|t| !t.current)
-    }
-
     /// Indices of the targets the filter keeps, in list order.
     fn visible(&self) -> Vec<usize> {
         (0..self.targets.len())
@@ -234,12 +229,5 @@ mod tests {
         assert_eq!(m.selected().unwrap().id, "c");
         m.step(-1);
         assert_eq!(m.selected().unwrap().id, "b");
-    }
-
-    #[test]
-    fn has_choice_is_false_with_only_the_current_parent() {
-        let m = MoveUnder::new("chat".into(), vec![target("a", "Alpha", "Masts", true)]);
-        assert!(!m.has_choice());
-        assert!(model().has_choice());
     }
 }
