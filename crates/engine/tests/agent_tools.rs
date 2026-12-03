@@ -15470,8 +15470,8 @@ mod mast_manager {
         assert_eq!(got["assistant"]["chain"], json!([first, second]));
     }
 
-    /// (K) A Mast Manager successor's first turn is the hand-off summary
-    /// with no Space Manager role text.
+    /// (K) A Mast Manager successor's first turn is its own role envelope
+    /// and the hand-off summary, with no Space Manager role text.
     #[tokio::test(flavor = "multi_thread")]
     async fn mm_handoff_first_turn_has_no_space_manager_role_text() {
         let rig = rig().await;
@@ -15486,7 +15486,55 @@ mod mast_manager {
         };
         wait_for(|| prompt().is_some(), "the successor's first turn").await;
         let prompt = prompt().unwrap();
-        assert!(!prompt.contains("Space Manager"), "{prompt}");
+        // The Mast Manager's role text names Space Managers; the Space
+        // Manager's own role text must not be there.
+        let space_manager_role = mast_proto::space_manager_role_instructions();
+        let space_manager_role = space_manager_role.lines().next().unwrap();
+        assert!(!prompt.contains(space_manager_role), "{prompt}");
+        assert!(!prompt.contains(mast_proto::SPACE_MANAGER_ROLE_INSTRUCTION_ID), "{prompt}");
+        assert!(prompt.contains("You are the user's Mast Manager"), "{prompt}");
+        // The envelope renders the role's text, not its instruction id.
+        let own_role = mast_engine::mast_manager_authority::mast_manager_role_instructions();
+        assert!(prompt.contains(own_role.lines().nth(2).unwrap().trim()), "{prompt}");
+        rig.core.shutdown().await;
+    }
+
+    /// (K) After a Start, and after Set on an existing chat, the Mast
+    /// Manager's next turn carries its role text, and only that one turn.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mm_role_text_on_first_turn_after_start_and_set() {
+        let rig = rig().await;
+        call(&rig, methods::SET_MAST_MANAGER_ENABLED, json!({ "enabled": true })).await.unwrap();
+        call(&rig, methods::START_MAST_MANAGER, json!({ "idempotencyKey": "mm-first" })).await.unwrap();
+        let started = start_id(&rig, "mm-first");
+        let role = mast_engine::mast_manager_authority::mast_manager_role_instructions();
+        let role_line = role.lines().nth(2).unwrap().trim().to_owned();
+        let prompt_of = |text: &str| {
+            rig.harness.requests.lock().unwrap().iter().find(|r| r.prompt.contains(text)).map(|r| r.prompt.clone())
+        };
+        let turn = |chat: String, prompt: &'static str| {
+            let rig = &rig;
+            async move {
+                call(rig, methods::QUEUE_COMMAND, json!({
+                    "chatId": chat, "commandId": format!("cmd-{prompt}"),
+                    "command": run_command(prompt, &rig.space_path),
+                }))
+                .await
+                .unwrap();
+            }
+        };
+        for (chat, first, next) in [(started.clone(), "Start ask one", "Start ask two"), (CHAT.to_owned(), "Set ask one", "Set ask two")] {
+            if chat == CHAT {
+                call(&rig, methods::SET_MAST_MANAGER, json!({ "chatId": CHAT })).await.unwrap();
+            }
+            turn(chat.clone(), first).await;
+            wait_for(|| prompt_of(first).is_some(), first).await;
+            let prompt = prompt_of(first).unwrap();
+            assert!(prompt.contains(&role_line), "{chat}: {prompt}");
+            turn(chat.clone(), next).await;
+            wait_for(|| prompt_of(next).is_some(), next).await;
+            assert!(!prompt_of(next).unwrap().contains(&role_line), "{chat}: the role text comes once");
+        }
         rig.core.shutdown().await;
     }
 
@@ -15716,4 +15764,396 @@ mod mast_manager {
         assert!(rig.core.workspace.chat(ORPHAN).unwrap().unwrap().archived, "the stale start's chat is archived");
         assert_eq!(store.pending_start(), None);
     }
+
+    // ---- T13: the Mast Manager's authority across Spaces ------------------
+
+    use mast_proto::StandingRoleKind;
+
+    const FOREIGN_MANAGER: &str = "chat-foreign-manager";
+    const FOREIGN_COORDINATOR: &str = "chat-foreign-coordinator";
+    const FOREIGN_LEAD: &str = "chat-foreign-lead";
+    const FOREIGN_WORKER: &str = "chat-foreign-worker";
+    const FOREIGN_ORPHAN: &str = "chat-foreign-orphan";
+
+    /// OTHER_SPACE with a Manager, a Coordinator and a Lead, a plain worker
+    /// under the Manager and a plain worker with no parent.
+    async fn foreign_roles(rig: &Rig) {
+        let project = other_space_item(rig).await;
+        let mut items = Vec::new();
+        for op in ["op-foreign-coordinated", "op-foreign-led"] {
+            call(rig, methods::WORK_OUTLINE_MUTATE, json!({
+                "op": "createWorkItem", "spaceId": OTHER_SPACE, "title": op, "operationId": op,
+            }))
+            .await
+            .unwrap();
+            items.push(derive_id(op, roles::ITEM));
+        }
+        for chat in [FOREIGN_MANAGER, FOREIGN_COORDINATOR, FOREIGN_LEAD, FOREIGN_WORKER, FOREIGN_ORPHAN] {
+            rig.core.workspace.create_chat(chat, Some(OTHER_SPACE), Some(&rig.core.device_id), None, None).unwrap();
+        }
+        call(rig, methods::WORK_OUTLINE_MUTATE, json!({
+            "op": "updateWorkItem", "workItemId": project, "changes": {"isProject": true},
+            "operationId": "op-foreign-project",
+        }))
+        .await
+        .unwrap();
+        for (chat, item) in [(FOREIGN_MANAGER, &project), (FOREIGN_COORDINATOR, &items[0]), (FOREIGN_LEAD, &items[1])] {
+            assign_chat(rig, &format!("op-assign-{chat}"), chat, item).await;
+        }
+        let workspace = &rig.core.workspace;
+        workspace.adopt_standing_role(StandingRoleKind::Manager, &project, FOREIGN_MANAGER, &[]).unwrap();
+        workspace.adopt_standing_role(StandingRoleKind::Coordinator, &items[0], FOREIGN_COORDINATOR, &[]).unwrap();
+        workspace.adopt_standing_role(StandingRoleKind::Lead, &items[1], FOREIGN_LEAD, &[]).unwrap();
+        workspace.set_chat_parent(FOREIGN_WORKER, Some(FOREIGN_MANAGER), "user", 1).unwrap();
+    }
+
+    /// A note from `from` to `to`, queued the way `send_message` delivers it.
+    async fn send_as(rig: &Rig, from: &str, to: &str, key: &str) -> Result<Value, String> {
+        call(rig, methods::QUEUE_MESSAGE, json!({
+            "chatId": to, "text": format!("note {key}"), "messageId": format!("msg-{key}"),
+            "holdForTurnEnd": true, "sourceChatId": from,
+        }))
+        .await
+    }
+
+    /// The pre-check `send_message` makes before delivering.
+    async fn pre_check(rig: &Rig, token: &str, to: &str) -> Value {
+        tool(rig, token, mast_proto::agent_tools::tools::PROJECT_SCOPE_CHATS, json!({ "mastManagerMessageTo": to }))
+            .await
+            .unwrap()
+    }
+
+    fn mint_spaceless(rig: &Rig, chat: &str) -> mast_engine::agent_tools::AgentTokenLease {
+        rig.core.sessions.agent_tokens().mint(chat, "run-mm", "", &rig.core.device_id)
+    }
+
+    /// C2 (P1): the Mast Manager reaches every role holder in another Space.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mast_manager_sends_to_role_holder_in_other_space() {
+        let rig = rig().await;
+        foreign_roles(&rig).await;
+        call(&rig, methods::SET_MAST_MANAGER, json!({ "chatId": PROJECTLESS })).await.unwrap();
+        let lease = mint_spaceless(&rig, PROJECTLESS);
+        for (n, holder) in [FOREIGN_MANAGER, FOREIGN_COORDINATOR, FOREIGN_LEAD].into_iter().enumerate() {
+            assert_eq!(pre_check(&rig, lease.token(), holder).await["allowed"], true, "{holder}");
+            send_as(&rig, PROJECTLESS, holder, &format!("holder-{n}")).await.unwrap_or_else(|e| panic!("{holder}: {e}"));
+        }
+        // A chat with no Space is not another Space.
+        rig.core.workspace.create_chat("chat-spaceless-plain", None, Some(&rig.core.device_id), None, None).unwrap();
+        send_as(&rig, PROJECTLESS, "chat-spaceless-plain", "spaceless").await.unwrap();
+        rig.core.shutdown().await;
+    }
+
+    /// C2 (P1): a plain worker in another Space is refused, engine-side, with
+    /// the role holder to go through.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mast_manager_refused_for_plain_worker_in_other_space() {
+        let rig = rig().await;
+        foreign_roles(&rig).await;
+        call(&rig, methods::SET_MAST_MANAGER, json!({ "chatId": PROJECTLESS })).await.unwrap();
+        let lease = mint_spaceless(&rig, PROJECTLESS);
+
+        let refused = send_as(&rig, PROJECTLESS, FOREIGN_WORKER, "worker").await.unwrap_err();
+        assert!(refused.contains("refused: the Mast Manager messages only role holders"), "{refused}");
+        assert!(refused.contains(&format!("Go through its Manager: send_message to chat {FOREIGN_MANAGER}")), "{refused}");
+        let check = pre_check(&rig, lease.token(), FOREIGN_WORKER).await;
+        assert_eq!(check["allowed"], false, "{check}");
+        assert!(check["reason"].as_str().unwrap().contains(FOREIGN_MANAGER), "{check}");
+        // A held note and a queued command are refused the same way.
+        let held = call(&rig, methods::QUEUE_MESSAGE, json!({
+            "chatId": FOREIGN_WORKER, "text": "held", "messageId": "msg-held", "holdUntilWork": true,
+            "sourceChatId": PROJECTLESS,
+        }))
+        .await
+        .unwrap_err();
+        assert!(held.contains("refused: the Mast Manager"), "{held}");
+        let command = call(&rig, methods::QUEUE_COMMAND, json!({
+            "chatId": FOREIGN_WORKER, "commandId": "cmd-worker", "sourceChatId": PROJECTLESS,
+            "command": run_command("do it", &rig.space_path),
+        }))
+        .await
+        .unwrap_err();
+        assert!(command.contains("refused: the Mast Manager"), "{command}");
+
+        // No role holder above it: the refusal says to ask the user.
+        let orphan = send_as(&rig, PROJECTLESS, FOREIGN_ORPHAN, "orphan").await.unwrap_err();
+        assert!(orphan.contains("has no role holder above it"), "{orphan}");
+        // An archived Manager is not named.
+        rig.core.workspace.set_chat_archived(FOREIGN_MANAGER, true).unwrap();
+        let again = send_as(&rig, PROJECTLESS, FOREIGN_WORKER, "worker-2").await.unwrap_err();
+        assert!(!again.contains(FOREIGN_MANAGER), "{again}");
+
+        // Its own Space is only the Personal Space it is filed in: there a
+        // plain chat is reached; a Mast Manager filed in an ordinary Space
+        // has no own Space, so a plain chat beside it is refused.
+        let personal = mast_proto::Space::personal_id(&rig.core.device_id);
+        let personal_path = std::path::Path::new(&rig.space_path).join("personal");
+        std::fs::create_dir_all(&personal_path).unwrap();
+        call(&rig, methods::MUTATE, json!({
+            "op": "createSpace", "spaceId": personal, "deviceId": rig.core.device_id,
+            "path": personal_path.to_string_lossy(),
+        }))
+        .await
+        .unwrap();
+        for chat in ["chat-mm-personal", "chat-personal-plain"] {
+            rig.core.workspace.create_chat(chat, Some(&personal), Some(&rig.core.device_id), None, None).unwrap();
+        }
+        call(&rig, methods::SET_MAST_MANAGER, json!({ "chatId": "chat-mm-personal" })).await.unwrap();
+        send_as(&rig, "chat-mm-personal", "chat-personal-plain", "personal").await.unwrap();
+        send_as(&rig, "chat-mm-personal", FOREIGN_ORPHAN, "personal-foreign").await.unwrap_err();
+        call(&rig, methods::SET_MAST_MANAGER, json!({ "chatId": CHAT })).await.unwrap();
+        let beside = send_as(&rig, CHAT, OTHER_CHAT, "beside").await.unwrap_err();
+        assert!(beside.contains("refused: the Mast Manager"), "{beside}");
+        rig.core.shutdown().await;
+    }
+
+    /// C2 (P1): every other sender keeps its reach, and authority follows
+    /// the live designation on each call: a chat that was the Mast Manager
+    /// sends under ordinary rules at once after Disable, Clear, a new
+    /// designation or archiving, with no new token.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ordinary_chats_unchanged_by_mast_manager_authority() {
+        let rig = rig().await;
+        foreign_roles(&rig).await;
+        // No Mast Manager: nothing is checked.
+        send_as(&rig, OTHER_CHAT, FOREIGN_WORKER, "none").await.unwrap();
+        send_as(&rig, PROJECTLESS, FOREIGN_WORKER, "none-spaceless").await.unwrap();
+        // A user send carries no sending chat and is never checked.
+        call(&rig, methods::QUEUE_MESSAGE, json!({ "chatId": FOREIGN_WORKER, "text": "from the user", "messageId": "msg-user" }))
+            .await
+            .unwrap();
+
+        call(&rig, methods::SET_MAST_MANAGER, json!({ "chatId": PROJECTLESS })).await.unwrap();
+        let lease = mint_spaceless(&rig, PROJECTLESS);
+        let (_other_lease, other) = mint_token(&rig, OTHER_CHAT);
+        // Another chat is unchanged while one is designated.
+        send_as(&rig, OTHER_CHAT, FOREIGN_WORKER, "ordinary").await.unwrap();
+        assert_eq!(pre_check(&rig, &other, FOREIGN_WORKER).await["allowed"], true);
+        assert!(send_as(&rig, PROJECTLESS, FOREIGN_WORKER, "designated").await.is_err());
+        assert_eq!(pre_check(&rig, lease.token(), FOREIGN_WORKER).await["allowed"], false);
+
+        // Turned off: ordinary rules at the next send.
+        call(&rig, methods::SET_MAST_MANAGER_ENABLED, json!({ "enabled": false })).await.unwrap();
+        send_as(&rig, PROJECTLESS, FOREIGN_WORKER, "disabled").await.unwrap();
+        call(&rig, methods::SET_MAST_MANAGER_ENABLED, json!({ "enabled": true })).await.unwrap();
+        assert!(send_as(&rig, PROJECTLESS, FOREIGN_WORKER, "re-enabled").await.is_err());
+
+        // Handed on (the designation moves): the predecessor is ordinary.
+        call(&rig, methods::SET_MAST_MANAGER, json!({ "chatId": OTHER_CHAT })).await.unwrap();
+        send_as(&rig, PROJECTLESS, FOREIGN_WORKER, "predecessor").await.unwrap();
+        assert!(send_as(&rig, OTHER_CHAT, FOREIGN_WORKER, "successor").await.is_err());
+        assert_eq!(pre_check(&rig, &other, FOREIGN_WORKER).await["allowed"], false, "the same token, now designated");
+
+        // Archived: ordinary.
+        rig.core.workspace.set_chat_archived(OTHER_CHAT, true).unwrap();
+        send_as(&rig, OTHER_CHAT, FOREIGN_WORKER, "archived").await.unwrap();
+        rig.core.workspace.set_chat_archived(OTHER_CHAT, false).unwrap();
+
+        // Cleared: ordinary.
+        call(&rig, methods::CLEAR_MAST_MANAGER, json!({})).await.unwrap();
+        send_as(&rig, OTHER_CHAT, FOREIGN_WORKER, "cleared").await.unwrap();
+        assert_eq!(pre_check(&rig, &other, FOREIGN_WORKER).await["allowed"], true);
+        rig.core.shutdown().await;
+    }
+
+    /// C2 (P3): a change to another Space's instructions is proposed there
+    /// as a Required Action and never applied; a retry returns the same
+    /// request. A Mast Manager filed in an ordinary Space has no own Space.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mast_manager_propose_only_raises_required_action() {
+        let rig = rig().await;
+        let foreign = other_space_item(&rig).await;
+        call(&rig, methods::SET_MAST_MANAGER, json!({ "chatId": PROJECTLESS })).await.unwrap();
+        let lease = mint_spaceless(&rig, PROJECTLESS);
+        let manage = |token: String, params: Value| {
+            let rig = &rig;
+            async move {
+                tool(rig, &token, mast_proto::mast_management::TOOL, json!({ "method": "WorkOutlineMutate", "params": params })).await
+            }
+        };
+        let foreign_snapshot = || {
+            let inputs = rig.core.workspace.work_outline_inputs(OTHER_SPACE);
+            mast_doc::materialize_work_outline(OTHER_SPACE, &inputs)
+        };
+        let create = json!({
+            "op": "createWorkItemInstruction", "spaceId": OTHER_SPACE, "scope": { "type": "spaceRoot" },
+            "text": "Always squash merges", "operationId": "mm-instr-1",
+        });
+        let reply = manage(lease.token().to_owned(), create.clone()).await.unwrap();
+        assert_eq!(reply["applied"], false, "{reply}");
+        assert_eq!(reply["proposed"], true, "{reply}");
+        assert_eq!(reply["spaceId"], OTHER_SPACE);
+        assert_eq!(reply["workItemId"], foreign.as_str());
+        let request_id = reply["requestId"].as_str().unwrap().to_owned();
+        let snapshot = foreign_snapshot();
+        assert!(snapshot.instructions.iter().all(|i| !i.text.contains("squash")), "nothing was applied");
+        let request = snapshot.user_action_request(&request_id).expect("the Required Action");
+        assert_eq!(request.space_id, OTHER_SPACE);
+        assert!(request.text.starts_with("Mast Manager proposes: Add a Space root instruction: Always squash merges"), "{}", request.text);
+        assert!(request.is_unresolved());
+        // A retry returns the same request.
+        let again = manage(lease.token().to_owned(), create).await.unwrap();
+        assert_eq!(again["requestId"], request_id.as_str());
+        assert_eq!(foreign_snapshot().user_action_requests.len(), snapshot.user_action_requests.len());
+
+        // A directive change there is proposed too, not refused.
+        let directive = manage(lease.token().to_owned(), json!({
+            "op": "reviewDirectives", "spaceId": OTHER_SPACE, "operationId": "mm-dir-1",
+            "decisions": [{ "directiveId": "d-1", "action": "approve" }],
+        }))
+        .await
+        .unwrap();
+        assert_eq!(directive["proposed"], true, "{directive}");
+
+        // Filed in an ordinary Space, the Mast Manager proposes there too.
+        let item = create_item(&rig, "op-own", "Own", None).await;
+        call(&rig, methods::SET_MAST_MANAGER, json!({ "chatId": CHAT })).await.unwrap();
+        let (_own_lease, own) = mint_token(&rig, CHAT);
+        let beside = manage(own, json!({
+            "op": "createWorkItemInstruction", "spaceId": SPACE,
+            "scope": { "type": "workItem", "workItemId": item }, "text": "Run clippy", "operationId": "mm-instr-2",
+        }))
+        .await
+        .unwrap();
+        assert_eq!(beside["proposed"], true, "{beside}");
+        assert_eq!(beside["workItemId"], item.as_str());
+        assert!(snapshot_of(&rig).instructions.iter().all(|i| i.text != "Run clippy"));
+        // The user still applies the same change directly.
+        call(&rig, methods::WORK_OUTLINE_MUTATE, json!({
+            "op": "createWorkItemInstruction", "spaceId": OTHER_SPACE, "scope": { "type": "spaceRoot" },
+            "text": "Always squash merges", "operationId": "user-instr",
+        }))
+        .await
+        .unwrap();
+        assert!(foreign_snapshot().instructions.iter().any(|i| i.text == "Always squash merges"));
+        rig.core.shutdown().await;
+    }
+
+    /// R1: an interrupt, an answer to a question and a child's first Turn
+    /// follow the same rule as `send_message`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mast_manager_interrupt_respond_and_first_turn_follow_the_message_rule() {
+        let rig = rig().await;
+        foreign_roles(&rig).await;
+        call(&rig, methods::SET_MAST_MANAGER, json!({ "chatId": PROJECTLESS })).await.unwrap();
+        let interrupt = serde_json::to_value(SessionCommandPayload::Interrupt {}).unwrap();
+        let respond = serde_json::to_value(SessionCommandPayload::RespondInput {
+            request_id: "req-1".into(),
+            answers: Vec::new(),
+        })
+        .unwrap();
+        for (what, command) in [("interrupt", &interrupt), ("respond", &respond)] {
+            let to = |chat: &str| {
+                call(&rig, methods::QUEUE_COMMAND, json!({ "chatId": chat, "command": command, "sourceChatId": PROJECTLESS }))
+            };
+            let refused = to(FOREIGN_WORKER).await.expect_err(what);
+            assert!(refused.contains("plain worker") && refused.contains(FOREIGN_MANAGER), "{what}: {refused}");
+            to(FOREIGN_MANAGER).await.unwrap_or_else(|e| panic!("{what}: {e}"));
+        }
+        // A child the Mast Manager made in another Space is a plain worker:
+        // its first Turn is refused like any message to one.
+        let lease = mint_spaceless(&rig, PROJECTLESS);
+        let key = "mm-child";
+        let child = derive_id(&mast_proto::agent_tools::operation_id(PROJECTLESS, key), roles::CHAT);
+        rig.core
+            .workspace
+            .create_chat_with_parent(&child, Some(OTHER_SPACE), Some(&rig.core.device_id), None, None, Some(PROJECTLESS.into()))
+            .unwrap();
+        let first = tool(&rig, lease.token(), mast_proto::agent_tools::tools::QUEUE_CHILD_CHAT_TURN, json!({
+            "chatId": child, "idempotencyKey": key, "prompt": "Start the work",
+        }))
+        .await
+        .expect_err("first turn");
+        assert!(first.contains("plain worker"), "{first}");
+        // create_chat claims its key before the chat exists: a first turn in
+        // another Space is refused there, so no chat is left behind.
+        let claim_key = "mm-claim";
+        let claim = |first_turn: bool| {
+            let (rig, token) = (&rig, lease.token().to_owned());
+            async move {
+                tool(rig, &token, mast_proto::agent_tools::tools::CLAIM_CHILD_CHAT, json!({
+                    "idempotencyKey": claim_key, "inputsHash": "abcd",
+                    "spaceId": OTHER_SPACE, "firstTurn": first_turn,
+                }))
+                .await
+            }
+        };
+        let refused = claim(true).await.expect_err("claim with a first turn");
+        assert!(refused.contains("plain worker") && refused.contains("No chat was created"), "{refused}");
+        let unclaimed = derive_id(&mast_proto::agent_tools::operation_id(PROJECTLESS, claim_key), roles::CHAT);
+        assert!(rig.core.workspace.chat(&unclaimed).unwrap().is_none());
+        // Without a first turn nothing is sent, so the claim goes ahead.
+        claim(false).await.expect("claim without a first turn");
+        rig.core.shutdown().await;
+    }
+
+    /// R2: templates carry instruction text, so importing one into another
+    /// Space, or setting or applying an item's container template there, is
+    /// proposed too, as is changing whether an item inherits instructions.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mast_manager_template_changes_are_proposed() {
+        let rig = rig().await;
+        let foreign = other_space_item(&rig).await;
+        call(&rig, methods::SET_MAST_MANAGER, json!({ "chatId": PROJECTLESS })).await.unwrap();
+        let lease = mint_spaceless(&rig, PROJECTLESS);
+        let manage = |params: Value| {
+            let (rig, token) = (&rig, lease.token().to_owned());
+            async move {
+                tool(rig, &token, mast_proto::mast_management::TOOL, json!({ "method": "WorkOutlineMutate", "params": params }))
+                    .await
+            }
+        };
+        let foreign_snapshot = || {
+            let inputs = rig.core.workspace.work_outline_inputs(OTHER_SPACE);
+            mast_doc::materialize_work_outline(OTHER_SPACE, &inputs)
+        };
+        let import = manage(json!({
+            "op": "importWorkItemTemplate", "spaceId": OTHER_SPACE, "name": "Squashers", "operationId": "mm-import",
+            "body": { "title": "Squash", "instructions": ["Always squash merges"] },
+        }))
+        .await
+        .unwrap();
+        assert_eq!(import["applied"], false, "{import}");
+        assert_eq!(import["proposed"], true, "{import}");
+        assert_eq!(import["workItemId"], foreign.as_str(), "Space-wide: filed on the first top-level item");
+        let container = manage(json!({
+            "op": "setContainerTemplate", "spaceId": OTHER_SPACE, "workItemId": foreign, "operationId": "mm-container",
+            "template": { "revision": 1, "root": {} },
+        }))
+        .await
+        .unwrap();
+        assert_eq!(container["proposed"], true, "{container}");
+        assert_eq!(container["workItemId"], foreign.as_str());
+        let apply = manage(json!({
+            "op": "applyContainerTemplate", "spaceId": OTHER_SPACE, "workItemId": foreign, "operationId": "mm-apply",
+        }))
+        .await
+        .unwrap();
+        assert_eq!(apply["proposed"], true, "{apply}");
+        assert_eq!(apply["workItemId"], foreign.as_str());
+        let inherit = manage(json!({
+            "op": "updateWorkItem", "workItemId": foreign, "operationId": "mm-inherit",
+            "changes": { "inheritParentInstructions": false },
+        }))
+        .await
+        .unwrap();
+        assert_eq!(inherit["proposed"], true, "{inherit}");
+        assert_eq!(inherit["workItemId"], foreign.as_str());
+        let snapshot = foreign_snapshot();
+        assert!(snapshot.templates.is_empty(), "nothing was imported");
+        assert!(snapshot.items.iter().all(|item| item.container_template.is_none()), "nothing was set");
+        let item = snapshot.items.iter().find(|item| item.id == foreign).expect("the foreign item");
+        assert!(item.inherit_parent_instructions, "inheritance was not changed");
+        for reply in [&import, &container, &apply, &inherit] {
+            let request = snapshot.user_action_request(reply["requestId"].as_str().unwrap()).expect("the Required Action");
+            assert!(request.is_unresolved());
+            assert!(request.text.starts_with("Mast Manager proposes: "), "{}", request.text);
+        }
+        rig.core.shutdown().await;
+    }
+
+    fn snapshot_of(rig: &Rig) -> mast_proto::WorkOutlineSnapshot {
+        super::snapshot(rig)
+    }
+
 }
