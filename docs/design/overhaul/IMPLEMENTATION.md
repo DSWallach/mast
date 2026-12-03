@@ -41,7 +41,7 @@ Behaviour (`StyleBehavior`). These components read the flags:
 - `full_breadcrumbs` (new, Guided): `components::breadcrumb_depth`, read by the chat header breadcrumb (`shell/chat_item_ui.rs`). Minimal and Compact show the last two path segments.
 - `single_summary_chip` (new, Minimal): `components::visible_summary_chips`, read by `detail_section_keyed` (`components/outline_parts/sections.rs`), so a closed section shows one summary chip.
 
-Help cards: one component, `components::help_card(page, title, body, theme, cx)`. It renders only when the layout has help cards and the page id isn't in `UiSettings.dismissed_help_cards`. "Dismiss" calls `ui_style::dismiss_help_card` (saved immediately); Settings → Appearance → Layout → "Show help cards again" calls `ui_style::show_help_cards_again`. Pages with a card: Appearance (`appearance`), review walkthrough (`review-walkthrough`), Overview sidebar (`sidebar`), item details (`item-details`), work outline (`outline`). Selectors: `help-card-<page>`, `dismiss-help-<page>`.
+Help cards: one component, `components::help_card(page, title, body, theme, cx)`. It renders only when the layout has help cards and the page id isn't in `UiSettings.dismissed_help_cards`. "Dismiss" calls `ui_style::dismiss_help_card` (saved immediately); Settings → Appearance → Layout → "Show help cards again" calls `ui_style::show_help_cards_again`. Pages with a card: Appearance (`appearance`), review walkthrough (`review-walkthrough`), Overview sidebar (`sidebar`), item details (`item-details`), work outline (`outline`), project Swarm section (`swarm`). Selectors: `help-card-<page>`, `dismiss-help-<page>`.
 
 Sidebar density: the layout is the only density control. The sidebar View menu's "Compact rows" toggle and `UiSettings.sidebar_compact` are removed; Overview sidebar rows are always one line at the layout's row height (search results keep their two-line rows). An older settings file's `sidebarCompact` value loads silently, is ignored and isn't written back (`removed_sidebar_compact_setting_loads_silently_and_is_dropped`).
 
@@ -126,7 +126,31 @@ Not started.
 Not started.
 
 ## Swarm (R21, R22)
-Not started. The existing code is `work_outline/details_swarm.rs` (`MatrixRow`).
+Built (ticket T11, `work/uio-t11-swarm-matrix`). The project item's Swarm section (`work_outline/details_swarm.rs` models, `details_swarm_view.rs` rendering, parts in `components/swarm_parts.rs`) has a main column (Active Leads, Verification matrix) and a side column (Quota, Living docs and, in Guided, the control loop). Selector `details-swarm`.
+
+Layouts, through three new `StyleBehavior` flags (the same flags and doc text as the T7 and T9 branches, so the merges are identical):
+- `side_column` (Minimal, Guided): Quota and Living docs sit right of the tables; Compact stacks them below.
+- `secondary_columns` (Minimal, Guided): the matrix Commands and Docs columns, and the Leads blockers chip. Compact drops them and shows the first 8 requirements (`COMPACT_MATRIX_ROWS`) with "Show all".
+- `detail_columns` (Guided): the Leads Activity column, the matrix "pinned plan · N requirements" line, quota projections and the control loop.
+- `labels == All` (Guided): state chips carry their reason ("Gap · Q-1", "docs/mcp.md · drifted").
+
+**Active Leads** (`lead_rows`, selector `swarm-leads`, rows `swarm-lead-<index>`): Lead chats under the project with their status dot, title, item, workers (working / waiting / total from the chats in the Lead's subtree), last update and an "Open" button that opens the Lead chat. Guided adds an Activity column (the Lead's digest, else the first line of its item summary).
+
+**Verification matrix** (`matrix_rows`, `req_rows`, selector `swarm-matrix`): read from the pinned plan artifact and joined with `GetLivingDocs`. One row per REQ: id, text, ticket chips, commands, docs, state. States (`ReqState`): Traced, Docs owed, Blocked (a ticket blocked on an open question), Gap (a linked doc drifted, or the REQ maps to no ticket, command or doc, or a ticket isn't in the plan). Gap rows get a warning wash. Above the table: the summary chips, the progress bar (`swarm-req-bar`, one segment per state, tooltip with the counts), filter chips All / Gaps / Blocked / Docs owed with counts (`swarm-filter-<all|gaps|blocked|docs-owed>`) and "Open plan" (`swarm-open-plan`). Clicking a row (`swarm-req-<REQ id>`) toggles its detail (`swarm-req-detail-<REQ id>`): why, tickets with titles and state, commands, docs with status, and "Open plan" plus one "Answer Q-n" per open question (both open the plan). Expansion works in every layout, since Compact needs it to reach the dropped columns.
+
+**Quota** (`QuotaRow`, `fullest_quota`, `quota_note`): one meter per provider window with used %, window length and reset time; Guided adds the projected use at reset. **Living docs** (`DocFreshness`): fresh / owed / drifted counts and the docs that need attention. **Control loop** (Guided): the S0–S7 spec stages, drawn neutral.
+
+Help card page `swarm`. The section header summary is "N Leads · X / Y REQ traced · K gaps" (`swarm_summary`).
+
+Tests: `details_swarm_tests.rs` (models, filters, counts, empty lines); ui-driver preset `swarm-matrix` (`crates/ui-driver/src/world.rs`, seeded by `seed_swarm_matrix` in `materialize.rs`: a project with a Lead, a pinned plan of four REQs and Living Docs rows that are fresh, drifted and owed) and scenario `crates/ui-driver/scenarios/swarm-matrix.yaml` (filter to Gaps, expand a gap row).
+
+Data gaps (drawn as notes or left out, not invented):
+- Lead digests and burn per Lead per hour: no source; `SwarmState.digests` stays empty and no burn column is shown.
+- REQ to Lead mapping: the plan has none, so the matrix has no Lead column.
+- Spec loop stage per project: no source, so the control loop has no current stage.
+- Command run results and ticket landing: not in the plan or any RPC, so the best state is "Traced" (not the mockup's "Verified") and the detail says no run results reach the app yet.
+- "Run spec audit" and "Export": no backing action; omitted. The mockup's "max 4" Leads chip has no source and is omitted.
+- `Plan::validate` rejects REQs without tickets, commands or docs and unknown tickets, so in real data a Gap comes only from a drifted Living Doc; the other Gap reasons are defensive.
 
 ## Living docs (R23)
 Phase A (data and RPCs) is done on `work/uio-t12a-living-docs-data`. Phase B (the ledger UI) is not started. Today the only UI is the freshness rows in Swarm and `details_documentation.rs`. A peer that advertises capability `living-docs-ledger-v1` (`crates/proto/src/workspace.rs`) offers all of the surface below. Wire types are in `crates/proto/src/project_document_inventory.rs`.

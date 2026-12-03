@@ -111,8 +111,8 @@ impl WorkItemDetails {
             .flex_col()
             .children(crate::components::help_card(
                 "swarm",
-                "TODO: Swarm help",
-                "TODO: what Leads, quota and the verification matrix show, and how a gap clears.",
+                "Swarm",
+                "Use the verification matrix to trace each requirement to its tickets, commands and docs. Click a row to see what clears a gap.",
                 theme,
                 cx,
             ))
