@@ -895,7 +895,7 @@ impl Drop for RelayedWork<'_> {
 /// The entry with its turn origin forced to agent-led, when it must be: a
 /// command another chat sent (`source_chat_id`) or an automatic message. `None`
 /// when the entry already says what it is.
-pub(crate) fn agent_led_entry(entry: &SessionCommandEntry) -> Option<SessionCommandEntry> {
+pub(crate) fn agent_led_entry(entry: &SessionCommandEntry) -> Option<Box<SessionCommandEntry>> {
     let from_agent = entry.source_chat_id.is_some();
     let mut owned = entry.clone();
     let requests = match &mut owned.payload {
@@ -910,7 +910,7 @@ pub(crate) fn agent_led_entry(entry: &SessionCommandEntry) -> Option<SessionComm
         return None;
     }
     request.origin = mast_proto::TurnOrigin::Agent;
-    Some(owned)
+    Some(Box::new(owned))
 }
 
 impl ChatDocHandle {
@@ -7640,7 +7640,7 @@ impl DocHost {
         // A command another chat sent, or an automatic message, is agent-led
         // whatever origin its request claims.
         let agent_led = agent_led_entry(entry);
-        let entry = agent_led.as_ref().unwrap_or(entry);
+        let entry = agent_led.as_deref().unwrap_or(entry);
         let _delivery = if matches!(&entry.payload,
             SessionCommandPayload::Run { .. } | SessionCommandPayload::RunWithInstructions { .. }
             | SessionCommandPayload::Steer { .. } | SessionCommandPayload::AutoMessage { .. }
