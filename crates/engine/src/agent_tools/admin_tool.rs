@@ -939,9 +939,11 @@ impl AgentToolsService {
         // has lost its record cannot prove what it spent, so it is not started
         // over (the admission below enforces this atomically too).
         // A Space Manager's batch keeps the same record: the bulk threshold is
-        // its only guard, so retries and restarts must not reset it.
+        // its only guard, so retries and restarts must not reset it. When
+        // the user lets it skip the confirmation there is no threshold to
+        // keep; the writer still re-checks the live role on every step.
         let space_manager = manager_root.is_none() && context.space_manager_space.as_deref() == Some(space.as_str());
-        let budgeted = manager_root.is_some() || space_manager;
+        let budgeted = manager_root.is_some() || (space_manager && !skip_bulk);
         let stored = budgeted.then(|| admin.batch_state(&exec_key)).flatten();
         let resumed = sequence.committed > 0 && sequence.committed < actions.len();
         if budgeted && stored.is_none() && resumed {
