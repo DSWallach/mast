@@ -119,7 +119,7 @@ Not started.
 Not started. The existing code is `work_outline/details_swarm.rs` (`MatrixRow`).
 
 ## Living docs (R23)
-Phase A (data and RPCs) is done on `work/uio-t12a-living-docs-data`. Phase B (the ledger UI) is not started. Today the only UI is the freshness rows in Swarm and `details_documentation.rs`. A peer that advertises capability `living-docs-ledger-v1` (`crates/proto/src/workspace.rs`) offers all of the surface below. Wire types are in `crates/proto/src/project_document_inventory.rs`.
+Phase A (data and RPCs) is done on `work/uio-t12a-living-docs-data`. Phase B (the ledger UI) is done on `work/uio-t12b-living-docs-ui`; see **Ledger UI** below. The freshness rows in Swarm and `details_documentation.rs` stay. A peer that advertises capability `living-docs-ledger-v1` (`crates/proto/src/workspace.rs`) offers all of the surface below. Wire types are in `crates/proto/src/project_document_inventory.rs`.
 
 - **Read:** `GetLivingDocs {projectId, spaceId?}` returns `GetLivingDocsReply`:
   - `rows`: `LivingDocRow` (path or artifact, class, owner item, linked REQs, watch globs, verified commit and hash, owed updates)
@@ -144,6 +144,15 @@ Phase A (data and RPCs) is done on `work/uio-t12a-living-docs-data`. Phase B (th
 - **Update in a chat:** `CreateChatForWorkItem` with the row's owner item. The owed update's summary goes in the first prompt.
 
 All of these RPCs are forwardable with `targetDeviceId` to the device that hosts the project's ledger. Engine code: `crates/engine/src/rpc/living_docs.rs`.
+
+**Ledger UI.** A "Living docs" section on the project page (`work_outline/details_living_docs.rs`; view model `living_docs_ledger.rs`; parts `components/ledger_parts.rs`). It is a section of the project page, not a page of its own.
+- Toolbar: All / Owed / Drifted / Pending filters with counts, the owner-device chip, Register, and Check drift now (which reports the checked commit and how many docs changed).
+- Table: status, doc (or `artifact <id>`), class, owner, linked REQs (a stale REQ is struck through), watch-path count and since. The pane shows the chosen row, or else the first row the filter keeps that needs attention.
+- Detail pane: owed updates with Update… (starts a chat on the owner item, the owed lines in the prompt) and Dismiss (only for keyed updates); findings with Go (opens the file at the line); the Exempt form (commit sha + reason, checked like the engine); watch paths and linked REQs, each with Add; history (newest first); Open file; Unregister.
+- Register form: doc path or `artifact:<id>`, watch globs and REQs. The owner is the project and the engine picks the class, as the RPC has no class field.
+- Layouts (D-63): Guided shows the Since column, longer labels, field hints and keeps the Register form open. Minimal drops those. Compact drops the Class, Owner and Watch columns, hides the Pending filter unless it is on, uses a 300 px pane and puts History behind a "History…" button. Every action is reachable in all three.
+- Preview screen `details-living-docs`; ui-driver scenario `living-docs-dismiss-exempt` (preset `living-docs`).
+- Data gaps (not faked): the reply has no artifact titles, no registering actor and no artifact revision; Owner and Class cannot be edited from the UI; Open file needs an active chat's checkout to resolve the path. The help card is a slot with a TODO title, left to T13.
 
 ## Guided help (R24)
 Not started. The mockup text is in each page's `.exp` blocks and `.learn` strip.

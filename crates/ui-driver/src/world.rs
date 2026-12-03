@@ -153,6 +153,12 @@ impl SmallWorld {
     pub const REPARENT_WORKER_CHAT: usize = 3;
     pub const REPARENT_REMOTE_CHAT: usize = 4;
 
+    /// The small world with item 3 ("Add search to the sidebar") marked a project and a living-docs
+    /// ledger for it (see `materialize::seed_living_docs`): `docs/notes.md` owes an update for D-35 and
+    /// `README.md` is fresh.
+    pub const LIVING_DOCS: &'static str = "living-docs";
+    pub const LIVING_DOCS_PROJECT: usize = 3;
+
     pub fn preset_name(preset: &str) -> Result<&'static str, String> {
         match preset {
             Self::PRESET => Ok(Self::PRESET),
@@ -164,6 +170,7 @@ impl SmallWorld {
             Self::HANDOFF_DIRECTIVES => Ok(Self::HANDOFF_DIRECTIVES),
             Self::MODEL_SUGGESTIONS => Ok(Self::MODEL_SUGGESTIONS),
             Self::REPARENT => Ok(Self::REPARENT),
+            Self::LIVING_DOCS => Ok(Self::LIVING_DOCS),
             _ => Err(format!("unknown preset {preset:?}")),
         }
     }

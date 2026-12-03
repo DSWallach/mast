@@ -771,6 +771,15 @@ pub(crate) async fn materialize_engine(
     if world.preset == SmallWorld::ITEM_MODEL_DEFAULTS || world.preset == SmallWorld::MODEL_SUGGESTIONS {
         seed_model_defaults(&client, world).await?;
     }
+    if world.preset == SmallWorld::LIVING_DOCS {
+        let project = &world.items[SmallWorld::LIVING_DOCS_PROJECT];
+        let mark_project = mast_proto::WorkOutlineMutation::UpdateWorkItem(mast_proto::UpdateWorkItemParams {
+            work_item_id: project.id.clone(),
+            changes: mast_proto::WorkItemChanges { is_project: Some(true), ..Default::default() },
+            operation_id: format!("{}-project", project.operation_id),
+        });
+        outline(&client, serde_json::to_value(mark_project).map_err(|e| e.to_string())?).await?;
+    }
     if world.preset == SmallWorld::MODEL_SUGGESTIONS {
         seed_model_fit_ledger(&EngineProfile::local_store_root(scratch.data()), world)?;
     }
@@ -1006,7 +1015,30 @@ pub async fn materialize(scratch: &ScratchDirectories, world: &SmallWorld) -> Re
     let core = open_core(scratch.data())?;
     let result = materialize_engine(scratch, world, &core).await;
     core.shutdown().await;
-    result
+    result?;
+    if world.preset == SmallWorld::LIVING_DOCS {
+        seed_living_docs(scratch.data(), world)?;
+    }
+    Ok(())
+}
+
+/// The `living-docs` preset's ledger, written once the engine has stopped (it reads the file when it
+/// starts): `docs/notes.md` owes an update because D-35 replaced a directive it still quotes, and
+/// `README.md` is registered and fresh.
+fn seed_living_docs(data: &Path, world: &SmallWorld) -> Result<(), String> {
+    use mast_engine::living_docs::LivingDocStore;
+    let project = &world.items[SmallWorld::LIVING_DOCS_PROJECT].id;
+    let store = LivingDocStore::open(data)?;
+    store.register(project, "repo:README.md", mast_proto::LivingDocClass::Spec, project, None, "")?;
+    store.owe_update_at(
+        project,
+        "repo:docs/notes.md",
+        project,
+        "directive:D-35",
+        "D-31 is replaced by D-35: builds run on the desktop only.",
+        Some(12),
+    )?;
+    Ok(())
 }
 
 pub(crate) fn prepare_world(

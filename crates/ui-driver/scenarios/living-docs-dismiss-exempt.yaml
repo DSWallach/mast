@@ -1,0 +1,52 @@
+# The project's Living docs ledger (R23 phase B) on the embedded engine: dismiss an owed update, then
+# exempt a commit. The world seeds engine data only: the preset marks "Add search to the sidebar" a
+# project and writes its ledger, where docs/notes.md owes an update for D-35 and README.md is fresh.
+# Every step below is a UI action. With no row chosen the detail pane shows the first row needing
+# attention, so the owed doc is selected without a click.
+name: living-docs-dismiss-exempt
+world: { preset: living-docs, seed: 1 }
+screenshot: every-step
+steps:
+  # Same route to the project's details as item-model-defaults.yaml.
+  - click: "button[name='Review the workspace']"
+    caption: Open the Review the workspace chat, which belongs to the project.
+  - click: "#chat-header-crumb-1"
+    caption: Click the project in the chat's breadcrumb, which selects it in the Overview's outline.
+  - key: "mod-i"
+    caption: Open the project's details.
+  - expect:
+      visible: "#work-item-start-chat"
+      timeout_ms: 10000
+    caption: The project's details are open.
+  - click: "#details-collapse-all"
+    caption: Collapse every section.
+  - click: "#detail-section-living-docs-toggle"
+    caption: Open Living docs.
+  - expect:
+      visible: "#living-docs-table"
+      timeout_ms: 10000
+    criterion: living-docs-dismiss-exempt.1
+    caption: The ledger lists the project's living docs.
+  - expect:
+      visible: "#living-docs-owed-0"
+    criterion: living-docs-dismiss-exempt.2
+    caption: The detail pane shows docs/notes.md's owed update for D-35.
+  - click: "#living-docs-dismiss-0"
+    caption: Dismiss the owed update.
+  - expect:
+      not_visible: "#living-docs-owed-0"
+      timeout_ms: 10000
+    criterion: living-docs-dismiss-exempt.3
+    caption: The owed update is gone after the ledger reloads.
+  # UNVERIFIED: needs a run on Fedora: assumes the selector on the Exempt inputs reaches the text input.
+  - type: { into: "#living-docs-exempt-commit", text: "a683ce9f00c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5" }
+    caption: Type the commit to exempt.
+  - type: { into: "#living-docs-exempt-reason", text: "Typo fix; the doc needs no update." }
+    caption: Say why the commit needs no update.
+  - click: "#living-docs-exempt"
+    caption: Exempt the commit.
+  - expect:
+      visible: "#living-docs-exemption-0"
+      timeout_ms: 10000
+    criterion: living-docs-dismiss-exempt.4
+    caption: The exemption is listed in the detail pane.
