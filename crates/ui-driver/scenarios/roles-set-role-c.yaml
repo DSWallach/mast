@@ -17,8 +17,8 @@ steps:
     caption: Open Appearance.
   - click: "#appearance-Light"
     caption: Use the Light appearance.
-  - key: "escape"
-    caption: Close Settings.
+  - click: "#settings-back"
+    caption: Leave Settings.
 
   # SR-C-1: the popover anchors to the row; Esc and an outside click dismiss it.
   - right_click: "button[name='Keyboard navigation']"
@@ -126,8 +126,8 @@ steps:
     caption: Open Appearance.
   - click: "#appearance-Dark"
     caption: Use the Dark appearance.
-  - key: "escape"
-    caption: Close Settings.
+  - click: "#settings-back"
+    caption: Leave Settings.
   - right_click: "button[name='Export transcript']"
     caption: Open the menu of "Export transcript" in Dark.
   - click: "#outline-menu-set-coordinator"
