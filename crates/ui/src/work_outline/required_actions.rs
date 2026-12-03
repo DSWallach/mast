@@ -1457,7 +1457,7 @@ mod tests {
         assert!(!row("other").directive_review, "the overflow notice is not the card");
         assert!(!row("plain").directive_review);
         assert_eq!(row("plain").group, NeedsGroup::Blocking, "any other request is classified as before");
-        use super::directive_routes::DirectiveNotice;
+        use crate::work_outline::directive_routes::DirectiveNotice;
         assert_eq!(row("confirmed").directive_notice, Some(DirectiveNotice::AutoConfirmed));
         assert_eq!(row("lapsed").directive_notice, Some(DirectiveNotice::Lapsed));
         assert_eq!(row("fake-lapsed").directive_notice, None, "only the engine's notice carries the action");
