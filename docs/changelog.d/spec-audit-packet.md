@@ -1,0 +1,1 @@
+Spec audit packet: the auditor also receives the specSha256, traceability matrix, document manifest and test logs, within 40% of its window and sharded by subsystem when larger; a non-CLEAR pr-review, a missing shard report or document drift is a gap that loops back to S3.
