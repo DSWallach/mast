@@ -796,12 +796,12 @@ pub struct Theme {
     /// The D-68 role colours, worked out once per theme: every constructor
     /// ends in [`Theme::with_role_accents`]. Code that changes the accent,
     /// background, danger, warning or ANSI palette afterwards calls it again.
-    role_accents: RoleAccents,
+    pub(crate) role_accents: RoleAccents,
 }
 
 /// The cached role colours behind [`Theme::manager_accent`] and its siblings.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
-struct RoleAccents {
+pub(crate) struct RoleAccents {
     manager: Hsla,
     space_manager: Hsla,
     coordinator: Hsla,

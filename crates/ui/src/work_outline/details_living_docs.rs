@@ -619,21 +619,21 @@ impl WorkItemDetails {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut bar = div().flex().flex_wrap().items_center().gap(px(6.0));
-        if layout.pending_filter {
-            if let Some(owner) = self.living_docs_owner() {
-                let device = self
-                    .state
-                    .read(cx)
-                    .device_name(&owner)
-                    .map(str::to_owned)
-                    .unwrap_or(owner);
-                let label = if layout.long_labels {
-                    format!("ledger on {device} \u{b7} owner device")
-                } else {
-                    format!("ledger on {device}")
-                };
-                bar = bar.child(ledger_chip(label, LedgerTone::Neutral, theme));
-            }
+        if layout.pending_filter
+            && let Some(owner) = self.living_docs_owner()
+        {
+            let device = self
+                .state
+                .read(cx)
+                .device_name(&owner)
+                .map(str::to_owned)
+                .unwrap_or(owner);
+            let label = if layout.long_labels {
+                format!("ledger on {device} \u{b7} owner device")
+            } else {
+                format!("ledger on {device}")
+            };
+            bar = bar.child(ledger_chip(label, LedgerTone::Neutral, theme));
         }
         bar = bar.child(div().flex_1());
         for (index, filter) in LedgerFilter::ALL.into_iter().enumerate() {

@@ -276,10 +276,10 @@ pub(crate) fn selected_row<'a>(
     chosen: Option<&str>,
 ) -> Option<&'a LedgerRow> {
     let mut shown = rows.iter().filter(|row| filter.matches(row.status));
-    if let Some(chosen) = chosen.and_then(|chosen| rows.iter().find(|row| row.doc_id == chosen)) {
-        if filter.matches(chosen.status) {
-            return Some(chosen);
-        }
+    if let Some(chosen) = chosen.and_then(|chosen| rows.iter().find(|row| row.doc_id == chosen))
+        && filter.matches(chosen.status)
+    {
+        return Some(chosen);
     }
     let first = shown.clone().next();
     shown
