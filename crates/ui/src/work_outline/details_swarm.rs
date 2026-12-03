@@ -146,6 +146,7 @@ fn push_roles_of(
         StandingRoleKind::Manager => 0,
         StandingRoleKind::Assistant => 1,
         StandingRoleKind::Lead => 2,
+        StandingRoleKind::Coordinator => 3,
     });
     for role in &roles {
         // A digest is a Lead's report; Managers and Assistants have none.
@@ -517,6 +518,7 @@ impl WorkItemDetails {
                 StandingRoleKind::Manager => "Manager",
                 StandingRoleKind::Assistant => "Assistant",
                 StandingRoleKind::Lead => "Lead",
+                StandingRoleKind::Coordinator => "Coordinator",
             };
             let chat = row.chat_id.clone();
             let mut line = div()

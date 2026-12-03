@@ -1634,7 +1634,7 @@ pub(crate) mod tests {
         let role = manager_role(API, Some(CHAT_API), &[CHAT_API]);
         let spaces = [ready("s1", "Repo", project_snapshot(Some(role)))];
         let model = flatten(&spaces, &[], &HashSet::new(), &opts());
-        let manager = model.row(&row_key::manager("s1", API)).unwrap().manager().unwrap();
+        let manager = model.row(&row_key::manager("s1", API)).unwrap().role().unwrap();
         assert_eq!(manager.chat_id.as_deref(), Some(CHAT_API));
     }
 
