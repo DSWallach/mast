@@ -1675,7 +1675,23 @@ impl OrchestratorWakes {
             if let Some(target) = target {
                 let this = self.clone();
                 let (from, to) = (holder.to_owned(), target.clone());
-                let moved = match tokio::task::spawn_blocking(move || this.inner.workspace.reparent_chat_children(&from, &to)).await {
+                // The stored re-parent and the router's own parents change
+                // together under the chat ingest lock. An ingest that read
+                // the rows before the re-parent would otherwise apply them
+                // after it, take the old parent for a move and send the held
+                // events back to the holder.
+                let reparent = move || {
+                    let _ordered = lock(&this.inner.chat_ingest);
+                    let moved = this.inner.workspace.reparent_chat_children(&from, &to)?;
+                    let mut state = lock(&this.inner.state);
+                    for id in &moved {
+                        if let Some(info) = state.chats.get_mut(id) {
+                            info.parent = Some(to.clone());
+                        }
+                    }
+                    Ok::<_, String>(moved)
+                };
+                let moved = match tokio::task::spawn_blocking(reparent).await {
                     Ok(Ok(moved)) => moved,
                     // Nothing moves and the marker stays unset, so a later
                     // pass or a restart retries.
@@ -1698,12 +1714,6 @@ impl OrchestratorWakes {
                         .count();
                     if sub_roles > mast_proto::MAX_SUB_ROLES_PER_ROLE {
                         tracing::warn!(target = %target, sub_roles, "re-parenting on completion exceeds the sub-role cap; new sub-roles are refused until it is back under");
-                    }
-                    let mut state = lock(&self.inner.state);
-                    for id in &moved {
-                        if let Some(info) = state.chats.get_mut(id) {
-                            info.parent = Some(target.clone());
-                        }
                     }
                 }
                 {
