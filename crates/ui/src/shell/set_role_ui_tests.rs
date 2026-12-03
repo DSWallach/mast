@@ -383,10 +383,11 @@ fn set_role_popover_refuses_a_second_reviewer(cx: &mut gpui::TestAppContext) {
             _ => None,
         })
     };
-    assert_eq!(choice(&shell, cx), Some(RoleChoice::Reviewer), "a refused check role stays picked");
+    // It opens on the free check role, the Verifier, never on an item role.
+    assert_eq!(choice(&shell, cx), Some(RoleChoice::Verifier));
+    assert!(cx.debug_bounds("set-role-refusal").is_none(), "a Verifier is still free");
+    click(cx, "set-role-card-reviewer");
     assert!(cx.debug_bounds("set-role-refusal").is_some(), "the second Reviewer is refused inline");
     click(cx, "set-role-submit");
     assert!(is_open(&shell, cx), "Start does nothing while refused");
-    click(cx, "set-role-card-verifier");
-    assert!(cx.debug_bounds("set-role-refusal").is_none(), "a Verifier is still free");
 }

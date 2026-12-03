@@ -75,7 +75,7 @@ impl std::fmt::Display for LeadRefusal {
                 write!(f, "A Lead or Coordinator must be started by the project's Manager or a Lead")
             }
             Self::CoordinatorHasNoSubRoles => {
-                write!(f, "{LEAF_REFUSAL}: a Coordinator cannot start sub-roles")
+                write!(f, "{LEAF_REFUSAL}. A Coordinator cannot start sub-roles")
             }
             Self::CheckRoleHasNoSubRoles => write!(f, "{LEAF_REFUSAL}"),
             Self::CheckRoleTaken { kind } => write!(f, "This item already has a {}", check_role_name(*kind)),

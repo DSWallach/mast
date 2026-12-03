@@ -389,6 +389,7 @@ mod tests {
                     "respond-scoped-live-input-v1",
                     "lead-tier-v1",
                     "coordinator-role-v1",
+                    "review-roles-v1",
                     "manager-adopt-v1",
                     "item-role-adopt-v1",
                     "chat-reparent-v1",

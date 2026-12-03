@@ -1157,9 +1157,9 @@ fn standing_role_rows_tolerate_newer_peers() {
     doc.write(KIND_STANDING_ROLES, &format!("manager:{item}"), OpKind::Update, fields([("futureField", json!(1))]));
     doc.write(
         KIND_STANDING_ROLES,
-        "reviewer:project",
+        "auditor:project",
         OpKind::Upsert,
-        fields([("id", json!("reviewer:project")), ("role", json!("reviewer")), ("scopeItemId", json!("project"))]),
+        fields([("id", json!("auditor:project")), ("role", json!("auditor")), ("scopeItemId", json!("project"))]),
     );
     let roles = doc.standing_roles();
     assert_eq!(roles.len(), 1);
