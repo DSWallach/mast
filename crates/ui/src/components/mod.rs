@@ -92,15 +92,6 @@ fn danger_fill(theme: &Theme) -> gpui::Hsla {
         .unwrap_or_else(|| gpui::rgb(0xfe4b25).into())
 }
 
-fn identity_foreground_on(theme: &Theme, identity: gpui::Hsla, surface: gpui::Hsla) -> gpui::Hsla {
-    let foreground = theme.identity_foreground(identity);
-    if crate::theme::contrast_ratio(foreground, surface) >= 4.5 {
-        foreground
-    } else {
-        theme.text
-    }
-}
-
 fn layout_type_adjustment(theme: &Theme) -> f32 {
     match theme.ui_style.layout {
         crate::ui_style::UiLayout::Minimal => 0.0,
@@ -655,20 +646,6 @@ mod tests {
             assert!(
                 crate::theme::contrast_ratio(danger_text, fill) >= 4.5,
                 "danger in {id}"
-            );
-            let identity = theme.identity_color("");
-            let chip = crate::theme::flatten(identity.opacity(0.12), theme.surface);
-            assert!(
-                crate::theme::contrast_ratio(identity_foreground_on(&theme, identity, chip), chip)
-                    >= 4.5,
-                "chip in {id}"
-            );
-            assert!(
-                crate::theme::contrast_ratio(
-                    identity_foreground_on(&theme, identity, theme.surface),
-                    theme.surface
-                ) >= 4.5,
-                "agent in {id}"
             );
         }
     }
