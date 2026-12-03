@@ -1126,6 +1126,7 @@ impl WorkItemLaunchService {
                 chat_id: target.clone(),
                 prompt,
                 operation_id: run.id.clone(),
+                origin: mast_proto::TurnOrigin::Agent,
             };
             self.continue_chat_for_work_item_target(&params, Some(&run.snapshot)).await
                 .map_err(|e| EngineError::Other(e.message))?;
@@ -3965,6 +3966,8 @@ No active workers.");
         }
         let config = scheduled.map(|task| &task.config).or(chat.config.as_ref());
         let mut request = prompt_request(&p.prompt, config, &cwd);
+        // A scheduled run is never the user's own turn, whatever it claims.
+        request.origin = if scheduled.is_some() { mast_proto::TurnOrigin::Agent } else { p.origin };
         if let Some(task) = scheduled {
             request.scheduled_task = Some(task.name.clone());
             request.scheduled_notion_writes = task.write_to_notion;
@@ -4102,7 +4105,9 @@ No active workers.");
 
 /// A Turn's request from a prompt, a chat config, and a cwd.
 fn prompt_request(prompt: &WorkItemPrompt, config: Option<&ChatConfig>, cwd: &str) -> RunRequest {
-    RunRequest { origin: Default::default(), scheduled_task: None, scheduled_notion_writes: None, approval_rules: config.is_some_and(|c| c.approval_rules),
+    RunRequest {
+        origin: Default::default(),
+        scheduled_task: None, scheduled_notion_writes: None, approval_rules: config.is_some_and(|c| c.approval_rules),
         prompt: crate::doc_host::queued_message_prompt(&prompt.text, &prompt.attachments),
         harness: config.map(|c| c.harness),
         model: config.and_then(|c| c.model.clone()),

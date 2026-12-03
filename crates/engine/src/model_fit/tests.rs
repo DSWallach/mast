@@ -1665,7 +1665,8 @@ mod cost {
     }
 
     fn request() -> RunRequest {
-        RunRequest { origin: Default::default(),
+        RunRequest {
+            origin: Default::default(),
             prompt: "test".into(),
             harness: Some(HarnessId::ClaudeCode),
             model: None,

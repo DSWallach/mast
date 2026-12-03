@@ -65,7 +65,7 @@ Open **Settings → Accounts** and find **Quota caps**, below the accounts. Caps
 - **Hard cap**: each provider (Claude Code, Codex, Antigravity) has its own slider, from 50% to 95% in 5% notches. Click a notch to set it. The default is 85%. A provider you don't move keeps the default.
 - **Reset to defaults** puts Balanced failover and the default caps back in the controls, and removes every provider's own hard cap. Click **Save** to keep them.
 
-The caps only ever stop work that agents start: messages from other chats, auto-continue nudges, orchestrator wakes, worker launches and swaps, reviewer dispatch, scheduled runs and Required Action auto-replies. A message you type in the composer is never held, rerouted or swapped away by a cap, at any usage. If the provider is past a cap, the chat shows a note and your message is sent on the chat's own login anyway; if the provider itself refuses it, you see that error.
+The caps only ever stop work that agents start: messages from other chats, auto-continue nudges, orchestrator wakes, worker launches and swaps, reviewer dispatch, scheduled runs and Required Action auto-replies. A message you write yourself (in the composer or the side chat, a Required Actions **Reply & resolve**, or an answer to a plan question) is never held, rerouted or swapped away by a cap, at any usage. If the provider is past a cap, or Mast cannot check its quota, the chat shows a note and your message is sent on the chat's own login anyway; if the provider itself refuses it, you see that error.
 
 The hard and freeze caps must each stay above the soft cap. The hard cap applies in both modes. Pinned freeze uses the lower of a provider's hard cap and the freeze cap. The usage bars mark the effective limit for the selected mode.
 

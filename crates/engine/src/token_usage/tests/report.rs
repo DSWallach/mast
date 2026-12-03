@@ -27,7 +27,8 @@ fn plain(input: u64, output: u64) -> TokenCounts {
     }
 }
 fn scheduled(task: &str) -> RunRequest {
-    RunRequest { origin: Default::default(),
+    RunRequest {
+        origin: Default::default(),
         scheduled_task: Some(task.into()),
         ..request()
     }
@@ -214,7 +215,8 @@ fn scheduled_turns_after_the_run_finished_are_follow_ups_counted_as_conversation
 fn unknown_model_turns_say_what_is_known_about_them() {
     let dir = tempfile::tempdir().unwrap();
     let store = TokenUsage::open(dir.path()).unwrap();
-    let codex = |model: Option<&str>| RunRequest { origin: Default::default(),
+    let codex = |model: Option<&str>| RunRequest {
+        origin: Default::default(),
         harness: Some(mast_proto::HarnessId::Codex),
         model: model.map(str::to_owned),
         ..request()
@@ -302,7 +304,8 @@ fn turns_record_what_started_them_and_old_rows_stay_unrecorded() {
             "[Mast system message: worker updates] Worker updates: done",
         ),
     ] {
-        let req = RunRequest { origin: Default::default(),
+        let req = RunRequest {
+            origin: Default::default(),
             prompt: prompt.into(),
             ..request()
         };

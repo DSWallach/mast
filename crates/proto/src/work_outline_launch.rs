@@ -209,6 +209,11 @@ pub struct ContinueChatForWorkItemParams {
     pub chat_id: String,
     pub prompt: WorkItemPrompt,
     pub operation_id: String,
+    /// Who authored the prompt. `User` for a reply the user typed (Required
+    /// Actions, plan answers), so a quota cap never holds it; omitted (agent)
+    /// for every agent-led continuation.
+    #[serde(default, skip_serializing_if = "crate::TurnOrigin::is_agent")]
+    pub origin: crate::TurnOrigin,
 }
 
 /// Where the launched (or continued) Turn is, read from its command.

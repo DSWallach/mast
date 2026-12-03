@@ -252,7 +252,9 @@ impl FakeOpencode {
 // ---------------------------------------------------------------------------
 
 fn request(prompt: &str) -> RunRequest {
-    RunRequest { origin: Default::default(), scheduled_task: None, scheduled_notion_writes: None, approval_rules: false,
+    RunRequest {
+        origin: Default::default(),
+        scheduled_task: None, scheduled_notion_writes: None, approval_rules: false,
         prompt: prompt.into(),
         harness: None,
         model: None,

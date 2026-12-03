@@ -1492,7 +1492,8 @@ mod tests {
     }
 
     fn item(id: &str, text: &str) -> QueuedMessage {
-        QueuedMessage { origin: Default::default(),
+        QueuedMessage {
+            origin: Default::default(),
             id: id.into(),
             text: text.into(),
             attachments: Vec::new(),
@@ -1506,7 +1507,8 @@ mod tests {
     }
 
     fn from_sender(id: &str, text: &str, sender: &str) -> QueuedMessage {
-        QueuedMessage { origin: Default::default(),
+        QueuedMessage {
+            origin: Default::default(),
             source_chat_id: Some(sender.into()),
             ..item(id, text)
         }
@@ -1566,7 +1568,8 @@ mod tests {
     }
 
     fn held(id: &str, text: &str, sender: &str) -> QueuedMessage {
-        QueuedMessage { origin: Default::default(),
+        QueuedMessage {
+            origin: Default::default(),
             delivery_gate: Some(QueueDeliveryGate::HeldUntilWork { since_ms: 7 }),
             ..from_sender(id, text, sender)
         }

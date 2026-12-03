@@ -53,7 +53,9 @@ async fn quiet_acp_prompt_stays_working_until_response() {
         "first",
         SessionCommandPayload::Run {
             message_id: "first-user".into(),
-            request: RunRequest { origin: Default::default(), scheduled_task: None, scheduled_notion_writes: None, approval_rules: false,
+            request: RunRequest {
+                origin: Default::default(),
+                scheduled_task: None, scheduled_notion_writes: None, approval_rules: false,
                 prompt: "tools".into(),
                 harness: None,
                 model: None,

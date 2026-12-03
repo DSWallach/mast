@@ -4633,7 +4633,8 @@ impl DocHost {
         let now = now_ms();
         {
             let _ingress = lock(&target_handle.work_ingress);
-            target_handle.doc.push_queued(&QueuedMessage { origin: Default::default(),
+            target_handle.doc.push_queued(&QueuedMessage {
+                origin: Default::default(),
                 id: id.to_owned(),
                 text: text.to_owned(),
                 attachments: Vec::new(),
@@ -8931,7 +8932,8 @@ impl DocHost {
                     && !is_revival_command(entry)
                     && !prompt.trim_start().starts_with(mast_proto::SYSTEM_MESSAGE_PREFIX);
                 let queued = sessions.unless_awaiting_input(chat_id, ||
-                    handle.doc.push_queued_marked(&QueuedMessage { origin: queued_origin(entry, &request),
+                    handle.doc.push_queued_marked(&QueuedMessage {
+                        origin: queued_origin(entry, &request),
                         id: message_id.to_owned(), text: prompt.to_owned(), attachments: request.attachments.clone(),
                         hold_for_turn_end: true, issued_by: entry.issued_by.clone(),
                         issued_at: entry.issued_at, edited_at: None, delivery_gate: None,
@@ -8993,7 +8995,8 @@ impl DocHost {
         let handle = self.open(chat_id)?;
         let id = message_id.map(str::to_string).unwrap_or_else(new_id);
         handle.doc.push_queued_marked(
-            &QueuedMessage { origin: Default::default(),
+            &QueuedMessage {
+                origin: Default::default(),
                 id,
                 text: prompt.to_string(),
                 attachments: Vec::new(),
@@ -9290,7 +9293,9 @@ impl DocHost {
             None => chat.cwd.unwrap_or_default(),
         };
         let config = chat.config;
-        Some(mast_proto::RunRequest { origin: Default::default(), scheduled_task: None, scheduled_notion_writes: None, approval_rules: config.as_ref().is_some_and(|c| c.approval_rules),
+        Some(mast_proto::RunRequest {
+            origin: Default::default(),
+            scheduled_task: None, scheduled_notion_writes: None, approval_rules: config.as_ref().is_some_and(|c| c.approval_rules),
             prompt: prompt.to_string(),
             harness: config.as_ref().map(|c| c.harness),
             model: config.as_ref().and_then(|c| c.model.clone()),
@@ -10151,7 +10156,8 @@ mod held_release_decision_tests {
         let command = |id: &str| SessionCommandEntry {
             id: id.into(),
             payload: SessionCommandPayload::Run {
-                request: mast_proto::RunRequest { origin: Default::default(),
+                request: mast_proto::RunRequest {
+                    origin: Default::default(),
                     scheduled_task: None,
                     scheduled_notion_writes: None,
                     approval_rules: false,

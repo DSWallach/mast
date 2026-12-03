@@ -895,7 +895,7 @@ impl TurnGate {
     }
 
     /// No quota authority for this route. An agent-led turn is held; a turn
-    /// the user typed is sent, recorded as unchecked.
+    /// the user typed is sent, recorded as unchecked, with a non-blocking note.
     fn unavailable(
         &self,
         attempt: &SubmissionAttempt<'_>,
@@ -903,7 +903,15 @@ impl TurnGate {
         provider: Option<Provider>,
     ) -> Result<Option<TurnPermit>, EngineError> {
         if attempt.origin == mast_proto::TurnOrigin::User {
-            return self.record_untracked(attempt, harness);
+            let permit = self.record_untracked(attempt, harness)?;
+            let name = provider.map_or_else(|| format!("{harness:?}"), |p| p.harness_id().to_owned());
+            lock(&self.service.0.user_warnings).insert(
+                attempt.attempt_id.to_owned(),
+                format!(
+                    "Mast could not check {name}'s quota (no quota authority is available). Your message was sent anyway; the provider refuses it if its own limit is reached."
+                ),
+            );
+            return Ok(permit);
         }
         self.hold_unavailable(attempt, harness, provider)
     }

@@ -109,7 +109,8 @@ fn done() -> AgentEvent {
 }
 
 fn run_request(prompt: &str) -> RunRequest {
-    RunRequest { origin: Default::default(),
+    RunRequest {
+        origin: Default::default(),
         scheduled_task: None,
         scheduled_notion_writes: None,
         approval_rules: false,

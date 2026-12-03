@@ -478,7 +478,8 @@ impl Fixture {
         mast_doc::SessionCommandEntry {
             id: id.into(),
             payload: mast_doc::SessionCommandPayload::Run {
-                request: RunRequest { origin: Default::default(),
+                request: RunRequest {
+                    origin: Default::default(),
                     scheduled_task: None,
                     scheduled_notion_writes: None,
                     approval_rules: false,
@@ -1625,6 +1626,7 @@ async fn an_overridden_claim_starts_a_capped_provider_without_a_reservation() {
         operation_id: id,
         chat_id: "override-chat",
         command_id: None,
+        origin: mast_proto::TurnOrigin::Agent,
     };
     // Without the override the capped provider holds the turn.
     let held = gate.claim(attempt("no-override"), HarnessId::ClaudeCode, None, None, None, None).await;
@@ -1732,7 +1734,8 @@ async fn a_capped_pinned_reviewer_is_held_by_the_gate_and_not_rerouted() {
         attempt_id: "pinned-reviewer",
         operation_id: "pinned-reviewer",
         chat_id: "pinned-reviewer-chat",
-        command_id: None, origin: mast_proto::TurnOrigin::Agent,
+        command_id: None,
+        origin: mast_proto::TurnOrigin::Agent,
     };
     // The reviewer is pinned to Claude: the gate holds it, and no reservation
     // is taken on Codex's room instead.
@@ -1756,7 +1759,8 @@ async fn a_warm_steer_after_a_mid_run_token_refresh_admits_on_the_same_pool_only
             attempt_id: id,
             operation_id: id,
             chat_id: "warm-chat",
-            command_id: None, origin: mast_proto::TurnOrigin::Agent,
+            command_id: None,
+            origin: mast_proto::TurnOrigin::Agent,
         }
     }
     let started = gate
@@ -1866,7 +1870,8 @@ async fn a_changed_pin_holds_and_names_the_login() {
                 attempt_id: "pin-1",
                 operation_id: "pin-1",
                 chat_id: "unpinned-chat",
-                command_id: None, origin: mast_proto::TurnOrigin::Agent,
+                command_id: None,
+                origin: mast_proto::TurnOrigin::Agent,
             },
             HarnessId::ClaudeCode,
             None,
@@ -1892,7 +1897,8 @@ fn plain_attempt(id: &str) -> SubmissionAttempt<'_> {
         attempt_id: id,
         operation_id: id,
         chat_id: "untracked-chat",
-        command_id: None, origin: mast_proto::TurnOrigin::Agent,
+        command_id: None,
+        origin: mast_proto::TurnOrigin::Agent,
     }
 }
 
@@ -2140,7 +2146,8 @@ async fn an_attempt_id_reused_for_another_chat_is_a_mismatch_not_a_replay() {
         attempt_id: "reused-attempt",
         operation_id: "reused-operation",
         chat_id,
-        command_id: None, origin: mast_proto::TurnOrigin::Agent,
+        command_id: None,
+        origin: mast_proto::TurnOrigin::Agent,
     };
     // No reading yet: the first claim holds, and the hold belongs to chat one.
     let first = gate
@@ -2357,7 +2364,8 @@ async fn retiring_a_held_queue_row_drops_its_hold() {
                 attempt_id: &row,
                 operation_id: &row,
                 chat_id: &chat,
-                command_id: None, origin: mast_proto::TurnOrigin::Agent,
+                command_id: None,
+                origin: mast_proto::TurnOrigin::Agent,
             },
             HarnessId::ClaudeCode,
             None,
@@ -2423,7 +2431,8 @@ async fn emptying_a_held_queued_message_drops_its_hold() {
                 attempt_id: &row,
                 operation_id: &row,
                 chat_id: &chat,
-                command_id: None, origin: mast_proto::TurnOrigin::Agent,
+                command_id: None,
+                origin: mast_proto::TurnOrigin::Agent,
             },
             HarnessId::ClaudeCode,
             None,
@@ -2483,7 +2492,8 @@ async fn finishing_a_queue_edit_with_blank_text_or_discard_drops_the_hold() {
                     attempt_id: &row,
                     operation_id: &row,
                     chat_id: &chat,
-                    command_id: None, origin: mast_proto::TurnOrigin::Agent,
+                    command_id: None,
+                    origin: mast_proto::TurnOrigin::Agent,
                 },
                 HarnessId::ClaudeCode,
                 None,
@@ -2997,6 +3007,73 @@ async fn a_user_turn_relayed_from_the_composer_goes_out_at_the_cap() {
     fixture.wait_for_start(prompt).await;
     assert_eq!(fixture.starts(prompt), [HarnessId::ClaudeCode]);
     assert!(hold_notices(&fixture, &chat).is_empty());
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_reply_continuing_an_idle_chat_goes_out_at_the_cap_only_when_the_user_wrote_it() {
+    for origin in [Some("user"), None] {
+        let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+        let label = origin.unwrap_or("agent");
+        let chat = chat_at(&fixture, &format!("continue-{label}"), 1.0).await;
+        let prompt = format!("quota fixture continued reply from {label}");
+        let mut params = json!({
+            "chatId": chat.as_str(),
+            "prompt": {"text": prompt.as_str()},
+            "operationId": format!("continue-{label}"),
+        });
+        if let Some(origin) = origin {
+            params["origin"] = json!(origin);
+        }
+        let reply = fixture
+            .client
+            .call(methods::CONTINUE_CHAT_FOR_WORK_ITEM, params)
+            .await
+            .unwrap();
+        if origin.is_some() {
+            // Required Actions "Reply & resolve" and plan answers to an idle
+            // chat: the user's own turn, on the chat's own route.
+            fixture.wait_for_start(&prompt).await;
+            assert_eq!(fixture.starts(&prompt), [HarnessId::ClaudeCode]);
+            assert!(hold_notices(&fixture, &chat).is_empty());
+        } else {
+            fixture
+                .wait_for_verdict(reply["commandId"].as_str().unwrap(), "capped")
+                .await;
+            assert!(fixture.starts(&prompt).is_empty(), "agent continuation held");
+        }
+        fixture.core.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn a_user_turn_without_quota_authority_goes_out_with_a_note() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    // The offline fixture reports no authority for a harness past its cap.
+    let offline_root = tempfile::tempdir().unwrap();
+    let offline = OfflineQuotaFixture::new(offline_root.path());
+    offline.set_reading(HarnessId::ClaudeCode, 1.0, 0.95);
+    let gate = TurnGate { service: offline.0.clone(), ..fixture.gate() };
+    let attempt = |id, origin| SubmissionAttempt {
+        attempt_id: id,
+        operation_id: id,
+        chat_id: "no-authority-chat",
+        command_id: None,
+        origin,
+    };
+    let held = gate
+        .claim(attempt("agent-turn", mast_proto::TurnOrigin::Agent), HarnessId::ClaudeCode, None, None, None, None)
+        .await;
+    assert!(matches!(held, Err(EngineError::QuotaHeld(_))));
+    assert!(gate.take_user_warning("agent-turn").is_none());
+    let sent = gate
+        .claim(attempt("user-turn", mast_proto::TurnOrigin::User), HarnessId::ClaudeCode, None, None, None, None)
+        .await;
+    assert!(matches!(sent, Ok(None)));
+    let note = gate.take_user_warning("user-turn").expect("a non-blocking note");
+    assert!(note.contains("could not check claude-code's quota"), "{note}");
+    assert!(note.contains("sent anyway"), "{note}");
+    assert!(gate.take_user_warning("user-turn").is_none(), "written once");
     fixture.core.shutdown().await;
 }
 

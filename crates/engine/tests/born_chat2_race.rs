@@ -153,7 +153,9 @@ async fn transcript_survives_open_racing_create_chat() {
             .queue_command(
                 CHAT,
                 SessionCommandPayload::Run {
-                    request: RunRequest { origin: Default::default(), scheduled_task: None, scheduled_notion_writes: None, approval_rules: false,
+                    request: RunRequest {
+                        origin: Default::default(),
+                        scheduled_task: None, scheduled_notion_writes: None, approval_rules: false,
                         prompt: "what's the codeword?".into(),
                         harness: None,
                         model: None,

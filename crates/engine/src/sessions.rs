@@ -2882,7 +2882,9 @@ impl SessionsEngine {
             .or_else(|| host.request_from_chat_row(chat_id, prompt))
             .or_else(|| {
                 let (_, cwd) = self.inner.journal_harness_session(chat_id)?;
-                Some(RunRequest { origin: Default::default(), scheduled_task: None, scheduled_notion_writes: None, approval_rules: false,
+                Some(RunRequest {
+                    origin: Default::default(),
+                    scheduled_task: None, scheduled_notion_writes: None, approval_rules: false,
                     prompt: String::new(), harness: None, model: None, reasoning: None,
                     model_options: Default::default(), cwd,
                     sandbox: mast_proto::SandboxLevel::WorkspaceWrite, auto_approve: false,
@@ -7091,7 +7093,9 @@ mod tests {
     }
 
     fn request() -> RunRequest {
-        RunRequest { origin: Default::default(), scheduled_task: None, scheduled_notion_writes: None, approval_rules: false,
+        RunRequest {
+            origin: Default::default(),
+            scheduled_task: None, scheduled_notion_writes: None, approval_rules: false,
             prompt: "first".into(),
             harness: None,
             model: Some("grok-4.6".into()),

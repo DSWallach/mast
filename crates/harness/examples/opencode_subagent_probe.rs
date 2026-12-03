@@ -50,7 +50,9 @@ async fn main() {
          word finished.'. Tell me its result."
             .into()
     });
-    let request = RunRequest { origin: Default::default(), scheduled_task: None, scheduled_notion_writes: None, approval_rules: false,
+    let request = RunRequest {
+        origin: Default::default(),
+        scheduled_task: None, scheduled_notion_writes: None, approval_rules: false,
         prompt,
         harness: None,
         model: None,

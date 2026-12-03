@@ -652,7 +652,9 @@ mod tests {
     }
 
     fn run_request() -> RunRequest {
-        RunRequest { origin: Default::default(), scheduled_task: None, scheduled_notion_writes: None, approval_rules: false,
+        RunRequest {
+            origin: Default::default(),
+            scheduled_task: None, scheduled_notion_writes: None, approval_rules: false,
             prompt: "hello".into(),
             harness: None,
             model: None,
