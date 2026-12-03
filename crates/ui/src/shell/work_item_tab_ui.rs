@@ -162,6 +162,10 @@ impl Shell {
                     outline.reassociate_chat(space_id, chat_id, work_item_id.clone(), cx)
                 });
             }
+            DetailsEvent::SetRole { space_id, item_id, choice } => {
+                let (space_id, item_id, choice) = (space_id.clone(), item_id.clone(), *choice);
+                this.open_set_role(&space_id, &item_id, choice, cx);
+            }
             DetailsEvent::StartChat { space_id, item_id } => {
                 let page = this.ensure_overview_page(cx);
                 if let Err(notice) = page.update(cx, |overview, cx| {
