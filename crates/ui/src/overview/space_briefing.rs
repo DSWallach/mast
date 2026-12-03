@@ -532,6 +532,8 @@ pub(crate) fn render_briefing(view: &BriefingView, can_ask: bool, theme: &Theme,
     let colour = theme.role_strip(RoleColorKey::SpaceManager);
     let headline = div()
         .id("space-briefing-headline")
+        .role(gpui::Role::Group)
+        .aria_label(format!("{} {}", view.greeting, view.need_line))
         .debug_selector(|| "space-briefing-headline".into())
         .text_size(type_size(theme, |roles| roles.display, 28.0))
         .font_weight(gpui::FontWeight::BOLD)

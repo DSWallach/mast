@@ -326,6 +326,8 @@ impl gpui::Render for SpaceManagerSettings {
                     .child(
                         crate::components::settings_row_title(&theme, headline(&summary))
                             .id("space-manager-headline")
+                            .role(gpui::Role::Group)
+                            .aria_label(headline(&summary))
                             .debug_selector(|| "space-manager-headline".into()),
                     )
                     .child(
