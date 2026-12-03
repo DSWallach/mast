@@ -4827,8 +4827,13 @@ impl AgentToolsService {
         // A Lead a paired Manager started here has no item of this device's
         // outline (its item is the Manager's); it hands off on a local item
         // made for its chat, as a hand-off from the dialog does.
+        // A Space Manager has no item: it hands only itself off, down its
+        // own path (`hand_off_space_manager`), which the RPC layer picks from
+        // `space_manager`.
+        let space_manager = self.workspace.chat_was_space_manager(&context.grant.chat_id);
         let own_item = match context.current_item_id() {
             Some(item) => item,
+            None if space_manager => String::new(),
             None if self.workspace.peer_lead_item(&context.grant.chat_id).is_some() => self
                 .workspace
                 .ensure_chat_work_item(&context.grant.chat_id)
@@ -4865,6 +4870,17 @@ impl AgentToolsService {
             Some(_) => return Err(AgentToolError::invalid("contextWindow must be a non-empty string or a positive token count")),
         }
         let caller_id = context.grant.chat_id.clone();
+        if space_manager {
+            if selection.source_chat.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                return Err(AgentToolError::invalid("a Space Manager hands off only itself; omit sourceChat"));
+            }
+            if selection.auto_approve == Some(true) {
+                return Err(AgentToolError::refused(
+                    AgentToolErrorCode::Forbidden,
+                    "autoApprove refused: a Space Manager runs read-only and on Ask",
+                ));
+            }
+        }
         let (source, work_item_id) = match selection.source_chat.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(requested) => self.delegated_hand_off_source(&context, &own_item, requested, &operation_id)?,
             None => (caller_id.clone(), own_item),
@@ -4916,6 +4932,7 @@ impl AgentToolsService {
                 launch_role,
             },
             delegated: source != caller_id,
+            space_manager,
             source,
             harness: selection.harness,
             model: selection.model,
@@ -5058,6 +5075,9 @@ pub struct OrchestratorSuccessor {
     pub source: String,
     /// Whether the caller handed off a chat other than itself.
     pub delegated: bool,
+    /// The caller is (or was) a Space Manager: it has no item, and its
+    /// successor is made by `hand_off_space_manager`.
+    pub space_manager: bool,
     pub harness: Option<mast_proto::HarnessId>,
     pub model: Option<String>,
     pub reasoning: Option<mast_proto::ReasoningLevel>,

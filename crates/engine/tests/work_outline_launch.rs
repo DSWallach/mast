@@ -12482,3 +12482,146 @@ async fn space_manager_cannot_start_worker_in_coordinated_project() {
     );
     rig.core.shutdown().await;
 }
+
+/// A started Space Manager past its first turn, with one read-only worker
+/// whose report is held for it.
+async fn space_manager_with_report(rig: &Rig, report: &str) -> (String, String) {
+    space_manager_enabled(rig, true, "sm-on").await;
+    let sm = start_space_manager(rig, "sm-start").await.unwrap()["chatId"].as_str().unwrap().to_owned();
+    wait_for_first_role_turn(rig, &sm).await;
+    let worker = launch(rig, &space_manager_worker(rig, &sm, &rig.item, "sm-worker")).await.unwrap().chat_id;
+    rig.core.orchestrator_wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
+    rig.core.orchestrator_wakes.report_to_parent(&worker, report).await.unwrap();
+    (sm, worker)
+}
+
+fn space_manager_holder(rig: &Rig) -> Option<String> {
+    rig.core.workspace.space_manager(SPACE).and_then(|role| role.current_chat_id)
+}
+
+fn turned_off_notices(rig: &Rig, chat: &str) -> usize {
+    let status = rig.core.orchestrator_wakes.status(chat);
+    status.held.iter().chain(&status.recent)
+        .filter(|e| e.summary.contains("turned the Space Manager off"))
+        .map(|e| e.id.as_str())
+        .collect::<std::collections::HashSet<_>>()
+        .len()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn space_manager_hands_itself_off_with_the_agent_tool() {
+    let rig = rig().await;
+    let (sm, worker) = space_manager_with_report(&rig, "SM-WORKER-REPORT").await;
+    assert!(held_report(&rig.core, &sm, "SM-WORKER-REPORT"));
+    let refused = role_tool(&rig, &sm, "sm-handoff-source", "hand_off_orchestrator",
+        json!({ "summary": "x", "sourceChat": worker, "idempotencyKey": "sm-handoff-source" })).await.unwrap_err();
+    assert!(refused.contains("hands off only itself"), "{refused}");
+    let refused = role_tool(&rig, &sm, "sm-handoff-auto", "hand_off_orchestrator",
+        json!({ "summary": "x", "autoApprove": true, "idempotencyKey": "sm-handoff-auto" })).await.unwrap_err();
+    assert!(refused.to_lowercase().contains("auto"), "{refused}");
+
+    let reply = role_tool(&rig, &sm, "sm-handoff", "hand_off_orchestrator",
+        json!({ "summary": "Continue the Space survey", "idempotencyKey": "sm-handoff" })).await.unwrap();
+    let successor = reply["chatId"].as_str().unwrap().to_owned();
+    assert_ne!(successor, sm);
+    assert_eq!(space_manager_holder(&rig).as_deref(), Some(successor.as_str()), "the rights moved");
+    assert!(rig.core.workspace.chat_is_space_manager(&successor));
+    assert!(!rig.core.workspace.chat_is_space_manager(&sm), "the predecessor lost the rights");
+    assert!(rig.core.workspace.chat(&sm).unwrap().unwrap().archived);
+    assert_eq!(parent_of(&rig, &worker).as_deref(), Some(successor.as_str()), "the worker moved");
+    assert!(held_report(&rig.core, &successor, "SM-WORKER-REPORT"), "the held report moved");
+    assert!(!held_report(&rig.core, &sm, "SM-WORKER-REPORT"));
+    assert_eq!(row_field(&rig, "chats", &successor, "workItemId"), None);
+    wait_for(|| rig.mock.turns().iter().any(|t| t.prompt.contains("Continue the Space survey")), "the successor's first turn").await;
+    assert_eq!(follow_up_run(&rig, "Continue the Space survey").sandbox, SandboxLevel::ReadOnly);
+    let role = rig.core.workspace.space_manager(SPACE).unwrap();
+    assert_eq!(role.chain, vec![sm.clone(), successor.clone()]);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn space_manager_hands_off_automatically_at_its_context_limit() {
+    let rig = rig().await;
+    let (sm, worker) = space_manager_with_report(&rig, "SM-AUTO-REPORT").await;
+    continue_role_at_context(&rig, &sm, "sm-at-limit", "Keep surveying", 80).await;
+    wait_for(|| space_manager_holder(&rig).is_some_and(|chat| chat != sm), "the automatic successor").await;
+    let successor = space_manager_holder(&rig).unwrap();
+    // The successor was reserved before it existed, so it ran read-only from
+    // its first turn, and the worker and the held report moved with the role.
+    assert!(rig.core.workspace.chat(&sm).unwrap().unwrap().archived);
+    assert_eq!(parent_of(&rig, &worker).as_deref(), Some(successor.as_str()));
+    assert!(!held_report(&rig.core, &sm, "SM-AUTO-REPORT"), "nothing stays on the predecessor");
+    wait_for(|| rig.mock.turns().iter().any(|t| t.prompt.contains("Continue the Space Manager role") && t.prompt.contains(&sm)), "the successor's first turn").await;
+    assert_eq!(follow_up_run(&rig, "Continue the Space Manager role").sandbox, SandboxLevel::ReadOnly);
+    assert!(rig.core.workspace.pending_standing_hand_off(mast_proto::StandingRoleKind::SpaceManager, SPACE).is_none());
+    assert_eq!(rig.core.workspace.space_manager(SPACE).unwrap().chain, vec![sm, successor]);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn space_manager_turn_off_drops_its_wakes_and_tells_it_once() {
+    // F3
+    let rig = rig().await;
+    let (sm, worker) = space_manager_with_report(&rig, "SM-OFF-REPORT").await;
+    assert!(held_report(&rig.core, &sm, "SM-OFF-REPORT"));
+    space_manager_enabled(&rig, false, "sm-off").await;
+    assert!(!held_report(&rig.core, &sm, "SM-OFF-REPORT"), "its pending wakes are dropped");
+    assert_eq!(turned_off_notices(&rig, &sm), 1, "one notice");
+    let role_id = format!("spaceManager:{SPACE}");
+    assert!(row_field(&rig, "standingRoles", &role_id, "disableHandledAtMs").is_some_and(|v| v.is_number()));
+    assert_eq!(parent_of(&rig, &worker).as_deref(), Some(sm.as_str()), "workers keep their parent");
+    // A further pass (the wake router's, or a restart's) changes nothing.
+    wake_pass(&rig).await;
+    rig.core.orchestrator_wakes.test_advance_clock(86_400_000);
+    wake_pass(&rig).await;
+    assert_eq!(turned_off_notices(&rig, &sm), 1, "a re-run is a no-op");
+    assert!(!rig.core.workspace.chat_is_space_manager(&sm), "the rights are gone");
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn space_manager_start_is_not_forwarded_to_an_older_host() {
+    // F7
+    use mast_proto::capabilities as caps;
+    let rig = rig().await;
+    let cwd = rig.root.join("remote-sm");
+    std::fs::create_dir_all(&cwd).unwrap();
+    rig.core.workspace.create_space("remote-space", "other-device", cwd.to_str().unwrap(), None, false).unwrap();
+    let mut device = rig.core.workspace.read_devices().unwrap().into_iter().find(|d| d.id == rig.core.device_id).unwrap();
+    device.id = "other-device".into();
+    device.capabilities = [caps::WORK_OUTLINE_LAUNCH_V1, caps::STANDING_ROLE_LAUNCH_V1].into_iter().map(str::to_owned).collect();
+    rig.core.workspace.upsert_device_row(&device);
+    rig.client
+        .call(methods::SET_SPACE_MANAGER_ENABLED, json!({ "spaceId": "remote-space", "enabled": true, "operationId": "remote-on" }))
+        .await
+        .unwrap();
+    let start = json!({ "spaceId": "remote-space", "operationId": "remote-start" });
+    let refused = rig.client.call(methods::START_SPACE_MANAGER, start.clone()).await.unwrap_err().to_string();
+    assert!(refused.contains("Update Mast on") && refused.contains("start a Space Manager"), "{refused}");
+    device.capabilities.push(caps::SPACE_MANAGER_V1.into());
+    rig.core.workspace.upsert_device_row(&device);
+    if let Err(error) = rig.client.call(methods::START_SPACE_MANAGER, start).await {
+        assert!(!error.to_string().contains("Update Mast on"), "the capability gate is passed: {error}");
+    }
+    assert_eq!(rig.core.workspace.space_manager("remote-space").and_then(|r| r.current_chat_id), None, "nothing started here");
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn space_manager_holder_is_not_archived_while_the_role_is_on() {
+    // F14
+    let rig = rig().await;
+    space_manager_enabled(&rig, true, "sm-on").await;
+    let sm = start_space_manager(&rig, "sm-start").await.unwrap()["chatId"].as_str().unwrap().to_owned();
+    let admin = launch(&rig, &params(&rig, "admin-chat", "Administer")).await.unwrap().chat_id;
+    rig.core.sessions.agent_tokens().admin().grant(&admin, SPACE, None, false);
+    for (key, args) in [("plain", json!({ "chatId": sm })), ("forced", json!({ "chatId": sm, "force": true, "reason": "done" }))] {
+        let refused = role_tool(&rig, &admin, key, mast_proto::agent_tools::tools::CHAT_ARCHIVE, args).await.unwrap_err();
+        assert!(refused.contains("hand off instead"), "{refused}");
+    }
+    assert!(!rig.core.workspace.chat(&sm).unwrap().unwrap().archived);
+    space_manager_enabled(&rig, false, "sm-off").await;
+    role_tool(&rig, &admin, "after-off", mast_proto::agent_tools::tools::CHAT_ARCHIVE, json!({ "chatId": sm })).await.unwrap();
+    assert!(rig.core.workspace.chat(&sm).unwrap().unwrap().archived, "archivable once the role is off");
+    rig.core.shutdown().await;
+}

@@ -12,9 +12,10 @@
 
 use mast_proto::{
     SetSpaceManagerBulkConfirmationParams, SetSpaceManagerEnabledParams,
-    SetSpaceManagerEnabledReply,
+    SetSpaceManagerEnabledReply, StartSpaceManagerParams, StartSpaceManagerReply,
 };
 
+use crate::work_outline_launch::WorkItemLaunchService;
 use crate::workspace_host::WorkspaceHost;
 
 /// Turn the Space Manager on or off and return the role as it now stands.
@@ -40,4 +41,16 @@ pub fn set_bulk_confirmation(
         p.skip_bulk_confirmation,
         &p.operation_id,
     )
+}
+
+/// Start a new chat as the Space's Space Manager (RPC `StartSpaceManager`,
+/// `mast_manage` op `StartSpaceManager`). The steps live with the launch
+/// service, whose chat-creation and turn-queueing helpers they reuse; it
+/// refuses unless the role is on, this device hosts the Space and no chat
+/// holds the role, and completes once per operation id.
+pub async fn start(
+    launch: &WorkItemLaunchService,
+    p: &StartSpaceManagerParams,
+) -> Result<StartSpaceManagerReply, mast_proto::WorkOutlineError> {
+    launch.start_space_manager(p).await
 }

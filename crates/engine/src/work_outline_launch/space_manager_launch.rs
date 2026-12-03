@@ -113,6 +113,8 @@ impl WorkItemLaunchService {
         config: Option<ChatConfig>,
         operation_id: &str,
     ) -> Result<CreateChatForWorkItemReply, WorkOutlineError> {
+        // An agent-tool hand-off held its call open until the launch ends.
+        let _release = ReleasePrepared(self, operation_id);
         let _gate = self.gate.lock().await;
         let kind = StandingRoleKind::SpaceManager;
         let to = derive_id(operation_id, roles::CHAT);
@@ -280,5 +282,15 @@ impl WorkItemLaunchService {
             request.model = mast_proto::resolve_model(harness, None);
         }
         Ok(SessionCommandPayload::Run { request, message_id: message_id.to_owned() })
+    }
+}
+
+/// Releases an agent tool call held open for `hand_off_space_manager`, on
+/// every exit.
+struct ReleasePrepared<'a>(&'a WorkItemLaunchService, &'a str);
+
+impl Drop for ReleasePrepared<'_> {
+    fn drop(&mut self) {
+        self.0.sessions.agent_tokens().release_prepared(self.1);
     }
 }

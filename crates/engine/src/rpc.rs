@@ -413,9 +413,7 @@ impl EngineRpc {
                         forwarded["targetDeviceId"] = serde_json::json!(space.device_id);
                         return self.forward(&space.device_id, methods::START_SPACE_MANAGER, forwarded).await;
                     }
-                    let reply = self
-                        .launch
-                        .start_space_manager(&p)
+                    let reply = crate::space_manager::start(&self.launch, &p)
                         .await
                         .map_err(|e| RpcError::Failed(e.to_wire_message()))?;
                     RpcReply::value(&reply)
@@ -4402,9 +4400,16 @@ impl RpcService for EngineRpc {
                         })
                         .await
                         {
-                            Ok(Ok(crate::agent_tools::OrchestratorSuccessor { mut launch, source, delegated, harness, model, reasoning, model_options })) => {
+                            Ok(Ok(crate::agent_tools::OrchestratorSuccessor { mut launch, source, delegated, space_manager, harness, model, reasoning, model_options })) => {
                                 let config = launch.config.take();
                                 launch.config = boxed_future(|| hand_off_config(&self.registry, self.repos.data_dir(), config, self.doc_host.harness_for(&source), harness, model, reasoning, model_options)).await?;
+                                if space_manager {
+                                    let summary = std::mem::take(&mut launch.initial_prompt.text);
+                                    boxed_future(|| self.launch.hand_off_space_manager(&self.orchestrator_wakes, &source, summary, launch.config.take(), &launch.operation_id))
+                                        .await
+                                        .map_err(|e| RpcError::Failed(e.to_wire_message()))
+                                        .and_then(|reply| serde_json::to_value(reply).map_err(|e| RpcError::Failed(e.to_string())))
+                                } else {
                                 // A chat handed off for another one cannot keep running its
                                 // turn, so the predecessor is archived once the successor
                                 // starts, as a hand-off from the dialog does. No dialog
@@ -4422,6 +4427,7 @@ impl RpcService for EngineRpc {
                                 .await
                                 .map_err(|e| RpcError::Failed(e.to_wire_message()))
                                 .and_then(|reply| serde_json::to_value(reply).map_err(|e| RpcError::Failed(e.to_string())))
+                                }
                             },
                             Ok(Err(e)) => Err(RpcError::Failed(e.to_wire_message())),
                             Err(e) => Err(RpcError::Failed(e.to_string())),
