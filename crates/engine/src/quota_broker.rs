@@ -3289,7 +3289,7 @@ mod tests {
         state.current = Some(Provider::ClaudeCode);
         let eligible = [Provider::ClaudeCode, Provider::Codex];
         assert_eq!(
-            b.decide_balanced(&mut state, Provider::ClaudeCode, None, 0.02, now, &eligible),
+            b.decide_balanced(&mut state, Provider::ClaudeCode, None, 0.02.into(), now, &eligible),
             Decision::Dispatch(Provider::Codex)
         );
     }
