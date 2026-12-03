@@ -1,0 +1,35 @@
+# Open a closed section on the item page (R12), on the embedded engine. The world seeds engine data only;
+# every step below is a UI action. The preset is item-model-defaults: chat 0, "Review the workspace", is
+# assigned to "Add search to the sidebar", a project. The route to the details is the one
+# item-model-defaults.yaml takes.
+name: item-open-closed-section
+world: { preset: item-model-defaults, seed: 1 }
+screenshot: every-step
+steps:
+  - click: "button[name='Review the workspace']"
+    caption: Open the Review the workspace chat, which belongs to the project.
+  # UNVERIFIED: needs a run on Fedora: same breadcrumb assumption as item-model-defaults.yaml.
+  - click: "#chat-header-crumb-1"
+    caption: Click the project in the chat's breadcrumb, which selects it in the Overview's outline.
+  - key: "mod-i"
+    caption: Open the project's details.
+  - expect:
+      visible: "#work-item-chats-table"
+      timeout_ms: 10000
+    criterion: item-open-closed-section.1
+    caption: Chats opens by default and shows its table.
+  - click: "#details-collapse-all"
+    caption: Collapse every section.
+  - expect:
+      not_visible: "#work-item-chats-table"
+    criterion: item-open-closed-section.2
+    caption: Chats is closed; its table is gone and only the header with its summary is left.
+  - click: "#detail-section-chats-toggle"
+    caption: Open Chats again from its header.
+  - expect:
+      visible: "#work-item-chats-table"
+    caption: The Chats table is back.
+  - expect:
+      visible: "#work-item-chat-0"
+    criterion: item-open-closed-section.3
+    caption: Its first row, Review the workspace, is listed.

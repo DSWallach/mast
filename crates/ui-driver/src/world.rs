@@ -127,6 +127,9 @@ impl SmallWorld {
     /// `item-model-defaults` plus a model-fit ledger whose runs make the engine suggest a Worker model
     /// for the project (see `materialize::seed_model_fit_ledger`).
     pub const MODEL_SUGGESTIONS: &'static str = "model-suggestions";
+    /// The small world with one open Ask (see `materialize::seed_needs_you_ask`): chat 0 asks a question
+    /// on item 3, so Needs You has a card to answer in place.
+    pub const NEEDS_YOU_ASK: &'static str = "needs-you-ask";
     /// Index in `items` of the project the `item-model-defaults` preset marks.
     pub const ITEM_MODEL_DEFAULTS_PROJECT: usize = 3;
     /// The small world with two projects whose directive sets await review (see
@@ -164,6 +167,7 @@ impl SmallWorld {
             Self::HANDOFF_DIRECTIVES => Ok(Self::HANDOFF_DIRECTIVES),
             Self::MODEL_SUGGESTIONS => Ok(Self::MODEL_SUGGESTIONS),
             Self::REPARENT => Ok(Self::REPARENT),
+            Self::NEEDS_YOU_ASK => Ok(Self::NEEDS_YOU_ASK),
             _ => Err(format!("unknown preset {preset:?}")),
         }
     }
