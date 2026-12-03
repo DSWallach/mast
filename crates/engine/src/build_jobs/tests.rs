@@ -1422,7 +1422,9 @@ impl RealHost {
         git_in(&home, &["init", "-q"]);
         git_in(&home, &["commit", "-q", "--allow-empty", "-m", "base"]);
         let sha = git_in(&home, &["rev-parse", "HEAD"]);
-        let slot = format!("zt{}", std::process::id());
+        // The script accepts only slots a-f. The throwaway HOME, conf and lock paths keep slot `f`
+        // away from a real host, and the script is run for this test alone.
+        let slot = "f".to_string();
         let mut profile = HostProfile::desktop("fakehost");
         profile.slots = vec![SlotConfig {
             name: slot.clone(),
