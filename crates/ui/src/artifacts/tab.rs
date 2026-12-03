@@ -1698,12 +1698,21 @@ impl ArtifactTab {
                             tab.briefing_ask_pending = true;
                             cx.notify();
                             let delivery = send_briefing_ask(state, chat_id.clone(), message, cx);
+                            let failed_chat = chat_id.clone();
                             cx.spawn(async move |this, cx| {
                                 let result = delivery.await;
                                 this.update(cx, |tab, cx| {
                                     tab.briefing_ask_pending = false;
                                     if let Err(error) = result {
-                                        tab.notice = Some(format!("The Space Manager wasn\u{2019}t told: {error}"));
+                                        // The ask has moved the user to the
+                                        // Space Manager's chat: tell them there.
+                                        let text = format!("The Space Manager wasn\u{2019}t told: {error}");
+                                        match tab.shell.as_ref().and_then(|shell| shell.upgrade()) {
+                                            Some(shell) => shell.update(cx, |shell, cx| {
+                                                shell.show_notice(text, Some(("Open the Space Manager".into(), failed_chat)), cx)
+                                            }),
+                                            None => tab.notice = Some(text),
+                                        }
                                     }
                                     cx.notify();
                                 })

@@ -199,7 +199,7 @@ pub(crate) fn briefing_view(
             .map(|project| project.name.clone())
             .filter(|name| !name.trim().is_empty())
             .or_else(|| snapshot.and_then(|s| s.item(id)).map(|item| item.title.clone()))
-            .unwrap_or_else(|| id.to_owned())
+            .unwrap_or_else(|| "A project no longer in this Space".to_owned())
     };
     let asks = status
         .asks
@@ -766,6 +766,15 @@ mod tests {
             "Approve \u{b7} Approve the 0.3.2 release [release-0.3.2]"
         );
         assert_eq!(view.projects[0].role_chat_id.as_deref(), Some("c1"));
+    }
+
+    #[test]
+    fn an_unknown_project_reads_as_a_sentence_not_its_id() {
+        let mut status = status();
+        status.asks[0].project = Some("p-gone".into());
+        let view = briefing_view(&status, NOW, None, &|_| None);
+        assert_eq!(view.asks[0].project.as_deref(), Some("A project no longer in this Space"));
+        assert_eq!(view.asks[0].project_id.as_deref(), Some("p-gone"));
     }
 
     #[test]

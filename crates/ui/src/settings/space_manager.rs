@@ -115,10 +115,25 @@ pub(crate) struct SpaceManagerSettings {
     /// The call in flight, so a repeat click cannot double-submit.
     busy: Option<Op>,
     /// One operation id per call, reused on retry and dropped on success.
-    ops: HashMap<Op, String>,
+    /// Each call's operation id and the value it sets, kept for a retry of
+    /// the same value; a different value is a new operation.
+    ops: HashMap<Op, (Option<bool>, String)>,
     error: Option<String>,
     /// The switch as the last reply set it, until the snapshot catches up.
     skip_bulk_confirmation: Option<bool>,
+}
+
+/// The kept id when a retry sets the same value; a new one when the value
+/// flips, so a retry never replays the other value's operation.
+fn operation_id_for(ops: &mut HashMap<Op, (Option<bool>, String)>, op: Op, target: Option<bool>) -> String {
+    match ops.get(&op) {
+        Some((kept, id)) if *kept == target => id.clone(),
+        _ => {
+            let id = new_operation_id();
+            ops.insert(op, (target, id.clone()));
+            id
+        }
+    }
 }
 
 impl SpaceManagerSettings {
@@ -144,8 +159,8 @@ impl SpaceManagerSettings {
         &self.space_id
     }
 
-    fn operation_id(&mut self, op: Op) -> String {
-        self.ops.entry(op).or_insert_with(new_operation_id).clone()
+    fn operation_id(&mut self, op: Op, target: Option<bool>) -> String {
+        operation_id_for(&mut self.ops, op, target)
     }
 
     /// Runs one call: marks it busy, then clears it, keeping the error text
@@ -182,7 +197,7 @@ impl SpaceManagerSettings {
         if self.busy.is_some() {
             return;
         }
-        let operation_id = self.operation_id(Op::Enable);
+        let operation_id = self.operation_id(Op::Enable, Some(enabled));
         let task = self.state.read(cx).work_outline_actions().set_space_manager_enabled(
             SetSpaceManagerEnabledParams {
                 space_id: self.space_id.clone(),
@@ -197,7 +212,7 @@ impl SpaceManagerSettings {
         if self.busy.is_some() {
             return;
         }
-        let operation_id = self.operation_id(Op::Start);
+        let operation_id = self.operation_id(Op::Start, None);
         let task = self.state.read(cx).work_outline_actions().start_space_manager(
             StartSpaceManagerParams {
                 space_id: self.space_id.clone(),
@@ -223,7 +238,7 @@ impl SpaceManagerSettings {
         if self.busy.is_some() {
             return;
         }
-        let operation_id = self.operation_id(Op::Bulk);
+        let operation_id = self.operation_id(Op::Bulk, Some(skip));
         let task = self
             .state
             .read(cx)
@@ -484,6 +499,18 @@ mod tests {
             }))
             .unwrap()
         }
+    }
+
+    #[test]
+    fn a_flipped_value_gets_a_fresh_operation_id() {
+        let mut ops = HashMap::new();
+        let on = operation_id_for(&mut ops, Op::Enable, Some(true));
+        assert_eq!(operation_id_for(&mut ops, Op::Enable, Some(true)), on, "a retry keeps its id");
+        let off = operation_id_for(&mut ops, Op::Enable, Some(false));
+        assert_ne!(off, on, "the other value is a new operation");
+        assert_ne!(operation_id_for(&mut ops, Op::Enable, Some(true)), on);
+        let start = operation_id_for(&mut ops, Op::Start, None);
+        assert_eq!(operation_id_for(&mut ops, Op::Start, None), start);
     }
 
     fn snapshot(roles: Vec<StandingRole>) -> WorkOutlineSnapshot {
