@@ -2816,7 +2816,7 @@ impl OrchestratorWakes {
                 .map_err(|error| format!("remote report worker failed: {error}"))?;
             if let Some(result) = routed {
                 if result.is_ok() && let Some(route) = route {
-                    self.copy_project_digest(from, &route, text.trim(), None, false).await;
+                    self.copy_project_digest(from, None, &route, text.trim(), None, false).await;
                 }
                 return result;
             }
@@ -2856,7 +2856,7 @@ impl OrchestratorWakes {
                 // A project role whose parent is on a peer: the Space
                 // Manager here still gets its digest copy.
                 if result.is_ok() && let Some(route) = route {
-                    self.copy_project_digest(from, &route, report.trim(), digest.as_deref(), done).await;
+                    self.copy_project_digest(from, None, &route, report.trim(), digest.as_deref(), done).await;
                 }
                 if result.is_ok() && let Some(completion) = normalized_completion {
                     self.capture_model_fit_attempt(from, crate::model_fit::AttemptEnd::Reported(completion.tested_sha), None).await;
@@ -3355,18 +3355,13 @@ impl OrchestratorWakes {
             route => (route, None),
         };
         if let (Some(route), Some(parent)) = (&copy, &live_parent) {
-            let same = {
-                let state = lock(&self.inner.state);
-                hand_off_destination(&state.handed_off_to, parent) == hand_off_destination(&state.handed_off_to, &route.space_manager_chat)
-            };
-            if !same {
-                self.copy_project_digest(from, route, text, digest.as_deref(), done).await;
-            }
+            self.copy_project_digest(from, Some(parent), route, text, digest.as_deref(), done).await;
         }
         let recorded_alone = match alone {
             Some(route) => {
+                let mast_manager = self.live_mast_manager();
                 let mut state = lock(&self.inner.state);
-                match self.record_project_digest(&mut state, from, &route, text, digest.as_deref(), done) {
+                match self.record_project_digest(&mut state, mast_manager, from, &route, text, digest.as_deref(), done) {
                     Ok(recorded) => Some(recorded),
                     Err(DigestRefused::ReportsOff(target, truncated)) => {
                         return Ok(mast_proto::ReportToParentResult {
@@ -3546,23 +3541,53 @@ impl OrchestratorWakes {
         (!parent.archived && parent.space_id == row.space_id && parent.device_id == self.inner.doc_host.device_id()).then_some(parent_id)
     }
 
-    /// Where `from`'s project digest goes, if `from` holds a project role.
+    /// Where `from`'s digest goes: to its Space's live Space Manager when
+    /// `from` holds a project role; else to the live Mast Manager, when
+    /// `from` is a Space Manager or a project role in a Space with none.
     fn digest_route(&self, from: &str) -> Option<crate::space_manager::digest::DigestRoute> {
-        crate::space_manager::digest::route(&self.inner.workspace, from, self.inner.doc_host.device_id())
+        let device = self.inner.doc_host.device_id();
+        crate::space_manager::digest::route(&self.inner.workspace, from, device).or_else(|| {
+            let tokens = self.inner.sessions.agent_tokens();
+            crate::mast_manager_authority::digest_route(&self.inner.workspace, tokens.personal_assistant(), from, device)
+        })
     }
 
-    /// Hold `from`'s digest copy for the Space Manager and wake it as usual.
+    /// The live Mast Manager here, read before the wake lock is taken.
+    fn live_mast_manager(&self) -> Option<String> {
+        let tokens = self.inner.sessions.agent_tokens();
+        crate::mast_manager_authority::live_mast_manager(&self.inner.workspace, tokens.personal_assistant(), self.inner.doc_host.device_id())
+    }
+
+    /// Hold `from`'s digest copy for the Space Manager and wake it as usual,
+    /// unless the holder is the live `parent`, which already has the report.
     async fn copy_project_digest(
         &self,
         from: &str,
+        parent: Option<&str>,
         route: &crate::space_manager::digest::DigestRoute,
         text: &str,
         extra: Option<&str>,
         done: bool,
     ) {
         let target = {
+            // The chat list is read before the lock; the holder is re-read
+            // under it, so the same-holder check and the record agree.
+            let mast_manager = self.live_mast_manager();
             let mut state = lock(&self.inner.state);
-            self.record_project_digest(&mut state, from, route, text, extra, done).ok().map(|(target, _)| target)
+            let holder = crate::mast_manager_authority::digest_holder(
+                &self.inner.workspace,
+                mast_manager.clone(),
+                &route.space_id,
+                from,
+                self.inner.doc_host.device_id(),
+            );
+            let same = parent.zip(holder).is_some_and(|(parent, holder)| {
+                hand_off_destination(&state.handed_off_to, parent) == hand_off_destination(&state.handed_off_to, &holder)
+            });
+            if same {
+                return;
+            }
+            self.record_project_digest(&mut state, mast_manager, from, route, text, extra, done).ok().map(|(target, _)| target)
         };
         let Some(target) = target else { return };
         let this = self.clone();
@@ -3633,9 +3658,11 @@ impl OrchestratorWakes {
     /// one digest, replacing a digest of the same project still held, so a
     /// batch wakes it once. Returns the Space Manager chat and whether the
     /// report was cut; `Err` carries the same when its reports are off.
+    #[allow(clippy::too_many_arguments)]
     fn record_project_digest(
         &self,
         state: &mut State,
+        mast_manager: Option<String>,
         from: &str,
         route: &crate::space_manager::digest::DigestRoute,
         text: &str,
@@ -3646,7 +3673,14 @@ impl OrchestratorWakes {
         // Re-read under the lock: the role may have moved or ended since the
         // route was read.
         let device = self.inner.doc_host.device_id();
-        let Some(holder) = digest::live_space_manager(&self.inner.workspace, &route.space_id, device) else {
+        let holder = crate::mast_manager_authority::digest_holder(
+            &self.inner.workspace,
+            mast_manager,
+            &route.space_id,
+            from,
+            device,
+        );
+        let Some(holder) = holder else {
             return Err(DigestRefused::Gone);
         };
         let target = hand_off_destination(&state.handed_off_to, &holder).to_owned();

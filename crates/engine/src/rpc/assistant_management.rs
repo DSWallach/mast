@@ -61,55 +61,31 @@ impl EngineRpc {
             return Err(RpcError::Failed("params must be an object".into()));
         }
         refuse_assistant_task_spec_write(&method, &args.params)?;
+        // Coordination stays the user's in every Space: refused before a
+        // change to another Space could be proposed instead.
+        self.refuse_assistant_coordination_write(&method, &args.params)?;
+        // Another Space's instructions and directives: proposed there as a
+        // Required Action, never applied.
+        if let Some(reply) = self.mast_manager_propose_only(&origin, &method, &args.params).await? {
+            return Ok(reply);
+        }
         refuse_assistant_directive_write(&method, &args.params)?;
         self.refuse_manager_loosening_itself(&origin.chat_id, &method, &args.params)?;
-        if method == methods::WORK_OUTLINE_MUTATE {
-            match serde_json::from_value::<mast_proto::WorkOutlineMutation>(args.params.clone()) {
-                Ok(mast_proto::WorkOutlineMutation::SetProjectCoordination(mut change)) => {
-                    mast_doc::registry::work_outline::check_operation_id(&change.operation_id)
-                        .map_err(|error| RpcError::Failed(error.to_wire_message()))?;
-                    change.operation_id = mast_proto::agent_tools::operation_id(&origin.chat_id, &change.operation_id);
-                    let tools = self.agent_tools.clone();
-                    let reply = tokio::task::spawn_blocking(move || {
-                        tools.change_project_coordination(
-                            &origin.chat_id, change, args.user_message_id.as_deref(), None, None,
-                        )
-                    }).await.map_err(|error| RpcError::Failed(error.to_string()))?
-                        .map_err(|error| RpcError::Failed(error.to_wire_message()))?;
-                    return Ok(args.view.unwrap_or_default().apply(reply));
-                }
-                Ok(mast_proto::WorkOutlineMutation::UpdateWorkItem(change))
-                    if change.changes.coordination.is_some() =>
-                {
-                    return Err(RpcError::Failed("Use setProjectCoordination to request this change".into()));
-                }
-                Ok(mast_proto::WorkOutlineMutation::ResolveUserActionRequest(change))
-                    if self.workspace.coordination_approval(&change.user_action_request_id)
-                        .and_then(|request| request.dedupe_key)
-                        .is_some_and(|key| key.starts_with("project-coordination:")) =>
-                {
-                    return Err(RpcError::Failed("Only the user can approve project coordination".into()));
-                }
-                Ok(mast_proto::WorkOutlineMutation::UpdateWorkItem(change))
-                    if change.changes.is_project == Some(false)
-                        && self.workspace.work_item_has_explicit_coordination(&change.work_item_id) =>
-                {
-                    return Err(RpcError::Failed("The user must demote a project with explicit coordination".into()));
-                }
-                Ok(mast_proto::WorkOutlineMutation::SetContainerTemplate(change))
-                    if change.template.as_ref().is_some_and(|template| {
-                        template.root.preorder().iter().any(|(_, node)| node.coordination.is_some())
-                    }) =>
-                {
-                    return Err(RpcError::Failed("The user sets coordination in container templates".into()));
-                }
-                Ok(mast_proto::WorkOutlineMutation::ImportWorkItemTemplate(change))
-                    if template_node_sets_coordination(&change.body) =>
-                {
-                    return Err(RpcError::Failed("The user sets coordination in project templates".into()));
-                }
-                _ => {}
-            }
+        if method == methods::WORK_OUTLINE_MUTATE
+            && let Ok(mast_proto::WorkOutlineMutation::SetProjectCoordination(mut change)) =
+                serde_json::from_value::<mast_proto::WorkOutlineMutation>(args.params.clone())
+        {
+            mast_doc::registry::work_outline::check_operation_id(&change.operation_id)
+                .map_err(|error| RpcError::Failed(error.to_wire_message()))?;
+            change.operation_id = mast_proto::agent_tools::operation_id(&origin.chat_id, &change.operation_id);
+            let tools = self.agent_tools.clone();
+            let reply = tokio::task::spawn_blocking(move || {
+                tools.change_project_coordination(
+                    &origin.chat_id, change, args.user_message_id.as_deref(), None, None,
+                )
+            }).await.map_err(|error| RpcError::Failed(error.to_string()))?
+                .map_err(|error| RpcError::Failed(error.to_wire_message()))?;
+            return Ok(args.view.unwrap_or_default().apply(reply));
         }
         // Reuse the desktop handlers: revision checks, validation, persistence,
         // watch publication and device routing stay in one place. The catalog
@@ -211,6 +187,80 @@ impl EngineRpc {
         // exists: archive it. Reads (Get) never archive.
         store.archive_superseded_starts(&self.workspace);
         RpcReply::value(&self.mast_manager_reply())
+    }
+
+    /// The coordination changes only the user makes, refused for the
+    /// assistant wherever they are aimed.
+    fn refuse_assistant_coordination_write(&self, method: &str, params: &serde_json::Value) -> Result<(), RpcError> {
+        if method != methods::WORK_OUTLINE_MUTATE {
+            return Ok(());
+        }
+        match serde_json::from_value::<mast_proto::WorkOutlineMutation>(params.clone()) {
+            Ok(mast_proto::WorkOutlineMutation::UpdateWorkItem(change))
+                if change.changes.coordination.is_some() =>
+            {
+                return Err(RpcError::Failed("Use setProjectCoordination to request this change".into()));
+            }
+            Ok(mast_proto::WorkOutlineMutation::ResolveUserActionRequest(change))
+                if self.workspace.coordination_approval(&change.user_action_request_id)
+                    .and_then(|request| request.dedupe_key)
+                    .is_some_and(|key| key.starts_with("project-coordination:")) =>
+            {
+                return Err(RpcError::Failed("Only the user can approve project coordination".into()));
+            }
+            Ok(mast_proto::WorkOutlineMutation::UpdateWorkItem(change))
+                if change.changes.is_project == Some(false)
+                    && self.workspace.work_item_has_explicit_coordination(&change.work_item_id) =>
+            {
+                return Err(RpcError::Failed("The user must demote a project with explicit coordination".into()));
+            }
+            Ok(mast_proto::WorkOutlineMutation::SetContainerTemplate(change))
+                if change.template.as_ref().is_some_and(|template| {
+                    template.root.preorder().iter().any(|(_, node)| node.coordination.is_some())
+                }) =>
+            {
+                return Err(RpcError::Failed("The user sets coordination in container templates".into()));
+            }
+            Ok(mast_proto::WorkOutlineMutation::ImportWorkItemTemplate(change))
+                if template_node_sets_coordination(&change.body) =>
+            {
+                return Err(RpcError::Failed("The user sets coordination in project templates".into()));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The Mast Manager's change to another Space's instructions or
+    /// directives, raised there as a Required Action; `None` for any other
+    /// call, which goes ahead as before.
+    async fn mast_manager_propose_only(
+        &self,
+        origin: &mast_proto::agent_tools::AgentOrigin,
+        method: &str,
+        params: &serde_json::Value,
+    ) -> Result<Option<serde_json::Value>, RpcError> {
+        let (workspace, origin, method, params) = (self.workspace.clone(), origin.clone(), method.to_owned(), params.clone());
+        tokio::task::spawn_blocking(move || {
+            use crate::mast_manager_authority as authority;
+            let chat = workspace.chat(&origin.chat_id).ok().flatten();
+            let own_space = chat.as_ref().and_then(authority::own_space);
+            let Some(change) = authority::foreign_instruction_change(&workspace, own_space, &method, &params) else {
+                return Ok(None);
+            };
+            let change = change.map_err(RpcError::Failed)?;
+            let operation_id = params
+                .get("operationId")
+                .and_then(serde_json::Value::as_str)
+                .filter(|id| !id.trim().is_empty())
+                .ok_or_else(|| RpcError::BadParams("operationId is required".into()))?;
+            let title = chat.and_then(|chat| chat.title).unwrap_or_default();
+            authority::raise_proposal(&workspace, &origin.chat_id, &title, &change, &params, operation_id)
+                .map(Some)
+                .map_err(RpcError::Failed)
+        })
+        .await
+        .map_err(|error| RpcError::Failed(error.to_string()))?
     }
 
     /// The designation as the sidebar shows it: absent when it resolves to

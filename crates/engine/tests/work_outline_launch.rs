@@ -13213,6 +13213,87 @@ async fn worker_event_never_reaches_space_manager() {
     rig.core.shutdown().await;
 }
 
+/// A started Mast Manager on this device, known to the wake router.
+async fn live_mast_manager(rig: &Rig) -> String {
+    rig.client.call(methods::SET_MAST_MANAGER_ENABLED, json!({ "enabled": true })).await.unwrap();
+    let started = rig.client.call(methods::START_MAST_MANAGER, json!({ "idempotencyKey": "mm-digests" })).await.unwrap();
+    let mm = started["assistant"]["chatId"].as_str().unwrap().to_owned();
+    rig.core.orchestrator_wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
+    mm
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mast_manager_digest_routing_with_and_without_space_managers() {
+    // C2 (P2)
+    let (rig, manager) = lead_rig().await;
+    let wakes = &rig.core.orchestrator_wakes;
+    wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
+    // No Mast Manager, no Space Manager: nothing changes.
+    let refused = wakes.report_to_parent(&manager, "PROJ-A before").await.unwrap_err();
+    assert!(refused.contains("no parent chat"), "{refused}");
+
+    // No Space Manager: the project Manager's digest goes to the Mast Manager.
+    let mm = live_mast_manager(&rig).await;
+    let sent = wakes.report_to_parent(&manager, "PROJ-A to the Mast Manager").await.unwrap();
+    assert_eq!((sent.parent_chat_id.as_str(), sent.delivery.as_str()), (mm.as_str(), "queuedForParent"));
+    let header = format!("[Project digest, manager, project {}, chat {manager}] status: InProgress", rig.item);
+    let held = held_reports(&rig, &mm);
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert!(held[0].starts_with(&header), "{}", held[0]);
+    // Bounded, and the newer digest replaces the older.
+    let long = format!("PROJ-A long\n{}", "detail ".repeat(3_000));
+    assert!(wakes.report_to_parent(&manager, &long).await.unwrap().truncated);
+    let held = held_reports(&rig, &mm);
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert!(mast_proto::approx_tokens(&held[0]) <= mast_proto::MAX_LEAD_DIGEST_TOKENS);
+
+    // Worker and Lead reports never reach it.
+    let slice = lead_item(&rig, "Slice", None, json!({})).await;
+    let lead = start_lead(&rig, &slice, "lead", Some(&manager)).await.unwrap();
+    let plain = lead_item(&rig, "Plain", None, json!({})).await;
+    let worker = start_worker(&rig, &plain, "plain", &manager).await.unwrap();
+    wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
+    assert_eq!(wakes.report_to_parent(&lead, "LEAD-NOTE slice green").await.unwrap().parent_chat_id, manager);
+    assert_eq!(wakes.report_to_parent(&worker, "WORKER-NOTE tests green").await.unwrap().parent_chat_id, manager);
+    assert!(reports_seen(&rig, &mm).iter().all(|r| !r.contains("LEAD-NOTE") && !r.contains("WORKER-NOTE")));
+
+    // With a Space Manager: projects report to it, and it reports to the
+    // Mast Manager as one bounded digest per Space.
+    let sm = live_space_manager(&rig).await;
+    let sent = wakes.report_to_parent(&manager, "PROJ-A to the Space Manager").await.unwrap();
+    assert_eq!(sent.parent_chat_id, sm);
+    assert!(reports_seen(&rig, &mm).iter().all(|r| !r.contains("PROJ-A to the Space Manager")));
+    let turns_before = rig.mock.turns().len();
+    let sent = wakes.report_to_parent(&sm, "SPACE-FIRST weekly").await.unwrap();
+    assert_eq!((sent.parent_chat_id.as_str(), sent.delivery.as_str()), (mm.as_str(), "queuedForParent"));
+    wakes.report_to_parent(&sm, &format!("SPACE-SECOND weekly\n{}", "detail ".repeat(3_000))).await.unwrap();
+    let from_sm: Vec<String> = held_reports(&rig, &mm).into_iter().filter(|r| r.contains(&format!("chat {sm}]"))).collect();
+    assert_eq!(from_sm.len(), 1, "the newer Space digest replaces the older: {from_sm:?}");
+    assert!(from_sm[0].starts_with(&format!("[Project digest, spaceManager, project {SPACE}, chat {sm}]")), "{}", from_sm[0]);
+    assert!(from_sm[0].contains("SPACE-SECOND") && !from_sm[0].contains("SPACE-FIRST"), "{}", from_sm[0]);
+    assert!(mast_proto::approx_tokens(&from_sm[0]) <= mast_proto::MAX_LEAD_DIGEST_TOKENS);
+
+    // One wake carries the batch, after the window.
+    wakes.evaluate(&mm, false).await;
+    assert!(rig.mock.turns()[turns_before..].iter().all(|t| !t.prompt.contains("SPACE-SECOND")));
+    wakes.test_advance_clock(WAKE_WINDOW_MS + 1_000);
+    wakes.evaluate(&mm, false).await;
+    wait_for(|| rig.mock.turns().iter().any(|t| t.prompt.contains("SPACE-SECOND")), "the Mast Manager's wake").await;
+    settle(&rig, &mm).await;
+    wakes.evaluate(&mm, false).await;
+    let woken = rig.mock.turns()[turns_before..].iter().filter(|t| t.prompt.contains("SPACE-")).count();
+    assert_eq!(woken, 1, "one wake for the batch");
+    assert!(held_reports(&rig, &mm).is_empty());
+
+    // Turned off: back to the behaviour without one.
+    rig.client.call(methods::SET_MAST_MANAGER_ENABLED, json!({ "enabled": false })).await.unwrap();
+    assert!(wakes.report_to_parent(&sm, "SPACE-AFTER off").await.is_err());
+    space_manager_enabled(&rig, false, "sm-off").await;
+    assert!(wakes.report_to_parent(&manager, "PROJ-A after").await.is_err());
+    assert!(reports_seen(&rig, &mm).iter().all(|r| !r.contains("SPACE-AFTER") && !r.contains("PROJ-A after")));
+    rig.core.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn space_manager_wakes_once_per_digest_batch() {
     // REQ-51: two projects report within one window; one wake carries both.

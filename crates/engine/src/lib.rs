@@ -90,6 +90,7 @@ pub mod quota_settings;
 pub mod space_manager;
 pub mod permission_rules;
 pub mod personal_assistant;
+pub mod mast_manager_authority;
 pub mod pr_chat_links;
 pub mod pr_dash;
 mod external_runs;

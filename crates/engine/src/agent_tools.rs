@@ -1310,6 +1310,13 @@ struct ClaimChildArgs {
     /// launch whose reply was lost across an upgrade is not stranded.
     #[serde(default)]
     legacy_inputs_hash: Option<String>,
+    /// The Space a new chat would be created in, and whether it gets a first
+    /// turn: a Mast Manager's first turn in another Space is refused here,
+    /// before the chat exists.
+    #[serde(default)]
+    space_id: Option<String>,
+    #[serde(default)]
+    first_turn: bool,
 }
 
 /// Ledger keys binding a `create_chat` operation to its inputs (the same
@@ -3729,6 +3736,20 @@ impl AgentToolsService {
     /// `chat_project_scope_chats`: the Chats on items inside the caller's
     /// project, or the caller's own item subtree when outside a project.
     fn project_scope_chats(&self, context: &CallContext, arguments: &Value) -> Value {
+        // The Mast Manager's message pre-check, on the live designation.
+        // Every other caller is let through: its reach is unchanged. The
+        // engine checks again where the message is queued.
+        if let Some(target) = arguments["mastManagerMessageTo"].as_str() {
+            return match crate::mast_manager_authority::refuse_send(
+                &self.workspace,
+                self.tokens.personal_assistant(),
+                &context.grant.chat_id,
+                target,
+            ) {
+                Ok(()) => json!({ "allowed": true }),
+                Err(reason) => json!({ "allowed": false, "reason": reason }),
+            };
+        }
         // Message reach also includes children and administrative scope. The
         // Auto exception needs an actual shared project, including when two
         // independently managed projects happen to share a Space.
@@ -4288,6 +4309,12 @@ impl AgentToolsService {
     ) -> Result<Value, AgentToolError> {
         let operation_id = context.operation_id(arguments)?;
         let mut args: ClaimChildArgs = parse_args(arguments)?;
+        if args.first_turn
+            && let Some(space_id) = args.space_id.as_deref()
+        {
+            crate::mast_manager_authority::refuse_new_chat(&self.workspace, self.tokens.personal_assistant(), &context.grant.chat_id, space_id)
+                .map_err(|reason| AgentToolError::refused(AgentToolErrorCode::Forbidden, reason))?;
+        }
         let hash = args.inputs_hash.trim();
         if hash.is_empty() || hash.len() > 128 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
             return Err(AgentToolError::invalid("inputsHash must be a hex digest"));
@@ -4422,6 +4449,9 @@ impl AgentToolsService {
                 "agents may only start Chats they created",
             ));
         }
+        // A first Turn is a message: the Mast Manager's rule applies to it.
+        crate::mast_manager_authority::refuse_send(&self.workspace, self.tokens.personal_assistant(), &context.grant.chat_id, &chat_id)
+            .map_err(|reason| AgentToolError::refused(AgentToolErrorCode::Forbidden, reason))?;
         if args.prompt.trim().is_empty() {
             return Err(AgentToolError::invalid("prompt is empty"));
         }

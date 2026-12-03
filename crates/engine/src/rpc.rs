@@ -197,6 +197,32 @@ async fn hand_off_config(
 }
 
 impl EngineRpc {
+    /// The Mast Manager's message rule, enforced where an agent's message is
+    /// queued: a send from the live Mast Manager to a plain worker in
+    /// another Space is refused. Any other sender, or none, passes.
+    #[inline(never)]
+    fn refuse_mast_manager_send(&self, source_chat_id: Option<&str>, target_chat_id: &str) -> Result<(), RpcError> {
+        let Some(source) = source_chat_id else { return Ok(()) };
+        let tokens = self.sessions.agent_tokens();
+        crate::mast_manager_authority::refuse_send(&self.workspace, tokens.personal_assistant(), source, target_chat_id)
+            .map_err(RpcError::Failed)
+    }
+
+    /// The Mast Manager's role text, once: in front of the first Run its
+    /// chat gets after a Start, or after the user made it the Mast Manager.
+    #[inline(never)]
+    fn mast_manager_role_text_once(&self, chat_id: &str, command: &mut mast_doc::SessionCommandPayload) {
+        let history = || {
+            let Ok(handle) = self.doc_host.open(chat_id) else { return Vec::new() };
+            let doc = handle.doc();
+            let entries = doc.read_entries().unwrap_or_default().into_iter().filter_map(|e| serde_json::to_string(&e.parts).ok());
+            let commands = doc.read_commands().unwrap_or_default().into_iter().filter_map(|c| serde_json::to_string(&c.payload).ok());
+            entries.chain(commands).collect()
+        };
+        let tokens = self.sessions.agent_tokens();
+        crate::mast_manager_authority::envelope_first_run(&self.workspace, tokens.personal_assistant(), chat_id, command, history);
+    }
+
     /// Start a child for a work item. When the caller already has a worker on
     /// the item, the child continues it: a hand-off that keeps the
     /// assignment, lineage, worktree and configuration, archives the old
@@ -3067,7 +3093,9 @@ impl RpcService for EngineRpc {
                 RpcReply::value(&commands)
             }
             methods::QUEUE_COMMAND => {
-                let p: QueueCommandParams = parse_params(params)?;
+                let mut p: QueueCommandParams = parse_params(params)?;
+                self.refuse_mast_manager_send(p.source_chat_id.as_deref(), &p.chat_id)?;
+                self.mast_manager_role_text_once(&p.chat_id, &mut p.command);
                 let command_id = if matches!(&p.command, mast_doc::SessionCommandPayload::Run { .. } | mast_doc::SessionCommandPayload::RunWithInstructions { .. } | mast_doc::SessionCommandPayload::Steer { .. }) {
                     self.doc_host.queue_user_command(&p.chat_id, p.command_id.as_deref(), p.command, p.transfers, p.source_chat_id).await
                 } else { match p.command_id {
@@ -3321,6 +3349,7 @@ impl RpcService for EngineRpc {
             }
             methods::QUEUE_MESSAGE => {
                 let p: QueueMessageParams = parse_params(params)?;
+                self.refuse_mast_manager_send(p.source_chat_id.as_deref(), &p.chat_id)?;
                 let queued = if p.hold_until_work {
                     match (p.message_id.as_deref(), p.source_chat_id.as_deref()) {
                         (Some(id), Some(source)) if p.attachments.is_empty() =>

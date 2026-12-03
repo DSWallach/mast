@@ -1567,7 +1567,11 @@ impl Tools {
                             "harness": harness, "accountId": pins.account_id,
                             "requestedSandbox": requested_sandbox,
                             "requestedAutoApprove": args.auto_approve,
-                            "legacyInputsHash": legacy_inputs_hash }),
+                            "legacyInputsHash": legacy_inputs_hash,
+                            // The engine refuses a Mast Manager's first turn in
+                            // another Space before any chat is created.
+                            "spaceId": space.as_ref().map(|s| &s.id),
+                            "firstTurn": args.prompt.as_deref().is_some_and(|p| !p.trim().is_empty()) }),
                     )
                     .await?;
                 let operation_id = agent_tools::operation_id(&origin.chat_id, key);
@@ -1918,6 +1922,20 @@ impl Tools {
                 short(&chat.id)
             );
         }
+        // The Mast Manager messages only role holders in another Space; the
+        // engine decides on the live designation. This is an early, clearer
+        // refusal only: delivery is checked again engine-side, so a reply
+        // without a verdict lets the send through to that check.
+        if origin.is_some_and(|o| o.personal_assistant) {
+            let reply = self
+                .mast
+                .agent_tool(agent_tool_names::PROJECT_SCOPE_CHATS, json!({ "mastManagerMessageTo": chat.id }))
+                .await?;
+            if reply["allowed"] == false {
+                let reason = reply["reason"].as_str().unwrap_or("refused: the Mast Manager may not message this chat");
+                anyhow::bail!("{reason}");
+            }
+        }
         let caller = match origin {
             Some(origin) => Some(
                 self.mast
@@ -2143,9 +2161,11 @@ impl Tools {
         args: ChatArgs,
     ) -> anyhow::Result<Value> {
         let chat = self.reach_chat(origin, &args.chat, Reach::Child).await?;
+        // The source lets the engine apply the Mast Manager's rule; a
+        // non-Run command is queued the same either way.
         let command_id = self
             .mast
-            .queue_command(&chat.id, &SessionCommandPayload::Interrupt {})
+            .queue_command_from(&chat.id, &SessionCommandPayload::Interrupt {}, origin.map(|o| o.chat_id.as_str()))
             .await?;
         Ok(json!({ "chatId": chat.id, "commandId": command_id }))
     }
@@ -2197,12 +2217,13 @@ impl Tools {
         }
         let command_id = self
             .mast
-            .queue_command(
+            .queue_command_from(
                 &chat.id,
                 &SessionCommandPayload::RespondInput {
                     request_id: request_id.clone(),
                     answers,
                 },
+                origin.map(|o| o.chat_id.as_str()),
             )
             .await?;
         Ok(json!({ "chatId": chat.id, "requestId": request_id, "commandId": command_id }))

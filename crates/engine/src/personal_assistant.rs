@@ -265,6 +265,9 @@ pub enum StartPlan {
 #[derive(Default)]
 pub struct PersonalAssistantStore {
     state: Mutex<State>,
+    /// Chats known to have had the Mast Manager's role text (a memo: the
+    /// chat's own history is the record, so a restart only re-reads it).
+    role_text_seen: Mutex<HashSet<String>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -272,6 +275,16 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl PersonalAssistantStore {
+    /// Whether `chat_id` is memoized as having had the role text.
+    pub fn role_text_seen(&self, chat_id: &str) -> bool {
+        lock(&self.role_text_seen).contains(chat_id)
+    }
+
+    /// Remember that `chat_id` has had the role text.
+    pub fn mark_role_text_seen(&self, chat_id: &str) {
+        lock(&self.role_text_seen).insert(chat_id.to_owned());
+    }
+
     /// Persist at `path` (device-local) and load the saved designation.
     /// Loading never writes: an old file stays as it is until a change.
     pub fn set_store(&self, path: PathBuf) {
@@ -691,6 +704,17 @@ impl PersonalAssistantStore {
             .current
             .as_ref()
             .map(|entry| entry.assistant.clone())
+    }
+
+    /// A cheap pre-check, under the lock with no clone: `chat_id` may be the
+    /// Mast Manager only when it is the designated chat, or the designation
+    /// is a scheduled task (whose runs have their own ids). `false` means it
+    /// is certainly not.
+    pub fn may_be_assistant(&self, chat_id: &str) -> bool {
+        lock(&self.state)
+            .current
+            .as_ref()
+            .is_some_and(|entry| entry.assistant.chat_id == chat_id || entry.assistant.scheduled_task.is_some())
     }
 
     /// `chat` is the Mast Manager. `chats` is read only for a scheduled run
