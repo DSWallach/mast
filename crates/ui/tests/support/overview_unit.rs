@@ -823,6 +823,34 @@
         );
     }
 
+    /// One click on the Mast Manager slot, after the pointer has rested on
+    /// it, opens its chat: in the sidebar Overview and the full Overview.
+    #[gpui::test]
+    fn one_click_on_the_hovered_mast_manager_slot_opens_its_chat(cx: &mut TestAppContext) {
+        for full in [false, true] {
+            let saved = full.then(|| serde_json::json!({"sidebarOverview": false}));
+            let (_dir, shell, vcx) = setup_with_saved_settings(cx, saved);
+            seed_assistant(&shell, vcx);
+            redraw_assistant(vcx);
+            let slot = vcx.debug_bounds("overview-assistant").unwrap();
+            vcx.simulate_mouse_move(slot.center(), None, gpui::Modifiers::default());
+            redraw_assistant(vcx);
+            let card = vcx.debug_bounds("overview-mast-manager-digest");
+            eprintln!("PROBE full={full} slot={slot:?} card={card:?}");
+            vcx.simulate_click(slot.center(), gpui::Modifiers::default());
+            redraw_assistant(vcx);
+            shell.read_with(vcx, |shell, cx| {
+                eprintln!(
+                    "PROBE full={full} route={:?} selected={:?}",
+                    shell.route,
+                    shell.state.read(cx).selected_chat
+                );
+                assert_eq!(shell.route, Route::Chat, "full={full}: one click lands in the chat");
+                assert_eq!(shell.state.read(cx).selected_chat.as_deref(), Some("assistant"));
+            });
+        }
+    }
+
     #[gpui::test]
     fn mast_manager_blockers_list_the_three_oldest_spaces_oldest_first(cx: &mut TestAppContext) {
         use crate::work_outline::required_actions::fixture::{NOW, request};
