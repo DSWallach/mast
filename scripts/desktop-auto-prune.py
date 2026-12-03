@@ -6,20 +6,28 @@ Usage: scripts/desktop-auto-prune.py [--dry-run] [--min-free-gib 100] [--target-
 Runs from a systemd --user timer on the desktop every 10 minutes (scripts/systemd/). When the volume
 that holds the slot targets (/mnt/rust-builds) has at least --min-free-gib free it does nothing.
 Otherwise it walks the slot targets ~/Work/mast-target-<a..f>, biggest first, and stops as soon as
---target-free-gib is free. A slot is skipped, and left untouched, when:
+--target-free-gib is free, checking after every directory it deletes. A slot is skipped, and left
+untouched, when:
   - its remote-cargo slot lock (/tmp/remote-cargo-slot-<slot>.lock) or ~/Work/mast-slot-<slot>.lock
-    is held (non-blocking flock; ui-flow and every remote-cargo start take the former),
+    is held (non-blocking flock; every remote-cargo start takes the former while it launches, and
+    so does any wrapper that holds it on purpose; a plain ssh cargo or ui-flow run does not, which
+    is what the process, mtime and Cargo lock checks are for),
   - the job recorded in /tmp/remote-cargo-slot-<slot>.job is still running (remote-cargo releases the
     slot lock once a job has started, so the lock alone does not prove the slot idle),
   - any process except an sccache server has its cwd in the target or the slot checkout
     ~/Work/mast-wt-build-<slot>, or has CARGO_TARGET_DIR pointing into the target,
   - its build output was modified in the last --quiet-minutes, or
   - Cargo's own .cargo-lock/.cargo-build-lock in a profile it would delete is held.
+The process scan runs again after Cargo's locks are taken, right before the rename, so a cargo that
+started (and is now waiting on .cargo-lock) during the checks is seen and the slot skipped.
 Only build output is deleted: debug/, the incremental/ cache of other profiles, and whole profile
 dirs (a dir with .fingerprint/ or .cargo-lock) untouched for --stale-profile-hours. Never source,
-worktrees, .git, ui-flow/ui-preview output, or anything outside the mast-target-<slot> dirs. With the
-slot lock held, the doomed dirs are renamed to .auto-prune-trash-* inside the same target (instant), the
-locks are released, then the trash is deleted, so a start waiting on the slot lock is not held up.
+worktrees, .git, ui-flow/ui-preview output, or anything outside the mast-target-<slot> dirs. One
+directory at a time (incremental caches first, then stale profiles, then debug/), with the locks
+held and the checks passed, it is renamed to .auto-prune-trash-* inside the same target (instant),
+the locks are released, then the trash is deleted, so a start waiting on the slot lock (10 s) is not
+held up. Sizes for --dry-run are measured after the locks are released. An OSError in one slot is
+logged and the run moves on to the next slot.
 Every run appends to /mnt/rust-builds/desktop-auto-prune.log, rotated to .log.1 at 256 KiB.
 
 Install on the desktop (from the laptop, through `ssh -o BatchMode=yes desktop` only): copy this file
@@ -193,9 +201,11 @@ def newest_mtime(paths):
 
 
 def profile_activity(profile):
-    return newest_mtime([profile] + [profile / sub for sub in
-                                     ("deps", ".fingerprint", "build", "incremental", "examples",
-                                      ".cargo-lock", ".cargo-build-lock")])
+    """Newest change Cargo makes in a profile. The profile dir's own mtime is left out: moving its
+    incremental/ aside changes it, and every build also touches deps/ and .fingerprint/."""
+    return newest_mtime([profile / sub for sub in
+                         ("deps", ".fingerprint", "build", "incremental", "examples",
+                          ".cargo-lock", ".cargo-build-lock")])
 
 
 def profiles(target):
@@ -205,20 +215,20 @@ def profiles(target):
 
 
 def plan_slot(target, now, stale_seconds):
-    """The build output dirs to delete in this target, with the profile dirs whose Cargo locks must
-    be held while they go."""
-    doomed, lock_dirs = [], []
+    """The build output dirs to delete in this target, cheapest to lose first, each with the profile
+    dir whose Cargo locks must be held while it goes."""
+    incremental, stale, debug = [], [], []
     for profile in profiles(target):
-        if profile.name == "debug" or now - profile_activity(profile) > stale_seconds:
-            doomed.append(profile)
-            lock_dirs.append(profile)
+        if profile.name == "debug":
+            debug.append((profile, profile))
+        elif now - profile_activity(profile) > stale_seconds:
+            stale.append((profile, profile))
         elif (profile / "incremental").is_dir():
-            doomed.append(profile / "incremental")
-            lock_dirs.append(profile)
-    if not any(p.name == "debug" for p in doomed) and (target / "debug").is_dir():
+            incremental.append((profile / "incremental", profile))
+    if not debug and (target / "debug").is_dir():
         # A debug dir without Cargo markers (a half-deleted one) is still build output.
-        doomed.append(target / "debug")
-    return doomed, lock_dirs
+        debug.append((target / "debug", None))
+    return incremental + stale + debug
 
 
 def resolve_slot(slot):
@@ -234,11 +244,92 @@ def resolve_slot(slot):
     return real, None
 
 
+def slot_users(slot, target):
+    return busy_processes([str(target), str(HOME / "Work" / f"mast-target-{slot}")],
+                          [os.path.realpath(HOME / "Work" / f"mast-wt-build-{slot}")])
+
+
+def claim_next(slot, target, args, log, name):
+    """With every check passed and the locks held, move the next doomed dir aside. Returns
+    (original, trash path) on a move, the whole plan on a dry run, [] when nothing is left, or None
+    when the slot is skipped (the reason is logged). All locks are released before it returns."""
+    held = []
+    try:
+        lock = try_lock(f"{SLOT_PREFIX}{slot}.lock", create=True)
+        if lock is None:
+            log(f"skip {name}: remote-cargo slot lock {SLOT_PREFIX}{slot}.lock is held")
+            return None
+        held.append(lock)
+        other = try_lock(str(HOME / "Work" / f"mast-slot-{slot}.lock"), create=False)
+        if other is None:
+            log(f"skip {name}: ~/Work/mast-slot-{slot}.lock is held")
+            return None
+        if other != "absent":
+            held.append(other)
+        job = job_running(slot)
+        if job:
+            log(f"skip {name}: remote-cargo job {job} is running")
+            return None
+        users = slot_users(slot, target)
+        if users:
+            log(f"skip {name}: in use by {'; '.join(users[:3])}")
+            return None
+        now = time.time()
+        activity = max([newest_mtime([target / ".rustc_info.json"])]
+                       + [profile_activity(p) for p in profiles(target)])
+        if now - activity < args.quiet_minutes * 60:
+            log(f"skip {name}: build output modified {int((now - activity) // 60)} min ago")
+            return None
+        plan = plan_slot(target, now, args.stale_profile_hours * 3600)
+        if not plan or args.dry_run:
+            return plan
+        path, profile = plan[0]
+        for lock_name in CARGO_LOCKS if profile else ():
+            handle = try_lock(str(profile / lock_name), create=False)
+            if handle is None:
+                log(f"skip {name}: Cargo lock {profile / lock_name} is held")
+                return None
+            if handle != "absent":
+                held.append(handle)
+        # Again, now that Cargo's locks are held: a cargo that started during the checks above is
+        # waiting on .cargo-lock by now, and must not end up holding a lock in the trash.
+        users = slot_users(slot, target)
+        if users:
+            log(f"skip {name}: in use by {'; '.join(users[:3])}")
+            return None
+        moved = target / f"{TRASH}{time.strftime('%Y%m%d%H%M%S')}-{path.relative_to(target).as_posix().replace('/', '-')}"
+        os.rename(path, moved)
+        return path, moved
+    finally:
+        for handle in held:
+            handle.close()
+
+
+def prune_slot(slot, target, size, goal, args, log):
+    name = f"slot {slot} ({gib(size)})"
+    deleted = 0
+    while free_kib(ROOT) < goal:
+        claimed = claim_next(slot, target, args, log, name)
+        if claimed is None:
+            return
+        if not claimed or args.dry_run:
+            if not claimed and deleted == 0:
+                log(f"skip {name}: no build output to delete")
+            for path, _ in claimed:
+                log(f"{name}: would delete {path.relative_to(target)}/ ({gib(du_kib(path))})")
+            return
+        path, moved = claimed
+        before = free_kib(ROOT)
+        remove(moved)
+        deleted += 1
+        log(f"{name}: deleted {path.relative_to(target)}/ ({gib(free_kib(ROOT) - before)} freed)")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--min-free-gib", type=int, default=100)
-    parser.add_argument("--target-free-gib", type=int, default=200)
+    parser.add_argument("--min-free-gib", type=float, default=100)
+    parser.add_argument("--target-free-gib", type=float, default=200)
     parser.add_argument("--quiet-minutes", type=int, default=30)
     parser.add_argument("--stale-profile-hours", type=int, default=24)
     parser.add_argument("--slots", default="a b c d e f")
@@ -265,95 +356,38 @@ def run(args, log):
     before = free_kib(ROOT)
     floor, goal = args.min_free_gib * GIB_KIB, args.target_free_gib * GIB_KIB
     if before >= floor:
-        log(f"free {gib(before)} >= {args.min_free_gib}G: nothing to do")
+        log(f"free {gib(before)} >= {args.min_free_gib:g}G: nothing to do")
         return 0
-    log(f"start: free {gib(before)} < {args.min_free_gib}G, pruning until {args.target_free_gib}G")
+    log(f"start: free {gib(before)} < {args.min_free_gib:g}G, pruning until {args.target_free_gib:g}G")
 
     slots = []
     for slot in args.slots.split():
-        target, why = resolve_slot(slot)
-        if target is None:
-            log(f"skip slot {slot}: {why}")
-            continue
-        for leftover in target.glob(TRASH + "*"):
-            if args.dry_run:
-                log(f"slot {slot}: would delete leftover {leftover}")
-            else:
-                remove(leftover)
-                log(f"slot {slot}: deleted leftover {leftover}")
-        slots.append((du_kib(target), slot, target))
+        try:
+            target, why = resolve_slot(slot)
+            if target is None:
+                log(f"skip slot {slot}: {why}")
+                continue
+            for leftover in target.glob(TRASH + "*"):
+                if args.dry_run:
+                    log(f"slot {slot}: would delete leftover {leftover.name}")
+                else:
+                    remove(leftover)
+                    log(f"slot {slot}: deleted leftover {leftover.name}")
+            slots.append((du_kib(target), slot, target))
+        except OSError as error:
+            log(f"slot {slot}: error, skipped: {error}")
     slots.sort(reverse=True)
 
-    now = time.time()
     for size, slot, target in slots:
         if free_kib(ROOT) >= goal:
+            log(f"goal reached: free {gib(free_kib(ROOT))} >= {args.target_free_gib:g}G")
             break
-        name = f"slot {slot} ({gib(size)})"
-        held, trash = [], []
         try:
-            lock = try_lock(f"{SLOT_PREFIX}{slot}.lock", create=True)
-            if lock is None:
-                log(f"skip {name}: remote-cargo slot lock {SLOT_PREFIX}{slot}.lock is held")
-                continue
-            held.append(lock)
-            other = try_lock(str(HOME / "Work" / f"mast-slot-{slot}.lock"), create=False)
-            if other is None:
-                log(f"skip {name}: ~/Work/mast-slot-{slot}.lock is held")
-                continue
-            if other != "absent":
-                held.append(other)
-            job = job_running(slot)
-            if job:
-                log(f"skip {name}: remote-cargo job {job} is running")
-                continue
-            users = busy_processes([str(target), str(HOME / "Work" / f"mast-target-{slot}")],
-                                   [os.path.realpath(HOME / "Work" / f"mast-wt-build-{slot}")])
-            if users:
-                log(f"skip {name}: in use by {'; '.join(users[:3])}")
-                continue
-            doomed, lock_dirs = plan_slot(target, now, args.stale_profile_hours * 3600)
-            activity = max([newest_mtime([target, target / ".rustc_info.json"])]
-                           + [profile_activity(p) for p in profiles(target)])
-            if now - activity < args.quiet_minutes * 60:
-                log(f"skip {name}: build output modified {int((now - activity) // 60)} min ago")
-                continue
-            if not doomed:
-                log(f"skip {name}: no build output to delete")
-                continue
-            busy_cargo = None
-            for profile in lock_dirs:
-                for lock_name in CARGO_LOCKS:
-                    handle = try_lock(str(profile / lock_name), create=False)
-                    if handle is None:
-                        busy_cargo = profile / lock_name
-                    elif handle != "absent":
-                        held.append(handle)
-            if busy_cargo:
-                log(f"skip {name}: Cargo lock {busy_cargo} is held")
-                continue
-            if args.dry_run:
-                for path in doomed:
-                    log(f"{name}: would delete {path.relative_to(target)}/ ({gib(du_kib(path))})")
-                continue
-            stamp = time.strftime("%Y%m%d%H%M%S")
-            for path in doomed:
-                moved = target / f"{TRASH}{stamp}-{path.relative_to(target).as_posix().replace('/', '-')}"
-                try:
-                    os.rename(path, moved)
-                except OSError as error:
-                    log(f"{name}: could not move {path} aside: {error}")
-                    break
-                trash.append((path, moved))
-        finally:
-            for handle in held:
-                handle.close()
-        for path, moved in trash:
-            freed_from = free_kib(ROOT)
-            remove(moved)
-            log(f"{name}: deleted {path.relative_to(target)}/ ({gib(free_kib(ROOT) - freed_from)} freed)")
+            prune_slot(slot, target, size, goal, args, log)
+        except OSError as error:
+            log(f"slot {slot}: error, moving on: {error}")
 
-    after = free_kib(ROOT)
-    log(f"done: free {gib(before)} -> {gib(after)}")
+    log(f"done: free {gib(before)} -> {gib(free_kib(ROOT))}")
     return 0
 
 
