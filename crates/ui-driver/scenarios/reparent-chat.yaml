@@ -38,8 +38,8 @@ steps:
     caption: The worker has no parent now, so only Move under is offered.
   - right_click: "button[name='Fresh chat']"
     caption: Open the menu of the chat that lives on another device.
-  - click: "#outline-menu-move-under-chat"
-    caption: Try to move it under the Manager.
+  - click: "text=\"Move under Design review\""
+    caption: Try to move it under the Lead.
   - expect:
       visible: "#shell-notice"
       text: "Could not move the chat"
