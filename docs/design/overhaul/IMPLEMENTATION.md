@@ -123,7 +123,25 @@ Not started.
 Not started.
 
 ## Directives (R20)
-Not started.
+Built on `work/uio-t10-directives` (T10). The engine raises one FYI card per project (`directives:<project>`) and keyed notices (`directive-autoconfirm:`, `directive-lapsed:`); every route reads those requests from the Work Outline snapshot through `work_outline/directive_routes.rs`, so no route opens the ledger.
+
+**The six routes.**
+1. Needs you entry (`overview/outline_integration.rs`): the count is what waits on David (blocking, ready to merge, native inputs, instruction proposals); FYI requests, notices and directive cards are a separate grey `+N FYI` chip (`#outline-required-actions-fyi`, `NeedsYouSplit`). The two always add up to `needs_you_count`.
+2. Chips (`components::directive_review_chip`): the project page header (`#work-item-directives-chip`, opens the Directives section) and the top bar of the project's Manager chat (`#chat-header-directives-chip`, found through the Manager standing role; opens the project). Label `Directives: 4 to review · confirms 5h`; Compact drops the countdown.
+3. Menu bar: a `Directives: N to review · confirms 5h` line under the title (`menu_bar::insert_directives_line`). The Compact status bar is T5's; `DirectiveSummary::status_label` gives it `directives 4 · 5h`.
+4. Hand off dialog strip (`shell/hand_off_directives.rs`, T8's dialog): unchanged apart from the shared chips and row meta below.
+5. Notices: the engine's confirm and lapse notices get an action button, `Undo` or `Accept anyway` (`#directive-notice-undo-<request>`, `#directive-notice-accept-anyway-<request>`), which opens the project's Directives section.
+6. The item's one-line entry `Hand-off contents · N to review` (`directive_card.rs` compact form), unchanged.
+
+**The card** (`directive_card.rs`, `directive_rows.rs`): a Guided kind line `Directive review · FYI`; the title; a source line (project · N hand-offs merged, and in Guided what is compared); the new/dropped/changed/carried chips on the right (carried hidden in Compact). The strip has a clock and `Your cited changes confirm themselves in …`, plus `Agent proposals are not in force until you accept them.` (hidden in Compact). The groups are in the order New, Changed, Dropped. Row meta drops the topic, source and copies in Compact. A row's first button is secondary and the rest are ghost; Compact has no Edit (edit from the Directives section), and `Undo replacement` reads `Undo` outside Guided. The footer is `Accept all (N)`, `Accept David's only (N)` (no count in Compact), a ghost `Open diff`, and `Review later`. Guided has a help-card slot (`directive-review`, TODO title for T13). These layout switches read `StyleBehavior` (`labels`, `status_bar`, `help_cards`).
+
+**Deviations.**
+- Route 5 notices carry labels, not directive ids. Their action opens the project's Directives section, where the row's own Undo or Accept anyway acts, instead of acting in place.
+- The diff view keeps its Copies column and the successor note in every layout, because the Copies column holds the Dismiss actions and D-63 needs a route to them everywhere. It has no separate Kind·state column; state and timer sit under the Now text.
+- The countdown is shown as a duration (`in 22h 25m (Nov 30, 6:18 PM)`) rather than the mockup's clock time.
+- The bell (route 1) is the Overview toolbar's Needs you entry; the app has no separate bell icon.
+
+**Data gaps.** The strip's Guided key hints (a accept, u undo, e edit, j/k rows) are not drawn: the card has no such key bindings. Open diff has no diff icon in the icon set; the button is text only.
 
 ## Swarm (R21, R22)
 Not started. The existing code is `work_outline/details_swarm.rs` (`MatrixRow`).
