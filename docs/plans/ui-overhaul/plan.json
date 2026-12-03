@@ -145,14 +145,15 @@
      "row": "R3"
     },
     {
-     "text": "Role colour only on role rows, badge avatars and role chips; Queued/Building is a hollow accent ring; Needs-you card edges use status colours.",
+     "text": "Role stripe (D-68): every chat and work-item row carries a 3 px left stripe in its role colour (Manager, Space Manager, Coordinator, Lead; accent for workers and plain rows); none on project headers, scheduled tasks or placeholders; role hues elsewhere only on badges and role-chat chips; Queued/Building is a hollow accent ring; Needs-you edges use status colours.",
      "row": "R4"
     }
    ],
    "acceptance": [
     "cargo nextest run -p mast-ui -p mast-theme (desktop)",
     "ui-preview --light-only --screens chat,appearance,walkthrough,artifact",
-    "ui-preview --light-only --screens overview-column,needs-you"
+    "cargo nextest run -p mast-ui colour_rules (desktop)",
+    "ui-preview --screens overview-column,needs-you light and dark"
    ],
    "outOfScope": [],
    "contract": null,
@@ -702,12 +703,13 @@
   },
   {
    "id": "REQ-4",
-   "text": "Role colour only on role rows, badge avatars and role chips; Queued/Building is a hollow accent ring; Needs-you card edges use status colours.",
+   "text": "Role stripe (D-68): every chat and work-item row carries a 3 px left stripe in its role colour (Manager, Space Manager, Coordinator, Lead; accent for workers and plain rows); none on project headers, scheduled tasks or placeholders; role hues elsewhere only on badges and role-chat chips; Queued/Building is a hollow accent ring; Needs-you edges use status colours.",
    "tickets": [
     "T4"
    ],
    "acceptanceCommands": [
-    "ui-preview --light-only --screens overview-column,needs-you"
+    "cargo nextest run -p mast-ui colour_rules (desktop)",
+    "ui-preview --screens overview-column,needs-you light and dark"
    ],
    "docRequirements": [
     "docs/design/overhaul/IMPLEMENTATION.md § Colour rules (R3, R4)"

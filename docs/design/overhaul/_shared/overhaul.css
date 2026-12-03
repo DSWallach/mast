@@ -3,7 +3,10 @@
    Colour rules (David, 2026-12-03):
      - the Overview sidebar colour (--shell) is used only on the chats / work items rail (.sb);
        every other panel sits on --bg and is separated by borders; inset fills use --inset.
-     - the role colour (--manager, --coordinator) appears only on role chat rows and their badges.
+     - D-68 (David, 2026-12-03): every chat and work-item row in the rail carries a 3 px accent stripe in the
+       colour of its role (Manager, Space Manager, Coordinator, Lead); a worker or plain chat or item uses the app
+       accent. Project headers, scheduled tasks and placeholders carry none. Role hues appear nowhere else
+       except the role's badge avatar and chips that name a role chat.
    Layouts: a .win or .frame carries data-layout="minimal|compact|guided" (see layouts.js). */
 :root{
   --row:30px; --tbl-row:28px; --sb-w:300px; --rp-w:400px; --topbar:40px; --ctl:28px; --win-w:1440px; --app-h:860px;
@@ -163,8 +166,14 @@ svg.i.lg{width:1.25em;height:1.25em}
 .tr .meta .t{font-family:var(--font-mono);min-width:26px;text-align:right}
 .tr.item .ti{font-weight:600}
 .tr.proj{height:calc(var(--row) + 2px)}.tr.proj .ti{font-weight:700}
-.tr.role{box-shadow:inset 3px 0 0 var(--rc,var(--manager))}
-.tr.role.mgr{--rc:var(--manager);background:var(--manager-wash-item)}.tr.role.crd{--rc:var(--coordinator)}
+/* D-68 role stripe: chat and work-item rows only, coloured by the row's role; workers and plain rows use the accent. */
+:root{--lead:#2563eb;--lead-wash:rgba(37,99,235,.12)}
+[data-theme="dark"]{--lead:#60a5fa;--lead-wash:rgba(96,165,250,.20)}
+.tr{--rc:var(--accent)}
+.tr.mgr{--rc:var(--manager)}.tr.crd{--rc:var(--coordinator)}.tr.smr{--rc:var(--space-manager)}.tr.lead{--rc:var(--lead)}
+.tr:not(.proj):not(.placeholder):not(.sched){box-shadow:inset 3px 0 0 var(--rc)}
+.tr.role.mgr{background:var(--manager-wash-item)}
+.av.lead{background:var(--lead);color:var(--on-role)}.chip.lead{background:var(--lead-wash);color:var(--lead)}
 .tr.placeholder{color:var(--faint);border:1.5px dashed var(--border-strong);height:28px;margin:2px 0}
 .tr .guide{position:absolute;left:calc(11px + (var(--d,0) - 1)*16px);top:0;bottom:0;width:1px;background:var(--border)}
 [data-layout=compact] .tr .guide{left:calc(9px + (var(--d,0) - 1)*12px)}

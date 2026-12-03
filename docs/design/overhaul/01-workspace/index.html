@@ -6,7 +6,7 @@
 .usage .bar{width:54px}
 </style></head><body>
 <div class="stage">
-<div class="sec-h"><h2>The three-column shell</h2><p>Navigate on the left, work in the middle, inspect on the right. Only the Overview rail carries the sidebar colour; every other panel sits on the page background behind a border.</p></div>
+<div class="sec-h"><h2>The three-column shell</h2><p>Navigate on the left, work in the middle, inspect on the right. Only the Overview rail carries the sidebar colour; every other panel sits on the page background behind a border. Each chat and work-item row in the rail has a stripe in its role's colour.</p></div>
 
 <div class="frame" data-layouts>
 <div class="win"><div class="win-title"><span class="dots"><i></i><i></i><i></i></span><b>Mast · mast · Build the outline mockups</b><span class="usage mg">Claude <span class="bar thin"><i style="width:62%"></i></span> 62%<span class="g"> · resets 3h</span></span></div>
@@ -22,25 +22,25 @@
   <div class="sb-body">
     <div class="exp g tight"><svg class="i"><use href="#i-info"/></svg><span><b>Overview</b> is the outline of your Spaces: projects, work items and the chats inside them. A dot shows each chat's state; an amber count on an item means something inside needs you. <span class="kbd">⌘K</span> searches, filters narrow the tree, and dragging a chat onto an item moves it there.</span></div>
     <div class="sb-sec">Pinned <span class="cnt">2</span></div>
-    <div class="tr"><span class="dot working"></span><span class="av pin r s">M</span><span class="ti">UI Overhaul Manager</span><span class="meta"><span class="chip pin tiny g">Mgr</span><span class="t">now</span></span></div>
+    <div class="tr mgr"><span class="dot working"></span><span class="av pin r s">M</span><span class="ti">UI Overhaul Manager</span><span class="meta"><span class="chip pin tiny g">Mgr</span><span class="t">now</span></span></div>
     <div class="tr"><span class="dot need"></span><span class="hz cx">X</span><span class="ti">Review: role rows A3</span><span class="meta"><span class="t">14m</span></span></div>
     <div class="sb-sec">Outline <span class="grow"></span><span class="fnt g" style="font-weight:500;text-transform:none;letter-spacing:0">4 projects</span></div>
     <div class="tr proj"><span class="car open"></span><span class="av" style="background:#dbeafe;color:#1e3a8a">M</span><span class="ti">Masts</span><span class="meta"><span class="cnt warn">3</span><span class="cnt mg">12</span></span></div>
     <div class="tr role mgr" style="--d:1"><span class="guide"></span><span class="dot working"></span><span class="av mgr r s">M</span><span class="ti">Masts Manager <small class="g">fae72c82</small></span><span class="meta"><span class="t">1m</span></span></div>
-    <div class="tr item" style="--d:1"><span class="guide"></span><span class="car open"></span><span class="ti">Mast-UI-Overhaul</span><span class="meta"><span class="chip acc tiny g">1 chat</span></span></div>
+    <div class="tr mgr item" style="--d:1"><span class="guide"></span><span class="car open"></span><span class="ti">Mast-UI-Overhaul</span><span class="meta"><span class="chip acc tiny g">1 chat</span></span></div>
     <div class="tr role mgr sel" style="--d:2"><span class="guide"></span><span class="dot working"></span><span class="av mgr r s">M</span><span class="ti">UI Overhaul Manager</span><span class="meta"><span class="t">now</span></span></div>
-    <div class="tr item" style="--d:2"><span class="guide"></span><span class="car closed"></span><span class="ti">Baseline screenshots</span><span class="meta"><span class="st"><span class="dot queued"></span><span class="w">queued </span>#2</span></span></div>
-    <div class="tr item" style="--d:2"><span class="guide"></span><span class="car open"></span><span class="ti">HTML mockups</span><span class="meta"><span class="cnt">3</span></span></div>
+    <div class="tr lead item" style="--d:2"><span class="guide"></span><span class="car closed"></span><span class="ti">Baseline screenshots</span><span class="meta"><span class="st"><span class="dot queued"></span><span class="w">queued </span>#2</span></span></div>
+    <div class="tr lead item" style="--d:2"><span class="guide"></span><span class="car open"></span><span class="ti">HTML mockups</span><span class="meta"><span class="cnt">3</span></span></div>
     <div class="tr" style="--d:3"><span class="guide"></span><span class="dot working"></span><span class="hz cc">C</span><span class="ti">Build the outline mockups</span><span class="meta"><span class="t">2m</span></span></div>
     <div class="tr" style="--d:3"><span class="guide"></span><span class="dot done"></span><span class="hz cc">C</span><span class="ti">Item page mockup</span><span class="meta"><span class="t">1h</span></span></div>
     <div class="tr" style="--d:3"><span class="guide"></span><span class="dot need"></span><span class="hz ag">A</span><span class="ti">Settings mockup</span><span class="meta"><span class="chip warn tiny mg">ask</span><span class="t">9m</span></span></div>
-    <div class="tr item" style="--d:1"><span class="guide"></span><span class="car closed"></span><span class="ti">Manager-UI (roles)</span><span class="meta"><span class="cnt warn">1</span><span class="cnt mg">6</span></span></div>
-    <div class="tr item" style="--d:1"><span class="guide"></span><span class="car closed"></span><span class="ti">v0.3.1 token efficiency</span><span class="meta"><span class="st"><span class="dot working"></span>2</span><span class="cnt mg">9</span></span></div>
-    <div class="tr item" style="--d:1"><span class="guide"></span><span class="car closed"></span><span class="ti">swarm-fix</span><span class="meta"><span class="st"><span class="dot queued"></span><span class="w">building</span></span></span></div>
+    <div class="tr mgr item" style="--d:1"><span class="guide"></span><span class="car closed"></span><span class="ti">Manager-UI (roles)</span><span class="meta"><span class="cnt warn">1</span><span class="cnt mg">6</span></span></div>
+    <div class="tr mgr item" style="--d:1"><span class="guide"></span><span class="car closed"></span><span class="ti">v0.3.1 token efficiency</span><span class="meta"><span class="st"><span class="dot working"></span>2</span><span class="cnt mg">9</span></span></div>
+    <div class="tr mgr item" style="--d:1"><span class="guide"></span><span class="car closed"></span><span class="ti">swarm-fix</span><span class="meta"><span class="st"><span class="dot queued"></span><span class="w">building</span></span></span></div>
     <div class="tr proj"><span class="car closed"></span><span class="av" style="background:#fce7f3;color:#9d174d">P</span><span class="ti">Personal</span><span class="meta"><span class="cnt">4</span></span></div>
     <div class="sb-sec mg">Scheduled <span class="cnt">3</span></div>
-    <div class="tr mg"><span class="dot done"></span><svg class="i fnt"><use href="#i-cal"/></svg><span class="ti">Morning brief <small class="g">daily 07:00</small></span><span class="meta"><span class="t">6h</span></span></div>
-    <div class="tr mg"><span class="dot fail"></span><svg class="i fnt"><use href="#i-cal"/></svg><span class="ti">Nightly nextest <small class="g">failed · exit 101</small></span><span class="meta"><span class="t">9h</span></span></div>
+    <div class="tr sched mg"><span class="dot done"></span><svg class="i fnt"><use href="#i-cal"/></svg><span class="ti">Morning brief <small class="g">daily 07:00</small></span><span class="meta"><span class="t">6h</span></span></div>
+    <div class="tr sched mg"><span class="dot fail"></span><svg class="i fnt"><use href="#i-cal"/></svg><span class="ti">Nightly nextest <small class="g">failed · exit 101</small></span><span class="meta"><span class="t">9h</span></span></div>
   </div>
   <div class="sb-foot mg"><span class="av r" style="width:20px;height:20px;font-size:10px">D</span><span class="trunc">david<span class="g"> · 2 devices</span></span><span class="grow"></span><span class="st"><span class="dot working"></span>4<span class="w"> running</span></span></div>
 </aside>

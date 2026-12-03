@@ -19,7 +19,9 @@ The same places hold the same things in all three; what changes is size, labels 
 ## Colour rules
 
 - `--shell` (the Overview sidebar grey) is used only on the chats / work items rail. Right panes, settings navigation, review file lists, table of contents and popover headers sit on `--bg` behind a border; inset fills (bubbles, callouts, code) use the hover tint.
-- Role colours (`--manager`, `--coordinator`) appear only on role chat rows, their badge avatars, and chips that name a role chat. Queued / Building is a hollow accent ring; Needs-you card edges are status colours.
+- **Role stripe (D-68, replaces the earlier role-rows-only rule).** Every chat and work-item row in the rail carries a 3 px accent stripe on its left edge, coloured by the row's role: Manager `--manager` (cyan), Space Manager `--space-manager` (pink), Coordinator `--coordinator` (green), Lead `--lead` (blue), and a worker or plain chat or item the app `--accent`. A work item takes the colour of the role that runs it. Project headers, scheduled tasks and placeholders carry no stripe. Beyond the stripe, role hues appear only on the role's badge avatar, chips that name a role chat, and the Manager row's faint wash.
+- Queued / Building is a hollow accent ring; Needs-you card edges are status colours, never role colours.
+- `--lead` is defined in `_shared/overhaul.css` until Manager-UI adds it to `mast-tokens.css`.
 
 ## Pages
 
