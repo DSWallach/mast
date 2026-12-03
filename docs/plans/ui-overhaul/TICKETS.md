@@ -45,3 +45,36 @@ These are the work items to create under Mast-UI-Overhaul (4faa6e21). Workers br
 > Add a "Living docs (R23)" note in docs/design/overhaul/IMPLEMENTATION.md that lists the RPC surface for phase B, and add a changelog fragment under docs/changelog.d/ if the change is user-visible.
 >
 > Report to your parent de48a21f with report_to_parent: branch, full SHA, base SHA, the tests run with their remote-cargo names and counts, and the gap table.
+
+## T1 and T2 continuation (real workers)
+
+The first T1 and T2 workers ran in-session and stopped at a session restart. Their branches are pushed, and each new worker continues on the same branch in a fresh worktree.
+
+**T1 (item 3e17c796).** Branch `work/uio-t1-remove-industrial-horizon`, head `3ae9d0c38`, base `519e96ca4`.
+
+> You are continuing T1 of the Mast UI overhaul: remove the Industrial and Horizon UI styles (REQ R1, item 3e17c796).
+> 1. Create a worktree from origin/work/uio-t1-remove-industrial-horizon (head 3ae9d0c38), call bind_chat_worktree, read docs/plans/ui-overhaul/WORKER-RULES.md and follow it exactly.
+> 2. The ticket brief is the R1 row of docs/plans/ui-overhaul/PLAN.md:
+>    - remove the `UiStyleId::Industrial`/`Horizon` variants, `ConversationVariant`, the theme families and the Appearance Style row;
+>    - make old `uiStyle` values `industrial`, `horizon` and `area`, and saved theme ids `industrial-*`, `horizon-*` and `area-*`, load silently as the Mast default with the same layout and light or dark appearance, and test this;
+>    - ignore style-overrides naming those styles;
+>    - lower the component_lint baseline;
+>    - leave the default style's look unchanged.
+> 3. Review the 8 commits since 519e96ca4 (`git log 519e96ca4..`) against that brief and finish anything missing. A grep for Industrial|Horizon|industrial|horizon|is_horizon|is_industrial across crates/, scripts/ and docs/guide should leave only migration code, its tests and the changelog.
+> 4. Verify on the desktop at your final head: `cargo clippy -p mast-ui -p mast-theme --all-targets -- -D warnings`, `cargo nextest run -p mast-ui -p mast-theme` (plus any other crate that references the removed types), and a light-only Appearance preview in Minimal, Compact and Guided, published with artifact_publish.
+> 5. Report to de48a21f: branch, full SHA, base, the tests with their remote-cargo names and counts, the preview link, and any deviations.
+
+**T2 (item a696f7c1).** Branch `work/uio-t2-move-under-submenu`, head `e1dec1948`, base `519e96ca4`.
+
+> You are continuing T2 of the Mast UI overhaul: "Move under…" as a submenu (REQ R11, item a696f7c1).
+> 1. Create a worktree from origin/work/uio-t2-move-under-submenu (head e1dec1948), call bind_chat_worktree, read docs/plans/ui-overhaul/WORKER-RULES.md and follow it exactly.
+> 2. The required behaviour (from the R11 row of PLAN.md and the mockup docs/design/overhaul/02-outline/index.html):
+>    - The row menu shows one "Move under…" line instead of one line per target.
+>    - Hover, click, → or ↩ opens a pop-up beside the menu with the eligible targets grouped by project. The current parent is greyed and disabled.
+>    - A filter box filters the targets, and ↑/↓ selects, skipping disabled rows. ↩ moves the row. ← or esc closes the pop-up, and esc again closes the menu.
+>    - The pop-up scrolls when long and stays on screen (flip left, shift up).
+>    - It sits on the page background behind a border, works in both themes and all three layouts, and keeps the eligibility rules and the move action exactly as before.
+>    - Convert every menu that offers Move under.
+> 3. Review commit e1dec1948 against that behaviour and finish anything missing. Add unit tests for grouping, the disabled parent, filtering and keyboard selection, and a ui-driver scenario if feasible; say so plainly if it isn't.
+> 4. Desktop jobs uio-t2-nextest-a and uio-t2-clippy2-b were started at e1dec1948. Read their /tmp/<name>.done on the desktop before rerunning anything. Verify at your final head: clippy -D warnings and nextest for mast-ui (plus ui-driver if touched), then light-only previews or a ui-flow storyboard of the open submenu, published.
+> 5. Report to de48a21f: branch, full SHA, base, the tests with their remote-cargo names and counts, the evidence links, and any deviations.
