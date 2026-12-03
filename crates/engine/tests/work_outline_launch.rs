@@ -10496,6 +10496,47 @@ async fn a_restart_never_sends_a_second_final_status_wake() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_reopened_item_tells_its_new_holder_again() {
+    let (rig, manager) = lead_rig().await;
+    let slice = lead_item(&rig, "Slice", None, json!({})).await;
+    let lead = start_lead(&rig, &slice, "lead", Some(&manager)).await.unwrap();
+    settle(&rig, &lead).await;
+    complete_item(&rig, &slice, "complete-slice").await;
+    wake_pass(&rig).await;
+    assert_eq!(final_status_wakes(&rig.core, &lead), 1);
+    assert!(rig.core.workspace.standing_role_completion_notified(Lead, &slice));
+
+    // The item reopens: the marker clears, so its next completion is told.
+    rig.client
+        .call(
+            methods::WORK_OUTLINE_MUTATE,
+            json!({ "op": "updateWorkItem", "workItemId": slice, "changes": { "status": "active" }, "operationId": "reopen-slice" }),
+        )
+        .await
+        .unwrap();
+    wake_pass(&rig).await;
+    assert!(!rig.core.workspace.standing_role_completion_notified(Lead, &slice), "a reopened item clears the marker");
+
+    // A new holder takes the role, and the item completes again.
+    settle(&rig, &lead).await;
+    rig.client
+        .call(methods::HAND_OFF_ORCHESTRATOR, json!({ "chatId": lead, "summary": "Continue", "operationId": "reopen-handoff" }))
+        .await
+        .unwrap();
+    wait_for(|| rig.core.workspace.standing_role_chat(Lead, &slice).is_some_and(|chat| chat != lead), "Lead successor").await;
+    let successor = rig.core.workspace.standing_role_chat(Lead, &slice).unwrap();
+    rig.core.orchestrator_wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
+    let before = final_status_wakes(&rig.core, &successor);
+    complete_item(&rig, &slice, "complete-slice-again").await;
+    wake_pass(&rig).await;
+    assert_eq!(final_status_wakes(&rig.core, &successor), before + 1, "the new holder is told to send its final status");
+    assert!(rig.core.workspace.standing_role_completion_notified(Lead, &slice));
+    wake_pass(&rig).await;
+    assert_eq!(final_status_wakes(&rig.core, &successor), before + 1, "once");
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_archived_holder_is_never_told_or_marked() {
     let (rig, manager) = lead_rig().await;
     let slice = lead_item(&rig, "Slice", None, json!({})).await;
@@ -10609,6 +10650,21 @@ async fn a_role_reaches_its_own_subtree_and_a_sibling_subtree_is_refused() {
     assert!(info["chats"].get(&worker_a).is_some(), "{info}");
     assert!(info["chats"].get(&worker_b).is_none(), "a sibling's worker is out of reach: {info}");
     assert!(info["chats"].get(&lead_b).is_none(), "a sibling role is out of reach: {info}");
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_coordinators_first_prompt_starts_with_its_instructions() {
+    let (rig, manager) = lead_rig().await;
+    let slice = lead_item(&rig, "Coordinated", None, json!({})).await;
+    start_role(&rig, Coordinator, &slice, "coordinator", Some(&manager)).await.unwrap();
+    wait_for(|| rig.mock.turns().iter().any(|t| t.prompt.contains("Run this slice")), "the Coordinator's first turn").await;
+    let turn = rig.mock.turns().into_iter().find(|t| t.prompt.contains("Run this slice")).unwrap();
+    let instructions = mast_proto::coordinator_role_instructions(&mast_proto::default_manager_worker_model());
+    let first_line = instructions.lines().next().unwrap();
+    let at = turn.prompt.find(first_line).unwrap_or_else(|| panic!("no Coordinator instructions: {}", turn.prompt));
+    assert!(turn.prompt.contains("You cannot start sub-roles."), "{}", turn.prompt);
+    assert!(at < turn.prompt.find("Run this slice").unwrap(), "the instructions come before the task: {}", turn.prompt);
     rig.core.shutdown().await;
 }
 

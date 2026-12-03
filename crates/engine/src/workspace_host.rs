@@ -946,8 +946,8 @@ impl WorkspaceHost {
         self.read(|doc| doc.standing_role_completion_notified(role, scope_item_id))
     }
 
-    pub fn mark_standing_role_completion_notified(&self, role: mast_proto::StandingRoleKind, scope_item_id: &str) -> Result<(), String> {
-        self.mutate(|doc| doc.mark_standing_role_completion_notified(role, scope_item_id))
+    pub fn set_standing_role_completion_notified(&self, role: mast_proto::StandingRoleKind, scope_item_id: &str, notified: bool) -> Result<(), String> {
+        self.mutate(|doc| doc.set_standing_role_completion_notified(role, scope_item_id, notified))
     }
 
     /// Re-parent `from`'s children under `to` without hand-off provenance.

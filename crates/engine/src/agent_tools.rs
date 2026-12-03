@@ -1138,6 +1138,11 @@ struct CallContext<'a> {
     /// The project item whose subtree this chat manages on this call (it
     /// holds a manager role right now), else `None`.
     manager_scope: Option<String>,
+    /// The item whose subtree this chat's Manager, Lead or Coordinator role
+    /// reaches with the chat tools on this call, else `None`. Never a
+    /// project Manager's powers: builds, admin batches and the queue read
+    /// `manager_scope` only.
+    role_scope: Option<String>,
     /// The chat's title, for attribution.
     chat_title: String,
     chat_has_parent: bool,
@@ -1729,10 +1734,10 @@ impl AgentToolsService {
         // One precedence rule: a grant the user made on purpose (a Space
         // admin grant, or the personal-assistant designation) wins everywhere,
         // so the manager's narrower reach never applies on top of it.
-        let manager_scope = if admin_space.is_some() || personal_assistant {
-            None
+        let (manager_scope, role_scope) = if admin_space.is_some() || personal_assistant {
+            (None, None)
         } else {
-            self.manager_scope_of(&chat)
+            (self.manager_scope_of(&chat), self.role_scope_of(&chat))
         };
         Ok(CallContext {
             grant,
@@ -1740,6 +1745,7 @@ impl AgentToolsService {
             admin_space,
             personal_assistant,
             manager_scope,
+            role_scope,
             chat_title: chat.title.clone().unwrap_or_default(),
             chat_has_parent: chat.parent_chat_id.is_some(),
             publish_receipt: std::cell::Cell::new(None),
@@ -1796,13 +1802,21 @@ impl AgentToolsService {
     /// chat's own Space. Read from the synced role record on every call, so a
     /// hand-off moves the grant and a rotation ends it at once.
     pub(crate) fn manager_scope_of(&self, chat: &mast_proto::Chat) -> Option<String> {
+        self.live_role_scope(chat, |kind| kind == mast_proto::StandingRoleKind::Manager)
+    }
+
+    /// The item whose subtree the chat's role reaches with the chat tools:
+    /// a project Manager's project, or an item role's own item. Only the
+    /// chat tools read it; an item role never gains a Manager's powers.
+    pub(crate) fn role_scope_of(&self, chat: &mast_proto::Chat) -> Option<String> {
+        self.live_role_scope(chat, |kind| {
+            kind == mast_proto::StandingRoleKind::Manager || crate::coordination_tier::is_item_role(kind)
+        })
+    }
+
+    fn live_role_scope(&self, chat: &mast_proto::Chat, kinds: impl Fn(mast_proto::StandingRoleKind) -> bool) -> Option<String> {
         let role = self.workspace.standing_role_of_chat(&chat.id)?;
-        // An item role's reach is its own subtree, the same mechanism as the
-        // project Manager's reach over its project.
-        if !matches!(
-            role.role,
-            mast_proto::StandingRoleKind::Manager | mast_proto::StandingRoleKind::Lead | mast_proto::StandingRoleKind::Coordinator
-        ) {
+        if !kinds(role.role) {
             return None;
         }
         let space = chat.space_id.as_deref()?;
@@ -3677,7 +3691,7 @@ impl AgentToolsService {
     /// Every chat assigned inside the caller's managed project, or that held a
     /// standing role scoped inside it (live or archived, never the caller), or none when the caller manages nothing.
     pub(crate) fn manager_scope_chats(&self, context: &CallContext) -> Vec<String> {
-        let Some(root) = context.manager_scope.as_deref() else {
+        let Some(root) = context.role_scope.as_deref() else {
             return Vec::new();
         };
         let snapshot = self.work_outline.snapshot(&context.grant.space_id);
@@ -3700,7 +3714,7 @@ impl AgentToolsService {
         let item_role = self
             .workspace
             .standing_role_of_chat(&context.grant.chat_id)
-            .is_some_and(|role| role.role != mast_proto::StandingRoleKind::Manager);
+            .is_some_and(|role| crate::coordination_tier::is_item_role(role.role));
         if item_role {
             let all = self.workspace.read_chats().unwrap_or_default();
             let mut frontier = vec![context.grant.chat_id.clone()];

@@ -477,6 +477,11 @@ impl RegistryDoc {
         if !existed && !record.fallback_chain.is_empty() {
             role_set.insert("fallbackChain".to_owned(), json!(record.fallback_chain));
         }
+        // A new holder of a vacated role has not been told its item is
+        // complete: a reopened item completes again and tells it once more.
+        if existed && self.standing_role_completion_notified(role, scope_item_id) {
+            role_set.insert("completionNotified".to_owned(), json!(false));
+        }
         let mut rows = vec![(KIND_STANDING_ROLES, id, OpKind::Upsert, role_set)];
         if activate_provisional {
             rows.push((
@@ -910,14 +915,16 @@ impl RegistryDoc {
             .is_some_and(|raw| raw.completion_notified)
     }
 
-    /// Record that the completion pass ran; synced, so it survives restarts
-    /// and wake TTL expiry. Repeating it writes nothing.
-    pub fn mark_standing_role_completion_notified(
+    /// Record that the completion pass ran (`true`), or that the item
+    /// reopened so its next completion is told again (`false`); synced, so
+    /// it survives restarts and wake TTL expiry. Repeating it writes nothing.
+    pub fn set_standing_role_completion_notified(
         &mut self,
         role: StandingRoleKind,
         scope_item_id: &str,
+        notified: bool,
     ) -> Result<(), String> {
-        if self.standing_role_completion_notified(role, scope_item_id) {
+        if self.standing_role_completion_notified(role, scope_item_id) == notified {
             return Ok(());
         }
         let id = standing_role_id(role, scope_item_id);
@@ -926,7 +933,7 @@ impl RegistryDoc {
             KIND_STANDING_ROLES,
             id,
             OpKind::Update,
-            fields([("completionNotified", json!(true))]),
+            fields([("completionNotified", json!(notified))]),
         )])
     }
 

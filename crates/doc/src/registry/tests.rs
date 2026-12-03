@@ -552,10 +552,24 @@ fn the_completion_marker_is_set_once_and_survives_a_holder_rotation() {
     let (mut doc, item) = role_doc(&["first", "second"]);
     doc.adopt_standing_role(StandingRoleKind::Manager, &item, "first", &[]).unwrap();
     assert!(!doc.standing_role_completion_notified(StandingRoleKind::Manager, &item));
-    doc.mark_standing_role_completion_notified(StandingRoleKind::Manager, &item).unwrap();
-    doc.mark_standing_role_completion_notified(StandingRoleKind::Manager, &item).unwrap();
+    doc.set_standing_role_completion_notified(StandingRoleKind::Manager, &item, true).unwrap();
+    doc.set_standing_role_completion_notified(StandingRoleKind::Manager, &item, true).unwrap();
     assert!(doc.standing_role_completion_notified(StandingRoleKind::Manager, &item));
-    assert!(doc.mark_standing_role_completion_notified(StandingRoleKind::Lead, &item).is_err(), "no such role");
+    assert!(doc.set_standing_role_completion_notified(StandingRoleKind::Lead, &item, true).is_err(), "no such role");
+    doc.set_standing_role_completion_notified(StandingRoleKind::Manager, &item, false).unwrap();
+    assert!(!doc.standing_role_completion_notified(StandingRoleKind::Manager, &item), "a reopened item clears it");
+}
+
+#[test]
+fn adopting_a_vacated_role_clears_the_completion_marker() {
+    let (mut doc, item) = role_doc(&["first"]);
+    // A settings write leaves a role row with no holder.
+    doc.set_manager_read_only(&item, false, "op-read-only").unwrap();
+    assert_eq!(doc.standing_role_chat(StandingRoleKind::Manager, &item), None);
+    doc.set_standing_role_completion_notified(StandingRoleKind::Manager, &item, true).unwrap();
+    doc.adopt_standing_role(StandingRoleKind::Manager, &item, "first", &[]).unwrap();
+    assert_eq!(doc.standing_role_chat(StandingRoleKind::Manager, &item).as_deref(), Some("first"));
+    assert!(!doc.standing_role_completion_notified(StandingRoleKind::Manager, &item), "the new holder is told again");
 }
 
 #[test]

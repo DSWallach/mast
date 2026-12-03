@@ -1579,7 +1579,14 @@ impl OrchestratorWakes {
             let done = snapshot.items.iter().any(|i| {
                 i.id == role.scope_item_id && i.status == mast_proto::WorkItemStatus::Completed
             });
-            if !done || self.inner.workspace.standing_role_completion_notified(role.role, &role.scope_item_id) {
+            let notified = self.inner.workspace.standing_role_completion_notified(role.role, &role.scope_item_id);
+            if !done && notified {
+                // The item reopened: its next completion tells the holder again.
+                let this = self.clone();
+                let (kind, scope) = (role.role, role.scope_item_id.clone());
+                let _ = tokio::task::spawn_blocking(move || this.inner.workspace.set_standing_role_completion_notified(kind, &scope, false)).await;
+            }
+            if !done || notified {
                 continue;
             }
             // A holder the router has not heard of yet waits for the next
@@ -1659,7 +1666,7 @@ impl OrchestratorWakes {
             // expired wake dedupe cannot send the final-status wake again.
             let this = self.clone();
             let (kind, scope) = (role.role, role.scope_item_id.clone());
-            let _ = tokio::task::spawn_blocking(move || this.inner.workspace.mark_standing_role_completion_notified(kind, &scope)).await;
+            let _ = tokio::task::spawn_blocking(move || this.inner.workspace.set_standing_role_completion_notified(kind, &scope, true)).await;
         }
         if !recorded.is_empty() {
             self.after_ingest(recorded).await;

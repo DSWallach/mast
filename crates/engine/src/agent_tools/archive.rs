@@ -297,7 +297,7 @@ impl AgentToolsService {
         // grant or the assistant outranks it.
         let wider = context.personal_assistant
             || context.admin_space.as_deref() == Some(context.grant.space_id.as_str());
-        if context.manager_scope.is_some() && !wider {
+        if context.role_scope.is_some() && !wider {
             scope = self.manager_scope_chats(context).into_iter().collect();
         }
         (chats, scope)

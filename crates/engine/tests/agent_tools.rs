@@ -10104,6 +10104,56 @@ async fn a_chat_with_no_manager_role_gets_no_project_reach() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_item_role_reaches_its_chats_but_has_no_manager_powers() {
+    use mast_proto::StandingRoleKind;
+    for kind in [StandingRoleKind::Lead, StandingRoleKind::Coordinator] {
+        let (rig, p) = manager_rig().await;
+        rig.core.workspace.adopt_standing_role(kind, &p.ticket, HAND_CHAT, &[]).unwrap();
+        rig.core
+            .workspace
+            .create_chat_with_parent("chat-ir-worker", Some(SPACE), None, None, None, Some(HAND_CHAT.into()))
+            .unwrap();
+        let (_lease, token) = mint_token(&rig, HAND_CHAT);
+        // Not a project Manager: no manager scope, so no "project's manager chat" relay header.
+        assert!(auth_origin(&rig, &token).await.get("managerScopeItemId").is_none(), "{kind:?}");
+        let scope = tool(&rig, &token, "chat_project_scope_chats", json!({})).await.unwrap();
+        assert!(ids(&scope["managerChatIds"]).contains(&"chat-ir-worker".to_owned()), "{kind:?}: {scope}");
+
+        let build = tool(
+            &rig,
+            &token,
+            "approved_build_control",
+            json!({ "action": "freeze", "item": p.ticket, "suiteId": "s1", "idempotencyKey": "ir-build" }),
+        )
+        .await
+        .unwrap_err();
+        assert!(build.contains("only the Manager of this item's project"), "{kind:?}: {build}");
+        let batch = admin(&rig, &token, json!({ "read": true })).await.unwrap_err();
+        assert!(batch.contains("does not hold a project manager role"), "{kind:?}: {batch}");
+        let pause = tool(&rig, &token, "work_queue_pause", json!({ "paused": true, "reason": "r", "idempotencyKey": "ir-pause" }))
+            .await
+            .unwrap_err();
+        assert!(pause.contains("only the project's Manager role holder"), "{kind:?}: {pause}");
+        assert!(!snapshot(&rig).item(&p.project).unwrap().queue_paused, "{kind:?}: the queue is untouched");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_assistant_role_gets_no_subtree_or_parent_reach() {
+    use mast_proto::StandingRoleKind;
+    let (rig, p) = manager_rig().await;
+    rig.core
+        .workspace
+        .create_chat_with_parent("chat-asst-child", Some(SPACE), None, None, None, Some(HAND_CHAT.into()))
+        .unwrap();
+    rig.core.workspace.adopt_standing_role(StandingRoleKind::Assistant, &p.ticket, HAND_CHAT, &[]).unwrap();
+    let (_lease, token) = mint_token(&rig, HAND_CHAT);
+    let scope = tool(&rig, &token, "chat_project_scope_chats", json!({})).await.unwrap();
+    assert!(ids(&scope["managerChatIds"]).is_empty(), "{scope}");
+    assert!(auth_origin(&rig, &token).await.get("managerScopeItemId").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_manager_edits_only_its_projects_outline() {
     let (rig, p) = manager_rig().await;
     let (_lease, token) = mint_token(&rig, CHAT);
@@ -13971,6 +14021,20 @@ async fn living_doc_register_is_for_the_projects_manager_lead_and_admin_only() {
     rig.core.sessions.agent_tokens().admin().grant("chat-lr-admin", SPACE, Some(600), true);
     let (_l, admin) = mint_token(&rig, "chat-lr-admin");
     assert_eq!(reg(admin, "lr-admin").await.unwrap()["row"]["registered"], true);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lead_that_omits_the_project_registers_on_its_own_project() {
+    use mast_proto::StandingRoleKind;
+    let (rig, p) = living_doc_rig().await;
+    rig.core.workspace.adopt_standing_role(StandingRoleKind::Lead, &p.ticket, HAND_CHAT, &[]).unwrap();
+    let (_l, lead) = mint_token(&rig, HAND_CHAT);
+    let reply = tool(&rig, &lead, "living_doc_register", json!({ "doc": "docs/a.md", "idempotencyKey": "lr-lead-implicit" }))
+        .await
+        .unwrap();
+    assert_eq!(reply["row"]["docId"], "repo:docs/a.md", "{reply}");
+    let rows = rig.client.call(methods::GET_LIVING_DOCS, json!({ "projectId": p.project })).await.unwrap();
+    assert_eq!(rows["rows"].as_array().map(Vec::len), Some(1), "registered on the Lead's project: {rows}");
 }
 
 /// Exempt receipts in the engine's persisted living-docs ledger.
