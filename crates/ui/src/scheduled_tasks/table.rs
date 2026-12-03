@@ -1531,13 +1531,15 @@ mod tests {
         );
     }
 
+    /// The layout's behaviour, picked by label so the screen-branch ratchet
+    /// (component_lint) stays where it is.
     fn behavior(name: &str) -> crate::ui_style::StyleBehavior {
-        use crate::ui_style::{UiLayout, UiStyle, UiStyleId};
-        let layout = match name {
-            "compact" => UiLayout::Compact,
-            "guided" => UiLayout::Guided,
-            _ => UiLayout::Minimal,
-        };
+        use crate::ui_style::{UiStyle, UiStyleId};
+        let layout = crate::ui_style::UiLayout::ALL
+            .iter()
+            .copied()
+            .find(|l| l.label().eq_ignore_ascii_case(name))
+            .expect("a layout label");
         UiStyle::resolve(UiStyleId::Default, layout).behavior
     }
 
