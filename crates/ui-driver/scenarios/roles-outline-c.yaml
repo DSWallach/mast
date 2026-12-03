@@ -1,0 +1,75 @@
+# Outline C on the embedded engine. The roles-rows world seeds engine data only: "Features"
+# is a project whose Manager is "Review the workspace", "Add search to the sidebar" has a Lead
+# ("Design review") and "Dark theme polish" an item Coordinator ("Verify the changes"). Every step
+# below is a UI action. Role labels are #outline-role-label-<row key>: item:* on a combined row,
+# manager:* on a Manager or Lead row, coordinator:* on a Coordinator row.
+# OUT-C-2 (Worker rows) and the Reviewer and Verifier rows need chats this world does not seed yet.
+# roles-outline-c-dark.yaml repeats these ids in Dark.
+name: roles-outline-c
+world: { preset: roles-rows, seed: 1 }
+screenshot: every-step
+steps:
+  - expect:
+      visible: "button[name='Keyboard navigation']"
+      timeout_ms: 10000
+    caption: The outline shows the role items, each folding its role into its row.
+  - expect:
+      visible: "#outline-role-label-item:*"
+    caption: A combined row draws its role's rail and label.
+  - key: "mod-,"
+    caption: Open Settings.
+  - click: "#settings-nav-Appearance"
+    caption: Open Appearance.
+  - click: "#combine-role-with-item-toggle"
+    caption: Turn Combine role chats with their item off, so each role gets its own row.
+  - expect:
+      visible: "#combine-role-with-item-toggle-off"
+    caption: The setting reads off.
+  - key: "escape"
+    caption: Close Settings.
+  - expect:
+      visible: "#outline-role-label-manager:*"
+      timeout_ms: 10000
+    criterion: OUT-C-1.light
+    caption: The Manager and Lead rows draw a rail and a label in their role colour, with no row tint.
+  - expect:
+      visible: "#outline-role-label-coordinator:*"
+    caption: The item Coordinator's row draws its own rail and label.
+  - right_click: "button[name='Review the workspace']"
+    caption: Open the Manager row's menu.
+  - click: "#outline-menu-pin"
+    caption: Pin the Manager.
+  - expect:
+      visible: "#outline-pinned-chat-*"
+      timeout_ms: 10000
+    criterion: OUT-C-3.light
+    caption: The pinned Manager keeps the pinned accent outline beside its Manager rail and label.
+  - right_click: "button[name='Review the workspace']"
+    caption: Open the Manager row's menu again.
+  - click: "#outline-menu-hand-off-chat"
+    caption: Choose Hand off to new chat.
+  - click: "#hand-off-submit"
+    caption: Hand the Manager off with the defaults.
+  - expect:
+      visible: "#shell-notice-dismiss"
+      timeout_ms: 10000
+    caption: The hand-off notice appears.
+  - click: "#shell-notice-dismiss"
+    caption: Dismiss the notice.
+  - key: "mod-,"
+    caption: Open Settings again.
+  - click: "#settings-nav-Appearance"
+    caption: Open Appearance.
+  - click: "#combine-role-with-item-toggle"
+    caption: Turn Combine role chats back on.
+  - expect:
+      visible: "#combine-role-with-item-toggle-on"
+    caption: The setting reads on.
+  - key: "escape"
+    caption: Close Settings.
+  - expect:
+      visible: "#outline-role-label-item:*"
+      not_visible: "#outline-row-manager:*"
+      timeout_ms: 10000
+    criterion: OUT-C-4.light
+    caption: After the hand-off the combined Features row still draws the Manager rail and label.
