@@ -151,12 +151,17 @@ The first T1 and T2 workers ran in-session and stopped at a session restart. The
 
 ## After D-70 is approved
 
+**D-70 was approved by David on 2026-12-03 at 14:41, so the hold is lifted.** At dispatch, T3 and T4 had not landed yet. So each worker below creates its branch from origin/work/mast-ui-overhaul at 7dfc9b0b7, then first merges its predecessor's reviewed branch:
+- T4b merges origin/work/uio-t4-r4 (head b8d7b182d, R4 stripe and ring).
+- T5 merges origin/work/uio-t3-layouts (head 519e9bc30, approved).
+When the Manager lands those branches, the merge is already in, so it lands cleanly. If the predecessor's head moves, merge the new head before you hand in.
+
 ### T4b · Right-pane fill and panel fills (R3; item b4f5b14c, or a new child item)
 
-**Base:** origin/work/mast-ui-overhaul head after T4 (R4) lands. **Branch:** `work/uio-t4b-pane-fill`. **Reviewer:** Sonnet high.
+**Base:** origin/work/mast-ui-overhaul at 7dfc9b0b7 plus a merge of origin/work/uio-t4-r4. **Branch:** `work/uio-t4b-pane-fill`. **Item:** a new child item, "Right-pane fill and panel fills (R3, D-70)". **Reviewer:** Sonnet high.
 
 > You are a worker on the Mast UI overhaul (project 4faa6e21, REQ R3, directive D-70).
-> 1. Create a worktree from origin/work/mast-ui-overhaul on the new branch work/uio-t4b-pane-fill, call bind_chat_worktree, read docs/plans/ui-overhaul/WORKER-RULES.md and follow it exactly.
+> 1. Create a worktree from origin/work/mast-ui-overhaul on the new branch work/uio-t4b-pane-fill, then `git merge origin/work/uio-t4-r4`. Call bind_chat_worktree, read docs/plans/ui-overhaul/WORKER-RULES.md and follow it exactly.
 > 2. Read docs/design/overhaul/README.md §Colour rules and the `D-70` block at the end of `_shared/overhaul.css`.
 > 3. **Panel fills.**
 >    - The sidebar grey (`Theme.surface`/glass) stays only on the Overview rail.
@@ -170,10 +175,10 @@ The first T1 and T2 workers ran in-session and stopped at a session restart. The
 
 ### T5 · Compact without a right pane: the pane as main window plus a bottom dock (R7, R8; item a1dd3558)
 
-**Base:** origin/work/mast-ui-overhaul head after T3 lands. **Branch:** `work/uio-t5-compact-dock`. **Reviewer:** Sonnet high.
+**Base:** origin/work/mast-ui-overhaul at 7dfc9b0b7 plus a merge of origin/work/uio-t3-layouts. **Branch:** `work/uio-t5-compact-dock`. **Reviewer:** Sonnet high.
 
 > You are a worker on the Mast UI overhaul (project 4faa6e21, item a1dd3558, REQs R7 and R8, directive D-70).
-> 1. Create a worktree from origin/work/mast-ui-overhaul on the new branch work/uio-t5-compact-dock, call bind_chat_worktree, read docs/plans/ui-overhaul/WORKER-RULES.md and follow it exactly.
+> 1. Create a worktree from origin/work/mast-ui-overhaul on the new branch work/uio-t5-compact-dock, then `git merge origin/work/uio-t3-layouts`. Call bind_chat_worktree, read docs/plans/ui-overhaul/WORKER-RULES.md and follow it exactly.
 > 2. Read the D-70 rule in docs/design/overhaul/README.md, the Compact views of pages 01, 03, 07, 08 and 10 (open the HTML with `#light,Compact`), and the D-70 CSS block at the end of `_shared/overhaul.css`.
 > 3. **R7 · Compact has no right pane and no icon rail.**
 >    - Opening any right-pane surface (Item, Team, Changes, a file or artifact tab, the Scheduled definition, the Review pane) makes it the main window, using the existing right-pane tab strip as its header, with a Close (esc) control.
