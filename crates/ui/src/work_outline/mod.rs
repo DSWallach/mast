@@ -44,6 +44,7 @@ pub(crate) mod optimistic;
 pub(crate) mod outline_view;
 pub(crate) mod proposal_diff;
 pub(crate) mod required_actions;
+pub(crate) mod set_role;
 pub(crate) mod required_actions_view;
 pub(crate) mod restructure;
 pub(crate) mod revision_diff;

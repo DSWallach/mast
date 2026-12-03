@@ -511,6 +511,11 @@ impl Shell {
                     details.set_status(status, cx)
                 })
             }
+            MenuAction::SetRole(choice) => {
+                if let Some((space_id, item_id)) = target {
+                    self.open_set_role(&space_id, &item_id, choice, cx);
+                }
+            }
             MenuAction::AddInstruction => {
                 self.with_menu_details(target, window, cx, |details, window, cx| {
                     details.begin_instruction_draft(None, window, cx)
@@ -850,7 +855,11 @@ mod tests {
             gpui_base::init(cx);
             cx.set_global(Theme::default());
             crate::app_menus::init(cx);
-            settings::init(settings::UiSettings::default(), &settings_dir, cx);
+            // These tests drive the Manager's own row; combining is tested in
+            // the model tests (`combined_role_*`).
+            let mut ui_settings = settings::UiSettings::default();
+            ui_settings.combine_role_with_item = false;
+            settings::init(ui_settings, &settings_dir, cx);
             // The chat route renders the transcript too.
             crate::history::init(
                 Default::default(),
@@ -1110,7 +1119,7 @@ mod tests {
         })
     }
 
-    const ITEM_ENTRIES: [&str; 24] = [
+    const ITEM_ENTRIES: [&str; 26] = [
         "open-details",
         "start-chat",
         "rename",
@@ -1132,6 +1141,8 @@ mod tests {
         "copy-path",
         "archive",
         "restore",
+        "set-manager",
+        "set-coordinator",
         "undo",
         "redo",
         "recent-changes",

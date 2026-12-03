@@ -727,6 +727,8 @@ pub struct UiSettings {
     /// Keep pinned sessions visible in the Overview sidebar when every
     /// ancestor row is collapsed.
     pub pinned_always_visible: bool,
+    /// Fold a Manager or Coordinator chat into its work item's outline row.
+    pub combine_role_with_item: bool,
     pub show_scheduled_tasks_in_overview: bool,
     pub sidebar_show_project_icon: bool,
     pub sidebar_show_harness: bool,
@@ -987,6 +989,7 @@ impl Default for UiSettings {
             team_tab_visibility: TeamTabVisibility::Auto,
             compact_single_chat: true,
             pinned_always_visible: false,
+            combine_role_with_item: true,
             show_scheduled_tasks_in_overview: true,
             sidebar_show_project_icon: true,
             sidebar_show_harness: true,

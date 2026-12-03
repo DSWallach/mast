@@ -944,6 +944,7 @@ fn round_trip() {
         team_tab_visibility: TeamTabVisibility::Auto,
         compact_single_chat: true,
         pinned_always_visible: true,
+        combine_role_with_item: false,
         show_scheduled_tasks_in_overview: false,
         sidebar_show_project_icon: false,
         sidebar_show_project_label: false,
@@ -1187,6 +1188,17 @@ fn pinned_always_visible_defaults_off_and_persists() {
     settings.pinned_always_visible = true;
     settings.save(dir.path()).unwrap();
     assert!(UiSettings::load_for_startup(dir.path()).pinned_always_visible);
+}
+
+#[test]
+fn combine_role_with_item_defaults_on_and_persists() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(UiSettings::path(dir.path()), "{}").unwrap();
+    let mut settings = UiSettings::load_for_startup(dir.path());
+    assert!(settings.combine_role_with_item);
+    settings.combine_role_with_item = false;
+    settings.save(dir.path()).unwrap();
+    assert!(!UiSettings::load_for_startup(dir.path()).combine_role_with_item);
 }
 
 #[test]

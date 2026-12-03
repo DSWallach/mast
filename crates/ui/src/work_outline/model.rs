@@ -33,7 +33,7 @@
 //! survive snapshot refreshes.
 use std::collections::{HashMap, HashSet};
 
-use mast_proto::{ChatIndicator, StandingRoleKind};
+use mast_proto::{ChatIndicator, StandingRoleKind, StandingRoleState};
 
 use super::store::{
     WorkItemEffectiveStatus, WorkItemStatus, WorkItemView, WorkOutlineLoad, WorkOutlineSnapshot,
@@ -66,6 +66,18 @@ pub(crate) mod row_key {
     /// the Chat behind it.
     pub(crate) fn manager(space_id: &str, item_id: &str) -> String {
         format!("manager:{space_id}:{item_id}")
+    }
+    /// An item's Coordinator row (same stability as the Manager's).
+    pub(crate) fn coordinator(space_id: &str, item_id: &str) -> String {
+        format!("coordinator:{space_id}:{item_id}")
+    }
+    /// The row key of the `kind` role of an item.
+    pub(crate) fn role(kind: super::RoleRowKind, space_id: &str, item_id: &str) -> String {
+        if kind.is_coordinator() {
+            coordinator(space_id, item_id)
+        } else {
+            manager(space_id, item_id)
+        }
     }
 }
 
@@ -123,6 +135,9 @@ pub(crate) struct OutlineOptions {
     pub compact_single_chat: bool,
     /// Pinned sessions stay listed under a collapsed row at any depth.
     pub pinned_always_visible: bool,
+    /// Fold a live Manager or Coordinator Chat into its work item's row
+    /// (`combineRoleWithItem`). Off at model level; the Outline view sets it.
+    pub combine_role_with_item: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,22 +176,77 @@ pub(crate) struct ItemRow {
     /// The item's only Chat, folded into this row (see [`compactable_chat`]).
     /// Its own row is not emitted; its key resolves to this row.
     pub compact_chat: Option<ChatRow>,
+    /// The item's live Manager or Coordinator, folded into this row when
+    /// `combine_role_with_item` is on. Its own row is not emitted; its keys
+    /// and its Chat's key resolve to this row.
+    pub combined_role: Option<Box<RoleRow>>,
+    /// The combined role's Chat, so the row opens it like a compact Chat.
+    pub combined_chat: Option<Box<ChatRow>>,
 }
 
 impl ItemRow {
+    /// The Chat folded into this row: a compact single Chat, or the Chat of
+    /// the combined role. Either way the row opens it and its key resolves here.
+    pub(crate) fn folded_chat(&self) -> Option<&ChatRow> {
+        self.compact_chat.as_ref().or(self.combined_chat.as_deref())
+    }
+
     pub(crate) fn needs_user_action(&self) -> bool {
         self.effective_status == WorkItemEffectiveStatus::UserActionRequired
             || self.unresolved_actions > 0
     }
 }
 
-/// A project's pinned Manager row. A placeholder until the first message
-/// creates the Chat (`chat_id` is `None`); afterwards it stands for whichever
-/// Chat currently holds the role.
+/// Which standing role a [`RoleRow`] stands for, and at what level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RoleRowKind {
+    ProjectManager,
+    ProjectCoordinator,
+    ItemManager,
+    ItemCoordinator,
+}
+
+impl RoleRowKind {
+    /// The row kind for a standing role of `role` on an item, or `None` for a
+    /// kind the Outline shows no row for.
+    pub(crate) fn for_role(role: StandingRoleKind, is_project: bool) -> Option<Self> {
+        match (role, is_project) {
+            (StandingRoleKind::Manager, true) => Some(Self::ProjectManager),
+            (StandingRoleKind::Manager, false) => Some(Self::ItemManager),
+            (StandingRoleKind::Coordinator, true) => Some(Self::ProjectCoordinator),
+            (StandingRoleKind::Coordinator, false) => Some(Self::ItemCoordinator),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_project(self) -> bool {
+        matches!(self, Self::ProjectManager | Self::ProjectCoordinator)
+    }
+
+    pub(crate) fn is_coordinator(self) -> bool {
+        matches!(self, Self::ProjectCoordinator | Self::ItemCoordinator)
+    }
+
+    /// "Manager" or "Coordinator".
+    pub(crate) fn name(self) -> &'static str {
+        if self.is_coordinator() {
+            "Coordinator"
+        } else {
+            "Manager"
+        }
+    }
+}
+
+/// A Manager or Coordinator row: first among its item's children. A
+/// placeholder until the first message creates the Chat (`chat_id` is `None`);
+/// afterwards it stands for whichever Chat currently holds the role.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct ManagerRow {
+pub(crate) struct RoleRow {
+    pub kind: RoleRowKind,
     pub space_id: String,
     pub item_id: String,
+    /// The item's title, for the "Manager · <item>" label of an item role.
+    pub item_title: String,
     pub chat_id: Option<String>,
     /// The holder's model label (the Overview's model badge); `None` until
     /// the Chat exists.
@@ -184,16 +254,36 @@ pub(crate) struct ManagerRow {
     pub status: Option<ChatIndicator>,
     /// The holder's chat title; `None` until the Chat exists.
     pub title: Option<String>,
+    /// A hand-off is in flight (`StandingRoleState::HandingOff`).
+    pub handing_off: bool,
 }
 
-impl ManagerRow {
-    /// The name shown on the row: the holder's title, else the role name.
+impl RoleRow {
+    /// The holder's title, else the role name ("Manager", "Coordinator").
     pub(crate) fn label(&self) -> &str {
         self.title
             .as_deref()
             .map(str::trim)
             .filter(|title| !title.is_empty())
-            .unwrap_or("Manager")
+            .unwrap_or_else(|| self.kind.name())
+    }
+
+    /// [`Self::label`], with an item role's fallback naming its item:
+    /// "Manager \u{b7} <item>".
+    pub(crate) fn display_label(&self) -> String {
+        let label = self.label();
+        if self.title.as_deref().is_some_and(|t| !t.trim().is_empty())
+            || self.kind.is_project()
+            || self.item_title.trim().is_empty()
+        {
+            label.to_owned()
+        } else {
+            format!("{label} \u{b7} {}", self.item_title.trim())
+        }
+    }
+
+    pub(crate) fn is_placeholder(&self) -> bool {
+        self.chat_id.is_none()
     }
 }
 
@@ -216,7 +306,7 @@ pub(crate) enum OutlineRowKind {
         hidden: bool,
     },
     Item(ItemRow),
-    Manager(ManagerRow),
+    Role(RoleRow),
     Chat(ChatRow),
     Unassociated {
         space_id: Option<String>,
@@ -257,16 +347,16 @@ impl OutlineRow {
         }
     }
 
-    pub(crate) fn manager(&self) -> Option<&ManagerRow> {
+    pub(crate) fn role(&self) -> Option<&RoleRow> {
         match &self.kind {
-            OutlineRowKind::Manager(manager) => Some(manager),
+            OutlineRowKind::Role(manager) => Some(manager),
             _ => None,
         }
     }
 
     /// The Chat a compact item row stands for.
     pub(crate) fn compact_chat(&self) -> Option<&ChatRow> {
-        self.item().and_then(|item| item.compact_chat.as_ref())
+        self.item().and_then(|item| item.folded_chat())
     }
 
     /// The Chat Enter / click opens: a Chat row's own, or a compact item
@@ -283,7 +373,7 @@ impl OutlineRow {
                 Some(space_id)
             }
             OutlineRowKind::Item(item) => Some(&item.space_id),
-            OutlineRowKind::Manager(manager) => Some(&manager.space_id),
+            OutlineRowKind::Role(manager) => Some(&manager.space_id),
             OutlineRowKind::Chat(chat) => chat.chat.space_id.as_deref(),
             OutlineRowKind::Unassociated { space_id, .. } => space_id.as_deref(),
         }
@@ -509,11 +599,16 @@ pub(crate) fn flatten(
     model
 }
 
-/// A pinned session row: a Chat, or a Manager whose current Chat is pinned.
+/// A pinned session row: a Chat, a role whose current Chat is pinned, or an
+/// item row with a pinned role Chat folded into it.
 fn is_pinned_session(node: &Node, pins: &HashSet<String>) -> bool {
     match &node.kind {
+        OutlineRowKind::Item(ItemRow {
+            combined_chat: Some(chat),
+            ..
+        }) => pins.contains(&chat.chat.id),
         OutlineRowKind::Chat(row) => !row.dangling && pins.contains(&row.chat.id),
-        OutlineRowKind::Manager(ManagerRow {
+        OutlineRowKind::Role(RoleRow {
             chat_id: Some(chat_id),
             ..
         }) => pins.contains(chat_id),
@@ -736,59 +831,110 @@ fn item_node<'s>(
     }
     let completed = item.effective_status == WorkItemEffectiveStatus::Completed;
     let archived = item.archived_at.is_some();
-    // A project's Manager Chat is shown by its Manager row, not as a Chat row
-    // beside it (and never folded into the project's own row).
-    let manager_role = item
-        .is_project
-        .then(|| snapshot.standing_role(StandingRoleKind::Manager, &item.id))
-        .flatten();
-    let manager_chat_id = manager_role.and_then(|role| role.current_chat_id.clone());
-    let manager_chat_node = manager_chat_id.as_deref().and_then(|id| {
-        let at = chat_nodes.iter().position(|node| {
-            matches!(&node.kind, OutlineRowKind::Chat(row) if row.chat.id == id && !row.dangling)
-        })?;
-        Some(chat_nodes.remove(at))
-    });
-    // The placeholder is chrome, not content: it never keeps a hidden
-    // project in view, and it stays out of filtered and searched views.
-    let show_manager_without_node = (manager_chat_id.is_some()
-        || matches!(item.effective_coordination(snapshot), mast_proto::ProjectCoordination::Manager { .. }))
-        && item.is_project
-        && !archived
-        && !options.attention_only
-        && options.query.is_empty()
-        && manager_chat_node.is_none();
+    // A role's Chat is shown by its role row (or folded into the item's row),
+    // not as a Chat row beside it, and never as the item's compact Chat.
+    let is_project = item.is_project;
+    let hide_placeholder = archived || options.attention_only || !options.query.is_empty();
+    let mut roles: Vec<RoleParts> = Vec::new();
+    // A vacant project Manager shows only while the project is in Manager
+    // mode (A1's coordination setting); a held role always shows.
+    let manager_mode = matches!(
+        item.effective_coordination(snapshot),
+        mast_proto::ProjectCoordination::Manager { .. }
+    );
+    for role_kind in [StandingRoleKind::Manager, StandingRoleKind::Coordinator] {
+        let Some(kind) = RoleRowKind::for_role(role_kind, is_project) else {
+            continue;
+        };
+        let role = snapshot.standing_role(role_kind, &item.id);
+        let chat_id = role.and_then(|role| role.current_chat_id.clone());
+        let chat_node = chat_id.as_deref().and_then(|id| {
+            let at = chat_nodes.iter().position(|node| {
+                matches!(&node.kind, OutlineRowKind::Chat(row) if row.chat.id == id && !row.dangling)
+            })?;
+            Some(chat_nodes.remove(at))
+        });
+        // The placeholder is chrome, not content: it never keeps a hidden
+        // project in view, and it stays out of filtered and searched views.
+        // Only a project's Manager has one; a role on another item exists
+        // once something holds it.
+        let placeholder = is_project
+            && !kind.is_coordinator()
+            && (chat_id.is_some() || manager_mode)
+            && !hide_placeholder
+            && chat_node.is_none();
+        if role.is_none() && !placeholder {
+            continue;
+        }
+        roles.push(RoleParts {
+            kind,
+            chat_id,
+            chat_node,
+            placeholder,
+            handing_off: role.is_some_and(|role| role.state == StandingRoleState::HandingOff),
+        });
+    }
     let self_visible =
         (!archived || options.show_archived) && (!completed || !options.hide_completed);
-    let has_visible_below =
-        !children.is_empty() || !chat_nodes.is_empty() || manager_chat_node.is_some();
+    let has_visible_below = !children.is_empty()
+        || !chat_nodes.is_empty()
+        || roles.iter().any(|role| role.chat_node.is_some());
     if !(has_visible_below || (!options.attention_only && under_match && self_visible)) {
         if completed && !archived && options.hide_completed && options.query.is_empty() {
             ctx.hidden_completed += 1;
         }
         return None;
     }
-    let has_manager_row = manager_chat_node.is_some() || show_manager_without_node;
-    let compact_chat = (options.compact_single_chat && !has_manager_row)
+    // An item with a role never compacts its Chat into its row.
+    let has_role = !roles.is_empty() || snapshot.standing_roles.iter().any(|r| r.scope_item_id == item.id);
+    let compact_chat = (options.compact_single_chat && !has_role)
         .then(|| compactable_chat(&children, &chat_nodes))
         .flatten();
     if compact_chat.is_some() {
         chat_nodes.clear();
     }
+    let item_title = if item.title.trim().is_empty() {
+        "Untitled".to_string()
+    } else {
+        item.title.clone()
+    };
+    // A live role folds into the item's row (the first one, when an item
+    // holds several); a placeholder never does.
+    let mut combined_role: Option<RoleRow> = None;
+    let mut combined_chat: Option<ChatRow> = None;
+    let mut combined_kids: Vec<Node> = Vec::new();
+    let mut role_rows: Vec<Node> = Vec::new();
+    for parts in roles {
+        let combine = options.combine_role_with_item
+            && combined_role.is_none()
+            && parts.chat_node.is_some();
+        if combine {
+            combined_chat = match parts.chat_node.as_ref().map(|node| &node.kind) {
+                Some(OutlineRowKind::Chat(row)) => Some(row.clone()),
+                _ => None,
+            };
+        }
+        let (row, kids) = role_row(space_id, &item.id, &item_title, parts);
+        if combine {
+            combined_role = row.as_ref().and_then(|node| match &node.kind {
+                OutlineRowKind::Role(role) => Some(role.clone()),
+                _ => None,
+            });
+            combined_kids = kids;
+        } else if let Some(mut node) = row {
+            node.children = kids;
+            role_rows.push(node);
+        }
+    }
     // Keep pinned chats at the top of their own generation, before child
-    // work items, without disturbing either group's existing order.
+    // work items, without disturbing either group's existing order. A
+    // combined role's sub-chats follow the pinned chats.
     let (pinned, other): (Vec<_>, Vec<_>) = chat_nodes.into_iter().partition(|node| {
         matches!(&node.kind, OutlineRowKind::Chat(row) if options.pinned_chats.contains(&row.chat.id))
     });
-    let manager = manager_row(
-        space_id,
-        &item.id,
-        manager_chat_id.as_deref(),
-        manager_chat_node,
-        show_manager_without_node,
-    );
-    let mut ordered: Vec<Node> = manager.into_iter().collect();
+    let mut ordered: Vec<Node> = role_rows;
     ordered.extend(pinned);
+    ordered.extend(combined_kids);
     ordered.extend(children);
     ordered.extend(other);
     let children = ordered;
@@ -797,11 +943,7 @@ fn item_node<'s>(
         kind: OutlineRowKind::Item(ItemRow {
             space_id: space_id.to_string(),
             item_id: item.id.clone(),
-            title: if item.title.trim().is_empty() {
-                "Untitled".to_string()
-            } else {
-                item.title.clone()
-            },
+            title: item_title,
             status: item.status,
             waiting_until: item.waiting_until,
             effective_status: item.effective_status,
@@ -822,23 +964,39 @@ fn item_node<'s>(
             archived,
             kept_for_descendants: !self_visible,
             compact_chat,
+            combined_role: combined_role.map(Box::new),
+            combined_chat: combined_chat.map(Box::new),
         }),
         children,
     })
 }
 
-/// The Manager row of a project: first among its children. Built from the
-/// Manager Chat's own node when it is shown (its sub-chats nest under the
-/// row). Without that node, `placeholder` (the row may show without a visible
-/// Chat) builds it from the role alone: a Chat the filters hide, or no Chat
-/// yet.
-fn manager_row(
-    space_id: &str,
-    item_id: &str,
-    chat_id: Option<&str>,
+/// One role found on an item, before it becomes a row.
+struct RoleParts {
+    kind: RoleRowKind,
+    chat_id: Option<String>,
     chat_node: Option<Node>,
     placeholder: bool,
-) -> Option<Node> {
+    handing_off: bool,
+}
+
+/// The row of a role, and the Chat nodes nested under its Chat. Built from the
+/// role Chat's own node when it is shown; without one, `placeholder` builds it
+/// from the role alone (no Chat yet). `None` when neither applies: a Chat the
+/// filters hide.
+fn role_row(
+    space_id: &str,
+    item_id: &str,
+    item_title: &str,
+    parts: RoleParts,
+) -> (Option<Node>, Vec<Node>) {
+    let RoleParts {
+        kind,
+        chat_id,
+        chat_node,
+        placeholder,
+        handing_off,
+    } = parts;
     let (model, status, title, children) = match chat_node {
         Some(Node {
             kind: OutlineRowKind::Chat(row),
@@ -851,20 +1009,24 @@ fn manager_row(
             children,
         ),
         _ if placeholder => (None, None, None, Vec::new()),
-        _ => return None,
+        _ => return (None, Vec::new()),
     };
-    Some(Node {
-        key: row_key::manager(space_id, item_id),
-        kind: OutlineRowKind::Manager(ManagerRow {
+    let node = Node {
+        key: row_key::role(kind, space_id, item_id),
+        kind: OutlineRowKind::Role(RoleRow {
+            kind,
             space_id: space_id.to_owned(),
             item_id: item_id.to_owned(),
-            chat_id: chat_id.map(str::to_owned),
+            item_title: item_title.to_owned(),
+            chat_id,
             model,
             status,
             title,
+            handing_off,
         }),
-        children,
-    })
+        children: Vec::new(),
+    };
+    (Some(node), children)
 }
 
 /// A lone, live Chat is folded into its item's row. Anything that needs its
@@ -991,16 +1153,28 @@ fn emit(
     let is_collapsed = has_children && !searching && collapsed.contains(&node.key);
     let ix = model.rows.len();
     model.index.insert(node.key.clone(), ix);
-    if let OutlineRowKind::Item(ItemRow {
-        compact_chat: Some(chat),
-        ..
-    }) = &node.kind
+    if let OutlineRowKind::Item(item) = &node.kind
+        && let Some(chat) = item.compact_chat.as_ref()
     {
         model.index.insert(row_key::chat(&chat.chat.id), ix);
     }
-    // The Manager's Chat key resolves to its row too, so opening that Chat
+    // A combined role's keys, and its Chat's, resolve to the item's row, so
+    // opening that Chat highlights it.
+    if let OutlineRowKind::Item(ItemRow {
+        combined_role: Some(role),
+        ..
+    }) = &node.kind
+    {
+        model
+            .index
+            .insert(row_key::role(role.kind, &role.space_id, &role.item_id), ix);
+        if let Some(chat_id) = &role.chat_id {
+            model.index.insert(row_key::chat(chat_id), ix);
+        }
+    }
+    // The role's Chat key resolves to its row too, so opening that Chat
     // highlights the row.
-    if let OutlineRowKind::Manager(ManagerRow {
+    if let OutlineRowKind::Role(RoleRow {
         chat_id: Some(chat_id),
         ..
     }) = &node.kind
@@ -1170,15 +1344,21 @@ pub(crate) mod tests {
 
     #[test]
     fn manager_row_label_is_the_chat_title_with_role_fallback() {
-        let mut row = ManagerRow {
+        let mut row = RoleRow {
+            kind: RoleRowKind::ProjectManager,
             space_id: "s1".into(),
             item_id: API.into(),
+            item_title: "Billing".into(),
             chat_id: None,
             model: None,
             status: None,
             title: None,
+            handing_off: false,
         };
         assert_eq!(row.label(), "Manager");
+        row.kind = RoleRowKind::ItemCoordinator;
+        assert_eq!(row.display_label(), "Coordinator \u{b7} Billing");
+        row.kind = RoleRowKind::ProjectManager;
         row.title = Some("  ".into());
         assert_eq!(row.label(), "Manager");
         row.title = Some("Release 4 Manager".into());
@@ -1402,12 +1582,12 @@ pub(crate) mod tests {
         let manager = model.position(&row_key::manager("s1", API)).unwrap();
         assert_eq!(manager, project + 1, "pinned before the project's other children");
         assert_eq!(model.rows[manager].parent, Some(project));
-        let row = model.rows[manager].manager().unwrap();
+        let row = model.rows[manager].role().unwrap();
         assert_eq!((row.chat_id.as_deref(), row.model.as_deref()), (None, None));
         let plain = model.row(&row_key::item("s1", LAUNCH)).unwrap();
         assert!(model.row(&row_key::manager("s1", LAUNCH)).is_none() && plain.item().is_some());
         assert_eq!(
-            model.rows.iter().filter(|row| row.manager().is_some()).count(),
+            model.rows.iter().filter(|row| row.role().is_some()).count(),
             1
         );
     }
@@ -1448,7 +1628,7 @@ pub(crate) mod tests {
         };
         let model = flatten(&spaces, &chats, &HashSet::new(), &options);
         let manager = model.position(&row_key::manager("s1", API)).unwrap();
-        let row = model.rows[manager].manager().unwrap();
+        let row = model.rows[manager].role().unwrap();
         assert_eq!(row.chat_id.as_deref(), Some(CHAT_API));
         assert_eq!(row.model.as_deref(), Some("Opus 5.5"));
         let chat_title = chats.iter().find(|c| c.id == CHAT_API).unwrap().title.clone();
@@ -1475,7 +1655,7 @@ pub(crate) mod tests {
         let spaces = [ready("s1", "Repo", snapshot)];
         let model = flatten(&spaces, &fixture_chats("s1"), &HashSet::new(), &opts());
         let manager = model.position(&row_key::manager("s1", API)).unwrap();
-        assert_eq!(model.rows[manager].manager().unwrap().chat_id.as_deref(), Some(CHAT_API));
+        assert_eq!(model.rows[manager].role().unwrap().chat_id.as_deref(), Some(CHAT_API));
         let shown: Vec<_> = model.rows.iter().filter(|r| r.chat().is_some_and(|c| c.chat.id == CHAT_API)).collect();
         assert!(shown.is_empty(), "never also an ordinary chat under another item");
     }
@@ -1521,8 +1701,171 @@ pub(crate) mod tests {
         let key = row_key::manager("s1", API);
         let at = |model: &OutlineModel| model.position(&key).unwrap();
         assert_eq!(at(&first), at(&second), "same place");
-        assert_eq!(second.rows[at(&second)].manager().unwrap().chat_id.as_deref(), Some("successor"));
-        assert_eq!(second.rows[at(&second)].manager().unwrap().model.as_deref(), Some("Sonnet 5.5"));
+        assert_eq!(second.rows[at(&second)].role().unwrap().chat_id.as_deref(), Some("successor"));
+        assert_eq!(second.rows[at(&second)].role().unwrap().model.as_deref(), Some("Sonnet 5.5"));
+    }
+
+    /// Give `item` extra ordinary chats (`ids`), each assigned to it.
+    fn add_chats(snapshot: &mut WorkOutlineSnapshot, item: &str, ids: &[&str]) {
+        let template = snapshot.assignments.iter().find(|a| a.chat_id == CHAT_API).unwrap().clone();
+        for id in ids {
+            let mut assignment = template.clone();
+            assignment.chat_id = (*id).into();
+            assignment.work_item_id = Some(item.into());
+            snapshot.assignments.push(assignment);
+            snapshot.items.iter_mut().find(|i| i.id == item).unwrap().chat_ids.push((*id).into());
+        }
+    }
+
+    fn combined(options: OutlineOptions) -> OutlineOptions {
+        OutlineOptions { combine_role_with_item: true, ..options }
+    }
+
+    /// API is a project with a live Manager (`CHAT_API`), a Manager sub-chat,
+    /// a pinned chat and a plain chat; `API_AUTH` is its child item.
+    fn combined_fixture() -> ([OutlineSpace; 1], Vec<OutlineChat>) {
+        let mut snapshot = project_snapshot(Some(manager_role(API, Some(CHAT_API), &[CHAT_API])));
+        add_chats(&mut snapshot, API, &["pinned", "plain", "sub"]);
+        let mut chats = fixture_chats("s1");
+        for id in ["pinned", "plain", "sub"] {
+            chats.push(chat(id, Some("s1")));
+        }
+        chats.iter_mut().find(|c| c.id == "sub").unwrap().parent_chat_id = Some(CHAT_API.into());
+        ([ready("s1", "Repo", snapshot)], chats)
+    }
+
+    fn keys_under(model: &OutlineModel, parent: usize) -> Vec<String> {
+        model.rows.iter().filter(|r| r.parent == Some(parent)).map(|r| r.key.clone()).collect()
+    }
+
+    #[test]
+    fn combined_role_folds_into_the_item_row_in_child_order() {
+        let (spaces, chats) = combined_fixture();
+        let options = combined(OutlineOptions {
+            pinned_chats: ["pinned".to_string()].into_iter().collect(),
+            ..opts()
+        });
+        let model = flatten(&spaces, &chats, &HashSet::new(), &options);
+        assert_unique_rows(&model);
+        let project = model.position(&row_key::item("s1", API)).unwrap();
+        let item = model.rows[project].item().unwrap();
+        assert_eq!(item.combined_role.as_ref().unwrap().chat_id.as_deref(), Some(CHAT_API));
+        assert_eq!(item.combined_chat.as_ref().map(|c| c.chat.id.as_str()), Some(CHAT_API));
+        assert!(model.rows.iter().all(|r| r.role().is_none()), "no separate role row");
+        // Pinned chat, the role's sub-chat, the child item, then other chats.
+        assert_eq!(
+            keys_under(&model, project)[..4],
+            [
+                row_key::chat("pinned"),
+                row_key::chat("sub"),
+                row_key::item("s1", API_AUTH),
+                row_key::chat("plain"),
+            ]
+        );
+    }
+
+    #[test]
+    fn combined_row_keys_all_resolve_to_the_item_row() {
+        let (spaces, chats) = combined_fixture();
+        let model = flatten(&spaces, &chats, &HashSet::new(), &combined(opts()));
+        let project = model.position(&row_key::item("s1", API)).unwrap();
+        assert_eq!(model.position(&row_key::chat(CHAT_API)), Some(project));
+        assert_eq!(model.position(&row_key::manager("s1", API)), Some(project));
+    }
+
+    #[test]
+    fn a_placeholder_role_never_combines() {
+        let spaces = [ready("s1", "Repo", project_snapshot(None))];
+        let model = flatten(&spaces, &[], &HashSet::new(), &combined(opts()));
+        let project = model.position(&row_key::item("s1", API)).unwrap();
+        assert!(model.rows[project].item().unwrap().combined_role.is_none());
+        let role = model.position(&row_key::manager("s1", API)).unwrap();
+        assert_eq!(role, project + 1);
+        assert!(model.rows[role].role().unwrap().is_placeholder());
+    }
+
+    #[test]
+    fn with_the_setting_off_the_role_keeps_its_own_row() {
+        let (spaces, chats) = combined_fixture();
+        let model = flatten(&spaces, &chats, &HashSet::new(), &opts());
+        let project = model.position(&row_key::item("s1", API)).unwrap();
+        assert!(model.rows[project].item().unwrap().combined_role.is_none());
+        let role = model.position(&row_key::manager("s1", API)).unwrap();
+        assert_eq!(role, project + 1);
+        assert_eq!(model.rows[role].role().unwrap().chat_id.as_deref(), Some(CHAT_API));
+    }
+
+    #[test]
+    fn single_chat_compaction_never_applies_to_an_item_with_a_role() {
+        let mut snapshot = project_snapshot(Some(manager_role(API, Some(CHAT_API), &[CHAT_API])));
+        add_chats(&mut snapshot, API, &["plain"]);
+        let mut chats = fixture_chats("s1");
+        chats.push(chat("plain", Some("s1")));
+        let spaces = [ready("s1", "Repo", snapshot)];
+        let options = combined(OutlineOptions { compact_single_chat: true, ..opts() });
+        let model = flatten(&spaces, &chats, &HashSet::new(), &options);
+        let item = model.row(&row_key::item("s1", API)).unwrap().item().unwrap();
+        assert!(item.compact_chat.is_none());
+        assert!(model.position(&row_key::chat("plain")).is_some(), "the plain chat keeps its row");
+    }
+
+    #[test]
+    fn an_item_with_a_manager_gets_a_role_row_and_no_placeholder_without_one() {
+        let mut snapshot = fixture_snapshot("s1");
+        snapshot.standing_roles.push(manager_role(API_AUTH, Some(CHAT_AUTH), &[CHAT_AUTH]));
+        let spaces = [ready("s1", "Repo", snapshot)];
+        let model = flatten(&spaces, &fixture_chats("s1"), &HashSet::new(), &opts());
+        let item = model.position(&row_key::item("s1", API_AUTH)).unwrap();
+        let role = model.position(&row_key::manager("s1", API_AUTH)).unwrap();
+        assert_eq!(role, item + 1, "the role row comes first among the children");
+        assert_eq!(model.rows[role].role().unwrap().kind, RoleRowKind::ItemManager);
+        assert!(model.row(&row_key::manager("s1", UI)).is_none(), "no placeholder for a plain item");
+    }
+
+    #[test]
+    fn a_pinned_item_manager_folded_into_its_item_stays_under_a_collapsed_ancestor() {
+        let mut snapshot = fixture_snapshot("s1");
+        snapshot.standing_roles.push(manager_role(API_AUTH, Some(CHAT_AUTH), &[CHAT_AUTH]));
+        let spaces = [ready("s1", "Repo", snapshot)];
+        let chats = fixture_chats("s1");
+        let collapsed: HashSet<String> = [row_key::item("s1", API)].into();
+        let item = row_key::item("s1", API_AUTH);
+
+        let unpinned = flatten(&spaces, &chats, &collapsed, &combined(opts()));
+        assert!(unpinned.position(&item).is_none());
+
+        let options = combined(OutlineOptions {
+            pinned_chats: [CHAT_AUTH.to_string()].into_iter().collect(),
+            ..opts()
+        });
+        let model = flatten(&spaces, &chats, &collapsed, &options);
+        assert_unique_rows(&model);
+        let at = model.position(&item).expect("the pinned combined row stays visible");
+        assert!(model.rows[at].item().unwrap().combined_role.is_some());
+        assert_eq!(model.position(&row_key::chat(CHAT_AUTH)), Some(at));
+    }
+
+    #[test]
+    fn the_combined_row_follows_a_successor_and_the_pin_carries() {
+        let mut role = manager_role(API, Some("successor"), &[CHAT_API, "successor"]);
+        role.state = mast_proto::StandingRoleState::HandingOff;
+        let mut snapshot = project_snapshot(Some(role));
+        add_chats(&mut snapshot, API, &["successor"]);
+        snapshot.items.iter_mut().find(|i| i.id == API).unwrap().chat_ids.retain(|id| id != CHAT_API);
+        let spaces = [ready("s1", "Repo", snapshot)];
+        let mut chats = fixture_chats("s1");
+        chats.push(chat("successor", Some("s1")));
+        // The shell moves the pin from the superseded chat to the successor.
+        let options = combined(OutlineOptions {
+            pinned_chats: ["successor".to_string()].into_iter().collect(),
+            ..opts()
+        });
+        let model = flatten(&spaces, &chats, &HashSet::new(), &options);
+        let item = model.row(&row_key::item("s1", API)).unwrap().item().unwrap();
+        let folded = item.combined_role.as_ref().unwrap();
+        assert_eq!(folded.chat_id.as_deref(), Some("successor"));
+        assert!(folded.handing_off, "a hand-off in flight shows its chip");
+        assert_eq!(model.position(&row_key::chat("successor")), model.position(&row_key::item("s1", API)));
     }
 
     /// Every shown row key appears once.
@@ -1727,7 +2070,7 @@ pub(crate) mod tests {
             flatten(&spaces, &fixture_chats("s1"), &HashSet::new(), &attention)
                 .rows
                 .iter()
-                .all(|row| row.manager().is_none())
+                .all(|row| row.role().is_none())
         );
         let search = OutlineOptions {
             query: "api".into(),
@@ -1737,7 +2080,7 @@ pub(crate) mod tests {
             flatten(&spaces, &fixture_chats("s1"), &HashSet::new(), &search)
                 .rows
                 .iter()
-                .all(|row| row.manager().is_none())
+                .all(|row| row.role().is_none())
         );
         let mut archived = project_snapshot(None);
         archived
@@ -1755,7 +2098,7 @@ pub(crate) mod tests {
             flatten(&spaces, &fixture_chats("s1"), &HashSet::new(), &show)
                 .rows
                 .iter()
-                .all(|row| row.manager().is_none())
+                .all(|row| row.role().is_none())
         );
     }
 

@@ -26,7 +26,7 @@ use super::super::chips::base_status_label;
 use super::super::command::WorkOutlineCommand;
 use super::super::details_panel::SPACE_ROOT_ITEM_ID;
 use super::super::hints::HintKey;
-use super::super::model::{self, ChatRow, ItemRow, ManagerRow, OutlineRowKind, row_key};
+use super::super::model::{self, ChatRow, ItemRow, RoleRow, OutlineRowKind, row_key};
 use super::super::restructure::{self, RestructureOp};
 use super::OutlineView;
 use crate::icons;
@@ -99,6 +99,8 @@ pub(crate) enum MenuAction {
     OpenSuccessor(String),
     /// Open a side chat of this Chat in its right pane.
     AskOnSide(String),
+    /// Open the Set Manager / Set Coordinator dialog for the selected item.
+    SetRole(crate::work_outline::set_role::RoleChoice),
     /// Hide the Space from the Outline (device-local).
     HideSpace(String),
     UnhideSpace(String),
@@ -162,6 +164,7 @@ impl MenuAction {
             | Self::HandOffChat(_)
             | Self::OpenSuccessor(_)
             | Self::AskOnSide(_)
+            | Self::SetRole(_)
             | Self::HideSpace(_)
             | Self::UnhideSpace(_)
             | Self::RenameSpace(_)
@@ -473,7 +476,7 @@ fn open_chat_entries(gone: Option<&'static str>) -> [MenuEntry; 2] {
     ]
 }
 
-fn manager_context_menu(key: &str, row: &ManagerRow) -> OutlineContextMenu {
+fn manager_context_menu(key: &str, row: &RoleRow) -> OutlineContextMenu {
     let entries = if row.chat_id.is_some() {
         Vec::from(open_chat_entries(None))
     } else {
@@ -566,7 +569,7 @@ impl OutlineView {
                 Some(menu)
             }
             OutlineRowKind::Unassociated { .. } => self.unassociated_context_menu(key, cx),
-            OutlineRowKind::Manager(manager) => Some(manager_context_menu(key, manager)),
+            OutlineRowKind::Role(manager) => Some(manager_context_menu(key, manager)),
             OutlineRowKind::Notice { .. } => None,
         }
     }
@@ -616,7 +619,7 @@ impl OutlineView {
                 )
             })
             .unwrap_or_else(|| item.title.clone());
-        let compact_chat = item.compact_chat.as_ref();
+        let compact_chat = item.folded_chat();
         let mut entries = vec![
             // ⌘I: a compact row opens its Chat on Enter / click, so the item's
             // details have their own key.
@@ -747,30 +750,30 @@ impl OutlineView {
             )
             .disabled((!archived).then_some("This work item is not archived")),
         ];
+        // A project's Manager has its own row; any other item can be given a
+        // Manager or Coordinator. A refusal disables the entry and explains.
+        if !snapshot.and_then(|s| s.item(&item.item_id)).is_some_and(|i| i.is_project) {
+            for (id, choice) in [
+                ("set-manager", crate::work_outline::set_role::RoleChoice::Manager),
+                ("set-coordinator", crate::work_outline::set_role::RoleChoice::Coordinator),
+            ] {
+                let mut entry = MenuEntry::new(
+                    id,
+                    format!("Set {}\u{2026}", choice.name()),
+                    icons::SHIELD,
+                    MenuAction::SetRole(choice),
+                )
+                .disabled(crate::work_outline::set_role::refusal(snapshot, &item.item_id, choice));
+                if id == "set-manager" {
+                    entry = entry.separated();
+                }
+                entries.push(entry);
+            }
+        }
         if let Some(chat) = compact_chat {
-            let mut chat_entries = vec![
-                MenuEntry::new(
-                    "open-chat",
-                    "Open Chat",
-                    icons::CHAT_ROUND_LINE,
-                    MenuAction::Outline(OutlineNavKey::OpenSelected),
-                ),
-                MenuEntry::new(
-                    "open-full-chat",
-                    "Open Full Chat",
-                    icons::WINDOW_MAXIMIZE,
-                    MenuAction::Command(WorkOutlineCommand::OpenFullChat),
-                ),
-                MenuEntry::new(
-                    "archive-chat",
-                    "Archive Chat",
-                    icons::ARCHIVE_MINIMALISTIC,
-                    MenuAction::ArchiveChat(chat.chat.id.clone()),
-                ),
-            ];
-            // The Archive shortcut stays the item's; this one is the Chat's.
-            chat_entries[2].hint = HintKey::None;
-            chat_entries[0].separator_before = true;
+            // A folded role Chat is archived through its role's hand-off, not
+            // from here.
+            let chat_entries = folded_chat_entries(&chat.chat.id, item.compact_chat.is_none());
             let at = entries
                 .iter()
                 .position(|e| e.id == "start-chat")
@@ -1080,6 +1083,39 @@ pub(crate) fn space_root_listener(
     })
 }
 
+/// The Chat entries of an item row with a Chat folded into it. A combined
+/// role's Chat gets no "Archive Chat": archiving the role's holder from the
+/// item menu would orphan the role.
+fn folded_chat_entries(chat_id: &str, combined_role: bool) -> Vec<MenuEntry> {
+    let mut entries = vec![
+        MenuEntry::new(
+            "open-chat",
+            "Open Chat",
+            icons::CHAT_ROUND_LINE,
+            MenuAction::Outline(OutlineNavKey::OpenSelected),
+        ),
+        MenuEntry::new(
+            "open-full-chat",
+            "Open Full Chat",
+            icons::WINDOW_MAXIMIZE,
+            MenuAction::Command(WorkOutlineCommand::OpenFullChat),
+        ),
+    ];
+    if !combined_role {
+        let mut archive = MenuEntry::new(
+            "archive-chat",
+            "Archive Chat",
+            icons::ARCHIVE_MINIMALISTIC,
+            MenuAction::ArchiveChat(chat_id.to_owned()),
+        );
+        // The Archive shortcut stays the item's; this one is the Chat's.
+        archive.hint = HintKey::None;
+        entries.push(archive);
+    }
+    entries[0].separator_before = true;
+    entries
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1237,13 +1273,16 @@ mod tests {
     fn manager_context_menu_handles_holder_and_placeholder() {
         use crate::work_outline::store::fixture_ids::{API, CHAT_API};
         let key = row_key::manager("s1", API);
-        let holder = ManagerRow {
+        let holder = RoleRow {
+            kind: model::RoleRowKind::ProjectManager,
             space_id: "s1".into(),
             item_id: API.into(),
+            item_title: "Project".into(),
             chat_id: Some(CHAT_API.into()),
             model: None,
             status: None,
             title: None,
+            handing_off: false,
         };
         let menu = manager_context_menu(&key, &holder);
         assert_eq!(menu.kind, MenuKind::Manager);
@@ -1252,13 +1291,16 @@ mod tests {
         let ids: Vec<_> = menu.entries.iter().map(|entry| entry.id).collect();
         assert_eq!(ids, ["open-chat", "open-full-chat"]);
 
-        let placeholder = ManagerRow {
+        let placeholder = RoleRow {
+            kind: model::RoleRowKind::ProjectManager,
             space_id: "s1".into(),
             item_id: API.into(),
+            item_title: "Project".into(),
             chat_id: None,
             model: None,
             status: None,
             title: None,
+            handing_off: false,
         };
         let menu = manager_context_menu(&key, &placeholder);
         assert_eq!(menu.kind, MenuKind::Manager);
@@ -1267,5 +1309,13 @@ mod tests {
         let ids: Vec<_> = menu.entries.iter().map(|entry| entry.id).collect();
         assert_eq!(ids, ["start-manager"]);
         assert_eq!(menu.entries[0].label, "Start Manager");
+    }
+
+    #[test]
+    fn a_combined_role_chat_gets_no_archive_chat_entry() {
+        let ids = |combined| folded_chat_entries("c1", combined).iter().map(|e| e.id).collect::<Vec<_>>();
+        assert_eq!(ids(false), ["open-chat", "open-full-chat", "archive-chat"]);
+        assert_eq!(ids(true), ["open-chat", "open-full-chat"]);
+        assert_eq!(folded_chat_entries("c1", false)[2].hint, HintKey::None);
     }
 }

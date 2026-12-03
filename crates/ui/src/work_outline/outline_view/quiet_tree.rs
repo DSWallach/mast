@@ -163,17 +163,25 @@ impl OutlineView {
     pub(super) fn manager_body(
         &self,
         key: &str,
-        manager: &super::ManagerRow,
+        manager: &super::RoleRow,
         theme: &Theme,
     ) -> AnyElement {
-        let summary = match (&manager.model, manager.chat_id.is_some()) {
+        let mut summary = match (&manager.model, manager.chat_id.is_some()) {
             (Some(model), _) => model.clone(),
             (None, true) => String::new(),
-            (None, false) => "Starts on your first message".to_owned(),
+            (None, false) => format!("Starts on your first message \u{b7} {}", manager.kind.name()),
         };
-        let label = theme.identity_foreground(theme.manager_accent());
+        if manager.handing_off {
+            summary = if summary.is_empty() {
+                "handing off".to_owned()
+            } else {
+                format!("{summary} \u{b7} handing off")
+            };
+        }
+        let label = theme.identity_foreground(super::role_accent::role_accent(theme, manager.kind));
+        let name = manager.display_label();
         if self.sidebar {
-            return self.quiet_group_body(key, manager.label(), summary, label, theme);
+            return self.quiet_group_body(key, &name, summary, label, theme);
         }
         div()
             .debug_selector({
@@ -191,8 +199,14 @@ impl OutlineView {
                     .truncate()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(label)
-                    .child(SharedString::from(manager.label().to_owned())),
+                    .child(SharedString::from(name)),
             )
+            .child(super::role_accent::role_chips(
+                key,
+                manager.kind,
+                manager.handing_off,
+                theme,
+            ))
             .child(
                 div()
                     .flex_none()
@@ -241,6 +255,16 @@ impl OutlineView {
     ) -> AnyElement {
         let (_, status, color) = chips::status_style(item.effective_status, theme);
         let mut details = Vec::new();
+        // A folded Manager or Coordinator: its role, hand-off state and model
+        // lead the metadata line.
+        if let Some(role) = &item.combined_role {
+            details.push(if role.handing_off {
+                format!("{} \u{b7} handing off", role.kind.name())
+            } else {
+                role.kind.name().to_owned()
+            });
+            details.extend(role.model.clone());
+        }
         if item.unresolved_actions > 0 {
             details.push(count_label(item.unresolved_actions, "action"));
         }
