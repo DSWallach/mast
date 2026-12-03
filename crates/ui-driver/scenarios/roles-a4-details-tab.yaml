@@ -99,6 +99,8 @@ steps:
     caption: Open "Retry after failure", which was started under the role chat.
   - key: "mod-r"
     caption: Open the right pane for this chat.
+  - click: "#right-surface-item-tab"
+    caption: Show the chat's item tab.
   - expect:
       visible: "#chat-item-reports-to"
       text: "Review the workspace"
