@@ -25,10 +25,16 @@ steps:
       timeout_ms: 10000
     criterion: new-item-title-enter.3
     caption: Enter creates the item and closes the dialog.
-  # The dialog closes only after the engine confirms the create (a failure keeps it open with
-  # #create-item-error). Outline item rows have no accessible name yet, so the title can't be
-  # matched as text there.
+  # The dialog closes only after the engine confirms the create. Outline item rows have no
+  # accessible name yet, so the new item is looked up in New item's Parent list, which is built
+  # from the engine's outline.
+  - click: "#outline-new-item"
+    caption: Open New item again.
+  - click: "#create-item-parent"
+    caption: Open the Parent list.
   - expect:
-      not_visible: "#create-item-error"
+      text: "Scheduled tasks page mockup"
+      within: "#create-item-choices"
+      timeout_ms: 10000
     criterion: new-item-title-enter.4
-    caption: The engine created the item; no error was shown.
+    caption: The new item is in the outline, so it is offered as a parent.

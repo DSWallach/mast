@@ -1456,6 +1456,29 @@ pub fn start_chat_prefill_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<cra
     shell
 }
 
+/// Start Chat on an item whose Space resolves on this device: the target is the Space folder's
+/// checkout, its worktrees are listed and validation passed, so "Where it runs" offers its radios.
+pub fn start_chat_worktrees_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<crate::shell::Shell> {
+    let shell = chat_fixture_with(
+        data_dir,
+        |state, _| {
+            let mut snapshot = outline_with_requests("fixture-space");
+            snapshot.execution_space = Some(mast_proto::ExecutionSpace {
+                space_id: "fixture-space".into(),
+                path: "/work/mast".into(),
+                device_id: String::new(),
+            });
+            state.set_work_outline_for_test(snapshot);
+        },
+        cx,
+    );
+    shell.update(cx, |shell, cx| {
+        let _ = shell.open_start_chat("fixture-space", crate::work_outline::store::fixture_ids::API, cx);
+        shell.preview_start_chat_ready(cx);
+    });
+    shell
+}
+
 /// The Work Outline fixture on a project whose Manager has handed off once,
 /// with the Manager section expanded: holder, settings, Hand Off confirmation
 /// and holder history.

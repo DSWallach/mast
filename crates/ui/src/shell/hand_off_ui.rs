@@ -589,9 +589,10 @@ pub(super) fn hand_off_card(
             let tag = worker.requests.filter(|count| *count > 0).map(|count| {
                 parts::dialog_tag(theme, if count == 1 { "1 open request".to_string() } else { format!("{count} open requests") }, theme.warning).ml(px(4.0))
             });
+            // The status is spelled out in every layout so the dot's colour is never the only cue.
             let title = match worker.status_word() {
-                Some(status) if parts::shows_detail(theme) => format!("{} \u{b7} {status}", worker.title),
-                _ => worker.title.clone(),
+                Some(status) => format!("{} \u{b7} {status}", worker.title),
+                None => worker.title.clone(),
             };
             list = list.child(parts::dialog_worker_row(theme, index, worker_dot(theme, worker), title, tag));
         }

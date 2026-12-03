@@ -1291,7 +1291,7 @@ impl Shell {
         }
         let card = match modal {
             WorkOutlineModal::CreateItem(dialog) => {
-                super::create_item_ui::create_item_card(dialog, self, viewport, &theme, cx)
+                super::create_item_ui::create_item_card(dialog, self, viewport, &theme, window, cx)
             }
             WorkOutlineModal::Drift(dialog) => {
                 let impact_line = format!(
@@ -1361,6 +1361,7 @@ impl Shell {
                 f32::from(viewport.width),
                 f32::from(viewport.height),
                 &theme,
+                window,
                 cx,
             ),
             WorkOutlineModal::HandOff(dialog) => {

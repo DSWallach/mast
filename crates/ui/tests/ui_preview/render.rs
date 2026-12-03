@@ -257,6 +257,7 @@ pub fn render(
                 "details-collapsed" => mast_ui::snapshot::collapsed_details_fixture(data_dir, cx).into(),
                 "tracker-docked-narrow" => mast_ui::snapshot::tracker_docked_narrow_fixture(data_dir, cx).into(),
                 "start-chat-prefill" => mast_ui::snapshot::start_chat_prefill_fixture(data_dir, cx).into(),
+                "start-chat-worktrees" => mast_ui::snapshot::start_chat_worktrees_fixture(data_dir, cx).into(),
                 "needs-you-directives" => mast_ui::snapshot::needs_you_directives_fixture(cx).into(),
                 "directive-diff" => mast_ui::snapshot::directive_diff_fixture(cx).into(),
                 "details-directives" => mast_ui::snapshot::directives_details_fixture(data_dir, cx).into(),

@@ -842,6 +842,36 @@ impl Shell {
         .detach();
     }
 
+    /// Preview only: the open dialog as it looks once the engine answered, with the
+    /// target's worktrees listed and validation passed. The preview has no engine,
+    /// so the real calls never return and cannot overwrite this.
+    #[cfg(feature = "snapshot")]
+    pub(crate) fn preview_start_chat_ready(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = self.start_chat_dialog() else {
+            return;
+        };
+        let root = dialog.target.describe_path().unwrap_or_default().to_owned();
+        dialog.worktrees = Some(Ok(["dialogs-polish", "outline-rail"]
+            .into_iter()
+            .map(|name| ExecutionWorktreeIdentity {
+                path: format!("{root}/.worktrees/{name}"),
+                checkout_id: Some(format!("checkout:{name}")),
+                branch: Some(format!("work/{name}")),
+                head_sha: None,
+                main: false,
+                prunable: false,
+                locked: false,
+            })
+            .collect()));
+        dialog.validation = ValidationState::Done(mast_proto::ValidateExecutionConfigurationReply {
+            ok: true,
+            validated: None,
+            errors: Vec::new(),
+            resolved: dialog.resolved.clone(),
+        });
+        cx.notify();
+    }
+
     /// Validate the item's configuration on its owning device (the engine
     /// forwards). Start stays disabled until it passes.
     pub(super) fn validate_start_chat(&mut self, cx: &mut Context<Self>) {
@@ -1405,6 +1435,7 @@ pub(super) fn start_chat_card(
     viewport_width: f32,
     viewport_height: f32,
     theme: &Theme,
+    window: &Window,
     cx: &mut Context<Shell>,
 ) -> AnyElement {
     let can_start = dialog.can_start(cx);
@@ -1683,8 +1714,17 @@ pub(super) fn start_chat_card(
         "Start Chat"
     };
     let (item_title, parent_path) = split_item_path(&dialog.item_path);
-    let header = parts::dialog_header(theme, if dialog.standing_role.is_some() { "Start Manager in" } else { "Start chat in" })
-        .child(parts::dialog_header_chip(theme, item_title, true).debug_selector(|| "start-chat-item-chip".into()))
+    // Without an item path there is nothing to name, so the header drops "in" and the chip.
+    let header_title = match (dialog.standing_role.is_some(), item_title.is_empty()) {
+        (true, false) => "Start Manager in",
+        (true, true) => "Start Manager",
+        (false, false) => "Start chat in",
+        (false, true) => "Start chat",
+    };
+    let header = parts::dialog_header(theme, header_title)
+        .when(!item_title.is_empty(), |header| {
+            header.child(parts::dialog_header_chip(theme, item_title, true).debug_selector(|| "start-chat-item-chip".into()))
+        })
         .child(div().flex_1())
         .when(parts::shows_optional(theme), |header| {
             header.child(parts::dialog_header_path(theme, parent_path).debug_selector(|| "start-chat-item".into()))
@@ -1714,7 +1754,7 @@ pub(super) fn start_chat_card(
             let name = (dialog.pick == WorktreePick::CreateNew).then(|| {
                 parts::dialog_field_block(theme)
                     .child(parts::dialog_label(theme, "Worktree name", None))
-                    .child(parts::dialog_input(theme, dialog.worktree_name.clone().into_any_element(), false))
+                    .child(parts::dialog_input(theme, dialog.worktree_name.clone().into_any_element(), gpui::Focusable::focus_handle(&dialog.worktree_name, cx).is_focused(window)))
             });
             parts::dialog_grid(vec![
                 parts::dialog_field_block(theme)
@@ -1732,8 +1772,8 @@ pub(super) fn start_chat_card(
     let body = parts::dialog_body_band(theme, "start-chat-body")
         .children(crate::components::help_card(
             "start-chat",
-            "TODO: Start Chat help",
-            "TODO: where the defaults come from and what travels with the prompt.",
+            "Start a chat on this item",
+            "The agent and settings come from the item's launch defaults. The item's instructions travel with your prompt, and the chat runs where you choose below.",
             theme,
             cx,
         ))

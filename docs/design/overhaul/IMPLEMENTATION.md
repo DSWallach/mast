@@ -143,17 +143,21 @@ Layout differences are read from two new `StyleBehavior` flags and `labels`, nev
 - `secondary_columns` (`.mg`, Minimal and Guided): paths, the directive rows on Hand off, and the wide widths.
 - `labels` = `All` picks the long labels (`.lbl`); the other layouts use the short ones.
 
+Radios, checkboxes and segments report their on/off state to assistive tech (`aria_toggled`); radio labels truncate rather than overflow in narrow layouts.
+
 **Start Chat.**
-- Header: "Start chat in" (or "Start Manager in") with the item as an accent chip, and the parent path on the right (`start-chat-item`), hidden in Compact.
-- Help card slot `help_card("start-chat", "TODO: …")` for T13.
+- Header: "Start chat in" (or "Start Manager in") with the item as an accent chip, and the parent path on the right (`start-chat-item`), hidden in Compact. With no item path the header reads "Start chat" and drops the chip.
+- Help card (Guided): "Start a chat on this item" — the agent and settings come from the item's launch defaults, the item's instructions travel with the prompt, and the chat runs where the user picks below.
 - Prompt field, with the instructions toggle under it: "Instructions delivered with it: N" in Guided, "Instructions: N" otherwise. It still expands the effective list.
 - Agent field: the existing launcher pickers chip, then the model source line. In Guided the line reads "Launch settings: …"; elsewhere it shows just the source.
 - "Where it runs" as one-line radio options: New worktree, each existing checkout (with its branch), and "Space folder, no worktree" (short label "Space folder"). Each shows its path or branch on the right, dropped in Compact. Beside it are the worktree name (for New worktree) and "Runs in" (execution and validation).
 - Footer: the account chip on the left, then Cancel (esc) and Start Chat (mod-enter). All existing selectors are kept.
+- Preview `start-chat-worktrees` shows the radios with a resolved Space and listed worktrees; `start-chat-prefill` shows the unresolved Space.
 
 **New item.**
 - Title first. Then Parent (dropdown, with a Guided hint that names the path) beside Placement (First / Last). Then Status (Pending / Active / Completed; Compact hides Completed unless it is selected) beside Space. Description last ("optional" suffix in Guided).
-- Enter in the title still creates the item, so the keyboard path is title → Enter. Covered by the ui-flow scenario `crates/ui-driver/scenarios/new-item-title-enter.yaml`.
+- The Parent and Space lists open under their own row (`create-item-choices`, a list box whose options are named by their path). The title field shows the focus ring while focused, as the Start chat worktree name does.
+- Enter in the title still creates the item, so the keyboard path is title → Enter. Covered by the ui-flow scenario `crates/ui-driver/scenarios/new-item-title-enter.yaml`, which then reopens New item and finds the new item in the Parent list.
 
 **Hand off.**
 - Header: "Hand off", a neutral chip naming the source (item + role, such as "API Manager", or the chat title), and a `ctx N%` tag. The tag shows only when the source is the selected chat, and turns warning at 80% or more.
@@ -161,7 +165,7 @@ Layout differences are read from two new `StyleBehavior` flags and `labels`, nev
   - Directive callout: counts and Open diff.
   - The directive rows, in Minimal and Guided only.
   - "Accept all waiting rows" (" before handing off" in Guided), on by default.
-  - Workers ("Workers that move with it" in Guided): one row each, with a status dot and an open-requests tag.
+  - Workers ("Workers that move with it" in Guided): one row each, with a status dot, the status spelled out after the title in every layout, and an open-requests tag.
   - Then "Summary for the successor" and "Archive this chat".
 - Footer: "Successor:" with the model pickers, then Cancel (esc) and Hand off.
 - Workers are now structured (`HandOffWorker`), built once by `live_workers` for both open and refresh.

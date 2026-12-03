@@ -253,8 +253,12 @@ pub fn dialog_segment(
     on: bool,
 ) -> Stateful<Div> {
     let compact = !shows_optional(theme);
+    let text: SharedString = text.into();
     div()
         .id(id)
+        .role(gpui::Role::RadioButton)
+        .aria_label(text.clone())
+        .aria_toggled(toggled(on))
         .flex_1()
         .flex()
         .justify_center()
@@ -273,7 +277,16 @@ pub fn dialog_segment(
         .text_color(if on { theme.text } else { theme.text_muted })
         .when(on, |el| el.bg(theme.surface_raised).shadow_sm())
         .when(!on, |el| el.hover(|el| el.text_color(theme.text)))
-        .child(text.into())
+        .child(text)
+}
+
+/// The accessible checked state of a radio, checkbox or segment.
+fn toggled(on: bool) -> gpui::Toggled {
+    if on {
+        gpui::Toggled::True
+    } else {
+        gpui::Toggled::False
+    }
 }
 
 /// A dropdown-looking button (`.dd`); the caller adds the click.
@@ -361,6 +374,7 @@ pub fn dialog_radio(
         .id(id)
         .role(gpui::Role::RadioButton)
         .aria_label(label.clone())
+        .aria_toggled(toggled(on))
         .flex()
         .items_center()
         .gap(px(8.0))
@@ -392,7 +406,8 @@ pub fn dialog_radio(
                     theme.border_strong
                 }),
         )
-        .child(div().flex_none().child(label))
+        // The label truncates instead of overflowing a narrow (Compact) column.
+        .child(div().min_w_0().truncate().child(label))
         .children(detail.map(|detail| {
             div()
                 .ml_auto()
@@ -417,6 +432,7 @@ pub fn dialog_check(
         .id(id)
         .role(gpui::Role::CheckBox)
         .aria_label(label.clone())
+        .aria_toggled(toggled(on))
         .flex()
         .items_center()
         .gap(px(8.0))

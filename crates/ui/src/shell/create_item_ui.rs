@@ -258,6 +258,7 @@ pub(super) fn create_item_card(
     shell: &Shell,
     viewport: gpui::Size<Pixels>,
     theme: &Theme,
+    window: &Window,
     cx: &mut Context<Shell>,
 ) -> AnyElement {
     use crate::components::dialog_parts as d;
@@ -330,6 +331,9 @@ pub(super) fn create_item_card(
         popover::menu_row(theme, selected, selector.clone())
             .id(SharedString::from(selector.clone()))
             .debug_selector(move || selector.clone())
+            .role(gpui::Role::ListBoxOption)
+            .aria_label(text.clone())
+            .aria_selected(selected)
             .child(div().min_w_0().truncate().child(text))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.edit_create_item(
@@ -346,6 +350,23 @@ pub(super) fn create_item_card(
                 )
             }))
     });
+    let choice_list = picker.map(|_| {
+        div()
+            .id("create-item-choices")
+            .debug_selector(|| "create-item-choices".into())
+            .role(gpui::Role::ListBox)
+            .aria_label(if picker == Some(Picker::Space) { "Spaces" } else { "Parents" })
+            .flex_none()
+            .mb(px(8.0))
+            .max_h(px(150.0))
+            .overflow_y_scroll()
+            .children(rows)
+    });
+    // The open list sits under the row of the field that opened it.
+    let (parent_choices, space_choices) = match picker {
+        Some(Picker::Space) => (None, choice_list),
+        _ => (choice_list, None),
+    };
     let field = |label: &'static str, control: AnyElement| {
         d::dialog_field_block(theme)
             .child(d::dialog_label(theme, label, None))
@@ -394,7 +415,7 @@ pub(super) fn create_item_card(
     let title = d::dialog_field_block(theme)
         .child(d::dialog_label(theme, "Title", None))
         .child(
-            d::dialog_input(theme, dialog.title.clone().into_any_element(), false)
+            d::dialog_input(theme, dialog.title.clone().into_any_element(), gpui::Focusable::focus_handle(&dialog.title, cx).is_focused(window))
                 .debug_selector(|| "create-item-title".into()),
         );
     let description = d::dialog_field_block(theme)
@@ -431,17 +452,7 @@ pub(super) fn create_item_card(
                     parent_field.into_any_element(),
                     field("Placement", placement.into_any_element()).into_any_element(),
                 ]))
-                .when(picker.is_some(), |el| {
-                    el.child(
-                        div()
-                            .id("create-item-choices")
-                            .flex_none()
-                            .mb(px(8.0))
-                            .max_h(px(150.0))
-                            .overflow_y_scroll()
-                            .children(rows),
-                    )
-                })
+                .children(parent_choices)
                 .child(d::dialog_grid(vec![
                     field("Status", status.into_any_element()).into_any_element(),
                     field(
@@ -451,6 +462,7 @@ pub(super) fn create_item_card(
                     )
                     .into_any_element(),
                 ]))
+                .children(space_choices)
                 .when(state.spaces.is_empty(), |el| {
                     el.child(popover::dialog_body(
                         theme,
