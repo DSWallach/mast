@@ -8939,7 +8939,9 @@ async fn the_user_reparents_a_chat_replays_a_retry_and_refuses_a_cycle() {
     assert!(!ask(&b, None, "rp-5").unwrap().replayed);
     assert_eq!(rig.core.workspace.chat(&b).unwrap().unwrap().parent_chat_id, None);
     // A chat hosted on another device is moved by that device, never written here.
-    rig.core.workspace.create_chat_with_parent("rp-remote", Some(SPACE), Some("other-device"), None, None, None).unwrap();
+    rig.core.workspace.create_chat_with_parent("rp-remote", Some(SPACE), None, None, None, None).unwrap();
+    let local = rig.core.workspace.chat("rp-remote").unwrap().unwrap();
+    rig.core.workspace.import_chat_row(&mast_proto::Chat { device_id: "other-device".into(), ..local }).unwrap();
     assert!(matches!(ask("rp-remote", Some(&a), "rp-6").unwrap_err(), mast_proto::ReparentRefusal::Other(m) if m.contains("another device")));
     assert_eq!(rig.core.workspace.chat("rp-remote").unwrap().unwrap().parent_chat_id, None);
     rig.core.shutdown().await;
