@@ -1273,6 +1273,29 @@ pub(crate) fn review_launch_summary(defaults: &mast_proto::PrReviewLaunchDefault
     )
 }
 
+/// The provenance an edited rule is saved with. Saving in the editor makes a rule the user's
+/// own, even one an agent proposed: the host checks only rules still marked as an agent's against
+/// its record of the proposal. A built-in rule keeps saying so; editing it does not turn it into
+/// one the user wrote.
+fn edited_rule_provenance(current: &str) -> String {
+    if current == mast_proto::work_outline::BUILT_IN_RULE_PROVENANCE { current.to_owned() } else { "user".to_owned() }
+}
+
+/// Approval-rule settings actions use the shared secondary button.
+fn approval_rule_button(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<gpui::SharedString>,
+    theme: &crate::theme::Theme,
+) -> gpui::Stateful<gpui::Div> {
+    crate::components::button(
+        id,
+        label,
+        crate::components::ButtonVariant::Secondary,
+        crate::components::ButtonSize::Sm,
+        theme,
+    )
+}
+
 #[cfg(test)]
 mod review_launch_tests {
     use super::review_launch_summary;
@@ -1300,27 +1323,4 @@ mod review_launch_tests {
         };
         assert!(review_launch_summary(&claude).contains("\u{b7} Claude Code \u{b7}"));
     }
-}
-
-/// The provenance an edited rule is saved with. Saving in the editor makes a rule the user's
-/// own, even one an agent proposed: the host checks only rules still marked as an agent's against
-/// its record of the proposal. A built-in rule keeps saying so; editing it does not turn it into
-/// one the user wrote.
-fn edited_rule_provenance(current: &str) -> String {
-    if current == mast_proto::work_outline::BUILT_IN_RULE_PROVENANCE { current.to_owned() } else { "user".to_owned() }
-}
-
-/// Approval-rule settings actions use the shared secondary button.
-fn approval_rule_button(
-    id: impl Into<gpui::ElementId>,
-    label: impl Into<gpui::SharedString>,
-    theme: &crate::theme::Theme,
-) -> gpui::Stateful<gpui::Div> {
-    crate::components::button(
-        id,
-        label,
-        crate::components::ButtonVariant::Secondary,
-        crate::components::ButtonSize::Sm,
-        theme,
-    )
 }

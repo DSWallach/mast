@@ -52,10 +52,9 @@ const BUILD_CHECK_EVERY_TICKS: u32 = 5;
 const INTERRUPTED_REFRESH_TICKS: u32 = 10;
 
 fn clean_deleted_exe(path: PathBuf) -> PathBuf {
-    if let Some(s) = path.to_str() {
-        if let Some(clean) = s.strip_suffix(" (deleted)") {
-            return PathBuf::from(clean);
-        }
+    if let Some(s) = path.to_str()
+        && let Some(clean) = s.strip_suffix(" (deleted)") {
+        return PathBuf::from(clean);
     }
     path
 }

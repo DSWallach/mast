@@ -835,6 +835,7 @@ pub struct Shell {
     /// existing multi-PR `CHAT_LINK_STATUS` endpoint.
     chat_header_links: std::collections::HashMap<String, ChatHeaderLinkCache>,
     board_links_revision: u64,
+    #[allow(dead_code)] // no caller in Linux builds
     board_links_generation: u64,
     board_link_versions: std::collections::HashMap<String, u64>,
     /// Chats whose link status changed since the last Tracker rebuild; one
@@ -2096,6 +2097,7 @@ impl Shell {
     /// The picker's Diffs card / the `+` menu's Diff row: every click opens a
     /// FRESH diff tab with its own scope/base selection (multiple diff
     /// panels, user request).
+    #[allow(dead_code)] // no caller in Linux builds
     pub(crate) fn open_chat_changes(&mut self, chat_id: String, cx: &mut Context<Self>) {
         self.open_chat(chat_id, cx);
         // `open_chat` changes AppState selection immediately, while the
@@ -2130,6 +2132,7 @@ impl Shell {
     /// Fetch a finished subagent's frozen transcript blob
     /// (`{chat_id}/{doc_id}`); on ANY failure fall back to watching the doc
     /// — the blob upload is best-effort engine-side.
+    #[allow(dead_code)] // no caller in Linux builds
     fn spawn_subagent_snapshot_fetch(
         &self,
         chat_id: &str,

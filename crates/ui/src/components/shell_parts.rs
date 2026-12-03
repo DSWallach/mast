@@ -2,8 +2,7 @@
 
 use crate::{icons::icon, motion, theme::Theme};
 use gpui::{
-    AnyElement, App, Div, ElementId, IntoElement, MouseButton, SharedString, Window,
-    WindowControlArea, div, prelude::*, px,
+    AnyElement, App, Div, ElementId, IntoElement, MouseButton, SharedString, Window, div, prelude::*, px,
 };
 
 pub(crate) fn scheduled_tasks_page(theme: &Theme) -> Div {
@@ -1166,7 +1165,7 @@ pub(crate) fn sidebar_status_word(
                 .text_size(crate::typography::ui_rems(10.0))
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(color)
-                .child(SharedString::from(label)),
+                .child(label),
         )
         .into_any_element()
 }
@@ -1203,6 +1202,7 @@ pub(crate) fn sidebar_row_colors(
     } else {
         theme.text
     };
+    #[allow(clippy::unnecessary_unwrap)] // guarded unwrap kept; an if-let would reshape the branch chain
     let selected_wash = if selected && theme.ui_style.design_roles.primary_colour.is_some() {
         theme.ui_style.design_roles.primary_colour.unwrap().colour(theme)
     } else if horizon {
@@ -2288,6 +2288,7 @@ pub(crate) fn reference_status_dot(color: gpui::Hsla) -> gpui::Div {
     div().flex_none().size(px(6.0)).rounded_full().bg(color)
 }
 
+#[allow(clippy::too_many_arguments)] // flat parameters; a params struct would reshape every caller
 pub(crate) fn wake_toggle(
     theme: &Theme,
     selector: String,
@@ -3023,6 +3024,7 @@ mod tests {
 
     impl Render for HorizonRow {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            #[allow(clippy::field_reassign_with_default)] // field set after default; kept as written
             let mut theme = Theme::default();
             theme.ui_style = crate::ui_style::UiStyle::resolve(
                 crate::ui_style::UiStyleId::Horizon,

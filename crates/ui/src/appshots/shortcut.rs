@@ -163,6 +163,7 @@ pub fn set_recording(recording: bool) {
     update(|preferences| preferences.recording = recording);
 }
 
+#[allow(clippy::result_unit_err)] // public signature kept; callers only check is_err
 pub fn validate_shortcut(combo: &str) -> Result<(), ()> {
     Shortcut::parse(combo).map(|_| ())
 }

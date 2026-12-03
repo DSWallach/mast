@@ -36,6 +36,7 @@ struct Interaction {
     focus: Vec<FocusHandle>,
     menu_focus: [FocusHandle; 4],
     menu_focus_pending: Rc<Cell<bool>>,
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     menu: Rc<RefCell<Option<(usize, Point<Pixels>)>>>,
     bounds: Bounds<Pixels>,
     epoch: Rc<Cell<u64>>,
@@ -585,6 +586,7 @@ mod rendered_tests {
     use gpui::{Context, Render};
     use gpui_platform::headless as test_application;
     thread_local! {
+        #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
         pub(super) static TOOLTIP_BOUNDS: RefCell<Option<Rc<Cell<Option<Bounds<Pixels>>>>>> = RefCell::default();
     }
     fn draw_has_tooltip(window: &mut Window, cx: &mut App) -> bool {

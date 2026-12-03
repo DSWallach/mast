@@ -633,6 +633,7 @@ struct FailedSend {
 }
 
 pub struct Composer {
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     sign_in_check: Option<(
         Option<String>,
         mast_proto::HarnessId,

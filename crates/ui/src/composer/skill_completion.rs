@@ -356,6 +356,7 @@ impl SkillCompletion {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)] // no caller in Linux builds
     pub(crate) fn source(&self) -> Option<&SkillSource> {
         self.source.as_ref()
     }

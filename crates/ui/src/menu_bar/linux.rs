@@ -169,7 +169,7 @@ fn bool_val(b: bool) -> OwnedValue {
 /// as specified by the FreeDesktop StatusNotifierItem standard.
 pub(crate) fn rgba_to_argb32_be(rgba: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(rgba.len());
-    for chunk in rgba.chunks_exact(4) {
+    for chunk in rgba.as_chunks::<4>().0 {
         let (r, g, b, a) = (chunk[0], chunk[1], chunk[2], chunk[3]);
         out.extend_from_slice(&[a, r, g, b]);
     }
@@ -468,6 +468,7 @@ impl StatusNotifierItemInterface {
     }
 
     #[zbus(property)]
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     fn tool_tip(&self) -> (String, Vec<(i32, i32, Vec<u8>)>, String, String) {
         let state = self.state.lock().unwrap();
         (
@@ -765,15 +766,13 @@ async fn run_tray_worker(
     let watcher_task = async {
         register_with_watcher(&connection, &bus_name).await;
 
-        if let Ok(dbus_proxy) = fdo::DBusProxy::new(&connection).await {
-            if let Ok(mut stream) = dbus_proxy.receive_name_owner_changed().await {
-                while let Some(signal) = stream.next().await {
-                    if let Ok(args) = signal.args() {
-                        if args.name == "org.kde.StatusNotifierWatcher" && args.new_owner.is_some()
-                        {
-                            register_with_watcher(&connection, &bus_name).await;
-                        }
-                    }
+        if let Ok(dbus_proxy) = fdo::DBusProxy::new(&connection).await
+            && let Ok(mut stream) = dbus_proxy.receive_name_owner_changed().await {
+            while let Some(signal) = stream.next().await {
+                if let Ok(args) = signal.args()
+                    && args.name == "org.kde.StatusNotifierWatcher" && args.new_owner.is_some()
+                {
+                    register_with_watcher(&connection, &bus_name).await;
                 }
             }
         }

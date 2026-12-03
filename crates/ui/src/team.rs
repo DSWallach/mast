@@ -44,12 +44,14 @@ pub(crate) enum TrackerGroup {
     Errored,
     Working,
     Idle,
+    #[allow(dead_code)] // no caller in Linux builds
     NotStarted,
     Done,
 }
 
 /// Evidence for each stage, in display order. Missing evidence stays unlit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // no caller in Linux builds
 pub(crate) struct TrackerStages {
     pub chat_started: bool,
     pub changes: bool,
@@ -207,6 +209,7 @@ impl WorkerFacts {
         }
     }
 
+    #[allow(dead_code)] // no caller in Linux builds
     pub(crate) fn tracker_stages(&self) -> TrackerStages {
         if self.state == WorkerState::Done || self.prs.iter().any(|pr| pr.state.eq_ignore_ascii_case("merged")) {
             return TrackerStages { chat_started: true, changes: true, pr_open: true, checks: true, review: true, merged: true };

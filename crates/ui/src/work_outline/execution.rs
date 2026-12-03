@@ -32,6 +32,7 @@ pub(crate) struct ExecutionFolderPick {
     /// Refuse to confirm the device's home directory itself (execution
     /// roots: validation rejects HOME with `homeDirectoryRoot`).
     pub reject_home_directory: bool,
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     pub on_pick: Box<dyn FnOnce(String, &mut gpui::App) + 'static>,
 }
 
@@ -539,6 +540,7 @@ pub(crate) fn validation_issues(
 
 /// The validation result shown under the Execution section.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)] // short-lived in-process value; boxing reshapes every constructor and match
 pub(crate) enum ValidationState {
     #[default]
     Idle,

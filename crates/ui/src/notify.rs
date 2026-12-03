@@ -42,6 +42,7 @@ pub(crate) fn post_request(title: &str, body: &str, target: &str, actions: &[(St
     }
 }
 
+#[allow(dead_code)] // no caller in Linux builds
 fn decision_identifier(decision: &crate::menu_bar::RequestDecision) -> String {
     use crate::menu_bar::RequestDecision;
     match decision {

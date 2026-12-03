@@ -76,10 +76,7 @@ impl Shell {
 
     pub(super) fn sidebar_shows_overview(&self) -> bool {
         #[cfg(test)]
-        if self.legacy_sessions_for_test {
-            return false;
-        }
-        true
+        !self.legacy_sessions_for_test
     }
 
     pub(super) fn sidebar_chat_navigation_order(&mut self, cx: &mut Context<Self>) -> Vec<String> {

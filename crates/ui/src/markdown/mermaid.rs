@@ -61,6 +61,7 @@ pub fn render(source: &str, palette: &Palette) -> Result<String, String> {
     }
     let _guard = RENDER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::panic::catch_unwind(|| {
+        #[allow(clippy::field_reassign_with_default)] // field set after default; kept as written
         let mut options = mermaid_rs_renderer::RenderOptions::default();
         options.theme = if palette.dark {
             mermaid_rs_renderer::Theme::dark()

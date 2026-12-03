@@ -25,6 +25,7 @@ pub(crate) const ISSUE_RETRY: Duration = Duration::from_secs(60);
 /// (`LinearStore::in_flight` tracks the fetch), so a pull that returns the
 /// same data never changes the rendered text.
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)] // short-lived in-process value; boxing reshapes every constructor and match
 pub(crate) enum IssueEntry {
     Loading,
     Ready {
@@ -115,6 +116,7 @@ impl LinearStore {
         total ^ (self.in_flight.len() as u64).rotate_left(17)
     }
 
+    #[allow(dead_code)] // no caller in Linux builds
     pub(crate) fn issue(&self, identifier: &str) -> Option<&IssueEntry> {
         self.issue_in_scope("default", identifier)
     }
@@ -208,7 +210,7 @@ pub(crate) fn refresh_accounts(state: &Entity<AppState>, cx: &mut App) {
             cx.notify();
             retry
         });
-        if retry { let _ = cx.update(|cx| refresh_accounts(&state, cx)); }
+        if retry { cx.update(|cx| refresh_accounts(&state, cx)); }
     }).detach();
 }
 

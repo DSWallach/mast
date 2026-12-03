@@ -180,7 +180,7 @@ fn a_popped_out_file_is_the_same_editor_and_closing_the_window_leaves_the_main_w
             let editor = shell.file_surfaces[&id].entity_id();
             assert!(shell.pop_out_surface(RightSurface::File(id), cx));
             assert!(!shell.file_surfaces.contains_key(&id));
-            assert!(shell.file_surface_keys.is_empty() == false, "the other file tab is untouched");
+            assert!(!shell.file_surface_keys.is_empty(), "the other file tab is untouched");
             assert_eq!(shell.right_surface_rows(cx).len(), 1);
             editor
         })
@@ -753,7 +753,7 @@ fn quit_continues_after_the_popout_save_with_no_main_window(cx: &mut TestAppCont
     let quit = || crate::app_menus::quit_requests() > before;
     let state = cx.update(|cx| cx.new(|_| AppState::new()));
     let popout = dirty_popout(state, cx);
-    cx.update(|cx| crate::app_menus::request_quit(cx));
+    cx.update(crate::app_menus::request_quit);
     cx.run_until_parked();
     assert!(!quit());
     popout.read_with(cx, |popout, _| assert!(popout.quit_pending())).unwrap();

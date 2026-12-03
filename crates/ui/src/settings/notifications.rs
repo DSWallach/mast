@@ -82,6 +82,7 @@ fn interactive_switch(
 }
 
 impl NotificationsPage {
+    #[allow(clippy::too_many_arguments)] // flat parameters; a params struct would reshape every caller
     pub fn new(
         sound: bool,
         completion_sound: bool,

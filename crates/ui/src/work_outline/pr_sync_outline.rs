@@ -41,6 +41,7 @@ pub(super) struct ExternalRow {
 /// `Arc` itself, so a pointer match means the same snapshot).
 #[derive(Default)]
 pub(super) struct PrLinkCache {
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     spaces: std::cell::RefCell<
         std::collections::HashMap<
             String,

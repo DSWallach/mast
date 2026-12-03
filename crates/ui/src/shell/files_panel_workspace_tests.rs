@@ -59,6 +59,7 @@ async fn frame(window: WindowHandle<Shell>, cx: &mut AsyncApp, output: Option<&P
         .unwrap();
     if let Some(output) = output {
         std::fs::create_dir_all(output).unwrap();
+        #[allow(clippy::disallowed_methods)] // test helper spawns the process directly
         let status = std::process::Command::new("import")
             .args(["-window", "Files panel fixture"])
             .arg(output.join(format!("{name}.png")))
@@ -89,6 +90,7 @@ fn files_panel_workspace_navigation_and_external_updates() {
         vec!["add", "."],
         vec!["commit", "-m", "fixture"],
     ] {
+        #[allow(clippy::disallowed_methods)] // test helper spawns the process directly
         let result = std::process::Command::new("git")
             .args(args)
             .current_dir(&project)

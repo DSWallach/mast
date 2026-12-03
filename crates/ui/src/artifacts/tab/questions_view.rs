@@ -31,6 +31,7 @@ pub(crate) struct QuestionState {
     /// Answers sent from this tab, shown until the snapshot carries them.
     local: HashMap<String, String>,
     /// What the Markdown preview was last given.
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     synced: Option<(Vec<(String, String)>, Vec<(String, String)>, Option<String>, bool)>,
     cached: Option<(u64, Vec<PlanQuestion>)>,
     /// Answers baked into the HTML document on screen (`data-answer`).

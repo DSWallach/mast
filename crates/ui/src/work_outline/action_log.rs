@@ -31,6 +31,7 @@ pub(crate) const RECENT_LIMIT: usize = 12;
 
 /// One engine operation, without its operation id.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)] // short-lived in-process value; boxing reshapes every constructor and match
 pub(crate) enum Step {
     Move {
         work_item_id: String,

@@ -57,6 +57,7 @@ impl From<crate::running_chats::RunState> for Status {
 
 pub(crate) struct StatusStyle {
     pub color: gpui::Hsla,
+    #[allow(dead_code)] // no caller in Linux builds
     pub rgb: [u8; 3],
     pub glyph: &'static str,
 }

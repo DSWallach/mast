@@ -569,6 +569,7 @@ impl Changes {
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)] // flat parameters; a params struct would reshape every caller
     pub(super) fn render_file_header(
         &mut self,
         ix: usize,
