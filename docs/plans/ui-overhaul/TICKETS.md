@@ -78,3 +78,62 @@ The first T1 and T2 workers ran in-session and stopped at a session restart. The
 > 3. Review commit e1dec1948 against that behaviour and finish anything missing. Add unit tests for grouping, the disabled parent, filtering and keyboard selection, and a ui-driver scenario if feasible; say so plainly if it isn't.
 > 4. Desktop jobs uio-t2-nextest-a and uio-t2-clippy2-b were started at e1dec1948. Read their /tmp/<name>.done on the desktop before rerunning anything. Verify at your final head: clippy -D warnings and nextest for mast-ui (plus ui-driver if touched), then light-only previews or a ui-flow storyboard of the open submenu, published.
 > 5. Report to de48a21f: branch, full SHA, base, the tests with their remote-cargo names and counts, the evidence links, and any deviations.
+
+## T3 · Layout tokens, layout behaviours and the Appearance Layout chooser (item 9658c8d7)
+
+**Base:** origin/work/mast-ui-overhaul head after T1 lands. **Branch:** `work/uio-t3-layouts`. **Reviewer:** Sonnet high.
+
+> You are a worker on the Mast UI overhaul (project 4faa6e21, item 9658c8d7, REQs R2, R5 and R6).
+> 1. Create a worktree from origin/work/mast-ui-overhaul on the new branch work/uio-t3-layouts, call bind_chat_worktree, read docs/plans/ui-overhaul/WORKER-RULES.md and follow it exactly.
+> 2. Read docs/design/overhaul/README.md, _shared/overhaul.css and _shared/layouts.js for the layout rules, and 06-settings/index.html for Appearance.
+> 3. The three layouts already exist as `UiLayout {Minimal, Compact, Guided}` in crates/ui/src/ui_style.rs, with presets `MINIMAL`, `DENSE` (= Compact) and `GUIDED`, `StyleBehavior` and `LabelMode`. Bring them to the mockup.
+>
+> **R2 · Tokens.**
+> - Sidebar and list rows are 30 px in Minimal, 24 px in Compact and 32 px in Guided; today they are 29/22/29, plus 4 extra in Guided.
+> - Compact uses 12 px base type and a 232 px Overview rail. Minimal and Guided keep their rail width per the mockup.
+> - Rename the `DENSE` preset to `COMPACT` if that is cheap; otherwise leave it.
+> - Row height follows the layout, with no separate density control. None exists today, so make sure none is added.
+>
+> **R5 · Appearance.**
+> - The settings page shows, in order: Theme, Accent, Fonts, a Layout chooser (three cards: Minimal, Compact, Guided, each with a one-line description from the mockup and a small preview), Overview options and Status light.
+> - There is no Style row (T1 removed it). Match the mockup's labels.
+>
+> **R6 · Behaviours.**
+> - Minimal: status shown as dots without words, icon-only buttons and tabs with tooltips (`LabelMode::IconOnly`), no hints and no help cards, and one summary chip on closed sections.
+> - Guided: status words beside dots, labels on every control, full breadcrumbs, hints under fields, key hints, and a dismissible help card at the top of each page.
+> - Build the help card as one reusable component. It takes a page id, a title and a body; dismissal persists per page in the UI settings; Settings → Appearance gets a "Show help cards again" action.
+> - Wire it to the pages that already call `help_card` (walkthrough.rs, sidebar_resort.rs, details_panel.rs, outline_view.rs). T13 adds the remaining pages' text later.
+> - `StyleBehavior.status_words`, `labels`, `hints` and `help_cards` must be read by the components that the mockups show differing. List them in IMPLEMENTATION.md.
+> - Don't build the Compact status bar or the right-pane drawer; that is T5.
+>
+> Keep the component_lint ratchet: new layout branches belong in components/*_parts.rs.
+> 4. Tests: ui_style unit tests for each preset's tokens and behaviour, a settings round-trip for help-card dismissal, and the existing tests passing.
+> 5. Verify on the desktop: clippy -D warnings and nextest for mast-ui, plus light-only previews of chat, overview-column and appearance in all three layouts, published.
+> 6. Update IMPLEMENTATION.md §Layouts and §Settings, and add a changelog fragment.
+> 7. Report to de48a21f: branch, full SHA, base, the tests with their remote-cargo names and counts, the preview links, and any deviations.
+
+## T4 · Colour rules (item b4f5b14c)
+
+**Base:** origin/work/mast-ui-overhaul head after T1 lands. **Branch:** `work/uio-t4-colour-rules`. **Reviewer:** Sonnet high.
+
+> You are a worker on the Mast UI overhaul (project 4faa6e21, item b4f5b14c, REQs R3 and R4; directive D-61).
+> 1. Create a worktree from origin/work/mast-ui-overhaul on the new branch work/uio-t4-colour-rules, call bind_chat_worktree, read docs/plans/ui-overhaul/WORKER-RULES.md and follow it exactly.
+> 2. Read docs/design/overhaul/README.md §Colour rules and _shared/overhaul.css.
+>
+> **R3.** The sidebar grey (`ThemeColors.shell` → `Theme.surface`, plus its glass variant `Theme::glass()`) is used only on the Overview rail of chats and work items.
+> - Today the whole window root is painted with it in shell.rs, around `.bg(frost)` at ~4309, so the transcript, right pane and title bar inherit it.
+> - Paint the main content, the right pane (including the right_tab_strip.rs strip), the settings navigation (shell.rs ~3582), the review file list (changes_parts.rs `changes_file_list`) and walkthrough nav, the artifact contents rail, popover header and footer strips, and the title bar (shell_parts.rs `titlebar_overlay`) on the page background (`--bg`). Separate them from the rail with a 1 px border.
+> - Inset fills that currently use `theme.surface` should use the hover tint, as the mockup's `--hover` does. These include user bubbles, answer inputs, callouts, code blocks, the outline status group and code block, required_instructions, markdown code and mermaid, and the menu card in components/mod.rs.
+> - Translucent or frosted window settings must keep working: the rail stays glass, and the content area is opaque `--bg`. Check how the theme blends the glass first.
+>
+> **R4.**
+> - Role colours (`Theme::manager_accent`, `manager_wash`) appear only on role chat rows, their badge avatars and chips that name a role chat. Today they appear only there; keep it that way and add a test or lint so it stays true.
+> - Queued and Building statuses render as a hollow accent ring.
+> - Needs-you card edges use status colours: amber for ask or choose, accent for approve or review, green for ready, grey for notice.
+> - Pinned rows keep `pinned_accent`.
+>
+> Token changes to docs/design/roles/_shared/mast-tokens.css are owned by Manager-UI. Don't edit that file; if a token is missing, add it in crates/theme only and note it in your report.
+> 3. Tests: theme unit tests for the new panel colour, the existing tests passing, and macOS snapshot baselines left alone (they run only on macOS; say so).
+> 4. Verify on the desktop: clippy -D warnings and nextest for mast-ui and mast-theme, plus light-only previews of chat, appearance, walkthrough, artifact, overview-column and needs-you, in Guided at least and in all three layouts for chat. Publish them.
+> 5. Update IMPLEMENTATION.md §Colour rules, and add a changelog fragment.
+> 6. Report to de48a21f: branch, full SHA, base, the tests with their remote-cargo names and counts, the preview links, and any deviations.
