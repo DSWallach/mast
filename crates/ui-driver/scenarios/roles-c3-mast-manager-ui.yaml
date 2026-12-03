@@ -38,6 +38,27 @@ steps:
       timeout_ms: 15000
     criterion: MM-A-2.enabled
     caption: The card now shows the new Mast Manager chat in the Manager colour.
+  - hover: "#overview-assistant"
+    caption: Rest the pointer on the Mast Manager card.
+  - expect:
+      not_visible: "#overview-mast-manager-digest"
+      timeout_ms: 2000
+    criterion: MM-A-4.row-hover
+    caption: Hovering the card itself shows no digest card.
+  - hover: "#overview-mast-manager-info"
+    caption: Hover the card's info icon.
+  - expect:
+      visible: "#overview-mast-manager-digest"
+      timeout_ms: 5000
+    criterion: MM-A-4.info-card
+    caption: The info icon shows the digest card with the latest message and Open chat.
+  - click: "#overview-assistant"
+    caption: Click the Mast Manager card once.
+  - expect:
+      visible: "#overview-mast-manager-current"
+      timeout_ms: 10000
+    criterion: MM-A-4.one-click
+    caption: One click opens the Mast Manager chat; the card shows "Mast Manager · Current".
   - key: "mod-,"
     caption: Open Settings again.
   - click: "#settings-nav-General"

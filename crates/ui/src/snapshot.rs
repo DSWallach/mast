@@ -174,7 +174,7 @@ fn preview_mast_manager(
     harness: &str,
     model: &str,
 ) {
-    let held = matches!(variant, "on" | "hover" | "current");
+    let held = matches!(variant, "on" | "info" | "current");
     if held {
         let at = chrono::Utc::now() - chrono::Duration::minutes(4);
         state.chats.push(serde_json::from_value(serde_json::json!({

@@ -1,6 +1,6 @@
 //! Fixed entry points outside overview filters: the Mast Manager's slot
-//! (enabled, off, or not started; hover for its latest digest) and the
-//! selected chat.
+//! (enabled, off, or not started; hover its info icon for the latest
+//! digest) and the selected chat.
 use super::*;
 use crate::components::mast_manager_parts as parts;
 use crate::personal_assistant::{self as mast_manager, MastManagerSlot};
@@ -9,18 +9,27 @@ use mast_theme::RoleColorKey;
 /// Most Spaces the digest card lists a blocker for.
 const DIGEST_BLOCKER_SPACES: usize = 3;
 
-/// Whether the Mast Manager slot's digest card shows: while the slot or the
-/// card itself is hovered (`pinned` holds it open for previews).
+/// How long the digest card stays after the pointer leaves the info icon,
+/// so the pointer can cross the row into the card.
+const DIGEST_LINGER: Duration = Duration::from_millis(250);
+
+/// Whether the Mast Manager slot's digest card shows: while its info icon
+/// (or, briefly after, the gap to the card) or the card itself is hovered;
+/// `pinned` holds it open for previews. Hovering the rest of the row shows
+/// nothing.
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct MastManagerHover {
-    slot: bool,
+    info: bool,
+    /// Bumped on every info-icon hover change; a pending close applies only
+    /// if no later change came.
+    info_seq: u64,
     card: bool,
     pub(crate) pinned: bool,
 }
 
 impl MastManagerHover {
     fn open(self) -> bool {
-        self.slot || self.card || self.pinned
+        self.info || self.card || self.pinned
     }
 }
 
@@ -164,6 +173,33 @@ impl Overview {
             .collect()
     }
 
+    /// The info icon's hover: opens the card at once; closes it after
+    /// [`DIGEST_LINGER`] unless the pointer came back or reached the card.
+    fn set_mast_manager_info_hover(&mut self, hovered: bool, cx: &mut Context<Self>) {
+        let hover = &mut self.mast_manager_hover;
+        hover.info_seq = hover.info_seq.wrapping_add(1);
+        if hovered {
+            if !hover.info {
+                hover.info = true;
+                cx.notify();
+            }
+            return;
+        }
+        let seq = hover.info_seq;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(DIGEST_LINGER).await;
+            this.update(cx, |this, cx| {
+                let hover = &mut this.mast_manager_hover;
+                if hover.info_seq == seq && hover.info {
+                    hover.info = false;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Hold the digest card open regardless of the pointer (previews).
     pub(crate) fn pin_mast_manager_digest(&mut self, pinned: bool, cx: &mut Context<Self>) {
         self.mast_manager_hover.pinned = pinned;
@@ -270,6 +306,25 @@ impl Overview {
                 cx.stop_propagation();
                 this.leave_work_item_details(DetailsExit::OpenFullChat(full_id.clone()), cx);
             }));
+        // Hover shows the digest card; a click does nothing (it never opens
+        // the chat) so the row's own click stays the only way in.
+        let info_icon = div()
+            .id("overview-mast-manager-info")
+            .debug_selector(|| "overview-mast-manager-info".into())
+            .flex_none()
+            .p(px(3.0))
+            .rounded(px(4.0))
+            .hover(|el| el.bg(theme.element_hover))
+            .child(
+                crate::icons::icon(crate::icons::INFO_CIRCLE)
+                    .size(px(14.0))
+                    .text_color(theme.text_muted),
+            )
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                this.set_mast_manager_info_hover(*hovered, cx);
+            }))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation());
         let title = SharedString::from(crate::transcript::single_line(
             chat.title.as_deref().unwrap_or("New session"),
         ));
@@ -287,12 +342,6 @@ impl Overview {
             )
             .cursor_pointer()
             .hover(|el| el.bg(theme.element_hover))
-            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                if this.mast_manager_hover.slot != *hovered {
-                    this.mast_manager_hover.slot = *hovered;
-                    cx.notify();
-                }
-            }))
             .on_click(
                 cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                     if event.click_count() >= 2 {
@@ -346,6 +395,7 @@ impl Overview {
                             .into()
                     })
             }))
+            .child(info_icon)
             .child(full_button)
             .children(digest)
             .into_any_element()
@@ -415,12 +465,7 @@ impl Overview {
                     })),
                 ),
             );
-        popover::anchored_menu_below_gap(
-            "overview-mast-manager-digest-anchor",
-            card.into_any_element(),
-            None,
-            0.0,
-        )
+        popover::anchored_hover_card_below("overview-mast-manager-digest-anchor", card.into_any_element())
     }
 
     fn top_session_card(

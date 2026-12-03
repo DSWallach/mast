@@ -268,13 +268,30 @@ pub struct PersonalAssistantStore {
     /// Chats known to have had the Mast Manager's role text (a memo: the
     /// chat's own history is the record, so a restart only re-reads it).
     role_text_seen: Mutex<HashSet<String>>,
+    /// Runs once in [`Self::archive_superseded_starts`], after a chat was
+    /// found archived and before the pass re-checks the designation (see
+    /// [`Self::test_after_archive`]).
+    #[cfg(debug_assertions)]
+    test_after_archive: Mutex<Option<AfterArchive>>,
 }
+
+/// A one-shot test hook run with the store mid-pass.
+#[cfg(debug_assertions)]
+type AfterArchive = Box<dyn FnOnce(&PersonalAssistantStore) + Send>;
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl PersonalAssistantStore {
+    /// Test-only: run `hook` once in the next archive pass, between archiving
+    /// a superseded start's chat and re-checking its designation, so a test
+    /// can land a concurrent Set there.
+    #[cfg(debug_assertions)]
+    pub fn test_after_archive(&self, hook: impl FnOnce(&PersonalAssistantStore) + Send + 'static) {
+        *lock(&self.test_after_archive) = Some(Box::new(hook));
+    }
+
     /// Whether `chat_id` is memoized as having had the role text.
     pub fn role_text_seen(&self, chat_id: &str) -> bool {
         lock(&self.role_text_seen).contains(chat_id)
@@ -536,6 +553,10 @@ impl PersonalAssistantStore {
             };
             if !archived {
                 continue;
+            }
+            #[cfg(debug_assertions)]
+            if let Some(hook) = lock(&self.test_after_archive).take() {
+                hook(self);
             }
             let mut state = lock(&self.state);
             if !still_superseded(&state, &chat_id) {

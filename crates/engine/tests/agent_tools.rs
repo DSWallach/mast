@@ -15724,6 +15724,41 @@ mod mast_manager {
         assert!(!rig.core.workspace.chat(&first).unwrap().unwrap().archived);
     }
 
+    /// The `made` guard: a Set that lands while the archive pass runs undoes
+    /// only an archive that pass made. A chat the user archived stays
+    /// archived.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_concurrent_set_keeps_a_user_archive_and_undoes_only_the_pass_archive() {
+        use mast_engine::personal_assistant::StartPlan;
+        let rig = rig().await;
+        let device = rig.core.device_id.clone();
+        let tokens = rig.core.sessions.agent_tokens();
+        let store = tokens.personal_assistant();
+        call(&rig, methods::SET_MAST_MANAGER_ENABLED, json!({ "enabled": true })).await.unwrap();
+        for (key, user_archived) in [("mm-made-user", true), ("mm-made-pass", false)] {
+            store.clear().unwrap();
+            let StartPlan::Create(chat_id) = store.begin_start(key, &device, &[]).unwrap() else {
+                panic!("a fresh start creates a chat")
+            };
+            rig.core.workspace.create_chat(&chat_id, None, Some(&device), None, None).unwrap();
+            if user_archived {
+                rig.core.workspace.set_chat_archived(&chat_id, true).unwrap();
+            }
+            rig.core.workspace.persist_registry_now().unwrap();
+            store.clear().unwrap();
+            assert_eq!(store.superseded_start_chats(), vec![chat_id.clone()], "{key}");
+            let chat = rig.core.workspace.chat(&chat_id).unwrap().unwrap();
+            store.test_after_archive(move |store| {
+                store.set(&chat).unwrap();
+            });
+            // Any user change runs the archive pass.
+            call(&rig, methods::SET_MAST_MANAGER_ENABLED, json!({ "enabled": true })).await.unwrap();
+            assert_eq!(store.get().map(|m| m.chat_id), Some(chat_id.clone()), "{key}: the Set landed");
+            let archived = rig.core.workspace.chat(&chat_id).unwrap().unwrap().archived;
+            assert_eq!(archived, user_archived, "{key}: only the pass's own archive is undone");
+        }
+    }
+
     /// (J) A user change after a finished Start retires its key: a same-key
     /// retry is Superseded, designates nothing and archives nothing.
     #[tokio::test(flavor = "multi_thread")]

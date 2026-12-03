@@ -823,28 +823,53 @@
         );
     }
 
-    /// One click on the Mast Manager slot, after the pointer has rested on
-    /// it, opens its chat: in the sidebar Overview and the full Overview.
+    /// The digest card opens from the Mast Manager row's info icon only, and
+    /// one click on the row opens its chat in the sidebar Overview and the
+    /// full Overview, even straight after the card showed. (The card used to
+    /// open on row hover in a menu layer whose outside-press guard swallowed
+    /// that click.) A click on the icon never opens the chat.
     #[gpui::test]
-    fn one_click_on_the_hovered_mast_manager_slot_opens_its_chat(cx: &mut TestAppContext) {
+    fn the_mast_manager_row_opens_on_one_click_and_its_info_icon_shows_the_card(cx: &mut TestAppContext) {
         for full in [false, true] {
             let saved = full.then(|| serde_json::json!({"sidebarOverview": false}));
             let (_dir, shell, vcx) = setup_with_saved_settings(cx, saved);
             seed_assistant(&shell, vcx);
             redraw_assistant(vcx);
-            let slot = vcx.debug_bounds("overview-assistant").unwrap();
-            vcx.simulate_mouse_move(slot.center(), None, gpui::Modifiers::default());
+            let row = vcx.debug_bounds("overview-assistant").unwrap();
+            let info = vcx.debug_bounds("overview-mast-manager-info").unwrap();
+            assert!(row.contains(&info.center()), "full={full}: the icon sits in the row");
+            // The row's title, well clear of the icon.
+            let title = gpui::point(row.left() + px(60.0), row.center().y);
+            assert!(!info.contains(&title));
+
+            vcx.simulate_mouse_move(title, None, gpui::Modifiers::default());
             redraw_assistant(vcx);
-            let card = vcx.debug_bounds("overview-mast-manager-digest");
-            eprintln!("PROBE full={full} slot={slot:?} card={card:?}");
-            vcx.simulate_click(slot.center(), gpui::Modifiers::default());
+            assert!(
+                vcx.debug_bounds("overview-mast-manager-digest").is_none(),
+                "full={full}: hovering the row shows no card"
+            );
+
+            vcx.simulate_mouse_move(info.center(), None, gpui::Modifiers::default());
+            redraw_assistant(vcx);
+            assert!(
+                vcx.debug_bounds("overview-mast-manager-digest").is_some(),
+                "full={full}: hovering the icon shows the card"
+            );
+            vcx.simulate_click(info.center(), gpui::Modifiers::default());
             redraw_assistant(vcx);
             shell.read_with(vcx, |shell, cx| {
-                eprintln!(
-                    "PROBE full={full} route={:?} selected={:?}",
-                    shell.route,
-                    shell.state.read(cx).selected_chat
+                assert_ne!(
+                    shell.state.read(cx).selected_chat.as_deref(),
+                    Some("assistant"),
+                    "full={full}: a click on the icon does not open the chat"
                 );
+            });
+
+            // Straight from the icon (the card may still be lingering) to one
+            // click on the row.
+            vcx.simulate_click(title, gpui::Modifiers::default());
+            redraw_assistant(vcx);
+            shell.read_with(vcx, |shell, cx| {
                 assert_eq!(shell.route, Route::Chat, "full={full}: one click lands in the chat");
                 assert_eq!(shell.state.read(cx).selected_chat.as_deref(), Some("assistant"));
             });

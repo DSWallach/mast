@@ -604,6 +604,34 @@ pub fn anchored_menu_below_gap(
     anchored_menu_below_layer(id, content, closing, gap, 1)
 }
 
+/// A hover card below its trigger's leading edge: the frosted menu layer
+/// without [`frosted_menu`]'s outside-press guard. A hover card is not
+/// dismissed by a press, so a press beside it must reach whatever is under
+/// the pointer (the guard swallowed the click on the row that showed it).
+pub fn anchored_hover_card_below(id: impl Into<SharedString>, content: AnyElement) -> AnyElement {
+    div()
+        .absolute()
+        .bottom_0()
+        .left_0()
+        .size_0()
+        .child(
+            gpui::deferred(
+                gpui::anchored()
+                    .anchor(Anchor::TopLeft)
+                    .snap_to_window_with_margin(px(8.0))
+                    .child(motion::menu_in(
+                        id.into(),
+                        div()
+                            .occlude()
+                            .child(crate::frost::frosted(CARD_RADIUS, crate::frost::MENU_BLUR, content)),
+                    )),
+            )
+            .priority(1)
+            .into_any_element(),
+        )
+        .into_any_element()
+}
+
 /// [`anchored_menu_below_gap`] painted above modal dialogs (which paint at
 /// priority 2): completion popups of inputs that live inside a dialog.
 pub fn anchored_menu_below_over_modal(

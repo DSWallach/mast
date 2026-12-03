@@ -12578,6 +12578,9 @@ async fn an_ingest_read_before_a_completion_reparent_never_moves_the_report_back
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
+    // While the ingest is paused, the completion's re-parent waits on it.
+    assert!(!completion.is_finished(), "the completion ran past the paused ingest");
+    assert_eq!(parent_of(&rig, &worker).as_deref(), Some(successor.as_str()), "re-parented under a paused ingest");
     go_tx.send(()).unwrap();
     ingest.await.unwrap();
     completion.await.unwrap();

@@ -4929,7 +4929,7 @@ impl Shell {
         // sidebar, including when it is an overlay on a narrow viewport.
         self.viewport_width = f32::from(window.viewport_size().width);
         self.open_overview(cx);
-        if std::env::var("MAST_PREVIEW_MAST_MANAGER").is_ok_and(|value| value == "hover")
+        if std::env::var("MAST_PREVIEW_MAST_MANAGER").is_ok_and(|value| value == "info")
             && let Some(page) = self.overview_page.clone()
         {
             page.update(cx, |page, cx| page.pin_mast_manager_digest(true, cx));

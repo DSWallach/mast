@@ -129,7 +129,7 @@ pub(crate) fn mast_manager_badge(text: &'static str, mast_manager: bool, theme: 
     .flex_none()
 }
 
-/// The hover card under the enabled slot: latest digest, per-Space top
+/// The card the enabled slot's info icon shows on hover: latest digest, per-Space top
 /// blockers and Open chat.
 pub(crate) fn mast_manager_digest_card(theme: &Theme) -> Stateful<Div> {
     let popup = theme.for_popup();
