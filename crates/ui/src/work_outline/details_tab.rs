@@ -150,7 +150,7 @@ impl WorkItemDetails {
             .child(div().flex_1().min_w_0().flex().flex_col().gap(px(8.0)).child(title).child(chips).child(actions));
         // Attention is worked out before any section renders: `section()`
         // reads it to decide what opens.
-        let nodes = self.tab_role_nodes(snapshot);
+        let nodes = self.tab_role_nodes(snapshot, cx);
         self.tab_attention = tab_attention(item, snapshot, &nodes);
         self.tab_episode = tab_episodes(item, snapshot, &nodes);
         let coordination = self.render_coordination_item(&nodes, theme, cx);
@@ -324,13 +324,13 @@ pub(crate) fn tab_attention(
 }
 
 impl WorkItemDetails {
-    fn tab_role_nodes(&self, snapshot: &WorkOutlineSnapshot) -> Vec<super::role_tree_section::RoleTreeNode> {
+    fn tab_role_nodes(&self, snapshot: &WorkOutlineSnapshot, cx: &gpui::App) -> Vec<super::role_tree_section::RoleTreeNode> {
         super::role_tree_section::role_tree_nodes(
             snapshot,
             &self.item_id,
             &self.swarm.digests,
             &self.chats,
-            &super::role_tree_section::launch_role_map(&self.chats),
+            &super::role_tree_section::launch_role_map(&self.state.read(cx).chats),
             self.role_chat_id.as_deref(),
         )
     }

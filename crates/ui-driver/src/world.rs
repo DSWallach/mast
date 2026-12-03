@@ -131,12 +131,12 @@ impl SmallWorld {
     pub const ROLES_DETAILS_TAB: &'static str = "roles-details-tab";
     pub const ROLES_DETAILS_TAB_ITEM: usize = 3;
     pub const ROLES_DETAILS_TAB_CHAT: usize = 0;
-    /// The chat the `roles-details-tab` preset starts under the role chat ("Retry after failure").
+    /// The chat the `roles-details-tab` preset starts under the role chat ("Retry after failure"),
+    /// launched as its Reviewer.
     pub const ROLES_DETAILS_TAB_REPORT: usize = 3;
     /// The rest of the `roles-details-tab` role tree, three levels deep: chat 1 is the Manager of
     /// "Features" (item 1, a project), chat 4 the Coordinator of "Keyboard navigation" (item 4,
-    /// under item 3), and chat 2 ("Verify the changes") a chat started under the Lead. Chat 2 joins
-    /// the tree as a Verifier once T4's launch-role seeding gives it launch role `verifier`.
+    /// under item 3), and chat 2 a chat the Lead started with launch role Verifier.
     pub const ROLES_DETAILS_TAB_MANAGER: (usize, usize) = (1, 1);
     pub const ROLES_DETAILS_TAB_COORDINATOR: (usize, usize) = (4, 4);
     pub const ROLES_DETAILS_TAB_VERIFIER: usize = 2;

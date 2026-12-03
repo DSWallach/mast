@@ -8,12 +8,12 @@
 //!
 //! Standing roles come from the snapshot (`role_tree_rows`). Reviewers and
 //! Verifiers are chats started under a role chat with a launch role: the
-//! caller passes a chat id → role map built by [`launch_role_map`], and
-//! [`LAUNCH_ROLE_KINDS`] maps launch-role names to tree roles.
+//! caller passes a chat id → role map built by [`launch_role_map`] from
+//! each chat's `Chat.launch_role`.
 use std::collections::HashMap;
 
 use gpui::{AnyElement, Context, Hsla, SharedString, div, prelude::*, px};
-use mast_proto::{ChatIndicator, LeadDigest, StandingRoleKind, WorkOutlineSnapshot};
+use mast_proto::{Chat, ChatIndicator, LaunchRole, LeadDigest, StandingRoleKind, WorkOutlineSnapshot};
 use mast_theme::RoleColorKey;
 
 use super::WorkItemDetails;
@@ -96,18 +96,24 @@ impl TreeRole {
     }
 }
 
-/// Launch-role names that put a chat in the tree, and the role it shows as.
-pub(crate) const LAUNCH_ROLE_KINDS: &[(&str, TreeRole)] = &[("reviewer", TreeRole::Reviewer), ("verifier", TreeRole::Verifier)];
-
-/// The tree role for a launch-role name, if it is one the tree shows.
-pub(crate) fn tree_role_for_launch(name: &str) -> Option<TreeRole> {
-    LAUNCH_ROLE_KINDS.iter().find(|(kind, _)| kind.eq_ignore_ascii_case(name)).map(|(_, role)| *role)
+/// The tree role for a chat's launch role, if it is one the tree shows as a
+/// chat node: a Reviewer or a Verifier. Standing roles (Manager, Lead,
+/// Coordinator) come from the snapshot instead.
+pub(crate) fn tree_role_for_launch(role: LaunchRole) -> Option<TreeRole> {
+    match role {
+        LaunchRole::Reviewer => Some(TreeRole::Reviewer),
+        LaunchRole::Verifier => Some(TreeRole::Verifier),
+        _ => None,
+    }
 }
 
-/// Chat id → tree role, from each chat's launch role. Chats carry no launch
-/// role until the proto `Chat.launch_role` lands, so this is empty until then.
-pub(crate) fn launch_role_map(_chats: &[OutlineChat]) -> HashMap<String, TreeRole> {
-    HashMap::new()
+/// Chat id → tree role, from each chat's `Chat.launch_role`. Chats launched
+/// before roles were stored carry none and stay out of the tree.
+pub(crate) fn launch_role_map(chats: &[Chat]) -> HashMap<String, TreeRole> {
+    chats
+        .iter()
+        .filter_map(|chat| Some((chat.id.clone(), tree_role_for_launch(chat.launch_role?)?)))
+        .collect()
 }
 
 /// One node: who holds which role, where it sits and how it is doing.

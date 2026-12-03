@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use mast_proto::{ChatIndicator, StandingRole, StandingRoleKind, StandingRoleState};
+use mast_proto::{ChatIndicator, LaunchRole, StandingRole, StandingRoleKind, StandingRoleState};
 
 use super::*;
 use crate::work_outline::store::{fixture_ids::*, fixture_snapshot};
@@ -57,14 +57,24 @@ fn three_levels() -> (WorkOutlineSnapshot, Vec<OutlineChat>) {
     (snapshot, chats)
 }
 
-/// The launch roles the fixture chats carry, as `launch_role_map` will build
-/// them from `Chat.launch_role`.
-fn launch_roles(pairs: &[(&str, &str)]) -> HashMap<String, TreeRole> {
-    pairs.iter().filter_map(|(id, name)| Some(((*id).to_owned(), tree_role_for_launch(name)?))).collect()
+/// A proto chat row carrying `role` as its launch role.
+fn launched(id: &str, role: Option<LaunchRole>) -> mast_proto::Chat {
+    let mut chat: mast_proto::Chat = serde_json::from_value(serde_json::json!({
+        "id": id, "deviceId": "d", "archived": false, "createdAt": "2026-12-03T00:00:00Z",
+    }))
+    .unwrap();
+    chat.launch_role = role;
+    chat
+}
+
+/// The tree roles of the fixture chats, built from their launch roles.
+fn launch_roles(pairs: &[(&str, LaunchRole)]) -> HashMap<String, TreeRole> {
+    let rows: Vec<_> = pairs.iter().map(|(id, role)| launched(id, Some(*role))).collect();
+    launch_role_map(&rows)
 }
 
 fn review_roles() -> HashMap<String, TreeRole> {
-    launch_roles(&[("c-review", "reviewer")])
+    launch_roles(&[("c-review", LaunchRole::Reviewer)])
 }
 
 #[test]
@@ -105,7 +115,7 @@ fn the_tree_stops_at_three_levels() {
     // A reviewer under the Coordinator would be a fourth level.
     chats.push(chat("c-deep", Some("c-coord"), "Reviewer for auth", ChatIndicator::Idle));
     snapshot.standing_roles.push(role(StandingRoleKind::Lead, API_AUTH, "c-auth-lead"));
-    let roles = launch_roles(&[("c-review", "reviewer"), ("c-deep", "reviewer")]);
+    let roles = launch_roles(&[("c-review", LaunchRole::Reviewer), ("c-deep", LaunchRole::Reviewer)]);
     let nodes = role_tree_nodes(&snapshot, API, &[], &chats, &roles, None);
     assert!(nodes.iter().all(|node| node.depth < MAX_DEPTH));
     assert!(!nodes.iter().any(|node| node.chat_id.as_deref() == Some("c-deep")));
@@ -113,21 +123,23 @@ fn the_tree_stops_at_three_levels() {
 
 #[test]
 fn reviewer_and_verifier_come_from_the_launch_role() {
-    assert_eq!(tree_role_for_launch("reviewer"), Some(TreeRole::Reviewer));
-    assert_eq!(tree_role_for_launch("Verifier"), Some(TreeRole::Verifier));
-    assert_eq!(tree_role_for_launch("worker"), None, "a worker is not a tree role");
+    assert_eq!(tree_role_for_launch(LaunchRole::Reviewer), Some(TreeRole::Reviewer));
+    assert_eq!(tree_role_for_launch(LaunchRole::Verifier), Some(TreeRole::Verifier));
+    assert_eq!(tree_role_for_launch(LaunchRole::Worker), None, "a worker is not a tree role");
+    assert_eq!(tree_role_for_launch(LaunchRole::Unknown), None, "nor is a role from a newer peer");
 
     let (snapshot, mut chats) = three_levels();
     let titled = chat("c-titled", Some("c-lead"), "Review work/api", ChatIndicator::Working);
     chats.push(titled);
-    let roles = launch_roles(&[("c-review", "reviewer"), ("c-verify", "verifier")]);
+    let roles = launch_roles(&[("c-review", LaunchRole::Reviewer), ("c-verify", LaunchRole::Verifier), ("c-worker", LaunchRole::Worker)]);
     chats.push(chat("c-verify", Some("c-lead"), "Run the release checks", ChatIndicator::Idle));
     let nodes = role_tree_nodes(&snapshot, API, &[], &chats, &roles, None);
     let found = |id: &str| nodes.iter().find(|node| node.chat_id.as_deref() == Some(id)).map(|node| node.role);
     assert_eq!(found("c-review"), Some(TreeRole::Reviewer));
     assert_eq!(found("c-verify"), Some(TreeRole::Verifier));
     assert_eq!(found("c-titled"), None, "a title alone does not make a reviewer");
-    assert!(launch_role_map(&chats).is_empty(), "no launch roles until Chat.launch_role lands");
+    assert_eq!(roles.len(), 2, "only Reviewer and Verifier launch roles map to tree roles");
+    assert!(launch_role_map(&[launched("c-old", None)]).is_empty(), "a chat launched before roles were stored has none");
 
     chats.iter_mut().find(|chat| chat.id == "c-review").unwrap().archived = true;
     let nodes = role_tree_nodes(&snapshot, API, &[], &chats, &roles, None);

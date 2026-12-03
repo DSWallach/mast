@@ -1,7 +1,8 @@
 # Details C (smart accordion) in the right pane, Light. The roles-details-tab world: chat "Review the
 # workspace" holds the Lead role on "Add search to the sidebar", which carries one open Required
 # Action; chat "Design review" is the Manager of "Features" (a project), "Fresh chat" the Coordinator
-# of "Keyboard navigation" (under the Lead's item), so the role tree is three levels deep. Every step is a UI action. roles-a4-details-tab-dark.yaml is the same
+# of "Keyboard navigation" (under the Lead's item), and the Lead started a Reviewer and a Verifier
+# chat, so the role tree is three levels deep with every role kind. Every step is a UI action. roles-a4-details-tab-dark.yaml is the same
 # flow in Dark, its criterion ids suffixed .dark.
 name: roles-a4-details-tab
 world: { preset: roles-details-tab, seed: 1 }
@@ -32,14 +33,20 @@ steps:
     caption: The section holding "Approve the search plan?" opens by itself, with the request's actions in reach.
   - expect:
       visible: "#detail-section-coordination-summary"
-      text: "Coordination: Manager, 3 roles"
+      text: "Coordination: Manager, 5 roles"
     criterion: DET-C-1
-    caption: Calm sections are accordion cards folded to a one-line summary; Coordination reads Manager, 3 roles.
+    caption: Calm sections are accordion cards folded to a one-line summary; Coordination reads Manager, 5 roles.
   - click: "#detail-section-coordination-toggle"
     caption: Unfold Coordination.
   - expect:
       visible: "#details-role-elbow-d2-*"
-    caption: The role tree joins Manager, Lead and the Coordinator under the Lead with elbow connectors, three levels deep.
+    caption: The role tree joins Manager, Lead, and the Reviewer, Verifier and Coordinator under the Lead with elbow connectors, three levels deep.
+  - expect:
+      visible: "#details-role-node-reviewer-*"
+    caption: The Lead's Reviewer, from the role the chat was launched with, edged in the Reviewer colour.
+  - expect:
+      visible: "#details-role-node-verifier-*"
+    caption: The Lead's Verifier, edged in the Verifier colour.
   - key: "tab"
     caption: Tab from the Coordination header into the role tree.
   - expect:
@@ -47,7 +54,7 @@ steps:
       focused: true
       text: "Open chat, Manager:"
     criterion: DET-C-3
-    caption: The role tree (Manager, Lead, and the Coordinator under the Lead, three levels deep) is reachable by keyboard; the Manager node is a focused button that opens its chat.
+    caption: The role tree (Manager, Lead, and the Reviewer, Verifier and Coordinator under the Lead, three levels deep) is reachable by keyboard; the Manager node is a focused button that opens its chat.
   - click: "button[name='Chat']"
     caption: Switch to the Chat tab.
   - expect:
