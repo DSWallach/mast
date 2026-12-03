@@ -2,4 +2,5 @@
 - The Space status opens as a morning briefing. It shows the date, a greeting that counts what needs you in the Space Manager colour, the summary and numbered asks. An ask's button sends the Space Manager "<action> · <ask> [<key>]", and its project chip opens the project. Every project then gets a row with state, coordination, last digest, first blocker, role chat, open and stale chips, a 7-day activity chart and done of total.
 - Role colours has a **Space Manager** entry, magenta by default in light and dark.
 - The briefing's Ask buttons are disabled while an ask is being sent, so one ask isn't sent twice. With the Space Manager off, the briefing points to Space settings → Roles.
-- Phase split (T11): this release ships the Space settings → Roles card, the briefing and the colour. The outline placeholder row (REQ-52, 2a) and the Space root Details summary with "watching N projects" and SM-C-3 (2b) follow in Phase 2.
+- The outline shows the Space Manager on its Space's row: a magenta rail, "Space Manager · <state>" and an SM chip. With one Space, the row sits at the top of the outline. Before the chat exists, the row is a placeholder that starts the chat on its first click; after that, the click opens the chat.
+- Phase split (T11): the Space Manager chat's Details view follows in Phase 2b.

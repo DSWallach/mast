@@ -462,8 +462,10 @@ fn project_row(project: &ProjectRowView, theme: &Theme, on_action: &OnAction) ->
     card(theme)
         .debug_selector(move || selector.clone())
         .w_full()
-        .border_l_4()
-        .border_color(edge)
+        // The project's state colours only the leading edge; the card keeps
+        // its own border.
+        .relative()
+        .children(crate::components::role_accent_strip(edge, theme))
         .flex()
         // Narrow panels wrap the digest below the name rather than squeezing it to nothing.
         .flex_wrap()

@@ -1,4 +1,4 @@
-# Space Manager option C (T11, Phase 1, in Space settings → Roles) on the embedded engine. The space-manager world seeds engine
+# Space Manager option C (T11: the outline's Space row, and Space settings → Roles) on the embedded engine. The space-manager world seeds engine
 # data only: roles-rows, plus the Space Manager turned on with chat 3 holding it and one Space status
 # published (two asks, Features building, Bugs blocked and stale). Every step below is a UI action.
 # roles-b3-space-manager-ui-dark.yaml repeats this in Dark (one flow each keeps the storyboard under the texture limit).
@@ -7,6 +7,23 @@ world: { preset: space-manager, seed: 1 }
 screenshot: every-step
 steps:
   - settle
+  # SM-C-3: the Space Manager on the Space's outline row.
+  - expect:
+      visible: "#outline-space-manager-row"
+      within: "#outline-space-manager-state"
+      text: "Space Manager ·"
+      timeout_ms: 10000
+    criterion: SM-C-3.row.light
+    caption: The Space row at the top of the outline carries the magenta rail, "Space Manager · <state>" and the SM chip.
+  - expect: { visible: "#outline-rail-space-manager" }
+  - expect: { visible: "#outline-space-manager-chip" }
+  - click: "#outline-space-manager-row"
+    caption: Click the Space row's Space Manager.
+  - expect:
+      visible: "#transcript-region"
+      timeout_ms: 10000
+    criterion: SM-C-3.open.light
+    caption: The Space Manager chat opens.
   - click: "#outline-space-root-entry"
     caption: Open the Space root page (Space settings).
   - scroll: { at: "#detail-section-instructions-toggle", dy: -2000 }
@@ -27,10 +44,12 @@ steps:
     caption: The perk grid lists Reports, Tidies, Read-only and Full Space rights.
   - expect: { visible: "#space-manager-open" }
     caption: The role has a chat, so the row offers Open.
-  - expect: { visible: "#space-manager-bulk-row" }
+  - expect: { visible: "#space-manager-skip-bulk-off" }
     caption: Skip bulk confirmation starts off.
   - click: "#space-manager-skip-bulk"
     caption: Turn Skip bulk confirmation on.
+  - expect: { visible: "#space-manager-skip-bulk-on" }
+    caption: The switch is on.
   - expect: { not_visible: "#space-manager-error" }
     caption: The choice saved without an error.
   # SM-C-2: the briefing.
@@ -102,3 +121,6 @@ steps:
     criterion: SM-C-1.off.light
     caption: Off, the row offers to add a Space Manager and hides Open and the bulk switch.
   - expect: { not_visible: "#space-manager-bulk-row" }
+  - expect: { not_visible: "#outline-space-manager-row" }
+    criterion: SM-C-3.off.light
+    caption: Off, the Space row is plain again.

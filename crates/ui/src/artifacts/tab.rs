@@ -561,12 +561,6 @@ impl ArtifactTab {
         self.briefing_ask_pending
     }
 
-    /// Tests: hold a briefing ask in flight, as if its send hadn't settled.
-    #[cfg(test)]
-    pub(crate) fn set_briefing_ask_pending(&mut self, pending: bool) {
-        self.briefing_ask_pending = pending;
-    }
-
     /// The component the body renders with right now.
     pub(crate) fn presenter(&self) -> Presenter {
         match self.mode {

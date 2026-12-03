@@ -28,6 +28,7 @@ pub(crate) mod group;
 mod move_toast;
 mod quiet_tree;
 mod role_accent;
+mod space_manager_row;
 pub(crate) use quiet_tree::{chat_summary_body, group_body};
 pub(crate) mod templates;
 mod tree_guides_view;
@@ -527,6 +528,8 @@ pub(crate) struct OutlineView {
     hidden_spaces: std::collections::BTreeSet<String>,
     /// "Hidden Spaces (N)" is on: hidden Spaces show as dimmed roots.
     show_hidden_spaces: bool,
+    /// Spaces whose Space Manager placeholder is starting its chat.
+    space_manager_starting: HashSet<String>,
     /// Legacy compact presentation for the full Overview; sidebar rows stay separate.
     compact_single_chat: bool,
     /// `combineRoleWithItem`: a live role chat folds into its item's row.
@@ -636,6 +639,7 @@ impl OutlineView {
             space_order: Vec::new(),
             hidden_spaces: std::collections::BTreeSet::new(),
             show_hidden_spaces: false,
+            space_manager_starting: HashSet::new(),
             _editor_events: editor_events,
             focus_logs: None,
             row_width: Default::default(),
@@ -3142,6 +3146,9 @@ impl OutlineView {
                             theme,
                         ))
                     })
+                    .when_some(self.model.space_managers.get(space_id).cloned(), |el, row| {
+                        el.child(self.render_space_manager_inline(&row, theme, cx))
+                    })
                     .when(
                         proposals > 0 && crate::components::outline_row_extras(theme),
                         |el| {
@@ -3434,6 +3441,22 @@ impl OutlineView {
                 let selector = format!("outline-rail-{}", role.to_lowercase());
                 el.child(strip.debug_selector(move || selector.clone()))
             },
+        )
+        // Space Manager C: a Space row with the role draws its rail.
+        .when_some(
+            match &row.kind {
+                OutlineRowKind::Space { space_id, .. }
+                    if !(selected || in_group)
+                        && self.model.space_managers.contains_key(space_id) =>
+                {
+                    crate::components::role_accent_strip(
+                        theme.role_strip(mast_theme::RoleColorKey::SpaceManager),
+                        theme,
+                    )
+                }
+                _ => None,
+            },
+            |el, strip| el.child(strip.debug_selector(|| "outline-rail-space-manager".into())),
         )
         .when_some(paint.border, |el, border| {
             el.border_color(border)
@@ -4296,6 +4319,14 @@ impl Render for OutlineView {
             }),
             _ => None,
         };
+        // Space Manager C: with no Space row, the role's entry sits above the
+        // Space-root entry.
+        let space_manager_entry = match self.inputs.spaces.as_slice() {
+            [space] => self.model.space_managers.get(&space.id).cloned().map(|row| {
+                self.render_space_manager_entry(&row, &space.label, &theme, cx)
+            }),
+            _ => None,
+        };
         let notice = self.notice.clone();
         self.open_requested_template_flow(window, cx);
         let move_toast = self.render_move_toast(&theme, cx);
@@ -4521,6 +4552,7 @@ impl Render for OutlineView {
                 &theme,
                 cx,
             ))
+            .children(space_manager_entry)
             .when_some(space_root_entry, |el, entry| el.child(entry))
             .when_some(picker, |el, picker| el.child(picker))
             // With only Chats in the tree, the first-use line sits above them.

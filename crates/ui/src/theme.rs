@@ -2385,13 +2385,13 @@ pub(crate) fn hue_distance(a: Hsla, b: Hsla) -> f32 {
 pub(crate) const ROLE_HUE_GAP: f32 = 0.12;
 /// The smallest hue gap a later role default keeps from danger and warning.
 const ALERT_HUE_FLOOR: f32 = 0.05;
-/// (role gap, danger and warning gap) tiers a later role default tries in
-/// order. The last tier is the floor the role-colour test holds every
-/// default to, outside its listed exceptions.
 /// The smallest hue gap two default role colours keep, outside the listed
 /// exceptions of the all-theme test: the last of [`ROLE_HUE_TIERS`].
 #[cfg(test)]
 const ROLE_HUE_FLOOR: f32 = ROLE_HUE_TIERS[ROLE_HUE_TIERS.len() - 1].0;
+/// (role gap, danger and warning gap) tiers a later role default tries in
+/// order. The last tier is the floor the role-colour test holds every
+/// default to, outside its listed exceptions.
 const ROLE_HUE_TIERS: [(f32, f32); 4] = [
     (ROLE_HUE_GAP, 0.08),
     (ROLE_HUE_GAP, ALERT_HUE_FLOOR),

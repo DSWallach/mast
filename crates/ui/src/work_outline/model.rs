@@ -383,6 +383,67 @@ impl RoleRow {
     }
 }
 
+/// The Space Manager, folded into its Space's row (option C): the Space row
+/// gains the role's rail, a "Space Manager \u{b7} <state>" sub-line and an SM
+/// chip. A placeholder until the chat is first opened (`chat_id` is `None`).
+/// The role's chat is never a row of its own.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SpaceManagerRow {
+    pub space_id: String,
+    pub chat_id: Option<String>,
+    pub status: Option<ChatIndicator>,
+    /// A hand-off is in flight (`StandingRoleState::HandingOff`).
+    pub handing_off: bool,
+}
+
+impl SpaceManagerRow {
+    pub(crate) fn is_placeholder(&self) -> bool {
+        self.chat_id.is_none()
+    }
+
+    /// The sub-line's state word.
+    pub(crate) fn state_label(&self) -> &'static str {
+        if self.handing_off {
+            return "handing off";
+        }
+        match self.status {
+            None => "starts when opened",
+            Some(ChatIndicator::Working) => "working",
+            Some(ChatIndicator::AwaitingInput) => "needs you",
+            Some(ChatIndicator::Errored) => "error",
+            Some(_) => "idle",
+        }
+    }
+}
+
+/// The Space's enabled Space Manager, as the Space row shows it. `None`
+/// when the role is off. The placeholder is chrome: filtered and searched
+/// views leave it out.
+fn space_manager_row(
+    space_id: &str,
+    snapshot: &WorkOutlineSnapshot,
+    chats: &HashMap<&str, &OutlineChat>,
+    options: &OutlineOptions,
+) -> Option<SpaceManagerRow> {
+    let role = snapshot
+        .standing_roles
+        .iter()
+        .find(|role| role.is_enabled_space_manager())?;
+    let chat_id = role.current_chat_id.clone();
+    if chat_id.is_none() && (options.attention_only || !options.query.is_empty()) {
+        return None;
+    }
+    let status = chat_id
+        .as_deref()
+        .map(|id| chats.get(id).map_or(ChatIndicator::Idle, |chat| chat.status));
+    Some(SpaceManagerRow {
+        space_id: space_id.to_owned(),
+        chat_id,
+        status,
+        handing_off: role.state == StandingRoleState::HandingOff,
+    })
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ChatRow {
     pub chat: OutlineChat,
@@ -513,6 +574,9 @@ pub(crate) struct OutlineModel {
     pub multi_space: bool,
     /// Spaces hidden from the Outline (multi-Space only; the toolbar count).
     pub hidden_spaces: usize,
+    /// Each visible Space's enabled Space Manager, by Space id: drawn on the
+    /// Space row (or the single-Space root entry).
+    pub space_managers: HashMap<String, SpaceManagerRow>,
 }
 
 impl OutlineModel {
@@ -704,6 +768,15 @@ pub(crate) fn flatten(
         }
     }
 
+    let space_managers = spaces
+        .iter()
+        .filter(|space| !is_hidden(space))
+        .filter_map(|space| {
+            let snapshot = ready_snapshot(&space.load)?;
+            space_manager_row(&space.id, snapshot, &ctx.chats, options)
+                .map(|row| (space.id.clone(), row))
+        })
+        .collect();
     let searching = !options.query.is_empty();
     let mut model = OutlineModel {
         rows: Vec::new(),
@@ -711,6 +784,7 @@ pub(crate) fn flatten(
         hidden_completed: ctx.hidden_completed,
         multi_space,
         hidden_spaces: hidden_ids.len(),
+        space_managers,
     };
     let pins = Pins {
         ids: &options.pinned_chats,
@@ -1724,6 +1798,61 @@ pub(crate) mod tests {
         }
         snapshot.standing_roles.extend(role);
         snapshot
+    }
+
+    fn space_manager_role(space: &str, chat: Option<&str>) -> mast_proto::StandingRole {
+        mast_proto::StandingRole {
+            id: mast_proto::standing_role_id(StandingRoleKind::SpaceManager, space),
+            role: StandingRoleKind::SpaceManager,
+            ..manager_role(space, chat, &chat.into_iter().collect::<Vec<_>>())
+        }
+    }
+
+    #[test]
+    fn space_row_combines_role_and_shows_placeholder() {
+        // On but never opened: a placeholder on the Space row, no chat row.
+        let mut snapshot = fixture_snapshot("s1");
+        snapshot.standing_roles.push(space_manager_role("s1", None));
+        let spaces = [ready("s1", "Repo", snapshot.clone())];
+        let model = flatten(&spaces, &fixture_chats("s1"), &HashSet::new(), &opts());
+        let sm = model.space_managers.get("s1").expect("placeholder");
+        assert!(sm.is_placeholder());
+        assert_eq!(sm.state_label(), "starts when opened");
+        // Filtered and searched views leave the placeholder out.
+        for options in [
+            OutlineOptions { attention_only: true, ..opts() },
+            OutlineOptions { query: "zzz".into(), ..opts() },
+        ] {
+            let model = flatten(&spaces, &fixture_chats("s1"), &HashSet::new(), &options);
+            assert!(model.space_managers.is_empty());
+        }
+
+        // Held: the Space row stands for the chat, which is never a row of its own.
+        let mut held = fixture_snapshot("s1");
+        held.standing_roles.push(space_manager_role("s1", Some("chat-sm")));
+        let mut other = fixture_snapshot("s2");
+        other.standing_roles.push(space_manager_role("s2", None));
+        let spaces = [ready("s1", "Repo", held.clone()), ready("s2", "Other", other)];
+        let mut chats = fixture_chats("s1");
+        let mut sm_chat = chat("chat-sm", Some("s1"));
+        sm_chat.status = ChatIndicator::Working;
+        chats.push(sm_chat);
+        let model = flatten(&spaces, &chats, &HashSet::new(), &opts());
+        assert!(model.row(&row_key::space("s1")).is_some_and(|row| row.space_id() == Some("s1")));
+        let sm = &model.space_managers["s1"];
+        assert_eq!((sm.chat_id.as_deref(), sm.state_label()), (Some("chat-sm"), "working"));
+        assert!(model.space_managers["s2"].is_placeholder());
+        assert!(model.row(&row_key::chat("chat-sm")).is_none());
+        let searched = OutlineOptions { query: "zzz".into(), ..opts() };
+        let model = flatten(&spaces, &chats, &HashSet::new(), &searched);
+        assert!(model.space_managers.contains_key("s1") && !model.space_managers.contains_key("s2"));
+
+        // Off: a plain Space row.
+        held.standing_roles[0].disabled_at_ms = Some(1);
+        let spaces = [ready("s1", "Repo", held)];
+        let model = flatten(&spaces, &chats, &HashSet::new(), &opts());
+        assert!(model.space_managers.is_empty());
+        assert!(model.row(&row_key::chat("chat-sm")).is_none());
     }
 
     #[test]

@@ -1197,7 +1197,7 @@ fn a_briefing_ask_is_sent_once_while_in_flight(cx: &mut TestAppContext) {
     });
     let mut status = artifact(&id(1), "Space status", ArtifactKind::Markdown);
     status.role = Some("space-status".into());
-    let (tab, calls, _, vcx) = open_tab(cx, status, reply);
+    let (tab, calls, _, vcx) = open_tab(cx, status, reply.clone());
     let role: mast_proto::StandingRole = serde_json::from_value(serde_json::json!({
         "id": "spaceManager:space", "role": "spaceManager", "scopeItemId": "space",
         "currentChatId": "sm-chat", "chain": [], "fallbackChain": [], "state": "idle"
@@ -1227,20 +1227,35 @@ fn a_briefing_ask_is_sent_once_while_in_flight(cx: &mut TestAppContext) {
         vcx.simulate_click(button.center(), gpui::Modifiers::default());
         vcx.run_until_parked();
     };
+    // Hold the engine's replies from here on: the first send stays in flight.
+    let gate = crate::work_outline::actions::ReplyGate::default();
+    let sink = calls.clone();
+    let gated = crate::work_outline::WorkOutlineActions::scripted_gated(
+        Arc::new(move |method, params| {
+            sink.lock().unwrap().push((method.to_owned(), params.clone()));
+            reply(method, &params)
+        }),
+        gate.clone(),
+        vcx.executor(),
+    );
+    vcx.update(|_, cx| state.update(cx, |state, _| state.work_outline_actions_override = Some(gated)));
     redraw(vcx);
     click(vcx);
     assert_eq!(queued(&calls), 1);
-    assert!(!tab.read_with(vcx, |tab, _| tab.briefing_ask_pending()), "settled sends re-enable the buttons");
+    assert!(tab.read_with(vcx, |tab, _| tab.briefing_ask_pending()), "the send is held open");
 
-    tab.update(vcx, |tab, _| tab.set_briefing_ask_pending(true));
     redraw(vcx);
     click(vcx);
     assert_eq!(queued(&calls), 1, "an ask in flight isn't sent again");
 
-    tab.update(vcx, |tab, _| tab.set_briefing_ask_pending(false));
+    while gate.release_one() {}
+    vcx.run_until_parked();
+    assert!(!tab.read_with(vcx, |tab, _| tab.briefing_ask_pending()), "a settled send re-enables the buttons");
     redraw(vcx);
     click(vcx);
     assert_eq!(queued(&calls), 2);
+    while gate.release_one() {}
+    vcx.run_until_parked();
 }
 
 mod space_status_body {

@@ -246,7 +246,12 @@ fn switch(
         .flex_none()
         .when(enabled, |el| el.cursor_pointer())
         .when(!enabled, |el| el.opacity(0.5))
-        .child(toggle_switch(theme, on))
+        // `<id>-on` / `<id>-off` lets a flow check the switch's state.
+        .child(
+            div()
+                .debug_selector(move || format!("{id}-{}", if on { "on" } else { "off" }))
+                .child(toggle_switch(theme, on)),
+        )
 }
 
 fn secondary_size(theme: &Theme) -> gpui::Rems {
