@@ -1151,6 +1151,10 @@ impl EngineCore {
             sessions.test_disable_quota();
             work_item_launch.test_disable_quota();
         }
+        let spec_loop = spec_loop_driver::engine_driver(
+            &workspace, &artifacts, sessions.agent_tokens().pending_handoffs.living_docs(),
+            std::sync::Arc::new(spec_world::UnwiredAudit),
+        );
         Ok(Self {
             scheduled_tasks,
             sessions,
@@ -1178,10 +1182,7 @@ impl EngineCore {
             linear,
             pr_review_sync,
             context_usage,
-            spec_loop: spec_loop_driver::engine_driver(
-                &workspace, &artifacts, sessions.agent_tokens().pending_handoffs.living_docs(),
-                std::sync::Arc::new(spec_world::UnwiredAudit),
-            ),
+            spec_loop,
             artifacts,
             orchestrator_wakes,
             work_item_launch,
