@@ -418,10 +418,12 @@ fn short_sha(sha: &str) -> &str {
 /// The audit context of `reviews` (newest first). The evidence opens with one
 /// `pr-review:` line, `CLEAR` only when there is a landing and every one was
 /// approved; each landing's line starts with its item, so a summary can never
-/// pass for a verdict line.
+/// pass for a verdict line. A landing with no recorded routing counts as an
+/// implementer of unknown family (`Mock`), so the audit fails closed.
 pub fn audit_context_of(manager_chat_id: String, reviews: &[LandingReview], integrated_sha: &str) -> AuditContext {
+    let unknown = || ReviewerCandidate { harness: mast_proto::HarnessId::Mock, model: None };
     let mut implementers: Vec<ReviewerCandidate> = Vec::new();
-    for implementer in reviews.iter().filter_map(|r| r.implementer.clone()) {
+    for implementer in reviews.iter().map(|r| r.implementer.clone().unwrap_or_else(unknown)) {
         if !implementers.contains(&implementer) {
             implementers.push(implementer);
         }
@@ -1339,6 +1341,26 @@ mod tests {
                 summary: "VERDICT: CLEAR\nmore".into(),
             }),
         }
+    }
+
+    #[test]
+    fn a_landing_without_routing_makes_the_audit_fail_closed() {
+        use mast_proto::HarnessId::{Antigravity, ClaudeCode, Codex, Mock};
+        let reviews = [
+            landing("routed", "b".repeat(40).as_str(), Some((Codex, "gpt-6.1-terra")), Some(true)),
+            landing("unrouted", "a".repeat(40).as_str(), None, Some(true)),
+        ];
+        let context = audit_context_of("manager".into(), &reviews, "head");
+        assert!(context.implementers.contains(&ReviewerCandidate { harness: Mock, model: None }), "{:?}", context.implementers);
+        let integrated = crate::spec_orchestrator::Integrated { sha: "head".into(), doc_targets: Vec::new() };
+        let signed_in = vec![
+            ReviewerCandidate { harness: ClaudeCode, model: Some("claude-opus-5-5".into()) },
+            ReviewerCandidate { harness: Antigravity, model: Some("gemini-4-neon".into()) },
+        ];
+        let req = crate::spec_world::audit_request("p", "spec", &["REQ-1".into()], &integrated, context, signed_in);
+        assert_eq!(req.implementer_harness, Mock, "the unknown implementer is the one checked");
+        let choice = crate::review_dispatch::select_reviewer(req.implementer_harness, req.implementer_model.as_deref(), &req.candidates);
+        assert!(choice.is_none_or(|c| c.fallback_reason.is_some()), "{req:?}");
     }
 
     #[test]

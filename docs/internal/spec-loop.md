@@ -117,8 +117,8 @@ merge-queue landings of the project's items (on `main` and on Lead lanes), newes
 - **Manager chat**: the chat holding the project's Manager standing role. With none, `S6` stops with
   an error: an auditor would have no parent to report to.
 - **Implementer**: the newest landing's routing (harness and model). If any landing's model family is
-  unknown, that one is used instead, so no auditor counts as independent; with no routing recorded,
-  the implementer is `Mock` (unknown family).
+  unknown, that one is used instead, so no auditor counts as independent. A landing with no routing
+  recorded counts as `Mock` (unknown family), even when other landings are routed.
 - **Candidates**: the signed-in models from a family no landing used. When every signed-in family
   implemented part of the project, none is left and `S6` raises the "no independent auditor" request.
 - **`pr-review` evidence**: one `pr-review: CLEAR` line only when there is a landing and every
