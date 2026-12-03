@@ -238,12 +238,21 @@ impl ScheduledTasksPage {
 
     /// Five tasks in every state, their runs, and the first open in the
     /// definition pane: the `scheduled` preview and the ui-driver scenario.
-    pub(crate) fn offline_table_fixture(state: gpui::Entity<crate::state::AppState>, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn offline_table_fixture(
+        state: gpui::Entity<crate::state::AppState>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut page = Self::new(state, cx);
         page.target = Some("local".into());
         let now = chrono::Utc::now().timestamp_millis();
         let hour = 3_600_000;
-        let task = |id: &str, name: &str, cron: &str, enabled: bool, next: i64, output: &str| -> ScheduledTask {
+        let task = |id: &str,
+                    name: &str,
+                    cron: &str,
+                    enabled: bool,
+                    next: i64,
+                    output: &str|
+         -> ScheduledTask {
             serde_json::from_value(serde_json::json!({
                 "id": id, "revision": 1, "deviceId": "local",
                 "draft": {
@@ -258,13 +267,54 @@ impl ScheduledTasksPage {
             .expect("fixture task")
         };
         let tasks = vec![
-            task("morning", "Morning briefing", "0 7 * * *", true, now + 5 * hour, "background"),
-            task("triage", "Bug triage", "*/30 * * * *", true, now + 12 * 60_000, "background"),
-            task("deps", "Dependency audit", "0 9 * * 1", true, now + 3 * DAY_MS, "background"),
-            task("nightly", "Nightly e2e", "0 2 * * *", true, now + 14 * hour, "interactive"),
-            task("digest", "Release digest", "0 17 * * 5", false, now + 2 * DAY_MS, "background"),
+            task(
+                "morning",
+                "Morning briefing",
+                "0 7 * * *",
+                true,
+                now + 5 * hour,
+                "background",
+            ),
+            task(
+                "triage",
+                "Bug triage",
+                "*/30 * * * *",
+                true,
+                now + 12 * 60_000,
+                "background",
+            ),
+            task(
+                "deps",
+                "Dependency audit",
+                "0 9 * * 1",
+                true,
+                now + 3 * DAY_MS,
+                "background",
+            ),
+            task(
+                "nightly",
+                "Nightly e2e",
+                "0 2 * * *",
+                true,
+                now + 14 * hour,
+                "interactive",
+            ),
+            task(
+                "digest",
+                "Release digest",
+                "0 17 * * 5",
+                false,
+                now + 2 * DAY_MS,
+                "background",
+            ),
         ];
-        let run = |task: &ScheduledTask, n: i64, state: &str, ago: i64, took: Option<i64>, detail: Option<&str>| -> ScheduledRun {
+        let run = |task: &ScheduledTask,
+                   n: i64,
+                   state: &str,
+                   ago: i64,
+                   took: Option<i64>,
+                   detail: Option<&str>|
+         -> ScheduledRun {
             let created = now - ago;
             serde_json::from_value(serde_json::json!({
                 "id": format!("{}-{n}", task.id), "taskId": task.id, "scheduledFor": created,
@@ -277,11 +327,25 @@ impl ScheduledTasksPage {
         let mut runs = vec![
             run(&tasks[1], 9, "running", 40_000, None, None),
             run(&tasks[0], 6, "completed", 19 * hour, Some(130_000), None),
-            run(&tasks[3], 3, "failed", 22 * hour, Some(400_000), Some("exit 101")),
+            run(
+                &tasks[3],
+                3,
+                "failed",
+                22 * hour,
+                Some(400_000),
+                Some("exit 101"),
+            ),
             run(&tasks[2], 2, "completed", 4 * DAY_MS, Some(610_000), None),
         ];
         for n in 1..=5 {
-            runs.push(run(&tasks[0], 6 - n, if n == 3 { "failed" } else { "completed" }, (19 + 24 * n) * hour, Some(120_000), None));
+            runs.push(run(
+                &tasks[0],
+                6 - n,
+                if n == 3 { "failed" } else { "completed" },
+                (19 + 24 * n) * hour,
+                Some(120_000),
+                None,
+            ));
         }
         runs.sort_by_key(|r| std::cmp::Reverse(r.created_at));
         page.snapshot = ScheduledTasksSnapshot {
@@ -1090,23 +1154,27 @@ mod tests {
 
     #[test]
     fn day_strip_counts_repeats_within_24_hours_and_skips_paused() {
+        // Each task's next run comes from its own schedule, so the counts
+        // hold in any local time zone.
+        let due = |cron: &str| {
+            mast_engine::scheduled_tasks::evaluator::next(&draft("x", true, cron).schedule, NOW)
+                .unwrap()
+        };
+        let next_week = NOW + 6 * DAY_MS;
         let tasks = vec![
-            task(
-                "every half hour",
-                true,
-                Some(NOW + 12 * 60_000),
-                "*/30 * * * *",
-            ),
-            task("daily", true, Some(NOW + 5 * 3_600_000), "0 7 * * *"),
-            task("next week", true, Some(NOW + 6 * DAY_MS), "0 9 * * 1"),
+            task("every half hour", true, due("*/30 * * * *"), "*/30 * * * *"),
+            task("daily", true, due("0 7 * * *"), "0 7 * * *"),
+            task("next week", true, Some(next_week), "0 9 * * 1"),
             task("paused", false, Some(NOW + 60_000), "0 2 * * *"),
         ];
         let marks = day_strip(&tasks, NOW);
         assert_eq!(marks.len(), 2);
-        assert_eq!(marks[0].name, "every half hour");
-        assert_eq!(marks[0].count, 48);
-        assert_eq!(marks[1].count, 1);
-        assert!((marks[1].fraction - 5.0 / 24.0).abs() < 0.001);
+        let half_hourly = marks.iter().find(|m| m.name == "every half hour").unwrap();
+        assert_eq!(half_hourly.count, 48);
+        let daily = marks.iter().find(|m| m.name == "daily").unwrap();
+        assert_eq!(daily.count, 1);
+        let first = due("0 7 * * *").unwrap();
+        assert!((daily.fraction - (first - NOW) as f32 / DAY_MS as f32).abs() < 0.001);
     }
 
     #[test]
