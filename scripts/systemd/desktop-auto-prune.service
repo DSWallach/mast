@@ -1,5 +1,5 @@
 [Unit]
-Description=Prune build output from idle Mast slot targets when /mnt/rust-builds runs low
+Description=Prune build output from idle Mast slot targets when /mnt/rust-builds or /home runs low
 RequiresMountsFor=/mnt/rust-builds
 
 [Service]

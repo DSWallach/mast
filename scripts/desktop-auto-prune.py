@@ -2,12 +2,17 @@
 """Free disk on the desktop build volume by deleting build output from idle slot targets.
 
 Usage: scripts/desktop-auto-prune.py [--dry-run] [--min-free-gib 100] [--target-free-gib 200]
+                                     [--home-min-free-gib 100] [--home-target-free-gib 150]
 
-Runs from a systemd --user timer on the desktop every 10 minutes (scripts/systemd/). When the volume
-that holds the slot targets (/mnt/rust-builds) has at least --min-free-gib free it does nothing.
-Otherwise it walks the slot targets ~/Work/mast-target-<a..f>, biggest first, and stops as soon as
---target-free-gib is free, checking after every directory it deletes. A slot is skipped, and left
-untouched, when:
+Runs from a systemd --user timer on the desktop every 10 minutes (scripts/systemd/). It checks two
+volumes in turn, each with its own thresholds (slot policy D-73: slots a b c build on
+/mnt/rust-builds by default, the overflow slots d and e keep their targets on /home):
+  - /mnt/rust-builds (--slots, default a-f; --min-free-gib 100, --target-free-gib 200),
+  - /home (--home-slots, default "d e"; --home-min-free-gib 100, --home-target-free-gib 150).
+A volume with at least its minimum free is left alone. Otherwise the run walks that volume's slot
+targets ~/Work/mast-target-<slot>, biggest first, and stops as soon as its target is free, checking
+after every directory it deletes. A slot is pruned only on the volume its target really resolves to,
+so a slot listed for both is handled once. A slot is skipped, and left untouched, when:
   - its remote-cargo slot lock (/tmp/remote-cargo-slot-<slot>.lock) or ~/Work/mast-slot-<slot>.lock
     is held (non-blocking flock; every remote-cargo start takes the former while it launches, and
     so does any wrapper that holds it on purpose; a plain ssh cargo or ui-flow run does not, which
@@ -28,6 +33,8 @@ held and the checks passed, it is renamed to .auto-prune-trash-* inside the same
 the locks are released, then the trash is deleted, so a start waiting on the slot lock (10 s) is not
 held up. Sizes for --dry-run are measured after the locks are released. An OSError in one slot is
 logged and the run moves on to the next slot.
+After each delete the filesystem is synced (sync -f) before free space is measured again, because
+btrfs (/home) only returns freed extents at its next commit.
 Every run appends to /mnt/rust-builds/desktop-auto-prune.log, rotated to .log.1 at 256 KiB.
 
 Install on the desktop (from the laptop, through `ssh -o BatchMode=yes desktop` only): copy this file
@@ -48,6 +55,7 @@ import time
 GIB_KIB = 1024 * 1024
 HOME = Path(os.environ.get("MAST_PRUNE_HOME", str(Path.home())))
 ROOT = Path(os.environ.get("MAST_PRUNE_ROOT", "/mnt/rust-builds"))
+HOME_ROOT = Path(os.environ.get("MAST_PRUNE_HOME_ROOT", "/home"))
 SLOT_PREFIX = os.environ.get("REMOTE_CARGO_SLOT_PREFIX", "/tmp/remote-cargo-slot-")
 JOB_DIR = Path(os.environ.get("MAST_PRUNE_JOB_DIR", "/tmp"))
 RUN_LOCK = os.environ.get("MAST_PRUNE_RUN_LOCK", "/tmp/desktop-auto-prune.lock")
@@ -231,16 +239,16 @@ def plan_slot(target, now, stale_seconds):
     return incremental + stale + debug
 
 
-def resolve_slot(slot):
-    """The real target dir of a slot, refused unless it is mast-target-<slot> on the ROOT volume."""
+def resolve_slot(slot, root):
+    """The real target dir of a slot, refused unless it is mast-target-<slot> on the root volume."""
     link = HOME / "Work" / f"mast-target-{slot}"
     if not link.exists():
         return None, f"{link} does not exist"
     real = Path(os.path.realpath(link))
-    if real.name != f"mast-target-{slot}" or not str(real).startswith(str(ROOT) + "/"):
-        return None, f"{link} resolves to {real}, not a mast-target-{slot} under {ROOT}"
-    if real.stat().st_dev != ROOT.stat().st_dev:
-        return None, f"{real} is not on the {ROOT} volume"
+    if real.name != f"mast-target-{slot}" or not str(real).startswith(str(root) + "/"):
+        return None, f"{link} resolves to {real}, not a mast-target-{slot} under {root}"
+    if real.stat().st_dev != root.stat().st_dev:
+        return None, f"{real} is not on the {root} volume"
     return real, None
 
 
@@ -305,10 +313,15 @@ def claim_next(slot, target, args, log, name):
             handle.close()
 
 
-def prune_slot(slot, target, size, goal, args, log):
+def settle(root):
+    """Commit pending frees so statvfs sees them (btrfs frees extents at its next commit)."""
+    subprocess.run(["sync", "-f", str(root)], capture_output=True)
+
+
+def prune_slot(slot, target, size, goal, root, args, log):
     name = f"slot {slot} ({gib(size)})"
     deleted = 0
-    while free_kib(ROOT) < goal:
+    while free_kib(root) < goal:
         claimed = claim_next(slot, target, args, log, name)
         if claimed is None:
             return
@@ -319,10 +332,11 @@ def prune_slot(slot, target, size, goal, args, log):
                 log(f"{name}: would delete {path.relative_to(target)}/ ({gib(du_kib(path))})")
             return
         path, moved = claimed
-        before = free_kib(ROOT)
+        before = free_kib(root)
         remove(moved)
+        settle(root)
         deleted += 1
-        log(f"{name}: deleted {path.relative_to(target)}/ ({gib(free_kib(ROOT) - before)} freed)")
+        log(f"{name}: deleted {path.relative_to(target)}/ ({gib(free_kib(root) - before)} freed)")
 
 
 def main():
@@ -333,9 +347,14 @@ def main():
     parser.add_argument("--quiet-minutes", type=int, default=30)
     parser.add_argument("--stale-profile-hours", type=int, default=24)
     parser.add_argument("--slots", default="a b c d e f")
+    parser.add_argument("--home-min-free-gib", type=float, default=100)
+    parser.add_argument("--home-target-free-gib", type=float, default=150)
+    parser.add_argument("--home-slots", default="d e", help='"" turns the /home pass off')
     args = parser.parse_args()
     if args.target_free_gib < args.min_free_gib:
         parser.error("--target-free-gib must be at least --min-free-gib")
+    if args.home_target_free_gib < args.home_min_free_gib:
+        parser.error("--home-target-free-gib must be at least --home-min-free-gib")
 
     log = Log(LOG, args.dry_run)
     run_lock = try_lock(RUN_LOCK, create=True)
@@ -350,20 +369,32 @@ def main():
 
 
 def run(args, log):
-    if not os.environ.get("MAST_PRUNE_ROOT") and not os.path.ismount(ROOT):
-        log(f"refused: {ROOT} is not mounted")
-        return 1
-    before = free_kib(ROOT)
-    floor, goal = args.min_free_gib * GIB_KIB, args.target_free_gib * GIB_KIB
+    status = 0
+    volumes = [(ROOT, "MAST_PRUNE_ROOT", args.slots, args.min_free_gib, args.target_free_gib)]
+    if args.home_slots.split():
+        volumes.append((HOME_ROOT, "MAST_PRUNE_HOME_ROOT", args.home_slots,
+                        args.home_min_free_gib, args.home_target_free_gib))
+    for root, override, slots, min_gib, target_gib in volumes:
+        if not os.environ.get(override) and not os.path.ismount(root):
+            log(f"refused: {root} is not mounted")
+            status = 1
+            continue
+        run_volume(root, slots.split(), min_gib, target_gib, args, log)
+    return status
+
+
+def run_volume(root, slot_names, min_gib, target_gib, args, log):
+    before = free_kib(root)
+    floor, goal = min_gib * GIB_KIB, target_gib * GIB_KIB
     if before >= floor:
-        log(f"free {gib(before)} >= {args.min_free_gib:g}G: nothing to do")
-        return 0
-    log(f"start: free {gib(before)} < {args.min_free_gib:g}G, pruning until {args.target_free_gib:g}G")
+        log(f"{root}: free {gib(before)} >= {min_gib:g}G: nothing to do")
+        return
+    log(f"{root}: start: free {gib(before)} < {min_gib:g}G, pruning until {target_gib:g}G")
 
     slots = []
-    for slot in args.slots.split():
+    for slot in slot_names:
         try:
-            target, why = resolve_slot(slot)
+            target, why = resolve_slot(slot, root)
             if target is None:
                 log(f"skip slot {slot}: {why}")
                 continue
@@ -379,16 +410,15 @@ def run(args, log):
     slots.sort(reverse=True)
 
     for size, slot, target in slots:
-        if free_kib(ROOT) >= goal:
-            log(f"goal reached: free {gib(free_kib(ROOT))} >= {args.target_free_gib:g}G")
+        if free_kib(root) >= goal:
+            log(f"{root}: goal reached: free {gib(free_kib(root))} >= {target_gib:g}G")
             break
         try:
-            prune_slot(slot, target, size, goal, args, log)
+            prune_slot(slot, target, size, goal, root, args, log)
         except OSError as error:
             log(f"slot {slot}: error, moving on: {error}")
 
-    log(f"done: free {gib(before)} -> {gib(free_kib(ROOT))}")
-    return 0
+    log(f"{root}: done: free {gib(before)} -> {gib(free_kib(root))}")
 
 
 if __name__ == "__main__":

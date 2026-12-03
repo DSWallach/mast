@@ -34,16 +34,17 @@ and the completion receipt before the exit marker. consume prints the completion
 /tmp/<name>.consumed; later calls exit 3, so a hand-off successor handles each completion exactly once.
 --owner <name> (default macbook): who the job is for, recorded in /tmp/<name>.owner. The MacBook manages every
 desktop slot (a-f), so only --owner macbook is accepted; any other owner, including the retired laptop, is
-refused. At most three heavy jobs across a-d and one across e+f at once, with load under 24, 6 GiB
-available and 50 GiB projected free disk, is policy: the script does not classify jobs.
---admit: concurrent slots. Only slots a b c d e f, each in ~/Work/mast-wt-build-<slot> with CARGO_TARGET_DIR
+refused. Slot policy (D-73, not enforced beyond the slot list): a b c by default, targets on
+/mnt/rust-builds; d and e are overflow slots, targets on /home, used when CPU and RAM pass the D-25 gate
+but /mnt/rust-builds lacks disk; f is outside the policy. The script does not classify jobs.
+--admit: concurrent slots. Only the slots in REMOTE_CARGO_SLOTS (default a b c d e; f only if listed), each in ~/Work/mast-wt-build-<slot> with CARGO_TARGET_DIR
 ~/Work/mast-target-<slot>, and CARGO_INCREMENTAL from the slot env (--checkout <0|1>; 0 when the env is missing or leaves it unset, outside slot a), and CARGO_BUILD_JOBS, NEXTEST_TEST_THREADS and RUST_TEST_THREADS default to 6 (a-d: 4 slots x 6 = 24 cores) when the slot env sets none. Refuses when REMOTE_CARGO_MAX_JOBS (6)
 jobs already run, when free disk on the filesystem of the slot's CARGO_TARGET_DIR (symlinks followed, not $HOME) after reserving 10 GiB per running job whose target is on that same filesystem is under 15 GiB, or when
 MemAvailable less 2 GiB per running job is under 4 GiB. It shares the device lock, so it excludes
 --device-serial jobs, and it holds the quiet-window lock shared. --quiet-window: same slot policy; needs an
 idle host and takes both locks exclusively. Every start, with or without an option, holds the quiet-window
 lock shared, so no start runs during a window. The options cannot be combined.
-<name> is [A-Za-z0-9._-]+ and is single-use; <slot> is [A-Za-z0-9_-]+ (a-f). The command after
+<name> is [A-Za-z0-9._-]+ and is single-use; <slot> is [A-Za-z0-9_-]+ (a-e; f if listed). The command after
 `--` must be a `cargo` command and runs verbatim. Files on the host:
 /tmp/<name>.log|.pid|.start|.claim|.exit.
 Exit codes (wait): 0 job ok, 1 job failed, 2 unknown job/usage, 124 timeout, 125 job died
@@ -180,7 +181,8 @@ if [ "$mode" != - ]; then
     reserve=$(conf REMOTE_CARGO_JOB_RESERVE_KIB 10485760) || fail "$confbad"; num REMOTE_CARGO_JOB_RESERVE_KIB "$reserve"
     minmem=$(conf REMOTE_CARGO_MIN_MEM_KIB 4194304) || fail "$confbad"; num REMOTE_CARGO_MIN_MEM_KIB "$minmem"
     jobmem=$(conf REMOTE_CARGO_JOB_MEM_KIB 2097152) || fail "$confbad"; num REMOTE_CARGO_JOB_MEM_KIB "$jobmem"
-    slots=$(conf REMOTE_CARGO_SLOTS "a b c d e f") || fail "$confbad"
+    # D-73: f is outside the slot policy, so it is admitted only when the conf lists it.
+    slots=$(conf REMOTE_CARGO_SLOTS "a b c d e") || fail "$confbad"
     ok=0
     for sl in $slots; do [ "$sl" = "$slot" ] && ok=1; done
     [ "$ok" = 1 ] || fail "refused: slot $slot is not one of: $slots"

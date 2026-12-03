@@ -310,7 +310,8 @@ check "six admitted jobs start side by side (2)" 0 "started $tag-ad2" -- $A $W/m
 check "six admitted jobs start side by side (3)" 0 "started $tag-ad3" -- $A $W/mast-wt-build-c c $tag-ad3 -- cargo sleep
 check "six admitted jobs start side by side (4)" 0 "started $tag-ad8" -- $A $W/mast-wt-build-d d $tag-ad8 -- cargo sleep
 check "six admitted jobs start side by side (5, slot e)" 0 "started $tag-ad9" -- $M $W/mast-wt-build-e e $tag-ad9 -- cargo sleep
-check "six admitted jobs start side by side (6, slot f)" 0 "started $tag-ad10" -- $M $W/mast-wt-build-f f $tag-ad10 -- cargo sleep
+check "slot f is outside the default slot list (D-73)" 1 "is not one of: a b c d e" -- $M $W/mast-wt-build-f f $tag-ad10 -- cargo sleep
+check "six admitted jobs start side by side (6, slot f listed in the conf)" 0 "started $tag-ad10" -- env REMOTE_CARGO_SLOTS="a b c d e f" sh "$script" start --admit --owner macbook h $W/mast-wt-build-f f $tag-ad10 -- cargo sleep
 check "another job is refused at the cap (5 others running, limit 5)" 1 "limit 5" -- env REMOTE_CARGO_MAX_JOBS=5 sh "$script" start --admit h $W/mast-wt-build-a a $tag-ad4 -- cargo ok
 check "a retired slot is refused even when the conf lists it" 1 "retired or unknown" -- env REMOTE_CARGO_SLOTS="a b c d e f g h" sh "$script" start --admit h $W/mast-wt-build-g g $tag-ad5 -- cargo ok
 [ ! -e "/tmp/$tag-ad4.pid" ] && pass "a refused admission leaves no pid file" || fail "a refused admission left its pid file"
@@ -326,11 +327,11 @@ for n in ad1 ad2 ad3 ad8 ad9 ad10; do check "stop $n" 0 "stopped" -- rc stop h $
 # Owner policy: the MacBook manages every desktop slot (a-f); any other owner is refused.
 check "a laptop-owned start on a is refused" 1 "only --owner macbook" -- rc start --admit --owner laptop h $W/mast-wt-build-a a $tag-ow2 -- cargo ok
 check "a laptop-owned start on e is refused" 1 "the laptop is retired" -- rc start --admit --owner laptop h $W/mast-wt-build-e e $tag-ow1 -- cargo ok
-check "an other-owned start on f is refused" 1 "only --owner macbook" -- rc start --admit --owner desk h $W/mast-wt-build-f f $tag-ow3 -- cargo ok
+check "an other-owned start on f is refused" 1 "only --owner macbook" -- env REMOTE_CARGO_SLOTS="a b c d e f" sh "$script" start --admit --owner desk h $W/mast-wt-build-f f $tag-ow3 -- cargo ok
 check "an other-owned plain start is refused too" 1 "only --owner macbook" -- rc start --owner desk h $W/mast-wt-build-a a $tag-ow4 -- cargo ok
 [ ! -e "/tmp/$tag-ow1.pid" ] && [ ! -e "/tmp/$tag-ow2.pid" ] && pass "a refused owner leaves no pid file" || fail "a refused owner left a pid file"
 for s in a b c d e f; do
-    check "a macbook start on $s is admitted" 0 "started $tag-ows$s" -- $M $W/mast-wt-build-$s $s $tag-ows$s -- cargo ok
+    check "a macbook start on $s is admitted" 0 "started $tag-ows$s" -- env REMOTE_CARGO_SLOTS="a b c d e f" sh "$script" start --admit --owner macbook h $W/mast-wt-build-$s $s $tag-ows$s -- cargo ok
     check "the macbook job on $s finishes" 0 "exit 0" -- rc wait h $tag-ows$s 20s
     [ "$(cat /tmp/$tag-ows$s.owner)" = macbook ] && pass "the owner is recorded for a macbook job on $s" || fail "owner file for macbook on $s: $(cat /tmp/$tag-ows$s.owner 2>&1)"
 done
@@ -396,6 +397,14 @@ rm -f $W/mast-target-e
 export FAKE_DF_AVAIL_KIB=$((40 * 1048576))
 check "jobs on the other filesystem reserve nothing against \$HOME (40 GiB, not 20)" 0 "40 GiB projected free" -- $A $W/mast-wt-build-a a $tag-fs4 -- cargo sleep
 for n in fs1 fs2 fs4; do check "stop $n" 0 "stopped" -- rc stop h $tag-$n; done
+# D-73: an overflow slot with a plain target dir on /home ($HOME here) is admitted when the build
+# volume is short, and is measured on $HOME, not on the build volume.
+rm -f $W/mast-target-d; mkdir -p $W/mast-target-d
+export FAKE_DF_ALT_AVAIL_KIB=$((5 * 1048576))
+check "a slot c target on a full build volume is refused" 1 "below the 15 GiB floor" -- $A $W/mast-wt-build-c c $tag-fs8 -- cargo ok
+check "overflow slot d with its target on \$HOME is admitted" 0 "40 GiB projected free" -- $A $W/mast-wt-build-d d $tag-fs9 -- cargo sleep
+check "stop fs9" 0 "stopped" -- rc stop h $tag-fs9
+rm -rf $W/mast-target-d
 # Fail closed: a dangling target link (unmounted disk) and a df failure are refused, not measured on $HOME.
 ln -sfn "$tmp/nonexistent-mount/t-a" $W/mast-target-a
 check "a target on an unmounted disk (dangling link) is refused" 1 "cannot resolve or measure" -- $A $W/mast-wt-build-a a $tag-fs5 -- cargo ok
