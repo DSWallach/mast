@@ -4776,8 +4776,10 @@ mod sidebar_needs_you_tests {
         assert_eq!(native, 1);
         assert_eq!(open, 3);
 
-        let label = super::super::outline_integration::needs_you_row_label(open);
-        assert_eq!(label, "Needs You (3)");
+        // The FYI request is counted apart, beside the entry.
+        let label = super::super::outline_integration::needs_you_row_label(open - 1);
+        assert_eq!(label, "Needs You (2)");
+        assert!(vcx.debug_bounds("outline-required-actions-fyi").is_some());
         assert!(row_bounds(vcx, format!("outline-required-actions-{label}")).is_some());
         assert!(
             row_bounds(vcx, "outline-required-actions-Required actions (3)".into()).is_none()

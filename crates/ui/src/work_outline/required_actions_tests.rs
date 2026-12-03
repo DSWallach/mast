@@ -533,7 +533,10 @@ fn needs_you_pill_and_header_count_the_same_visible_actions(cx: &mut gpui::TestA
     });
     draw(vcx);
 
-    click(vcx, "outline-required-actions-Needs You (3)".into());
+    // The entry counts what waits on David (native input, proposal) and shows the
+    // FYI request apart; the two add up to the header's count.
+    assert!(vcx.debug_bounds("outline-required-actions-fyi").is_some(), "+1 FYI beside the entry");
+    click(vcx, "outline-required-actions-Needs You (2)".into());
     assert!(vcx.debug_bounds("required-actions-count-3").is_some());
     for heading in ["Awaiting input", "FYI", "Proposed instructions"] {
         assert!(
