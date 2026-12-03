@@ -485,7 +485,7 @@ impl PersonalAssistantStore {
 
     /// Chats of superseded starts still to be archived that this store
     /// does not designate.
-    pub(crate) fn superseded_start_chats(&self) -> Vec<String> {
+    pub fn superseded_start_chats(&self) -> Vec<String> {
         let state = lock(&self.state);
         state.superseded_starts.iter().filter(|id| !state.designates(id)).cloned().collect()
     }
