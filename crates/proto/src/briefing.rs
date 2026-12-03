@@ -65,6 +65,17 @@ pub mod limits {
     pub const MAX_ASKS: usize = 10;
     /// Links per digest.
     pub const MAX_LINKS: usize = 50;
+    /// A parsed ask's title, in characters.
+    pub const MAX_ASK_TEXT_CHARS: usize = 200;
+    /// A parsed ask's detail, in characters.
+    pub const MAX_ASK_DETAIL_CHARS: usize = 400;
+    /// A link's text, in characters.
+    pub const MAX_LINK_TEXT_CHARS: usize = 100;
+    /// A link's URL, in characters; longer URLs are not linked.
+    pub const MAX_URL_CHARS: usize = 2048;
+    /// A digest's asks and links together, serialized, in bytes. Past it the
+    /// last links go first, then ask details, then the last asks.
+    pub const MAX_DIGEST_META_BYTES: usize = 4 * 1024;
     /// Runs listed per feed row; later runs are only counted.
     pub const MAX_FEED_RUNS: usize = 96;
     /// The body after the header of a quiet run, in characters (§6.4).

@@ -205,9 +205,13 @@ fn run_entry(at: i64, expected: bool, run: &FeedRun, input: &OutcomeInput<'_>) -
     Entry { at, expected, run_id: Some(run.run_id.clone()), outcome, reason, run_at, future: false }
 }
 
-/// A completed run reads its status from the latest digest when that digest
-/// is this run's report; otherwise it is plainly Published.
+/// A completed run with no stamped artifact published nothing and is Failed
+/// (§9.2). Otherwise it reads its status from the latest digest when that
+/// digest is this run's report, and is plainly Published when it is not.
 fn published(run: &FeedRun, latest: Option<&FeedDigest>) -> (Outcome, Option<String>) {
+    if run.artifact.is_none() {
+        return (Outcome::Failed, Some("published nothing".into()));
+    }
     let digest = latest.filter(|d| {
         run.artifact.as_ref().is_some_and(|pin| {
             pin.artifact_id == d.artifact.artifact_id && pin.revision == d.artifact.revision

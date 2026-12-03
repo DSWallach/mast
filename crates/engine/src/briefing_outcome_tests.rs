@@ -36,14 +36,16 @@ fn binding(schedule: Option<TaskSchedule>, grace: u32) -> BriefingBinding {
         updated_at: 0,
     }
 }
+/// A run; a completed one carries its stamped artifact (revision 1).
 fn run(at: i64, state: ScheduledRunState) -> FeedRun {
-    FeedRun {
+    let r = FeedRun {
         run_id: format!("run-{at}"),
         scheduled_for: at,
         finished_at: (!state.active()).then_some(at + 5 * MINUTE_MS),
         state: Some(state),
         ..FeedRun::default()
-    }
+    };
+    if state == ScheduledRunState::Completed { with_artifact(r, 1) } else { r }
 }
 fn manual(at: i64, state: ScheduledRunState) -> FeedRun {
     FeedRun { manual: true, ..run(at, state) }
@@ -138,6 +140,9 @@ fn state_table() {
         case("paused with manual run", BriefingBinding { enabled: false, ..daily() }, vec![manual(et("07:00"), S::Completed)], et("08:00"))
             .want(Published, None, 1, 0),
         case("deleted", BriefingBinding { deleted: true, ..daily() }, vec![], et("08:00")),
+        // Completed but nothing stamped: the run published nothing.
+        case("completed without artifact", daily(), vec![FeedRun { artifact: None, ..run(et("05:00"), S::Completed) }], et("06:00"))
+            .want(Failed, Some("published nothing"), 1, 1),
         case("deleted after running", BriefingBinding { deleted: true, ..daily() }, vec![run(et("05:00"), S::Completed)], et("08:00"))
             .want(Published, None, 1, 0),
         // N: manual-only task.

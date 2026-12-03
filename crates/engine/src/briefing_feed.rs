@@ -68,6 +68,10 @@ pub fn parse_report(body: &str, ctx: &ReportContext<'_>) -> ParsedReport {
     let mut asks = parse_asks(&lines, &task_key);
     asks.retain(|ask| !open_titles.contains(&normalize_title(&ask.text)));
     asks.truncate(limits::MAX_ASKS);
+    for ask in &mut asks {
+        ask.text = cap_chars(&ask.text, limits::MAX_ASK_TEXT_CHARS);
+        ask.detail = ask.detail.take().map(|d| cap_chars(&d, limits::MAX_ASK_DETAIL_CHARS));
+    }
 
     let content_lines: Vec<&str> =
         rest.iter().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
@@ -86,6 +90,7 @@ pub fn parse_report(body: &str, ctx: &ReportContext<'_>) -> ParsedReport {
     let (body_text, body_truncated) = truncate_blocks(clean.trim(), cap);
     let mut links = links;
     links.truncate(limits::MAX_LINKS);
+    fit_meta(&mut asks, &mut links);
 
     ParsedReport {
         digest: FeedDigest {
@@ -100,6 +105,26 @@ pub fn parse_report(body: &str, ctx: &ReportContext<'_>) -> ParsedReport {
             executing_device_id: ctx.executing_device_id.clone(),
         },
         quiet,
+    }
+}
+
+/// Keep asks and links inside [`limits::MAX_DIGEST_META_BYTES`]: drop the
+/// last links, then ask details (last first), then the last asks.
+fn fit_meta(asks: &mut Vec<ParsedAsk>, links: &mut Vec<Link>) {
+    let size = |asks: &Vec<ParsedAsk>, links: &Vec<Link>| {
+        serde_json::to_vec(asks).map_or(0, |v| v.len()) + serde_json::to_vec(links).map_or(0, |v| v.len())
+    };
+    while size(asks, links) > limits::MAX_DIGEST_META_BYTES {
+        if links.pop().is_some() {
+            continue;
+        }
+        if let Some(ask) = asks.iter_mut().rev().find(|a| a.detail.is_some()) {
+            ask.detail = None;
+            continue;
+        }
+        if asks.pop().is_none() {
+            break;
+        }
     }
 }
 
@@ -441,9 +466,56 @@ pub fn ask_key(task_key: &str, title: &str) -> String {
 /// Whether `url` uses a scheme the briefing may link to.
 pub fn allowed_url(url: &str) -> bool {
     let lower = url.trim().to_ascii_lowercase();
+    if lower.chars().count() > limits::MAX_URL_CHARS {
+        return false;
+    }
     ["https://", "http://", "mast-artifact:"]
         .iter()
         .any(|scheme| lower.len() > scheme.len() && lower.starts_with(scheme))
+}
+
+/// A vetted URL as an inert link destination: whitespace, controls and the
+/// characters that could end the destination or open new markup
+/// (`()[]<>"'` backtick, backslash) are percent-encoded, so nothing after the
+/// vetted scheme can be read as a second link. Call only on an allowed URL.
+pub fn safe_dest(url: &str) -> String {
+    let mut out = String::with_capacity(url.len());
+    for ch in url.trim().chars() {
+        if ch.is_whitespace() || ch.is_control() || matches!(ch, '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | '`' | '\\') {
+            let mut buf = [0u8; 4];
+            for b in ch.encode_utf8(&mut buf).bytes() {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Link text that cannot close its label early: live `[` and `]` are
+/// backslash-escaped, existing escapes are kept, and a trailing lone
+/// backslash is doubled so it cannot escape the closing `]`.
+fn safe_label(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => match chars.next() {
+                Some(next) => {
+                    out.push('\\');
+                    out.push(next);
+                }
+                None => out.push_str("\\\\"),
+            },
+            '[' | ']' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 pub fn classify_link(url: &str) -> LinkKind {
@@ -476,15 +548,18 @@ struct Links(Vec<Link>);
 
 impl Links {
     fn push(&mut self, text: &str, url: &str) {
-        let url = url.trim();
-        if !allowed_url(url) || self.0.iter().any(|l| l.url == url) {
+        if !allowed_url(url) {
             return;
         }
-        let text = plain_text(text);
+        let url = safe_dest(url);
+        if self.0.iter().any(|l| l.url == url) {
+            return;
+        }
+        let text = cap_chars(&plain_text(text), limits::MAX_LINK_TEXT_CHARS);
         self.0.push(Link {
-            text: if text.is_empty() { url.to_string() } else { text },
-            url: url.to_string(),
-            kind: classify_link(url),
+            text: if text.is_empty() { cap_chars(&url, limits::MAX_LINK_TEXT_CHARS) } else { text },
+            kind: classify_link(&url),
+            url,
         });
     }
 }
@@ -543,7 +618,8 @@ fn is_unsafe_reference_definition(line: &str) -> bool {
     };
     let dest = t[close + 2..].split_whitespace().next().unwrap_or("");
     let dest = dest.trim_start_matches('<').trim_end_matches('>');
-    !dest.is_empty() && !allowed_url(dest)
+    // An empty destination continues on the next line: drop it as well.
+    dest.is_empty() || !allowed_url(dest)
 }
 
 fn sanitize_text(text: &str, out: &mut String, links: &mut Links) {
@@ -586,7 +662,7 @@ fn sanitize_text(text: &str, out: &mut String, links: &mut Links) {
         {
             let url = &rest[..len];
             links.push(url, url);
-            out.push_str(url);
+            out.push_str(&safe_dest(url));
             i += len;
             continue;
         }
@@ -609,7 +685,7 @@ fn bare_url_len(rest: &str) -> Option<usize> {
         return None;
     }
     let mut len = rest
-        .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '`'))
+        .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '`' | '[' | ']'))
         .unwrap_or(rest.len());
     // Trailing punctuation belongs to the sentence; a closing paren only when unbalanced.
     loop {
@@ -658,7 +734,7 @@ fn handle_angle(rest: &str, out: &mut String, links: &mut Links, open_links: &mu
             if allowed_url(inner) {
                 links.push(inner, inner);
                 out.push('<');
-                out.push_str(inner);
+                out.push_str(&safe_dest(inner));
                 out.push('>');
             }
             return Some(close + 1);
@@ -732,12 +808,11 @@ fn close_html_link(out: &mut String, url: &str, start: usize, links: &mut Links)
         return;
     }
     let text = out[start..].to_string();
-    if text.trim().is_empty() {
-        out.truncate(start);
-        out.push_str(url);
-    }
+    let dest = safe_dest(url);
+    out.truncate(start);
+    out.push_str(&if text.trim().is_empty() { dest.clone() } else { safe_label(&text) });
     out.push_str("](");
-    out.push_str(url);
+    out.push_str(&dest);
     out.push(')');
     links.push(if text.trim().is_empty() { url } else { &text }, url);
 }
@@ -822,11 +897,13 @@ fn handle_md_link(rest: &str, out: &mut String, links: &mut Links) -> Option<usi
         links.push(&link.text, &link.url);
     }
     if allowed_url(dest) {
+        // Only the vetted destination is emitted; any title is dropped.
+        let safe = safe_dest(dest);
         links.push(&inner, dest);
         out.push('[');
-        out.push_str(if inner.trim().is_empty() { dest } else { &inner });
+        out.push_str(&if inner.trim().is_empty() { safe.clone() } else { safe_label(&inner) });
         out.push_str("](");
-        out.push_str(target);
+        out.push_str(&safe);
         out.push(')');
     } else {
         out.push_str(&inner);

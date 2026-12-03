@@ -270,7 +270,21 @@ fn sanitiser_table() {
         ("<a>plain</a>", "plain"),
         ("<a href=\"https://e.test/x\">open", "[open](https://e.test/x)"),
         ("<mention url=\"mast-artifact:a1\">Plan</mention>", "[Plan](mast-artifact:a1)"),
-        ("[x](https://e.test/a?b=1&c=(2))", "[x](https://e.test/a?b=1&c=(2))"),
+        ("[x](https://e.test/a?b=1&c=(2))", "[x](https://e.test/a?b=1&c=%282%29)"),
+        ("[x](https://e.test/a \"title\")", "[x](https://e.test/a)"),
+        // Review c39154f4: nothing after a vetted destination may form a second link.
+        ("<a href=\"https://x) [b](javascript:alert(1)\">t</a>", "[t](https://x%29%20%5Bb%5D%28javascript:alert%281%29)"),
+        ("[a](https://x [b](javascript:alert(1)))", "[a](https://x)"),
+        ("bare https://x/[b](javascript:alert(1))", "bare https://x/b"),
+        ("<mention url=\"https://x) [b](javascript:alert(1)\">m</mention>", "[m](https://x%29%20%5Bb%5D%28javascript:alert%281%29)"),
+        ("<mention url=https://x)[b](javascript:alert(1)>m</mention>", "[m](https://x%29%5Bb%5D%28javascript:alert%281%29)"),
+        ("<https://x/[b](javascript:alert(1))>", "<https://x/%5Bb%5D%28javascript:alert%281%29%29>"),
+        ("<https://x<script>y", "<https://x%3Cscript>y"),
+        // Link text cannot close its label early or escape the closing bracket.
+        ("<a href=\"https://x\">a](javascript:alert(1))[</a>", "[a\\](javascript:alert(1))\\[](https://x)"),
+        ("<a href=\"https://x\">a\\</a>", "[a\\\\](https://x)"),
+        ("[a\\]b](https://x)", "[a\\]b](https://x)"),
+        ("[ref]:\njavascript:alert(1)\ntext", "javascript:alert(1)\ntext"),
         ("[<b>x</b>](https://e.test)", "[<b>x</b>](https://e.test)"),
         ("[x](vbscript:y)", "x"),
         ("![alt](data:image/png;base64,AAA)", "alt"),
@@ -286,6 +300,51 @@ fn sanitiser_table() {
         let (out, _) = sanitize(input);
         assert_eq!(out, *expected, "input {input:?}");
     }
+}
+
+#[test]
+fn no_disallowed_link_survives() {
+    // Every emitted `](dest)` and `<dest>` uses an allowed scheme and an inert dest.
+    let inputs = [
+        "<a href=\"https://x) [b](javascript:alert(1)\">t</a>",
+        "[a](https://x [b](javascript:alert(1)))",
+        "bare https://x/[b](javascript:alert(1))",
+        "<mention url=\"https://x)](javascript:alert(1)\">m</mention>",
+        "<https://x/[b](javascript:alert(1))>",
+        "<a href=\"https://x\">a](javascript:alert(1))[</a>",
+        "[a](<https://x> \"t [b](javascript:alert(1))\")",
+    ];
+    for input in inputs {
+        let (out, links) = sanitize(input);
+        for (i, _) in out.match_indices("](") {
+            if out[..i].ends_with('\\') {
+                continue;
+            }
+            let dest = &out[i + 2..];
+            assert!(dest.starts_with("https://") || dest.starts_with("mast-artifact:"), "{input:?} -> {out:?}");
+            let dest = &dest[..dest.find(')').unwrap()];
+            assert!(!dest.contains(|c: char| c.is_whitespace() || "[]()<>".contains(c)), "{input:?} -> {out:?}");
+        }
+        assert!(links.iter().all(|l| !l.url.contains(|c: char| c.is_whitespace() || "[]()<>".contains(c))), "{input:?}");
+    }
+}
+
+#[test]
+fn ask_and_link_caps() {
+    let task = task();
+    let long = "w".repeat(1000);
+    let asks: String = (0..10).map(|i| format!("- Ask {i} {long}. Detail {long}\n")).collect();
+    let links: String = (0..50).map(|i| format!("[{long}](https://example.test/{i}/{}) ", "p".repeat(60))).collect();
+    let d = parse_report(&format!("{links}\n\n## Needs your call\n{asks}"), &ctx(&task, &[])).digest;
+    assert!(d.asks.iter().all(|a| a.text.chars().count() <= limits::MAX_ASK_TEXT_CHARS));
+    assert!(d.asks.iter().all(|a| a.detail.as_ref().is_none_or(|t| t.chars().count() <= limits::MAX_ASK_DETAIL_CHARS)));
+    assert!(d.links.iter().all(|l| l.text.chars().count() <= limits::MAX_LINK_TEXT_CHARS));
+    let meta = serde_json::to_vec(&d.asks).unwrap().len() + serde_json::to_vec(&d.links).unwrap().len();
+    assert!(meta <= limits::MAX_DIGEST_META_BYTES, "{meta}");
+    assert!(!d.asks.is_empty(), "asks outrank links");
+    // A URL over the cap is not linked.
+    let (_, links) = sanitize(&format!("https://example.test/{}", "a".repeat(limits::MAX_URL_CHARS)));
+    assert!(links.is_empty());
 }
 
 #[test]
