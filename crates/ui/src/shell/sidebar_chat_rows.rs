@@ -409,6 +409,13 @@ impl Shell {
         let shows_metadata = branch.is_some() || change_request.is_some();
         let queued = queued && !undelivered;
         let working = status == mast_proto::ChatIndicator::Working && !queued && !undelivered;
+        // Queued and Building wear the hollow accent ring, label included.
+        let in_flight = queued || build_badge.is_some();
+        let status_color = if in_flight && job_label.is_none() {
+            crate::status_style::in_flight_color(theme)
+        } else {
+            status_color
+        };
         let compact_status = compact.then(|| {
             let resolved_status = if undelivered {
                 crate::status_style::Status::Errored
@@ -419,16 +426,20 @@ impl Shell {
             } else {
                 status.into()
             };
-            let glyph = crate::components::shell_parts::sidebar_status_glyph(
-                theme,
-                resolved_status,
-                working,
-                shows_done_check(status, queued, undelivered, build_status.is_some()),
-                format!("{row_id}-working"),
-                status_color,
-                self.sidebar_pane.entity_id(),
-                cx,
-            );
+            let glyph = if in_flight {
+                crate::status_style::in_flight_ring(theme).into_any_element()
+            } else {
+                crate::components::shell_parts::sidebar_status_glyph(
+                    theme,
+                    resolved_status,
+                    working,
+                    shows_done_check(status, queued, undelivered, build_status.is_some()),
+                    format!("{row_id}-working"),
+                    status_color,
+                    self.sidebar_pane.entity_id(),
+                    cx,
+                )
+            };
             crate::components::shell_parts::compact_sidebar_status(
                 theme,
                 format!("{row_id}-status"),
@@ -478,16 +489,20 @@ impl Shell {
                     } else {
                         status.into()
                     };
-                    let glyph = crate::components::shell_parts::sidebar_status_glyph(
-                        theme,
-                        resolved_status,
-                        working,
-                        shows_done_check(status, queued, undelivered, build_status.is_some()),
-                        format!("{row_id}-working"),
-                        status_color,
-                        self.sidebar_pane.entity_id(),
-                        cx,
-                    );
+                    let glyph = if in_flight {
+                        crate::status_style::in_flight_ring(theme).into_any_element()
+                    } else {
+                        crate::components::shell_parts::sidebar_status_glyph(
+                            theme,
+                            resolved_status,
+                            working,
+                            shows_done_check(status, queued, undelivered, build_status.is_some()),
+                            format!("{row_id}-working"),
+                            status_color,
+                            self.sidebar_pane.entity_id(),
+                            cx,
+                        )
+                    };
                     crate::components::shell_parts::sidebar_status_word(label, status_color, glyph)
                 }
                 None => crate::components::shell_parts::sidebar_idle_time(theme, time_ago.clone()),

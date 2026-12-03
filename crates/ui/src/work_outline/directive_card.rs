@@ -342,6 +342,8 @@ fn outer(row: &RequiredActionRow, theme: &Theme) -> gpui::Stateful<gpui::Div> {
         SharedString::from(format!("required-actions-row-{}", row.request_id)),
         theme,
     )
+    .border_l(px(3.0))
+    .border_color(crate::status_style::needs_you_edge(row.kind, theme))
 }
 
 fn footer_button(
