@@ -153,6 +153,14 @@ impl SmallWorld {
     pub const REPARENT_WORKER_CHAT: usize = 3;
     pub const REPARENT_REMOTE_CHAT: usize = 4;
 
+    /// The small world with project item 3 ("Add search to the sidebar"), a Lead (chat 1) over item 4,
+    /// and a pinned plan whose requirements matrix has a traced, a blocked, a gap and a docs-owed row
+    /// (see `materialize::seed_swarm_matrix`).
+    pub const SWARM_MATRIX: &'static str = "swarm-matrix";
+    pub const SWARM_MATRIX_PROJECT: usize = 3;
+    pub const SWARM_MATRIX_LEAD_ITEM: usize = 4;
+    pub const SWARM_MATRIX_LEAD_CHAT: usize = 1;
+
     pub fn preset_name(preset: &str) -> Result<&'static str, String> {
         match preset {
             Self::PRESET => Ok(Self::PRESET),
@@ -164,6 +172,7 @@ impl SmallWorld {
             Self::HANDOFF_DIRECTIVES => Ok(Self::HANDOFF_DIRECTIVES),
             Self::MODEL_SUGGESTIONS => Ok(Self::MODEL_SUGGESTIONS),
             Self::REPARENT => Ok(Self::REPARENT),
+            Self::SWARM_MATRIX => Ok(Self::SWARM_MATRIX),
             _ => Err(format!("unknown preset {preset:?}")),
         }
     }
@@ -691,6 +700,16 @@ mod tests {
         counts.sort_unstable();
         assert_eq!(counts[counts.len() / 2], shape.chats_per_space_median);
         assert_eq!(*counts.last().unwrap(), shape.chats_per_space_max);
+    }
+
+    #[test]
+    fn swarm_matrix_preset_parses_and_keeps_the_small_world() {
+        assert_eq!(SmallWorld::preset_name("swarm-matrix"), Ok(SmallWorld::SWARM_MATRIX));
+        let world = SmallWorld::from_preset("swarm-matrix", 1).unwrap();
+        let small = SmallWorld::small(1);
+        assert_eq!((world.items.len(), world.chats.len()), (small.items.len(), small.chats.len()));
+        let lead_item = &world.items[SmallWorld::SWARM_MATRIX_LEAD_ITEM];
+        assert_eq!(lead_item.parent, Some(SmallWorld::SWARM_MATRIX_PROJECT), "the Lead's item is under the project");
     }
 
     #[test]

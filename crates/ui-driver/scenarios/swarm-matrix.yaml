@@ -1,0 +1,55 @@
+# The project Swarm section's verification matrix, on the embedded engine: filter the matrix to its gaps
+# and expand the gap row. The world seeds engine data only; every step below is a UI action.
+# The preset marks "Add search to the sidebar" a project, puts a Lead on "Keyboard navigation", pins a plan
+# whose matrix has four requirements, and seeds the plan's docs in the Living Docs ledger: REQ-1 traced,
+# REQ-2 blocked on Q-1, REQ-3 a gap (its doc drifted) and REQ-4 owing a doc update.
+name: swarm-matrix
+world: { preset: swarm-matrix, seed: 1 }
+screenshot: every-step
+steps:
+  # Item rows have no stable selector, so reach the project through its chat, as item-model-defaults does.
+  - click: "button[name='Review the workspace']"
+    caption: Open the Review the workspace chat, which belongs to the project.
+  - click: "#chat-header-crumb-1"
+    caption: Click the project in the chat's breadcrumb, which selects it in the Overview's outline.
+  - key: "mod-i"
+    caption: Open the project's details.
+  - expect:
+      visible: "#details-collapse-all"
+      timeout_ms: 10000
+    caption: The project's details are open.
+  - click: "#details-collapse-all"
+    caption: Collapse every section, so the Swarm section's rows stay on screen.
+  - click: "#detail-section-swarm-toggle"
+    caption: Open the Swarm section.
+  - expect:
+      visible: "#swarm-req-REQ-1"
+      timeout_ms: 10000
+    criterion: swarm-matrix.1
+    caption: The matrix reads the pinned plan and lists its requirements.
+  - expect:
+      visible: "#swarm-leads"
+    caption: Active Leads lists the Lead on Keyboard navigation.
+  - click: "#swarm-filter-gaps"
+    caption: Filter the matrix to its gaps.
+  - expect:
+      visible: "#swarm-req-REQ-3"
+      not_visible: "#swarm-req-REQ-1"
+    criterion: swarm-matrix.2
+    caption: Only REQ-3, whose doc has drifted, is left.
+  - click: "#swarm-req-REQ-3"
+    caption: Expand the gap row.
+  - expect:
+      visible: "#swarm-req-detail-REQ-3"
+    criterion: swarm-matrix.3
+    caption: The expanded row shows why it is a gap, its ticket, command and doc, and the Open plan action.
+  - click: "#swarm-req-REQ-3"
+    caption: Collapse the row again.
+  - expect:
+      not_visible: "#swarm-req-detail-REQ-3"
+    caption: The detail closes.
+  - click: "#swarm-filter-all"
+    caption: Show every requirement again.
+  - expect:
+      visible: "#swarm-req-REQ-1"
+    caption: All four rows are back.

@@ -824,16 +824,12 @@ impl WorkItemDetails {
         let target_device_id = self
             .artifact_params(&artifact_id, cx)
             .and_then(|(local, device)| (!local).then_some(device));
-        let call =
-            self.state
-                .read(cx)
-                .artifact_actions()
-                .content(mast_proto::ArtifactContentParams {
-                    artifact_id,
-                    revision: None,
-                    companion: None,
-                    target_device_id,
-                });
+        let call = self.state.read(cx).artifact_actions().content(mast_proto::ArtifactContentParams {
+            artifact_id,
+            revision: None,
+            companion: None,
+            target_device_id,
+        });
         self.swarm.matrix = MatrixState::Loading;
         let project = self.item_id.clone();
         cx.spawn(async move |this, cx| {
@@ -872,10 +868,7 @@ impl WorkItemDetails {
         self.swarm.docs = Load::Loading;
         let project = self.item_id.clone();
         cx.spawn(async move |this, cx| {
-            let result = engine
-                .client()
-                .call(mast_rpc::methods::GET_LIVING_DOCS, params)
-                .await;
+            let result = engine.client().call(mast_rpc::methods::GET_LIVING_DOCS, params).await;
             this.update(cx, |this, cx| {
                 if this.item_id == project {
                     this.swarm.docs = result
@@ -1115,7 +1108,7 @@ impl WorkItemDetails {
                     "REQ-4",
                     "MCP tools list the Lead's workers",
                     vec![ticket("T5", "Worker list", TicketState::Buildable)],
-                    &[],
+                    &["cargo nextest run -p mast-engine mcp_workers"],
                     &["docs/mcp.md"],
                 ),
                 row(

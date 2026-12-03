@@ -884,6 +884,9 @@ pub(crate) async fn materialize_engine(
     if world.preset == SmallWorld::REPARENT {
         seed_reparent(core, &client, world).await?;
     }
+    if world.preset == SmallWorld::SWARM_MATRIX {
+        seed_swarm_matrix(scratch, core, &client, world).await?;
+    }
     materialize_feature_data(scratch, world, core, &client).await
 }
 
@@ -918,6 +921,92 @@ async fn seed_reparent(
     core.workspace
         .set_chat_parent(chat(SmallWorld::REPARENT_REMOTE_CHAT), Some(chat(SmallWorld::REPARENT_LEAD_CHAT)), "fixture", world.clock_ms)?;
     Ok(())
+}
+
+/// The `swarm-matrix` plan: the artifact kit's example plan with a requirements matrix. A valid plan
+/// maps every REQ to a ticket, a command and a doc, so the states come from the plan's tickets and the
+/// Living Docs: REQ-1 is traced, REQ-2 waits on question Q-1 (ticket T4), REQ-3's doc has drifted (a
+/// gap) and REQ-4's doc owes an update.
+fn swarm_matrix_plan() -> Result<String, String> {
+    let mut plan: Value = serde_json::from_str(include_str!("../../../docs/artifact-kit/plan-example.json"))
+        .map_err(|e| e.to_string())?;
+    for ticket in plan["tickets"].as_array_mut().ok_or("the example plan has no tickets")? {
+        ticket["contextPacket"] = json!({"tier": 2, "estimatedTokens": 4000});
+    }
+    let req = |id: &str, text: &str, ticket: &str, command: &str, doc: &str| {
+        json!({"id": id, "text": text, "tickets": [ticket], "acceptanceCommands": [command], "docRequirements": [doc]})
+    };
+    plan["requirements"] = json!([
+        req("REQ-1", "Order history lists past orders", "T1", "cargo nextest run -p orders history", "docs/orders.md"),
+        req("REQ-2", "Order history filters by status", "T4", "cargo nextest run -p orders filters", "docs/orders.md"),
+        req("REQ-3", "Order history exports to CSV", "T5", "cargo nextest run -p orders export", "docs/export.md"),
+        req("REQ-4", "Order history loads under a second", "T7", "cargo nextest run -p orders load", "docs/api.md"),
+    ]);
+    Ok(plan.to_string())
+}
+
+/// Project item 3 with a Lead over item 4, a pinned plan with a requirements matrix, and the plan's
+/// docs in the project's Living Docs ledger.
+async fn seed_swarm_matrix(
+    scratch: &ScratchDirectories,
+    core: &EngineCore,
+    client: &mast_rpc::RpcClient,
+    world: &SmallWorld,
+) -> Result<(), String> {
+    let project = &world.items[SmallWorld::SWARM_MATRIX_PROJECT];
+    let lead_item = &world.items[SmallWorld::SWARM_MATRIX_LEAD_ITEM];
+    let mark_project = WorkOutlineMutation::UpdateWorkItem(mast_proto::UpdateWorkItemParams {
+        work_item_id: project.id.clone(),
+        changes: mast_proto::WorkItemChanges { is_project: Some(true), ..Default::default() },
+        operation_id: format!("{}-project", project.operation_id),
+    });
+    outline(client, serde_json::to_value(mark_project).map_err(|e| e.to_string())?).await?;
+    core.workspace.adopt_standing_role(
+        mast_proto::StandingRoleKind::Lead,
+        &lead_item.id,
+        &world.chats[SmallWorld::SWARM_MATRIX_LEAD_CHAT].id,
+        &[],
+    )?;
+    let path = main_repo(scratch, world).join("fixture-plan.json");
+    std::fs::write(&path, swarm_matrix_plan()?).map_err(|e| e.to_string())?;
+    let published = core.artifacts.register(&ArtifactRegisterParams {
+        space_id: project.space_id.clone(),
+        work_item_id: Some(project.id.clone()),
+        path: path.to_string_lossy().into_owned(),
+        title: Some("Order history plan".into()),
+        kind: Some(mast_proto::ArtifactKind::Plan),
+        ..Default::default()
+    }).map_err(|e| e.to_string())?;
+    core.artifacts.pin(&published.artifact_id, true).map_err(|e| e.to_string())?;
+    seed_swarm_docs(core, &project.id)
+}
+
+/// The plan's docs in the project's Living Docs ledger: orders fresh, export drifted, api owed.
+/// The ledger has no public write for a drift status, so this uses the engine's debug-build hook.
+#[cfg(debug_assertions)]
+fn seed_swarm_docs(core: &EngineCore, project_id: &str) -> Result<(), String> {
+    use mast_proto::project_document_inventory::{DocDriftStatus, LivingDocRow};
+    let store = core.sessions.agent_tokens().test_living_docs().ok_or("the engine has no Living Docs ledger")?;
+    store.update(project_id, |ledger| {
+        for (doc, status) in [
+            ("repo:docs/orders.md", DocDriftStatus::Fresh),
+            ("repo:docs/export.md", DocDriftStatus::DriftDetected),
+            ("repo:docs/api.md", DocDriftStatus::OwedUpdate),
+        ] {
+            ledger.rows.push(LivingDocRow {
+                doc_id: doc.into(),
+                drift_status: status,
+                owner_scope_item_id: project_id.into(),
+                registered: true,
+                ..LivingDocRow::default()
+            });
+        }
+    })
+}
+
+#[cfg(not(debug_assertions))]
+fn seed_swarm_docs(_: &EngineCore, _: &str) -> Result<(), String> {
+    Err("the swarm-matrix preset seeds Living Docs through a debug-build hook; run a debug build".into())
 }
 
 async fn materialize_feature_data(
@@ -1204,4 +1293,16 @@ pub fn load_rows(
         selected_chat: selected,
         transcript,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_swarm_matrix_plan_validates_with_its_four_requirements() {
+        let plan = mast_proto::plan::Plan::parse(&super::swarm_matrix_plan().unwrap()).unwrap();
+        let reqs = plan.requirements.unwrap();
+        assert_eq!(reqs.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["REQ-1", "REQ-2", "REQ-3", "REQ-4"]);
+        let t4 = plan.tickets.unwrap().into_iter().find(|t| t.id == "T4").unwrap();
+        assert_eq!(t4.status.questions, ["Q-1"], "REQ-2 is blocked on Q-1 through T4");
+    }
 }
