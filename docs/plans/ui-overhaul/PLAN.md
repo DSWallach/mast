@@ -59,7 +59,7 @@ State values: Not started · In progress · In review · Verified · Gap.
 | R8 | Compact status bar: running, needs you, build, branch, quota | T5 | preview Compact; unit test for status-bar model | §Workspace | W | On hold with T5 (D-70) |
 | R9 | Workspace (01): rail, chat with folded tool rows, composer, Item pane | T6 | preview chat ×3 | §Workspace | W | Not started |
 | R10 | Overview rail (02): row anatomy per layout, hover actions, view options | T6 | preview overview-column ×3 | §Overview | W | Not started |
-| R11 | Move under… is one row-menu line opening a pop-up grouped by project; the current parent is greyed; filter box; keys → / ↩ open, ← / esc close; scrolls; positioned on screen; both themes | T2 | unit tests for target grouping/filter; ui-flow storyboard | §Overview | W | In review (T2 3d1a209e, evidence owed) |
+| R11 | Move under… is one row-menu line opening a pop-up grouped by project; the current parent is greyed; filter box; keys → / ↩ open, ← / esc close; scrolls; positioned on screen; both themes | T2 | unit tests for target grouping/filter; ui-flow storyboard | §Overview | W | Verified (merged 7491fdce3) |
 | R12 | Work item page (03): header facts, Work group open, Context and Project closed with summary chips, glance rail | T7 | preview details ×3 | §Item page | I | Not started |
 | R13 | Needs you (04): cards grouped by consequence, every kind answerable in place, origin chat tail beside | T7 | preview needs-you ×3; ui-flow answer in place | §Needs you | I | Not started |
 | R14 | Dialogs (05): Start Chat, New item, Hand off with the directives strip (Accept all on by default) | T8 | previews hand-off-directives, start chat ×3 | §Dialogs | I | Not started |
