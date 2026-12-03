@@ -37,6 +37,14 @@ The Space Manager never edits files or lands work. Its own runs and every worker
 
 Turning the role off takes its rights away at the chat's next call, drops its pending wakes, and tells the chat once. Workers it started keep running. Turning the role on again starts with no chat and continues the same chain. A chat that ever held the role stays read-only. A Space hosted on an older device cannot start a Space Manager. A Space Manager needs a harness with a read-only mode, so Antigravity cannot hold the role.
 
+## Outline
+
+In the outline, a role's row shows its role with a slim rail along the left edge and a label, such as **MANAGER**, **LEAD** or **REVIEWER**, in the role's colour. The row itself is never tinted. Coordinator, Manager, Lead, Reviewer and Verifier rows always show their rail and label. A chat's role is the one it was launched with, so a Reviewer or Verifier keeps its rail for as long as it lives.
+
+Worker rows stay plain unless you turn on **Worker colour** (see [Colours](#colours)). A chat outside any project, and the Personal Assistant, have no role and stay plain.
+
+When **Combine role chats with their item** is on, a project's or item's role chat folds into the item's row, and that row draws the role's rail and label. The combined row keeps them while the role hands off to a successor. A pinned row keeps its pinned outline beside its role rail; a pinned chat with no visible role shows the pinned rail instead.
+
 ## Colours
 
 In **Settings → Appearance → Role colours**, choose a highlight (a slim accent strip along the row edge) and border for each role: Coordinator, Manager, Lead, Verifier, Reviewer and Worker, plus pinned chats. Each role starts on a distinct theme colour. Use the theme defaults, choose a preset, or enter custom hex colours. Custom colours can have separate light and dark values. Turn on **Same for both** to share one value.
