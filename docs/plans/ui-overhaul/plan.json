@@ -287,14 +287,15 @@
      "row": "R12"
     },
     {
-     "text": "Needs you (04): cards grouped by consequence, every kind answerable in place, origin chat tail beside.",
+     "text": "Needs you (04): cards grouped by consequence, every kind answerable in place, origin chat tail beside. Card height cap: every Needs-you card wherever it appears (page, Item-pane asks, popover, menu bar) is at most 340 px tall (232 px in Compact), title and actions pinned, long commands truncated to 4 lines (3 in Compact) with Show all, opened body scrolls inside the card.",
      "row": "R13"
     }
    ],
    "acceptance": [
     "ui-preview --light-only --screens details all layouts",
-    "ui-preview --light-only --screens needs-you all layouts",
-    "ui-flow scenario answering a card in place"
+    "ui-preview --light-only --screens needs-you all layouts with a long-command approval",
+    "unit test for the cap per layout",
+    "ui-flow scenario answering a card in place and expanding a long command with the actions still visible"
    ],
    "outOfScope": [],
    "contract": null,
@@ -825,13 +826,14 @@
   },
   {
    "id": "REQ-13",
-   "text": "Needs you (04): cards grouped by consequence, every kind answerable in place, origin chat tail beside.",
+   "text": "Needs you (04): cards grouped by consequence, every kind answerable in place, origin chat tail beside. Card height cap: every Needs-you card wherever it appears (page, Item-pane asks, popover, menu bar) is at most 340 px tall (232 px in Compact), title and actions pinned, long commands truncated to 4 lines (3 in Compact) with Show all, opened body scrolls inside the card.",
    "tickets": [
     "T7"
    ],
    "acceptanceCommands": [
-    "ui-preview --light-only --screens needs-you all layouts",
-    "ui-flow scenario answering a card in place"
+    "ui-preview --light-only --screens needs-you all layouts with a long-command approval",
+    "unit test for the cap per layout",
+    "ui-flow scenario answering a card in place and expanding a long command with the actions still visible"
    ],
    "docRequirements": [
     "docs/design/overhaul/IMPLEMENTATION.md § Needs you (R13)"
