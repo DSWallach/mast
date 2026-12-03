@@ -226,6 +226,11 @@ fn details_accordion_opens_sections_needing_attention(cx: &mut gpui::TestAppCont
         blockers: 0,
         is_self: false,
     };
+    // Start calm: no child waits on the user.
+    for item in &mut snapshot.items {
+        item.rollup.unresolved_user_action_count = 0;
+        item.effective_status = mast_proto::WorkItemEffectiveStatus::Active;
+    }
     let launch = snapshot.item(LAUNCH).unwrap().clone();
     assert!(tab_attention(&launch, &snapshot, &[node(TreeRole::Lead, "in progress")]).is_empty());
     assert!(tab_attention(&launch, &snapshot, &[node(TreeRole::Lead, "blocked")]).contains("coordination"));
