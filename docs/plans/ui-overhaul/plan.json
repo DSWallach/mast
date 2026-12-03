@@ -145,7 +145,7 @@
      "row": "R3"
     },
     {
-     "text": "Role stripe (D-68): every chat and work-item row carries a 3 px left stripe in its role colour (Manager, Space Manager, Coordinator, Lead; accent for workers and plain rows); none on project headers, scheduled tasks or placeholders; role hues elsewhere only on badges and role-chat chips; Queued/Building is a hollow accent ring; Needs-you edges use status colours.",
+     "text": "Role stripe (D-68, D-72): every chat and work-item row carries a 3 px stripe in its role colour, indented to the row depth (right of the tree guide) (Manager, Space Manager, Coordinator, Lead; accent for workers and plain rows); none on project headers, scheduled tasks or placeholders; role hues elsewhere only on badges and role-chat chips; Queued/Building is a hollow accent ring; Needs-you edges use status colours.",
      "row": "R4"
     }
    ],
@@ -703,7 +703,7 @@
   },
   {
    "id": "REQ-4",
-   "text": "Role stripe (D-68): every chat and work-item row carries a 3 px left stripe in its role colour (Manager, Space Manager, Coordinator, Lead; accent for workers and plain rows); none on project headers, scheduled tasks or placeholders; role hues elsewhere only on badges and role-chat chips; Queued/Building is a hollow accent ring; Needs-you edges use status colours.",
+   "text": "Role stripe (D-68, D-72): every chat and work-item row carries a 3 px stripe in its role colour, indented to the row depth (right of the tree guide) (Manager, Space Manager, Coordinator, Lead; accent for workers and plain rows); none on project headers, scheduled tasks or placeholders; role hues elsewhere only on badges and role-chat chips; Queued/Building is a hollow accent ring; Needs-you edges use status colours.",
    "tickets": [
     "T4"
    ],

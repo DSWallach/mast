@@ -6,6 +6,7 @@
      - D-70 (David, 2026-12-03): in Minimal and Guided the right pane has its own fill (--pane), distinct from the
        main window (--bg) and the rail (--shell). Compact has no right pane: the pane's content takes over the main
        window and the page's own content (the chat on chat pages) shrinks to a dock along the bottom.
+     - D-72 (David, 2026-12-03, amends D-68): the stripe is indented to the row's depth in the Space tree.
      - D-68 (David, 2026-12-03): every chat and work-item row in the rail carries a 3 px accent stripe in the
        colour of its role (Manager, Space Manager, Coordinator, Lead); a worker or plain chat or item uses the app
        accent. Project headers, scheduled tasks and placeholders carry none. Role hues appear nowhere else
@@ -159,7 +160,7 @@ svg.i.lg{width:1.25em;height:1.25em}
 .sb-sec{display:flex;align-items:center;gap:6px;height:26px;padding:0 6px;margin-top:8px;font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--faint)}
 .sb-sec .cnt{margin-left:auto}
 .tr{display:flex;align-items:center;gap:6px;height:var(--row);padding:0 6px 0 calc(6px + var(--d,0)*16px);border-radius:var(--r-control);font-size:var(--fs-list);position:relative;color:var(--text)}
-[data-layout=compact] .tr{padding-left:calc(4px + var(--d,0)*12px);gap:5px}
+[data-layout=compact] .tr{padding-left:calc(6px + var(--d,0)*12px);gap:5px}
 .tr:hover{background:var(--hover)}.tr.sel{background:var(--accent-wash)}
 .tr .car{width:12px;height:12px;flex:none;display:grid;place-items:center;color:var(--faint);font-size:9px}
 .tr .car.open::before{content:"▾"}.tr .car.closed::before{content:"▸"}
@@ -174,7 +175,10 @@ svg.i.lg{width:1.25em;height:1.25em}
 [data-theme="dark"]{--lead:#60a5fa;--lead-wash:rgba(96,165,250,.20)}
 .tr{--rc:var(--accent)}
 .tr.mgr{--rc:var(--manager)}.tr.crd{--rc:var(--coordinator)}.tr.smr{--rc:var(--space-manager)}.tr.lead{--rc:var(--lead)}
-.tr:not(.proj):not(.placeholder):not(.sched){box-shadow:inset 3px 0 0 var(--rc)}
+/* D-72: the stripe sits at the row's own indent (depth --d), just left of its content and right of the tree
+   guide, not flush at the rail edge. Default and Guided: x = 2px + d*16px; Compact: x = 1px + d*12px. */
+.tr:not(.proj):not(.placeholder):not(.sched)::before{content:"";position:absolute;left:calc(2px + var(--d,0)*16px);top:4px;bottom:4px;width:3px;border-radius:2px;background:var(--rc)}
+[data-layout=compact] .tr:not(.proj):not(.placeholder):not(.sched)::before{left:calc(1px + var(--d,0)*12px);top:3px;bottom:3px}
 .tr.role.mgr{background:var(--manager-wash-item)}
 .av.lead{background:var(--lead);color:var(--on-role)}.chip.lead{background:var(--lead-wash);color:var(--lead)}
 .tr.placeholder{color:var(--faint);border:1.5px dashed var(--border-strong);height:28px;margin:2px 0}
