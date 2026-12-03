@@ -486,6 +486,14 @@ pub mod methods {
     /// UI → engine, IPC-only: `ArtifactRenderResultParams {requestId,
     /// result? | error?}` → `ArtifactRenderResultReply {accepted}`.
     pub const ARTIFACT_RENDER_RESULT: &str = "ArtifactRenderResult";
+    /// `GetSpaceContextProfileParams {spaceId}` → `SpaceContextProfileFiles`
+    /// (`.mast/AGENTS.md`, `.mast/context.toml`, hashes and read diagnostics).
+    /// Forwardable (Space's owning device).
+    pub const GET_SPACE_CONTEXT_PROFILE: &str = "GetSpaceContextProfile";
+    /// `SaveSpaceContextProfileParams {spaceId, agentsMd?, contextToml?}` →
+    /// `SpaceContextProfileFiles`. Writes `.mast/AGENTS.md` and/or
+    /// `.mast/context.toml` atomically with optimistic hash checks. Forwardable.
+    pub const SAVE_SPACE_CONTEXT_PROFILE: &str = "SaveSpaceContextProfile";
     pub const WATCH_DEVICES: &str = "WatchDevices";
     pub const WATCH_SESSIONS: &str = "WatchSessions";
     /// Spaces registry (device+folder pairs) from the workspace doc.

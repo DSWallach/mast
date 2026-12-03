@@ -40,6 +40,7 @@ mod chat_links;
 mod chat_persistence;
 pub mod build_jobs;
 pub mod chat_workspace_plan;
+pub mod context_profile;
 pub mod context_slice;
 pub mod context_usage;
 pub mod diff_sync;
@@ -80,6 +81,7 @@ mod stale_needs_you;
 pub mod quota_admission;
 pub mod quota_broker;
 pub mod quota_probes;
+mod quota_override;
 pub mod quota_settings;
 pub mod permission_rules;
 pub mod personal_assistant;
@@ -1097,6 +1099,7 @@ impl EngineCore {
                 Arc::new(work_outline::WorkOutlineService::new(workspace.clone())), Some(doc_host.clone()),
             ));
             service.set_sessions(sessions.clone());
+            service.resume_job_watches();
             service.set_pr_ticket_cache(pr_ticket_cache.clone());
             let cancel = work_queue_cancel.clone();
             tokio::spawn(async move {

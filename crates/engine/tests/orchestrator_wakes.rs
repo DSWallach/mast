@@ -1030,7 +1030,7 @@ fn session(chat: &str, status: SessionStatus) -> Session {
     Session {
         last_completed_turn: None,
         awaiting_input: None,
-        last_turn_tool_failures: None, todo_progress: None,
+        last_turn_tool_failures: None, todo_progress: None, job_wait: None,
         chat_id: chat.into(),
         device_id: "d".into(),
         status,
@@ -1147,6 +1147,51 @@ async fn auto_continue_finish(rig: &Rig, chat: &str) {
     let mut done = session(chat, SessionStatus::Idle);
     done.last_completed_turn = Some(format!("completed-{chat}"));
     rig.wakes.ingest_sessions(&[done]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_side_chat_never_gets_auto_continue_but_its_worker_does() {
+    let rig = Rig::new().await;
+    let space = "space-side";
+    let ws = &rig.core.workspace;
+    ws.create_space(space, &rig.core.device_id, "/tmp", None, false).unwrap();
+    // Routed through the project's worker destination, not a parent link, as
+    // a side chat has no parent chat.
+    ws.create_chat_with_parent("main-worker", Some(space), None, None, None, None).unwrap();
+    ws.rename_chat("main-worker", "main-worker").unwrap();
+    ws.create_chat_with_parent("side-orch", Some(space), None, None, None, None).unwrap();
+    let actor = mast_proto::WorkOutlineActor {
+        kind: mast_proto::WorkOutlineActorKind::User,
+        device_id: rig.core.device_id.clone(),
+        ..Default::default()
+    };
+    let mutate = |value: serde_json::Value| {
+        let mutation: mast_proto::WorkOutlineMutation = serde_json::from_value(value).unwrap();
+        ws.work_outline_mutate(&mutation, &actor, &[])
+    };
+    let id = |operation: &str| mast_proto::derive_id(operation, mast_proto::roles::ITEM);
+    for (op, title, parent, status) in [
+        ("sc-project", "Project", None, "active"),
+        ("sc-tickets", "Tickets", Some(id("sc-project")), "active"),
+        ("sc-ticket", "Ticket", Some(id("sc-tickets")), "active"),
+    ] {
+        let mut create = serde_json::json!({"op": "createWorkItem", "spaceId": space, "title": title, "status": status, "operationId": op});
+        if let Some(parent) = parent { create["parentWorkItemId"] = parent.into(); }
+        mutate(create).unwrap();
+    }
+    mutate(serde_json::json!({"op": "updateWorkItem", "workItemId": id("sc-project"), "changes": {"isProject": true}, "operationId": "sc-mark"})).unwrap();
+    mutate(serde_json::json!({"op": "updateWorkItem", "workItemId": id("sc-project"), "changes": {"workerDestination": id("sc-tickets")}, "operationId": "sc-dest"})).unwrap();
+    ws.create_side_chat("side-chat", "main-worker").unwrap();
+    for (chat, item) in [("side-orch", "sc-project"), ("main-worker", "sc-ticket"), ("side-chat", "sc-ticket")] {
+        mutate(serde_json::json!({"op": "assignChatToWorkItem", "chatId": chat, "workItemId": id(item), "operationId": format!("sc-assign-{chat}")})).unwrap();
+    }
+    rig.wakes.set_settings("side-orch", WakeSettings { auto_continue: true, ..Default::default() }).await;
+    auto_continue_finish(&rig, "side-chat").await;
+    rig.settle().await;
+    assert!(!rig.nudge_issued("side-chat").await, "a side chat gets no auto-continue");
+    auto_continue_finish(&rig, "main-worker").await;
+    assert!(rig.nudge_issued("main-worker").await, "the assigned worker still does");
+    rig.core.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

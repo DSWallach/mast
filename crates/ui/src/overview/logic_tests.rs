@@ -2326,7 +2326,7 @@ fn overview_indicates_sessions_needing_interaction_or_stalled(cx: &mut gpui::Tes
         ];
         state.sessions = vec![
             mast_proto::Session {
-                todo_progress: None,
+                todo_progress: None, job_wait: None,
                 chat_id: "c-awaiting".into(),
                 device_id: "d".into(),
                 status: mast_proto::SessionStatus::AwaitingInput,
@@ -2337,7 +2337,7 @@ fn overview_indicates_sessions_needing_interaction_or_stalled(cx: &mut gpui::Tes
                 last_turn_tool_failures: None,
             },
             mast_proto::Session {
-                todo_progress: None,
+                todo_progress: None, job_wait: None,
                 chat_id: "c-failed-tools".into(),
                 device_id: "d".into(),
                 status: mast_proto::SessionStatus::Idle,
@@ -2351,7 +2351,7 @@ fn overview_indicates_sessions_needing_interaction_or_stalled(cx: &mut gpui::Tes
                 }),
             },
             mast_proto::Session {
-                todo_progress: None,
+                todo_progress: None, job_wait: None,
                 chat_id: "c-errored".into(),
                 device_id: "d".into(),
                 status: mast_proto::SessionStatus::Errored,
@@ -2463,7 +2463,7 @@ fn overview_indicates_sessions_needing_interaction_or_stalled(cx: &mut gpui::Tes
     // Updating last_turn_tool_failures on an existing idle session updates the overview.
     state.update(vcx, |state, cx| {
         state.sessions.push(mast_proto::Session {
-            todo_progress: None,
+            todo_progress: None, job_wait: None,
             chat_id: "c-idle".into(),
             device_id: "d".into(),
             status: mast_proto::SessionStatus::Idle,
@@ -2949,7 +2949,7 @@ fn attention_filter_reaches_outline(cx: &mut gpui::TestAppContext) {
     let now = Utc::now();
     state.update(vcx, |state, cx| {
         state.sessions.push(mast_proto::Session {
-            todo_progress: None,
+            todo_progress: None, job_wait: None,
             chat_id: CHAT_AUTH.into(),
             device_id: "d".into(),
             status: mast_proto::SessionStatus::AwaitingInput,
@@ -4665,7 +4665,7 @@ mod sidebar_needs_you_tests {
             updated_at: chrono::Utc::now(),
             last_completed_turn: None,
             last_turn_tool_failures: None,
-            todo_progress: None,
+            todo_progress: None, job_wait: None,
             awaiting_input: Some(mast_proto::AwaitingInput {
                 request_id: "native-approval".into(),
                 questions: vec![mast_proto::UserInputQuestion {
@@ -4759,7 +4759,7 @@ mod sidebar_needs_you_tests {
                 row("c-idle", "/work/alpha", None).chat,
             ];
             let session = |chat_id: &str, status| mast_proto::Session {
-                todo_progress: None,
+                todo_progress: None, job_wait: None,
                 chat_id: chat_id.into(),
                 device_id: "d".into(),
                 status,

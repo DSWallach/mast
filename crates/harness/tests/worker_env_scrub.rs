@@ -103,6 +103,7 @@ fn controls() -> RunControls {
         }),
         steering: steer_rx,
         interrupt: CancellationToken::new(),
+        context_profile: None,
         approval: None,
     }
 }
@@ -116,6 +117,9 @@ fn tools(flagged: bool) -> AgentToolsInjection {
         env.insert(WORKER_SCRUB_ENV.to_owned(), "1".to_owned());
     }
     AgentToolsInjection {
+        claude_worker_setting_sources: None,
+        tool_policy: None,
+        autonomous_leaf: false,
         server_name: "mast-agent".into(),
         command: PathBuf::from("/bin/true"),
         args: vec!["mcp".into()],

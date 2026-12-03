@@ -52,6 +52,17 @@ struct Active {
     calls: HashMap<String, (String, String, std::time::Instant)>,
     agent_types: HashMap<String, String>,
 }
+impl Active {
+    fn observed_turn_id(&self) -> String {
+        let turn = if self.has_turn {
+            self.turn
+        } else {
+            self.turn.saturating_sub(1)
+        };
+        format!("{}:{turn}", self.run)
+    }
+}
+
 struct Inner {
     db: Connection,
     active: HashMap<String, Active>,
@@ -423,6 +434,45 @@ impl TokenUsage {
         }
     }
 
+    /// Persist a whole profile compile in one writer job. A late tool reply
+    /// can never put its diagnostics on a replacement run.
+    pub(crate) fn record_profile_diagnostics(
+        &self,
+        chat: &str,
+        run: &str,
+        rows: Vec<UsageDiagnostic>,
+    ) {
+        let (chat, run) = (chat.to_owned(), run.to_owned());
+        self.dispatch(move |usage| {
+            let mut inner = usage.0.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(active) = inner.active.get(&chat).filter(|active| active.run == run) else {
+                return;
+            };
+            let turn = active.observed_turn_id();
+            let result = (|| {
+                inner.db.execute_batch("BEGIN IMMEDIATE").map_err(fail)?;
+                let category = crate::context_profile::DIAGNOSTIC_CATEGORY;
+                inner.db.execute(
+                    "DELETE FROM usage_agents WHERE turn_id = ?1 AND kind GLOB ?2",
+                    params![turn, format!("{category}:*")],
+                ).map_err(fail)?;
+                inner.db.execute(
+                    "DELETE FROM diagnostics WHERE turn_id = ?1 AND category = ?2",
+                    params![turn, category],
+                ).map_err(fail)?;
+                for diagnostic in rows {
+                    inner.observe(&chat, &AgentEvent::UsageDiagnostic { diagnostic })?;
+                }
+                inner.db.execute_batch("COMMIT").map_err(fail)
+            })();
+            if let Err(error) = result {
+                let _ = inner.db.execute_batch("ROLLBACK");
+                inner.capture_failures += 1;
+                tracing::warn!(%error, "context profile diagnostics capture failed");
+            }
+        });
+    }
+
     pub fn request_delete_chat(&self, chat: &str) {
         let chat = chat.to_owned();
         self.dispatch(move |usage| {
@@ -511,15 +561,7 @@ impl Inner {
         if role == "main" && !active.has_turn && matches!(leaf, AgentEvent::Done { .. }) {
             return Ok(());
         }
-        let turn = format!(
-            "{}:{}",
-            active.run,
-            if active.has_turn {
-                active.turn
-            } else {
-                active.turn.saturating_sub(1)
-            }
-        );
+        let turn = active.observed_turn_id();
         // Avoid writes for the high-frequency text/reasoning stream.
         if !matches!(
             leaf,

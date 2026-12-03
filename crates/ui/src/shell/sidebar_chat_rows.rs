@@ -377,6 +377,18 @@ impl Shell {
             ),
             None => (status_label, status_color),
         };
+        // A chat waiting on a background job (a desktop Cargo build) says so,
+        // with the slot and how long, so it reads as waiting rather than idle.
+        let job_label = (!queued && !undelivered && build_badge.is_none())
+            .then(|| self.state.read(cx).session_for(&id).and_then(|session| session.job_wait.as_ref()))
+            .flatten()
+            .map(|wait| crate::status_style::job_wait_label(wait, Utc::now().timestamp_millis()));
+        let status_color = if job_label.is_some() && status != mast_proto::ChatIndicator::Working {
+            theme.warning
+        } else {
+            status_color
+        };
+        let status_label: Option<&str> = job_label.as_deref().or(status_label);
         let identity = {
             let config = chat.and_then(|chat| chat.config.as_ref());
             theme.agent_identity_color(

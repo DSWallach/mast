@@ -108,17 +108,40 @@ fn available_queue_primary_action(
     (!delivery_blocked && host_supports_actions).then_some(QueuePrimaryAction::SendNow)
 }
 
-fn queue_latest_shortcut_visible(
-    index: usize,
-    count: usize,
-    reveal_requested: bool,
-    action_available: bool,
-) -> bool {
-    index.checked_add(1) == Some(count) && reveal_requested && action_available
+fn is_automated_queue_row(item: &QueuedMessage) -> bool {
+    // Older queue snapshots omit sourceChatId. Mast's reserved transcript
+    // prefixes still identify relays and system messages in those rows.
+    item.source_chat_id.is_some() || mast_proto::is_relayed_or_system_message(&item.text)
+}
+
+fn composer_queue_row_visible(item: &QueuedMessage) -> bool {
+    // An automated delivery can still need intervention to unblock the queue.
+    !is_automated_queue_row(item)
+        || matches!(
+            item.delivery_gate,
+            Some(
+                QueueDeliveryGate::Editing { .. }
+                    | QueueDeliveryGate::ReviewRequired { .. }
+                    | QueueDeliveryGate::InstructionContextResetRequired { .. }
+            )
+        )
 }
 
 fn latest_queued_message(items: &[QueuedMessage]) -> Option<&QueuedMessage> {
-    items.last()
+    items.iter().rfind(|item| !is_automated_queue_row(item))
+}
+
+fn queue_move_indices(
+    items: &[QueuedMessage],
+    from_id: &str,
+    to_id: &str,
+) -> Option<(usize, usize)> {
+    let index_of = |id| {
+        items
+            .iter()
+            .position(|item| item.id == id && composer_queue_row_visible(item))
+    };
+    Some((index_of(from_id)?, index_of(to_id)?))
 }
 
 /// Translate a pointer inside the whole panel into a row slot. The top pad
@@ -148,6 +171,7 @@ fn queue_drag_offsets(ix: usize, from: usize, prev_over: usize, over: usize) -> 
 /// drag can't land in a queue it didn't come from.
 pub struct QueueDragPayload {
     chat: String,
+    id: String,
     from: usize,
 }
 
@@ -293,12 +317,19 @@ impl Composer {
         if self.queue_drag.is_some() && !cx.has_active_drag() {
             self.queue_drag = None;
         }
-        let (items, chat_id, host_supports_actions) = {
+        let (items, latest_id, chat_id, host_supports_actions) = {
             let state = self.state.read(cx);
             let chat_id = state.selected_chat.clone()?;
             let host_supports_actions = state
                 .chat_host_supports(&chat_id, mast_proto::capabilities::MESSAGE_QUEUE_ACTIONS_V1);
-            (state.queue.clone(), chat_id, host_supports_actions)
+            let items = state
+                .queue
+                .iter()
+                .filter(|item| composer_queue_row_visible(item))
+                .cloned()
+                .collect::<Vec<_>>();
+            let latest_id = latest_queued_message(&state.queue).map(|item| item.id.clone());
+            (items, latest_id, chat_id, host_supports_actions)
         };
         self.prepare_queue_previews(&items, window, cx);
         if items.is_empty() {
@@ -326,7 +357,7 @@ impl Composer {
                     drag,
                     &editing,
                     host_supports_actions,
-                    show_latest_shortcut,
+                    show_latest_shortcut && latest_id.as_ref() == Some(&item.id),
                     &theme,
                     cx,
                 )
@@ -364,7 +395,9 @@ impl Composer {
                         .map(|d| d.over)
                         .unwrap_or(payload.from);
                     this.queue_drag = None;
-                    this.move_queued(payload.from, to, cx);
+                    if let Some(target) = items.get(to) {
+                        this.move_queued(&payload.id, &target.id, cx);
+                    }
                 },
             ))
             .on_mouse_up_out(
@@ -439,7 +472,10 @@ impl Composer {
             "Edit",
             icons::PEN,
             !being_removed
-                && !matches!(item.delivery_gate, Some(QueueDeliveryGate::HeldUntilWork { .. })),
+                && !matches!(
+                    item.delivery_gate,
+                    Some(QueueDeliveryGate::HeldUntilWork { .. })
+                ),
             theme,
             cx.listener(move |this, _, _, cx| {
                 this.begin_queue_edit(edit_id.clone(), cx);
@@ -469,12 +505,7 @@ impl Composer {
             &key,
             primary_action,
             resolved_primary.is_some(),
-            queue_latest_shortcut_visible(
-                ix,
-                count,
-                show_latest_shortcut,
-                resolved_primary.is_some() && !being_removed,
-            ),
+            show_latest_shortcut && resolved_primary.is_some(),
             theme,
             cx.listener(move |this, _, _, cx| {
                 this.activate_queued_primary(primary_id.clone(), primary_action, cx);
@@ -525,6 +556,10 @@ impl Composer {
 
         let row = div()
             .id(SharedString::from(format!("{key}-row")))
+            .debug_selector({
+                let selector = format!("{key}-row");
+                move || selector
+            })
             .h(px(ROW_HEIGHT))
             .flex_none()
             .px(px(ROW_PAD_X))
@@ -550,6 +585,7 @@ impl Composer {
                 el.on_drag(
                     QueueDragPayload {
                         chat: drag_chat,
+                        id: item.id.clone(),
                         from: ix,
                     },
                     move |_payload, _point, _, cx| {
@@ -947,6 +983,10 @@ impl Composer {
         let accent = theme.accent;
         div()
             .id(SharedString::from(format!("{key}-{slot}")))
+            .debug_selector({
+                let selector = format!("{key}-{slot}");
+                move || selector
+            })
             .group(own.clone())
             .role(gpui::Role::Button)
             .aria_label(label)
@@ -1091,22 +1131,16 @@ impl Composer {
         }
     }
 
-    /// Move the row at `from` to `to`, optimistically here and for real on the
-    /// doc (the watch frame is what everyone else sees).
-    pub(crate) fn move_queued(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+    /// Resolve visible row IDs to positions in the full delivery queue before
+    /// applying the move locally and on the host.
+    fn move_queued(&mut self, id: &str, target_id: &str, cx: &mut Context<Self>) {
+        let Some((from, to)) = queue_move_indices(&self.state.read(cx).queue, id, target_id) else {
+            return;
+        };
         if from == to {
             cx.notify();
             return;
         }
-        let Some(id) = self
-            .state
-            .read(cx)
-            .queue
-            .get(from)
-            .map(|item| item.id.clone())
-        else {
-            return;
-        };
         self.state.update(cx, |state, cx| {
             if from < state.queue.len() {
                 let item = state.queue.remove(from);
@@ -1811,8 +1845,8 @@ mod tests {
 
     use super::{
         PANEL_PAD_TOP, QueuePrimaryAction, ROW_SLOT, available_queue_primary_action,
-        latest_queued_message, one_line, queue_action_needs_host, queue_drag_offsets,
-        queue_drop_index, queue_latest_shortcut_visible, queue_mutation_acknowledged,
+        composer_queue_row_visible, latest_queued_message, one_line, queue_action_needs_host,
+        queue_drag_offsets, queue_drop_index, queue_move_indices, queue_mutation_acknowledged,
         queue_visible_text, visible_queue_rows,
     };
 
@@ -1840,22 +1874,46 @@ mod tests {
     }
 
     #[test]
-    fn queue_shortcut_only_appears_on_the_actionable_latest_row_when_revealed() {
-        assert!(!queue_latest_shortcut_visible(0, 2, true, true));
-        assert!(queue_latest_shortcut_visible(1, 2, true, true));
-        assert!(!queue_latest_shortcut_visible(1, 2, false, true));
-        assert!(!queue_latest_shortcut_visible(1, 2, true, false));
-        assert!(!queue_latest_shortcut_visible(0, 0, true, true));
-    }
+    fn composer_queue_keeps_user_messages_and_excludes_orchestration() {
+        use mast_doc::{QueueDeliveryGate, QueuedMessage};
 
-    #[test]
-    fn queue_shortcut_targets_the_most_recently_added_row() {
-        let items = vec![
-            mast_doc::QueuedMessage::new("older", "first", "device"),
-            mast_doc::QueuedMessage::new("newer", "second", "device"),
+        let mut relay = QueuedMessage::new("relay", "Continue the work", "device");
+        relay.source_chat_id = Some("manager".into());
+        let mut blocked_wake =
+            QueuedMessage::new("blocked", "[Mast system message] Requires review", "device");
+        blocked_wake.delivery_gate = Some(QueueDeliveryGate::ReviewRequired {
+            previous_lease_id: "lease".into(),
+            owner_device_id: "device".into(),
+            since_ms: 1,
+            base_text_hash: "hash".into(),
+        });
+        let items = [
+            QueuedMessage::new("draft", "Follow up on this", "device"),
+            QueuedMessage::new("wake", "[Mast system message]\nWorker updates:", "device"),
+            relay,
+            QueuedMessage::new(
+                "reply",
+                "Re: \"Review the display fix\": Approved",
+                "device",
+            ),
+            QueuedMessage::new(
+                "legacy",
+                "[Message from Mast chat Manager] Continue",
+                "device",
+            ),
+            blocked_wake,
         ];
-        assert_eq!(latest_queued_message(&items).unwrap().id, "newer");
-        assert!(latest_queued_message(&[]).is_none());
+        let visible: Vec<_> = items
+            .iter()
+            .filter(|row| composer_queue_row_visible(row))
+            .map(|row| row.id.as_str())
+            .collect();
+        assert_eq!(visible, ["draft", "reply", "blocked"]);
+        assert_eq!(latest_queued_message(&items).unwrap().id, "reply");
+        assert!(latest_queued_message(&items[1..3]).is_none());
+        assert_eq!(queue_move_indices(&items, "draft", "reply"), Some((0, 3)));
+        assert_eq!(queue_move_indices(&items, "reply", "draft"), Some((3, 0)));
+        assert_eq!(queue_move_indices(&items, "wake", "draft"), None);
     }
 
     #[test]

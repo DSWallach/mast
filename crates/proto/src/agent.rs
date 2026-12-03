@@ -1427,8 +1427,9 @@ pub mod agent_tools {
         /// Read-only: the latest results artifact of one scheduled task, or of
         /// every task in the caller's Space, with run times.
         pub const BRIEFING_READ: &str = "briefing_read";
-        /// Render an artifact offscreen in the headed app and return a
-        /// screenshot plus errors and warnings.
+        /// Render an artifact offscreen in the headed app and return at most
+        /// 4 KiB of JSON: local PNG paths (`path`, `width`, `height`, `bytes`)
+        /// plus up to 20 warnings, with `warningsOmitted` when some were cut.
         pub const ARTIFACT_RENDER_CHECK: &str = "artifact_render_check";
 
         /// Record the git worktree the calling Chat works in as its diff
@@ -2074,7 +2075,7 @@ pub mod agent_tools {
         ToolUsage {
             tool: tools::AWAIT_BACKGROUND,
             required: &[p("reason", "what you are waiting on"), p("maxMinutes", "1-60, how long to hold off auto-continue")],
-            optional: &[],
+            optional: &[p("job", "{host,name,slot?} of a remote-cargo job: you get a turn when it finishes or is lost")],
             example: r#"{"reason":"Waiting for the build","maxMinutes":5}"#,
         },
         ToolUsage {

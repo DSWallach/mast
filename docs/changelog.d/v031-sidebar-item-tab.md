@@ -1,0 +1,1 @@
+- UI: the right sidebar "+" menu has a **Work item** entry that opens the chat's work item as a full item view in a right-sidebar tab. A second choice focuses the existing tab instead of opening a duplicate, and the entry is hidden for a chat with no work item. Tabs do not persist across a restart, and a reassigned item opens a second tab.

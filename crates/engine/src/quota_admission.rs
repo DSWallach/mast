@@ -25,7 +25,7 @@ pub struct SubmissionAttempt<'a> {
 
 #[derive(Debug, PartialEq)]
 pub enum SubmissionQuota {
-    Proceed { reservation: u64 },
+    Proceed { reservation: Option<u64> },
     Hold(AccountAdmission),
     AlreadyClaimed,
 }
@@ -76,18 +76,20 @@ pub fn claim_submission(
     route: &AccountRoute,
     model: Option<&str>,
     estimated_share: f32,
+    overridden: bool,
 ) -> Result<SubmissionQuota, EngineError> {
     if store.quota_attempt_state(attempt.attempt_id)? == Some(QuotaAttemptState::Claimed) {
         return Ok(SubmissionQuota::AlreadyClaimed);
     }
     let operation_id = store.quota_operation(attempt.chat_id, attempt.operation_id)?;
-    let checked = broker.dispatch_on_source_for_model(
+    let checked = broker.dispatch_on_source_scoped(
         provider,
         &route.source,
         route.account,
         route.unverified_because,
         model,
         estimated_share,
+        overridden,
     );
     let write = || -> Result<QuotaWrite, EngineError> {
         let receipt = serde_json::to_string(&Receipt {
@@ -105,7 +107,7 @@ pub fn claim_submission(
             chat_id: attempt.chat_id,
             receipt: &receipt,
         };
-        if checked.reservation.is_some() {
+        if checked.admitted() {
             Ok(store.claim_quota_attempt_checked(&record, attempt.command_id)?)
         } else {
             Ok(store.save_quota_hold_checked(&record)?)
@@ -113,10 +115,10 @@ pub fn claim_submission(
     };
     let written = write();
     match (written, checked.reservation) {
-        (Ok(QuotaWrite::Written), Some(reservation)) => {
+        (Ok(QuotaWrite::Written), reservation) if checked.admitted() => {
             Ok(SubmissionQuota::Proceed { reservation })
         }
-        (Ok(QuotaWrite::Written), None) => Ok(SubmissionQuota::Hold(checked)),
+        (Ok(QuotaWrite::Written), _) => Ok(SubmissionQuota::Hold(checked)),
         (refused, reservation) => {
             if let Some(reservation) = reservation {
                 broker.release(reservation);
@@ -200,6 +202,7 @@ mod tests {
                 &AccountRoute::default_login(Some(account)),
                 None,
                 0.02,
+                false,
             )
             .unwrap()
         };

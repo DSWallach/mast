@@ -468,6 +468,11 @@ impl OpencodeHarness {
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
         // No instruction channel (m0-instruction-delivery.md section 2):
         // refuse instruction-bearing runs before spawning (acceptance 12).
+        crate::launch_policy::warn_unenforced(
+            self.id(),
+            controls.context_profile.as_ref(),
+            tools.and_then(|tools| tools.tool_policy.as_ref()),
+        );
         crate::require_read_only_support(self.id(), &request)?;
         crate::require_instruction_support(self.id(), &self.instruction_support(), &request)?;
         let first_turn_envelope = crate::first_turn_envelope(self.id(), &request)?.map(str::to_owned);

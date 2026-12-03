@@ -83,6 +83,7 @@ use crate::uploads::Uploads;
 use crate::workspace_host::WorkspaceHost;
 
 mod build_watch;
+mod context_profile;
 mod directives;
 mod forwarding_policy;
 mod model_recommendations;
@@ -1485,6 +1486,26 @@ impl EngineRpc {
         Ok(space)
     }
 
+    #[inline(never)]
+    fn handle_settings_rpc(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<RpcReply, RpcError> {
+        match method {
+            methods::GET_QUOTA_SETTINGS | methods::SET_QUOTA_SETTINGS => {
+                quota_settings::handle(method, params, &self.workspace.store_root())
+            }
+            methods::GET_SPACE_CONTEXT_PROFILE | methods::SAVE_SPACE_CONTEXT_PROFILE => {
+                context_profile::handle(method, params, |space_id| {
+                    self.local_project_action_space(space_id)
+                        .map(|space| std::path::PathBuf::from(space.path))
+                })
+            }
+            other => Err(RpcError::UnknownMethod(other.to_owned())),
+        }
+    }
+
     /// Resolve a mention-search root from synced workspace rows. A client may
     /// name an existing linked worktree for a new chat, but it is verified
     /// against the space repository before any filesystem walk begins.
@@ -2784,7 +2805,10 @@ impl RpcService for EngineRpc {
                 RpcReply::value(&descriptors)
             }
             methods::GET_QUOTA_SETTINGS | methods::SET_QUOTA_SETTINGS => {
-                quota_settings::handle(method, params, &self.workspace.store_root())
+                self.handle_settings_rpc(method, params)
+            }
+            methods::GET_SPACE_CONTEXT_PROFILE | methods::SAVE_SPACE_CONTEXT_PROFILE => {
+                self.handle_settings_rpc(method, params)
             }
             methods::GET_QUOTA_HEADROOM => {
                 let headroom = self

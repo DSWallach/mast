@@ -483,6 +483,10 @@ fn acknowledge_skill_notices(journal: &RunJournal, chat_id: &str, changes: &[(st
 }
 
 impl SessionsEngine {
+    /// Records (or clears) the background job a chat waits on in its status row.
+    pub fn device_id(&self) -> String { self.inner.device_id.clone() }
+    pub fn set_job_wait(&self, chat_id: &str, wait: Option<mast_proto::JobWait>) { self.inner.set_job_wait_inner(chat_id, wait); }
+
     pub fn set_chat_start_notice(&self, notice: ChatStartNotice) { *lock(&self.inner.chat_start_notice) = Some(notice); }
 
     pub fn set_token_usage(&self, usage: crate::token_usage::TokenUsage) { let _ = self.inner.token_usage.set(usage); }
@@ -627,11 +631,83 @@ impl SessionsEngine {
             .inner
             .agent_tokens
             .mint(chat_id, run_id, &space_id, &self.inner.device_id);
-        let mut injection = launch.injection_for_harness(lease.token(), harness.id())?;
+        let mut injection = launch.injection_for_harness(
+            lease.token(),
+            harness.id(),
+            chat.parent_chat_id.is_some(),
+        )?;
         // The harness scrubs a sandboxed worker's child environment (P12) only
         // on this flag; it cannot see roles itself.
         stamp_worker_flag(&mut injection, self.is_task_worker_chat(&chat, &space_id));
+        // The lean tool policy is harness-neutral; each adapter translates it.
+        let workspace = self.inner.workspace()?;
+        let spec = workspace.chat_task_spec(&chat.id, &space_id);
+        if harness.id() == HarnessId::ClaudeCode
+            && isolates_claude_settings(
+                chat.parent_chat_id.is_some(),
+                spec.as_ref(),
+                workspace.chat_launch_role(&chat.id).as_deref(),
+            )
+        {
+            let space = workspace.space(&space_id).ok().flatten()
+                .filter(|space| space.device_id == self.inner.device_id);
+            let root = space.as_ref().map(|space| std::path::Path::new(&space.path));
+            injection.claude_worker_setting_sources = Some(claude_worker_setting_sources(root));
+        }
+        let launch_role = workspace.chat_launch_role(&chat.id);
+        if workspace.standing_role_of_chat(&chat.id).is_none() {
+            injection.autonomous_leaf = autonomous_launch_role(
+                chat.parent_chat_id.is_some(), spec.as_ref(), launch_role.as_deref(),
+            ).is_some_and(|role| role != mast_proto::LaunchRole::Coordinator);
+        }
+        injection.tool_policy = launch_tool_policy_for(
+            chat.parent_chat_id.is_some(),
+            spec,
+        );
         Some((lease, injection))
+    }
+
+    fn launch_context_profile(&self, chat_id: &str) -> Option<mast_proto::context_profile::ContextProfile> {
+        use mast_proto::{StandingRoleKind, TaskRole, context_profile::ProfileRole};
+
+        let workspace = self.inner.workspace()?;
+        let chat = workspace.chat(chat_id).ok().flatten()?;
+        let space_id = chat.space_id.as_deref()?;
+        let space = workspace.space(space_id).ok().flatten()?;
+        // Read the Space profile on the execution host. Project/item layering
+        // belongs to the profile compiler, not the launch adapters.
+        if space.device_id != self.inner.device_id {
+            return None;
+        }
+        let files = crate::context_profile::load_files(&[std::path::PathBuf::from(space.path)]);
+        let (profiles, problems) = crate::context_profile::parse_profiles(files.profiles.as_deref().unwrap_or_default());
+        for problem in files.diagnostics.iter().filter(|problem| problem.file == "context.toml").chain(&problems) {
+            tracing::warn!(space = space_id, message = %problem.message, "context profile configuration");
+        }
+        if profiles.is_empty() {
+            return None;
+        }
+        let role = if chat.parent_chat_id.is_none() {
+            ProfileRole::Interactive
+        } else if let Some(standing) = workspace.standing_role_of_chat(chat_id) {
+            match standing.role {
+                StandingRoleKind::Manager => ProfileRole::Manager,
+                StandingRoleKind::Lead => ProfileRole::Lead,
+                StandingRoleKind::Assistant => ProfileRole::Interactive,
+            }
+        } else if workspace.peer_lead_item(chat_id).is_some() {
+            ProfileRole::Lead
+        } else if let Some(role) = workspace.chat_launch_role(chat_id).as_deref().and_then(ProfileRole::parse) {
+            role
+        } else {
+            match workspace.chat_task_spec(chat_id, space_id).map(|spec| spec.task_class.role) {
+                Some(TaskRole::Reviewer) => ProfileRole::Reviewer,
+                Some(TaskRole::SpecAuditor) => ProfileRole::Verifier,
+                Some(TaskRole::LeadIntegrator | TaskRole::ArchitectPlanner) => ProfileRole::Coordinator,
+                _ => ProfileRole::Worker,
+            }
+        };
+        Some(profiles.for_role(role))
     }
 
     /// Whether `chat` runs as a task worker: a child chat whose assigned task
@@ -1713,7 +1789,7 @@ impl SessionsEngine {
                     return Err(EngineError::ProviderTurnBusy);
                 }
                 let permit = if let Some(quota) = quota.filter(|_| !mid_turn) {
-                    quota.claim(
+                    quota.claim_scoped(
                         SubmissionAttempt {
                             attempt_id: command_id.as_deref().unwrap_or(&user_id),
                             operation_id: &user_id,
@@ -1727,6 +1803,7 @@ impl SessionsEngine {
                             .as_deref(),
                         warm_account,
                         self.token_usage(),
+                        self.inner.quota_overridden(chat_id),
                     ).await?
                 } else {
                     None
@@ -2038,6 +2115,7 @@ impl SessionsEngine {
             request_input,
             steering: steer_rx,
             interrupt: interrupt_token.clone(),
+            context_profile: self.launch_context_profile(chat_id),
             approval: Some(approval_rx),
         };
 
@@ -3362,6 +3440,48 @@ impl Inner {
         self.close_reminder(chat_id, closed);
     }
 
+    /// Records (or clears) the background job the chat waits on, in its
+    /// status row, so views can show "waiting on build" apart from idle.
+    fn set_job_wait_inner(&self, chat_id: &str, wait: Option<mast_proto::JobWait>) {
+        let live = lock(&self.statuses).contains_key(chat_id);
+        // After a restart there is no live row: read the persisted one, so a clear reaches
+        // it and a new wait keeps what it recorded (todo progress, last completed turn).
+        let persisted = if live { None } else { self.workspace().and_then(|workspace| workspace.session(chat_id)) };
+        if !live && wait.is_none() {
+            if let (Some(workspace), Some(mut row)) = (self.workspace(), persisted) {
+                if row.job_wait.is_some() {
+                    row.job_wait = None;
+                    row.updated_at = Utc::now();
+                    workspace.record_session(&row);
+                }
+            }
+            return;
+        }
+        {
+            let mut statuses = lock(&self.statuses);
+            let now = Utc::now();
+            let entry = statuses.entry(chat_id.to_string()).or_insert_with(|| Session {
+                last_completed_turn: persisted.as_ref().and_then(|row| row.last_completed_turn.clone()),
+                awaiting_input: None,
+                last_turn_tool_failures: None,
+                todo_progress: persisted.as_ref().and_then(|row| row.todo_progress),
+                job_wait: None,
+                chat_id: chat_id.to_string(),
+                device_id: self.device_id.clone(),
+                status: SessionStatus::Idle,
+                started_at: None,
+                updated_at: now,
+            });
+            if entry.job_wait == wait { return; }
+            entry.job_wait = wait;
+            entry.updated_at = now;
+            let mut list: Vec<Session> = statuses.values().cloned().collect();
+            list.sort_by(|a, b| a.chat_id.cmp(&b.chat_id));
+            self.sessions_tx.send_replace(list);
+        }
+        self.mirror_status(chat_id);
+    }
+
     fn set_todo_progress(&self, chat_id: &str, progress: mast_proto::TodoProgress) {
         let session = {
             let mut statuses = lock(&self.statuses);
@@ -3416,8 +3536,9 @@ impl Inner {
         }
         let now = Utc::now();
         let delivered_reminder;
-        let previous_todo = if lock(&self.statuses).contains_key(chat_id) { None } else {
-            self.workspace().and_then(|workspace| workspace.session(chat_id)).and_then(|session| session.todo_progress)
+        let (previous_todo, previous_job_wait) = if lock(&self.statuses).contains_key(chat_id) { (None, None) } else {
+            let previous = self.workspace().and_then(|workspace| workspace.session(chat_id));
+            (previous.as_ref().and_then(|session| session.todo_progress), previous.and_then(|session| session.job_wait))
         };
         {
             let mut statuses = lock(&self.statuses);
@@ -3427,7 +3548,7 @@ impl Inner {
                 .or_insert_with(|| Session {
                     last_completed_turn: None,
                     awaiting_input: None,
-                    last_turn_tool_failures: None, todo_progress: previous_todo,
+                    last_turn_tool_failures: None, todo_progress: previous_todo, job_wait: previous_job_wait,
                     chat_id: chat_id.to_string(),
                     device_id: self.device_id.clone(),
                     status,
@@ -3625,6 +3746,39 @@ impl Inner {
 
     fn workspace(&self) -> Option<crate::workspace_host::WorkspaceHost> {
         self.doc_host().and_then(|host| host.workspace().cloned())
+    }
+
+    /// Whether an "ignore quota limits" override covers `chat_id`: its Space,
+    /// or its work item or an ancestor. Nothing is read unless an override is
+    /// saved, and the work outline only when one names a work item.
+    fn quota_overridden(&self, chat_id: &str) -> bool {
+        let Some(gate) = self.turn_gate() else {
+            return false;
+        };
+        let settings = crate::quota_settings::load(gate.store_root());
+        if settings.overrides.is_empty() {
+            return false;
+        }
+        let Some(workspace) = self.workspace() else {
+            return false;
+        };
+        let Some(space_id) = workspace
+            .chat(chat_id)
+            .ok()
+            .flatten()
+            .and_then(|chat| chat.space_id)
+            .filter(|space| !space.is_empty())
+        else {
+            return false;
+        };
+        crate::quota_override::for_chat(
+            &settings,
+            &space_id,
+            chat_id,
+            || mast_doc::materialize_work_outline(&space_id, &workspace.work_outline_inputs(&space_id)),
+            chrono::Utc::now(),
+        )
+        .is_some()
     }
 
     /// Whether the chat's row is archived. Unreadable state counts as live:
@@ -4834,7 +4988,8 @@ async fn drive_run(
             let attempt_id = command_id.unwrap_or_else(|| {
                 if start.queued { &resume_state.user_message_id } else { &run_id }
             });
-            let admitted = start.gate.claim(
+            let overridden = inner.quota_overridden(&chat_id);
+            let admitted = start.gate.claim_scoped(
                 SubmissionAttempt {
                     attempt_id,
                     operation_id: &resume_state.user_message_id,
@@ -4846,6 +5001,7 @@ async fn drive_run(
                 start.account_id.as_deref(),
                 None,
                 inner.token_usage.get().cloned(),
+                overridden,
             ).await;
             match admitted {
                 Ok(admitted) => {
@@ -4945,7 +5101,7 @@ async fn drive_run(
     let mut stream = match started {
         Ok(stream) => stream,
         Err(err) => {
-            if matches!(err, mast_harness::HarnessError::NotInstalled(_) | mast_harness::HarnessError::Install(_) | mast_harness::HarnessError::Agent { .. } | mast_harness::HarnessError::Capability { .. } | mast_harness::HarnessError::Sandbox { .. })
+            if matches!(err, mast_harness::HarnessError::NotInstalled(_) | mast_harness::HarnessError::Install(_) | mast_harness::HarnessError::Agent { .. } | mast_harness::HarnessError::Capability { .. } | mast_harness::HarnessError::Sandbox { .. } | mast_harness::HarnessError::Discovery(_) | mast_harness::HarnessError::Io(_))
                 && let Some(permit) = permit.take()
             {
                 permit.release();
@@ -7049,6 +7205,136 @@ fn is_task_worker(
         && assigned_role == Some(mast_proto::AgentRoleProfile::Worker)
 }
 
+/// The lean tool policy for an autonomous child run, or `None` to keep the harness's defaults.
+fn launch_tool_policy_for(
+    has_parent: bool,
+    spec: Option<mast_proto::WorkItemTaskSpec>,
+) -> Option<mast_harness::agent_tools::LaunchToolPolicy> {
+    let spec = spec.filter(|spec| has_parent && spec.required_report && spec.claude_restrict_tools != Some(false))?;
+    Some(mast_harness::agent_tools::LaunchToolPolicy { extra_tools: spec.extra_tools })
+}
+
+fn isolates_claude_settings(
+    has_parent: bool,
+    spec: Option<&mast_proto::WorkItemTaskSpec>,
+    launch_role: Option<&str>,
+) -> bool {
+    has_parent && spec.is_some_and(|spec| {
+        spec.required_report
+            && spec.task_class.role != mast_proto::TaskRole::Reviewer
+            && launch_role != Some("reviewer")
+    })
+}
+
+fn claude_worker_setting_sources(
+    root: Option<&std::path::Path>,
+) -> Vec<mast_proto::context_profile::SettingsSource> {
+    use mast_proto::context_profile::SettingsSource;
+    use std::io::Read as _;
+
+    let defaults = || vec![SettingsSource::Project, SettingsSource::Local];
+    let Some(root) = root else { return defaults() };
+    let path = root.join(".mast/settings.json");
+    let read = || -> anyhow::Result<Option<Vec<SettingsSource>>> {
+        let mut bytes = Vec::new();
+        std::fs::File::open(&path)?
+            .take(crate::context_profile::MAX_FILE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        anyhow::ensure!(bytes.len() <= crate::context_profile::MAX_FILE_BYTES, "Space settings exceed size limit");
+        let settings: serde_json::Value = serde_json::from_slice(&bytes)?;
+        settings.pointer("/claude/workerSettingSources")
+            .map(|value| serde_json::from_value(value.clone()).map_err(Into::into))
+            .transpose()
+    };
+    match read() {
+        Ok(Some(sources)) => return sources,
+        Ok(None) => {}
+        Err(error) => {
+            if !error.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+                tracing::warn!(path = %path.display(), "ignoring invalid Claude Space settings");
+            }
+        }
+    }
+    defaults()
+}
+
+fn autonomous_launch_role(
+    has_parent: bool,
+    spec: Option<&mast_proto::WorkItemTaskSpec>,
+    launch_role: Option<&str>,
+) -> Option<mast_proto::LaunchRole> {
+    use mast_proto::{LaunchRole, TaskRole};
+    let spec = spec.filter(|spec| has_parent && spec.required_report)?;
+    Some(match launch_role {
+        Some("reviewer") => LaunchRole::Reviewer,
+        Some("verifier") => LaunchRole::Verifier,
+        Some("lead" | "manager" | "coordinator") => LaunchRole::Coordinator,
+        _ => match spec.task_class.role {
+            TaskRole::Reviewer => LaunchRole::Reviewer,
+            TaskRole::SpecAuditor => LaunchRole::Verifier,
+            TaskRole::LeadIntegrator | TaskRole::ArchitectPlanner => LaunchRole::Coordinator,
+            TaskRole::Implementer | TaskRole::TestAuthor | TaskRole::DocWriter => LaunchRole::Worker,
+        },
+    })
+}
+
+#[cfg(test)]
+mod launch_tool_policy_tests {
+    use super::{autonomous_launch_role, claude_worker_setting_sources, isolates_claude_settings, launch_tool_policy_for};
+    use mast_proto::{LaunchRole, TaskRole, WorkItemTaskSpec};
+
+    fn spec(role: TaskRole) -> WorkItemTaskSpec {
+        let mut spec = WorkItemTaskSpec { required_report: true, extra_tools: vec!["Skill".into()], ..Default::default() };
+        spec.task_class.role = role;
+        spec
+    }
+
+    #[test]
+    fn the_policy_carries_the_task_spec_extra_tools() {
+        assert_eq!(launch_tool_policy_for(true, Some(spec(TaskRole::Implementer))).unwrap().extra_tools, ["Skill"]);
+    }
+
+    #[test]
+    fn claude_isolation_exempts_reviewers_and_interactive_chats() {
+        let mut worker = spec(TaskRole::Implementer);
+        worker.claude_restrict_tools = Some(false);
+        assert!(isolates_claude_settings(true, Some(&worker), None));
+        assert!(!isolates_claude_settings(false, Some(&worker), None));
+        assert!(!isolates_claude_settings(true, Some(&worker), Some("reviewer")));
+        assert!(!isolates_claude_settings(true, Some(&spec(TaskRole::Reviewer)), None));
+        worker.required_report = false;
+        assert!(!isolates_claude_settings(true, Some(&worker), None));
+    }
+
+    #[test]
+    fn claude_space_settings_restore_user_sources() {
+        use mast_proto::context_profile::SettingsSource::{Local, Project, User};
+        let space = tempfile::tempdir().unwrap();
+        let mast = space.path().join(".mast");
+        std::fs::create_dir(&mast).unwrap();
+        let settings = mast.join("settings.json");
+        assert_eq!(claude_worker_setting_sources(None), [Project, Local]);
+        assert_eq!(claude_worker_setting_sources(Some(space.path())), [Project, Local]);
+        std::fs::write(&settings, r#"{"claude":{"workerSettingSources":["user","project","local"]}}"#).unwrap();
+        assert_eq!(claude_worker_setting_sources(Some(space.path())), [User, Project, Local]);
+        std::fs::write(&settings, r#"{"claude":{"workerSettingSources":["invalid"]}}"#).unwrap();
+        assert_eq!(claude_worker_setting_sources(Some(space.path())), [Project, Local]);
+    }
+
+    #[test]
+    fn opt_out_missing_report_or_no_parent_keep_harness_defaults() {
+        let mut opted_out = spec(TaskRole::Implementer);
+        opted_out.claude_restrict_tools = Some(false);
+        assert_eq!(autonomous_launch_role(true, Some(&opted_out), None), Some(LaunchRole::Worker));
+        assert!(launch_tool_policy_for(true, Some(opted_out)).is_none());
+        let mut no_report = spec(TaskRole::Implementer);
+        no_report.required_report = false;
+        assert!(launch_tool_policy_for(true, Some(no_report)).is_none());
+        assert!(launch_tool_policy_for(false, Some(spec(TaskRole::Implementer))).is_none());
+        assert!(launch_tool_policy_for(true, None).is_none());
+    }
+}
+
 #[cfg(test)]
 mod worker_scrub_tests {
     use super::{is_task_worker, stamp_worker_flag};
@@ -7076,6 +7362,9 @@ mod worker_scrub_tests {
 
     fn injection(preset: Option<&str>) -> AgentToolsInjection {
         AgentToolsInjection {
+            claude_worker_setting_sources: None,
+            tool_policy: None,
+            autonomous_leaf: false,
             server_name: "mast-agent".into(),
             command: "/bin/true".into(),
             args: Vec::new(),

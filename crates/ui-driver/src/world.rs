@@ -119,6 +119,8 @@ impl SmallWorld {
     pub const WORK_ITEM_REVIEW: &'static str = "work-item-review";
     /// The small world with a build queue (see `materialize::attach_build_queue`).
     pub const BUILDS: &'static str = "builds";
+    /// A composer queue with a reply, an agent relay, and an automated row needing review.
+    pub const COMPOSER_QUEUE: &'static str = "composer-queue";
     /// The small world with a project and a Space Worker model default (see
     /// `materialize::seed_model_defaults`): item 3 is marked a project.
     pub const ITEM_MODEL_DEFAULTS: &'static str = "item-model-defaults";
@@ -147,6 +149,7 @@ impl SmallWorld {
             Self::SCHEDULED_PINS => Ok(Self::SCHEDULED_PINS),
             Self::WORK_ITEM_REVIEW => Ok(Self::WORK_ITEM_REVIEW),
             Self::BUILDS => Ok(Self::BUILDS),
+            Self::COMPOSER_QUEUE => Ok(Self::COMPOSER_QUEUE),
             Self::ITEM_MODEL_DEFAULTS => Ok(Self::ITEM_MODEL_DEFAULTS),
             Self::HANDOFF_DIRECTIVES => Ok(Self::HANDOFF_DIRECTIVES),
             Self::MODEL_SUGGESTIONS => Ok(Self::MODEL_SUGGESTIONS),

@@ -2172,11 +2172,15 @@ impl OrchestratorWakes {
         let Ok(chats) = self.inner.workspace.read_chats() else {
             return;
         };
-        let Some(space_id) = chats
-            .iter()
-            .find(|chat| &chat.id == worker)
-            .and_then(|chat| chat.space_id.clone())
-        else {
+        let Some(chat) = chats.iter().find(|chat| &chat.id == worker) else {
+            return;
+        };
+        // A side chat shares its main chat's item and Space but does no work
+        // of its own: it never gets auto-continue, only the assigned worker.
+        if chat.is_side_chat() {
+            return;
+        }
+        let Some(space_id) = chat.space_id.clone() else {
             return;
         };
         self.ingest_chats(&chats).await;
@@ -2199,8 +2203,13 @@ impl OrchestratorWakes {
         else {
             return;
         };
-        if snapshot.assignments.iter().find(|assignment| assignment.chat_id == *worker)
-            .and_then(|assignment| assignment.generation.as_deref())
+        // The assignment list is authoritative: only a chat the item is
+        // assigned to is nudged, never one that merely appears among the
+        // item's chats.
+        let Some(assignment) = snapshot.assignments.iter().find(|assignment| assignment.chat_id == *worker) else {
+            return;
+        };
+        if assignment.generation.as_deref()
             .is_some_and(|generation| self.inner.workspace.has_final_handback_for_assignment(worker, generation))
         {
             return;
@@ -2483,8 +2492,8 @@ impl OrchestratorWakes {
         }
     }
 
-    /// A worker's report to its parent chat (`report_to_parent`, or
-    /// `send_message` to the parent): queued as a "worker report" event and
+    /// A worker's report to its parent chat (`report_to_parent`; `send_message`
+    /// to the parent is refused): queued as a "worker report" event and
     /// delivered in the next "Worker updates:" batch under the usual
     /// idle / user-first rules. Parent only, same Space, and only when this
     /// device hosts the parent (only the host delivers).

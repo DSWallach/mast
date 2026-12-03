@@ -24,9 +24,23 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
+/// The lean launch tool policy the engine selects for an autonomous run;
+/// each adapter translates it (see `launch_policy`). `extra_tools` are
+/// harness-native names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchToolPolicy {
+    pub extra_tools: Vec<String>,
+}
+
 /// One MCP stdio server the engine wants a Run to have.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentToolsInjection {
+    /// Default Claude setting sources for an isolated autonomous run.
+    pub claude_worker_setting_sources: Option<Vec<mast_proto::context_profile::SettingsSource>>,
+    /// Host-side tool policy, omitted from the MCP server config.
+    pub tool_policy: Option<LaunchToolPolicy>,
+    /// Autonomous worker or review run, independent of its built-in tool policy.
+    pub autonomous_leaf: bool,
     /// MCP server name (`mast-agent`).
     pub server_name: String,
     /// Executable to spawn (the running `mast` binary).
@@ -39,9 +53,10 @@ pub struct AgentToolsInjection {
 }
 
 impl AgentToolsInjection {
-    /// Select the input schema profile for this harness.
-    pub fn configure_catalog(&mut self, harness: mast_proto::HarnessId) {
-        if harness == mast_proto::HarnessId::Antigravity {
+    /// Autonomous runs use Compact on every harness. Antigravity also
+    /// needs Compact for interactive runs to fit its declaration budget.
+    pub fn configure_catalog(&mut self, harness: mast_proto::HarnessId, autonomous: bool) {
+        if autonomous || harness == mast_proto::HarnessId::Antigravity {
             self.env.insert("MAST_MCP_CATALOG".into(), "compact".into());
         }
     }
@@ -184,13 +199,22 @@ pub fn write_claude_mcp_config(
     dir: &Path,
     injection: &AgentToolsInjection,
 ) -> std::io::Result<McpConfigFile> {
+    let servers = serde_json::Map::from_iter([(
+        injection.server_name.clone(),
+        injection.claude_server_config(),
+    )]);
+    write_claude_mcp_servers(dir, servers)
+}
+
+pub(crate) fn write_claude_mcp_servers(
+    dir: &Path,
+    servers: serde_json::Map<String, serde_json::Value>,
+) -> std::io::Result<McpConfigFile> {
     ensure_private_dir(dir)?;
     let run_dir = dir.join(format!("run-{}", uuid::Uuid::new_v4().simple()));
     // Not recursive: the per-Run directory must be new.
     private_dir_builder(false).create(&run_dir)?;
-    let body = json!({
-        "mcpServers": { injection.server_name.clone(): injection.claude_server_config() }
-    });
+    let body = json!({"mcpServers": servers});
     let guard = McpConfigFile {
         path: run_dir.join("mcp.json"),
         run_dir,
@@ -228,6 +252,9 @@ mod tests {
 
     fn injection() -> AgentToolsInjection {
         AgentToolsInjection {
+            claude_worker_setting_sources: None,
+            tool_policy: None,
+            autonomous_leaf: false,
             server_name: "mast-agent".into(),
             command: PathBuf::from("/opt/mast/bin/mast"),
             args: vec!["mcp".into()],
@@ -239,15 +266,18 @@ mod tests {
     }
 
     #[test]
-    fn catalog_profile_is_compact_only_for_antigravity() {
+    fn autonomous_and_antigravity_runs_use_compact_catalogs() {
         for harness in mast_proto::HarnessId::ALL {
-            let mut injection = injection();
-            injection.configure_catalog(harness);
-            assert_eq!(
-                injection.env.get("MAST_MCP_CATALOG").map(String::as_str),
-                (harness == mast_proto::HarnessId::Antigravity).then_some("compact")
-            );
-            assert!(!injection.env.contains_key("MAST_AGENT_ROLE"));
+            for autonomous in [false, true] {
+                let mut injection = injection();
+                injection.configure_catalog(harness, autonomous);
+                assert_eq!(
+                    injection.env.get("MAST_MCP_CATALOG").map(String::as_str),
+                    (autonomous || harness == mast_proto::HarnessId::Antigravity).then_some("compact"),
+                    "{harness:?}, autonomous={autonomous}"
+                );
+                assert!(!injection.env.contains_key("MAST_AGENT_ROLE"));
+            }
         }
     }
 

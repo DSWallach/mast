@@ -6041,20 +6041,32 @@ impl mast_harness::Harness for IdFixture {
     }
     /// The role window comes from the catalog, so these models offer one.
     async fn model_catalog(&self, _force: bool) -> Result<mast_harness::ModelCatalog, mast_harness::HarnessError> {
+        let (choices, default_choice, ids): (&[u64], &str, &[&str]) = match self.0 {
+            HarnessId::Antigravity => (
+                &[128_000, 200_000, 500_000, 1_000_000],
+                "default",
+                &["gemini-4-argon", "gemini-3.8-flash"],
+            ),
+            _ => (
+                &[128_000, 272_000, 500_000],
+                "128000",
+                &["gpt-6.2-sol", "gpt-6-luna", "gpt-6-terra"],
+            ),
+        };
         let option = mast_proto::ModelOption {
             id: "contextWindow".into(),
             label: "Context Window".into(),
-            choices: [128_000_u64, 272_000, 500_000]
-                .into_iter()
+            choices: choices
+                .iter()
                 .map(|n| mast_proto::ModelOptionChoice { id: n.to_string(), label: n.to_string() })
                 .collect(),
-            default_choice: "128000".into(),
+            default_choice: default_choice.into(),
         };
-        let models = ["gpt-6.2-sol", "gpt-6-luna", "gpt-6-terra"]
-            .into_iter()
+        let models = ids
+            .iter()
             .map(|id| mast_proto::agent::Model {
-                id: id.into(),
-                label: id.into(),
+                id: (*id).into(),
+                label: (*id).into(),
                 description: None,
                 reasoning_levels: Vec::new(),
                 options: vec![option.clone()],
@@ -6136,6 +6148,89 @@ async fn a_dispatched_review_runs_on_the_codex_reviewer_default_it_records_for_a
     assert!(!recorded.substituted && recorded.fallback_reason.is_none(), "{recorded:?}");
     let stored = rig.core.workspace.chat(&reviewer).unwrap().unwrap().config.unwrap();
     assert_eq!((stored.harness, stored.model.as_deref()), (HarnessId::Codex, Some("gpt-6.2-sol")), "the stored chat matches the record");
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_antigravity_worker_completion_report_reaches_parent_and_starts_a_reviewer() {
+    use mast_proto::{DispatchKind, DispatchState, dispatch_operation_id};
+    let rig = rig_with_harnesses(
+        InstructionMockHarness::default(),
+        false,
+        vec![Arc::new(IdFixture(HarnessId::Antigravity))],
+    )
+    .await;
+    mark_project(&rig).await;
+    let manager = launch(&rig, &manager_params(&rig, "agy-manager", "Plan"))
+        .await
+        .unwrap()
+        .chat_id;
+    settle(&rig, &manager).await;
+    let item = create_child(&rig, "agy-item", "Antigravity task").await;
+    let mut worker_launch = CreateChatForWorkItemParams {
+        work_item_id: item.clone(),
+        parent_chat_id: Some(manager.clone()),
+        ..params(&rig, "agy-worker", "Implement it")
+    };
+    let worker_config = worker_launch.config.as_mut().unwrap();
+    worker_config.harness = HarnessId::Antigravity;
+    worker_config.model = Some("gemini-4-argon".into());
+    let worker = launch(&rig, &worker_launch).await.unwrap().chat_id;
+    settle(&rig, &worker).await;
+    assert_eq!(
+        rig.core.workspace.chat(&worker).unwrap().unwrap().config.unwrap().harness,
+        HarnessId::Antigravity
+    );
+
+    let reply = report_completion(&rig, &worker, "DEADBEEF01").await;
+    assert_eq!(reply["delivery"], "queuedForParent", "{reply}");
+    let line = reply["reviewDispatch"]
+        .as_str()
+        .expect("completion report from Antigravity worker starts review")
+        .to_owned();
+    let op = dispatch_operation_id(DispatchKind::Review, &item, "deadbeef01");
+    let reviewer = derive_id(&op, roles::CHAT);
+    assert!(line.contains(&reviewer) && line.contains("deadbeef01"), "{line}");
+
+    let chat = rig.core.workspace.chat(&reviewer).unwrap().expect("reviewer chat exists");
+    assert_eq!(chat.parent_chat_id.as_deref(), Some(manager.as_str()));
+    assert_eq!(
+        rig.core.workspace.chat_assigned_work_item(&reviewer, SPACE).as_deref(),
+        Some(item.as_str())
+    );
+    assert_eq!(
+        rig.core.workspace.chat_launch_role(&reviewer).as_deref(),
+        Some("reviewer")
+    );
+    let records = rig.core.review_dispatch.records_for_item(&item);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].worker_chat_id, worker);
+    assert_eq!(records[0].state, DispatchState::Started { chat_id: reviewer.clone() });
+
+    wait_for(
+        || turns_with(&rig, "Review commit deadbeef01").len() == 1,
+        "the reviewer's first turn",
+    )
+    .await;
+    let review_turn = &turns_with(&rig, "Review commit deadbeef01")[0];
+    assert!(review_turn.prompt.contains("nextest: 120 passed"));
+
+    // Wakes are batched for one window; move the wake clock past it instead of sleeping.
+    rig.core.orchestrator_wakes.test_advance_clock(WAKE_WINDOW_MS + 1_000);
+    rig.core.orchestrator_wakes.evaluate(&manager, false).await;
+    wait_for(
+        || rig.mock.turns().iter().any(|t| t.prompt.contains("Worker updates:") && t.prompt.contains("STATUS: done")),
+        "the parent receives Worker updates from the Antigravity worker",
+    )
+    .await;
+    let update_turn = rig
+        .mock
+        .turns()
+        .into_iter()
+        .find(|t| t.prompt.contains("Worker updates:") && t.prompt.contains("STATUS: done"))
+        .unwrap();
+    assert!(update_turn.prompt.contains(&reviewer), "{}", update_turn.prompt);
+
     rig.core.shutdown().await;
 }
 
@@ -6287,22 +6382,22 @@ async fn dispatched_reviewer_cannot_complete_or_reopen_the_reviewed_item() {
     let reviewer = derive_id(&operation, roles::CHAT);
     let tokens = rig.core.sessions.agent_tokens();
     let reviewer_token = tokens.mint(&reviewer, "review-status", SPACE, &rig.core.device_id);
-    let worker_token = tokens.mint(&worker, "worker-status", SPACE, &rig.core.device_id);
+    // A Worker's catalog has no set_status, so the item's Manager moves its status.
     let owner_token = tokens.mint(&owner, "owner-status", SPACE, &rig.core.device_id);
     let set_status = |token: &str, arguments| {
         rig.client.call(TOOL_CALL_METHOD, json!({ "token": token, "tool": SET_STATUS, "arguments": arguments }))
     };
 
-    set_status(worker_token.token(), json!({ "status": "active", "idempotencyKey": "activate" })).await.unwrap();
+    set_status(owner_token.token(), json!({ "workItemId": &item, "status": "active", "idempotencyKey": "activate" })).await.unwrap();
     let error = set_status(reviewer_token.token(), json!({ "status": "completed" })).await.unwrap_err();
     assert!(error.to_string().contains("not available to this role"), "{error}");
     assert_eq!(outline(&rig).item(&item).unwrap().status, WorkItemStatus::Active);
 
-    set_status(worker_token.token(), json!({ "status": "completed", "idempotencyKey": "complete" })).await.unwrap();
+    set_status(owner_token.token(), json!({ "workItemId": &item, "status": "completed", "idempotencyKey": "complete" })).await.unwrap();
     let error = set_status(reviewer_token.token(), json!({ "workItemId": &item[..8], "status": "active" })).await.unwrap_err();
     assert!(error.to_string().contains("not available to this role"), "{error}");
     assert_eq!(outline(&rig).item(&item).unwrap().status, WorkItemStatus::Completed);
-    set_status(worker_token.token(), json!({ "status": "active", "idempotencyKey": "reopen" })).await.unwrap();
+    set_status(owner_token.token(), json!({ "workItemId": &item, "status": "active", "idempotencyKey": "reopen" })).await.unwrap();
     assert_eq!(outline(&rig).item(&item).unwrap().status, WorkItemStatus::Active);
     set_status(owner_token.token(), json!({
         "workItemId": &item, "status": "completed", "idempotencyKey": "owner-complete",
@@ -6312,7 +6407,7 @@ async fn dispatched_reviewer_cannot_complete_or_reopen_the_reviewed_item() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_unstamped_reviewer_on_a_worker_item_is_still_stopped_by_the_reviewer_guard() {
+async fn a_worker_stamped_reviewer_is_stopped_by_the_role_catalog() {
     use mast_proto::agent_tools::{TOOL_CALL_METHOD, tools::SET_STATUS};
     use mast_proto::work_outline::WorkItemStatus;
 
@@ -6340,11 +6435,63 @@ async fn an_unstamped_reviewer_on_a_worker_item_is_still_stopped_by_the_reviewer
         }))
         .await
         .unwrap_err();
-    assert!(
-        error.to_string().contains("A dispatched reviewer cannot change the status of the item it reviews"),
-        "{error}"
-    );
+    // The Worker catalog does not list set_status, so the role check stops it
+    // before the older reviewer guard is reached.
+    assert!(error.to_string().contains("not available to this role"), "{error}");
     assert_ne!(outline(&rig).item(&item).unwrap().status, WorkItemStatus::Completed);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_manager_stamped_reviewer_is_stopped_by_the_reviewer_status_guard() {
+    use mast_proto::agent_tools::{TOOL_CALL_METHOD, tools::SET_STATUS};
+    use mast_proto::work_outline::WorkItemStatus;
+
+    let rig = rig().await;
+    let (owner, item, worker) = manager_with_worker(&rig, "review-status-guard").await;
+    // A chat that already holds a Manager stamp keeps the Manager catalog, which
+    // lists set_status, so only the reviewer guard stands between it and the item.
+    let operation = mast_proto::dispatch_operation_id(mast_proto::DispatchKind::Review, &item, "abcdef4");
+    let reviewer = derive_id(&operation, roles::CHAT);
+    rig.core.workspace
+        .create_chat_with_parent(&reviewer, Some(SPACE), None, None, None, Some(owner.clone()))
+        .unwrap();
+    assert!(rig.core.workspace.set_chat_launch_role_if_absent(&reviewer, mast_proto::LaunchRole::Manager).unwrap());
+    let reply = report_completion(&rig, &worker, "abcdef4").await;
+    assert!(reply["reviewDispatch"].as_str().unwrap().contains("Review dispatched"));
+    assert_eq!(rig.core.workspace.chat_launch_role(&reviewer).as_deref(), Some("manager"));
+
+    let tokens = rig.core.sessions.agent_tokens();
+    let reviewer_token = tokens.mint(&reviewer, "review-status-guard", SPACE, &rig.core.device_id);
+    let error = rig
+        .client
+        .call(TOOL_CALL_METHOD, json!({
+            "token": reviewer_token.token(), "tool": SET_STATUS,
+            "arguments": { "workItemId": &item, "status": "completed", "idempotencyKey": "guard" },
+        }))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("A dispatched reviewer cannot change the status"), "{error}");
+    assert_ne!(outline(&rig).item(&item).unwrap().status, WorkItemStatus::Completed);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_started_for_a_work_item_cannot_re_associate_with_another() {
+    let rig = rig().await;
+    let (_, item, worker) = manager_with_worker(&rig, "reassoc").await;
+    let other = create_child(&rig, "reassoc-other", "Other").await;
+    let service = rig.core.rpc_service();
+    let assign = |target: &str| {
+        serde_json::from_value(json!({
+            "op": "assignChatToWorkItem", "chatId": &worker, "workItemId": target, "operationId": "reassoc-op",
+        }))
+        .unwrap()
+    };
+    let error = service.work_outline().authorize_agent(&worker, &assign(&other)).unwrap_err();
+    assert!(error.to_string().contains("cannot re-associate a Chat started for a work item"), "{error:?}");
+    // Re-associating with the item it was started for is a no-op the rule allows.
+    service.work_outline().authorize_agent(&worker, &assign(&item)).unwrap();
     rig.core.shutdown().await;
 }
 
@@ -7543,7 +7690,7 @@ fn leaf_session(chat: &str, status: mast_proto::SessionStatus) -> mast_proto::Se
         last_completed_turn: None,
         awaiting_input: None,
         last_turn_tool_failures: None,
-        todo_progress: None,
+        todo_progress: None, job_wait: None,
         chat_id: chat.into(),
         device_id: "d".into(),
         status,

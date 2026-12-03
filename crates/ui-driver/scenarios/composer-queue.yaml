@@ -1,0 +1,32 @@
+name: composer-queue
+world: { preset: composer-queue, seed: 1 }
+screenshot: on-fail
+steps:
+  - open: { chat: "Review the workspace" }
+    caption: Open the chat with three pending deliveries.
+  - expect:
+      visible: "#queue-fixture-reply-row"
+    criterion: quoted-user-reply-visible
+    caption: The quoted user reply is visible above the composer.
+  - expect:
+      not_visible: "#queue-fixture-relay-row"
+    criterion: agent-relay-hidden
+    caption: The pending agent relay is hidden from the composer.
+  - expect:
+      visible: "#queue-fixture-review-edit"
+    criterion: gated-automation-actionable
+    caption: The automated delivery that needs review has an Edit action.
+  - click: "#queue-fixture-reply-edit"
+    caption: Edit the queued reply.
+  - expect:
+      visible: 'multilinetextinput[name="Do anything…"]'
+      value: 'Re: "Review the workspace": Approved'
+    criterion: reply-can-be-edited
+    caption: The composer opens the original quoted reply for editing.
+  - click: "#queue-fixture-reply-cancel"
+    caption: Cancel the edit.
+  - expect:
+      visible: "#queue-fixture-reply-edit"
+      not_visible: "#queue-fixture-reply-cancel"
+    criterion: cancelled-edit-preserves-reply
+    caption: Cancelling exits edit mode and preserves the original queued reply.

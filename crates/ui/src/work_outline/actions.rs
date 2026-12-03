@@ -416,6 +416,38 @@ impl WorkOutlineActions {
         self.call(methods::REFETCH_PRICING, targeted(target_device), decode_json::<serde_json::Value>)
     }
 
+    /// Read a Space's `.mast/AGENTS.md` and `.mast/context.toml` from its owning device.
+    pub(crate) fn get_space_context_profile(
+        &self,
+        space_id: &str,
+        target_device: Option<String>,
+    ) -> Task<Result<mast_proto::context_profile::SpaceContextProfileFiles, WorkOutlineError>> {
+        let mut params = targeted(target_device);
+        params["spaceId"] = serde_json::json!(space_id);
+        self.call(
+            methods::GET_SPACE_CONTEXT_PROFILE,
+            params,
+            decode_json::<mast_proto::context_profile::SpaceContextProfileFiles>,
+        )
+    }
+
+    /// Save a Space's `.mast/AGENTS.md` and/or `.mast/context.toml` on its owning device.
+    pub(crate) fn save_space_context_profile(
+        &self,
+        request: mast_proto::context_profile::SaveSpaceContextProfileParams,
+        target_device: Option<String>,
+    ) -> Task<Result<mast_proto::context_profile::SpaceContextProfileFiles, WorkOutlineError>> {
+        let mut params = serde_json::to_value(request).unwrap_or_else(|_| serde_json::json!({}));
+        if let Some(target) = target_device {
+            params["targetDeviceId"] = serde_json::json!(target);
+        }
+        self.call(
+            methods::SAVE_SPACE_CONTEXT_PROFILE,
+            params,
+            decode_json::<mast_proto::context_profile::SpaceContextProfileFiles>,
+        )
+    }
+
     /// The harnesses `target_device` offers (this device when `None`), each
     /// with the reasoning ladder it advertises.
     pub(crate) fn list_harnesses(

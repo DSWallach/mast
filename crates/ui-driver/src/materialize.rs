@@ -731,6 +731,32 @@ pub(crate) async fn materialize_engine(
                 .map_err(|e| e.to_string())?;
         }
     }
+    if world.preset == SmallWorld::COMPOSER_QUEUE {
+        use mast_doc::{QueueDeliveryGate, QueuedMessage};
+
+        let handle = core.doc_host.open(&world.chats[0].id).map_err(|e| e.to_string())?;
+        let device = core.device_id.as_str();
+        let mut review = QueuedMessage::new(
+            "fixture-review", "[Mast system message] Recover worker update", device,
+        );
+        review.delivery_gate = Some(QueueDeliveryGate::ReviewRequired {
+            previous_lease_id: "fixture-expired-edit".into(),
+            owner_device_id: device.into(),
+            since_ms: world.clock_ms,
+            base_text_hash: "fixture-review-hash".into(),
+        });
+        let mut relay = QueuedMessage::new(
+            "fixture-relay", "[Message from Mast chat] Relay the status digest", device,
+        );
+        relay.source_chat_id = Some(world.chats[1].id.clone());
+        let reply = QueuedMessage::new(
+            "fixture-reply", "Re: \"Review the workspace\": Approved", device,
+        );
+        // The review gate deliberately heads the queue so the fixture survives boot.
+        for row in [review, relay, reply] {
+            handle.doc().push_queued(&row).map_err(|e| e.to_string())?;
+        }
+    }
     let client = mast_rpc::memory_client(core.rpc_service());
     for item in &world.items {
         let mut params = json!({

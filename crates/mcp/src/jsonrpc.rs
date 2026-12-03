@@ -515,10 +515,24 @@ mod catalog_tests {
     }
 
     #[tokio::test]
+    async fn compact_worker_catalog_keeps_the_final_handback_contract() {
+        let engine = Arc::new(CatalogEngine::default());
+        let tools = agent_tools(engine.clone());
+        *engine.role.lock().unwrap() = Some(AgentRoleProfile::Worker);
+        let reply = handle_request_with_catalog(&tools, ToolCatalogProfile::Compact, json!(1), "tools/list", json!({})).await;
+        let listed = reply["result"]["tools"].as_array().unwrap();
+        let report = listed.iter().find(|tool| tool["name"] == "report_to_parent").expect("report_to_parent is listed");
+        assert_eq!(
+            report["inputSchema"]["properties"]["finalHandback"]["required"],
+            json!(["assignmentGeneration", "idempotencyKey"])
+        );
+    }
+
+    #[tokio::test]
     async fn worker_catalog_keeps_contracts_and_refreshes_roles_on_list_and_call() {
         let engine = Arc::new(CatalogEngine::default());
         let tools = agent_tools(engine.clone());
-        let profile = ToolCatalogProfile::Compact;
+        let profile = ToolCatalogProfile::Full;
         let request =
             |method, params| handle_request_with_catalog(&tools, profile, json!(1), method, params);
         *engine.role.lock().unwrap() = Some(AgentRoleProfile::Worker);
@@ -536,9 +550,11 @@ mod catalog_tests {
         }
         let response = request("tools/list", json!({})).await;
         let listed = response["result"]["tools"].as_array().unwrap();
-        assert_eq!(listed.len(), 27);
-        assert!(listed.iter().any(|tool| tool["name"] == "context_read_slice"));
-        assert!(listed.iter().any(|tool| tool["name"] == "directive_propose"));
+        let mut names: Vec<_> = listed.iter().map(|tool| tool["name"].as_str().unwrap()).collect();
+        names.sort_unstable();
+        let mut expected = mast_proto::context_slice::WORKER_TOOL_NAMES;
+        expected.sort_unstable();
+        assert_eq!(names.as_slice(), expected.as_slice());
         let bind = listed
             .iter()
             .find(|tool| tool["name"] == "bind_chat_worktree")
@@ -715,6 +731,156 @@ mod catalog_tests {
             (Some(Manager), true),
         ] {
             assert_eq!(tool_visible(role, "quota_status"), visible, "{role:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn antigravity_compact_catalog_matches_claude_codex_tools_and_fits_total_budget() {
+        use AgentRoleProfile::*;
+        let engine = Arc::new(CatalogEngine::default());
+        let tools = agent_tools(engine.clone());
+        // Antigravity (`agy` 1.5.21) silently drops the largest MCP tools when
+        // the total serialized tool-declaration payload approaches ~38-39 KB.
+        // Every role's compact catalog must stay comfortably below that ceiling
+        // while exposing the exact same tool names as Claude Code and Codex.
+        const ANTIGRAVITY_TOTAL_BUDGET_BYTES: usize = 33_000;
+        const PER_TOOL_BUDGET_BYTES: usize = 1_200;
+
+        let roles: [(Option<AgentRoleProfile>, &[&str]); 6] = [
+            (
+                None,
+                &[
+                    "report_to_parent",
+                    "create_chat",
+                    "artifact_publish",
+                    "review_publish",
+                    "bind_chat_worktree",
+                    "work_outline_read_current",
+                    "work_outline_read_subtree",
+                    "work_outline_create_user_action_request",
+                    "hand_off_orchestrator",
+                ],
+            ),
+            (
+                Some(Worker),
+                &[
+                    "report_to_parent",
+                    "artifact_publish",
+                    "review_publish",
+                    "bind_chat_worktree",
+                    "work_outline_read_current",
+                    "work_outline_create_user_action_request",
+                    "approved_build_verdict",
+                ],
+            ),
+            (
+                Some(Verifier),
+                &[
+                    "report_to_parent",
+                    "review_publish",
+                    "review_get",
+                    "approved_build_verdict",
+                    "work_outline_read_current",
+                    "artifact_get_plan",
+                    "bind_chat_worktree",
+                ],
+            ),
+            (
+                Some(Lead),
+                &[
+                    "create_chat",
+                    "send_message",
+                    "read_chat",
+                    "wait_for_turn",
+                    "report_to_parent",
+                    "work_outline_read_subtree",
+                    "work_outline_create_child",
+                    "hand_off_orchestrator",
+                    "swap_worker",
+                    "quota_status",
+                    "artifact_publish",
+                ],
+            ),
+            (
+                Some(Manager),
+                &[
+                    "create_chat",
+                    "send_message",
+                    "read_chat",
+                    "wait_for_turn",
+                    "work_outline_read_subtree",
+                    "work_queue_set",
+                    "hand_off_orchestrator",
+                    "swap_worker",
+                    "quota_status",
+                    "artifact_publish",
+                    "briefing_read",
+                ],
+            ),
+            (
+                Some(Admin),
+                &[
+                    "create_chat",
+                    "report_to_parent",
+                    "work_outline_admin",
+                    "work_outline_read_subtree",
+                    "work_queue_set",
+                    "artifact_publish",
+                ],
+            ),
+        ];
+
+        for (role, required_tools) in roles {
+            *engine.role.lock().unwrap() = role;
+            let full = handle_request_with_catalog(
+                &tools,
+                ToolCatalogProfile::Full,
+                json!(1),
+                "tools/list",
+                json!({}),
+            )
+            .await;
+            let compact = handle_request_with_catalog(
+                &tools,
+                ToolCatalogProfile::Compact,
+                json!(1),
+                "tools/list",
+                json!({}),
+            )
+            .await;
+            let full_tools = full["result"]["tools"].as_array().unwrap();
+            let compact_tools = compact["result"]["tools"].as_array().unwrap();
+            let full_names: Vec<&str> = full_tools
+                .iter()
+                .map(|t| t["name"].as_str().unwrap())
+                .collect();
+            let compact_names: Vec<&str> = compact_tools
+                .iter()
+                .map(|t| t["name"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                compact_names, full_names,
+                "{role:?}: Antigravity compact catalog must expose identical tool names to Claude/Codex"
+            );
+            for expected in required_tools {
+                assert!(
+                    compact_names.contains(expected),
+                    "{role:?}: missing required orchestration tool {expected}"
+                );
+            }
+            for tool in compact_tools {
+                let bytes = tool.to_string().len();
+                assert!(
+                    bytes <= PER_TOOL_BUDGET_BYTES,
+                    "{role:?} tool {}: {bytes} bytes exceeds per-tool budget {PER_TOOL_BUDGET_BYTES}",
+                    tool["name"]
+                );
+            }
+            let total_bytes = serde_json::to_string(compact_tools).unwrap().len();
+            assert!(
+                total_bytes <= ANTIGRAVITY_TOTAL_BUDGET_BYTES,
+                "{role:?}: total compact catalog {total_bytes} bytes exceeds Antigravity budget {ANTIGRAVITY_TOTAL_BUDGET_BYTES}"
+            );
         }
     }
 }

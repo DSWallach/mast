@@ -5225,7 +5225,7 @@ mod tests {
     fn session_row(chat: &str, device: &str, status: mast_proto::SessionStatus) -> mast_proto::Session {
         mast_proto::Session { chat_id: chat.into(), device_id: device.into(), status,
             started_at: None, updated_at: chrono::Utc::now(), last_completed_turn: None,
-            awaiting_input: None, last_turn_tool_failures: None, todo_progress: None }
+            awaiting_input: None, last_turn_tool_failures: None, todo_progress: None, job_wait: None }
     }
 
     #[test]

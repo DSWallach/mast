@@ -205,6 +205,14 @@ A Manager or Lead can move one of its workers with `swap_worker`: `chat` (the ID
 
 **Hard-cap drain.** Mast also moves a worker by itself when its provider reaches its hard cap (Settings → Accounts → Quota caps, per provider). When a worker's turn ends and the provider's used share, counting what launches have reserved, is at or over the cap, Mast checks the other enabled harnesses: it swaps the worker only when a destination is known to have room under its own cap, so workers do not hop between full providers. The turn is never cut short. A chat already swapped, handed off, or swapped by hand is left alone, and the drain and `swap_worker` share one record per chat, so only one of them wins. The broker reads one login per provider, so the drain moves between providers, not between managed accounts of one. It does nothing until Mast has a quota reading for the provider (the first launch or a quota check takes one).
 
+## One worker chat per item
+
+Start a new worker chat for each item: pass `newChat: true` to `create_chat` so each item gets its own chat and a long earlier session is not reused. A worker chat belongs to one item. When it has reported, archive it (`archive_chat`, or `finalHandback` on its final report). This is guidance; Mast does not enforce it.
+
+For autonomous Claude workers, reviewers and verifiers with a window below the model's full window, Mast gives Claude Code an auto-compaction window set to 85% of the chat's window. The compaction summary is prompted to preserve the base SHA and branch, owned paths, failing tests, review findings, the last build job ID and the next verification step.
+
+Autonomous workers (a chat with a parent, on a work item) are swapped for a checkpointed successor on the same model when their context grows: Tier 1 clears old tool results at 40% of the window and swaps at 55%; Tier 2 at 55% and 70%. Replay pointers let the successor recover cleared outputs. Interactive chats (no parent) and standing-role chats such as the Manager never swap this way; a Manager hands off at about 250k tokens of context.
+
 ## Archive finished workers
 
 A worker can explicitly relinquish its assignment with `report_to_parent`. Pass the final report as `text` and set `finalHandback` to an object with `assignmentGeneration` from `work_outline_read_current` and an `idempotencyKey` that stays the same on retries. Mast can archive the chat once the report is saved in its Manager’s transcript and the worker has no pending input, queued work, or open Required Actions. Set `keepChat: true` in `finalHandback` to keep the worker’s chat available. The final handback requires a worker and Manager on the same device. Editing or removing the queued report in the Manager chat cancels automatic archive for that handback.
@@ -232,7 +240,7 @@ Put the standing rules in the instructions on the coordinator's item, so every c
 
 ```
 You are the coordinator for this project. Talk to me; delegate work.
-- Create or find an item for each task, then start a worker with create_chat
+- Create or find an item for each task, then start one worker chat per item with create_chat
   { workItemId, prompt, model, idempotency_key, wait: false }.
 - Never wait on one worker in the foreground. Read the subtree for open
   "Ready to merge" actions.
@@ -242,13 +250,21 @@ You are the coordinator for this project. Talk to me; delegate work.
 - Workers work on a feature branch in a git worktree, never on main.
 ```
 
-A worker prompt should stand on its own:
+Autonomous Tier-1 workers receive an operating protocol in their plan packet when they have a parent chat and their task requires a report. The coordinator can include the same guidance in the worker packet template below. Read pinned plans with `context_read_slice` using the plan's own heading anchor as the target (for example `plan#acceptance` works only if the plan has an "Acceptance" heading). For a state document outside the pinned plan, read only the relevant section with a bounded file read.
+
+Use this template for autonomous worker prompts.
 
 ```
 Goal: <one sentence>.
 Files you own: <paths>. Don't edit anything else.
 Done when: <tests pass / behaviour you can try>.
 Work in a git worktree on branch <name>, and call bind_chat_worktree.
+Read pinned plan sections with context_read_slice and read only the relevant
+sections of state docs. For files over 300 lines, read by symbol or offset/limit.
+Run git diff --stat before git diff.
+If a subagent tool is available, use an Explore subagent on Haiku for grep-heavy
+searches and bring back the conclusion.
+Work only this item in this fresh chat; report unrelated work to me instead.
 Commit early and push checkpoints. When finished, push, mark your item
 completed and raise a Required Action "Ready to merge: <name>" saying
 what changed, which tests you ran and what to try. Do not merge.

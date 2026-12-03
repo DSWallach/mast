@@ -394,6 +394,12 @@ pub struct WorkItemTaskSpec {
     pub doc_requirements: DocRequirementSpec,
     pub acceptance_commands: Vec<String>,
     pub required_report: bool,
+    /// Set to false to keep Claude's default built-in tools on this item's autonomous runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claude_restrict_tools: Option<bool>,
+    /// Additional Claude built-ins for this item's autonomous runs.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub extra_tools: Vec<String>,
     /// When unspecified, the engine applies the autonomous-worker policy.
     pub approval_timeout_secs: Option<u64>,
     pub context_budget: ContextBudget,
@@ -2995,6 +3001,20 @@ impl std::error::Error for WorkOutlineError {}
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn claude_tool_fields_round_trip_and_default_off() {
+        let spec: WorkItemTaskSpec = serde_json::from_value(json!({})).unwrap();
+        assert_eq!((spec.claude_restrict_tools, spec.extra_tools.is_empty()), (None, true));
+        let value = serde_json::to_value(&spec).unwrap();
+        assert!(value.get("claudeRestrictTools").is_none() && value.get("extraTools").is_none());
+        let spec: WorkItemTaskSpec =
+            serde_json::from_value(json!({"claudeRestrictTools": false, "extraTools": ["WebSearch"]})).unwrap();
+        assert_eq!(spec.claude_restrict_tools, Some(false));
+        let back: WorkItemTaskSpec = serde_json::from_value(serde_json::to_value(&spec).unwrap()).unwrap();
+        assert_eq!(back, spec);
+        assert_eq!(back.extra_tools, ["WebSearch"]);
+    }
 
     fn script_rule(regex: &str) -> ApprovalRule {
         ApprovalRule {
