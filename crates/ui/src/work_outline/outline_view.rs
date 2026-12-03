@@ -3324,6 +3324,12 @@ impl OutlineView {
         let drop_label = drop_zone.and_then(|_| self.drop_label_element(theme));
         let guides = self.guide_layer(ix, compact, theme, cx);
         let flash = self.move_flash_overlay(&key, theme);
+        let stripe = self.model.row_role(row).map(|role| {
+            crate::components::outline_role_stripe(
+                format!("outline-role-stripe-{key}"),
+                theme.role_stripe(role),
+            )
+        });
         crate::components::outline_row(
             SharedString::from(format!("outline-row-{key}")),
             self.rendered_row_height(compact, theme.ui_style.tokens, cx),
@@ -3496,6 +3502,7 @@ impl OutlineView {
             }),
         )
         .children(flash)
+        .children(stripe)
         .children(guides)
         .child(
             div()

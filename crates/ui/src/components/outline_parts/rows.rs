@@ -20,6 +20,21 @@ pub fn outline_overview_header(theme: &Theme) -> Div {
         )
 }
 
+/// D-68: the 3 px stripe on the left edge of a chat or work-item row in the
+/// Overview rail, in the row's role colour ([`Theme::role_stripe`]). The row
+/// must be `relative`. Only those rows may paint it (colour_rules_lint).
+pub fn outline_role_stripe(selector: String, colour: gpui::Hsla) -> Div {
+    div()
+        .debug_selector(move || selector.clone())
+        .absolute()
+        .left_0()
+        .top_0()
+        .bottom_0()
+        .w(px(3.0))
+        .rounded_l(px(2.0))
+        .bg(colour)
+}
+
 /// Row chrome; selection, drag handling and content remain with the caller.
 pub fn outline_row(id: SharedString, height: f32, indent: f32, theme: &Theme) -> Stateful<Div> {
     let selector = id.to_string();

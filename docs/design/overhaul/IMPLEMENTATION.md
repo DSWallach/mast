@@ -23,7 +23,22 @@ Deviations: `UiStyleId` stays as a one-variant enum rather than being deleted, s
 Not started. `UiLayout {Minimal, Compact, Guided}` already exists in `crates/ui/src/ui_style.rs`, with presets `MINIMAL`, `DENSE` and `GUIDED`. `StyleBehavior.status_bar`, `outline_columns`, `walkthrough_rail` and `reveal` have no readers yet.
 
 ## Colour rules (R3, R4)
-Not started. Today the window root is painted with `theme.surface` (the shell grey) in `shell.rs`, so panes without a fill show it.
+R4 built on `work/uio-t4-r4`. R3 (panel backgrounds and inset fills) is on hold until the revised mockups land: in Minimal and Guided the right pane gets its own background and Compact has no right pane. The rules below apply in Minimal, Compact and Guided alike.
+
+**Role stripe (D-68).**
+- Every chat and work-item row in the Overview rail carries a 3 px left stripe (`components::outline_role_stripe`, painted in `work_outline/outline_view.rs`) in its role colour from `Theme::role_stripe`: Manager cyan, Space Manager pink, Coordinator green, Lead blue, and a worker or plain row the app accent. A work item takes the colour of the role that runs it (`OutlineModel::row_role`; Manager wins when an item has several). Project headers, the Unassociated group, scheduled tasks and placeholders get no stripe.
+- Colours come from `mast_theme::RoleColour` (light and dark tokens from the mockups, `--lead` included, defined in `crates/theme` only). On the Mast palette they are used exactly; on other palettes a token that would sit too close in hue to the accent, pinned accent or status colours falls back to a clear ANSI colour.
+- `StandingRoleKind::Assistant` (the Space root's assistant) maps to Space Manager. This base has no Coordinator role data, so the Coordinator colour exists but no row uses it yet.
+- Beyond the stripe, role colours stay on the role row (the Manager wash in `outline_view.rs` and the label in `outline_view/quiet_tree.rs`).
+
+**Status colours.**
+- Queued and Building render as a hollow accent ring (`status_style::in_flight_ring`, colour `in_flight_color` = accent): on sidebar chat rows (delivery and build queue, label in accent) and on Builds panel rows (`build_watch`, `PanelRow::in_flight`).
+- Needs-you card edges: a 3 px left edge from `status_style::needs_you_edge`: warning for Ask and Choose, accent for Approve and Review, success for Handoff, faint for Notice. Request rows and the directive review card use it; these edges never use role colours.
+- Pinned rows keep `pinned_accent` (unchanged).
+
+**Enforcement.** `crates/ui/src/colour_rules_lint.rs` counts role-colour calls and `outline_role_stripe` per file against an allowlist with a reason for each entry, so a new use outside chat and work-item rows fails.
+
+**Deviations.** The stripe is on the Overview rail rows only; the flat session list and command palette rows have none.
 
 ## Settings (R5, R15)
 Not started.
