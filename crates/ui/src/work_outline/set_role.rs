@@ -182,8 +182,8 @@ pub(crate) fn refusal(
     if item.is_project {
         return Some("A project's Manager is set from its own row".into());
     }
-    let Some(kind) = choice.standing_kind() else {
-        debug_assert!(!COORDINATORS_SUPPORTED);
+    let gated = choice == RoleChoice::Coordinator && !COORDINATORS_SUPPORTED;
+    let Some(kind) = choice.standing_kind().filter(|_| !gated) else {
         return Some(format!("{}s are not available on this host yet", choice.name()));
     };
     if snapshot

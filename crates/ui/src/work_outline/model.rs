@@ -179,16 +179,16 @@ pub(crate) struct ItemRow {
     /// The item's live Manager or Coordinator, folded into this row when
     /// `combine_role_with_item` is on. Its own row is not emitted; its keys
     /// and its Chat's key resolve to this row.
-    pub combined_role: Option<RoleRow>,
+    pub combined_role: Option<Box<RoleRow>>,
     /// The combined role's Chat, so the row opens it like a compact Chat.
-    pub combined_chat: Option<ChatRow>,
+    pub combined_chat: Option<Box<ChatRow>>,
 }
 
 impl ItemRow {
     /// The Chat folded into this row: a compact single Chat, or the Chat of
     /// the combined role. Either way the row opens it and its key resolves here.
     pub(crate) fn folded_chat(&self) -> Option<&ChatRow> {
-        self.compact_chat.as_ref().or(self.combined_chat.as_ref())
+        self.compact_chat.as_ref().or(self.combined_chat.as_deref())
     }
 
     pub(crate) fn needs_user_action(&self) -> bool {
@@ -955,8 +955,8 @@ fn item_node<'s>(
             archived,
             kept_for_descendants: !self_visible,
             compact_chat,
-            combined_role,
-            combined_chat,
+            combined_role: combined_role.map(Box::new),
+            combined_chat: combined_chat.map(Box::new),
         }),
         children,
     })
