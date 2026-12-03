@@ -1,1 +1,0 @@
-Autonomous Claude workers now compact early at 85% of the effective window whatever window is selected (the default 200k included), and Codex workers with no selected window use the model's default window.

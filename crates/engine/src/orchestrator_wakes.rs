@@ -45,6 +45,10 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// How long the kept report of an archived chat stays: the spec loop reads an
+/// auditor's verdict after the auditor may have been archived.
+pub const REPORT_KEEP_AFTER_ARCHIVE_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
 /// Epoch milliseconds.
 pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
@@ -714,6 +718,8 @@ struct Inner {
     /// Orders chat ingests: each one re-reads the stored rows and applies
     /// them under this lock, so a later ingest never applies older rows.
     chat_ingest: Mutex<()>,
+    /// Each chat's latest `report_to_parent` text (the spec audit reads it).
+    latest_reports: crate::chat_reports::ChatReportStore,
 }
 
 /// What became of a report a paired device collected (see [`OrchestratorWakes::report_from_peer`]).
@@ -1007,6 +1013,7 @@ impl OrchestratorWakes {
             let pending: Vec<_> = lock(&event_turns.persistence).as_ref().map(|p| p.generations.keys().chain(p.legacy_receipts.keys()).chain(p.retired_generations.keys()).chain(p.legacy_retired.keys()).cloned().collect()).unwrap_or_default();
             for (chat, message) in pending { event_turns.schedule_prune(&chat, &message); }
         }
+        let latest_reports = crate::chat_reports::ChatReportStore::beside(store.as_deref());
         Self {
             inner: Arc::new(Inner {
                 state: Mutex::new(state),
@@ -1023,6 +1030,7 @@ impl OrchestratorWakes {
                 model_fit: std::sync::OnceLock::new(),
                 pending_model_fit_usage: Mutex::new(HashSet::new()),
                 chat_ingest: Mutex::new(()),
+                latest_reports,
             }),
         }
     }
@@ -1172,6 +1180,15 @@ impl OrchestratorWakes {
             }
             Ok(())
         }));
+        let this = self.clone();
+        tokio::spawn(async move {
+            loop {
+                this.prune_latest_reports().await;
+                if this.watch_ended(tokio::time::sleep(std::time::Duration::from_secs(60 * 60)).map(Ok::<(), ()>)).await {
+                    break;
+                }
+            }
+        });
         let this = self.clone();
         tokio::spawn(async move {
             // Registry and wake receipts have been restored, and the engine's
@@ -3327,6 +3344,48 @@ impl OrchestratorWakes {
         Ok(())
     }
 
+    /// The durable store of each chat's latest report (the spec audit's
+    /// [`crate::spec_audit::AuditReportSource`]).
+    pub fn latest_reports(&self) -> crate::chat_reports::ChatReportStore {
+        self.inner.latest_reports.clone()
+    }
+
+    /// Drop kept reports of deleted chats, and of chats archived whose report
+    /// is older than [`REPORT_KEEP_AFTER_ARCHIVE_MS`] (a just-archived
+    /// auditor's verdict is still read by the spec loop).
+    async fn prune_latest_reports(&self) {
+        let (store, workspace, now) = (self.inner.latest_reports.clone(), self.inner.workspace.clone(), self.now());
+        let pruned = tokio::task::spawn_blocking(move || {
+            let Ok(chats) = workspace.read_chats() else { return 0 };
+            let archived: HashMap<String, bool> = chats.into_iter().map(|c| (c.id, c.archived)).collect();
+            store.prune(|report| match archived.get(&report.chat_id) {
+                None => false,
+                Some(true) => now.saturating_sub(report.recorded_at_ms) < REPORT_KEEP_AFTER_ARCHIVE_MS,
+                Some(false) => true,
+            })
+        })
+        .await;
+        if let Ok(n) = pruned
+            && n > 0
+        {
+            tracing::debug!(n, "pruned kept reports of deleted or archived chats");
+        }
+    }
+
+    /// Keep `from`'s report as sent (not the parent's capped copy), whether
+    /// or not it can be delivered. A failed save is logged, never fatal.
+    async fn record_latest_report(&self, from: &str, text: &str, done: bool) {
+        if self.inner.workspace.chat(from).ok().flatten().is_none() {
+            return;
+        }
+        let (store, chat, text, now) = (self.inner.latest_reports.clone(), from.to_owned(), text.to_owned(), self.now());
+        match tokio::task::spawn_blocking(move || store.record(&chat, &text, done, now)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, chat = %from, "could not keep the latest report"),
+            Err(error) => tracing::warn!(%error, chat = %from, "latest-report writer failed"),
+        }
+    }
+
     async fn report_to_parent_inner(
         &self,
         from: &str,
@@ -3339,6 +3398,20 @@ impl OrchestratorWakes {
         if text.is_empty() {
             return Err("text is empty".into());
         }
+        // A retry of a final hand-back that was already delivered changes
+        // nothing, not even the kept report (a newer one may have replaced it).
+        if let Some(intent) = final_intent
+            && self.inner.event_turns.final_handback_receipt(&handback_identity(intent))?
+        {
+            return Ok(mast_proto::ReportToParentResult {
+                parent_chat_id: intent.parent_chat_id.clone(),
+                delivery: "delivered".into(),
+                held_reason: None,
+                next_delivery_at_ms: None,
+                truncated: false,
+            });
+        }
+        self.record_latest_report(from, text, done).await;
         // A project role reports to the Space Manager when one is on and
         // live here; a final hand-back always follows its parent link.
         let space_manager_route = match final_intent {

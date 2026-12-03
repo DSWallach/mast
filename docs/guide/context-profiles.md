@@ -2,6 +2,10 @@
 
 A Space can decide what instruction text its worker chats start with. Two files under `<space root>/.mast/` (an item's worktree copy wins over the Space root) hold the rules; no harness loads them by itself, so Mast compiles a slice per chat and delivers it the same way for every provider.
 
+## The Context profiles section
+
+The **Context profiles** section on the Space root page in the Work Outline shows each role's compiled slice with its token count, and edits the Space's `.mast/AGENTS.md` and `.mast/context.toml` in place. A save is atomic and is refused if the file changed on disk since it was loaded. Files that are oversize or not UTF-8 open read-only; symlinks and directories cannot be edited.
+
 ## `.mast/AGENTS.md`
 
 Plain Markdown. Each `#` or `##` heading starts a section. An optional tag line directly under the heading narrows it:
@@ -37,6 +41,8 @@ deliver = true              # interactive chats get nothing unless the Space opt
 ```
 
 `budget_tokens` defaults to half the tier's packet cap (1,500 for Tier 1, 3,000 for Tiers 2 and 3). Over budget, Mast drops `low` sections, switches full variants to short ones, then drops `normal` sections. The packet layer order is fixed.
+
+Mast’s own Space uses these files to keep worker instructions within the packet budget. Use the compiler diagnostics to check the delivered size when you change a section or add a role.
 
 ## Launch capabilities
 

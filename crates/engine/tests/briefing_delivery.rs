@@ -125,6 +125,7 @@ fn run(rig: &Rig, chat: &str, prompt: &str, message_id: &str) {
             chat,
             SessionCommandPayload::Run {
                 request: RunRequest {
+                    origin: Default::default(),
                     scheduled_task: None,
                     scheduled_notion_writes: None,
                     approval_rules: false,

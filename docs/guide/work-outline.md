@@ -95,6 +95,10 @@ Agents ask for decisions on their item. Open **Required actions** in the outline
 
 Mast notifies you when an item goes from no requests to some.
 
+## Work item tab in the right sidebar
+
+The right sidebar's **+** menu has a **Work item** entry that opens the chat's work item as a full item view in a right-sidebar tab. Choosing it again focuses the open tab rather than adding a duplicate. The entry is hidden for a chat with no work item. Tabs are not restored after a restart, and a chat whose item is reassigned opens a second tab.
+
 ## Sidebar rows
 
 In the sidebar, work items and chats have separate two-line rows. Work items use a folder icon and a stronger title; chats use a speech bubble and sit beneath their item with tree guides. The title is on the first line, with status and other metadata below it. Click anywhere on an entry to open the item or chat. Metadata is informational; open the item or chat to act on it. The disclosure arrow expands or collapses children. Hover over truncated text to read the full value.

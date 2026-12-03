@@ -2433,6 +2433,7 @@ async fn cleanup_previews_and_archives_only_confirmed_idle_runs_on_the_host() {
         session_id: "pinned".into(), before: None, after: None,
     }).unwrap();
     core.doc_host.open("queued").unwrap().doc().push_queued(&mast_doc::QueuedMessage {
+        origin: Default::default(),
         id: "queued-message".into(),
         text: "Follow up".into(),
         attachments: vec![],
