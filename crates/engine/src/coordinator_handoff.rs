@@ -105,7 +105,7 @@ const HARD_CEILING_TOKENS: u64 = 300_000;
 /// roles have one.
 pub(crate) fn absolute_limit(role: StandingRoleKind, setting: u64) -> u64 {
     match role {
-        StandingRoleKind::Manager | StandingRoleKind::Lead => setting,
+        StandingRoleKind::Manager | StandingRoleKind::Lead | StandingRoleKind::Coordinator => setting,
         _ => 0,
     }
 }
@@ -303,6 +303,7 @@ mod tests {
     fn only_coordinating_roles_have_an_absolute_limit() {
         assert_eq!(absolute_limit(StandingRoleKind::Manager, 250_000), 250_000);
         assert_eq!(absolute_limit(StandingRoleKind::Lead, 250_000), 250_000);
+        assert_eq!(absolute_limit(StandingRoleKind::Coordinator, 250_000), 250_000);
         assert_eq!(absolute_limit(StandingRoleKind::Assistant, 250_000), 0);
     }
 

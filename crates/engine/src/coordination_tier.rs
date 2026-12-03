@@ -1,10 +1,12 @@
-//! The Lead tier: Manager → Lead → Worker.
+//! The coordination tier: Manager → item role (Lead or Coordinator) → sub-role → Worker.
 //!
 //! A Lead is a standing role scoped to one work item (its subtree). It is
 //! read-only, holds a path lease over the subtree and a budget carved from the
 //! project's, and runs at most [`MAX_WORKERS_PER_LEAD`] Workers. The project
 //! has at most [`MAX_LEADS_PER_PROJECT`] Leads and the tree is never deeper
-//! than [`MAX_LEAD_HIERARCHY_DEPTH`] (Manager 0, Lead 1, Worker 2).
+//! than [`MAX_LEAD_HIERARCHY_DEPTH`] (Manager 0, item role 1, sub-role 2,
+//! Worker 3). A Lead may hold up to [`MAX_SUB_ROLES_PER_ROLE`] sub-roles inside
+//! its own scope; a Coordinator never has role children.
 //!
 //! Everything here is a pure policy over a small view of the chat tree, so the
 //! launch path, the wake router and a paired peer's transport (stage B) apply
@@ -14,8 +16,8 @@
 //! event: the router sends it to the Lead only.
 
 use mast_proto::{
-    ItemBudget, LeadContextPacket, LeadDigest, MAX_LEAD_CONTEXT_TOKENS, MAX_LEAD_HIERARCHY_DEPTH,
-    MAX_LEADS_PER_PROJECT, MAX_WORKERS_PER_LEAD, StandingRoleKind, WorkItemTaskSpec, approx_tokens,
+    WorkOutlineSnapshot, ItemBudget, LeadContextPacket, LeadDigest, MAX_LEAD_CONTEXT_TOKENS, MAX_LEAD_HIERARCHY_DEPTH,
+    MAX_LEADS_PER_PROJECT, MAX_SUB_ROLES_PER_ROLE, MAX_WORKERS_PER_LEAD, StandingRoleKind, WorkItemTaskSpec, approx_tokens,
 };
 
 use crate::path_leases::{Lease, path_covered_by};
@@ -35,8 +37,16 @@ pub struct ChatNode {
 /// Why a Lead-tier launch is refused. `Display` is the message the caller sees.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LeadRefusal {
-    /// A Lead's parent must be the project's Manager.
+    /// A role's parent must be the project's Manager or an item Manager.
     LeadNeedsManager,
+    /// A Coordinator never has role children.
+    CoordinatorHasNoSubRoles,
+    /// A sub-role's item must sit strictly inside its parent role's scope.
+    ParentScopeMismatch,
+    /// The parent role already has [`MAX_SUB_ROLES_PER_ROLE`] sub-roles.
+    TooManySubRoles,
+    /// The parent role holder is gone or its item is Completed.
+    RoleParentNotLive,
     /// The launch would be deeper than [`MAX_LEAD_HIERARCHY_DEPTH`].
     TooDeep { depth: usize },
     TooManyLeads,
@@ -53,10 +63,18 @@ pub enum LeadRefusal {
 impl std::fmt::Display for LeadRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::LeadNeedsManager => write!(f, "A Lead must be started by the project's Manager"),
+            Self::LeadNeedsManager => {
+                write!(f, "A Lead or Coordinator must be started by the project's Manager or an item Manager")
+            }
+            Self::CoordinatorHasNoSubRoles => write!(f, "A Coordinator cannot start sub-roles"),
+            Self::ParentScopeMismatch => {
+                write!(f, "A sub-role's item must be inside its parent role's item, not the same item or outside it")
+            }
+            Self::TooManySubRoles => write!(f, "This role already has {MAX_SUB_ROLES_PER_ROLE} sub-roles"),
+            Self::RoleParentNotLive => write!(f, "The parent role has no live holder, or its item is complete"),
             Self::TooDeep { depth } => write!(
                 f,
-                "Lead hierarchy depth {depth} is over the limit of {MAX_LEAD_HIERARCHY_DEPTH} (Manager → Lead → Worker)"
+                "Lead hierarchy depth {depth} is over the limit of {MAX_LEAD_HIERARCHY_DEPTH} (Manager → item role → sub-role → Worker)"
             ),
             Self::TooManyLeads => write!(f, "This project already has {MAX_LEADS_PER_PROJECT} Leads"),
             Self::TooManyWorkers => write!(f, "This Lead already has {MAX_WORKERS_PER_LEAD} Workers"),
@@ -92,15 +110,47 @@ fn ancestors(chat: &str, node: &dyn Fn(&str) -> Option<ChatNode>) -> Vec<(String
     out
 }
 
-/// A Lead's parent must hold the Manager role.
+/// A role's parent must hold the Manager role or be an item Manager (Lead)
+/// shallow enough to take a sub-role. The caller checks scope containment
+/// (needs the outline) and the sub-role count.
+pub fn check_role_parent(
+    parent: Option<&str>,
+    node: &dyn Fn(&str) -> Option<ChatNode>,
+) -> Result<(), LeadRefusal> {
+    let Some(parent) = parent else { return Err(LeadRefusal::LeadNeedsManager) };
+    match node(parent) {
+        Some(ChatNode { role: Some(StandingRoleKind::Manager), .. }) => Ok(()),
+        Some(found @ ChatNode { role: Some(StandingRoleKind::Lead), .. }) => {
+            let chain = ancestors(parent, node);
+            let remote = found.remote_parent || chain.iter().any(|(_, n)| n.remote_parent);
+            // The new role sits one level below its parent; Workers need one more.
+            let depth = chain.len() + 1 + usize::from(remote);
+            if depth >= usize::from(MAX_LEAD_HIERARCHY_DEPTH) {
+                return Err(LeadRefusal::TooDeep { depth: depth + 1 });
+            }
+            Ok(())
+        }
+        Some(ChatNode { role: Some(StandingRoleKind::Coordinator), .. }) => Err(LeadRefusal::CoordinatorHasNoSubRoles),
+        _ => Err(LeadRefusal::LeadNeedsManager),
+    }
+}
+
+/// [`check_role_parent`] under its old name.
 pub fn check_lead_parent(
     parent: Option<&str>,
     node: &dyn Fn(&str) -> Option<ChatNode>,
 ) -> Result<(), LeadRefusal> {
-    match parent.and_then(node) {
-        Some(ChatNode { role: Some(StandingRoleKind::Manager), .. }) => Ok(()),
-        _ => Err(LeadRefusal::LeadNeedsManager),
-    }
+    check_role_parent(parent, node)
+}
+
+/// `live_sub_roles` counts the parent role's other live sub-roles.
+pub fn check_sub_role_count(live_sub_roles: usize) -> Result<(), LeadRefusal> {
+    (live_sub_roles < MAX_SUB_ROLES_PER_ROLE).then_some(()).ok_or(LeadRefusal::TooManySubRoles)
+}
+
+/// Whether `kind` is an item role: it holds a scope and runs Workers.
+pub fn is_item_role(kind: StandingRoleKind) -> bool {
+    matches!(kind, StandingRoleKind::Lead | StandingRoleKind::Coordinator)
 }
 
 /// `live_leads` counts the project's Leads other than the one being launched.
@@ -120,20 +170,73 @@ pub fn check_worker_parent(
 ) -> Result<Option<String>, LeadRefusal> {
     let Some(parent_node) = node(parent) else { return Ok(None) };
     let chain = ancestors(parent, node);
-    let parent_is_lead = parent_node.role == Some(StandingRoleKind::Lead);
-    let lead_above = chain.iter().any(|(_, n)| n.role == Some(StandingRoleKind::Lead));
+    let parent_is_lead = parent_node.role.is_some_and(is_item_role);
+    let lead_above = chain.iter().any(|(_, n)| n.role.is_some_and(is_item_role));
     if !parent_is_lead && !lead_above {
         return Ok(None);
     }
     let remote = parent_node.remote_parent || chain.iter().any(|(_, n)| n.remote_parent);
     let depth = chain.len() + 1 + usize::from(remote);
-    if depth > usize::from(MAX_LEAD_HIERARCHY_DEPTH) {
-        return Err(LeadRefusal::TooDeep { depth });
+    // A Worker of a Worker under an item role stays refused, whatever the depth.
+    if depth > usize::from(MAX_LEAD_HIERARCHY_DEPTH) || (!parent_is_lead && lead_above) {
+        return Err(LeadRefusal::TooDeep { depth: depth.max(usize::from(MAX_LEAD_HIERARCHY_DEPTH) + 1) });
     }
     if live_workers_of_parent >= MAX_WORKERS_PER_LEAD {
         return Err(LeadRefusal::TooManyWorkers);
     }
     Ok(Some(parent.to_owned()))
+}
+
+/// Nesting depth of work item `id`: the number of ancestors it has.
+fn item_depth(snapshot: &WorkOutlineSnapshot, id: &str) -> usize {
+    let mut depth = 0;
+    let mut cursor = snapshot.item(id).and_then(|item| item.parent_work_item_id.clone());
+    while let Some(parent) = cursor {
+        depth += 1;
+        if depth > snapshot.items.len() {
+            break;
+        }
+        cursor = snapshot.item(&parent).and_then(|item| item.parent_work_item_id.clone());
+    }
+    depth
+}
+
+/// Whether `role`'s holder can take reports for its scope now: the holder
+/// chat exists and is not archived, its item exists, and (for an item role)
+/// the item is not Completed. A role whose item is unknown is not live.
+pub fn role_is_live(
+    role: &mast_proto::StandingRole,
+    snapshot: &WorkOutlineSnapshot,
+    chat_live: &dyn Fn(&str) -> bool,
+) -> bool {
+    let Some(item) = snapshot.item(&role.scope_item_id) else { return false };
+    if item.archived_at.is_some() {
+        return false;
+    }
+    if is_item_role(role.role) && item.status == mast_proto::WorkItemStatus::Completed {
+        return false;
+    }
+    role.current_chat_id.as_deref().is_some_and(chat_live)
+}
+
+/// The role holder a report about `item` goes to: the live Manager, Lead or
+/// Coordinator whose scope contains `item` and is deepest. `skip_scope` leaves
+/// out the role scoped to that very item (a role's own runs report above it).
+pub fn deepest_live_role(
+    roles: &[mast_proto::StandingRole],
+    snapshot: &WorkOutlineSnapshot,
+    chat_live: &dyn Fn(&str) -> bool,
+    item: &str,
+    skip_scope: Option<&str>,
+) -> Option<mast_proto::StandingRole> {
+    roles
+        .iter()
+        .filter(|role| matches!(role.role, StandingRoleKind::Manager | StandingRoleKind::Lead | StandingRoleKind::Coordinator))
+        .filter(|role| skip_scope != Some(role.scope_item_id.as_str()))
+        .filter(|role| snapshot.is_within(&role.scope_item_id, item))
+        .filter(|role| role_is_live(role, snapshot, chat_live))
+        .max_by_key(|role| item_depth(snapshot, &role.scope_item_id))
+        .cloned()
 }
 
 /// The policy's view of a chat in the registry.
@@ -159,7 +262,7 @@ pub fn admit_child(workspace: &WorkspaceHost, parent: &str, new_chat: &str) -> R
         .unwrap_or_default()
         .iter()
         .filter(|chat| chat.parent_chat_id.as_deref() == Some(parent) && !chat.archived && chat.id != new_chat)
-        .filter(|chat| workspace.standing_role_of_chat(&chat.id).is_none())
+        // A sub-role counts as one of its parent's Workers.
         .count();
     check_worker_parent(parent, &|id| chat_node(workspace, id), live_workers)
 }
@@ -304,6 +407,110 @@ mod tests {
 
     use StandingRoleKind::{Lead, Manager};
 
+    use StandingRoleKind::Coordinator;
+
+    #[test]
+    fn lead_parent_allowed_in_scope_and_coordinator_parent_refused() {
+        let t = tree(&[("m", None, Some(Manager)), ("l", Some("m"), Some(Lead)), ("c", Some("m"), Some(Coordinator))]);
+        assert_eq!(check_role_parent(Some("m"), &lookup(&t)), Ok(()));
+        assert_eq!(check_role_parent(Some("l"), &lookup(&t)), Ok(()));
+        assert_eq!(check_role_parent(Some("c"), &lookup(&t)), Err(LeadRefusal::CoordinatorHasNoSubRoles));
+    }
+
+    #[test]
+    fn coordinator_parent_refused() {
+        let t = tree(&[("m", None, Some(Manager)), ("c", Some("m"), Some(Coordinator))]);
+        assert_eq!(check_role_parent(Some("c"), &lookup(&t)), Err(LeadRefusal::CoordinatorHasNoSubRoles));
+    }
+
+    #[test]
+    fn depth_four_is_refused() {
+        let t = tree(&[
+            ("m", None, Some(Manager)),
+            ("l1", Some("m"), Some(Lead)),
+            ("l2", Some("l1"), Some(Lead)),
+            ("l3", Some("l2"), Some(Lead)),
+        ]);
+        assert_eq!(check_role_parent(Some("l1"), &lookup(&t)), Ok(()));
+        assert_eq!(check_role_parent(Some("l2"), &lookup(&t)), Err(LeadRefusal::TooDeep { depth: 4 }));
+    }
+
+    #[test]
+    fn third_sub_role_is_refused() {
+        assert_eq!(check_sub_role_count(MAX_SUB_ROLES_PER_ROLE - 1), Ok(()));
+        assert_eq!(check_sub_role_count(MAX_SUB_ROLES_PER_ROLE), Err(LeadRefusal::TooManySubRoles));
+    }
+
+    #[test]
+    fn fifth_project_role_is_refused() {
+        assert_eq!(check_lead_count(MAX_LEADS_PER_PROJECT), Err(LeadRefusal::TooManyLeads));
+    }
+
+    #[test]
+    fn worker_of_worker_under_a_role_stays_refused() {
+        let t = tree(&[("m", None, Some(Manager)), ("l", Some("m"), Some(Lead)), ("w", Some("l"), None)]);
+        assert_eq!(check_worker_parent("w", &lookup(&t), 0), Err(LeadRefusal::TooDeep { depth: 4 }));
+    }
+
+    fn snap(items: &[(&str, Option<&str>, mast_proto::WorkItemStatus)]) -> WorkOutlineSnapshot {
+        let mut snapshot = WorkOutlineSnapshot::default();
+        for (id, parent, status) in items {
+            snapshot.items.push(
+                serde_json::from_value(serde_json::json!({
+                    "id": id, "spaceId": "s", "parentWorkItemId": parent, "status": status,
+                }))
+                .unwrap(),
+            );
+        }
+        snapshot
+    }
+
+    fn role(kind: StandingRoleKind, scope: &str, chat: &str) -> mast_proto::StandingRole {
+        mast_proto::StandingRole {
+            id: mast_proto::standing_role_id(kind, scope),
+            role: kind,
+            scope_item_id: scope.into(),
+            current_chat_id: Some(chat.into()),
+            chain: vec![chat.into()],
+            fallback_chain: Vec::new(),
+            state: Default::default(),
+            worker_model: None,
+            read_only: None,
+        }
+    }
+
+    #[test]
+    fn deepest_role_routing_picks_the_innermost_live_role() {
+        use mast_proto::WorkItemStatus::{Active, Completed};
+        let s = snap(&[("p", None, Active), ("a", Some("p"), Active), ("b", Some("a"), Active), ("x", Some("b"), Active)]);
+        let roles = [role(Manager, "p", "cm"), role(Lead, "a", "cl"), role(Coordinator, "b", "cc")];
+        let all_live = |_: &str| true;
+        let pick = |live: &dyn Fn(&str) -> bool, skip| deepest_live_role(&roles, &s, live, "x", skip).map(|r| r.scope_item_id);
+        assert_eq!(pick(&all_live, None), Some("b".into()));
+        // A role's own item reports above it.
+        assert_eq!(pick(&all_live, Some("b")), Some("a".into()));
+        // Routing skips a dead role.
+        assert_eq!(pick(&|id| id != "cc", None), Some("a".into()));
+        assert_eq!(pick(&|id| id == "cm", None), Some("p".into()));
+        // A completed item's role is not live; an unknown scope is not live.
+        let done = snap(&[("p", None, Active), ("a", Some("p"), Completed), ("x", Some("a"), Active)]);
+        let two = [role(Manager, "p", "cm"), role(Lead, "a", "cl")];
+        assert_eq!(deepest_live_role(&two, &done, &all_live, "x", None).map(|r| r.scope_item_id), Some("p".into()));
+        let ghost = [role(Lead, "nope", "cl")];
+        assert!(deepest_live_role(&ghost, &s, &all_live, "x", None).is_none());
+    }
+
+    #[test]
+    fn handoff_at_depth_three_keeps_role_parent_and_lease_shape() {
+        // A hand-off successor takes the holder's place in the tree; the depth
+        // check sees the same chain, so a depth-3 holder's successor is not
+        // refused as a fourth level.
+        let t = tree(&[("m", None, Some(Manager)), ("l1", Some("m"), Some(Lead)), ("l2", Some("l1"), Some(Lead))]);
+        assert_eq!(check_worker_parent("l2", &lookup(&t), 0), Ok(Some("l2".into())));
+        let successor = tree(&[("m", None, Some(Manager)), ("l1", Some("m"), Some(Lead)), ("l2b", Some("l1"), Some(Lead))]);
+        assert_eq!(check_worker_parent("l2b", &lookup(&successor), 0), Ok(Some("l2b".into())));
+    }
+
     #[test]
     fn a_warning_above_a_digest_stays_within_the_digest_cap() {
         let notice = "[Lead tier warning: this project already has 4 Leads.]";
@@ -318,7 +525,9 @@ mod tests {
     fn a_lead_must_hang_off_the_manager() {
         let t = tree(&[("m", None, Some(Manager)), ("l", Some("m"), Some(Lead)), ("w", Some("l"), None)]);
         assert_eq!(check_lead_parent(Some("m"), &lookup(&t)), Ok(()));
-        for bad in [Some("l"), Some("w"), Some("gone"), None] {
+        // A Lead may now also hang off another Lead (a sub-role); a Worker or a gap may not.
+        assert_eq!(check_lead_parent(Some("l"), &lookup(&t)), Ok(()));
+        for bad in [Some("w"), Some("gone"), None] {
             assert_eq!(check_lead_parent(bad, &lookup(&t)), Err(LeadRefusal::LeadNeedsManager));
         }
     }
@@ -333,7 +542,7 @@ mod tests {
             ("sub", Some("plain"), None),
         ]);
         assert_eq!(check_worker_parent("l", &lookup(&t), 0), Ok(Some("l".into())));
-        assert_eq!(check_worker_parent("w", &lookup(&t), 0), Err(LeadRefusal::TooDeep { depth: 3 }));
+        assert_eq!(check_worker_parent("w", &lookup(&t), 0), Err(LeadRefusal::TooDeep { depth: 4 }));
         // A Manager's own Workers, with no Lead above, are not this tier's business.
         assert_eq!(check_worker_parent("m", &lookup(&t), 0), Ok(None));
         assert_eq!(check_worker_parent("plain", &lookup(&t), 0), Ok(None));

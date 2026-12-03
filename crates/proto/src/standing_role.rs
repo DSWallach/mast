@@ -10,6 +10,8 @@ pub enum StandingRoleKind {
     Manager,
     Assistant,
     Lead,
+    /// A Coordinator bound to one work item: writes and lands, never has role children.
+    Coordinator,
 }
 
 impl StandingRoleKind {
@@ -18,6 +20,7 @@ impl StandingRoleKind {
             Self::Manager => "manager",
             Self::Assistant => "assistant",
             Self::Lead => "lead",
+            Self::Coordinator => "coordinator",
         }
     }
 }
@@ -172,6 +175,26 @@ and say which worker and item it belongs to.",
     text
 }
 
+/// Built-in instructions of an item Coordinator: it works one item's plan,
+/// writes and lands, and runs Workers. Delivered with the role's first prompt
+/// and its hand-off successors', so the Worker tool catalog never carries it.
+pub fn coordinator_role_instructions(worker_model: &StandingRoleModel) -> String {
+    let model = worker_model.model.as_deref().unwrap_or("the harness default");
+    format!(
+        "You are this item's Coordinator. You own its outcome: you write, integrate and land.\n\
+- Work the item's pinned plan. One Worker per task (`create_chat` with the task's item); Workers start on {} ({model}) unless told otherwise.\n\
+- Integrate on your own branch (`work/<slug>`) in your worktree and gate with the project's test command before landing. Land through the project's merge path.\n\
+- Never block on a Worker: no `wait: true`, no `wait_for_turn`. Workers wake you with `report_to_parent`.\n\
+- You cannot start sub-roles. Keep your Coordinator status current (`role: coordinator-status`).\n\
+- When the item is done, publish a final status and report up with `report_to_parent`. Do not archive yourself; hand off with `hand_off_orchestrator` if your context fills.",
+        worker_model.harness
+    )
+}
+
+/// Appended to an item Manager's (and a delegating project Manager's) role
+/// text: when to start a sub-role instead of a Worker.
+pub const ROLE_DELEGATION_PARAGRAPH: &str = "When a task splits into 3 or more sub-items or needs more than 2 Workers, create the parent item and start an item Manager (`standingRole: \"lead\"`) or, for a bounded piece of work that must be integrated and landed, an item Coordinator (`standingRole: \"coordinator\"`). Small tasks go straight to one Worker.";
+
 /// Row id: one role of one kind per scope item.
 pub fn standing_role_id(role: StandingRoleKind, scope_item_id: &str) -> String {
     format!("{}:{scope_item_id}", role.as_str())
@@ -216,9 +239,11 @@ impl StandingRole {
 
 // ── Lead tier (Manager → Lead → Worker) ──────────────────────────────────
 
-/// Deepest chat in a Lead hierarchy, counting the Manager as depth 0: the Lead
-/// is 1 and its Workers are 2. A launch that would make depth 3 is refused.
-pub const MAX_LEAD_HIERARCHY_DEPTH: u8 = 2;
+/// Deepest chat in a role hierarchy, counting the project role as depth 0:
+/// item role 1, sub-role 2, Worker 3. A launch that would make depth 4 is refused.
+pub const MAX_LEAD_HIERARCHY_DEPTH: u8 = 3;
+/// Sub-roles one item role may have; each counts as one of its parent's Workers.
+pub const MAX_SUB_ROLES_PER_ROLE: usize = 2;
 /// Live Leads one project may have.
 pub const MAX_LEADS_PER_PROJECT: usize = 4;
 /// Live Workers one Lead may have.
@@ -383,6 +408,29 @@ mod tests {
             value["standingRoleSuccessor"] = serde_json::json!(next);
         }
         serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn snapshot_decode_keeps_a_coordinator_and_skips_an_unknown_kind() {
+        // An older peer lacks Coordinator, so it takes the unknown-kind path
+        // that is exercised here with a kind no build knows.
+        let row = |role: &str| serde_json::json!({
+            "id": format!("{role}:i"), "role": role, "scopeItemId": "i",
+            "currentChatId": "c", "chain": ["c"], "fallbackChain": [], "state": "idle",
+        });
+        let rows = serde_json::json!([row("coordinator"), row("from-the-future"), row("lead")]);
+        let roles = deserialize_snapshot_roles(rows).unwrap();
+        assert_eq!(
+            roles.iter().map(|r| r.role).collect::<Vec<_>>(),
+            [StandingRoleKind::Coordinator, StandingRoleKind::Lead]
+        );
+        assert!(serde_json::from_value::<StandingRoleKind>(serde_json::json!("from-the-future")).is_err());
+    }
+
+    #[test]
+    fn the_coordinator_role_is_gated_by_its_capability() {
+        assert_eq!(StandingRoleKind::Coordinator.as_str(), "coordinator");
+        assert!(crate::capabilities::CURRENT.contains(&crate::capabilities::COORDINATOR_ROLE_V1));
     }
 
     #[test]

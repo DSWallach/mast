@@ -354,6 +354,26 @@ fn hand_off_chat_children_records_provenance_and_replays() {
     assert_eq!(provenance["at"], 123);
 }
 
+#[test]
+fn completion_reparent_moves_children_up_without_provenance_and_is_idempotent() {
+    let mut doc = chain_doc(&[("mgr", None, false), ("role", Some("mgr"), false), ("w1", Some("role"), false), ("w2", Some("role"), false)]);
+    let moved = doc.reparent_chat_children("role", "mgr");
+    assert_eq!(moved.len(), 2);
+    for id in ["w1", "w2"] {
+        assert_eq!(doc.chat(id).unwrap().unwrap().parent_chat_id.as_deref(), Some("mgr"));
+    }
+    assert!(doc.overlay_row(KIND_CHATS, "mgr").is_none_or(|row| !row.fields.contains_key("orchestratorHandOff")));
+    assert!(doc.reparent_chat_children("role", "mgr").is_empty(), "a repeat finds nothing under the role");
+    assert!(doc.reparent_chat_children("mgr", "mgr").is_empty());
+}
+
+#[test]
+fn completion_reparent_to_a_missing_target_moves_nothing() {
+    let mut doc = chain_doc(&[("role", None, false), ("w1", Some("role"), false)]);
+    assert!(doc.reparent_chat_children("role", "nobody").is_empty());
+    assert_eq!(parent_of(&doc, "w1").as_deref(), Some("role"));
+}
+
 /// Chats `ids` in one Space on `dev-a`, each `(id, parent, archived)`.
 fn chain_doc(chats: &[(&str, Option<&str>, bool)]) -> RegistryDoc {
     let mut doc = RegistryDoc::new("dev-a");
@@ -525,6 +545,31 @@ fn role_doc(ids: &[&str]) -> (RegistryDoc, String) {
         doc.upsert_chat(&row).unwrap();
     }
     (doc, item)
+}
+
+#[test]
+fn the_completion_marker_is_set_once_and_survives_a_holder_rotation() {
+    let (mut doc, item) = role_doc(&["first", "second"]);
+    doc.adopt_standing_role(StandingRoleKind::Manager, &item, "first", &[]).unwrap();
+    assert!(!doc.standing_role_completion_notified(StandingRoleKind::Manager, &item));
+    doc.set_standing_role_completion_notified(StandingRoleKind::Manager, &item, true).unwrap();
+    doc.set_standing_role_completion_notified(StandingRoleKind::Manager, &item, true).unwrap();
+    assert!(doc.standing_role_completion_notified(StandingRoleKind::Manager, &item));
+    assert!(doc.set_standing_role_completion_notified(StandingRoleKind::Lead, &item, true).is_err(), "no such role");
+    doc.set_standing_role_completion_notified(StandingRoleKind::Manager, &item, false).unwrap();
+    assert!(!doc.standing_role_completion_notified(StandingRoleKind::Manager, &item), "a reopened item clears it");
+}
+
+#[test]
+fn adopting_a_vacated_role_clears_the_completion_marker() {
+    let (mut doc, item) = role_doc(&["first"]);
+    // A settings write leaves a role row with no holder.
+    doc.set_manager_read_only(&item, false, "op-read-only").unwrap();
+    assert_eq!(doc.standing_role_chat(StandingRoleKind::Manager, &item), None);
+    doc.set_standing_role_completion_notified(StandingRoleKind::Manager, &item, true).unwrap();
+    doc.adopt_standing_role(StandingRoleKind::Manager, &item, "first", &[]).unwrap();
+    assert_eq!(doc.standing_role_chat(StandingRoleKind::Manager, &item).as_deref(), Some("first"));
+    assert!(!doc.standing_role_completion_notified(StandingRoleKind::Manager, &item), "the new holder is told again");
 }
 
 #[test]

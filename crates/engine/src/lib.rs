@@ -22,7 +22,11 @@ pub mod analytics;
 pub mod approval_commands;
 pub mod archivable;
 pub mod human_only;
-pub mod lead_role;
+pub mod coordination_tier;
+/// The old name of [`coordination_tier`], kept for one release.
+pub mod lead_role {
+    pub use crate::coordination_tier::*;
+}
 pub mod path_leases;
 pub mod peer_git;
 pub mod peer_call;

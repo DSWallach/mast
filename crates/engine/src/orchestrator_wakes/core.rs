@@ -328,6 +328,31 @@ impl WakeCore {
         }
     }
 
+    /// Take `orch`'s held events whose key starts with `prefix` out of the
+    /// held set, so a transfer leaves them where they are.
+    pub fn take_held_with_prefix(&mut self, orch: &str, prefix: &str) -> Vec<WakeEvent> {
+        let Some(o) = self.orchs.get_mut(orch) else { return Vec::new() };
+        let (kept, taken): (Vec<_>, Vec<_>) = std::mem::take(&mut o.held).into_iter().partition(|e| !e.key.starts_with(prefix));
+        o.held = kept;
+        taken
+    }
+
+    /// Put events taken with [`Self::take_held_with_prefix`] back as held.
+    pub fn put_held(&mut self, orch: &str, events: Vec<WakeEvent>, now: i64) {
+        if events.is_empty() {
+            return;
+        }
+        let o = self.orchs.entry(orch.to_owned()).or_default();
+        for event in events {
+            if !o.held.iter().any(|e| e.id == event.id) {
+                o.held.push(event);
+            }
+        }
+        if o.window_start_ms.is_none() {
+            o.window_start_ms = Some(now);
+        }
+    }
+
     /// Transfer held events and copy the delivery dedupe history. The caller
     /// serializes this with delivery and copies settings separately.
     pub fn transfer_held(&mut self, from: &str, to: &str) {
@@ -713,6 +738,25 @@ mod tests {
     use super::*;
 
     const ORCH: &str = "orch";
+
+    #[test]
+    fn a_final_status_wake_stays_with_a_busy_holder_when_the_rest_moves_up() {
+        let mut core = WakeCore::new();
+        let report = event(&mut core, "worker", WakeEventKind::WorkerReport, "report", 1);
+        let mut final_status = event(&mut core, "holder", WakeEventKind::WorkerReport, "final", 1);
+        final_status.key = "role-complete:item".into();
+        assert!(core.record("holder", report.clone(), 1));
+        assert!(core.record("holder", final_status.clone(), 1));
+        let kept = core.take_held_with_prefix("holder", "role-complete:");
+        core.transfer_held("holder", "parent");
+        core.put_held("holder", kept, 2);
+        let on = |core: &WakeCore, orch: &str| core.held_events().remove(orch).unwrap_or_default();
+        assert_eq!(on(&core, "holder").iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), [final_status.id.as_str()]);
+        assert_eq!(on(&core, "parent").iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), [report.id.as_str()]);
+        // Putting the same event back twice holds it once.
+        core.put_held("holder", on(&core, "holder"), 3);
+        assert_eq!(on(&core, "holder").len(), 1);
+    }
 
     #[test]
     fn repeated_event_id_is_not_delivered_twice() {

@@ -60,6 +60,7 @@ impl LaunchRole {
         match kind {
             StandingRoleKind::Manager => Self::Manager,
             StandingRoleKind::Lead => Self::Lead,
+            StandingRoleKind::Coordinator => Self::Coordinator,
             StandingRoleKind::Assistant => Self::Assistant,
         }
     }

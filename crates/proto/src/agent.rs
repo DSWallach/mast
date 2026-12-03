@@ -34,6 +34,7 @@ pub enum AgentRoleProfile {
     #[default]
     Worker,
     Lead,
+    Coordinator,
     Manager,
     Verifier,
     Admin,

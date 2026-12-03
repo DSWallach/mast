@@ -205,7 +205,7 @@ impl EngineRpc {
         &self, child: crate::agent_tools::ChildLaunch,
     ) -> Result<mast_proto::CreateChatForWorkItemReply, mast_proto::work_outline::WorkOutlineError> {
         let crate::agent_tools::ChildLaunch { mut launch, continues, requested_sandbox, requested_auto } = child;
-        if launch.standing_role == Some(mast_proto::StandingRoleKind::Lead) {
+        if matches!(launch.standing_role, Some(mast_proto::StandingRoleKind::Lead | mast_proto::StandingRoleKind::Coordinator)) {
             self.refresh_peer_leads_for_local().await;
         }
         let source = continues.and_then(|id| {
@@ -1819,6 +1819,26 @@ impl EngineRpc {
                 // the count and the lease here before the owner is asked.
                 self.launch.precheck_lead(&p).await.map_err(fail)?;
             }
+            // An older owner would run a Coordinator as a plain writable chat,
+            // and refuse an item role under an item role. Both need the
+            // depth-3 role rules.
+            let nested_role = p.standing_role == Some(mast_proto::StandingRoleKind::Lead)
+                && p.parent_chat_id.as_deref().is_some_and(|parent| {
+                    self.workspace
+                        .standing_role_of_chat(parent)
+                        .is_some_and(|role| role.role == mast_proto::StandingRoleKind::Lead)
+                });
+            if (p.standing_role == Some(mast_proto::StandingRoleKind::Coordinator) || nested_role)
+                && !device.supports(mast_proto::capabilities::COORDINATOR_ROLE_V1)
+            {
+                return Err(blocked(ExecutionValidationError::HostUnsupported {
+                    device_id: owner,
+                    capability: mast_proto::capabilities::COORDINATOR_ROLE_V1.into(),
+                }));
+            }
+            if p.standing_role == Some(mast_proto::StandingRoleKind::Coordinator) {
+                self.launch.precheck_lead(&p).await.map_err(fail)?;
+            }
             // An older owner would run a Manager unrestricted and without its role.
             if p.standing_role == Some(mast_proto::StandingRoleKind::Manager)
                 && !device.supports(mast_proto::capabilities::MANAGER_ROLE_V1)
@@ -1849,7 +1869,7 @@ impl EngineRpc {
                 })),
             };
         }
-        if p.standing_role == Some(mast_proto::StandingRoleKind::Lead) {
+        if matches!(p.standing_role, Some(mast_proto::StandingRoleKind::Lead | mast_proto::StandingRoleKind::Coordinator)) {
             self.refresh_peer_leads_for_local().await;
         }
         self.launch

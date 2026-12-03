@@ -454,6 +454,7 @@ impl ApprovedBuildHost for ApprovedHost<'_> {
             admin_space: None,
             personal_assistant: false,
             manager_scope: None,
+            role_scope: None,
             chat_title: chat.title.clone().unwrap_or_default(),
             chat_has_parent: chat.parent_chat_id.is_some(),
             publish_receipt: std::cell::Cell::new(None),

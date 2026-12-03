@@ -1549,6 +1549,143 @@ impl OrchestratorWakes {
         state.timers.remove(from);
     }
 
+    /// Move `from`'s pending wakes to `to` when its item completed. Unlike a
+    /// hand-off this keeps the destination's own settings and adds no route.
+    fn move_wakes_up(&self, state: &mut State, from: &str, to: &str) {
+        self.inner.doc_host.pull_pending_event_message(from);
+        let cancelled = self.inner.event_turns.take_cancelled(from);
+        state.core.restore_for_hand_off(from, cancelled, self.now());
+        // The final-status instruction belongs to the holder, even when the
+        // holder is busy: it never moves up with the rest.
+        let final_status = state.core.take_held_with_prefix(from, "role-complete:");
+        let held_ids: HashSet<String> = state.core.held_events().remove(from).unwrap_or_default().into_iter().map(|event| event.id).collect();
+        state.core.transfer_held(from, to);
+        state.core.put_held(from, final_status, self.now());
+        if let Some(persistence) = lock(&self.inner.event_turns.persistence).as_mut() {
+            persistence.store.transfer(from, to, &held_ids);
+        }
+    }
+
+    /// The completion rule: a Lead or Coordinator whose item is Completed
+    /// hands its sub-roles, workers and pending wakes to the nearest live
+    /// Manager or Lead above it (never a Coordinator), and is told to send
+    /// its final status. Derived from item status and registry state, so a
+    /// repeat or a restart finds nothing left to move.
+    pub(crate) async fn complete_finished_roles(&self, snapshot: &WorkOutlineSnapshot) {
+        let roles = self.inner.workspace.standing_roles();
+        let mut recorded: HashSet<String> = HashSet::new();
+        for role in roles.iter().filter(|r| crate::coordination_tier::is_item_role(r.role)) {
+            let Some(holder) = role.current_chat_id.as_deref() else { continue };
+            let completed_at = snapshot.items.iter()
+                .find(|i| i.id == role.scope_item_id && i.status == mast_proto::WorkItemStatus::Completed)
+                .map(|i| i.updated_at);
+            let done = completed_at.is_some();
+            let notified = self.inner.workspace.standing_role_completion_notified(role.role, &role.scope_item_id);
+            if !done && notified {
+                // The item reopened: an untold final-status wake is stale, and
+                // its next completion tells the holder again.
+                {
+                    let mut state = lock(&self.inner.state);
+                    let stale = state.core.take_held_with_prefix(holder, &format!("role-complete:{}:", role.scope_item_id));
+                    if !stale.is_empty()
+                        && let Err(error) = self.inner.event_turns.synchronize_held(&state.core.held_events())
+                    {
+                        tracing::warn!(%error, "could not save held wake events");
+                    }
+                }
+                let this = self.clone();
+                let (kind, scope) = (role.role, role.scope_item_id.clone());
+                let _ = tokio::task::spawn_blocking(move || this.inner.workspace.set_standing_role_completion_notified(kind, &scope, false)).await;
+            }
+            if !done || notified {
+                continue;
+            }
+            // A holder the router has not heard of yet waits for the next
+            // pass, so the marker is never set before the move could run.
+            let known_and_live = {
+                let state = lock(&self.inner.state);
+                state.chats.get(holder).is_some_and(|info| !info.archived)
+            };
+            if !known_and_live {
+                continue;
+            }
+            let coordinators: HashSet<String> = roles.iter()
+                .filter(|r| r.role == mast_proto::StandingRoleKind::Coordinator)
+                .filter_map(|r| r.current_chat_id.clone())
+                .collect();
+            let target = {
+                let state = lock(&self.inner.state);
+                let mut cursor = state.chats.get(holder).and_then(|c| c.parent.clone());
+                let mut found = None;
+                for _ in 0..state.chats.len() + 1 {
+                    let Some(id) = cursor else { break };
+                    match state.chats.get(&id) {
+                        Some(info) if !info.archived && !coordinators.contains(&id) => {
+                            found = Some(id);
+                            break;
+                        },
+                        Some(info) => cursor = info.parent.clone(),
+                        None => break,
+                    }
+                }
+                found
+            };
+            let now = self.now();
+            if let Some(target) = target {
+                let this = self.clone();
+                let (from, to) = (holder.to_owned(), target.clone());
+                let moved = tokio::task::spawn_blocking(move || this.inner.workspace.reparent_chat_children(&from, &to)).await;
+                if let Ok(Ok(moved)) = moved {
+                    let sub_roles = roles.iter()
+                        .filter(|r| crate::coordination_tier::is_item_role(r.role))
+                        .filter_map(|r| r.current_chat_id.as_deref())
+                        .filter(|id| !lock(&self.inner.state).chats.get(*id).is_some_and(|c| c.archived))
+                        .filter(|id| state_parent_is(self, id, &target, &moved))
+                        .count();
+                    if sub_roles > mast_proto::MAX_SUB_ROLES_PER_ROLE {
+                        tracing::warn!(target = %target, sub_roles, "re-parenting on completion exceeds the sub-role cap; new sub-roles are refused until it is back under");
+                    }
+                    let mut state = lock(&self.inner.state);
+                    for id in &moved {
+                        if let Some(info) = state.chats.get_mut(id) {
+                            info.parent = Some(target.clone());
+                        }
+                    }
+                }
+                {
+                    let mut state = lock(&self.inner.state);
+                    self.move_wakes_up(&mut state, holder, &target);
+                }
+                recorded.insert(target);
+            }
+            let held = {
+                let mut state = lock(&self.inner.state);
+                let event = make_event(
+                    &mut state,
+                    holder,
+                    WakeEventKind::WorkerReport,
+                    // One key per completion, so a reopened item's next
+                    // completion is not taken for a repeat of the last one.
+                    format!("role-complete:{}:{}", role.scope_item_id, completed_at.unwrap_or_default()),
+                    "Your item is complete: send your final status to your parent with report_to_parent, then you can be archived.",
+                    now,
+                );
+                state.core.record(holder, event, now)
+            };
+            if held {
+                recorded.insert(holder.to_owned());
+            }
+            // Once per holder: the marker is synced, so a restart or an
+            // expired wake dedupe cannot send the final-status wake again.
+            let this = self.clone();
+            let (kind, scope) = (role.role, role.scope_item_id.clone());
+            let _ = tokio::task::spawn_blocking(move || this.inner.workspace.set_standing_role_completion_notified(kind, &scope, true)).await;
+        }
+        if !recorded.is_empty() {
+            self.after_ingest(recorded).await;
+        }
+    }
+
     /// Hand off direct workers and their pending wakes to another orchestrator.
     pub async fn hand_off_orchestrator(&self, from: &str, to: &str, actor: &str) -> Result<Vec<String>, String> {
         let workers = self.hand_off_orchestrator_without_delivery(from, to, actor).await?;
@@ -2320,7 +2457,7 @@ impl OrchestratorWakes {
                 self.inner
                     .workspace
                     .standing_role_of_chat(&chat.id)
-                    .is_some_and(|role| role.role == mast_proto::StandingRoleKind::Lead)
+                    .is_some_and(|role| crate::coordination_tier::is_item_role(role.role))
                     || self.inner.workspace.peer_lead_item(&chat.id).is_some()
             })
             .map(|chat| chat.id.as_str())
@@ -2813,7 +2950,7 @@ impl OrchestratorWakes {
                 .workspace
                 .standing_roles()
                 .iter()
-                .any(|role| role.role == mast_proto::StandingRoleKind::Lead && role.chain.iter().any(|id| id == chat))
+                .any(|role| crate::coordination_tier::is_item_role(role.role) && role.chain.iter().any(|id| id == chat))
     }
 
     /// The Manager's device's view of a Lead running on a paired device:
@@ -3083,7 +3220,7 @@ impl OrchestratorWakes {
             // A Lead reports to its Manager as a bounded digest, never the
             // whole report. Bounded last, so the appended lines count too.
             let (report, truncated) = match self.inner.workspace.standing_role_of_chat(from) {
-                Some(role) if role.role == mast_proto::StandingRoleKind::Lead => (
+                Some(role) if crate::coordination_tier::is_item_role(role.role) => (
                     crate::lead_role::digest_for_manager_status(&role.scope_item_id, from, &report, done),
                     truncated || report.len() > mast_proto::MAX_LEAD_DIGEST_TOKENS as usize * 4,
                 ),
@@ -3244,6 +3381,7 @@ impl OrchestratorWakes {
             }
         }
         self.after_ingest(recorded).await;
+        self.complete_finished_roles(snapshot).await;
     }
 
     async fn after_ingest(&self, recorded: HashSet<String>) {
@@ -3757,4 +3895,10 @@ mod firm_link_tests {
         );
         assert_eq!(firm_link(Some(&id), Some(ChatLinkSource::Branch)), Some(id));
     }
+}
+
+/// Whether `chat` is under `target` already or was just moved there.
+fn state_parent_is(wakes: &OrchestratorWakes, chat: &str, target: &str, moved: &[String]) -> bool {
+    moved.iter().any(|id| id == chat)
+        || lock(&wakes.inner.state).chats.get(chat).and_then(|c| c.parent.as_deref()) == Some(target)
 }

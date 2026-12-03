@@ -1138,6 +1138,11 @@ struct CallContext<'a> {
     /// The project item whose subtree this chat manages on this call (it
     /// holds a manager role right now), else `None`.
     manager_scope: Option<String>,
+    /// The item whose subtree this chat's Manager, Lead or Coordinator role
+    /// reaches with the chat tools on this call, else `None`. Never a
+    /// project Manager's powers: builds, admin batches and the queue read
+    /// `manager_scope` only.
+    role_scope: Option<String>,
     /// The chat's title, for attribution.
     chat_title: String,
     chat_has_parent: bool,
@@ -1642,6 +1647,7 @@ impl AgentToolsService {
         match self.workspace.standing_role_of_chat(&context.grant.chat_id).map(|role| role.role) {
             Some(StandingRoleKind::Manager) => Some(AgentRoleProfile::Manager),
             Some(StandingRoleKind::Lead) => Some(AgentRoleProfile::Lead),
+            Some(StandingRoleKind::Coordinator) => Some(AgentRoleProfile::Coordinator),
             // A Lead a paired Manager started here holds no role row.
             _ if self.workspace.peer_lead_item(&context.grant.chat_id).is_some() => Some(AgentRoleProfile::Lead),
             _ if context.chat_has_parent => {
@@ -1728,10 +1734,10 @@ impl AgentToolsService {
         // One precedence rule: a grant the user made on purpose (a Space
         // admin grant, or the personal-assistant designation) wins everywhere,
         // so the manager's narrower reach never applies on top of it.
-        let manager_scope = if admin_space.is_some() || personal_assistant {
-            None
+        let (manager_scope, role_scope) = if admin_space.is_some() || personal_assistant {
+            (None, None)
         } else {
-            self.manager_scope_of(&chat)
+            (self.manager_scope_of(&chat), self.role_scope_of(&chat))
         };
         Ok(CallContext {
             grant,
@@ -1739,6 +1745,7 @@ impl AgentToolsService {
             admin_space,
             personal_assistant,
             manager_scope,
+            role_scope,
             chat_title: chat.title.clone().unwrap_or_default(),
             chat_has_parent: chat.parent_chat_id.is_some(),
             publish_receipt: std::cell::Cell::new(None),
@@ -1795,8 +1802,21 @@ impl AgentToolsService {
     /// chat's own Space. Read from the synced role record on every call, so a
     /// hand-off moves the grant and a rotation ends it at once.
     pub(crate) fn manager_scope_of(&self, chat: &mast_proto::Chat) -> Option<String> {
+        self.live_role_scope(chat, |kind| kind == mast_proto::StandingRoleKind::Manager)
+    }
+
+    /// The item whose subtree the chat's role reaches with the chat tools:
+    /// a project Manager's project, or an item role's own item. Only the
+    /// chat tools read it; an item role never gains a Manager's powers.
+    pub(crate) fn role_scope_of(&self, chat: &mast_proto::Chat) -> Option<String> {
+        self.live_role_scope(chat, |kind| {
+            kind == mast_proto::StandingRoleKind::Manager || crate::coordination_tier::is_item_role(kind)
+        })
+    }
+
+    fn live_role_scope(&self, chat: &mast_proto::Chat, kinds: impl Fn(mast_proto::StandingRoleKind) -> bool) -> Option<String> {
         let role = self.workspace.standing_role_of_chat(&chat.id)?;
-        if role.role != mast_proto::StandingRoleKind::Manager {
+        if !kinds(role.role) {
             return None;
         }
         let space = chat.space_id.as_deref()?;
@@ -1929,7 +1949,7 @@ impl AgentToolsService {
         let allowed = role.is_some_and(|role| {
             matches!(
                 role.role,
-                mast_proto::StandingRoleKind::Manager | mast_proto::StandingRoleKind::Lead
+                mast_proto::StandingRoleKind::Manager | mast_proto::StandingRoleKind::Lead | mast_proto::StandingRoleKind::Coordinator
             ) && self
                 .work_outline
                 .snapshot(&context.grant.space_id)
@@ -3601,7 +3621,10 @@ impl AgentToolsService {
         }
         // A Lead sees its own subtree, never the whole project: the chats on
         // items inside its item, and every chat below it in the chat tree.
-        let lead = self.catalog_role(context) == Some(mast_proto::AgentRoleProfile::Lead);
+        let lead = matches!(
+            self.catalog_role(context),
+            Some(mast_proto::AgentRoleProfile::Lead | mast_proto::AgentRoleProfile::Coordinator)
+        );
         let mut chat_ids: Vec<String> = context
             .current_item_id()
             .map(|root| {
@@ -3668,7 +3691,7 @@ impl AgentToolsService {
     /// Every chat assigned inside the caller's managed project, or that held a
     /// standing role scoped inside it (live or archived, never the caller), or none when the caller manages nothing.
     pub(crate) fn manager_scope_chats(&self, context: &CallContext) -> Vec<String> {
-        let Some(root) = context.manager_scope.as_deref() else {
+        let Some(root) = context.role_scope.as_deref() else {
             return Vec::new();
         };
         let snapshot = self.work_outline.snapshot(&context.grant.space_id);
@@ -3685,6 +3708,25 @@ impl AgentToolsService {
             if snapshot.is_within(root, &role.scope_item_id) {
                 chats.extend(role.chain.iter().cloned());
             }
+        }
+        // An item role also reaches every chat below it in the chat tree and its
+        // own parent, never a sibling role's subtree.
+        let item_role = self
+            .workspace
+            .standing_role_of_chat(&context.grant.chat_id)
+            .is_some_and(|role| crate::coordination_tier::is_item_role(role.role));
+        if item_role {
+            let all = self.workspace.read_chats().unwrap_or_default();
+            let mut frontier = vec![context.grant.chat_id.clone()];
+            while let Some(parent) = frontier.pop() {
+                for chat in all.iter().filter(|c| c.parent_chat_id.as_deref() == Some(parent.as_str())) {
+                    if !chats.contains(&chat.id) {
+                        chats.push(chat.id.clone());
+                        frontier.push(chat.id.clone());
+                    }
+                }
+            }
+            chats.extend(all.iter().find(|c| c.id == context.grant.chat_id).and_then(|c| c.parent_chat_id.clone()));
         }
         chats.retain(|id| *id != context.grant.chat_id);
         chats.sort();
@@ -4495,8 +4537,10 @@ impl AgentToolsService {
         )?;
         // A caller that names a harness or model chose a new worker on purpose;
         // only an unqualified launch continues the item's stopped one.
-        if args.standing_role.is_some_and(|role| role != mast_proto::StandingRoleKind::Lead) {
-            return Err(AgentToolError::invalid("a child can only be started as a lead"));
+        if args.standing_role.is_some_and(|role| {
+            !matches!(role, mast_proto::StandingRoleKind::Lead | mast_proto::StandingRoleKind::Coordinator)
+        }) {
+            return Err(AgentToolError::invalid("a child can only be started as a lead or coordinator"));
         }
         // A caller can only narrow a child to a review; any other role is refused.
         if args.launch_role.is_some_and(|role| !matches!(role, mast_proto::LaunchRole::Reviewer | mast_proto::LaunchRole::Verifier))
@@ -4779,7 +4823,7 @@ impl AgentToolsService {
         let context = self.call_context(params)?;
         let snapshot = self.work_outline.snapshot(&context.grant.space_id);
         let role = self.workspace.standing_role_of_chat(&context.grant.chat_id)
-            .filter(|role| matches!(role.role, mast_proto::StandingRoleKind::Manager | mast_proto::StandingRoleKind::Lead))
+            .filter(|role| matches!(role.role, mast_proto::StandingRoleKind::Manager | mast_proto::StandingRoleKind::Lead | mast_proto::StandingRoleKind::Coordinator))
             .filter(|role| snapshot.item(&role.scope_item_id).is_some_and(|item| item.archived_at.is_none()))
             .ok_or_else(|| AgentToolError::refused(
                 AgentToolErrorCode::Forbidden, "swap_worker requires a current Manager or Lead role"))?;

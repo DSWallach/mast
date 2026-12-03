@@ -41,6 +41,10 @@ struct RawStandingRole {
     read_only_ops: Vec<String>,
     #[serde(default)]
     pending_hand_off: Option<PendingStandingHandOff>,
+    /// The completion pass already ran for this role's item (final status sent,
+    /// sub-roles re-parented). Additive: older rows read as `false`.
+    #[serde(default)]
+    completion_notified: bool,
 }
 
 impl From<RawStandingRole> for StandingRole {
@@ -473,6 +477,11 @@ impl RegistryDoc {
         if !existed && !record.fallback_chain.is_empty() {
             role_set.insert("fallbackChain".to_owned(), json!(record.fallback_chain));
         }
+        // A new holder of a vacated role has not been told its item is
+        // complete: a reopened item completes again and tells it once more.
+        if existed && self.standing_role_completion_notified(role, scope_item_id) {
+            role_set.insert("completionNotified".to_owned(), json!(false));
+        }
         let mut rows = vec![(KIND_STANDING_ROLES, id, OpKind::Upsert, role_set)];
         if activate_provisional {
             rows.push((
@@ -895,6 +904,36 @@ impl RegistryDoc {
             id,
             OpKind::Update,
             fields([("workerModel", json!(worker_model))]),
+        )])
+    }
+
+    /// Whether the completion pass already ran for this role.
+    pub fn standing_role_completion_notified(&self, role: StandingRoleKind, scope_item_id: &str) -> bool {
+        let id = standing_role_id(role, scope_item_id);
+        self.overlay_row(KIND_STANDING_ROLES, &id)
+            .and_then(|row| row_to::<RawStandingRole>(&row))
+            .is_some_and(|raw| raw.completion_notified)
+    }
+
+    /// Record that the completion pass ran (`true`), or that the item
+    /// reopened so its next completion is told again (`false`); synced, so
+    /// it survives restarts and wake TTL expiry. Repeating it writes nothing.
+    pub fn set_standing_role_completion_notified(
+        &mut self,
+        role: StandingRoleKind,
+        scope_item_id: &str,
+        notified: bool,
+    ) -> Result<(), String> {
+        if self.standing_role_completion_notified(role, scope_item_id) == notified {
+            return Ok(());
+        }
+        let id = standing_role_id(role, scope_item_id);
+        self.standing_role_by_id(&id).ok_or("role does not exist")?;
+        self.commit_rows(vec![(
+            KIND_STANDING_ROLES,
+            id,
+            OpKind::Update,
+            fields([("completionNotified", json!(notified))]),
         )])
     }
 
