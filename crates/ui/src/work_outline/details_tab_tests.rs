@@ -558,3 +558,65 @@ fn coordination_at_the_bottom_still_opens_when_a_role_is_in_trouble(cx: &mut gpu
         assert!(!tab.tab_section_open("description", false, cx), "a calm section still folds");
     });
 }
+
+/// The Space Manager's chat shows the Space root as its Details tab: the
+/// role's header, Required Actions first, the instructions, and last (D-52)
+/// every watched project, counted as Space settings counts them.
+#[gpui::test]
+fn the_space_manager_tab_lists_watched_projects_last(cx: &mut gpui::TestAppContext) {
+    cx.update(|cx| {
+        gpui_base::init(cx);
+        cx.set_global(crate::theme::Theme::default());
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_in(dir.path(), cx);
+    let mut snapshot = fixture_snapshot("space-1");
+    for item in &mut snapshot.items {
+        item.is_project = item.id == API || item.id == LAUNCH;
+    }
+    snapshot.standing_roles.push(role(StandingRoleKind::SpaceManager, "space-1", Some("chat-sm")));
+    let watching = crate::settings::space_manager::summary(&snapshot).watching;
+    assert_eq!(watching, 2);
+    let (tab, vcx) = cx.add_window_view({
+        let state = state.clone();
+        move |_, cx| {
+            WorkItemDetails::new_embedded(
+                state,
+                gpui::WeakEntity::new_invalid(),
+                "space-1".into(),
+                SPACE_ROOT_ITEM_ID.into(),
+                "chat-sm".into(),
+                cx,
+            )
+        }
+    });
+    vcx.simulate_resize(gpui::size(gpui::px(420.0), gpui::px(4000.0)));
+    tab.update(vcx, |tab, cx| {
+        tab.set_data(Some(Arc::new(snapshot)), Arc::default());
+        cx.notify();
+    });
+    let draw = |vcx: &mut gpui::VisualTestContext| {
+        vcx.update(|window, cx| window.draw(cx).clear());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| window.draw(cx).clear());
+    };
+    draw(vcx);
+    let top = |vcx: &mut gpui::VisualTestContext, selector: &'static str| {
+        vcx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is drawn")).top()
+    };
+    assert!(vcx.debug_bounds("space-root-details").is_none(), "not the Space settings page");
+    let header = top(vcx, "space-manager-details-header");
+    let instructions = top(vcx, "detail-section-instructions-toggle");
+    let projects = top(vcx, "detail-section-space-manager-projects-toggle");
+    assert!(header < instructions && instructions < projects, "header, instructions, then projects last");
+    if let Some(actions) = vcx.debug_bounds("detail-section-required-actions-toggle") {
+        assert!(header < actions.top() && actions.top() < instructions, "Required Actions first");
+    }
+    let summary = vcx.debug_bounds("detail-section-space-manager-projects-summary");
+    assert!(summary.is_some(), "the folded section shows its count");
+    let at = vcx.debug_bounds("detail-section-space-manager-projects-toggle").unwrap().center();
+    vcx.simulate_click(at, gpui::Modifiers::default());
+    draw(vcx);
+    assert!(vcx.debug_bounds(format!("space-manager-project-{API}").leak()).is_some());
+    assert!(vcx.debug_bounds(format!("space-manager-project-{LAUNCH}").leak()).is_some());
+}

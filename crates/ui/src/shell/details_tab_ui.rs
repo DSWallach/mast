@@ -19,6 +19,12 @@ fn role_held_by(state: &AppState, chat_id: &str) -> Option<(String, String)> {
     let outline = state.work_outline(&space_id);
     let snapshot = outline.snapshot()?;
     let role = snapshot.standing_roles.iter().find(|role| role.current_chat_id.as_deref() == Some(chat_id))?;
+    // The Space Manager's scope is the Space: its tab shows the Space root.
+    if role.role == mast_proto::StandingRoleKind::SpaceManager {
+        return role
+            .is_enabled_space_manager()
+            .then(|| (space_id, crate::work_outline::details_panel::SPACE_ROOT_ITEM_ID.to_owned()));
+    }
     Some((space_id, role.scope_item_id.clone()))
 }
 

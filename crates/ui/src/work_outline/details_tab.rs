@@ -201,6 +201,7 @@ const SECTION_LOOKS: &[(&str, &str, SectionTone)] = &[
     ("effective", crate::icons::CHECKLIST, SectionTone::Accent),
     ("items", crate::icons::LIST, SectionTone::Success),
     ("references", crate::icons::GLOBAL, SectionTone::Info),
+    ("space-manager-projects", crate::icons::FOLDER, SectionTone::Role(mast_theme::RoleColorKey::SpaceManager)),
 ];
 
 /// Every accordion section the tab can draw. Expand all and Collapse all
@@ -217,6 +218,7 @@ const TAB_ACCORDION: &[&str] = &[
     "items",
     "references",
     "coordination",
+    "space-manager-projects",
 ];
 
 /// The tab sections whose attention changes episode by episode, so their

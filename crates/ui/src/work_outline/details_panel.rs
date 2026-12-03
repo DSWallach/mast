@@ -62,6 +62,9 @@ mod friction_section;
 #[path = "details_tab.rs"]
 mod tab_section;
 
+#[path = "details_space_manager.rs"]
+mod space_manager_section;
+
 #[path = "details_swarm.rs"]
 mod swarm_section;
 
@@ -1380,6 +1383,10 @@ impl Render for WorkItemDetails {
             .on_click(cx.listener(|this, _, _, cx| this.request_close(cx)));
         self.watch_directives_focus(window, cx);
         if self.is_space_root() {
+            // The Space Manager's chat shows its Details tab on the Space root.
+            if self.embedded {
+                return self.render_space_manager_details(shell_frame, &theme, cx);
+            }
             return self.render_space_root(shell_frame, close, &theme, cx);
         }
         let Some(item) = self.item().cloned() else {

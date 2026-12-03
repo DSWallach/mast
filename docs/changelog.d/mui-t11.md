@@ -3,4 +3,4 @@
 - Role colours has a **Space Manager** entry, magenta by default in light and dark.
 - The briefing's Ask buttons are disabled while an ask is being sent, so one ask isn't sent twice. With the Space Manager off, the briefing points to Space settings → Roles.
 - The outline shows the Space Manager on its Space's row: a magenta rail, "Space Manager · <state>" and an SM chip. With one Space, the row sits at the top of the outline. Before the chat exists, the row is a placeholder that starts the chat on its first click; after that, the click opens the chat.
-- Phase split (T11): the Space Manager chat's Details view follows in Phase 2b.
+- The Space Manager chat's Details tab shows the role and the chat's state, then Required Actions for the Space and the Space root instructions. **All projects** comes last, with the same projects "watching N projects" counts.

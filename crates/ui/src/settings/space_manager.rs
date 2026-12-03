@@ -50,12 +50,28 @@ pub(crate) fn summary(snapshot: &WorkOutlineSnapshot) -> SpaceManagerSummary {
         chat_id: role
             .filter(|_| enabled)
             .and_then(|role| role.current_chat_id.clone()),
-        watching: snapshot
-            .items
-            .iter()
-            .filter(|item| item.is_project && item.archived_at.is_none())
-            .count(),
+        watching: watched_projects(snapshot).count(),
         skip_bulk: role.is_some_and(|role| snapshot.skips_bulk_confirmation(&role.id)),
+    }
+}
+
+/// The projects a Space Manager watches: every live project in the Space.
+/// "watching N projects" and the role chat's Details list both count these.
+pub(crate) fn watched_projects(
+    snapshot: &WorkOutlineSnapshot,
+) -> impl Iterator<Item = &mast_proto::WorkItemView> {
+    snapshot
+        .items
+        .iter()
+        .filter(|item| item.is_project && item.archived_at.is_none())
+}
+
+/// "watching N projects", singular for one.
+pub(crate) fn watching_label(count: usize) -> String {
+    if count == 1 {
+        "watching 1 project".into()
+    } else {
+        format!("watching {count} projects")
     }
 }
 
@@ -73,8 +89,7 @@ pub(crate) fn latest_space_status(artifacts: &ArtifactsSnapshot) -> Option<Strin
 pub(crate) fn headline(summary: &SpaceManagerSummary) -> String {
     match (summary.enabled, summary.watching) {
         (false, _) => "Add a Space Manager".into(),
-        (true, 1) => "Space Manager \u{b7} watching 1 project".into(),
-        (true, count) => format!("Space Manager \u{b7} watching {count} projects"),
+        (true, count) => format!("Space Manager \u{b7} {}", watching_label(count)),
     }
 }
 
