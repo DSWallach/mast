@@ -352,7 +352,7 @@ impl Shell {
         self.eval_tween(self.right_tween, self.right_target(cx))
             + self.eval_resize_edge_bounce(
                 self.right_edge_bounce,
-                self.right_pane_open(cx) && !self.right_pane_expanded,
+                self.right_pane_open(cx) && !self.pane_takeover(cx),
             )
     }
 

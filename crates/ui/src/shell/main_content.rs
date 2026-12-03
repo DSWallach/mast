@@ -84,7 +84,10 @@ impl Shell {
 
         let _ = (text, border);
         let has_selection = self.state.read(cx).selected_chat.is_some();
-        let chat_header_metadata = has_selection
+        // Docked below a Compact pane (D-70) the chat sits under the dock
+        // header, not the titlebar: no header strip, no titlebar inset.
+        let docked = self.dock_layout(cx).is_docked();
+        let chat_header_metadata = (has_selection && !docked)
             .then(|| self.render_chat_header_metadata(theme, cx))
             .flatten();
         let has_spaces = !self.state.read(cx).spaces.is_empty();
@@ -323,11 +326,13 @@ impl Shell {
                         // Fully faded by the metadata strip's bottom edge;
                         // title and chip text are opaque, so transcript text
                         // underneath either reads as a collision.
-                        .inset_top(
+                        .inset_top(if docked {
+                            0.0
+                        } else {
                             Theme::TITLEBAR_HEIGHT
                                 + CHAT_HEADER_METADATA_CLEARANCE
-                                + self.chat_header_extra_clearance,
-                        )
+                                + self.chat_header_extra_clearance
+                        })
                         .band_top(Theme::TRANSCRIPT_FADE_BAND)
                         .band_bottom(bottom_band),
                     )

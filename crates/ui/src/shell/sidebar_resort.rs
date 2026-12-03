@@ -254,37 +254,26 @@ impl Shell {
         } else {
             None
         };
-        let (user, workspace_scope) = {
-            let state = self.state.read(cx);
-            (state.auth_user().cloned(), state.workspace_scope)
+        // Layouts with a status bar carry Settings and the account menu
+        // there (the status bar replaces the sidebar footer).
+        let footer = if crate::ui_style::current(cx).behavior.status_bar {
+            None
+        } else {
+            let (user_line, menu_identity) = self.account_menu_lines(cx);
+            let user_menu = self.render_user_menu(user_line, menu_identity, theme, cx);
+            let settings_entry = self.render_sidebar_settings_entry(theme, cx);
+            Some(
+                div()
+                    .p(px(Theme::SPACE_SM))
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(settings_entry)
+                    .child(user_menu),
+            )
         };
-
-        let (user_line, menu_identity): (SharedString, SharedString) = match workspace_scope {
-            Some(WorkspaceScope::Local) => {
-                let line = if matches!(self.sync_flow, SyncFlow::RestartPending { .. }) {
-                    "Sync ready after restart"
-                } else {
-                    "Local only"
-                };
-                (line.into(), "Stored on this device".into())
-            }
-            Some(WorkspaceScope::Development) => {
-                ("Development".into(), "Authentication disabled".into())
-            }
-            Some(WorkspaceScope::Synced) | None => {
-                let line: SharedString = user
-                    .as_ref()
-                    .map(|u| u.name.clone().unwrap_or_else(|| u.email.clone()).into())
-                    .unwrap_or_else(|| "Not signed in".into());
-                let email = user
-                    .as_ref()
-                    .map(|u| SharedString::from(u.email.clone()))
-                    .unwrap_or_else(|| line.clone());
-                (line, email)
-            }
-        };
-        let user_menu = self.render_user_menu(user_line, menu_identity, theme, cx);
-        let settings_entry = self.render_sidebar_settings_entry(theme, cx);
 
         // The space filter lives ABOVE the scroll region (fixed) so its
         // dropdown can float without being clipped by the list's overflow.
@@ -413,17 +402,41 @@ impl Shell {
                     )
                 },
             )
-            .child(
-                div()
-                    .p(px(Theme::SPACE_SM))
-                    .flex_none()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(settings_entry)
-                    .child(user_menu),
-            )
+            .children(footer)
             .into_any_element()
+    }
+
+    /// The account menu's trigger label and the identity line inside it.
+    pub(super) fn account_menu_lines(&self, cx: &App) -> (SharedString, SharedString) {
+        let (user, workspace_scope) = {
+            let state = self.state.read(cx);
+            (state.auth_user().cloned(), state.workspace_scope)
+        };
+
+        let (user_line, menu_identity): (SharedString, SharedString) = match workspace_scope {
+            Some(WorkspaceScope::Local) => {
+                let line = if matches!(self.sync_flow, SyncFlow::RestartPending { .. }) {
+                    "Sync ready after restart"
+                } else {
+                    "Local only"
+                };
+                (line.into(), "Stored on this device".into())
+            }
+            Some(WorkspaceScope::Development) => {
+                ("Development".into(), "Authentication disabled".into())
+            }
+            Some(WorkspaceScope::Synced) | None => {
+                let line: SharedString = user
+                    .as_ref()
+                    .map(|u| u.name.clone().unwrap_or_else(|| u.email.clone()).into())
+                    .unwrap_or_else(|| "Not signed in".into());
+                let email = user
+                    .as_ref()
+                    .map(|u| SharedString::from(u.email.clone()))
+                    .unwrap_or_else(|| line.clone());
+                (line, email)
+            }
+        };
+        (user_line, menu_identity)
     }
 }
