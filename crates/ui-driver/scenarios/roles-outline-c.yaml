@@ -36,14 +36,14 @@ steps:
       timeout_ms: 10000
     criterion: OUT-C-1.light
     caption: The Manager and Lead rows draw a rail and a label in their role colour, with no row tint.
-  - scroll: { at: "button[name='Design review']", dy: -300 }
+  - scroll: { at: "button[name='Keyboard navigation']", dy: -300 }
     caption: Scroll the outline down to the Dark theme polish item.
   - expect:
       visible: "#outline-role-label-coordinator:*"
     caption: The item Coordinator's row draws its own rail and label.
-  - scroll: { at: "button[name='Design review']", dy: 300 }
+  - scroll: { at: "#outline-role-label-coordinator:*", dy: 300 }
     caption: Scroll the outline back up to the Manager.
-  - right_click: "button[name='Review the workspace']"
+  - right_click: "#outline-row-manager:*"
     caption: Open the Manager row's menu.
   - click: "#outline-menu-pin"
     caption: Pin the Manager.
@@ -52,7 +52,7 @@ steps:
       timeout_ms: 10000
     criterion: OUT-C-3.light
     caption: The pinned Manager keeps the pinned accent outline beside its Manager rail and label.
-  - right_click: "button[name='Review the workspace']"
+  - right_click: "#outline-row-manager:*"
     caption: Open the Manager row's menu again.
   - click: "#outline-menu-hand-off-chat"
     caption: Choose Hand off to new chat.
