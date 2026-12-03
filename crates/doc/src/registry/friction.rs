@@ -71,12 +71,10 @@ impl RegistryDoc {
         let expected_kind = kind.and_then(|value| serde_json::to_value(value).ok());
         let expected_status = status.and_then(|value| serde_json::to_value(value).ok());
         self.visit_filtered_rows(KIND_FRICTION_REPORTS, |row| {
-            if let Some(expected) = &expected_kind {
-                if row.fields.get("kind") != Some(expected) { return false; }
-            }
-            if let Some(expected) = &expected_status {
-                if row.fields.get("status") != Some(expected) { return false; }
-            }
+            if let Some(expected) = &expected_kind
+                && row.fields.get("kind") != Some(expected) { return false; }
+            if let Some(expected) = &expected_status
+                && row.fields.get("status") != Some(expected) { return false; }
             if let Some(since) = since {
                 let last_seen = row.fields.iter().filter(|(name, _)| name.starts_with(COUNTER_PREFIX))
                     .filter_map(|(_, value)| value.get("lastSeen").and_then(Value::as_i64))
