@@ -60,8 +60,11 @@ steps:
     caption: Scroll to the bottom of Appearance.
   - scroll: { at: "#appearance-page", dy: 1100 }
     caption: Scroll back up to the outline settings card.
-  - scroll: { at: "#appearance-page", dy: -400 }
-    caption: Scroll down to the Role colours card.
+  - scroll: { at: "#appearance-page", dy: -700 }
+    caption: Scroll down to the Worker row of the Role colours card.
+  - expect:
+      visible: "#role-colour-worker-toggle"
+    caption: The Worker colour toggle is in view.
   - click: "#role-colour-worker-toggle"
     caption: Turn the Worker colour on.
   - click: "#settings-back"
