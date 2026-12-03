@@ -73,8 +73,15 @@ pub struct AuditShard {
 impl AuditShard {
     /// The key that tells shards of one commit apart; the first is the bare commit.
     pub fn sha_key(&self, sha: &str) -> String {
-        // The total is part of the key: a re-plan into other shards never replays a stale one.
-        if self.total <= 1 { sha.to_owned() } else { format!("{sha}#s{}of{}", self.index, self.total) }
+        // The total and a hash of the shard's requirements are part of the key:
+        // a re-pack never replays an auditor that audited other requirements.
+        if self.total <= 1 {
+            return sha.to_owned();
+        }
+        let mut reqs = self.req_ids.clone();
+        reqs.sort();
+        let hash = content_hash(reqs.join("\n").as_bytes());
+        format!("{sha}#s{}of{}-{}", self.index, self.total, &hash[..12])
     }
 }
 
@@ -147,7 +154,8 @@ pub fn plan_shards(
         return Err(PacketError::SpecTooLarge { tokens: fixed, budget });
     }
     let logs_cap = budget * LOG_BUDGET_PERCENT / 100;
-    // Every requirement, in matrix order; one with no row still gets audited.
+    // Every requirement, sorted by subsystem then id and packed greedily, so a
+    // shard can split a subsystem or hold two; one with no row still gets audited.
     let mut rows: Vec<MatrixRow> = req_ids
         .iter()
         .map(|id| {
@@ -327,7 +335,12 @@ mod tests {
         let shards = plan_shards("spec", &reqs, &packet, "").unwrap();
         assert_eq!(shards.len(), 2);
         assert_eq!(shards[0].req_ids, ids(&["REQ-1", "REQ-2"]));
-        assert_eq!(shards[1].sha_key("abc"), "abc#s1of2");
+        assert!(shards[1].sha_key("abc").starts_with("abc#s1of2-"));
+        // Same total, different packing: the keys differ, so no old auditor replays.
+        let repacked = AuditShard { req_ids: ids(&["REQ-2", "REQ-3"]), ..shards[1].clone() };
+        assert_ne!(repacked.sha_key("abc"), shards[1].sha_key("abc"));
+        let reordered = AuditShard { req_ids: ids(&["REQ-4", "REQ-3"]), ..shards[1].clone() };
+        assert_eq!(reordered.sha_key("abc"), shards[1].sha_key("abc"), "order within a shard does not matter");
         // Every requirement is audited exactly once.
         let all: Vec<_> = shards.iter().flat_map(|s| s.req_ids.clone()).collect();
         assert_eq!(all, reqs);
