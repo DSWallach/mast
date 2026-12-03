@@ -1,11 +1,12 @@
-# A project's Coordination picker (picker B: three role cards), on the embedded engine. Open the project's
-# details and see the three cards with Off selected and no Manager row. Pick Manager: the Manager placeholder
-# row appears, and the choice is still selected after leaving the project and reopening its details (CP-B-1). Pick Off:
-# the placeholder goes. Pick Manager again and Start Manager from its placeholder opens the start dialog
-# (CP-B-2). The world seeds engine data only; every step below is a UI action. Same preset and
-# navigation as item-model-defaults.yaml: the project is reached through its chat.
-# The selected card carries a `#<card id>-selected` mark; the Manager row's selector is
-# outline-row-manager:<space>:<project item id>, looked up by prefix because the item id is not known here.
+# A project's Coordination picker (picker B: three role cards), on the embedded engine. Open the
+# project's details and see the three cards with Off selected and no Manager row. Pick Manager; Down
+# and Up then move the choice from the keyboard. The choice is still selected after leaving the
+# project and reopening its details (CP-B-1). Manager gives the placeholder row, Off removes it, and
+# Start Manager from the placeholder opens the start dialog (CP-B-2). The world seeds engine data
+# only; every step below is a UI action. Same preset and navigation as item-model-defaults.yaml: the
+# project is reached through its chat. The selected card carries a `#<card id>-selected` mark; the
+# Manager row's selector is outline-row-manager:<space>:<project item id>, looked up by prefix
+# because the item id is not known here.
 name: roles-a1-project-coordination
 world: { preset: item-model-defaults, seed: 1 }
 screenshot: every-step
@@ -31,15 +32,15 @@ steps:
   # CP-B-1: three cards, and the choice persists.
   - expect:
       visible: "#project-coordination-off"
-    criterion: CP-B-1.cards
+    criterion: CP-B-1.cards-off
     caption: The Off card shows.
   - expect:
       visible: "#project-coordination-manager"
-    criterion: CP-B-1.cards
+    criterion: CP-B-1.cards-manager
     caption: The Manager card shows.
   - expect:
       visible: "#project-coordination-coordinator"
-    criterion: CP-B-1.cards
+    criterion: CP-B-1.cards-coordinator
     caption: The Coordinator card shows.
   - expect:
       visible: "#project-coordination-off-selected"
@@ -56,6 +57,20 @@ steps:
       timeout_ms: 10000
     criterion: CP-B-1.select
     caption: The Manager card is selected and takes the Manager colour.
+  - key: "down"
+    caption: Press Down; the cards are one tab stop and the arrow keys pick.
+  - expect:
+      visible: "#project-coordination-coordinator-selected"
+      timeout_ms: 10000
+    criterion: CP-B-1.keyboard-down
+    caption: Down picks the Coordinator card.
+  - key: "up"
+    caption: Press Up.
+  - expect:
+      visible: "#project-coordination-manager-selected"
+      timeout_ms: 10000
+    criterion: CP-B-1.keyboard-up
+    caption: Up picks the Manager card again.
   - click: "button[name='Design review']"
     caption: Leave the project by opening another chat, which replaces its details.
   - expect:

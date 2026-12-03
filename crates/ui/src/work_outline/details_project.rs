@@ -4,8 +4,8 @@
 //! "Tickets"). A child module of `details_panel`, so it uses the surface's
 //! private state directly.
 use gpui::{AnyElement, Context, Hsla, div, prelude::*, px};
-use mast_theme::RoleColorKey;
 use mast_proto::{FieldPatch, ProjectCoordination, WorkItemChanges, WorkItemView, WorkOutlineSnapshot};
+use mast_theme::RoleColorKey;
 
 use super::WorkItemDetails;
 use crate::components::SummaryChip;
@@ -207,7 +207,10 @@ pub(super) fn coordination_cards(current: ProjectCoordination) -> [CoordinationC
         CoordinationCard {
             id: "project-coordination-coordinator",
             title: "Coordinator",
-            line: "Starts a Coordinator chat that dispatches workers and can also land code itself.",
+            line: concat!(
+                "Starts a Coordinator chat that dispatches workers and can also ",
+                "land code itself."
+            ),
             icon: icons::ACTION_BUILD,
             mode: ProjectCoordination::Coordinator,
             role: Some(RoleColorKey::Coordinator),
@@ -227,8 +230,8 @@ pub(super) fn coordination_card_edge(theme: &Theme, role: Option<RoleColorKey>) 
 impl WorkItemDetails {
     /// The Coordination picker: three stacked role cards, one per mode. The
     /// selected card takes its role's colour as a left rail and border.
-    /// Tab focuses a card, Enter or Space picks it, and the arrow keys pick
-    /// the next or previous card.
+    /// The group is one tab stop, as for native radio buttons: Tab focuses
+    /// it and the arrow keys pick the next or previous card.
     fn render_coordination_picker(
         &mut self,
         item: &WorkItemView,
@@ -239,24 +242,39 @@ impl WorkItemDetails {
     ) -> AnyElement {
         let cards = coordination_cards(item.effective_coordination(snapshot));
         let radius = px(theme.ui_style.tokens.control_radius.unwrap_or(6.0) + 2.0);
+        let accent = theme.accent;
+        let current = cards.iter().position(|card| card.selected).unwrap_or(0);
+        let modes = cards.each_ref().map(|card| card.mode);
         let mut list = div()
             .id("project-coordination")
             .debug_selector(|| "project-coordination".into())
             .role(gpui::Role::RadioGroup)
             .aria_label("Coordination")
+            .tab_index(0)
             .flex()
             .flex_col()
-            .gap(px(6.0));
+            .gap(px(6.0))
+            .p(px(2.0))
+            .rounded(radius + px(2.0))
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .focus_visible(move |style| style.border_color(accent))
+            .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
+                let target = match event.keystroke.key.as_str() {
+                    "up" | "left" => current.checked_sub(1),
+                    "down" | "right" => Some(current + 1).filter(|next| *next < modes.len()),
+                    _ => return,
+                };
+                cx.stop_propagation();
+                if let Some(target) = target {
+                    this.set_coordination(modes[target], !is_project, cx);
+                }
+            }));
         for (ix, card) in cards.iter().enumerate() {
             let selected = card.selected;
             let mode = card.mode;
             let edge = coordination_card_edge(theme, card.role);
-            let neighbours = (
-                ix.checked_sub(1).map(|prev| cards[prev].mode),
-                cards.get(ix + 1).map(|next| next.mode),
-            );
             let id = card.id;
-            let accent = theme.accent;
             let icon_colour = if card.role.is_some() { edge } else { theme.text_muted };
             list = list.child(
                 div()
@@ -268,7 +286,6 @@ impl WorkItemDetails {
                     .aria_selected(selected)
                     .aria_position_in_set(ix + 1)
                     .aria_size_of_set(cards.len())
-                    .tab_index(0)
                     .w_full()
                     .flex()
                     .overflow_hidden()
@@ -278,7 +295,6 @@ impl WorkItemDetails {
                     .bg(theme.surface_card)
                     .cursor_pointer()
                     .hover(|el| el.bg(theme.element_hover))
-                    .focus_visible(move |style| style.border_color(accent))
                     .child(div().w(px(3.0)).flex_none().when(selected, |rail| rail.bg(edge)))
                     .child(
                         div()
@@ -298,7 +314,11 @@ impl WorkItemDetails {
                                     .justify_center()
                                     .rounded(px(7.0))
                                     .bg(icon_colour.opacity(0.14))
-                                    .child(icons::icon(card.icon).size(px(17.0)).text_color(icon_colour)),
+                                    .child(
+                                        icons::icon(card.icon)
+                                            .size(px(17.0))
+                                            .text_color(icon_colour),
+                                    ),
                             )
                             .child(
                                 div()
@@ -333,9 +353,13 @@ impl WorkItemDetails {
                                     .border_color(if selected { edge } else { theme.border_strong })
                                     .when(selected, |dot| {
                                         // The scenario reads the selection from this mark.
-                                        dot.debug_selector(move || format!("{id}-selected")).bg(edge).child(
-                                            icons::icon(icons::CHECK).size(px(11.0)).text_color(theme.surface_card),
-                                        )
+                                        dot.debug_selector(move || format!("{id}-selected"))
+                                            .bg(edge)
+                                            .child(
+                                                icons::icon(icons::CHECK)
+                                                    .size(px(11.0))
+                                                    .text_color(theme.surface_card),
+                                            )
                                     }),
                             ),
                     )
@@ -343,21 +367,6 @@ impl WorkItemDetails {
                         if !is_project || !selected {
                             this.set_coordination(mode, !is_project, cx);
                         }
-                    }))
-                    .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
-                        let (target, forward) = match event.keystroke.key.as_str() {
-                            "up" | "left" => (neighbours.0, false),
-                            "down" | "right" => (neighbours.1, true),
-                            _ => return,
-                        };
-                        let Some(target) = target else { return };
-                        cx.stop_propagation();
-                        if forward {
-                            window.focus_next(cx);
-                        } else {
-                            window.focus_prev(cx);
-                        }
-                        this.set_coordination(target, !is_project, cx);
                     })),
             );
         }

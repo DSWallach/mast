@@ -13,16 +13,28 @@ fn coordination_picker_shows_three_role_cards() {
     let ids: Vec<_> = cards.iter().map(|card| card.id).collect();
     assert_eq!(
         ids,
-        ["project-coordination-off", "project-coordination-manager", "project-coordination-coordinator"],
+        [
+            "project-coordination-off",
+            "project-coordination-manager",
+            "project-coordination-coordinator"
+        ],
         "the scenario and the existing UI tests click these selectors"
     );
     for card in &cards {
-        assert!(!card.line.is_empty() && !card.line.contains('\n'), "{} says what it starts in one line", card.title);
+        assert!(
+            !card.line.is_empty() && !card.line.contains('\n'),
+            "{} says what it starts in one line",
+            card.title
+        );
         assert!(!card.icon.is_empty(), "{} has an icon", card.title);
     }
     assert_eq!(
         cards.iter().map(|card| card.role).collect::<Vec<_>>(),
-        [None, Some(RoleColorKey::ProjectManager), Some(RoleColorKey::Coordinator)]
+        [
+            None,
+            Some(RoleColorKey::ProjectManager),
+            Some(RoleColorKey::Coordinator)
+        ]
     );
     // Each card saves its own mode; Manager keeps delegation on.
     assert_eq!(
@@ -43,7 +55,10 @@ fn coordination_picker_selects_exactly_the_current_mode() {
         (ProjectCoordination::Manager { delegate: false }, 1),
         (ProjectCoordination::Coordinator, 2),
     ] {
-        let selected: Vec<_> = coordination_cards(current).iter().map(|card| card.selected).collect();
+        let selected: Vec<_> = coordination_cards(current)
+            .iter()
+            .map(|card| card.selected)
+            .collect();
         let mut want = [false; 3];
         want[expected] = true;
         assert_eq!(selected, want, "{current:?}");

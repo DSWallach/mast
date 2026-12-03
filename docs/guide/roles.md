@@ -8,7 +8,7 @@ Open a work item's Details and expand **Project** to configure **Coordination**.
 - **Manager**: starts a Manager chat that dispatches one worker per item and reports to you.
 - **Coordinator**: starts a Coordinator chat that dispatches workers and can also land code itself.
 
-The selected card takes its role's colour along its edge: cyan for Manager, green for Coordinator. From the keyboard, Tab to a card and press Enter or Space to choose it; the arrow keys move to the next or previous card and choose it. Choosing **Manager** or **Coordinator** adds a launch row under the project in the outline. Select the row and send the first message, or right-click it and choose **Start Manager**. A new Manager selection saves delegation as enabled.
+The selected card takes its role colour along its edge (see [Colours](#colours)). From the keyboard, Tab to the cards and use the arrow keys to choose the next or previous one. Picking a card on an item that is not yet a project also makes it a project. Choosing **Manager** or **Coordinator** adds a launch row under the project in the outline. Select the row and send the first message, or right-click it and choose **Start Manager**. A new Manager selection saves delegation as enabled.
 
 For older projects with no saved mode, Mast treats a recorded Manager history as Manager with delegation disabled. The setting is synced with the project. Project blueprints carry the stored setting to new projects. Role chats and history belong to the original project.
 
