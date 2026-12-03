@@ -34,9 +34,10 @@ and the completion receipt before the exit marker. consume prints the completion
 /tmp/<name>.consumed; later calls exit 3, so a hand-off successor handles each completion exactly once.
 --owner <name> (default macbook): who the job is for, recorded in /tmp/<name>.owner. The MacBook manages every
 desktop slot (a-e), so only --owner macbook is accepted; any other owner, including the retired laptop, is
-refused. Slot policy (D-73, not enforced beyond the slot list): a b c by default, targets on
-/mnt/rust-builds; d and e are overflow slots, targets on /home, used when CPU and RAM pass the D-25 gate
-but /mnt/rust-builds lacks disk. f, g and h are retired. The script does not classify jobs.
+refused. Slot policy (D-73 as amended by D-75; the caller picks the slot, the script only checks the
+slot list): a b c by default, targets on /mnt/rust-builds; d and e are overflow slots, targets on
+/home, used when CPU and RAM pass the D-25 gate and either a b c are all busy or /mnt/rust-builds
+lacks disk. f, g and h are retired. The script does not classify jobs.
 --admit: concurrent slots. Only the slots in REMOTE_CARGO_SLOTS (default a b c d e; f, g, h are retired), each in ~/Work/mast-wt-build-<slot> with CARGO_TARGET_DIR
 ~/Work/mast-target-<slot>, and CARGO_INCREMENTAL from the slot env (--checkout <0|1>; 0 when the env is missing or leaves it unset, outside slot a), and CARGO_BUILD_JOBS, NEXTEST_TEST_THREADS and RUST_TEST_THREADS default to 6 (a-d: 4 slots x 6 = 24 cores) when the slot env sets none. Refuses when REMOTE_CARGO_MAX_JOBS (6)
 jobs already run, when free disk on the filesystem of the slot's CARGO_TARGET_DIR (symlinks followed, not $HOME) after reserving 10 GiB per running job whose target is on that same filesystem is under 15 GiB, or when
