@@ -1,8 +1,10 @@
 //! "Set Lead… / Set Coordinator…": the rules behind the entry and its
-//! dialog. Pure functions over the Work Outline snapshot, so the context menu,
-//! the Details button and the dialog all refuse for the same reason.
+//! popover. Pure functions over the Work Outline snapshot, so the context
+//! menu, the Details button and the popover all refuse for the same reason,
+//! and the popover shows the engine's tier limits (depth, sub-roles per role,
+//! roles per project, no roles under a Coordinator) before a launch is tried.
 //!
-//! The dialog is a front end to the engine's role launch (Start Chat with a
+//! The popover is a front end to the engine's role launch (Start Chat with a
 //! standing role and the parent role's chat); nothing here creates, adopts or
 //! reparents a role itself. An item takes a Lead or a Coordinator: only a
 //! project has a `StandingRoleKind::Manager`.
@@ -162,37 +164,164 @@ fn can_parent(kind: StandingRoleKind) -> bool {
     matches!(kind, StandingRoleKind::Manager | StandingRoleKind::Lead)
 }
 
-/// The reports-to chain, outermost first: the roles above the item, then the
-/// item and its new role, as labels.
+/// One step of the reports-to chain: a role above the item, or the new role.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ChainLink {
+    pub kind: StandingRoleKind,
+    pub title: String,
+    /// The role being set (the last link).
+    pub new: bool,
+}
+
+impl ChainLink {
+    pub(crate) fn role_name(&self) -> &'static str {
+        role_name(self.kind)
+    }
+
+    pub(crate) fn label(&self) -> String {
+        let label = format!("{} \u{b7} {}", self.role_name(), self.title);
+        if self.new { format!("{label} (new)") } else { label }
+    }
+}
+
+fn role_name(kind: StandingRoleKind) -> &'static str {
+    match kind {
+        StandingRoleKind::Manager => "Manager",
+        StandingRoleKind::Lead => "Lead",
+        StandingRoleKind::Coordinator => "Coordinator",
+        StandingRoleKind::Assistant => "Assistant",
+    }
+}
+
+/// The reports-to chain, outermost first: the Managers and Leads above the
+/// item, then the item and its new role.
+pub(crate) fn reports_to_links(snapshot: &WorkOutlineSnapshot, item_id: &str, choice: RoleChoice) -> Vec<ChainLink> {
+    let path = model::item_path(snapshot, item_id);
+    let mut chain = Vec::new();
+    for (ix, item) in path.iter().enumerate() {
+        let title = item.title.trim().to_owned();
+        if ix + 1 == path.len() {
+            chain.push(ChainLink { kind: choice.standing_kind(), title, new: true });
+            continue;
+        }
+        // A Coordinator above takes no sub-roles: it is not in the chain.
+        for role in snapshot
+            .standing_roles
+            .iter()
+            .filter(|role| role.scope_item_id == item.id && role.current_chat_id.is_some() && can_parent(role.role))
+        {
+            chain.push(ChainLink { kind: role.role, title: title.clone(), new: false });
+        }
+    }
+    chain
+}
+
+/// [`reports_to_links`] as labels.
 pub(crate) fn reports_to_chain(
     snapshot: &WorkOutlineSnapshot,
     item_id: &str,
     choice: RoleChoice,
 ) -> Vec<String> {
+    reports_to_links(snapshot, item_id, choice).iter().map(ChainLink::label).collect()
+}
+
+/// Whether `role` can take reports now, as the engine's launch sees it: its
+/// holder is set, its item is not archived, and an item role's item is not
+/// Completed (a Completed item has handed its subtree back).
+fn role_live(snapshot: &WorkOutlineSnapshot, role: &mast_proto::StandingRole) -> bool {
+    let Some(item) = snapshot.item(&role.scope_item_id) else {
+        return false;
+    };
+    role.current_chat_id.is_some()
+        && item.archived_at.is_none()
+        && !(is_item_role(role.role) && item.status == mast_proto::WorkItemStatus::Completed)
+}
+
+fn is_item_role(kind: StandingRoleKind) -> bool {
+    matches!(kind, StandingRoleKind::Lead | StandingRoleKind::Coordinator)
+}
+
+/// The live Managers, Leads and Coordinators above `item_id` (not on it),
+/// nearest first, up to and including the nearest Manager.
+fn roles_above<'a>(snapshot: &'a WorkOutlineSnapshot, item_id: &str) -> Vec<&'a mast_proto::StandingRole> {
     let path = model::item_path(snapshot, item_id);
-    let mut chain = Vec::new();
-    for (ix, item) in path.iter().enumerate() {
-        let last = ix + 1 == path.len();
-        if last {
-            chain.push(format!("{} \u{b7} {} (new)", choice.name(), item.title.trim()));
-            continue;
-        }
-        for role in snapshot
+    let mut out = Vec::new();
+    for ancestor in path.iter().rev().skip(1) {
+        let mut here: Vec<&mast_proto::StandingRole> = snapshot
             .standing_roles
             .iter()
-            .filter(|role| role.scope_item_id == item.id && role.current_chat_id.is_some())
-        {
-            // A Coordinator above takes no sub-roles: the new role reports
-            // past it, so it is not in the chain.
-            let name = match role.role {
-                StandingRoleKind::Manager => "Manager",
-                StandingRoleKind::Lead => "Lead",
-                _ => continue,
-            };
-            chain.push(format!("{name} \u{b7} {}", item.title.trim()));
+            .filter(|role| {
+                role.scope_item_id == ancestor.id
+                    && matches!(role.role, StandingRoleKind::Manager | StandingRoleKind::Lead | StandingRoleKind::Coordinator)
+                    && role_live(snapshot, role)
+            })
+            .collect();
+        here.sort_by_key(|role| role.role != StandingRoleKind::Manager);
+        if let Some(role) = here.first() {
+            out.push(*role);
+            if role.role == StandingRoleKind::Manager {
+                break;
+            }
         }
     }
-    chain
+    out
+}
+
+/// Why the engine's role launch would refuse a new role on `item_id` because
+/// of where it sits in the role tree: under a Coordinator, too deep, its
+/// parent full, or the project full. Mirrors `coordination_tier` with the
+/// limits from `mast_proto`.
+fn tier_refusal(snapshot: &WorkOutlineSnapshot, item_id: &str) -> Option<String> {
+    let above = roles_above(snapshot, item_id);
+    let title = |id: &str| snapshot.item(id).map_or_else(String::new, |item| item.title.trim().to_owned());
+    let parent = *above.first()?;
+    if parent.role == StandingRoleKind::Coordinator {
+        return Some(format!(
+            "A Coordinator cannot start sub-roles, and \u{201c}{}\u{201d} has one",
+            title(&parent.scope_item_id)
+        ));
+    }
+    if parent.role == StandingRoleKind::Lead {
+        // Leads between the new role and its Manager (the parent included):
+        // the new role sits one below them and its Workers one more.
+        let leads = above.iter().take_while(|role| role.role != StandingRoleKind::Manager).count();
+        let worker_depth = leads + 2;
+        if worker_depth > usize::from(mast_proto::MAX_LEAD_HIERARCHY_DEPTH) {
+            return Some(format!(
+                "Too deep: its Workers would be at depth {worker_depth}, over the limit of {} (Manager \u{2192} item role \u{2192} sub-role \u{2192} Worker)",
+                mast_proto::MAX_LEAD_HIERARCHY_DEPTH
+            ));
+        }
+        let sub_roles = snapshot
+            .standing_roles
+            .iter()
+            .filter(|role| is_item_role(role.role) && role.scope_item_id != item_id && role_live(snapshot, role))
+            .filter(|role| roles_above(snapshot, &role.scope_item_id).first().is_some_and(|above| above.id == parent.id))
+            .count();
+        if sub_roles >= mast_proto::MAX_SUB_ROLES_PER_ROLE {
+            return Some(format!(
+                "The Lead of \u{201c}{}\u{201d} already has {} sub-roles, the most one role can hold",
+                title(&parent.scope_item_id),
+                mast_proto::MAX_SUB_ROLES_PER_ROLE
+            ));
+        }
+    }
+    let project = snapshot.project_root(item_id).map(|root| root.id.clone());
+    let in_project = snapshot
+        .standing_roles
+        .iter()
+        .filter(|role| is_item_role(role.role) && role.scope_item_id != item_id && role_live(snapshot, role))
+        // A project's own Coordinator is the project's role, not an item role.
+        .filter(|role| Some(&role.scope_item_id) != project.as_ref())
+        .filter(|role| snapshot.project_root(&role.scope_item_id).map(|root| &root.id) == project.as_ref())
+        .count();
+    if in_project >= mast_proto::MAX_LEADS_PER_PROJECT {
+        return Some(format!(
+            "This project already runs {} Leads and Coordinators, the most it can hold",
+            mast_proto::MAX_LEADS_PER_PROJECT
+        ));
+    }
+    None
 }
 
 /// Why Set Lead / Set Coordinator would be refused for `item_id`, if so.
@@ -202,6 +331,19 @@ pub(crate) fn refusal(
     choice: RoleChoice,
 ) -> Option<String> {
     refusal_with(snapshot, item_id, choice, ITEM_ROLES_SUPPORTED)
+}
+
+/// Why the Set Lead / Set Coordinator entries are greyed out, if so: only
+/// when there is no popover to show (no outline, no item, an archived item, a
+/// project). Every other refusal opens the popover, which says why inline.
+pub(crate) fn entry_refusal(snapshot: Option<&WorkOutlineSnapshot>, item_id: &str) -> Option<String> {
+    let Some(snapshot) = snapshot else {
+        return refusal(None, item_id, RoleChoice::Lead);
+    };
+    let reason = refusal_with(Some(snapshot), item_id, RoleChoice::Lead, ITEM_ROLES_SUPPORTED)?;
+    let structural = snapshot.item(item_id).is_none_or(|item| item.archived_at.is_some() || item.is_project)
+        || !ITEM_ROLES_SUPPORTED;
+    structural.then_some(reason)
 }
 
 /// [`refusal`] with the item-roles gate given, so the rules behind it stay
@@ -237,6 +379,12 @@ fn refusal_with(
     {
         let name = if held == StandingRoleKind::Coordinator { "Coordinator" } else { "Lead" };
         return Some(format!("This item already has a {name}"));
+    }
+    if roles_above(snapshot, item_id).is_empty() {
+        return Some("A running Manager or Lead above this item must exist first".into());
+    }
+    if let Some(reason) = tier_refusal(snapshot, item_id) {
+        return Some(reason);
     }
     if nearest_live_role(snapshot, item_id).is_none() {
         return Some("A running Manager or Lead above this item must exist first".into());
@@ -332,6 +480,89 @@ mod tests {
         }
         assert_eq!(RoleChoice::Lead.standing_kind(), StandingRoleKind::Lead);
         assert_eq!(RoleChoice::Coordinator.standing_kind(), StandingRoleKind::Coordinator);
+    }
+
+    /// `LAUNCH` is a project with a running Manager; every item is Active.
+    /// `extra` adds Active children: (id, parent).
+    fn tier_snapshot(extra: &[(&str, &str)]) -> WorkOutlineSnapshot {
+        let mut snapshot = fixture_snapshot("s1");
+        for item in &mut snapshot.items {
+            item.status = mast_proto::WorkItemStatus::Active;
+        }
+        snapshot.items.iter_mut().find(|i| i.id == LAUNCH).unwrap().is_project = true;
+        let template = snapshot.items.iter().find(|i| i.id == UI).unwrap().clone();
+        for (id, parent) in extra {
+            let mut child = template.clone();
+            child.id = (*id).into();
+            child.title = format!("Item {id}");
+            child.parent_work_item_id = Some((*parent).into());
+            child.raw_parent_work_item_id = Some((*parent).into());
+            child.child_ids.clear();
+            child.chat_ids.clear();
+            snapshot.items.iter_mut().find(|i| i.id == *parent).unwrap().child_ids.push(child.id.clone());
+            snapshot.items.push(child);
+        }
+        snapshot.standing_roles.push(manager(LAUNCH, "mgr"));
+        snapshot
+    }
+
+    fn tier(snapshot: &WorkOutlineSnapshot, item: &str) -> Option<String> {
+        refusal_with(Some(snapshot), item, RoleChoice::Lead, true)
+    }
+
+    #[test]
+    fn a_role_under_a_coordinator_is_refused_inline() {
+        let mut snapshot = tier_snapshot(&[]);
+        snapshot.standing_roles.push(role(StandingRoleKind::Coordinator, API, "coord"));
+        let reason = tier(&snapshot, API_AUTH).unwrap();
+        assert!(reason.contains("A Coordinator cannot start sub-roles") && reason.contains("API"), "{reason}");
+        // A sibling outside the Coordinator's scope is fine.
+        assert_eq!(tier(&snapshot, UI), None);
+    }
+
+    #[test]
+    fn a_sub_role_is_allowed_and_depth_four_is_refused() {
+        let mut snapshot = tier_snapshot(&[("deep", API_AUTH)]);
+        snapshot.standing_roles.push(role(StandingRoleKind::Lead, API, "lead"));
+        assert_eq!(tier(&snapshot, API_AUTH), None, "a sub-role of a Lead sits at depth 2");
+        let chain = reports_to_links(&snapshot, API_AUTH, RoleChoice::Lead);
+        assert_eq!(chain.iter().map(|link| link.kind).collect::<Vec<_>>(), [
+            StandingRoleKind::Manager,
+            StandingRoleKind::Lead,
+            StandingRoleKind::Lead
+        ]);
+        assert!(chain[2].new && chain[2].label().ends_with("(new)"));
+        snapshot.standing_roles.push(role(StandingRoleKind::Lead, API_AUTH, "sub"));
+        let reason = tier(&snapshot, "deep").unwrap();
+        assert!(reason.contains("depth 4") && reason.contains("limit of 3"), "{reason}");
+    }
+
+    #[test]
+    fn a_third_sub_role_is_refused() {
+        let mut snapshot = tier_snapshot(&[("b", API), ("c", API)]);
+        snapshot.standing_roles.push(role(StandingRoleKind::Lead, API, "lead"));
+        snapshot.standing_roles.push(role(StandingRoleKind::Lead, API_AUTH, "sub-1"));
+        assert_eq!(tier(&snapshot, "c"), None, "the second sub-role fits");
+        snapshot.standing_roles.push(role(StandingRoleKind::Coordinator, "b", "sub-2"));
+        let reason = tier(&snapshot, "c").unwrap();
+        assert!(reason.contains("already has 2 sub-roles"), "{reason}");
+        // A Completed sub-role has handed its slot back.
+        snapshot.items.iter_mut().find(|i| i.id == "b").unwrap().status = mast_proto::WorkItemStatus::Completed;
+        assert_eq!(tier(&snapshot, "c"), None);
+    }
+
+    #[test]
+    fn a_fifth_role_in_a_project_is_refused() {
+        let mut snapshot = tier_snapshot(&[("x1", LAUNCH), ("x2", LAUNCH), ("x3", LAUNCH)]);
+        for (item, chat) in [(API, "r1"), (UI, "r2"), ("x1", "r3")] {
+            snapshot.standing_roles.push(role(StandingRoleKind::Lead, item, chat));
+        }
+        assert_eq!(tier(&snapshot, "x3"), None, "the fourth role fits");
+        snapshot.standing_roles.push(role(StandingRoleKind::Coordinator, "x2", "r4"));
+        let reason = tier(&snapshot, "x3").unwrap();
+        assert!(reason.contains("already runs 4 Leads and Coordinators"), "{reason}");
+        // A role in another project does not count.
+        assert_eq!(tier(&snapshot, HOUSEKEEPING).as_deref(), Some("A running Manager or Lead above this item must exist first"));
     }
 
     #[test]

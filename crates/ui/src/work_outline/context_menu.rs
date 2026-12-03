@@ -754,7 +754,9 @@ impl OutlineView {
             .disabled((!archived).then_some("This work item is not archived")),
         ];
         // A project's Manager has its own row; any other item can be given a
-        // Manager or Coordinator. A refusal disables the entry and explains.
+        // Lead or Coordinator. Each entry opens the Set Role popover beside
+        // the row, which shows a refusal inline; only an item with no popover
+        // to show (archived, not loaded) greys the entries out.
         if !snapshot.and_then(|s| s.item(&item.item_id)).is_some_and(|i| i.is_project) {
             for (id, choice) in [
                 ("set-lead", crate::work_outline::set_role::RoleChoice::Lead),
@@ -766,7 +768,7 @@ impl OutlineView {
                     icons::SHIELD,
                     MenuAction::SetRole(choice),
                 )
-                .disabled(crate::work_outline::set_role::refusal(snapshot, &item.item_id, choice));
+                .disabled(crate::work_outline::set_role::entry_refusal(snapshot, &item.item_id));
                 if id == "set-lead" {
                     entry = entry.separated();
                 }
@@ -1011,6 +1013,24 @@ impl OutlineView {
         };
         let x = bounds.left() + px(Self::indent(depth) + 24.0);
         Some(point(x, y))
+    }
+
+    /// Window bounds of row `key`: the list's full width, one row tall. The
+    /// Set Role popover anchors beside it. `None` before the list has been
+    /// laid out or while the row is scrolled out of view.
+    pub(crate) fn row_window_bounds(&self, key: &str) -> Option<gpui::Bounds<Pixels>> {
+        let ix = self.model.position(key)?;
+        let state = self.scroll.0.borrow();
+        let bounds = state.base_handle.bounds();
+        let offset = state.base_handle.offset();
+        let rows = self.model.len().max(1);
+        let height = state
+            .last_item_size
+            .map(|size| size.contents.height / rows as f32)
+            .filter(|height| *height > px(0.0))?;
+        let top = bounds.top() + offset.y + height * ix as f32;
+        (top + height > bounds.top() && top < bounds.bottom())
+            .then(|| gpui::Bounds::new(point(bounds.left(), top), gpui::size(bounds.size.width, height)))
     }
 
     /// Select row `key` and ask the Shell to show its menu at `position`.

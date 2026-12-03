@@ -1369,7 +1369,7 @@ impl Shell {
                 super::hand_off_ui::hand_off_card(dialog, f32::from(viewport.height), &theme, cx)
             }
             WorkOutlineModal::SetRole(dialog) => {
-                super::set_role_ui::set_role_card(dialog, f32::from(viewport.height), &theme, cx)
+                return Some(super::set_role_ui::set_role_popover(dialog, self, viewport, &theme, cx));
             }
             WorkOutlineModal::DirectiveDiff(view) => view.clone().into_any_element(),
             WorkOutlineModal::Shortcuts => shortcuts_card(&theme, viewport, cx),
