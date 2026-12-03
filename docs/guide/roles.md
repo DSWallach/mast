@@ -58,3 +58,14 @@ In **Settings → Appearance → Role colours**, choose a highlight (a slim acce
 Choose **Off** to remove a border. A pinned role keeps its role highlight and uses the pinned border when enabled. The preview updates in the current appearance and flags similar highlights and low-contrast borders. A role's **Reset** clears that role's overrides; **Reset to defaults** clears all of them and turns the Worker colour off.
 
 Worker rows stay plain by default. Turn on **Worker colour** in the Worker entry to give them a rail; the setting persists. Settings saved with the old Item Manager key load as Lead.
+
+<a id="details-tab"></a>
+## Details tab
+
+Open the right pane beside a role chat (Manager, Coordinator or Lead) and choose **Details** to see that chat's work item. A strip in the role's colour runs along the header.
+
+The tab is an accordion. Sections that need you open on their own: open Required Actions, a role that is blocked or failing, a Reviewer or Verifier with a review due, and child items waiting on you. Other sections fold to one line with a short summary, such as **Manager · 4 roles** or **0 open**. Click a section header to open or fold it. Mast remembers your choice for each item. Once a section no longer needs you, it goes back to your choice. You can reply to or resolve a Required Action from its section without leaving the tab.
+
+**Coordination** shows the item's roles as a connector tree to three levels: Manager, then Leads, Coordinators, Reviewers and Verifiers. Each node shows its role colour as an edge, its state and any blockers. The chat beside the tab is marked **this chat**. Click a node to open its chat. Until reviews have their own role, Mast reads Reviewers and Verifiers from chat titles that start with Review, Reviewer, Verify or Verifier.
+
+If you leave the tab with an unsaved instruction edit, Mast asks before it drops the edit: **Keep Editing** or **Discard**. The chat item tab for a chat started under a role chat shows who it **Reports to**.
