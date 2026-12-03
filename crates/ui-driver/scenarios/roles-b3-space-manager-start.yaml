@@ -1,0 +1,61 @@
+# Space Manager option C, SM-C-3 (T11): the first start, from a Space with no Space Manager, on the embedded
+# engine. The space-manager-start world seeds roles-rows with Features and Bugs as projects and the Space
+# Manager off and never started. Every step is a UI action: turn it on in Space settings → Roles, see the placeholder
+# on the outline, click it to start the chat (startSpaceManager, then the chat opens), ("starting" is covered by the gpui test clicking_the_space_manager_placeholder_starts_it_once_and_opens_the_chat), and
+# open the chat's Details tab. roles-b3-space-manager-start-dark.yaml repeats this in Dark.
+name: roles-b3-space-manager-start
+world: { preset: space-manager-start, seed: 1 }
+screenshot: every-step
+steps:
+  - settle
+  - expect:
+      visible: "#outline-space-root-entry"
+      timeout_ms: 10000
+  - expect: { not_visible: "#outline-space-manager-row" }
+    criterion: SM-C-3.none.light
+    caption: No Space Manager yet, and none adopted, so the outline has no Space Manager entry.
+  - click: "#outline-space-root-entry"
+    caption: Open the Space root page (Space settings).
+  - scroll: { at: "#detail-section-instructions-toggle", dy: -2000 }
+    caption: Scroll to the Roles group, last in Space settings.
+  - click: "#detail-section-space-manager-toggle"
+    caption: Open Roles → Space Manager.
+  - scroll: { at: "#detail-section-space-manager-toggle", dy: -2000 }
+    caption: Scroll the Space Manager card into view.
+  - expect:
+      visible: "#space-manager-row"
+      within: "#space-manager-headline"
+      text: "Add a Space Manager"
+      timeout_ms: 10000
+    caption: Off, the row offers to add a Space Manager.
+  - click: "#space-manager-switch"
+    caption: Turn the Space Manager on.
+  - expect:
+      visible: "#outline-space-manager-row"
+      within: "#outline-space-manager-state"
+      text: "Space Manager · starts when opened"
+      timeout_ms: 10000
+    criterion: SM-C-3.placeholder.light
+    caption: On but never started, the outline shows the placeholder with the magenta rail and the SM chip.
+  - expect: { visible: "#outline-rail-space-manager" }
+  - expect: { visible: "#outline-space-manager-chip" }
+  - click: "#outline-space-manager-row"
+    caption: Click the placeholder to start the Space Manager.
+  - expect:
+      visible: "#transcript-region"
+      timeout_ms: 15000
+    criterion: SM-C-3.open.light
+    caption: The start's reply opens the new Space Manager chat.
+  - key: "mod-r"
+    caption: Open the right pane.
+  - expect:
+      visible: "#space-manager-details-header"
+      timeout_ms: 10000
+    criterion: SM-C-3.details.light
+    caption: The new chat's Details tab shows the Space Manager, Required Actions first.
+  - expect:
+      visible: "#detail-section-space-manager-projects-summary"
+      within: "#detail-section-space-manager-projects-toggle"
+      text: "watching 2 projects"
+    criterion: SM-C-3.projects.light
+    caption: All projects counts the Space's 2 projects.

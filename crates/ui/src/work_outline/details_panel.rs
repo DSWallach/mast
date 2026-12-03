@@ -62,6 +62,9 @@ mod friction_section;
 #[path = "details_tab.rs"]
 mod tab_section;
 
+#[path = "details_space_manager.rs"]
+mod space_manager_section;
+
 #[path = "details_swarm.rs"]
 mod swarm_section;
 
@@ -330,6 +333,9 @@ pub(crate) struct WorkItemDetails {
     pub(crate) panel_surface: bool,
     state: Entity<AppState>,
     shell: WeakEntity<Shell>,
+    /// Space settings → Roles → Space Manager: the card, made on first draw
+    /// of the Space root and kept so a call in flight survives a redraw.
+    pub(super) space_manager_card: Option<Entity<crate::settings::space_manager::SpaceManagerSettings>>,
     pub(crate) space_id: String,
     pub(crate) item_id: String,
     snapshot: Option<Arc<WorkOutlineSnapshot>>,
@@ -670,6 +676,7 @@ impl WorkItemDetails {
         Self {
             state,
             shell,
+            space_manager_card: None,
             space_id,
             item_id,
             snapshot: None,
@@ -1376,6 +1383,10 @@ impl Render for WorkItemDetails {
             .on_click(cx.listener(|this, _, _, cx| this.request_close(cx)));
         self.watch_directives_focus(window, cx);
         if self.is_space_root() {
+            // The Space Manager's chat shows its Details tab on the Space root.
+            if self.embedded {
+                return self.render_space_manager_details(shell_frame, &theme, cx);
+            }
             return self.render_space_root(shell_frame, close, &theme, cx);
         }
         let Some(item) = self.item().cloned() else {

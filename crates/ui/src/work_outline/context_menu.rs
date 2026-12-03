@@ -587,7 +587,7 @@ impl OutlineView {
             }
             OutlineRowKind::Unassociated { .. } => self.unassociated_context_menu(key, cx),
             OutlineRowKind::Role(manager) => Some(manager_context_menu(key, manager)),
-            OutlineRowKind::Notice { .. } => None,
+            OutlineRowKind::SpaceManager(_) | OutlineRowKind::Notice { .. } => None,
         }
     }
 

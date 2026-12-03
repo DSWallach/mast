@@ -543,6 +543,7 @@ impl RegistryDoc {
             chat_execution_bindings,
             execution_space,
             standing_roles: self.standing_roles(),
+            skip_bulk_confirmation: self.standing_role_bulk_skips(),
             space_live: self.row_state(KIND_SPACES, space_id) == RowState::Live,
             synced,
             items: self.overlay_rows(KIND_WORK_ITEMS),

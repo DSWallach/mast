@@ -56,6 +56,8 @@ pub(crate) enum SectionGroup {
     SpaceAutomation,
     SpaceModels,
     SpaceIntegrations,
+    /// The Space's standing roles (the Space Manager); always last.
+    SpaceRoles,
 }
 
 /// One section of a kind's page: its stable id, its group and its default.
@@ -71,7 +73,8 @@ const fn spec(id: &'static str, group: SectionGroup, default_open: bool) -> Sect
 }
 
 use SectionGroup::{
-    Context, Models, Project, SpaceAttention, SpaceAutomation, SpaceInstructions, SpaceIntegrations, SpaceModels, Work,
+    Context, Models, Project, SpaceAttention, SpaceAutomation, SpaceInstructions, SpaceIntegrations, SpaceModels,
+    SpaceRoles, Work,
 };
 
 /// Sections of a plain item.
@@ -140,6 +143,7 @@ const SPACE_ROOT_SECTIONS: &[SectionSpec] = &[
     spec("pr-prompts", SpaceModels, false),
     spec("linear", SpaceIntegrations, false),
     spec("pr-sync", SpaceIntegrations, false),
+    spec("space-manager", SpaceRoles, false),
 ];
 
 /// Every section a kind shows.
@@ -359,7 +363,7 @@ mod tests {
             let unique: BTreeSet<&str> = ids.iter().copied().collect();
             assert_eq!(ids.len(), unique.len(), "{kind:?} lists an id twice");
         }
-        assert_eq!(registry(DetailKind::SpaceRoot).len(), 17);
+        assert_eq!(registry(DetailKind::SpaceRoot).len(), 18);
         assert_eq!(registry(DetailKind::Project).len(), 21);
         assert_eq!(registry(DetailKind::Item).len(), 17);
         assert!(registry(DetailKind::Project).iter().any(|s| s.id == "manager"));
@@ -386,7 +390,7 @@ mod tests {
 
     #[test]
     fn the_space_root_registry_is_in_group_order() {
-        use SectionGroup::{SpaceAttention, SpaceAutomation, SpaceInstructions, SpaceIntegrations, SpaceModels};
+        use SectionGroup::{SpaceAttention, SpaceAutomation, SpaceInstructions, SpaceIntegrations, SpaceModels, SpaceRoles};
         let order: Vec<SectionGroup> = registry(DetailKind::SpaceRoot).iter().map(|s| s.group).collect();
         let mut seen: Vec<SectionGroup> = Vec::new();
         for group in &order {
@@ -395,7 +399,7 @@ mod tests {
                 seen.push(*group);
             }
         }
-        assert_eq!(seen, [SpaceAttention, SpaceInstructions, SpaceAutomation, SpaceModels, SpaceIntegrations]);
+        assert_eq!(seen, [SpaceAttention, SpaceInstructions, SpaceAutomation, SpaceModels, SpaceIntegrations, SpaceRoles]);
     }
 
     #[test]

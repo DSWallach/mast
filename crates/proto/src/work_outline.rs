@@ -1456,6 +1456,10 @@ pub struct WorkOutlineSnapshot {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub standing_roles: Vec<crate::StandingRole>,
+    /// Space Manager role id → the user chose to skip the bulk-change
+    /// confirmation. Only `true` entries; an older peer sends none (off).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub skip_bulk_confirmation: std::collections::BTreeMap<String, bool>,
 }
 
 impl WorkOutlineSnapshot {
@@ -1468,6 +1472,11 @@ impl WorkOutlineSnapshot {
         self.standing_roles
             .iter()
             .find(|role| role.role == kind && role.scope_item_id == item_id)
+    }
+
+    /// Whether the role `role_id` skips the bulk-change confirmation.
+    pub fn skips_bulk_confirmation(&self, role_id: &str) -> bool {
+        self.skip_bulk_confirmation.get(role_id).copied().unwrap_or(false)
     }
 
     /// The role `chat_id` currently holds at `item_id`, if any.
@@ -1580,6 +1589,7 @@ impl WorkOutlineSnapshot {
             && self.space_settings == other.space_settings
             && self.templates == other.templates
             && self.standing_roles == other.standing_roles
+            && self.skip_bulk_confirmation == other.skip_bulk_confirmation
     }
 
     /// The Linear issue reference of an item (provider `linear`, type
@@ -3524,6 +3534,7 @@ mod tests {
             space_settings: Default::default(),
             templates: Vec::new(),
             standing_roles: Vec::new(),
+            skip_bulk_confirmation: Default::default(),
         };
         let actor_json =
             json!({"kind":"agent","deviceId":"dev-1","chatId":"chat-1","messageId":"msg-1"});
@@ -4307,4 +4318,24 @@ mod tests {
         let item = WorkOutlineMutation::SetRoleModelDefault(p).operation_id().to_owned();
         assert_eq!(item, "op");
     }
+
+    #[test]
+    fn an_older_peer_snapshot_reads_the_bulk_choice_as_off() {
+        // T11: a peer without `skipBulkConfirmation` decodes to an empty map,
+        // so the Space Manager's switch shows off.
+        let older: WorkOutlineSnapshot = serde_json::from_value(serde_json::json!({
+            "spaceId": "space",
+            "standingRoles": [{"id": "spaceManager:space", "role": "spaceManager", "scopeItemId": "space", "chain": [], "fallbackChain": [], "state": "idle"}],
+        }))
+        .unwrap();
+        assert!(older.skip_bulk_confirmation.is_empty());
+        assert!(!older.skips_bulk_confirmation("spaceManager:space"));
+        let mut newer = older.clone();
+        newer.skip_bulk_confirmation.insert("spaceManager:space".into(), true);
+        let wire = serde_json::to_value(&newer).unwrap();
+        assert_eq!(wire["skipBulkConfirmation"]["spaceManager:space"], true);
+        assert!(serde_json::from_value::<WorkOutlineSnapshot>(wire).unwrap().skips_bulk_confirmation("spaceManager:space"));
+        assert!(serde_json::to_value(&older).unwrap().get("skipBulkConfirmation").is_none(), "empty is omitted");
+    }
+
 }

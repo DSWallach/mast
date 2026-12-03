@@ -374,3 +374,21 @@ fn the_holder_mark_survives_a_later_chat_upsert_and_a_peer_without_it() {
     doc.adopt_standing_role(StandingRoleKind::Assistant, SPACE, "second", &[]).ok();
     assert!(!doc.overlay_row(KIND_CHATS, "second").unwrap().fields.contains_key(FORMER_SPACE_MANAGER));
 }
+
+#[test]
+fn the_snapshot_carries_the_space_manager_and_its_bulk_choice() {
+    // T11: the Roles switch reads the choice back from the Work Outline.
+    let mut doc = doc_with(&[]);
+    doc.set_space_manager_enabled(SPACE, true, "on-1").unwrap();
+    let id = standing_role_id(StandingRoleKind::SpaceManager, SPACE);
+    let snapshot = doc.work_outline_snapshot(SPACE, true);
+    assert!(snapshot.standing_roles.iter().any(|role| role.id == id), "the Space-scoped role is kept");
+    assert!(!snapshot.skips_bulk_confirmation(&id), "off by default");
+    assert!(snapshot.skip_bulk_confirmation.is_empty(), "only `true` entries are sent");
+
+    doc.set_space_manager_skip_bulk_confirmation(SPACE, true, "skip-1").unwrap();
+    assert!(doc.work_outline_snapshot(SPACE, true).skips_bulk_confirmation(&id));
+
+    doc.set_space_manager_skip_bulk_confirmation(SPACE, false, "skip-2").unwrap();
+    assert!(!doc.work_outline_snapshot(SPACE, true).skips_bulk_confirmation(&id));
+}

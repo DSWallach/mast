@@ -920,3 +920,120 @@ fn horizon_outline_nesting_tracks_depth_selection_and_collapse(cx: &mut gpui::Te
     assert!(!shown(vcx, &auth), "collapsed branch hides descendants");
     assert!(shown(vcx, &api));
 }
+
+#[gpui::test]
+fn the_space_manager_folds_into_the_space_or_is_its_own_row(cx: &mut gpui::TestAppContext) {
+    use mast_proto::StandingRoleKind;
+    let mut snapshot = crate::work_outline::store::fixture_snapshot("s1");
+    snapshot.standing_roles.push(mast_proto::StandingRole {
+        id: mast_proto::standing_role_id(StandingRoleKind::SpaceManager, "s1"),
+        role: StandingRoleKind::SpaceManager,
+        scope_item_id: "s1".into(),
+        current_chat_id: None,
+        chain: Vec::new(),
+        fallback_chain: Vec::new(),
+        state: mast_proto::StandingRoleState::Idle,
+        worker_model: None,
+        read_only: None,
+        disabled_at_ms: None,
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let (_overview, outline, _calls, _events, vcx) = compact_overview(cx, dir.path(), snapshot);
+    let own_row = format!("outline-row-{}", row_key::space_manager("s1"));
+    // Combined (the default): the entry above the Space's rows, no own row.
+    outline.update(vcx, |outline, cx| outline.set_combine_role_with_item(true, cx));
+    draw(vcx);
+    assert!(row_bounds(vcx, "outline-space-manager-row".to_owned()).is_some());
+    assert!(row_bounds(vcx, own_row.clone()).is_none());
+    // Not combined: its own first row with the rail, sub-line and chip.
+    outline.update(vcx, |outline, cx| outline.set_combine_role_with_item(false, cx));
+    draw(vcx);
+    assert!(row_bounds(vcx, "outline-space-manager-row".to_owned()).is_none());
+    let row = row_bounds(vcx, own_row).expect("the Space Manager's own row");
+    let first = row_bounds(vcx, format!("outline-row-{}", item_key(LAUNCH))).unwrap();
+    assert!(row.top() < first.top(), "first under the Space root");
+    assert!(row_bounds(vcx, "outline-rail-space-manager".to_owned()).is_some());
+    assert!(row_bounds(vcx, "outline-space-manager-s1-state".to_owned()).is_some());
+    assert!(row_bounds(vcx, "outline-space-manager-s1-chip".to_owned()).is_some());
+}
+
+/// SM-C-3's start, held in flight: clicking the placeholder starts the
+/// Space Manager once (a second click waits for the first), the row reads
+/// "starting" until the reply, then the new chat opens.
+#[gpui::test]
+fn clicking_the_space_manager_placeholder_starts_it_once_and_opens_the_chat(cx: &mut gpui::TestAppContext) {
+    use mast_proto::StandingRoleKind;
+    let mut snapshot = crate::work_outline::store::fixture_snapshot("s1");
+    snapshot.standing_roles.push(mast_proto::StandingRole {
+        id: mast_proto::standing_role_id(StandingRoleKind::SpaceManager, "s1"),
+        role: StandingRoleKind::SpaceManager,
+        scope_item_id: "s1".into(),
+        current_chat_id: None,
+        chain: Vec::new(),
+        fallback_chain: Vec::new(),
+        state: mast_proto::StandingRoleState::Idle,
+        worker_model: None,
+        read_only: None,
+        disabled_at_ms: None,
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let (overview, state, vcx) = outline_overview(cx, dir.path());
+    let starts: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>> = Default::default();
+    let sink = starts.clone();
+    let gate = crate::work_outline::actions::ReplyGate::default();
+    let executor = vcx.update(|_, cx| cx.background_executor().clone());
+    state.update(vcx, |state, _| {
+        state.work_outline_actions_override = Some(crate::work_outline::WorkOutlineActions::scripted_gated(
+            std::sync::Arc::new(move |method, params| {
+                if method == mast_rpc::methods::START_SPACE_MANAGER {
+                    sink.lock().unwrap().push(params.clone());
+                    return Ok(serde_json::json!({ "chatId": "chat-sm-new", "replayed": false }));
+                }
+                Ok(serde_json::json!({}))
+            }),
+            gate.clone(),
+            executor,
+        ));
+    });
+    overview.update(vcx, |o, cx| {
+        o.set_outline_loads(fixture_loads(Some(snapshot)), cx);
+        o.set_mode(OverviewMode::Outline, cx);
+    });
+    let outline = overview.read_with(vcx, |o, _| o.outline.clone());
+    outline.update(vcx, |outline, cx| outline.set_combine_role_with_item(true, cx));
+    let events: Events = Default::default();
+    let events_sink = events.clone();
+    vcx.update(|_, cx| {
+        cx.subscribe(&outline, move |_, event: &OutlineEvent, _| events_sink.lock().unwrap().push(event.clone()))
+            .detach()
+    });
+    draw(vcx);
+    while gate.release_one() {
+        vcx.run_until_parked();
+    }
+    draw(vcx);
+    let opened = |events: &Events| {
+        events.lock().unwrap().iter().any(|event| matches!(event, OutlineEvent::OpenChat(id) if id == "chat-sm-new"))
+    };
+    let at = row_bounds(vcx, "outline-space-manager-row".to_owned()).expect("the placeholder").center();
+    vcx.simulate_click(at, gpui::Modifiers::default());
+    draw(vcx);
+    assert!(outline.read_with(vcx, |outline, _| outline.space_manager_is_starting("s1")), "reads starting");
+    assert!(!opened(&events), "nothing opens before the reply");
+    let at = row_bounds(vcx, "outline-space-manager-row".to_owned()).unwrap().center();
+    vcx.simulate_click(at, gpui::Modifiers::default());
+    draw(vcx);
+    {
+        let starts = starts.lock().unwrap();
+        assert_eq!(starts.len(), 1, "one start per Space at a time");
+        assert_eq!(starts[0]["spaceId"], "s1");
+    }
+    // Other calls may be held too; let everything through, oldest first.
+    assert!(gate.held() > 0, "the start is held");
+    while gate.release_one() {
+        vcx.run_until_parked();
+    }
+    draw(vcx);
+    assert!(!outline.read_with(vcx, |outline, _| outline.space_manager_is_starting("s1")));
+    assert!(opened(&events), "the new chat opens");
+}

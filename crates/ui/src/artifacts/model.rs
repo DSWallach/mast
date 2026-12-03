@@ -219,6 +219,11 @@ pub(crate) enum ArtifactBody {
     Options(OptionsManifest),
     /// Review summary and highlights.
     Review(ReviewCard),
+    /// The Space Manager's `space-status` document, drawn as the briefing.
+    SpaceStatus(Box<mast_proto::SpaceStatus>),
+    /// A `space-status` document that failed validation: drawn as the
+    /// briefing's error card with Retry.
+    SpaceStatusInvalid(String),
     /// Plain text (unknown kinds).
     Text(String),
     /// The content could not be presented.
@@ -297,6 +302,22 @@ pub(crate) enum WebKind {
     Mermaid,
     /// An image shown in the web wrapper (render checks only).
     Image,
+}
+
+/// The component an artifact renders with, given its role: the Space
+/// Manager's `space-status` Markdown is the briefing, anything else goes by
+/// kind. Pure.
+pub(crate) fn body_for_role(kind: ArtifactKind, role: Option<&str>, reply: &ArtifactContentReply) -> ArtifactBody {
+    if !role.is_some_and(mast_proto::is_space_status_role) {
+        return body_for(kind, reply);
+    }
+    match body_for(kind, reply) {
+        ArtifactBody::Markdown(text) | ArtifactBody::Text(text) => match mast_proto::validate_space_status(&text) {
+            Ok(status) => ArtifactBody::SpaceStatus(Box::new(status)),
+            Err(error) => ArtifactBody::SpaceStatusInvalid(format!("Couldn\u{2019}t read the Space status ({error}).")),
+        },
+        other => other,
+    }
 }
 
 /// The component a kind renders with. Pure.

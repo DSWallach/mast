@@ -46,6 +46,24 @@ Each Space can have one Space Manager, which you turn on and off. A chat holding
 
 The Space Manager never edits files or lands work. Its own runs and every worker it starts are read-only. It can still message chats that can write, because coordinating them is its job; read-only limits only its own runs and its workers.
 
+While the role is on, the outline shows it with a magenta rail, "Space Manager · <state>" and an **SM** chip. The state reads starts when opened, starting, working, needs you, error, idle or handing off. With **Combine role chats with their item** on (the default), this sits on the Space's row, and with one Space that row is at the top of the outline. Clicking it opens the role's chat. The chat never appears as a separate row, and chats it started sit first under the Space. With the setting off, the Space Manager is its own row, first under its Space, with the same rail, state and chip, and the chats it started sit under it. Turning the role on creates a placeholder that reads "starts when opened". Clicking the placeholder starts the chat: the row reads "starting" until the chat exists, then the chat opens. Filtered and searched views leave the placeholder out. With the role off, the Space row is plain.
+
+Space settings → **Roles** → **Space Manager** holds the role's row. Off, it reads "Add a Space Manager" and its switch turns the role on. On, it reads "Space Manager · watching N projects" in magenta, with a grid of what the role does: Reports, Tidies, Read-only and Full Space rights. On, the row also offers:
+
+- **Start the Space Manager** before the role has a chat, or **Open** once it has one;
+- **Open Space status**;
+- the **Skip bulk confirmation** switch, which is off by default.
+
+**Open Space status** opens the Space status as a morning briefing:
+
+- a headline that counts the asks waiting for you, the time since the status was last updated, and the summary;
+- numbered asks, each with its action buttons and a chip naming its project. An action button sends the Space Manager's chat "<action> · <ask title> [<key>]". The chat opens once the message is delivered. If it can't be delivered, for example because the chat's engine is too old to take messages, a toast says why and offers **Open the Space Manager**.
+- one row per project, with its state, coordination, latest digest or blocker, open actions, a 7-day activity sparkline and how many items are done. A project's chip opens it, and its role pill opens its Manager or Coordinator chat.
+
+With the role off, the briefing says so. An unreadable status shows an error with **Retry**.
+
+The Space Manager's chat has a **Details** tab. It shows the role and the chat's state at the top, then the Space's Required Actions. Next come the built-in Space Manager instructions, folded and read-only, then your Space root instructions. **All projects** lists the projects counted in "watching N projects", each with its coordination; clicking one opens it. **Coordination** comes last: a role tree with the Space Manager at the root, each project's Manager or Coordinator beneath it and their Leads below, joined by connectors in the role colours. Clicking a role opens its chat.
+
 Turning the role off takes its rights away at the chat's next call, drops its pending wakes, and tells the chat once. Workers it started keep running. Turning the role on again starts with no chat and continues the same chain. A chat that ever held the role stays read-only. A Space hosted on an older device cannot start a Space Manager. A Space Manager needs a harness with a read-only mode, so Antigravity cannot hold the role.
 
 The Space Manager reads its duties from built-in instructions placed ahead of your Space root instructions: report, tidy and coordinate. It keeps a **Space status** current, with one ask per topic and one line per project. It tidies the outline: it archives finished chats whose reports are in, completes items whose children are all done, merges duplicate Required Actions, and flags items idle for 14 days, closing them only with your approval. It routes requests that belong to no project and never does project work.

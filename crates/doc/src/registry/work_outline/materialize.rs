@@ -106,6 +106,8 @@ pub struct WorkOutlineInputs {
     /// Every live standing role (every Space; the reader keeps those scoped
     /// to an item of this Space).
     pub standing_roles: Vec<mast_proto::StandingRole>,
+    /// Role id → skips the bulk-change confirmation (`true` entries only).
+    pub skip_bulk_confirmation: std::collections::BTreeMap<String, bool>,
 }
 
 // ── lenient row decoding ────────────────────────────────────────────────────
@@ -1204,10 +1206,17 @@ pub fn materialize_work_outline(space_id: &str, inputs: &WorkOutlineInputs) -> W
     let mut standing_roles: Vec<mast_proto::StandingRole> = inputs
         .standing_roles
         .iter()
-        .filter(|role| item_ids.contains(role.scope_item_id.as_str()))
+        // An item's roles, and the Space Manager (scoped to the Space).
+        .filter(|role| item_ids.contains(role.scope_item_id.as_str()) || role.scope_item_id == space_id)
         .cloned()
         .collect();
     standing_roles.sort_by(|a, b| a.id.cmp(&b.id));
+    let skip_bulk_confirmation = inputs
+        .skip_bulk_confirmation
+        .iter()
+        .filter(|(id, _)| standing_roles.iter().any(|role| &role.id == *id))
+        .map(|(id, skip)| (id.clone(), *skip))
+        .collect();
     WorkOutlineSnapshot {
         space_id: space_id.into(),
         available: true,
@@ -1248,6 +1257,7 @@ pub fn materialize_work_outline(space_id: &str, inputs: &WorkOutlineInputs) -> W
         },
         templates,
         standing_roles,
+        skip_bulk_confirmation,
     }
 }
 
