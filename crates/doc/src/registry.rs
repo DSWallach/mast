@@ -2621,11 +2621,10 @@ fn row_to<T: serde::de::DeserializeOwned>(row: &RegistryRow) -> Option<T> {
 // ("idle"/"working"/…) — mast_proto's serde derives already use camelCase;
 // the compile-time check lives in the tests below.
 
-#[cfg(test)]
-
 /// A chat with no Space: none, or an empty id, as the engine reads it.
 fn has_no_space(chat: &Chat) -> bool {
     chat.space_id.as_deref().is_none_or(str::is_empty)
 }
 
+#[cfg(test)]
 mod tests;
