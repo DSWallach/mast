@@ -103,10 +103,10 @@ steps:
       not_visible: "#set-role-popover"
     caption: Esc dismisses it.
 
-  # SR-C-4: a Reviewer is set on "Keyboard navigation" and its chat's row draws the Reviewer rail;
+  # SR-C-4: a Reviewer is set on "Export transcript" (under the project's Manager) and its chat's row draws the Reviewer rail;
   # a second Reviewer on the item is refused inline.
-  - right_click: "button[name='Keyboard navigation']"
-    caption: Open the menu of "Keyboard navigation".
+  - right_click: "button[name='Export transcript']"
+    caption: Open the menu of "Export transcript".
   - click: "#outline-menu-set-role"
     caption: Choose Set Role….
   - click: "#set-role-card-reviewer"
@@ -123,8 +123,8 @@ steps:
       timeout_ms: 10000
     criterion: SR-C-4.rail.dark
     caption: The popover closes and the chat's row draws the Reviewer rail and label.
-  - right_click: "button[name='Keyboard navigation']"
-    caption: Open the menu of "Keyboard navigation" again.
+  - right_click: "button[name='Export transcript']"
+    caption: Open the menu of "Export transcript" again.
   - click: "#outline-menu-set-role"
     caption: Choose Set Role….
   - click: "#set-role-card-reviewer"
@@ -141,8 +141,8 @@ steps:
   - key: "escape"
     caption: Dismiss it.
   # SR-C-4 outline: a Verifier joins the Reviewer on the same item; both rows carry their rail and label.
-  - right_click: "button[name='Keyboard navigation']"
-    caption: Open the menu of "Keyboard navigation" once more.
+  - right_click: "button[name='Export transcript']"
+    caption: Open the menu of "Export transcript" once more.
   - click: "#outline-menu-set-role"
     caption: Choose Set Role….
   - click: "#set-role-card-verifier"
