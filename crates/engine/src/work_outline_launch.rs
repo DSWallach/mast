@@ -1269,6 +1269,16 @@ impl WorkItemLaunchService {
                         ));
                     }
                     if has_turn {
+                        // The saved first turn is the journal: a fresh request
+                        // finishes it only with the inputs it was saved with,
+                        // so a changed summary or archive choice is never
+                        // silently dropped.
+                        if !same_inputs {
+                            return Err(conflict(format!(
+                                "Handoff {op} to chat {} was saved with a different summary or archive choice. Retry with the original inputs to finish it.",
+                                reserved.to_chat_id
+                            )));
+                        }
                         if p.operation_id != *op {
                             self.claim_manager_recovery(&p.operation_id, &submitted_hash, op)?;
                         }

@@ -1993,8 +1993,8 @@ async fn a_hand_off_interrupted_after_queueing_is_finished_by_its_own_retry() {
     rig.service.inject_launch_fault(Some(LaunchStep::TurnQueued));
     assert!(rig.client.call(methods::HAND_OFF_ORCHESTRATOR, params.clone()).await.is_err());
 
-    // Workers and the first turn moved, but the role has not: the source still holds it,
-    // and its reservation names the successor.
+    // The first turn is saved, but the workers and the role have not moved: the
+    // saved command is the journal, and its reservation names the successor.
     let pending = workspace.pending_standing_hand_off(StandingRoleKind::Manager, &item).expect("reservation persisted");
     let successor = pending.to_chat_id.clone();
     assert_eq!(tokens.admin().live(CHAT), Some(grant));
@@ -2002,7 +2002,7 @@ async fn a_hand_off_interrupted_after_queueing_is_finished_by_its_own_retry() {
     assert_eq!(tokens.personal_assistant().get(), Some(assistant));
     assert_eq!(workspace.sidebar_preferences_snapshot().pinned_session_ids, [CHAT]);
     assert_eq!(workspace.standing_role_chat(StandingRoleKind::Manager, &item).as_deref(), Some(CHAT));
-    assert_eq!(workspace.chat("role-crash-worker").unwrap().unwrap().parent_chat_id.as_deref(), Some(successor.as_str()));
+    assert_eq!(workspace.chat("role-crash-worker").unwrap().unwrap().parent_chat_id.as_deref(), Some(CHAT));
     assert!(!workspace.chat(CHAT).unwrap().unwrap().archived);
 
     // A different successor is refused before it creates a chat.
@@ -2042,6 +2042,7 @@ async fn a_hand_off_interrupted_after_queueing_is_finished_by_its_own_retry() {
     assert!(workspace.chat(CHAT).unwrap().unwrap().archived);
     assert_eq!(workspace.standing_role_chat(StandingRoleKind::Manager, &item).as_deref(), Some(successor.as_str()));
     assert_eq!(workspace.pending_standing_hand_off(StandingRoleKind::Manager, &item), None);
+    assert_eq!(workspace.chat("role-crash-worker").unwrap().unwrap().parent_chat_id.as_deref(), Some(successor.as_str()));
     assert!(workspace.chat(CHAT).unwrap().unwrap().is_standing_role_predecessor());
     assert_eq!(workspace.read_chats().unwrap().len(), chats);
     wait_for(|| rig.harness.requests.lock().unwrap().iter().any(|r| r.prompt.contains("Crash-safe hand-off")), "successor turn").await;
