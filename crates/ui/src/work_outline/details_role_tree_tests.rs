@@ -36,6 +36,7 @@ fn chat(id: &str, parent: Option<&str>, title: &str, status: ChatIndicator) -> O
         visible: true,
         activity: 0,
         tool_failures: None,
+        launch_role: None,
     }
 }
 
