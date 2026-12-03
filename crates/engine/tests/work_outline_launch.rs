@@ -12543,7 +12543,25 @@ async fn space_manager_hands_itself_off_with_the_agent_tool() {
 async fn space_manager_hands_off_automatically_at_its_context_limit() {
     let rig = rig().await;
     let (sm, worker) = space_manager_with_report(&rig, "SM-AUTO-REPORT").await;
-    continue_role_at_context(&rig, &sm, "sm-at-limit", "Keep surveying", 80).await;
+    // A Space Manager has no work item: the user's message is a plain queued
+    // one. The mock holds the turn until the usage is set, as for other roles.
+    let (_, mut events) = rig.core.sessions.subscribe(&sm, 0).unwrap();
+    rig.client.call(methods::QUEUE_MESSAGE, json!({
+        "chatId": sm, "messageId": "sm-at-limit", "text": "Keep surveying [ack:sm-at-limit] [hold]",
+        "attachments": [], "holdForTurnEnd": true,
+    })).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let event = events.recv().await.expect("the Space Manager's event stream");
+            if matches!(event.event, mast_proto::AgentEvent::TextDelta { text } if text == "ack sm-at-limit") {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the held threshold turn to reply");
+    rig.core.doc_host.open(&sm).unwrap().doc().update_context_usage(Some(80), Some(100)).unwrap();
+    rig.mock.release();
     wait_for(|| space_manager_holder(&rig).is_some_and(|chat| chat != sm), "the automatic successor").await;
     let successor = space_manager_holder(&rig).unwrap();
     // The successor was reserved before it existed, so it ran read-only from
