@@ -16050,6 +16050,7 @@ mod mast_manager {
         let respond = serde_json::to_value(SessionCommandPayload::RespondInput {
             request_id: "req-1".into(),
             answers: Vec::new(),
+            origin: Default::default(),
         })
         .unwrap();
         for (what, command) in [("interrupt", &interrupt), ("respond", &respond)] {
