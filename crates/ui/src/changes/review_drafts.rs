@@ -1378,6 +1378,7 @@ pub(super) struct ThreadIndex {
 }
 
 impl ThreadIndex {
+    #[cfg(feature = "snapshot")]
     pub(super) fn collapse(&mut self, index: usize) {
         if let Some(height) = self.heights.get_mut(index) { *height = 30; }
     }

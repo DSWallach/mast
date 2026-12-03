@@ -815,8 +815,9 @@ pub fn scheduled_task_editor_fixture(cx: &mut App) -> Entity<impl Render + use<>
         );
         state
     });
-    let page = cx.new(|cx| crate::scheduled_tasks::ScheduledTasksPage::offline_editor_fixture(state, cx));
-    cx.new(|_| ScrolledEditorFixture(page))
+    // The editor is the side pane; the preview frame is tall enough to show
+    // it down to Save and the run history.
+    cx.new(|cx| crate::scheduled_tasks::ScheduledTasksPage::offline_editor_fixture(state, cx))
 }
 
 /// Offline Scheduled tasks list on a current device, with the briefing index switch on.
@@ -858,17 +859,6 @@ pub fn scheduled_fixture(cx: &mut App) -> Entity<impl Render + use<>> {
         state
     });
     cx.new(|cx| crate::scheduled_tasks::ScheduledTasksPage::offline_table_fixture(state, cx))
-}
-
-/// The editor taller than the preview window, shifted up so its lower controls show.
-struct ScrolledEditorFixture(Entity<crate::scheduled_tasks::ScheduledTasksPage>);
-impl Render for ScrolledEditorFixture {
-    fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
-        use gpui::{ParentElement, Styled, div, px};
-        div().size_full().relative().overflow_hidden().child(
-            div().absolute().top(px(-520.0)).left_0().w_full().h(px(1500.0)).child(self.0.clone()),
-        )
-    }
 }
 
 /// Offline chat shell where the agent asks a question and the user has typed

@@ -150,6 +150,7 @@ impl ScheduledTasksPage {
         }));
         page
     }
+    #[cfg(feature = "snapshot")]
     /// Offline new-task editor for the preview renderer.
     pub(crate) fn offline_editor_fixture(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let mut page = Self::new(state, cx);
@@ -158,6 +159,7 @@ impl ScheduledTasksPage {
         page.error = None;
         page
     }
+    #[cfg(feature = "snapshot")]
     /// Offline task list with the briefing index switch on, for the preview renderer.
     pub(crate) fn offline_list_fixture(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let mut page = Self::new(state, cx);

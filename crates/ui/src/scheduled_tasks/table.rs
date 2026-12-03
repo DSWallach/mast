@@ -236,6 +236,7 @@ impl ScheduledTasksPage {
         self.editor.is_some() || self.requested_task.is_some()
     }
 
+    #[cfg(feature = "snapshot")]
     /// Five tasks in every state, their runs, and the first open in the
     /// definition pane: the `scheduled` preview and the ui-driver scenario.
     pub(crate) fn offline_table_fixture(
@@ -253,7 +254,7 @@ impl ScheduledTasksPage {
                     next: i64,
                     output: &str|
          -> ScheduledTask {
-            serde_json::from_value(serde_json::json!({
+            let mut task: ScheduledTask = serde_json::from_value(serde_json::json!({
                 "id": id, "revision": 1, "deviceId": "local",
                 "draft": {
                     "name": name, "prompt": "Read the procedure and publish the results.", "cwd": "/home/you/Work/mast",
@@ -264,7 +265,17 @@ impl ScheduledTasksPage {
                 },
                 "createdAt": 0, "updatedAt": 0, "nextDue": next,
             }))
-            .expect("fixture task")
+            .expect("fixture task");
+            // The engine's next run lands on the schedule; keep the
+            // fixture's on it too so the day strip counts real runs.
+            if enabled {
+                task.next_due =
+                    mast_engine::scheduled_tasks::evaluator::next(&task.draft.schedule, now)
+                        .ok()
+                        .flatten()
+                        .or(Some(next));
+            }
+            task
         };
         let tasks = vec![
             task(
@@ -575,7 +586,7 @@ impl ScheduledTasksPage {
             header = header.child(table::cell(Some(110.0)).child("Work item"));
         }
         if behavior.secondary_columns {
-            header = header.child(table::cell(Some(48.0)));
+            header = header.child(table::cell(Some(56.0)));
         }
         header = header.child(table::cell(Some(36.0)));
         let mut rows = table::data_table(theme)
@@ -707,7 +718,7 @@ impl ScheduledTasksPage {
                             p.run_now(&run_id, cx)
                         })),
                 };
-                row = row.child(table::cell(Some(48.0)).child(action));
+                row = row.child(table::cell(Some(56.0)).child(action));
             }
             row = row.child(
                 table::cell(Some(36.0)).child(

@@ -213,8 +213,8 @@ pub struct AccountsPage {
     account_flow_sub: Option<Subscription>,
     /// The "Quota caps" section; follows `target_device`.
     quota: Entity<QuotaCaps>,
-    /// Preview only: show the page header and the Quota caps section, not the
-    /// account lists above it.
+    /// Preview only: show the page header, the usage windows and the Quota
+    /// caps section, not the account lists.
     quota_only: bool,
     /// The quota broker's view of the page device, once read.
     headroom: Option<mast_engine::quota_probes::QuotaHeadroom>,
@@ -1899,7 +1899,7 @@ impl Render for AccountsPage {
                                  swap between them.",
                             ))
                             .children(help)
-                            .when(!self.quota_only, |el| el.children(window_strip))
+                            .children(window_strip)
                             .when_some(self.error.clone(), |el, message| {
                                 el.child(
                                     widgets::error_strip(&theme, message)
