@@ -9,7 +9,7 @@ screenshot: on-fail
 steps:
   - click: "button[name='Review the workspace']"
     caption: Open the role chat.
-  - key: "mod-shift-b"
+  - key: "mod-r"
     caption: Open the right pane.
   - expect:
       visible: "#right-surface-details-tab"

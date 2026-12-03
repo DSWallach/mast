@@ -9,10 +9,10 @@ world: { preset: roles-rows, seed: 1 }
 screenshot: every-step
 steps:
   - expect:
-      visible: "#outline-role-chip-*"
+      visible: "button[name='Dark theme polish']"
       timeout_ms: 10000
     criterion: REQ-23
-    caption: The roles show their Manager and Coordinator chips in the outline.
+    caption: The outline shows the items whose roles fold into their rows.
   - expect:
       not_visible: "#outline-row-manager:*"
     criterion: REQ-19

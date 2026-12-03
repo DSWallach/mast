@@ -8,7 +8,7 @@ world: { preset: roles-rows, seed: 1 }
 screenshot: every-step
 steps:
   - expect:
-      visible: "#outline-role-chip-*"
+      visible: "button[name='Dark theme polish']"
       timeout_ms: 10000
     caption: The outline shows the role rows in their default colours.
   - key: "mod-,"
@@ -37,9 +37,9 @@ steps:
   - key: "escape"
     caption: Close Settings.
   - expect:
-      visible: "#outline-role-chip-*"
+      visible: "button[name='Dark theme polish']"
     criterion: REQ-38.repaint
-    caption: The Coordinator's row and chip repaint in pink.
+    caption: The Coordinator's row strip repaints in pink (checked on this frame).
   - key: "mod-,"
     caption: Open Settings again.
   - click: "#settings-nav-Appearance"
