@@ -1,0 +1,44 @@
+# Mast UI overhaul · mockups
+
+HTML mockups for every Mast surface, drawn for the Mast-UI-Overhaul project. Revision 2 (2026-12-03) draws each page three times, once per **Layout** setting (Minimal, Compact, Guided), confines the sidebar colour to the Overview rail and the role colours to role rows, and drops the Industrial and Horizon styles.
+
+Open `index.html` from disk. On every page: keys `1`–`3` switch layout, `d` toggles dark; the state lives in the URL hash, so `03-item-page/index.html#dark,Compact` opens a specific view.
+
+Tokens come from `../roles/_shared/mast-tokens.css` (owned by Manager-UI). Components are in `_shared/overhaul.css`; `_shared/layouts.js` clones each page's `[data-layouts]` block three times and tags the clones `data-layout="minimal|compact|guided"`, which the CSS uses for sizes and the conditional classes (`.g` Guided only, `.c` Compact only, `.m` Minimal only, `.mg` hidden in Compact, `.nm` hidden in Minimal, `.lbl` button label shown in Guided only, `.st .w` status word shown in Guided only).
+
+## Layouts
+
+| Layout | Window | Rows | What changes |
+|---|---|---|---|
+| Minimal | 1440 × 900 | 30 px | Dots instead of status words, icon-only buttons and tabs with tooltips, no hints or help cards, one summary chip on closed sections. |
+| Compact | 1280 × 800 | 24 px | 12 px type, 232 px rail, right pane as a 40 px icon rail that opens a drawer, a status bar along the bottom (running, needs you, build, branch, quota). Secondary columns and rows are dropped. |
+| Guided | 1440 × 900 | 32 px | Status words, labels on every control, full breadcrumbs, hints and provenance lines, key hints, a dismissible help card per page. |
+
+The same places hold the same things in all three; what changes is size, labels and explanations.
+
+## Colour rules
+
+- `--shell` (the Overview sidebar grey) is used only on the chats / work items rail. Right panes, settings navigation, review file lists, table of contents and popover headers sit on `--bg` behind a border; inset fills (bubbles, callouts, code) use the hover tint.
+- Role colours (`--manager`, `--coordinator`) appear only on role chat rows, their badge avatars, and chips that name a role chat. Queued / Building is a hollow accent ring; Needs-you card edges are status colours.
+
+## Pages
+
+| # | Page | What it shows |
+|---|------|---------------|
+| 1 | [Workspace](01-workspace/index.html) | Overview rail, chat with folded tool rows and composer, Item pane (drawer in Compact), status bar in Compact |
+| 2 | [Overview sidebar](02-outline/index.html) | The rail at each layout's width, row anatomy, hover actions, row menu with the **Move under…** submenu (item a696f7c1), view options |
+| 3 | [Work item page](03-item-page/index.html) | Header facts, Work group open, Context and Project closed with chips, glance rail |
+| 4 | [Needs you](04-needs-you/index.html) | Cards grouped by consequence, every kind answerable in place, origin chat tail beside |
+| 5 | [Dialogs](05-dialogs/index.html) | Start Chat, New item, Hand off |
+| 6 | [Settings](06-settings/index.html) | Appearance with the Layout chooser and no Style row (item 3e17c796), Token usage ledger, Accounts with caps |
+| 7 | [Scheduled tasks](07-scheduled/index.html) | Task table with next and last run, definition and run history pane |
+| 8 | [Review](08-review/index.html) | Changes with viewed state, diff with threads and suggestions, walkthrough, checks, submit |
+| 9 | [Artifacts](09-artifacts/index.html) | Plan with questions in place and contents rail; options side by side |
+| 10 | [Status surfaces](10-status/index.html) | Command palette, running chats popover with Builds, menu bar item |
+| 11 | [Directives, Swarm, matrix, living docs](11-directives-swarm-docs/index.html) | Hand-off contents card and the six routes a directive change reaches you by; Swarm with Active Leads, quota and burn, and the verification matrix as a table; the living-docs ledger with owed updates, drift findings, exemptions and registration |
+
+Role-specific surfaces (Set Manager flow, role colours, Space Manager, Mast Manager) stay in the [roles gallery](../roles/index.html).
+
+## Review notes
+
+Sample data is illustrative. Self-check renders: headless Chromium at 1500 px, every page in the three layouts, light and dark (`/tmp/overhaul-shots/v2/`). In-app screenshots come later, after the tickets land on the feature branch.

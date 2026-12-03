@@ -1,0 +1,91 @@
+<!doctype html><html lang="en" data-home="../index.html"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>5. Dialogs: Start Chat, New item, Hand off</title>
+<link rel="stylesheet" href="../../roles/_shared/mast-tokens.css"><link rel="stylesheet" href="../_shared/overhaul.css">
+<style>
+.lane{width:min(1440px,100%);display:grid;grid-template-columns:640px 1fr;gap:24px;align-items:start}
+[data-layout=compact] .lane{grid-template-columns:560px 1fr}
+.stack{display:flex;flex-direction:column;gap:24px}
+.dlg.start{width:640px}.dlg.small{width:520px}
+[data-layout=compact] .dlg.start{width:560px}[data-layout=compact] .dlg.small{width:460px}
+.ta{min-height:88px;border:1px solid var(--border);border-radius:var(--r-control);padding:8px 10px;font-size:var(--fs-small);line-height:1.5;background:var(--card)}
+[data-layout=compact] .ta{min-height:64px}
+.ta .ph{color:var(--faint)}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:0 14px}
+.grid3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:0 14px}
+.radio{display:flex;flex-direction:column;gap:4px}
+.radio .o{display:flex;gap:8px;align-items:center;padding:6px 9px;white-space:nowrap;border:1px solid var(--border);border-radius:var(--r-control);font-size:12.5px}
+[data-layout=compact] .radio .o{padding:3px 7px;font-size:12px}
+.radio .o.on{border-color:var(--accent);background:var(--accent-wash)}
+.radio .o i{width:12px;height:12px;border-radius:50%;border:1.5px solid var(--border-strong);flex:none}
+.radio .o.on i{border:4px solid var(--accent)}
+.radio .o .mono{margin-left:auto;color:var(--muted);overflow:hidden;text-overflow:ellipsis;min-width:0}
+.src{font-size:11.5px;color:var(--faint);margin-top:-4px;margin-bottom:10px}
+.wk{display:flex;align-items:center;gap:8px;height:26px;font-size:12.5px}
+.wk .tog{width:26px;height:16px}.wk .tog::after{width:12px;height:12px}.wk .tog.on::after{left:12px}
+.chk{display:flex;gap:8px;align-items:center;font-size:12.5px}
+.chk i{width:14px;height:14px;border-radius:3px;border:1.5px solid var(--border-strong);display:grid;place-items:center;font-size:10px;color:#fff}
+.chk i.on{background:var(--accent);border-color:var(--accent)}
+.chk i.on::before{content:"✓"}
+</style></head><body>
+<div class="stage">
+<div class="sec-h"><h2>Dialogs</h2><p>Start Chat, New item and Hand off. Guided says where every default came from; Minimal shows the choices only; Compact fits a 14-inch screen with the same rows.</p></div>
+
+<div class="frame" data-layouts>
+<div class="lane">
+<div><p class="lab">Start Chat · ⌘↩ on an item</p>
+<div class="dlg start">
+  <div class="dlg-h"><svg class="i lg" style="color:var(--accent)"><use href="#i-rocket"/></svg><h3>Start chat in <span class="chip acc">HTML mockups</span></h3><span class="grow"></span><span class="fnt xs mg">Masts › Mast-UI-Overhaul</span></div>
+  <div class="dlg-b">
+    <div class="help g" style="margin-bottom:10px"><svg class="i" style="margin-top:2px"><use href="#i-info"/></svg><span><b>Defaults come from the item, its project and the Space.</b> Change any field and it reads "Chosen here". The prompt is delivered with the item's instructions and the directives in force.</span><span class="x">Dismiss</span></div>
+    <div class="field"><label>Prompt</label><div class="ta">Draw the Scheduled tasks page at 1440 px in light and dark. Reuse the table and chip kit from <span class="chip line tiny">@docs/design/overhaul/_shared</span>.<br><span class="ph g">/ for a skill · @ to attach files · ⇧↩ newline</span></div><span class="hint g">Instructions delivered with it: Space 1 · project 3 · item 2 · directives 5 in force &nbsp;<u>Preview</u></span><span class="hint m">Instructions: 6 · directives: 5 · <u>Preview</u></span></div>
+    <div class="exp g tight"><svg class="i"><use href="#i-info"/></svg><span><b>Agent</b> is the harness (Claude Code, Codex, Antigravity); <b>Model</b> and <b>Reasoning</b> set capability and cost; <b>Role</b> picks which launch-role defaults apply. <b>Context window</b> caps how much history is resent each call, which is what keeps a long worker cheap. <b>Approvals</b>: Auto lets the chat run tools without asking; Ask prompts you for each.</span></div>
+    <div class="grid3">
+      <div class="field"><label>Agent</label><span class="seg" style="width:100%"><span class="on"><span class="hz cc">C</span><span class="lbl"> Claude Code</span><span class="ng"> Claude</span></span><span><span class="hz cx">X</span><span class="lbl"> Codex</span></span><span><span class="hz ag">A</span><span class="lbl"> Antigravity</span></span></span></div>
+      <div class="field"><label>Model</label><span class="dd" style="height:var(--ctl)">claude-sonnet-5-5</span></div>
+      <div class="field"><label>Role</label><span class="dd" style="height:var(--ctl)">Worker</span></div>
+    </div>
+    <div class="grid3">
+      <div class="field"><label>Reasoning</label><span class="seg" style="width:100%"><span>low</span><span class="on">medium</span><span>high</span><span>max</span></span></div>
+      <div class="field"><label>Context<span class="lbl"> window</span></label><span class="dd" style="height:var(--ctl)">200k</span></div>
+      <div class="field"><label>Approvals</label><span class="seg" style="width:100%"><span class="on">Auto</span><span>Ask</span></span></div>
+    </div>
+    <div class="src g">Model and reasoning from the <b>project</b> Worker role · window from the <b>Space</b> · approvals from the <b>Manager</b>. Change one and it reads <b>Chosen here</b>.</div>
+    <div class="exp g tight"><svg class="i"><use href="#i-info"/></svg><span><b>Where it runs</b>: a new worktree gives the chat its own checkout and branch so it cannot collide with other workers; the existing checkout shares yours; the Space folder with no worktree runs on the default branch. <b>Bind</b> makes the Changes pane follow that worktree. <b>Wake the Manager</b> delivers the chat's reports to the project Manager.</span></div>
+    <div class="grid2">
+      <div class="field"><label>Where it runs</label><div class="radio"><div class="o on"><i></i>New worktree <span class="mono mg">~/Work/mast-wt/ui-scheduled</span></div><div class="o"><i></i>Existing checkout <span class="mono mg">~/Work/mast</span></div><div class="o"><i></i>Space folder<span class="lbl">, no worktree</span> <span class="chip warn tiny" style="margin-left:auto">default branch</span></div></div></div>
+      <div class="field"><label>Branch</label><div class="input focus"><svg class="i"><use href="#i-branch"/></svg><span class="grow">work/ui-scheduled-page</span></div><span class="hint g">from feature/mast-ui-overhaul @ 017f73b · carries D-44 fix</span><span class="hint m c">from feature/mast-ui-overhaul</span>
+        <label style="margin-top:8px">Options</label><div class="col gap4"><span class="chk"><i class="on"></i>Bind<span class="lbl"> the worktree to the chat (Changes pane)</span><span class="ng"> worktree to chat</span></span><span class="chk mg"><i></i>Merge gate review<span class="g"> (opus-5-5)</span></span><span class="chk"><i class="on"></i>Wake the Manager<span class="lbl"> when it reports</span></span></div></div>
+    </div>
+  </div>
+  <div class="dlg-f"><span class="xs mut mg">Account: <b>david@anthropic</b> · Claude 62%<span class="g"> · <u>change</u></span></span><span class="grow"></span><span class="btn">Cancel <span class="kbd g">esc</span></span><span class="btn pri">Start Chat <span class="kbd g">⌘↩</span></span></div>
+</div></div>
+<div class="stack">
+<div><p class="lab">New item · ⇧⌘I</p>
+<div class="dlg small"><div class="dlg-h"><h3>New work item</h3></div><div class="dlg-b">
+  <div class="exp g tight"><svg class="i"><use href="#i-info"/></svg><span>A <b>work item</b> is a node in the outline: it holds chats, carries instructions and launch settings, and can be a <b>Project</b> (gets a Manager, a worker destination and its own branch) or a plain item. Placement decides where it sits among its siblings.</span></div>
+  <div class="field"><label>Title</label><div class="input focus"><span class="grow">Scheduled tasks page mockup</span></div></div>
+  <div class="grid2"><div class="field"><label>Parent</label><span class="dd" style="height:var(--ctl)">HTML mockups</span><span class="hint g">Masts › Mast-UI-Overhaul</span></div><div class="field"><label>Placement</label><span class="seg" style="width:100%"><span>First</span><span class="on">Last</span><span class="mg">After selection</span></span></div></div>
+  <div class="grid2"><div class="field"><label>Status</label><span class="seg" style="width:100%"><span>Pending</span><span class="on">Active</span><span class="mg">Completed</span></span></div><div class="field"><label>Kind</label><span class="seg" style="width:100%"><span class="on">Item</span><span>Project</span></span></div></div>
+  <div class="field"><label>Description <span class="fnt g" style="font-weight:500">optional</span></label><div class="ta" style="min-height:48px"><span class="ph">Goal, acceptance, owned paths…</span></div></div>
+  <div class="field mg"><label>Template</label><span class="row gap6"><span class="dd" style="height:var(--ctl)">None</span><span class="xs mut g">A container template adds children and instructions on create.</span></span></div>
+</div><div class="dlg-f"><span class="chk"><i class="on"></i>Start a chat after<span class="lbl"> creating</span></span><span class="grow"></span><span class="btn">Cancel</span><span class="btn pri">Create <span class="kbd g">↩</span></span></div></div></div>
+<div><p class="lab">Hand off to new chat…</p>
+<div class="dlg small"><div class="dlg-h"><h3>Hand off <span class="chip mgr"><span class="av mgr r" style="width:14px;height:14px;font-size:8px">M</span>UI Overhaul Manager</span></h3><span class="grow"></span><span class="chip warn">ctx 91%</span></div><div class="dlg-b">
+  <div class="exp g tight"><svg class="i"><use href="#i-info"/></svg><span><b>Hand off</b> replaces a long-running orchestrator with a fresh chat on the same item and worktree. The successor gets the summary, the current directive list and the workers you tick; the old chat is archived. Mast does this on its own at 80–92% of the context window; this dialog is the manual version.</span></div>
+  <div class="callout acc" style="margin-bottom:10px"><svg class="i"><use href="#i-info"/></svg><span><b>Directive changes<span class="lbl"> since generation 4</span>:</b> 2 new · 1 changed · 0 dropped. <u>Open diff</u></span></div>
+  <div class="col mg" style="margin-bottom:10px"><div class="row" style="gap:8px;font-size:12.5px;padding:3px 0"><span class="mono xs mut" style="width:40px">D-54</span><span class="grow trunc">UI feature branches: HTML mockups first, then screenshots…</span><span class="chip warn tiny">proposed</span></div><div class="row" style="gap:8px;font-size:12.5px;padding:3px 0"><span class="mono xs mut" style="width:40px">D-57</span><span class="grow trunc">Manager-UI has one feature branch, pushed on every move</span><span class="chip ok tiny">cites you</span></div></div>
+  <span class="chk" style="margin-bottom:10px"><i class="on"></i>Accept all waiting rows<span class="lbl"> before handing off</span></span>
+  <div class="field"><label>Summary for the successor <span class="fnt g" style="font-weight:500">prefilled from Manager status rev 6</span></label><div class="ta" style="min-height:64px">Goals: ten overhaul mockups, then tickets on feature/mast-ui-overhaul. In flight: outline (working), settings (choice open), baseline (queued #2). Decisions: 0.3.4 target; Manager-UI tokens are the design system…</div></div>
+  <div class="field"><label>Workers<span class="lbl"> that move with it</span></label><div class="wk"><span class="tog on"></span><span class="dot working"></span>Build the outline mockups</div><div class="wk"><span class="tog on"></span><span class="dot need"></span>Settings mockup <span class="chip warn tiny" style="margin-left:4px">open choice</span></div><div class="wk"><span class="tog on"></span><span class="dot queued"></span>Baseline screenshots</div></div>
+  <div class="row gap12"><span class="chk"><i class="on"></i>Archive this chat <span class="fnt xs g">(always, for a role)</span></span><span class="chk"><i class="on"></i>Keep pin</span></div>
+</div><div class="dlg-f"><span class="xs mut mg">Successor: <span class="g">same item, same worktree, </span><b>claude-fable-5-1</b> · 500k</span><span class="grow"></span><span class="btn">Cancel</span><span class="btn pri">Hand off</span></div></div></div>
+</div></div>
+<div class="lnote one">
+  <div class="m"><h4>Minimal</h4>The same fields and rows with the explanations removed: no provenance line, no hints under fields, short labels on the agent and option rows, no keys on the buttons. One line under the prompt still says how many instructions and directives travel with it.</div>
+  <div class="c"><h4>Compact</h4>Start Chat at 560 px, the others at 460 px, 24 px controls and tighter rows so each dialog fits a 800 px tall screen with room for the outline behind it. Paths and optional rows (Template, merge gate, After selection) are dropped.</div>
+  <div class="g"><h4>Guided</h4>A help card at the top of Start Chat, the provenance line under the launch settings, hints under every field (base commit, D-44 fix, parent path), long labels, keys on the footer buttons, and the directive rows listed on Hand off.</div>
+</div>
+</div>
+<p class="note"><b>Shared.</b> Start Chat keeps the four launch choices on one line each. New item keeps title, parent and status in the first three rows so the keyboard path is title, Enter. Hand off puts the directive delta and the workers before the summary, because those are what the successor must get right. The Manager chip on Hand off names a role chat, so it carries the role colour.</p>
+</div>
+<script src="../_shared/overhaul.js"></script><script src="../_shared/layouts.js"></script><script src="../../roles/_shared/mockup-shell.js"></script></body></html>

@@ -1,0 +1,80 @@
+<!doctype html><html lang="en" data-home="../index.html"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>7. Scheduled tasks</title>
+<link rel="stylesheet" href="../../roles/_shared/mast-tokens.css"><link rel="stylesheet" href="../_shared/overhaul.css">
+<style>
+.app.sched{--sb-w:260px}
+[data-layout=compact] .app.sched{--sb-w:232px}
+.runs .r{display:grid;grid-template-columns:16px 110px 1fr auto auto;gap:8px;align-items:center;height:28px;font-size:12.5px;border-bottom:1px solid var(--border)}
+[data-layout=compact] .runs .r{height:24px;font-size:12px;grid-template-columns:14px 90px 1fr auto}
+.runs .r:last-child{border-bottom:0}
+.runs .r .t{font-family:var(--font-mono);font-size:11px;color:var(--muted)}
+.cron{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.pre{font-family:var(--font-mono);font-size:12px;line-height:1.5;background:var(--inset);border-radius:var(--r-control);padding:8px 10px;white-space:pre-wrap}
+.day{position:relative;height:26px;background:var(--inset);border-radius:6px}
+.day span{position:absolute;top:4px;height:18px;padding:0 6px;border-radius:4px;font-weight:600;line-height:18px;white-space:nowrap}
+</style></head><body>
+<div class="stage">
+<div class="sec-h"><h2>Scheduled tasks</h2><p>One table of tasks with next and last run; the selected task's definition and run history on the right. The device picker sits in the top bar because a task runs on one device.</p></div>
+
+<div class="frame" data-layouts>
+<div class="win"><div class="win-title"><span class="dots"><i></i><i></i><i></i></span><b>Mast · mast · Scheduled tasks</b></div>
+<div class="app sched with-bar">
+<aside class="sb"><div class="sb-top"><span class="dd">mast</span><span class="grow"></span><span class="btn ghost ic sm"><svg class="i"><use href="#i-plus"/></svg></span><span class="btn ghost ic sm on"><svg class="i"><use href="#i-clock"/></svg></span><span class="btn ghost ic sm rel"><svg class="i"><use href="#i-bell"/></svg><span class="cnt warn" style="position:absolute;top:-4px;right:-6px;min-width:16px;height:16px;font-size:10px">3</span></span></div>
+<div class="sb-tools"><div class="input"><svg class="i"><use href="#i-search"/></svg><span class="ph grow">Search<span class="g"> outline</span></span><span class="kbd mg">⌘K</span></div></div>
+<div class="sb-body"><div class="sb-sec">Outline</div>
+<div class="tr proj"><span class="car closed"></span><span class="av" style="background:#dbeafe;color:#1e3a8a">M</span><span class="ti">Masts</span><span class="meta"><span class="cnt warn">3</span><span class="cnt mg">12</span></span></div>
+<div class="tr proj"><span class="car closed"></span><span class="av" style="background:#fce7f3;color:#9d174d">P</span><span class="ti">Personal</span><span class="meta"><span class="cnt">4</span></span></div>
+<div class="sb-sec">Scheduled <span class="cnt">5</span></div>
+<div class="tr sel"><span class="dot done"></span><svg class="i fnt"><use href="#i-cal"/></svg><span class="ti">Morning brief <small class="g">07:00</small></span><span class="meta"><span class="t">6h</span></span></div>
+<div class="tr"><span class="dot fail"></span><svg class="i fnt"><use href="#i-cal"/></svg><span class="ti">Nightly nextest <small class="g">02:00</small></span><span class="meta"><span class="t">9h</span></span></div>
+<div class="tr"><span class="dot working"></span><svg class="i fnt"><use href="#i-cal"/></svg><span class="ti">Quota watch <small class="g">every 30m</small></span><span class="meta"><span class="t">now</span></span></div>
+<div class="tr"><span class="dot idle"></span><svg class="i fnt"><use href="#i-cal"/></svg><span class="ti">Doc drift check <small class="g">weekly</small></span><span class="meta"><span class="t">3d</span></span></div>
+<div class="tr" style="color:var(--faint)"><span class="dot wait"></span><svg class="i fnt"><use href="#i-cal"/></svg><span class="ti">Friction digest <small class="g">paused</small></span><span class="meta"></span></div>
+</div><div class="sb-foot mg"><span class="av r" style="width:20px;height:20px;font-size:10px">D</span><span>david</span></div></aside>
+<section class="main"><div class="topbar"><span class="crumb"><b>Scheduled tasks</b></span><span class="dd" title="desktop: 2 tasks, awake">laptop</span><span class="grow"></span><span class="seg"><span class="on">All 5</span><span>Due 3</span><span>Failing 1</span><span class="mg">Paused 1</span></span><span class="btn pri sm"><svg class="i"><use href="#i-plus"/></svg>New<span class="lbl"> task</span></span></div>
+<div class="page" style="padding:12px 14px">
+  <div class="help g"><svg class="i" style="margin-top:2px"><use href="#i-info"/></svg><span><b>A task runs only when its device is awake and running the engine.</b> Drag rows to reorder; the order syncs across devices. The switch at the end of a row pauses it without deleting it.</span><span class="x">Dismiss</span></div>
+  <div class="exp g tight"><svg class="i"><use href="#i-info"/></svg><span>A <b>scheduled task</b> runs a prompt on a timer on one device, in a chosen directory, with a chosen agent and model. <b>Background</b> runs stay out of Overview and attach to a work item; <b>Interactive</b> runs show their latest run in the rail. A new task starts paused; the switch at the end of its row turns it on. Missed runs (device asleep) are not caught up; use <b>Run now</b>.</span></div>
+  <table class="tbl"><thead><tr><th></th><th>Task</th><th>Schedule</th><th>Next<span class="lbl"> run</span></th><th>Last<span class="lbl"> run</span></th><th class="mg">Agent</th><th class="g">Work item</th><th></th></tr></thead><tbody>
+    <tr class="sel"><td><span class="dot done"></span></td><td class="b">Morning brief <span class="chip pin tiny mg">pinned</span></td><td class="mono xs">daily 07:00</td><td>tomorrow 07:00</td><td><span class="st"><span class="dot done"></span><span class="w">ok · </span>6h<span class="mg"> · 2m 10s</span></span></td><td class="mg"><span class="row gap4"><span class="hz cc">C</span>haiku-5-5</span></td><td class="mut g">Briefs</td><td><span class="row gap4"><span class="btn xs ghost mg">Run</span><span class="tog on" title="active"></span></span></td></tr>
+    <tr><td><span class="dot fail"></span></td><td class="b">Nightly nextest</td><td class="mono xs">daily 02:00</td><td>tonight 02:00</td><td><span class="st"><span class="dot fail"></span><span class="w">failed · </span>exit 101 · 9h</span></td><td class="mg"><span class="row gap4"><span class="hz cx">X</span>gpt-6.1-terra</span></td><td class="mut g">CI</td><td><span class="row gap4"><span class="btn xs ghost mg">Run</span><span class="tog on"></span></span></td></tr>
+    <tr><td><span class="dot working"></span></td><td class="b">Quota watch</td><td class="mono xs">*/30 * * * *</td><td>in 12m</td><td><span class="st"><span class="dot working"></span><span class="w">running · </span>40s</span></td><td class="mg"><span class="row gap4"><span class="hz cc">C</span>haiku-5-5</span></td><td class="mut g">Ops</td><td><span class="row gap4"><span class="btn xs ghost mg">Open</span><span class="tog on"></span></span></td></tr>
+    <tr><td><span class="dot idle"></span></td><td class="b">Doc drift check <span class="chip acc tiny mg">interactive</span></td><td class="mono xs">Mon 09:00</td><td>Mon · 4d</td><td><span class="st"><span class="dot done"></span><span class="w">ok · </span>3d</span></td><td class="mg"><span class="row gap4"><span class="hz cc">C</span>sonnet-5-5</span></td><td class="mut g">Docs</td><td><span class="row gap4"><span class="btn xs ghost mg">Run</span><span class="tog on"></span></span></td></tr>
+    <tr style="color:var(--faint)"><td><span class="dot wait"></span></td><td class="b">Friction digest</td><td class="mono xs">Fri 17:00</td><td>paused</td><td><span class="st"><span class="dot done"></span><span class="w">ok · </span>9d</span></td><td class="mg"><span class="row gap4"><span class="hz cc">C</span>haiku-5-5</span></td><td class="g">Ops</td><td><span class="row gap4"><span class="btn xs ghost mg">Run</span><span class="tog"></span></span></td></tr>
+  </tbody></table>
+  <p class="xs fnt g" style="margin:10px 2px">Drag rows to reorder; the order syncs across devices.</p>
+  <div class="grp-h mg">Next 24 hours</div>
+  <div class="card mg" style="padding:8px 12px"><div class="row gap12 xs" style="overflow:hidden"><span class="mut" style="width:52px">now</span><span class="grow day"><span style="left:3%;background:var(--accent-wash);color:var(--accent)">Quota watch ×48</span><span style="left:38%;background:var(--danger-wash);color:var(--danger)">Nightly nextest 02:00</span><span style="left:60%;background:var(--success-wash);color:var(--success)">Morning brief 07:00</span></span><span class="mut" style="width:52px;text-align:right">+24h</span></div></div>
+</div></section>
+<aside class="rp"><div class="rtabs"><span class="strip"><span class="rtab on"><svg class="i"><use href="#i-cal"/></svg>Morning brief</span><span class="rtab"><span class="lbl">Run history </span><span class="ng">Runs </span><span class="cnt">31</span></span></span><span class="btn ghost ic sm"><svg class="i"><use href="#i-dots"/></svg></span></div>
+<div class="rp-body">
+  <div class="sec"><div class="sec-hd"><span class="car">▾</span>Definition<span class="chips"><span class="chip ok">active</span></span></div><div class="sec-bd">
+    <dl class="kv tight" style="margin-top:6px"><dt>Schedule</dt><dd class="cron"><span class="seg"><span class="mg">Hourly</span><span class="on">Daily</span><span class="mg">Weekly</span><span>Cron</span></span><span class="dd" style="height:24px">07:00</span></dd><dt>Device</dt><dd>laptop<span class="fnt xs g"> · must be awake</span></dd><dt class="mg">Directory</dt><dd class="mono trunc mg">/home/david/Work/notes</dd><dt>Agent</dt><dd class="row gap4"><span class="hz cc">C</span>haiku-5-5<span class="mg"> · medium · 200k</span></dd><dt class="mg">Account</dt><dd class="mg">build-bot<span class="lbl"> (managed)</span></dd><dt>Output</dt><dd><span class="seg"><span class="on">Background</span><span>Interactive</span></span></dd><dt>Work item</dt><dd>Personal › Briefs</dd><dt class="mg">Each run</dt><dd class="mg"><span class="seg"><span class="on">New chat</span><span>Continue last</span></span></dd></dl>
+    <div class="exp g tight"><svg class="i"><use href="#i-info"/></svg><span><b>Each run</b>: New chat starts clean every time; Continue last resumes the previous run's chat so the task can build on its own earlier output. The run publishes its result as an artifact you can read from any chat.</span></div>
+    <div class="grp-h">Instructions</div><div class="pre">Read today's calendar and the Needs you list. Write a 10-line brief: what needs David, what finished overnight, what is blocked. Publish it as the results artifact.</div>
+    <div class="row gap6" style="margin-top:8px"><span class="btn sm pri">Save</span><span class="btn sm ghost">Run now</span><span class="btn sm ghost mg">Pause</span><span class="grow"></span><span class="btn sm ghost danger">Delete</span></div>
+  </div></div>
+  <div class="sec mg"><div class="sec-hd"><span class="car">▾</span>Last result<span class="chips"><span class="chip">rev 31 · 6h</span></span></div><div class="sec-bd"><div class="pre" style="background:var(--card);border:1px solid var(--border)">Needs you: 3 (1 choice, 1 ask, 1 merge).
+Overnight: A2 landed; nightly nextest failed (exit 101, rpc stack guard).
+Blocked: Antigravity at 78%, Settings mockup waiting on choice.</div><div class="row gap6" style="margin-top:6px"><span class="btn xs ghost"><svg class="i"><use href="#i-art"/></svg>Open artifact</span><span class="btn xs ghost g">Open run chat</span></div></div></div>
+  <div class="sec"><div class="sec-hd"><span class="car">▾</span>Runs<span class="chips"><span class="chip ok">29 ok</span><span class="chip bad">2 failed</span></span></div><div class="sec-bd runs" style="padding:0 10px">
+    <div class="r"><span class="dot done"></span><span class="t">Dec 3 07:00</span><span class="trunc">ok · 2m 10s<span class="mg"> · 41k tok</span></span><span class="mono xs mg">$0.09</span><span class="btn xs ghost">Open</span></div>
+    <div class="r"><span class="dot done"></span><span class="t">Dec 2 07:00</span><span class="trunc">ok · 1m 48s<span class="mg"> · 38k tok</span></span><span class="mono xs mg">$0.08</span><span class="btn xs ghost">Open</span></div>
+    <div class="r"><span class="dot fail"></span><span class="t">Dec 1 07:00</span><span class="trunc">failed · provider cap<span class="g"> · retried 07:15</span></span><span class="mono xs mg">$0.01</span><span class="btn xs ghost">Open</span></div>
+    <div class="r mg"><span class="dot done"></span><span class="t">Nov 30 07:00</span><span class="trunc">ok · 2m 02s · 40k tok</span><span class="mono xs">$0.09</span><span class="btn xs ghost">Open</span></div>
+    <div class="r g"><span class="dot done"></span><span class="t">Nov 29 07:00</span><span class="trunc">ok · 2m 31s · 44k tok</span><span class="mono xs">$0.10</span><span class="btn xs ghost">Open</span></div>
+    <div class="row" style="height:28px"><span class="btn xs ghost">Show all 31</span></div>
+  </div></div>
+</div></aside>
+<div class="learn g"><div><h5><b>What this page is</b></h5><p>Every task on the chosen device, with its next run, last result and agent, and the selected task's definition and history beside it.</p></div><div><h5><b>How it works</b></h5><p>The device at the top must be awake and running Mast's engine when a task is due. A run is an ordinary chat under the task's work item; failures (provider cap, exit code) show in the row and in Run history, and a failed run can be replied to like any chat.</p></div><div><h5><b>How to use it</b></h5><p><b>New task</b> opens the definition on the right. Drag rows to reorder; the order syncs across devices. <b>Archive runs</b> clears old background runs; <b>Import Claude schedules</b> brings in schedules Claude Code already has.</p></div></div>
+<div class="sbar c"><span class="st"><span class="dot working"></span>1 running</span><span class="st"><span class="dot fail"></span>1 failing</span><span class="st"><span class="dot queued"></span>next: Quota watch in 12m</span><span class="grow"></span><span>laptop · awake</span></div>
+</div></div>
+<div class="lnote one">
+  <div class="m"><h4>Minimal</h4>Status dots without words in the Last run column, no pinned/interactive tags, no help card, no footnote. The definition keeps schedule, device, agent, output and item; directory and account read in Guided.</div>
+  <div class="c"><h4>Compact</h4>The right pane stays open at 300 px because it is the editor; the Agent column, Run buttons and the 24-hour strip go, and "next run" moves to the status bar. Run history shows three rows before Show all.</div>
+  <div class="g"><h4>Guided</h4>Words next to every status, Work item column, pinned and interactive tags, the help card and reorder footnote, the 24-hour strip, every definition field including directory and account, and five history rows.</div>
+</div>
+</div>
+<p class="note"><b>Shared.</b> A task is a row, not a card: schedule, next run, last result, agent and the active switch fit on one line. The 24-hour strip shows collisions before they happen. Editing and checking a task never leaves the list.</p>
+</div>
+<script src="../_shared/overhaul.js"></script><script src="../_shared/layouts.js"></script><script src="../../roles/_shared/mockup-shell.js"></script></body></html>

@@ -1,0 +1,110 @@
+<!doctype html><html lang="en" data-home="../index.html"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>2. Overview sidebar: rows, menus, Move under</title>
+<link rel="stylesheet" href="../../roles/_shared/mast-tokens.css"><link rel="stylesheet" href="../_shared/overhaul.css">
+<style>
+.lane{width:min(1440px,100%);display:grid;grid-template-columns:var(--sb-w) minmax(0,1fr);gap:24px;align-items:start}
+.sbx{background:var(--shell);border:1px solid var(--border-strong);border-radius:10px;overflow:hidden;display:flex;flex-direction:column;height:720px;width:var(--sb-w)}
+[data-layout=compact] .sbx{height:640px}
+.sbx .sb-body{flex:1}
+.anat{display:grid;grid-template-columns:1fr 1fr;gap:14px;align-items:start}
+.anat .card{padding:10px 12px}
+.anat h4{margin:0 0 8px;font-size:var(--fs-small)}
+.tr.demo{background:var(--card);border:1px solid var(--border);height:34px}
+.tr .hov{display:none;gap:2px}.tr:hover .hov,.tr.show .hov{display:flex}
+.tr:hover .meta .t,.tr.show .meta .t{display:none}
+.tip{background:var(--solid);color:var(--on-solid);font-size:12px;padding:6px 9px;border-radius:6px;display:inline-flex;flex-direction:column;gap:2px;line-height:1.35}
+.tip small{opacity:.7}
+.vmenu .mi .tog{margin-left:auto}
+.menus{display:flex;gap:12px;align-items:flex-start;flex-wrap:wrap}
+.submenu{position:relative}
+.submenu .menu{min-width:260px}
+.submenu .sm-h{display:flex;align-items:center;gap:6px;padding:4px 6px 6px}
+.submenu .mi .path{color:var(--faint);font-size:11px;margin-left:auto}
+.submenu .mi.here{color:var(--faint)}
+.submenu .mi.here::after{content:"current";margin-left:auto;font-size:10.5px;color:var(--faint)}
+.sub-rail{display:flex;gap:0;align-items:flex-start}
+.sub-rail .menu+.menu{margin-left:-6px;margin-top:34px}
+</style></head><body>
+<div class="stage">
+<div class="sec-h"><h2>Overview sidebar</h2><p>The rail at each layout's width and density, the anatomy of a row, hover actions, the row menu with its <b>Move under…</b> submenu, and view options.</p></div>
+
+<div class="frame" data-layouts>
+<div class="lane">
+<div>
+<p class="lab"><span class="m">Minimal · 300 px · 30 px rows</span><span class="c">Compact · 232 px · 24 px rows</span><span class="g">Guided · 300 px · 32 px rows</span></p>
+<div class="sbx">
+  <div class="sb-top"><span class="dd">mast</span><span class="grow"></span><span class="btn ghost ic sm"><svg class="i"><use href="#i-plus"/></svg></span><span class="btn ghost ic sm mg"><svg class="i"><use href="#i-clock"/></svg></span><span class="btn ghost ic sm rel"><svg class="i"><use href="#i-bell"/></svg><span class="cnt warn" style="position:absolute;top:-4px;right:-6px;min-width:16px;height:16px;font-size:10px">3</span></span></div>
+  <div class="sb-tools"><div class="input"><svg class="i"><use href="#i-search"/></svg><span class="ph grow">Search<span class="g"> outline</span></span><span class="kbd mg">⌘K</span></div>
+  <div class="sb-filt"><span class="fchip">Needs you <b class="n">3</b></span><span class="fchip on">Working <b class="n">4</b></span><span class="fchip mg">Mine</span><span class="fchip g">Repo ▾</span><span class="fchip"><svg class="i"><use href="#i-sort"/></svg></span></div></div>
+  <div class="cur mg"><p class="lab g">Current · outside filter</p><div class="row"><span class="dot need"></span><span class="hz cx">X</span><span class="trunc b sm">Review: role rows A3</span><span class="grow"></span><span class="fnt xs mono">14m</span></div></div>
+  <div class="sb-body">
+    <div class="sb-sec">Pinned <span class="cnt">2</span></div>
+    <div class="tr"><span class="dot working"></span><span class="av pin r s">M</span><span class="ti">UI Overhaul Manager</span><span class="meta"><span class="t">now</span></span></div>
+    <div class="tr"><span class="dot working"></span><span class="hz cc">C</span><span class="ti">Land A2 nested roles</span><span class="meta"><span class="t">5m</span></span></div>
+    <div class="sb-sec">Outline</div>
+    <div class="tr proj"><span class="car open"></span><span class="av" style="background:#dbeafe;color:#1e3a8a">M</span><span class="ti">Masts</span><span class="meta"><span class="cnt warn">3</span><span class="st mg"><span class="dot working"></span>4</span></span></div>
+    <div class="tr role mgr" style="--d:1"><span class="guide"></span><span class="dot working"></span><span class="av mgr r s">M</span><span class="ti">Masts Manager</span><span class="meta"><span class="t">1m</span></span></div>
+    <div class="tr item" style="--d:1"><span class="guide"></span><span class="car open"></span><span class="ti">Mast-UI-Overhaul</span><span class="meta"><span class="st"><span class="dot working"></span>2</span></span></div>
+    <div class="tr role mgr" style="--d:2"><span class="guide"></span><span class="dot working"></span><span class="av mgr r s">M</span><span class="ti">UI Overhaul Manager</span><span class="meta"><span class="t">now</span></span></div>
+    <div class="tr item" style="--d:2"><span class="guide"></span><span class="car open"></span><span class="ti">HTML mockups</span><span class="meta"><span class="cnt">3</span></span></div>
+    <div class="tr sel" style="--d:3"><span class="guide"></span><span class="dot working"></span><span class="hz cc">C</span><span class="ti">Build the outline mockups</span><span class="meta"><span class="t">2m</span></span></div>
+    <div class="tr" style="--d:3"><span class="guide"></span><span class="dot done"></span><span class="hz cc">C</span><span class="ti">Item page mockup</span><span class="meta"><span class="t">1h</span></span></div>
+    <div class="tr" style="--d:3"><span class="guide"></span><span class="dot need"></span><span class="hz ag">A</span><span class="ti">Settings mockup</span><span class="meta"><span class="chip warn tiny mg">ask</span><span class="t">9m</span></span></div>
+    <div class="tr placeholder mg" style="--d:2"><span class="guide"></span><span class="ti">Coordinator not started · <u>Start</u></span></div>
+    <div class="tr item" style="--d:1"><span class="guide"></span><span class="car closed"></span><span class="ti">Manager-UI (roles)</span><span class="meta"><span class="cnt warn">1</span><span class="cnt mg">6</span></span></div>
+    <div class="tr role crd" style="--d:2"><span class="guide"></span><span class="dot idle"></span><span class="av crd r s">C</span><span class="ti">Roles Coordinator</span><span class="meta"><span class="t">3h</span></span></div>
+    <div class="tr item" style="--d:1"><span class="guide"></span><span class="car closed"></span><span class="ti">v0.3.1 token efficiency</span><span class="meta"><span class="st"><span class="dot queued"></span><span class="w">building</span></span></span></div>
+    <div class="tr item" style="--d:1"><span class="guide"></span><span class="car closed"></span><span class="ti">swarm-fix</span><span class="meta"><span class="t">2d</span></span></div>
+    <div class="tr proj"><span class="car closed"></span><span class="av" style="background:#fce7f3;color:#9d174d">P</span><span class="ti">Personal</span><span class="meta"><span class="cnt">4</span></span></div>
+    <div class="sb-sec mg">Scheduled <span class="cnt">3</span></div>
+    <div class="tr mg"><span class="dot done"></span><svg class="i fnt"><use href="#i-cal"/></svg><span class="ti">Morning brief <small class="g">07:00</small></span><span class="meta"><span class="t">6h</span></span></div>
+    <div class="tr mg"><span class="dot fail"></span><svg class="i fnt"><use href="#i-cal"/></svg><span class="ti">Nightly nextest <small class="g">failed</small></span><span class="meta"><span class="t">9h</span></span></div>
+  </div>
+  <div class="sb-foot mg"><span class="av r" style="width:20px;height:20px;font-size:10px">D</span><span class="trunc">david</span><span class="grow"></span><span class="st"><span class="dot working"></span>4<span class="w"> running</span></span><span class="st"><span class="dot need"></span>3<span class="w"> need you</span></span></div>
+  <div class="sbar c" style="border-top:1px solid var(--border)"><span class="st"><span class="dot working"></span>4</span><span class="st"><span class="dot need"></span>3</span><span class="grow"></span><span>david</span></div>
+</div></div>
+
+<div class="anat">
+  <div class="card" style="grid-column:1/-1;padding:0;border:0;background:transparent"><div class="exp g"><svg class="i"><use href="#i-info"/></svg><span><b>The Overview rail is the one place everything is reachable from.</b> Projects hold work items; items hold chats. A <b>Manager</b> row (cyan rail) is the chat that runs a project and starts workers; a <b>Coordinator</b> row (green) runs one item's subtree. Pinned rows stay at the top. Right-click any row for its menu, or press <span class="kbd">⌘.</span> on the selected row.</span></div></div>
+  <div class="card"><h4>Row anatomy</h4>
+    <div class="tr demo show"><span class="dot need"></span><span class="hz ag">A</span><span class="ti">Settings mockup <small class="g">gemini-4-neon</small></span><span class="meta"><span class="hov"><span class="btn ghost ic sm" title="Open page"><svg class="i"><use href="#i-item"/></svg></span><span class="btn ghost ic sm" title="Pin"><svg class="i"><use href="#i-pin"/></svg></span><span class="btn ghost ic sm" title="Archive"><svg class="i"><use href="#i-x"/></svg></span></span><span class="chip warn tiny mg">ask</span><span class="t">9m</span></span></div>
+    <div class="legend" style="margin-top:8px"><span><b class="dot" style="display:inline-block;vertical-align:middle"></b> status</span><span><b class="hz ag" style="display:inline-grid;vertical-align:middle">A</b> harness</span><span>title</span><span>meta: badge · time</span><span>hover: open · pin · archive</span></div>
+    <div style="margin-top:10px" class="row gap12"><span class="tip">Settings mockup<small>gemini-4-neon · high · 200k</small><small>ask open 9m · 41k tokens</small><small class="g">wt ~/Work/mast-wt/settings-mock</small></span><span class="mut xs">Tooltip after 350 ms: model, lease, open ask<span class="g">, worktree</span>.</span></div>
+  </div>
+  <div class="card"><h4>Status vocabulary</h4>
+    <div class="legend" style="gap:10px 18px"><span class="st"><span class="dot working"></span>Working</span><span class="st"><span class="dot need"></span>Needs you</span><span class="st"><span class="dot queued"></span>Queued / Building</span><span class="st"><span class="dot wait"></span>Waiting</span><span class="st"><span class="dot idle"></span>Idle</span><span class="st"><span class="dot done"></span>Done</span><span class="st"><span class="dot fail"></span>Failed</span></div>
+    <p class="xs mut" style="margin:8px 0 0">Dot colours are status colours. <span class="g">The cyan rail and badge are reserved for Manager rows, green for Coordinator rows; nothing else uses them. </span>Queued is a hollow accent ring so it never reads as a role.</p>
+  </div>
+  <div class="card" style="grid-column:1/-1"><h4>Row menu · right-click or <span class="kbd">⌘.</span> · Move under… is a submenu</h4>
+    <div class="sub-rail">
+      <div class="menu" style="box-shadow:none"><div class="mhd">Build the outline mockups</div><div class="mi">Open <span class="kbd mg">↩</span></div><div class="mi mg">Open full screen <span class="kbd">⇧⌘↩</span></div><div class="mi">Jump to chat <span class="kbd mg">⌘;</span></div><div class="msep"></div><div class="mi">Pin <span class="kbd mg">P</span></div><div class="mi hot">Move under… <span class="sub-car">▸</span></div><div class="mi">Hand off to new chat…</div><div class="mi mg">Ask on the side…</div><div class="msep"></div><div class="mi">Set Manager / Coordinator <span class="sub-car">▸</span></div><div class="mi">Status <span class="chip ok tiny" style="margin-left:auto">Active</span><span class="sub-car" style="margin-left:4px">▸</span></div><div class="msep"></div><div class="mi danger">Archive <span class="kbd mg">⇧⌘A</span></div></div>
+      <div class="submenu"><div class="menu"><div class="sm-h"><span class="input grow" style="height:24px"><svg class="i"><use href="#i-search"/></svg><span class="ph">Filter items and chats…</span></span></div>
+        <div class="mhd">Masts › Mast-UI-Overhaul</div>
+        <div class="mi here"><svg class="i fnt"><use href="#i-item"/></svg>HTML mockups</div>
+        <div class="mi hot"><svg class="i fnt"><use href="#i-item"/></svg>Baseline screenshots</div>
+        <div class="mi"><svg class="i fnt"><use href="#i-item"/></svg>Feature branch tickets</div>
+        <div class="mi"><span class="av mgr r xs">M</span>UI Overhaul Manager <span class="path">chat</span></div>
+        <div class="mhd">Masts</div>
+        <div class="mi"><svg class="i fnt"><use href="#i-item"/></svg>Manager-UI (roles)</div>
+        <div class="mi"><svg class="i fnt"><use href="#i-item"/></svg>v0.3.1 token efficiency</div>
+        <div class="mi"><svg class="i fnt"><use href="#i-item"/></svg>swarm-fix</div>
+        <div class="mhd">Personal</div>
+        <div class="mi"><svg class="i fnt"><use href="#i-item"/></svg>Briefs</div>
+        <div class="msep"></div><div class="mi dim">Project root · Masts</div>
+        <div class="msep g"></div><div class="mi dim g" style="height:auto;padding:4px 8px;font-size:11px;line-height:1.4;white-space:normal">↑↓ move · ↩ move here · ← back · type to filter. Long lists scroll inside the menu.</div></div></div>
+    </div>
+    <div class="exp g tight"><svg class="i"><use href="#i-info"/></svg><span><b>Move under…</b> re-parents a chat or item. Moving a chat under another item changes which instructions and directives it inherits from its next turn; moving an item carries its children with it. Nothing is deleted or archived by a move.</span></div>
+    <p class="xs mut" style="margin:10px 0 0">The row menu shows one line, <b>Move under…</b>. Hovering, clicking, <span class="kbd">→</span> or <span class="kbd">↩</span> on it opens the pop-up on the right with the targets grouped by project, the current parent greyed, and a filter box when there are more than eight. <span class="kbd">esc</span> or clicking elsewhere closes it without moving anything. The pop-up flips to the left near the screen edge. (Work item a696f7c1.)</p>
+  </div>
+  <div class="card vmenu"><div class="exp g tight"><svg class="i"><use href="#i-info"/></svg><span>View options change what a row shows, not what exists. <b>Harness mark</b> tells Claude, Codex and Antigravity apart at a glance; <b>Branch</b> and <b>Pull request</b> add the chat's branch or PR state to its row.</span></div><h4>View options · <svg class="i"><use href="#i-sort"/></svg> in the filter strip</h4><div class="menu" style="box-shadow:none;border:0;padding:0;min-width:0"><div class="mi">Harness mark <span class="tog on"></span></div><div class="mi">Branch <span class="tog"></span></div><div class="mi">Pull request <span class="tog on"></span></div><div class="mi mg">Project label <span class="tog"></span></div><div class="msep"></div><div class="mhd">Sort search results</div><div class="mi hot">Last updated <svg class="i" style="margin-left:auto"><use href="#i-check"/></svg></div><div class="mi">Created</div><div class="msep"></div><div class="mi">Pinned always visible <span class="tog"></span></div><div class="mi mg">Show Scheduled <span class="tog on"></span></div></div><p class="xs mut g" style="margin:8px 0 0">Row height and label mode are not here: they follow the Layout setting (Settings › Appearance).</p></div>
+  <div class="card"><h4>Rules</h4><ul class="xs mut" style="margin:0;padding-left:16px;line-height:1.6"><li>Depth indents 16 px (12 px in Compact) with a hairline guide; a project row is 2 px taller and bold.</li><li>A Manager or Coordinator chat gets the role rail, badge avatar and wash. Nothing else in the app uses those colours.</li><li>Pinned chats sort first among siblings and stay visible under a collapsed parent.</li><li class="mg">The <b>Current</b> card appears only when a filter or search hides the open chat.</li><li class="c">Compact drops the Scheduled section, the Current card and the footer; counts move to the status bar.</li><li>Below 220 px the rail floats over the workspace.</li></ul></div>
+</div>
+</div>
+<div class="lnote one">
+  <div class="m"><h4>Minimal</h4>Comfortable 30 px rows, counts and times only, no status words, no model text in rows. Menu entries keep their keys because the menu is where keys are learned.</div>
+  <div class="c"><h4>Compact</h4>232 px rail, 24 px rows, 12 px text, 12 px indent. Filters reduced to Needs you and Working; Scheduled, the Current card and the footer are removed and their counts move to the status bar. Menus lose their key hints and the secondary entries.</div>
+  <div class="g"><h4>Guided</h4>32 px rows with model names and schedules on the row, the Current card with its label, Repo filter, full keys on every menu entry, and a one-line explanation at the bottom of the Move under pop-up.</div>
+</div>
+</div>
+</div>
+<script src="../_shared/overhaul.js"></script><script src="../_shared/layouts.js"></script><script src="../../roles/_shared/mockup-shell.js"></script></body></html>

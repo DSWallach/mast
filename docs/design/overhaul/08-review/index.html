@@ -1,0 +1,127 @@
+<!doctype html><html lang="en" data-home="../index.html"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>8. Review: PR walkthrough, diff and Changes</title>
+<link rel="stylesheet" href="../../roles/_shared/mast-tokens.css"><link rel="stylesheet" href="../_shared/overhaul.css">
+<style>
+.app.rev{grid-template-columns:44px 280px minmax(0,1fr) auto;--rp-w:380px}
+[data-layout=compact] .app.rev{grid-template-columns:40px 236px minmax(0,1fr) auto;--rp-w:280px}
+.rail{background:var(--bg);border-right:1px solid var(--border);display:flex;flex-direction:column;align-items:center;gap:6px;padding:8px 0}
+.rail .btn{width:30px;height:30px}
+.chg{background:var(--bg);border-right:1px solid var(--border);display:flex;flex-direction:column;min-height:0}
+.chg .hd{display:flex;align-items:center;gap:6px;height:var(--topbar);padding:0 8px;border-bottom:1px solid var(--border);font-size:12px}
+.chg .list{flex:1;overflow:auto;padding:4px}
+.fr{display:flex;align-items:center;gap:6px;height:26px;padding:0 6px 0 calc(6px + var(--d,0)*12px);border-radius:var(--r-control);font-size:12px}
+[data-layout=compact] .fr{height:22px;font-size:11.5px}
+.fr:hover{background:var(--hover)}.fr.sel{background:var(--accent-wash)}
+.fr .n{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-family:var(--font-mono);font-size:11.5px}
+.fr .pm{display:flex;gap:2px;align-items:center;font-family:var(--font-mono);font-size:10.5px}
+.fr .pm b{color:var(--success);font-weight:600}.fr .pm s{color:var(--danger);text-decoration:none}
+.fr .vb{display:flex;gap:1px;width:34px;height:6px}.fr .vb i{display:block;height:100%;background:var(--success)}.fr .vb i.d{background:var(--danger)}.fr .vb i.z{background:var(--raised)}
+.fr.viewed{opacity:.55}.fr .risk{width:6px;height:6px;border-radius:50%;background:var(--warning)}
+.fr .dir{color:var(--muted);font-weight:600;font-family:var(--font-sans)}
+.gh{display:flex;align-items:center;gap:6px;height:24px;padding:0 8px;margin-top:6px;font-size:11px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;color:var(--faint)}
+.dv{flex:1;overflow:auto;padding:12px 16px}
+[data-layout=compact] .dv{padding:8px 10px}
+.step{border:1px solid var(--border);border-left:3px solid var(--accent);border-radius:var(--r-panel);background:var(--card);padding:8px 12px;margin-bottom:8px;font-size:12.5px}
+.step.on{box-shadow:0 0 0 2px var(--accent-wash)}
+.step .t{font-weight:650;display:flex;gap:6px;align-items:center}
+.step .n{color:var(--muted);margin-top:2px;line-height:1.4}
+.cm{margin:6px 0 0 80px;border:1px solid var(--border);border-radius:var(--r-panel);background:var(--card);padding:8px 10px;font-family:var(--font-sans);font-size:12.5px;max-width:560px}
+[data-layout=compact] .cm{margin-left:40px;font-size:12px}
+.cm .who{font-size:11px;color:var(--faint);margin-bottom:3px}
+.cm.draft{border-style:dashed;border-color:var(--accent)}
+.sug{font-family:var(--font-mono);font-size:11.5px;background:var(--success-wash);border-radius:4px;padding:4px 8px;margin-top:4px}
+.prog{display:flex;align-items:center;gap:8px;font-size:12px}
+.prog .bar{width:120px}
+[data-layout=compact] .prog .bar{width:70px}
+.wrow{display:flex;align-items:center;gap:6px;height:26px;font-size:12.5px}
+.wrow.on{background:var(--accent-wash);border-radius:4px;padding:0 4px;margin:0 -4px}
+</style></head><body>
+<div class="stage">
+<div class="sec-h"><h2>Review</h2><p>A PR or branch review in one window: file list with viewed state, the diff with inline threads and suggestions, and the walkthrough, checks and submit panel on the right. All panels sit on the page background.</p></div>
+
+<div class="frame" data-layouts>
+<div class="win"><div class="win-title"><span class="dots"><i></i><i></i><i></i></span><b>Mast · mast · PR #312 · Role rows, combine setting, Set Manager / Coordinator</b></div>
+<div class="app rev with-bar">
+<div class="rail"><span class="btn ghost ic" title="Overview ⇧⌘L"><svg class="i"><use href="#i-lpanel"/></svg></span><span class="btn ghost ic rel" title="Needs you"><svg class="i"><use href="#i-bell"/></svg><span class="cnt warn" style="position:absolute;top:-2px;right:-2px;min-width:14px;height:14px;font-size:9px">3</span></span><span class="btn ghost ic on" title="PRs ⌘P"><svg class="i"><use href="#i-pr"/></svg></span><span class="btn ghost ic mg" title="Scheduled"><svg class="i"><use href="#i-clock"/></svg></span><span class="grow"></span><span class="av r" style="width:24px;height:24px">D</span></div>
+<div class="chg"><div class="hd"><span class="seg"><span class="on">List</span><span>Map</span></span><span class="grow"></span><span class="prog"><span class="mono">12/19</span><span class="bar thin"><i style="width:63%"></i></span></span></div>
+  <div class="list">
+    <div class="gh">Changed since<span class="lbl"> you reviewed</span> <span class="cnt warn">3</span></div>
+    <div class="fr sel"><span class="risk"></span><span class="n">crates/ui/src/components/outline_parts/rows.rs</span><span class="vb mg"><i style="width:60%"></i><i class="d" style="width:25%"></i><i class="z" style="width:15%"></i></span><span class="pm"><b>+88</b><s>−31</s></span></div>
+    <div class="fr"><span class="n">crates/ui/src/work_outline/outline_view.rs</span><span class="vb mg"><i style="width:40%"></i><i class="d" style="width:10%"></i><i class="z" style="width:50%"></i></span><span class="pm"><b>+41</b><s>−9</s></span></div>
+    <div class="fr"><span class="n">crates/ui/src/shell/create_item_ui.rs</span><span class="vb mg"><i style="width:20%"></i><i class="z" style="width:80%"></i></span><span class="pm"><b>+12</b><s>−0</s></span></div>
+    <div class="gh">Files <span class="cnt">9</span><span class="grow"></span><span class="xs" style="text-transform:none;letter-spacing:0;font-weight:500">+412 −96</span></div>
+    <div class="fr"><span class="dir">crates/ui/src</span><span class="grow"></span><span class="pm"><b>+358</b><s>−88</s></span></div>
+    <div class="fr viewed" style="--d:1"><svg class="i fnt"><use href="#i-check"/></svg><span class="n">settings.rs</span><span class="vb mg"><i style="width:30%"></i><i class="d" style="width:10%"></i><i class="z" style="width:60%"></i></span><span class="pm"><b>+44</b><s>−12</s></span></div>
+    <div class="fr viewed" style="--d:1"><svg class="i fnt"><use href="#i-check"/></svg><span class="n">theme.rs</span><span class="vb mg"><i style="width:20%"></i><i class="z" style="width:80%"></i></span><span class="pm"><b>+18</b><s>−2</s></span></div>
+    <div class="fr" style="--d:1"><span class="risk"></span><span class="n">work_outline/details_manager.rs</span><span class="vb mg"><i style="width:50%"></i><i class="d" style="width:20%"></i><i class="z" style="width:30%"></i></span><span class="pm"><b>+97</b><s>−30</s></span></div>
+    <div class="fr viewed" style="--d:1"><svg class="i fnt"><use href="#i-check"/></svg><span class="n">work_outline/context_menu.rs</span><span class="vb mg"><i style="width:35%"></i><i class="z" style="width:65%"></i></span><span class="pm"><b>+58</b><s>−4</s></span></div>
+    <div class="fr"><span class="dir">crates/proto/src</span><span class="grow"></span><span class="pm"><b>+22</b><s>−3</s></span></div>
+    <div class="fr viewed" style="--d:1"><svg class="i fnt"><use href="#i-check"/></svg><span class="n">work_outline.rs</span><span class="vb mg"><i style="width:30%"></i><i class="z" style="width:70%"></i></span><span class="pm"><b>+22</b><s>−3</s></span></div>
+    <div class="fr"><span class="dir">docs</span><span class="grow"></span><span class="pm"><b>+32</b><s>−5</s></span></div>
+    <div class="fr" style="--d:1"><span class="n">guide/roles.md</span><span class="vb mg"><i style="width:100%"></i></span><span class="pm"><b>+29</b><s>−0</s></span></div>
+    <div class="fr viewed" style="--d:1"><svg class="i fnt"><use href="#i-check"/></svg><span class="n">changelog.d/roles-a3.md</span><span class="vb mg"><i style="width:100%"></i></span><span class="pm"><b>+3</b><s>−0</s></span></div>
+    <div class="gh mg">Removed<span class="lbl"> since you reviewed</span> <span class="cnt">1</span></div>
+    <div class="fr mg"><span class="n" style="text-decoration:line-through">tests/roles_variant_tests.rs</span><span class="pm"><s>−140</s></span></div>
+  </div>
+  <div class="sb-foot mg" style="height:36px;font-size:11.5px"><span class="chip line">Since a1b2c3d · 2d</span><span class="grow"></span><span class="btn xs ghost">Mark all<span class="lbl"> reviewed</span></span></div>
+</div>
+<section class="main"><div class="topbar"><span class="crumb"><svg class="i"><use href="#i-pr"/></svg><b>#312</b><span class="trunc mg">Role rows, combine setting, Set Manager / Coordinator</span></span><span class="chip ok">mergeable</span><span class="chip line g">work/roles-a3-rows → swarm-fix</span><span class="chip line mg">head a683ce9</span><span class="grow"></span><span class="seg"><span class="on">Tour</span><span>Free<span class="lbl"> diff</span></span></span><span class="btn ghost ic sm g" title="Keys: n/p step, ]/[ hunk, v viewed, t tour"><span class="kbd">?</span></span><span class="btn pri sm">Submit<span class="lbl"> review…</span> <span class="cnt" style="background:rgba(255,255,255,.25);color:#fff">4</span></span></div>
+<div class="dv">
+  <div class="help g"><svg class="i" style="margin-top:2px"><use href="#i-info"/></svg><span><b>The tour walks the change in the order the author chose.</b> <span class="kbd">n</span> / <span class="kbd">p</span> step, <span class="kbd">]</span> / <span class="kbd">[</span> hunk, <span class="kbd">v</span> marks a hunk viewed. Drafts stay local until Submit.</span><span class="x">Dismiss</span></div>
+  <div class="exp g tight"><svg class="i"><use href="#i-info"/></svg><span>A <b>walkthrough</b> is the author's (or the reviewing agent's) ordered tour of a change: steps with the hunks that belong to each and the risks it flagged. <b>Free diff</b> shows every file in order instead. A draft comment stays on your machine until you Submit; a <b>suggestion</b> is a comment the author can apply with one click on GitHub.</span></div>
+  <div class="callout warn" style="margin-bottom:10px"><svg class="i"><use href="#i-warn"/></svg><span><b>Head moved</b> to a683ce9<span class="mg"> since this walkthrough (was 9f1e2c0)</span>. <span class="g">Steps are re-anchored; 2 hunks are new and listed under <b>Not in the tour</b>. </span><u>Refresh<span class="lbl"> walkthrough</span></u></span></div>
+  <div class="step on"><div class="t"><span class="cnt acc">3</span>Combined row: a pinned chat folds into its item's row <span class="chip warn tiny" style="margin-left:auto">risk<span class="lbl">: hoisting</span></span></div><div class="n mg">A hoisted pinned combined item under a collapsed ancestor must keep only combined_kids, like the old role row, not its whole subtree. Check the early return in <span class="mono">row_for_item</span>.</div></div>
+  <div class="diff"><div class="fh"><svg class="i"><use href="#i-file"/></svg><span class="trunc">crates/ui/src/components/outline_parts/rows.rs</span><span class="chip line tiny mg">+88 −31</span><span class="grow"></span><span class="xs mut g">hunk 2 of 5</span><span class="btn xs ghost">Viewed <span class="kbd g">v</span></span><span class="btn xs ghost mg">Add to chat</span></div>
+    <div class="hh">@@ -212,18 +221,27 @@ impl OutlineRows · fn row_for_item</div>
+    <div class="ln ctx"><i>212</i><i>221</i><span>        let combined = self.combine_with_item(item) && pinned;</span></div>
+    <div class="ln del"><i>213</i><i></i><span>        if combined &amp;&amp; ancestor_collapsed {</span></div>
+    <div class="ln del"><i>214</i><i></i><span>            return self.subtree_rows(item, depth);</span></div>
+    <div class="ln add"><i></i><i>222</i><span>        if combined &amp;&amp; ancestor_collapsed {</span></div>
+    <div class="ln add"><i></i><i>223</i><span>            // Hoisted: keep only the chats folded into this row.</span></div>
+    <div class="ln add"><i></i><i>224</i><span>            return self.combined_kids(item, depth);</span></div>
+    <div class="ln ctx"><i>215</i><i>225</i><span>        }</span></div>
+    <div class="ln ctx"><i>216</i><i>226</i><span>        let kind = RowKind::Item { role: item.role() };</span></div>
+    <div class="cm"><div class="who"><span class="b" style="color:var(--text)">Review: role rows A3</span><span class="mg"> · opus-5-5</span> · 1h · <span class="chip ok tiny">resolved</span></div>This matches the Manager's condition (b). The test <span class="mono">hoisted_combined_keeps_only_kids</span> covers it.</div>
+    <div class="gap">⋯ 14 unchanged lines<span class="g"> · click to expand, ⌥-click for all</span></div>
+    <div class="hh">@@ -240,6 +258,12 @@ fn row_kind_name</div>
+    <div class="ln ctx"><i>240</i><i>258</i><span>    match role {</span></div>
+    <div class="ln ctx"><i>241</i><i>259</i><span>        Some(Role::Manager) => "manager",</span></div>
+    <div class="ln add"><i></i><i>260</i><span>        Some(Role::Coordinator) => "coordinator",</span></div>
+    <div class="ln ctx"><i>242</i><i>261</i><span>        None => "item",</span></div>
+    <div class="cm draft"><div class="who">You · draft<span class="g"> · not posted</span></div>Add the Lead case here too, or the row name falls through to "item" for a Lead. <div class="sug">+        Some(Role::Lead) => "lead",</div><div class="row gap6" style="margin-top:6px"><span class="btn xs">Edit</span><span class="btn xs ghost">Delete<span class="lbl"> draft</span></span><span class="grow"></span><span class="chip line tiny">suggestion</span></div></div>
+    <div class="rv g"><svg class="i"><use href="#i-eye"/></svg>Hunk on screen 40s · not marked viewed · <span class="kbd">v</span> to mark</div>
+  </div>
+  <div class="step mg" style="margin-top:12px"><div class="t"><span class="cnt">4</span>Set Manager / Coordinator action and its refusal reasons</div><div class="n g">context_menu.rs · details_manager.rs · 3 hunks · refusal copy must match docs/guide/roles.md.</div></div>
+  <div class="step mg"><div class="t"><span class="cnt">5</span>Not in the tour <span class="chip line tiny" style="margin-left:auto">2 hunks</span></div><div class="n g">docs/guide/roles.md · changelog fragment.</div></div>
+</div></section>
+<aside class="rp"><div class="rtabs"><span class="strip"><span class="rtab on"><svg class="i"><use href="#i-eye"/></svg><span class="lbl">Review</span></span><span class="rtab"><svg class="i"><use href="#i-item"/></svg><span class="lbl">Item</span></span><span class="rtab"><svg class="i"><use href="#i-pr"/></svg><span class="lbl">PR </span>#312</span></span></div>
+<div class="rp-body">
+  <div class="sec"><div class="sec-hd"><span class="car">▾</span>Walkthrough<span class="chips"><span class="chip">5<span class="lbl"> steps</span></span><span class="chip warn">2<span class="lbl"> risks</span></span></span></div><div class="sec-bd"><div class="col" style="margin-top:4px">
+    <div class="wrow"><span class="cnt" style="background:var(--success);color:#fff">✓</span><span class="grow trunc">Combine-with-item setting<span class="g"> (proto + settings)</span></span><span class="fnt xs mg">3 hunks</span></div>
+    <div class="wrow"><span class="cnt" style="background:var(--success);color:#fff">✓</span><span class="grow trunc">Role rows render with rail and badge</span><span class="fnt xs mg">4 hunks</span></div>
+    <div class="wrow on"><span class="cnt acc">3</span><span class="grow trunc">Combined row hoisting</span><span class="risk" style="width:6px;height:6px;border-radius:50%;background:var(--warning)"></span><span class="fnt xs mg">5 hunks</span></div>
+    <div class="wrow"><span class="cnt">4</span><span class="grow trunc">Set Manager / Coordinator action</span><span class="risk" style="width:6px;height:6px;border-radius:50%;background:var(--warning)"></span><span class="fnt xs mg">3 hunks</span></div>
+    <div class="wrow"><span class="cnt">5</span><span class="grow trunc">Not in the tour</span><span class="fnt xs mg">2 hunks</span></div>
+  </div></div></div>
+  <div class="sec"><div class="sec-hd"><span class="car">▾</span>Agent review<span class="chips"><span class="chip ok">CLEAR</span><span class="chip line mg">opus-5-5</span></span></div><div class="sec-bd"><div class="exp g tight"><svg class="i"><use href="#i-info"/></svg><span>When a worker reports a tested commit, Mast starts one <b>cross-family reviewer</b> on it (a different provider from the author). Its verdict and findings land here and on the Ready-to-merge card; <b>CLEAR</b> means nothing blocking.</span></div><div class="xs mut g" style="margin:6px 0 4px">Review: role rows A3 · 1h · 3 findings, 0 blocking</div><div class="col gap4" style="font-size:12.5px;margin-top:4px"><div class="row gap6"><span class="chip ok">fixed</span><span class="grow trunc">Hoisted combined row keeps only kids</span></div><div class="row gap6"><span class="chip">nit</span><span class="grow trunc">Duplicate "Manager" in placeholder summary</span></div><div class="row gap6 mg"><span class="chip">nit</span><span class="grow trunc">row_kind_name lacks Coordinator</span><span class="chip ok tiny">done</span></div></div></div></div>
+  <div class="sec"><div class="sec-hd"><span class="car">▾</span>Checks<span class="chips"><span class="chip ok">4<span class="lbl"> pass</span></span></span></div><div class="sec-bd"><div class="col gap4" style="margin-top:4px;font-size:12.5px"><div class="row gap6"><span class="dot done"></span>nextest · 1,184<span class="g"> passed · desktop b · 9m</span></div><div class="row gap6"><span class="dot done"></span>clippy<span class="lbl"> · clean</span></div><div class="row gap6"><span class="dot done"></span>ui-flow roles-a3<span class="mg"> · 6/6</span></div><div class="row gap6"><span class="dot done"></span>GitHub CI<span class="mg"> · 3/3</span></div></div></div></div>
+  <div class="sec"><div class="sec-hd"><span class="car">▾</span>Your review<span class="chips"><span class="chip acc">4<span class="lbl"> drafts</span></span></span></div><div class="sec-bd">
+    <div class="seg" style="margin:6px 0 8px;width:100%"><span>Comment</span><span class="on">Approve</span><span>Request<span class="lbl"> changes</span></span></div>
+    <div class="input mg" style="height:auto;min-height:48px;align-items:flex-start;padding:8px"><span class="ph">Summary<span class="g"> (optional)</span></span></div>
+    <div class="col gap4" style="margin:8px 0;font-size:12px"><div class="row gap6"><span class="dot done"></span><span class="grow trunc">rows.rs:260 · suggestion</span><span class="fnt g">placeable</span></div><div class="row gap6"><span class="dot done"></span><span class="grow trunc">details_manager.rs:88</span><span class="fnt g">placeable</span></div><div class="row gap6"><span class="dot fail"></span><span class="grow trunc">settings.rs:410</span><span class="chip bad tiny">changed<span class="lbl"> locally</span></span></div><div class="row gap6 mg"><span class="dot done"></span><span class="grow trunc">roles.md:12</span><span class="fnt g">placeable</span></div></div>
+    <div class="callout g" style="padding:6px 9px;font-size:12px"><svg class="i"><use href="#i-info"/></svg>Posted as one review through your gh login against head a683ce9. Nothing reaches GitHub until Submit.</div>
+    <div class="row gap6" style="margin-top:8px"><span class="btn pri sm">Submit 3<span class="lbl"> drafts</span></span><span class="btn sm ghost mg">Open on GitHub</span></div>
+  </div></div>
+</div></aside>
+<div class="learn g"><div><h5><b>What this page is</b></h5><p>A pull request or branch in one window: the files, the diff with its conversations, and your review. It works for a worker's branch before a PR exists, too.</p></div><div><h5><b>How it works</b></h5><p>Viewed marks are per hunk and survive a rebase: a hunk keeps its mark if its lines are unchanged on the new head. Files changed since you last looked are listed first; files the new head dropped are listed as removed. Posting goes through your own gh login as one review against the head you read.</p></div><div><h5><b>How to use it</b></h5><p><span class="kbd">n</span> / <span class="kbd">p</span> step through the tour, <span class="kbd">]</span> / <span class="kbd">[</span> jump hunks, <span class="kbd">v</span> marks viewed, <span class="kbd">t</span> toggles tour and free diff. <b>Add to chat</b> sends a hunk to the worker as a code reference. <b>Submit review…</b> posts your drafts; a draft marked <i>changed locally</i> will not post until you re-place it.</p></div></div>
+<div class="sbar c"><span class="mono">12/19 viewed</span><span class="st"><span class="dot done"></span>4 checks</span><span><span class="kbd">n</span><span class="kbd">p</span> step · <span class="kbd">v</span> viewed</span><span class="grow"></span><span>work/roles-a3-rows → swarm-fix · a683ce9</span></div>
+</div></div>
+<div class="lnote one">
+  <div class="m"><h4>Minimal</h4>Icon tabs, chips with numbers only (5, 2, 4), step notes and the viewed-time line dropped, no help card. The file list keeps the viewed bars; the diff keeps threads and the draft suggestion.</div>
+  <div class="c"><h4>Compact</h4>236 px file list without the viewed bars, 280 px review pane kept open because the walkthrough is the navigation, 11 px diff type, shorter head banner, and the step list trimmed to the current step. Branch, head and keys move to the status bar.</div>
+  <div class="g"><h4>Guided</h4>Help card with the keys, full banner explaining re-anchoring, step notes under every step, hunk counter and viewed timer, "placeable" state on each draft, the GitHub posting note, and labelled chips throughout.</div>
+</div>
+</div>
+<p class="note"><b>Shared.</b> Left to right: what changed and what have I seen, what the change says, what I think. The stale-head banner and the placeable check on each draft stop a review from landing on the wrong commit. No panel here uses the sidebar colour; the file list and review pane are on the page background with borders.</p>
+</div>
+<script src="../_shared/overhaul.js"></script><script src="../_shared/layouts.js"></script><script src="../../roles/_shared/mockup-shell.js"></script></body></html>

@@ -1,0 +1,124 @@
+<!doctype html><html lang="en" data-home="../index.html"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>10. Status surfaces: command palette, running chats, builds, menu bar</title>
+<link rel="stylesheet" href="../../roles/_shared/mast-tokens.css"><link rel="stylesheet" href="../_shared/overhaul.css">
+<style>
+.pal{width:640px;background:var(--card);border:1px solid var(--border-strong);border-radius:14px;box-shadow:var(--shadow);overflow:hidden}
+[data-layout=compact] .pal{width:560px}
+.pal .in{display:flex;align-items:center;gap:10px;height:48px;padding:0 16px;border-bottom:1px solid var(--border);font-size:15px}
+[data-layout=compact] .pal .in{height:40px;font-size:14px}
+.pal .in .ph{color:var(--faint)}
+.pal .in .typed{color:var(--text)}
+.pal .in .typed b{background:var(--accent-wash);border-radius:3px;padding:0 2px;font-weight:600}
+.pal .sec{border:0;border-radius:0;margin:0;padding:6px 8px 4px;background:transparent}
+.pal .h{font-size:11px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;color:var(--faint);padding:4px 8px}
+.pr{display:flex;align-items:center;gap:10px;height:32px;padding:0 10px;border-radius:var(--r-control);font-size:var(--fs-small)}
+[data-layout=compact] .pr{height:26px}
+.pr.hot{background:var(--hover)}
+.pr .k{margin-left:auto;display:flex;gap:3px}
+.pr mark{background:var(--accent-wash);color:inherit;border-radius:3px;padding:0 1px}
+.pr .sub{color:var(--faint);font-size:11.5px}
+.pal .ft{display:flex;align-items:center;gap:12px;height:34px;padding:0 14px;border-top:1px solid var(--border);font-size:11.5px;color:var(--muted)}
+.lane{width:var(--win-w);display:grid;grid-template-columns:420px 320px 1fr;gap:24px;align-items:start}
+[data-layout=compact] .lane{grid-template-columns:380px 300px 1fr}
+.pop{background:var(--card);border:1px solid var(--border-strong);border-radius:12px;box-shadow:var(--shadow);overflow:hidden;font-size:12.5px}
+.pop .ph{display:flex;align-items:center;gap:8px;height:36px;padding:0 12px;border-bottom:1px solid var(--border);font-weight:650;font-size:var(--fs-small)}
+.pop .grp{display:flex;align-items:center;gap:6px;height:24px;padding:0 12px;font-size:11px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;color:var(--faint);background:var(--inset)}
+.pop .r{display:flex;align-items:center;gap:8px;height:30px;padding:0 12px;border-bottom:1px solid var(--border)}
+[data-layout=compact] .pop .r{height:26px;font-size:12px}
+.pop .r:last-child{border-bottom:0}
+.pop .r .ti{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pop .r .t{font-family:var(--font-mono);font-size:11px;color:var(--faint)}
+.pop .log{font-family:var(--font-mono);font-size:11px;line-height:1.5;background:var(--inset);padding:6px 12px;color:var(--muted);white-space:pre;border-bottom:1px solid var(--border)}
+.mb{background:var(--card);border:1px solid var(--border-strong);border-radius:10px;box-shadow:var(--shadow);width:300px;font-size:12.5px;overflow:hidden}
+.mb .mi{height:26px}
+.lamp{width:10px;height:10px;border-radius:50%;background:var(--warning);box-shadow:0 0 0 3px var(--warning-wash)}
+.mbar{display:flex;align-items:center;gap:14px;height:26px;padding:0 12px;background:var(--card);border:1px solid var(--border-strong);border-bottom:0;font-size:12px;width:300px;border-radius:10px 10px 0 0}
+.usage{display:flex;flex-direction:column;gap:4px;padding:6px 10px}
+.usage .r2{display:flex;align-items:center;gap:8px;font-size:11.5px}
+.usage .r2 .bar{width:80px}
+.usage .r2 .nm{width:74px;color:var(--muted)}
+.usage .r2 .mono{width:34px;text-align:right}
+</style></head><body>
+<div class="stage">
+<div class="sec-h"><h2>Status surfaces</h2><p>The command palette, the running-chats popover with its Builds block, and the menu bar item. In Compact the status bar carries the counts the popover summarises.</p></div>
+
+<div class="frame" data-layouts>
+<div class="win rel"><div class="win-title"><span class="dots"><i></i><i></i><i></i></span><b>Mast · mast · Build the outline mockups</b></div>
+<div class="app with-bar" style="--app-h:620px;filter:saturate(.9)">
+<aside class="sb"><div class="sb-top"><span class="dd">mast</span><span class="grow"></span><span class="btn ghost ic sm"><svg class="i"><use href="#i-plus"/></svg></span><span class="btn ghost ic sm rel"><svg class="i"><use href="#i-bell"/></svg><span class="cnt warn" style="position:absolute;top:-4px;right:-6px;min-width:16px;height:16px;font-size:10px">3</span></span></div><div class="sb-tools"><div class="input"><svg class="i"><use href="#i-search"/></svg><span class="ph grow">Search<span class="g"> outline</span></span><span class="kbd mg">⌘K</span></div></div><div class="sb-body"><div class="sb-sec">Outline</div><div class="tr proj"><span class="car open"></span><span class="av" style="background:#dbeafe;color:#1e3a8a">M</span><span class="ti">Masts</span></div><div class="tr item" style="--d:1"><span class="guide"></span><span class="car open"></span><span class="ti">Mast-UI-Overhaul</span></div><div class="tr sel" style="--d:2"><span class="guide"></span><span class="dot working"></span><span class="hz cc">C</span><span class="ti">Build the outline mockups</span></div><div class="tr" style="--d:2"><span class="guide"></span><span class="dot need"></span><span class="hz ag">A</span><span class="ti">Settings mockup</span></div></div><div class="sb-foot mg"><span class="av r" style="width:20px;height:20px;font-size:10px">D</span><span>david</span></div></aside>
+<section class="main"><div class="topbar"><span class="crumb"><span class="g">Masts</span><i class="g">›</i><span>Mast-UI-Overhaul</span><i>›</i><b>Build the outline mockups</b></span><span class="grow"></span><span class="btn ghost sm rel on mg"><span class="dot working" style="width:7px;height:7px"></span>4<span class="lbl"> running</span> · 2<span class="lbl"> queued</span></span></div><div class="tx"><div class="msg user"><div class="bub">Draw the Overview sidebar at 300 px and 260 px.</div></div><div class="msg ai"><div class="bub">Both widths are written…</div></div></div><div class="comp"><div class="ta">Reply…</div></div></section>
+<aside class="rp mg"><div class="rtabs"><span class="strip"><span class="rtab on"><svg class="i"><use href="#i-item"/></svg><span class="lbl">Item</span></span><span class="rtab"><svg class="i"><use href="#i-diff"/></svg><span class="lbl">Changes</span> <span class="cnt">4</span></span></span></div><div class="rp-body"><div class="sec closed"><div class="sec-hd"><span class="car">▸</span>Work item</div></div><div class="sec closed"><div class="sec-hd"><span class="car">▸</span>Where it runs</div></div></div></aside>
+<aside class="rprail c"><span class="btn ghost ic on"><svg class="i"><use href="#i-item"/></svg></span><span class="btn ghost ic rel"><svg class="i"><use href="#i-diff"/></svg><span class="cnt">4</span></span></aside>
+<div class="learn g"><div><h5><b>What this page is</b></h5><p>The three surfaces that answer "what is Mast doing right now" without opening a chat: the palette, the running-chats popover and the menu bar item.</p></div><div><h5><b>How it works</b></h5><p>Builds come first because they gate chats. A build row shows its slot and queue position; <b>Approve</b> appears when a worker asked to run something on a shared slot. A chat that finished its turn with a build still running reads <i>idle · 1 background running</i>. An interrupted chat (credit limit, crash) offers <b>Resume</b>.</p></div><div><h5><b>How to use it</b></h5><p><b>Resume all</b> restarts every interrupted chat. <b>Restart when idle</b> installs a new Mast build the next time nothing is running. The same status words and colours are used here as in the rail, so a glance at the lamp tells you whether to open the window.</p></div></div>
+<div class="sbar c"><span class="st"><span class="dot working"></span>4 running · 2 queued</span><span class="st"><span class="dot need"></span>3 needs you</span><span class="st"><span class="dot queued"></span>building nextest · 2m 40s</span><span class="grow"></span><span>Claude <span class="mono">62%</span></span></div>
+</div>
+<div class="overlay" style="padding-top:70px"><div class="pal">
+  <div class="in"><svg class="i lg fnt"><use href="#i-search"/></svg><span class="typed">set<b>|</b></span><span class="grow"></span><span class="kbd mg">⌘K</span></div>
+  <div class="sec"><div class="h">Actions</div>
+    <div class="pr hot"><svg class="i"><use href="#i-settings"/></svg><span>Open <mark>Set</mark>tings</span><span class="k"><span class="kbd">⌘,</span></span></div>
+    <div class="pr"><svg class="i"><use href="#i-team"/></svg><span><mark>Set</mark> Manager / Coordinator on… <span class="sub mg">Mast-UI-Overhaul</span></span></div>
+    <div class="pr"><svg class="i"><use href="#i-rocket"/></svg><span>Start chat in <mark>Set</mark>tings mockup</span><span class="k"><span class="kbd">⌘↩</span></span></div>
+    <div class="pr mg"><svg class="i"><use href="#i-item"/></svg><span>Go to <mark>Set</mark>tings mockup <span class="sub g">Mast-UI-Overhaul › HTML mockups</span></span><span class="k"><span class="chip warn tiny">ask</span></span></div></div>
+  <div class="sec" style="border-top:1px solid var(--border)"><div class="h">Chats</div>
+    <div class="pr"><span class="dot need"></span><span class="hz ag">A</span><span><mark>Set</mark>tings mockup <span class="sub">· 9m<span class="g"> · gemini-4-neon</span></span></span><span class="k mg"><span class="sub">Mast-UI-Overhaul</span></span></div>
+    <div class="pr"><span class="dot done"></span><span class="hz cc">C</span><span>Quota <mark>set</mark>tings json cleanup <span class="sub">· 2d<span class="g"> · archived</span></span></span><span class="k mg"><span class="sub">v0.3.1</span></span></div>
+    <div class="pr mg"><span class="dot idle"></span><span class="hz cx">X</span><span>Space <mark>set</mark>tings UI panel <span class="sub">· 6d</span></span><span class="k"><span class="sub">swarm-fix</span></span></div></div>
+  <div class="sec mg" style="border-top:1px solid var(--border)"><div class="h">Items &amp; artifacts</div>
+    <div class="pr"><svg class="i"><use href="#i-art"/></svg><span><mark>Set</mark>tings layouts <span class="sub">· options · 3<span class="g"> · 9m</span></span></span></div>
+    <div class="pr"><svg class="i"><use href="#i-file"/></svg><span>crates/ui/src/<mark>set</mark>tings.rs <span class="sub g">· open file</span></span></div></div>
+  <div class="ft g"><span><span class="kbd">↑</span><span class="kbd">↓</span> navigate</span><span><span class="kbd">↩</span> open</span><span><span class="kbd">⌘↩</span> open in right pane</span><span class="grow"></span><span>esc close</span></div>
+</div></div></div>
+
+<div class="lane">
+<div><p class="lab">Running chats · ⌥⌘R<span class="mg"> or the lamp</span></p>
+<div class="exp g tight"><svg class="i"><use href="#i-info"/></svg><span>The <b>running chats</b> popover is the live view of the engine: every chat mid-turn, every build in the queue, and anything that stopped unread. It opens from the lamp in the top bar or <span class="kbd">⌥⌘R</span>.</span></div>
+<div class="pop"><div class="ph"><span class="dot working"></span>4 running · 2 queued<span class="g"> · 1 quiet window</span><span class="grow"></span><span class="btn xs ghost mg">Resume all</span></div>
+  <div class="grp">Builds <span class="cnt">3</span><span class="grow"></span><span class="g" style="text-transform:none;letter-spacing:0;font-weight:500">desktop · slot b busy · c quiet 14m</span></div>
+  <div class="r"><span class="dot queued"></span><span class="ti"><b>building</b> nextest -p mast-ui <span class="t">· 2m 40s</span></span><span class="t mg">Build the outline mockups</span><span class="btn xs ghost">Log</span><span class="btn xs ghost mg">Cancel</span></div>
+  <div class="log g">test overview::row_derivation::tests::pinned_first ... ok
+test overview::layout::tests::narrow_floats ... ok
+     Running 211 of 1184 · 2m 40s</div>
+  <div class="r"><span class="dot queued"></span><span class="ti"><b>queued #2</b> nextest --workspace <span class="t mg">· waiting 1m</span></span><span class="t mg">Land A2 nested roles</span><span class="btn xs ghost">Cancel</span></div>
+  <div class="r"><span class="dot need"></span><span class="ti"><b>needs approval</b> clippy<span class="mg"> --all-targets</span> <span class="t">· slot c</span></span><span class="t mg">Baseline screenshots</span><span class="btn xs pri">Approve</span></div>
+  <div class="r mg" style="color:var(--faint)"><span class="dot fail"></span><span class="ti">failed · exit 101<span class="g"> · rpc stack guard</span> <span class="t">· 9h</span></span><span class="t">Nightly nextest</span><span class="btn xs ghost">Log</span></div>
+  <div class="grp">Chats</div>
+  <div class="r"><span class="dot working"></span><span class="av mgr r xs">M</span><span class="ti">UI Overhaul Manager <span class="t g">· thinking</span></span><span class="t">now</span></div>
+  <div class="r"><span class="dot working"></span><span class="hz cc">C</span><span class="ti">Build the outline mockups <span class="t g">· tool: Edit</span></span><span class="t">2m</span></div>
+  <div class="r"><span class="dot working"></span><span class="hz cc">C</span><span class="ti">Land A2 nested roles <span class="t g">· idle · 1 background running</span></span><span class="t">5m</span></div>
+  <div class="r"><span class="dot need"></span><span class="hz ag">A</span><span class="ti">Settings mockup <span class="t g">· awaiting input</span></span><span class="t">9m</span><span class="btn xs">Answer</span></div>
+  <div class="r"><span class="dot fail"></span><span class="hz cx">X</span><span class="ti">Review: quota broker <span class="t mg">· interrupted<span class="g"> · credit limit</span></span></span><span class="t">1h</span><span class="btn xs">Resume</span></div>
+  <div class="grp mg">Finished · unread <span class="cnt">2</span></div>
+  <div class="r mg"><span class="dot done"></span><span class="hz cc">C</span><span class="ti">Item page mockup <span class="t g">· done · merged</span></span><span class="t">1h</span></div>
+  <div class="r mg"><span class="dot done"></span><span class="hz cc">C</span><span class="ti">Morning brief <span class="t g">· scheduled run</span></span><span class="t">6h</span></div>
+</div></div>
+<div><p class="lab">Menu bar item</p>
+<div class="exp g tight"><svg class="i"><use href="#i-info"/></svg><span>The <b>menu bar item</b> is Mast when the window is closed: the lamp colour is the state that needs you most, the meters are the provider windows that gate launches, and the requests are the same cards as Needs you.</span></div>
+<div class="mbar"><span class="grow"></span><span class="row gap6"><span class="lamp"></span><span class="b">3</span></span><span class="mono xs">14:12</span></div>
+<div class="mb" style="border-radius:0 0 10px 10px"><div class="menu" style="border:0;box-shadow:none;border-radius:0">
+  <div class="usage"><div class="r2"><span class="nm">Claude 5h</span><span class="bar thin"><i style="width:62%"></i></span><span class="mono">62%</span><span class="fnt mg">17:40</span></div><div class="r2 mg"><span class="nm">Claude wk</span><span class="bar thin"><i style="width:41%"></i></span><span class="mono">41%</span><span class="fnt">Sun</span></div><div class="r2"><span class="nm">Codex</span><span class="bar thin"><i style="width:23%"></i></span><span class="mono">23%</span><span class="fnt mg">2h</span></div><div class="r2"><span class="nm">Antigravity</span><span class="bar thin"><i class="w" style="width:78%"></i></span><span class="mono">78%</span><span class="fnt mg">00:00</span></div></div>
+  <div class="msep"></div><div class="mhd">Requests · 3</div>
+  <div class="mi"><span class="dot need"></span><span class="trunc">Which Settings layout…</span><span class="chip warn tiny mg" style="margin-left:auto">choice</span></div>
+  <div class="mi"><span class="dot need"></span><span class="trunc">Scheduled inside the outline…</span><span class="chip warn tiny mg" style="margin-left:auto">ask</span></div>
+  <div class="mi"><span class="dot need"></span><span class="trunc">Ready to merge: roles-a3-rows</span><span class="chip ok tiny mg" style="margin-left:auto">ready</span></div>
+  <div class="mi dim g">Dismiss all requests</div>
+  <div class="msep"></div><div class="mhd">Interrupted · 1</div>
+  <div class="mi"><span class="dot fail"></span><span class="trunc">Review: quota broker</span><span class="xs fnt g" style="margin-left:auto">credit limit</span></div>
+  <div class="mi mg">Resume all</div>
+  <div class="msep"></div><div class="mi"><span class="dot working"></span>4 running · 2 queued</div><div class="mi mg"><svg class="i"><use href="#i-build"/></svg>New build installed <span class="chip acc tiny" style="margin-left:auto">Restart<span class="lbl"> when idle</span></span></div>
+  <div class="msep"></div><div class="mi">Open Mast <span class="kbd g">⌘O</span></div><div class="mi">Quit</div>
+</div></div></div>
+<div class="col gap12">
+  <div class="card g"><div class="exp g tight"><svg class="i"><use href="#i-info"/></svg><span>The <b>command palette</b> (<span class="kbd">⌘K</span>) is the fastest route to anything: an action on the selected row, a chat by title, an item, an artifact or a file. Type a few letters; matches are highlighted. <span class="kbd">↩</span> opens, <span class="kbd">⌘↩</span> opens a file or artifact in the right pane instead.</span></div></div>
+  <div class="card"><h4 style="margin:0 0 6px;font-size:var(--fs-small)">Palette rules</h4><ul class="xs mut" style="margin:0;padding-left:16px;line-height:1.6"><li>Actions first, scoped to the selected row, then chats, then items, artifacts and files.</li><li>A match is highlighted in the accent wash; a chat row is the sidebar row (dot, harness, title, age<span class="g">, project</span>).</li><li class="mg"><span class="kbd">⌘↩</span> opens a file or artifact in the right pane<span class="c"> drawer</span>.</li><li>Nothing in the palette archives or deletes; those stay in the row menu.</li></ul></div>
+  <div class="card"><h4 style="margin:0 0 6px;font-size:var(--fs-small)">Popover rules</h4><ul class="xs mut" style="margin:0;padding-left:16px;line-height:1.6"><li>Builds come first because they gate chats. Each row: state, label<span class="mg">, who owns it</span>, Log, Cancel or Approve.</li><li class="g">A chat that finished its turn with a build still running reads "idle · 1 background running".</li><li class="c">In Compact the status bar shows the same counts; the popover opens from it.</li><li>The menu bar shows the windows that gate launches and the same request list as Needs you.</li></ul></div>
+</div>
+</div>
+<div class="lnote one">
+  <div class="m"><h4>Minimal</h4>Palette without the footer key legend and without secondary paths; popover rows without activity words ("thinking", "tool: Edit"); menu bar without the chip per request. Dots and counts do the work.</div>
+  <div class="c"><h4>Compact</h4>560 px palette with fewer groups, 380 px popover without the log tail or finished rows, and a status bar in the window that carries running, needs you and the active build so the popover is rarely needed.</div>
+  <div class="g"><h4>Guided</h4>Key legend in the palette footer, outline paths on matches, the live log tail under the running build, activity words on every chat row, the quiet-window note, and reset times on the menu bar meters.</div>
+</div>
+</div>
+<p class="note"><b>Shared.</b> The same status dots and words as the rail. Queued and building use a hollow accent ring, not a role colour. The popover's group headers use the inset fill, not the sidebar colour.</p>
+</div>
+<script src="../_shared/overhaul.js"></script><script src="../_shared/layouts.js"></script><script src="../../roles/_shared/mockup-shell.js"></script></body></html>

@@ -1,0 +1,103 @@
+<!doctype html><html lang="en" data-home="../index.html"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>4. Needs you</title>
+<link rel="stylesheet" href="../../roles/_shared/mast-tokens.css"><link rel="stylesheet" href="../_shared/overhaul.css">
+<style>
+.ny{display:grid;grid-template-columns:minmax(0,1fr) 360px;gap:16px;align-items:start}
+[data-layout=compact] .ny{grid-template-columns:minmax(0,1fr)}
+.ftr{display:flex;align-items:center;gap:6px;margin-bottom:12px;flex-wrap:wrap}
+.ftr .grow{flex:1}
+.grp{font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--faint);margin:14px 2px 6px;display:flex;align-items:center;gap:8px}
+.grp:first-child{margin-top:0}
+.rq{margin-bottom:8px}
+.rq.sel{box-shadow:0 0 0 2px var(--accent-wash);border-color:var(--accent)}
+.drow{display:grid;grid-template-columns:44px 1fr auto;gap:8px;align-items:center;padding:5px 0;border-top:1px solid var(--border);font-size:12.5px}
+.drow .id{font-family:var(--font-mono);font-size:11px;color:var(--muted)}
+.drow .meta{font-size:11px;color:var(--faint);display:flex;gap:6px}
+.drow s{color:var(--faint)}
+.ctxp .sec{margin-bottom:8px}
+.ctxp .tx{padding:8px 0 0;gap:8px}
+.ctxp .bub{font-size:12.5px;padding:7px 10px}
+.ctxp .msg{max-width:none}
+.tl{display:flex;flex-direction:column;gap:0}
+.tl .r{display:flex;gap:8px;align-items:flex-start;padding:4px 0;font-size:12px}
+.tl .r .t{font-family:var(--font-mono);color:var(--faint);width:36px;flex:none;font-size:11px;padding-top:2px}
+</style></head><body>
+<div class="stage">
+<div class="sec-h"><h2>Needs you</h2><p>Every open request in one list, grouped by what it blocks, each card answerable in place. The origin chat's tail sits beside the list (Minimal, Guided) or opens from the card (Compact).</p></div>
+
+<div class="frame" data-layouts>
+<div class="win"><div class="win-title"><span class="dots"><i></i><i></i><i></i></span><b>Mast · mast · Needs you</b></div>
+<div class="app no-right with-bar">
+<aside class="sb"><div class="sb-top"><span class="dd">mast</span><span class="grow"></span><span class="btn ghost ic sm"><svg class="i"><use href="#i-plus"/></svg></span><span class="btn ghost ic sm rel on"><svg class="i"><use href="#i-bell"/></svg><span class="cnt warn" style="position:absolute;top:-4px;right:-6px;min-width:16px;height:16px;font-size:10px">7</span></span></div>
+<div class="sb-tools"><div class="input"><svg class="i"><use href="#i-search"/></svg><span class="ph grow">Search<span class="g"> outline</span></span><span class="kbd mg">⌘K</span></div><div class="sb-filt"><span class="fchip warn on">Needs you <b class="n">7</b></span><span class="fchip">Working</span><span class="fchip mg">Mine</span></div></div>
+<div class="sb-body"><div class="sb-sec">Outline<span class="g"> · filtered</span></div>
+<div class="tr proj"><span class="car open"></span><span class="av" style="background:#dbeafe;color:#1e3a8a">M</span><span class="ti">Masts</span><span class="meta"><span class="cnt warn">6</span></span></div>
+<div class="tr item" style="--d:1"><span class="guide"></span><span class="car open"></span><span class="ti">Mast-UI-Overhaul</span><span class="meta"><span class="cnt warn">2</span></span></div>
+<div class="tr sel" style="--d:2"><span class="guide"></span><span class="dot need"></span><span class="hz ag">A</span><span class="ti">Settings mockup</span><span class="meta"><span class="chip warn tiny mg">choice</span></span></div>
+<div class="tr" style="--d:2"><span class="guide"></span><span class="dot need"></span><span class="hz cc">C</span><span class="ti">Build the outline mockups</span><span class="meta"><span class="chip warn tiny mg">ask</span></span></div>
+<div class="tr item" style="--d:1"><span class="guide"></span><span class="car open"></span><span class="ti">Manager-UI (roles)</span><span class="meta"><span class="cnt warn">3</span></span></div>
+<div class="tr" style="--d:2"><span class="guide"></span><span class="dot need"></span><span class="hz cx">X</span><span class="ti">Review: role rows A3</span><span class="meta"><span class="chip ok tiny mg">ready</span></span></div>
+<div class="tr role mgr" style="--d:2"><span class="guide"></span><span class="dot need"></span><span class="av mgr r s">M</span><span class="ti">Roles Manager</span><span class="meta"><span class="chip tiny mg">directives</span></span></div>
+<div class="tr item" style="--d:1"><span class="guide"></span><span class="car closed"></span><span class="ti">swarm-fix</span><span class="meta"><span class="cnt warn">1</span></span></div>
+<div class="tr proj"><span class="car closed"></span><span class="av" style="background:#fce7f3;color:#9d174d">P</span><span class="ti">Personal</span><span class="meta"><span class="cnt warn">1</span></span></div>
+</div><div class="sb-foot mg"><span class="av r" style="width:20px;height:20px;font-size:10px">D</span><span>david</span></div></aside>
+<section class="main">
+  <div class="topbar"><span class="crumb"><b>Needs you</b><i class="g">·</i><span class="g">mast</span></span><span class="chip warn">7 open</span><span class="ctx"><span class="seg"><span class="on">This Space</span><span>All<span class="lbl"> Spaces</span></span></span><span class="btn ghost sm mg">Dismiss all</span></span></div>
+  <div class="page"><div class="ny"><div>
+    <div class="help g"><svg class="i" style="margin-top:2px"><use href="#i-info"/></svg><span><b>Cards are grouped by consequence.</b> What blocks a worker comes first, then what is ready for you, then notices. Answer on the card: reply, pick with a number, approve, confirm a directive. Nothing here needs a chat visit unless you want the context.</span><span class="x">Dismiss</span></div>
+    <div class="ftr"><span class="fchip on">All <b class="n">7</b></span><span class="fchip">Asks <b class="n">2</b></span><span class="fchip">Choices <b class="n">1</b></span><span class="fchip">Approvals <b class="n">1</b></span><span class="fchip mg">Ready<span class="lbl"> to merge</span> <b class="n">1</b></span><span class="fchip mg">Reviews <b class="n">1</b></span><span class="fchip mg">Notices <b class="n">1</b></span><span class="grow"></span><span class="dd">Oldest first</span><span class="xs mut g"><span class="kbd">j</span><span class="kbd">k</span> move · <span class="kbd">1</span>–<span class="kbd">9</span> pick · <span class="kbd">r</span> reply</span></div>
+
+    <div class="grp">Blocking a worker <span class="cnt warn">3</span></div>
+    <div class="exp g tight"><svg class="i"><use href="#i-info"/></svg><span>A worker that raised one of these is <b>paused until you answer</b>. A <b>choice</b> offers numbered options and an Other field; an <b>ask</b> takes a free reply; an <b>approval</b> is a command the worker may not run on its own (builds on a shared slot, host changes). Your answer goes straight into the chat and resolves the card.</span></div>
+    <div class="rq choice sel"><div class="hd"><div class="grow"><span class="kind g">Choice · P1</span><div class="t">Which Settings layout should the overhaul keep?</div><div class="src">from <b>Settings mockup</b><span class="g"> · Mast-UI-Overhaul › HTML mockups</span> · 9m<span class="mg"> · worker waiting</span></div></div><span class="chip warn m c">P1</span><span class="chip line g">Settings mockup</span></div>
+      <div class="det mg">The three candidates are in the artifact. Two keep the 13-section list; one groups them into four headings. The grouped one reads best at 900 px.</div>
+      <div class="col gap4"><div class="opt rec"><span class="kbd">1</span>Grouped nav, four headings<span class="chip acc tiny" style="margin-left:auto">recommended</span></div><div class="opt"><span class="kbd">2</span>Flat list, as today</div><div class="opt"><span class="kbd">3</span>Tabs across the top</div><div class="opt mg"><span class="kbd">4</span>Other… <span class="input grow" style="height:22px;margin-left:8px"><span class="ph">type a note</span></span></div></div>
+      <div class="acts"><span class="btn sm ghost"><svg class="i"><use href="#i-art"/></svg><span class="lbl">Open artifact</span></span><span class="btn sm ghost c">Open chat</span><span class="btn sm ghost g">Open chat</span><span class="r"><span class="btn sm ghost">Dismiss</span></span></div></div>
+    <div class="rq ask"><div class="hd"><div class="grow"><span class="kind g">Ask · P2</span><div class="t">Keep the Scheduled section inside the outline, or below it?</div><div class="src">from <b>Build the outline mockups</b><span class="g"> · Mast-UI-Overhaul › HTML mockups</span> · 14m<span class="mg"> · worker waiting</span></div></div><span class="chip warn m c">P2</span></div>
+      <div class="det mg">The guide says "under the outline". Inside the tree it can be collapsed with the project; below it is always visible. I drew both.</div>
+      <div class="acts"><span class="input grow focus"><span class="ph">Reply…<span class="g"> (⌘↩ sends)</span></span></span><span class="btn sm pri">Send</span><span class="btn sm ghost c">Open chat</span></div></div>
+    <div class="rq approve"><div class="hd"><div class="grow"><span class="kind g">Approval · P2</span><div class="t">Run cargo nextest --workspace on desktop slot c?</div><div class="src">from <b>Land A2 nested roles</b><span class="g"> · Manager-UI (roles)</span> · 22m · <span class="chip line tiny mg">build approval</span></div></div></div>
+      <div class="facts"><span class="chip line">slot c · mem 71% · cpu 40%</span><span class="chip line mg">rpc.rs changed</span><span class="chip line">est 11 min</span></div>
+      <div class="acts"><span class="btn sm pri"><svg class="i"><use href="#i-check"/></svg>Approve</span><span class="btn sm">Decline</span><span class="btn sm ghost mg">Create rule…</span><span class="r"><span class="btn sm ghost">Open chat</span></span></div></div>
+
+    <div class="grp">Ready for you <span class="cnt">2</span></div>
+    <div class="exp g tight"><svg class="i"><use href="#i-info"/></svg><span>Nothing here is waiting on you to continue; it is finished work or a review. <b>Ready to merge</b> is a hand-off card: the worker tested a commit, a cross-family reviewer read it, and the facts (tests, clippy, PR state, diff size) are on the card so you can approve the merge without opening the chat. A <b>directive review</b> lists rule changes since your last approved set; see page 11.</span></div>
+    <div class="rq handoff"><div class="hd"><div class="grow"><span class="kind g">Ready to merge</span><div class="t">Ready to merge: work/roles-a3-rows</div><div class="src">from <b>Review: role rows A3</b><span class="g"> · Manager-UI (roles)</span> · 1h · <span class="lbl">review </span><span class="chip ok tiny">CLEAR</span></div></div></div>
+      <div class="facts"><span class="chip ok"><svg class="i"><use href="#i-check"/></svg>nextest 1,184<span class="lbl"> passed</span></span><span class="chip ok">clippy<span class="lbl"> clean</span></span><span class="chip line"><svg class="i"><use href="#i-pr"/></svg>PR #312<span class="mg"> · mergeable</span></span><span class="chip line"><svg class="i"><use href="#i-diff"/></svg>+412 −96<span class="mg"> · 9 files</span></span><span class="chip line g">head a683ce9</span></div>
+      <div class="det mg">Role rows, combine-with-item setting and the Set Manager / Coordinator action. Variants stripped; ui-flow scenario roles-a3 passes.</div>
+      <div class="acts"><span class="btn sm pri">Approve</span><span class="btn sm">Request changes</span><span class="btn sm ghost"><svg class="i"><use href="#i-diff"/></svg><span class="lbl">Open diff</span></span><span class="btn sm ghost mg">Open PR</span><span class="r"><span class="btn sm ghost">Dismiss</span></span></div></div>
+    <div class="rq review"><div class="hd"><div class="grow"><span class="kind g">Directive review</span><div class="t">Hand-off contents: generation 7 → now</div><div class="src"><b>Manager-UI (roles)</b> · FYI<span class="g"> · closes itself when nothing is left</span></div></div><span class="chips row gap4"><span class="chip ok">2 new</span><span class="chip bad">1 dropped</span><span class="chip warn mg">1 changed</span><span class="chip mg">9 carried</span></span></div>
+      <div class="callout g" style="padding:6px 10px"><svg class="i"><use href="#i-info"/></svg>Your cited changes confirm themselves at 14:40 tomorrow. Agent proposals are not in force until you accept them.</div>
+      <div class="col"><div class="drow"><span class="id">D-54</span><span>UI feature branches follow the same design process: HTML mockups first, then screenshots before merge. <span class="meta mg"><span>rule</span><span class="g">ui-screenshot-approval</span><span>proposed · expires in 6d 3h</span></span></span><span class="row gap4"><span class="btn xs">Accept</span><span class="btn xs ghost mg">Edit</span><span class="btn xs ghost">Reject</span></span></div>
+      <div class="drow"><span class="id">D-57</span><span>Manager-UI has one feature branch, pushed to origin every time it moves. <span class="meta mg"><span>rule</span><span class="g">manager-ui-branch-pr</span><span>cites you · confirms in 22h</span></span></span><span class="row gap4"><span class="btn xs">Confirm</span><span class="btn xs ghost mg">Edit</span><span class="btn xs ghost">Undo</span></span></div>
+      <div class="drow mg"><span class="id">D-31</span><span><s>At most two heavy jobs on the desktop.</s> superseded by D-35 <span class="meta"><span>dropped</span></span></span><span class="row gap4"><span class="btn xs">Confirm</span><span class="btn xs ghost">Undo replacement</span></span></div></div>
+      <div class="acts"><span class="btn sm pri">Accept all</span><span class="btn sm mg">Accept David's only</span><span class="btn sm ghost mg">Open diff</span><span class="r"><span class="btn sm ghost">Review later</span></span></div></div>
+
+    <div class="grp">Notices <span class="cnt">1</span></div>
+    <div class="exp g tight"><svg class="i"><use href="#i-info"/></svg><span>Notices are FYI only: one line, Dismiss, nothing blocked.</span></div>
+    <div class="rq notice" style="padding:8px 12px"><div class="hd"><div class="grow"><div class="t" style="font-size:var(--fs-small)">Directive list was cut for the hand-off: 3 proposals left out</div><div class="src">from <b>Masts Manager</b> · 2h<span class="g"> · see <u>directive_list</u></span></div></div><span class="btn xs ghost">Dismiss</span></div></div>
+  </div>
+  <div class="ctxp mg">
+    <div class="sec"><div class="sec-hd"><span class="car">▾</span>Origin: Settings mockup<span class="chips"><span class="st"><span class="dot need"></span><span class="w">waiting </span>9m</span></span></div><div class="sec-bd">
+      <dl class="kv tight" style="margin-top:6px"><dt>Item</dt><dd>HTML mockups</dd><dt>Model</dt><dd class="row gap4"><span class="hz ag">A</span>gemini-4-neon<span class="g"> · high</span></dd><dt>Branch</dt><dd class="mono">work/ui-settings-mock</dd><dt class="g">Tokens</dt><dd class="mono g">41k · $0.31</dd></dl>
+      <div class="tx"><div class="msg ai"><div class="who"><span class="hz ag">A</span><span class="g">gemini-4-neon · </span>14:01</div><div class="bub" style="background:var(--inset)">I have three Settings layouts in the artifact. The grouped navigation keeps all 13 sections but reads as four headings. I'd pick it, but this is David's call, so I've raised it.</div></div><div class="msg ai g"><div class="tool"><svg class="i"><use href="#i-bell"/></svg><span>Required action</span><span class="k">choice · settings-layout</span></div></div></div>
+      <div class="row gap6" style="margin-top:8px"><span class="btn sm">Open chat</span><span class="btn sm ghost g">Open item</span></div>
+    </div></div>
+    <div class="sec"><div class="sec-hd"><span class="car">▾</span>Linked<span class="chips"><span class="chip">1<span class="lbl"> artifact</span></span></span></div><div class="sec-bd"><div class="minirow row gap6" style="height:28px;font-size:12.5px"><svg class="i"><use href="#i-art"/></svg><span class="grow trunc">Settings layouts · options · rev 1</span><span class="btn xs ghost">Open</span></div></div></div>
+    <div class="sec g"><div class="sec-hd"><span class="car">▾</span>Recently resolved<span class="chips"><span class="chip">today 5</span></span></div><div class="sec-bd"><div class="tl">
+      <div class="r"><span class="t">13:40</span><span><b>Approved</b> nextest on slot b · Land A2</span></div><div class="r"><span class="t">12:15</span><span><b>Picked</b> B · Outline rows · Roles A0</span></div><div class="r"><span class="t">11:02</span><span><b>Replied</b> "use 0.3.4" · Masts Manager</span></div><div class="r"><span class="t">09:30</span><span><b>Merged</b> work/ui-item-page</span></div><div class="r"><span class="t">08:12</span><span><b>Dismissed</b> notice · quota broker</span></div>
+    </div></div></div>
+  </div></div></div>
+</section>
+<div class="learn g"><div><h5><b>What this page is</b></h5><p>Every open request from every chat, in one list, grouped by what it blocks. The bell in the rail shows the same count; the menu bar item lists the same cards.</p></div><div><h5><b>How it works</b></h5><p>Agents raise requests with a kind and a priority; Mast orders them oldest first within a group. A card is resolved when you reply, pick, approve or decline; the originating chat gets your answer as a message. A Space can auto-resolve a merge card when its PR merges.</p></div><div><h5><b>How to use it</b></h5><p><span class="kbd">j</span> / <span class="kbd">k</span> move between cards, <span class="kbd">1</span>–<span class="kbd">9</span> pick an option, <span class="kbd">r</span> focuses the reply field, <span class="kbd">⌘↩</span> sends. The right column shows the origin chat's last words and the facts it cited; <b>Open chat</b> jumps in when you need more.</p></div></div>
+<div class="sbar c"><span class="st"><span class="dot need"></span>7 open · 3 blocking</span><span class="st"><span class="dot working"></span>4 running</span><span class="grow"></span><span><span class="kbd">j</span><span class="kbd">k</span> move · <span class="kbd">1</span>–<span class="kbd">9</span> pick</span></div>
+</div></div>
+<div class="lnote one">
+  <div class="m"><h4>Minimal</h4>Cards keep title, source, the controls and the facts; the kind label, priority wording, explanation paragraphs and key hints are gone. The context column keeps the origin tail and the linked artifact. Priorities read as a chip.</div>
+  <div class="c"><h4>Compact</h4>Single column, so the origin tail is one click away through Open chat on each card. Filter chips reduced to the four kinds that block; facts truncated to the ones a decision needs; the directive card shows only rows that need a click. Key hints move to the status bar.</div>
+  <div class="g"><h4>Guided</h4>Kind and priority on every card, full outline paths, explanation paragraphs, the confirm-by-time callout on the directive card, all filter chips, key hints in the filter strip, Recently resolved in the context column, and a help card at the top.</div>
+</div>
+</div>
+<p class="note"><b>Shared.</b> Each kind keeps its own left edge colour, and those are status colours (amber ask or choice, accent approval or review, green ready, grey notice), never role colours. The sidebar is already filtered to Needs you, so the tree doubles as the index.</p>
+</div>
+<script src="../_shared/overhaul.js"></script><script src="../_shared/layouts.js"></script><script src="../../roles/_shared/mockup-shell.js"></script></body></html>

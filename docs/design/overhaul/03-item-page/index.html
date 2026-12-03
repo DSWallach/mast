@@ -1,0 +1,131 @@
+<!doctype html><html lang="en" data-home="../index.html"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>3. Work item page</title>
+<link rel="stylesheet" href="../../roles/_shared/mast-tokens.css"><link rel="stylesheet" href="../_shared/overhaul.css">
+<style>
+.hdr{display:flex;align-items:flex-start;gap:14px;margin-bottom:14px}
+.hdr h1{margin:0;font-size:var(--fs-heading);font-weight:700;letter-spacing:-.01em;line-height:1.2}
+.hdr .path{font-size:12px;color:var(--faint);margin-bottom:4px}
+.hdr .acts{margin-left:auto;display:flex;gap:6px;align-items:center;flex:none}
+.hdr .meta{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;align-items:center}
+[data-layout=compact] .hdr{margin-bottom:8px}[data-layout=compact] .hdr .meta{margin-top:4px}
+.two{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:14px;align-items:start}
+[data-layout=compact] .two{grid-template-columns:minmax(0,1fr)}
+.rail{position:sticky;top:0}
+.rail .sec{margin-bottom:8px}
+.jump{display:flex;gap:4px;flex-wrap:wrap;margin:0 0 12px}
+.jump span{font-size:11.5px;font-weight:600;color:var(--muted);padding:2px 8px;border-radius:var(--r-pill);background:var(--inset)}
+.jump span.on{background:var(--accent-wash);color:var(--accent)}
+</style></head><body>
+<div class="stage">
+<div class="sec-h"><h2>Work item page</h2><p>Everything about one item on one scrolling page: header facts, a Work group open by default, Context and Project groups that read closed, and a glance rail (folded into the header in Compact).</p></div>
+
+<div class="frame" data-layouts>
+<div class="win"><div class="win-title"><span class="dots"><i></i><i></i><i></i></span><b>Mast · mast · Mast-UI-Overhaul</b></div>
+<div class="app no-right with-bar">
+<aside class="sb"><div class="sb-top"><span class="dd">mast</span><span class="grow"></span><span class="btn ghost ic sm"><svg class="i"><use href="#i-plus"/></svg></span><span class="btn ghost ic sm rel"><svg class="i"><use href="#i-bell"/></svg><span class="cnt warn" style="position:absolute;top:-4px;right:-6px;min-width:16px;height:16px;font-size:10px">3</span></span></div>
+<div class="sb-tools"><div class="input"><svg class="i"><use href="#i-search"/></svg><span class="ph grow">Search<span class="g"> outline</span></span><span class="kbd mg">⌘K</span></div></div>
+<div class="sb-body"><div class="sb-sec">Outline</div>
+<div class="tr proj"><span class="car open"></span><span class="av" style="background:#dbeafe;color:#1e3a8a">M</span><span class="ti">Masts</span><span class="meta"><span class="cnt warn">3</span></span></div>
+<div class="tr item sel" style="--d:1"><span class="guide"></span><span class="car open"></span><span class="ti">Mast-UI-Overhaul</span><span class="meta"><span class="st"><span class="dot working"></span>2</span></span></div>
+<div class="tr role mgr" style="--d:2"><span class="guide"></span><span class="dot working"></span><span class="av mgr r s">M</span><span class="ti">UI Overhaul Manager</span><span class="meta"><span class="t">now</span></span></div>
+<div class="tr item" style="--d:2"><span class="guide"></span><span class="car closed"></span><span class="ti">Baseline screenshots</span><span class="meta"><span class="st"><span class="dot queued"></span>#2</span></span></div>
+<div class="tr item" style="--d:2"><span class="guide"></span><span class="car closed"></span><span class="ti">HTML mockups</span><span class="meta"><span class="cnt warn">1</span><span class="cnt mg">3</span></span></div>
+<div class="tr item" style="--d:2"><span class="guide"></span><span class="car closed"></span><span class="ti">Feature branch tickets</span><span class="meta"><span class="st"><span class="dot wait"></span><span class="w">waiting</span></span></span></div>
+<div class="tr item" style="--d:1"><span class="guide"></span><span class="car closed"></span><span class="ti">Manager-UI (roles)</span><span class="meta"><span class="cnt">6</span></span></div>
+<div class="tr item" style="--d:1"><span class="guide"></span><span class="car closed"></span><span class="ti">v0.3.1 token efficiency</span><span class="meta"><span class="cnt">9</span></span></div>
+</div><div class="sb-foot mg"><span class="av r" style="width:20px;height:20px;font-size:10px">D</span><span>david</span></div></aside>
+<section class="main">
+  <div class="topbar"><span class="crumb"><span>Masts</span><i>›</i><b>Mast-UI-Overhaul</b></span><span class="chip acc">Project</span><span class="ctx"><span class="btn ghost sm mg">Expand all</span><span class="btn ghost sm mg">Collapse all</span><span class="btn ghost ic sm"><svg class="i"><use href="#i-dots"/></svg></span></span></div>
+  <div class="page">
+    <div class="help g"><svg class="i" style="margin-top:2px"><use href="#i-info"/></svg><span><b>A work item page is the item's dashboard.</b> Work changes hourly, so it is open; Context and Project read closed, and their header chips are the summary. Start Chat launches a worker under this item with the roles below.</span><span class="x">Dismiss</span></div>
+    <div class="hdr"><div class="grow"><div class="path g">Masts › Mast-UI-Overhaul · item 4faa6e21</div><h1>Mast-UI-Overhaul</h1>
+      <div class="meta"><span class="seg"><span class="mg">Pending</span><span class="on">Active</span><span class="mg">Completed</span></span><span class="chip mgr"><span class="av mgr r" style="width:14px;height:14px;font-size:8px">M</span><span class="lbl">Manager · </span>UI Overhaul Manager</span><span class="chip line g">Coordination: Manager</span><span class="chip line"><svg class="i"><use href="#i-branch"/></svg>feature/mast-ui-overhaul</span><span class="chip line mg">v0.3.4<span class="lbl"> target</span></span><span class="chip warn">1<span class="lbl"> needs you</span><span class="c"> needs you</span></span><span class="chip"><span class="st"><span class="dot working"></span>2<span class="w"> working</span></span></span>
+        <span class="chip line c">behind 0 · ahead 17</span><span class="chip line c">quota 62%</span><span class="chip line c">$41.20 · 7d</span></div></div>
+      <div class="acts"><span class="btn pri">Start Chat <span class="kbd g">⌘↩</span></span><span class="btn">New child<span class="kbd g" style="margin-left:4px">⇧N</span></span><span class="btn ic"><svg class="i"><use href="#i-dots"/></svg></span></div></div>
+    <div class="jump g"><span class="on">Work</span><span>Models</span><span>Context</span><span>Project</span><span>Swarm</span></div>
+    <div class="two"><div>
+      <div class="grp-h" style="margin-top:0">Work</div>
+      <div class="exp g tight"><svg class="i"><use href="#i-info"/></svg><span><b>Work</b> is what changes hourly: open requests, the chats running under this item, its child items, the queue of work waiting for a slot, and anything waiting on a timer.</span></div>
+      <div class="sec attn"><div class="sec-hd"><span class="car">▾</span>Required actions<span class="sum g">oldest first</span><span class="chips"><span class="chip warn">1 open</span><span class="chip mg">4 resolved</span></span></div><div class="sec-bd">
+        <div class="exp g tight"><svg class="i"><use href="#i-info"/></svg><span><b>Required actions</b> are requests agents raised on this item or its children: asks, choices, approvals, reviews and hand-offs. They are answered here or in Needs you; an open one keeps the item in the <i>User Action Required</i> state and rolls the count up to its parents.</span></div>
+        <div class="rq choice" style="margin-top:6px"><div class="hd"><div class="grow"><div class="t">Which Settings layout should the overhaul keep?</div><div class="src">from <b>Settings mockup</b><span class="mg"> · HTML mockups</span> · 9m<span class="g"> ago</span> · <span class="chip line tiny">choice</span></div></div><span class="chip warn">P1</span></div>
+          <div class="det mg">The three candidates are in the artifact. Two keep the 13-section list; one groups them into four headings.</div>
+          <div class="col gap4"><div class="opt rec"><span class="kbd">1</span>Grouped nav, four headings <span class="chip acc tiny" style="margin-left:auto">recommended</span></div><div class="opt"><span class="kbd">2</span>Flat list, as today</div><div class="opt"><span class="kbd">3</span>Tabs across the top</div><div class="opt mg"><span class="kbd">4</span>Other…</div></div>
+          <div class="acts"><span class="btn sm ghost"><svg class="i"><use href="#i-art"/></svg><span class="lbl">Open artifact</span></span><span class="r"><span class="btn sm ghost">Dismiss</span></span></div></div>
+      </div></div>
+      <div class="sec"><div class="sec-hd"><span class="car">▾</span>Chats<span class="chips"><span class="chip"><span class="st"><span class="dot working"></span>2</span></span><span class="chip mg">1 needs you</span><span class="chip">5<span class="lbl"> total</span></span></span></div><div class="sec-bd" style="padding:0">
+        <table class="tbl"><thead><tr><th></th><th>Chat</th><th class="mg">Item</th><th>Model</th><th class="num mg">Tokens</th><th>Branch</th><th>Updated</th><th class="g"></th></tr></thead><tbody>
+        <tr><td><span class="dot working"></span></td><td><span class="row gap6"><span class="av mgr r xs">M</span><span class="ti">UI Overhaul Manager</span></span></td><td class="mut mg">this item</td><td><span class="row gap4"><span class="hz cc">C</span>fable-5-1<span class="g"> · high</span></span></td><td class="num mg">1.2M</td><td class="mono mut">—</td><td class="mut">now</td><td class="g"><span class="btn xs ghost">Open</span></td></tr>
+        <tr><td><span class="dot working"></span></td><td class="ti">Build the outline mockups</td><td class="mut mg">HTML mockups</td><td><span class="row gap4"><span class="hz cc">C</span>sonnet-5-5<span class="g"> · med</span></span></td><td class="num mg">412k</td><td class="mono">work/ui-outline-mockups <span class="chip ok tiny">+3</span></td><td class="mut">2m</td><td class="g"><span class="btn xs ghost">Open</span></td></tr>
+        <tr><td><span class="dot need"></span></td><td class="ti">Settings mockup</td><td class="mut mg">HTML mockups</td><td><span class="row gap4"><span class="hz ag">A</span>gemini-4-neon</span></td><td class="num mg">41k</td><td class="mono">work/ui-settings-mock</td><td><span class="chip warn tiny">ask 9m</span></td><td class="g"><span class="btn xs ghost">Open</span></td></tr>
+        <tr><td><span class="dot queued"></span></td><td class="ti">Baseline screenshots</td><td class="mut mg">Baseline screenshots</td><td><span class="row gap4"><span class="hz cx">X</span>gpt-6.1-terra</span></td><td class="num mg">88k</td><td class="mono">work/ui-baseline</td><td class="mut">queued #2<span class="g"> · desktop b</span></td><td class="g"><span class="btn xs ghost">Open</span></td></tr>
+        <tr><td><span class="dot done"></span></td><td class="ti">Item page mockup</td><td class="mut mg">HTML mockups</td><td><span class="row gap4"><span class="hz cc">C</span>sonnet-5-5</span></td><td class="num mg">203k</td><td class="mono">work/ui-item-page <span class="chip tiny">merged</span></td><td class="mut">1h</td><td class="g"><span class="btn xs ghost">Open</span></td></tr>
+        </tbody></table></div></div>
+      <div class="sec"><div class="sec-hd"><span class="car">▾</span>Items<span class="chips"><span class="chip ok">1 done</span><span class="chip acc">2 active</span><span class="chip line">1 waiting</span></span></div><div class="sec-bd" style="padding:0">
+        <table class="tbl"><thead><tr><th>Item</th><th>Status</th><th class="g">Lead</th><th>Chats</th><th>Needs you</th><th>Updated</th></tr></thead><tbody>
+        <tr><td class="ti">Baseline screenshots</td><td><span class="chip acc">Active</span></td><td class="mut g">—</td><td><span class="st"><span class="dot queued"></span>1</span></td><td class="mut">—</td><td class="mut">12m</td></tr>
+        <tr><td class="ti">HTML mockups</td><td><span class="chip acc">Active</span></td><td class="mut g">—</td><td><span class="st"><span class="dot working"></span>1 · <span class="dot need"></span>1 · <span class="dot done"></span>1</span></td><td><span class="cnt warn">1</span></td><td class="mut">2m</td></tr>
+        <tr><td class="ti">Feature branch tickets</td><td><span class="chip line">Waiting</span> <span class="fnt xs g">until mockups approved</span></td><td class="mut g">—</td><td class="mut">0</td><td class="mut">—</td><td class="mut">1d</td></tr>
+        <tr><td class="ti">Design brief</td><td><span class="chip ok">Completed</span></td><td class="mut g">—</td><td class="mut">1</td><td class="mut">—</td><td class="mut">2d</td></tr>
+        </tbody></table></div></div>
+      <div class="sec closed"><div class="sec-hd"><span class="car">▸</span>Queue<span class="chips"><span class="chip">3 queued</span><span class="chip line">paused: quota</span></span></div><div class="sec-bd">…</div></div>
+      <div class="sec closed"><div class="sec-hd"><span class="car">▸</span>Waiting<span class="chips"><span class="chip line">1 item · until 16:40</span></span></div><div class="sec-bd">…</div></div>
+      <div class="grp-h">Models</div>
+      <div class="exp g tight"><svg class="i"><use href="#i-info"/></svg><span><b>Launch roles</b> set which model, effort and context window each kind of chat is started with under this item: Worker, Reviewer, Verifier, Lead, Manager, Coordinator. <b>From</b> says where the value comes from (this item, the project, the Space, or built in); a <b>suggestion</b> is Mast's model-fit advice from past runs, which you accept or ignore.</span></div>
+      <div class="sec mg"><div class="sec-hd"><span class="car">▾</span>Launch roles<span class="chips"><span class="chip">6 roles</span><span class="chip acc">1 suggestion</span></span></div><div class="sec-bd" style="padding:0">
+        <table class="tbl"><thead><tr><th>Role</th><th>Model</th><th>Effort</th><th>Window</th><th>From</th><th></th></tr></thead><tbody>
+        <tr><td class="ti">Worker</td><td><span class="row gap4"><span class="hz cc">C</span>claude-sonnet-5-5</span></td><td>medium</td><td>200k</td><td><span class="chip line">this item</span></td><td class="mut">edit</td></tr>
+        <tr><td class="ti">Reviewer</td><td><span class="row gap4"><span class="hz cc">C</span>claude-opus-5-5</span></td><td>medium</td><td>250k</td><td><span class="chip line">project</span></td><td><span class="chip acc">suggest: sonnet high<span class="g"> · 14 runs · 82%</span></span> <span class="btn xs">Accept</span></td></tr>
+        <tr><td class="ti">Verifier</td><td><span class="row gap4"><span class="hz cc">C</span>claude-haiku-5-5</span></td><td>medium</td><td>200k</td><td><span class="chip line">Space</span></td><td class="mut">edit</td></tr>
+        <tr><td class="ti">Lead</td><td><span class="row gap4"><span class="hz cc">C</span>claude-sonnet-5-5</span></td><td>high</td><td>200k</td><td><span class="chip line">Space</span></td><td class="mut">edit</td></tr>
+        <tr><td class="ti">Manager</td><td><span class="row gap4"><span class="hz cc">C</span>claude-fable-5-1</span></td><td>high</td><td>500k</td><td><span class="chip line">project</span></td><td class="mut">edit</td></tr>
+        <tr><td class="ti">Coordinator</td><td><span class="row gap4"><span class="hz cc">C</span>claude-opus-5-5</span></td><td>medium</td><td>250k</td><td><span class="chip line">built-in</span></td><td class="mut">collecting</td></tr>
+        </tbody></table></div></div>
+      <div class="sec closed c"><div class="sec-hd"><span class="car">▸</span>Launch roles<span class="chips"><span class="chip">6 roles</span><span class="chip acc">1 suggestion</span></span></div><div class="sec-bd">…</div></div>
+      <div class="grp-h">Context</div>
+      <div class="exp g tight"><svg class="i"><use href="#i-info"/></svg><span><b>Context</b> is what every chat under this item is told. <b>Instructions</b> are the standing text you write, inherited down the tree. <b>Directives</b> are rules you stated in chat that Mast recorded (D-numbers), with in-force, proposed and retired states. <b>Artifacts</b> are plans and docs agents published; <b>Documentation</b> is the living-docs ledger.</span></div>
+      <div class="sec closed"><div class="sec-hd"><span class="car">▸</span>Description<span class="chips"><span class="chip line">412 words</span><span class="chip line">edited 2d</span></span></div><div class="sec-bd">…</div></div>
+      <div class="sec closed"><div class="sec-hd"><span class="car">▸</span>Instructions<span class="chips"><span class="chip">Space 1 · project 3 · own 2</span><span class="chip line">rev 7</span><span class="chip line">inherits</span></span></div><div class="sec-bd">…</div></div>
+      <div class="sec closed"><div class="sec-hd"><span class="car">▸</span>Directives<span class="chips"><span class="chip ok">5 in force</span><span class="chip warn">7 proposed</span><span class="chip line">0 retired</span></span></div><div class="sec-bd">…</div></div>
+      <div class="sec closed"><div class="sec-hd"><span class="car">▸</span>Artifacts<span class="chips"><span class="chip acc">plan · rev 3</span><span class="chip">4 docs</span><span class="chip">1 options</span></span></div><div class="sec-bd">…</div></div>
+      <div class="sec closed"><div class="sec-hd"><span class="car">▸</span>Documentation<span class="chips"><span class="chip ok">6 fresh</span><span class="chip warn">1 owed</span><span class="chip bad">1 drifted</span></span></div><div class="sec-bd">…</div></div>
+      <div class="sec closed"><div class="sec-hd"><span class="car">▸</span>References &amp; integrations<span class="chips"><span class="chip line"><svg class="i"><use href="#i-pr"/></svg>PR #312</span><span class="chip line">Linear MAS-41</span></span></div><div class="sec-bd">…</div></div>
+      <div class="grp-h">Project</div>
+      <div class="exp g tight"><svg class="i"><use href="#i-info"/></svg><span><b>Project</b> settings apply to the whole subtree: whether it has a Manager, where new worker items go, whether each chat gets its own worktree and runs on Auto approval, and where builds run. <b>Swarm</b> is the control room for Leads, quota and the verification matrix.</span></div>
+      <div class="sec closed"><div class="sec-hd"><span class="car">▸</span>Project &amp; Manager<span class="chips"><span class="chip">Manager on</span><span class="chip line">worker dest: Tasks</span><span class="chip line">hand-off gen 4</span></span></div><div class="sec-bd">…</div></div>
+      <div class="sec closed"><div class="sec-hd"><span class="car">▸</span>Execution<span class="chips"><span class="chip line">worktree per chat</span><span class="chip line">auto approve</span><span class="chip line">builds: desktop</span></span></div><div class="sec-bd">…</div></div>
+      <div class="sec closed"><div class="sec-hd"><span class="car">▸</span>Swarm<span class="chips"><span class="chip">0 leads</span><span class="chip warn">Claude 62%</span><span class="chip">matrix 11 REQ</span></span></div><div class="sec-bd">…</div></div>
+    </div>
+    <div class="rail mg">
+      <div class="sec"><div class="sec-hd"><span class="car">▾</span>At a glance</div><div class="sec-bd">
+        <div class="minirow"><span class="k">Status</span><span class="chip acc">Active</span><span class="fnt xs g">since 2026-12-01</span></div>
+        <div class="minirow"><span class="k">Manager</span><span class="row gap6"><span class="av mgr r xs">M</span>UI Overhaul Manager</span></div>
+        <div class="minirow g"><span class="k">Reports to</span><span>Masts Manager</span></div>
+        <div class="minirow"><span class="k">Branch</span><span class="mono trunc">feature/mast-ui-overhaul</span></div>
+        <div class="minirow"><span class="k">Behind main</span><span class="mono">0</span><span class="fnt xs">· ahead 17</span></div>
+        <div class="minirow"><span class="k">Quota</span><span class="bar" style="max-width:90px"><i style="width:62%"></i></span><span class="xs mut">62%</span></div>
+        <div class="minirow"><span class="k">Spend 7d</span><span class="mono">$41.20</span><span class="fnt xs g">· 9.3M tok</span></div>
+      </div></div>
+      <div class="sec"><div class="sec-hd"><span class="car">▾</span>Activity</div><div class="sec-bd">
+        <div class="minirow"><span class="dot need"></span><span class="trunc grow">Settings mockup raised a choice</span><span class="fnt xs mono">9m</span></div>
+        <div class="minirow"><span class="dot done"></span><span class="trunc grow">Item page mockup merged to feature</span><span class="fnt xs mono">1h</span></div>
+        <div class="minirow"><span class="dot queued"></span><span class="trunc grow">Baseline screenshots queued on desktop b</span><span class="fnt xs mono">12m</span></div>
+        <div class="minirow"><span class="dot working"></span><span class="trunc grow">Manager status published rev 6</span><span class="fnt xs mono">30m</span></div>
+        <div class="minirow g"><span class="dot idle"></span><span class="trunc grow">Directive D-54 proposed (ui screenshots)</span><span class="fnt xs mono">2h</span></div>
+      </div></div>
+      <div class="sec g"><div class="sec-hd"><span class="car">▾</span>Keys</div><div class="sec-bd"><div class="legend" style="gap:6px 12px"><span><span class="kbd">⌘↩</span> start chat</span><span><span class="kbd">⇧N</span> child</span><span><span class="kbd">F2</span> rename</span><span><span class="kbd">⌘I</span> instructions</span><span><span class="kbd">⌘;</span> row</span><span><span class="kbd">?</span> all keys</span></div></div></div>
+    </div></div>
+  </div>
+</section>
+<div class="learn g"><div><h5><b>What this page is</b></h5><p>Everything about one work item on one scrolling page. For a project it is also the dashboard: who manages it, which branch it lands on, how far behind main it is, and what needs you.</p></div><div><h5><b>How it works</b></h5><p>Sections open and close; a closed header still shows its summary chips. Mast remembers your choice per kind of item. A section that needs you (an open request, a draft you are editing) stays open on its own.</p></div><div><h5><b>How to use it</b></h5><p><b>Start Chat</b> (<span class="kbd">⌘↩</span>) launches a worker here with the roles below. <b>New child</b> (<span class="kbd">⇧N</span>) adds an item. Edit instructions with <span class="kbd">⌘I</span>; a running chat is told on its next turn and shows <i>Instructions changed</i> with a Compare and Apply.</p></div></div>
+<div class="sbar c"><span class="st"><span class="dot working"></span>2 working</span><span class="st"><span class="dot need"></span>1 needs you</span><span class="st"><span class="dot queued"></span>3 queued · paused: quota</span><span class="grow"></span><span>feature/mast-ui-overhaul <span class="mono">+17</span></span><span>Claude <span class="mono">62%</span></span></div>
+</div></div>
+<div class="lnote one">
+  <div class="m"><h4>Minimal</h4>Header facts as chips without labels ("1" on amber means one needs you), status chip without the segmented control's neighbours, no breadcrumb path line, no jump strip, no help card. Closed sections show one chip each. The glance rail keeps status, manager, branch, drift, quota and spend.</div>
+  <div class="c"><h4>Compact</h4>Single column: the glance rail folds into the header as chips (drift, quota, spend) and the rest goes to the status bar. Tables drop the Item, Tokens and Open columns; the Launch roles table reads closed. 24 px rows, 12 px text.</div>
+  <div class="g"><h4>Guided</h4>Path line and item id, labelled chips, the Pending / Active / Completed control, jump strip, help card, keys on the buttons, the Keys card in the rail, and the Open buttons on every chat row.</div>
+</div>
+</div>
+<p class="note"><b>Shared.</b> Work is open because it changes hourly; Context and Project read closed with chips as the summary. Tables replace card lists wherever rows are uniform. The item's Manager chip is the one place a role colour appears on this page, because it names a role chat.</p>
+</div>
+<script src="../_shared/overhaul.js"></script><script src="../_shared/layouts.js"></script><script src="../../roles/_shared/mockup-shell.js"></script></body></html>
