@@ -2816,7 +2816,7 @@ impl OrchestratorWakes {
                 .map_err(|error| format!("remote report worker failed: {error}"))?;
             if let Some(result) = routed {
                 if result.is_ok() && let Some(route) = route {
-                    self.copy_project_digest(from, &route, text.trim(), None, false).await;
+                    self.copy_project_digest(from, None, &route, text.trim(), None, false).await;
                 }
                 return result;
             }
@@ -2856,7 +2856,7 @@ impl OrchestratorWakes {
                 // A project role whose parent is on a peer: the Space
                 // Manager here still gets its digest copy.
                 if result.is_ok() && let Some(route) = route {
-                    self.copy_project_digest(from, &route, report.trim(), digest.as_deref(), done).await;
+                    self.copy_project_digest(from, None, &route, report.trim(), digest.as_deref(), done).await;
                 }
                 if result.is_ok() && let Some(completion) = normalized_completion {
                     self.capture_model_fit_attempt(from, crate::model_fit::AttemptEnd::Reported(completion.tested_sha), None).await;
@@ -3355,13 +3355,7 @@ impl OrchestratorWakes {
             route => (route, None),
         };
         if let (Some(route), Some(parent)) = (&copy, &live_parent) {
-            let same = {
-                let state = lock(&self.inner.state);
-                hand_off_destination(&state.handed_off_to, parent) == hand_off_destination(&state.handed_off_to, &route.space_manager_chat)
-            };
-            if !same {
-                self.copy_project_digest(from, route, text, digest.as_deref(), done).await;
-            }
+            self.copy_project_digest(from, Some(parent), route, text, digest.as_deref(), done).await;
         }
         let recorded_alone = match alone {
             Some(route) => {
@@ -3564,18 +3558,35 @@ impl OrchestratorWakes {
         crate::mast_manager_authority::live_mast_manager(&self.inner.workspace, tokens.personal_assistant(), self.inner.doc_host.device_id())
     }
 
-    /// Hold `from`'s digest copy for the Space Manager and wake it as usual.
+    /// Hold `from`'s digest copy for the Space Manager and wake it as usual,
+    /// unless the holder is the live `parent`, which already has the report.
     async fn copy_project_digest(
         &self,
         from: &str,
+        parent: Option<&str>,
         route: &crate::space_manager::digest::DigestRoute,
         text: &str,
         extra: Option<&str>,
         done: bool,
     ) {
         let target = {
+            // The chat list is read before the lock; the holder is re-read
+            // under it, so the same-holder check and the record agree.
             let mast_manager = self.live_mast_manager();
             let mut state = lock(&self.inner.state);
+            let holder = crate::mast_manager_authority::digest_holder(
+                &self.inner.workspace,
+                mast_manager.clone(),
+                &route.space_id,
+                from,
+                self.inner.doc_host.device_id(),
+            );
+            let same = parent.zip(holder).is_some_and(|(parent, holder)| {
+                hand_off_destination(&state.handed_off_to, parent) == hand_off_destination(&state.handed_off_to, &holder)
+            });
+            if same {
+                return;
+            }
             self.record_project_digest(&mut state, mast_manager, from, route, text, extra, done).ok().map(|(target, _)| target)
         };
         let Some(target) = target else { return };
