@@ -133,7 +133,10 @@ fn walk_roles(
     }
 }
 
-/// Append the roles scoped to `item_id`; whether there were any.
+/// Append the roles scoped to `item_id`; whether it holds a role that adds a
+/// level. A Reviewer or Verifier is a leaf under the item's nearest role: one
+/// level below the item's own Manager, Lead or Coordinator, or level with them
+/// (under the role above) when the item has none. It never adds a level.
 fn push_roles_of(
     snapshot: &WorkOutlineSnapshot,
     item_id: &str,
@@ -148,8 +151,12 @@ fn push_roles_of(
         StandingRoleKind::Lead => 2,
         StandingRoleKind::Coordinator => 3,
         StandingRoleKind::SpaceManager => 4,
+        StandingRoleKind::Reviewer => 5,
+        StandingRoleKind::Verifier => 6,
     });
+    let levelled = roles.iter().any(|role| !role.role.is_check_role());
     for role in &roles {
+        let depth = depth + usize::from(levelled && role.role.is_check_role());
         // A digest is a Lead's report; Managers and Assistants have none.
         let digest = (role.role == StandingRoleKind::Lead)
             .then(|| digests.iter().find(|d| d.lead_item_id == role.scope_item_id))
@@ -164,7 +171,7 @@ fn push_roles_of(
             blockers: digest.map_or(0, |d| d.blockers.len()),
         });
     }
-    !roles.is_empty()
+    levelled
 }
 
 /// Whether `item_id` is `ancestor_id` or one of its descendants. Bounded so a

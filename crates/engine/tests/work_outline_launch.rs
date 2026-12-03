@@ -13676,3 +13676,7 @@ async fn a_space_manager_cannot_force_an_archive() {
     assert!(!rig.core.workspace.chat(&helper).unwrap().unwrap().archived);
     rig.core.shutdown().await;
 }
+
+// Reviewer and Verifier item roles (T5b).
+#[path = "work_outline_launch/review_roles.rs"]
+mod review_roles;

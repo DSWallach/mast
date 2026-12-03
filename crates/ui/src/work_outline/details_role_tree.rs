@@ -46,6 +46,8 @@ impl TreeRole {
             StandingRoleKind::Coordinator => Self::Coordinator,
             StandingRoleKind::Assistant => Self::Assistant,
             StandingRoleKind::SpaceManager => Self::SpaceManager,
+            StandingRoleKind::Reviewer => Self::Reviewer,
+            StandingRoleKind::Verifier => Self::Verifier,
         }
     }
 
@@ -196,6 +198,11 @@ pub(crate) fn role_tree_nodes(
             continue;
         }
         let chat = row.chat_id.as_deref().and_then(|id| chats.iter().find(|chat| chat.id == id));
+        // A Reviewer or Verifier whose chat is archived has left its item, as
+        // the registry rules: the tree drops it, as the Outline drops its rail.
+        if row.kind.is_check_role() && chat.is_some_and(|chat| chat.archived) {
+            continue;
+        }
         // A role whose chat errored is failing, whatever its digest says.
         let state = match chat.map(|chat| chat.status) {
             Some(ChatIndicator::Errored) if row.state != "blocked" => "failing",

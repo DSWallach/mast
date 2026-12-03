@@ -24,10 +24,21 @@ Right-click a work item and choose **Set Role…**, near the top of the menu. A 
 
 Choose **New chat** to continue in Start Chat, or **Existing…** to give the role to one of the Space's ordinary chats. If Mast would refuse the role, the popover shows the reason in place and Start stays off. A role is refused when:
 
-- the item sits under a Coordinator, which cannot start sub-roles;
-- its Workers would be deeper than three levels below the Manager;
+- the item sits under a Coordinator: nothing can be set under a Reviewer, Verifier or Coordinator;
+- its Workers would be deeper than three levels below the Manager, counting the chats that hold the roles, not the work items;
 - the Lead above it already has two sub-roles, or six Workers;
 - the project already runs four Leads and Coordinators.
+
+A role whose chat has been archived is no longer live: the popover skips it, and the new role reports to the next live role above, as Mast does when it starts the role.
+
+## Reviewer and Verifier
+
+Besides its Lead or Coordinator, an item can have one **Reviewer** and one **Verifier**. Choose them in the Set Role popover; they sit on the second row of cards.
+
+- A **Reviewer** reads the item's work and reports what it finds. It can run commands in its worktree, but it never commits, pushes, merges or rebases. It runs at most workspace-write and never wider than the role it reports to lets its chats run, whether started new, handed off to a successor, or given to an existing chat. A chat given the role with no settings of its own gets them capped on its first message. It never runs on Auto. Under a read-only Manager or Coordinator (not a Lead), a Reviewer runs read-only, so a Claude Code Reviewer there has no Bash or git and can only read files.
+- A **Verifier** runs the item's builds and tests through the usual build slots and reports the results. It is never wider than the role it reports to lets its chats run, whether started new, handed off to a successor, or given to an existing chat, including that chat's first message. It runs on Auto only when that role does. Under a read-only Manager or Coordinator, it runs read-only and can't build; the Set Role card then says **Parent is read-only; builds unavailable**. Under a Lead it can still build, since a Lead's chats run up to workspace-write.
+
+Each reports to the item's nearest live Manager, Lead or Coordinator, including one on the item itself. Its finished turns and its report go to that chat. Neither can change the status of the item it checks, or of anything under it; the role it reports to decides. They are leaf roles: nothing can be set under them, and they start no Workers or other chats. They do not count toward a Lead's two sub-roles or six Workers, or the project's four Leads and Coordinators. A second Reviewer or Verifier on the same item is refused with "This item already has a Reviewer" (or Verifier). Once the holder's chat is archived, the item can take a new one. To give either role to an existing chat, the chat must have no live Workers: Set Role doesn't offer a chat that runs Workers, and Mast refuses it with "This chat has live Workers". Finish or archive them first.
 
 ## Space Manager
 
@@ -56,7 +67,7 @@ The Mast Manager is one chat per device that oversees every Space. You designate
 **Role instructions.** The Mast Manager's own role instructions come with its first turn after you start it, with its next turn after you make an existing chat the Mast Manager, and with a hand-off successor's first turn. They come once, not every turn.
 ## Outline
 
-In the outline, a role's row shows its role with a slim rail along the left edge and a label, such as **MANAGER**, **LEAD** or **REVIEWER**, in the role's colour. The row itself is never tinted. Coordinator, Manager, Lead, Reviewer and Verifier rows always show their rail and label. A Coordinator, Manager or Lead rail follows whoever holds the role now: after a hand-off, or when Set Role gives the role to another chat, the earlier chat's row loses that rail. A Reviewer or Verifier keeps the role it was launched with for as long as it lives.
+In the outline, a role's row shows its role with a slim rail along the left edge and a label, such as **MANAGER**, **LEAD** or **REVIEWER**, in the role's colour. The row itself is never tinted. Coordinator, Manager, Lead, Reviewer and Verifier rows always show their rail and label. A Coordinator, Manager or Lead rail follows whoever holds the role now: after a hand-off, or when Set Role gives the role to another chat, the earlier chat's row loses that rail. A Reviewer or Verifier row shows the role its chat holds now; a chat that no longer holds one keeps the Reviewer or Verifier it was launched as. An archived chat has left its item, so its row shows no Reviewer or Verifier rail.
 
 Worker rows stay plain unless you turn on **Worker colour** (see [Colours](#colours)). A chat outside any project, and the Personal Assistant, have no role and stay plain.
 
@@ -77,6 +88,6 @@ Open the right pane beside a role chat (Manager, Coordinator or Lead) and choose
 
 The tab is an accordion. **Required Actions** comes first, directly under the header, and **Coordination** comes last. Sections that need you open on their own: open Required Actions, a role that is blocked or failing, a Reviewer or Verifier with a review due, and child items waiting on you. Other sections fold to one line with a short summary, such as **Manager · 5 roles** or **0 open**. Click a section header to open or fold it. Mast remembers your choice for each item. If you fold a section while it needs you, it stays folded only until that need passes: the next blocker or request opens it again. Once a section no longer needs you, it goes back to your choice. **Expand all** and **Collapse all** in the tab header open or fold every section of the tab for this item; they don't change the Overview page. You can reply to or resolve a Required Action from its section without leaving the tab.
 
-**Coordination**, at the bottom of the tab, shows the item's roles as a connector tree to three levels: the Manager, then Leads, then the Coordinators, Reviewers and Verifiers under them. Each node shows its role colour as an edge, its state and any blockers. The chat beside the tab is marked **this chat**. Click a node, or Tab to it and press Enter, to open its chat. Reviewers and Verifiers are the chats a role chat started in that role; chats started before Mast recorded launch roles don't appear.
+**Coordination**, at the bottom of the tab, shows the item's roles as a connector tree to three levels: the Manager, then Leads, then the Coordinators, Reviewers and Verifiers under them. Each node shows its role colour as an edge, its state and any blockers. The chat beside the tab is marked **this chat**. Click a node, or Tab to it and press Enter, to open its chat. Reviewers and Verifiers are the chats that hold the role on an item, set with Set Role, and the chats a role chat started in that role; chats started before Mast recorded launch roles don't appear. A Reviewer or Verifier is a leaf, one level under the role on its own item, or level with where that role would sit when its item has none. An archived holder leaves the tree.
 
 If you leave the tab with an unsaved instruction edit, Mast asks before it drops the edit: **Keep Editing** or **Discard**. The chat item tab for a chat started under a role chat shows who it **Reports to**.

@@ -43,6 +43,8 @@ pub fn role_holder_label(workspace: &WorkspaceHost, chat_id: &str) -> Option<&'s
         Some(StandingRoleKind::Manager) => return Some("Manager"),
         Some(StandingRoleKind::Coordinator) => return Some("Coordinator"),
         Some(StandingRoleKind::Lead) => return Some("Lead"),
+        // A Reviewer or Verifier is a leaf check role, messaged like a Worker.
+        Some(StandingRoleKind::Reviewer | StandingRoleKind::Verifier) => return None,
         // A turned-off Space Manager's row, or the assistant row: no role.
         Some(StandingRoleKind::SpaceManager | StandingRoleKind::Assistant) | None => {}
     }

@@ -711,6 +711,8 @@ impl SessionsEngine {
                 StandingRoleKind::Coordinator => ProfileRole::Coordinator,
                 StandingRoleKind::Assistant => ProfileRole::Interactive,
                 StandingRoleKind::SpaceManager => ProfileRole::Manager,
+                StandingRoleKind::Reviewer => ProfileRole::Reviewer,
+                StandingRoleKind::Verifier => ProfileRole::Verifier,
             }
         } else if workspace.peer_lead_item(chat_id).is_some() {
             ProfileRole::Lead
