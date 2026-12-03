@@ -1,6 +1,7 @@
 [Unit]
 Description=Prune build output from idle Mast slot targets when /mnt/rust-builds or /home runs low
-RequiresMountsFor=/mnt/rust-builds
+# No RequiresMountsFor=/mnt/rust-builds: the /home pass (slots d e) must run without that disk. The
+# script refuses the /mnt pass itself when it is not mounted and then logs under ~/.local/state.
 
 [Service]
 Type=oneshot

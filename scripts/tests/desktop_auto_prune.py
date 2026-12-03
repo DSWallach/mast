@@ -212,6 +212,18 @@ with tempfile.TemporaryDirectory(prefix="mast-auto-prune-home-") as directory:
         assert "skip slot d" in out and f"not a mast-target-d under {volume}" in out, out
         assert not (volume / "mast-target-a/debug").exists(), out
         assert (home / "Work/mast-target-e/debug/deps").is_dir()
+        # Without the build volume (here: the default /mnt/rust-builds, when it is not mounted) the
+        # /home pass still runs, and the log goes under ~/.local/state, not into the mount point.
+        if not os.path.ismount("/mnt/rust-builds"):
+            bare = {k: v for k, v in env.items() if k not in ("MAST_PRUNE_ROOT", "MAST_PRUNE_LOG")}
+            out = subprocess.run([sys.executable, "-I", str(script), "--home-min-free-gib", "1000000",
+                                  "--home-target-free-gib", "1000000"], env=bare,
+                                 capture_output=True, text=True)
+            assert out.returncode == 1, out.stderr + out.stdout
+            assert "refused: /mnt/rust-builds is not mounted" in out.stdout, out.stdout
+            assert f"{home}: start: free" in out.stdout and "skip slot e" in out.stdout, out.stdout
+            fallback = home / ".local/state/mast/desktop-auto-prune.log"
+            assert "not mounted" in fallback.read_text(), "no fallback log"
     finally:
         busy_e.close()
 

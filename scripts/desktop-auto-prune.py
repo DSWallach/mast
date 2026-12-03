@@ -35,7 +35,10 @@ held up. Sizes for --dry-run are measured after the locks are released. An OSErr
 logged and the run moves on to the next slot.
 After each delete the filesystem is synced (sync -f) before free space is measured again, because
 btrfs (/home) only returns freed extents at its next commit.
-Every run appends to /mnt/rust-builds/desktop-auto-prune.log, rotated to .log.1 at 256 KiB.
+Every run appends to /mnt/rust-builds/desktop-auto-prune.log, rotated to .log.1 at 256 KiB; when
+/mnt/rust-builds is not mounted it logs to ~/.local/state/mast/desktop-auto-prune.log instead (never
+into the bare mount point), refuses the /mnt pass, still runs the /home pass, and exits 1. The unit
+therefore does not require the /mnt mount.
 
 Install on the desktop (from the laptop, through `ssh -o BatchMode=yes desktop` only): copy this file
 and prune-cargo-target.py to ~/.local/libexec/mast/, the two units in scripts/systemd/ to
@@ -59,7 +62,17 @@ HOME_ROOT = Path(os.environ.get("MAST_PRUNE_HOME_ROOT", "/home"))
 SLOT_PREFIX = os.environ.get("REMOTE_CARGO_SLOT_PREFIX", "/tmp/remote-cargo-slot-")
 JOB_DIR = Path(os.environ.get("MAST_PRUNE_JOB_DIR", "/tmp"))
 RUN_LOCK = os.environ.get("MAST_PRUNE_RUN_LOCK", "/tmp/desktop-auto-prune.lock")
-LOG = Path(os.environ.get("MAST_PRUNE_LOG", str(ROOT / "desktop-auto-prune.log")))
+FALLBACK_LOG = HOME / ".local/state/mast/desktop-auto-prune.log"
+
+
+def log_path():
+    """The log on the build volume, or under ~/.local/state when that volume is not mounted, so a
+    missing disk never gets a log written into its bare mount point."""
+    if os.environ.get("MAST_PRUNE_LOG"):
+        return Path(os.environ["MAST_PRUNE_LOG"])
+    if os.environ.get("MAST_PRUNE_ROOT") or os.path.ismount(ROOT):
+        return ROOT / "desktop-auto-prune.log"
+    return FALLBACK_LOG
 LOG_MAX_BYTES = 256 * 1024
 TRASH = ".auto-prune-trash-"
 PROFILE_MARKERS = (".fingerprint", ".cargo-lock")
@@ -94,6 +107,7 @@ class Log:
         try:
             if self.path.exists() and self.path.stat().st_size > LOG_MAX_BYTES:
                 os.replace(self.path, self.path.with_name(self.path.name + ".1"))
+            self.path.parent.mkdir(parents=True, exist_ok=True)
             with open(self.path, "a", encoding="utf-8") as out:
                 out.write("\n".join(self.lines) + "\n")
         except OSError as error:
@@ -356,7 +370,7 @@ def main():
     if args.home_target_free_gib < args.home_min_free_gib:
         parser.error("--home-target-free-gib must be at least --home-min-free-gib")
 
-    log = Log(LOG, args.dry_run)
+    log = Log(log_path(), args.dry_run)
     run_lock = try_lock(RUN_LOCK, create=True)
     if run_lock is None:
         print("another desktop-auto-prune run is active", file=sys.stderr)
