@@ -1111,7 +1111,8 @@ impl Render for Walkthrough {
             .p_2()
             .when(true, crate::components::changes_body_text)
             .text_color(theme.text)
-            .bg(theme.bg)
+            // No fill: the host paints it (the pane fill in the right pane,
+            // the page background full width; D-70).
             .children(crate::components::help_card(
                 "review-walkthrough",
                 "Walkthrough",

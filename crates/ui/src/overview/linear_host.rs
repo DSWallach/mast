@@ -762,7 +762,7 @@ impl Overview {
                     .flex_col()
                     .border_r_1()
                     .border_color(theme.border)
-                    .bg(theme.surface)
+                    .bg(theme.page_bg())
                     .child(self.column_header(&theme, cx))
                     .when_some(panel, |el, panel| {
                         el.child(div().flex_1().min_h_0().child(panel))
