@@ -1,0 +1,78 @@
+# Set Role C, SR-C-4 (Dark): a Reviewer and a Verifier on one item. The roles-rows world seeds
+# engine data only: "Features" is a project whose Manager is "Review the workspace"; "Export transcript"
+# holds no role and has the Manager above it. The two spare chats take the Reviewer and the Verifier.
+name: roles-set-role-c4-dark
+world: { preset: roles-rows, seed: 1 }
+screenshot: every-step
+steps:
+  - expect:
+      visible: "button[name='Keyboard navigation']"
+      timeout_ms: 10000
+    caption: The outline shows the items under the Features project.
+  - key: "mod-,"
+    caption: Open Settings.
+  - click: "#settings-nav-Appearance"
+    caption: Open Appearance.
+  - click: "#appearance-Dark"
+    caption: Use the Dark appearance.
+  - click: "#settings-back"
+    caption: Leave Settings.
+  # SR-C-4: a Reviewer is set on "Export transcript" (under the project's Manager) and its chat's row draws the Reviewer rail;
+  # a second Reviewer on the item is refused inline.
+  - right_click: "button[name='Export transcript']"
+    caption: Open the menu of "Export transcript".
+  - click: "#outline-menu-set-role"
+    caption: Choose Set Role….
+  - click: "#set-role-card-reviewer"
+    caption: Pick the Reviewer card, on the second row with the Verifier.
+  - click: "#set-role-mode-existing"
+    caption: Use an existing chat.
+  - click: "#set-role-adopt:*"
+    caption: Pick the first chat that can take the role.
+  - click: "#set-role-submit"
+    caption: Use this chat as the item's Reviewer.
+  - expect:
+      visible: "#outline-rail-reviewer"
+      not_visible: "#set-role-popover"
+      timeout_ms: 10000
+    criterion: SR-C-4.rail.dark
+    caption: The popover closes and the chat's row draws the Reviewer rail and label.
+  - right_click: "button[name='Export transcript']"
+    caption: Open the menu of "Export transcript" again.
+  - click: "#outline-menu-set-role"
+    caption: Choose Set Role….
+  - click: "#set-role-card-reviewer"
+    caption: Pick the Reviewer card again.
+  - expect:
+      text: "This item already has a Reviewer"
+      within: "#set-role-refusal"
+      timeout_ms: 10000
+    criterion: SR-C-4.dark
+    caption: A second Reviewer is refused inline.
+  - expect:
+      visible: "#set-role-submit-off"
+    caption: Start is off while the refusal stands.
+  - key: "escape"
+    caption: Dismiss it.
+  # SR-C-4 outline: a Verifier joins the Reviewer on the same item; both rows carry their rail and label.
+  - right_click: "button[name='Export transcript']"
+    caption: Open the menu of "Export transcript" once more.
+  - click: "#outline-menu-set-role"
+    caption: Choose Set Role….
+  - click: "#set-role-card-verifier"
+    caption: Pick the Verifier card; one Verifier may sit beside the Reviewer.
+  - click: "#set-role-mode-existing"
+    caption: Use an existing chat.
+  - click: "#set-role-adopt:*"
+    caption: Pick the first chat that can take the role.
+  - click: "#set-role-submit"
+    caption: Use this chat as the item's Verifier.
+  - expect:
+      visible: "#outline-rail-reviewer"
+    caption: The Reviewer row keeps its rail.
+  - expect:
+      visible: "#outline-rail-verifier"
+      not_visible: "#set-role-popover"
+      timeout_ms: 10000
+    criterion: SR-C-4.outline.dark
+    caption: The outline shows a Reviewer row and a Verifier row, each with its rail and label.
