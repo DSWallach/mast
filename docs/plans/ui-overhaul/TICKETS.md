@@ -146,3 +146,5 @@ The first T1 and T2 workers ran in-session and stopped at a session restart. The
 - **T2 nits:** hover reopens the pop-up after Esc or ←; the placeholder says "items and chats"; `MoveUnder::has_choice` is unused; the pop-up keeps keyboard focus while other rows are hovered.
 - **T12a docs (fold into T12 phase B):** the `CheckLivingDocDriftParams` doc in crates/proto/src/project_document_inventory.rs and the "Check drift now" bullet in IMPLEMENTATION.md still say Space-folder HEAD. Correct both to the last landed commit.
 - **After D-70 sign-off:** redraw the Appearance Layout card previews (crates/ui/src/components/settings_parts.rs). They still draw a right pane in every layout. T3 only fixed the Compact card text.
+- **T2 review nit:** in crates/ui-driver/scenarios/reparent-chat.yaml step 7 (line 22), add `not_visible` for the row the filter hides.
+- **T1 review nit:** add a test that the bridge's `/appearance` route now returns 404.
