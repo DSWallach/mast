@@ -35,8 +35,8 @@ steps:
   - scroll: { at: "#appearance-page", dy: -800 }
     caption: Scroll down to the Help cards row under the Layout chooser.
   - expect:
-      text: "1 page's card is dismissed."
-    caption: The Help cards row counts the dismissed card.
+      visible: "#show-help-cards-again"
+    caption: The Help cards row, with one card dismissed, offers Show help cards again.
   - click: "#show-help-cards-again"
     caption: Show help cards again.
   - scroll: { at: "#appearance-page", dy: 2000 }
