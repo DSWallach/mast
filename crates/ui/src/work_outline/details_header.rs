@@ -59,6 +59,7 @@ impl WorkItemDetails {
             });
         let waiting = item.waiting_until.map(|until| format!("Waiting until {}", day_label(until)));
         let created_by = self.render_created_by(item, theme, cx);
+        let directives = self.render_directive_chip(item, _snapshot, theme, cx);
         div()
             .flex()
             .flex_wrap()
@@ -75,6 +76,7 @@ impl WorkItemDetails {
             .when(item.is_project, |el| {
                 el.child(header_chip("work-item-project-chip", "Project", theme.text_muted, theme.border))
             })
+            .when_some(directives, |el, chip| el.child(chip))
             .when_some(created_by, |el, line| el.child(line))
             .into_any_element()
     }

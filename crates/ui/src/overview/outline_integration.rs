@@ -153,8 +153,13 @@ impl Overview {
             &self.outline_chats,
             &RequestScope::Global,
         );
-        let open = needs_you_count(&spaces, native.len());
-        let label = needs_you_row_label(open);
+        // R20 route 1: FYI (notices, directive cards) is counted apart, in
+        // grey, so it never reads as a stuck worker; only waiting requests
+        // take the attention colour.
+        let split = crate::work_outline::directive_routes::needs_you_split(&spaces, native.len());
+        debug_assert_eq!(split.total(), needs_you_count(&spaces, native.len()));
+        let label = needs_you_row_label(split.waiting);
+        let fyi = split.fyi_label();
         out.push(
             pill(
                 "outline-required-actions",
@@ -167,8 +172,19 @@ impl Overview {
                 "Requests waiting on you",
                 HintKey::Command(WorkOutlineCommand::OpenRequiredActions),
             )
-            .when(open > 0, |el| {
+            .when(split.waiting > 0, |el| {
                 el.text_color(crate::work_outline::chips::attention_color(theme))
+            })
+            .when_some(fyi, |el, fyi| {
+                el.flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .debug_selector(|| "outline-required-actions-fyi".into())
+                            .text_color(theme.text_faint)
+                            .child(SharedString::from(fyi)),
+                    )
             })
             .on_click(cx.listener(|this, _, _, cx| {
                 if this.required_actions_panel.is_some() {

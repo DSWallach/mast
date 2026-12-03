@@ -77,18 +77,22 @@ impl Shell {
             &chrono::Local,
         );
         if self.settings.menu_bar_needs_you {
-            let (requests, proposals) = {
+            let (requests, proposals, directives) = {
                 use crate::work_outline::required_actions::{self, NeedsGroup, ProposalReviewTarget};
                 use mast_proto::UserActionPriority;
 
                 let state = self.state.read(cx);
                 let mut requests = Vec::new();
                 let mut proposals = Vec::new();
+                let mut directive_cards = Vec::new();
                 for space in &state.spaces {
                     let load = state.work_outline(&space.id);
                     let Some(snapshot) = load.snapshot() else {
                         continue;
                     };
+                    directive_cards.extend(
+                        crate::work_outline::directive_routes::project_cards(&space.id, snapshot),
+                    );
                     for request in snapshot
                         .user_action_requests
                         .iter()
@@ -159,9 +163,12 @@ impl Shell {
                         });
                     }
                 }
-                (requests, proposals)
+                let directives = crate::work_outline::directive_routes::DirectiveSummary::of(&directive_cards);
+                (requests, proposals, directives)
             };
             menu_bar::insert_requests(&mut view, requests, proposals, utc_now);
+            // R20 route 3: the directive count, the same words as the header chip.
+            menu_bar::insert_directives_line(&mut view, directives.menu_line(utc_now.timestamp_millis()));
         }
         if self.menu_bar.last.as_ref() != Some(&view) {
             menu_bar::apply(Some(&view));

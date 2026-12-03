@@ -987,6 +987,15 @@ pub(crate) fn insert_requests(
     view.items.splice(1..1, items);
 }
 
+/// R20 route 3: one information line under the title naming the directive
+/// changes waiting for review (`Directives: 4 to review · confirms 5h`). The
+/// card itself is listed with the requests; this line is the count.
+pub(crate) fn insert_directives_line(view: &mut MenuView, line: Option<String>) {
+    if let Some(line) = line {
+        view.items.insert(1.min(view.items.len()), Item::Line { text: Styled::plain(line), indent: 0 });
+    }
+}
+
 /// Usage and, when enabled, chats that need the user.
 pub fn build_usage_menu<Tz: TimeZone>(input: &MenuInput<'_>, show_needs_you: bool, tz: &Tz) -> MenuView
 where

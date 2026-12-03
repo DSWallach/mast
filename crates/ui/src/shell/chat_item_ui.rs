@@ -240,6 +240,29 @@ impl Shell {
     // Header
     // ----------------------------------------------------------------------
 
+    /// R20 route 2: on a project's Manager chat, the project's directive
+    /// chip (`Directives: 4 to review · confirms 5h`; no countdown in
+    /// Compact). It opens the project's page on the Directives section.
+    fn render_manager_directive_chip(&self, chat_id: &str, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use crate::work_outline::directive_routes::{DirectiveSummary, manager_card};
+        let card = {
+            let state = self.state.read(cx);
+            let space_id = state.chats.iter().find(|chat| chat.id == chat_id)?.space_id.clone()?;
+            let snapshot = state.work_outline(&space_id).snapshot().cloned()?;
+            manager_card(&space_id, &snapshot, chat_id)?
+        };
+        let label = DirectiveSummary::of([&card])
+            .chip_label(chrono::Utc::now().timestamp_millis(), !theme.ui_style.behavior.status_bar)?;
+        let (space_id, item_id) = (card.space_id, card.project_id);
+        Some(
+            crate::components::directive_review_chip("chat-header-directives-chip", label, theme)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_work_item_in_overview(space_id.clone(), item_id.clone(), cx)
+                }))
+                .into_any_element(),
+        )
+    }
+
     /// Metadata floating immediately under the overlaid titlebar: a trimmed
     /// clickable breadcrumb, the title, the attention badges, and one chip row
     /// (model, account, branch, PR, ticket). Participates in the column's flex
@@ -266,6 +289,7 @@ impl Shell {
         let crumbs = self.render_header_breadcrumb(&facts, theme, cx);
         let badges = self.render_header_badges(&facts, theme, cx);
         let admin_badge = self.render_admin_badge(&chat_id, "chat-header", theme, cx);
+        let directives = self.render_manager_directive_chip(&chat_id, theme, cx);
         let chips = self.render_header_chips(&facts, theme, cx);
         let scheduled_history = self.state.read(cx).selected_chat_row().and_then(|c| c.scheduled_task_info.clone()).map(|t| {
             let task_id = t.task_id.clone();
@@ -319,6 +343,7 @@ impl Shell {
                         .children(scheduled_latest)
                         .children(scheduled_history)
                         .children(admin_badge)
+                        .children(directives)
                         .children(badges)
                         .child(crate::components::shell_parts::chat_header_menu(theme)
                             .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {

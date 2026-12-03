@@ -23,6 +23,8 @@ pub(crate) use settings_parts::{
 
 mod help_card_parts;
 pub use help_card_parts::help_card;
+mod directive_parts;
+pub use directive_parts::directive_review_chip;
 mod outline_parts;
 mod changes_parts;
 pub(crate) use changes_parts::*;

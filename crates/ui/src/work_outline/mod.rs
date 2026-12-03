@@ -30,6 +30,7 @@ pub(crate) mod command;
 pub(crate) mod convert;
 pub(crate) mod details_panel;
 pub(crate) mod directive_diff;
+pub(crate) mod directive_routes;
 pub(crate) mod directive_rows;
 pub(crate) mod directives_model;
 pub(crate) mod directives_store;

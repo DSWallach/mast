@@ -112,6 +112,9 @@ pub(crate) struct RequiredActionRow {
     /// The per-project directive review card (`directives:<project>`): drawn by
     /// the directive card, with no Approve, Decline or Dismiss of its own.
     pub directive_review: bool,
+    /// The engine's directive confirm or lapse notice: its action opens the
+    /// project's Directives section (R20 route 5).
+    pub directive_notice: Option<super::directive_routes::DirectiveNotice>,
     /// Made by the engine's `propose_approval_rule` tool: an agent's approve
     /// request under the reserved proposal `dedupeKey`. Only such a card may
     /// offer Accept; the title alone proves nothing.
@@ -390,6 +393,11 @@ fn row_for(
         merged_pr_completion: system && request.dedupe_key.as_deref().is_some_and(|key| key.starts_with("merged-pr-completion:")),
         directive_review: system
             && request.dedupe_key.as_deref().is_some_and(|key| key.starts_with(mast_proto::directives::DIRECTIVE_CARD_KEY_PREFIX)),
+        directive_notice: if system {
+            super::directive_routes::DirectiveNotice::of_key(request.dedupe_key.as_deref())
+        } else {
+            None
+        },
         pr_url,
         created_at: request.created_at,
         duplicates,
@@ -1436,6 +1444,9 @@ mod tests {
             card("card", "directives:api", true),
             card("lookalike", "directives:api", false),
             card("other", "directives-overflow:api", true),
+            card("confirmed", "directive-autoconfirm:api", true),
+            card("lapsed", "directive-lapsed:api", true),
+            card("fake-lapsed", "directive-lapsed:api", false),
             request("plain", "s1", UI, CHAT_UI, "Plain question"),
         ];
         let rows = collect_rows(&spaces(snapshot), &[], &RequestScope::Global);
@@ -1446,6 +1457,11 @@ mod tests {
         assert!(!row("other").directive_review, "the overflow notice is not the card");
         assert!(!row("plain").directive_review);
         assert_eq!(row("plain").group, NeedsGroup::Blocking, "any other request is classified as before");
+        use super::directive_routes::DirectiveNotice;
+        assert_eq!(row("confirmed").directive_notice, Some(DirectiveNotice::AutoConfirmed));
+        assert_eq!(row("lapsed").directive_notice, Some(DirectiveNotice::Lapsed));
+        assert_eq!(row("fake-lapsed").directive_notice, None, "only the engine's notice carries the action");
+        assert_eq!(row("card").directive_notice, None);
 
         let mut notifier = UserActionNotifier::default();
         notifier.observe("s1", &with(vec![]));

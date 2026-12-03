@@ -1811,6 +1811,18 @@ impl RequiredActionsList {
                     })),
                 )
                 .children(pr_link)
+                .when_some(row.directive_notice, |el, notice| {
+                    let selector = format!("directive-notice-{}-{id}", notice.slug());
+                    let (space_id, item_id) = (row.space_id.clone(), row.work_item_id.clone());
+                    el.child(
+                        Self::button(SharedString::from(selector.clone()), notice.action_label(), !busy, theme)
+                            .debug_selector(move || selector.clone())
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                let (space_id, item_id) = (space_id.clone(), item_id.clone());
+                                cx.emit(RequiredActionsEvent::OpenDirectives { space_id, item_id })
+                            })),
+                    )
+                })
                 .when(!resolving, |mut el| {
                     use mast_proto::work_outline_user_actions::UserActionKind;
                     if matches!(
