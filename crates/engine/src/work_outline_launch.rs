@@ -3534,13 +3534,7 @@ No active workers.");
             .registry_row(mast_doc::KIND_WORK_ITEM_CHAT_ASSIGNMENTS, child_id)
             .filter(|row| !row.deleted);
         if child_assignment.is_none() {
-            self.mutate(WorkOutlineMutation::AssignChatToWorkItem(
-                AssignChatToWorkItemParams {
-                    chat_id: child_id.to_owned(),
-                    work_item_id: item,
-                    operation_id: derive_id(&op, roles::ASSIGNMENT),
-                },
-            ))?;
+            self.inherit_assignment(child_id, item, &op)?;
         }
         if let Some(binding) = self.workspace.chat_execution_binding(parent_id)
             && self.workspace.chat_execution_binding(child_id).is_none()
@@ -3557,16 +3551,33 @@ No active workers.");
             )?;
         }
         if let Some(pin) = self.workspace.selected_instruction_revision(parent_id) {
-            self.mutate(WorkOutlineMutation::ApplyInstructionRevision(
-                ApplyInstructionRevisionParams {
-                    chat_id: child_id.to_owned(),
-                    revision_id: pin.revision_id,
-                    reason: InstructionApplicationReason::ForkInherit,
-                    turn_boundary: None,
-                    operation_id: op,
-                },
-            ))?;
+            self.inherit_instruction_pin(child_id, pin.revision_id, op)?;
         }
+        Ok(())
+    }
+
+    // The two mutations below are built in their own frames: a work-outline mutation is a
+    // large value, and holding both in `inherit_from_parent` costs stack on the launch path,
+    // which runs close to the debug worker-stack budget (see the STACK RULE in `rpc.rs`).
+    #[inline(never)]
+    fn inherit_assignment(&self, child_id: &str, item: String, op: &str) -> Result<(), WorkOutlineError> {
+        self.mutate(WorkOutlineMutation::AssignChatToWorkItem(AssignChatToWorkItemParams {
+            chat_id: child_id.to_owned(),
+            work_item_id: item,
+            operation_id: derive_id(op, roles::ASSIGNMENT),
+        }))?;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn inherit_instruction_pin(&self, child_id: &str, revision_id: String, op: String) -> Result<(), WorkOutlineError> {
+        self.mutate(WorkOutlineMutation::ApplyInstructionRevision(ApplyInstructionRevisionParams {
+            chat_id: child_id.to_owned(),
+            revision_id,
+            reason: InstructionApplicationReason::ForkInherit,
+            turn_boundary: None,
+            operation_id: op,
+        }))?;
         Ok(())
     }
 }
