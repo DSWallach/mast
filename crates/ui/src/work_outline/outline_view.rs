@@ -3358,6 +3358,9 @@ impl OutlineView {
         let guides = self.guide_layer(ix, compact, theme, cx);
         let flash = self.move_flash_overlay(&key, theme);
         use mast_theme::RoleColorKey;
+        // TODO(A7): Item Manager and Coordinator rows come from A2/A3; this
+        // branch has one Manager row kind, painted as ProjectManager. A7 maps
+        // those rows to RoleColorKey::ItemManager and ::Coordinator here.
         let paint_key = if manager {
             Some(RoleColorKey::ProjectManager)
         } else if pinned {
@@ -3382,9 +3385,6 @@ impl OutlineView {
         .when_some(row.open_chat().filter(|chat| !chat.dangling), |el, chat| {
             el.role(gpui::Role::Button).aria_label(chat.chat.title.clone())
         })
-        .when(highlighted, |el| {
-            el.border_color(crate::components::outline_row_highlight(theme))
-        })
         // A Manager keeps its own accent strip; pinning one adds the pinned
         // accent as its outline.
         .when_some(
@@ -3395,6 +3395,10 @@ impl OutlineView {
         )
         .when_some(role_border, |el, border| {
             el.border_color(border)
+        })
+        // The keyboard highlight wins over any role border.
+        .when(highlighted, |el| {
+            el.border_color(crate::components::outline_row_highlight(theme))
         })
         .when((selected || in_group) && focused, |el| {
             el.bg(theme.element_active)

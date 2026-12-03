@@ -1,5 +1,5 @@
 #[test]
-fn role_colours_load_recovers_an_invalid_hex_and_preserves_valid_overrides() {
+fn malformed_role_colour_hex_falls_back() {
     use mast_theme::{AccentPreset, Color, OutlineColor, RoleColorKey};
 
     let dir = tempfile::tempdir().unwrap();
@@ -28,6 +28,41 @@ fn role_colours_load_recovers_an_invalid_hex_and_preserves_valid_overrides() {
     );
     settings.save(dir.path()).unwrap();
     assert_eq!(UiSettings::load(dir.path()).role_colors, settings.role_colors);
+}
+
+#[test]
+fn role_colour_bad_entries_never_reset_other_settings() {
+    use mast_theme::{AccentPreset, OutlineColor, RoleColorKey};
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        UiSettings::path(dir.path()),
+        r##"{"filesWordWrap":true,"roleColors":{
+            "futureRole":{"highlight":{"preset":"blue"}},
+            "pinned":"blue",
+            "itemManager":42,
+            "coordinator":{"highlight":{"preset":"blue"}}
+        }}"##,
+    )
+    .unwrap();
+    let settings = UiSettings::load(dir.path());
+    assert!(settings.files_word_wrap, "a bad roleColors entry reset UiSettings");
+    assert_eq!(settings.role_colors.len(), 1);
+    assert_eq!(
+        settings.role_colors[&RoleColorKey::Coordinator].highlight,
+        OutlineColor::Preset(AccentPreset::Blue)
+    );
+
+    for role_colors in [r#""nope""#, "[1,2]", "7"] {
+        std::fs::write(
+            UiSettings::path(dir.path()),
+            format!(r#"{{"filesWordWrap":true,"roleColors":{role_colors}}}"#),
+        )
+        .unwrap();
+        let settings = UiSettings::load(dir.path());
+        assert!(settings.files_word_wrap, "roleColors {role_colors} reset UiSettings");
+        assert!(settings.role_colors.is_empty());
+    }
 }
 
 #[test]

@@ -332,10 +332,29 @@ where
 {
     use mast_theme::{OutlineColor, RoleColors};
 
-    let raw = BTreeMap::<mast_theme::RoleColorKey, serde_json::Value>::deserialize(deserializer)?;
+    // Read loosely: an unknown key or a malformed entry is skipped with a
+    // warning and never fails the whole settings file.
+    let raw = match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::Object(map) => map,
+        serde_json::Value::Null => return Ok(BTreeMap::new()),
+        other => {
+            tracing::warn!(value = %other, "roleColors is not an object, using theme defaults");
+            return Ok(BTreeMap::new());
+        }
+    };
     Ok(raw
         .into_iter()
-        .filter_map(|(key, value)| {
+        .filter_map(|(name, value)| {
+            let Ok(key) = serde_json::from_value::<mast_theme::RoleColorKey>(
+                serde_json::Value::String(name.clone()),
+            ) else {
+                tracing::warn!(key = %name, "Unknown role colour key, ignoring it");
+                return None;
+            };
+            if !value.is_object() {
+                tracing::warn!(?key, "Role colour entry is not an object, using theme default");
+                return None;
+            }
             let read = |field| match value.get(field).cloned().map(serde_json::from_value) {
                 Some(Ok(color)) => color,
                 Some(Err(error)) => {

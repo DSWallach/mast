@@ -69,6 +69,67 @@ fn action(
         .child(label.into())
 }
 
+/// Project and Item Managers share the Manager hue by design.
+fn shares_manager_hue(a: RoleColorKey, b: RoleColorKey) -> bool {
+    let family = [RoleColorKey::ProjectManager, RoleColorKey::ItemManager];
+    family.contains(&a) && family.contains(&b)
+}
+
+fn role_colour_warnings(theme: &Theme) -> Vec<SharedString> {
+    let mut warnings = Vec::new();
+    for (index, key) in VISIBLE_ROLES.into_iter().enumerate() {
+        let fill = theme.role_strip(key);
+        for other in &VISIBLE_ROLES[..index] {
+            if shares_manager_hue(*other, key) {
+                continue;
+            }
+            let other_fill = theme.role_strip(*other);
+            if fill.s >= 0.15 && other_fill.s >= 0.15 && hue_distance(fill, other_fill) < 0.12 {
+                warnings.push(SharedString::from(format!(
+                    "{} and {} have similar highlights.",
+                    other.label(),
+                    key.label()
+                )));
+            }
+        }
+        if theme
+            .role_border(key)
+            .is_some_and(|border| contrast_ratio(border, theme.bg) < 1.5)
+        {
+            warnings.push(SharedString::from(format!(
+                "The {} border has low contrast.",
+                key.label()
+            )));
+        }
+    }
+    warnings
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mast_theme::{AccentSelection, SurfacePreference, ThemeRegistry};
+
+    #[test]
+    fn default_role_colours_show_no_similar_highlight_warning() {
+        for appearance in [mast_theme::Appearance::Light, mast_theme::Appearance::Dark] {
+            for variant in ThemeRegistry::builtin().variants_for(appearance) {
+                let theme = Theme::from_variant(
+                    variant,
+                    AccentSelection::ThemeDefault,
+                    SurfacePreference::Opaque,
+                );
+                let warnings = role_colour_warnings(&theme);
+                assert!(
+                    !warnings.iter().any(|w| w.contains("Project Manager and Item Manager")),
+                    "{}: {warnings:?}",
+                    variant.id
+                );
+            }
+        }
+    }
+}
+
 impl AppearancePage {
     pub(super) fn render_role_colours(
         &self,
@@ -155,29 +216,7 @@ impl AppearancePage {
                     .text_color(theme.text)
                     .child(key.label())
             }));
-        let mut warnings = Vec::new();
-        for (index, key) in VISIBLE_ROLES.into_iter().enumerate() {
-            let fill = theme.role_strip(key);
-            for other in &VISIBLE_ROLES[..index] {
-                let other_fill = theme.role_strip(*other);
-                if fill.s >= 0.15 && other_fill.s >= 0.15 && hue_distance(fill, other_fill) < 0.12 {
-                    warnings.push(SharedString::from(format!(
-                        "{} and {} have similar highlights.",
-                        other.label(),
-                        key.label()
-                    )));
-                }
-            }
-            if theme
-                .role_border(key)
-                .is_some_and(|border| contrast_ratio(border, theme.bg) < 1.5)
-            {
-                warnings.push(SharedString::from(format!(
-                    "The {} border has low contrast.",
-                    key.label()
-                )));
-            }
-        }
+        let warnings = role_colour_warnings(theme);
 
         div()
             .id("role-colours")

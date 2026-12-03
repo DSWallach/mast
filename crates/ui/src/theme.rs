@@ -2152,7 +2152,7 @@ mod tests {
     }
 
     #[test]
-    fn role_colours_preserve_legacy_defaults_and_select_a_coordinator_hue() {
+    fn role_colour_defaults_match_todays_look() {
         use RoleColorKey::*;
 
         for appearance in [mast_theme::Appearance::Light, mast_theme::Appearance::Dark] {
@@ -2169,6 +2169,10 @@ mod tests {
                     let pinned = theme.pinned_accent();
                     assert_eq!(theme.role_strip(Pinned), pinned);
                     assert_eq!(theme.pinned_icon(), pinned);
+                    // Today's hues, now drawn as strips rather than washes.
+                    assert_eq!(theme.role_strip(Pinned).h, pinned.h);
+                    assert_eq!(theme.role_strip(ProjectManager).h, manager.h);
+                    assert_eq!(theme.role_strip(ItemManager).h, manager.h);
                     assert_eq!(theme.role_strip(ProjectManager), manager);
                     assert_eq!(theme.role_strip(ItemManager), manager.opacity(0.6));
                     assert_eq!(theme.role_strip(SpaceManager), theme.role_strip(ProjectManager));
@@ -2217,8 +2221,7 @@ mod tests {
     ];
 
     #[test]
-    fn every_role_key_resolves_in_light_and_dark_and_defaults_stay_distinct() {
-        use RoleColorKey::*;
+    fn every_role_colour_key_resolves_in_light_and_dark() {
         for appearance in [mast_theme::Appearance::Light, mast_theme::Appearance::Dark] {
             for variant in ThemeRegistry::builtin().variants_for(appearance) {
                 let theme = Theme::from_variant(variant, AccentSelection::ThemeDefault, SurfacePreference::Opaque);
@@ -2234,6 +2237,16 @@ mod tests {
                         assert_eq!(custom.role_strip(key).a, 1.0, "{} {key:?} {preset:?}", variant.id);
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn role_colour_defaults_are_distinct() {
+        use RoleColorKey::*;
+        for appearance in [mast_theme::Appearance::Light, mast_theme::Appearance::Dark] {
+            for variant in ThemeRegistry::builtin().variants_for(appearance) {
+                let theme = Theme::from_variant(variant, AccentSelection::ThemeDefault, SurfacePreference::Opaque);
                 // Manager-family keys share one hue by design; every other pair differs.
                 let alias = |a: RoleColorKey, b: RoleColorKey| {
                     let family = [ProjectManager, ItemManager, SpaceManager];
