@@ -129,6 +129,20 @@ impl SmallWorld {
     pub const ROLES_DETAILS_TAB: &'static str = "roles-details-tab";
     pub const ROLES_DETAILS_TAB_ITEM: usize = 3;
     pub const ROLES_DETAILS_TAB_CHAT: usize = 0;
+    /// The chat the `roles-details-tab` preset starts under the role chat ("Retry after failure").
+    pub const ROLES_DETAILS_TAB_REPORT: usize = 3;
+    /// The small world with "Features" (item 1) a project whose Manager is chat 0, chat 1 the
+    /// Manager (Lead) of its child "Add search to the sidebar" (item 3) and chat 2 the Coordinator
+    /// of its child "Dark theme polish" (item 7): one row per role kind. "Keyboard navigation"
+    /// (item 4, under item 3) holds no role, so Set Manager can start one under the Lead.
+    pub const ROLES_ROWS: &'static str = "roles-rows";
+    pub const ROLES_ROWS_PROJECT: usize = 1;
+    /// `(role, item index, chat index)` for every role the preset adopts.
+    pub const ROLES_ROWS_ROLES: [(mast_proto::StandingRoleKind, usize, usize); 3] = [
+        (mast_proto::StandingRoleKind::Manager, 1, 0),
+        (mast_proto::StandingRoleKind::Lead, 3, 1),
+        (mast_proto::StandingRoleKind::Coordinator, 7, 2),
+    ];
     /// Index in `items` of the project the `item-model-defaults` preset marks.
     pub const ITEM_MODEL_DEFAULTS_PROJECT: usize = 3;
     /// The small world with two projects whose directive sets await review (see
@@ -155,6 +169,7 @@ impl SmallWorld {
             Self::HANDOFF_DIRECTIVES => Ok(Self::HANDOFF_DIRECTIVES),
             Self::MODEL_SUGGESTIONS => Ok(Self::MODEL_SUGGESTIONS),
             Self::ROLES_DETAILS_TAB => Ok(Self::ROLES_DETAILS_TAB),
+            Self::ROLES_ROWS => Ok(Self::ROLES_ROWS),
             _ => Err(format!("unknown preset {preset:?}")),
         }
     }
@@ -682,6 +697,38 @@ mod tests {
         counts.sort_unstable();
         assert_eq!(counts[counts.len() / 2], shape.chats_per_space_median);
         assert_eq!(*counts.last().unwrap(), shape.chats_per_space_max);
+    }
+
+    #[test]
+    fn roles_rows_preset_seeds_one_role_of_each_kind_inside_the_project() {
+        use mast_proto::StandingRoleKind::{Coordinator, Lead, Manager};
+        let world = SmallWorld::from_preset(SmallWorld::ROLES_ROWS, 1).unwrap();
+        assert_eq!(world.preset, SmallWorld::ROLES_ROWS);
+        let kinds: Vec<_> = SmallWorld::ROLES_ROWS_ROLES.iter().map(|(kind, _, _)| *kind).collect();
+        assert_eq!(kinds, [Manager, Lead, Coordinator]);
+        // The Manager holds the project; the item roles sit on items inside it, one role per item
+        // and one chat per role.
+        let (_, project, _) = SmallWorld::ROLES_ROWS_ROLES[0];
+        assert_eq!(project, SmallWorld::ROLES_ROWS_PROJECT);
+        let inside = |mut index: usize| loop {
+            match world.items[index].parent {
+                Some(parent) if parent == project => break true,
+                Some(parent) => index = parent,
+                None => break false,
+            }
+        };
+        for (_, item, _) in &SmallWorld::ROLES_ROWS_ROLES[1..] {
+            assert!(inside(*item), "item {item} is inside the project");
+        }
+        let mut items: Vec<_> = SmallWorld::ROLES_ROWS_ROLES.iter().map(|(_, item, _)| *item).collect();
+        let mut chats: Vec<_> = SmallWorld::ROLES_ROWS_ROLES.iter().map(|(_, _, chat)| *chat).collect();
+        items.dedup();
+        chats.dedup();
+        assert_eq!((items.len(), chats.len()), (3, 3));
+        // The scenario's Set Manager target holds no role and sits under the item Manager.
+        let free = world.items.iter().position(|item| item.title == "Keyboard navigation").unwrap();
+        assert_eq!(world.items[free].parent, Some(SmallWorld::ROLES_ROWS_ROLES[1].1));
+        assert!(!items.contains(&free));
     }
 
     #[test]

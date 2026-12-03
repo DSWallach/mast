@@ -1,0 +1,82 @@
+# Role rows on the embedded engine. The roles-rows world seeds engine data only: "Features" is a
+# project whose Manager is "Review the workspace", "Add search to the sidebar" has an item Manager
+# ("Design review") and "Dark theme polish" a Coordinator ("Verify the changes"). Every step below
+# is a UI action. Set MAST_ROLES_VARIANT to 1, 2 or 3 to run each variant (dev-only switch).
+# UNVERIFIED until the first desktop run: item rows are found by their button name, the same way
+# chat rows are, and role rows by the outline row-id prefixes manager: and coordinator:.
+name: roles-a3-combined-rows
+world: { preset: roles-rows, seed: 1 }
+screenshot: every-step
+steps:
+  - expect:
+      visible: "[id^='outline-role-chip-']"
+      timeout_ms: 10000
+    criterion: REQ-23
+    caption: The roles show their Manager and Coordinator chips in the outline.
+  - expect:
+      not_visible: "[id^='outline-row-manager:']"
+    criterion: REQ-19
+    caption: With Combine role chats on (the default) each live role folds into its item's row.
+  - key: "mod-,"
+    caption: Open Settings.
+  - click: "#settings-nav-Appearance"
+    caption: Open Appearance, which holds the Combine role chats setting.
+  - click: "#combine-role-with-item-toggle"
+    caption: Turn Combine role chats with their item off.
+  - expect:
+      visible: "#combine-role-with-item-toggle-off"
+    caption: The setting reads off.
+  - key: "escape"
+    caption: Close Settings.
+  - expect:
+      visible: "[id^='outline-row-manager:']"
+      timeout_ms: 10000
+    criterion: REQ-22
+    caption: With the setting off each role is a row of its own again.
+  - expect:
+      visible: "[id^='outline-row-coordinator:']"
+    criterion: REQ-23
+    caption: The item Coordinator has its own row too.
+  - key: "mod-,"
+    caption: Open Settings again.
+  - click: "#settings-nav-Appearance"
+    caption: Open Appearance.
+  - click: "#combine-role-with-item-toggle"
+    caption: Turn the setting back on.
+  - expect:
+      visible: "#combine-role-with-item-toggle-on"
+    caption: The setting reads on.
+  - key: "escape"
+    caption: Close Settings.
+  - expect:
+      not_visible: "[id^='outline-row-manager:']"
+      timeout_ms: 10000
+    criterion: REQ-24
+    caption: Turning the setting on folds the role rows back into their items.
+  - right_click: "button[name='Keyboard navigation']"
+    caption: Open the menu of "Keyboard navigation", an item under the item Manager.
+  - click: "#outline-menu-set-manager"
+    caption: Choose Set Manager.
+  - expect:
+      visible: "#set-role-dialog"
+      timeout_ms: 10000
+    criterion: REQ-23.set-role
+    caption: The Set role dialog opens with the Manager and Coordinator cards.
+  - expect:
+      visible: "#set-role-packet"
+    caption: It shows the context packet the role would start with.
+  - click: "#set-role-mode-existing"
+    caption: Pick Use an existing chat.
+  - expect:
+      visible: "#set-role-existing-unavailable"
+    criterion: REQ-23.adopt-unavailable
+    caption: An item role starts as a new chat, and the dialog says why.
+  - click: "#set-role-mode-new"
+    caption: Back to Start a new chat.
+  - click: "#set-role-submit"
+    caption: Start the new chat.
+  - expect:
+      visible: "[role='dialog']"
+      timeout_ms: 10000
+    criterion: REQ-23.start
+    caption: Start Chat opens for the item's Manager, reporting to the item Manager above it.

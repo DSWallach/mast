@@ -1,0 +1,55 @@
+# Role colours on the embedded engine. The roles-rows world seeds engine data only (a project
+# Manager, an item Manager and an item Coordinator); no view state or colour setting is seeded.
+# Every step below is a UI action. The repaint itself is checked on the storyboard frames.
+# UNVERIFIED until the first desktop run: the preset buttons are
+# #role-colour-<key>-<channel>-<label>, as in the settings page's debug selectors.
+name: roles-a5-colours
+world: { preset: roles-rows, seed: 1 }
+screenshot: every-step
+steps:
+  - expect:
+      visible: "[id^='outline-role-chip-']"
+      timeout_ms: 10000
+    caption: The outline shows the role rows in their default colours.
+  - key: "mod-,"
+    caption: Open Settings.
+  - click: "#settings-nav-Appearance"
+    caption: Open Appearance.
+  - scroll: { at: "#appearance-page", dy: -4000 }
+    caption: Scroll down to Role colours.
+  - expect:
+      visible: "#role-colours"
+    criterion: REQ-39
+    caption: The Role colours section lists Pinned, Project Manager, Item Manager and Coordinator, with a preview.
+  - expect:
+      visible: "#role-colour-Coordinator-Highlight"
+      text: "Highlight · Theme default"
+    caption: The Coordinator highlight starts on the theme default.
+  - click: "#role-colour-Coordinator-Highlight"
+    caption: Open the Coordinator highlight picker.
+  - click: "#role-colour-Coordinator-Highlight-Pink"
+    caption: Pick the Pink preset.
+  - expect:
+      visible: "#role-colour-Coordinator-Highlight"
+      text: "Highlight · Pink"
+    criterion: REQ-38.pick
+    caption: The Coordinator highlight now reads Pink, and the preview strip repaints.
+  - key: "escape"
+    caption: Close Settings.
+  - expect:
+      visible: "[id^='outline-role-chip-']"
+    criterion: REQ-38.repaint
+    caption: The Coordinator's row and chip repaint in pink.
+  - key: "mod-,"
+    caption: Open Settings again.
+  - click: "#settings-nav-Appearance"
+    caption: Open Appearance.
+  - scroll: { at: "#appearance-page", dy: -4000 }
+    caption: Scroll down to Role colours.
+  - click: "#role-colours-reset"
+    caption: Reset to defaults.
+  - expect:
+      visible: "#role-colour-Coordinator-Highlight"
+      text: "Highlight · Theme default"
+    criterion: REQ-38.reset
+    caption: Reset restores the Coordinator's default highlight.

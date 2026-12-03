@@ -8,7 +8,7 @@
 # (#project-coordination-off, #project-coordination-manager) and the outline's row selector
 # (outline-row-manager:<space>:<project item id>); the project's item id is not known to the scenario, so the
 # placeholder is looked up by the row-id prefix.
-name: project-coordination
+name: roles-a1-project-coordination
 world: { preset: item-model-defaults, seed: 1 }
 screenshot: every-step
 steps:
@@ -28,18 +28,18 @@ steps:
     caption: Open the Project section, which holds the Coordination picker.
   - expect:
       visible: "#project-coordination-off"
-    criterion: project-coordination.1
+    criterion: REQ-8.picker
     caption: The picker shows Off and Manager; a project starts on Off.
   - expect:
       not_visible: "[id^='outline-row-manager:']"
-    criterion: project-coordination.2
+    criterion: REQ-8.no-row
     caption: With Coordination Off the outline has no Manager row under the project.
   - click: "#project-coordination-manager"
     caption: Choose Manager.
   - expect:
       visible: "[id^='outline-row-manager:']"
       timeout_ms: 10000
-    criterion: project-coordination.3
+    criterion: REQ-8.placeholder
     caption: The Manager placeholder row appears under the project.
   - click: "[id^='outline-row-manager:']"
     caption: Select the Manager placeholder row.
@@ -47,7 +47,7 @@ steps:
     caption: Open its details.
   - expect:
       visible: "#start-manager"
-    criterion: project-coordination.4
+    criterion: REQ-8.start
     caption: The placeholder offers Start Manager.
   - click: "#start-manager"
     caption: Start the Manager.

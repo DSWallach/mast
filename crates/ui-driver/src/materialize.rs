@@ -702,15 +702,19 @@ pub(crate) async fn materialize_engine(
             )
             .map_err(|e| e.to_string())?;
     }
-    for chat in &world.chats {
+    for (index, chat) in world.chats.iter().enumerate() {
         let cwd = worktree_path(scratch, &chat.worktree);
+        // `roles-details-tab`: chat 3 sits under the role chat, so it shows "Reports to".
+        let parent = (world.preset == SmallWorld::ROLES_DETAILS_TAB && index == SmallWorld::ROLES_DETAILS_TAB_REPORT)
+            .then(|| world.chats[SmallWorld::ROLES_DETAILS_TAB_CHAT].id.clone());
         core.workspace
-            .create_chat(
+            .create_chat_with_parent(
                 &chat.id,
                 Some(&chat.space_id),
                 None,
                 None,
                 Some(cwd.to_string_lossy().into_owned()),
+                parent,
             )
             .map_err(|e| e.to_string())?;
         core.workspace
@@ -862,7 +866,36 @@ pub(crate) async fn materialize_engine(
             .adopt_standing_role(mast_proto::StandingRoleKind::Lead, &item.id, &chat.id, &[])
             .map_err(|error| format!("adopting the Lead role: {error}"))?;
     }
+    if world.preset == SmallWorld::ROLES_ROWS {
+        seed_role_rows(core, &client, world).await?;
+    }
     materialize_feature_data(scratch, world, core, &client).await
+}
+
+/// The `roles-rows` preset: the project goes through the same mutation the UI sends, then each
+/// chat adopts its role through the engine, as a role's first start does.
+async fn seed_role_rows(core: &EngineCore, client: &mast_rpc::RpcClient, world: &SmallWorld) -> Result<(), String> {
+    let project = &world.items[SmallWorld::ROLES_ROWS_PROJECT];
+    let mark_project = mast_proto::WorkOutlineMutation::UpdateWorkItem(mast_proto::UpdateWorkItemParams {
+        work_item_id: project.id.clone(),
+        changes: mast_proto::WorkItemChanges { is_project: Some(true), ..Default::default() },
+        operation_id: format!("{}-roles-project", project.operation_id),
+    });
+    outline(client, serde_json::to_value(mark_project).map_err(|e| e.to_string())?).await?;
+    for (index, (role, item, chat)) in SmallWorld::ROLES_ROWS_ROLES.into_iter().enumerate() {
+        // Each role chat belongs to the item it holds the role on.
+        outline(
+            client,
+            json!({"op": "assignChatToWorkItem", "chatId": world.chats[chat].id,
+                   "workItemId": world.items[item].id,
+                   "operationId": format!("{}-roles-assign-{index}", world.items[0].operation_id)}),
+        )
+        .await?;
+        core.workspace
+            .adopt_standing_role(role, &world.items[item].id, &world.chats[chat].id, &[])
+            .map_err(|error| format!("adopting the {role:?} role: {error}"))?;
+    }
+    Ok(())
 }
 
 async fn materialize_feature_data(

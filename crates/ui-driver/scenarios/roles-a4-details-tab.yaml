@@ -1,4 +1,4 @@
-# A chat that holds the Lead role on an item opens with the item's Details beside it. The world is the
+# A chat that holds the Lead (item Manager) role on an item opens with the item's Details beside it. The world is the
 # small one with chat "Review the workspace" holding the Lead role on "Add search to the sidebar", which
 # carries one open Required Action. Every step is a UI action.
 # TODO(roles-a4): the selectors below follow the shell's own debug selectors; settle them on the first
@@ -11,26 +11,64 @@ steps:
     caption: Open the role chat.
   - expect:
       visible: "#right-surface-details-tab"
-    criterion: roles-a4.tab
+    criterion: REQ-28.tab
     caption: The right pane's strip leads with the Details tab.
   - expect:
       visible: "#details-tab"
       text: "Add search to the sidebar"
-    criterion: roles-a4.active
+    criterion: REQ-27
     caption: Details is the tab the pane opens on, showing the item.
   - expect:
       visible: "#right-surface-item-tab"
       text: "Chat"
-    criterion: roles-a4.chat-tab
+    criterion: REQ-28.labels
     caption: The old Item tab now reads Chat.
   - expect:
       visible: "#work-item-required-actions"
       text: "Approve the search plan?"
-    criterion: roles-a4.required-action
+    criterion: REQ-31.required-action
     caption: The item's open Required Action is listed on the tab.
   - click: "button[name='Chat']"
     caption: Switch to the Chat tab.
   - expect:
       visible: "#chat-item-tab"
-    criterion: roles-a4.switch
+    criterion: REQ-28.switch
     caption: The Chat tab opens, with no question since nothing was edited.
+  # Leaving the tab with an unsaved edit asks first (REQ-30).
+  # UNVERIFIED until the first desktop run: the instruction editor may need its Edit action first.
+  - click: "#right-surface-details-tab"
+    caption: Back to the Details tab.
+  - click: "#work-item-instruction-editor"
+    caption: Click into the item's instructions.
+  - type: "Keep the sidebar filter."
+    caption: Start an instruction edit without saving it.
+  - click: "#right-surface-item-tab"
+    caption: Try to switch to the Chat tab.
+  - expect:
+      visible: "#work-outline-confirm-cancel"
+      text: "Keep Editing"
+    criterion: REQ-30.guard
+    caption: Mast asks before dropping the edit.
+  - click: "#work-outline-confirm-cancel"
+    caption: Keep Editing.
+  - expect:
+      visible: "#details-tab"
+    criterion: REQ-30.keep
+    caption: The Details tab stays, with the edit in place.
+  - click: "#right-surface-item-tab"
+    caption: Try the Chat tab again.
+  - click: "#work-outline-confirm-accept"
+    caption: Discard.
+  - expect:
+      visible: "#chat-item-tab"
+    criterion: REQ-30.discard
+    caption: The edit is dropped and the Chat tab opens.
+  # A chat under the role chat says who it reports to.
+  - click: "button[name='Retry after failure']"
+    caption: Open "Retry after failure", which was started under the role chat.
+  - expect:
+      visible: "#chat-item-reports-to"
+      text: "Review the workspace"
+      timeout_ms: 10000
+    criterion: REQ-28.reports-to
+    caption: Its Chat tab shows Reports to the role chat.
