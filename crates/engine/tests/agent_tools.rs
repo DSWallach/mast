@@ -10093,6 +10093,17 @@ async fn a_manager_reaches_the_chats_of_its_project_and_no_others() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_pending_hand_off_successor_of_an_open_role_is_not_archived() {
+    let (rig, _p) = manager_rig().await;
+    let (_lease, token) = mint_token(&rig, CHAT);
+    rig.core.workspace.reserve_standing_role_hand_off(CHAT, HAND_CHAT, "pending-succ", None).unwrap();
+    let info = tool(&rig, &token, "chat_archive_info", json!({ "chatIds": [HAND_CHAT] })).await.unwrap();
+    assert_eq!(info["chats"][HAND_CHAT]["archivable"], false, "{info}");
+    let refused = tool(&rig, &token, "chat_archive", json!({ "chatId": HAND_CHAT })).await.unwrap_err();
+    assert!(refused.contains("holds a role whose item is not complete"), "{refused}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_chat_with_no_manager_role_gets_no_project_reach() {
     let (rig, _p) = manager_rig().await;
     let (_lease, token) = mint_token(&rig, OTHER_CHAT);

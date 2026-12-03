@@ -10537,16 +10537,29 @@ async fn a_reopened_item_tells_its_new_holder_again() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_archived_holder_is_never_told_or_marked() {
+async fn an_archived_holder_is_not_told_but_its_work_still_moves_up() {
     let (rig, manager) = lead_rig().await;
     let slice = lead_item(&rig, "Slice", None, json!({})).await;
     let lead = start_lead(&rig, &slice, "lead", Some(&manager)).await.unwrap();
+    let nested = lead_item(&rig, "Nested", Some(&slice), json!({})).await;
+    let sub = start_role(&rig, Lead, &nested, "sub", Some(&lead)).await.unwrap();
+    let leaf = lead_item(&rig, "Leaf", Some(&slice), json!({})).await;
+    let worker = start_worker(&rig, &leaf, "leaf", &lead).await.unwrap();
+    rig.core.orchestrator_wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
+    rig.core.orchestrator_wakes.report_to_parent(&worker, "ARCHIVED-HOLDER-REPORT").await.unwrap();
+    assert!(held_report(&rig.core, &lead, "ARCHIVED-HOLDER-REPORT"));
     rig.core.workspace.set_chat_archived(&lead, true).unwrap();
     wake_pass(&rig).await;
+    // Archiving discards the holder's held wakes, so none is left to move.
+    assert!(!held_report(&rig.core, &lead, "ARCHIVED-HOLDER-REPORT"));
     complete_item(&rig, &slice, "complete-slice").await;
     wake_pass(&rig).await;
-    assert!(!rig.core.workspace.standing_role_completion_notified(Lead, &slice), "an archived holder is not told");
-    assert_eq!(final_status_wakes(&rig.core, &lead), 0);
+    assert_eq!(parent_of(&rig, &sub).as_deref(), Some(manager.as_str()), "the sub-role still moves up");
+    assert_eq!(parent_of(&rig, &worker).as_deref(), Some(manager.as_str()), "so does the worker");
+    assert!(!held_report(&rig.core, &manager, "ARCHIVED-HOLDER-REPORT"), "a discarded wake is not revived");
+    assert_eq!(final_status_wakes(&rig.core, &lead), 0, "an archived holder is not told");
+    assert_eq!(final_status_wakes(&rig.core, &manager), 0);
+    assert!(rig.core.workspace.standing_role_completion_notified(Lead, &slice), "the pass is recorded");
     rig.core.shutdown().await;
 }
 
@@ -10624,6 +10637,21 @@ async fn an_agent_cannot_archive_a_role_holder_before_its_item_completes() {
     complete_item(&rig, &slice, "complete-slice").await;
     role_tool(&rig, &manager, "after", mast_proto::agent_tools::tools::CHAT_ARCHIVE, json!({ "chatId": lead })).await.unwrap();
     assert!(rig.core.workspace.chat(&lead).unwrap().unwrap().archived, "archivable once the item completes");
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lead_never_archives_its_parent() {
+    let (rig, manager) = lead_rig().await;
+    let slice = lead_item(&rig, "Slice", None, json!({})).await;
+    let lead = start_lead(&rig, &slice, "lead", Some(&manager)).await.unwrap();
+    let info = role_tool(&rig, &lead, "info", mast_proto::agent_tools::tools::CHAT_ARCHIVE_INFO, json!({})).await.unwrap();
+    assert!(info["chats"].get(&manager).is_none(), "{info}");
+    let refused = role_tool(&rig, &lead, "archive", mast_proto::agent_tools::tools::CHAT_ARCHIVE, json!({ "chatId": manager, "force": true, "reason": "r" }))
+        .await
+        .unwrap_err();
+    assert!(refused.contains("can only archive"), "{refused}");
+    assert!(!rig.core.workspace.chat(&manager).unwrap().unwrap().archived);
     rig.core.shutdown().await;
 }
 

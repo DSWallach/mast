@@ -299,16 +299,34 @@ impl AgentToolsService {
             || context.admin_space.as_deref() == Some(context.grant.space_id.as_str());
         if context.role_scope.is_some() && !wider {
             scope = self.manager_scope_chats(context).into_iter().collect();
+            // An item role reaches its parent with the chat tools, but never
+            // archives it.
+            let parent = chats.iter().find(|c| c.id == context.grant.chat_id).and_then(|c| c.parent_chat_id.clone());
+            if let Some(parent) = parent.filter(|_| {
+                self.workspace
+                    .standing_role_of_chat(&context.grant.chat_id)
+                    .is_some_and(|role| crate::coordination_tier::is_item_role(role.role))
+            }) {
+                scope.remove(&parent);
+            }
         }
         (chats, scope)
     }
 
-    /// Whether `chat` holds a Manager, Lead or Coordinator role whose scope
-    /// item is still open. A role ends only when its item completes; until
-    /// then its chat is handed off, never archived by an agent.
+    /// Whether `chat` holds, or is the pending hand-off successor of, a
+    /// Manager, Lead or Coordinator role whose scope item is still open. A
+    /// role ends only when its item completes; until then its chat is handed
+    /// off, never archived by an agent.
     fn holds_open_role(&self, chat: &Chat, snapshot: &WorkOutlineSnapshot) -> bool {
         use mast_proto::{StandingRoleKind as Kind, WorkItemStatus};
-        let Some(role) = self.workspace.standing_role_of_chat(&chat.id) else { return false };
+        let role = self.workspace.standing_role_of_chat(&chat.id).or_else(|| {
+            self.workspace.standing_roles().into_iter().find(|role| {
+                self.workspace
+                    .pending_standing_hand_off(role.role, &role.scope_item_id)
+                    .is_some_and(|pending| pending.to_chat_id == chat.id)
+            })
+        });
+        let Some(role) = role else { return false };
         if !matches!(role.role, Kind::Manager | Kind::Lead | Kind::Coordinator) {
             return false;
         }

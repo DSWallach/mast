@@ -2052,7 +2052,7 @@ No active workers.");
             .await
             .map_err(|errors| validation_error(&errors))?;
         let mut request = self.launch_request(p, &validated);
-        if let Some(preface) = self.role_preface(p, hand_off.map(|(_, source, _, _)| source)) {
+        if let Some(preface) = self.role_preface(p, hand_off.map(|(_, source, _, _)| source), &snapshot) {
             request.prompt = format!("{preface}\n\n{}", request.prompt);
         }
         if let Some((task, _)) = scheduled {
@@ -2793,14 +2793,20 @@ No active workers.");
     /// role launch gets one, so an ordinary chat's prompt is untouched: a
     /// Coordinator (and its hand-off successor) gets its instructions, and a
     /// Lead started by the project's Manager gets the delegation paragraph.
-    fn role_preface(&self, p: &CreateChatForWorkItemParams, hand_off_source: Option<&str>) -> Option<String> {
+    fn role_preface(
+        &self,
+        p: &CreateChatForWorkItemParams,
+        hand_off_source: Option<&str>,
+        snapshot: &mast_proto::work_outline::WorkOutlineSnapshot,
+    ) -> Option<String> {
         use mast_proto::StandingRoleKind::{Coordinator, Lead, Manager};
         let source_role = hand_off_source.and_then(|source| self.workspace.standing_role_of_chat(source));
         let kind = p.standing_role.or_else(|| source_role.as_ref().map(|role| role.role))?;
         match kind {
             Coordinator => {
-                let model = source_role
-                    .and_then(|role| role.worker_model)
+                // The Worker model the Space and project role settings give
+                // this item, as its Workers will launch with it.
+                let model = crate::model_defaults::worker_default(snapshot, &p.work_item_id)
                     .unwrap_or_else(mast_proto::default_manager_worker_model);
                 Some(mast_proto::coordinator_role_instructions(&model))
             }
@@ -2840,7 +2846,7 @@ No active workers.");
         &self,
         p: &CreateChatForWorkItemParams,
         chat_id: &str,
-        snapshot: &mast_proto::WorkOutlineSnapshot,
+        snapshot: &mast_proto::work_outline::WorkOutlineSnapshot,
         inputs: &mast_doc::WorkOutlineInputs,
         item: &mast_proto::WorkItemView,
         role_launch: bool,
@@ -3003,7 +3009,7 @@ No active workers.");
     /// holder to wait behind. An item with no `ownedPaths` takes no lease.
     fn take_path_lease(
         &self,
-        snapshot: &mast_proto::WorkOutlineSnapshot,
+        snapshot: &mast_proto::work_outline::WorkOutlineSnapshot,
         item_id: &str,
         spec: Option<&mast_proto::WorkItemTaskSpec>,
         specs: &std::collections::HashMap<String, mast_proto::WorkItemTaskSpec>,
