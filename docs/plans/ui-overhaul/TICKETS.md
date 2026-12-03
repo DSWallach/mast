@@ -1,0 +1,47 @@
+# UI overhaul tickets: items and worker prompts
+
+These are the work items to create under Mast-UI-Overhaul (4faa6e21). Workers branch from the head of `work/mast-ui-overhaul` at dispatch time; each prompt names its base. Every worker follows `docs/plans/ui-overhaul/WORKER-RULES.md`, uses Space default models, and reports to de48a21f. The REQ ids refer to `PLAN.md`.
+
+| Ticket | Item title | REQs | Starts | Prompt |
+|---|---|---|---|---|
+| T1 | (existing 3e17c796) Remove Industrial and Horizon | R1 | running in de48a21f | — |
+| T2 | (existing a696f7c1) Move under… submenu | R11 | running in de48a21f | — |
+| T3 | Layout tokens, layout behaviours and the Appearance Layout chooser | R2, R5, R6 | after T1 lands | written at dispatch |
+| T4 | Colour rules: sidebar grey only on the Overview rail, role colour only on role rows | R3, R4 | after T1 lands | written at dispatch |
+| T5 | Compact right-pane icon rail with drawer, and the Compact status bar | R7, R8 | after T3 | written at dispatch |
+| T6 | Workspace, Overview rail and status surfaces to the mockups | R9, R10, R19 | after T3 and T4 | written at dispatch |
+| T7 | Work item page and Needs you to the mockups | R12, R13 | after T3 and T4 | written at dispatch |
+| T8 | Dialogs: Start Chat, New item, Hand off | R14 | after T3 and T4 | written at dispatch |
+| T9 | Settings, Scheduled, Review and Artifacts pages to the mockups | R15–R18 | after T3 and T4 | written at dispatch |
+| T10 | Directive-change routes, Hand-off contents card and Open diff | R20 | after T3 and T4 | written at dispatch |
+| T11 | Swarm Active Leads, quota and burn, and the verification matrix table | R21, R22 | after T3 and T4 | written at dispatch |
+| T12 | Living-docs ledger: engine data first (phase A), then the UI (phase B) | R23 | phase A now | below |
+| T13 | Guided explainers in the app (help cards, explainer blocks, What / How / Use strip) | R24 | after T6–T12 | written at dispatch |
+| T14 | Final in-app screenshots and the PR to main | R25 | last | Manager |
+
+## T12 · Living-docs ledger, phase A (engine data)
+
+**Item title:** Living-docs ledger: engine data for the UI (phase A)
+
+**Base:** `work/mast-ui-overhaul` head. **Branch:** `work/uio-t12a-living-docs-data`. **Reviewer:** Opus medium, because the change touches proto, engine and RPC.
+
+**Prompt:**
+
+> You are a worker on the Mast UI overhaul (project 4faa6e21). Create a worktree from origin/work/mast-ui-overhaul on the new branch work/uio-t12a-living-docs-data, call bind_chat_worktree, then read docs/plans/ui-overhaul/WORKER-RULES.md and follow it exactly: no Cargo on the laptop, desktop slots only under the D-25 gate, pushes to origin only, no agent attribution.
+>
+> Goal (REQ R23, phase A): give the UI the data it needs to draw the living-docs ledger in docs/design/overhaul/11-directives-swarm-docs/index.html (the "Living docs" section; read the HTML). Do not build the UI in this phase. The ledger needs, per registered doc:
+> - status: Fresh, Owed with a reason, Drifted, or Pending review
+> - document path or artifact, class, owner item, and linked REQ ids
+> - since: the commit or directive that made it owed or drifted
+> - watch paths, the verified commit and its hash
+> - owed updates, each with its delta text and where it was found
+> - drift findings with file and line
+> - exemptions (sha, reason) and history
+>
+> The actions to support are: Update in a chat (start a chat carrying the delta), Dismiss an owed update, Exempt a commit, edit watch paths and linked REQs, Check drift now, Register, and Unregister.
+>
+> The engine already has crates/engine/src/living_docs/ (store, register, drift, staleness, summary, land, debt_gate), agent tools in crates/engine/src/agent_tools/living_doc_tools.rs, and LivingDocRow in spec_orchestrator.rs and spec_world.rs. First write a short gap table: each field and action above, whether it exists, and where. Then add only what is missing, as additive, defaulted wire types in crates/proto and engine RPC methods that the UI can call, with tests through the real entry point for persistence, restart and concurrent edits. Follow .mast/AGENTS.md: changes to EngineRpc::handle need `cargo nextest run --workspace` on the desktop.
+>
+> Add a "Living docs (R23)" note in docs/design/overhaul/IMPLEMENTATION.md that lists the RPC surface for phase B, and add a changelog fragment under docs/changelog.d/ if the change is user-visible.
+>
+> Report to your parent de48a21f with report_to_parent: branch, full SHA, base SHA, the tests run with their remote-cargo names and counts, and the gap table.
