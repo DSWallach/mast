@@ -1110,6 +1110,7 @@ impl AgentToolsService {
         }))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_bulk_approval(
         &self,
         context: &CallContext,
