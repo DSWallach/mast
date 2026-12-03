@@ -2094,9 +2094,9 @@ impl WorkItemLaunchService {
     }
 
     /// Whether the automatic successor's first turn has started. From then on
-    /// the successor acts on the role, so the hand-off must commit at once:
-    /// waiting for the source to fall quiet again would leave two live chats
-    /// on one role.
+    /// the successor acts on the role, so the watcher's wait for a quiet
+    /// source is bounded: an unbounded one would leave two live chats on one
+    /// role for as long as the user keeps the source busy.
     pub(crate) fn automatic_successor_started(&self, intent: &AutomaticHandoff) -> bool {
         let operation = &intent.request.operation_id;
         let successor = derive_id(operation, roles::CHAT);
