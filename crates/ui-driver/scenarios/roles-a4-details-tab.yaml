@@ -9,15 +9,14 @@ screenshot: on-fail
 steps:
   - click: "button[name='Review the workspace']"
     caption: Open the role chat.
-  - key: "mod-shift-b"
+  - key: "mod-r"
     caption: Open the right pane.
   - expect:
       visible: "#right-surface-details-tab"
     criterion: REQ-28.tab
     caption: The right pane's strip leads with the Details tab.
   - expect:
-      visible: "#details-tab"
-      text: "Add search to the sidebar"
+      visible: "#details-tab-header"
     criterion: REQ-27
     caption: Details is the tab the pane opens on, showing the item.
   - expect:

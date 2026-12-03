@@ -23,10 +23,10 @@ steps:
     caption: The project's details are open.
   - click: "#details-collapse-all"
     caption: Collapse every section.
-  - click: "#detail-section-project-toggle"
-    caption: Open the Project section, which holds the Coordination picker.
   - scroll: { at: "#detail-section-items", dy: -800 }
     caption: Scroll the details down to the Project section.
+  - click: "#detail-section-project-toggle"
+    caption: Open the Project section, which holds the Coordination picker.
   - expect:
       visible: "#project-coordination-off"
     criterion: REQ-8.picker
