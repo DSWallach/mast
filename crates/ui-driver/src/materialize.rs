@@ -855,6 +855,13 @@ pub(crate) async fn materialize_engine(
     if world.preset == SmallWorld::HANDOFF_DIRECTIVES {
         seed_directives(core, &client, world).await?;
     }
+    if world.preset == SmallWorld::ROLES_DETAILS_TAB {
+        let item = &world.items[SmallWorld::ROLES_DETAILS_TAB_ITEM];
+        let chat = &world.chats[SmallWorld::ROLES_DETAILS_TAB_CHAT];
+        core.workspace
+            .adopt_standing_role(mast_proto::StandingRoleKind::Lead, &item.id, &chat.id, &[])
+            .map_err(|error| format!("adopting the Lead role: {error}"))?;
+    }
     materialize_feature_data(scratch, world, core, &client).await
 }
 

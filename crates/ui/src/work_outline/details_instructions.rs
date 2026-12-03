@@ -122,6 +122,7 @@ impl WorkItemDetails {
     /// Cancel: discard the draft (an explicit action; no confirmation).
     pub(crate) fn cancel_instruction(&mut self, cx: &mut Context<Self>) {
         self.instruction_draft = None;
+        self.clear_shared_draft(cx);
         self.instructions_error = None;
         cx.notify();
     }

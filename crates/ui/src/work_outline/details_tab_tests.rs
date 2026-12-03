@@ -1,0 +1,151 @@
+use std::sync::Arc;
+
+use gpui::AppContext;
+use mast_proto::{StandingRole, StandingRoleKind, StandingRoleState};
+
+use super::*;
+use crate::work_outline::store::{fixture_ids::*, fixture_snapshot};
+
+fn role(kind: StandingRoleKind, scope: &str, chat: Option<&str>) -> StandingRole {
+    StandingRole {
+        id: mast_proto::standing_role_id(kind, scope),
+        role: kind,
+        scope_item_id: scope.into(),
+        current_chat_id: chat.map(str::to_owned),
+        chain: chat.map(str::to_owned).into_iter().collect(),
+        fallback_chain: Vec::new(),
+        state: StandingRoleState::Idle,
+        worker_model: None,
+        read_only: None,
+    }
+}
+
+#[test]
+fn the_tab_orders_its_sections_as_the_plan_does() {
+    assert_eq!(
+        TAB_SECTION_ORDER,
+        ["title-status", "coordination", "required-actions", "artifacts", "description", "instructions", "children", "references"]
+    );
+}
+
+#[test]
+fn the_role_tree_nests_project_then_item_then_sub_roles() {
+    let mut snapshot = fixture_snapshot("s");
+    snapshot.standing_roles = vec![
+        role(StandingRoleKind::Lead, API_AUTH, Some("c2")),
+        role(StandingRoleKind::Manager, API, Some("c1")),
+    ];
+    let rows = super::super::swarm_section::role_tree_rows(&snapshot, API, &[]);
+    let shape: Vec<_> = rows.iter().map(|row| (row.depth, row.kind)).collect();
+    assert_eq!(shape, [(0, StandingRoleKind::Manager), (1, StandingRoleKind::Lead)]);
+    assert_eq!(rows[1].chat_id.as_deref(), Some("c2"));
+}
+
+#[test]
+fn an_item_under_a_project_role_lists_the_ancestor_role_first() {
+    let mut snapshot = fixture_snapshot("s");
+    snapshot.standing_roles = vec![
+        role(StandingRoleKind::Manager, API, Some("c1")),
+        role(StandingRoleKind::Lead, API_AUTH, Some("c2")),
+    ];
+    let rows = super::super::swarm_section::role_tree_rows(&snapshot, API_AUTH, &[]);
+    let shape: Vec<_> = rows.iter().map(|row| (row.depth, row.kind)).collect();
+    assert_eq!(shape, [(0, StandingRoleKind::Manager), (1, StandingRoleKind::Lead)]);
+}
+
+#[test]
+fn only_a_lead_carries_a_digest() {
+    let mut snapshot = fixture_snapshot("s");
+    snapshot.standing_roles = vec![
+        role(StandingRoleKind::Manager, API, Some("c1")),
+        role(StandingRoleKind::Lead, API, Some("c2")),
+    ];
+    let digest = mast_proto::LeadDigest::from_report(API, "c2", "Done: the parser.");
+    let rows = super::super::swarm_section::role_tree_rows(&snapshot, API, &[digest]);
+    assert_eq!(rows[0].kind, StandingRoleKind::Manager);
+    assert!(rows[0].summary.is_empty(), "a Manager has no digest");
+    assert!(!rows[1].summary.is_empty(), "the Lead's digest shows");
+}
+
+#[test]
+fn no_roles_means_no_tree() {
+    let snapshot = fixture_snapshot("s");
+    assert!(super::super::swarm_section::role_tree_rows(&snapshot, API, &[]).is_empty());
+}
+
+fn surface(
+    state: &gpui::Entity<AppState>,
+    embedded: bool,
+    cx: &mut gpui::TestAppContext,
+) -> gpui::Entity<WorkItemDetails> {
+    let state = state.clone();
+    cx.new(|cx| {
+        let mut details = if embedded {
+            WorkItemDetails::new_embedded(state, gpui::WeakEntity::new_invalid(), "space-1".into(), LAUNCH.into(), cx)
+        } else {
+            WorkItemDetails::new(state, gpui::WeakEntity::new_invalid(), "space-1".into(), LAUNCH.into(), cx)
+        };
+        details.set_data(Some(Arc::new(fixture_snapshot("space-1"))), Arc::default());
+        details
+    })
+}
+
+#[gpui::test]
+fn an_instruction_draft_typed_in_the_tab_shows_in_the_overview_page(cx: &mut gpui::TestAppContext) {
+    let state = cx.new(|_| AppState::new());
+    let tab = surface(&state, true, cx);
+    let page = surface(&state, false, cx);
+    tab.update(cx, |tab, cx| {
+        tab.instruction_draft = Some(InstructionDraft { instruction_id: None, original: String::new(), op: Default::default() });
+        tab.set_instruction_text("ship it", cx);
+        tab.sync_shared_draft(cx);
+    });
+    page.update(cx, |page, cx| {
+        assert!(page.instruction_draft.is_none());
+        page.sync_shared_draft(cx);
+        assert!(page.instruction_draft.is_some(), "the page adopts the tab's draft");
+        assert_eq!(page.editor("instruction").0.read(cx).text(), "ship it");
+        assert!(page.instruction_draft_dirty(cx));
+        page.set_instruction_text("ship it now", cx);
+        page.sync_shared_draft(cx);
+    });
+    tab.update(cx, |tab, cx| {
+        tab.sync_shared_draft(cx);
+        assert_eq!(tab.editor("instruction").0.read(cx).text(), "ship it now");
+    });
+}
+
+#[gpui::test]
+fn cancelling_the_draft_in_one_surface_ends_it_in_both(cx: &mut gpui::TestAppContext) {
+    let state = cx.new(|_| AppState::new());
+    let tab = surface(&state, true, cx);
+    let page = surface(&state, false, cx);
+    tab.update(cx, |tab, cx| {
+        tab.instruction_draft = Some(InstructionDraft { instruction_id: None, original: String::new(), op: Default::default() });
+        tab.set_instruction_text("draft", cx);
+        tab.sync_shared_draft(cx);
+    });
+    page.update(cx, |page, cx| page.sync_shared_draft(cx));
+    page.update(cx, |page, cx| page.cancel_instruction(cx));
+    assert!(state.read_with(cx, |state, _| state.instruction_draft("space-1", LAUNCH).is_none()));
+    tab.update(cx, |tab, cx| {
+        tab.sync_shared_draft(cx);
+        assert!(tab.instruction_draft.is_none(), "the tab follows the page's cancel");
+    });
+}
+
+#[gpui::test]
+fn leaving_with_a_dirty_shared_draft_asks_once(cx: &mut gpui::TestAppContext) {
+    let state = cx.new(|_| AppState::new());
+    let tab = surface(&state, true, cx);
+    tab.update(cx, |tab, cx| {
+        tab.instruction_draft = Some(InstructionDraft { instruction_id: None, original: String::new(), op: Default::default() });
+        tab.set_instruction_text("unsaved", cx);
+        tab.sync_shared_draft(cx);
+        tab.confirm_discard(cx, |_| {});
+        let request = tab.captured_confirm.take().expect("a dirty draft asks before leaving");
+        assert_eq!((request.cancel_label.to_string(), request.confirm_label.to_string()), ("Keep Editing".to_string(), "Discard".to_string()));
+        assert!(tab.captured_confirm.is_none(), "it asks exactly once");
+        assert!(tab.instruction_draft.is_some(), "asking leaves the draft alone");
+    });
+}

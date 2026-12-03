@@ -729,7 +729,7 @@ fn icon_legend(theme: &Theme, stacked: bool) -> AnyElement {
 }
 
 /// Run the modal's decision callback (at most once).
-fn deliver_decision(modal: WorkOutlineModal, accept: bool, window: &mut Window, cx: &mut App) {
+pub(super) fn deliver_decision(modal: WorkOutlineModal, accept: bool, window: &mut Window, cx: &mut App) {
     match modal {
         WorkOutlineModal::Confirm(mut dialog) => {
             if let Some(callback) = dialog.on_decision.take() {

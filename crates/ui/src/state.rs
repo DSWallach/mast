@@ -284,6 +284,8 @@ pub struct AppState {
     /// Data directory (`ui-settings.json`, `composer-defaults.json`); set at
     /// bootstrap so child views can persist small preference files.
     pub data_dir: Option<PathBuf>,
+    /// Instruction drafts shared by the Overview Details page and the Details tab.
+    instruction_drafts: HashMap<(String, String), instruction_drafts::SharedInstructionDraft>,
     engine: Option<EngineHandle>,
     watch_tasks: Vec<Task<()>>,
     transcript_task: Option<Task<()>>,
@@ -441,6 +443,7 @@ impl AppState {
             local_device_id: None,
             update: None,
             data_dir: None,
+            instruction_drafts: HashMap::new(),
             engine: None,
             watch_tasks: Vec::new(),
             transcript_task: None,
@@ -693,6 +696,7 @@ mod build_jobs;
 mod chat_selectors;
 mod device_connectivity;
 mod engine_lifecycle;
+pub(crate) mod instruction_drafts;
 mod local_behavior;
 mod render_fingerprints;
 mod review_staging;

@@ -91,6 +91,9 @@ mod chat_item_ui;
 mod closeout_ui;
 mod command_palette;
 mod create_item_ui;
+#[cfg(test)]
+mod details_tab_tests;
+mod details_tab_ui;
 mod file_navigation;
 mod files_panel;
 mod github_ui;
@@ -379,6 +382,11 @@ pub enum RightSurface {
     /// A side chat ("Ask on the side") with its own composer — keys
     /// `Shell::side_chats`. Closing it archives the side chat.
     SideChat(u64),
+    /// The sticky "Details" tab (roles A4): the item's full Details beside a
+    /// role chat. Present while the chat holds a role on an item and roles
+    /// combine with items; leads the strip, never stored in `right_tabs`,
+    /// never closed. The Item tab reads "Chat" while it is present.
+    Details,
     /// The sticky "Item" tab: what the chat is for (work item, instructions,
     /// where it runs, model, account, open asks). Always first in the strip,
     /// never stored in `right_tabs`, never closed.
@@ -849,6 +857,9 @@ pub struct Shell {
     /// the Team tab's focus target (plain `t` acts only while it is focused).
     item_tab_open: std::collections::HashSet<&'static str>,
     item_needs: Option<chat_item_ui::ItemNeeds>,
+    /// The Details tab's item Details, created on first use and dropped when
+    /// the chat (or its role) changes.
+    details_tab: Option<details_tab_ui::DetailsTab>,
     team_panel_focus: Option<FocusHandle>,
     tracker: team_ui::TrackerState,
     /// Orchestrator wakes: per-chat status cache and refresh loops.
@@ -1407,6 +1418,7 @@ impl Shell {
             chat_item_card_chat: String::new(),
             item_tab_open: Default::default(),
             item_needs: None,
+            details_tab: None,
             team_panel_focus: None,
             tracker: Default::default(),
             wakes: Default::default(),
@@ -1859,6 +1871,11 @@ impl Shell {
             self.last_appshot_chat = Some(selected.clone());
         }
         if selected != self.active_chat {
+            if self.guard_switching_chat(&selected, cx) {
+                return;
+            }
+            // The tab's Details belong to the chat just left.
+            self.details_tab = None;
             self.suspend_file_images(cx);
             self.active_chat = selected;
             // Route history: a chat switch is a navigation. The very first

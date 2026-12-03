@@ -53,18 +53,126 @@ pub(crate) fn lead_rows(
                     .map(|item| item.title.clone())
                     .unwrap_or_else(|| role.scope_item_id.clone()),
                 chat_id: role.current_chat_id.clone(),
-                state: match (role.state, digest.map(|d| d.status)) {
-                    (StandingRoleState::HandingOff, _) => "handing off",
-                    (_, Some(LeadDigestStatus::Blocked)) => "blocked",
-                    (_, Some(LeadDigestStatus::Done)) => "done",
-                    (_, Some(LeadDigestStatus::Unknown)) => "unknown",
-                    _ => "in progress",
-                },
+                state: role_state_label(role.state, digest),
                 summary: digest.map(|d| d.summary.clone()).unwrap_or_default(),
                 blockers: digest.map_or(0, |d| d.blockers.len()),
             }
         })
         .collect()
+}
+
+/// A role's state as the Swarm section and the role tree word it.
+pub(crate) fn role_state_label(state: StandingRoleState, digest: Option<&LeadDigest>) -> &'static str {
+    match (state, digest.map(|d| d.status)) {
+        (StandingRoleState::HandingOff, _) => "handing off",
+        (_, Some(LeadDigestStatus::Blocked)) => "blocked",
+        (_, Some(LeadDigestStatus::Done)) => "done",
+        (_, Some(LeadDigestStatus::Unknown)) => "unknown",
+        _ => "in progress",
+    }
+}
+
+/// One row of the role tree: a role, the item it is scoped to, its state and
+/// last digest. `depth` counts the role-bearing levels above it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RoleTreeRow {
+    pub depth: usize,
+    pub kind: StandingRoleKind,
+    pub item_title: String,
+    pub chat_id: Option<String>,
+    pub state: &'static str,
+    pub summary: String,
+    pub blockers: usize,
+}
+
+/// The roles around `item_id`, project role first: the roles of its ancestors
+/// (top-down), then the roles scoped to the item or anything below it. Each
+/// level that holds a role indents its roles' children one step; an item with
+/// no role adds no level, so the tree reads project role > item roles >
+/// sub-roles. A role with no chat yet still shows (as a placeholder).
+pub(crate) fn role_tree_rows(
+    snapshot: &WorkOutlineSnapshot,
+    item_id: &str,
+    digests: &[LeadDigest],
+) -> Vec<RoleTreeRow> {
+    let mut ancestors = Vec::new();
+    let mut current = snapshot.item(item_id).and_then(|item| item.parent_work_item_id.clone());
+    for _ in 0..64 {
+        let Some(id) = current else { break };
+        current = snapshot.item(&id).and_then(|item| item.parent_work_item_id.clone());
+        ancestors.push(id);
+    }
+    ancestors.reverse();
+    let mut rows = Vec::new();
+    let mut depth = 0;
+    for id in &ancestors {
+        if push_roles_of(snapshot, id, depth, digests, &mut rows) {
+            depth += 1;
+        }
+    }
+    walk_roles(snapshot, item_id, depth, digests, &mut rows, 0);
+    rows
+}
+
+fn walk_roles(
+    snapshot: &WorkOutlineSnapshot,
+    item_id: &str,
+    depth: usize,
+    digests: &[LeadDigest],
+    rows: &mut Vec<RoleTreeRow>,
+    guard: usize,
+) {
+    if guard > 64 {
+        return;
+    }
+    let next = depth + usize::from(push_roles_of(snapshot, item_id, depth, digests, rows));
+    if let Some(item) = snapshot.item(item_id) {
+        for child in &item.child_ids {
+            walk_roles(snapshot, child, next, digests, rows, guard + 1);
+        }
+    }
+}
+
+/// Append the roles scoped to `item_id`; whether there were any.
+fn push_roles_of(
+    snapshot: &WorkOutlineSnapshot,
+    item_id: &str,
+    depth: usize,
+    digests: &[LeadDigest],
+    rows: &mut Vec<RoleTreeRow>,
+) -> bool {
+    let mut roles: Vec<_> = snapshot.standing_roles.iter().filter(|role| role.scope_item_id == item_id).collect();
+    roles.sort_by_key(|role| match role.role {
+        StandingRoleKind::Manager => 0,
+        StandingRoleKind::Assistant => 1,
+        StandingRoleKind::Lead => 2,
+    });
+    for role in &roles {
+        // A digest is a Lead's report; Managers and Assistants have none.
+        let digest = (role.role == StandingRoleKind::Lead)
+            .then(|| digests.iter().find(|d| d.lead_item_id == role.scope_item_id))
+            .flatten();
+        rows.push(RoleTreeRow {
+            depth,
+            kind: role.role,
+            item_title: snapshot.item(item_id).map(|item| item.title.clone()).unwrap_or_else(|| item_id.to_owned()),
+            chat_id: role.current_chat_id.clone(),
+            state: role_state_label(role.state, digest),
+            summary: digest.map(|d| d.summary.clone()).unwrap_or_default(),
+            blockers: digest.map_or(0, |d| d.blockers.len()),
+        });
+    }
+    !roles.is_empty()
+}
+
+/// The accent a role's rows carry: a strip on the edge, never a tint.
+/// TODO(A5): resolve through `RoleColors` once work/roles-a5-colours-v2 lands.
+pub(crate) fn role_accent(kind: StandingRoleKind, theme: &Theme) -> gpui::Hsla {
+    match kind {
+        StandingRoleKind::Manager => theme.manager_accent(),
+        StandingRoleKind::Lead => theme.accent,
+        StandingRoleKind::Assistant => theme.text_muted,
+    }
 }
 
 /// Whether `item_id` is `ancestor_id` or one of its descendants. Bounded so a
@@ -390,6 +498,64 @@ impl WorkItemDetails {
             .ok();
         })
         .detach();
+    }
+
+    /// The role tree: one row per role, indented by level, each with an accent
+    /// strip for its kind, its state, last digest and blockers. A row with a
+    /// chat opens it. `None` when nothing holds a role around the item.
+    pub(super) fn render_role_tree(&mut self, snapshot: &WorkOutlineSnapshot, node_cards: bool, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let rows = role_tree_rows(snapshot, &self.item_id, &self.swarm.digests);
+        if rows.is_empty() {
+            return None;
+        }
+        let mut tree = outline_detail_section(theme).debug_selector(|| "details-role-tree".into());
+        for (ix, row) in rows.into_iter().enumerate() {
+            let accent = role_accent(row.kind, theme);
+            let label = match row.kind {
+                StandingRoleKind::Manager => "Manager",
+                StandingRoleKind::Assistant => "Assistant",
+                StandingRoleKind::Lead => "Lead",
+            };
+            let chat = row.chat_id.clone();
+            let mut line = div()
+                .id(("details-role-row", ix))
+                .debug_selector(move || format!("details-role-row-{ix}"))
+                .flex()
+                .flex_row()
+                .items_stretch()
+                .gap(px(6.0))
+                .ml(px(12.0 * row.depth as f32))
+                .when(node_cards, |el| el.rounded(px(theme.ui_style.radius_roles().panel.unwrap_or(6.0))).border_1().border_color(theme.border).bg(theme.surface).p(px(6.0)))
+                .when(chat.is_some(), |el| el.cursor_pointer().hover(|el| el.bg(theme.element_hover)))
+                .child(div().flex_none().w(px(2.0)).bg(accent))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap(px(6.0))
+                                .child(outline_secondary_text(label.to_owned(), theme).text_color(theme.text))
+                                .child(outline_secondary_text(row.item_title.clone(), theme))
+                                .child(outline_secondary_text(row.state.to_owned(), theme).text_color(if row.state == "blocked" { theme.warning } else { theme.text_faint })),
+                        )
+                        .when(row.blockers > 0, |el| {
+                            el.child(outline_secondary_text(format!("{} blocker(s)", row.blockers), theme).text_color(theme.warning))
+                        })
+                        .when(!row.summary.is_empty(), |el| {
+                            el.child(outline_secondary_text(row.summary.lines().next().unwrap_or("").to_owned(), theme))
+                        }),
+                );
+            if let Some(chat) = chat {
+                line = line.on_click(cx.listener(move |_, _, _, cx| cx.emit(super::DetailsEvent::OpenChat(chat.clone()))));
+            }
+            tree = tree.child(line);
+        }
+        Some(tree.into_any_element())
     }
 
     /// The Swarm section of a project item; `None` for anything else, so a
