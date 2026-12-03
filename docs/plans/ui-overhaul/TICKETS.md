@@ -137,3 +137,9 @@ The first T1 and T2 workers ran in-session and stopped at a session restart. The
 > 4. Verify on the desktop: clippy -D warnings and nextest for mast-ui and mast-theme, plus light-only previews of chat, appearance, walkthrough, artifact, overview-column and needs-you, in Guided at least and in all three layouts for chat. Publish them.
 > 5. Update IMPLEMENTATION.md §Colour rules, and add a changelog fragment.
 > 6. Report to de48a21f: branch, full SHA, base, the tests with their remote-cargo names and counts, the preview links, and any deviations.
+
+## Follow-ups (batched; one branch, one review, one landing)
+
+- **T1 follow-up (D-62):** apps/ios, the bridge `appearance.ts` allowlist and `ios-companion.md` still offer Industrial and Horizon. Remove them, and map old values to Mast, matching the desktop migration.
+- **T2 nits:** hover reopens the pop-up after Esc or ←; the placeholder says "items and chats"; `MoveUnder::has_choice` is unused; the pop-up keeps keyboard focus while other rows are hovered.
+- **T12a docs (fold into T12 phase B):** the `CheckLivingDocDriftParams` doc in crates/proto/src/project_document_inventory.rs and the "Check drift now" bullet in IMPLEMENTATION.md still say Space-folder HEAD. Correct both to the last landed commit.
