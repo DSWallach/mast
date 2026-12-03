@@ -1,6 +1,36 @@
-//! Fixed entry points to the assistant and selected chat, outside overview filters.
+//! Fixed entry points outside overview filters: the Mast Manager's slot
+//! (enabled, off, or not started; hover for its latest digest) and the
+//! selected chat.
 use super::*;
+use crate::components::mast_manager_parts as parts;
+use crate::personal_assistant::{self as mast_manager, MastManagerSlot};
 use mast_theme::RoleColorKey;
+
+/// Most Spaces the digest card lists a blocker for.
+const DIGEST_BLOCKER_SPACES: usize = 3;
+
+/// Whether the Mast Manager slot's digest card shows: while the slot or the
+/// card itself is hovered (`pinned` holds it open for previews).
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct MastManagerHover {
+    slot: bool,
+    card: bool,
+    pub(crate) pinned: bool,
+}
+
+impl MastManagerHover {
+    fn open(self) -> bool {
+        self.slot || self.card || self.pinned
+    }
+}
+
+/// [`MastManagerSlot`] with the holder chat owned, for rendering.
+enum SlotView {
+    Loading,
+    Off,
+    NoChat,
+    On(Box<Chat>),
+}
 
 impl Overview {
     pub(super) fn render_top_sessions(
@@ -8,28 +38,32 @@ impl Overview {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let (assistant, current) = {
+        let (slot, current) = {
             let state = self.state.read(cx);
-            let assistant = state.personal_assistant.current(&state.chats).cloned();
+            let slot = match state.personal_assistant.slot(&state.chats) {
+                MastManagerSlot::Loading => SlotView::Loading,
+                MastManagerSlot::Off => SlotView::Off,
+                MastManagerSlot::NoChat => SlotView::NoChat,
+                MastManagerSlot::On(chat) => SlotView::On(Box::new(chat.clone())),
+            };
             let current = state
                 .selected_chat_row()
                 .filter(|chat| !chat.is_background_task_run())
                 .cloned();
-            (assistant, current)
+            (slot, current)
         };
-        let same = assistant
-            .as_ref()
-            .zip(current.as_ref())
-            .is_some_and(|(a, c)| a.id == c.id);
+        let same = {
+            let state = self.state.read(cx);
+            mast_manager::slot_badge(
+                state.personal_assistant.slot(&state.chats),
+                current.as_ref().map(|chat| chat.id.as_str()),
+            )
+            .is_some()
+        };
         if self.in_sidebar && theme.ui_style.behavior.compact_overview_navigation {
-            let show_assistant = self.compact_show_assistant || current.is_none();
-            let chosen = if show_assistant {
-                assistant.as_ref()
-            } else {
-                current.as_ref()
-            };
+            let show_slot = self.compact_show_assistant || current.is_none();
             let switcher = div().flex().gap(px(4.0)).children(
-                [(false, "Current"), (true, "Assistant")]
+                [(false, "Current"), (true, mast_manager::ROLE_LABEL)]
                     .into_iter()
                     .map(|(value, label)| {
                         crate::components::outline_toolbar_button(
@@ -39,7 +73,7 @@ impl Overview {
                                 "compact-current"
                             },
                             label.to_string(),
-                            show_assistant == value,
+                            show_slot == value,
                             theme,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -48,23 +82,15 @@ impl Overview {
                         }))
                     }),
             );
-            let card = match chosen {
+            let card = match current.filter(|_| !show_slot) {
                 Some(chat) => self.top_session_card(
-                    chat,
-                    if show_assistant {
-                        "Personal assistant"
-                    } else {
-                        "Current session"
-                    },
-                    if show_assistant {
-                        "overview-assistant"
-                    } else {
-                        "overview-current-session"
-                    },
+                    &chat,
+                    "Current session",
+                    "overview-current-session",
                     theme,
                     cx,
                 ),
-                None => self.render_assistant_chooser(theme, cx),
+                None => self.render_mast_manager_slot(slot, same, theme, cx),
             };
             return div()
                 .flex()
@@ -74,20 +100,7 @@ impl Overview {
                 .child(card)
                 .into_any_element();
         }
-        let assistant_card = match assistant {
-            Some(chat) => self.top_session_card(
-                &chat,
-                if same {
-                    "Personal assistant · Current session"
-                } else {
-                    "Personal assistant"
-                },
-                "overview-assistant",
-                theme,
-                cx,
-            ),
-            None => self.render_assistant_chooser(theme, cx),
-        };
+        let slot = self.render_mast_manager_slot(slot, same, theme, cx);
         div()
             .id("overview-top-sessions")
             .debug_selector(|| "overview-top-sessions".into())
@@ -95,7 +108,7 @@ impl Overview {
             .flex_wrap()
             .when(self.in_sidebar, |el| el.flex_col())
             .gap(px(8.0))
-            .child(assistant_card)
+            .child(slot)
             .when_some(current.filter(|_| !same), |el, chat| {
                 el.child(self.top_session_card(
                     &chat,
@@ -106,6 +119,308 @@ impl Overview {
                 ))
             })
             .into_any_element()
+    }
+
+    /// Open Required Actions and pending proposals across every Space: the
+    /// slot's amber count and the Sessions row's subtitle.
+    pub(crate) fn mast_manager_need_you(&self, cx: &gpui::App) -> usize {
+        use crate::work_outline::required_actions::{RequestScope, needs_you_count};
+        use crate::work_outline::required_actions_view::pending_native_inputs;
+        let spaces = self.required_action_spaces(cx);
+        let native = pending_native_inputs(
+            self.state.read(cx),
+            &spaces,
+            &self.outline_chats,
+            &RequestScope::Global,
+        );
+        needs_you_count(&spaces, native.len())
+    }
+
+    /// Each Space's oldest open Required Action, as `(Space, request)`,
+    /// oldest first, for at most [`DIGEST_BLOCKER_SPACES`] Spaces.
+    pub(crate) fn mast_manager_blockers(&self, cx: &gpui::App) -> Vec<(String, String)> {
+        let mut blockers: Vec<_> = self
+            .required_action_spaces(cx)
+            .into_iter()
+            .filter_map(|space| {
+                let request = space
+                    .snapshot
+                    .user_action_requests
+                    .iter()
+                    .filter(|request| request.is_unresolved())
+                    .min_by_key(|request| request.created_at)?;
+                Some((
+                    request.created_at,
+                    space.label.clone(),
+                    crate::transcript::single_line(&request.text).to_string(),
+                ))
+            })
+            .collect();
+        blockers.sort_by_key(|(at, _, _)| *at);
+        blockers
+            .into_iter()
+            .take(DIGEST_BLOCKER_SPACES)
+            .map(|(_, space, text)| (space, text))
+            .collect()
+    }
+
+    /// Hold the digest card open regardless of the pointer (previews).
+    pub(crate) fn pin_mast_manager_digest(&mut self, pinned: bool, cx: &mut Context<Self>) {
+        self.mast_manager_hover.pinned = pinned;
+        cx.notify();
+    }
+
+    fn render_mast_manager_slot(
+        &mut self,
+        slot: SlotView,
+        same: bool,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let in_sidebar = self.in_sidebar;
+        let placeholder = |id: &'static str, title: &'static str| {
+            parts::mast_manager_slot_frame(id, false, false, in_sidebar, theme)
+                .child(parts::mast_manager_avatar(34.0, true, theme))
+                .child(
+                    crate::components::overview_session_title()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(theme.text_muted)
+                        .child(title),
+                )
+        };
+        match slot {
+            SlotView::Loading => {
+                placeholder("overview-mast-manager-loading", mast_manager::ROLE_LABEL)
+                    .into_any_element()
+            }
+            SlotView::Off => placeholder("overview-mast-manager-off", mast_manager::OFF_LABEL)
+                .child(
+                    crate::components::button(
+                        "overview-mast-manager-settings",
+                        "Settings",
+                        crate::components::ButtonVariant::Ghost,
+                        crate::components::ButtonSize::Sm,
+                        theme,
+                    )
+                    .debug_selector(|| "overview-mast-manager-settings".into())
+                    .on_click(|_, window, cx| {
+                        cx.stop_propagation();
+                        window.dispatch_action(Box::new(crate::shell::OpenGeneralSettings), cx);
+                    }),
+                )
+                .into_any_element(),
+            SlotView::NoChat => {
+                let busy = self.state.read(cx).personal_assistant.busy();
+                let start = if busy {
+                    crate::components::button_disabled(
+                        "overview-mast-manager-start",
+                        mast_manager::START_LABEL,
+                        crate::components::ButtonVariant::Primary,
+                        crate::components::ButtonSize::Sm,
+                        theme,
+                        true,
+                    )
+                } else {
+                    parts::mast_manager_start_button(
+                        "overview-mast-manager-start",
+                        mast_manager::START_LABEL,
+                        crate::components::ButtonSize::Sm,
+                        theme,
+                    )
+                }
+                .debug_selector(|| "overview-mast-manager-start".into());
+                placeholder("overview-mast-manager-none", mast_manager::NO_CHAT_LABEL)
+                    .child(if busy {
+                        start
+                    } else {
+                        start.on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.state.update(cx, |state, cx| state.start_mast_manager(cx));
+                        }))
+                    })
+                    .into_any_element()
+            }
+            SlotView::On(chat) => self.render_mast_manager_holder(&chat, same, theme, cx),
+        }
+    }
+
+    fn render_mast_manager_holder(
+        &mut self,
+        chat: &Chat,
+        same: bool,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        const ID: &str = "overview-assistant";
+        let need_you = self.mast_manager_need_you(cx);
+        let chat_id = chat.id.clone();
+        let reveal_id = chat_id.clone();
+        let menu_id = chat_id.clone();
+        let full_id = chat_id.clone();
+        let full_button = crate::components::overview_session_label(theme)
+            .id(SharedString::from(format!("{ID}-full")))
+            .debug_selector(|| format!("{ID}-full"))
+            .flex_none()
+            .hover(|el| el.text_color(theme.accent))
+            .child("↗")
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.leave_work_item_details(DetailsExit::OpenFullChat(full_id.clone()), cx);
+            }));
+        let title = SharedString::from(crate::transcript::single_line(
+            chat.title.as_deref().unwrap_or("New session"),
+        ));
+        let digest = self
+            .mast_manager_hover
+            .open()
+            .then(|| self.render_mast_manager_digest(chat, need_you, theme, cx));
+        parts::mast_manager_slot_frame(ID, true, same, self.in_sidebar, theme)
+            .when_some(
+                crate::components::role_accent_strip(
+                    theme.role_strip(RoleColorKey::MastManager),
+                    theme,
+                ),
+                |el, strip| el.child(strip),
+            )
+            .cursor_pointer()
+            .hover(|el| el.bg(theme.element_hover))
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if this.mast_manager_hover.slot != *hovered {
+                    this.mast_manager_hover.slot = *hovered;
+                    cx.notify();
+                }
+            }))
+            .on_click(
+                cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                    if event.click_count() >= 2 {
+                        this.reveal_top_session(&reveal_id, window, cx);
+                    } else {
+                        this.open_top_session(chat_id.clone(), cx);
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                    this.open_session_menu(menu_id.clone(), event.position, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .child(parts::mast_manager_avatar(34.0, false, theme))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    // While its chat is open, the "Mast Manager · Current"
+                    // badge takes the kicker's line, so the card keeps its width.
+                    .child(if same {
+                        div()
+                            .flex()
+                            .child(
+                                parts::mast_manager_badge(mast_manager::CURRENT_BADGE, true, theme)
+                                    .debug_selector(|| "overview-mast-manager-current".into()),
+                            )
+                            .into_any_element()
+                    } else {
+                        parts::mast_manager_kicker(theme).into_any_element()
+                    })
+                    .child(
+                        crate::components::overview_session_title()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(theme.text)
+                            .child(title),
+                    ),
+            )
+            .children(mast_manager::need_you_tag(need_you).map(|tag| {
+                let tip = SharedString::from(mast_manager::need_you_tooltip(need_you));
+                parts::mast_manager_need_tag("overview-mast-manager-need-you", tag, theme)
+                    .debug_selector(|| "overview-mast-manager-need-you".into())
+                    .tooltip(move |_, cx| {
+                        cx.new(|_| TextTooltip(tip.clone()))
+                            .into()
+                    })
+            }))
+            .child(full_button)
+            .children(digest)
+            .into_any_element()
+    }
+
+    /// The holder's latest message (labelled "Latest", since it need not
+    /// be a digest), each Space's top
+    /// blocker, and Open chat.
+    fn render_mast_manager_digest(
+        &self,
+        chat: &Chat,
+        need_you: usize,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let popup = theme.for_popup();
+        let digest = chat
+            .last_message_preview
+            .as_deref()
+            .map(crate::transcript::single_line)
+            .map(|text| text.to_string())
+            .unwrap_or_else(|| "No messages yet.".to_string());
+        let blockers = self.mast_manager_blockers(cx);
+        let open_id = chat.id.clone();
+        let card = parts::mast_manager_digest_card(theme)
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if this.mast_manager_hover.card != *hovered {
+                    this.mast_manager_hover.card = *hovered;
+                    cx.notify();
+                }
+            }))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                crate::components::overview_session_detail()
+                    .text_color(popup.text_muted)
+                    .child(SharedString::from(mast_manager::digest_subtitle(
+                        chat,
+                        need_you,
+                        Utc::now(),
+                    ))),
+            )
+            .child(
+                div()
+                    .id("overview-mast-manager-digest-text")
+                    .debug_selector(|| "overview-mast-manager-digest-text".into())
+                    .text_color(popup.text)
+                    .line_clamp(4)
+                    .child(SharedString::from(digest)),
+            )
+            .children(blockers.into_iter().map(|(space, blocker)| {
+                parts::mast_manager_blocker_line(space, blocker, theme)
+            }))
+            .child(
+                div().flex().justify_end().child(
+                    crate::components::button(
+                        "overview-mast-manager-open-chat",
+                        "Open chat",
+                        crate::components::ButtonVariant::Secondary,
+                        crate::components::ButtonSize::Sm,
+                        theme,
+                    )
+                    .debug_selector(|| "overview-mast-manager-open-chat".into())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.open_top_session(open_id.clone(), cx);
+                    })),
+                ),
+            );
+        popover::anchored_menu_below_gap(
+            "overview-mast-manager-digest-anchor",
+            card.into_any_element(),
+            None,
+            0.0,
+        )
     }
 
     fn top_session_card(
@@ -175,20 +490,7 @@ impl Overview {
             .rounded(px(6.0))
             .border_1()
             .relative()
-            .when(id == "overview-assistant", |el| {
-                el.when_some(
-                    crate::components::role_accent_strip(
-                        theme.role_strip(RoleColorKey::MastManager),
-                        theme,
-                    ),
-                    |el, strip| el.child(strip),
-                )
-            })
-            .border_color(if id == "overview-assistant" {
-                theme.assistant_slot_border()
-            } else {
-                theme.border
-            })
+            .border_color(theme.border)
             .hover(|el| el.bg(theme.element_hover))
             .cursor_pointer()
             .on_click(
@@ -259,153 +561,4 @@ impl Overview {
         });
     }
 
-    pub(crate) fn assistant_chooser_open(&self) -> bool {
-        self.assistant_chooser.is_open()
-    }
-
-    pub(crate) fn dismiss_assistant_chooser(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.assistant_chooser.is_open() {
-            return false;
-        }
-        self.close_assistant_chooser(cx);
-        true
-    }
-
-    pub(super) fn close_assistant_chooser(&mut self, cx: &mut Context<Self>) {
-        if self.assistant_chooser.begin_close() {
-            popover::reap_popup(cx, |this: &mut Self| &mut this.assistant_chooser);
-        }
-        cx.notify();
-    }
-
-    fn render_assistant_chooser(&self, theme: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let trigger = crate::components::overview_session_label(theme)
-            .id("overview-choose-assistant")
-            .debug_selector(|| "overview-choose-assistant".into())
-            .when(!self.in_sidebar, |el| el.flex_1())
-            .min_w_0()
-            .relative()
-            .flex()
-            .flex_col()
-            .justify_center()
-            .gap(px(4.0))
-            .px(px(10.0))
-            .py(px(7.0))
-            .rounded(px(6.0))
-            .border_1()
-            .border_color(theme.assistant_slot_border())
-            .when_some(
-                crate::components::role_accent_strip(
-                    theme.role_strip(RoleColorKey::MastManager),
-                    theme,
-                ),
-                |el, strip| el.child(strip),
-            )
-            .cursor_pointer()
-            .hover(|el| el.bg(theme.element_hover))
-            .child("Personal assistant")
-            .child(
-                crate::components::overview_session_title()
-                    .text_color(theme.accent)
-                    .child("Choose assistant…"),
-            )
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, _| this.assistant_chooser.note_trigger_press()),
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                if this.assistant_chooser.take_press_was_open() {
-                    this.close_assistant_chooser(cx);
-                } else {
-                    this.assistant_chooser.open(());
-                    cx.notify();
-                }
-            }));
-        if self.assistant_chooser.get().is_none() {
-            return trigger.into_any_element();
-        }
-        let popup = theme.for_popup();
-        let state = self.state.read(cx);
-        let candidates: Vec<_> = state
-            .overview_chats(Utc::now())
-            .into_iter()
-            .filter(|(_, chat)| chat.space_id.as_deref().is_some_and(|id| !id.is_empty()))
-            .map(|(_, chat)| {
-                let chat_id = chat.id.clone();
-                let project = chat
-                    .space_id
-                    .as_deref()
-                    .and_then(|id| state.space_row(id))
-                    .map(|space| space.display_name())
-                    .unwrap_or("");
-                popover::menu_row(
-                    &popup,
-                    false,
-                    format!("overview-assistant-choice-{chat_id}"),
-                )
-                .id(SharedString::from(format!(
-                    "overview-assistant-choice-{chat_id}"
-                )))
-                .debug_selector({
-                    let id = chat_id.clone();
-                    move || format!("overview-assistant-choice-{id}")
-                })
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .child(div().truncate().child(SharedString::from(
-                            crate::transcript::single_line(
-                                chat.title.as_deref().unwrap_or("New session"),
-                            ),
-                        )))
-                        .child(
-                            div()
-                                .truncate()
-                                .text_color(popup.text_muted)
-                                .child(SharedString::from(project.to_string())),
-                        ),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.close_assistant_chooser(cx);
-                    this.state
-                        .update(cx, |state, cx| state.set_personal_assistant(&chat_id, cx));
-                }))
-                .into_any_element()
-            })
-            .collect();
-        let empty = candidates.is_empty();
-        let card = popover::popover_card(&popup)
-            .id("overview-assistant-chooser-card")
-            .w(px(300.0))
-            .flex()
-            .flex_col()
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_assistant_chooser(cx)))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(|_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .id("overview-assistant-choices")
-                    .max_h(px(280.0))
-                    .overflow_y_scroll()
-                    .children(candidates)
-                    .when(empty, |el| {
-                        el.child(
-                            div()
-                                .p(px(8.0))
-                                .text_color(popup.text_muted)
-                                .child("Start a chat in a Space to choose an assistant."),
-                        )
-                    }),
-            );
-        trigger
-            .child(popover::anchored_menu_below(
-                "overview-assistant-chooser",
-                card.into_any_element(),
-                self.assistant_chooser.closing_since(),
-            ))
-            .into_any_element()
-    }
 }

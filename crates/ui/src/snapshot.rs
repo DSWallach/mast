@@ -165,6 +165,39 @@ fn review_launch_defaults_fixture() -> mast_proto::PrReviewLaunchDefaults {
     }
 }
 
+/// The Mast Manager's slot states for previews: `on` and `hover` hold a
+/// Space-less chat with a recent digest, `off` turns it off, `none` leaves
+/// it on with no chat.
+fn preview_mast_manager(
+    state: &mut crate::state::AppState,
+    variant: &str,
+    harness: &str,
+    model: &str,
+) {
+    let held = matches!(variant, "on" | "hover" | "current");
+    if held {
+        let at = chrono::Utc::now() - chrono::Duration::minutes(4);
+        state.chats.push(serde_json::from_value(serde_json::json!({
+            "id": "fixture-mast-manager", "deviceId": "local", "title": "Cross-Space status",
+            "archived": false, "createdAt": "2026-09-08T00:00:00Z",
+            "lastMessageAt": at.to_rfc3339(),
+            "lastMessagePreview": "Release 0.3.2 waits on two reviews, C2 and C3. Harbor is still stuck: the checkout migration needs the staging key, which only you can supply.",
+            "config": {"harness": harness, "model": model, "reasoning": "high", "sandbox": "read-only"}
+        })).expect("Mast Manager chat fixture"));
+    }
+    let assistant = held.then(|| {
+        mast_proto::PersonalAssistant::for_chat(state.chats.last().expect("held chat"), 0)
+    });
+    state.personal_assistant.apply(mast_proto::PersonalAssistantReply {
+        assistant,
+        enabled: Some(variant != "off"),
+    });
+    if variant == "current" {
+        // The held chat is the open chat: the slot shows "Mast Manager · Current".
+        state.selected_chat = Some("fixture-mast-manager".into());
+    }
+}
+
 /// [`chat_fixture`] with extra state applied before the shell is built.
 fn chat_fixture_with(
     data_dir: PathBuf,
@@ -202,6 +235,9 @@ fn chat_fixture_with(
             }
             let designated = mast_proto::PersonalAssistant::for_chat(&state.chats[state.chats.len() - 2], 0);
             state.personal_assistant.apply(mast_proto::PersonalAssistantReply { assistant: Some(designated), enabled: None });
+        }
+        if let Ok(variant) = std::env::var("MAST_PREVIEW_MAST_MANAGER") {
+            preview_mast_manager(&mut state, &variant, harness, model);
         }
         if std::env::var_os("MAST_PREVIEW_ATTENTION_CHIPS").is_some() {
             let now = chrono::Utc::now();
@@ -886,6 +922,39 @@ pub fn question_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<crate::shell:
         )
     });
     shell
+}
+
+/// Settings → General: the Mast Manager row. `MAST_PREVIEW_MAST_MANAGER`
+/// picks the state: `on` (default, a holder), `off`, `none` (on, no chat) or
+/// `change` (a holder with "Change chat…" open).
+pub fn general_settings_fixture(cx: &mut App) -> Entity<impl Render + use<>> {
+    let variant = std::env::var("MAST_PREVIEW_MAST_MANAGER").unwrap_or_else(|_| "on".into());
+    let state = cx.new(|_| {
+        let mut state = crate::state::AppState::new();
+        state.connection = mast_proto::view::ConnectionStatus::Ready;
+        state.local_device_id = Some("local".into());
+        state.spaces = vec![serde_json::from_value(serde_json::json!({
+            "id": "space-1", "deviceId": "local", "path": "/work/harbor",
+            "name": "Harbor", "createdAt": "2026-01-01T00:00:00Z"
+        }))
+        .expect("space fixture")];
+        for (id, title, minutes) in [("chat-api", "API coordinator", 9), ("chat-docs", "Docs sweep", 30)] {
+            let at = chrono::Utc::now() - chrono::Duration::minutes(minutes);
+            state.chats.push(serde_json::from_value(serde_json::json!({
+                "id": id, "deviceId": "local", "title": title, "spaceId": "space-1",
+                "archived": false, "createdAt": "2026-09-08T00:00:00Z",
+                "lastMessageAt": at.to_rfc3339(),
+            })).expect("chat fixture"));
+        }
+        let held = if variant == "change" { "on" } else { variant.as_str() };
+        preview_mast_manager(&mut state, held, "claude-code", "Claude Opus 5.5");
+        state
+    });
+    let page = cx.new(|cx| crate::settings::general::GeneralPage::new(state, cx));
+    if variant == "change" {
+        page.update(cx, |page, cx| page.open_change_list(cx));
+    }
+    page
 }
 
 /// Workflow pack settings with an import preview and recent imports, no RPC.

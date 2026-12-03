@@ -16,7 +16,8 @@ The command prints a contact sheet for each screen and an index under `$CARGO_TA
 
 Set `MAST_PREVIEW_WIDTH` to a value from 320 to 4096 to render a different window width (default 1440 pixels). The height remains 900 pixels.
 Set `MAST_PREVIEW_HARNESS=codex` to render the chat fixture with Codex instead of Claude Code.
-Set `MAST_PREVIEW_ASSISTANT=1` to add a scheduled personal assistant to the chat fixture. With `--screens overview-column`, also set `MAST_PREVIEW_OUTSIDE_SPACE=1` to show the Personal assistant and Current session cards when both chats are outside the selected Space.
+Set `MAST_PREVIEW_ASSISTANT=1` to add a scheduled personal assistant to the chat fixture. With `--screens overview-column`, also set `MAST_PREVIEW_OUTSIDE_SPACE=1` to show the Mast Manager and Current session cards when both chats are outside the selected Space. Set `MAST_PREVIEW_MAST_MANAGER` to `on`, `hover`, `current`, `off` or `none` to preview the Mast Manager card enabled, enabled with its hover card open, enabled while its chat is the open chat (the "Mast Manager · Current" badge), turned off, or on with no chat.
+`--screens settings-general` renders Settings → General with the Mast Manager row; `MAST_PREVIEW_MAST_MANAGER` picks `on` (the default, with a holder), `off`, `none` (on with no chat) or `change` (the holder with "Change chat…" open).
 Set `MAST_PREVIEW_REVIEW_LAUNCH=1` with `--screens chat` to open the branch review launch dialog on the merge-gate model, or with `--screens space-settings` to show the saved review launch defaults.
 Set `MAST_PREVIEW_CONTEXT_PROFILES=1` with `--screens space-settings` to open the Space settings **Context profiles** panel with compiled slices per role and token counts, or `MAST_PREVIEW_CONTEXT_PROFILES=editing` to also open the `.mast/AGENTS.md` and `.mast/context.toml` editor.
 

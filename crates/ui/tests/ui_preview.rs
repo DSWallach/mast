@@ -118,6 +118,7 @@ fn render_preview(request: Option<&serde_json::Value>) -> anyhow::Result<std::pa
         "linear-settings",
         "space-settings",
         "settings-accounts",
+        "settings-general",
         "workflow-pack",
         "token-usage",
         "token-usage-tools",
