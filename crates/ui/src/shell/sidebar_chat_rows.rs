@@ -409,13 +409,13 @@ impl Shell {
         let shows_metadata = branch.is_some() || change_request.is_some();
         let queued = queued && !undelivered;
         let working = status == mast_proto::ChatIndicator::Working && !queued && !undelivered;
-        // Queued and Building wear the hollow accent ring, label included.
-        let in_flight = queued || build_badge.is_some();
-        let status_color = if in_flight && job_label.is_none() {
-            crate::status_style::in_flight_color(theme)
-        } else {
-            status_color
-        };
+        let (in_flight, status_color) = in_flight_status(
+            queued,
+            build_badge,
+            job_label.is_some(),
+            status_color,
+            theme,
+        );
         let compact_status = compact.then(|| {
             let resolved_status = if undelivered {
                 crate::status_style::Status::Errored
@@ -927,6 +927,71 @@ fn shows_done_check(
     build_badged: bool,
 ) -> bool {
     status == mast_proto::ChatIndicator::Completed && !queued && !undelivered && !build_badged
+}
+
+/// Queued and Building wear the hollow accent ring, label included. A build
+/// awaiting approval is not in flight: it keeps its warning colour and corner.
+fn in_flight_status(
+    queued: bool,
+    build_badge: Option<crate::build_watch::jobs::ChatBadge>,
+    has_job_label: bool,
+    status_color: gpui::Hsla,
+    theme: &crate::theme::Theme,
+) -> (bool, gpui::Hsla) {
+    use crate::build_watch::jobs::ChatBadge;
+    let in_flight = queued
+        || matches!(
+            build_badge,
+            Some(ChatBadge::Queued(_) | ChatBadge::Building)
+        );
+    let color = if in_flight && !has_job_label {
+        crate::status_style::in_flight_color(theme)
+    } else {
+        status_color
+    };
+    (in_flight, color)
+}
+
+#[cfg(test)]
+mod in_flight_tests {
+    use super::in_flight_status;
+    use crate::build_watch::jobs::ChatBadge;
+
+    #[test]
+    fn only_queued_and_building_wear_the_in_flight_ring() {
+        let theme = crate::theme::Theme::default();
+        let ring = crate::status_style::in_flight_color(&theme);
+        assert_eq!(
+            in_flight_status(
+                false,
+                Some(ChatBadge::AwaitingApproval),
+                false,
+                theme.warning,
+                &theme
+            ),
+            (false, theme.warning),
+            "a build awaiting approval keeps its warning colour and no ring"
+        );
+        for badge in [
+            ChatBadge::Queued(None),
+            ChatBadge::Queued(Some(2)),
+            ChatBadge::Building,
+        ] {
+            assert_eq!(
+                in_flight_status(false, Some(badge), false, theme.warning, &theme),
+                (true, ring),
+                "{badge:?}"
+            );
+        }
+        assert_eq!(
+            in_flight_status(true, None, false, theme.text, &theme),
+            (true, ring)
+        );
+        assert_eq!(
+            in_flight_status(false, None, false, theme.text, &theme),
+            (false, theme.text)
+        );
+    }
 }
 
 #[cfg(test)]
