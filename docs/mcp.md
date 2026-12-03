@@ -464,7 +464,7 @@ work unattributed and unscoped. Contract:
 
 `living_doc_register` (Manager, Lead of the project and admin) requires `doc` and `idempotencyKey`. It accepts `op` (`register` or `unregister`), `owner`, `linkedReqIds`, `projectId` and `watchGlobs`. `watchGlobs` is a list of repo-relative globs: a landed commit that touches a matching path owes the document an update. The globs are merged into the row, deduplicated and never removed. An absolute glob, a glob with an empty, `.` or `..` segment or a backslash, an empty glob, more than 64 globs, or globs on `unregister` is refused. Omitting the field keeps the row's globs. See `docs/internal/living-docs.md`, "Registering".
 
-`spec_loop` (Manager of the project and admin; not Worker, Lead or Verifier) takes `op` (`start`, `stop` or `status`), `specArtifactId` (the first start) and `projectId`. The loop never starts without this call. See `docs/internal/spec-loop.md`.
+`spec_loop` (the project's current Manager and admin chats only; refused for Workers, Leads, Verifiers, a superseded Manager and other projects' chats; the project must be live) takes `op` (`start`, `stop` or `status`), `specArtifactId` (the first start) and `projectId`. The loop never starts without this call. It advances until it blocks (a wait ends the task); a `start` after a `stop` that has not finished cancels the stop. See `docs/internal/spec-loop.md`.
 
 ### External runs
 

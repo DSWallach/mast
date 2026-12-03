@@ -14324,5 +14324,57 @@ async fn spec_loop_is_the_managers_explicit_start_and_never_starts_by_itself() {
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
     assert_eq!(last["halted"], false, "{last}");
-    assert!(last["stage"] == "done" || last["blocked"].is_string(), "{last}");
+    assert_eq!(last["running"], false, "{last}");
+    // The test world answers every stage, so the loop runs on to the end.
+    assert_eq!(last["stage"], "done", "{last}");
+    assert!(last["blocked"].is_null(), "{last}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn spec_loop_refuses_leads_verifiers_superseded_managers_and_non_projects() {
+    use crate::spec_orchestrator::{Memory, World, driver_for};
+    use mast_engine::spec_orchestrator::StateStore;
+    use mast_proto::StandingRoleKind;
+    let (rig, p) = manager_rig().await;
+    let (store, world) = (Arc::new(Memory::default()), World::new());
+    rig.service.agent_tools().set_spec_loop(driver_for(&store, &world));
+    let config = command_config(false, false, SandboxLevel::WorkspaceWrite);
+    let args = |op: &str| json!({ "op": op, "projectId": p.project, "specArtifactId": "spec-artifact" });
+
+    // A Lead of the project's tickets.
+    rig.core.workspace.create_chat_with_parent("lead-chat", Some(SPACE), Some(&rig.core.device_id), Some(config.clone()),
+        Some(rig.space_path.clone()), Some(CHAT.into())).unwrap();
+    assign_chat(&rig, "assign-lead", "lead-chat", &p.tickets).await;
+    rig.core.workspace.adopt_standing_role(StandingRoleKind::Lead, &p.tickets, "lead-chat", &[]).unwrap();
+    // A Verifier: a child chat on a reviewer item.
+    update_item(&rig, "rv-spec", &p.ticket, json!({ "taskSpec": { "requiredReport": true, "taskClass": { "role": "reviewer" } } })).await.unwrap();
+    rig.core.workspace.create_chat_with_parent("verifier-chat", Some(SPACE), Some(&rig.core.device_id), Some(config),
+        Some(rig.space_path.clone()), Some(OTHER_CHAT.into())).unwrap();
+    assign_chat(&rig, "assign-verifier", "verifier-chat", &p.ticket).await;
+    for chat in ["lead-chat", "verifier-chat", OUTSIDE_CHAT] {
+        let (_l, token) = mint_token(&rig, chat);
+        for op in ["start", "stop", "status"] {
+            let err = tool(&rig, &token, "spec_loop", args(op)).await.unwrap_err();
+            assert!(err.contains("only the project's Manager") || err.contains("not available to this role"), "{chat} {op}: {err}");
+        }
+    }
+    assert!(store.load(&p.project).unwrap().is_none(), "no refused call touched the loop");
+
+    // Not a project, and an archived one.
+    let (_l, manager) = mint_token(&rig, CHAT);
+    let ticket = tool(&rig, &manager, "spec_loop", json!({ "op": "status", "projectId": p.ticket })).await.unwrap_err();
+    assert!(ticket.contains("not a live project") || ticket.contains("own project"), "{ticket}");
+    rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({
+        "op": "archiveWorkItem", "workItemId": p.other, "descendantArchivePolicy": { "type": "archiveDescendants" }, "operationId": "arch-other",
+    })).await.unwrap();
+    let archived = tool(&rig, &manager, "spec_loop", json!({ "op": "status", "projectId": p.other })).await.unwrap_err();
+    assert!(!archived.is_empty(), "{archived}");
+
+    // A superseded Manager is refused on its next call, same token.
+    rig.core.workspace.rotate_standing_role_for_chat(CHAT, HAND_CHAT).unwrap();
+    let old = tool(&rig, &manager, "spec_loop", args("start")).await.unwrap_err();
+    assert!(old.contains("only the successor can act"), "{old}");
+    assert!(store.load(&p.project).unwrap().is_none());
+    let (_l, new) = mint_token(&rig, HAND_CHAT);
+    assert_eq!(tool(&rig, &new, "spec_loop", json!({ "op": "status" })).await.unwrap()["running"], false);
 }

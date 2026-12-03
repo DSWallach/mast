@@ -44,6 +44,8 @@ pub enum Started {
     Started(OrchestrationState),
     /// One already was; nothing changed.
     AlreadyRunning(OrchestrationState),
+    /// One was running with a stop pending; the stop is cancelled and it carries on.
+    Resumed(OrchestrationState),
 }
 
 /// A project's loop as `status` reports it.
@@ -62,7 +64,7 @@ pub struct SpecLoopDriver {
     factory: OrchestratorFactory,
     store: Arc<dyn StateStore>,
     notifier: Arc<dyn LoopNotifier>,
-    running: Mutex<HashMap<String, Running>>,
+    running: Arc<Mutex<HashMap<String, Running>>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -71,7 +73,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 impl SpecLoopDriver {
     pub fn new(factory: OrchestratorFactory, store: Arc<dyn StateStore>, notifier: Arc<dyn LoopNotifier>) -> Self {
-        Self { factory, store, notifier, running: Mutex::new(HashMap::new()) }
+        Self { factory, store, notifier, running: Arc::new(Mutex::new(HashMap::new())) }
     }
 
     /// Whether a task drives `project_id` now. A finished task is forgotten.
@@ -90,8 +92,14 @@ impl SpecLoopDriver {
         if running.get(project_id).is_some_and(|r| r.task.is_finished()) {
             running.remove(project_id);
         }
-        if running.contains_key(project_id) {
+        if let Some(entry) = running.get(project_id) {
             let state = self.store.load(project_id)?.unwrap_or_default();
+            // `swap` under the lock: the task commits a stop under this same
+            // lock, so either it has not yet and this cancels it, or it has and
+            // the entry is already gone.
+            if entry.stop.swap(false, Ordering::SeqCst) {
+                return Ok(Started::Resumed(state));
+            }
             return Ok(Started::AlreadyRunning(state));
         }
         let handle = tokio::runtime::Handle::try_current().map_err(|_| "no async runtime to run the spec loop on".to_owned())?;
@@ -117,6 +125,7 @@ impl SpecLoopDriver {
             self.notifier.clone(),
             project_id.to_owned(),
             stop.clone(),
+            self.running.clone(),
         ));
         running.insert(project_id.to_owned(), Running { stop, task });
         Ok(Started::Started(state))
@@ -125,27 +134,27 @@ impl SpecLoopDriver {
     /// Ask the loop to stop after its current stage. With no task running the
     /// row is marked halted at once, so a later `start` is the only way on.
     pub fn stop(&self, project_id: &str) -> Result<LoopStatus, String> {
-        let was_running = {
-            let mut running = lock(&self.running);
-            if running.get(project_id).is_some_and(|r| r.task.is_finished()) {
-                running.remove(project_id);
-            }
-            match running.get(project_id) {
-                Some(r) => {
-                    r.stop.store(true, Ordering::SeqCst);
-                    true
-                }
-                None => false,
-            }
-        };
-        if !was_running && let Some(mut state) = self.store.load(project_id)? {
-            if !state.halted {
-                state.halted = true;
-                self.store.save(&state)?;
-            }
-            return Ok(LoopStatus { running: false, state: Some(state) });
+        // One lock across the check and the save, so a `start` cannot slip in
+        // between and have its fresh task marked halted behind its back.
+        let mut running = lock(&self.running);
+        if running.get(project_id).is_some_and(|r| r.task.is_finished()) {
+            running.remove(project_id);
         }
-        Ok(LoopStatus { running: was_running, state: self.store.load(project_id)? })
+        if let Some(entry) = running.get(project_id) {
+            entry.stop.store(true, Ordering::SeqCst);
+            return Ok(LoopStatus { running: true, state: self.store.load(project_id)? });
+        }
+        let state = match self.store.load(project_id)? {
+            Some(mut state) => {
+                if !state.halted {
+                    state.halted = true;
+                    self.store.save(&state)?;
+                }
+                Some(state)
+            }
+            None => None,
+        };
+        Ok(LoopStatus { running: false, state })
     }
 
     pub fn status(&self, project_id: &str) -> Result<LoopStatus, String> {
@@ -167,9 +176,16 @@ impl SpecLoopDriver {
         notifier: Arc<dyn LoopNotifier>,
         project_id: String,
         stop: Arc<AtomicBool>,
+        registry: Arc<Mutex<HashMap<String, Running>>>,
     ) {
         let line = loop {
             if stop.load(Ordering::SeqCst) {
+                // Commit the stop under the registry lock; a `start` that got
+                // there first has cleared the flag, so carry on.
+                let mut registry = lock(&registry);
+                if !stop.load(Ordering::SeqCst) {
+                    continue;
+                }
                 let saved = store.load(&project_id).and_then(|state| match state {
                     Some(mut state) => {
                         state.halted = true;
@@ -177,6 +193,8 @@ impl SpecLoopDriver {
                     }
                     None => Ok(()),
                 });
+                registry.remove(&project_id);
+                drop(registry);
                 break match saved {
                     Ok(()) => "spec loop stopped; call spec_loop start to resume".to_owned(),
                     Err(error) => format!("spec loop stopped but the halt was not saved: {error}"),

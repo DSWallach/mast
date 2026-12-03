@@ -712,3 +712,52 @@ async fn stop_with_no_task_marks_the_row_halted() {
     assert!(!status.running && status.state.unwrap().halted);
     assert!(store.load("p").unwrap().unwrap().halted);
 }
+
+#[tokio::test]
+async fn start_after_stop_cancels_the_pending_stop_and_the_loop_carries_on() {
+    let (store, world) = (Arc::new(Memory::default()), World::new());
+    let gate = Arc::new(tokio::sync::Notify::new());
+    world.with(|w| w.gate = Some(gate.clone()));
+    let driver = driver_for(&store, &world);
+    driver.start("s", "p", Some("spec-artifact")).unwrap();
+    for _ in 0..400 {
+        if store.load("p").unwrap().is_some_and(|s| s.stage == SpecStage::S3ExecuteAndTrack) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(driver.stop("p").unwrap().running);
+    assert!(matches!(driver.start("s", "p", None).unwrap(), Started::Resumed(_)), "the stop is cancelled, not dropped silently");
+    assert!(matches!(driver.start("s", "p", None).unwrap(), Started::AlreadyRunning(_)), "and a second start has nothing left to cancel");
+    world.with(|w| w.gate = None);
+    gate.notify_one();
+    settle(&driver, "p").await;
+    let state = store.load("p").unwrap().unwrap();
+    assert!(!state.halted, "{state:?}");
+    assert!(state.stage > SpecStage::S3ExecuteAndTrack, "the loop went on past the stage in flight: {state:?}");
+}
+
+#[tokio::test]
+async fn a_stop_with_no_task_saves_halted_while_start_cannot_interleave() {
+    // stop() holds the registry lock across its load and save, so a start that
+    // follows sees the saved halted row and clears it; the row is never left
+    // halted behind a running task.
+    let (store, world) = started();
+    let driver = driver_for(&store, &world);
+    assert!(driver.stop("p").unwrap().state.unwrap().halted);
+    driver.start("s", "p", None).unwrap();
+    assert!(!store.load("p").unwrap().unwrap().halted, "start clears the flag before the task runs");
+    settle(&driver, "p").await;
+    let after = store.load("p").unwrap().unwrap();
+    assert!(!after.halted, "{after:?}");
+}
+
+#[test]
+fn start_without_an_async_runtime_is_refused_and_leaves_nothing_behind() {
+    let (store, world) = (Arc::new(Memory::default()), World::new());
+    let driver = driver_for(&store, &world);
+    let err = driver.start("s", "p", Some("spec-artifact")).unwrap_err();
+    assert!(err.contains("no async runtime"), "{err}");
+    assert!(store.load("p").unwrap().is_none());
+    assert!(!driver.is_running("p"));
+}

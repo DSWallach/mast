@@ -71,6 +71,9 @@ impl AgentToolsService {
                         let status = LoopStatus { running: true, state: Some(state) };
                         Ok(view(&status, "started"))
                     }
+                    Started::Resumed(state) => {
+                        Ok(view(&LoopStatus { running: true, state: Some(state) }, "resumed; pending stop cancelled"))
+                    }
                     Started::AlreadyRunning(state) => {
                         Ok(view(&LoopStatus { running: true, state: Some(state) }, "already running"))
                     }

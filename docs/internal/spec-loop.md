@@ -20,13 +20,18 @@ project is created, and not after a restart. The project's Manager or an admin c
 `spec_loop` with `op: start` (and `specArtifactId` the first time). A saved row of an earlier run
 sits at its stage until that call. A start on a row that already has state resumes it and ignores
 `specArtifactId`; the spec stays the one pinned at `S0` (`specSha256`). A second start while a task
-runs changes nothing.
+runs changes nothing, except after a `stop`: a `start` that finds the task still finishing its
+stage cancels the pending stop and the loop carries on (the tool replies "resumed; pending stop
+cancelled"). The stop is committed under the registry lock, so a start either cancels it or
+finds the task gone and begins a new one.
 
 `op: stop` is cooperative: the stage in flight finishes (every world effect is safe to repeat), the
 row is saved with `halted: true`, and the task exits. A halted row is never stepped; `op: start`
 clears the flag and resumes. `op: status` reads the row: `stage`, `blocked`, `halted`, `reqIds`,
 `executionRounds`, `auditLoops`, `openGaps`, `readyHandoffId`, and whether a task runs.
 
+The driver advances until it blocks: a wait on workers, the audit or a decision ends the task.
+It does not poll. The Manager re-starts it (or reads `status`) once the wait is over.
 The loop stops by itself only on `Blocked`, `Finished` or an error. Each writes one log line
 (`LogNotifier`); the Manager reads the same reason from `status`. The stage is kept, so the next
 start retries it.
