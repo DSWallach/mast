@@ -430,12 +430,32 @@ impl RegistryDoc {
 
         // A project's Coordinator holds it only in Coordinator mode, so any
         // other setting waits for that Coordinator to end.
+        let was_project = self.live_item(item_id).is_ok_and(|item| item.is_project);
         let wants_coordinator = is_project && coordination == Some(ProjectCoordination::Coordinator);
         if !wants_coordinator && self.role_is_held(StandingRoleKind::Coordinator, item_id) {
-            return Err(err(
-                WorkOutlineErrorCode::OperationConflict,
-                "The project's Coordinator must end before this change",
-            ));
+            // Marking an item with a running Coordinator as a project: say
+            // which choices keep it.
+            let message = if is_project && !was_project {
+                "This item's Coordinator is still running. Choose Coordinator in Coordination to keep it as the project's Coordinator, or end it first"
+            } else {
+                "The project's Coordinator must end before this change"
+            };
+            return Err(err(WorkOutlineErrorCode::OperationConflict, message));
+        }
+        // A project's Coordinator reports to no role, so an item Coordinator
+        // that reports to one cannot become it.
+        if wants_coordinator && !was_project {
+            let reports_up = self
+                .standing_role(StandingRoleKind::Coordinator, item_id)
+                .and_then(|role| role.current_chat_id)
+                .and_then(|chat| self.chat(&chat).ok().flatten())
+                .is_some_and(|chat| chat.parent_chat_id.is_some());
+            if reports_up {
+                return Err(err(
+                    WorkOutlineErrorCode::OperationConflict,
+                    "This item's Coordinator reports to a role above it, and a project's Coordinator reports to none. End it first, then start the project's Coordinator",
+                ));
+            }
         }
         let manager = self.standing_role(StandingRoleKind::Manager, item_id);
         if is_project && matches!(
@@ -445,10 +465,12 @@ impl RegistryDoc {
             return Ok(());
         }
         if self.role_is_held(StandingRoleKind::Manager, item_id) {
-            return Err(err(
-                WorkOutlineErrorCode::OperationConflict,
-                "The project's Manager must end before this change",
-            ));
+            let message = if is_project && !was_project {
+                "This item's Manager is still running. Choose Manager in Coordination to keep it, or end it first"
+            } else {
+                "The project's Manager must end before this change"
+            };
+            return Err(err(WorkOutlineErrorCode::OperationConflict, message));
         }
         Ok(())
     }

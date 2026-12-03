@@ -2144,15 +2144,9 @@ impl Overview {
         if !item.is_project {
             return Err("Only a project has a Manager");
         }
-        // A project in Coordinator mode starts its Coordinator instead.
-        if !matches!(
-            item.effective_coordination(&snapshot),
-            mast_proto::ProjectCoordination::Manager { .. } | mast_proto::ProjectCoordination::Coordinator
-        ) && snapshot.standing_role(mast_proto::StandingRoleKind::Manager, &item_id)
-                .and_then(|role| role.current_chat_id.as_ref()).is_none()
-        {
-            return Err("Choose Manager in the project's Coordination settings first");
-        }
+        // The same gate as Start Chat and the engine; a project in
+        // Coordinator mode starts its Coordinator instead.
+        crate::shell::check_project_role_start(&snapshot, &item_id)?;
         #[cfg(test)]
         if self.shell.upgrade().is_none() {
             self.captured_start_manager = Some((space_id, item_id));

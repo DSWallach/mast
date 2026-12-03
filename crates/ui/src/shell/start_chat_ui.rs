@@ -2065,6 +2065,18 @@ pub(crate) fn project_top_role(snapshot: &WorkOutlineSnapshot, item_id: &str) ->
     }
 }
 
+/// The gate for starting a project's top role, shared by the Outline's
+/// placeholder row and Start Chat: a held role only opens its chat; otherwise
+/// [`role_launch_parent`] decides, with the engine's checks.
+pub(crate) fn check_project_role_start(snapshot: &WorkOutlineSnapshot, item_id: &str) -> Result<(), &'static str> {
+    let item = snapshot.item(item_id).ok_or("That work item is gone")?;
+    let kind = project_top_role(snapshot, item_id);
+    if snapshot.standing_role(kind, item_id).is_some_and(|role| role.current_chat_id.is_some()) {
+        return Ok(());
+    }
+    role_launch_parent(snapshot, item, Some(kind)).map(|_| ())
+}
+
 /// The checks a role start makes before its dialog opens, and the chat of the
 /// role an item role starts under. A project's role is its Manager; an item's
 /// is a Lead or a Coordinator, under the nearest live Manager or Lead above it.
@@ -2641,6 +2653,39 @@ mod tests {
             let item = snapshot.item(LAUNCH).unwrap().clone();
             assert_eq!(role_launch_parent(&snapshot, &item, Some(Kind::Manager)).is_ok(), ok, "{mode:?}");
         }
+    }
+
+    /// The Outline's placeholder and Start Chat share one gate: only an
+    /// explicit Off refuses a vacant top role, Coordinator mode starts the
+    /// Coordinator, and a held role always opens.
+    #[test]
+    fn the_project_role_start_gate_matches_the_engine() {
+        use mast_proto::ProjectCoordination;
+        let mut snapshot = execution_fixture::snapshot("s1");
+        snapshot.items.iter_mut().find(|item| item.id == LAUNCH).unwrap().is_project = true;
+        for (mode, ok) in [
+            (None, true),
+            (Some(ProjectCoordination::Manager { delegate: false }), true),
+            (Some(ProjectCoordination::Coordinator), true),
+            (Some(ProjectCoordination::Off), false),
+        ] {
+            snapshot.items.iter_mut().find(|item| item.id == LAUNCH).unwrap().coordination = mode;
+            assert_eq!(check_project_role_start(&snapshot, LAUNCH).is_ok(), ok, "{mode:?}");
+        }
+        // Off, but a Manager still holds the role: the start opens its chat.
+        snapshot.standing_roles.push(mast_proto::StandingRole {
+            id: format!("manager:{LAUNCH}"),
+            role: mast_proto::StandingRoleKind::Manager,
+            scope_item_id: LAUNCH.into(),
+            current_chat_id: Some("held".into()),
+            chain: vec!["held".into()],
+            fallback_chain: Vec::new(),
+            state: mast_proto::StandingRoleState::Idle,
+            worker_model: None,
+            read_only: None,
+        });
+        assert_eq!(check_project_role_start(&snapshot, LAUNCH), Ok(()));
+        assert!(check_project_role_start(&snapshot, "gone").is_err());
     }
 
     /// A project in Coordinator mode starts its Coordinator as its top role,

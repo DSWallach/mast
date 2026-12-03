@@ -171,6 +171,83 @@ fn coordination_edits_validate_before_writing_other_fields() {
     }
 }
 
+fn remark(id: &str, op: &str, coordination: Option<mast_proto::ProjectCoordination>) -> WorkOutlineMutation {
+    WorkOutlineMutation::UpdateWorkItem(UpdateWorkItemParams {
+        work_item_id: id.into(),
+        changes: WorkItemChanges { is_project: Some(true), coordination, ..Default::default() },
+        operation_id: op.into(),
+    })
+}
+
+fn space_chat(doc: &mut RegistryDoc, id: &str, parent: Option<&str>) {
+    let mut holder = chat(id, "dev-a");
+    holder.space_id = Some(SPACE.into());
+    holder.parent_chat_id = parent.map(str::to_owned);
+    doc.upsert_chat(&holder).unwrap();
+}
+
+/// Re-marking an item whose Manager is still running (an older peer unmarked
+/// it): with no mode chosen, its history makes it a Manager project and the
+/// holder stays; a mode that would displace the holder is refused, and the
+/// message says what keeps it.
+#[test]
+fn re_marking_a_project_with_a_live_manager_keeps_it_or_says_why_not() {
+    use mast_proto::{ProjectCoordination, StandingRoleKind};
+
+    let mut doc = doc_with_spaces("dev-a");
+    let id = create(&mut doc, "remark-project", None, "Project");
+    apply(&mut doc, remark(&id, "mark", None)).unwrap();
+    space_chat(&mut doc, "manager", None);
+    doc.adopt_standing_role(StandingRoleKind::Manager, &id, "manager", &[]).unwrap();
+    // An older peer's demotion, written without today's checks.
+    doc.write(KIND_WORK_ITEMS, &id, OpKind::Update, [("isProject".to_owned(), json!(false))].into());
+    assert!(!snap(&doc).item(&id).unwrap().is_project);
+
+    let refused = apply(&mut doc, remark(&id, "remark-off", Some(ProjectCoordination::Off))).unwrap_err();
+    assert!(refused.message.contains("Choose Manager in Coordination to keep it"), "{}", refused.message);
+    assert!(!snap(&doc).item(&id).unwrap().is_project);
+
+    apply(&mut doc, remark(&id, "remark", None)).unwrap();
+    let snapshot = snap(&doc);
+    let item = snapshot.item(&id).unwrap();
+    assert!(item.is_project);
+    assert_eq!(item.effective_coordination(&snapshot), ProjectCoordination::Manager { delegate: false });
+    let role = snapshot.standing_role(StandingRoleKind::Manager, &id).unwrap();
+    assert_eq!(role.current_chat_id.as_deref(), Some("manager"));
+}
+
+/// Marking an item with a running item Coordinator as a project: Coordinator
+/// mode keeps it as the project's Coordinator, any other mode is refused with
+/// a message naming the choice, and one that reports to a role above is
+/// refused, since a project's Coordinator reports to none.
+#[test]
+fn marking_an_item_with_a_running_coordinator_as_a_project() {
+    use mast_proto::{ProjectCoordination, StandingRoleKind};
+
+    let mut doc = doc_with_spaces("dev-a");
+    let kept = create(&mut doc, "coordinator-kept", None, "Kept");
+    space_chat(&mut doc, "coordinator", None);
+    doc.adopt_standing_role(StandingRoleKind::Coordinator, &kept, "coordinator", &[]).unwrap();
+    for (op, mode) in [("as-default", None), ("as-manager", Some(ProjectCoordination::Manager { delegate: false }))] {
+        let refused = apply(&mut doc, remark(&kept, op, mode)).unwrap_err();
+        assert!(refused.message.contains("Choose Coordinator in Coordination"), "{op}: {}", refused.message);
+        assert!(!snap(&doc).item(&kept).unwrap().is_project, "{op}");
+    }
+    apply(&mut doc, remark(&kept, "as-coordinator", Some(ProjectCoordination::Coordinator))).unwrap();
+    let snapshot = snap(&doc);
+    assert!(snapshot.item(&kept).unwrap().is_project);
+    let role = snapshot.standing_role(StandingRoleKind::Coordinator, &kept).unwrap();
+    assert_eq!(role.current_chat_id.as_deref(), Some("coordinator"));
+
+    let nested = create(&mut doc, "coordinator-nested", None, "Nested");
+    space_chat(&mut doc, "lead", None);
+    space_chat(&mut doc, "nested-coordinator", Some("lead"));
+    doc.adopt_standing_role(StandingRoleKind::Coordinator, &nested, "nested-coordinator", &[]).unwrap();
+    let refused = apply(&mut doc, remark(&nested, "nested-as-coordinator", Some(ProjectCoordination::Coordinator))).unwrap_err();
+    assert!(refused.message.contains("reports to a role above"), "{}", refused.message);
+    assert!(!snap(&doc).item(&nested).unwrap().is_project);
+}
+
 #[test]
 fn a_plain_demote_works_from_any_device_but_coordination_needs_the_host() {
     use mast_proto::ProjectCoordination;

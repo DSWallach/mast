@@ -166,6 +166,7 @@ mod sidebar_sections;
 pub(crate) mod spaces;
 mod start_chat_prefill;
 mod start_chat_ui;
+pub(crate) use start_chat_ui::check_project_role_start;
 mod tabs;
 mod titlebar;
 pub use titlebar::{
