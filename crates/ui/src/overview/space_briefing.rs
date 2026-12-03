@@ -408,11 +408,14 @@ fn ask_card(ask: &AskView, can_ask: bool, theme: &Theme, on_action: &OnAction) -
         .into_any_element()
 }
 
-fn sparkline(days: &[u32], quiet: bool, theme: &Theme) -> Div {
+/// The activity sparkline of project row `number` (1-based, like the asks):
+/// `space-briefing-sparkline-<number>`.
+fn sparkline(number: usize, days: &[u32], quiet: bool, theme: &Theme) -> Div {
     let peak = days.iter().copied().max().unwrap_or(0).max(1) as f32;
     let colour = if quiet { theme.text_muted } else { theme.role_strip(RoleColorKey::SpaceManager) };
+    let selector = format!("space-briefing-sparkline-{number}");
     div()
-        .debug_selector(|| "space-briefing-sparkline".into())
+        .debug_selector(move || selector.clone())
         .h(px(34.0))
         .flex()
         .items_end()
@@ -423,7 +426,7 @@ fn sparkline(days: &[u32], quiet: bool, theme: &Theme) -> Div {
         }))
 }
 
-fn project_row(project: &ProjectRowView, theme: &Theme, on_action: &OnAction) -> AnyElement {
+fn project_row(number: usize, project: &ProjectRowView, theme: &Theme, on_action: &OnAction) -> AnyElement {
     let edge = project.tone.edge(theme);
     let blocker = project.blocker.clone().map(|text| {
         div()
@@ -523,7 +526,7 @@ fn project_row(project: &ProjectRowView, theme: &Theme, on_action: &OnAction) ->
                 .text_size(type_size(theme, |roles| roles.secondary, 13.0))
                 .text_color(theme.text_muted)
                 .when(!project.activity.is_empty(), |el| {
-                    el.child(sparkline(&project.activity, project.stale.is_some(), theme))
+                    el.child(sparkline(number, &project.activity, project.stale.is_some(), theme))
                 })
                 .child(project.progress.clone()),
         )
@@ -577,7 +580,7 @@ pub(crate) fn render_briefing(view: &BriefingView, can_ask: bool, theme: &Theme,
                     .text_color(theme.text)
                     .child(format!("Every project \u{b7} {}", view.projects.len())),
             )
-            .children(view.projects.iter().map(|project| project_row(project, theme, &on_action)));
+            .children(view.projects.iter().enumerate().map(|(index, project)| project_row(index + 1, project, theme, &on_action)));
     }
     scroller(theme, page)
 }

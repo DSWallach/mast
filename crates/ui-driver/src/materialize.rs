@@ -897,12 +897,16 @@ pub(crate) async fn materialize_engine(
     }
     if world.preset == SmallWorld::ROLES_ROWS
         || world.preset == SmallWorld::SPACE_MANAGER
+        || world.preset == SmallWorld::SPACE_MANAGER_START
         || world.preset == SmallWorld::ROLES_OUTLINE_C
     {
         seed_role_rows(core, &client, world).await?;
     }
     if world.preset == SmallWorld::SPACE_MANAGER {
         seed_space_manager(scratch, core, &client, world).await?;
+    }
+    if world.preset == SmallWorld::SPACE_MANAGER_START {
+        mark_bugs_a_project(&client, world).await?;
     }
     if world.preset == SmallWorld::ROLES_OUTLINE_C {
         seed_outline_c(core, &client, world).await?;
@@ -989,6 +993,18 @@ pub const SPACE_MANAGER_STATUS: &str = r#"{
   ]
 }"#;
 
+/// Make "Bugs" (item 2) a project, so the Space Manager watches two.
+async fn mark_bugs_a_project(client: &mast_rpc::RpcClient, world: &SmallWorld) -> Result<(), String> {
+    let bugs = &world.items[2];
+    let mark_bugs = WorkOutlineMutation::UpdateWorkItem(mast_proto::UpdateWorkItemParams {
+        work_item_id: bugs.id.clone(),
+        changes: mast_proto::WorkItemChanges { is_project: Some(true), ..Default::default() },
+        operation_id: format!("{}-sm-project", bugs.operation_id),
+    });
+    outline(client, serde_json::to_value(mark_bugs).map_err(|e| e.to_string())?).await?;
+    Ok(())
+}
+
 /// Turn the Space Manager on, give it chat [`SmallWorld::SPACE_MANAGER_CHAT`] and publish its Space
 /// status, as its first start and first report do.
 async fn seed_space_manager(
@@ -1000,12 +1016,7 @@ async fn seed_space_manager(
     let space = &world.spaces[0];
     let chat = &world.chats[SmallWorld::SPACE_MANAGER_CHAT];
     let bugs = &world.items[2];
-    let mark_bugs = WorkOutlineMutation::UpdateWorkItem(mast_proto::UpdateWorkItemParams {
-        work_item_id: bugs.id.clone(),
-        changes: mast_proto::WorkItemChanges { is_project: Some(true), ..Default::default() },
-        operation_id: format!("{}-sm-project", bugs.operation_id),
-    });
-    outline(client, serde_json::to_value(mark_bugs).map_err(|e| e.to_string())?).await?;
+    mark_bugs_a_project(client, world).await?;
     core.workspace.set_space_manager_enabled(&space.id, true, "fixture-space-manager-on")?;
     core.workspace
         .adopt_standing_role(mast_proto::StandingRoleKind::SpaceManager, &space.id, &chat.id, &[])

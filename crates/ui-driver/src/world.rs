@@ -156,6 +156,9 @@ impl SmallWorld {
     /// published the Space status [`SPACE_MANAGER_STATUS`] (two asks, two projects).
     pub const SPACE_MANAGER: &'static str = "space-manager";
     pub const SPACE_MANAGER_CHAT: usize = 3;
+    /// `roles-rows` with "Bugs" (item 2) a second project and the Space Manager off and never
+    /// started: the first-start flow (enable, placeholder, Start) begins here.
+    pub const SPACE_MANAGER_START: &'static str = "space-manager-start";
     /// `roles-rows` plus Chats with launch roles in "Add search to the sidebar" (item 3), so the
     /// outline draws a Reviewer, a Verifier and a Worker row (Outline C). Chat 5 is the Worker,
     /// added by the preset.
@@ -205,6 +208,7 @@ impl SmallWorld {
             Self::ROLES_DETAILS_TAB => Ok(Self::ROLES_DETAILS_TAB),
             Self::ROLES_ROWS => Ok(Self::ROLES_ROWS),
             Self::SPACE_MANAGER => Ok(Self::SPACE_MANAGER),
+            Self::SPACE_MANAGER_START => Ok(Self::SPACE_MANAGER_START),
             Self::ROLES_OUTLINE_C => Ok(Self::ROLES_OUTLINE_C),
             Self::REPARENT => Ok(Self::REPARENT),
             _ => Err(format!("unknown preset {preset:?}")),

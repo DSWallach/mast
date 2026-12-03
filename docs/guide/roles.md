@@ -35,7 +35,21 @@ Each Space can have one Space Manager, which you turn on and off. A chat holding
 
 The Space Manager never edits files or lands work. Its own runs and every worker it starts are read-only. It can still message chats that can write, because coordinating them is its job; read-only limits only its own runs and its workers.
 
-While the role is on, the Space's row in the outline shows it: a magenta rail, "Space Manager · <state>" and an **SM** chip. With one Space, that row sits at the top of the outline. The state reads working, needs you, idle or handing off. Turning the role on creates a placeholder: the row reads "starts when opened" and the chat starts when you first click it. Clicking the row later opens the role's chat, which never appears as a separate row. Filtered and searched views leave the placeholder out. With the role off, the Space row is plain.
+While the role is on, the outline shows it with a magenta rail, "Space Manager · <state>" and an **SM** chip. The state reads starts when opened, starting, working, needs you, error, idle or handing off. With **Combine role chats with their item** on (the default), this sits on the Space's row, and with one Space that row is at the top of the outline. Clicking it opens the role's chat. The chat never appears as a separate row, and chats it started sit first under the Space. With the setting off, the Space Manager is its own row, first under its Space, with the same rail, state and chip, and the chats it started sit under it. Turning the role on creates a placeholder that reads "starts when opened". Clicking the placeholder starts the chat: the row reads "starting" until the chat exists, then the chat opens. Filtered and searched views leave the placeholder out. With the role off, the Space row is plain.
+
+Space settings → **Roles** → **Space Manager** holds the role's row. Off, it reads "Add a Space Manager" and its switch turns the role on. On, it reads "Space Manager · watching N projects" in magenta, with a grid of what the role does: Reports, Tidies, Read-only and Full Space rights. On, the row also offers:
+
+- **Start the Space Manager** before the role has a chat, or **Open** once it has one;
+- **Open Space status**;
+- the **Skip bulk confirmation** switch, which is off by default.
+
+**Open Space status** opens the Space status as a morning briefing:
+
+- a headline that counts the asks waiting for you, the time since the status was last updated, and the summary;
+- numbered asks, each with its action buttons and a chip naming its project. An action button sends the Space Manager's chat "<action> · <ask title> [<key>]". The chat opens once the message is delivered. If it can't be delivered, for example because the chat's engine is too old to take messages, a toast says why and offers **Open the Space Manager**.
+- one row per project, with its state, coordination, latest digest or blocker, open actions, a 7-day activity sparkline and how many items are done. A project's chip opens it, and its role pill opens its Manager or Coordinator chat.
+
+With the role off, the briefing says so. An unreadable status shows an error with **Retry**.
 
 The Space Manager's chat has a **Details** tab. It shows the role and the chat's state at the top, then the Space's Required Actions and the Space root instructions. **All projects** comes last: the projects counted in "watching N projects", each with its coordination. Clicking a project opens it.
 

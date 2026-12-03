@@ -7,13 +7,13 @@ world: { preset: space-manager, seed: 1 }
 screenshot: every-step
 steps:
   - settle
-  # SM-C-3: the Space Manager on the Space's outline row.
+  # SM-C-3 (adopted): an existing holder on the Space's outline row. roles-b3-space-manager-start.yaml covers the first start.
   - expect:
       visible: "#outline-space-manager-row"
       within: "#outline-space-manager-state"
       text: "Space Manager ·"
       timeout_ms: 10000
-    criterion: SM-C-3.row.light
+    criterion: SM-C-3.adopted-row.light
     caption: The Space row at the top of the outline carries the magenta rail, "Space Manager · <state>" and the SM chip.
   - expect: { visible: "#outline-rail-space-manager" }
   - expect: { visible: "#outline-space-manager-chip" }
@@ -22,20 +22,20 @@ steps:
   - expect:
       visible: "#transcript-region"
       timeout_ms: 10000
-    criterion: SM-C-3.open.light
+    criterion: SM-C-3.adopted-open.light
     caption: The Space Manager chat opens.
   - key: "mod-r"
     caption: Open the right pane.
   - expect:
       visible: "#space-manager-details-header"
       timeout_ms: 10000
-    criterion: SM-C-3.details.light
+    criterion: SM-C-3.adopted-details.light
     caption: The chat's Details tab shows the Space Manager, then Required Actions and the instructions.
   - expect:
       visible: "#detail-section-space-manager-projects-summary"
       within: "#detail-section-space-manager-projects-toggle"
       text: "watching 2 projects"
-    criterion: SM-C-3.projects.light
+    criterion: SM-C-3.adopted-projects.light
     caption: All projects comes last and counts the same 2 projects as Space settings.
   - click: "#outline-space-root-entry"
     caption: Open the Space root page (Space settings).
@@ -84,8 +84,10 @@ steps:
     caption: The asks are numbered 1 and 2, each with its actions and project chip.
   - scroll: { at: "#space-briefing", dy: -600 }
     caption: Scroll to the project rows.
+  - expect: { visible: "#space-briefing-sparkline-1" }
+    caption: Features (row 1) has its activity sparkline.
   - expect:
-      visible: "#space-briefing-sparkline"
+      visible: "#space-briefing-sparkline-2"
     criterion: SM-C-1.projects.light
     caption: Every project has a row with state, coordination, digest or blocker, chips, activity and done of total.
   - scroll: { at: "#space-briefing", dy: 600 }
@@ -94,10 +96,11 @@ steps:
   - click: "#space-briefing-ask-1-action-0"
     caption: Click Approve on the first ask.
   - expect:
-      text: "did not report its context window"
+      text: "ack 0"
       within: "#transcript-region"
       timeout_ms: 15000
-    caption: The Space Manager chat opens and runs a turn for the ask.
+    criterion: SM-C-1.turn.light
+    caption: Once the ask is delivered the Space Manager chat opens, and its turn for the ask runs and replies (the mock harness answers "ack 0").
   - scroll: { at: "#transcript-region", dy: 400 }
     caption: Scroll up to the message the ask sent.
   - expect:
@@ -135,5 +138,5 @@ steps:
     caption: Off, the row offers to add a Space Manager and hides Open and the bulk switch.
   - expect: { not_visible: "#space-manager-bulk-row" }
   - expect: { not_visible: "#outline-space-manager-row" }
-    criterion: SM-C-3.off.light
+    criterion: SM-C-3.adopted-off.light
     caption: Off, the Space row is plain again.

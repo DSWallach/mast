@@ -1258,6 +1258,65 @@ fn a_briefing_ask_is_sent_once_while_in_flight(cx: &mut TestAppContext) {
     vcx.run_until_parked();
 }
 
+/// A failed ask is never silent: the chat opens only once the ask is
+/// delivered, so a failure leaves the user on the briefing with the reason
+/// (a Shell toast in the app, the tab's notice here). An engine too old for
+/// queued messages fails the same way.
+#[gpui::test]
+fn a_failed_briefing_ask_says_so_where_the_user_is(cx: &mut TestAppContext) {
+    let _dir = init_ui(cx);
+    let content = r#"{"updatedAtMs": 1765000000000, "summary": "One ask.", "projects": [],
+        "asks": [{"title": "Approve the release", "actions": ["Approve"], "dedupeKey": "release"}]}"#;
+    let reply: Reply = Arc::new(move |method, _| {
+        if method == mast_rpc::methods::QUEUE_MESSAGE {
+            Err(RpcError::Failed("the chat is archived".into()))
+        } else {
+            Ok(content_reply(ArtifactKind::Markdown, 2, content, ArtifactContentEncoding::Utf8))
+        }
+    });
+    let mut status = artifact(&id(1), "Space status", ArtifactKind::Markdown);
+    status.role = Some("space-status".into());
+    let (tab, calls, _, vcx) = open_tab(cx, status, reply);
+    let role: mast_proto::StandingRole = serde_json::from_value(serde_json::json!({
+        "id": "spaceManager:space", "role": "spaceManager", "scopeItemId": "space",
+        "currentChatId": "sm-chat", "chain": [], "fallbackChain": [], "state": "idle"
+    }))
+    .unwrap();
+    let state = tab.read_with(vcx, |tab, _| tab.state_for_tests());
+    vcx.update(|_, cx| {
+        state.update(cx, |state, _| {
+            state.set_work_outline_for_test(mast_proto::WorkOutlineSnapshot {
+                space_id: SPACE.into(),
+                standing_roles: vec![role],
+                ..Default::default()
+            })
+        });
+    });
+    vcx.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear();
+    });
+    let button = vcx.debug_bounds("space-briefing-ask-1-action-0").expect("ask button");
+    vcx.simulate_click(button.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
+    assert!(calls.lock().unwrap().iter().any(|(method, _)| method == mast_rpc::methods::QUEUE_MESSAGE));
+    let notice = tab.read_with(vcx, |tab, _| tab.notice().map(str::to_owned)).expect("the failure is shown");
+    assert!(notice.starts_with("The Space Manager wasn\u{2019}t told: "), "{notice}");
+    assert!(notice.contains("archived"), "{notice}");
+    assert!(!tab.read_with(vcx, |tab, _| tab.briefing_ask_pending()));
+    vcx.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear();
+    });
+    assert!(vcx.debug_bounds("artifact-notice").is_some(), "on screen, where the user still is");
+
+    // The unsupported engine's refusal reads the same way.
+    let unsupported = "Update the chat\u{2019}s engine to receive messages from the briefing.";
+    tab.update(vcx, |tab, cx| tab.briefing_ask_settled("sm-chat".into(), Err(unsupported.into()), cx));
+    let notice = tab.read_with(vcx, |tab, _| tab.notice().map(str::to_owned)).unwrap();
+    assert_eq!(notice, format!("The Space Manager wasn\u{2019}t told: {unsupported}"));
+}
+
 mod space_status_body {
     use mast_proto::{ArtifactContentEncoding, ArtifactContentReply, ArtifactKind};
 

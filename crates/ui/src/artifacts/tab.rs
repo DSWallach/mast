@@ -1646,6 +1646,27 @@ pub(crate) fn send_briefing_ask<T: 'static>(
 }
 
 impl ArtifactTab {
+    /// A briefing ask has settled. Delivered, the Space Manager's chat opens
+    /// so the user sees the turn it starts. Not delivered, the user stays on
+    /// the briefing and a toast says why, with a button to the chat; without
+    /// a Shell (tests, a detached tab) the tab's own notice says it.
+    pub(super) fn briefing_ask_settled(&mut self, chat_id: String, result: Result<(), String>, cx: &mut Context<Self>) {
+        let shell = self.shell.as_ref().and_then(|shell| shell.upgrade());
+        match (result, shell) {
+            (Ok(()), Some(shell)) => shell.update(cx, |shell, cx| shell.open_chat(chat_id, cx)),
+            (Ok(()), None) => {}
+            (Err(error), shell) => {
+                let text = format!("The Space Manager wasn\u{2019}t told: {error}");
+                match shell {
+                    Some(shell) => shell.update(cx, |shell, cx| {
+                        shell.show_notice(text, Some(("Open the Space Manager".into(), chat_id)), cx)
+                    }),
+                    None => self.notice = Some(text),
+                }
+            }
+        }
+    }
+
     /// The Space Manager's briefing. An ask's button sends the Space
     /// Manager holder chat "<action> · <title> [<dedupeKey>]" (disabled with
     /// no holder); a project chip opens the project item, a role pill its chat.
@@ -1690,44 +1711,25 @@ impl ArtifactTab {
                 BriefingAction::Ask { message } => {
                     let Some(chat_id) = holder.clone() else { return };
                     let state = app_state.clone();
-                    let sent = this
-                        .update(cx, |tab, cx| {
-                            if tab.briefing_ask_pending {
-                                return false;
-                            }
-                            tab.briefing_ask_pending = true;
-                            cx.notify();
-                            let delivery = send_briefing_ask(state, chat_id.clone(), message, cx);
-                            let failed_chat = chat_id.clone();
-                            cx.spawn(async move |this, cx| {
-                                let result = delivery.await;
-                                this.update(cx, |tab, cx| {
-                                    tab.briefing_ask_pending = false;
-                                    if let Err(error) = result {
-                                        // The ask has moved the user to the
-                                        // Space Manager's chat: tell them there.
-                                        let text = format!("The Space Manager wasn\u{2019}t told: {error}");
-                                        match tab.shell.as_ref().and_then(|shell| shell.upgrade()) {
-                                            Some(shell) => shell.update(cx, |shell, cx| {
-                                                shell.show_notice(text, Some(("Open the Space Manager".into(), failed_chat)), cx)
-                                            }),
-                                            None => tab.notice = Some(text),
-                                        }
-                                    }
-                                    cx.notify();
-                                })
-                                .ok();
+                    this.update(cx, |tab, cx| {
+                        if tab.briefing_ask_pending {
+                            return;
+                        }
+                        tab.briefing_ask_pending = true;
+                        cx.notify();
+                        let delivery = send_briefing_ask(state, chat_id.clone(), message, cx);
+                        cx.spawn(async move |this, cx| {
+                            let result = delivery.await;
+                            this.update(cx, |tab, cx| {
+                                tab.briefing_ask_pending = false;
+                                tab.briefing_ask_settled(chat_id, result, cx);
+                                cx.notify();
                             })
-                            .detach();
-                            true
+                            .ok();
                         })
-                        .unwrap_or(false);
-                    if !sent {
-                        return;
-                    }
-                    if let Some(shell) = shell {
-                        shell.update(cx, |shell, cx| shell.open_chat(chat_id, cx));
-                    }
+                        .detach();
+                    })
+                    .ok();
                 }
                 BriefingAction::OpenProject(item_id) => {
                     if let Some(shell) = shell {
