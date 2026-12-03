@@ -50,7 +50,7 @@ steps:
       text: "Highlight · Pink"
     criterion: COL-A-2.pick.light
     caption: The Coordinator highlight now reads Pink, and its preview strip repaints.
-  - key: "escape"
+  - click: "#settings-back"
     caption: Close Settings.
   - expect:
       visible: "button[name='Keyboard navigation']"
@@ -80,7 +80,7 @@ steps:
       within: "#role-colour-Worker-Highlight"
       text: "Highlight · Theme default"
     caption: Worker now shows its Highlight and Border controls and a coloured preview strip.
-  - key: "escape"
+  - click: "#settings-back"
     caption: Close Settings.
   - key: "mod-,"
     caption: Open Settings again.
@@ -139,7 +139,7 @@ steps:
       text: "Highlight · Pink"
     criterion: COL-A-2.pick.dark
     caption: The Coordinator highlight now reads Pink, and its preview strip repaints.
-  - key: "escape"
+  - click: "#settings-back"
     caption: Close Settings.
   - expect:
       visible: "button[name='Keyboard navigation']"
@@ -169,7 +169,7 @@ steps:
       within: "#role-colour-Worker-Highlight"
       text: "Highlight · Theme default"
     caption: Worker now shows its Highlight and Border controls and a coloured preview strip.
-  - key: "escape"
+  - click: "#settings-back"
     caption: Close Settings.
   - key: "mod-,"
     caption: Open Settings again.
