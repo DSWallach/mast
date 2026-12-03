@@ -260,6 +260,10 @@ impl WorkItemDetails {
             .border_color(gpui::transparent_black())
             .focus_visible(move |style| style.border_color(accent))
             .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
+                // Leave modified arrows (e.g. shortcuts) to the rest of the window.
+                if event.keystroke.modifiers.modified() {
+                    return;
+                }
                 let target = match event.keystroke.key.as_str() {
                     "up" | "left" => current.checked_sub(1),
                     "down" | "right" => Some(current + 1).filter(|next| *next < modes.len()),
