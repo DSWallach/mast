@@ -1363,7 +1363,7 @@ mod tests {
             let menu = manager_context_menu(&row_key::role(kind, "s1", API), &row);
             assert_eq!(menu.entries.len(), 1);
             assert_eq!(menu.entries[0].id, "start-manager");
-            menu.entries[0].label
+            menu.entries[0].label.clone()
         };
         assert_eq!(label(model::RoleRowKind::ProjectCoordinator), "Start Coordinator");
         assert_eq!(label(model::RoleRowKind::ItemCoordinator), "Start Coordinator");
