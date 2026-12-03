@@ -13,6 +13,8 @@ steps:
     caption: Scroll to the Roles group, last in Space settings.
   - click: "#detail-section-space-manager-toggle"
     caption: Open Roles → Space Manager.
+  - scroll: { at: "#detail-section-space-manager-toggle", dy: -2000 }
+    caption: Scroll the Space Manager card into view.
   # Space settings → Roles → Space Manager (David's pick C).
   - expect:
       visible: "#space-manager-row"
@@ -74,7 +76,7 @@ steps:
     caption: Approve sends the Space Manager chat "Approve · Approve the search release [release-search]" and opens that chat.
   - click: "#outline-space-root-entry"
     caption: Back to Space settings.
-  - scroll: { at: "#detail-section-instructions-toggle", dy: -2000 }
+  - scroll: { at: "#detail-section-space-manager-toggle", dy: -2000 }
     caption: Scroll to Roles → Space Manager, still open.
   - click: "#space-manager-open-status"
     caption: Open the Space status again.
@@ -88,7 +90,7 @@ steps:
   # The off state.
   - click: "#outline-space-root-entry"
     caption: Back to Space settings.
-  - scroll: { at: "#detail-section-instructions-toggle", dy: -2000 }
+  - scroll: { at: "#detail-section-space-manager-toggle", dy: -2000 }
     caption: Scroll to Roles → Space Manager, still open.
   - click: "#space-manager-switch"
     caption: Turn the Space Manager off.
