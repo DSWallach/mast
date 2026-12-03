@@ -17,7 +17,8 @@ impl WorkItemLaunchService {
     /// or parked) names, or a retry of such a hand-off whose successor now
     /// holds it.
     pub(crate) fn is_spaceless_mast_manager_hand_off(&self, source: &mast_proto::Chat, operation_id: &str) -> bool {
-        let store = self.sessions.agent_tokens().personal_assistant();
+        let tokens = self.sessions.agent_tokens();
+        let store = tokens.personal_assistant();
         source.space_id.as_deref().is_none_or(str::is_empty)
             && source.device_id == self.workspace.device_id()
             && (store.designates(&source.id) || store.designates(&derive_id(operation_id, roles::CHAT)))
@@ -41,7 +42,8 @@ impl WorkItemLaunchService {
         let to = derive_id(operation_id, roles::CHAT);
         let message_id = derive_id(operation_id, roles::MESSAGE);
         let command_id = derive_id(operation_id, roles::COMMAND);
-        let store = self.sessions.agent_tokens().personal_assistant();
+        let tokens = self.sessions.agent_tokens();
+        let store = tokens.personal_assistant();
         let source = self
             .workspace
             .chat(from)
