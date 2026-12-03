@@ -54,6 +54,20 @@ fn an_item_under_a_project_role_lists_the_ancestor_role_first() {
 }
 
 #[test]
+fn only_a_lead_carries_a_digest() {
+    let mut snapshot = fixture_snapshot("s");
+    snapshot.standing_roles = vec![
+        role(StandingRoleKind::Manager, API, Some("c1")),
+        role(StandingRoleKind::Lead, API, Some("c2")),
+    ];
+    let digest = mast_proto::LeadDigest::from_report(API, "c2", "Done: the parser.");
+    let rows = super::super::swarm_section::role_tree_rows(&snapshot, API, &[digest]);
+    assert_eq!(rows[0].kind, StandingRoleKind::Manager);
+    assert!(rows[0].summary.is_empty(), "a Manager has no digest");
+    assert!(!rows[1].summary.is_empty(), "the Lead's digest shows");
+}
+
+#[test]
 fn no_roles_means_no_tree() {
     let snapshot = fixture_snapshot("s");
     assert!(super::super::swarm_section::role_tree_rows(&snapshot, API, &[]).is_empty());

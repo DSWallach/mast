@@ -175,3 +175,28 @@ fn switching_chats_with_an_unsaved_edit_asks_and_keeps_the_chat_until_discard(cx
     answer(&shell, vcx, true);
     assert_eq!(state.read_with(vcx, |state, _| state.selected_chat.clone()).as_deref(), Some(CHAT_UI), "Discard goes ahead with the switch");
 }
+
+#[gpui::test]
+fn a_programmatic_move_to_nowhere_does_not_ask(cx: &mut TestAppContext) {
+    let (shell, vcx) = mount(cx, CHAT_API, false, lead_of_api);
+    dirty_the_draft(&shell, vcx);
+    for target in ["", "no-such-chat"] {
+        let held = shell.update(vcx, |shell, cx| shell.guard_switching_chat(target, cx));
+        assert!(!held, "{target:?} is not a chat to switch to");
+    }
+    vcx.run_until_parked();
+    assert!(!has_confirm(&shell, vcx));
+}
+
+#[gpui::test]
+fn a_draft_cancelled_elsewhere_while_the_tab_is_hidden_does_not_ask(cx: &mut TestAppContext) {
+    let (shell, vcx) = mount(cx, CHAT_API, false, lead_of_api);
+    dirty_the_draft(&shell, vcx);
+    let state = shell.read_with(vcx, |shell, _| shell.state.clone());
+    // The Overview page cancels the draft; the hidden tab never redrew.
+    state.update(vcx, |state, _| state.clear_instruction_draft("s1", API));
+    let held = shell.update(vcx, |shell, cx| shell.guard_leaving_details(RightSurface::Item, cx));
+    assert!(!held, "nothing is left to lose");
+    vcx.run_until_parked();
+    assert!(!has_confirm(&shell, vcx));
+}

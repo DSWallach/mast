@@ -77,8 +77,9 @@ impl Shell {
             DetailsEvent::OpenItem { space_id, item_id } | DetailsEvent::OpenProposals { space_id, item_id } => {
                 this.open_work_item_in_overview(space_id.clone(), item_id.clone(), cx)
             }
+            DetailsEvent::Notice { text, .. } => this.show_notice(text.clone(), None, cx),
             // TODO(A4 follow-up): the Overview owns the start-chat, PR review,
-            // template, Linear and diff flows; the tab leaves them to it.
+            // template, Linear and diff flows; the tab hides their buttons.
             _ => {}
         });
         self.details_tab = Some(DetailsTab { key, details: details.clone(), _subscription: subscription });
@@ -139,6 +140,8 @@ impl Shell {
         let Some(details) = self.details_tab.as_ref().map(|tab| tab.details.clone()) else {
             return false;
         };
+        // A hidden tab does not draw, so catch up with the shared draft first.
+        details.update(cx, |details, cx| details.sync_shared_draft(cx));
         if !details.read(cx).has_unsaved_draft(cx) {
             return false;
         }
@@ -162,7 +165,13 @@ impl Shell {
         let Some(details) = self.details_tab.as_ref().map(|tab| tab.details.clone()) else {
             return false;
         };
-        if self.active_chat.is_empty() || !details.read(cx).has_unsaved_draft(cx) {
+        // Only a real move: to a chat that exists, off a chat that is open.
+        let exists = !to.is_empty() && self.state.read(cx).chats.iter().any(|chat| chat.id == to);
+        if self.active_chat.is_empty() || !exists {
+            return false;
+        }
+        details.update(cx, |details, cx| details.sync_shared_draft(cx));
+        if !details.read(cx).has_unsaved_draft(cx) {
             return false;
         }
         let (from, to) = (self.active_chat.clone(), to.to_owned());

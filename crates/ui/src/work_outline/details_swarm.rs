@@ -148,7 +148,10 @@ fn push_roles_of(
         StandingRoleKind::Lead => 2,
     });
     for role in &roles {
-        let digest = digests.iter().find(|d| d.lead_item_id == role.scope_item_id);
+        // A digest is a Lead's report; Managers and Assistants have none.
+        let digest = (role.role == StandingRoleKind::Lead)
+            .then(|| digests.iter().find(|d| d.lead_item_id == role.scope_item_id))
+            .flatten();
         rows.push(RoleTreeRow {
             depth,
             kind: role.role,

@@ -137,7 +137,7 @@ impl WorkItemDetails {
                         this.shell.update(cx, |shell, cx| shell.open_branch_review_for_chat(chat_id.clone(), cx)).ok();
                     })))
             })
-            .when(item.archived_at.is_none(), |el| {
+            .when(item.archived_at.is_none() && !self.embedded, |el| {
                 let space_id = self.space_id.clone();
                 let item_id = item.id.clone();
                 el.child(

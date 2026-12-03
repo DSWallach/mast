@@ -525,7 +525,7 @@ impl WorkItemDetails {
                     })),
                 );
             }
-            if is_project {
+            if is_project && !self.embedded {
                 let space_id = space_id.clone();
                 let project_id = diff_project.clone().unwrap_or_default();
                 buttons = buttons.child(

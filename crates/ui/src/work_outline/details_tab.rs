@@ -79,7 +79,7 @@ impl WorkItemDetails {
     /// Bring this surface level with the shared instruction draft: publish a
     /// new or edited local draft, adopt the other surface's, and follow an
     /// end (save, cancel, discard) on either side.
-    pub(super) fn sync_shared_draft(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn sync_shared_draft(&mut self, cx: &mut Context<Self>) {
         if self.is_space_root() {
             return;
         }

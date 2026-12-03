@@ -1873,6 +1873,8 @@ impl Shell {
             if self.guard_switching_chat(&selected, cx) {
                 return;
             }
+            // The tab's Details belong to the chat just left.
+            self.details_tab = None;
             self.suspend_file_images(cx);
             self.active_chat = selected;
             // Route history: a chat switch is a navigation. The very first
