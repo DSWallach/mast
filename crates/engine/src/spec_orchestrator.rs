@@ -271,6 +271,9 @@ pub enum Step {
     Advanced(SpecStage),
     /// The loop cannot go on until something outside changes.
     Blocked(String),
+    /// The stage started work that finishes by itself (the spec auditors are
+    /// running). The stage is kept; a running driver asks again after a pause.
+    Pending(String),
     /// Closeout is complete.
     Finished,
 }
@@ -343,7 +346,7 @@ impl SpecOrchestrator {
         let outcome = self.run_stage(&mut state).await;
         state.updated_at = (self.now_ms)();
         match &outcome {
-            Ok(Step::Blocked(reason)) => state.blocked = Some(reason.clone()),
+            Ok(Step::Blocked(reason) | Step::Pending(reason)) => state.blocked = Some(reason.clone()),
             Ok(_) => state.blocked = None,
             // A failed effect is not a decision: keep the stage, say why.
             Err(error) => state.blocked = Some(error.clone()),
@@ -491,7 +494,8 @@ impl SpecOrchestrator {
         }
         let verdict = match self.world.audit(&spec, &state.req_ids, &integrated).await? {
             AuditResult::Verdict(verdict) => verdict,
-            AuditResult::Pending(why) => return Ok(Step::Blocked(format!("spec audit in progress: {why}"))),
+            // Not a remediation loop: the same audit is asked again.
+            AuditResult::Pending(why) => return Ok(Step::Pending(format!("spec audit in progress: {why}"))),
             AuditResult::NoIndependentAuditor(reason) => {
                 let key = format!("spec-audit-independent:{}:{}", state.project_id, integrated.sha);
                 let text = format!(

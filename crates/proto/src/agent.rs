@@ -1622,6 +1622,9 @@ pub mod agent_tools {
         Forbidden,
         /// Malformed arguments (including a missing `idempotencyKey`).
         Invalid,
+        /// The host failed (its stored state could not be read or written);
+        /// the arguments were fine and a retry may succeed.
+        Internal,
         /// Unknown tool, or an operation this host cannot perform yet.
         #[serde(other)]
         Unsupported,
@@ -1633,6 +1636,7 @@ pub mod agent_tools {
                 Self::Unauthenticated => "unauthenticated",
                 Self::Forbidden => "forbidden",
                 Self::Invalid => "invalid",
+                Self::Internal => "internal",
                 Self::Unsupported => "unsupported",
             }
         }

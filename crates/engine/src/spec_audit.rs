@@ -71,16 +71,18 @@ pub struct AuditShard {
 }
 
 impl AuditShard {
-    /// The key that tells shards of one commit apart; the first is the bare commit.
+    /// The key that tells audits of one commit apart: the commit, the shard
+    /// position and a hash of the shard's requirements.
     pub fn sha_key(&self, sha: &str) -> String {
-        // The total and a hash of the shard's requirements are part of the key:
-        // a re-pack never replays an auditor that audited other requirements.
-        if self.total <= 1 {
-            return sha.to_owned();
-        }
+        // The requirements are part of the key even for a single auditor: a
+        // changed requirement set at the same commit, or a re-pack, never
+        // replays an auditor that audited other requirements.
         let mut reqs = self.req_ids.clone();
         reqs.sort();
         let hash = content_hash(reqs.join("\n").as_bytes());
+        if self.total <= 1 {
+            return format!("{sha}#r-{}", &hash[..12]);
+        }
         format!("{sha}#s{}of{}-{}", self.index, self.total, &hash[..12])
     }
 }
@@ -316,7 +318,12 @@ mod tests {
     fn a_small_packet_is_one_shard_and_a_wrong_hash_is_refused() {
         let packet = SpecAuditPacket { window_tokens: 200_000, matrix: vec![row("REQ-1", "a", 100)], ..Default::default() };
         let shards = plan_shards("spec", &ids(&["REQ-1"]), &packet, "").unwrap();
-        assert_eq!((shards.len(), shards[0].req_ids.clone(), shards[0].sha_key("abc")), (1, ids(&["REQ-1"]), "abc".into()));
+        assert_eq!((shards.len(), shards[0].req_ids.clone()), (1, ids(&["REQ-1"])));
+        assert!(shards[0].sha_key("abc").starts_with("abc#r-"), "{}", shards[0].sha_key("abc"));
+        // A changed requirement set at the same commit is a new single audit.
+        let mut changed = shards[0].clone();
+        changed.req_ids = ids(&["REQ-1", "REQ-2"]);
+        assert_ne!(changed.sha_key("abc"), shards[0].sha_key("abc"));
         let pinned = SpecAuditPacket { spec_sha256: Some(content_hash(b"spec")), ..packet.clone() };
         assert!(plan_shards("spec", &ids(&["REQ-1"]), &pinned, "").is_ok());
         let wrong = SpecAuditPacket { spec_sha256: Some("00".into()), ..packet };
@@ -391,8 +398,11 @@ mod tests {
         assert!(!resolve_audit(&[], "pr-review: CLEAR", &[]).clear);
     }
 
-    /// D-2: an audit starts only from an explicit Manager call, so nothing in the
-    /// engine's own sources may call the dispatcher except its definition.
+    /// D-2: an audit starts only from an explicit Manager call. The one
+    /// production caller of the dispatcher is [`ReviewerSpecAuditPort`], which
+    /// only `SpecWorld::audit` reaches, and that only from a loop the Manager
+    /// started. So no other engine source may call the dispatcher, and the
+    /// port calls it exactly once.
     #[test]
     fn nothing_in_the_engine_starts_an_audit_by_itself() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -412,5 +422,11 @@ mod tests {
             }
         }
         assert!(callers.is_empty(), "automatic audit start in {callers:?}");
+        // This file: only the port's `audit` calls it, once, outside the tests.
+        let own = include_str!("spec_audit.rs");
+        let production = &own[..own.find("#[cfg(test)]").unwrap()];
+        assert_eq!(production.matches(".dispatch_spec_audit").count(), 1);
+        let port = &production[production.find("impl SpecAuditPort for ReviewerSpecAuditPort").unwrap()..];
+        assert!(port.contains(".dispatch_spec_audit_shards("), "the call is the port's");
     }
 }

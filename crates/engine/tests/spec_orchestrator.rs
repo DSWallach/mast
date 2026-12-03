@@ -113,6 +113,12 @@ pub(crate) struct Inner {
     pub(crate) gate: Option<Arc<tokio::sync::Notify>>,
     /// What `worktrees` fails with (a worktree whose gitdir is stale).
     worktrees_error: Option<String>,
+    /// The next audits answer `Pending` (auditors still running).
+    pending_audits: u32,
+    /// `execute` answers `Waiting` (workers still busy).
+    waiting: bool,
+    /// Every call to `execute`, waiting or not.
+    execute_calls: u32,
 }
 
 #[derive(Clone)]
@@ -149,8 +155,12 @@ impl SpecWorld for World {
         if let Some(gate) = self.with(|w| w.gate.clone()) {
             gate.notified().await;
         }
+        self.with(|w| w.execute_calls += 1);
         if self.with(|w| w.fail_execute) {
             return Err("the harness is not signed in".into());
+        }
+        if self.with(|w| w.waiting) {
+            return Ok(Executed::Waiting("2 work item(s) are not completed".into()));
         }
         self.with(|w| {
             w.scales.push(scale);
@@ -205,6 +215,9 @@ impl SpecWorld for World {
     async fn audit(&self, spec: &str, req_ids: &[String], integrated: &Integrated) -> Result<AuditResult, String> {
         if self.with(|w| w.no_auditor) {
             return Ok(AuditResult::NoIndependentAuditor("only the implementer's family is signed in".into()));
+        }
+        if self.with(|w| w.pending_audits > 0 && { w.pending_audits -= 1; true }) {
+            return Ok(AuditResult::Pending("1 of 1 auditor(s) have not reported".into()));
         }
         assert_eq!(spec, SPEC, "the auditor reads the spec verbatim");
         assert!(integrated.sha.starts_with("abc"));
@@ -317,7 +330,7 @@ async fn s0_to_s7_remediates_a_seeded_gap_archives_chats_and_raises_one_handoff(
         match orchestrator.step("p").await.unwrap() {
             Step::Advanced(next) => stages.push(next),
             Step::Finished => break,
-            Step::Blocked(reason) => panic!("blocked: {reason}"),
+            Step::Blocked(reason) | Step::Pending(reason) => panic!("blocked: {reason}"),
         }
     }
     use SpecStage::*;
@@ -360,7 +373,7 @@ async fn a_rotated_manager_resumes_from_the_saved_stage() {
         match orchestrator(&store, &world, false).step("p").await.unwrap() {
             Step::Finished => break,
             Step::Advanced(_) => {}
-            Step::Blocked(reason) => panic!("blocked: {reason}"),
+            Step::Blocked(reason) | Step::Pending(reason) => panic!("blocked: {reason}"),
         }
     }
     let state = store.load("p").unwrap().unwrap();
@@ -470,7 +483,7 @@ async fn run_to_end(store: &Arc<Memory>, world: &World) -> Vec<SpecStage> {
         match orchestrator(store, world, false).step("p").await.unwrap() {
             Step::Advanced(next) => stages.push(next),
             Step::Finished => return stages,
-            Step::Blocked(reason) => panic!("blocked: {reason}"),
+            Step::Blocked(reason) | Step::Pending(reason) => panic!("blocked: {reason}"),
         }
     }
 }
@@ -539,6 +552,25 @@ async fn an_audit_with_no_independent_family_blocks_and_never_clears() {
     world.with(|w| w.no_auditor = false);
     assert_eq!(orchestrator(&store, &world, false).run("p").await.unwrap(), Step::Finished);
     assert_eq!(world.with(|w| w.handoffs.len()), 1);
+}
+
+#[tokio::test]
+async fn a_pending_audit_keeps_s6_and_is_not_a_remediation_loop() {
+    let (store, world) = started();
+    while store.load("p").unwrap().unwrap().stage != SpecStage::S6SpecAudit {
+        orchestrator(&store, &world, false).step("p").await.unwrap();
+    }
+    world.with(|w| w.pending_audits = 2);
+    for _ in 0..2 {
+        let step = orchestrator(&store, &world, false).step("p").await.unwrap();
+        assert!(matches!(&step, Step::Pending(reason) if reason.contains("in progress")), "{step:?}");
+        let state = store.load("p").unwrap().unwrap();
+        assert_eq!((state.stage, state.audit_loops), (SpecStage::S6SpecAudit, 0));
+        assert!(state.blocked.as_deref().is_some_and(|b| b.contains("in progress")), "status shows the wait");
+    }
+    assert_eq!(world.with(|w| (w.audits, w.required_actions.len())), (0, 0));
+    // The auditors report: the same stage resolves the verdict.
+    assert_eq!(orchestrator(&store, &world, false).run("p").await.unwrap(), Step::Finished);
 }
 
 /// A store whose row cannot be read.
@@ -782,7 +814,128 @@ fn start_without_an_async_runtime_is_refused_and_leaves_nothing_behind() {
     let (store, world) = (Arc::new(Memory::default()), World::new());
     let driver = driver_for(&store, &world);
     let err = driver.start("s", "p", Some("spec-artifact")).unwrap_err();
-    assert!(err.contains("no async runtime"), "{err}");
+    assert!(matches!(&err, mast_engine::spec_loop_driver::LoopError::Internal(m) if m.contains("no async runtime")), "{err}");
     assert!(store.load("p").unwrap().is_none());
     assert!(!driver.is_running("p"));
+}
+
+fn driver_polling(store: &Arc<Memory>, world: &World, lines: Arc<Lines>, poll: std::time::Duration) -> Arc<SpecLoopDriver> {
+    let (s, w) = (store.clone(), world.clone());
+    let factory: OrchestratorFactory = Arc::new(move |_, _| Arc::new(orchestrator(&s, &w, false)));
+    Arc::new(SpecLoopDriver::new(factory, store.clone(), lines).with_pending_poll(poll))
+}
+
+async fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    for _ in 0..400 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+#[tokio::test]
+async fn a_running_loop_asks_a_pending_audit_again_until_it_reports() {
+    let (store, world) = (Arc::new(Memory::default()), World::new());
+    world.with(|w| w.pending_audits = 3);
+    let lines = Arc::new(Lines::default());
+    let driver = driver_polling(&store, &world, lines.clone(), std::time::Duration::from_millis(10));
+    assert!(matches!(driver.start("s", "p", Some("spec-artifact")).unwrap(), Started::Started(_)));
+    settle(&driver, "p").await;
+    let state = store.load("p").unwrap().unwrap();
+    assert_eq!((state.stage, state.blocked.clone()), (SpecStage::Done, None), "{state:?}");
+    assert_eq!(world.with(|w| w.pending_audits), 0, "every pending answer was asked again");
+    let lines = lines.0.lock().unwrap();
+    assert_eq!(lines.len(), 1, "a pending audit is not a stop: {lines:?}");
+    assert!(lines[0].contains("finished"), "{lines:?}");
+}
+
+#[tokio::test]
+async fn a_stop_wakes_a_pending_audit_wait_at_once() {
+    let (store, world) = (Arc::new(Memory::default()), World::new());
+    world.with(|w| w.pending_audits = u32::MAX);
+    let lines = Arc::new(Lines::default());
+    let driver = driver_polling(&store, &world, lines.clone(), std::time::Duration::from_secs(3600));
+    driver.start("s", "p", Some("spec-artifact")).unwrap();
+    wait_until("the audit to be pending", || {
+        store.load("p").unwrap().is_some_and(|s| s.blocked.as_deref().is_some_and(|b| b.contains("in progress")))
+    })
+    .await;
+    assert!(driver.status("p").unwrap().running, "a pending audit keeps the task");
+    assert!(driver.stop("p").unwrap().running);
+    settle(&driver, "p").await;
+    let state = store.load("p").unwrap().unwrap();
+    assert!(state.halted && state.stage == SpecStage::S6SpecAudit, "{state:?}");
+    assert!(lines.0.lock().unwrap()[0].contains("stopped"));
+}
+
+#[tokio::test]
+async fn a_start_while_the_stage_ends_on_a_block_retries_it_and_is_never_lost() {
+    let (store, world) = (Arc::new(Memory::default()), World::new());
+    let gate = Arc::new(tokio::sync::Notify::new());
+    world.with(|w| w.gate = Some(gate.clone()));
+    let lines = Arc::new(Lines::default());
+    let driver = driver_with_lines(&store, &world, lines.clone());
+    driver.start("s", "p", Some("spec-artifact")).unwrap();
+    wait_until("S3", || store.load("p").unwrap().is_some_and(|s| s.stage == SpecStage::S3ExecuteAndTrack)).await;
+    wait_until("execute to be called", || world.with(|w| w.execute_calls == 1)).await;
+    world.with(|w| {
+        w.gate = None;
+        w.waiting = true;
+    });
+    // The start lands while the stage is in flight, and that stage blocks.
+    assert!(matches!(driver.start("s", "p", None).unwrap(), Started::AlreadyRunning(_)));
+    gate.notify_one();
+    settle(&driver, "p").await;
+    assert_eq!(world.with(|w| w.execute_calls), 2, "the stage was retried for the start");
+    assert_eq!(lines.0.lock().unwrap().len(), 1);
+    // Once the task has said where it stopped, it is gone: a start begins a new one.
+    assert!(matches!(driver.start("s", "p", None).unwrap(), Started::Started(_)));
+    settle(&driver, "p").await;
+}
+
+#[tokio::test]
+async fn the_registry_entry_is_gone_before_the_stop_line_is_sent() {
+    let (store, world) = (Arc::new(Memory::default()), World::new());
+    world.with(|w| w.waiting = true);
+    let driver_slot: Arc<std::sync::OnceLock<std::sync::Weak<SpecLoopDriver>>> = Arc::default();
+    struct Restart(Arc<std::sync::OnceLock<std::sync::Weak<SpecLoopDriver>>>, Mutex<Vec<bool>>);
+    impl LoopNotifier for Restart {
+        fn notify(&self, project: &str, _: &str) {
+            let driver = self.0.get().and_then(std::sync::Weak::upgrade).unwrap();
+            self.1.lock().unwrap().push(driver.is_running(project));
+        }
+    }
+    let notifier = Arc::new(Restart(driver_slot.clone(), Mutex::new(Vec::new())));
+    let (s, w) = (store.clone(), world.clone());
+    let factory: OrchestratorFactory = Arc::new(move |_, _| Arc::new(orchestrator(&s, &w, false)));
+    let driver = Arc::new(SpecLoopDriver::new(factory, store.clone(), notifier.clone()));
+    driver_slot.set(Arc::downgrade(&driver)).unwrap();
+    driver.start("s", "p", Some("spec-artifact")).unwrap();
+    wait_until("the stop line", || !notifier.1.lock().unwrap().is_empty()).await;
+    assert_eq!(*notifier.1.lock().unwrap(), [false], "not running when the Manager hears it stopped");
+}
+
+#[tokio::test]
+async fn a_stop_while_the_stage_ends_on_a_block_is_saved_as_halted() {
+    let (store, world) = (Arc::new(Memory::default()), World::new());
+    let gate = Arc::new(tokio::sync::Notify::new());
+    world.with(|w| w.gate = Some(gate.clone()));
+    let lines = Arc::new(Lines::default());
+    let driver = driver_with_lines(&store, &world, lines.clone());
+    driver.start("s", "p", Some("spec-artifact")).unwrap();
+    wait_until("execute to be called", || world.with(|w| w.execute_calls == 1)).await;
+    world.with(|w| {
+        w.gate = None;
+        w.waiting = true;
+    });
+    assert!(driver.stop("p").unwrap().running);
+    gate.notify_one();
+    settle(&driver, "p").await;
+    let status = driver.status("p").unwrap();
+    let state = status.state.unwrap();
+    assert!(!status.running && state.halted, "a stop is never lost to a block: {state:?}");
+    assert_eq!(state.stage, SpecStage::S3ExecuteAndTrack);
+    assert!(lines.0.lock().unwrap()[0].contains("stopped"));
 }
