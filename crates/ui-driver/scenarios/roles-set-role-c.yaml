@@ -161,3 +161,41 @@ steps:
   - expect:
       not_visible: "#set-role-popover"
     caption: Esc dismisses it.
+
+  # SR-C-4: a Reviewer is set on "Keyboard navigation" and its chat's row draws the Reviewer rail;
+  # a second Reviewer on the item is refused inline.
+  - right_click: "button[name='Keyboard navigation']"
+    caption: Open the menu of "Keyboard navigation".
+  - click: "#outline-menu-set-role"
+    caption: Choose Set Role….
+  - click: "#set-role-card-reviewer"
+    caption: Pick the Reviewer card, on the second row with the Verifier.
+  - click: "#set-role-mode-existing"
+    caption: Use an existing chat.
+  - click: "#set-role-adopt:*"
+    caption: Pick the first chat that can take the role.
+  - click: "#set-role-submit"
+    caption: Use this chat as the item's Reviewer.
+  - expect:
+      visible: "#outline-rail-reviewer"
+      not_visible: "#set-role-popover"
+      timeout_ms: 10000
+    criterion: SR-C-4.rail.light
+    caption: The popover closes and the chat's row draws the Reviewer rail and label.
+  - right_click: "button[name='Keyboard navigation']"
+    caption: Open the menu of "Keyboard navigation" again.
+  - click: "#outline-menu-set-role"
+    caption: Choose Set Role….
+  - click: "#set-role-card-reviewer"
+    caption: Pick the Reviewer card again.
+  - expect:
+      text: "This item already has a Reviewer"
+      within: "#set-role-refusal"
+      timeout_ms: 10000
+    criterion: SR-C-4.light
+    caption: A second Reviewer is refused inline.
+  - expect:
+      visible: "#set-role-submit-off"
+    caption: Start is off while the refusal stands.
+  - key: "escape"
+    caption: Dismiss it.

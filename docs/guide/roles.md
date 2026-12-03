@@ -24,10 +24,21 @@ Right-click a work item and choose **Set Role…**, near the top of the menu. A 
 
 Choose **New chat** to continue in Start Chat, or **Existing…** to give the role to one of the Space's ordinary chats. If Mast would refuse the role, the popover shows the reason in place and Start stays off. A role is refused when:
 
-- the item sits under a Coordinator, which cannot start sub-roles;
-- its Workers would be deeper than three levels below the Manager;
+- the item sits under a Coordinator: nothing can be set under a Reviewer, Verifier or Coordinator;
+- its Workers would be deeper than three levels below the Manager, counting the chats that hold the roles, not the work items;
 - the Lead above it already has two sub-roles, or six Workers;
 - the project already runs four Leads and Coordinators.
+
+A role whose chat has been archived is no longer live: the popover skips it, and the new role reports to the next live role above, as Mast does when it starts the role.
+
+## Reviewer and Verifier
+
+Besides its Lead or Coordinator, an item can have one **Reviewer** and one **Verifier**. Choose them in the Set Role popover; they sit on the second row of cards.
+
+- A **Reviewer** reads the item's work and reports what it finds. It can run commands in its worktree, but it never commits, pushes, merges or rebases.
+- A **Verifier** runs the item's builds and tests through the usual build slots and reports the results.
+
+Each reports to the item's nearest live Manager, Lead or Coordinator, including one on the item itself. Its finished turns and its report go to that chat. Neither can change the status of the item it checks, or of anything under it; the role it reports to decides. They are leaf roles: nothing can be set under them. They do not count toward a Lead's two sub-roles or six Workers, or the project's four Leads and Coordinators. A second Reviewer or Verifier on the same item is refused with "This item already has a Reviewer" (or Verifier). Once the holder's chat is archived, the item can take a new one.
 
 ## Space Manager
 
@@ -45,7 +56,7 @@ A Space status dated more than 5 minutes ahead is refused. If the Space status i
 
 ## Outline
 
-In the outline, a role's row shows its role with a slim rail along the left edge and a label, such as **MANAGER**, **LEAD** or **REVIEWER**, in the role's colour. The row itself is never tinted. Coordinator, Manager, Lead, Reviewer and Verifier rows always show their rail and label. A Coordinator, Manager or Lead rail follows whoever holds the role now: after a hand-off, or when Set Role gives the role to another chat, the earlier chat's row loses that rail. A Reviewer or Verifier keeps the role it was launched with for as long as it lives.
+In the outline, a role's row shows its role with a slim rail along the left edge and a label, such as **MANAGER**, **LEAD** or **REVIEWER**, in the role's colour. The row itself is never tinted. Coordinator, Manager, Lead, Reviewer and Verifier rows always show their rail and label. A Coordinator, Manager or Lead rail follows whoever holds the role now: after a hand-off, or when Set Role gives the role to another chat, the earlier chat's row loses that rail. A Reviewer or Verifier row shows the role its chat holds now; a chat that no longer holds one keeps the Reviewer or Verifier it was launched as.
 
 Worker rows stay plain unless you turn on **Worker colour** (see [Colours](#colours)). A chat outside any project, and the Personal Assistant, have no role and stay plain.
 
