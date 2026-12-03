@@ -79,7 +79,7 @@ steps:
   - click: "#space-briefing-ask-1-project"
     caption: Click the ask's Features chip.
   - expect:
-      visible: "button[name='View documentation inventory']"
+      visible: "#project-document-inventory"
       timeout_ms: 10000
     criterion: SM-C-1.project-chip.light
     caption: The project chip opens the Features item.
