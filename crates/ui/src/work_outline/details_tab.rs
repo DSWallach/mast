@@ -217,8 +217,8 @@ const TAB_ACCORDION: &[&str] = &[
     "effective",
     "items",
     "references",
-    "coordination",
     "space-manager-projects",
+    "coordination",
 ];
 
 /// The tab sections whose attention changes episode by episode, so their

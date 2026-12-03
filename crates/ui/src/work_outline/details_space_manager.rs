@@ -100,7 +100,7 @@ impl WorkItemDetails {
                     .child(
                         div()
                             .truncate()
-                            .text_size(crate::typography::ui_rems(12.0))
+                            .text_size(crate::typography::ui_rems(crate::typography::CAPTION_SIZE))
                             .text_color(theme.text_muted)
                             .child(SharedString::from(sub)),
                     ),
@@ -164,7 +164,7 @@ impl WorkItemDetails {
                         .gap(px(6.0))
                         .px(px(4.0))
                         .py(px(3.0))
-                        .rounded(px(4.0))
+                        .rounded(px(Theme::CONTROL_RADIUS))
                         .cursor_pointer()
                         .hover(|el| el.bg(theme.element_hover))
                         .child(crate::icons::icon(crate::icons::FOLDER).size(px(13.0)).text_color(theme.text_muted))
