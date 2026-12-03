@@ -193,7 +193,15 @@ fn set_role_popover_anchors_to_row(cx: &mut gpui::TestAppContext) {
         assert!(connector.top() >= popover.top() && connector.bottom() <= popover.bottom(), "the connector meets the card");
     }
     // Both role cards, the chain, the meter; Start is live for a Lead here.
-    for id in ["set-role-card-lead", "set-role-card-coordinator", "set-role-chain", "set-role-packet", "set-role-submit"] {
+    for id in [
+        "set-role-card-lead",
+        "set-role-card-coordinator",
+        "set-role-card-reviewer",
+        "set-role-card-verifier",
+        "set-role-chain",
+        "set-role-packet",
+        "set-role-submit",
+    ] {
         assert!(cx.debug_bounds(id).is_some(), "{id} renders");
     }
     assert!(cx.debug_bounds("set-role-refusal").is_none());
@@ -296,8 +304,9 @@ fn set_role_popover_shows_an_engine_refusal_inline(cx: &mut gpui::TestAppContext
         id: mast_proto::standing_role_id(mast_proto::StandingRoleKind::Coordinator, API),
         role: mast_proto::StandingRoleKind::Coordinator,
         scope_item_id: API.into(),
-        current_chat_id: Some(CHAT_GHOST.into()),
-        chain: vec![CHAT_API.into(), CHAT_GHOST.into()],
+        // A holder among the Space's chats: one that is gone is not live.
+        current_chat_id: Some(CHAT_UI.into()),
+        chain: vec![CHAT_API.into(), CHAT_UI.into()],
         fallback_chain: Vec::new(),
         state: mast_proto::StandingRoleState::Idle,
         worker_model: None,
@@ -312,4 +321,72 @@ fn set_role_popover_shows_an_engine_refusal_inline(cx: &mut gpui::TestAppContext
     assert!(cx.debug_bounds("set-role-refusal").is_some(), "the refusal shows inline");
     click(cx, "set-role-submit");
     assert!(is_open(&shell, cx), "Start does nothing while refused");
+}
+
+fn check_role(kind: mast_proto::StandingRoleKind, item: &str, chat: &str) -> mast_proto::StandingRole {
+    mast_proto::StandingRole {
+        id: mast_proto::standing_role_id(kind, item),
+        role: kind,
+        scope_item_id: item.into(),
+        current_chat_id: Some(chat.into()),
+        chain: vec![chat.into()],
+        fallback_chain: Vec::new(),
+        state: mast_proto::StandingRoleState::Idle,
+        worker_model: None,
+        read_only: None,
+        disabled_at_ms: None,
+    }
+}
+
+/// SR-C-4: a Reviewer is set from its card and starts under the item's
+/// nearest role.
+#[gpui::test]
+fn set_role_popover_sets_a_reviewer(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (shell, cx) = popover_shell(cx, dir.path(), managed_fixture());
+    open(&shell, cx, UI, RoleChoice::Lead);
+    // Down moves a row: from Lead to Reviewer; Right then Verifier.
+    cx.simulate_keystrokes("down");
+    redraw(cx);
+    let choice = |shell: &Entity<Shell>, cx: &mut gpui::VisualTestContext| {
+        shell.read_with(cx, |shell, _| match &shell.work_outline_modal {
+            Some(WorkOutlineModal::SetRole(dialog)) => Some(dialog.choice),
+            _ => None,
+        })
+    };
+    assert_eq!(choice(&shell, cx), Some(RoleChoice::Reviewer));
+    cx.simulate_keystrokes("right");
+    redraw(cx);
+    assert_eq!(choice(&shell, cx), Some(RoleChoice::Verifier));
+    click(cx, "set-role-card-reviewer");
+    assert!(cx.debug_bounds("set-role-refusal").is_none());
+    click(cx, "set-role-submit");
+    shell.read_with(cx, |shell, _| {
+        let Some(WorkOutlineModal::StartChat(dialog)) = &shell.work_outline_modal else {
+            panic!("Start hands over to Start Chat");
+        };
+        assert_eq!(dialog.standing_role, Some(mast_proto::StandingRoleKind::Reviewer));
+    });
+}
+
+/// SR-C-4: an item holds one Reviewer; a second is refused inline.
+#[gpui::test]
+fn set_role_popover_refuses_a_second_reviewer(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut snapshot = managed_fixture();
+    snapshot.standing_roles.push(check_role(mast_proto::StandingRoleKind::Reviewer, UI, CHAT_UI));
+    let (shell, cx) = popover_shell(cx, dir.path(), snapshot);
+    open(&shell, cx, UI, RoleChoice::Reviewer);
+    let choice = |shell: &Entity<Shell>, cx: &mut gpui::VisualTestContext| {
+        shell.read_with(cx, |shell, _| match &shell.work_outline_modal {
+            Some(WorkOutlineModal::SetRole(dialog)) => Some(dialog.choice),
+            _ => None,
+        })
+    };
+    assert_eq!(choice(&shell, cx), Some(RoleChoice::Reviewer), "a refused check role stays picked");
+    assert!(cx.debug_bounds("set-role-refusal").is_some(), "the second Reviewer is refused inline");
+    click(cx, "set-role-submit");
+    assert!(is_open(&shell, cx), "Start does nothing while refused");
+    click(cx, "set-role-card-verifier");
+    assert!(cx.debug_bounds("set-role-refusal").is_none(), "a Verifier is still free");
 }
