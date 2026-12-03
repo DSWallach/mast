@@ -1255,7 +1255,6 @@ impl WorkItemDetails {
             .px(px(14.0))
             .pt(px(10.0))
             .child(crate::components::outline_breadcrumbs(theme).children(crumbs))
-            .children(crate::components::outline_panel_marks(theme))
             .child(close)
     }
 

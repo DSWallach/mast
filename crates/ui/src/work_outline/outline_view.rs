@@ -2672,35 +2672,18 @@ impl OutlineView {
                     }
                     _ => self.model.rows.get(index).map(|row| row.depth),
                 };
-                let depth = depth_at(list_ix).unwrap_or(0);
-                let previous = list_ix.checked_sub(1).and_then(depth_at).unwrap_or(0);
-                let next = depth_at(list_ix + 1).unwrap_or(0);
-                let horizon =
-                    !self.sidebar && crate::components::outline_uses_rounded_nesting(&theme);
-                let (key, row) = match create {
-                    Some((slot, editor_depth)) if list_ix == slot => (
-                        "editor".to_owned(),
-                        self.render_editor_row(
-                            if horizon { 0 } else { editor_depth },
-                            compact,
-                            &theme,
-                            cx,
-                        ),
-                    ),
+                match create {
+                    Some((slot, editor_depth)) if list_ix == slot => {
+                        self.render_editor_row(editor_depth, compact, &theme, cx)
+                    }
                     _ => {
                         let model_ix = if create.is_some_and(|(slot, _)| list_ix > slot) {
                             list_ix - 1
                         } else {
                             list_ix
                         };
-                        let key = self.model.rows[model_ix].key.clone();
-                        (key, self.render_row(model_ix, compact, focused, &theme, cx))
+                        self.render_row(model_ix, compact, focused, &theme, cx)
                     }
-                };
-                if horizon {
-                    crate::components::outline_nested_row(&key, depth, previous, next, row, &theme)
-                } else {
-                    row
                 }
             })
             .collect()
@@ -3097,12 +3080,6 @@ impl OutlineView {
                     .flex()
                     .items_center()
                     .gap(px(6.0))
-                    .children(crate::components::outline_space_dot(
-                        theme,
-                        space_id,
-                        totals.is_some_and(|totals| totals.user_action_required > 0),
-                        selected,
-                    ))
                     .child(
                         div()
                             .flex_1()
@@ -3120,7 +3097,7 @@ impl OutlineView {
                         ))
                     })
                     .when(
-                        proposals > 0 && crate::components::outline_row_extras(theme),
+                        proposals > 0,
                         |el| {
                             el.child(self.proposals_chip(&key, space_id, "", proposals, theme, cx))
                         },
@@ -3148,8 +3125,7 @@ impl OutlineView {
                                     }
                                 },
                             )),
-                        )
-                        .filter(|_| crate::components::outline_row_extras(theme)),
+                        ),
                     )
                     .into_any_element()
             }
@@ -3173,8 +3149,7 @@ impl OutlineView {
                             .text_size(crate::typography::ui_rems(10.0))
                             .text_color(theme.text_faint)
                             .child(SharedString::from(row.child_count.to_string())),
-                    )
-                    .filter(|_| crate::components::outline_row_extras(theme)),
+                    ),
                 )
                 .into_any_element(),
             OutlineRowKind::Notice { text, tone, .. } => div()
@@ -3295,7 +3270,6 @@ impl OutlineView {
                     && !self.sidebar
                     && !renaming
                     && !item.archived
-                    && crate::components::outline_row_extras(theme)
             })
             .map(|item| {
                 let space_id = item.space_id.clone();
@@ -3360,18 +3334,14 @@ impl OutlineView {
         crate::components::outline_row(
             SharedString::from(format!("outline-row-{key}")),
             self.rendered_row_height(compact, theme.ui_style.tokens, cx),
-            if !self.sidebar && crate::components::outline_uses_rounded_nesting(&theme) {
-                8.0
-            } else {
-                Self::indent(row.depth)
-            },
+            Self::indent(row.depth),
             theme,
         )
         .when_some(row.open_chat().filter(|chat| !chat.dangling), |el, chat| {
             el.role(gpui::Role::Button).aria_label(chat.chat.title.clone())
         })
         .when(highlighted, |el| {
-            el.border_color(crate::components::outline_row_highlight(theme))
+            el.border_color(theme.accent.opacity(0.6))
         })
         // A Manager keeps its own fill; pinning one adds the pinned accent as
         // its outline.
@@ -3396,10 +3366,6 @@ impl OutlineView {
         .when(true, |el| {
             crate::components::outline_row_selection(el, theme, selected)
         })
-        .when(
-            crate::components::outline_uses_rounded_nesting(&theme),
-            |el| el.max_w(px(10000.)),
-        )
         .when(dimmed, |el| el.opacity(0.6))
         .relative()
         .when(drop_zone == Some(DropZone::Into), |el| {
@@ -3537,11 +3503,7 @@ impl OutlineView {
             }),
         )
         .children(flash)
-        .children(guides.filter(|_| {
-            self.sidebar
-                || (!crate::components::outline_uses_rounded_nesting(theme)
-                    && crate::components::outline_row_extras(theme))
-        }))
+        .children(guides)
         .child(
             div()
                 .flex_none()
@@ -3551,7 +3513,7 @@ impl OutlineView {
         )
         .children(pin_mark)
         .child(body)
-        .children(start_chat.filter(|_| crate::components::outline_row_extras(theme)))
+        .children(start_chat)
         .children(drop_line)
         .children(drop_label)
         .into_any_element()
@@ -3701,14 +3663,12 @@ fn status_totals_element(
         })
         .when(
             totals.active > 0
-                && totals.user_action_required > 0
-                && crate::components::outline_row_extras(theme),
+                && totals.user_action_required > 0,
             |el| el.child("\u{b7}"),
         )
         .when_some(
             totals
-                .attention_label()
-                .filter(|_| crate::components::outline_row_extras(theme)),
+                .attention_label(),
             |el, label| {
                 el.child(
                     div()
@@ -3741,19 +3701,11 @@ fn item_body(
     worker_chip: Option<AnyElement>,
     theme: &Theme,
 ) -> AnyElement {
-    let pr_slots = pr_slots.filter(|_| crate::components::outline_row_extras(theme));
-    let proposals = proposals.filter(|_| crate::components::outline_row_extras(theme));
-    let compact_chat = compact_chat.filter(|_| crate::components::outline_row_extras(theme));
     let compact_pr = pr_slots.is_some();
     let totals = (!item.archived && !compact_pr)
         .then(|| super::required_actions::status_totals(&item.rollup))
         .flatten();
     let (glyph, label, color) = chips::status_style(item.effective_status, theme);
-    let color = crate::components::outline_selected_dot_color(
-        theme,
-        selected,
-        crate::components::outline_attention_color(theme, item.needs_user_action(), color),
-    );
     let status_tip: SharedString = format!("Status: {label}").into();
     let chats_tip: SharedString = format!(
         "{} associated chat{}",
@@ -3805,8 +3757,7 @@ fn item_body(
         )
         .children(compact_chat)
         .when_some(
-            item.waiting_until
-                .filter(|_| crate::components::outline_row_extras(theme)),
+            item.waiting_until,
             |el, until| {
                 let due = until <= chrono::Utc::now().timestamp_millis();
                 let date = chrono::DateTime::from_timestamp_millis(until)
@@ -3833,7 +3784,7 @@ fn item_body(
                 item.unresolved_actions,
                 theme,
             )
-            .filter(|_| !compact_pr && crate::components::outline_row_extras(theme)),
+            .filter(|_| !compact_pr),
             |el, indicator| el.child(indicator),
         )
         .when_some(totals, |el, totals| {
@@ -3847,7 +3798,7 @@ fn item_body(
         .children(worker_chip)
         .when_some(
             item.template_changed
-                .filter(|_| !item.archived && crate::components::outline_row_extras(theme)),
+                .filter(|_| !item.archived),
             |el, (from, to)| {
                 let tip: SharedString =
                     "The blueprint this item came from changed. Open details to review".into();
@@ -3866,7 +3817,7 @@ fn item_body(
             },
         )
         .when(
-            item.follows_template && !item.archived && crate::components::outline_row_extras(theme),
+            item.follows_template && !item.archived,
             |el| {
                 el.child(
                     crate::components::outline_glyph_marker(
@@ -3881,8 +3832,7 @@ fn item_body(
         .when(
             item.chat_count > 0
                 && !compact_pr
-                && item.compact_chat.is_none()
-                && crate::components::outline_row_extras(theme),
+                && item.compact_chat.is_none(),
             |el| {
                 el.child(
                     crate::components::outline_count_marker(
@@ -3897,7 +3847,7 @@ fn item_body(
             },
         )
         .when(
-            item.execution_exceptions > 0 && crate::components::outline_row_extras(theme),
+            item.execution_exceptions > 0,
             |el| {
                 let tip = super::execution::exception_tooltip(item.execution_exceptions as usize);
                 el.child(
@@ -3913,7 +3863,7 @@ fn item_body(
             },
         )
         .when(
-            item.has_references && !compact_pr && crate::components::outline_row_extras(theme),
+            item.has_references && !compact_pr,
             |el| {
                 el.child(
                     crate::components::outline_reference_marker(
@@ -4010,9 +3960,6 @@ fn chat_body(
     let chat = &row.chat;
     let session_badge = crate::personal_assistant::session_badge(state.read(cx), &chat.id, theme);
     if row.dangling {
-        if let Some(missing) = crate::components::outline_missing_chat(theme, &chat.id) {
-            return missing;
-        }
         let tip: SharedString = format!(
             "The association survives but chat {} is gone. Disassociate it from Work Item Details.",
             chat.id
@@ -4122,13 +4069,12 @@ fn chat_body(
         .children(session_badge)
         .when_some(tool_failures_pill, |el, pill| el.child(pill))
         .when_some(
-            drift.filter(|_| crate::components::outline_row_extras(theme)),
+            drift,
             |el, drift| el.child(drift),
         )
         .when_some(
             chat.branch
-                .clone()
-                .filter(|_| crate::components::outline_row_extras(theme)),
+                .clone(),
             |el, branch| {
                 el.child(crate::components::outline_chat_reference(
                     crate::icons::GIT_BRANCH,
@@ -4140,7 +4086,7 @@ fn chat_body(
         )
         .when_some(
             chat.pr_number
-                .filter(|n| *n > 0 && crate::components::outline_row_extras(theme)),
+                .filter(|n| *n > 0),
             |el, number| {
                 el.child(crate::components::outline_chat_reference(
                     crate::icons::PULL_REQUEST,
@@ -4152,8 +4098,7 @@ fn chat_body(
         )
         .when_some(
             chat.harness
-                .clone()
-                .filter(|_| crate::components::outline_row_extras(theme)),
+                .clone(),
             |el, harness| el.child(crate::components::outline_harness_badge(harness, theme)),
         )
         .into_any_element()
@@ -4487,9 +4432,6 @@ mod tests {
         let tokens = crate::ui_style::UiStyle::MINIMAL.tokens;
         assert_eq!(OutlineView::row_height(true, tokens), 24.0);
         assert_eq!(OutlineView::row_height(false, tokens), 28.0);
-        let tokens = crate::ui_style::UiStyle::INDUSTRIAL.tokens;
-        assert_eq!(OutlineView::row_height(true, tokens), 32.0);
-        assert_eq!(OutlineView::row_height(false, tokens), 40.0);
     }
 
     #[test]

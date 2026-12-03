@@ -1,40 +1,10 @@
 //! Conversation-specific presentation shared by transcript surfaces.
 
 use crate::theme::Theme;
-use crate::ui_style::ConversationVariant;
 use gpui::{AnyElement, Div, Hsla, SharedString, div, prelude::*, px};
-
-fn conversation_industrial_icon_key<
-    T: gpui::Styled + gpui::ParentElement + gpui::StatefulInteractiveElement,
->(
-    element: T,
-    theme: &Theme,
-    signal: bool,
-) -> T {
-    let colors = theme.industrial_colors();
-    let fill = if signal { colors.signal } else { colors.key };
-    let pressed = if signal {
-        gpui::hsla(fill.h, fill.s, fill.l * 0.8, fill.a)
-    } else {
-        colors.pressed
-    };
-    super::toolbar_control(element, theme, signal)
-        .relative()
-        .active(move |style| style.bg(pressed))
-}
 
 pub fn conversation_picker_label(label: SharedString) -> Div {
     div().min_w_0().truncate().child(label)
-}
-
-pub fn conversation_picker_icon<T: gpui::Styled + gpui::prelude::FluentBuilder>(
-    theme: &Theme,
-    icon: T,
-) -> T {
-    icon.when(
-        theme.ui_style.conversation == ConversationVariant::Industrial,
-        |el| el.flex_none(),
-    )
 }
 
 pub fn conversation_picker_suffix(theme: &Theme, label: SharedString, tint: Option<Hsla>) -> Div {
@@ -44,18 +14,6 @@ pub fn conversation_picker_suffix(theme: &Theme, label: SharedString, tint: Opti
         .truncate()
         .text_color(tint.unwrap_or(theme.text_muted.opacity(0.7)))
         .child(label)
-}
-
-pub fn conversation_model_label(
-    theme: &Theme,
-    label: SharedString,
-    suffix: Option<(SharedString, Option<Hsla>)>,
-) -> (SharedString, Option<(SharedString, Option<Hsla>)>) {
-    if theme.ui_style.conversation == ConversationVariant::Industrial
-        && let Some((suffix, _)) = suffix {
-            return (format!("{label} {suffix}").into(), None);
-        }
-    (label, suffix)
 }
 
 pub fn conversation_picker_footer_content(
@@ -89,17 +47,6 @@ pub fn conversation_picker_footer_row() -> Div {
         .gap(px(4.0))
 }
 
-fn conversation_key_caption(theme: &Theme, label: &'static str) -> Div {
-    div()
-        .absolute()
-        .top(px(-8.0))
-        .left(px(4.0))
-        .text_size(crate::typography::ui_rems(8.0))
-        .line_height(crate::typography::ui_rems(8.0))
-        .text_color(theme.text_muted)
-        .child(label)
-}
-
 pub fn conversation_picker_trigger(
     theme: &Theme,
     id: &'static str,
@@ -109,10 +56,7 @@ pub fn conversation_picker_trigger(
     let chip = div()
         .id(id)
         .h(px(32.0))
-        .when(
-            theme.ui_style.conversation != ConversationVariant::Industrial,
-            |el| el.max_w(px(248.0)),
-        )
+        .max_w(px(248.0))
         .min_w_0()
         .flex()
         .flex_row()
@@ -141,15 +85,7 @@ pub fn conversation_picker_trigger(
         .on_hover(crate::motion::hover_listener(id))
         .cursor_pointer()
         .when(
-            theme.ui_style.conversation == ConversationVariant::Industrial && id == "picker-model",
-            |el| {
-                el.relative()
-                    .child(conversation_key_caption(theme, "MODEL"))
-            },
-        )
-        .when(
-            theme.ui_style.layout == crate::ui_style::UiLayout::Guided
-                && theme.ui_style.conversation != ConversationVariant::Industrial,
+            theme.ui_style.layout == crate::ui_style::UiLayout::Guided,
             |el| {
                 el.child(
                     div()
@@ -159,11 +95,7 @@ pub fn conversation_picker_trigger(
                 )
             },
         );
-    if theme.ui_style.conversation == ConversationVariant::Industrial {
-        conversation_industrial_icon_key(chip, theme, false)
-    } else {
-        super::toolbar_control(super::segmented_key(chip, theme, open), theme, false)
-    }
+    super::toolbar_control(chip, theme, false)
 }
 
 pub fn conversation_picker_footer_chip(
@@ -197,12 +129,6 @@ pub fn conversation_picker_footer_chip(
         })
         .on_hover(crate::motion::hover_listener(id))
         .cursor_pointer();
-    let chip = super::segmented_key(chip, theme, open);
-    let chip = if super::is_horizon(theme) {
-        super::toolbar_control(chip, theme, false)
-    } else {
-        chip
-    };
     chip.when_some(theme.ui_style.design_roles.chip_radius, |el, radius| el.rounded(px(radius)))
         .when_some(theme.ui_style.design_roles.secondary_colour, |el, role| { let colour = role.colour(theme); el.border_color(colour).text_color(colour) })
 }
@@ -235,10 +161,6 @@ pub fn conversation_picker_approval(
     let chip = div()
         .id(id)
         .h(px(20.0))
-        .when(
-            theme.ui_style.conversation == ConversationVariant::Industrial,
-            |el| el.h(px(theme.ui_style.tokens.control_size)),
-        )
         .flex_none()
         .flex()
         .flex_row()
@@ -254,19 +176,11 @@ pub fn conversation_picker_approval(
         .bg(bg)
         .on_hover(crate::motion::hover_listener(id))
         .cursor_pointer()
-        .when(
-            theme.ui_style.conversation == ConversationVariant::Industrial,
-            |el| el.relative().child(conversation_key_caption(theme, "MODE")),
-        )
         .child(
             crate::icons::icon(icon)
                 .size(px(12.0))
                 .flex_none()
-                .text_color(if super::is_horizon(theme) {
-                    theme.text_muted
-                } else {
-                    icon_color
-                }),
+                .text_color(icon_color),
         )
         .child(
             if theme.ui_style.layout == crate::ui_style::UiLayout::Guided {
@@ -275,11 +189,7 @@ pub fn conversation_picker_approval(
                 label.to_string()
             },
         );
-    if theme.ui_style.conversation == ConversationVariant::Industrial {
-        conversation_industrial_icon_key(chip, theme, false)
-    } else {
-        super::toolbar_control(super::segmented_key(chip, theme, auto), theme, false)
-    }
+    super::toolbar_control(chip, theme, false)
 }
 
 pub fn conversation_picker_footer_label(
@@ -290,9 +200,6 @@ pub fn conversation_picker_footer_label(
     let label = if theme.ui_style.design_roles.tracked_caps == Some(true) { SharedString::from(crate::popover::tracked_upper(&label)) } else { label };
     div()
         .h(px(20.0))
-        .when(super::is_horizon(theme), |el| {
-            el.h(px(theme.ui_style.tokens.control_size))
-        })
         .max_w(px(160.0))
         .min_w_0()
         .flex()
@@ -829,7 +736,7 @@ pub fn conversation_code_copy_action(
             .size(px(12.0))
             .text_color(theme.text_muted),
         )
-        .children(conversation_code_copy_label(theme, copied))
+        .children(conversation_code_copy_label(copied))
 }
 
 pub fn conversation_tool_icon_tile(
@@ -892,25 +799,6 @@ pub fn conversation_error_chip(theme: &Theme, message: SharedString) -> AnyEleme
         .into_any_element()
 }
 
-pub fn conversation_add_harness_key(theme: &Theme) -> gpui::Stateful<Div> {
-    div()
-        .id("horizon-add-harness")
-        .role(gpui::Role::Button)
-        .aria_label("Add harness")
-        .size(px(28.0))
-        .rounded_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_color(theme.text_muted)
-        .cursor_pointer()
-        .child(
-            crate::icons::icon(crate::icons::PLUS)
-                .size(px(16.0))
-                .text_color(theme.text_muted),
-        )
-}
-
 pub fn conversation_reveal<T: gpui::Styled + gpui::InteractiveElement>(
     element: T,
     theme: &Theme,
@@ -925,11 +813,12 @@ pub fn conversation_markdown_gap(theme: &Theme, fallback: f32) -> f32 {
 }
 
 pub fn conversation_markdown_bullet_size(theme: &Theme) -> f32 {
-    if theme.ui_style.conversation == ConversationVariant::Horizon { 3.0 } else { 5.0 }
+    let _ = theme;
+    5.0
 }
 
 pub fn conversation_markdown_bullet_color(theme: &Theme) -> Hsla {
-    if theme.ui_style.conversation == ConversationVariant::Horizon { theme.text } else { theme.accent }
+    theme.accent
 }
 
 pub fn conversation_markdown_text_size(theme: &Theme, size: f32, body_size: f32) -> f32 {
@@ -941,7 +830,6 @@ pub fn conversation_markdown_text_size(theme: &Theme, size: f32, body_size: f32)
 }
 
 pub fn conversation_skill_chip(theme: &Theme, index: usize) -> gpui::Stateful<Div> {
-    let horizon = theme.ui_style.conversation == ConversationVariant::Horizon;
     div()
         .id(("composer-skill-chip", index))
         .flex_none()
@@ -952,7 +840,7 @@ pub fn conversation_skill_chip(theme: &Theme, index: usize) -> gpui::Stateful<Di
         .gap(px(4.0))
         .pl(px(8.0))
         .pr(px(4.0))
-        .rounded(px(if horizon { 12.0 } else { 8.0 }))
+        .rounded(px(8.0))
         .bg(crate::theme::ink(0.06))
         .text_size(px(12.0))
         .font_weight(gpui::FontWeight::MEDIUM)
@@ -988,14 +876,7 @@ pub fn conversation_send_hint(
         && enabled
         && width >= 480.0)
         .then(|| {
-            let hint = crate::work_outline::hints::kbd_chip(theme, shortcut);
-            if theme.ui_style.conversation == ConversationVariant::Industrial {
-                super::toolbar_control(hint, theme, false)
-                    .min_w(px(theme.ui_style.tokens.control_size))
-                    .justify_center()
-            } else {
-                hint
-            }
+            crate::work_outline::hints::kbd_chip(theme, shortcut)
         })
 }
 
@@ -1006,7 +887,6 @@ pub struct ConversationComposerBody {
     pub attach: AnyElement,
     pub send: AnyElement,
     pub model: Option<AnyElement>,
-    pub horizon_model: Option<AnyElement>,
     pub send_hint: Option<AnyElement>,
     pub expanded: bool,
     pub pill_height: f32,
@@ -1031,7 +911,6 @@ pub fn conversation_composer_body(theme: &Theme, body: ConversationComposerBody)
         attach,
         send,
         model,
-        horizon_model,
         send_hint,
         expanded,
         pill_height,
@@ -1043,55 +922,6 @@ pub fn conversation_composer_body(theme: &Theme, body: ConversationComposerBody)
         text_glide,
         surface_width,
     } = body;
-    if theme.ui_style.conversation == ConversationVariant::Horizon {
-        return div()
-            .flex()
-            .flex_col()
-            .child(
-                pill.h(px(pill_height))
-                    .overflow_hidden()
-                    .flex()
-                    .flex_col()
-                    .children(strips)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_hidden()
-                            .px(px(16.0))
-                            .pt(px(text_padding))
-                            .child(input),
-                    ),
-            )
-            .child(
-                div()
-                    .h(px(theme.ui_style.tokens.control_size + 8.0))
-                    .w_full()
-                    .relative()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(2.0))
-                            .text_color(theme.text_muted)
-                            .child(attach)
-                            .child("Attach"),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .min_w_0()
-                            .max_w(px(surface_width * 0.55))
-                            .children(horizon_model),
-                    )
-                    .child(send),
-            )
-            .into_any_element();
-    }
     if expanded {
         pill.h(px(pill_height))
             .overflow_hidden()
@@ -1173,13 +1003,7 @@ pub fn conversation_composer_body(theme: &Theme, body: ConversationComposerBody)
                     .child(
                         div()
                             .min_w_0()
-                            .max_w(px(surface_width
-                                * if theme.ui_style.conversation == ConversationVariant::Industrial
-                                {
-                                    0.75
-                                } else {
-                                    0.45
-                                }))
+                            .max_w(px(surface_width * 0.45))
                             .relative()
                             .top(px(-cluster_offset))
                             .children(model),
@@ -1200,11 +1024,6 @@ pub fn conversation_composer_body(theme: &Theme, body: ConversationComposerBody)
     }
 }
 
-pub fn conversation_input_text_color(theme: &Theme, identity: Hsla) -> Option<Hsla> {
-    (theme.ui_style.conversation == ConversationVariant::Horizon)
-        .then(|| theme.identity_text(identity))
-}
-
 pub fn conversation_wizard_surface<T: gpui::Styled + gpui::prelude::FluentBuilder>(
     element: T,
     theme: &Theme,
@@ -1219,62 +1038,24 @@ pub fn conversation_wizard_surface<T: gpui::Styled + gpui::prelude::FluentBuilde
         .border_1()
         .border_color(theme.border)
         .bg(theme.input_glass_bg())
-        .when(
-            !theme.is_frost()
-                && theme.ui_style.surface == crate::ui_style::SurfaceModel::ThemeDefault,
-            |el| el.shadow_lg(),
-        )
+        .when(!theme.is_frost(), |el| el.shadow_lg())
 }
 
 pub fn conversation_model_picker(
-    theme: &Theme,
     width: f32,
     offset: f32,
     opacity: f32,
     picker: AnyElement,
     measure: AnyElement,
-) -> (Option<Div>, Option<Div>) {
-    let horizon = theme.ui_style.conversation == ConversationVariant::Horizon;
-    let picker = div()
+) -> Div {
+    div()
         .min_w_0()
-        .max_w(px(width
-            * if horizon {
-                0.55
-            } else if theme.ui_style.conversation == ConversationVariant::Industrial {
-                1.0
-            } else {
-                0.45
-            }))
+        .max_w(px(width * 0.45))
         .relative()
-        .left(px(if horizon { 0.0 } else { offset }))
-        .opacity(if horizon { 1.0 } else { opacity })
+        .left(px(offset))
+        .opacity(opacity)
         .child(picker)
-        .child(measure);
-    if horizon {
-        (None, Some(picker))
-    } else {
-        (Some(picker), None)
-    }
-}
-
-pub fn conversation_harness_tabs(
-    theme: &Theme,
-    tabs: Vec<AnyElement>,
-    add: AnyElement,
-) -> Option<Div> {
-    (theme.ui_style.conversation == ConversationVariant::Horizon).then(|| {
-        div()
-            .absolute()
-            .left(px(16.0))
-            .right(px(16.0))
-            .top(px(-28.0))
-            .h(px(28.0))
-            .flex()
-            .items_end()
-            .children(tabs)
-            .child(div().flex_1())
-            .child(add)
-    })
+        .child(measure)
 }
 
 pub fn conversation_message_copy_button(
@@ -1308,41 +1089,10 @@ pub fn conversation_message_copy_button(
         )
 }
 
-pub fn conversation_harness_tab(
-    theme: &Theme,
-    id: SharedString,
-    identity: Hsla,
-    active_identity: Hsla,
-    icon: &'static str,
-    selected: bool,
-) -> gpui::Stateful<Div> {
-    let identity = if selected { active_identity } else { identity };
-    div()
-        .id(id)
-        .size(px(28.0))
-        .rounded_t(px(14.0))
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(identity)
-        .text_color(theme.identity_text(identity))
-        .when(!selected, |el| el.opacity(0.75))
-        .cursor_pointer()
-        .child(
-            crate::icons::icon(icon)
-                .size(px(16.0))
-                .text_color(theme.identity_text(identity)),
-        )
-}
-
 pub fn conversation_attach_key(theme: &Theme) -> gpui::Stateful<Div> {
     div()
         .id("composer-attach")
         .size(px(28.0))
-        .when(
-            theme.ui_style.conversation == ConversationVariant::Industrial || super::is_horizon(theme),
-            |el| el.size(px(theme.ui_style.tokens.control_size)),
-        )
         .flex_none()
         .flex()
         .items_center()
@@ -1354,10 +1104,6 @@ pub fn conversation_attach_key(theme: &Theme) -> gpui::Stateful<Div> {
             gpui::transparent_black(),
             crate::theme::ink(0.10),
         ))
-        .when(
-            theme.ui_style.controls == crate::ui_style::ControlVariant::Key,
-            |el| conversation_industrial_icon_key(el, theme, false),
-        )
         .when_some(theme.ui_style.design_roles.control_radius, |el, radius| el.rounded(px(radius)))
         .when_some(theme.ui_style.design_roles.secondary_colour, |el, role| { let colour = role.colour(theme); el.border_color(colour).text_color(colour) })
         .on_hover(crate::motion::hover_listener("composer-attach"))
@@ -1370,28 +1116,6 @@ pub fn conversation_attach_key(theme: &Theme) -> gpui::Stateful<Div> {
         )
 }
 
-pub fn conversation_composer_content_height(theme: &Theme, content: f32, line: f32) -> f32 {
-    if theme.ui_style.conversation == ConversationVariant::Horizon {
-        content.max(3.0 * line)
-    } else {
-        content
-    }
-}
-
-pub fn conversation_composer_expanded(theme: &Theme, expanded: bool, width: Option<f32>) -> bool {
-    expanded
-        || theme.ui_style.conversation == ConversationVariant::Horizon
-        || (theme.ui_style.conversation == ConversationVariant::Industrial
-            && width.is_some_and(|width| width < 500.0))
-}
-
-pub fn conversation_composer_text_size(theme: &Theme, size: f32) -> f32 {
-    if theme.ui_style.conversation == ConversationVariant::Horizon {
-        15.0
-    } else {
-        size
-    }
-}
 
 pub fn conversation_panel_radius(theme: &Theme, fallback: f32) -> f32 {
     theme.ui_style.tokens.panel_radius.unwrap_or(fallback)
@@ -1400,44 +1124,21 @@ pub fn conversation_panel_radius(theme: &Theme, fallback: f32) -> f32 {
 pub fn conversation_input_surface<T: gpui::Styled + gpui::prelude::FluentBuilder>(
     element: T,
     theme: &Theme,
-    identity: Hsla,
+    _identity: Hsla,
     fallback_radius: f32,
     border: Hsla,
 ) -> T {
-    let horizon = theme.ui_style.conversation == ConversationVariant::Horizon;
     let element = element
         .rounded(px(conversation_panel_radius(theme, fallback_radius)))
         .border_1()
-        .border_color(if horizon { identity } else { border })
-        .bg(if horizon {
-            identity
-        } else if theme.is_frost() {
+        .border_color(border)
+        .bg(if theme.is_frost() {
             theme.composer_sidebar_tint()
         } else {
             theme.input_glass_bg()
         })
-        .when(
-            theme.ui_style.conversation == ConversationVariant::Industrial,
-            |el| {
-                el.bg(theme.input_bg)
-                    .border_color(theme.industrial_colors().rule)
-            },
-        )
-        .when(
-            !horizon
-                && !theme.is_frost()
-                && theme.ui_style.surface == crate::ui_style::SurfaceModel::ThemeDefault,
-            |el| el.shadow_lg(),
-        );
+        .when(!theme.is_frost(), |el| el.shadow_lg());
     super::design_surface(element, theme, crate::style_overrides::DesignSurface::Composer)
-}
-
-pub fn conversation_composer_width(theme: &Theme, width: f32, gutter: f32) -> f32 {
-    if theme.ui_style.conversation == ConversationVariant::Horizon {
-        width.min(720.0 + 2.0 * gutter)
-    } else {
-        width
-    }
 }
 
 /// Send, queue, and interrupt control; callers attach the corresponding action.
@@ -1447,17 +1148,11 @@ pub fn conversation_send_key(
     stop: bool,
     queue: bool,
 ) -> gpui::Stateful<Div> {
-    use crate::ui_style::{ConversationVariant, UiLayout};
-    let horizon = theme.ui_style.conversation == ConversationVariant::Horizon;
-    let key = theme.ui_style.conversation == ConversationVariant::Industrial;
+    use crate::ui_style::UiLayout;
     let guided = theme.ui_style.layout == UiLayout::Guided;
-    let fill = theme.ui_style.design_roles.primary_colour.map(|role| role.colour(theme)).unwrap_or(if horizon { super::horizon_primary_fill(theme) } else { theme.text });
+    let fill = theme.ui_style.design_roles.primary_colour.map(|role| role.colour(theme)).unwrap_or(theme.text);
     let text = if theme.ui_style.design_roles.primary_colour.is_some() {
         theme.identity_text(fill)
-    } else if horizon {
-        super::horizon_primary_text(theme, fill)
-    } else if key {
-        theme.on_accent
     } else {
         theme.bg
     };
@@ -1487,89 +1182,51 @@ pub fn conversation_send_key(
         .role(gpui::Role::Button)
         .aria_label(if stop { "Stop" } else { "Send" })
         .size(px(28.0))
-        .when(key, |el| el.size(px(theme.ui_style.tokens.control_size)))
         .when(guided, |el| {
             el.h(px(32.0)).w_auto().px(px(10.0)).gap(px(5.0))
-        })
-        .when(horizon, |el| {
-            el.h(px(theme.ui_style.tokens.control_size))
-                .w(px(96.0))
-                .gap(px(6.0))
         })
         .flex_none()
         .rounded_full()
         .when_some(theme.ui_style.tokens.control_radius, |el, radius| {
             el.rounded(px(radius))
         })
-        .when(horizon, |el| el.rounded_full())
         .when_some(theme.ui_style.design_roles.control_radius, |el, radius| el.rounded(px(radius)))
         .bg(fill)
-        .when(key, |el| conversation_industrial_icon_key(el, theme, true))
         .when_some(theme.ui_style.design_roles.primary_colour, |el, _| el.bg(fill))
         .flex()
         .items_center()
         .justify_center()
         .child(icon)
-        .when(guided || horizon, |el| {
+        .when(guided, |el| {
             el.child(
                 div()
                     .text_size(crate::typography::ui_rems(11.0))
                     .text_color(text)
-                    .child(match theme.ui_style.design_roles.tracked_caps { Some(true) => crate::popover::tracked_upper(label), Some(false) => label.to_string(), None if horizon && !stop => label.to_uppercase(), None => label.to_string() }),
+                    .child(match theme.ui_style.design_roles.tracked_caps { Some(true) => crate::popover::tracked_upper(label), Some(false) => label.to_string(), None => label.to_string() }),
             )
         })
 }
 
 pub fn conversation_code_theme(theme: &Theme) -> Theme {
-    let mut result = theme.clone();
-    if theme.ui_style.id == crate::ui_style::UiStyleId::Horizon {
-        result.bg = theme.surface_raised;
-        result.text = theme.text_muted;
-    }
-    result
+    theme.clone()
 }
 
-fn conversation_code_copy_label(theme: &Theme, copied: bool) -> Option<&'static str> {
-    if copied {
-        Some("Copied")
-    } else if theme.ui_style.id == crate::ui_style::UiStyleId::Horizon {
-        Some("Copy")
-    } else {
-        None
-    }
+fn conversation_code_copy_label(copied: bool) -> Option<&'static str> {
+    copied.then_some("Copied")
 }
 
-pub fn conversation_code_token_color(theme: &Theme, color: Hsla) -> Hsla {
-    if theme.ui_style.id == crate::ui_style::UiStyleId::Horizon {
-        (0..=100)
-            .map(|step| crate::theme::flatten(color.opacity(1.0 - step as f32 / 100.0), theme.text))
-            .find(|candidate| crate::theme::contrast_ratio(*candidate, theme.bg) >= 7.0)
-            .unwrap_or(theme.text)
-    } else {
-        color
-    }
+pub fn conversation_code_token_color(_theme: &Theme, color: Hsla) -> Hsla {
+    color
 }
 
 /// Theme used while rendering the contents of a user message.
-pub fn user_message_theme(theme: &Theme, identity: Hsla) -> Theme {
-    let mut result = theme.clone();
-    if theme.ui_style.conversation == ConversationVariant::Horizon {
-        result.text = theme.identity_text(identity);
-        result.code_wash = result.text;
-        result.code_text = identity;
-    }
-    result
+pub fn user_message_theme(theme: &Theme, _identity: Hsla) -> Theme {
+    theme.clone()
 }
 
 /// Theme used while rendering the contents of an agent message.
-pub fn agent_message_theme(theme: &Theme, identity: Hsla) -> Theme {
-    let mut result = theme.clone();
-    if theme.ui_style.conversation == ConversationVariant::Horizon {
-        result.font_sans = "EB Garamond".into();
-        result.text = theme.identity_foreground(identity);
-        result.ui_style.tokens.body_size = Some(17.5);
-    }
-    result
+pub fn agent_message_theme(theme: &Theme, _identity: Hsla) -> Theme {
+    theme.clone()
 }
 
 /// Render a user bubble with conversation-specific type metrics.
@@ -1581,12 +1238,8 @@ pub fn conversation_user_bubble(
     pending: bool,
     content: AnyElement,
 ) -> AnyElement {
-    let mut bubble_theme = theme.clone();
-    if theme.ui_style.conversation == ConversationVariant::Horizon {
-        bubble_theme.ui_style.tokens.body_size = Some(16.5);
-    }
     super::user_message_bubble(
-        &bubble_theme,
+        theme,
         identity,
         width,
         line_height,
@@ -1596,12 +1249,7 @@ pub fn conversation_user_bubble(
 }
 
 /// The centered content column shared by a transcript row and its metadata.
-pub fn conversation_column(theme: &Theme, width: f32) -> Div {
-    let width = if theme.ui_style.conversation == ConversationVariant::Horizon {
-        width.min(720.0)
-    } else {
-        width
-    };
+pub fn conversation_column(_theme: &Theme, width: f32) -> Div {
     div().w_full().max_w(px(width)).min_w_0()
 }
 
@@ -1624,33 +1272,6 @@ fn code_block_header(
 ) -> Option<gpui::Div> {
     if language.is_none() && actions.is_empty() {
         return None;
-    }
-    if theme.ui_style.id == crate::ui_style::UiStyleId::Horizon {
-        return Some(
-            div()
-                .h(crate::typography::ui_rems(28.0 + 8.0))
-                .relative()
-                .flex()
-                .items_center()
-                .justify_between()
-                .px(px(12.0))
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(theme.text_muted)
-                        .children(language.map(|lang| SharedString::from(lang.to_string()))),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .right(px(8.0))
-                        .top(px(4.0))
-                        .flex()
-                        .items_center()
-                        .gap(px(4.0))
-                        .children(actions),
-                ),
-        );
     }
     Some(
         div()
@@ -1705,15 +1326,6 @@ pub fn conversation_code_frame(
         .bg(crate::theme::ink(0.035))
         .border_1()
         .border_color(theme.border)
-        .when(
-            theme.ui_style.id == crate::ui_style::UiStyleId::Horizon,
-            |el| {
-                el.rounded(px(14.0))
-                    .bg(theme.surface_raised)
-                    .border_color(theme.surface_raised)
-                    .p(px(4.0))
-            },
-        )
         .when_some(theme.ui_style.design_roles.panel_radius, |el, radius| el.rounded(px(radius)))
         .overflow_hidden()
         .relative()
@@ -1888,31 +1500,4 @@ pub fn conversation_tool_patch_header(
             )
         })
         .into_any_element()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn horizon_composer_has_three_lines_and_matches_conversation_width() {
-        let mut theme = Theme::light();
-        theme.ui_style = crate::ui_style::UiStyle::HORIZON;
-        assert!(conversation_composer_expanded(&theme, false, None));
-        assert_eq!(
-            conversation_composer_content_height(&theme, 22.0, 22.0),
-            66.0
-        );
-        assert_eq!(conversation_composer_width(&theme, 768.0, 16.0), 752.0);
-        theme.ui_style = crate::ui_style::UiStyle::MINIMAL;
-        assert!(!conversation_composer_expanded(&theme, false, Some(400.0)));
-        theme.ui_style = crate::ui_style::UiStyle::INDUSTRIAL;
-        assert!(conversation_composer_expanded(&theme, false, Some(400.0)));
-        assert!(!conversation_composer_expanded(&theme, false, Some(600.0)));
-        assert_eq!(
-            conversation_composer_content_height(&theme, 22.0, 22.0),
-            22.0
-        );
-        assert_eq!(conversation_composer_width(&theme, 768.0, 16.0), 768.0);
-    }
 }

@@ -29,11 +29,7 @@ pub fn outline_disclosure(id: SharedString, collapsed: bool, theme: &Theme) -> S
                 crate::icons::ALT_ARROW_DOWN
             })
             .size(px(10.0))
-            .text_color(theme.text_muted)
-            .when(super::is_horizon(theme), |el| {
-                el.opacity(0.65)
-                    .group_hover("outline-row", |el| el.opacity(1.0))
-            }),
+            .text_color(theme.text_muted),
         )
 }
 pub fn outline_disclosure_space() -> Div {
@@ -60,8 +56,7 @@ pub fn outline_inline_action(
         ))
         .text_color(color)
         .hover(|el| el.bg(theme.element_hover).text_color(theme.text));
-    crate::surface_chrome::segmented_key(button, theme, false)
-        .when(super::is_horizon(theme), |el| el.rounded_full())
+    button
         .child(label)
 }
 
@@ -299,7 +294,7 @@ pub fn outline_linear_retained(id: String, text: String, theme: &Theme) -> State
 /// Heading for an overview list lane.
 pub fn outline_lane_heading(text: String, color: gpui::Hsla, depth: usize, theme: &Theme) -> Div {
     let top = depth == 0;
-    let label = if top && !super::is_horizon(theme) {
+    let label = if top {
         text.to_uppercase()
     } else {
         text

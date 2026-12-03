@@ -18,101 +18,6 @@ pub(crate) fn browser_toolbar_button(
                 .size(px(surface_chrome::ICON_SIZE))
                 .text_color(theme.text_muted),
         )
-        .when(super::is_horizon(theme), |el| {
-            el.rounded_full()
-                .border_1()
-                .border_color(theme.border_strong)
-        })
-}
-
-pub(crate) fn artifact_revision_navigation(
-    theme: &Theme,
-    children: Vec<AnyElement>,
-) -> Option<AnyElement> {
-    super::is_horizon(theme).then(|| {
-        div()
-            .flex()
-            .items_center()
-            .rounded(px(theme.ui_style.tokens.control_radius.unwrap_or(12.0)))
-            .border_1()
-            .border_color(theme.border_strong)
-            .overflow_hidden()
-            .children(children)
-            .into_any_element()
-    })
-}
-
-pub(crate) fn artifact_revision_button(
-    id: &'static str,
-    label: &'static str,
-    glyph: &'static str,
-    enabled: bool,
-    previous: bool,
-    theme: &Theme,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .debug_selector(move || id.into())
-        .aria_label(label)
-        .size(px(26.0))
-        .flex()
-        .items_center()
-        .justify_center()
-        .when(enabled && previous, |el| el.bg(theme.accent))
-        .when(!enabled, |el| el.opacity(0.35))
-        .child(
-            icons::icon(glyph)
-                .size(px(12.0))
-                .text_color(if enabled && previous {
-                    theme.identity_text(theme.accent)
-                } else {
-                    theme.text_muted
-                }),
-        )
-}
-
-pub(crate) fn artifact_footer(
-    theme: &Theme,
-    author: SharedString,
-    actions: Vec<AnyElement>,
-) -> Option<AnyElement> {
-    super::is_horizon(theme).then(|| {
-        div()
-            .w_full()
-            .h(px(40.0))
-            .px(px(12.0))
-            .flex()
-            .items_center()
-            .gap(px(8.0))
-            .text_color(theme.text_muted)
-            .text_size(crate::typography::ui_rems(11.0))
-            .child(div().flex_1().min_w_0().truncate().child(author))
-            .children(actions)
-            .into_any_element()
-    })
-}
-
-pub(crate) fn artifact_footer_button(
-    id: &'static str,
-    label: &'static str,
-    primary: bool,
-    theme: &Theme,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .debug_selector(move || id.into())
-        .px(px(10.0))
-        .py(px(5.0))
-        .rounded_full()
-        .cursor_pointer()
-        .when(primary, |el| {
-            el.bg(theme.accent)
-                .text_color(theme.identity_text(theme.accent))
-        })
-        .when(!primary, |el| {
-            el.border_1().border_color(theme.border_strong)
-        })
-        .child(label)
 }
 
 /// Local preview service row. The caller supplies its contents and action.
@@ -140,9 +45,8 @@ pub(crate) fn browser_preview_row(
                     .bg(crate::theme::ink(0.05))
                     .border_color(border_strong)
             })
-        })
-        .when(super::is_horizon(theme), |el| el.bg(theme.accent_wash));
-    super::segmented_key(row, theme, false)
+        });
+    row
 }
 
 pub(crate) fn artifact_action_button(
@@ -168,9 +72,8 @@ pub(crate) fn artifact_action_button(
         .when(!primary, |el| el.text_color(theme.text_muted))
         .text_size(crate::typography::ui_rems(11.0))
         .cursor_pointer()
-        .child(label)
-        .when(super::is_horizon(theme), |el| el.rounded_full());
-    super::segmented_key(button, theme, primary)
+        .child(label);
+    button
 }
 
 pub(crate) fn artifact_compare_button(
@@ -198,12 +101,8 @@ pub(crate) fn artifact_compare_button(
         .text_color(if active { theme.text } else { theme.text_muted })
         .when(active, |el| el.bg(crate::theme::wash(0.12)))
         .hover(|el| el.bg(crate::theme::wash(0.14)).text_color(theme.text))
-        .child(label)
-        .when(super::is_horizon(theme), |el| {
-            el.rounded_full()
-                .when(active, |el| el.bg(theme.accent_wash))
-        });
-    super::segmented_key(button, theme, active)
+        .child(label);
+    button
 }
 
 pub(crate) fn artifact_option_button(
@@ -234,9 +133,8 @@ pub(crate) fn artifact_option_button(
                 .hover(|el| el.text_color(theme.text).bg(crate::theme::wash(0.10)))
         })
         .when(busy, |el| el.opacity(0.5))
-        .child(label)
-        .when(super::is_horizon(theme), |el| el.rounded_full());
-    super::segmented_key(button, theme, primary)
+        .child(label);
+    button
 }
 
 pub(crate) fn artifact_option_toggle(
@@ -256,12 +154,8 @@ pub(crate) fn artifact_option_toggle(
         .border_1()
         .border_color(if active { theme.accent } else { theme.border })
         .text_color(if active { theme.text } else { theme.text_muted })
-        .child(SharedString::from(label))
-        .when(super::is_horizon(theme), |el| {
-            el.rounded_full()
-                .when(active, |el| el.bg(theme.accent_wash))
-        });
-    super::segmented_key(button, theme, active)
+        .child(SharedString::from(label));
+    button
 }
 
 pub(crate) fn artifact_find_button(
@@ -290,9 +184,8 @@ pub(crate) fn artifact_find_button(
             icons::icon(glyph)
                 .size(px(11.0))
                 .text_color(theme.text_muted),
-        )
-        .when(super::is_horizon(theme), |el| el.rounded_full());
-    super::segmented_key(button, theme, false)
+        );
+    button
 }
 
 pub(crate) fn artifact_zoom_button(
@@ -323,9 +216,8 @@ pub(crate) fn artifact_zoom_button(
                 .hover(|el| el.bg(crate::theme::wash(0.14)).text_color(theme.text))
         })
         .when(!enabled, |el| el.cursor_default().opacity(0.35))
-        .child(text)
-        .when(super::is_horizon(theme), |el| el.rounded_full());
-    super::segmented_key(button, theme, false)
+        .child(text);
+    button
 }
 
 pub(crate) fn browser_status_button(
@@ -349,11 +241,8 @@ pub(crate) fn browser_status_button(
         .items_center()
         .text_size(crate::typography::ui_rems(12.0))
         .text_color(theme.text)
-        .child(label)
-        .when(super::is_horizon(theme), |el| {
-            el.rounded_full().bg(theme.accent_wash)
-        });
-    super::segmented_key(button, theme, false)
+        .child(label);
+    button
 }
 
 pub(crate) fn artifact_picker_button(
@@ -362,11 +251,6 @@ pub(crate) fn artifact_picker_button(
     open: bool,
     theme: &Theme,
 ) -> Stateful<Div> {
-    let label = if super::is_industrial(theme) {
-        SharedString::from(crate::popover::tracked_upper(&label))
-    } else {
-        label
-    };
     let button = div()
         .id(id)
         .debug_selector(move || id.into())
@@ -387,11 +271,8 @@ pub(crate) fn artifact_picker_button(
         .when(open, |el| el.bg(crate::theme::wash(0.10)))
         .hover(|el| el.bg(crate::theme::wash(0.14)).text_color(theme.text))
         .child(label)
-        .child(icons::icon(icons::ALT_ARROW_DOWN).size(px(9.0)))
-        .when(super::is_horizon(theme), |el| {
-            el.rounded_full().when(open, |el| el.bg(theme.accent_wash))
-        });
-    super::segmented_key(button, theme, open)
+        .child(icons::icon(icons::ALT_ARROW_DOWN).size(px(9.0)));
+    button
 }
 
 pub(crate) fn artifact_card_frame(id: SharedString, label: String, theme: &Theme) -> Stateful<Div> {
@@ -413,16 +294,14 @@ pub(crate) fn artifact_card_frame(id: SharedString, label: String, theme: &Theme
         .cursor_pointer()
         .role(gpui::Role::Button)
         .aria_label(label)
-        .hover(|card| card.bg(theme.element_hover))
-        .when(super::is_horizon(theme), |el| el.bg(theme.bg).border_color(gpui::transparent_black()));
-    super::segmented_key(card, theme, false)
+        .hover(|card| card.bg(theme.element_hover));
+    card
 }
 
 pub(crate) fn artifact_card_thumbnail(theme: &Theme) -> Div {
     div().w_full().h(px(200.0)).bg(theme.surface_raised)
         .rounded(px(theme.ui_style.tokens.control_radius.unwrap_or(8.0)))
         .border_1().border_color(theme.border).overflow_hidden()
-        .when(super::is_horizon(theme), |el| el.bg(theme.bg).border_color(gpui::transparent_black()))
 }
 
 pub(crate) fn artifact_card_footer(theme: &Theme) -> Div {
@@ -440,7 +319,6 @@ pub(crate) fn artifact_card_icon(glyph: &'static str, theme: &Theme) -> Div {
         .items_center()
         .justify_center()
         .child(icons::icon(glyph).size(px(15.0)).text_color(theme.accent))
-        .when(super::is_horizon(theme), |el| el.rounded_full())
 }
 
 pub(crate) fn artifact_card_open(id: SharedString, theme: &Theme) -> Stateful<Div> {
@@ -462,13 +340,6 @@ pub(crate) fn browser_empty_icon(theme: &Theme) -> Div {
                 .size(px(22.0))
                 .text_color(theme.text_muted),
         )
-        .when(super::is_horizon(theme), |el| {
-            el.rounded_full().bg(theme.accent_wash)
-        })
-        .when(super::is_industrial(theme), |el| {
-            el.bg(theme.industrial_colors().key)
-                .border_color(theme.industrial_colors().rule)
-        })
 }
 
 pub(crate) fn browser_empty_action(has_error: bool, theme: &Theme) -> Stateful<Div> {
@@ -494,11 +365,8 @@ pub(crate) fn browser_empty_action(has_error: bool, theme: &Theme) -> Stateful<D
         .items_center()
         .gap(px(8.0))
         .text_size(crate::typography::ui_rems(12.0))
-        .text_color(theme.text)
-        .when(super::is_horizon(theme), |el| {
-            el.rounded_full().bg(theme.accent_wash)
-        });
-    super::segmented_key(button, theme, false)
+        .text_color(theme.text);
+    button
 }
 
 pub(crate) fn browser_go_button(theme: &Theme) -> Stateful<Div> {
@@ -513,9 +381,8 @@ pub(crate) fn browser_go_button(theme: &Theme) -> Stateful<Div> {
         .cursor_pointer()
         .role(gpui::Role::Button)
         .aria_label("Go to address")
-        .hover(|s| s.bg(crate::theme::wash(0.10)))
-        .when(super::is_horizon(theme), |el| el.rounded_full());
-    super::segmented_key(button, theme, false)
+        .hover(|s| s.bg(crate::theme::wash(0.10)));
+    button
 }
 
 pub(crate) fn artifact_comment_control(
@@ -547,12 +414,8 @@ pub(crate) fn artifact_comment_control(
         .when(enabled, |el| {
             el.hover(|el| el.bg(crate::theme::wash(0.14)).text_color(theme.text))
         })
-        .child(text)
-        .when(super::is_horizon(theme), |el| {
-            el.rounded_full()
-                .when(active, |el| el.bg(theme.accent_wash))
-        });
-    super::segmented_key(button, theme, active)
+        .child(text);
+    button
 }
 
 pub(crate) fn artifact_option_row(id: SharedString, theme: &Theme) -> Stateful<Div> {
@@ -569,11 +432,8 @@ pub(crate) fn artifact_option_row(id: SharedString, theme: &Theme) -> Stateful<D
         .items_center()
         .gap(px(8.0))
         .cursor_pointer()
-        .hover(|el| el.bg(theme.element_hover))
-        .when(super::is_horizon(theme), |el| {
-            el.rounded_full().bg(theme.accent_wash)
-        });
-    super::segmented_key(row, theme, false)
+        .hover(|el| el.bg(theme.element_hover));
+    row
 }
 
 pub(crate) fn artifact_metadata_chip(text: String, color: gpui::Hsla, theme: &Theme) -> AnyElement {
@@ -585,9 +445,8 @@ pub(crate) fn artifact_metadata_chip(text: String, color: gpui::Hsla, theme: &Th
         .border_color(theme.border)
         .text_size(crate::typography::ui_rems(10.0))
         .text_color(color)
-        .child(SharedString::from(text))
-        .when(super::is_horizon(theme), |el| el.rounded_full());
-    super::segmented_key(chip, theme, false).into_any_element()
+        .child(SharedString::from(text));
+    chip.into_any_element()
 }
 
 pub(crate) fn artifact_comment_card(
@@ -614,9 +473,8 @@ pub(crate) fn artifact_comment_card(
         } else {
             theme.border
         })
-        .when(resolved, |el| el.opacity(0.65))
-        .when(super::is_horizon(theme), |el| el.bg(theme.accent_wash));
-    super::segmented_key(card, theme, focused)
+        .when(resolved, |el| el.opacity(0.65));
+    card
 }
 
 pub(crate) fn artifact_plan_frame(id: SharedString, theme: &Theme) -> Stateful<Div> {
@@ -635,11 +493,6 @@ pub(crate) fn artifact_plan_frame(id: SharedString, theme: &Theme) -> Stateful<D
         .bg(theme.surface_card)
         .text_size(crate::typography::ui_rems(11.0))
         .text_color(theme.text_muted)
-        .when(super::is_horizon(theme), |el| el.bg(theme.accent_wash))
-        .when(super::is_industrial(theme), |el| {
-            el.border_color(theme.industrial_colors().rule)
-                .bg(theme.industrial_colors().key)
-        })
 }
 
 pub(crate) fn artifact_index_row(
@@ -668,12 +521,8 @@ pub(crate) fn artifact_index_row(
         .when(active, |el| {
             el.bg(crate::theme::wash(if focused { 0.20 } else { 0.10 }))
         })
-        .hover(|el| el.bg(crate::theme::wash(0.14)))
-        .when(super::is_horizon(theme), |el| {
-            el.rounded_full()
-                .when(active, |el| el.bg(theme.accent_wash))
-        });
-    super::segmented_key(row, theme, active)
+        .hover(|el| el.bg(crate::theme::wash(0.14)));
+    row
 }
 
 pub(crate) fn browser_preview_open(
@@ -701,9 +550,8 @@ pub(crate) fn browser_preview_open(
                 .hover(|style| style.bg(crate::theme::ink(0.05)))
         })
         .when(!available, |el| el.opacity(0.4))
-        .child("Open")
-        .when(super::is_horizon(theme), |el| el.rounded_full());
-    super::segmented_key(button, theme, false)
+        .child("Open");
+    button
 }
 
 pub(crate) fn browser_empty_notice(theme: &Theme) -> Div {
@@ -715,11 +563,6 @@ pub(crate) fn browser_empty_notice(theme: &Theme) -> Div {
         .text_size(crate::typography::ui_rems(12.0))
         .line_height(px(19.0))
         .text_color(theme.text_muted)
-        .when(super::is_horizon(theme), |el| el.bg(theme.accent_wash))
-        .when(super::is_industrial(theme), |el| {
-            el.bg(theme.industrial_colors().key)
-                .border_color(theme.industrial_colors().rule)
-        })
 }
 
 pub(crate) fn artifact_index_toggle(
@@ -745,9 +588,8 @@ pub(crate) fn artifact_index_toggle(
             icons::icon(glyph)
                 .size(px(icon_size))
                 .text_color(theme.text_muted),
-        )
-        .when(super::is_horizon(theme), |el| el.rounded_full());
-    super::segmented_key(button, theme, false)
+        );
+    button
 }
 
 pub(crate) fn artifact_question_badge(
@@ -770,9 +612,8 @@ pub(crate) fn artifact_question_badge(
         .bg(color.opacity(0.10))
         .text_size(crate::typography::ui_rems(10.5))
         .text_color(color)
-        .child(SharedString::from(label))
-        .when(super::is_horizon(theme), |el| el.rounded_full());
-    super::segmented_key(badge, theme, false)
+        .child(SharedString::from(label));
+    badge
 }
 
 pub(crate) fn artifact_comment_badge(label: &'static str, color: gpui::Hsla, theme: &Theme) -> Div {
@@ -787,9 +628,8 @@ pub(crate) fn artifact_comment_badge(label: &'static str, color: gpui::Hsla, the
         .bg(color.opacity(0.10))
         .text_size(crate::typography::ui_rems(10.0))
         .text_color(color)
-        .child(label)
-        .when(super::is_horizon(theme), |el| el.rounded_full());
-    super::segmented_key(badge, theme, false)
+        .child(label);
+    badge
 }
 
 pub(crate) fn artifact_review_card(id: SharedString, theme: &Theme) -> Stateful<Div> {
@@ -804,11 +644,6 @@ pub(crate) fn artifact_review_card(id: SharedString, theme: &Theme) -> Stateful<
         .flex()
         .flex_col()
         .gap(px(4.0))
-        .when(super::is_horizon(theme), |el| el.bg(theme.accent_wash))
-        .when(super::is_industrial(theme), |el| {
-            el.bg(theme.industrial_colors().key)
-                .border_color(theme.industrial_colors().rule)
-        })
 }
 
 pub(crate) fn artifact_review_warning(theme: &Theme) -> Div {
@@ -820,9 +655,6 @@ pub(crate) fn artifact_review_warning(theme: &Theme) -> Div {
         .border_color(theme.warning)
         .text_color(theme.warning)
         .text_size(crate::typography::ui_rems(12.0))
-        .when(super::is_horizon(theme), |el| {
-            el.bg(theme.warning.opacity(0.1))
-        })
 }
 
 pub(crate) fn artifact_plan_state(
@@ -841,7 +673,6 @@ pub(crate) fn artifact_plan_state(
         .text_size(crate::typography::ui_rems(10.0))
         .text_color(color)
         .child(SharedString::from(label))
-        .when(super::is_horizon(theme), |el| el.rounded_full())
 }
 
 pub(crate) fn artifact_progress(fraction: f32, theme: &Theme) -> Div {
@@ -870,9 +701,6 @@ pub(crate) fn artifact_picked_chip(label: String, theme: &Theme) -> Div {
         .border_color(theme.accent)
         .text_color(theme.accent)
         .child(SharedString::from(label))
-        .when(super::is_horizon(theme), |el| {
-            el.rounded_full().bg(theme.accent_wash)
-        })
 }
 
 pub(crate) fn artifact_pick_note(theme: &Theme) -> Div {
@@ -883,13 +711,6 @@ pub(crate) fn artifact_pick_note(theme: &Theme) -> Div {
         .border_color(theme.border)
         .px(px(6.0))
         .py(px(2.0))
-        .when(super::is_horizon(theme), |el| {
-            el.rounded_full().bg(theme.accent_wash)
-        })
-        .when(super::is_industrial(theme), |el| {
-            el.bg(theme.industrial_colors().key)
-                .border_color(theme.industrial_colors().rule)
-        })
 }
 
 pub(crate) fn artifact_picker_row(
@@ -910,39 +731,6 @@ pub(crate) fn artifact_picker_row(
         .text_size(crate::typography::ui_rems(11.5))
         .text_color(theme.text)
         .hover(|el| el.bg(theme.element_hover))
-        .when(selected, |el| el.bg(crate::theme::wash(0.08)))
-        .when(super::is_horizon(theme), |el| {
-            el.rounded_full()
-                .when(selected, |el| el.bg(theme.accent_wash))
-        });
-    super::segmented_key(row, theme, selected)
-}
-
-/// Style-specific label for a browser action.
-pub(crate) fn browser_action_label(label: &'static str, theme: &Theme) -> SharedString {
-    if super::is_industrial(theme) {
-        crate::popover::tracked_upper(label).into()
-    } else {
-        label.into()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn artifact_thumbnail_uses_page_surface_only_in_horizon() {
-        for style in crate::ui_style::UiStyleId::ALL {
-            for dark in [false, true] {
-                let theme = if dark { Theme::dark() } else { Theme::light() }
-                    .with_ui_style(crate::ui_style::UiStyle::resolve(*style, crate::ui_style::UiLayout::Minimal));
-                let mut thumbnail = artifact_card_thumbnail(&theme);
-                let mut expected = div().bg(if *style == crate::ui_style::UiStyleId::Horizon { theme.bg } else { theme.surface_raised });
-                assert_eq!(thumbnail.style().background, expected.style().background);
-                let mut with_border = artifact_card_thumbnail(&theme).border_color(theme.border);
-                assert_eq!(thumbnail.style() == with_border.style(), *style != crate::ui_style::UiStyleId::Horizon);
-            }
-        }
-    }
+        .when(selected, |el| el.bg(crate::theme::wash(0.08)));
+    row
 }

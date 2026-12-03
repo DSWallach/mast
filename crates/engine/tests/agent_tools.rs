@@ -6978,7 +6978,7 @@ async fn scoped_rule_approves_exact_inventory_preview_through_codex() {
     let rig = rig_for(true).await;
     let rule = ApprovalRule {
         id: "inventory-preview".into(), label: "Inventory preview".into(), created_by: "user".into(), harness: ApprovalRuleHarness::Codex,
-        enabled: true, argv_prefix: vec!["scripts/ui-preview.sh".into(), "--screens".into(), "details".into(), "--styles".into(), "default,industrial".into(), "--layouts".into(), "minimal".into()],
+        enabled: true, argv_prefix: vec!["scripts/ui-preview.sh".into(), "--screens".into(), "details".into(), "--layouts".into(), "minimal".into()],
         command_regex: None, cwd_scope: Some(rig.space_path.clone()), require_isolated_home: false,
         constraints: Some(ApprovalRuleConstraints { environment: Some(vec!["CARGO_TARGET_DIR=/tmp/mast-target-b".into(), "CARGO_INCREMENTAL=0".into(), "MAST_PREVIEW_QUEUE=project".into()]), repository_executable: None }),
         hit_count: 0, last_used_at: None,
@@ -6987,7 +6987,7 @@ async fn scoped_rule_approves_exact_inventory_preview_through_codex() {
     rig.core.workspace.work_outline_mutate(&WorkOutlineMutation::SetApprovalRule(SetApprovalRuleParams {
         space_id: SPACE.into(), rule, operation_id: "save-inventory-preview".into(), edit_environment: true,
     }), &actor, &[]).unwrap();
-    let command = "CARGO_TARGET_DIR=/tmp/mast-target-b CARGO_INCREMENTAL=0 MAST_PREVIEW_QUEUE=project scripts/ui-preview.sh --screens details --styles default,industrial --layouts minimal > /tmp/project-doc-b-preview.log 2>&1";
+    let command = "CARGO_TARGET_DIR=/tmp/mast-target-b CARGO_INCREMENTAL=0 MAST_PREVIEW_QUEUE=project scripts/ui-preview.sh --screens details --layouts minimal > /tmp/project-doc-b-preview.log 2>&1";
     *rig.harness.questions.lock().unwrap() = vec![mast_proto::UserInputQuestion {
         permission: None, command_approval: Some(mast_proto::CommandApproval { command: json!(["/bin/zsh", "-lc", command]), cwd: Some(rig.space_path.clone()), reason: None, sandbox_permissions: None }),
         approval_scope: None, allow_custom: false, id: "approval".into(), header: "Approve command".into(), question: "Approve inventory preview".into(), options: vec!["Yes".into(), "No".into()], multi_select: false,

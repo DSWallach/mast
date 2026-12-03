@@ -1767,7 +1767,6 @@ impl Render for Composer {
         let pickers = self.pickers.read(cx);
         let identity = theme
             .agent_identity_color(pickers.effective_harness(cx), pickers.identity_model_id(cx));
-        let identity_text = crate::components::conversation_input_text_color(&theme, identity);
         if self.mention.token.is_some()
             && (wizard_active || !self.input.focus_handle(cx).is_focused(window))
         {
@@ -1779,7 +1778,7 @@ impl Render for Composer {
             self.reset_slash(None, cx);
         }
         let mode = self.button_mode(cx);
-        let text_size = crate::components::conversation_composer_text_size(&theme, INPUT_TEXT_SIZE);
+        let text_size = INPUT_TEXT_SIZE;
         // Shape the current draft before sizing the pill. Waiting for the child
         // layout leaves the parent using the previous edit's height.
         self.input.update(cx, |input, cx| {
@@ -1787,17 +1786,11 @@ impl Render for Composer {
                 input.text_size = text_size;
                 input.needs_measure = true;
             }
-            if input.identity_text != identity_text {
-                input.identity_text = identity_text;
-                input.needs_measure = true;
-            }
             if input.needs_measure && input.last_width > 0.0 {
                 let mut style = window.text_style();
                 style.font_family = theme.font_sans.clone();
                 style.font_size = crate::typography::ui_rems(text_size).into();
-                style.color = if let Some(color) = identity_text {
-                    color
-                } else if input.content.is_empty() {
+                style.color = if input.content.is_empty() {
                     theme.text_faint
                 } else {
                     theme.text
@@ -1815,11 +1808,6 @@ impl Render for Composer {
                 input.layout_epoch,
             )
         };
-        let content_height = crate::components::conversation_composer_content_height(
-            &theme,
-            content_height,
-            INPUT_LINE_HEIGHT,
-        );
         let now = Instant::now();
         // Only measurements taken *after* the last flip may drive the next one
         // (at most one flip per layout pass — a flip invalidates the widths).
@@ -1916,13 +1904,7 @@ impl Render for Composer {
                     route_snap,
                 )
             };
-        let expanded = crate::components::conversation_composer_expanded(
-            &theme,
-            self.expanded_mode,
-            self.surface_bounds
-                .get()
-                .map(|bounds| f32::from(bounds.size.width)),
-        );
+        let expanded = self.expanded_mode;
 
         // Chat-scoped failures render only under their own chat; a global
         // failure (no key) renders everywhere.
@@ -1999,11 +1981,7 @@ impl Render for Composer {
         // Centered composer column (zeron `mx-auto w-full max-w-3xl`).
         let container = div()
             .w_full()
-            .max_w(px(crate::components::conversation_composer_width(
-                &theme,
-                COMPOSER_MAX_WIDTH,
-                Theme::SPACE_LG,
-            )))
+            .max_w(px(COMPOSER_MAX_WIDTH))
             .mx_auto()
             .flex()
             .flex_col()
@@ -2430,8 +2408,7 @@ impl Render for Composer {
         let (model_side, model_opacity, model_drift) = model_handoff(self.model_handoff_position);
         let model_offset = (model_side - compact_target) * model_travel + model_drift;
         let measured_model_bounds = self.model_bounds.clone();
-        let (model_picker, horizon_picker) = crate::components::conversation_model_picker(
-            &theme,
+        let model_picker = crate::components::conversation_model_picker(
             surface_width,
             model_offset,
             model_opacity,
@@ -2444,40 +2421,6 @@ impl Render for Composer {
             .inset_0()
             .into_any_element(),
         );
-        let horizon_tabs = {
-            let selected = self.pickers.read(cx).effective_harness(cx);
-            let harnesses = self.pickers.read(cx).horizon_harnesses(cx);
-            let tabs = harnesses
-                .into_iter()
-                .map(|harness| {
-                    let (path, _) = crate::pickers::harness_brand_icon(harness);
-                    let selected = selected == Some(harness);
-                    let tab_identity = theme.agent_identity_color(Some(harness), Some("selected"));
-                    crate::components::conversation_harness_tab(
-                        &theme,
-                        SharedString::from(format!("horizon-harness-{harness:?}")),
-                        tab_identity,
-                        identity,
-                        path,
-                        selected,
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.pickers.update(cx, |pickers, cx| {
-                            pickers.pick_harness(harness, cx);
-                            pickers.open_model_menu(window, cx);
-                        })
-                    }))
-                    .into_any_element()
-                })
-                .collect::<Vec<_>>();
-            let add = crate::components::conversation_add_harness_key(&theme)
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.pickers
-                        .update(cx, |pickers, cx| pickers.open_model_menu(window, cx))
-                }))
-                .into_any_element();
-            crate::components::conversation_harness_tabs(&theme, tabs, add)
-        };
         let text_glide = if self.dock_frame.is_some_and(|frame| frame.active) {
             collapse_text_glide(dock_height(0.0), dock_amount)
         } else {
@@ -2502,8 +2445,7 @@ impl Render for Composer {
                 strips,
                 attach: attach.into_any_element(),
                 send: send_button,
-                model: model_picker.map(|el| el.into_any_element()),
-                horizon_model: horizon_picker.map(|el| el.into_any_element()),
+                model: Some(model_picker.into_any_element()),
                 send_hint: send_hint.map(|el| el.into_any_element()),
                 expanded,
                 pill_height,
@@ -2545,7 +2487,6 @@ impl Render for Composer {
             .id("composer-surface")
             .debug_selector(|| "composer-surface".into())
             .child(crate::frost::frosted(surface_radius, 16.0, body))
-            .children(horizon_tabs)
             .child({
                 let measured = self.surface_bounds.clone();
                 // All prepaint completes before any paint. The background

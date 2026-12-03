@@ -560,7 +560,7 @@ impl Changes {
                 .text_color(if selected { theme.text } else { theme.text_muted })
                 .on_click(cx.listener(move |this, _, _, cx| this.set_submit_event(event, cx)))
                 .child(SharedString::from(event_label(event)));
-            crate::surface_chrome::segmented_key(item, theme, selected)
+            item
         });
         let hidden = held.len().saturating_sub(5);
         let held_rows: Vec<_> = held

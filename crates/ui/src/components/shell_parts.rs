@@ -49,7 +49,7 @@ pub(crate) fn sidebar_group_menu(id: SharedString, theme: &Theme, open: bool) ->
 
 pub(crate) fn sidebar_separator(theme: &Theme) -> gpui::Div {
     div()
-        .h(px(if theme.ui_style.design_roles.sidebar_border.unwrap_or_else(|| !super::is_horizon(theme)) {
+        .h(px(if theme.ui_style.design_roles.sidebar_border.unwrap_or(true) {
             theme.ui_style.tokens.rule_width.unwrap_or(1.0)
         } else { 0.0 }))
         .bg(if theme.ui_style.tokens.rule_width.is_some() {
@@ -67,9 +67,6 @@ pub(crate) fn settings_sidebar_heading(theme: &Theme) -> gpui::Div {
         .text_size(crate::typography::ui_rems(11.0))
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(theme.text_muted.opacity(0.6))
-        .when(super::is_industrial(theme), |el| {
-            el.font_family(theme.font_mono.clone())
-        })
         .child("Settings")
 }
 
@@ -87,7 +84,6 @@ pub(crate) fn settings_sidebar_row(
         .items_center()
         .gap(px(8.0))
         .rounded(px(8.0))
-        .when(super::is_horizon(theme), |el| el.rounded_full())
         .px(px(Theme::SPACE_SM))
         .py(px(6.0))
         .text_size(crate::typography::ui_rems(13.0))
@@ -102,7 +98,7 @@ pub(crate) fn settings_sidebar_row(
         })
         .cursor_pointer()
         .hover(|el| el.bg(theme.glass_hover()).text_color(theme.text));
-    super::segmented_key(row, theme, selected)
+    row
 }
 
 pub(crate) fn settings_sidebar_back(theme: &Theme) -> gpui::Stateful<gpui::Div> {
@@ -114,14 +110,13 @@ pub(crate) fn settings_sidebar_back(theme: &Theme) -> gpui::Stateful<gpui::Div> 
         .items_center()
         .gap(px(6.0))
         .rounded(px(8.0))
-        .when(super::is_horizon(theme), |el| el.rounded_full())
         .px(px(Theme::SPACE_SM))
         .py(px(6.0))
         .text_size(crate::typography::ui_rems(13.0))
         .text_color(theme.text_muted)
         .cursor_pointer()
         .hover(|el| el.bg(theme.glass_hover()).text_color(theme.text));
-    super::segmented_key(row, theme, false)
+    row
 }
 
 pub(crate) fn update_strip(
@@ -142,7 +137,6 @@ pub(crate) fn update_strip(
         .px(px(Theme::SPACE_SM))
         .py(px(6.0))
         .rounded(px(Theme::CONTROL_RADIUS))
-        .when(super::is_horizon(theme), |el| el.rounded_full())
         .bg(background)
         .flex()
         .flex_row()
@@ -154,7 +148,7 @@ pub(crate) fn update_strip(
         .when(clickable, |el| {
             el.cursor_pointer().hover(move |el| el.bg(hover))
         });
-    super::segmented_key(strip, theme, false)
+    strip
 }
 
 pub(crate) fn offline_indicator(theme: &Theme) -> AnyElement {
@@ -175,14 +169,6 @@ pub(crate) fn connection_line(theme: &Theme, label: SharedString, glyph: AnyElem
             .flex()
             .items_center()
             .gap(px(6.0))
-            .when(super::is_horizon(theme), |el| {
-                el.rounded_full().bg(theme.identity_color("").opacity(0.08))
-            })
-            .when(super::is_industrial(theme), |el| {
-                el.font_family(theme.font_mono.clone())
-                    .border_1()
-                    .border_color(theme.industrial_colors().rule)
-            })
             .child(glyph)
             .child(
                 div()
@@ -197,8 +183,7 @@ pub(crate) fn connection_line(theme: &Theme, label: SharedString, glyph: AnyElem
 }
 
 pub(crate) fn sidebar_section_label(theme: &Theme, label: SharedString) -> gpui::Div {
-    let emphasized = super::is_industrial(theme) || super::is_horizon(theme);
-    let label = if theme.ui_style.design_roles.tracked_caps.unwrap_or(emphasized) {
+    let label = if theme.ui_style.design_roles.tracked_caps.unwrap_or(false) {
         SharedString::from(crate::popover::tracked_upper(&label))
     } else {
         label
@@ -208,11 +193,7 @@ pub(crate) fn sidebar_section_label(theme: &Theme, label: SharedString) -> gpui:
             theme.ui_style.tokens.label_size.unwrap_or(12.0),
         ))
         .font_weight(gpui::FontWeight::MEDIUM)
-        .text_color(if emphasized {
-            theme.text_muted
-        } else {
-            theme.text_muted.opacity(0.5)
-        })
+        .text_color(theme.text_muted.opacity(0.5))
         .child(label)
 }
 
@@ -222,16 +203,13 @@ pub(crate) fn chat_header_chip(
     theme: &Theme,
     border: gpui::Hsla,
     text: gpui::Hsla,
-    model: bool,
+    _model: bool,
 ) -> gpui::Stateful<gpui::Div> {
     let chip = div()
         .id(id)
         .debug_selector(move || selector.clone())
         .max_w(px(230.0))
         .h(px(20.0))
-        .when(super::is_horizon(theme), |el| {
-            el.h(px(theme.ui_style.tokens.control_size))
-        })
         .px(px(7.0))
         .flex()
         .items_center()
@@ -240,26 +218,8 @@ pub(crate) fn chat_header_chip(
         .border_1()
         .border_color(border)
         .bg(theme.element_hover.opacity(0.55))
-        .when(
-            theme.ui_style.surface == crate::ui_style::SurfaceModel::Opaque,
-            |el| el.bg(theme.surface_raised),
-        )
-        .when(super::is_horizon(theme), |el| el.rounded_full())
         .text_size(crate::typography::ui_rems(11.0))
         .text_color(text)
-        .when(super::is_horizon(theme), |el| {
-            el.bg(theme.bg)
-                .border_color(theme.bg)
-                .text_color(theme.text_muted)
-        })
-        .when(model && super::is_industrial(theme), |chip| {
-            let dark = theme.appearance.is_dark();
-            chip.rounded(px(0.0))
-                .bg(if dark { theme.bg } else { theme.solid })
-                .border_color(theme.industrial_colors().rule)
-                .font_family(theme.font_mono.clone())
-                .text_color(if dark { theme.text } else { theme.on_solid })
-        })
         .when_some(theme.ui_style.design_roles.chip_radius, |el, radius| el.rounded(px(radius)))
         .when_some(theme.ui_style.design_roles.secondary_colour, |el, role| { let colour = role.colour(theme); el.border_color(colour).text_color(colour) });
     super::design_surface(chip, theme, crate::style_overrides::DesignSurface::HeaderChip)
@@ -268,18 +228,10 @@ pub(crate) fn chat_header_chip(
 pub(crate) fn chat_header_chip_icon_color(
     theme: &Theme,
     text: gpui::Hsla,
-    model: bool,
+    _model: bool,
     link: bool,
 ) -> gpui::Hsla {
-    if super::is_horizon(theme) {
-        theme.text_muted
-    } else if model && super::is_industrial(theme) {
-        if theme.appearance.is_dark() {
-            theme.text
-        } else {
-            theme.on_solid
-        }
-    } else if link {
+    if link {
         theme.accent
     } else {
         text
@@ -299,15 +251,11 @@ pub(crate) fn right_surface_tab(
         .debug_selector(move || format!("right-surface-tab-{index}"))
         .group(group)
         .h(px(24.0))
-        .when(super::is_horizon(theme), |el| {
-            el.h(px(theme.ui_style.tokens.control_size))
-        })
         .w(px(width))
         .flex_none()
         .pl(px(4.0))
         .pr(px(8.0))
         .rounded(px(theme.ui_style.tokens.control_radius.unwrap_or(6.0)))
-        .when(super::is_horizon(theme), |el| el.rounded_full())
         .flex()
         .flex_row()
         .items_center()
@@ -317,9 +265,6 @@ pub(crate) fn right_surface_tab(
         .aria_label(accessible_label)
         .when(active, |el| el.bg(crate::theme::wash(0.10)))
         .when(!active, |el| el.hover(|s| s.bg(crate::theme::wash(0.06))))
-        .when(true, |el| super::segmented_key(el, theme, active))
-        .when(super::is_horizon(theme), |el| el.bg(theme.bg))
-        .children(crate::surface_chrome::active_key_dot(theme, active))
 }
 
 pub(crate) fn right_panel_frame(theme: &Theme, expanded: bool) -> gpui::Div {
@@ -327,14 +272,10 @@ pub(crate) fn right_panel_frame(theme: &Theme, expanded: bool) -> gpui::Div {
         .size_full()
         .flex()
         .flex_col()
-        .when(!expanded && !super::is_horizon(theme), |el| {
+        .when(!expanded, |el| {
             el.border_l_1().border_color(theme.border)
         })
-        .bg(if super::is_horizon(theme) {
-            theme.bg
-        } else {
-            theme.panel_bg()
-        })
+        .bg(theme.panel_bg())
 }
 
 pub(crate) fn surface_close_slot(theme: &Theme, index: usize) -> gpui::Stateful<gpui::Div> {
@@ -344,7 +285,6 @@ pub(crate) fn surface_close_slot(theme: &Theme, index: usize) -> gpui::Stateful<
         .flex_none()
         .size(px(18.0))
         .rounded(px(4.0))
-        .when(super::is_horizon(theme), |el| el.rounded_full())
         .relative()
         .hover(|el| el.bg(crate::theme::wash(0.12)))
 }
@@ -355,9 +295,6 @@ pub(crate) fn surface_tab_title(theme: &Theme, title: SharedString, active: bool
         .truncate()
         .text_size(crate::typography::ui_rems(11.5))
         .text_color(if active { theme.text } else { theme.text_muted })
-        .when(super::is_industrial(theme), |el| {
-            el.font_family(theme.font_mono.clone())
-        })
         .child(title)
 }
 
@@ -380,7 +317,6 @@ pub(crate) fn surface_add_button(theme: &Theme) -> gpui::Stateful<gpui::Div> {
         .items_center()
         .justify_center()
         .rounded(px(6.0))
-        .when(super::is_horizon(theme), |el| el.rounded_full())
         .cursor_pointer()
         .bg(motion::hover_blend(
             fade,
@@ -389,7 +325,7 @@ pub(crate) fn surface_add_button(theme: &Theme) -> gpui::Stateful<gpui::Div> {
         ))
         .on_hover(motion::hover_listener(fade))
         .block_mouse_except_scroll();
-    super::segmented_key(button, theme, false)
+    button
 }
 
 pub(crate) fn activity_indicator(
@@ -399,9 +335,7 @@ pub(crate) fn activity_indicator(
     view: gpui::EntityId,
     cx: &mut App,
 ) -> AnyElement {
-    if theme.ui_style.status_indicator != crate::ui_style::StatusIndicator::Dot
-        && status == crate::status_style::Status::Working
-    {
+    if status == crate::status_style::Status::Working {
         let color = crate::status_style::status_style(status, theme.appearance).color;
         crate::loaders::mini_mono_spinner(key, 1.5, color, view, cx).into_any_element()
     } else {
@@ -421,13 +355,6 @@ pub(crate) fn chat_header_frame(theme: &Theme) -> gpui::Stateful<gpui::Div> {
         .border_b_1()
         .border_color(theme.border.opacity(0.7))
         .bg(theme.surface.opacity(0.94))
-        .when(
-            theme.ui_style.surface == crate::ui_style::SurfaceModel::Opaque,
-            |el| el.bg(theme.surface).border_color(theme.border).px(px(16.0)),
-        )
-        .when(super::is_horizon(theme), |el| {
-            el.bg(theme.bg).border_color(theme.bg)
-        })
 }
 
 pub(crate) fn chat_header_title(theme: &Theme, title: String) -> gpui::Div {
@@ -454,9 +381,6 @@ pub(crate) fn breadcrumb_frame(theme: &Theme) -> gpui::Stateful<gpui::Div> {
         .gap(px(4.0))
         .text_size(crate::typography::ui_rems(12.0))
         .text_color(theme.text_muted)
-        .when(super::is_industrial(theme), |el| {
-            el.font_family(theme.font_mono.clone())
-        })
 }
 
 pub(crate) fn breadcrumb_segment(
@@ -471,7 +395,6 @@ pub(crate) fn breadcrumb_segment(
         .min_w_0()
         .truncate()
         .rounded(px(3.0))
-        .when(super::is_horizon(theme), |el| el.rounded_full())
         .px(px(2.0))
         .cursor_pointer()
         .when(last, |el| {
@@ -494,29 +417,22 @@ pub(crate) fn header_attention_badge(
         .debug_selector(move || id.into())
         .flex_none()
         .h(px(18.0))
-        .when(super::is_horizon(theme), |el| {
-            el.h(px(theme.ui_style.tokens.control_size))
-        })
         .px(px(5.0))
         .flex()
         .items_center()
         .gap(px(3.0))
         .rounded(px(theme.ui_style.tokens.chip_radius.unwrap_or(5.0)))
-        .when(super::is_horizon(theme), |el| el.rounded_full())
         .border_1()
         .border_color(color)
         .cursor_pointer()
         .text_size(crate::typography::ui_rems(11.0))
         .text_color(color)
-        .when(super::is_horizon(theme), |el| {
-            el.border_color(theme.bg).text_color(theme.text_muted)
-        })
         .hover(|el| el.bg(theme.element_hover))
         .child(glyph)
         .when(count > 0, |el| {
             el.child(SharedString::from(count.to_string()))
         });
-    super::segmented_key(badge, theme, false)
+    badge
 }
 
 pub(crate) fn admin_badge(
@@ -538,14 +454,13 @@ pub(crate) fn admin_badge(
         .items_center()
         .gap(px(4.0))
         .rounded(px(5.0))
-        .when(super::is_horizon(theme), |el| el.rounded_full())
         .border_1()
         .border_color(border)
         .text_size(crate::typography::ui_rems(11.0))
         .text_color(color)
         .child(icon(crate::icons::SHIELD).size(px(12.0)).text_color(color))
         .child(div().min_w_0().truncate().child(SharedString::from(text)));
-    super::segmented_key(badge, theme, false)
+    badge
 }
 
 pub(crate) fn admin_revoke_button(
@@ -559,7 +474,6 @@ pub(crate) fn admin_revoke_button(
         .flex_none()
         .px(px(5.0))
         .rounded(px(3.0))
-        .when(super::is_horizon(theme), |el| el.rounded_full())
         .cursor_pointer()
         .hover(|el| el.bg(theme.element_hover))
         .role(gpui::Role::Button)
@@ -572,19 +486,12 @@ pub(crate) fn chat_header_menu(theme: &Theme) -> gpui::Stateful<gpui::Div> {
         .id("chat-header-menu")
         .debug_selector(|| "chat-header-menu".into())
         .cursor_pointer()
-        .when(super::is_horizon(theme), |el| {
-            el.size(px(theme.ui_style.tokens.control_size))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded_full()
-        })
         .child(
             icon(crate::icons::MORE_HORIZONTAL)
                 .size(px(16.0))
                 .text_color(theme.text_muted),
         );
-    super::segmented_key(menu, theme, false)
+    menu
 }
 
 pub(crate) fn review_chip(theme: &Theme, selector: String) -> gpui::Stateful<gpui::Div> {
@@ -597,80 +504,22 @@ pub(crate) fn review_chip(theme: &Theme, selector: String) -> gpui::Stateful<gpu
         .items_center()
         .gap(px(4.0))
         .rounded(px(theme.ui_style.tokens.chip_radius.unwrap_or(5.0)))
-        .when(super::is_horizon(theme), |el| el.rounded_full())
         .border_1()
         .border_color(theme.border)
         .bg(theme.element_hover.opacity(0.55))
-        .when(
-            theme.ui_style.surface == crate::ui_style::SurfaceModel::Opaque,
-            |el| el.bg(theme.surface_raised),
-        )
         .cursor_pointer()
         .hover(|el| el.bg(theme.element_hover))
         .text_size(crate::typography::ui_rems(11.0))
         .text_color(theme.accent)
 }
 
-pub(crate) fn sidebar_frame(
-    theme: &Theme,
-    width: f32,
-    inner: AnyElement,
-    on_new_conversation: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
+pub(crate) fn sidebar_frame(_theme: &Theme, width: f32, inner: AnyElement) -> AnyElement {
     div()
         .h_full()
         .flex_none()
         .overflow_hidden()
         .w(px(width))
-        .when(
-            theme.ui_style.surface == crate::ui_style::SurfaceModel::Opaque,
-            |el| {
-                el.bg(if super::is_horizon(theme) {
-                    theme.bg
-                } else {
-                    theme.surface
-                })
-            },
-        )
-        .when(
-            theme.ui_style.surface == crate::ui_style::SurfaceModel::Opaque
-                && !super::is_horizon(theme),
-            |el| el.border_r_1().border_color(theme.border),
-        )
-        .child(if super::is_horizon(theme) {
-            div()
-                .h_full()
-                .pt(px(Theme::TITLEBAR_HEIGHT))
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .px(px(16.0))
-                        .pb(px(12.0))
-                        .font_family("EB Garamond")
-                        .text_size(crate::typography::ui_rems(26.0))
-                        .text_color(theme.text_muted)
-                        .child("Mast"),
-                )
-                .child(
-                    div()
-                        .id("horizon-new-session")
-                        .mx(px(12.0))
-                        .mb(px(12.0))
-                        .px(px(12.0))
-                        .py(px(8.0))
-                        .rounded_full()
-                        .border_1()
-                        .border_color(theme.border_strong)
-                        .text_color(theme.text_muted)
-                        .cursor_pointer()
-                        .child("+  New conversation")
-                        .on_click(on_new_conversation),
-                )
-                .child(div().flex_1().min_h_0().overflow_hidden().child(inner))
-        } else {
-            div().h_full().pt(px(Theme::TITLEBAR_HEIGHT)).child(inner)
-        })
+        .child(div().h_full().pt(px(Theme::TITLEBAR_HEIGHT)).child(inner))
         .into_any_element()
 }
 
@@ -689,10 +538,7 @@ pub(crate) fn item_hover_card(theme: &Theme, width: f32) -> gpui::Stateful<gpui:
         .border_1()
         .border_color(theme.border_strong)
         .bg(theme.surface_raised)
-        .when(
-            theme.ui_style.surface == crate::ui_style::SurfaceModel::ThemeDefault,
-            |el| el.shadow_md(),
-        )
+        .shadow_md()
         .occlude()
         .flex()
         .flex_col()
@@ -719,16 +565,11 @@ pub(crate) fn item_needs_card(theme: &Theme, count: usize) -> gpui::Div {
         .gap(px(4.0))
         .p(px(8.0))
         .rounded(px(6.0))
-        .when(super::is_horizon(theme), |el| el.rounded(px(12.0)))
         .border_1()
         .border_color(if count > 0 {
             theme.warning.opacity(0.6)
         } else {
             theme.border
-        })
-        .when(super::is_horizon(theme), |el| el.border_color(theme.bg))
-        .when(super::is_industrial(theme), |el| {
-            el.rounded(px(0.0)).bg(theme.industrial_colors().panel)
         })
 }
 
@@ -737,11 +578,7 @@ pub(crate) fn item_needs_count(theme: &Theme, count: usize) -> gpui::Div {
         .debug_selector(|| "chat-item-needs-you-count".into())
         .text_size(crate::typography::ui_rems(11.0))
         .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(if super::is_horizon(theme) {
-            theme.text_muted
-        } else {
-            theme.warning
-        })
+        .text_color(theme.warning)
         .child(SharedString::from(count.to_string()))
 }
 
@@ -755,7 +592,6 @@ pub(crate) fn item_account_badge(theme: &Theme, account: String) -> gpui::Div {
         .items_center()
         .gap(px(4.0))
         .rounded(px(5.0))
-        .when(super::is_horizon(theme), |el| el.rounded_full())
         .border_1()
         .border_color(theme.border_strong)
         .bg(theme.element_hover.opacity(0.55))
@@ -767,7 +603,7 @@ pub(crate) fn item_account_badge(theme: &Theme, account: String) -> gpui::Div {
                 .text_color(theme.text),
         )
         .child(SharedString::from(account));
-    super::segmented_key(badge, theme, false)
+    badge
 }
 
 pub(crate) fn instruction_entry(theme: &Theme, entry: &str) -> gpui::Div {
@@ -778,33 +614,13 @@ pub(crate) fn instruction_entry(theme: &Theme, entry: &str) -> gpui::Div {
         .child(SharedString::from(format!("• {entry}")))
 }
 
-pub(crate) fn main_panel(theme: &Theme, main: AnyElement) -> AnyElement {
-    let main = if super::is_industrial(theme) {
-        div()
-            .flex_1()
-            .min_w_0()
-            .overflow_hidden()
-            .border_1()
-            .border_color(theme.industrial_colors().rule)
-            .bg(theme.bg)
-            .child(main)
-            .into_any_element()
-    } else {
-        main
-    };
+pub(crate) fn main_panel(_theme: &Theme, main: AnyElement) -> AnyElement {
     div()
         .flex_1()
         .min_w_0()
         .flex()
         .flex_row()
         .overflow_hidden()
-        .when(
-            theme.ui_style.surface == crate::ui_style::SurfaceModel::Opaque,
-            |el| el.bg(theme.bg),
-        )
-        .when(super::is_industrial(theme), |el| {
-            el.p(px(8.0)).rounded(px(12.0)).bg(theme.surface)
-        })
         .child(main)
         .into_any_element()
 }
@@ -824,174 +640,17 @@ pub(crate) fn sidebar_tone(theme: &Theme, width: f32, corner: f32) -> gpui::Div 
             }
         })
         .bg(crate::theme::wash(0.05))
-        .when(
-            theme.ui_style.surface == crate::ui_style::SurfaceModel::Opaque,
-            |el| el.bg(theme.surface),
-        )
         .border_r_1()
-        .border_color(if super::is_horizon(theme) {
-            theme.bg
-        } else {
-            theme.border
-        })
-        .when(super::is_horizon(theme), |el| el.bg(theme.bg))
+        .border_color(theme.border)
 }
 
-pub(crate) fn titlebar_overlay(theme: &Theme, title_bar: AnyElement) -> gpui::Div {
+pub(crate) fn titlebar_overlay(_theme: &Theme, title_bar: AnyElement) -> gpui::Div {
     div()
         .absolute()
         .top_0()
         .left_0()
         .right_0()
-        .when(
-            theme.ui_style.surface == crate::ui_style::SurfaceModel::Opaque,
-            |el| {
-                el.bg(if super::is_horizon(theme) {
-                    theme.bg
-                } else {
-                    theme.surface
-                })
-            },
-        )
-        .when(
-            theme.ui_style.surface == crate::ui_style::SurfaceModel::Opaque
-                && !super::is_horizon(theme),
-            |el| el.border_b_1().border_color(theme.border),
-        )
         .child(title_bar)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn horizon_sidebar_chat_row(
-    theme: &Theme,
-    row_id: String,
-    chat_id: &str,
-    identity: gpui::Hsla,
-    title: SharedString,
-    status: crate::status_style::Status,
-    status_label: impl Into<SharedString>,
-    selected: bool,
-    searching: bool,
-    account: Option<String>,
-    change_request: Option<mast_proto::ChangeRequestSummary>,
-    jump_label: Option<SharedString>,
-    preview: bool,
-    hovered: bool,
-    archived: bool,
-    on_archive: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
-) -> Option<gpui::Stateful<gpui::Div>> {
-    let status_label: SharedString = status_label.into();
-    if !super::is_horizon(theme) || searching {
-        return None;
-    }
-    let foreground = if theme.ui_style.design_roles.surface(crate::style_overrides::DesignSurface::SidebarRow).page_colour.is_some() {
-        theme.text
-    } else if selected {
-        theme.identity_text(theme.ui_style.design_roles.primary_colour.map(|role| role.colour(theme)).unwrap_or(identity))
-    } else {
-        theme.text
-    };
-    let selector = format!("chat-{chat_id}");
-    let account_selector = format!("chat-account-{chat_id}");
-    let status_selector = format!("chat-status-{chat_id}");
-    let badge = change_request.map(|summary| {
-        let badge_id = SharedString::from(format!("{row_id}-compact-pr"));
-        if preview {
-            crate::change_requests::pull_request_badge_preview(
-                badge_id,
-                summary,
-                crate::change_requests::ChangeRequestBadgeSurface::Sidebar,
-                theme,
-            )
-        } else {
-            crate::change_requests::pull_request_badge(
-                badge_id,
-                summary,
-                crate::change_requests::ChangeRequestBadgeSurface::Sidebar,
-                theme,
-            )
-        }
-    });
-    let corner = if hovered && !preview {
-        div()
-            .id(SharedString::from(format!("{row_id}-corner")))
-            .debug_selector({
-                let selector = format!("{row_id}-corner");
-                move || selector.clone()
-            })
-            .aria_label(if archived { "Unarchive" } else { "Archive" })
-            .cursor_pointer()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(move |event, window, cx| {
-                cx.stop_propagation();
-                on_archive(event, window, cx);
-            })
-            .child(
-                icon(if archived {
-                    crate::icons::ARCHIVE_UP_MINIMALISTIC
-                } else {
-                    crate::icons::ARCHIVE_MINIMALISTIC
-                })
-                .size(px(14.0))
-                .text_color(foreground),
-            )
-            .into_any_element()
-    } else {
-        div()
-            .debug_selector(move || status_selector.clone())
-            .flex()
-            .items_center()
-            .gap(px(4.0))
-            .text_color(if selected {
-                foreground
-            } else {
-                theme.text_muted
-            })
-            .when(theme.ui_style.behavior.status_words, |el| {
-                el.child(
-                    div()
-                        .text_size(crate::typography::ui_rems(10.0))
-                        .child(status_label.clone()),
-                )
-            })
-            .into_any_element()
-    };
-    Some(super::design_surface(
-        div()
-            .id(SharedString::from(row_id))
-            .aria_label(SharedString::from(format!("{title} · {status_label}")))
-            .debug_selector(move || selector.clone())
-            .h(px(theme.ui_style.tokens.sidebar_row_compact_h))
-            .px(px(10.0))
-            .flex()
-            .items_center()
-            .gap(px(8.0))
-            .rounded_full()
-            .text_color(foreground)
-            .when(archived && !selected && !hovered, |el| el.opacity(0.4))
-            .when(selected, |el| el.bg(identity))
-            .when_some(theme.ui_style.design_roles.control_radius, |el, radius| el.rounded(px(radius)))
-            .when_some(theme.ui_style.design_roles.primary_colour.filter(|_| selected), |el, role| { let colour = role.colour(theme); el.bg(colour).text_color(theme.identity_text(colour)) })
-            .when(!selected, |el| {
-                el.hover(|style| style.bg(theme.element_hover))
-            })
-            .child(
-                div()
-                    .flex_none()
-                    .size(px(8.0))
-                    .rounded_full()
-                    .bg(crate::status_style::dot_color(status, theme)),
-            )
-            .child(div().flex_1().min_w_0().truncate().child(title))
-            .children(account.map(|label| {
-                crate::managed_accounts::account_pill(theme, label)
-                    .debug_selector(move || account_selector.clone())
-            }))
-            .children(badge)
-            .children(jump_label.map(|label| super::badge(theme, label)))
-            .child(corner),
-        theme, crate::style_overrides::DesignSurface::SidebarRow,
-    ))
 }
 
 pub(crate) fn awaiting_input_label(theme: &Theme) -> &'static str {
@@ -1013,13 +672,7 @@ pub(crate) fn sidebar_status_glyph(
     view: gpui::EntityId,
     cx: &mut App,
 ) -> AnyElement {
-    if theme.ui_style.status_indicator == crate::ui_style::StatusIndicator::Dot {
-        crate::status_style::indicator_for_theme(
-            status,
-            theme,
-        )
-        .into_any_element()
-    } else if working {
+    if working {
         crate::loaders::mini_mono_spinner(key, 2.0, color, view, cx).into_any_element()
     } else if completed {
         icon(crate::icons::CHECK)
@@ -1063,24 +716,10 @@ pub(crate) fn compact_sidebar_status(
         .into_any_element()
 }
 
-pub(crate) fn sidebar_idle_time(theme: &Theme, time: SharedString) -> AnyElement {
+pub(crate) fn sidebar_idle_time(_theme: &Theme, time: SharedString) -> AnyElement {
     div()
         .text_size(crate::typography::ui_rems(10.0))
         .font_weight(gpui::FontWeight::MEDIUM)
-        .when(
-            theme.ui_style.status_indicator == crate::ui_style::StatusIndicator::Dot,
-            |el| {
-                el.flex().items_center().gap(px(8.0)).child(
-                    crate::status_style::indicator_for_theme(
-                        crate::status_style::Status::Idle,
-                        theme,
-                    ),
-                )
-            },
-        )
-        .when(super::is_industrial(theme), |el| {
-            el.font_family(theme.font_mono.clone())
-        })
         .child(time)
         .into_any_element()
 }
@@ -1095,7 +734,6 @@ pub(crate) fn sidebar_jump_badge(theme: &Theme, label: SharedString) -> AnyEleme
         .items_center()
         .px(px(4.0))
         .rounded(px(4.0))
-        .when(super::is_horizon(theme), |el| el.rounded_full())
         .bg(tone.opacity(0.08))
         .text_size(crate::typography::ui_rems(10.0))
         .font_weight(gpui::FontWeight::MEDIUM)
@@ -1184,46 +822,16 @@ pub(crate) fn sidebar_compact_time(
         .text_right()
         .text_size(crate::typography::ui_rems(11.0))
         .text_color(color)
-        .when(super::is_industrial(theme), |el| {
-            el.font_family(theme.font_mono.clone())
-        })
         .child(time)
 }
 
-pub(crate) fn sidebar_row_colors(
-    theme: &Theme,
-    identity: gpui::Hsla,
-    selected: bool,
-) -> (gpui::Hsla, gpui::Hsla, Option<gpui::Div>) {
-    let horizon = super::is_horizon(theme);
-    let text = if theme.ui_style.design_roles.surface(crate::style_overrides::DesignSurface::SidebarRow).page_colour.is_some() {
-        theme.text
-    } else if horizon && selected {
-        theme.identity_text(theme.ui_style.design_roles.primary_colour.map(|role| role.colour(theme)).unwrap_or(identity))
-    } else {
-        theme.text
-    };
+pub(crate) fn sidebar_row_colors(theme: &Theme, selected: bool) -> (gpui::Hsla, gpui::Hsla) {
     let selected_wash = if selected && theme.ui_style.design_roles.primary_colour.is_some() {
         theme.ui_style.design_roles.primary_colour.unwrap().colour(theme)
-    } else if horizon {
-        identity
-    } else if theme.ui_style.surface == crate::ui_style::SurfaceModel::Opaque {
-        theme.element_active
     } else {
         crate::theme::glass_selected_bg()
     };
-    let dot = horizon.then(|| {
-        div()
-            .flex_none()
-            .size(px(8.0))
-            .rounded_full()
-            .bg(if selected {
-                theme.identity_text(theme.ui_style.design_roles.primary_colour.map(|role| role.colour(theme)).unwrap_or(identity))
-            } else {
-                identity
-            })
-    });
-    (text, selected_wash, dot)
+    (theme.text, selected_wash)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1281,24 +889,6 @@ pub(crate) fn sidebar_title_text(theme: &Theme, content: AnyElement) -> gpui::Di
         ))
         .line_height(px(17.0))
         .child(content)
-}
-
-pub(crate) fn sidebar_grille(theme: &Theme) -> Option<gpui::Div> {
-    super::is_industrial(theme).then(|| {
-        div()
-            .px(px(12.0))
-            .pb(px(8.0))
-            .child(crate::surface_chrome::grille(theme))
-    })
-}
-
-pub(crate) fn main_grille(theme: &Theme) -> Option<gpui::Div> {
-    super::is_industrial(theme).then(|| {
-        crate::surface_chrome::grille(theme)
-            .absolute()
-            .right(px(32.0))
-            .top(px(110.0))
-    })
 }
 
 pub(crate) fn sidebar_action_frame(
@@ -1364,9 +954,6 @@ pub(crate) fn window_control_button(
     div()
         .id(id)
         .size(px(24.0))
-        .when(super::is_horizon(theme), |el| {
-            el.size(px(theme.ui_style.tokens.control_size))
-        })
         .flex_none()
         .flex()
         .items_center()
@@ -1379,10 +966,6 @@ pub(crate) fn window_control_button(
             theme.glass_hover().opacity(0.0),
             theme.glass_hover(),
         ))
-        .when(super::is_horizon(theme), |el| {
-            el.rounded_full().bg(gpui::transparent_black())
-        })
-        .when(true, |el| super::segmented_key(el, theme, false))
         .when(true, |el| super::toolbar_control(el, theme, false))
         .on_hover(motion::hover_listener(fade_key))
         // Buttons in/over a titlebar drag strip must be EXCLUDED from the
@@ -1419,9 +1002,6 @@ pub(crate) fn nav_history_button(
     if !enabled {
         return div()
             .size(px(24.0))
-            .when(super::is_horizon(theme), |el| {
-                el.size(px(theme.ui_style.tokens.control_size))
-            })
             .flex_none()
             .flex()
             .items_center()
@@ -1468,14 +1048,11 @@ pub(crate) fn header_icon_button(
         .items_center()
         .justify_center()
         .rounded(px(theme.ui_style.tokens.control_radius.unwrap_or(6.0)))
-        .when(super::is_horizon(theme), |el| el.rounded_full())
-        .when(true, |el| super::segmented_key(el, theme, false))
         .when(true, |el| super::toolbar_control(el, theme, false))
         .cursor_pointer()
         // zeron __root.tsx header buttons: `transition-colors`.
         .when(
-            !super::is_industrial(theme)
-                && theme.ui_style.behavior.motion == crate::ui_style::Motion::Soft,
+            theme.ui_style.behavior.motion == crate::ui_style::Motion::Soft,
             |el| {
                 el.bg(motion::hover_blend(
                     &fade_key,
@@ -1486,13 +1063,9 @@ pub(crate) fn header_icon_button(
             },
         )
         .when(
-            !super::is_industrial(theme)
-                && theme.ui_style.behavior.motion == crate::ui_style::Motion::Instant,
+            theme.ui_style.behavior.motion == crate::ui_style::Motion::Instant,
             |el| el.hover(|el| el.bg(crate::theme::wash(0.11))),
         )
-        .when(super::is_industrial(theme), |el| {
-            el.hover(|style| style.bg(theme.industrial_colors().pressed))
-        })
         // Same occlusion + click-swallowing as [`window_control_button`]: this
         // button sits inside the chat header's titlebar drag region, so its
         // rect must be carved out of the strip's drag/double-click surface.
@@ -1543,21 +1116,7 @@ pub(crate) fn rail_tick(
                 .h(px(2.0))
                 .w(px(width))
                 .rounded(px(1.0))
-                .bg(color)
-                .when(super::is_horizon(theme), |el| {
-                    el.h(px(4.0)).rounded_full().bg(if active {
-                        theme.identity_color("")
-                    } else {
-                        color
-                    })
-                })
-                .when(super::is_industrial(theme), |el| {
-                    el.rounded(px(0.0)).bg(if active {
-                        theme.industrial_colors().signal
-                    } else {
-                        theme.industrial_colors().rule
-                    })
-                }),
+                .bg(color),
         )
 }
 
@@ -1610,13 +1169,9 @@ pub(crate) fn panel_tab(
         .id(id)
         .debug_selector(move || id.into())
         .h(px(24.0))
-        .when(super::is_horizon(theme), |el| {
-            el.h(px(theme.ui_style.tokens.control_size))
-        })
         .flex_none()
         .px(px(8.0))
         .rounded(px(theme.ui_style.tokens.control_radius.unwrap_or(6.0)))
-        .when(super::is_horizon(theme), |el| el.rounded_full())
         .flex()
         .items_center()
         .gap(px(5.0))
@@ -1627,13 +1182,10 @@ pub(crate) fn panel_tab(
         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
         .when(active, |el| el.bg(crate::theme::wash(0.10)))
         .when(!active, |el| el.hover(|s| s.bg(crate::theme::wash(0.06))))
-        .when(true, |el| super::segmented_key(el, theme, active))
-        .when(super::is_horizon(theme), |el| el.bg(theme.bg))
-        .children(crate::surface_chrome::active_key_dot(theme, active))
         .child(
             div()
                 .text_size(crate::typography::ui_rems(11.5))
-                .text_color(if active && !super::is_horizon(theme) {
+                .text_color(if active {
                     theme.text
                 } else {
                     theme.text_muted
@@ -1654,9 +1206,6 @@ pub(crate) fn panel_root(theme: &Theme, id: &'static str) -> gpui::Stateful<gpui
         .size_full()
         .overflow_y_scroll()
         .p(px(padding))
-        .when(super::is_industrial(theme), |el| {
-            el.bg(theme.industrial_colors().panel)
-        })
 }
 
 pub(crate) fn titlebar_title(theme: &Theme, title: SharedString, on_canvas: bool) -> gpui::Div {
@@ -1671,12 +1220,6 @@ pub(crate) fn titlebar_title(theme: &Theme, title: SharedString, on_canvas: bool
         } else {
             theme.text.opacity(0.85)
         })
-        .when(super::is_industrial(theme), |el| {
-            el.font_family(theme.font_mono.clone())
-        })
-        .when(super::is_horizon(theme), |el| {
-            el.font_weight(gpui::FontWeight::SEMIBOLD)
-        })
         .child(title)
 }
 
@@ -1685,9 +1228,6 @@ pub(crate) fn titlebar_route_label(theme: &Theme, label: &'static str) -> gpui::
         .debug_selector(|| "titlebar-title".into())
         .text_size(crate::typography::ui_rems(12.0))
         .text_color(theme.text_muted)
-        .when(super::is_industrial(theme), |el| {
-            el.font_family(theme.font_mono.clone())
-        })
         .child(SharedString::from(label))
 }
 
@@ -1698,9 +1238,6 @@ pub(crate) fn titlebar_target(theme: &Theme, target: SharedString) -> gpui::Div 
         .truncate()
         .text_size(crate::typography::ui_rems(12.0))
         .text_color(theme.text_muted.opacity(0.5))
-        .when(super::is_industrial(theme), |el| {
-            el.font_family(theme.font_mono.clone())
-        })
         .child(target)
 }
 
@@ -1740,21 +1277,12 @@ pub(crate) fn worker_row(theme: &Theme, selector: String) -> gpui::Stateful<gpui
         .border_color(theme.border)
         .cursor_pointer()
         .hover(|el| el.bg(theme.element_hover.opacity(0.5)))
-        .when(super::is_horizon(theme), |el| {
-            el.rounded(px(12.0)).border_color(theme.bg)
-        })
-        .when(super::is_industrial(theme), |el| {
-            el.rounded(px(0.0))
-                .border_color(theme.industrial_colors().rule)
-                .bg(theme.industrial_colors().panel)
-        })
 }
 
 pub(crate) fn tracker_row(theme: &Theme, selector: String) -> gpui::Stateful<gpui::Div> {
     div().id(SharedString::from(selector.clone())).debug_selector(move || selector.clone())
         .flex().flex_col().gap(px(Theme::SPACE_XS)).py(px(Theme::SPACE_SM)).pr(px(Theme::SPACE_SM))
         .border_b_1().border_color(theme.border).cursor_pointer()
-        .when(super::is_horizon(theme), |row| row.border_color(gpui::transparent_black()))
         .hover(|el| el.bg(theme.element_hover.opacity(0.5)))
 }
 
@@ -1828,9 +1356,8 @@ pub(crate) fn item_team_rollup(theme: &Theme) -> gpui::Stateful<gpui::Div> {
         .flex()
         .items_center()
         .gap(px(Theme::SPACE_XS))
-        .child("Tracker ·")
-        .when(super::is_horizon(theme), |el| el.rounded_full());
-    super::segmented_key(row, theme, false)
+        .child("Tracker ·");
+    row
 }
 
 pub(crate) fn item_team_all(theme: &Theme, count: usize) -> gpui::Stateful<gpui::Div> {
@@ -1840,7 +1367,6 @@ pub(crate) fn item_team_all(theme: &Theme, count: usize) -> gpui::Stateful<gpui:
         .cursor_pointer()
         .text_size(crate::typography::ui_rems(11.0))
         .text_color(theme.accent)
-        .when(super::is_horizon(theme), |el| el.rounded_full())
         .child(SharedString::from(format!("All {count} workers → Tracker")))
 }
 
@@ -1849,9 +1375,6 @@ pub(crate) fn worker_metadata(theme: &Theme, label: String, color: gpui::Hsla) -
         .flex_none()
         .text_size(crate::typography::ui_rems(10.5))
         .text_color(color)
-        .when(super::is_industrial(theme), |el| {
-            el.font_family(theme.font_mono.clone())
-        })
         .child(SharedString::from(label))
 }
 
@@ -1884,9 +1407,6 @@ pub(crate) fn worker_activity(
             theme.text
         } else {
             theme.text_muted
-        })
-        .when(super::is_industrial(theme), |el| {
-            el.font_family(theme.font_mono.clone())
         })
         .child(SharedString::from(text))
 }
@@ -1953,7 +1473,6 @@ pub(crate) fn worker_jump_button(
         .flex_none()
         .px(px(6.0))
         .rounded(px(4.0))
-        .when(super::is_horizon(theme), |el| el.rounded_full())
         .border_1()
         .border_color(color.opacity(0.5))
         .text_size(crate::typography::ui_rems(10.5))
@@ -1961,7 +1480,7 @@ pub(crate) fn worker_jump_button(
         .cursor_pointer()
         .hover(|el| el.bg(color.opacity(0.12)))
         .child("Jump");
-    super::segmented_key(button, theme, false)
+    button
 }
 
 pub(crate) fn archive_confirmation(theme: &Theme, count: usize) -> gpui::Div {
@@ -1972,12 +1491,8 @@ pub(crate) fn archive_confirmation(theme: &Theme, count: usize) -> gpui::Div {
         .gap(px(3.0))
         .p(px(6.0))
         .rounded(px(5.0))
-        .when(super::is_horizon(theme), |el| el.rounded(px(12.0)))
         .border_1()
         .border_color(theme.border)
-        .when(super::is_industrial(theme), |el| {
-            el.rounded(px(0.0)).bg(theme.industrial_colors().panel)
-        })
         .child(
             div()
                 .text_size(crate::typography::ui_rems(11.5))
@@ -2046,9 +1561,6 @@ pub(crate) fn worker_report_toggle(
         .cursor_pointer()
         .text_size(crate::typography::ui_rems(11.0))
         .text_color(theme.text_muted)
-        .when(super::is_industrial(theme), |el| {
-            el.font_family(theme.font_mono.clone())
-        })
         .child(SharedString::from(text))
 }
 
@@ -2063,11 +1575,8 @@ pub(crate) fn worker_unseen_badge(theme: &Theme, selector: String) -> gpui::Stat
         .text_size(crate::typography::ui_rems(10.5))
         .text_color(theme.warning)
         .child(div().size(px(5.0)).rounded_full().bg(theme.warning))
-        .child("unseen")
-        .when(super::is_horizon(theme), |el| {
-            el.rounded_full().bg(theme.warning.opacity(0.12))
-        });
-    super::segmented_key(badge, theme, false)
+        .child("unseen");
+    badge
 }
 
 pub(crate) fn archived_worker_toggle(
@@ -2082,12 +1591,11 @@ pub(crate) fn archived_worker_toggle(
         .text_size(crate::typography::ui_rems(11.0))
         .text_color(theme.text_muted)
         .hover(|el| el.text_color(theme.text))
-        .when(super::is_horizon(theme), |el| el.rounded_full())
         .child(SharedString::from(format!(
             "{} archived ({count})",
             if shown { "Hide" } else { "Show" }
         )));
-    super::segmented_key(button, theme, shown)
+    button
 }
 
 pub(crate) fn archived_worker_row(theme: &Theme, selector: String) -> gpui::Stateful<gpui::Div> {
@@ -2099,10 +1607,6 @@ pub(crate) fn archived_worker_row(theme: &Theme, selector: String) -> gpui::Stat
         .gap(px(6.0))
         .px(px(6.0))
         .py(px(3.0))
-        .when(super::is_horizon(theme), |el| el.rounded_full())
-        .when(super::is_industrial(theme), |el| {
-            el.border_1().border_color(theme.industrial_colors().rule)
-        })
 }
 
 pub(crate) fn item_accordion_header(
@@ -2129,10 +1633,6 @@ pub(crate) fn item_accordion_header(
         .gap(px(5.0))
         .cursor_pointer()
         .rounded(px(4.0))
-        .when(super::is_horizon(theme), |el| el.rounded_full())
-        .when(super::is_industrial(theme), |el| {
-            el.border_1().border_color(theme.industrial_colors().rule)
-        })
         .hover(|el| el.bg(theme.element_hover.opacity(0.5)))
         .child(
             icon(if open {
@@ -2185,14 +1685,9 @@ pub(crate) fn panel_link(
         .flex_none()
         .px(px(4.0))
         .rounded(px(3.0))
-        .when(super::is_horizon(theme), |el| el.rounded_full())
         .cursor_pointer()
         .text_size(crate::typography::ui_rems(11.5))
-        .text_color(if super::is_horizon(theme) {
-            theme.text_muted
-        } else {
-            color
-        })
+        .text_color(color)
         .when(underline, |el| el.underline())
         .hover(|el| el.bg(theme.element_hover))
 }
@@ -2209,12 +1704,11 @@ pub(crate) fn identifier_copy_button(
         .flex_none()
         .px(px(4.0))
         .rounded(px(3.0))
-        .when(super::is_horizon(theme), |el| el.rounded_full())
         .cursor_pointer()
         .text_color(theme.accent)
         .hover(|el| el.bg(theme.element_hover))
         .child(if copied { "Copied" } else { "Copy" });
-    super::segmented_key(button, theme, false)
+    button
 }
 
 pub(crate) fn identifier_row(theme: &Theme) -> gpui::Div {
@@ -2239,14 +1733,10 @@ pub(crate) fn item_path_segment(
         .id(("chat-item-path-segment", index))
         .debug_selector(move || format!("chat-item-path-segment-{index}"))
         .rounded(px(3.0))
-        .when(super::is_horizon(theme), |el| el.rounded_full())
         .px(px(2.0))
         .cursor_pointer()
         .text_size(crate::typography::ui_rems(11.5))
         .text_color(theme.text)
-        .when(super::is_industrial(theme), |el| {
-            el.font_family(theme.font_mono.clone())
-        })
         .hover(|el| el.bg(theme.element_hover))
         .child(SharedString::from(title))
 }
@@ -2263,10 +1753,6 @@ pub(crate) fn panel_reference_row(theme: &Theme, id: String) -> gpui::Stateful<g
         .gap(px(6.0))
         .px(px(4.0))
         .rounded(px(3.0))
-        .when(super::is_horizon(theme), |el| el.rounded_full())
-        .when(super::is_industrial(theme), |el| {
-            el.border_1().border_color(theme.industrial_colors().rule)
-        })
         .cursor_pointer()
         .text_size(crate::typography::ui_rems(11.5))
         .text_color(theme.text)
@@ -2278,9 +1764,6 @@ pub(crate) fn reference_label(theme: &Theme, label: SharedString, color: gpui::H
         .flex_none()
         .text_size(crate::typography::ui_rems(10.0))
         .text_color(color)
-        .when(super::is_industrial(theme), |el| {
-            el.font_family(theme.font_mono.clone())
-        })
         .child(label)
 }
 
@@ -2307,7 +1790,6 @@ pub(crate) fn wake_toggle(
         .flex()
         .items_center()
         .rounded(px(5.0))
-        .when(super::is_horizon(theme), |el| el.rounded_full())
         .border_1()
         .border_color(border)
         .text_size(crate::typography::ui_rems(11.0))
@@ -2318,7 +1800,7 @@ pub(crate) fn wake_toggle(
         .role(gpui::Role::Button)
         .aria_label(SharedString::from(accessible))
         .child(SharedString::from(label));
-    super::segmented_key(button, theme, active)
+    button
 }
 
 pub(crate) fn held_wake_badge(
@@ -2336,13 +1818,12 @@ pub(crate) fn held_wake_badge(
         .flex()
         .items_center()
         .rounded(px(5.0))
-        .when(super::is_horizon(theme), |el| el.rounded_full())
         .border_1()
         .border_color(border)
         .text_size(crate::typography::ui_rems(10.5))
         .text_color(text)
         .child(SharedString::from(label));
-    super::segmented_key(badge, theme, false)
+    badge
 }
 
 pub(crate) fn held_wake_reason(theme: &Theme, selector: String, reason: &str) -> gpui::Div {
@@ -2361,7 +1842,6 @@ pub(crate) fn deliver_wake_button(theme: &Theme, selector: String) -> gpui::Stat
         .flex_none()
         .px(px(6.0))
         .rounded(px(4.0))
-        .when(super::is_horizon(theme), |el| el.rounded_full())
         .border_1()
         .border_color(theme.accent.opacity(0.5))
         .text_size(crate::typography::ui_rems(10.5))
@@ -2369,7 +1849,7 @@ pub(crate) fn deliver_wake_button(theme: &Theme, selector: String) -> gpui::Stat
         .cursor_pointer()
         .hover(|el| el.bg(theme.accent.opacity(0.12)))
         .child("Deliver now");
-    super::segmented_key(button, theme, false)
+    button
 }
 
 pub(crate) fn spaces_filter(theme: &Theme, open: bool) -> gpui::Stateful<gpui::Div> {
@@ -2400,10 +1880,9 @@ pub(crate) fn spaces_filter(theme: &Theme, open: bool) -> gpui::Stateful<gpui::D
                 theme.glass_hover(),
             )
         })
-        .when(super::is_horizon(theme), |el| el.rounded_full())
         .on_hover(motion::hover_listener("spaces-filter"))
         .cursor_pointer();
-    super::segmented_key(frame, theme, open)
+    frame
 }
 
 pub(crate) fn account_menu_trigger(
@@ -2418,9 +1897,6 @@ pub(crate) fn account_menu_trigger(
         .flex_none()
         .rounded_full()
         .bg(theme.text)
-        .when(super::is_horizon(theme), |el| {
-            el.bg(theme.identity_color(user_line))
-        })
         .flex()
         .items_center()
         .justify_center()
@@ -2429,9 +1905,6 @@ pub(crate) fn account_menu_trigger(
         .line_height(px(icon_size))
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(theme.bg)
-        .when(super::is_horizon(theme), |el| {
-            el.text_color(theme.identity_text(theme.identity_color(user_line)))
-        })
         .child(div().w_full().text_center().child(initial));
     let trigger = div()
         .id("user-menu")
@@ -2459,7 +1932,7 @@ pub(crate) fn account_menu_trigger(
         })
         .on_hover(motion::hover_listener("user-menu-trigger"))
         .child(avatar);
-    super::segmented_key(trigger, theme, false)
+    trigger
 }
 
 /// A Linux caption button in Mast's own cluster style (24px, rounded-6,
@@ -2492,10 +1965,6 @@ pub(crate) fn linux_caption_button(
         .items_center()
         .justify_center()
         .rounded(px(6.0))
-        .when(super::is_horizon(theme), |el| {
-            el.rounded_full().bg(theme.identity_color("").opacity(0.12))
-        })
-        .when(true, |el| super::segmented_key(el, theme, false))
         .cursor_pointer()
         .hover(move |style| style.bg(hover_bg))
         .occlude()
@@ -2540,14 +2009,7 @@ pub(crate) fn section_label(
                 .text_size(crate::typography::ui_rems(10.5))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(theme.text_muted)
-                .when(super::is_industrial(theme), |el| {
-                    el.font_family(theme.font_mono.clone())
-                })
-                .child(SharedString::from(if super::is_horizon(theme) {
-                    label.to_owned()
-                } else {
-                    label.to_uppercase()
-                })),
+                .child(SharedString::from(label.to_uppercase())),
         )
 }
 
@@ -2557,9 +2019,6 @@ pub(crate) fn start_chat_section_label(text: &'static str, theme: &Theme) -> gpu
         .text_size(crate::typography::ui_rems(11.0))
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(theme.text_muted)
-        .when(super::is_industrial(theme), |el| {
-            el.font_family(theme.font_mono.clone())
-        })
         .child(text)
 }
 
@@ -2605,14 +2064,9 @@ pub(crate) fn start_chat_worktree_input(theme: &Theme) -> gpui::Div {
         .px(px(8.0))
         .py(px(4.0))
         .rounded(px(6.0))
-        .when(super::is_horizon(theme), |el| el.rounded_full())
         .border_1()
         .border_color(theme.border_strong)
         .bg(theme.input_bg)
-        .when(super::is_industrial(theme), |el| {
-            el.rounded(px(0.0))
-                .border_color(theme.industrial_colors().rule)
-        })
 }
 
 pub(crate) fn start_chat_prompt(theme: &Theme) -> gpui::Div {
@@ -2625,14 +2079,9 @@ pub(crate) fn start_chat_prompt(theme: &Theme) -> gpui::Div {
         .px(px(8.0))
         .py(px(6.0))
         .rounded(px(6.0))
-        .when(super::is_horizon(theme), |el| el.rounded(px(12.0)))
         .border_1()
         .border_color(theme.border_strong)
         .bg(theme.input_bg)
-        .when(super::is_industrial(theme), |el| {
-            el.rounded(px(0.0))
-                .border_color(theme.industrial_colors().rule)
-        })
 }
 
 pub(crate) fn start_chat_instructions_toggle(
@@ -2652,7 +2101,6 @@ pub(crate) fn start_chat_instructions_toggle(
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(theme.text_muted)
         .hover(|el| el.text_color(theme.text))
-        .when(super::is_horizon(theme), |el| el.rounded_full())
         .child(
             icon(if open {
                 crate::icons::ALT_ARROW_DOWN
@@ -2665,7 +2113,7 @@ pub(crate) fn start_chat_instructions_toggle(
         .child(SharedString::from(format!(
             "Effective instructions ({count})"
         )));
-    super::segmented_key(toggle, theme, open)
+    toggle
 }
 
 pub(crate) fn start_chat_instruction(
@@ -2703,15 +2151,9 @@ pub(crate) fn start_chat_readout(theme: &Theme, selector: &'static str, text: St
         .px(px(8.0))
         .py(px(6.0))
         .rounded(px(6.0))
-        .when(super::is_horizon(theme), |el| el.rounded_full())
         .border_1()
         .border_color(theme.border_strong)
         .bg(theme.input_bg)
-        .when(super::is_industrial(theme), |el| {
-            el.rounded(px(0.0))
-                .border_color(theme.industrial_colors().rule)
-                .font_family(theme.font_mono.clone())
-        })
         .text_size(crate::typography::ui_rems(12.0))
         .text_color(theme.text)
         .child(crate::markdown::render::plain_text(text, theme))
@@ -2732,7 +2174,6 @@ pub(crate) fn start_chat_account_toggle(
         .text_size(crate::typography::ui_rems(12.0))
         .text_color(theme.text_muted)
         .hover(|el| el.text_color(theme.text))
-        .when(super::is_horizon(theme), |el| el.rounded_full())
         .child(
             icon(if open {
                 crate::icons::ALT_ARROW_DOWN
@@ -2743,7 +2184,7 @@ pub(crate) fn start_chat_account_toggle(
             .text_color(theme.text_muted),
         )
         .child(SharedString::from(label));
-    super::segmented_key(toggle, theme, open)
+    toggle
 }
 
 pub(crate) fn team_button(
@@ -2792,9 +2233,8 @@ pub(crate) fn running_button(
             .border_color(theme.border_strong)
             .hover(|el| el.bg(theme.glass_hover()))
     }
-    .when(super::is_horizon(theme), |el| el.rounded_full())
     .child(SharedString::from(label));
-    super::segmented_key(button, theme, primary)
+    button
 }
 
 /// Persistent copy-identity button beside the titlebar's chat name. The text
@@ -2812,9 +2252,6 @@ pub(crate) fn chat_identity_button(
     div()
         .id("chat-identity-copy")
         .h(px(22.0))
-        .when(super::is_horizon(theme), |el| {
-            el.h(px(theme.ui_style.tokens.control_size))
-        })
         .px(px(6.0))
         .flex_none()
         .flex()
@@ -2830,12 +2267,7 @@ pub(crate) fn chat_identity_button(
             crate::theme::wash(0.05),
             crate::theme::wash(0.13),
         ))
-        .when(super::is_horizon(theme), |el| el.rounded_full())
-        .when(true, |el| super::segmented_key(el, theme, false))
         .when(true, |el| super::toolbar_control(el, theme, false))
-        .when(super::is_horizon(theme), |el| {
-            el.bg(theme.bg).border_color(theme.bg)
-        })
         .on_hover(motion::hover_listener(fade_key))
         .occlude()
         .role(gpui::Role::Button)
@@ -2874,13 +2306,9 @@ pub(crate) fn action_control(theme: &Theme) -> gpui::Div {
         .flex_row()
         .items_center()
         .h(px(24.0))
-        .when(super::is_horizon(theme), |el| {
-            el.h(px(theme.ui_style.tokens.control_size))
-        })
         .rounded(px(6.0))
         .border_1()
         .border_color(theme.border)
-        .when(super::is_horizon(theme), |el| el.border_color(theme.bg))
         .occlude()
 }
 
@@ -2894,11 +2322,6 @@ pub(crate) fn action_segment(theme: &Theme, id: &'static str) -> gpui::Stateful<
         .gap(px(5.0))
         .text_size(px(11.5))
         .text_color(theme.text.opacity(0.9))
-        .when(super::is_horizon(theme), |el| el.text_color(theme.text_muted))
-        .when(super::is_horizon(theme), |el| el.rounded_full())
-        .when(super::is_industrial(theme), |el| {
-            el.font_family(theme.font_mono.clone())
-        })
         .hover(|style| style.bg(crate::theme::ink(0.07)))
         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
 }
@@ -2916,9 +2339,6 @@ pub(crate) fn action_chevron(
         .justify_center()
         .border_l_1()
         .border_color(theme.border)
-        .when(super::is_horizon(theme), |el| {
-            el.rounded_full().border_color(theme.bg)
-        })
         .cursor_pointer()
         .hover(|style| style.bg(crate::theme::ink(0.07)))
         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
@@ -2940,9 +2360,6 @@ pub(crate) fn action_field_label(theme: &Theme, label: &str) -> gpui::Div {
         .text_size(px(12.0))
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(theme.text_muted)
-        .when(super::is_industrial(theme), |el| {
-            el.font_family(theme.font_mono.clone())
-        })
         .child(SharedString::from(label.to_string()))
 }
 
@@ -3016,59 +2433,9 @@ mod tests {
         atomic::{AtomicBool, Ordering},
     };
 
-    struct HorizonRow {
-        archived: Arc<AtomicBool>,
-        hovered: bool,
-    }
-
-    impl Render for HorizonRow {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            let mut theme = Theme::default();
-            theme.ui_style = crate::ui_style::UiStyle::resolve(
-                crate::ui_style::UiStyleId::Horizon,
-                crate::ui_style::UiLayout::Guided,
-            );
-            let archived = self.archived.clone();
-            horizon_sidebar_chat_row(
-                &theme,
-                "chat-test".into(),
-                "test",
-                theme.agent_identity_color(Some(mast_proto::HarnessId::ClaudeCode), Some("opus")),
-                "Session".into(),
-                crate::status_style::Status::Waiting,
-                "Queued",
-                true,
-                false,
-                Some("Work".into()),
-                None,
-                None,
-                false,
-                self.hovered,
-                false,
-                move |_, _, _| {
-                    archived.store(true, Ordering::SeqCst);
-                },
-            )
-            .unwrap()
-        }
-    }
-
     struct TrackerControls {
         theme: Theme,
         clicked: Arc<AtomicBool>,
-    }
-
-    #[test]
-    fn tracker_dividers_are_hidden_only_in_horizon() {
-        for style in crate::ui_style::UiStyleId::ALL {
-            for dark in [false, true] {
-                let theme = if dark { Theme::dark() } else { Theme::light() }
-                    .with_ui_style(crate::ui_style::UiStyle::resolve(*style, crate::ui_style::UiLayout::Minimal));
-                let mut row = tracker_row(&theme, "tracker-row".into());
-                let mut with_divider = tracker_row(&theme, "tracker-row".into()).border_color(theme.border);
-                assert_eq!(row.style() == with_divider.style(), *style != crate::ui_style::UiStyleId::Horizon);
-            }
-        }
     }
 
     impl Render for TrackerControls {
@@ -3098,35 +2465,5 @@ mod tests {
                 assert!(clicked.load(Ordering::SeqCst));
             }
         }
-    }
-
-    #[gpui::test]
-    fn horizon_row_archive_action_is_clickable(cx: &mut TestAppContext) {
-        let archived = Arc::new(AtomicBool::new(false));
-        let recorded = archived.clone();
-        let (_, cx) = cx.add_window_view(move |_, _| HorizonRow {
-            archived: recorded,
-            hovered: true,
-        });
-        cx.run_until_parked();
-        assert!(cx.debug_bounds("chat-account-test").is_some());
-        let corner = cx
-            .debug_bounds("chat-test-corner")
-            .expect("archive action")
-            .center();
-        cx.simulate_mouse_down(corner, MouseButton::Left, gpui::Modifiers::default());
-        cx.simulate_mouse_up(corner, MouseButton::Left, gpui::Modifiers::default());
-        assert!(archived.load(Ordering::SeqCst));
-    }
-
-    #[gpui::test]
-    fn horizon_row_shows_status_and_account(cx: &mut TestAppContext) {
-        let (_, cx) = cx.add_window_view(move |_, _| HorizonRow {
-            archived: Arc::new(AtomicBool::new(false)),
-            hovered: false,
-        });
-        cx.run_until_parked();
-        assert!(cx.debug_bounds("chat-account-test").is_some());
-        assert!(cx.debug_bounds("chat-status-test").is_some());
     }
 }

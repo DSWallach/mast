@@ -48,25 +48,6 @@ use crate::state::AppState;
 use crate::theme::Theme;
 use crate::{icons, surface_chrome};
 
-fn adjacent_revisions(ids: impl Iterator<Item = u32>, shown: u32) -> (Option<u32>, Option<u32>) {
-    ids.fold((None, None), |(previous, next), id| {
-        (if id < shown { Some(previous.map_or(id, |p: u32| p.max(id))) } else { previous },
-         if id > shown { Some(next.map_or(id, |n: u32| n.min(id))) } else { next })
-    })
-}
-
-#[cfg(test)]
-mod horizon_revision_tests {
-    use super::adjacent_revisions;
-
-    #[test]
-    fn navigation_uses_nearest_available_revision_regardless_of_order() {
-        assert_eq!(adjacent_revisions([9, 2, 6, 4].into_iter(), 6), (Some(4), Some(9)));
-        assert_eq!(adjacent_revisions([9, 2, 6, 4].into_iter(), 2), (None, Some(4)));
-        assert_eq!(adjacent_revisions([9, 2, 6, 4].into_iter(), 9), (Some(6), None));
-    }
-}
-
 /// What the tab asks its owner (the Shell) to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ArtifactTabEvent {
@@ -1104,19 +1085,11 @@ impl ArtifactTab {
         } else {
             format!("r{shown}").into()
         };
-        let (previous_revision, next_revision) = adjacent_revisions(artifact.revisions.iter().map(|revision| revision.id), shown);
         let picker_button = |id: &'static str, label: SharedString, open: bool| {
             crate::components::browser_parts::artifact_picker_button(id, label, open, theme)
         };
         let pinned = artifact.pinned_as_plan;
         surface_chrome::toolbar(theme)
-            .children(crate::components::browser_parts::artifact_revision_navigation(theme,
-                [(previous_revision, icons::ALT_ARROW_LEFT, "artifact-previous-revision", "Previous revision", true), (next_revision, icons::ALT_ARROW_RIGHT, "artifact-next-revision", "Next revision", false)]
-                    .into_iter().map(|(revision, icon, id, label, previous)| {
-                        crate::components::browser_parts::artifact_revision_button(id, label, icon, revision.is_some(), previous, theme)
-                            .when_some(revision, |el, revision| el.cursor_pointer().on_click(cx.listener(move |this, _, window, cx| this.load(Some(revision), window, cx))))
-                            .into_any_element()
-                    }).collect()))
             .child(
                 picker_button(
                     "artifact-revision-picker",
@@ -1206,27 +1179,6 @@ impl ArtifactTab {
                 })),
             )
             .into_any_element()
-    }
-
-    fn render_horizon_footer(&self, artifact: &ArtifactView, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let revision = self.shown.unwrap_or(artifact.current_revision);
-        let author = artifact.revisions.iter().find(|entry| entry.id == revision).map(|entry| {
-            entry.by.chat_id.as_ref().and_then(|id| self.state.read(cx).chats.iter().find(|chat| &chat.id == id).and_then(|chat| chat.title.clone()))
-                .unwrap_or_else(|| match entry.by.kind { mast_proto::WorkOutlineActorKind::User => "User".into(), mast_proto::WorkOutlineActorKind::Agent => "Agent".into(), mast_proto::WorkOutlineActorKind::System => "System".into() })
-        });
-        let standalone = self.standalone_path(cx).is_some();
-        let local = self.is_local(artifact, cx);
-        let mut actions = Vec::new();
-        if local {
-            actions.push(crate::components::browser_parts::artifact_footer_button("horizon-artifact-reveal", "Reveal", false, theme)
-                .on_click(cx.listener(|this, _, _, cx| this.reveal(cx))).into_any_element());
-        }
-        if standalone {
-            actions.push(crate::components::browser_parts::artifact_footer_button("horizon-artifact-open", "Open", true, theme)
-                .on_click(cx.listener(|this, _, _, cx| this.open_standalone(cx))).into_any_element());
-        }
-        crate::components::browser_parts::artifact_footer(theme,
-            SharedString::from(author.map_or_else(|| "Artifact".into(), |author| format!("Written by {author}"))), actions)
     }
 
     fn render_picker(
@@ -1665,7 +1617,6 @@ impl gpui::Render for ArtifactTab {
         let find_bar = self.render_find_bar(&theme, cx);
         let body = self.with_section_index(body, &theme, window, cx);
         let body = self.with_comments_panel(body, &artifact, &theme, cx);
-        let horizon_footer = self.render_horizon_footer(&artifact, &theme, cx);
         let question_batch_bar = self.render_question_batch_bar(&artifact, &theme, cx);
         self.with_find_keys(root, cx)
             .on_action(cx.listener(|this, _: &super::zoom::ZoomIn, _, cx| {
@@ -1691,7 +1642,6 @@ impl gpui::Render for ArtifactTab {
             .children(notice)
             .children(find_bar)
             .child(div().flex_1().min_h_0().relative().child(body))
-            .children(horizon_footer)
             .children(question_batch_bar)
     }
 }

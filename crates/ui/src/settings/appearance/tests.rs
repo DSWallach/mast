@@ -1,17 +1,12 @@
 use super::*;
 
 #[test]
-fn industrial_variants_are_available_in_theme_menus() {
+fn removed_style_variants_are_not_offered_in_theme_menus() {
     let registry = ThemeRegistry::builtin();
-    for (appearance, id) in [
-        (mast_theme::Appearance::Light, "industrial-light"),
-        (mast_theme::Appearance::Dark, "industrial-dark"),
-    ] {
-        assert!(
-            registry
-                .variants_for(appearance)
-                .any(|variant| variant.id == id)
-        );
+    for appearance in [mast_theme::Appearance::Light, mast_theme::Appearance::Dark] {
+        assert!(registry.variants_for(appearance).all(|variant| {
+            !variant.id.starts_with("industrial-") && !variant.id.starts_with("horizon-")
+        }));
     }
 }
 

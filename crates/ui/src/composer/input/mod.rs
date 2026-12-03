@@ -17,7 +17,6 @@ struct InputLayoutKey {
 /// Multiline input entity: content + selection + IME marked text + measured
 /// layout (wrapped lines) for mouse mapping and auto-grow.
 pub struct ComposerInput {
-    pub(super) identity_text: Option<gpui::Hsla>,
     /// Key context for the binding map ("Composer", or "PaletteSearch" for
     /// palette filters whose navigation keys must bubble).
     pub(super) key_context: &'static str,
@@ -127,7 +126,6 @@ impl ComposerInput {
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
-            identity_text: None,
             key_context,
             accessibility_role: Role::MultilineTextInput,
             focus_handle: cx.focus_handle(),
@@ -2255,9 +2253,7 @@ impl Render for ComposerInput {
         } else {
             theme
         };
-        let text_color = if let Some(color) = self.identity_text {
-            color
-        } else if self.content.is_empty() {
+        let text_color = if self.content.is_empty() {
             theme.text_faint
         } else {
             theme.text

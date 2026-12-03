@@ -592,17 +592,6 @@ fn git_graph_tone(mut color: Hsla) -> Hsla {
     color
 }
 
-/// Derived semantic colors for ruled panels and tactile controls.
-#[derive(Debug, Clone, Copy)]
-pub struct IndustrialColors {
-    pub panel: Hsla,
-    pub rule: Hsla,
-    pub key: Hsla,
-    pub key_ledge: Hsla,
-    pub pressed: Hsla,
-    pub signal: Hsla,
-}
-
 /// The app theme. Two concrete instances — [`Theme::dark`] and [`Theme::light`].
 #[derive(Debug, Clone)]
 pub struct Theme {
@@ -1361,21 +1350,6 @@ impl Theme {
         self
     }
 
-    /// Palette roles for opaque, ruled controls, derived from this theme.
-    pub fn industrial_colors(&self) -> IndustrialColors {
-        let panel = flatten(self.surface, self.bg);
-        let key = flatten(self.surface_raised, panel);
-        let rule = flatten(self.border_strong, panel);
-        IndustrialColors {
-            panel,
-            rule,
-            key,
-            key_ledge: flatten(self.text.opacity(0.28), rule),
-            pressed: flatten(self.element_active, key),
-            signal: self.accent,
-        }
-    }
-
     pub fn with_ui_style(mut self, style: crate::ui_style::UiStyle) -> Self {
         self.ui_style = style;
         self
@@ -2008,7 +1982,7 @@ mod tests {
     #[test]
     fn agent_identity_uses_provider_palette_and_guards_danger() {
         use mast_proto::HarnessId;
-        for (appearance, id) in [(Appearance::Light, "horizon-light"), (Appearance::Dark, "horizon-dark")] {
+        for (appearance, id) in [(Appearance::Light, "mast-light"), (Appearance::Dark, "mast-dark")] {
             let mut theme = Theme::for_selection(appearance, id, AccentSelection::ThemeDefault, SurfacePreference::Opaque);
             let color = |harness, model| theme.agent_identity_color(harness, model);
             assert_eq!(color(Some(HarnessId::ClaudeCode), Some("opus")), flatten(theme.terminal.ansi[3], theme.bg));
@@ -2066,61 +2040,12 @@ mod tests {
     }
 
     #[test]
-    fn horizon_agent_reply_uses_provider_foreground() {
-        let theme = Theme::dark().with_ui_style(crate::ui_style::UiStyle::HORIZON);
-        let claude = theme.agent_identity_color(Some(mast_proto::HarnessId::ClaudeCode), Some("opus"));
-        let codex = theme.agent_identity_color(Some(mast_proto::HarnessId::Codex), Some("astra"));
-        let claude_reply = crate::components::agent_message_theme(&theme, claude);
-        let codex_reply = crate::components::agent_message_theme(&theme, codex);
-        assert_eq!(claude_reply.text, theme.identity_foreground(claude));
-        assert_eq!(codex_reply.text, theme.identity_foreground(codex));
-        assert_ne!(claude_reply.text, codex_reply.text);
-        let runs = vec![crate::markdown::parser::InlineRun {
-            text: "Reply".into(),
-            style: Default::default(),
-        }];
-        let claude_text = crate::markdown::render::flatten_runs(&runs, &claude_reply, false);
-        let codex_text = crate::markdown::render::flatten_runs(&runs, &codex_reply, false);
-        assert_eq!(claude_text.runs[0].color, claude_reply.text);
-        assert_eq!(codex_text.runs[0].color, codex_reply.text);
-    }
-
-    #[test]
-    fn horizon_identity_defaults_to_blue_and_preserves_text_contrast() {
-        for (appearance, id) in [(Appearance::Light, "horizon-light"), (Appearance::Dark, "horizon-dark")] {
-            let theme = Theme::for_selection(appearance, id, AccentSelection::ThemeDefault, SurfacePreference::Opaque);
-            assert_eq!(theme.identity_color(""), flatten(theme.terminal.ansi[4], theme.bg));
-            assert_eq!(theme.identity_color("harness:ClaudeCode"), theme.identity_color(""));
-            for key in ["harness:ClaudeCode", "harness:Codex", "chat-a", "chat-b", "chat-c"] {
-                let fill = theme.identity_color(key);
-                assert!(contrast_ratio(theme.identity_text(fill), fill) >= 4.5, "{id} {key}");
-                assert!(contrast_ratio(theme.identity_foreground(fill), theme.bg) >= 4.5, "{id} {key}");
-            }
-        }
-    }
-
-    #[test]
-    fn inverse_panel_text_is_opaque_and_contrasts_in_industrial_light() {
-        let theme = Theme::for_selection(Appearance::Light, "industrial-light", AccentSelection::ThemeDefault, SurfacePreference::Opaque);
+    fn inverse_panel_text_is_opaque_and_contrasts_in_mast_light() {
+        let theme = Theme::for_selection(Appearance::Light, "mast-light", AccentSelection::ThemeDefault, SurfacePreference::Opaque);
         let foreground = theme.identity_text(theme.solid);
         assert_eq!(foreground.a, 1.0);
         assert!(contrast_ratio(foreground, theme.solid) >= 4.5);
     }
-
-    #[test]
-    fn industrial_colors_derive_from_active_theme() {
-        for (appearance, id) in [(Appearance::Light, "industrial-light"), (Appearance::Dark, "github-dark")] {
-            let theme = Theme::for_selection(appearance, id, AccentSelection::ThemeDefault, SurfacePreference::Opaque);
-            let colors = theme.industrial_colors();
-            assert_eq!(colors.panel, flatten(theme.surface, theme.bg));
-            assert_eq!(colors.rule, flatten(theme.border_strong, colors.panel));
-            assert_eq!(colors.key, flatten(theme.surface_raised, colors.panel));
-            assert_eq!(colors.key_ledge, flatten(theme.text.opacity(0.28), colors.rule));
-            assert_eq!(colors.pressed, flatten(theme.element_active, colors.key));
-            assert_eq!(colors.signal, theme.accent);
-        }
-    }
-
 
     fn srgb_u8(c: [f32; 3]) -> [u8; 3] {
         [

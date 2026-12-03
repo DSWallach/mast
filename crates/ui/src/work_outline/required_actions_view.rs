@@ -1827,7 +1827,6 @@ impl RequiredActionsList {
                                 can_approve,
                                 theme,
                             )
-                            .when(true, |el| crate::surface_chrome::confirm_key(el, theme))
                             .debug_selector({
                                 let selector = format!("required-actions-approve-{id}");
                                 move || selector.clone()

@@ -2,7 +2,6 @@
 #[path = "../../../test_support/isolation.rs"]
 mod test_isolation;
 
-mod horizon_outline;
 mod screen_stubs;
 #[cfg(target_os = "macos")]
 mod screens;
@@ -37,20 +36,18 @@ enum Story {
     Walkthrough,
     Appearance,
     Board,
-    HorizonOutline,
     Component(stories::Story),
     #[cfg(target_os = "macos")]
     Screen(screens::Screen),
 }
 
-const STORIES: [(Story, &str); 7] = [
+const STORIES: [(Story, &str); 6] = [
     (Story::Controls, "Controls"),
     (Story::Chat, "Chat"),
     (Story::Outline, "Work outline"),
     (Story::Walkthrough, "PR walkthrough"),
     (Story::Appearance, "Settings → Appearance"),
     (Story::Board, "Board"),
-    (Story::HorizonOutline, "Horizon outline tree"),
 ];
 
 struct GalleryState {
@@ -521,36 +518,6 @@ impl Render for Gallery {
                     .when(self.story == Story::Appearance, |el| {
                         el.child(self.appearance_page.clone())
                     })
-                    .when(self.story == Story::HorizonOutline, |el| {
-                        el.child(
-                            div().flex().gap(px(8.)).pb(px(16.)).children(
-                                horizon_outline::LABELS.into_iter().enumerate().map(
-                                    |(index, label)| {
-                                        div()
-                                            .id(("horizon-outline-option", index))
-                                            .cursor_pointer()
-                                            .px(px(12.))
-                                            .py(px(8.))
-                                            .rounded_full()
-                                            .when(self.tab == index, |el| {
-                                                el.bg(theme.accent)
-                                                    .text_color(theme.identity_text(theme.accent))
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.tab = index;
-                                                cx.notify();
-                                            }))
-                                            .child(label)
-                                    },
-                                ),
-                            ),
-                        )
-                        .child(horizon_outline::tree(
-                            theme,
-                            &overrides,
-                            self.tab.min(2),
-                        ))
-                    })
                     .when(self.story == Story::Board, |el| {
                         el.child(stories::board(theme, &overrides))
                     })
@@ -808,57 +775,6 @@ mod tests {
     #[cfg(all(target_os = "macos", feature = "snapshot"))]
     #[test]
     #[ignore = "requires Metal and macOS services"]
-    fn render_horizon_outline_options() {
-        struct Snapshot(usize);
-        impl Render for Snapshot {
-            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-                let theme = Theme::of(cx);
-                let overrides = mast_ui::style_overrides::current(cx);
-                div().size_full().bg(theme.bg).child(horizon_outline::tree(theme, &overrides, self.0))
-            }
-        }
-        let dir = tempfile::tempdir().unwrap();
-        for (appearance_name, appearance) in [("light", mast_ui::theme::Appearance::Light), ("dark", mast_ui::theme::Appearance::Dark)] {
-            for option in 0..3 {
-                mast_ui::snapshot::render_to_png(
-                    &format!("horizon-outline-{}-{appearance_name}", ["a", "b", "c"][option]),
-                    gpui::size(px(900.), px(650.)), ui_style::UiStyleId::Horizon, appearance,
-                    |_, cx| {
-                        init(cx, dir.path(), dir.path());
-                        let themes = mast_theme::ThemeSelection { light: "horizon-light".into(), dark: "horizon-dark".into() };
-                        let mode = if appearance_name == "dark" { appearance::AppearanceMode::Dark } else { appearance::AppearanceMode::Light };
-                        apply_themes(mode, themes, cx);
-                        cx.new(|_| Snapshot(option))
-                    },
-                ).unwrap();
-            }
-        }
-    }
-
-    #[cfg(all(target_os = "macos", feature = "snapshot"))]
-    #[test]
-    #[ignore = "requires Metal and macOS services"]
-    fn render_horizon_production_outline() {
-        let dir = tempfile::tempdir().unwrap();
-        for (name, appearance) in [("light", mast_ui::theme::Appearance::Light), ("dark", mast_ui::theme::Appearance::Dark)] {
-            mast_ui::snapshot::render_to_png(
-                &format!("horizon-production-outline-{name}"), gpui::size(px(1200.), px(800.)),
-                ui_style::UiStyleId::Horizon, appearance,
-                |window, cx| {
-                    init(cx, dir.path(), dir.path());
-                    ui_style::set_style(ui_style::UiStyleId::Horizon, window, cx);
-                    let themes = mast_theme::ThemeSelection { light: "horizon-light".into(), dark: "horizon-dark".into() };
-                    let mode = if name == "dark" { appearance::AppearanceMode::Dark } else { appearance::AppearanceMode::Light };
-                    apply_themes(mode, themes, cx);
-                    mast_ui::snapshot::overview_fixture(cx)
-                },
-            ).unwrap();
-        }
-    }
-
-    #[cfg(all(target_os = "macos", feature = "snapshot"))]
-    #[test]
-    #[ignore = "requires Metal and macOS services"]
     fn render_gallery_snapshots() {
         struct Snapshot(Story);
         impl Render for Snapshot {
@@ -934,7 +850,7 @@ mod tests {
         let path = dir.path().join("state");
         let mut state = GalleryState::load_from(None);
         state.story = Story::Component(stories::Story::Code);
-        state.style = ui_style::UiStyleId::Horizon;
+        state.style = ui_style::UiStyleId::Default;
         state.layout = ui_style::UiLayout::Guided;
         state.dark = true;
         state.themes.light = "github-light".into();
@@ -994,18 +910,24 @@ mod tests {
                     ui_style::UiLayout::Minimal,
                     &mast_ui::style_overrides::current(cx),
                 );
-                let horizon = ui_style::theme_for_view(
+                let plain = ui_style::theme_for_view(
                     base,
-                    ui_style::UiStyleId::Horizon,
+                    ui_style::UiStyleId::Default,
                     ui_style::UiLayout::Minimal,
-                    &mast_ui::style_overrides::current(cx),
+                    &mast_ui::style_overrides::Overrides::default(),
                 );
-                assert_ne!(default.ui_style.conversation, horizon.ui_style.conversation);
-                assert_eq!(default.ui_style.tokens.control_radius, None);
-                assert_eq!(horizon.ui_style.tokens.control_radius, Some(23.0));
+                assert_eq!(plain.ui_style.tokens.control_radius, None);
+                assert_eq!(default.ui_style.tokens.control_radius, Some(23.0));
                 assert_eq!(ui_style::current(cx).id, ui_style::UiStyleId::Default);
                 div()
                     .flex()
+                    .child(button(
+                        "plain-button",
+                        "Plain",
+                        ButtonVariant::Primary,
+                        ButtonSize::Md,
+                        &plain,
+                    ))
                     .child(button(
                         "default-button",
                         "Default",
@@ -1013,19 +935,12 @@ mod tests {
                         ButtonSize::Md,
                         &default,
                     ))
-                    .child(button(
-                        "horizon-button",
-                        "Horizon",
-                        ButtonVariant::Primary,
-                        ButtonSize::Md,
-                        &horizon,
-                    ))
             }
         }
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             mast_ui::style_overrides::Overrides::path(dir.path()),
-            r#"{"version":"mast.style-overrides/v1","styles":{"horizon":{"controlRadius":23}}}"#,
+            r#"{"version":"mast.style-overrides/v1","styles":{"default":{"controlRadius":23}}}"#,
         )
         .unwrap();
         cx.update(|cx| {
@@ -1069,43 +984,32 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         cx.update(|cx| init(cx, dir.path(), dir.path()));
         cx.run_until_parked();
-        std::fs::write(mast_ui::style_overrides::Overrides::path(dir.path()), r#"{"version":"mast.style-overrides/v1","styles":{"horizon":{"controlRadius":25,"surfaces":{"composer":{"border":true}},"layouts":{"compact":{"controlRadius":19}}},"industrial":{"controlRadius":3}}}"#).unwrap();
+        std::fs::write(mast_ui::style_overrides::Overrides::path(dir.path()), r#"{"version":"mast.style-overrides/v1","styles":{"default":{"controlRadius":25,"surfaces":{"composer":{"border":true}},"layouts":{"compact":{"controlRadius":19}}},"industrial":{"controlRadius":3}}}"#).unwrap();
         cx.executor()
             .advance_clock(std::time::Duration::from_millis(600));
         cx.run_until_parked();
         cx.update(|cx| {
             let base = Theme::of(cx);
             let overrides = mast_ui::style_overrides::current(cx);
-            let horizon = ui_style::theme_for_view(
-                base,
-                ui_style::UiStyleId::Horizon,
-                ui_style::UiLayout::Compact,
-                &overrides,
-            );
-            let industrial = ui_style::theme_for_view(
-                base,
-                ui_style::UiStyleId::Industrial,
-                ui_style::UiLayout::Compact,
-                &overrides,
-            );
-            let default = ui_style::theme_for_view(
+            let compact = ui_style::theme_for_view(
                 base,
                 ui_style::UiStyleId::Default,
                 ui_style::UiLayout::Compact,
                 &overrides,
             );
-            assert_eq!(horizon.ui_style.tokens.control_radius, Some(19.0));
+            let minimal = ui_style::theme_for_view(
+                base,
+                ui_style::UiStyleId::Default,
+                ui_style::UiLayout::Minimal,
+                &overrides,
+            );
+            assert_eq!(compact.ui_style.tokens.control_radius, Some(19.0));
+            assert_eq!(minimal.ui_style.tokens.control_radius, Some(25.0));
             let surface = mast_ui::style_overrides::DesignSurface::Composer;
             assert_eq!(
-                horizon.ui_style.design_roles.surface(surface).border,
+                compact.ui_style.design_roles.surface(surface).border,
                 Some(true)
             );
-            assert_eq!(
-                industrial.ui_style.design_roles.surface(surface).border,
-                None
-            );
-            assert_eq!(industrial.ui_style.tokens.control_radius, Some(3.0));
-            assert_eq!(default.ui_style.tokens.control_radius, None);
             assert_eq!(ui_style::current(cx).id, ui_style::UiStyleId::Default);
         });
     }

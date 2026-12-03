@@ -790,17 +790,7 @@ fn composer_model_menu_opens_for_each_style(cx: &mut gpui::TestAppContext) {
             MenuFixture(pickers)
         });
         window.run_until_parked();
-        let row = window
-            .debug_bounds("model-row-0")
-            .expect("model row rendered");
-        if style == UiStyle::HORIZON.id {
-            assert_eq!(
-                row.size.height,
-                px(UiStyle::resolve(style, UiStyle::MINIMAL.layout)
-                    .tokens
-                    .control_size)
-            );
-        }
+        assert!(window.debug_bounds("model-row-0").is_some(), "model row rendered");
         fixture.update(window, |fixture, cx| {
             fixture.0.update(cx, |pickers, cx| {
                 pickers.open_setting(ModelSetting::Reasoning, cx)
