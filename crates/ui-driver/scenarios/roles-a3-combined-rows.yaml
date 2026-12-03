@@ -63,6 +63,8 @@ steps:
       timeout_ms: 10000
     criterion: REQ-24
     caption: Turning the setting on folds the role rows back into their items.
+  - scroll: { at: "button[name='Bugs']", dy: 800 }
+    caption: Scroll the outline back up to the items under the Lead.
   - right_click: "button[name='Keyboard navigation']"
     caption: Open the menu of "Keyboard navigation", an item under the Lead.
   - click: "#outline-menu-set-role"

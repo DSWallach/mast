@@ -101,6 +101,8 @@ steps:
     caption: The project's Details show a Manager section.
   - click: "#detail-section-manager-toggle"
     caption: Open the Manager section.
+  - scroll: { at: "#detail-section-manager-toggle", dy: -600 }
+    caption: Scroll the Details down to the Manager section's controls.
   - expect:
       visible: "#project-manager-hand-off"
       timeout_ms: 10000
