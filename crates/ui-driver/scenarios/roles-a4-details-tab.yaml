@@ -40,7 +40,7 @@ steps:
     caption: Back to the Details tab.
   - click: "#work-item-instruction-editor"
     caption: Click into the item's instructions.
-  - type: "Keep the sidebar filter."
+  - type: { into: "#work-item-instruction-editor", text: "Keep the sidebar filter." }
     caption: Start an instruction edit without saving it.
   - click: "#right-surface-item-tab"
     caption: Try to switch to the Chat tab.

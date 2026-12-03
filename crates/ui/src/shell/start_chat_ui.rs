@@ -2229,6 +2229,7 @@ mod tests {
                     vec![
                         mast_proto::capabilities::WORK_OUTLINE_LAUNCH_V1,
                         mast_proto::capabilities::STANDING_ROLE_LAUNCH_V1,
+                        mast_proto::capabilities::COORDINATOR_ROLE_V1,
                     ]
                 } else {
                     Vec::new()

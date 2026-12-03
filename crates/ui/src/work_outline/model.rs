@@ -213,8 +213,8 @@ impl RoleRowKind {
         match (role, is_project) {
             (StandingRoleKind::Manager, true) => Some(Self::ProjectManager),
             (StandingRoleKind::Manager, false) => Some(Self::ItemManager),
-            // An item's Manager is the engine's Lead.
-            (StandingRoleKind::Lead, _) => Some(Self::ItemManager),
+            // An item's Manager is the engine's Lead; a project has none.
+            (StandingRoleKind::Lead, false) => Some(Self::ItemManager),
             (StandingRoleKind::Coordinator, true) => Some(Self::ProjectCoordinator),
             (StandingRoleKind::Coordinator, false) => Some(Self::ItemCoordinator),
             _ => None,
@@ -879,7 +879,9 @@ fn item_node<'s>(
         // something holds it.
         let mode_matches = match role_kind {
             StandingRoleKind::Coordinator => coordinator_mode,
-            _ => manager_mode,
+            StandingRoleKind::Manager => manager_mode,
+            // A Lead is an item role: never a placeholder.
+            _ => false,
         };
         let placeholder = is_project
             && (chat_id.is_some() || mode_matches)
