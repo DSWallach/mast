@@ -338,7 +338,7 @@ impl Shell {
         } else {
             spaces::status_dot_color(status, theme)
         };
-        let (resolved_status, status_label) = match sidebar_delivery_status(queued, undelivered) {
+        let (_, status_label) = match sidebar_delivery_status(queued, undelivered) {
             Some((status, label)) => (status, Some(label)),
             None => (
                 status.into(),
@@ -389,15 +389,6 @@ impl Shell {
             status_color
         };
         let status_label: Option<&str> = job_label.as_deref().or(status_label);
-        let identity = {
-            let config = chat.and_then(|chat| chat.config.as_ref());
-            theme.agent_identity_color(
-                config.map(|config| config.harness).or(harness),
-                config
-                    .and_then(|config| config.model.as_deref())
-                    .or_else(|| chat.and_then(|chat| chat.actual_model.as_deref())),
-            )
-        };
         let compact = search_query.is_none() && self.settings.sidebar_compact;
         let show_label = search_query.is_some() || self.settings.sidebar_show_project_label;
         let remote = chat.is_some_and(|chat| {

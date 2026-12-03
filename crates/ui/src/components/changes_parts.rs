@@ -247,7 +247,7 @@ pub(crate) fn changes_file_row<T: Styled + StatefulInteractiveElement + FluentBu
         .hover(move |style| style.bg(hover))
 }
 
-pub(crate) fn changes_file_list<T: Styled + FluentBuilder>(element: T, theme: &Theme) -> T {
+pub(crate) fn changes_file_list<T: Styled + FluentBuilder>(element: T, _theme: &Theme) -> T {
     element
 }
 
@@ -366,7 +366,7 @@ pub(crate) fn walkthrough_hints<T: FluentBuilder>(
     )
 }
 
-pub(crate) fn walkthrough_note_more<T: Styled + FluentBuilder>(element: T, theme: &Theme) -> T {
+pub(crate) fn walkthrough_note_more<T: Styled + FluentBuilder>(element: T, _theme: &Theme) -> T {
     element
 }
 
@@ -406,7 +406,7 @@ pub(crate) fn walkthrough_review_action<T: Styled + ParentElement + FluentBuilde
     element
 }
 
-pub(crate) fn walkthrough_progress<T: Styled + FluentBuilder>(element: T, theme: &Theme) -> T {
+pub(crate) fn walkthrough_progress<T: Styled + FluentBuilder>(element: T, _theme: &Theme) -> T {
     element
 }
 
@@ -443,7 +443,7 @@ pub(crate) fn walkthrough_navigation<T: Styled + FluentBuilder>(element: T, _the
     element
 }
 
-pub(crate) fn walkthrough_notes<T: Styled + FluentBuilder>(element: T, theme: &Theme) -> T {
+pub(crate) fn walkthrough_notes<T: Styled + FluentBuilder>(element: T, _theme: &Theme) -> T {
     element
 }
 

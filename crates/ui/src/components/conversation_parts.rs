@@ -899,7 +899,7 @@ pub struct ConversationComposerBody {
     pub surface_width: f32,
 }
 
-pub fn conversation_composer_body(theme: &Theme, body: ConversationComposerBody) -> AnyElement {
+pub fn conversation_composer_body(_theme: &Theme, body: ConversationComposerBody) -> AnyElement {
     use crate::composer::{
         ACTION_PRIMARY_GAP, ACTION_UTILITY_GAP, ACTIONS_ROW_HEIGHT, COMPACT_TOTAL_HEIGHT,
         PILL_BORDER_V,

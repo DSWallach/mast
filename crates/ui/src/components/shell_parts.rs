@@ -2,8 +2,8 @@
 
 use crate::{icons::icon, motion, theme::Theme};
 use gpui::{
-    AnyElement, App, Div, ElementId, IntoElement, MouseButton, SharedString, Window,
-    WindowControlArea, div, prelude::*, px,
+    AnyElement, App, Div, ElementId, IntoElement, MouseButton, SharedString, Window, div,
+    prelude::*, px,
 };
 
 pub(crate) fn scheduled_tasks_page(theme: &Theme) -> Div {
@@ -278,7 +278,7 @@ pub(crate) fn right_panel_frame(theme: &Theme, expanded: bool) -> gpui::Div {
         .bg(theme.panel_bg())
 }
 
-pub(crate) fn surface_close_slot(theme: &Theme, index: usize) -> gpui::Stateful<gpui::Div> {
+pub(crate) fn surface_close_slot(_theme: &Theme, index: usize) -> gpui::Stateful<gpui::Div> {
     div()
         .id(("right-surface-close", index))
         .debug_selector(move || format!("right-surface-close-{index}"))
@@ -306,7 +306,7 @@ pub(crate) fn surface_dirty_indicator(theme: &Theme) -> gpui::Div {
         .bg(theme.text_muted)
 }
 
-pub(crate) fn surface_add_button(theme: &Theme) -> gpui::Stateful<gpui::Div> {
+pub(crate) fn surface_add_button(_theme: &Theme) -> gpui::Stateful<gpui::Div> {
     let fade = "right-surface-add-fade";
     let button = div()
         .id("right-surface-add")
@@ -436,7 +436,7 @@ pub(crate) fn header_attention_badge(
 }
 
 pub(crate) fn admin_badge(
-    theme: &Theme,
+    _theme: &Theme,
     selector: String,
     text: String,
     border: gpui::Hsla,
@@ -810,7 +810,7 @@ pub(crate) fn sidebar_status_word(
 }
 
 pub(crate) fn sidebar_compact_time(
-    theme: &Theme,
+    _theme: &Theme,
     id: String,
     color: gpui::Hsla,
     time: SharedString,
@@ -1370,7 +1370,7 @@ pub(crate) fn item_team_all(theme: &Theme, count: usize) -> gpui::Stateful<gpui:
         .child(SharedString::from(format!("All {count} workers → Tracker")))
 }
 
-pub(crate) fn worker_metadata(theme: &Theme, label: String, color: gpui::Hsla) -> gpui::Div {
+pub(crate) fn worker_metadata(_theme: &Theme, label: String, color: gpui::Hsla) -> gpui::Div {
     div()
         .flex_none()
         .text_size(crate::typography::ui_rems(10.5))
@@ -1463,7 +1463,7 @@ pub(crate) fn worker_ready_label(text: String, color: gpui::Hsla) -> gpui::Div {
 }
 
 pub(crate) fn worker_jump_button(
-    theme: &Theme,
+    _theme: &Theme,
     selector: String,
     color: gpui::Hsla,
 ) -> gpui::Stateful<gpui::Div> {
@@ -1598,7 +1598,7 @@ pub(crate) fn archived_worker_toggle(
     button
 }
 
-pub(crate) fn archived_worker_row(theme: &Theme, selector: String) -> gpui::Stateful<gpui::Div> {
+pub(crate) fn archived_worker_row(_theme: &Theme, selector: String) -> gpui::Stateful<gpui::Div> {
     div()
         .id(SharedString::from(selector.clone()))
         .debug_selector(move || selector.clone())
@@ -1759,7 +1759,7 @@ pub(crate) fn panel_reference_row(theme: &Theme, id: String) -> gpui::Stateful<g
         .hover(|el| el.bg(theme.element_hover))
 }
 
-pub(crate) fn reference_label(theme: &Theme, label: SharedString, color: gpui::Hsla) -> gpui::Div {
+pub(crate) fn reference_label(_theme: &Theme, label: SharedString, color: gpui::Hsla) -> gpui::Div {
     div()
         .flex_none()
         .text_size(crate::typography::ui_rems(10.0))
@@ -1778,7 +1778,7 @@ pub(crate) fn wake_toggle(
     accessible: String,
     border: gpui::Hsla,
     text: gpui::Hsla,
-    active: bool,
+    _active: bool,
     dimmed: bool,
 ) -> gpui::Stateful<gpui::Div> {
     let button = div()
@@ -1804,7 +1804,7 @@ pub(crate) fn wake_toggle(
 }
 
 pub(crate) fn held_wake_badge(
-    theme: &Theme,
+    _theme: &Theme,
     selector: String,
     label: String,
     border: gpui::Hsla,

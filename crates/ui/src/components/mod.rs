@@ -210,7 +210,7 @@ fn button_full(
                 .bg(theme.text)
                 .text_color(theme.on_solid)
                 .font_weight(gpui::FontWeight::MEDIUM)
-                .when(!disabled, |el| el.hover(|el| el.opacity(0.9)));
+                .when(!disabled, |el| el.hover(|el| el.opacity(0.9)))
                 .when_some(theme.ui_style.design_roles.control_radius, |el, radius| el.rounded(px(radius)))
                 .when_some(theme.ui_style.design_roles.primary_colour, |el, role| { let colour = role.colour(theme); el.bg(colour).text_color(theme.identity_text(colour)) })
                 .child(label)

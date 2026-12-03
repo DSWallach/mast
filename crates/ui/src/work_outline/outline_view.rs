@@ -2665,13 +2665,6 @@ impl OutlineView {
         let focused = self.focus.contains_focused(window, cx);
         range
             .map(|list_ix| {
-                let depth_at = |index: usize| match create {
-                    Some((slot, depth)) if index == slot => Some(depth),
-                    Some((slot, _)) if index > slot => {
-                        self.model.rows.get(index - 1).map(|row| row.depth)
-                    }
-                    _ => self.model.rows.get(index).map(|row| row.depth),
-                };
                 match create {
                     Some((slot, editor_depth)) if list_ix == slot => {
                         self.render_editor_row(editor_depth, compact, &theme, cx)
@@ -3693,7 +3686,7 @@ type GlyphHandlers = (
 fn item_body(
     key: &str,
     item: &ItemRow,
-    selected: bool,
+    _selected: bool,
     compact_chat: Option<AnyElement>,
     open_details: Option<GlyphHandlers>,
     proposals: Option<AnyElement>,
