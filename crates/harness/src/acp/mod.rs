@@ -1139,6 +1139,15 @@ impl AcpHarness {
         controls: RunControls,
         agent_tools: Option<crate::AgentToolsInjection>,
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
+        let profile = controls.context_profile.as_ref();
+        crate::context_profile::warn_best_effort(self.id(), profile);
+        // ACP has no native tool allowlist: the policy cannot be enforced, so
+        // log that once (the Compact MCP catalog still applies).
+        crate::launch_policy::warn_unenforced(
+            self.id(),
+            profile,
+            agent_tools.as_ref().and_then(|tools| tools.tool_policy.as_ref()),
+        );
         crate::require_read_only_support(self.id(), &request)?;
         crate::require_instruction_support(self.id(), &self.instruction_support(), &request)?;
         crate::require_named_agent_support(self.id(), self.capabilities(), &request)?;
@@ -1178,6 +1187,9 @@ impl AcpHarness {
                 crate::account_home::is_sandboxed_worker(request.sandbox, agent_tools.as_ref()),
             )
             .await?;
+        let agent_tools = agent_tools.filter(|tools| {
+            profile.is_none_or(|profile| crate::context_profile::allows_server(profile, &tools.server_name))
+        });
         let stdin = child
             .stdin
             .take()
@@ -2421,6 +2433,7 @@ mod session_lifecycle_tests {
             }),
             steering,
             interrupt: crate::CancellationToken::new(),
+            context_profile: None,
             approval: None,
         };
         let request = RunRequest {

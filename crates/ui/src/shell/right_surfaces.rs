@@ -82,6 +82,9 @@ impl Shell {
                     )
                 }),
                 RightSurface::Settings => Some((*surface, "Settings".into(), false, None)),
+                RightSurface::WorkItem(id) => self
+                    .work_item_tab_title(*id, cx)
+                    .map(|(title, detail)| (*surface, title, false, detail)),
                 RightSurface::Picker
                 | RightSurface::Details
                 | RightSurface::Item
@@ -112,6 +115,7 @@ impl Shell {
             | RightSurface::Artifact(_)
             | RightSurface::SideChat(_)
             | RightSurface::Settings
+            | RightSurface::WorkItem(_)
             | RightSurface::Browser(_) => {
                 return None;
             }
@@ -239,7 +243,8 @@ impl Shell {
             | RightSurface::Details
             | RightSurface::Item
             | RightSurface::Review
-            | RightSurface::Settings => {}
+            | RightSurface::Settings
+            | RightSurface::WorkItem(_) => {}
         }
         self.sync_explorer_selection(cx);
         cx.notify();
@@ -1423,6 +1428,10 @@ impl Shell {
         if surface == RightSurface::Review {
             return;
         }
+        if let RightSurface::WorkItem(id) = surface {
+            self.close_work_item_surface(id, cx);
+            return;
+        }
         let was_active = self.resolved_right_active(cx) == surface;
         let key = self.panel_key(cx);
         let files = match surface {
@@ -1479,7 +1488,8 @@ impl Shell {
             | RightSurface::Item
             | RightSurface::Team
             | RightSurface::Review
-            | RightSurface::Settings => {}
+            | RightSurface::Settings
+            | RightSurface::WorkItem(_) => {}
         }
         self.panels.update(&key, |p| {
             if p.right_active == surface {
@@ -1698,6 +1708,7 @@ impl Shell {
                 RightSurface::Item => self.render_item_tab(cx),
                 RightSurface::Team => self.render_team_tab(cx),
                 RightSurface::Settings => self.render_settings_tab(cx),
+                RightSurface::WorkItem(id) => self.render_work_item_tab(id, cx),
                 RightSurface::Browser(id) => self
                     .browsers
                     .get(&id)
@@ -1876,6 +1887,15 @@ impl Shell {
                                     this.add_history_surface(cx);
                                 }),
                             ),
+                        )
+                    })
+                    .when(self.active_chat_work_item(cx).is_some(), |el| {
+                        el.child(
+                            row("surface-card-work-item", icons::CHECKLIST, "Work item")
+                                .debug_selector(|| "surface-card-work-item".into())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.add_work_item_surface(cx);
+                                })),
                         )
                     })
                     .child(

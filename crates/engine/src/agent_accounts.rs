@@ -60,7 +60,7 @@ use mast_proto::{
 };
 
 use crate::managed_accounts::ManagedAccounts;
-use crate::quota_broker::{ProbeAccount, ProbeError};
+use crate::quota_broker::{ProbeAccount, ProbeError, ProbeReading};
 use crate::repos::home_dir;
 use crate::{EngineError, new_id, now_ms};
 
@@ -1935,9 +1935,24 @@ impl AgentAccounts {
                     .await
                     .map_err(|error| error.probe(refreshable.get(), &token))?
                     .ok_or_else(unavailable)?;
-                // The broker estimates from its own last reading instead.
-                if usage.stale_for.is_some() {
-                    return Err(ProbeError::ClaudeUsageRateLimited(quota_login_generation(&token)));
+                // Preserve the token gate's last good reading as a rate-limited
+                // fallback (with its true observation age) rather than throwing
+                // it away on a cold broker.
+                if let Some(stale_for) = usage.stale_for {
+                    let generation = quota_login_generation(&token);
+                    if quota_windows_complete(harness, &usage) {
+                        let account = self.claude_probe_account(&token).await;
+                        return Err(ProbeError::ClaudeUsageRateLimitedCached {
+                            login_generation: generation,
+                            reading: ProbeReading {
+                                windows: usage.windows,
+                                credit_budget_fraction: None,
+                            },
+                            account,
+                            observed_age: stale_for,
+                        });
+                    }
+                    return Err(ProbeError::ClaudeUsageRateLimited(generation));
                 }
                 let account = self.claude_probe_account(&token).await;
                 (usage, account)
@@ -2011,9 +2026,24 @@ impl AgentAccounts {
                     .await
                     .map_err(|error| error.probe(refreshable, &token))?
                     .ok_or_else(|| ProbeError::Unavailable("no usage data returned".into()))?;
-                // A rate-limited token's last good reading is not a current one.
-                if usage.stale_for.is_some() {
-                    return Err(ProbeError::ClaudeUsageRateLimited(quota_login_generation(&token)));
+                // A rate-limited token's last good reading is not a live one,
+                // but carries its original observation age as a verified
+                // fallback when the broker has no reading yet.
+                if let Some(stale_for) = usage.stale_for {
+                    let generation = quota_login_generation(&token);
+                    if quota_windows_complete(harness, &usage) {
+                        let account = self.claude_probe_account(&token).await;
+                        return Err(ProbeError::ClaudeUsageRateLimitedCached {
+                            login_generation: generation,
+                            reading: ProbeReading {
+                                windows: usage.windows,
+                                credit_budget_fraction: None,
+                            },
+                            account,
+                            observed_age: stale_for,
+                        });
+                    }
+                    return Err(ProbeError::ClaudeUsageRateLimited(generation));
                 }
                 (usage, self.claude_probe_account(&token).await)
             }
@@ -2615,7 +2645,9 @@ fn quota_windows_complete(harness: HarnessId, usage: &UsageSnapshot) -> bool {
                 })
                 && (!codex_plan_has_session(usage.plan_label.as_deref()) || has("Session"))
         }
-        HarnessId::ClaudeCode => has("Session") && has("Week"),
+        // A plan without a 5-hour limit, or an idle one, sends no Session window;
+        // the Week alone is a complete reading and the broker caps what arrives.
+        HarnessId::ClaudeCode => has("Week"),
         HarnessId::Antigravity => {
             !usage.windows.is_empty()
                 && usage.windows.iter().all(|window| {
@@ -3872,7 +3904,11 @@ mod tests {
         let probed = accounts
             .quota_probe_managed(&managed, HarnessId::ClaudeCode, &id)
             .await;
-        assert!(matches!(probed, Err(ProbeError::ClaudeUsageRateLimited(_))));
+        assert!(matches!(
+            probed,
+            Err(ProbeError::ClaudeUsageRateLimited(_)
+                | ProbeError::ClaudeUsageRateLimitedCached { .. })
+        ));
     }
 
     #[tokio::test]
@@ -4210,8 +4246,9 @@ mod tests {
                 &snapshot(plan, vec![("Session", 0.1), ("Week", 0.0)])
             ));
         }
-        // Claude still needs both of its windows.
-        assert!(!quota_windows_complete(HarnessId::ClaudeCode, &snapshot("", vec![("Week", 0.1)])));
+        // Claude needs its Week; the Session is optional (plans without a 5-hour window).
+        assert!(quota_windows_complete(HarnessId::ClaudeCode, &snapshot("", vec![("Week", 0.1)])));
+        assert!(!quota_windows_complete(HarnessId::ClaudeCode, &snapshot("", vec![("Session", 0.1)])));
         assert!(quota_windows_complete(
             HarnessId::ClaudeCode,
             &snapshot("", vec![("Session", 0.1), ("Week", 0.1)])

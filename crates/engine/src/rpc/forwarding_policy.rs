@@ -48,6 +48,7 @@ pub(super) fn forwardable(method: &str) -> bool {
             | methods::TOKEN_USAGE
             | methods::HAND_OFF_ORCHESTRATOR
             | methods::ADOPT_MANAGER_CHAT
+            | methods::REPARENT_CHAT
             | methods::GET_PERMISSION_RULES
             | methods::REMOVE_PERMISSION_RULE
             | methods::INSTALL_HARNESS
@@ -57,6 +58,10 @@ pub(super) fn forwardable(method: &str) -> bool {
             | methods::GET_QUOTA_SETTINGS
             | methods::SET_QUOTA_SETTINGS
             | methods::GET_QUOTA_HEADROOM
+            // Space context profiles (`.mast/AGENTS.md` and `.mast/context.toml`)
+            // live on the device hosting the Space.
+            | methods::GET_SPACE_CONTEXT_PROFILE
+            | methods::SAVE_SPACE_CONTEXT_PROFILE
             | methods::GET_LIVING_DOCS
             | methods::REGISTER_LIVING_DOC
             | methods::GET_MODEL_STATS

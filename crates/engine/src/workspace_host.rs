@@ -260,6 +260,8 @@ struct WorkspaceHostInner {
     /// durable snapshot; claimed together with the next snapshot save.
     /// Lock order: `reg` before this.
     pending_ledger_marks: Mutex<Vec<String>>,
+    /// The doc debt ledger the completion gate reads (set once at engine assembly).
+    doc_debt: Mutex<Option<Arc<crate::living_docs::LivingDocStore>>>,
     /// The approval rules `propose_approval_rule` proposed on this device; Accept checks it.
     approval_proposals: crate::approval_proposals::ProposalLedger,
     /// No registry server will ever ack this replica's writes (no edge is
@@ -276,6 +278,35 @@ pub type PeerAliveHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn check_manager_handoff_reservation(
+    doc: &RegistryDoc,
+    from: &str,
+    to: &str,
+    operation: &str,
+    scope: Option<&str>,
+) -> Result<(), String> {
+    let Some(scope) = scope else { return Ok(()) };
+    let kind = mast_proto::StandingRoleKind::Manager;
+    let owns_role = doc.standing_role_chat(kind, scope).as_deref() == Some(from);
+    let owns_reservation = doc
+        .pending_standing_hand_off(kind, scope)
+        .is_some_and(|pending| {
+            pending.from_chat_id == from
+                && pending.to_chat_id == to
+                && pending.operation_id == operation
+        });
+    let active = doc
+        .chat(from)
+        .map_err(|error| error.to_string())?
+        .is_some_and(|chat| !chat.archived);
+    if !owns_role || !owns_reservation || !active {
+        return Err(
+            "The Manager role or its saved reservation changed before handoff could commit".into(),
+        );
+    }
+    Ok(())
 }
 
 /// Pure sidebar-preference projection shared by startup watch construction and
@@ -522,6 +553,7 @@ impl WorkspaceHost {
                 presence_watch: Mutex::new(PresenceWatch::default()),
                 room_joined_at: std::sync::atomic::AtomicI64::new(0),
                 pending_ledger_marks: Mutex::new(Vec::new()),
+                doc_debt: Mutex::new(None),
                 approval_proposals: Default::default(),
                 local_authority: std::sync::atomic::AtomicBool::new(local_authority),
                 fail_reparent: std::sync::atomic::AtomicBool::new(false),
@@ -968,6 +1000,12 @@ impl WorkspaceHost {
         self.inner.fail_reparent.store(fail, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Point `chat_id` at `new_parent` (`None` detaches it); see
+    /// `RegistryDoc::set_chat_parent`. `Ok(false)` when nothing changed.
+    pub fn set_chat_parent(&self, chat_id: &str, new_parent: Option<&str>, actor: &str, at_ms: i64) -> Result<bool, String> {
+        self.mutate(|doc| doc.set_chat_parent(chat_id, new_parent, actor, at_ms))
+    }
+
     pub fn hand_off_chat_children(&self, from: &str, to: &str, actor: &str, at_ms: i64) -> Result<(Vec<String>, bool), String> {
         self.mutate(|doc| doc.hand_off_chat_children(from, to, actor, at_ms))
     }
@@ -1324,6 +1362,22 @@ impl WorkspaceHost {
         self.read(|doc| doc.pending_standing_hand_off(role, scope_item_id))
     }
 
+    pub(crate) fn pending_manager_handoff_to(
+        &self,
+        chat: &str,
+    ) -> Option<mast_proto::PendingStandingHandOff> {
+        self.read(|doc| {
+            doc.standing_roles()
+                .into_iter()
+                .filter(|role| {
+                    role.role == mast_proto::StandingRoleKind::Manager
+                        && role.state == mast_proto::StandingRoleState::HandingOff
+                })
+                .filter_map(|role| doc.pending_standing_hand_off(role.role, &role.scope_item_id))
+                .find(|pending| pending.to_chat_id == chat)
+        })
+    }
+
     /// Read-only precheck of a hand-off launch against the standing role
     /// `from` holds. `to_space` stands in for a successor not yet created.
     pub fn check_standing_role_hand_off(&self, from: &str, to: &str, to_space: Option<&str>) -> Result<(), String> {
@@ -1336,6 +1390,19 @@ impl WorkspaceHost {
     /// already replaced by a different chat is an error.
     pub fn rotate_standing_role_for_chat(&self, from: &str, to: &str) -> Result<Option<mast_proto::StandingRole>, String> {
         self.mutate(|doc| doc.rotate_standing_role_for_chat(from, to))
+    }
+
+    pub(crate) fn rotate_standing_role_for_handoff(
+        &self,
+        from: &str,
+        to: &str,
+        operation: &str,
+        manager_scope: Option<&str>,
+    ) -> Result<Option<mast_proto::StandingRole>, String> {
+        self.mutate(|doc| {
+            check_manager_handoff_reservation(doc, from, to, operation, manager_scope)?;
+            doc.rotate_standing_role_for_chat(from, to)
+        })
     }
 
     pub(crate) fn hand_off_recorded(&self, from: &str, to: &str) -> bool {
@@ -1383,6 +1450,7 @@ impl WorkspaceHost {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn complete_user_chat_hand_off(
         &self,
         from: &str,
@@ -1391,8 +1459,10 @@ impl WorkspaceHost {
         operation_id: &str,
         archive: Option<bool>,
         automatic: bool,
+        manager_scope: Option<&str>,
     ) -> Result<(), String> {
         self.mutate(|doc| {
+            check_manager_handoff_reservation(doc, from, to, operation_id, manager_scope)?;
             doc.complete_user_chat_hand_off(from, to, requested, operation_id, archive, automatic)
         })
     }
@@ -1958,6 +2028,11 @@ impl WorkspaceHost {
         self.work_outline_mutate_admin_with_receipt(mutation, actor, admin_space, guard, ledger_keys).map(|(reply, _)| reply)
     }
 
+    /// Wire the doc debt ledger the completion gate checks.
+    pub(crate) fn set_doc_debt_gate(&self, store: Option<Arc<crate::living_docs::LivingDocStore>>) {
+        *lock(&self.inner.doc_debt) = store;
+    }
+
     pub(crate) fn work_outline_mutate_admin_with_receipt(
         &self, mutation: &mast_proto::WorkOutlineMutation, actor: &mast_proto::WorkOutlineActor,
         admin_space: Option<&str>, guard: Option<&crate::work_outline::ManagerGuard>, ledger_keys: &[String],
@@ -2036,6 +2111,26 @@ impl WorkspaceHost {
                     if !self.inner.approval_proposals.verify(&saved.rule.id, &saved.space_id, chat, &crate::approval_proposals::rule_fingerprint(&saved.rule), now) {
                         return Err(mast_proto::WorkOutlineError::new(mast_proto::WorkOutlineErrorCode::Invalid,
                             "This approval card was not made by the proposal tool, or its rule has changed since. Decline it and ask the agent to propose the rule again"));
+                    }
+                }
+            }
+            let debt_store = lock(&self.inner.doc_debt).clone();
+            // Only a completion is gated: look at the status before building a snapshot.
+            let completed = Some(mast_proto::WorkItemStatus::Completed);
+            let gated_item = match &prepared {
+                mast_proto::WorkOutlineMutation::UpdateWorkItem(params) if params.changes.status == completed => {
+                    Some(params.work_item_id.as_str())
+                }
+                mast_proto::WorkOutlineMutation::CreateWorkItem(params) if params.status == completed => {
+                    params.parent_work_item_id.as_deref()
+                }
+                _ => None,
+            };
+            if let (Some(store), Some(item)) = (debt_store, gated_item) {
+                if let Some(space) = doc.work_item_space(item) {
+                    let snapshot = doc.work_outline_snapshot(&space, synced);
+                    if let Some(refusal) = crate::living_docs::debt_gate::completion_refusal(&store, &snapshot, &prepared, actor) {
+                        return Err(mast_proto::WorkOutlineError::new(mast_proto::WorkOutlineErrorCode::Invalid, refusal));
                     }
                 }
             }
@@ -2471,6 +2566,22 @@ impl WorkspaceHost {
 
     pub(crate) fn coordination_approval(&self, id: &str) -> Option<mast_proto::UserActionRequestView> {
         self.read(|doc| doc.user_action_request(id))
+    }
+
+    pub(crate) fn prepare_launch_instruction_revision(
+        &self,
+        params: &mast_proto::CreateInstructionRevisionParams,
+    ) -> Result<mast_proto::InstructionRevisionBody, mast_proto::WorkOutlineError> {
+        self.read(|doc| doc.instruction_revision_body(params, crate::now_ms()))
+    }
+
+    pub(crate) fn save_launch_instruction_revision(
+        &self,
+        params: &mast_proto::CreateInstructionRevisionParams,
+        actor: &mast_proto::WorkOutlineActor,
+        body: mast_proto::InstructionRevisionBody,
+    ) -> Result<String, mast_proto::WorkOutlineError> {
+        self.mutate(|doc| doc.save_instruction_revision(params, actor, crate::now_ms(), Some(body)))
     }
 
     /// A live instruction revision with its integrity verified.
@@ -3033,6 +3144,20 @@ impl WorkspaceHost {
     pub fn chat_launch_role(&self, chat_id: &str) -> Option<String> {
         self.registry_row(mast_doc::KIND_CHATS, chat_id)
             .and_then(|row| row.fields.get("launchRole").and_then(|v| v.as_str().map(str::to_owned)))
+    }
+
+    /// Record, once, that quota failover moved the chat's launch. Later calls
+    /// keep the first value. Returns whether this call wrote it.
+    pub fn set_chat_launch_failover_if_absent(&self, chat_id: &str, failover: &mast_proto::LaunchFailover) -> Result<bool, EngineError> {
+        let value = serde_json::to_value(failover).map_err(|e| EngineError::Other(e.to_string()))?;
+        Ok(self.mutate(|doc| doc.set_chat_launch_failover_if_absent(chat_id, value))?)
+    }
+
+    /// The failover recorded on the chat row, if its launch was moved.
+    pub fn chat_launch_failover(&self, chat_id: &str) -> Option<mast_proto::LaunchFailover> {
+        self.registry_row(mast_doc::KIND_CHATS, chat_id)
+            .and_then(|row| row.fields.get("launchFailover").cloned())
+            .and_then(|value| serde_json::from_value(value).ok())
     }
 
     /// Stamp the model the harness reported it ran the chat on. Best-effort.
@@ -5285,7 +5410,7 @@ mod tests {
     fn session_row(chat: &str, device: &str, status: mast_proto::SessionStatus) -> mast_proto::Session {
         mast_proto::Session { chat_id: chat.into(), device_id: device.into(), status,
             started_at: None, updated_at: chrono::Utc::now(), last_completed_turn: None,
-            awaiting_input: None, last_turn_tool_failures: None, todo_progress: None }
+            awaiting_input: None, last_turn_tool_failures: None, todo_progress: None, job_wait: None }
     }
 
     #[test]

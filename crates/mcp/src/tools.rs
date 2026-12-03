@@ -58,6 +58,8 @@ const MAX_WAIT: Duration = Duration::from_secs(3600);
 /// MCP clients drop a tool call that is silent for about 1990 s, so a wait
 /// returns `stillRunning` before that and the caller calls again.
 const WAIT_CAP: Duration = Duration::from_secs(1500);
+const DEFAULT_READ_CHAT_LIMIT: usize = 6;
+const WAIT_REPLY_CHARS: usize = 2_000;
 /// Largest text one message carries in a tool result (the tail is kept).
 const MAX_MESSAGE_BYTES: usize = 24_000;
 /// Largest combined message text in one tool result.
@@ -127,6 +129,9 @@ fn render_check_content(mut value: Value, with_images: bool) -> (Value, Vec<Valu
     let Some(object) = value.as_object_mut() else {
         return (value, content);
     };
+    if object.contains_key("renderUnavailable") {
+        return (value, content);
+    }
     let single = object.remove("screenshot");
     if !with_images {
         // Images are the bulk of the reply; errors and warnings stay.
@@ -140,7 +145,7 @@ fn render_check_content(mut value: Value, with_images: bool) -> (Value, Vec<Valu
         if omitted {
             object.insert(
                 "screenshotsOmitted".into(),
-                json!("Pass screenshots: true to attach the images."),
+                json!("Older engines only: pass screenshots: true to attach the images. Current engines return PNG paths instead."),
             );
         }
         return (value, content);
@@ -208,6 +213,8 @@ struct ListModelsArgs {
 #[derive(Deserialize, Default)]
 struct ListChatsArgs {
     project: Option<String>,
+    #[serde(default)]
+    all_projects: bool,
     device: Option<String>,
     #[serde(default)]
     include_archived: bool,
@@ -914,6 +921,8 @@ impl Tools {
         if let Some(project) = args.project.as_deref() {
             let space = self.mast.resolve_space(project).await?;
             chats.retain(|c| c.space_id.as_deref() == Some(space.id.as_str()));
+        } else if let Some(origin) = origin.filter(|o| !o.personal_assistant && !args.all_projects) {
+            chats.retain(|c| c.space_id.as_deref() == Some(origin.space_id.as_str()));
         }
         if args.device.is_some() {
             let device = self.mast.resolve_device_id(args.device.as_deref()).await?;
@@ -1057,6 +1066,51 @@ impl Tools {
         Ok(result)
     }
 
+    /// The sandbox a new child gets, never wider than its caller's. A Lead's
+    /// stored sandbox caps its workers; a Lead stored read-only may still start
+    /// children up to workspace-write (the engine re-checks it). Out of
+    /// `create_chat`: its frame sits near the debug worker-stack budget.
+    #[inline(never)]
+    async fn child_sandbox(
+        &self,
+        agent_mode: bool,
+        caller: Option<&Chat>,
+        requested_sandbox: Option<SandboxLevel>,
+    ) -> anyhow::Result<SandboxLevel> {
+        let Some(caller) = caller else {
+            return Ok(requested_sandbox.unwrap_or(SandboxLevel::WorkspaceWrite));
+        };
+        let caller_is_lead = agent_mode
+            && caller.config.as_ref().is_some_and(|c| c.sandbox == SandboxLevel::ReadOnly)
+            && self.caller_is_lead().await;
+        let cap = if caller_is_lead {
+            SandboxLevel::WorkspaceWrite
+        } else {
+            caller.config.as_ref().map(|c| c.sandbox).unwrap_or(SandboxLevel::WorkspaceWrite)
+        };
+        match requested_sandbox {
+            Some(level) if sandbox_rank(level) > sandbox_rank(cap) => anyhow::bail!(
+                "sandbox {} is more permissive than this chat's ({}); a child chat \
+                 can never have a wider sandbox than its parent (only a Lead's \
+                 workers may exceed their read-only parent, up to workspace-write)",
+                sandbox_name(level),
+                sandbox_name(cap)
+            ),
+            Some(level) => Ok(level),
+            None => Ok(std::cmp::min_by_key(SandboxLevel::WorkspaceWrite, cap, |l| sandbox_rank(*l))),
+        }
+    }
+
+    /// Whether the calling agent is a Lead (its engine says so on the item read).
+    async fn caller_is_lead(&self) -> bool {
+        self.mast
+            .agent_tool(agent_tool_names::READ_CURRENT, json!({}))
+            .await
+            .ok()
+            .and_then(|current| current.get("callerIsLead").and_then(Value::as_bool))
+            .unwrap_or(false)
+    }
+
     async fn create_chat(
         &self,
         origin: Option<&AgentOrigin>,
@@ -1129,28 +1183,7 @@ impl Tools {
             ),
             None => None,
         };
-        let sandbox = match &caller {
-            Some(caller) => {
-                let cap = caller
-                    .config
-                    .as_ref()
-                    .map(|c| c.sandbox)
-                    .unwrap_or(SandboxLevel::WorkspaceWrite);
-                match requested_sandbox {
-                    Some(level) if sandbox_rank(level) > sandbox_rank(cap) => anyhow::bail!(
-                        "sandbox {} is more permissive than this chat's ({}); a child chat \
-                         can never have a wider sandbox than its parent",
-                        sandbox_name(level),
-                        sandbox_name(cap)
-                    ),
-                    Some(level) => level,
-                    None => std::cmp::min_by_key(SandboxLevel::WorkspaceWrite, cap, |l| {
-                        sandbox_rank(*l)
-                    }),
-                }
-            }
-            None => requested_sandbox.unwrap_or(SandboxLevel::WorkspaceWrite),
-        };
+        let sandbox = Box::pin(self.child_sandbox(origin.is_some(), caller.as_ref(), requested_sandbox)).await?;
         // Auto (full access, never asks) is never wider than the parent: only
         // a chat that is itself on Auto may start an Auto child.
         let auto_approve = args.auto_approve.unwrap_or(false);
@@ -1164,7 +1197,7 @@ impl Tools {
                  omit autoApprove to start the child on Ask"
             );
         }
-        let lead_requested = matches!(args.standing_role.as_deref().map(str::trim), Some("lead" | "coordinator"));
+        let lead_requested = matches!(args.standing_role.as_deref().map(str::trim), Some("lead" | "coordinator" | "manager"));
         let may_reuse = !args.new_chat && !lead_requested
             && args.work_item_id.as_deref().is_some_and(|item| !item.trim().is_empty());
         // An item worker can reuse a live chat or continue a stopped one with
@@ -1197,41 +1230,9 @@ impl Tools {
         if args.model.as_deref().is_none_or(|m| m.trim().is_empty()) {
             tracing::debug!(?harness, model = ?model, "create_chat had no model; filled in the Mast default");
         }
-        let mut model_options = serde_json::Map::new();
-        if let Some(window) = &args.context_window {
-            let window = match window {
-                Value::String(s) => s.trim().to_owned(),
-                Value::Number(n) => n.to_string(),
-                _ => anyhow::bail!("contextWindow must be a token count or \"default\""),
-            };
-            if model.is_none() {
-                anyhow::bail!(
-                    "pass `model` with contextWindow: {harness:?} has no default model, so its \
-                     context choices cannot be checked"
-                );
-            }
-            let models = match &catalog {
-                Some(Ok(models)) => models,
-                Some(Err(e)) => anyhow::bail!("could not check contextWindow: {e}"),
-                None => anyhow::bail!("could not check contextWindow: no model catalog"),
-            };
-            let choices: Vec<&str> = models
-                .iter()
-                .filter(|m| Some(&m.id) == model.as_ref())
-                .flat_map(|m| &m.options)
-                .filter(|o| o.id == "contextWindow")
-                .flat_map(|o| &o.choices)
-                .map(|c| c.id.as_str())
-                .collect();
-            if !choices.contains(&window.as_str()) {
-                anyhow::bail!(
-                    "contextWindow {window:?} is not offered by {harness:?} for this model; \
-                     available: {} (see list_models)",
-                    if choices.is_empty() { "none".to_owned() } else { choices.join(", ") }
-                );
-            }
-            model_options.insert("contextWindow".into(), Value::String(window));
-        }
+        let model_options = context_window_options(
+            args.context_window.as_ref(), harness, model.as_ref(), catalog.as_ref(),
+        )?;
         let config = ChatConfig {
             approval_rules: false,
             harness,
@@ -1449,14 +1450,16 @@ impl Tools {
             model: args.model.as_deref().map(str::trim).filter(|m| !m.is_empty()).map(str::to_owned),
             account_id: args.account_id.as_deref().map(str::trim).filter(|a| !a.is_empty()).map(str::to_owned),
         };
-        let standing: Option<&'static str> = match args.standing_role.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+        // `lead` is true for any standing role the child starts in; the name says which.
+        let standing_name: Option<&'static str> = match args.standing_role.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
             None => None,
             Some("lead") if work_item_id.is_some() => Some("lead"),
             Some("coordinator") if work_item_id.is_some() => Some("coordinator"),
-            Some(role @ ("lead" | "coordinator")) => anyhow::bail!("standingRole {role} needs a workItemId"),
-            Some(other) => anyhow::bail!("standingRole must be \"lead\" or \"coordinator\", not {other:?}"),
+            Some("manager") if work_item_id.is_some() => Some("manager"),
+            Some(role @ ("lead" | "coordinator" | "manager")) => anyhow::bail!("standingRole {role} needs a workItemId"),
+            Some(other) => anyhow::bail!("standingRole must be \"lead\", \"coordinator\" or \"manager\", not {other:?}"),
         };
-        let lead = standing.is_some();
+        let lead = standing_name.is_some();
         let review_role: Option<&'static str> = match args.role.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
             None => None,
             Some("verifier" | "reviewer") if lead => anyhow::bail!("role cannot be combined with standingRole"),
@@ -1513,7 +1516,7 @@ impl Tools {
                     inputs["workItemId"] = json!(item);
                 }
                 if args.new_chat { inputs["newChat"] = json!(true); }
-                if let Some(role) = standing { inputs["standingRole"] = json!(role); }
+                if let Some(name) = standing_name { inputs["standingRole"] = json!(name); }
                 if let Some(role) = review_role { inputs["role"] = json!(role); }
                 let mut legacy_inputs_hash = None;
                 if work_item_id.is_some() && !args.new_chat && !lead {
@@ -1603,7 +1606,7 @@ impl Tools {
                             // parallel) assignment; otherwise the engine continues the
                             // item's existing worker as a hand-off.
                             "separate": args.new_chat || lead || review,
-                            "standingRole": standing,
+                            "standingRole": standing_name,
                             "launchRole": review_role,
                             "sandboxRequested": requested_sandbox.is_some(),
                             "autoApproveRequested": args.auto_approve.is_some(),
@@ -1619,6 +1622,8 @@ impl Tools {
             }
             _ => None,
         };
+        let requested_harness = harness;
+        let requested_model = args.model.as_deref().map(str::trim).filter(|m| !m.is_empty()).map(str::to_owned);
         // The engine may have resolved a different harness or model than the
         // local defaults above (a Manager's worker default): report and keep
         // what the chat actually runs on.
@@ -1694,6 +1699,7 @@ impl Tools {
             "parentChatId": parent_chat_id,
             "replayed": replayed,
         });
+        add_failover_report(&mut result, requested_harness, requested_model, launched.as_ref());
         if let Some(item) = &work_item_id {
             result["workItemId"] = json!(item);
             result["executionRoot"] = json!(cwd);
@@ -1775,7 +1781,7 @@ impl Tools {
             result["sent"] = sent;
             if args.wait {
                 result["turn"] = self
-                    .await_turn(&chat, None, true, args.timeout_secs, now_millis())
+                    .await_turn(&chat, None, args.timeout_secs, Some(now_millis()))
                     .await?;
             }
         }
@@ -1808,7 +1814,7 @@ impl Tools {
             },
         );
         let total = rendered.len();
-        let limit = args.limit.unwrap_or(40).clamp(1, 500);
+        let limit = args.limit.unwrap_or(DEFAULT_READ_CHAT_LIMIT).clamp(1, 500);
         let end = total.saturating_sub(args.offset);
         let start = end.saturating_sub(limit);
         let (window, dropped) = cap_messages(
@@ -1831,6 +1837,8 @@ impl Tools {
         });
         if truncated {
             result["truncated"] = json!(true);
+        }
+        if start > 0 || truncated {
             result["nextOffset"] = json!(total - start);
         }
         Ok(result)
@@ -2000,7 +2008,7 @@ impl Tools {
             .await?;
         if args.wait {
             result["turn"] = self
-                .await_turn(&chat, baseline.as_ref(), true, args.timeout_secs, sent_at)
+                .await_turn(&chat, baseline.as_ref(), args.timeout_secs, Some(sent_at))
                 .await?;
         }
         Ok(result)
@@ -2065,7 +2073,7 @@ impl Tools {
             .reach_chat(origin, &args.chat, Reach::CommunicationScope)
             .await?;
         let turn = self
-            .await_turn(&chat, None, false, args.timeout_secs, 0)
+            .await_turn(&chat, None, args.timeout_secs, None)
             .await?;
         Ok(json!({ "chatId": chat.id, "title": chat.title, "turn": turn }))
     }
@@ -2615,54 +2623,75 @@ impl Tools {
     }
 
     /// Wait, then report the outcome with the assistant messages that
-    /// landed since `since_millis`.
+    /// landed since `since_millis`, or a preview of the last reply for a standalone wait.
     async fn await_turn(
         &self,
         chat: &Chat,
         baseline: Option<&Session>,
-        expect_turn: bool,
         requested_secs: Option<u64>,
-        since_millis: i64,
+        since_millis: Option<i64>,
     ) -> anyhow::Result<Value> {
         let started = std::time::Instant::now();
         let (outcome, session) = self
             .mast
-            .wait_for_turn(chat, baseline, expect_turn, wait_duration(requested_secs))
+            .wait_for_turn(
+                chat,
+                baseline,
+                since_millis.is_some(),
+                wait_duration(requested_secs),
+            )
             .await?;
         let elapsed_secs = started.elapsed().as_secs();
         let entries = self.mast.transcript(&chat.id).await.unwrap_or_default();
-        let rendered = render_entries(&entries, RenderOptions::default());
-        let replies: Vec<&RenderedMessage> = rendered
-            .iter()
-            .filter(|m| m.role == mast_doc::MessageRole::Assistant)
-            .filter(|m| m.created_at >= since_millis.saturating_sub(2_000))
-            .collect();
-        let replies: Vec<&RenderedMessage> = if replies.is_empty() {
-            rendered
-                .iter()
-                .rev()
-                .find(|m| m.role == mast_doc::MessageRole::Assistant)
-                .into_iter()
+        let rendered = render_entries(
+            &entries,
+            RenderOptions {
+                include_tools: since_millis.is_some(),
+                ..RenderOptions::default()
+            },
+        );
+        let assistants = || rendered.iter().filter(|m| m.role == mast_doc::MessageRole::Assistant);
+        let mut replies: Vec<RenderedMessage> = since_millis.map_or_else(Vec::new, |since| {
+            assistants()
+                .filter(|m| m.created_at >= since.saturating_sub(2_000))
+                .cloned()
                 .collect()
-        } else {
-            replies
-        };
+        });
+        if replies.is_empty() {
+            // Prefer the last assistant message that has text: a tool-only
+            // last message renders empty without tool lines.
+            let last = assistants()
+                .rfind(|m| !m.text.trim().is_empty())
+                .or_else(|| assistants().next_back());
+            replies.extend(last.cloned());
+        }
         let (status, _) = status_of(session.as_ref());
         let pending_input = last_pending_input(&rendered);
         let working = session
             .as_ref()
             .is_some_and(|s| s.status == SessionStatus::Working);
-        let (replies, dropped) = cap_messages(
-            replies.into_iter().cloned().collect(),
-            MAX_MESSAGE_BYTES,
-            MAX_RESULT_BYTES,
-        );
-        let truncated = dropped > 0 || replies.iter().any(|m| m.text_omitted_bytes.is_some());
+        let mut preview_chars = None;
+        let (replies, truncated) = if since_millis.is_none() {
+            if let Some(reply) = replies.last_mut() {
+                let chars = reply.text.chars().count();
+                if chars > WAIT_REPLY_CHARS
+                    && let Some((start, _)) = reply.text.char_indices().nth(chars - WAIT_REPLY_CHARS)
+                {
+                    preview_chars = Some(chars);
+                    reply.text.drain(..start);
+                }
+            }
+            (replies, preview_chars.is_some())
+        } else {
+            let (replies, dropped) = cap_messages(replies, MAX_MESSAGE_BYTES, MAX_RESULT_BYTES);
+            let truncated = dropped > 0 || replies.iter().any(|m| m.text_omitted_bytes.is_some());
+            (replies, truncated)
+        };
         let mut turn = json!({
             "outcome": outcome,
             "status": status,
-        "awaitingInput": session.as_ref().and_then(|s| s.awaiting_input.as_ref()),
-        "lastTurnToolFailures": session.as_ref().and_then(|s| s.last_turn_tool_failures.as_ref()),
+            "awaitingInput": session.as_ref().and_then(|s| s.awaiting_input.as_ref()),
+            "lastTurnToolFailures": session.as_ref().and_then(|s| s.last_turn_tool_failures.as_ref()),
             "timedOut": outcome == TurnOutcome::TimedOut,
             "pendingInput": pending_input,
             "replies": replies,
@@ -2683,9 +2712,12 @@ impl Tools {
         }
         if truncated {
             turn["truncated"] = json!(true);
-            turn["truncatedHint"] = json!(
-                "Only the tail of a long reply is returned; read earlier messages with read_chat."
-            );
+            turn["truncatedHint"] = if let Some(chars) = preview_chars {
+                turn["chars"] = json!(chars);
+                json!("The head of the reply was dropped; the tail is shown. Use read_chat for the full reply.")
+            } else {
+                json!("Only the tail of a long reply is returned; read earlier messages with read_chat.")
+            };
         }
         Ok(turn)
     }
@@ -2749,6 +2781,85 @@ fn check_existing_posture(chat: &Chat, args: &CreateChatArgs) -> anyhow::Result<
         );
     }
     Ok(())
+}
+
+/// The `contextWindow` model option for a request, checked against the model's
+/// catalog (see [`resolve_context_window`]). Out of `create_chat` for the same
+/// stack-frame reason as [`add_failover_report`].
+#[inline(never)]
+fn context_window_options(
+    requested: Option<&Value>,
+    harness: HarnessId,
+    model: Option<&String>,
+    catalog: Option<&anyhow::Result<Vec<mast_proto::Model>>>,
+) -> anyhow::Result<serde_json::Map<String, Value>> {
+    let mut model_options = serde_json::Map::new();
+    if let Some(window) = requested {
+        let window = match window {
+            Value::String(s) => s.trim().to_owned(),
+            Value::Number(n) => n.to_string(),
+            _ => anyhow::bail!("contextWindow must be a token count or \"default\""),
+        };
+        if model.is_none() {
+            anyhow::bail!(
+                "pass `model` with contextWindow: {harness:?} has no default model, so its \
+                 context choices cannot be checked"
+            );
+        }
+        let models = match catalog {
+            Some(Ok(models)) => models,
+            Some(Err(e)) => anyhow::bail!("could not check contextWindow: {e}"),
+            None => anyhow::bail!("could not check contextWindow: no model catalog"),
+        };
+        let choices: Vec<&str> = models
+            .iter()
+            .filter(|m| Some(&m.id) == model)
+            .flat_map(|m| &m.options)
+            .filter(|o| o.id == "contextWindow")
+            .flat_map(|o| &o.choices)
+            .map(|c| c.id.as_str())
+            .collect();
+        let window = resolve_context_window(&window, &choices).ok_or_else(|| anyhow::anyhow!(
+            "contextWindow {window:?} is not offered by {harness:?} for this model; \
+             available: {} (see list_models)",
+            if choices.is_empty() { "none".to_owned() } else { choices.join(", ") }
+        ))?;
+        model_options.insert("contextWindow".into(), Value::String(window));
+    }
+    Ok(model_options)
+}
+
+/// Say what was asked for next to what runs and, when the quota broker moved
+/// the launch, why. Out of `create_chat` so its (debug-build) stack frame stays
+/// small: the in-process engine tests run it beside the engine's own frames.
+#[inline(never)]
+fn add_failover_report(
+    result: &mut Value,
+    requested_harness: HarnessId,
+    requested_model: Option<String>,
+    launched: Option<&Value>,
+) {
+    result["requested"] = json!({ "harness": requested_harness, "model": requested_model });
+    let failover = launched.and_then(|r| r.get("failover")).filter(|f| f.is_object());
+    result["failedOver"] = json!(failover.is_some());
+    if let Some(failover) = failover {
+        result["failover"] = failover.clone();
+    }
+}
+
+/// The harness's own spelling of the requested context window. `200k`,
+/// `200000` and `200K` are one size; Claude Code lists `200k` and Codex
+/// `200000`, so the request is matched by tokens and the catalog's choice id
+/// is what is stored. `None` when the model does not offer that size.
+fn resolve_context_window(requested: &str, choices: &[&str]) -> Option<String> {
+    if let Some(exact) = choices.iter().find(|c| **c == requested) {
+        return Some((*exact).to_owned());
+    }
+    let tokens = mast_proto::parse_context_window_tokens(requested)?;
+    choices
+        .iter()
+        .find(|c| mast_proto::parse_context_window_tokens(c) == Some(tokens))
+        .map(|c| (*c).to_owned())
 }
 
 /// Permissiveness order of sandbox levels.

@@ -85,6 +85,7 @@ async fn main() {
                 }),
                 steering,
                 interrupt: interrupt.clone(),
+                context_profile: None,
                 approval: None,
             },
         )

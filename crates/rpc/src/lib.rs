@@ -346,6 +346,10 @@ pub mod methods {
     /// `mast_proto::AdoptManagerChatParams` → `AdoptManagerChatReply`.
     /// Forwardable to the chat's host (`manager-adopt-v1`).
     pub const ADOPT_MANAGER_CHAT: &str = "AdoptManagerChat";
+    /// Make a chat a child of another chat (or detach it).
+    /// `mast_proto::ReparentChatParams` → `ReparentChatReply`.
+    /// Forwardable to the chat's host (`chat-reparent-v1`).
+    pub const REPARENT_CHAT: &str = "ReparentChat";
     /// Send a side chat's not-yet-absorbed exchanges to its main chat as
     /// context: a Run when the main chat is idle, else a held queue row.
     /// `{ chatId }` (the side chat) → `mast_proto::AbsorbSideChatReply`.
@@ -486,6 +490,14 @@ pub mod methods {
     /// UI → engine, IPC-only: `ArtifactRenderResultParams {requestId,
     /// result? | error?}` → `ArtifactRenderResultReply {accepted}`.
     pub const ARTIFACT_RENDER_RESULT: &str = "ArtifactRenderResult";
+    /// `GetSpaceContextProfileParams {spaceId}` → `SpaceContextProfileFiles`
+    /// (`.mast/AGENTS.md`, `.mast/context.toml`, hashes and read diagnostics).
+    /// Forwardable (Space's owning device).
+    pub const GET_SPACE_CONTEXT_PROFILE: &str = "GetSpaceContextProfile";
+    /// `SaveSpaceContextProfileParams {spaceId, agentsMd?, contextToml?}` →
+    /// `SpaceContextProfileFiles`. Writes `.mast/AGENTS.md` and/or
+    /// `.mast/context.toml` atomically with optimistic hash checks. Forwardable.
+    pub const SAVE_SPACE_CONTEXT_PROFILE: &str = "SaveSpaceContextProfile";
     pub const WATCH_DEVICES: &str = "WatchDevices";
     pub const WATCH_SESSIONS: &str = "WatchSessions";
     /// Spaces registry (device+folder pairs) from the workspace doc.

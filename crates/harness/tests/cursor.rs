@@ -58,6 +58,7 @@ fn controls() -> (RunControls, mpsc::Sender<SteerMessage>, CancellationToken) {
         }),
         steering: steer_rx,
         interrupt: token.clone(),
+        context_profile: None,
         approval: None,
     };
     (controls, steer_tx, token)
@@ -546,6 +547,9 @@ fn instruction_request(
 
 fn tools_injection() -> mast_harness::AgentToolsInjection {
     mast_harness::AgentToolsInjection {
+        claude_worker_setting_sources: None,
+        tool_policy: None,
+        autonomous_leaf: false,
         server_name: "mast-agent".into(),
         command: PathBuf::from("/opt/mast/bin/mast"),
         args: vec!["mcp".into()],

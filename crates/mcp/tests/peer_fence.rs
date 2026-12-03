@@ -895,6 +895,9 @@ async fn peer_dispatch_works_through_both_injections_and_is_refused_after_hand_o
     for_both(|fence| async move {
         let lease = fence.a.sessions.agent_tokens().mint(&fence.manager, "run-old", SPACE_A, &fence.a.device_id);
         let injection = mast_harness::AgentToolsInjection {
+            claude_worker_setting_sources: None,
+            tool_policy: None,
+            autonomous_leaf: false,
             server_name: "mast-agent".into(),
             command: "mast".into(),
             args: vec!["mcp".into()],

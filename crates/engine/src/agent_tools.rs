@@ -53,11 +53,12 @@ use sha2::{Digest, Sha256};
 
 mod archive;
 mod await_background;
-pub use await_background::{clear_awaiting_background, declare_awaiting_background, is_awaiting_background};
+pub use await_background::{chat_job_waits, JobWait, clear_awaiting_background, declare_awaiting_background, is_awaiting_background};
 mod codespace;
 mod approved_build;
 mod directive_tools;
 mod living_doc_tools;
+mod spec_loop_tools;
 pub(crate) use codespace::is_codespace_approval_key;
 pub(crate) mod command_run;
 mod external_run_observed;
@@ -351,6 +352,13 @@ impl Drop for InFlightCall {
 }
 
 impl AgentTokens {
+    /// The doc debt ledger, for integration tests that need to owe a document.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn test_living_docs(&self) -> Option<Arc<crate::living_docs::LivingDocStore>> {
+        self.pending_handoffs.living_docs()
+    }
+
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
@@ -610,6 +618,9 @@ impl AgentToolsLaunch {
     pub fn injection(&self, token: &str) -> Option<AgentToolsInjection> {
         let ipc_port = self.ipc_port.or_else(bound_ipc_port)?;
         Some(AgentToolsInjection {
+            claude_worker_setting_sources: None,
+            tool_policy: None,
+            autonomous_leaf: false,
             server_name: agent_tools::SERVER_NAME.into(),
             command: self.command.clone(),
             args: self.args.clone(),
@@ -626,9 +637,10 @@ impl AgentToolsLaunch {
         &self,
         token: &str,
         harness: mast_proto::HarnessId,
+        autonomous: bool,
     ) -> Option<AgentToolsInjection> {
         let mut injection = self.injection(token)?;
-        injection.configure_catalog(harness);
+        injection.configure_catalog(harness, autonomous);
         Some(injection)
     }
 }
@@ -653,13 +665,21 @@ pub(crate) fn is_review_launch_role(stored: Option<&str>) -> bool {
     matches!(stored, Some("reviewer" | "verifier"))
 }
 
-/// The narrower of a chat's stored launch role and its item's spec: a review stamp or a
-/// Reviewer spec gives Verifier, and no stamp ever widens a Reviewer-spec chat.
+/// A review stamp wins even on a Worker's item. A Worker stamp fills in for an
+/// absent spec, while a present spec continues to govern non-review launches.
 pub(crate) fn narrowed_catalog_role(
     stored: Option<&str>,
-    assigned: Option<mast_proto::AgentRoleProfile>,
+    spec: Option<&mast_proto::WorkItemTaskSpec>,
 ) -> Option<mast_proto::AgentRoleProfile> {
-    if is_review_launch_role(stored) { Some(mast_proto::AgentRoleProfile::Verifier) } else { assigned }
+    use mast_proto::AgentRoleProfile::{Verifier, Worker};
+
+    if is_review_launch_role(stored) {
+        Some(Verifier)
+    } else if stored == Some("worker") && spec.is_none() {
+        Some(Worker)
+    } else {
+        assigned_catalog_role(spec)
+    }
 }
 
 /// Arguments every mutating tool shares.
@@ -1042,14 +1062,25 @@ fn check_child_auto_approve(
 /// access, never asks) needs an Auto parent; it forces full access in the
 /// Codex harness (read-only is never widened), so an Auto child counts as
 /// full access in the sandbox cap.
+///
+/// A Lead's runs are read-only at dispatch, so its stored sandbox (never
+/// wider than the Manager's) is the cap for its workers. One exemption: a
+/// Lead whose stored sandbox is itself read-only (as older builds stored
+/// every Lead) may still start children up to workspace-write whatever
+/// harness they run on (Antigravity cannot enforce read-only at all). Auto
+/// and Rules are still never wider than the Lead's.
 fn check_child_config(
     parent: Option<&mast_proto::ChatConfig>,
     child: &mast_proto::ChatConfig,
+    parent_is_lead: bool,
 ) -> Result<(), AgentToolError> {
     let parent_auto = parent.is_some_and(|c| c.auto_approve);
-    let cap = parent
-        .map(|c| c.sandbox)
-        .unwrap_or(SandboxLevel::WorkspaceWrite);
+    // A read-only Lead's cap is plain workspace-write: its own Auto does not lift it to full access.
+    let cap_rank = match parent {
+        Some(c) if parent_is_lead && c.sandbox == SandboxLevel::ReadOnly => sandbox_rank(SandboxLevel::WorkspaceWrite),
+        Some(c) => effective_rank(c.sandbox, parent_auto),
+        None => effective_rank(SandboxLevel::WorkspaceWrite, parent_auto),
+    };
     check_child_auto_approve(parent, child.auto_approve)?;
     let parent_rules = parent.is_some_and(|c| c.approval_rules);
     if child.approval_rules && !child.auto_approve && !parent_auto && !parent_rules {
@@ -1059,10 +1090,10 @@ fn check_child_config(
              Rules or Auto (never wider than its parent)",
         ));
     }
-    if effective_rank(child.sandbox, child.auto_approve) > effective_rank(cap, parent_auto) {
+    if effective_rank(child.sandbox, child.auto_approve) > cap_rank {
         return Err(AgentToolError::refused(
             AgentToolErrorCode::Forbidden,
-            "a child chat can never have a wider sandbox than its parent",
+            "a child chat can never have a wider sandbox than its parent (only a Lead's workers may exceed their read-only parent, up to workspace-write)",
         ));
     }
     Ok(())
@@ -1335,6 +1366,8 @@ pub struct AgentToolsService {
     linear: Mutex<Option<crate::linear::LinearService>>,
     /// Planning artifacts (`artifact_*` tools).
     artifacts: Mutex<Option<crate::artifacts::ArtifactsService>>,
+    /// The spec loop driver (`spec_loop`); `None` until the engine wires one.
+    spec_loop: Mutex<Option<Arc<crate::spec_loop_driver::SpecLoopDriver>>>,
     /// `(task id, current name)` of this device's scheduled tasks, for
     /// `briefing_read`; a plain reader, so it never retains the scheduler.
     scheduled_task_names: Mutex<Option<ScheduledTaskNames>>,
@@ -1358,6 +1391,14 @@ pub struct AgentToolsService {
 }
 
 impl AgentToolsService {
+    /// Whether this chat is a Lead (or a peer-hosted Lead). Kept out of line:
+    /// the async callers sit close to the debug worker stack budget.
+    #[inline(never)]
+    fn chat_is_lead(&self, chat_id: &str) -> bool {
+        self.workspace.standing_role_of_chat(chat_id).is_some_and(|role| role.role == mast_proto::StandingRoleKind::Lead)
+            || self.workspace.peer_lead_item(chat_id).is_some()
+    }
+
     pub fn new(
         tokens: Arc<AgentTokens>,
         workspace: WorkspaceHost,
@@ -1373,6 +1414,7 @@ impl AgentToolsService {
             child_claims: Mutex::new(()),
             linear: Mutex::new(None),
             artifacts: Mutex::new(None),
+            spec_loop: Mutex::new(None),
             scheduled_task_names: Mutex::new(None),
             pr_ticket_cache: Mutex::new(None),
             merge_queue: Mutex::new(None),
@@ -1422,6 +1464,10 @@ impl AgentToolsService {
     }
 
     /// Attach the engine's artifact service (engine assembly).
+    pub fn set_spec_loop(&self, driver: Arc<crate::spec_loop_driver::SpecLoopDriver>) {
+        *lock(&self.spec_loop) = Some(driver);
+    }
+
     pub fn set_artifacts(&self, artifacts: crate::artifacts::ArtifactsService) {
         *lock(&self.artifacts) = Some(artifacts);
     }
@@ -1654,7 +1700,7 @@ impl AgentToolsService {
             _ if context.chat_has_parent => {
                 let spec = self.workspace.chat_task_spec(&context.grant.chat_id, &context.grant.space_id);
                 let stored = self.workspace.chat_launch_role(&context.grant.chat_id);
-                narrowed_catalog_role(stored.as_deref(), assigned_catalog_role(spec.as_ref()))
+                narrowed_catalog_role(stored.as_deref(), spec.as_ref())
             }
             _ => None,
         }
@@ -1991,6 +2037,7 @@ impl AgentToolsService {
             tools::WORK_QUEUE_PAUSE => self.work_queue_pause(context, arguments),
             tools::MERGE_QUEUE_ARM => self.merge_queue_arm(context, arguments),
             tools::LIVING_DOC_REGISTER => self.living_doc_register(context, arguments),
+            tools::SPEC_LOOP => self.spec_loop(context, arguments),
             tools::CREATE_CHILD => self.create_child(context, arguments),
             tools::LINK => self.link(context, arguments),
             tools::EXTERNAL_RUN_UPSERT => self.external_run_upsert(context, arguments),
@@ -2071,9 +2118,14 @@ impl AgentToolsService {
                 let (service, caller) = self.artifact_call(context)?;
                 let role = self.catalog_role(context);
                 let scope = self.worker_plan_scope(context, role, &service, &caller);
+                let usage = lock(&self.sessions).as_ref().and_then(|sessions| sessions.token_usage());
                 let ancestors = self.project_ancestors(&caller.space_id, caller.work_item_id.as_deref());
                 let (plan_caller, inherited_from) = service.plan_reader(&caller, &ancestors);
-                let mut reply = service.agent_get_plan_from(&caller, &plan_caller, role, &scope)?;
+                let mut reply = service.agent_get_plan_from(&caller, &plan_caller, role, &scope, |rows| {
+                    if let Some(usage) = &usage {
+                        usage.record_profile_diagnostics(&caller.chat_id, &caller.run_id, rows);
+                    }
+                })?;
                 if let Some(item) = inherited_from {
                     reply["inheritedFromItemId"] = json!(item);
                 }
@@ -2660,6 +2712,7 @@ impl AgentToolsService {
                 "path": path,
                 "children": children,
             },
+            "callerIsLead": self.chat_is_lead(&context.grant.chat_id),
             "effectiveInstructions": agent.effective_instructions,
             "openUserActionRequests": agent.open_user_action_requests,
             "userActionRequests": snapshot.user_action_requests.iter().filter(|r| r.chat_id == context.grant.chat_id).collect::<Vec<_>>(),
@@ -4485,9 +4538,14 @@ impl AgentToolsService {
             )
             .into());
         }
-        // The project itself stands for its worker destination.
+        // The project itself stands for its worker destination, except when a
+        // Manager starts that project's own Manager.
         let mut args = args;
-        if let Some(item) = snapshot.item(&args.work_item_id)
+        if args.standing_role == Some(mast_proto::StandingRoleKind::Manager) {
+            self.check_manager_launch(&context, &snapshot, &args.work_item_id)?;
+        }
+        if args.standing_role != Some(mast_proto::StandingRoleKind::Manager)
+            && let Some(item) = snapshot.item(&args.work_item_id)
             && item.is_project
             && let Some(destination) = snapshot.worker_destination_for(&args.work_item_id)
             && !snapshot.is_within(destination, &root)
@@ -4510,7 +4568,13 @@ impl AgentToolsService {
                 mast_proto::resolve(
                     &snapshot,
                     &args.work_item_id,
-                    mast_proto::LaunchRole::Worker,
+                    // A Manager child takes the project's Manager default,
+                    // not the Worker one.
+                    if args.standing_role == Some(mast_proto::StandingRoleKind::Manager) {
+                        mast_proto::LaunchRole::Manager
+                    } else {
+                        mast_proto::LaunchRole::Worker
+                    },
                     &mast_proto::ExplicitChoice::default(),
                 )
                 .model
@@ -4522,7 +4586,8 @@ impl AgentToolsService {
             None => args.config,
         };
         if let Some(config) = &config {
-            check_child_config(caller.config.as_ref(), config)?;
+            let caller_is_lead = self.chat_is_lead(&context.grant.chat_id);
+            check_child_config(caller.config.as_ref(), config, caller_is_lead)?;
             if config.auto_approve {
                 tracing::info!(
                     parent_chat_id = %context.grant.chat_id,
@@ -4539,9 +4604,12 @@ impl AgentToolsService {
         // A caller that names a harness or model chose a new worker on purpose;
         // only an unqualified launch continues the item's stopped one.
         if args.standing_role.is_some_and(|role| {
-            !matches!(role, mast_proto::StandingRoleKind::Lead | mast_proto::StandingRoleKind::Coordinator)
+            !matches!(
+                role,
+                mast_proto::StandingRoleKind::Lead | mast_proto::StandingRoleKind::Coordinator | mast_proto::StandingRoleKind::Manager
+            )
         }) {
-            return Err(AgentToolError::invalid("a child can only be started as a lead or coordinator"));
+            return Err(AgentToolError::invalid("a child can only be started as a lead, a coordinator or a manager"));
         }
         // A caller can only narrow a child to a review; any other role is refused.
         if args.launch_role.is_some_and(|role| !matches!(role, mast_proto::LaunchRole::Reviewer | mast_proto::LaunchRole::Verifier))
@@ -4577,6 +4645,23 @@ impl AgentToolsService {
             requested_sandbox,
             requested_auto,
         })
+    }
+
+    /// A Manager may start the Manager of a project strictly inside its own
+    /// project, while that slot is vacant (the launch's slot check also
+    /// enforces one live holder). The new Manager keeps the caller as parent.
+    fn check_manager_launch(&self, context: &CallContext, snapshot: &mast_proto::WorkOutlineSnapshot, project: &str) -> Result<(), AgentToolError> {
+        let held = self.workspace.standing_role_of_chat(&context.grant.chat_id).filter(|role| role.role == mast_proto::StandingRoleKind::Manager);
+        let Some(role) = held else {
+            return Err(AgentToolError::invalid("only a Manager can start a Manager"));
+        };
+        if !snapshot.item(project).is_some_and(|item| item.is_project) {
+            return Err(AgentToolError::invalid("only a project has a Manager: make the item a project first (work_outline_admin project step)"));
+        }
+        if role.scope_item_id == project || !snapshot.is_within(&role.scope_item_id, project) {
+            return Err(WorkOutlineError::unauthorized("a Manager can only start the Manager of a project strictly inside its own project").into());
+        }
+        Ok(())
     }
 
     /// Authorize a Manager's Lead launch on a paired device, counted like a child launch.
@@ -5203,27 +5288,34 @@ mod tests {
     }
 
     #[test]
-    fn a_stored_review_role_or_a_reviewer_spec_gives_the_verifier_catalog_and_nothing_widens_it() {
+    fn child_catalog_role_respects_review_roles_and_worker_fallback() {
         use mast_proto::AgentRoleProfile::{Verifier, Worker};
+        use mast_proto::{TaskRole, WorkItemTaskSpec};
 
-        // (stored launchRole, role the item spec gives) -> catalog
+        let spec = |role| WorkItemTaskSpec {
+            required_report: true,
+            task_class: mast_proto::TaskClass { role, ..Default::default() },
+            ..Default::default()
+        };
+        let worker = spec(TaskRole::Implementer);
+        let reviewer = spec(TaskRole::Reviewer);
+        let coordinator = spec(TaskRole::LeadIntegrator);
+        let optional = WorkItemTaskSpec { required_report: false, ..worker.clone() };
         for (stored, spec, expected) in [
             (Some("reviewer"), None, Some(Verifier)),
             (Some("verifier"), None, Some(Verifier)),
-            (Some("reviewer"), Some(Worker), Some(Verifier)),
-            (Some("verifier"), Some(Verifier), Some(Verifier)),
-            // A stale or wrong `worker` stamp never widens a Reviewer-spec chat.
-            (Some("worker"), Some(Verifier), Some(Verifier)),
-            (None, Some(Verifier), Some(Verifier)),
-            // Older chats, unknown values and non-review roles read the spec alone.
-            (None, Some(Worker), Some(Worker)),
+            (Some("reviewer"), Some(&worker), Some(Verifier)),
+            (Some("worker"), Some(&reviewer), Some(Verifier)),
+            (None, Some(&reviewer), Some(Verifier)),
+            (None, Some(&worker), Some(Worker)),
             (None, None, None),
-            (Some("worker"), Some(Worker), Some(Worker)),
-            (Some("worker"), None, None),
-            (Some("build_runner"), Some(Worker), Some(Worker)),
+            (Some("worker"), Some(&worker), Some(Worker)),
+            (Some("worker"), None, Some(Worker)),
+            (Some("worker"), Some(&coordinator), None),
+            (Some("worker"), Some(&optional), None),
             (Some("unknown"), None, None),
-            (Some("coordinator"), Some(Worker), Some(Worker)),
-            (Some(""), None, None),
+            (Some("coordinator"), None, None),
+            (Some("coordinator"), Some(&worker), Some(Worker)),
         ] {
             assert_eq!(narrowed_catalog_role(stored, spec), expected, "stored {stored:?}, spec {spec:?}");
         }
@@ -5373,13 +5465,15 @@ mod tests {
         let mut lead = manager.clone();
         lead.sandbox = SandboxLevel::WorkspaceWrite;
         let mut worker = lead.clone();
-        check_child_config(Some(&manager), &lead).unwrap();
-        check_child_config(Some(&lead), &worker).unwrap();
+        check_child_config(Some(&manager), &lead, false).unwrap();
+        check_child_config(Some(&lead), &worker, true).unwrap();
         worker.sandbox = SandboxLevel::DangerFullAccess;
-        assert!(check_child_config(Some(&lead), &worker).is_err(), "no wider than the Lead");
+        assert!(check_child_config(Some(&lead), &worker, true).is_err(), "no wider than the Lead");
         let mut wide_lead = manager.clone();
         wide_lead.sandbox = SandboxLevel::DangerFullAccess;
-        assert!(check_child_config(Some(&manager), &wide_lead).is_err(), "a Lead is no wider than the Manager");
+        assert!(check_child_config(Some(&manager), &wide_lead, false).is_err(), "a Lead is no wider than the Manager");
+        // A Lead stored with full access (under a full-access Manager) keeps that reach for its workers.
+        assert!(check_child_config(Some(&wide_lead), &worker, true).is_ok(), "a full-access Lead's worker");
     }
 
     #[test]
@@ -5390,7 +5484,7 @@ mod tests {
         assert_eq!(config.harness, mast_proto::HarnessId::ClaudeCode);
         assert_eq!(config.model.as_deref(), Some("claude-sonnet-5-5"));
         assert!(!config.auto_approve);
-        check_child_config(Some(&caller), &config).unwrap();
+        check_child_config(Some(&caller), &config, false).unwrap();
     }
 
     #[test]
@@ -5399,7 +5493,7 @@ mod tests {
         caller.auto_approve = true;
         let config = manager_worker_config(Some(&caller), None, None, true, true).unwrap();
         assert!(config.auto_approve);
-        check_child_config(Some(&caller), &config).unwrap();
+        check_child_config(Some(&caller), &config, false).unwrap();
         caller.auto_approve = false;
         let config = manager_worker_config(Some(&caller), None, None, true, true).unwrap();
         assert!(!config.auto_approve);
@@ -5472,27 +5566,66 @@ mod tests {
     fn auto_children_need_an_auto_parent() {
         use SandboxLevel::*;
         let auto_parent = cfg(WorkspaceWrite, true);
-        assert!(check_child_config(Some(&auto_parent), &cfg(WorkspaceWrite, true)).is_ok());
-        assert!(check_child_config(Some(&auto_parent), &cfg(DangerFullAccess, true)).is_ok());
+        assert!(check_child_config(Some(&auto_parent), &cfg(WorkspaceWrite, true), false).is_ok());
+        assert!(check_child_config(Some(&auto_parent), &cfg(DangerFullAccess, true), false).is_ok());
         // An Ask parent is refused, even with a full-access sandbox.
         for parent in [cfg(WorkspaceWrite, false), cfg(DangerFullAccess, false)] {
-            let err = check_child_config(Some(&parent), &cfg(WorkspaceWrite, true)).unwrap_err();
+            let err = check_child_config(Some(&parent), &cfg(WorkspaceWrite, true), false).unwrap_err();
             assert!(
                 format!("{err:?}").contains("autoApprove refused"),
                 "{err:?}"
             );
         }
-        assert!(check_child_config(None, &cfg(WorkspaceWrite, true)).is_err());
+        assert!(check_child_config(None, &cfg(WorkspaceWrite, true), false).is_err());
         // Omitted (Ask) stays allowed under either parent.
-        assert!(check_child_config(Some(&auto_parent), &cfg(WorkspaceWrite, false)).is_ok());
+        assert!(check_child_config(Some(&auto_parent), &cfg(WorkspaceWrite, false), false).is_ok());
         let ask = cfg(WorkspaceWrite, false);
-        assert!(check_child_config(Some(&ask), &cfg(WorkspaceWrite, false)).is_ok());
-        assert!(check_child_config(Some(&ask), &cfg(DangerFullAccess, false)).is_err());
+        assert!(check_child_config(Some(&ask), &cfg(WorkspaceWrite, false), false).is_ok());
+        assert!(check_child_config(Some(&ask), &cfg(DangerFullAccess, false), false).is_err());
         // Read-only children stay read-only and never count as full access.
         assert_eq!(effective_rank(ReadOnly, true), sandbox_rank(ReadOnly));
         let ro_auto = cfg(ReadOnly, true);
-        assert!(check_child_config(Some(&ro_auto), &cfg(ReadOnly, true)).is_ok());
-        assert!(check_child_config(Some(&ro_auto), &cfg(WorkspaceWrite, true)).is_err());
+        assert!(check_child_config(Some(&ro_auto), &cfg(ReadOnly, true), false).is_ok());
+        assert!(check_child_config(Some(&ro_auto), &cfg(WorkspaceWrite, true), false).is_err());
+    }
+
+    #[test]
+    fn a_lead_may_start_workspace_write_children_on_every_harness_and_no_other_read_only_parent_may() {
+        use SandboxLevel::*;
+        // A Lead runs read-only; its workers do not.
+        let lead = cfg(ReadOnly, false);
+        for harness in ["claude-code", "codex", "antigravity"] {
+            let child: mast_proto::ChatConfig = serde_json::from_value(json!({
+                "harness": harness, "model": "m", "sandbox": "workspace-write", "autoApprove": false,
+            })).unwrap();
+            assert!(check_child_config(Some(&lead), &child, true).is_ok(), "{harness} under a Lead");
+            // Any other read-only parent is still refused.
+            let err = check_child_config(Some(&lead), &child, false).unwrap_err();
+            assert!(format!("{err:?}").contains("wider sandbox"), "{harness}: {err:?}");
+        }
+        // The exemption stops at workspace-write, and Auto still needs an Auto parent.
+        assert!(check_child_config(Some(&lead), &cfg(DangerFullAccess, false), true).is_err());
+        assert!(check_child_config(Some(&lead), &cfg(WorkspaceWrite, true), true).is_err());
+        assert!(check_child_config(Some(&lead), &cfg(ReadOnly, false), true).is_ok());
+    }
+
+    #[test]
+    fn an_auto_lead_still_caps_its_children_at_workspace_write() {
+        use SandboxLevel::*;
+        // An Auto Lead is read-only with Auto on: its own Auto must not lift the cap to full access.
+        let auto_lead = cfg(ReadOnly, true);
+        assert!(check_child_config(Some(&auto_lead), &cfg(WorkspaceWrite, false), true).is_ok());
+        assert!(check_child_config(Some(&auto_lead), &cfg(ReadOnly, false), true).is_ok());
+        let err = check_child_config(Some(&auto_lead), &cfg(DangerFullAccess, false), true).unwrap_err();
+        assert!(format!("{err:?}").contains("wider sandbox"), "{err:?}");
+        // An Auto child runs full access unless it is read-only, so it is refused too; a read-only Auto child is not wider.
+        assert!(check_child_config(Some(&auto_lead), &cfg(WorkspaceWrite, true), true).is_err());
+        assert!(check_child_config(Some(&auto_lead), &cfg(DangerFullAccess, true), true).is_err());
+        assert!(check_child_config(Some(&auto_lead), &cfg(ReadOnly, true), true).is_ok());
+        // A non-Lead Auto parent keeps its Auto reach.
+        assert!(check_child_config(Some(&cfg(WorkspaceWrite, true)), &cfg(DangerFullAccess, true), false).is_ok());
+        // A Lead that is not on Auto cannot start an Auto child at all.
+        assert!(check_child_config(Some(&cfg(ReadOnly, false)), &cfg(ReadOnly, true), true).is_err());
     }
 
     #[test]

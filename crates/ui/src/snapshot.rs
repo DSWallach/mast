@@ -224,7 +224,7 @@ fn chat_fixture_with(
                     last_completed_turn: None,
                     awaiting_input: None,
                     last_turn_tool_failures: None,
-                    todo_progress: None,
+                    todo_progress: None, job_wait: None,
                 });
             }
         }
@@ -475,6 +475,113 @@ pub fn world_status(shell: &Entity<crate::shell::Shell>, cx: &App) -> String {
     shell.read(cx).fixture_status(cx)
 }
 
+/// Driver-only handle to the live embedded engine behind [`world_shell`], for
+/// exercising agent-tool RPCs (such as `artifact_render_check`) end to end.
+#[cfg(feature = "ui-driver")]
+#[derive(Clone)]
+pub struct WorldEngine(crate::state::EngineHandle);
+
+#[cfg(feature = "ui-driver")]
+impl WorldEngine {
+    pub fn rpc(&self) -> &mast_rpc::RpcClient {
+        self.0.client()
+    }
+
+    pub async fn mint_agent_token(
+        &self,
+        chat_id: &str,
+        run_id: &str,
+        space_id: &str,
+    ) -> Result<mast_engine::agent_tools::AgentTokenLease, String> {
+        self.0.driver_mint_agent_token(chat_id, run_id, space_id).await
+    }
+
+    pub async fn render_subscriber_count(&self) -> Result<usize, String> {
+        self.0.driver_render_subscriber_count().await
+    }
+}
+
+#[cfg(feature = "ui-driver")]
+pub fn world_engine(shell: &Entity<crate::shell::Shell>, cx: &App) -> Result<WorldEngine, String> {
+    let (state, _) = shell.read(cx).fixture_boot_params();
+    let handle = state
+        .read(cx)
+        .engine()
+        .cloned()
+        .ok_or("engine is not attached")?;
+    Ok(WorldEngine(handle))
+}
+
+#[cfg(feature = "ui-driver")]
+struct DriverArtifactRenderer;
+
+#[cfg(feature = "ui-driver")]
+impl crate::artifacts::render_check::ArtifactRenderer for DriverArtifactRenderer {
+    fn render(
+        &self,
+        document: String,
+        viewport: mast_proto::ArtifactViewport,
+        _cx: &mut gpui::AsyncApp,
+    ) -> crate::artifacts::render_check::RenderFuture {
+        // Minimal valid 1x1 transparent PNG so engine screenshot writing and
+        // header validation run end to end inside a display-free sandbox.
+        const TINY_PNG: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let warnings = if document.contains("MAST_OVERFLOW_TEST") {
+            (0..25)
+                .map(|i| format!("synthetic warning {i:02}: {}", "w".repeat(240)))
+                .collect()
+        } else {
+            vec!["driver synthetic render ok".to_owned()]
+        };
+        let output = crate::artifacts::render_check::RenderOutput {
+            png: Some(TINY_PNG.to_vec()),
+            report: Some(crate::artifacts::document::ProbeReport {
+                warnings,
+                content_height: Some(viewport.height),
+                ..Default::default()
+            }),
+        };
+        Box::pin(async move { Ok(output) })
+    }
+}
+
+#[cfg(feature = "ui-driver")]
+pub fn world_stop_artifact_render_executor(shell: &Entity<crate::shell::Shell>, cx: &mut App) {
+    let (state, _) = shell.read(cx).fixture_boot_params();
+    state.update(cx, |state, _| state.stop_artifact_render_executor());
+}
+
+/// Replace the UI's offscreen renderer with a deterministic display-free
+/// renderer on the live `WatchArtifactRenderRequests` loop so sandboxed
+/// `ui-driver` scenarios can exercise `artifact_render_check` end to end.
+#[cfg(feature = "ui-driver")]
+pub fn world_install_driver_artifact_renderer(
+    shell: &Entity<crate::shell::Shell>,
+    cx: &mut App,
+) -> Result<(), String> {
+    let (state, _) = shell.read(cx).fixture_boot_params();
+    let handle = state
+        .read(cx)
+        .engine()
+        .cloned()
+        .ok_or("engine is not attached")?;
+    state.update(cx, |state, cx| {
+        state.start_artifact_render_executor(
+            handle,
+            Some(std::rc::Rc::new(DriverArtifactRenderer)),
+            crate::artifacts::render_check::RenderConfig::default(),
+            cx,
+        );
+    });
+    Ok(())
+}
+
 /// Construct the chat fixture with its hand-off dialog open.
 pub fn handoff_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<crate::shell::Shell> {
     let shell = chat_fixture(data_dir, cx);
@@ -573,8 +680,70 @@ pub fn space_settings_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<impl Re
     let shell = cx.new(|cx| crate::shell::Shell::new(state.clone(), boot, cx));
     let details = cx.new(|cx| crate::work_outline::details_panel::WorkItemDetails::new(
         state, shell.downgrade(), "s1".into(), "".into(), cx));
-    details.update(cx, |details, _| details.set_data(Some(Arc::new(snapshot)), Arc::new(Vec::new())));
+    details.update(cx, |details, cx| {
+        details.set_data(Some(Arc::new(snapshot)), Arc::new(Vec::new()));
+        if let Some(mode) = std::env::var_os("MAST_PREVIEW_CONTEXT_PROFILES") {
+            let open_editor = mode.to_string_lossy() == "editing";
+            details.set_preview_context_profile(context_profile_preview_files("s1"), open_editor, cx);
+        }
+    });
     cx.new(|_| SpaceSettingsFixture { details, _shell: shell })
+}
+
+fn context_profile_preview_files(space_id: &str) -> mast_proto::context_profile::SpaceContextProfileFiles {
+    let agents_md = "\
+# Mast Space
+<!-- mast: roles=worker,verifier,reviewer,coordinator,lead,manager priority=high -->
+Mast is a Rust and GPUI desktop app for coding agents. Stay within owned paths and preserve parentless chat behavior on autonomous-only changes.
+
+## Git and worktrees
+<!-- mast: roles=worker,verifier,coordinator,lead priority=high -->
+Branch from the assigned base. Call `bind_chat_worktree` with the absolute root after creating or resuming a worktree. Keep commits scoped and free of agent attribution.
+
+## Desktop Cargo
+<!-- mast: roles=worker,verifier,coordinator,lead priority=high -->
+Run Cargo on desktop slots assigned by the Work Outline. Use `scripts/remote-cargo.sh start --admit` for manual runs. Check `df -h .` first, aim for 50 GiB free, and hold new Cargo work below 15 GiB.
+
+## Review
+<!-- mast: roles=reviewer priority=high -->
+Review the exact candidate against its assigned base. Cite file and line, triggering scenario, and expected behavior. Record the verdict with both SHAs.
+
+## Coordination
+<!-- mast: roles=coordinator,lead,manager priority=high -->
+Use one worker chat per item. Follow active dispatch and quota rules. Update state docs before `hand_off_orchestrator` and leave running jobs in place.
+
+## Repository map
+<!-- mast: roles=worker,verifier,reviewer tiers=2,3 priority=low -->
+`crates/proto` owns wire types, `crates/engine` owns RPC and state, `crates/harness` owns provider adapters, and `crates/mcp` owns tool catalogs.
+"
+    .to_owned();
+    let context_toml = "\
+[profile.default]
+budget_tokens = 800
+
+[profile.worker]
+capabilities = [\"shell\", \"edit\", \"search\"]
+settings_sources = [\"project\", \"local\"]
+memory_index = \"off\"
+
+[profile.interactive]
+deliver = false
+
+[profile.title]
+deliver = false
+"
+    .to_owned();
+    mast_proto::context_profile::SpaceContextProfileFiles {
+        space_id: space_id.to_owned(),
+        agents_md,
+        agents_exists: true,
+        agents_hash: Some("preview-agents-hash".into()),
+        context_toml,
+        context_toml_exists: true,
+        context_toml_hash: Some("preview-toml-hash".into()),
+        diagnostics: Vec::new(),
+        ..Default::default()
+    }
 }
 
 /// Offline Overview with its outline toolbar visible.

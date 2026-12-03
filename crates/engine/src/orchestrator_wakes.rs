@@ -2332,11 +2332,15 @@ impl OrchestratorWakes {
         let Ok(chats) = self.inner.workspace.read_chats() else {
             return;
         };
-        let Some(space_id) = chats
-            .iter()
-            .find(|chat| &chat.id == worker)
-            .and_then(|chat| chat.space_id.clone())
-        else {
+        let Some(chat) = chats.iter().find(|chat| &chat.id == worker) else {
+            return;
+        };
+        // A side chat shares its main chat's item and Space but does no work
+        // of its own: it never gets auto-continue, only the assigned worker.
+        if chat.is_side_chat() {
+            return;
+        }
+        let Some(space_id) = chat.space_id.clone() else {
             return;
         };
         self.ingest_chats(&chats).await;
@@ -2359,8 +2363,13 @@ impl OrchestratorWakes {
         else {
             return;
         };
-        if snapshot.assignments.iter().find(|assignment| assignment.chat_id == *worker)
-            .and_then(|assignment| assignment.generation.as_deref())
+        // The assignment list is authoritative: only a chat the item is
+        // assigned to is nudged, never one that merely appears among the
+        // item's chats.
+        let Some(assignment) = snapshot.assignments.iter().find(|assignment| assignment.chat_id == *worker) else {
+            return;
+        };
+        if assignment.generation.as_deref()
             .is_some_and(|generation| self.inner.workspace.has_final_handback_for_assignment(worker, generation))
         {
             return;
@@ -2499,6 +2508,36 @@ impl OrchestratorWakes {
                     last_active: chat.last_message_at.unwrap_or(chat.created_at).timestamp_millis(),
                 };
                 let prev = state.chats.insert(chat.id.clone(), info.clone());
+                // A reparented worker's events still held for its old parent
+                // follow it to the new one; events already delivered stay. A
+                // worker that had no parent had its events held wherever its
+                // work item routed them; those follow it too.
+                if seeded
+                    && let Some(previous) = prev.as_ref()
+                    && previous.parent != info.parent
+                    && (previous.parent.is_some() || info.parent.is_some())
+                {
+                    let sources = match previous.parent.as_deref() {
+                        Some(old) => vec![hand_off_destination(&state.handed_off_to, old).to_owned()],
+                        None => state.core.holders_of_worker_held(&chat.id),
+                    };
+                    if let Some(to) = parents_of(&state, &chat.id).into_iter().next() {
+                        for from in sources {
+                            let ids = state.core.retarget_worker_held(&from, &to, &chat.id);
+                            if ids.is_empty() {
+                                continue;
+                            }
+                            let ids: HashSet<String> = ids.into_iter().collect();
+                            if let Some(persistence) = lock(&self.inner.event_turns.persistence).as_mut() {
+                                persistence.store.transfer(&from, &to, &ids);
+                                if let Err(error) = persistence.write() {
+                                    tracing::warn!(%error, "could not save wake events moved with a reparented chat");
+                                }
+                            }
+                            recorded.insert(to.clone());
+                        }
+                    }
+                }
                 if info.archived && prev.as_ref().is_none_or(|previous| !previous.archived) {
                     archived.push(chat.id.clone());
                     // An archived worker's autonomous-rail state is dropped.
@@ -2643,8 +2682,8 @@ impl OrchestratorWakes {
         }
     }
 
-    /// A worker's report to its parent chat (`report_to_parent`, or
-    /// `send_message` to the parent): queued as a "worker report" event and
+    /// A worker's report to its parent chat (`report_to_parent`; `send_message`
+    /// to the parent is refused): queued as a "worker report" event and
     /// delivered in the next "Worker updates:" batch under the usual
     /// idle / user-first rules. Parent only, same Space, and only when this
     /// device hosts the parent (only the host delivers).
@@ -3480,7 +3519,9 @@ impl OrchestratorWakes {
         // Keep selection and queueing under the same lock: several watchers can
         // evaluate the same orchestrator concurrently.
         let mut state = lock(&self.inner.state);
-        if state.automatic_handoff_pending.contains_key(orch) {
+        if state.automatic_handoff_pending.contains_key(orch)
+            || self.inner.workspace.pending_manager_handoff_to(orch).is_some()
+        {
             return;
         }
         // Sample the queue under the same lock that queues a wake row. A

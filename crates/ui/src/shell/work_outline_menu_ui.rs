@@ -278,6 +278,25 @@ impl Shell {
                 MenuAction::HandOffChat(chat_id.clone()),
             ));
         }
+        // A Manager or Lead chat moves too; it keeps its role.
+        if !chat.archived {
+            for (parent, title) in self.reparent_targets(&chat_id, cx) {
+                menu.entries.push(MenuEntry::new(
+                    move_under_id(&parent),
+                    format!("Move under {title}"),
+                    icons::CHAT_ROUND_LINE,
+                    MenuAction::ReparentChat(chat_id.clone(), Some(parent)),
+                ));
+            }
+            if chat.parent_chat_id.is_some() {
+                menu.entries.push(MenuEntry::new(
+                    "detach-from-parent",
+                    "Detach from parent chat",
+                    icons::CHAT_ROUND_LINE,
+                    MenuAction::ReparentChat(chat_id.clone(), None),
+                ));
+            }
+        }
         if !is_manager
             && chat.archived
             && let Some(successor) = self.hand_off_successor(&chat_id, cx)
@@ -585,6 +604,7 @@ impl Shell {
             }),
             MenuAction::ArchiveChat(chat_id) => self.archive_chat(chat_id, cx),
             MenuAction::HandOffChat(chat_id) => self.open_hand_off(chat_id, cx),
+            MenuAction::ReparentChat(chat_id, parent) => self.reparent_chat(chat_id, parent, cx),
             MenuAction::OpenSuccessor(chat_id) => self.open_chat(chat_id, cx),
             MenuAction::AskOnSide(chat_id) => self.ask_on_side(chat_id, None, cx),
             MenuAction::HideSpace(space_id) => {
@@ -818,6 +838,22 @@ fn menu_row(
             }))
             .into_any_element(),
     }
+}
+
+/// The menu id of one "Move under" row, `move-under-chat-<parent id>`, so each
+/// target has its own selector. Interned: each distinct id leaks once.
+fn move_under_id(parent: &str) -> &'static str {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static IDS: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    let id = format!("move-under-chat-{parent}");
+    let mut ids = IDS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(known) = ids.get(id.as_str()) {
+        return known;
+    }
+    let leaked: &'static str = Box::leak(id.into_boxed_str());
+    ids.insert(leaked);
+    leaked
 }
 
 #[cfg(test)]
@@ -1351,6 +1387,33 @@ mod tests {
         );
     }
 
+    /// "Move under" lists Manager and Lead holders only, never the Assistant.
+    #[gpui::test]
+    fn move_under_offers_a_manager_but_not_the_assistant(cx: &mut gpui::TestAppContext) {
+        let role = |kind: mast_proto::StandingRoleKind, chat: &str| mast_proto::StandingRole {
+            id: mast_proto::standing_role_id(kind, API),
+            role: kind,
+            scope_item_id: API.into(),
+            current_chat_id: Some(chat.into()),
+            chain: vec![chat.into()],
+            fallback_chain: Vec::new(),
+            state: mast_proto::StandingRoleState::Idle,
+            worker_model: None,
+            read_only: None,
+        };
+        let move_under = |shell: &Entity<Shell>, cx: &mut gpui::VisualTestContext| {
+            ids(shell, cx).into_iter().filter(|id| id.starts_with("move-under-chat")).collect::<Vec<_>>()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut fixture = crate::work_outline::instructions::fixture::snapshot("s1");
+        fixture.items.iter_mut().find(|item| item.id == API).unwrap().is_project = true;
+        fixture.standing_roles.push(role(mast_proto::StandingRoleKind::Manager, CHAT_UI));
+        fixture.standing_roles.push(role(mast_proto::StandingRoleKind::Assistant, CHAT_AUTH));
+        let (shell, _outline, _calls, cx) = menu_shell(cx, dir.path(), fixture);
+        right_click(cx, &row_key::chat(CHAT_API));
+        assert_eq!(move_under(&shell, cx), [format!("move-under-chat-{CHAT_UI}")], "the Assistant is no parent target");
+    }
+
     /// Chat rows, the Space root, and the Unassociated group get their own
     /// menus; Chat rows reuse the sidebar Chat menu's actions.
     #[gpui::test]
@@ -1489,6 +1552,34 @@ mod tests {
             row(&shell, cx, "associate").label,
             format!("Associate \u{201c}Chat {CHAT_LOOSE_A}\u{201d}\u{2026}")
         );
+    }
+
+    /// A chat with a parent offers "Detach from parent chat"; a refused move
+    /// shows the engine's reason as a notice instead of failing silently.
+    #[gpui::test]
+    fn detaching_a_chat_shows_the_refusal_as_a_notice(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = crate::work_outline::store::fixture_snapshot("s1");
+        let (shell, _outline, _calls, cx) = menu_shell(cx, dir.path(), fixture);
+        shell.update(cx, |shell, cx| {
+            shell.state.update(cx, |state, cx| {
+                for chat in state.chats.iter_mut().filter(|chat| chat.id == CHAT_UI) {
+                    chat.parent_chat_id = Some(CHAT_API.into());
+                }
+                state.work_outline_actions_override = Some(WorkOutlineActions::scripted(Arc::new(|method, _| {
+                    assert_eq!(method, mast_rpc::methods::REPARENT_CHAT);
+                    Err(mast_rpc::RpcError::Failed("that chat is outside your project".into()))
+                })));
+                cx.notify();
+            })
+        });
+        right_click(cx, &row_key::chat(CHAT_UI));
+        assert!(ids(&shell, cx).contains(&"detach-from-parent"));
+        click(cx, "detach-from-parent");
+        cx.run_until_parked();
+        redraw(cx);
+        let text = shell.read_with(cx, |shell, _| shell.notice.as_ref().map(|notice| notice.text.to_string()));
+        assert_eq!(text.as_deref(), Some("Could not move the chat: that chat is outside your project"));
     }
 
     /// Each entry shows its action's current binding and follows a rebind.

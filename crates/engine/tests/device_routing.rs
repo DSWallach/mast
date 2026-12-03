@@ -755,6 +755,15 @@ async fn forwarded_handoff_resume_uses_the_original_role_observations_before_syn
         .create_chat("source", Some("space"), None, None, None)
         .unwrap();
     let item = owner.workspace.ensure_chat_work_item("source").unwrap();
+    // Only a project can have a Manager, and handoff recovery checks it.
+    mast_rpc::memory_client(owner.rpc_service())
+        .call(
+            methods::WORK_OUTLINE_MUTATE,
+            serde_json::json!({"op":"updateWorkItem","workItemId":item,
+                "changes":{"isProject":true},"operationId":"forwarded-resume-mark"}),
+        )
+        .await
+        .unwrap();
     owner
         .workspace
         .adopt_standing_role(StandingRoleKind::Manager, &item, "source", &[])

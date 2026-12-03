@@ -28,7 +28,7 @@ const WORKER_PROMPT: &str = "do the task";
 type Prompts = Arc<Mutex<Vec<String>>>;
 
 /// Runs complete at once. The worker's own first prompt reports a context at
-/// 65% of a 200k window (past Tier 1's 60% swap point); every other prompt,
+/// 65% of a 200k window (past Tier 1's 55% swap point); every other prompt,
 /// the successor's included, reports a nearly empty one.
 struct Scripted {
     prompts: Prompts,

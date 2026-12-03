@@ -134,6 +134,13 @@ pub(crate) fn hand_off_successor_role(
         }
         return None;
     }
+    // A current Manager always launches a standing successor. Defer any
+    // ledger write until the launch has passed its instruction preflight.
+    if workspace.standing_role_of_chat(&source.id)
+        .is_some_and(|role| role.role == mast_proto::StandingRoleKind::Manager)
+    {
+        return None;
+    }
     let holds = holds_standing_role(workspace, source, operation_id);
     if let Err(error) = workspace.ledger_mark(&key(if holds { "standing" } else { "coordinator" })) {
         tracing::warn!(operation = %operation_id, %error, "could not record the hand-off's launch role");

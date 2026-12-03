@@ -1104,14 +1104,6 @@ fn a_forced_cancel_does_not_hide_a_landing_it_could_not_save() {
     f.assert_clean();
 }
 
-fn wait_until(what: &str, ready: impl Fn() -> bool) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    while !ready() {
-        assert!(std::time::Instant::now() < deadline, "timed out waiting: {what}");
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-}
-
 #[test]
 fn landing_mcp_tool_code_without_docs_mcp_owes_the_doc() {
     use mast_engine::living_docs::land::merge_queue_hook;
@@ -1132,7 +1124,14 @@ fn landing_mcp_tool_code_without_docs_mcp_owes_the_doc() {
             });
         })
         .unwrap();
-    f.queue.set_land_hook(merge_queue_hook(store.clone()));
+    // Install the real wiring (marker, worker, restart recovery), then hold
+    // back the hook's delivery so the land can be seen before its debt is applied.
+    let real = merge_queue_hook(&f.queue, store.clone());
+    let held: Arc<Mutex<Vec<(mast_engine::merge_queue::LandRequest, mast_engine::merge_queue::LandedRecord)>>> = Arc::default();
+    let sink = held.clone();
+    f.queue.set_land_hook(Arc::new(move |request, landing| {
+        sink.lock().unwrap().push((request.clone(), landing.clone()));
+    }));
     let docs = |store: &LivingDocStore| {
         store
             .ledger("proj")
@@ -1140,6 +1139,13 @@ fn landing_mcp_tool_code_without_docs_mcp_owes_the_doc() {
             .into_iter()
             .find(|row| row.doc_id == "repo:docs/mcp.md")
             .unwrap()
+    };
+    let wait_until = |what: &str, done: &dyn Fn() -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     };
     assert_eq!(docs(&store).drift_status, DocDriftStatus::Fresh);
 
@@ -1152,11 +1158,35 @@ fn landing_mcp_tool_code_without_docs_mcp_owes_the_doc() {
     f.drive();
     let landed = f.state(&request);
     assert_eq!(landed.state, LandState::Landed, "{:?}", landed.reason);
-    // The land hook hands the land to a background thread.
-    wait_until("the hook applied the land", || docs(&store).drift_status == DocDriftStatus::OwedUpdate);
-    let row = docs(&store);
+
+    // Landed, but the apply has not run: the project is gated as pending, and
+    // the debt itself is not recorded yet.
+    assert_eq!(docs(&store).drift_status, DocDriftStatus::Fresh);
+    assert_eq!(store.apply_pending("proj").len(), 1);
+    let pending = mast_engine::living_docs::debt_gate::pending_refusal("completing this work item", &store, "proj");
+    assert!(pending.is_some_and(|text| text.contains("still being checked for doc debt")));
+    let waiting = f.queue.pending_doc_applies().unwrap();
+    assert_eq!(waiting.len(), 1, "the durable marker is saved with the land");
+
+    // Restart before the apply: a new store and a new hook over the same
+    // queue find the durable marker, gate at once, and apply the land.
+    let restarted = Arc::new(LivingDocStore::open(data.path()).unwrap());
+    let _real_after_restart = merge_queue_hook(&f.queue, restarted.clone());
+    wait_until("the restart did not re-apply the pending land", &|| {
+        restarted.apply_pending("proj").is_empty() && f.queue.pending_doc_applies().unwrap().is_empty()
+    });
+    let row = docs(&restarted);
     assert_eq!(row.drift_status, DocDriftStatus::OwedUpdate);
     assert_eq!(row.owed_since_commit, landed.candidate_sha);
+
+    // After the apply the ordinary gate speaks: it names the owed document.
+    let refusal = mast_engine::living_docs::debt_gate::refusal("completing this work item", &restarted.ledger("proj").rows);
+    assert!(refusal.is_some_and(|text| text.contains("repo:docs/mcp.md") && text.contains("no override")));
+    assert!(mast_engine::living_docs::debt_gate::pending_refusal("x", &restarted, "proj").is_none());
+    // And the debt is on disk: a reopened store still owes it.
+    let reopened = LivingDocStore::open(data.path()).unwrap();
+    assert_eq!(docs(&reopened).drift_status, DocDriftStatus::OwedUpdate);
+    drop(real);
 }
 
 // ---- the typed terminal result (W3-T5b) ------------------------------------
@@ -2360,7 +2390,7 @@ fn concurrent_landings_drain_in_commit_order_even_when_a_hook_reenters() {
         })));
     let seen = trace.clone();
     let queue = f.queue.clone();
-    let apply_docs = merge_queue_hook(store.clone());
+    let apply_docs = merge_queue_hook(&f.queue, store.clone());
     f.queue.set_land_hook(Arc::new(move |request, landed| {
         apply_docs(request, landed);
         seen.lock()
@@ -2417,8 +2447,13 @@ fn concurrent_landings_drain_in_commit_order_even_when_a_hook_reenters() {
         ]
     );
     assert_eq!(*landings.borrow_and_update(), 2);
-    // Lands are applied on a background thread, in land order: wait for the
-    // second land (the doc) to be recorded.
+    // The worker applies the lands in land order and clears each marker, so
+    // once none is pending the second land (the doc) is recorded.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !store.apply_pending("proj").is_empty() {
+        assert!(std::time::Instant::now() < deadline, "the worker did not apply both lands");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     let doc_hash = git(&f.repo, &["rev-parse", &format!("{doc}:docs/mcp.md")]);
     let ledger_doc = || {
         store
@@ -2428,7 +2463,7 @@ fn concurrent_landings_drain_in_commit_order_even_when_a_hook_reenters() {
             .find(|row| row.doc_id == "repo:docs/mcp.md")
             .unwrap()
     };
-    wait_until("the doc land was recorded", || ledger_doc().current_hash == doc_hash);
+    assert_eq!(ledger_doc().current_hash, doc_hash);
     assert_eq!(ledger_doc().drift_status, DocDriftStatus::Fresh);
 }
 

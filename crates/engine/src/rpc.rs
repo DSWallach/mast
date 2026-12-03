@@ -83,6 +83,7 @@ use crate::uploads::Uploads;
 use crate::workspace_host::WorkspaceHost;
 
 mod build_watch;
+mod context_profile;
 mod directives;
 mod forwarding_policy;
 mod model_recommendations;
@@ -223,7 +224,9 @@ impl EngineRpc {
                      Request sandbox read-only explicitly for a read-only child, or omit autoApprove to reuse or continue the item's existing worker",
                 ));
             }
-            return self.launch.create_chat_for_work_item(&launch).await;
+            // Boxed: the launch workflow future is large, and built inline it would sit in this
+            // frame on the debug worker stack (see the STACK RULE on `handle`).
+            return Box::pin(self.launch.create_chat_for_work_item(&launch)).await;
         };
         let source_config = source_chat.config.as_ref();
         let source_sandbox = source_config.map_or(mast_proto::SandboxLevel::WorkspaceWrite, |c| c.sandbox);
@@ -349,6 +352,33 @@ impl EngineRpc {
                 crate::manager_controls::adopt_manager_chat(&self.workspace, &self.work_outline, crate::manager_controls::Actor::User, &p)
             }
             .map_err(|refusal| RpcError::Failed(refusal.to_string()))?;
+            RpcReply::value(&reply)
+        })
+    }
+
+    /// `ReparentChat` (see `crate::manager_controls`). Boxed like
+    /// `adopt_manager_chat_rpc` to keep `handle`'s frame small.
+    fn reparent_chat_rpc(
+        &self,
+        p: mast_proto::ReparentChatParams,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<RpcReply, RpcError>> + Send + '_>> {
+        Box::pin(async move {
+            let chat = self.workspace.chat(&p.chat_id).map_err(|e| RpcError::Failed(e.to_string()))?;
+            if let Some(chat) = chat.filter(|chat| chat.device_id != self.workspace.device_id()) {
+                if p.target_device_id.is_some() {
+                    return Err(RpcError::Failed("The chat's host changed. Reconnect and try again.".into()));
+                }
+                let supported = self.workspace.read_devices().ok().and_then(|devices| devices.into_iter().find(|device| device.id == chat.device_id))
+                    .is_some_and(|device| device.supports(mast_proto::capabilities::CHAT_REPARENT_V1));
+                if !supported {
+                    return Err(RpcError::Failed(format!("Update Mast on {} and reconnect to move this chat.", self.device_label(&chat.device_id))));
+                }
+                let mut forwarded = serde_json::to_value(&p).map_err(|e| RpcError::Failed(e.to_string()))?;
+                forwarded["targetDeviceId"] = serde_json::json!(chat.device_id);
+                return self.forward(&chat.device_id, methods::REPARENT_CHAT, forwarded).await;
+            }
+            let reply = crate::manager_controls::reparent_chat(&self.workspace, &self.work_outline, crate::manager_controls::Actor::User, &p)
+                .map_err(|refusal| RpcError::Failed(refusal.to_string()))?;
             RpcReply::value(&reply)
         })
     }
@@ -927,6 +957,12 @@ impl EngineRpc {
         self
     }
 
+    /// Share the engine's spec loop driver with the `spec_loop` agent tool.
+    pub fn with_spec_loop(self, driver: std::sync::Arc<crate::spec_loop_driver::SpecLoopDriver>) -> Self {
+        self.agent_tools.set_spec_loop(driver);
+        self
+    }
+
     pub fn with_artifacts(mut self, artifacts: crate::artifacts::ArtifactsService) -> Self {
         self.agent_tools.set_artifacts(artifacts.clone());
         self.artifacts = artifacts;
@@ -1497,6 +1533,26 @@ impl EngineRpc {
             ));
         }
         Ok(space)
+    }
+
+    #[inline(never)]
+    fn handle_settings_rpc(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<RpcReply, RpcError> {
+        match method {
+            methods::GET_QUOTA_SETTINGS | methods::SET_QUOTA_SETTINGS => {
+                quota_settings::handle(method, params, &self.workspace.store_root())
+            }
+            methods::GET_SPACE_CONTEXT_PROFILE | methods::SAVE_SPACE_CONTEXT_PROFILE => {
+                context_profile::handle(method, params, |space_id| {
+                    self.local_project_action_space(space_id)
+                        .map(|space| std::path::PathBuf::from(space.path))
+                })
+            }
+            other => Err(RpcError::UnknownMethod(other.to_owned())),
+        }
     }
 
     /// Resolve a mention-search root from synced workspace rows. A client may
@@ -2189,7 +2245,7 @@ impl EngineRpc {
         }
         let tokens = self.sessions.agent_tokens();
         if let Some((intent, roles)) = &handoff_intent {
-            tokens.pending_handoffs.prepare(intent, roles, &self.workspace).map_err(|err| {
+            tokens.pending_handoffs.prepare(intent, roles, &self.workspace, false).map_err(|err| {
                 RpcError::Failed(format!("Could not record the forwarded hand-off: {err}"))
             })?;
         }
@@ -2818,7 +2874,10 @@ impl RpcService for EngineRpc {
                 RpcReply::value(&descriptors)
             }
             methods::GET_QUOTA_SETTINGS | methods::SET_QUOTA_SETTINGS => {
-                quota_settings::handle(method, params, &self.workspace.store_root())
+                self.handle_settings_rpc(method, params)
+            }
+            methods::GET_SPACE_CONTEXT_PROFILE | methods::SAVE_SPACE_CONTEXT_PROFILE => {
+                self.handle_settings_rpc(method, params)
             }
             methods::GET_QUOTA_HEADROOM => {
                 let headroom = self
@@ -4380,6 +4439,10 @@ impl RpcService for EngineRpc {
             methods::ADOPT_MANAGER_CHAT => {
                 let p: mast_proto::AdoptManagerChatParams = parse_params(params)?;
                 self.adopt_manager_chat_rpc(p).await
+            }
+            methods::REPARENT_CHAT => {
+                let p: mast_proto::ReparentChatParams = parse_params(params)?;
+                self.reparent_chat_rpc(p).await
             }
             methods::CONTINUE_CHAT_FOR_WORK_ITEM => {
                 let p: mast_proto::ContinueChatForWorkItemParams = parse_params(params)?;

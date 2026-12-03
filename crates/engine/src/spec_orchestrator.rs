@@ -25,7 +25,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use mast_proto::plan::Plan;
 use mast_proto::{
-    DocDriftStatus, ExecutionScale, LivingDocRow, MAX_AUDIT_REMEDIATIONS, OrchestrationState, SpecStage,
+    ExecutionScale, LivingDocRow, MAX_AUDIT_REMEDIATIONS, OrchestrationState, SpecStage,
     artifacts::content_hash,
 };
 
@@ -112,9 +112,7 @@ pub fn classify_scale(plan: &Plan) -> ExecutionScale {
 
 /// Rows that block the audit and closeout: documentation still owed or drifted.
 pub fn blocking_doc_rows(rows: &[LivingDocRow]) -> Vec<&LivingDocRow> {
-    rows.iter()
-        .filter(|row| matches!(row.drift_status, DocDriftStatus::OwedUpdate | DocDriftStatus::DriftDetected))
-        .collect()
+    crate::living_docs::debt_gate::blocking_rows(rows)
 }
 
 /// Where the state lives between steps.
@@ -146,7 +144,8 @@ pub fn open_merge_queue(
     ledger: Arc<LivingDocStore>,
 ) -> Result<MergeQueue, MergeQueueError> {
     let queue = MergeQueue::open(&data_dir.join("merge-queue"), builds)?;
-    queue.set_land_hook(merge_queue_hook(ledger));
+    let hook = merge_queue_hook(&queue, ledger);
+    queue.set_land_hook(hook);
     Ok(queue)
 }
 
@@ -184,6 +183,9 @@ pub enum AuditResult {
     /// No auditor from another model family could be started. The stage waits
     /// and the user is told; a same-family audit is never accepted.
     NoIndependentAuditor(String),
+    /// The auditors are running and have not all reported. The stage keeps
+    /// S6 and the next step asks again; dispatch is idempotent.
+    Pending(String),
 }
 
 /// What closeout did with the project's chats and worktrees.
@@ -219,6 +221,10 @@ pub trait SpecWorld: Send + Sync {
     /// settled and audited.
     async fn consolidate_docs(&self, integrated: &Integrated) -> Result<(), String>;
     async fn living_docs(&self) -> Result<Vec<LivingDocRow>, String>;
+    /// The refusal for `action` while a land is still being checked for doc
+    /// debt (or its check failed), so `living_docs` may not show everything
+    /// it owes yet; `None` when no land is pending.
+    async fn doc_apply_block(&self, action: &str) -> Result<Option<String>, String>;
     /// Run the cross-family auditor on `integrated` against `spec`.
     async fn audit(&self, spec: &str, req_ids: &[String], integrated: &Integrated) -> Result<AuditResult, String>;
     /// Tell the user something blocks the loop and only they can fix it.
@@ -330,6 +336,9 @@ impl SpecOrchestrator {
                 ));
             }
             _ => {}
+        }
+        if state.halted {
+            return Ok(Step::Blocked("the loop was stopped; call spec_loop start to resume it".into()));
         }
         let outcome = self.run_stage(&mut state).await;
         state.updated_at = (self.now_ms)();
@@ -457,12 +466,11 @@ impl SpecOrchestrator {
                 return Ok(Some(format!("documentation patches did not apply: {}", stuck.join("; "))));
             }
         }
+        if let Some(block) = self.world.doc_apply_block("the spec audit").await? {
+            return Ok(Some(block));
+        }
         let rows = self.world.living_docs().await?;
-        let owed = blocking_doc_rows(&rows);
-        Ok((!owed.is_empty()).then(|| {
-            let ids: Vec<&str> = owed.iter().map(|r| r.doc_id.as_str()).collect();
-            format!("living documents still owed or drifted: {}", ids.join(", "))
-        }))
+        Ok(crate::living_docs::debt_gate::refusal("the spec audit", &rows))
     }
 
     async fn integrate(&self, state: &mut OrchestrationState) -> Result<Step, String> {
@@ -483,6 +491,7 @@ impl SpecOrchestrator {
         }
         let verdict = match self.world.audit(&spec, &state.req_ids, &integrated).await? {
             AuditResult::Verdict(verdict) => verdict,
+            AuditResult::Pending(why) => return Ok(Step::Blocked(format!("spec audit in progress: {why}"))),
             AuditResult::NoIndependentAuditor(reason) => {
                 let key = format!("spec-audit-independent:{}:{}", state.project_id, integrated.sha);
                 let text = format!(
@@ -512,9 +521,12 @@ impl SpecOrchestrator {
     async fn closeout(&self, state: &mut OrchestrationState) -> Result<Step, String> {
         let spec = self.pinned_spec(state).await?;
         let integrated = self.world.integrate().await?;
+        if let Some(block) = self.world.doc_apply_block("project closeout").await? {
+            return Ok(Step::Blocked(block));
+        }
         let rows = self.world.living_docs().await?;
-        if !blocking_doc_rows(&rows).is_empty() {
-            return Ok(Step::Blocked("living documents became owed again before closeout".into()));
+        if let Some(refusal) = crate::living_docs::debt_gate::refusal("project closeout", &rows) {
+            return Ok(Step::Blocked(refusal));
         }
         // Never prune a worktree that still holds work: unlanded commits or
         // uncommitted files. This runs in the engine, ahead of the world's
@@ -575,6 +587,7 @@ mod tests {
 
     #[test]
     fn only_owed_or_drifted_rows_block() {
+        use mast_proto::DocDriftStatus;
         let row = |status| LivingDocRow { doc_id: "d".into(), drift_status: status, ..Default::default() };
         let rows = [
             row(DocDriftStatus::Fresh),

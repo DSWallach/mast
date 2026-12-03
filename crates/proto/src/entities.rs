@@ -567,11 +567,28 @@ pub struct Session {
     pub last_turn_tool_failures: Option<ToolFailures>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub todo_progress: Option<TodoProgress>,
+    /// The background job (a desktop Cargo build) this chat is waiting on, so
+    /// views can tell "waiting on a build" from idle. Engine-owned; absent
+    /// from older rows and older clients ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_wait: Option<JobWait>,
     pub chat_id: String,
     pub device_id: String,
     pub status: SessionStatus,
     pub started_at: Option<DateTime<Utc>>,
     pub updated_at: DateTime<Utc>,
+}
+
+/// A background job a chat waits on: where it runs, its name, the build slot
+/// and when the wait began (wall-clock milliseconds).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobWait {
+    pub host: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<String>,
+    pub since_ms: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

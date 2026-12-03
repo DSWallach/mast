@@ -30,6 +30,13 @@ variables are ignored). It is launched with:
 | `MAST_PEER_URL` / `MAST_PEER_TOKEN` | Legacy way to configure a peer MCP server. Prefer `mast mcp --peer NAME` for a pairing saved on this device. |
 | `MAST_AGENT_TOKEN` | Engine-minted per-Run capability token (revoked at Run end). |
 
+Child runs use the Compact schema profile across supported harnesses. Parentless
+runs keep the usual profile, including Compact for Antigravity. The engine
+resolves tool access separately. A child with a Worker launch role uses the
+Worker catalog when its work item has no task spec. Reviewer or Verifier
+launches use the Verifier catalog, and standing Manager and Lead roles retain
+their orchestration catalogs.
+
 To dispatch workers to a saved paired device, explicitly register a separate
 stdio server in Claude Code or Codex. In both, set the command to your
 installed Mast executable and the arguments to `["mcp", "--peer", "NAME"]`.
@@ -74,14 +81,14 @@ may discard it when rewriting the options.
 
 | Tool | With a token |
 | --- | --- |
-| `create_chat` | Requires `idempotency_key` (or `idempotencyKey`) in a Mast chat. With `workItemId`, reuses a live chat on that item and sends the prompt with the composer's auto delivery (a running worker is steered, unlike an agent's plain `send_message` note); `newChat: true` forces a new chat. The item must be the caller's, a descendant, or inside its project. A new item chat requires `prompt` and rejects `cwd` and `branch`; it uses the item's instructions and execution setup. If a project has a worker destination, it is used. Without `workItemId`, a prompt in such a project starts a worker on a new item there. A child has a sandbox no wider than the caller's and uses Ask unless `autoApprove: true` is requested by a caller on Auto. If the requested sandbox cannot be enforced or an existing worker has a different explicitly requested sandbox or approval mode, the launch is refused. A fresh Auto worker that would inherit read-only must request that sandbox explicitly. Reuse and continuation keep the stored configuration. A Lead's own runs are always read-only, while its stored sandbox (never wider than the Manager's) caps the Workers it starts. A Manager's worker started without an explicit config inherits the Manager's Auto and Rules modes. Optional `contextWindow` (`default`, or a choice such as `200k`, `250k`, `500k`, `750k`, `1m` for Claude or a token count for Codex) must be one of the choices `list_models` shows for the model; it is ignored when an existing chat is reused. A Codex worker started for a work item without it gets the Space's worker context window (200K; the Space's **Worker context window** setting overrides it, and **No cap** (stored as 0) removes it; see Space settings in `docs/work-outline.md`), dropped when the model's cached limit is lower. A Codex chat with no `model` is not clamped. A Claude worker, reviewer or role chat started for a work item without it starts at a 200k window; chats that are not work-item launches keep the model's window. Without `model`, a Claude Code worker started for a work item gets the Space's worker default model (`claude-sonnet-5-5` unless the Space chose another; passing `contextWindow` without `model` keeps Mast's `claude-opus-5-5`); an explicit `model` always wins. An explicit `accountId` (with `workItemId`) runs the chat on that managed account only when it is the caller's own pinned account for that harness; the engine refuses any other account and never falls back to the default login. A reusable chat is kept only when its own pin is that account; otherwise a fresh chat starts on it. Omitting `accountId` leaves reuse unchanged, and `accountId` without `workItemId` is refused. Pi, Grok, Devin, Hermes and opencode carry Work Outline instructions on the first prompt of a new session (instruction channel `FirstTurnPrompt`); a `/command` first turn that needs instructions is refused. A revision change on those harnesses needs the user's confirmed context reset (`FreshSession`): the transcript stays, and nothing is discarded automatically. Reusing a key with different inputs is an error. Keys recorded before reuse began checking explicit posture still replay under their earlier fingerprint, and a reused worker is still checked against any explicit sandbox or approval mode the retry names. |
+| `create_chat` | Requires `idempotency_key` (or `idempotencyKey`) in a Mast chat. With `workItemId`, reuses a live chat on that item and sends the prompt with the composer's auto delivery (a running worker is steered, unlike an agent's plain `send_message` note); `newChat: true` forces a new chat. The item must be the caller's, a descendant, or inside its project. A new item chat requires `prompt` and rejects `cwd` and `branch`; it uses the item's instructions and execution setup. If a project has a worker destination, it is used. Without `workItemId`, a prompt in such a project starts a worker on a new item there. A child has a sandbox no wider than the caller's. A Lead's own runs are always read-only, while its stored sandbox (never wider than the Manager's) caps the Workers it starts; a Lead whose stored sandbox is itself read-only may still start workers with workspace-write on any harness, Antigravity included. Auto still needs an Auto caller, and any other read-only caller is refused a wider child. A child uses Ask unless `autoApprove: true` is requested by a caller on Auto. If the requested sandbox cannot be enforced or an existing worker has a different explicitly requested sandbox or approval mode, the launch is refused. A fresh Auto worker that would inherit read-only must request that sandbox explicitly. Reuse and continuation keep the stored configuration. A Manager's worker started without an explicit config inherits the Manager's Auto and Rules modes. Optional `contextWindow` (`default`, or a size written `200k`, `250K`, `1m` or as a token count such as `200000`; every harness takes every spelling and stores the model's own choice id) must be one of the sizes `list_models` shows for the model; it is ignored when an existing chat is reused. A Codex worker started for a work item without it gets the Space's worker context window (200K; the Space's **Worker context window** setting overrides it, and **No cap** (stored as 0) removes it; see Space settings in `docs/work-outline.md`), dropped when the model's cached limit is lower. A Codex chat with no `model` is not clamped. A Claude worker, reviewer or role chat started for a work item without it starts at a 200k window; chats that are not work-item launches keep the model's window. Without `model`, a Claude Code worker started for a work item gets the Space's worker default model (`claude-sonnet-5-5` unless the Space chose another; passing `contextWindow` without `model` keeps Mast's `claude-opus-5-5`); an explicit `model` always wins. An explicit `accountId` (with `workItemId`) runs the chat on that managed account only when it is the caller's own pinned account for that harness; the engine refuses any other account and never falls back to the default login. A reusable chat is kept only when its own pin is that account; otherwise a fresh chat starts on it. Omitting `accountId` leaves reuse unchanged, and `accountId` without `workItemId` is refused. Pi, Grok, Devin, Hermes and opencode carry Work Outline instructions on the first prompt of a new session (instruction channel `FirstTurnPrompt`); a `/command` first turn that needs instructions is refused. A revision change on those harnesses needs the user's confirmed context reset (`FreshSession`): the transcript stays, and nothing is discarded automatically. The result names what was asked for (`requested`: harness and model) next to what runs (`harness`, `model`); when quota failover moved the launch to another provider it also has `failedOver: true` and a `failover` object (requested and actual harness and model, and the reason), and the chat row keeps the record. Reusing a key with different inputs is an error. Keys recorded before reuse began checking explicit posture still replay under their earlier fingerprint, and a reused worker is still checked against any explicit sandbox or approval mode the retry names. |
 | `interrupt_chat`, `respond_to_input` | Only chats the caller created. On approval prompts, an agent caller may always answer `"No"`, while `"Yes"` requires caller `Auto` (`autoApprove` with a writable sandbox, never `read-only`) or caller `Rules` matching an enabled Space approval rule on the command; `"Always allow"` is always refused for agents. |
 | `wait_for_turn`, `read_chat` | Chats the caller created, plus non-archived chats on items in its subtree or project; `read_chat` also reads the caller and recorded handoff predecessors in scope even after archiving. |
 | `archive_chat` | Chats the caller created; eligible project workers can also be archived. Archiving also cancels the build jobs the chat waits on (a job another chat still waits on only drops this chat), unless a hand-off successor took over. |
 | `send_message` | Chats the caller created or non-archived chats on items in its subtree or project; messaging your own parent via `send_message` is refused and directs you to `report_to_parent`. A non-child target cannot have a wider sandbox. An Ask chat can send a plain note to an Auto chat in the same nearest project using the default delivery or queue mode without waiting. Unknown argument fields now return an error. |
 | `report_to_parent` | Needs a parent chat. Optional `completion` (`testedSha`, `evidence`, and optional `changelogFragmentPath`, `docDeltaPaths`, `artifactRefs`) starts one reviewer for the full diff against the integration base, ending at that commit. The pointers are listed in the reviewer's prompt. Each path must be repo-relative with no `..` (at most 16, 256 bytes each) and each artifact ref must be `mast-artifact:<id>`; an invalid one is dropped on its own and the commit and evidence still count. The reviewer cannot change the reviewed item's status or use final handback for that item. The reply gains `reviewDispatch`. Not combinable with `finalHandback`. |
 | `hand_off_orchestrator` | Starts a successor on the same work item and transfers worker chats, including idle and archived workers. Use the same `idempotencyKey` to retry. Pass `autoApprove: true` only from an Auto chat. Omitting it keeps the source's approval settings. Pass `false` to turn off Auto. A delegated hand-off also requires the source chat to be on Auto when explicitly requesting Auto. |
-| `list_chats` | Lists the caller and its child chats. `workers: true` also lists workers in project scope. Each summary includes `autoApprove` and the configured `contextWindow` option, or `null` when no window is configured. |
+| `list_chats` | Lists reachable chats in the caller’s Space by default, excluding archived chats. Use `project` to select a Space, `all_projects: true` to list across reachable Spaces, or `include_archived: true` to include reachable archived chats. `workers: true` also lists workers in project scope. Each summary includes `autoApprove` and the configured `contextWindow` option, or `null` when no window is configured. |
 | `get_chat` | Reads a reachable chat’s metadata and status, including the same `autoApprove` and `contextWindow` fields. |
 | `list_projects`, `list_devices` | Only the token's project / device. |
 | `whoami`, `list_harnesses`, `list_models` | Unscoped (this device's capabilities). |
@@ -137,6 +144,11 @@ A worker whose single tool call stays open (a hung wait loop, an ssh that never 
 - **Per-kind long-call limits.** The `longToolCall` limit for an autonomous worker is 60 minutes for a build command (`cargo`, `remote-cargo.sh`, `make`, `ninja`, …), 20 minutes for other shell commands and ACP tools, and 4 minutes for an MCP, file, search or web tool. Other workers keep 20 minutes for every call.
 - **Auto-continue is on** for an autonomous worker whose item is still open, with the usual three nudges, even when the Manager's own toggle is off. The Manager's master wake switch still turns it off. When the worker stops with its item open, the `autoContinueStopped` event goes out at once instead of after the routine hold of up to 30 minutes.
 - **Scope flags.** At each turn end and at each `report_to_parent`, Mast compares the worker's worktree with the commit its turn started on (commits, edits and untracked files). Paths outside the task spec's `ownedPaths` are flagged in the next report the parent reads: "Scope: edited outside the task's ownedPaths (flagged, not reverted): <paths>". Each path is listed once; later reports name only paths found since. Nothing is reverted. Archiving the worker drops this state. A task with no `ownedPaths` flags nothing.
+- **Lean launch tools.** An autonomous worker (a child chat with a required report) starts with Mast's core capabilities plus subagents (`shell`, `edit`, `search`, `mcp:mast-agent`, `subagents`) instead of its harness's full tool list. One shared policy decides this; each harness only translates it. A Space context profile that sets `capabilities` replaces the default (add `subagents` to keep them); the task spec's `extraTools` are added on top either way; `claudeRestrictTools: false` in the task spec opts the item out for every harness. Per harness:
+  - **Claude Code:** `--tools Bash,Read,Edit,Write,Grep,Glob,ToolSearch,Agent`, saving startup tokens. `WebSearch`, `WebFetch`, `TodoWrite`, `NotebookEdit` and `Skill` are gone unless listed in `extraTools` (plain built-in names; `"default"`, empty and non-alphanumeric entries are ignored with a warning).
+  - **Codex:** thread `config` flags: `features.shell_tool` on, `agents.enabled` on, `web_search` disabled, browser and computer use off. `extraTools` are Claude-native names and are logged once and ignored. Codex has no separate edit switch, so `edit` is not restricted.
+  - **Antigravity and OpenCode:** no native tool allowlist, so the policy is not enforced. Mast logs that once at launch. Antigravity still gets the Compact MCP catalog and its declaration budget.
+  Chats that are not autonomous, and title-only runs, are unchanged on every harness.
 
 **First-response stall for ACP agents.** For every chat, not only autonomous workers, a Devin, Hermes, Pi or Antigravity turn errors out with "<agent> did not respond to the prompt at all (no wire activity for 45s)" when the agent sends no turn progress within 45 seconds of the prompt. Advertising commands or modes does not count as a response. Once the agent answers, the turn may run as long as it needs. Grok keeps its 30-second bound. To turn the bound off (for example, an agent that is legitimately slow to start on one machine), set `MAST_ACP_PROMPT_STALL_MS=0` in the engine's environment; any other value sets the bound in milliseconds.
 
@@ -214,6 +226,38 @@ their hand-off successors are Verifiers, so a reviewer that review dispatch
 starts on a Worker's item gets the Verifier list. A stored `worker` never widens
 a Reviewer item's role, and the first stored value wins. A Verifier reads builds
 only for chats on the same item.
+
+`create_chat` with `standingRole: "manager"` (Manager callers only) starts the
+Manager of a project strictly inside the caller's own project, while that slot is
+vacant. Make the item a project first with a `work_outline_admin` `project` or
+`convert_to_project` step. The new Manager keeps the caller as its parent, so it
+reports up with `report_to_parent` and the caller can message it. To put an
+existing chat in the slot instead, send a `work_outline_admin` `adopt_manager`
+step `{projectId, chatId}` in its own call; the chat may be one the caller
+started. An admin chat cannot adopt a Manager at all: the call is refused and
+the user does it from the project's Details tab.
+
+Reparenting: `work_outline_admin` takes `reparent_chat {chatId, parentChatId|null}`
+in its own call (never mixed with outline steps). A Manager may move chats
+assigned inside its project under itself or another chat of the project; cycles,
+archived chats and cross-Space moves are refused. An admin chat may reparent any
+chat in its Space (the moved chat and the new parent must both be in the Space
+the admin grant covers), but every such call opens an "Approve ownership change"
+Required Action naming the Space and runs only after the user themself approves it
+(`skipBulkConfirmation` does not apply, and an agent's resolve does not count).
+The UI offers "Move under <Manager or Lead>" and "Detach from parent chat" on a
+chat's menu, through the `ReparentChat` RPC (`chat-reparent-v1`); a refused move shows a
+notice with the reason. Held Worker updates about a moved chat follow it to its
+new parent; updates already delivered stay with the old one, and later reports
+go to the new parent. A detached chat has no new parent, so updates still held
+for it stay with the old parent (or move to the Manager or Lead its work item
+routes to) and are delivered there; moving it under a parent later takes any
+still held along. A Lead or Manager chat moves only under a Manager (or the
+Manager moving it), never under a worker or a Lead. A Manager that adopts a
+chat with `adopt_manager` becomes its parent. An adopted chat that was assigned
+to another work item (a Worker's task) is moved to the project it now manages,
+as a started Manager is. Lead-tier depth counts from the nearest Manager, so a
+Manager with a Manager parent runs its own Manager → Lead → Worker tier.
 
 `create_chat` takes an optional `role` of `verifier` or `reviewer`. It narrows the
 child to the Verifier list, needs a `workItemId`, never goes with `standingRole`,
@@ -352,11 +396,14 @@ Reading `quota_status` probes each provider that is due (at most every 90 s,
 service. A call made while another is probing does not wait for those probes; it
 returns the last data (`used` is `null` before the first reading).
 Probes use the live sign-in on this device and never refresh a token. Verified
-Claude usage-endpoint throttling retains a prior provider sample only on the
-same source and credential generation. `quota_status` can keep that provider
+Claude usage-endpoint throttling retains a prior provider sample (or seeds a
+cold broker from the token gate's verified cached reading) only on the same
+source and credential generation, bounded by `reservation_ttl` (normally 10
+minutes, capped at 15 minutes) from the original observation so every admitted
+launch stays reserved across the window. `quota_status` can keep that provider
 percentage and later mark it `stale`; expiry or a window reset hides its windows
 from headroom and suppresses its wake warning. Admission still requires a
-sample within its original freshness budget. Confirmed missing credentials
+sample within that original freshness budget. Confirmed missing credentials
 invalidate the source; an indeterminate credential lookup holds the route
 without treating it as sign-out. Other failed probes use a local estimate from
 `token-usage.sqlite3`: the last good reading from the past 5 hours, scaled by the
@@ -463,6 +510,10 @@ work unattributed and unscoped. Contract:
 ### Living docs
 
 `living_doc_register` (Manager, Lead of the project and admin) requires `doc` and `idempotencyKey`. It accepts `op` (`register` or `unregister`), `owner`, `linkedReqIds`, `projectId` and `watchGlobs`. `watchGlobs` is a list of repo-relative globs: a landed commit that touches a matching path owes the document an update. The globs are merged into the row, deduplicated and never removed. An absolute glob, a glob with an empty, `.` or `..` segment or a backslash, an empty glob, more than 64 globs, or globs on `unregister` is refused. Omitting the field keeps the row's globs. See `docs/internal/living-docs.md`, "Registering".
+
+`living_doc_register` with `op: exempt` (Manager or admin only) takes `doc`, `commit` (the SHA that lands, recorded before the land) and a non-blank `reason`. It excuses that one landed commit from owing the document an update; it does not clear earlier debt. While a document is owed or drifted, completing a work item in its line (or creating one already completed under it), the spec audit and closeout are refused with no override. The same refusal ("a land is still being checked for doc debt; retry shortly") applies while a landed commit's doc debt is not yet recorded. See "Exemptions" and "Doc debt gate" in `docs/internal/living-docs.md`.
+
+`spec_loop` (the project's current Manager and admin chats only; refused for Workers, Leads, Verifiers, a superseded Manager and other projects' chats; the project must be live) takes `op` (`start`, `stop` or `status`), `specArtifactId` (the first start) and `projectId`. The loop never starts without this call. It advances until it blocks (a wait ends the task); a `start` after a `stop` that has not finished cancels the stop. See `docs/internal/spec-loop.md`.
 
 ### External runs
 
@@ -707,11 +758,21 @@ less by default. Each has an opt-in to get everything.
   `omitted` appear when some were left out), cuts `whatHappened`, `workaround`
   and `suggestion` to 300 characters (`<field>Truncated: true`) and leaves out
   `occurrenceHistory`. `full: true` lifts the text cut and returns history.
-- `artifact_render_check` returns errors, warnings and metrics only. Pass
-  `screenshots: true` for the images.
+- `artifact_render_check` returns at most 4 KiB of JSON. Its `warnings` array
+  contains up to 20 diagnostics, each at most 200 characters, with render
+  errors listed first and prefixed with `Error:`. The byte limit can reduce
+  the number of entries. `warningsOmitted` gives how many were dropped. Each screenshot has `path`, `width`, `height`, and
+  `bytes` fields. Open the PNGs at those temporary paths on the rendering
+  device. If rendering is unavailable, `renderUnavailable` is true and
+  `warnings` explains why.
 
-`read_chat` and `wait_for_turn` already cut long replies to their tail (see
-their descriptions); `work_outline_read_subtree` caps items and rows per item.
+A standalone `wait_for_turn` now returns only the last assistant message that
+has text, with at most its final 2,000 characters (reports put STATUS and
+VERDICT last). For longer replies the head is dropped, `turn.truncated` is true
+and `turn.chars` gives the original character count. Use `read_chat` for the
+transcript. It defaults to the newest six messages, preserves the tail of
+oversized messages, and provides `nextOffset` for paging when older messages
+remain. `work_outline_read_subtree` caps items and rows per item.
 
 ## Smoke recipe
 

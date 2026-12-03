@@ -1171,7 +1171,7 @@ impl Shell {
                         chat_id: id, device_id: "local".into(),
                         status: if index == 5 { mast_proto::SessionStatus::AwaitingInput } else { mast_proto::SessionStatus::Errored },
                         started_at: Some(now), updated_at: now, last_completed_turn: None,
-                        awaiting_input: None, last_turn_tool_failures: None, todo_progress: Some(mast_proto::TodoProgress { done: 3, total: 7 }),
+                        awaiting_input: None, last_turn_tool_failures: None, todo_progress: Some(mast_proto::TodoProgress { done: 3, total: 7 }), job_wait: None,
                     });
                 }
             }
@@ -1323,7 +1323,7 @@ impl Shell {
                         })).unwrap());
                         state.sessions.push(mast_proto::Session {
                             chat_id: chat.into(), device_id: "local".into(), status, started_at: Some(at), updated_at: if idle_minutes == 0 { now } else { at },
-                            last_completed_turn: None, awaiting_input: None, last_turn_tool_failures: None, todo_progress: None,
+                            last_completed_turn: None, awaiting_input: None, last_turn_tool_failures: None, todo_progress: None, job_wait: None,
                         });
                     }
                 }
@@ -3012,7 +3012,7 @@ mod tracker_progress_tests {
                     session.todo_progress = todo;
                 } else {
                     state.sessions.push(mast_proto::Session {
-                        last_completed_turn: None, awaiting_input: None, last_turn_tool_failures: None, todo_progress: todo,
+                        last_completed_turn: None, awaiting_input: None, last_turn_tool_failures: None, todo_progress: todo, job_wait: None,
                         chat_id: chat_id.into(), device_id: "device".into(), status: mast_proto::SessionStatus::Idle,
                         started_at: Some(now), updated_at: now,
                     });

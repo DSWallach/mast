@@ -5,8 +5,9 @@
 //! project's, and runs at most [`MAX_WORKERS_PER_LEAD`] Workers. The project
 //! has at most [`MAX_LEADS_PER_PROJECT`] Leads and the tree is never deeper
 //! than [`MAX_LEAD_HIERARCHY_DEPTH`] (Manager 0, item role 1, sub-role 2,
-//! Worker 3). A Lead may hold up to [`MAX_SUB_ROLES_PER_ROLE`] sub-roles inside
-//! its own scope; a Coordinator never has role children.
+//! Worker 3), counted from the nearest Manager: a Manager under another
+//! Manager is depth 0 again. A Lead may hold up to [`MAX_SUB_ROLES_PER_ROLE`]
+//! sub-roles inside its own scope; a Coordinator never has role children.
 //!
 //! Everything here is a pure policy over a small view of the chat tree, so the
 //! launch path, the wake router and a paired peer's transport (stage B) apply
@@ -160,16 +161,25 @@ pub fn check_lead_count(live_leads: usize) -> Result<(), LeadRefusal> {
 
 /// Admit a Worker launched under `parent`. Returns the Lead chat the Worker
 /// belongs to, or `None` when no Lead is in its ancestry (a plain Manager's
-/// Worker, which this tier does not touch). A Worker's depth is its parent's
-/// ancestor count plus two; any chain with a Lead in it that would reach
-/// depth 3 (a Worker of a Worker of a Lead) is refused.
+/// Worker, which this tier does not touch). Depth counts from the nearest
+/// Manager, which is depth 0 whatever its own parent: a Manager started or
+/// adopted by another Manager runs its own Lead tier. A Worker's depth is
+/// its parent's ancestor count up to that Manager plus two; any chain with a
+/// Lead in it that would reach depth 3 (a Worker of a Worker of a Lead) is
+/// refused.
 pub fn check_worker_parent(
     parent: &str,
     node: &dyn Fn(&str) -> Option<ChatNode>,
     live_workers_of_parent: usize,
 ) -> Result<Option<String>, LeadRefusal> {
     let Some(parent_node) = node(parent) else { return Ok(None) };
-    let chain = ancestors(parent, node);
+    if parent_node.role == Some(StandingRoleKind::Manager) {
+        return Ok(None);
+    }
+    let mut chain = ancestors(parent, node);
+    if let Some(manager) = chain.iter().position(|(_, n)| n.role == Some(StandingRoleKind::Manager)) {
+        chain.truncate(manager + 1);
+    }
     let parent_is_lead = parent_node.role.is_some_and(is_item_role);
     let lead_above = chain.iter().any(|(_, n)| n.role.is_some_and(is_item_role));
     if !parent_is_lead && !lead_above {
@@ -547,6 +557,30 @@ mod tests {
         assert_eq!(check_worker_parent("m", &lookup(&t), 0), Ok(None));
         assert_eq!(check_worker_parent("plain", &lookup(&t), 0), Ok(None));
         assert_eq!(check_worker_parent("sub", &lookup(&t), 0), Ok(None));
+    }
+
+    #[test]
+    fn depth_counts_from_the_nearest_manager() {
+        // A sub-Manager started by a Manager (or moved under one by the user)
+        // is depth 0 for its own Lead tier.
+        let t = tree(&[
+            ("root", None, Some(Manager)),
+            ("sub", Some("root"), Some(Manager)),
+            ("l", Some("sub"), Some(Lead)),
+            ("w", Some("l"), None),
+            ("deep", Some("sub"), Some(Manager)),
+            ("deeper", Some("deep"), Some(Manager)),
+            ("l2", Some("deeper"), Some(Lead)),
+            ("w2", Some("l2"), None),
+        ]);
+        assert_eq!(check_worker_parent("l", &lookup(&t), 0), Ok(Some("l".into())));
+        assert_eq!(check_worker_parent("w", &lookup(&t), 0), Err(LeadRefusal::TooDeep { depth: 3 }));
+        assert_eq!(check_worker_parent("l2", &lookup(&t), 0), Ok(Some("l2".into())));
+        assert_eq!(check_worker_parent("w2", &lookup(&t), 0), Err(LeadRefusal::TooDeep { depth: 3 }));
+        // A Manager's own children are not this tier's business, at any nesting.
+        assert_eq!(check_worker_parent("sub", &lookup(&t), 0), Ok(None));
+        assert_eq!(check_worker_parent("deeper", &lookup(&t), 0), Ok(None));
+        assert_eq!(check_lead_parent(Some("sub"), &lookup(&t)), Ok(()));
     }
 
     #[test]

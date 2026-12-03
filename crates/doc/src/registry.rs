@@ -1773,6 +1773,54 @@ impl RegistryDoc {
         Ok((workers, false))
     }
 
+    /// Point `chat_id` at a new parent chat (`None` detaches it). Policy
+    /// (who may ask, scope) lives in the engine; this refuses what would
+    /// corrupt the tree: a missing or archived chat, another Space, and a
+    /// cycle. Returns `Ok(false)` when the parent is already `new_parent`.
+    pub fn set_chat_parent(&mut self, chat_id: &str, new_parent: Option<&str>, actor: &str, at_ms: i64) -> Result<bool, String> {
+        let chat = self.chat(chat_id).map_err(|e| e.to_string())?.ok_or("chat does not exist")?;
+        if chat.parent_chat_id.as_deref() == new_parent {
+            return Ok(false);
+        }
+        if chat.archived {
+            return Err("an archived chat cannot be reparented".into());
+        }
+        if let Some(parent_id) = new_parent {
+            let parent = self.chat(parent_id).map_err(|e| e.to_string())?.ok_or("the new parent chat does not exist")?;
+            if parent.archived {
+                return Err("the new parent chat is archived".into());
+            }
+            if parent.space_id != chat.space_id {
+                return Err("the chats belong to different Spaces".into());
+            }
+            if self.chat_parent_would_cycle(chat_id, parent_id) {
+                return Err("reparenting would create a cycle".into());
+            }
+        }
+        self.write(KIND_CHATS, chat_id, OpKind::Update, fields([
+            ("parentChatId", new_parent.map_or(Value::Null, |p| json!(p))),
+            ("reparentedBy", json!({"actor": actor, "fromParentChatId": chat.parent_chat_id, "at": at_ms})),
+        ]));
+        Ok(true)
+    }
+
+    /// True when making `new_parent` the parent of `chat_id` closes a loop:
+    /// `new_parent` is `chat_id` or one of its descendants, or the existing
+    /// chain above `new_parent` is already cyclic.
+    pub fn chat_parent_would_cycle(&self, chat_id: &str, new_parent: &str) -> bool {
+        let chats = self.read_chats().unwrap_or_default();
+        let mut remaining = chats.len() + 1;
+        let mut cursor = Some(new_parent);
+        while let Some(id) = cursor {
+            if id == chat_id || remaining == 0 {
+                return true;
+            }
+            remaining -= 1;
+            cursor = chats.iter().find(|chat| chat.id == id).and_then(|chat| chat.parent_chat_id.as_deref());
+        }
+        false
+    }
+
     pub fn rename_chat(&mut self, chat_id: &str, title: &str) -> Result<bool, DocError> {
         if !self.row_exists(KIND_CHATS, chat_id) {
             return Ok(false);
@@ -2045,6 +2093,25 @@ impl RegistryDoc {
         Ok(true)
     }
 
+    /// Engine-owned: record that quota failover moved this chat's launch off
+    /// the requested harness (a JSON object: requested and actual harness and
+    /// model, and the reason). The first value wins, so a replay keeps it.
+    pub fn set_chat_launch_failover_if_absent(&mut self, chat_id: &str, failover: Value) -> Result<bool, DocError> {
+        if !self.row_exists(KIND_CHATS, chat_id) {
+            return Ok(false);
+        }
+        if self.row(KIND_CHATS, chat_id).is_some_and(|row| row.fields.contains_key("launchFailover")) {
+            return Ok(false);
+        }
+        self.write(
+            KIND_CHATS,
+            chat_id,
+            OpKind::Update,
+            fields([("launchFailover", failover)]),
+        );
+        Ok(true)
+    }
+
     /// Engine-owned: the scheduled task an imported chat is a run of.
     pub fn set_chat_scheduled_task(&mut self, chat_id: &str, task: &str) -> Result<bool, DocError> {
         if !self.row_exists(KIND_CHATS, chat_id) {
@@ -2261,6 +2328,7 @@ impl RegistryDoc {
             ("awaitingInput", json!(session.awaiting_input)),
             ("lastTurnToolFailures", json!(session.last_turn_tool_failures)),
             ("todoProgress", json!(session.todo_progress)),
+            ("jobWait", json!(session.job_wait)),
             ("startedAt", opt_ms(session.started_at)),
             ("updatedAt", json!(session.updated_at.timestamp_millis())),
         ]);
@@ -2452,6 +2520,7 @@ impl RegistryDoc {
             ("awaitingInput", json!(session.awaiting_input)),
             ("lastTurnToolFailures", json!(session.last_turn_tool_failures)),
             ("todoProgress", json!(session.todo_progress)),
+            ("jobWait", json!(session.job_wait)),
                     ("startedAt", opt_ms(session.started_at)),
                     ("updatedAt", json!(session.updated_at.timestamp_millis())),
                 ]),

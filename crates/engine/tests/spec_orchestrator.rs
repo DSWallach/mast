@@ -83,7 +83,7 @@ fn work_item(id: &str) -> WorkItemView {
 }
 
 #[derive(Default)]
-struct Inner {
+pub(crate) struct Inner {
     spec: String,
     blockers: Vec<String>,
     answered: bool,
@@ -93,6 +93,8 @@ struct Inner {
     audits: u32,
     executes: Vec<Vec<String>>,
     owed: bool,
+    /// A land is still being checked for doc debt.
+    apply_pending: bool,
     archived: Vec<String>,
     handoffs: BTreeMap<String, String>,
     /// What `decompose` returns instead of the default plan.
@@ -107,18 +109,20 @@ struct Inner {
     worktrees: Vec<WorktreeState>,
     closeouts: u32,
     fail_execute: bool,
+    /// `execute` waits here until notified.
+    pub(crate) gate: Option<Arc<tokio::sync::Notify>>,
     /// What `worktrees` fails with (a worktree whose gitdir is stale).
     worktrees_error: Option<String>,
 }
 
 #[derive(Clone)]
-struct World(Arc<Mutex<Inner>>);
+pub(crate) struct World(Arc<Mutex<Inner>>);
 
 impl World {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self(Arc::new(Mutex::new(Inner { spec: SPEC.into(), ..Default::default() })))
     }
-    fn with<T>(&self, f: impl FnOnce(&mut Inner) -> T) -> T {
+    pub(crate) fn with<T>(&self, f: impl FnOnce(&mut Inner) -> T) -> T {
         f(&mut self.0.lock().unwrap())
     }
 }
@@ -142,6 +146,9 @@ impl SpecWorld for World {
         Ok(self.with(|w| w.plan.clone()).unwrap_or_else(|| plan(true)))
     }
     async fn execute(&self, req_ids: &[String], gaps: &[String], scale: ExecutionScale) -> Result<Executed, String> {
+        if let Some(gate) = self.with(|w| w.gate.clone()) {
+            gate.notified().await;
+        }
         if self.with(|w| w.fail_execute) {
             return Err("the harness is not signed in".into());
         }
@@ -187,6 +194,9 @@ impl SpecWorld for World {
             sha: format!("abc{:04}", self.with(|w| w.executes.len())),
             doc_targets: vec![DocTarget { doc_id: "artifact:arch".into(), class: LivingDocClass::Arch }],
         })
+    }
+    async fn doc_apply_block(&self, action: &str) -> Result<Option<String>, String> {
+        Ok(self.with(|w| w.apply_pending).then(|| mast_engine::living_docs::debt_gate::pending_text(action)))
     }
     async fn living_docs(&self) -> Result<Vec<LivingDocRow>, String> {
         let status = if self.with(|w| w.owed) { DocDriftStatus::OwedUpdate } else { DocDriftStatus::Fresh };
@@ -242,9 +252,9 @@ impl SpecWorld for World {
 }
 
 /// Re-sync that patches the owed document, or finds nothing when `stuck`.
-struct Resync {
-    world: World,
-    stuck: bool,
+pub(crate) struct Resync {
+    pub(crate) world: World,
+    pub(crate) stuck: bool,
 }
 
 #[async_trait]
@@ -275,7 +285,7 @@ impl DocResync for Resync {
 }
 
 #[derive(Default)]
-struct Memory(Mutex<BTreeMap<String, OrchestrationState>>);
+pub(crate) struct Memory(Mutex<BTreeMap<String, OrchestrationState>>);
 
 impl StateStore for Memory {
     fn load(&self, project: &str) -> Result<Option<OrchestrationState>, String> {
@@ -369,7 +379,7 @@ async fn owed_documentation_hard_blocks_the_audit_until_it_is_fresh() {
     }
     world.with(|w| w.owed = true);
     let blocked = orchestrator(&store, &world, true).run("p").await.unwrap();
-    assert!(matches!(&blocked, Step::Blocked(reason) if reason.contains("artifact:arch")), "{blocked:?}");
+    assert!(matches!(&blocked, Step::Blocked(reason) if reason.contains("artifact:arch") && reason.contains("no override") && reason.contains("publish")), "{blocked:?}");
     assert_eq!(world.with(|w| w.audits), 0, "no audit while a row is owed");
     let state = store.load("p").unwrap().unwrap();
     assert_eq!(state.stage, SpecStage::S6SpecAudit);
@@ -377,6 +387,38 @@ async fn owed_documentation_hard_blocks_the_audit_until_it_is_fresh() {
     // A re-sync that patches the document unblocks the same stage.
     assert_eq!(orchestrator(&store, &world, false).run("p").await.unwrap(), Step::Finished);
     assert!(store.load("p").unwrap().unwrap().blocked.is_none());
+}
+
+#[tokio::test]
+async fn owed_documentation_hard_blocks_closeout_with_the_reason() {
+    let (store, world) = started();
+    while store.load("p").unwrap().unwrap().stage != SpecStage::S7CloseoutArchive {
+        orchestrator(&store, &world, false).step("p").await.unwrap();
+    }
+    world.with(|w| w.owed = true);
+    let blocked = orchestrator(&store, &world, true).step("p").await.unwrap();
+    assert!(matches!(&blocked, Step::Blocked(reason) if reason.contains("artifact:arch") && reason.contains("project closeout") && reason.contains("exempt")), "{blocked:?}");
+    assert_eq!(store.load("p").unwrap().unwrap().stage, SpecStage::S7CloseoutArchive);
+}
+
+#[tokio::test]
+async fn a_land_pending_its_doc_apply_blocks_the_audit_and_closeout() {
+    let (store, world) = started();
+    while store.load("p").unwrap().unwrap().stage != SpecStage::S6SpecAudit {
+        orchestrator(&store, &world, false).step("p").await.unwrap();
+    }
+    world.with(|w| w.apply_pending = true);
+    let blocked = orchestrator(&store, &world, true).run("p").await.unwrap();
+    assert!(matches!(&blocked, Step::Blocked(reason) if reason.contains("the spec audit") && reason.contains("still being checked for doc debt")), "{blocked:?}");
+    assert_eq!(world.with(|w| w.audits), 0, "no audit while a land is pending");
+    world.with(|w| w.apply_pending = false);
+    while store.load("p").unwrap().unwrap().stage != SpecStage::S7CloseoutArchive {
+        orchestrator(&store, &world, false).step("p").await.unwrap();
+    }
+    world.with(|w| w.apply_pending = true);
+    let blocked = orchestrator(&store, &world, true).step("p").await.unwrap();
+    assert!(matches!(&blocked, Step::Blocked(reason) if reason.contains("project closeout") && reason.contains("retry shortly")), "{blocked:?}");
+    assert_eq!(store.load("p").unwrap().unwrap().stage, SpecStage::S7CloseoutArchive);
 }
 
 #[tokio::test]
@@ -587,4 +629,160 @@ async fn a_failed_execute_does_not_use_up_a_round() {
     assert_eq!((state.stage, state.execution_rounds), (SpecStage::S3ExecuteAndTrack, 0));
     world.with(|w| w.fail_execute = false);
     assert_eq!(orchestrator(&store, &world, false).run("p").await.unwrap(), Step::Finished);
+}
+
+// ---- the driver (T8, T9) ----------------------------------------------------
+
+use mast_engine::spec_loop_driver::{LoopNotifier, OrchestratorFactory, SpecLoopDriver, Started};
+
+#[derive(Default)]
+struct Lines(Mutex<Vec<String>>);
+
+impl LoopNotifier for Lines {
+    fn notify(&self, _: &str, line: &str) {
+        self.0.lock().unwrap().push(line.to_owned());
+    }
+}
+
+pub(crate) fn driver_for(store: &Arc<Memory>, world: &World) -> Arc<SpecLoopDriver> {
+    driver_with_lines(store, world, Arc::new(Lines::default()))
+}
+
+fn driver_with_lines(store: &Arc<Memory>, world: &World, lines: Arc<Lines>) -> Arc<SpecLoopDriver> {
+    let (s, w) = (store.clone(), world.clone());
+    let factory: OrchestratorFactory = Arc::new(move |_, _| Arc::new(orchestrator(&s, &w, false)));
+    Arc::new(SpecLoopDriver::new(factory, store.clone(), lines))
+}
+
+async fn settle(driver: &SpecLoopDriver, project: &str) {
+    for _ in 0..400 {
+        if !driver.is_running(project) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    panic!("the loop did not settle");
+}
+
+#[tokio::test]
+async fn the_driver_never_starts_by_itself() {
+    let (store, world) = (Arc::new(Memory::default()), World::new());
+    let driver = driver_for(&store, &world);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let status = driver.status("p").unwrap();
+    assert!(!status.running && status.state.is_none(), "no row and no task before a Manager calls start");
+    assert!(driver.start("s", "p", None).is_err(), "the first start names the spec");
+    assert!(store.load("p").unwrap().is_none());
+    // A saved row of an earlier run is not resumed by constructing a driver either.
+    let (saved_store, saved_world) = started();
+    let idle = driver_for(&saved_store, &saved_world);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(saved_store.load("p").unwrap().unwrap().stage, SpecStage::S0IngestSpec);
+    assert!(!idle.is_running("p"));
+}
+
+#[tokio::test]
+async fn start_runs_the_loop_to_done_and_tells_the_manager_once() {
+    let (store, world) = (Arc::new(Memory::default()), World::new());
+    world.with(|w| w.answered = true);
+    let lines = Arc::new(Lines::default());
+    let driver = driver_with_lines(&store, &world, lines.clone());
+    assert!(matches!(driver.start("s", "p", Some("spec-artifact")).unwrap(), Started::Started(_)));
+    settle(&driver, "p").await;
+    let state = store.load("p").unwrap().unwrap();
+    assert!(state.stage == SpecStage::Done || state.blocked.is_some(), "{state:?}");
+    assert_eq!(lines.0.lock().unwrap().len(), 1, "one line when the loop stops");
+}
+
+#[tokio::test]
+async fn stop_halts_after_the_current_stage_and_only_start_resumes() {
+    let (store, world) = (Arc::new(Memory::default()), World::new());
+    let gate = Arc::new(tokio::sync::Notify::new());
+    world.with(|w| w.gate = Some(gate.clone()));
+    let lines = Arc::new(Lines::default());
+    let driver = driver_with_lines(&store, &world, lines.clone());
+    driver.start("s", "p", Some("spec-artifact")).unwrap();
+    // Wait for the loop to sit inside S3 (execute), then ask it to stop.
+    for _ in 0..400 {
+        if store.load("p").unwrap().is_some_and(|s| s.stage == SpecStage::S3ExecuteAndTrack) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(matches!(driver.start("s", "p", None).unwrap(), Started::AlreadyRunning(_)), "never two tasks");
+    assert!(driver.stop("p").unwrap().running);
+    gate.notify_one();
+    settle(&driver, "p").await;
+    let halted = store.load("p").unwrap().unwrap();
+    assert!(halted.halted, "{halted:?}");
+    assert!(halted.stage > SpecStage::S3ExecuteAndTrack, "the stage in flight finished and was saved: {halted:?}");
+    assert!(lines.0.lock().unwrap()[0].contains("stopped"));
+    // Stepping a halted row does nothing.
+    let orchestrator = orchestrator(&store, &world, false);
+    assert!(matches!(orchestrator.step("p").await.unwrap(), mast_engine::spec_orchestrator::Step::Blocked(_)));
+    assert_eq!(store.load("p").unwrap().unwrap().stage, halted.stage);
+    // Start resumes from the saved stage.
+    world.with(|w| w.gate = None);
+    driver.start("s", "p", None).unwrap();
+    settle(&driver, "p").await;
+    let after = store.load("p").unwrap().unwrap();
+    assert!(!after.halted && after.stage > halted.stage || after.blocked.is_some(), "{after:?}");
+}
+
+#[tokio::test]
+async fn stop_with_no_task_marks_the_row_halted() {
+    let (store, world) = started();
+    let driver = driver_for(&store, &world);
+    let status = driver.stop("p").unwrap();
+    assert!(!status.running && status.state.unwrap().halted);
+    assert!(store.load("p").unwrap().unwrap().halted);
+}
+
+#[tokio::test]
+async fn start_after_stop_cancels_the_pending_stop_and_the_loop_carries_on() {
+    let (store, world) = (Arc::new(Memory::default()), World::new());
+    let gate = Arc::new(tokio::sync::Notify::new());
+    world.with(|w| w.gate = Some(gate.clone()));
+    let driver = driver_for(&store, &world);
+    driver.start("s", "p", Some("spec-artifact")).unwrap();
+    for _ in 0..400 {
+        if store.load("p").unwrap().is_some_and(|s| s.stage == SpecStage::S3ExecuteAndTrack) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(driver.stop("p").unwrap().running);
+    assert!(matches!(driver.start("s", "p", None).unwrap(), Started::Resumed(_)), "the stop is cancelled, not dropped silently");
+    assert!(matches!(driver.start("s", "p", None).unwrap(), Started::AlreadyRunning(_)), "and a second start has nothing left to cancel");
+    world.with(|w| w.gate = None);
+    gate.notify_one();
+    settle(&driver, "p").await;
+    let state = store.load("p").unwrap().unwrap();
+    assert!(!state.halted, "{state:?}");
+    assert!(state.stage > SpecStage::S3ExecuteAndTrack, "the loop went on past the stage in flight: {state:?}");
+}
+
+#[tokio::test]
+async fn a_stop_with_no_task_saves_halted_while_start_cannot_interleave() {
+    // stop() holds the registry lock across its load and save, so a start that
+    // follows sees the saved halted row and clears it; the row is never left
+    // halted behind a running task.
+    let (store, world) = started();
+    let driver = driver_for(&store, &world);
+    assert!(driver.stop("p").unwrap().state.unwrap().halted);
+    driver.start("s", "p", None).unwrap();
+    assert!(!store.load("p").unwrap().unwrap().halted, "start clears the flag before the task runs");
+    settle(&driver, "p").await;
+    let after = store.load("p").unwrap().unwrap();
+    assert!(!after.halted, "{after:?}");
+}
+
+#[test]
+fn start_without_an_async_runtime_is_refused_and_leaves_nothing_behind() {
+    let (store, world) = (Arc::new(Memory::default()), World::new());
+    let driver = driver_for(&store, &world);
+    let err = driver.start("s", "p", Some("spec-artifact")).unwrap_err();
+    assert!(err.contains("no async runtime"), "{err}");
+    assert!(store.load("p").unwrap().is_none());
+    assert!(!driver.is_running("p"));
 }

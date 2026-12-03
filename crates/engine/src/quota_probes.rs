@@ -591,11 +591,12 @@ impl QuotaService {
         model: Option<&str>,
         allow_reroute: bool,
         eligible: &[Provider],
+        overridden: bool,
     ) -> (LaunchQuota, Option<LaunchReservation>) {
         let Some(pinned) = provider_of(pinned) else {
             return (LaunchQuota::Proceed, None);
         };
-        if !allow_reroute {
+        if overridden || !allow_reroute {
             return (LaunchQuota::Proceed, None);
         }
         let Ok(broker) = self.broker(accounts, usage, &store_root) else {
@@ -612,9 +613,9 @@ impl QuotaService {
                 matched.push(provider);
             }
         }
-        match broker.preview_launch(pinned, model, LAUNCH_COST, &matched) {
-            Decision::Dispatch(provider) if provider != pinned => {
-                (LaunchQuota::Reroute(harness(provider)), None)
+        match broker.preview_launch_explained(pinned, model, LAUNCH_COST, &matched) {
+            (Decision::Dispatch(provider), Some(why)) if provider != pinned => {
+                (LaunchQuota::Reroute(harness(provider), why), None)
             }
             _ => (LaunchQuota::Proceed, None),
         }
@@ -633,17 +634,24 @@ pub(crate) struct TurnGate {
 
 pub(crate) struct TurnPermit {
     broker: Arc<QuotaBroker>,
-    reservation: u64,
+    /// `None` under a quota override, which reserves nothing.
+    reservation: Option<u64>,
     pub(crate) account: ProbeAccount,
 }
 
 impl TurnPermit {
     pub(crate) fn release(self) {
-        self.broker.release(self.reservation);
+        if let Some(reservation) = self.reservation {
+            self.broker.release(reservation);
+        }
     }
 }
 
 impl TurnGate {
+    pub(crate) fn store_root(&self) -> &Path {
+        &self.store_root
+    }
+
     /// The source a submission is judged on and the login behind it. A
     /// managed login is verified from its own home; the Default login from
     /// the live sign-in. When `chat_id` is given the chat's pin is read again
@@ -759,6 +767,7 @@ impl TurnGate {
 
     /// Admit a provider submission on its own source. `account_id` is the
     /// managed login the chat resolved to (`None` is the Default login).
+    #[cfg(test)]
     pub(crate) async fn claim(
         &self,
         attempt: SubmissionAttempt<'_>,
@@ -767,6 +776,22 @@ impl TurnGate {
         account_id: Option<&str>,
         warm_account: Option<ProbeAccount>,
         usage: Option<TokenUsage>,
+    ) -> Result<Option<TurnPermit>, EngineError> {
+        self.claim_scoped(attempt, harness_id, model, account_id, warm_account, usage, false)
+            .await
+    }
+
+    /// [`Self::claim`] under a quota override when `overridden`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn claim_scoped(
+        &self,
+        attempt: SubmissionAttempt<'_>,
+        harness_id: HarnessId,
+        model: Option<&str>,
+        account_id: Option<&str>,
+        warm_account: Option<ProbeAccount>,
+        usage: Option<TokenUsage>,
+        overridden: bool,
     ) -> Result<Option<TurnPermit>, EngineError> {
         if harness_id == HarnessId::Mock {
             return Ok(None);
@@ -782,6 +807,11 @@ impl TurnGate {
         let Some(provider) = provider_of(harness_id) else {
             return self.hold_unavailable(&attempt, harness_id, None);
         };
+        if overridden {
+            // "Ignore quota limits" turns quota management off for this scope:
+            // no probe, no reading, no login check, no reservation.
+            return self.record_overridden(&attempt, harness_id, provider);
+        }
         if let Some(readings) = self.service.0.offline.get() {
             // The offline fixture stands in for the broker: a turn is admitted
             // while its harness reads under the cap, and held otherwise.
@@ -917,7 +947,7 @@ impl TurnGate {
         match (checked.reservation, route.account) {
             (Some(reservation), Some(account)) => Ok(Some(TurnPermit {
                 broker,
-                reservation,
+                reservation: Some(reservation),
                 account,
             })),
             (Some(reservation), None) => {
@@ -940,6 +970,38 @@ impl TurnGate {
             "provider": null,
             "harness": harness,
             "verdict": "provider_untracked",
+        });
+        let operation = self
+            .store
+            .quota_operation(attempt.chat_id, attempt.operation_id)?;
+        let claimed = self.store.claim_quota_attempt_checked(
+            &mast_sync::QuotaAttemptRecord {
+                attempt_id: attempt.attempt_id,
+                operation_id: operation.as_deref().unwrap_or(attempt.operation_id),
+                chat_id: attempt.chat_id,
+                receipt: &receipt.to_string(),
+            },
+            attempt.command_id,
+        )?;
+        match claimed {
+            mast_sync::QuotaWrite::Written => Ok(None),
+            mast_sync::QuotaWrite::AlreadyClaimed => Err(EngineError::QuotaAlreadyClaimed),
+            mast_sync::QuotaWrite::Mismatch => Err(EngineError::QuotaMismatch),
+        }
+    }
+
+    /// A turn under a quota override starts with no quota check at all. The
+    /// claim and its receipt are still written so a replay is free.
+    fn record_overridden(
+        &self,
+        attempt: &SubmissionAttempt<'_>,
+        harness: HarnessId,
+        provider: Provider,
+    ) -> Result<Option<TurnPermit>, EngineError> {
+        let receipt = serde_json::json!({
+            "provider": provider.slug(),
+            "harness": harness,
+            "verdict": "overridden",
         });
         let operation = self
             .store
@@ -1008,7 +1070,10 @@ impl crate::work_outline_launch::LaunchQuotaGate for LaunchGate {
         model: Option<&str>,
         allow_reroute: bool,
         read_only: bool,
+        space_id: &str,
+        work_items: &[String],
     ) -> (LaunchQuota, Option<LaunchReservation>) {
+        let overridden = self.override_for(space_id, work_items).is_some();
         let eligible: Vec<_> = self
             .sessions
             .enabled_harnesses()
@@ -1025,8 +1090,19 @@ impl crate::work_outline_launch::LaunchQuotaGate for LaunchGate {
                 model,
                 allow_reroute,
                 &eligible,
+                overridden,
             )
             .await
+    }
+
+    fn override_for(
+        &self,
+        space_id: &str,
+        work_items: &[String],
+    ) -> Option<crate::quota_settings::QuotaOverride> {
+        quota_settings::load(&self.store_root)
+            .override_for(space_id, work_items, chrono::Utc::now())
+            .cloned()
     }
 }
 
@@ -1169,9 +1245,10 @@ impl LaunchReservation {
 pub(crate) enum LaunchQuota {
     /// Keep the requested launch route. Submission still requires admission.
     Proceed,
-    /// BalancedFailover: the asked-for provider is over its hard cap; launch
-    /// on this one, which has the most headroom.
-    Reroute(HarnessId),
+    /// BalancedFailover prefers this provider for the launch. The asked-for
+    /// one may still fit under its hard cap (`why.pinned_fits`); a launch that
+    /// must stay on its harness then proceeds.
+    Reroute(HarnessId, crate::quota_broker::RerouteWhy),
     /// Do not launch; the message says why and when to retry.
     #[cfg(test)]
     Refuse(String),
@@ -1231,7 +1308,13 @@ fn launch_decision_reserved(
     };
     let quota = match decision {
         Decision::Dispatch(provider) if provider == pinned => LaunchQuota::Proceed,
-        Decision::Dispatch(provider) => LaunchQuota::Reroute(harness(provider)),
+        Decision::Dispatch(provider) => LaunchQuota::Reroute(
+            harness(provider),
+            crate::quota_broker::RerouteWhy {
+                pinned_fits: true,
+                detail: String::new(),
+            },
+        ),
         Decision::Freeze { provider, fraction } => LaunchQuota::Refuse(format!(
             "Launch held: {} is at {} of its quota and needs a fresh reading with room under its {} cap.",
             provider.slug(),
@@ -1593,6 +1676,72 @@ mod tests {
         assert_eq!(ok, LaunchQuota::Proceed);
     }
 
+    fn rerouted(quota: &LaunchQuota) -> Option<HarnessId> {
+        match quota {
+            LaunchQuota::Reroute(to, _) => Some(*to),
+            _ => None,
+        }
+    }
+
+    /// Balanced failover sticks to the current provider while it is under the
+    /// soft cap, so a launch pinned to a healthy Claude can still be moved.
+    /// The explanation says so, with figures, and that Claude still fits.
+    #[test]
+    fn a_sticky_reroute_says_the_pinned_provider_still_fits() {
+        let broker = polled([Some(0.3), Some(0.2), Some(0.1)]);
+        broker
+            .set_config(BrokerConfig {
+                policy: ProviderQuotaPolicy::BalancedFailover,
+                ..broker.config()
+            })
+            .unwrap();
+        // Codex becomes the current provider.
+        let (decision, _) = broker.preview_launch_explained(Provider::Codex, None, LAUNCH_COST, &Provider::ALL);
+        assert_eq!(decision, Decision::Dispatch(Provider::Codex));
+        assert_eq!(broker.current_provider(), Some(Provider::Codex));
+        let (decision, why) =
+            broker.preview_launch_explained(Provider::ClaudeCode, None, LAUNCH_COST, &Provider::ALL);
+        assert_eq!(decision, Decision::Dispatch(Provider::Codex));
+        let why = why.expect("the launch moved");
+        assert!(why.pinned_fits, "{why:?}");
+        for part in ["preferred Codex", "current provider, kept while under the 78% soft cap", "Claude Code", "20%", "Claude Code fits (usage 20% + 0% in flight + 2% launch cost = 22% vs the 85% hard cap)"] {
+            assert!(why.detail.contains(part), "{part}: {}", why.detail);
+        }
+        assert!(!why.detail.contains("over its cap"), "{}", why.detail);
+        assert_eq!(broker.status_payload()["current"], "codex");
+
+        // Past the hard cap the explanation says that instead.
+        let capped = polled([Some(0.1), Some(0.9), Some(0.3)]);
+        capped
+            .set_config(BrokerConfig {
+                policy: ProviderQuotaPolicy::BalancedFailover,
+                ..capped.config()
+            })
+            .unwrap();
+        let (_, why) = capped.preview_launch_explained(Provider::ClaudeCode, None, LAUNCH_COST, &Provider::ALL);
+        let why = why.expect("the launch moved");
+        assert!(!why.pinned_fits && why.detail.contains("Claude Code is capped (usage 90%"), "{why:?}");
+    }
+
+    /// 84% fits an 85% cap with no launch cost, not with the 2% one.
+    #[test]
+    fn a_cost_edge_launch_is_not_held_for_being_over_the_cap() {
+        let broker = polled([Some(0.5), Some(0.84), Some(0.1)]);
+        broker
+            .set_config(BrokerConfig {
+                policy: ProviderQuotaPolicy::BalancedFailover,
+                ..broker.config()
+            })
+            .unwrap();
+        let (_, why) = broker.preview_launch_explained(Provider::ClaudeCode, None, LAUNCH_COST, &Provider::ALL);
+        let why = why.expect("moved");
+        assert!(!why.pinned_fits, "{why:?}");
+        assert!(why.detail.contains("fits only without the launch cost"), "{}", why.detail);
+        assert!(why.detail.contains("2% launch cost"), "{}", why.detail);
+        let (_, free) = broker.preview_launch_explained(Provider::ClaudeCode, None, 0.0, &Provider::ALL);
+        assert!(free.is_none_or(|why| why.pinned_fits));
+    }
+
     #[test]
     fn balanced_failover_moves_a_launch_to_the_most_headroom() {
         let broker = polled([Some(0.5), Some(0.9), Some(0.1)]);
@@ -1601,7 +1750,7 @@ mod tests {
             ProviderQuotaPolicy::BalancedFailover,
             Provider::ClaudeCode,
         );
-        assert_eq!(verdict, LaunchQuota::Reroute(HarnessId::Codex));
+        assert_eq!(rerouted(&verdict), Some(HarnessId::Codex));
         let none = polled([Some(0.9), Some(0.9), Some(0.9)]);
         assert!(matches!(
             launch_decision(
@@ -1618,16 +1767,16 @@ mod tests {
         let broker = polled([Some(0.1), Some(0.9), Some(0.5)]);
         let policy = ProviderQuotaPolicy::BalancedFailover;
         assert_eq!(
-            launch_decision(&broker, policy, Provider::ClaudeCode),
-            LaunchQuota::Reroute(HarnessId::Antigravity),
+            rerouted(&launch_decision(&broker, policy, Provider::ClaudeCode)),
+            Some(HarnessId::Antigravity),
         );
         let read_only: Vec<_> = Provider::ALL
             .into_iter()
             .filter(|p| mast_harness::capabilities(harness(*p)).read_only)
             .collect();
         assert_eq!(
-            launch_decision_reserved(&broker, Provider::ClaudeCode, true, &read_only).0,
-            LaunchQuota::Reroute(HarnessId::Codex),
+            rerouted(&launch_decision_reserved(&broker, Provider::ClaudeCode, true, &read_only).0),
+            Some(HarnessId::Codex),
         );
     }
 

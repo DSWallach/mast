@@ -463,7 +463,7 @@ pub mod swap {
             })
         }
 
-        /// The tier's defaults: 0.45 / 0.60 for Tier 1, 0.65 / 0.78 above.
+        /// The tier's defaults: 0.40 / 0.55 for Tier 1, 0.55 / 0.70 for Tier 2, 0.65 / 0.78 for Tier 3.
         pub fn for_tier(tier: ModelTier) -> Self {
             let tier = match tier {
                 ModelTier::Small => PacketTier::Tier1,
@@ -1013,6 +1013,13 @@ Keep using that checkout as it is. Only if it is gone or damaged, restore the co
                 .is_some_and(|key| !key.ends_with(&ours))
     }
 
+    /// Whether a chat can be swapped at all: it has a parent (an orchestration
+    /// worker), is not a standing role, and was not already continued
+    /// elsewhere. An interactive chat has no parent, so it never swaps (C1).
+    fn is_governed_worker(parent_chat_id: Option<&str>, standing_role: bool, continued: bool) -> bool {
+        parent_chat_id.is_some() && !standing_role && !continued
+    }
+
     /// The live hook. Only orchestration workers (chats with a parent) on a
     /// work item, in a Space that has a model-fit policy row, are governed.
     /// Standing-role chats (Manager, Lead) hand off through their own path, and
@@ -1036,10 +1043,15 @@ Keep using that checkout as it is. Only if it is gone or damaged, restore the co
         let eligible: Eligibility = Box::new(move |chat_id| {
             let ws = &eligible_workspace;
             let chat = ws.chat(chat_id).ok().flatten().filter(|c| !c.archived)?;
-            if chat.parent_chat_id.is_none()
-                || ws.chat_in_standing_role(chat_id)
-                || continued_elsewhere(ws, chat_id)
-            {
+            // Interactive chats stop here, before any hand-off lookups.
+            if chat.parent_chat_id.is_none() {
+                return None;
+            }
+            if !is_governed_worker(
+                chat.parent_chat_id.as_deref(),
+                ws.chat_in_standing_role(chat_id),
+                continued_elsewhere(ws, chat_id),
+            ) {
                 return None;
             }
             ws.registry_row(mast_doc::KIND_WORK_ITEM_CHAT_ASSIGNMENTS, chat_id)
@@ -1157,9 +1169,11 @@ Keep using that checkout as it is. Only if it is gone or damaged, restore the co
         #[test]
         fn defaults_are_the_plan_values() {
             let t1 = ContextThresholds::for_tier(ModelTier::Small);
-            assert_eq!((t1.soft_wrap, t1.hard_swap), (0.45, 0.60));
+            assert_eq!((t1.soft_wrap, t1.hard_swap), (0.40, 0.55));
             let t2 = ContextThresholds::for_tier(ModelTier::Medium);
-            assert_eq!((t2.soft_wrap, t2.hard_swap), (0.65, 0.78));
+            assert_eq!((t2.soft_wrap, t2.hard_swap), (0.55, 0.70));
+            let t3 = ContextThresholds::for_tier(ModelTier::Large);
+            assert_eq!((t3.soft_wrap, t3.hard_swap), (0.65, 0.78));
         }
 
         #[tokio::test]
@@ -1351,6 +1365,36 @@ Keep using that checkout as it is. Only if it is gone or damaged, restore the co
         }
 
         #[tokio::test]
+        async fn an_interactive_chat_never_swaps_however_full_its_window() {
+            // C1: an interactive chat has no parent, so the live eligibility
+            // rule refuses it, and a hook built on that rule does nothing.
+            assert!(!is_governed_worker(None, false, false));
+            assert!(is_governed_worker(Some("parent"), false, false));
+            assert!(!is_governed_worker(Some("parent"), true, false));
+            assert!(!is_governed_worker(Some("parent"), false, true));
+            let fx = Fx::saved("abc");
+            let eligible: Eligibility = Box::new(|chat| {
+                is_governed_worker((chat != "interactive").then_some("parent"), false, false).then(
+                    || Governed {
+                        model: ModelKey::new("claude", "haiku"),
+                        tier: ModelTier::Small,
+                        experiment_pinned: false,
+                    },
+                )
+            });
+            let shared = fx.clone();
+            let hook = GovernedSwap::new(ContextSwapGovernor::default(), eligible, move || shared.clone());
+            for tokens in [100_000, 130_000, 199_000, 200_000] {
+                assert!(hook.prepare("interactive", Some(tokens), Some(200_000)).is_none());
+                assert_eq!(
+                    hook.handle("interactive", Some(tokens), Some(200_000)).await.unwrap(),
+                    ContextAction::None
+                );
+            }
+            assert!(fx.calls().is_empty());
+        }
+
+        #[tokio::test]
         async fn warnings_are_rate_limited_per_chat() {
             let fx = Fx::default();
             let hook = hook(&fx);
@@ -1361,7 +1405,7 @@ Keep using that checkout as it is. Only if it is gone or damaged, restore the co
 
         #[test]
         fn context_overload_is_not_reasoning_inadequacy() {
-            // Peak 70% of the window on a Tier 1 model, past the 60% ceiling.
+            // Peak 70% of the window on a Tier 1 model, past the 55% ceiling.
             let failed = TaskResult::Failed(FailureKind::GateCompileOrTestFail);
             assert!(context_overloaded(ModelTier::Small, Some(70), Some(100)));
             assert_eq!(

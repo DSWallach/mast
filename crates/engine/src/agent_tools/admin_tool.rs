@@ -45,6 +45,7 @@ assign_chat{chatId,itemId|null} | instruction_add{itemId|null,text} | \
 instruction_edit{instructionId,text} | instruction_remove{instructionId} | \
 proposal_accept{proposalId,text?,allowStale?} | proposal_dismiss{proposalId,reason?} | \
 resolve_request{requestId,note?} | \
+reparent_chat{chatId,parentChatId|null} | adopt_manager{projectId,chatId} (own call) | \
 template_set{itemId,template|null} | template_apply{itemId (a container: all its children; a child: just it)} | \
 setProjectCoordination{workItemId,coordination,operationId,userMessageId?} (single step)";
 
@@ -653,7 +654,131 @@ fn expand(steps: &[Value], snapshot: &WorkOutlineSnapshot) -> Result<Vec<Map<Str
     Ok(out)
 }
 
+fn is_chat_op(step: &Map<String, Value>) -> bool {
+    matches!(step.get("op").and_then(Value::as_str), Some("reparent_chat" | "adopt_manager"))
+}
+
 impl AgentToolsService {
+    /// Chat-ownership steps (`reparent_chat`, `adopt_manager`). They change the
+    /// chat registry, not the outline, so they run apart from the outline
+    /// pipeline. A Manager acts inside its own project and needs no approval.
+    /// An admin chat may reparent anywhere in the Space, but every such call is
+    /// held until the user themself approves it (nothing auto-approves, and
+    /// `skip_bulk_confirmation` does not apply).
+    fn chat_ops(
+        &self,
+        context: &CallContext,
+        space: &str,
+        manager_root: Option<&str>,
+        actions: &[Map<String, Value>],
+        arguments: &Value,
+    ) -> Result<Value, AgentToolError> {
+        use crate::manager_controls::{Actor, adopt_manager_chat, reparent_chat};
+        let key = non_empty(arguments.get("idempotencyKey").and_then(Value::as_str).map(str::to_owned))
+            .ok_or_else(|| invalid("idempotencyKey is required for work_outline_admin"))?;
+        let op_for = |i: usize| agent_tools::operation_id(&context.grant.chat_id, &format!("{key}#{i}"));
+        let caller = context.grant.chat_id.as_str();
+        let title = |id: &str| {
+            self.workspace.chat(id).ok().flatten().and_then(|chat| chat.title).filter(|t| !t.is_empty()).map_or_else(|| id.to_owned(), |t| format!("{t} ({id})"))
+        };
+        enum Op { Reparent(mast_proto::ReparentChatParams), Adopt(mast_proto::AdoptManagerChatParams) }
+        let mut ops = Vec::new();
+        let mut lines = Vec::new();
+        // An admin grant covers one Space: every chat it moves, and every new
+        // parent, must live in it.
+        let in_admin_space = |id: &str| manager_root.is_some() || self.workspace.chat(id).ok().flatten().is_some_and(|chat| chat.space_id.as_deref() == Some(space));
+        for (i, step) in actions.iter().enumerate() {
+            let at = |e: AgentToolError| step_error(i, e);
+            let chat_id = text(step, "chatId").map_err(at)?;
+            if !in_admin_space(&chat_id) {
+                return Err(step_error(i, forbidden(format!("chat {chat_id} is not in this admin chat's Space"))));
+            }
+            if let Some(Value::String(parent)) = step.get("parentChatId")
+                && !in_admin_space(parent)
+            {
+                return Err(step_error(i, forbidden(format!("parent chat {parent} is not in this admin chat's Space"))));
+            }
+            if step.get("op").and_then(Value::as_str) == Some("adopt_manager") {
+                let project = text(step, "projectId").map_err(at)?;
+                lines.push(format!("Make chat {} the Manager of {}", title(&chat_id), project));
+                ops.push(Op::Adopt(mast_proto::AdoptManagerChatParams { project_item_id: project, chat_id, operation_id: op_for(i), target_device_id: None }));
+            } else {
+                let parent = match step.get("parentChatId") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(p)) => Some(p.clone()),
+                    Some(_) => return Err(at(invalid("parentChatId must be a chat id or null"))),
+                };
+                let old = self.workspace.chat(&chat_id).ok().flatten().and_then(|chat| chat.parent_chat_id);
+                lines.push(format!(
+                    "Move chat {} from {} to {}",
+                    title(&chat_id),
+                    old.as_deref().map_or("no parent".to_owned(), &title),
+                    parent.as_deref().map_or("no parent".to_owned(), &title),
+                ));
+                ops.push(Op::Reparent(mast_proto::ReparentChatParams { chat_id, parent_chat_id: parent, operation_id: op_for(i), target_device_id: None }));
+            }
+        }
+        let who = if manager_root.is_some() { crate::admin::manager_attribution(&context.chat_title) } else { crate::admin::attribution(&context.chat_title) };
+        let hash = format!("{:x}", Sha256::digest(serde_json::to_vec(actions).unwrap_or_default()));
+        let exec_key = format!("{caller}:{key}:{}", &hash[..16]);
+        let admin = self.tokens.admin();
+        let mut claimed: Option<String> = None;
+        if manager_root.is_none() {
+            // Admin: ownership changes anywhere need the user's approval.
+            if ops.iter().any(|op| matches!(op, Op::Adopt(_))) {
+                return Err(forbidden("an admin chat cannot adopt a Manager; the user does that from the project's Details tab"));
+            }
+            let preview_hash = format!("{:x}", Sha256::digest(lines.join("\n")));
+            let dry_run = arguments.get("dryRun").and_then(Value::as_bool).unwrap_or(false);
+            let Some(token) = non_empty(arguments.get("confirmToken").and_then(Value::as_str).map(str::to_owned)) else {
+                if dry_run {
+                    return Ok(json!({ "dryRun": true, "needsApproval": true, "count": ops.len(), "preview": lines }));
+                }
+                return self.open_bulk_approval(context, &exec_key, &preview_hash, ops.len(), &lines, true);
+            };
+            let (request_id, _, _) = admin.peek_approval(&token, caller, &exec_key, &preview_hash).map_err(forbidden)?;
+            let snapshot = self.work_outline.snapshot(space);
+            let approved = snapshot.user_action_requests.iter().find(|r| r.id == request_id).is_some_and(|r| {
+                !r.is_open()
+                    && r.resolution.as_ref().is_some_and(|res| res.by.kind == mast_proto::WorkOutlineActorKind::User && res.outcome.as_deref() == Some("approved"))
+            });
+            if !approved {
+                return Err(forbidden(
+                    "The user has not approved this ownership change yet: the Required Action \"Approve ownership change\" must be approved by the user themself (an agent's resolve does not count). Ask them, then retry with the same confirmToken.",
+                ));
+            }
+            if dry_run {
+                return Ok(json!({ "dryRun": true, "approved": true, "count": ops.len(), "preview": lines }));
+            }
+            admin.claim_approval(&token, caller, &exec_key, &preview_hash, None, &[]).map_err(forbidden)?;
+            claimed = Some(token);
+        }
+        let mut results = Vec::new();
+        for (i, op) in ops.iter().enumerate() {
+            let still_allowed = match manager_root {
+                Some(root) => self.manager_scope_now(caller).as_deref() == Some(root),
+                None => admin.live(caller).is_some_and(|g| g.space_id == space),
+            };
+            if !still_allowed {
+                return Err(forbidden(format!("admin or the manager role was revoked or handed off after {i} of {} steps", ops.len())));
+            }
+            let outcome = match op {
+                Op::Reparent(p) => {
+                    let actor = if manager_root.is_some() { Actor::Chat(caller) } else { Actor::ApprovedAdmin };
+                    reparent_chat(&self.workspace, &self.work_outline, actor, p).map(|r| json!({ "chatId": r.chat_id, "parentChatId": r.parent_chat_id, "replayed": r.replayed })).map_err(|e| e.to_string())
+                }
+                Op::Adopt(p) => adopt_manager_chat(&self.workspace, &self.work_outline, Actor::Chat(caller), p).map(|r| json!({ "projectId": p.project_item_id, "chatId": p.chat_id, "replayed": r.replayed })).map_err(|e| e.to_string()),
+            };
+            let value = outcome.map_err(|e| invalid(format!("step {i} ({}) failed after {i} applied: {e}", lines[i])))?;
+            admin.record_action(&context.grant.run_id, caller, &context.chat_title, space, "chat ownership", lines[i].clone(), None, &who);
+            results.push(json!({ "summary": lines[i], "result": value }));
+        }
+        if let Some(token) = &claimed {
+            admin.complete_approval(token);
+        }
+        Ok(json!({ "applied": results.len(), "results": results, "attribution": who }))
+    }
+
     /// `work_outline_admin`.
     pub(super) fn admin(&self, context: &CallContext, arguments: &Value) -> Result<Value, AgentToolError> {
         // An admin grant (the whole Space) outranks a manager's project.
@@ -771,6 +896,13 @@ impl AgentToolsService {
                 guard.as_ref(),
             );
         }
+
+        if actions.iter().any(is_chat_op) {
+            if !actions.iter().all(is_chat_op) {
+                return Err(invalid("reparent_chat and adopt_manager steps must be in their own call, apart from outline steps"));
+            }
+            return self.chat_ops(context, &space, manager_root.as_deref(), &actions, arguments);
+        }
         let manager_targets: Vec<StepTargets> = match &manager_root {
             Some(root) => check_manager_scope(&snapshot, root, &actions)?,
             None => Vec::new(),
@@ -825,7 +957,7 @@ impl AgentToolsService {
         }
         if bulk {
             match confirm {
-                None => return self.open_bulk_approval(context, &exec_key, &sequence.hash, weight, &preview),
+                None => return self.open_bulk_approval(context, &exec_key, &sequence.hash, weight, &preview, false),
                 Some(token) => {
                     // Checks only: nothing is claimed until the user has approved
                     // and the batch is about to run (not for a dry run).
@@ -976,6 +1108,7 @@ impl AgentToolsService {
         preview_hash: &str,
         count: usize,
         preview: &[String],
+        ownership: bool,
     ) -> Result<Value, AgentToolError> {
         // A manager's approval belongs to the project it manages, wherever
         // the manager chat itself is filed.
@@ -1008,7 +1141,21 @@ impl AgentToolsService {
         let dedupe = format!("{ADMIN_BULK_DEDUPE_PREFIX}{}{holder}", &ident[..16]);
         let op = agent_tools::operation_id(&context.grant.chat_id, &format!("bulk-approval:{}", &ident[..24]));
         let request_text = format!(
-            "Approve bulk change: {count} outline changes {}",
+            "{} {}",
+            if ownership {
+                let space_name = context
+                    .admin_space
+                    .as_deref()
+                    .and_then(|id| self.workspace.space(id).ok().flatten())
+                    .map(|space| {
+                        let name = space.name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| space.path.rsplit('/').find(|part| !part.is_empty()).unwrap_or(&space.path).to_owned());
+                        format!(" in Space \"{name}\"")
+                    })
+                    .unwrap_or_default();
+                format!("Approve ownership change: {count} chat parent change{}{space_name}", if count == 1 { "" } else { "s" })
+            } else {
+                format!("Approve bulk change: {count} outline changes")
+            },
             if context.admin_space.is_some() {
                 crate::admin::attribution(&context.chat_title)
             } else {

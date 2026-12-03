@@ -29,8 +29,23 @@ EOF
 cat > "$tmp/bin/df" <<'EOF'
 #!/bin/sh
 # Fake `df -Pk`: one data line whose Available column is FAKE_DF_AVAIL_KIB.
+[ -z "${FAKE_DF_FAIL:-}" ] || exit 1
 echo "Filesystem 1024-blocks Used Available Capacity Mounted on"
+# A path under FAKE_DF_ALT_DIR (after symlinks) is on a second filesystem with FAKE_DF_ALT_AVAIL_KIB.
+for last; do :; done
+real=$(readlink -f "$last" 2>/dev/null || echo "$last")
+case "${FAKE_DF_ALT_DIR:-}" in ('') ;; (*)
+    case $real in ("$FAKE_DF_ALT_DIR"*) echo "/dev/alt 1 1 ${FAKE_DF_ALT_AVAIL_KIB:-104857600} 1% /alt"; exit 0 ;; esac ;;
+esac
 echo "/dev/fake 1 1 ${FAKE_DF_AVAIL_KIB:-104857600} 1% /"
+EOF
+cat > "$tmp/bin/stat" <<'EOF'
+#!/bin/sh
+# Fake `stat -c %d`: a path under FAKE_DF_ALT_DIR is on device 99999, everything else on the real one.
+for last; do :; done
+real=$(readlink -f "$last" 2>/dev/null || echo "$last")
+case "${FAKE_DF_ALT_DIR:-}" in ('') ;; (*) case $real in ("$FAKE_DF_ALT_DIR"*) echo 99999; exit 0 ;; esac ;; esac
+exec /usr/bin/stat "$@"
 EOF
 cat > "$tmp/bin/setsid" <<'EOF'
 #!/bin/sh
@@ -296,7 +311,8 @@ check "six admitted jobs start side by side (3)" 0 "started $tag-ad3" -- $A $W/m
 check "six admitted jobs start side by side (4)" 0 "started $tag-ad8" -- $A $W/mast-wt-build-d d $tag-ad8 -- cargo sleep
 check "six admitted jobs start side by side (5, slot e)" 0 "started $tag-ad9" -- $M $W/mast-wt-build-e e $tag-ad9 -- cargo sleep
 check "six admitted jobs start side by side (6, slot f)" 0 "started $tag-ad10" -- $M $W/mast-wt-build-f f $tag-ad10 -- cargo sleep
-check "a seventh job is refused at the cap of 6" 1 "limit 6" -- env REMOTE_CARGO_SLOTS="a b c d e f g" sh "$script" start --admit h $W/mast-wt-build-g g $tag-ad4 -- cargo ok
+check "another job is refused at the cap (5 others running, limit 5)" 1 "limit 5" -- env REMOTE_CARGO_MAX_JOBS=5 sh "$script" start --admit h $W/mast-wt-build-a a $tag-ad4 -- cargo ok
+check "a retired slot is refused even when the conf lists it" 1 "retired or unknown" -- env REMOTE_CARGO_SLOTS="a b c d e f g h" sh "$script" start --admit h $W/mast-wt-build-g g $tag-ad5 -- cargo ok
 [ ! -e "/tmp/$tag-ad4.pid" ] && pass "a refused admission leaves no pid file" || fail "a refused admission left its pid file"
 check "an occupied slot is refused" 1 "slot a busy" -- env REMOTE_CARGO_MAX_JOBS=9 sh "$script" start --admit h $W/mast-wt-build-a a $tag-ad5 -- cargo ok
 check "a limit of one refuses a second job" 1 "limit 1" -- env REMOTE_CARGO_MAX_JOBS=1 sh "$script" start --admit h $W/mast-wt-build-b b $tag-ad6 -- cargo ok
@@ -368,6 +384,25 @@ check "one running job reserves disk: admitted with a warning" 0 "below the 50 G
 check "a second job starts" 0 "started" -- $A $W/mast-wt-build-b b $tag-dk2 -- cargo sleep
 check "two running jobs reserve enough to refuse a third" 1 "below the 15 GiB floor" -- $A $W/mast-wt-build-c c $tag-dk3 -- cargo ok
 for n in dk1 dk2; do check "stop $n" 0 "stopped" -- rc stop h $tag-$n; done
+# The floor and the reservation follow the slot target's filesystem (symlinks followed), not $HOME.
+mkdir -p "$tmp/alt/t-c" "$tmp/alt/t-d"
+ln -s "$tmp/alt/t-c" $W/mast-target-c; ln -s "$tmp/alt/t-d" $W/mast-target-d
+mkdir -p "$tmp/alt/t-e"; ln -s "$tmp/alt/t-e" $W/mast-target-e
+export FAKE_DF_AVAIL_KIB=$((5 * 1048576)) FAKE_DF_ALT_DIR="$tmp/alt" FAKE_DF_ALT_AVAIL_KIB=$((30 * 1048576))
+check "a slot target on a roomy filesystem is admitted although \$HOME is low" 0 "below the 50 GiB" -- $A $W/mast-wt-build-c c $tag-fs1 -- cargo sleep
+check "a second job on the same filesystem still fits after its reservation" 0 "started" -- $A $W/mast-wt-build-d d $tag-fs2 -- cargo sleep
+check "a third job on that filesystem is refused after two reservations" 1 "after reserving for 2 running job(s) on it" -- $A $W/mast-wt-build-e e $tag-fs3 -- cargo ok
+rm -f $W/mast-target-e
+export FAKE_DF_AVAIL_KIB=$((40 * 1048576))
+check "jobs on the other filesystem reserve nothing against \$HOME (40 GiB, not 20)" 0 "40 GiB projected free" -- $A $W/mast-wt-build-a a $tag-fs4 -- cargo sleep
+for n in fs1 fs2 fs4; do check "stop $n" 0 "stopped" -- rc stop h $tag-$n; done
+# Fail closed: a dangling target link (unmounted disk) and a df failure are refused, not measured on $HOME.
+ln -sfn "$tmp/nonexistent-mount/t-a" $W/mast-target-a
+check "a target on an unmounted disk (dangling link) is refused" 1 "cannot resolve or measure" -- $A $W/mast-wt-build-a a $tag-fs5 -- cargo ok
+rm -f $W/mast-target-a
+check "a df failure is refused" 1 "cannot resolve or measure" -- env FAKE_DF_FAIL=1 sh "$script" start --admit h $W/mast-wt-build-a a $tag-fs7 -- cargo ok
+rm -f $W/mast-target-c $W/mast-target-d
+unset FAKE_DF_ALT_DIR FAKE_DF_ALT_AVAIL_KIB
 export FAKE_DF_AVAIL_KIB=$((100 * 1048576))
 if [ -r /proc/meminfo ]; then
     check "low memory is refused" 1 "MemAvailable" -- env REMOTE_CARGO_MIN_MEM_KIB=999999999999 sh "$script" start --admit h $W/mast-wt-build-a a $tag-mem -- cargo ok

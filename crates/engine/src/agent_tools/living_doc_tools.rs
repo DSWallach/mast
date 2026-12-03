@@ -83,7 +83,9 @@ impl AgentToolsService {
             let applies = store
                 .record_exempt(&project, &doc_id, &commit, &reason)
                 .map_err(|message| refuse(AgentToolErrorCode::Invalid, message))?;
-            return Ok(serde_json::json!({ "docId": doc_id, "commit": commit, "exempt": true, "applies": applies }));
+            // A land whose doc-debt apply failed is released without applying (D-3).
+            let released = store.release_failed_apply(&project, &commit);
+            return Ok(serde_json::json!({ "docId": doc_id, "commit": commit, "exempt": true, "applies": applies, "releasedLand": released }));
         }
         let artifacts = super::lock(&self.artifacts)
             .clone()

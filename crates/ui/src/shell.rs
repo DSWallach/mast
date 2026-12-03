@@ -136,6 +136,7 @@ mod right_surfaces;
 mod running_ui;
 mod settings_tab_ui;
 mod side_chat_ui;
+mod work_item_tab_ui;
 mod workspace_search;
 #[cfg(feature = "snapshot")]
 pub(crate) use side_chat_ui::fixture_side_chat_state;
@@ -399,6 +400,9 @@ pub enum RightSurface {
     /// chat, else the chat's own model, sandbox and approvals. Opened from
     /// the `+` menu; one per chat, stored and closable like a terminal.
     Settings,
+    /// Full work-item view (`WorkItemDetails`) opened in a right-pane tab —
+    /// keys [`Shell::work_item_tabs`].
+    WorkItem(u64),
 }
 
 fn push_unique_right_surface(tabs: &mut Vec<RightSurface>, surface: RightSurface) -> bool {
@@ -627,6 +631,9 @@ pub struct Shell {
     subagent_seq: u64,
     /// Planning artifact tabs (`shell/artifacts_ui.rs`).
     pub(crate) artifact_tabs: artifacts_ui::ArtifactTabs,
+    /// Full work-item tabs (`shell/work_item_tab_ui.rs`).
+    work_item_tabs: std::collections::HashMap<u64, work_item_tab_ui::WorkItemTab>,
+    work_item_tab_seq: u64,
     /// "Ask on the side" panes (`shell/side_chat_ui.rs`).
     side_chats: side_chat_ui::SideChatTabs,
     side_chats_task: Option<Task<()>>,
@@ -1257,6 +1264,8 @@ impl Shell {
             diff_seq: 0,
             subagent_tabs: std::collections::HashMap::new(),
             artifact_tabs: Default::default(),
+            work_item_tabs: std::collections::HashMap::new(),
+            work_item_tab_seq: 0,
             side_chats: Default::default(),
             side_chats_task: None,
             subagent_seq: 0,
@@ -3518,8 +3527,18 @@ impl Shell {
                     _ => None,
                 })
                 .collect();
+            let work_items: Vec<u64> = tabs
+                .iter()
+                .filter_map(|surface| match surface {
+                    RightSurface::WorkItem(id) => Some(*id),
+                    _ => None,
+                })
+                .collect();
             for id in artifacts {
                 self.close_artifact_tab(id, cx);
+            }
+            for id in work_items {
+                self.work_item_tabs.remove(&id);
             }
         }
         if self.state.read(cx).selected_chat.as_deref() == Some(chat_id.as_str()) {

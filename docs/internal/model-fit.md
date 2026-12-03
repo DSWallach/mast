@@ -27,8 +27,8 @@ concurrency state.
 | Quota or rate limit, auth expiry, disk hold, peer disconnect | Never counts. |
 | A countable failure with peak context above the tier's ceiling | Context overload: the ticket or slice was too big. Does not count. |
 
-The ceilings are the forced session-swap points used by context packets: 60% of
-the window for Tier 1, 78% for Tiers 2 and 3. Unknown occupancy is not an
+The ceilings are the forced session-swap points used by context packets: 55% of
+the window for Tier 1, 70% for Tier 2 and 78% for Tier 3. Unknown occupancy is not an
 overload. Results that do not count leave the failure streak as it was.
 
 ## Demotion and floors
@@ -240,8 +240,9 @@ larger window is an explicit choice: `contextWindow` on `create_chat` or
 
 | Tier | Soft wrap | Hard swap |
 | --- | --- | --- |
-| Tier 1 (small) | 0.45 | 0.60 |
-| Tier 2 and 3 | 0.65 | 0.78 |
+| Tier 1 (small) | 0.40 | 0.55 |
+| Tier 2 | 0.55 | 0.70 |
+| Tier 3 | 0.65 | 0.78 |
 
 - At the soft-wrap fraction the governor clears old tool results (or swaps in
   replay references) in place, once per chat. A harness that cannot do that is

@@ -1614,6 +1614,136 @@ async fn an_expired_token_holds_with_its_own_reason_and_wakes_after_a_fresh_prob
 }
 
 #[tokio::test]
+async fn an_overridden_claim_starts_a_capped_provider_without_a_reservation() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::BalancedFailover).await;
+    fixture.reading(Provider::ClaudeCode, 0.99);
+    fixture.reading(Provider::Codex, 0.10);
+    fixture.poll();
+    let gate = fixture.gate();
+    let attempt = |id| SubmissionAttempt {
+        attempt_id: id,
+        operation_id: id,
+        chat_id: "override-chat",
+        command_id: None,
+    };
+    // Without the override the capped provider holds the turn.
+    let held = gate.claim(attempt("no-override"), HarnessId::ClaudeCode, None, None, None, None).await;
+    assert!(matches!(held, Err(EngineError::QuotaHeld(_))));
+    // Under the override it starts, takes no reservation, and records why.
+    let started = gate
+        .claim_scoped(attempt("override"), HarnessId::ClaudeCode, None, None, None, None, true)
+        .await
+        .unwrap();
+    assert!(started.is_none());
+    assert_eq!(fixture.receipt("override")["verdict"], "overridden");
+    assert_eq!(fixture.broker.reservations_issued(), 0);
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_overridden_chat_is_admitted_and_the_providers_own_error_reaches_it_unchanged() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::BalancedFailover).await;
+    // Claude is past every cap, so without the override this turn is held.
+    fixture.reading(Provider::ClaudeCode, 0.99);
+    fixture.poll();
+    let mut settings = crate::quota_settings::QuotaSettings::default();
+    settings.overrides.push(crate::quota_settings::QuotaOverride {
+        scope: crate::quota_settings::OverrideScope::Space { space_id: "quota-space".into() },
+        until: None,
+    });
+    crate::quota_settings::save(&fixture.core.workspace.store_root(), &settings).unwrap();
+
+    let mut states = fixture.core.sessions.watch_sessions();
+    // The harness answers this prompt with its own startup error.
+    let reply = fixture
+        .create(&Fixture::args("override-error", "quota fixture manual retry"))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if states.borrow_and_update().iter().any(|session| {
+                session.chat_id == reply.chat_id
+                    && session.status == mast_proto::SessionStatus::Errored
+            }) {
+                break;
+            }
+            states.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("the provider's error ends the turn");
+    // The turn reached the provider: no quota hold, no reservation.
+    assert_eq!(fixture.starts("quota fixture manual retry"), [HarnessId::ClaudeCode]);
+    assert_eq!(fixture.broker.reservations_issued(), 0);
+    let handle = fixture.core.doc_host.open(&reply.chat_id).unwrap();
+    let errors: Vec<String> = handle
+        .doc()
+        .read_entries()
+        .unwrap()
+        .into_iter()
+        .flat_map(|entry| entry.parts)
+        .filter_map(|part| match part {
+            mast_doc::MessagePart::Error { .. } => Some(format!("{part:?}")),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        errors.iter().any(|e| e.contains("synthetic startup error")),
+        "the provider's error is passed through: {errors:?}"
+    );
+    assert!(!errors.iter().any(|e| e.to_lowercase().contains("quota")), "{errors:?}");
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_overridden_launch_is_never_rerouted_off_its_capped_provider() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::BalancedFailover).await;
+    fixture.reading(Provider::ClaudeCode, 0.99);
+    fixture.reading(Provider::Codex, 0.10);
+    fixture.poll();
+    let gate = fixture.gate();
+    let admit = |overridden| {
+        fixture._quota.admit_launch(
+            &gate.accounts,
+            None,
+            gate.store_root.clone(),
+            HarnessId::ClaudeCode,
+            None,
+            true,
+            &[Provider::ClaudeCode, Provider::Codex],
+            overridden,
+        )
+    };
+    let (quota, reservation) = admit(true).await;
+    assert!(matches!(quota, LaunchQuota::Proceed) && reservation.is_none());
+    assert_eq!(fixture.broker.reservations_issued(), 0);
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_capped_pinned_reviewer_is_held_by_the_gate_and_not_rerouted() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::BalancedFailover).await;
+    // Claude is past its hard cap while Codex has plenty of room.
+    fixture.reading(Provider::ClaudeCode, 0.95);
+    fixture.reading(Provider::Codex, 0.10);
+    fixture.poll();
+    let gate = fixture.gate();
+    let attempt = SubmissionAttempt {
+        attempt_id: "pinned-reviewer",
+        operation_id: "pinned-reviewer",
+        chat_id: "pinned-reviewer-chat",
+        command_id: None,
+    };
+    // The reviewer is pinned to Claude: the gate holds it, and no reservation
+    // is taken on Codex's room instead.
+    let held = gate.claim(attempt, HarnessId::ClaudeCode, None, None, None, None).await;
+    assert!(matches!(held, Err(EngineError::QuotaHeld(_))));
+    assert_eq!(fixture.receipt("pinned-reviewer")["admission"]["verdict"], "capped");
+    assert_eq!(fixture.broker.reservations_issued(), 0);
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_warm_steer_after_a_mid_run_token_refresh_admits_on_the_same_pool_only() {
     let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
     fixture.reading(Provider::ClaudeCode, 0.30);
@@ -2692,4 +2822,111 @@ async fn claude_already_held_row_recovers_once_after_usage_throttling() {
         assert_eq!(fixture.broker.reservations_issued(), u64::from(!cancel));
         fixture.core.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn balanced_failover_moves_to_claude_with_more_headroom_and_accurate_note() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::BalancedFailover).await;
+    let acct_window = |label: &str, used: f32| ScopedUsageWindow {
+        label: label.into(),
+        used_fraction: used,
+        resets_at: None,
+        scope: mast_proto::UsageWindowScope::AccountWide,
+        credit_budget_fraction: None,
+        models: Vec::new(),
+    };
+    // Warm balanced failover so Codex becomes `current` while below soft cap.
+    lock(&fixture.readings)[Provider::Codex as usize] = Ok(ProbeReading {
+        windows: vec![acct_window("Session", 0.50)],
+        credit_budget_fraction: None,
+    });
+    lock(&fixture.readings)[Provider::ClaudeCode as usize] = Ok(ProbeReading {
+        windows: vec![acct_window("Session", 0.12), acct_window("Week", 0.78)],
+        credit_budget_fraction: None,
+    });
+    fixture.poll();
+    let warm_prompt = "warm codex as current";
+    let mut warm_args = Fixture::args("warm-codex", warm_prompt);
+    warm_args["config"]["harness"] = json!("codex");
+    fixture.create(&warm_args).await.unwrap();
+    fixture.wait_for_start(warm_prompt).await;
+    assert_eq!(fixture.starts(warm_prompt), [HarnessId::Codex]);
+
+    // Codex moves to 80% (over 78% soft cap, headroom 5%), while Claude is at
+    // Session 12% / Week 78% + 2 in-flight launches (78.4% effective, headroom 6.6%).
+    lock(&fixture.readings)[Provider::Codex as usize] = Ok(ProbeReading {
+        windows: vec![acct_window("Session", 0.80)],
+        credit_budget_fraction: None,
+    });
+    fixture.clock.advance(Duration::from_secs(90));
+    fixture.poll();
+    fixture.broker.reserve(Provider::ClaudeCode, 0.02);
+    fixture.broker.reserve(Provider::ClaudeCode, 0.02);
+
+    let prompt = "failover to claude with more headroom";
+    let mut args = Fixture::args("claude-headroom-failover", prompt);
+    args["config"]["harness"] = json!("codex");
+    let reply = fixture.create(&args).await.unwrap();
+    fixture.wait_for_start(prompt).await;
+    assert_eq!(fixture.starts(prompt), [HarnessId::ClaudeCode]);
+    let detail = reply.detail.as_deref().unwrap_or_default();
+    assert!(
+        detail.contains("Balanced failover preferred Claude Code") && detail.contains("Claude Code Session 12% / Week 78%")
+            && detail.contains("soft cap") && detail.contains("most headroom"),
+        "unexpected launch note: {detail}"
+    );
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn claude_reviewer_starts_during_rate_limit_and_ignores_worker_current_provider() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::BalancedFailover).await;
+    let acct_window = |label: &str, used: f32| ScopedUsageWindow {
+        label: label.into(),
+        used_fraction: used,
+        resets_at: None,
+        scope: mast_proto::UsageWindowScope::AccountWide,
+        credit_budget_fraction: None,
+        models: Vec::new(),
+    };
+    let claude_reading = ProbeReading {
+        windows: vec![acct_window("Session", 0.12), acct_window("Week", 0.78)],
+        credit_budget_fraction: None,
+    };
+    // Codex is active and below soft cap (`current = Codex`), while Claude's usage
+    // endpoint returns 429 with a 180s-old verified cached reading on a cold source.
+    lock(&fixture.readings)[Provider::Codex as usize] = Ok(ProbeReading {
+        windows: vec![acct_window("Session", 0.40)],
+        credit_budget_fraction: None,
+    });
+    lock(&fixture.readings)[Provider::ClaudeCode as usize] =
+        Err(ProbeError::ClaudeUsageRateLimitedCached {
+            login_generation: [5; 32],
+            reading: claude_reading,
+            account: Some(fixture_account(Provider::ClaudeCode as usize)),
+            observed_age: Duration::from_secs(180),
+        });
+    fixture.poll();
+    let worker_prompt = "codex worker sets current";
+    let mut worker_args = Fixture::args("worker-sets-codex", worker_prompt);
+    worker_args["config"]["harness"] = json!("codex");
+    fixture.create(&worker_args).await.unwrap();
+    fixture.wait_for_start(worker_prompt).await;
+    assert_eq!(fixture.starts(worker_prompt), [HarnessId::Codex]);
+
+    // Advance 120s so the cached Claude reading is 300s old (past 270s, within 600s).
+    fixture.clock.advance(Duration::from_secs(120));
+    fixture.poll();
+
+    // Automatic reviewer dispatch on Claude must not be blocked by Codex being
+    // `current` or by the verified Claude usage rate-limit fallback.
+    let review_prompt = "review commit on claude during rate limit";
+    let mut review_args = Fixture::args("claude-reviewer-rate-limited", review_prompt);
+    review_args["config"]["harness"] = json!("claude-code");
+    review_args["launchRole"] = json!("reviewer");
+    let reply = fixture.create(&review_args).await.unwrap();
+    fixture.drain(&reply.chat_id).await;
+    fixture.wait_for_start(review_prompt).await;
+    assert_eq!(fixture.starts(review_prompt), [HarnessId::ClaudeCode]);
+    fixture.core.shutdown().await;
 }

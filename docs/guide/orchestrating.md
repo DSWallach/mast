@@ -9,7 +9,7 @@ Every Claude Code and Codex chat in a project gets the `mast-agent` MCP server. 
 - `work_outline_create_child` makes a child item. Pass `linearIssue` with an issue identifier or URL to link it.
 - `work_outline_link` attaches a Linear issue or GitHub PR to the caller’s item or a descendant.
 - `work_item_external_run_upsert` records a run that executes outside a local harness, such as a codespace, on the caller's item or a descendant, and `work_item_external_run_list` reads them back. Record a run when you start it and end it (`expectedAlive: false` or an `outcome`) when it finishes. The Tracker lists the runs on the coordinator's items, with what the hosting device last observed about each (see Watching external runs).
-- `create_chat { workItemId, prompt, model, idempotency_key }` starts a worker on its item, a descendant, or another item in its project. It reuses a live chat on that item and sends the prompt with the composer's auto delivery (a running worker is steered, unlike an agent's plain `send_message` note); set `newChat: true` to force a new chat. It uses the same launch path as **Start Chat**, so the target item's instructions and execution setup apply. A worker is never given a wider sandbox than its parent. A Manager's worker started without an explicit config uses the Manager's approval mode, so a Manager on Auto starts workers on Auto. Pass `contextWindow` (a choice from `list_models`: for Claude default, 200k, 250k, 500k, 750k or 1m; for Codex a token count the model lists) to cap its context; a worker, reviewer or role chat started without it gets the Space's window on any harness (200K unless set; on any harness whose model lists a window option (Claude Code, Codex, Antigravity) a window above the model's largest launches at that largest with a note, and any other size the model does not offer is rounded up to the next size it does, with a note), which keeps long worker sessions from resending hundreds of thousands of tokens on every call.
+- `create_chat { workItemId, prompt, model, idempotency_key }` starts a worker on its item, a descendant, or another item in its project. It reuses a live chat on that item and sends the prompt with the composer's auto delivery (a running worker is steered, unlike an agent's plain `send_message` note); set `newChat: true` to force a new chat. It uses the same launch path as **Start Chat**, so the target item's instructions and execution setup apply. A worker is never given a wider sandbox than its parent. A Lead's own runs are read-only, but its stored sandbox (never wider than the Manager's) caps its workers, and they get workspace-write by default on any harness (Antigravity included), even under a Lead stored read-only. A Manager's worker started without an explicit config uses the Manager's approval mode, so a Manager on Auto starts workers on Auto. Pass `contextWindow` (a choice from `list_models`: for Claude default, 200k, 250k, 500k, 750k or 1m; for Codex a token count the model lists) to cap its context; a worker, reviewer or role chat started without it gets the Space's window on any harness (200K unless set; on any harness whose model lists a window option (Claude Code, Codex, Antigravity) a window above the model's largest launches at that largest with a note, and any other size the model does not offer is rounded up to the next size it does, with a note), which keeps long worker sessions from resending hundreds of thousands of tokens on every call.
 - `work_outline_read_subtree` lists the items, chats and open Required Actions below the coordinator.
 - `wait_for_turn`, `read_chat` and `list_chats` read a worker's progress and reply.
 - `send_message` sends a worker a follow-up.
@@ -99,9 +99,11 @@ A big project can add a middle tier. A **Lead** owns one slice of the project (o
 
 | Tier | Depth | Sandbox | Starts |
 | --- | --- | --- | --- |
-| Manager | 0 | read-only | Leads and its own Workers |
+| Manager | 0 | read-only | Leads, its own Workers, and the Manager of a project inside its own |
 | Lead | 1 | read-only runs; its Workers can still write | its Workers |
 | Worker | 2 | writes in its own worktree | nothing |
+
+Depth counts from the nearest Manager. A Manager that another Manager started, adopted or was moved under is depth 0 for its own project, so its Leads and their Workers are depths 1 and 2 as usual.
 
 Start a Lead with `create_chat` on the slice's item, `standingRole: lead` and the Manager's chat as `parentChatId`. Mast refuses:
 
@@ -115,6 +117,21 @@ A Lead's Workers are your ordinary Workers: they report to the Lead with `report
 When a Lead reports to the Manager, Mast sends a *Lead digest*: the first part of the report, cut to about 350 tokens, with the Lead's item and chat ids. Put the outcome, blockers and PR links first. A Manager that needs the detail reads the Lead's chat with `read_chat`.
 
 A Lead hands off like any other chat (`hand_off_orchestrator`), and an automatic hand-off at 80% context uses a Lead prompt, not the assistant's. The successor takes over the Lead role for the same item, stays read-only under the same Manager, and its Workers follow it. A hand-off does not count as a new Lead.
+
+### Managers of projects inside a project
+
+A Manager can make an item inside its project a project of its own (the `project` step of `work_outline_admin`) and give it a Manager:
+
+- **Start one** with `create_chat` on that project, `standingRole: manager`. The new Manager takes the Manager role's default model and has the starting Manager as its parent, so it reports there.
+- **Adopt an existing chat** with the `work_outline_admin` step `adopt_manager {projectId, chatId}`. The chat must be below the calling Manager (its child or a descendant) or assigned to an item inside the caller's project. An unparented chat elsewhere in the Space, or a chat of another project, is refused. The adopting Manager becomes the chat's parent.
+
+Only the Manager of a project that strictly encloses the new one can do either. The project's own Manager, a Lead and a Worker are refused, and so is a slot that already has a Manager.
+
+### Moving a chat under another chat
+
+`work_outline_admin` takes `reparent_chat {chatId, parentChatId|null}` in its own call. A Manager may move a chat assigned inside its project under itself or under another chat of that project. A Lead or Manager chat moves only under a Manager (or the Manager moving it), never under a Worker or a Lead. Cycles, archived chats and moves across Spaces are refused. In an admin chat every move needs your approval first.
+
+In the app, right-click a chat in the Outline: **Move under <name>** lists the Managers and Leads it can move under (only Managers, for a Lead or Manager chat), and **Detach from parent chat** removes its parent. A chat hosted on another device is moved through that device, which must be connected and running a Mast that supports it; a refused move shows a notice with the reason. Held Worker updates follow a moved chat to its new parent, and its later reports go there.
 
 ### A Lead on a paired device
 
@@ -205,6 +222,14 @@ A Manager or Lead can move one of its workers with `swap_worker`: `chat` (the ID
 
 **Hard-cap drain.** Mast also moves a worker by itself when its provider reaches its hard cap (Settings → Accounts → Quota caps, per provider). When a worker's turn ends and the provider's used share, counting what launches have reserved, is at or over the cap, Mast checks the other enabled harnesses: it swaps the worker only when a destination is known to have room under its own cap, so workers do not hop between full providers. The turn is never cut short. A chat already swapped, handed off, or swapped by hand is left alone, and the drain and `swap_worker` share one record per chat, so only one of them wins. The broker reads one login per provider, so the drain moves between providers, not between managed accounts of one. It does nothing until Mast has a quota reading for the provider (the first launch or a quota check takes one).
 
+## One worker chat per item
+
+Start a new worker chat for each item: pass `newChat: true` to `create_chat` so each item gets its own chat and a long earlier session is not reused. A worker chat belongs to one item. When it has reported, archive it (`archive_chat`, or `finalHandback` on its final report). This is guidance; Mast does not enforce it.
+
+For autonomous Claude workers, reviewers and verifiers with a window below the model's full window, Mast gives Claude Code an auto-compaction window set to 85% of the chat's window. The compaction summary is prompted to preserve the base SHA and branch, owned paths, failing tests, review findings, the last build job ID and the next verification step.
+
+Autonomous workers (a chat with a parent, on a work item) are swapped for a checkpointed successor on the same model when their context grows: Tier 1 clears old tool results at 40% of the window and swaps at 55%; Tier 2 at 55% and 70%. Replay pointers let the successor recover cleared outputs. Interactive chats (no parent) and standing-role chats such as the Manager never swap this way; a Manager hands off at about 250k tokens of context.
+
 ## Archive finished workers
 
 A worker can explicitly relinquish its assignment with `report_to_parent`. Pass the final report as `text` and set `finalHandback` to an object with `assignmentGeneration` from `work_outline_read_current` and an `idempotencyKey` that stays the same on retries. Mast can archive the chat once the report is saved in its Manager’s transcript and the worker has no pending input, queued work, or open Required Actions. Set `keepChat: true` in `finalHandback` to keep the worker’s chat available. The final handback requires a worker and Manager on the same device. Editing or removing the queued report in the Manager chat cancels automatic archive for that handback.
@@ -236,7 +261,7 @@ Put the standing rules in the instructions on the coordinator's item, so every c
 
 ```
 You are the coordinator for this project. Talk to me; delegate work.
-- Create or find an item for each task, then start a worker with create_chat
+- Create or find an item for each task, then start one worker chat per item with create_chat
   { workItemId, prompt, model, idempotency_key, wait: false }.
 - Never wait on one worker in the foreground. Read the subtree for open
   "Ready to merge" actions.
@@ -246,13 +271,21 @@ You are the coordinator for this project. Talk to me; delegate work.
 - Workers work on a feature branch in a git worktree, never on main.
 ```
 
-A worker prompt should stand on its own:
+Autonomous Tier-1 workers receive an operating protocol in their plan packet when they have a parent chat and their task requires a report. The coordinator can include the same guidance in the worker packet template below. Read pinned plans with `context_read_slice` using the plan's own heading anchor as the target (for example `plan#acceptance` works only if the plan has an "Acceptance" heading). For a state document outside the pinned plan, read only the relevant section with a bounded file read.
+
+Use this template for autonomous worker prompts.
 
 ```
 Goal: <one sentence>.
 Files you own: <paths>. Don't edit anything else.
 Done when: <tests pass / behaviour you can try>.
 Work in a git worktree on branch <name>, and call bind_chat_worktree.
+Read pinned plan sections with context_read_slice and read only the relevant
+sections of state docs. For files over 300 lines, read by symbol or offset/limit.
+Run git diff --stat before git diff.
+If a subagent tool is available, use an Explore subagent on Haiku for grep-heavy
+searches and bring back the conclusion.
+Work only this item in this fresh chat; report unrelated work to me instead.
 Commit early and push checkpoints. When finished, push, mark your item
 completed and raise a Required Action "Ready to merge: <name>" saying
 what changed, which tests you ran and what to try. Do not merge.

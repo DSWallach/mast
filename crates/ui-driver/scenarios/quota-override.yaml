@@ -1,0 +1,69 @@
+# Settings → Accounts, "Ignore quota limits": switch the override on for the first Space, see the
+# row and the active badge change, give it an expiry, save, and see it reload as on.
+# The world seeds engine data only; every step below is a UI action.
+# #quota-override-<row>-on|off marks each scope's row state; row 0 is the first Space.
+name: quota-override
+world: { preset: small, seed: 1 }
+screenshot: every-step
+steps:
+  - key: "mod-,"
+    caption: Open Settings.
+  - click: "#settings-nav-Accounts"
+    caption: Open Accounts.
+  - scroll: { at: "#accounts-page", dy: -4000 }
+    caption: Scroll down to the quota controls.
+  - expect:
+      visible: "#quota-overrides"
+    criterion: quota-override.1
+    caption: The "Ignore quota limits" card lists the Spaces.
+  - expect:
+      visible: "#quota-override-0-off"
+      not_visible: "#quota-override-expiry-0"
+    criterion: quota-override.2
+    caption: The first Space keeps its caps by default.
+  - click: "#quota-override-switch-0"
+    caption: Switch the override on for the first Space.
+  - expect:
+      visible: "#quota-override-0-on"
+    criterion: quota-override.3
+    caption: The row reads "Quota limits ignored" with a default expiry.
+  - expect:
+      visible: "#quota-override-expiry-0"
+    criterion: quota-override.8
+    caption: A Change expiry button appears.
+  - expect:
+      visible: "#quota-caps-save-enabled"
+    criterion: quota-override.4
+    caption: The change can be saved.
+  - click: "#quota-override-expiry-0"
+    caption: Cycle the expiry (24 hours, then 7 days).
+  - expect:
+      visible: "#quota-override-0-on"
+    criterion: quota-override.9
+    caption: The override is still on with the new expiry.
+  - click: "#quota-caps-save-enabled"
+    caption: Save.
+  - expect:
+      visible: "#quota-caps-save-disabled"
+      timeout_ms: 10000
+    criterion: quota-override.5
+    caption: Saved, so Save is off again.
+  - click: "#settings-back"
+    caption: Close Settings.
+  - key: "mod-,"
+    caption: Reopen Settings.
+  - click: "#settings-nav-Accounts"
+    caption: Reopen Accounts.
+  - scroll: { at: "#accounts-page", dy: -4000 }
+    caption: Scroll back to the quota controls.
+  - expect:
+      visible: "#quota-override-0-on"
+    criterion: quota-override.6
+    caption: The saved override is still on after reopening.
+  - click: "#quota-override-switch-0"
+    caption: Switch the override off.
+  - expect:
+      visible: "#quota-override-0-off"
+      not_visible: "#quota-override-expiry-0"
+    criterion: quota-override.7
+    caption: The Space is back under its caps.

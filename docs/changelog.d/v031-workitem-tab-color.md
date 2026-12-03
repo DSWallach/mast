@@ -1,0 +1,1 @@
+- UI: the right-sidebar Work item tab now paints the same panel background as the other right-sidebar tabs instead of the page surface.

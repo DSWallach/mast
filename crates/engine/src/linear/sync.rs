@@ -144,7 +144,7 @@ pub async fn sync_space(
         match result {
             Ok(Ok(_)) => updated += 1,
             Ok(Err(error)) => {
-                tracing::warn!(code = error.code.as_str(), "linear sync: update failed")
+                tracing::warn!(code = error.code.as_str(), message = %error.message, "linear sync: update failed; the item is left as it was")
             }
             Err(error) => tracing::warn!(%error, "linear sync: update task failed"),
         }

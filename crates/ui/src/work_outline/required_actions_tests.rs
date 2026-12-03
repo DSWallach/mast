@@ -513,7 +513,7 @@ fn needs_you_pill_and_header_count_the_same_visible_actions(cx: &mut gpui::TestA
             updated_at: chrono::Utc::now(),
             last_completed_turn: None,
             last_turn_tool_failures: None,
-            todo_progress: None,
+            todo_progress: None, job_wait: None,
             awaiting_input: Some(mast_proto::AwaitingInput {
                 request_id: "native-approval".into(),
                 questions: vec![mast_proto::UserInputQuestion {

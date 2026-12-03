@@ -12,7 +12,7 @@
 
 use gpui::{AnyElement, Context, Entity, SharedString, Task, Window, div, prelude::*, px};
 
-use mast_engine::quota_settings::QuotaSettings;
+use mast_engine::quota_settings::{OverrideScope, QuotaOverride, QuotaSettings};
 use mast_proto::{HarnessId, ProviderQuotaPolicy};
 use mast_rpc::methods;
 
@@ -22,6 +22,9 @@ use crate::settings::quota_headroom::{Headroom, HeadroomSource, HeadroomState, H
 use crate::settings::widgets;
 use crate::state::AppState;
 use crate::theme::Theme;
+
+/// How long a freshly switched-on override lasts unless its expiry is changed.
+pub const DEFAULT_OVERRIDE_HOURS: i64 = 24;
 
 /// Headroom captions and the "no usage" note: half a pixel under the 12 px row
 /// description so a provider's windows stay on one line beside the cap marker.
@@ -169,6 +172,40 @@ impl CapEditor {
             draft: saved.clone(),
             saved,
         }
+    }
+
+    /// The override the draft holds for `scope` at `now`: an expired entry
+    /// reads as off, like the broker treats it.
+    pub fn override_of(&self, scope: &OverrideScope, now: chrono::DateTime<chrono::Utc>) -> Option<&QuotaOverride> {
+        self.draft.overrides.iter().find(|entry| entry.scope == *scope && entry.is_active(now))
+    }
+
+    /// Switch "ignore quota limits" for `scope`. Turning it on expires after
+    /// [`DEFAULT_OVERRIDE_HOURS`] unless an expiry is set; turning it off
+    /// removes the entry.
+    pub fn set_override(&mut self, scope: &OverrideScope, on: bool, now: chrono::DateTime<chrono::Utc>) {
+        self.draft.overrides.retain(|entry| entry.scope != *scope);
+        if on {
+            self.draft.overrides.push(QuotaOverride {
+                scope: scope.clone(),
+                until: Some(now + chrono::Duration::hours(DEFAULT_OVERRIDE_HOURS)),
+            });
+        }
+    }
+
+    /// Step an override's expiry through 24 hours, 7 days and none.
+    pub fn cycle_override_expiry(&mut self, scope: &OverrideScope, now: chrono::DateTime<chrono::Utc>) {
+        let Some(entry) = self.draft.overrides.iter_mut().find(|entry| entry.scope == *scope) else {
+            return;
+        };
+        let remaining = entry.until.map(|until| until - now);
+        entry.until = match remaining {
+            None => Some(now + chrono::Duration::hours(DEFAULT_OVERRIDE_HOURS)),
+            Some(left) if left <= chrono::Duration::hours(DEFAULT_OVERRIDE_HOURS) + chrono::Duration::minutes(1) => {
+                Some(now + chrono::Duration::days(7))
+            }
+            Some(_) => None,
+        };
     }
 
     /// Move one cap by `delta` percent inside [`Cap::range`]. A value outside
@@ -458,6 +495,127 @@ impl QuotaCaps {
                             })
                     }),
             )
+            .into_any_element()
+    }
+
+    /// "Ignore quota limits": one switch per Space and per top-level work
+    /// item (project) of a Space whose outline is loaded.
+    fn render_overrides(
+        &self,
+        editor: &CapEditor,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let now = chrono::Utc::now();
+        let mut rows: Vec<(OverrideScope, String, bool)> = Vec::new();
+        {
+            let app = self.state.read(cx);
+            for space in app.spaces_sorted() {
+                rows.push((
+                    OverrideScope::Space { space_id: space.id.clone() },
+                    space.display_name().to_owned(),
+                    false,
+                ));
+                if let Some(snapshot) = app.work_outline(&space.id).snapshot().cloned() {
+                    for id in &snapshot.root_work_item_ids {
+                        if let Some(item) = snapshot.item(id).filter(|item| item.archived_at.is_none()) {
+                            rows.push((
+                                OverrideScope::WorkItem {
+                                    space_id: space.id.clone(),
+                                    work_item_id: id.clone(),
+                                },
+                                item.title.clone(),
+                                true,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        let active = editor.draft.overrides.iter().filter(|entry| entry.is_active(now)).count();
+        widgets::section_card(theme)
+            .id("quota-overrides")
+            .debug_selector(|| "quota-overrides".into())
+            .mt(px(8.0))
+            .child(
+                widgets::card_row(theme, true)
+                    .child(text_column(
+                        theme,
+                        "Ignore quota limits",
+                        "While on, Mast skips every quota check for chats in that Space or project: \
+                         no caps, reservations, login check or rerouting. If the provider itself \
+                         refuses, its error reaches the chat. Other Spaces keep their caps.",
+                    ))
+                    .when(active > 0, |row| {
+                        row.child(widgets::badge_active(
+                            theme,
+                            format!("Override active \u{b7} {active}"),
+                        ))
+                    }),
+            )
+            .when(rows.is_empty(), |card| {
+                card.child(widgets::card_row(theme, false).child(widgets::page_subtitle(theme, "No Spaces yet.")))
+            })
+            .children(rows.into_iter().enumerate().map(|(ix, (scope, label, nested))| {
+                let entry = editor.override_of(&scope, now).cloned();
+                let on = entry.is_some();
+                let toggle_scope = scope.clone();
+                let expiry_scope = scope.clone();
+                let expiry = entry.as_ref().map(|entry| match entry.until {
+                    Some(until) => format!("Until {}", until.format("%b %-d %H:%M UTC")),
+                    None => "No expiry".to_owned(),
+                });
+                widgets::card_row(theme, false)
+                    .id(("quota-override", ix))
+                    .debug_selector(move || format!("quota-override-{ix}-{}", if on { "on" } else { "off" }))
+                    .when(nested, |row| row.pl(px(24.0)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(widgets::row_title(theme, SharedString::from(label)))
+                            .when_some(expiry, |col, text| {
+                                col.child(
+                                    div()
+                                        .text_size(crate::typography::ui_rems(widgets::ROW_DESCRIPTION_SIZE))
+                                        .text_color(theme.text_muted.opacity(0.65))
+                                        .child(SharedString::from(format!("Quota limits ignored \u{b7} {text}"))),
+                                )
+                            }),
+                    )
+                    .when(on, |row| {
+                        row.child(
+                            widgets::ghost_action(theme)
+                                .id(("quota-override-expiry", ix))
+                                .debug_selector(move || format!("quota-override-expiry-{ix}"))
+                                .hover(|s| widgets::ghost_hover(theme, s))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let scope = expiry_scope.clone();
+                                    this.edit(|editor| editor.cycle_override_expiry(&scope, chrono::Utc::now()), cx)
+                                }))
+                                .child(SharedString::from("Change expiry")),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id(("quota-override-switch", ix))
+                            .debug_selector(move || format!("quota-override-switch-{ix}"))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let scope = toggle_scope.clone();
+                                this.edit(
+                                    |editor| {
+                                        let on = editor.override_of(&scope, chrono::Utc::now()).is_none();
+                                        editor.set_override(&scope, on, chrono::Utc::now())
+                                    },
+                                    cx,
+                                )
+                            }))
+                            .child(crate::components::toggle_switch(theme, on)),
+                    )
+            }))
             .into_any_element()
     }
 
@@ -875,6 +1033,7 @@ impl Render for QuotaCaps {
                     .or_else(|| self.save_error.clone());
                 section
                     .child(self.render_modes(&editor.draft, &theme, cx))
+                    .child(self.render_overrides(&editor, &theme, cx))
                     .child(self.render_providers(&editor, &theme, cx))
                     .child(self.render_caps(&editor, &theme, cx))
                     .when_some(error, |el, message| {
@@ -902,7 +1061,39 @@ mod tests {
             hard_cap,
             freeze_cap,
             provider_hard_caps: Default::default(),
+            overrides: Vec::new(),
         }
+    }
+
+    #[test]
+    fn override_switch_expiry_cycle_and_off() {
+        let now = chrono::Utc::now();
+        let scope = OverrideScope::Space { space_id: "s1".into() };
+        let other = OverrideScope::Space { space_id: "s2".into() };
+        let mut editor = CapEditor::new(QuotaSettings::default());
+        assert!(editor.override_of(&scope, now).is_none());
+        editor.set_override(&scope, true, now);
+        assert!(editor.dirty(), "a switch is an unsaved change");
+        assert!(editor.can_save());
+        assert!(editor.override_of(&other, now).is_none(), "other scopes stay off");
+        assert_eq!(
+            editor.override_of(&scope, now).unwrap().until,
+            Some(now + chrono::Duration::hours(DEFAULT_OVERRIDE_HOURS))
+        );
+        editor.cycle_override_expiry(&scope, now);
+        assert_eq!(editor.override_of(&scope, now).unwrap().until, Some(now + chrono::Duration::days(7)));
+        editor.cycle_override_expiry(&scope, now);
+        assert_eq!(editor.override_of(&scope, now).unwrap().until, None);
+        editor.cycle_override_expiry(&scope, now);
+        assert!(editor.override_of(&scope, now).unwrap().until.is_some());
+        // An expired entry reads as off, and switching it on starts a fresh one.
+        editor.draft.overrides[0].until = Some(now - chrono::Duration::minutes(1));
+        assert!(editor.override_of(&scope, now).is_none());
+        editor.set_override(&scope, true, now);
+        assert!(editor.override_of(&scope, now).is_some());
+        editor.set_override(&scope, false, now);
+        assert!(editor.override_of(&scope, now).is_none());
+        assert!(!editor.dirty(), "switching back off restores the saved record");
     }
 
     /// A draft of whole percents edited over the saved defaults.

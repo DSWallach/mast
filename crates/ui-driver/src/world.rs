@@ -119,6 +119,8 @@ impl SmallWorld {
     pub const WORK_ITEM_REVIEW: &'static str = "work-item-review";
     /// The small world with a build queue (see `materialize::attach_build_queue`).
     pub const BUILDS: &'static str = "builds";
+    /// A composer queue with a reply, an agent relay, and an automated row needing review.
+    pub const COMPOSER_QUEUE: &'static str = "composer-queue";
     /// The small world with a project and a Space Worker model default (see
     /// `materialize::seed_model_defaults`): item 3 is marked a project.
     pub const ITEM_MODEL_DEFAULTS: &'static str = "item-model-defaults";
@@ -159,17 +161,29 @@ impl SmallWorld {
     pub const HANDOFF_DIRECTIVES_PROJECT_A_ID: &'static str = "cb110fa21791f9627f49ae2ac2f60190";
     pub const HANDOFF_DIRECTIVES_PROJECT_B_ID: &'static str = "18e028c64e0d1712f617b405fde1acea";
 
+    /// The small world with a Manager (chat 0, project item 3), a Lead (chat 1, item 4) and a worker
+    /// (chat 3) parented to the Manager. Chat 4 is hosted on another device and parented to the Lead, so moving it is refused.
+    pub const REPARENT: &'static str = "reparent";
+    pub const REPARENT_PROJECT: usize = 3;
+    pub const REPARENT_LEAD_ITEM: usize = 4;
+    pub const REPARENT_MANAGER_CHAT: usize = 0;
+    pub const REPARENT_LEAD_CHAT: usize = 1;
+    pub const REPARENT_WORKER_CHAT: usize = 3;
+    pub const REPARENT_REMOTE_CHAT: usize = 4;
+
     pub fn preset_name(preset: &str) -> Result<&'static str, String> {
         match preset {
             Self::PRESET => Ok(Self::PRESET),
             Self::SCHEDULED_PINS => Ok(Self::SCHEDULED_PINS),
             Self::WORK_ITEM_REVIEW => Ok(Self::WORK_ITEM_REVIEW),
             Self::BUILDS => Ok(Self::BUILDS),
+            Self::COMPOSER_QUEUE => Ok(Self::COMPOSER_QUEUE),
             Self::ITEM_MODEL_DEFAULTS => Ok(Self::ITEM_MODEL_DEFAULTS),
             Self::HANDOFF_DIRECTIVES => Ok(Self::HANDOFF_DIRECTIVES),
             Self::MODEL_SUGGESTIONS => Ok(Self::MODEL_SUGGESTIONS),
             Self::ROLES_DETAILS_TAB => Ok(Self::ROLES_DETAILS_TAB),
             Self::ROLES_ROWS => Ok(Self::ROLES_ROWS),
+            Self::REPARENT => Ok(Self::REPARENT),
             _ => Err(format!("unknown preset {preset:?}")),
         }
     }

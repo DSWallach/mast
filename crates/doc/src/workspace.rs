@@ -901,6 +901,8 @@ pub(crate) struct RawSession {
     last_turn_tool_failures: Option<mast_proto::ToolFailures>,
     #[serde(default)]
     todo_progress: Option<mast_proto::TodoProgress>,
+    #[serde(default)]
+    job_wait: Option<mast_proto::JobWait>,
     chat_id: String,
     device_id: String,
     status: SessionStatus,
@@ -917,6 +919,7 @@ impl From<RawSession> for Session {
             awaiting_input: raw.awaiting_input,
             last_turn_tool_failures: raw.last_turn_tool_failures,
             todo_progress: raw.todo_progress,
+            job_wait: raw.job_wait,
             chat_id: raw.chat_id,
             device_id: raw.device_id,
             status: raw.status,
@@ -1037,7 +1040,7 @@ mod tests {
         Session {
             last_completed_turn: None,
             awaiting_input: None,
-            last_turn_tool_failures: None, todo_progress: None,
+            last_turn_tool_failures: None, todo_progress: None, job_wait: None,
             chat_id: chat_id.into(),
             device_id: device_id.into(),
             status,

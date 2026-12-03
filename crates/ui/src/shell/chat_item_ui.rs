@@ -612,6 +612,15 @@ impl Shell {
                     })),
             );
         }
+        let job_wait = self.state.read(cx).session_for(&facts.chat_id).and_then(|session| session.job_wait.clone());
+        if let Some(wait) = job_wait {
+            let label = crate::status_style::job_wait_label(&wait, chrono::Utc::now().timestamp_millis());
+            let tooltip = format!(
+                "Waiting on background job {} on {}. The chat is woken when it finishes; it is not stalled.",
+                wait.name, wait.host
+            );
+            row = row.child(chip("job-wait".into(), crate::icons::BOT, ChipTone::Warn, label, tooltip, None));
+        }
         if let Some(activity) = self.render_session_activity(&facts.chat_id, theme, cx) {
             row = row.child(activity);
         }

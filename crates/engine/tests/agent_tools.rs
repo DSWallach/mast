@@ -453,6 +453,7 @@ async fn new_and_recovered_chats_get_run_scoped_tools() {
     assert_eq!(tools.args, vec!["mcp".to_owned()]);
     let token = tools.env["MAST_AGENT_TOKEN"].clone();
     assert_eq!(tools.env["MAST_IPC_PORT"], "27999");
+    assert!(!tools.env.contains_key("MAST_MCP_CATALOG"));
     assert_eq!(tokens.live_count(), 1);
 
     let origin = rig
@@ -464,6 +465,7 @@ async fn new_and_recovered_chats_get_run_scoped_tools() {
         .await
         .expect("a live Run's token authenticates");
     assert_eq!(origin["chatId"], CHAT);
+    assert!(origin.get("catalogRole").is_none());
     assert_eq!(origin["spaceId"], SPACE);
     assert_eq!(origin["deviceId"], rig.core.device_id);
     assert!(!origin["runId"].as_str().unwrap().is_empty());
@@ -1905,6 +1907,9 @@ async fn role_rig(prefix: &str) -> (Rig, String) {
 async fn role_rig_in(rig: Rig, prefix: &str) -> (Rig, String) {
     use mast_proto::StandingRoleKind;
     let item = create_item(&rig, &format!("{prefix}-item"), "Manager", None).await;
+    // Only a project can have a Manager, and handoff recovery checks it.
+    rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({"op":"updateWorkItem", "workItemId":item,
+        "changes":{"isProject":true}, "operationId":format!("{prefix}-mark-project")})).await.unwrap();
     assign_chat(&rig, &format!("{prefix}-assignment"), CHAT, &item).await;
     rig.client.call(methods::MUTATE, json!({"op":"createChat", "chatId":format!("{prefix}-worker"), "spaceId":SPACE,
         "deviceId":rig.core.device_id, "parentChatId":CHAT})).await.unwrap();
@@ -1988,8 +1993,8 @@ async fn a_hand_off_interrupted_after_queueing_is_finished_by_its_own_retry() {
     rig.service.inject_launch_fault(Some(LaunchStep::TurnQueued));
     assert!(rig.client.call(methods::HAND_OFF_ORCHESTRATOR, params.clone()).await.is_err());
 
-    // Workers and the first turn moved, but the role has not: the source still holds it,
-    // and its reservation names the successor.
+    // The first turn is saved, but the workers and the role have not moved: the
+    // saved command is the journal, and its reservation names the successor.
     let pending = workspace.pending_standing_hand_off(StandingRoleKind::Manager, &item).expect("reservation persisted");
     let successor = pending.to_chat_id.clone();
     assert_eq!(tokens.admin().live(CHAT), Some(grant));
@@ -1997,7 +2002,7 @@ async fn a_hand_off_interrupted_after_queueing_is_finished_by_its_own_retry() {
     assert_eq!(tokens.personal_assistant().get(), Some(assistant));
     assert_eq!(workspace.sidebar_preferences_snapshot().pinned_session_ids, [CHAT]);
     assert_eq!(workspace.standing_role_chat(StandingRoleKind::Manager, &item).as_deref(), Some(CHAT));
-    assert_eq!(workspace.chat("role-crash-worker").unwrap().unwrap().parent_chat_id.as_deref(), Some(successor.as_str()));
+    assert_eq!(workspace.chat("role-crash-worker").unwrap().unwrap().parent_chat_id.as_deref(), Some(CHAT));
     assert!(!workspace.chat(CHAT).unwrap().unwrap().archived);
 
     // A different successor is refused before it creates a chat.
@@ -2037,6 +2042,7 @@ async fn a_hand_off_interrupted_after_queueing_is_finished_by_its_own_retry() {
     assert!(workspace.chat(CHAT).unwrap().unwrap().archived);
     assert_eq!(workspace.standing_role_chat(StandingRoleKind::Manager, &item).as_deref(), Some(successor.as_str()));
     assert_eq!(workspace.pending_standing_hand_off(StandingRoleKind::Manager, &item), None);
+    assert_eq!(workspace.chat("role-crash-worker").unwrap().unwrap().parent_chat_id.as_deref(), Some(successor.as_str()));
     assert!(workspace.chat(CHAT).unwrap().unwrap().is_standing_role_predecessor());
     assert_eq!(workspace.read_chats().unwrap().len(), chats);
     wait_for(|| rig.harness.requests.lock().unwrap().iter().any(|r| r.prompt.contains("Crash-safe hand-off")), "successor turn").await;
@@ -2611,11 +2617,14 @@ async fn launching_a_child_with_a_standing_role_reaches_the_lead_rules() {
     assign_chat(&rig, "role-root-assignment", CHAT, &root).await;
     let lease = rig.core.sessions.agent_tokens().mint(CHAT, "run-role", SPACE, &rig.core.device_id);
     let token = lease.token().to_owned();
-    // Only a Lead can be asked for.
+    // Only a Lead or a Manager can be asked for, and only by a Manager.
     let mut other = launch_args("role-manager", &task, "workspace-write");
     other["standingRole"] = json!("manager");
+    let err = tool(&rig, &token, "chat_launch_child_for_item", other.clone()).await.unwrap_err();
+    assert!(err.contains("agent-tools/invalid") && err.contains("only a Manager can start a Manager"), "{err}");
+    other["standingRole"] = json!("assistant");
     let err = tool(&rig, &token, "chat_launch_child_for_item", other).await.unwrap_err();
-    assert!(err.contains("agent-tools/invalid") && err.contains("lead"), "{err}");
+    assert!(err.contains("agent-tools/invalid") && err.contains("lead or a manager"), "{err}");
     // The request reaches the Lead launch rules: this coordinator is no Manager.
     let mut lead = launch_args("role-lead", &task, "read-only");
     lead["standingRole"] = json!("lead");
@@ -2784,8 +2793,8 @@ async fn a_child_started_for_a_descendant_item_gets_that_items_instructions() {
     assert!(err.contains("agent-tools/invalid"), "{err}");
     assert_eq!(rig.core.workspace.read_chats().unwrap().len(), chats_before);
 
-    // The re-association rule is NOT relaxed: the started child keeps the
-    // item it was started for.
+    // The started child runs with the Worker catalog, so it cannot call
+    // `work_outline_associate_current_chat`.
     let child_lease = tokens.mint(&child, "run-2", SPACE, &rig.core.device_id);
     let err = tool(
         &rig,
@@ -2795,8 +2804,8 @@ async fn a_child_started_for_a_descendant_item_gets_that_items_instructions() {
     )
     .await
     .unwrap_err();
-    assert!(err.contains("work-outline/unauthorized"), "{err}");
-    assert!(err.contains("re-associate"), "{err}");
+    assert!(err.contains("agent-tools/forbidden"), "{err}");
+    assert!(err.contains("not available to this role"), "{err}");
 
     // The coordinator closes what its own child raised; an unrelated Chat
     // still cannot.
@@ -5432,6 +5441,110 @@ async fn an_admin_resolves_requests_and_accepts_proposals_with_its_own_attributi
     assert_eq!(resolution.by.chat_id.as_deref(), Some(CHAT));
     assert!(resolution.note.as_deref().unwrap().contains("by admin chat"));
     assert_eq!(snap.instructions.iter().find(|i| i.id == rule).unwrap().text, "New rule.");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_admin_reparent_always_waits_for_the_users_approval_even_when_bulk_confirmation_is_skipped() {
+    let rig = rig().await;
+    let a = create_item(&rig, "op-a", "Alpha", None).await;
+    assign_chat(&rig, "assign-admin", CHAT, &a).await;
+    for id in ["rp-child", "rp-parent"] {
+        rig.client.call(methods::MUTATE, json!({"op":"createChat", "chatId":id, "spaceId":SPACE, "deviceId":rig.core.device_id})).await.unwrap();
+    }
+    let lease = rig.core.sessions.agent_tokens().mint(CHAT, "run-1", SPACE, &rig.core.device_id);
+    let token = lease.token().to_owned();
+    grant(&rig, CHAT, Some(36000), true).await;
+    let steps = json!([{ "op": "reparent_chat", "chatId": "rp-child", "parentChatId": "rp-parent" }]);
+    let parent_of = || rig.core.workspace.chat("rp-child").unwrap().unwrap().parent_chat_id;
+    let ask = admin(&rig, &token, json!({ "idempotencyKey": "rp1", "steps": steps })).await.unwrap();
+    assert_eq!(ask["needsApproval"], true, "{ask}");
+    assert_eq!(parent_of(), None, "nothing ran");
+    let confirm = ask["confirmToken"].as_str().unwrap().to_owned();
+    let request_id = ask["requestId"].as_str().unwrap().to_owned();
+    let request = snapshot(&rig).user_action_requests.into_iter().find(|r| r.id == request_id).unwrap();
+    assert!(request.text.starts_with("Approve ownership change"), "{}", request.text);
+    let with_token = json!({ "idempotencyKey": "rp1", "steps": steps, "confirmToken": confirm });
+    let err = admin(&rig, &token, with_token.clone()).await.unwrap_err();
+    assert!(err.contains("not approved"), "{err}");
+    assert_eq!(parent_of(), None);
+    // An outline step cannot ride along in the same call.
+    let mixed = json!([{ "op": "reparent_chat", "chatId": "rp-child", "parentChatId": "rp-parent" }, { "op": "rename", "itemId": a, "title": "X" }]);
+    assert!(admin(&rig, &token, json!({ "idempotencyKey": "rp2", "steps": mixed })).await.unwrap_err().contains("own call"));
+    // Only the user's own approval counts.
+    rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({
+        "op": "resolveUserActionRequest", "userActionRequestId": request_id,
+        "outcome": "approved", "via": "card", "operationId": "user-approves-rp" })).await.unwrap();
+    let done = admin(&rig, &token, with_token).await.unwrap();
+    assert_eq!(done["applied"], 1, "{done}");
+    assert_eq!(parent_of().as_deref(), Some("rp-parent"));
+    // An admin cannot adopt a Manager.
+    let adopt = json!([{ "op": "adopt_manager", "projectId": a, "chatId": "rp-child" }]);
+    assert!(admin(&rig, &token, json!({ "idempotencyKey": "rp3", "steps": adopt })).await.unwrap_err().contains("cannot adopt"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_admin_reparent_is_refused_across_spaces_and_applies_only_after_a_user_approval_once() {
+    let rig = rig().await;
+    let a = create_item(&rig, "op-a", "Alpha", None).await;
+    assign_chat(&rig, "assign-admin", CHAT, &a).await;
+    rig.core.workspace.create_space("other-space", &rig.core.device_id, "/tmp/other", None, false).unwrap();
+    for id in ["x-child", "x-parent"] {
+        rig.client.call(methods::MUTATE, json!({"op":"createChat", "chatId":id, "spaceId":SPACE, "deviceId":rig.core.device_id})).await.unwrap();
+    }
+    rig.client.call(methods::MUTATE, json!({"op":"createChat", "chatId":"x-foreign", "spaceId":"other-space", "deviceId":rig.core.device_id})).await.unwrap();
+    let lease = rig.core.sessions.agent_tokens().mint(CHAT, "run-1", SPACE, &rig.core.device_id);
+    let token = lease.token().to_owned();
+    grant(&rig, CHAT, Some(36000), true).await;
+    let parent_of = |id: &str| rig.core.workspace.chat(id).unwrap().unwrap().parent_chat_id;
+
+    // Both the moved chat and the new parent must be in the admin's Space.
+    for steps in [
+        json!([{ "op": "reparent_chat", "chatId": "x-foreign", "parentChatId": "x-parent" }]),
+        json!([{ "op": "reparent_chat", "chatId": "x-child", "parentChatId": "x-foreign" }]),
+    ] {
+        let err = admin(&rig, &token, json!({ "idempotencyKey": "xs", "steps": steps })).await.unwrap_err();
+        assert!(err.contains("not in this admin chat's Space"), "{err}");
+    }
+    assert_eq!(parent_of("x-foreign"), None);
+
+    let steps = json!([{ "op": "reparent_chat", "chatId": "x-child", "parentChatId": "x-parent" }]);
+    let ask = admin(&rig, &token, json!({ "idempotencyKey": "k1", "steps": steps })).await.unwrap();
+    let confirm = ask["confirmToken"].as_str().unwrap().to_owned();
+    let request_id = ask["requestId"].as_str().unwrap().to_owned();
+    let request = snapshot(&rig).user_action_requests.into_iter().find(|r| r.id == request_id).unwrap();
+    assert!(request.text.contains("in Space"), "the Space is named: {}", request.text);
+    let with_token = json!({ "idempotencyKey": "k1", "steps": steps, "confirmToken": confirm });
+
+    // An agent's resolve does not count, and nothing is applied.
+    let err = tool(&rig, &token, "work_outline_resolve_user_action_request", json!({ "userActionRequestId": request_id, "idempotencyKey": "self" })).await.unwrap_err();
+    assert!(err.contains("nauthorized") || err.contains("approve"), "{err}");
+    assert!(admin(&rig, &token, with_token.clone()).await.unwrap_err().contains("not approved"));
+    assert_eq!(parent_of("x-child"), None);
+
+    // A denied request applies nothing.
+    rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({
+        "op": "resolveUserActionRequest", "userActionRequestId": request_id,
+        "outcome": "declined", "via": "card", "operationId": "user-declines" })).await.unwrap();
+    assert!(admin(&rig, &token, with_token.clone()).await.unwrap_err().contains("not approved"));
+    assert_eq!(parent_of("x-child"), None);
+
+    // A fresh request, approved by the user, applies once; its token is single-use.
+    let ask2 = admin(&rig, &token, json!({ "idempotencyKey": "k2", "steps": steps })).await.unwrap();
+    let confirm2 = ask2["confirmToken"].as_str().unwrap().to_owned();
+    let request2 = ask2["requestId"].as_str().unwrap().to_owned();
+    let with2 = |key: &str| json!({ "idempotencyKey": key, "steps": steps, "confirmToken": confirm2 });
+    assert!(admin(&rig, &token, with2("k2")).await.unwrap_err().contains("not approved"));
+    rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({
+        "op": "resolveUserActionRequest", "userActionRequestId": request2,
+        "outcome": "approved", "via": "card", "operationId": "user-approves-2" })).await.unwrap();
+    let done = admin(&rig, &token, with2("k2")).await.unwrap();
+    assert_eq!(done["applied"], 1, "{done}");
+    assert_eq!(parent_of("x-child").as_deref(), Some("x-parent"));
+    // Move it away again; the spent token cannot apply it a second time.
+    rig.core.workspace.set_chat_parent("x-child", None, "test", 5).unwrap();
+    let err = admin(&rig, &token, with2("k3")).await.unwrap_err();
+    assert!(err.contains("another batch"), "{err}");
+    assert_eq!(parent_of("x-child"), None);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -9857,6 +9970,120 @@ fn ids(value: &Value) -> Vec<String> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn only_a_manager_starts_or_adopts_a_manager_and_only_for_a_project_strictly_inside_its_own() {
+    use mast_proto::StandingRoleKind;
+    let (rig, p) = manager_rig().await;
+    let sub = create_item(&rig, "mm-sub", "Sub project", Some(&p.planning)).await;
+    update_item(&rig, "mm-sub-mark", &sub, json!({ "isProject": true })).await.unwrap();
+    let not_project = create_item(&rig, "mm-plain", "Plain item", Some(&p.planning)).await;
+    let (_manager_lease, manager) = mint_token(&rig, CHAT);
+    let manager_request = |key: &str, item: &str| {
+        let mut args = launch_args(key, item, "workspace-write");
+        args["standingRole"] = json!("manager");
+        args
+    };
+
+    // A worker or a Lead cannot start a Manager, even for a project in reach.
+    rig.core.workspace.adopt_standing_role(StandingRoleKind::Lead, &p.ticket, HAND_CHAT, &[]).unwrap();
+    for caller in [HAND_CHAT, OUTSIDE_CHAT] {
+        let (_lease, token) = mint_token(&rig, caller);
+        let err = tool(&rig, &token, "chat_launch_child_for_item", manager_request("mm-denied", &sub)).await.unwrap_err();
+        assert!(err.contains("only a Manager can start a Manager") || err.contains("Agents may only start chats"), "{caller}: {err}");
+    }
+    // A Manager cannot start the Manager of its own project, or of a plain item.
+    let err = tool(&rig, &manager, "chat_launch_child_for_item", manager_request("mm-same", &p.project)).await.unwrap_err();
+    assert!(err.contains("strictly inside"), "{err}");
+    let err = tool(&rig, &manager, "chat_launch_child_for_item", manager_request("mm-plain", &not_project)).await.unwrap_err();
+    assert!(err.contains("only a project has a Manager"), "{err}");
+    // An occupied slot is refused, and no chat is started for it.
+    rig.client.call(methods::MUTATE, json!({"op":"createChat", "chatId":"mm-holder", "spaceId":SPACE, "deviceId":rig.core.device_id})).await.unwrap();
+    rig.core.workspace.adopt_standing_role(StandingRoleKind::Manager, &sub, "mm-holder", &[]).unwrap();
+    let before = rig.core.workspace.read_chats().unwrap().len();
+    tool(&rig, &manager, "chat_launch_child_for_item", manager_request("mm-occupied", &sub)).await.unwrap_err();
+    assert_eq!(rig.core.workspace.read_chats().unwrap().len(), before);
+
+    // A Manager adopts a chat it parents into a vacant project slot, and the chat keeps its parent.
+    let sub2 = create_item(&rig, "mm-sub2", "Second sub project", Some(&p.planning)).await;
+    update_item(&rig, "mm-sub2-mark", &sub2, json!({ "isProject": true })).await.unwrap();
+    rig.core.workspace.create_chat_with_parent("mm-kid", Some(SPACE), Some(&rig.core.device_id), None, None, Some(CHAT.to_owned())).unwrap();
+    let steps = json!([{ "op": "adopt_manager", "projectId": sub2, "chatId": "mm-kid" }]);
+    let done = admin(&rig, &manager, json!({ "idempotencyKey": "mm-adopt", "steps": steps })).await.unwrap();
+    assert_eq!(done["applied"], 1, "{done}");
+    let role = rig.core.workspace.standing_role(StandingRoleKind::Manager, &sub2).unwrap();
+    assert_eq!(role.current_chat_id.as_deref(), Some("mm-kid"));
+    assert_eq!(rig.core.workspace.chat("mm-kid").unwrap().unwrap().parent_chat_id.as_deref(), Some(CHAT));
+    // A chat someone else parents is not adoptable by this Manager.
+    rig.core.workspace.create_chat_with_parent("mm-other-kid", Some(SPACE), Some(&rig.core.device_id), None, None, Some("mm-holder".to_owned())).unwrap();
+    let sub3 = create_item(&rig, "mm-sub3", "Third sub project", Some(&p.planning)).await;
+    update_item(&rig, "mm-sub3-mark", &sub3, json!({ "isProject": true })).await.unwrap();
+    let steps = json!([{ "op": "adopt_manager", "projectId": sub3, "chatId": "mm-other-kid" }]);
+    admin(&rig, &manager, json!({ "idempotencyKey": "mm-adopt-other", "steps": steps })).await.unwrap_err();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_manager_reparents_and_adopts_through_its_admin_tool_only_inside_its_project() {
+    let (rig, p) = manager_rig().await;
+    let (_lease, manager) = mint_token(&rig, CHAT);
+    let parent_of = |id: &str| rig.core.workspace.chat(id).unwrap().unwrap().parent_chat_id;
+    for id in ["mt-inside", "mt-assigned", "mt-loose"] {
+        rig.client.call(methods::MUTATE, json!({"op":"createChat", "chatId":id, "spaceId":SPACE, "deviceId":rig.core.device_id})).await.unwrap();
+    }
+    assign_chat(&rig, "mt-inside-assign", "mt-inside", &p.ticket).await;
+    assign_chat(&rig, "mt-assigned-assign", "mt-assigned", &p.ticket).await;
+    let run = |key: &str, steps: Value| admin(&rig, &manager, json!({ "idempotencyKey": key, "steps": steps }));
+
+    // reparent_chat: in scope it applies at once, with no approval.
+    let done = run("mt-rp", json!([{ "op": "reparent_chat", "chatId": HAND_CHAT, "parentChatId": "mt-inside" }])).await.unwrap();
+    assert_eq!(done["applied"], 1, "{done}");
+    assert_eq!(parent_of(HAND_CHAT).as_deref(), Some("mt-inside"));
+    // A chat or a new parent outside the project is refused and nothing moves.
+    run("mt-rp-out", json!([{ "op": "reparent_chat", "chatId": OUTSIDE_CHAT, "parentChatId": CHAT }])).await.unwrap_err();
+    run("mt-rp-out-parent", json!([{ "op": "reparent_chat", "chatId": HAND_CHAT, "parentChatId": OUTSIDE_CHAT }])).await.unwrap_err();
+    assert_eq!(parent_of(OUTSIDE_CHAT), None);
+    assert_eq!(parent_of(HAND_CHAT).as_deref(), Some("mt-inside"));
+
+    // adopt_manager: an unparented chat assigned inside the project is adopted,
+    // and the adopting Manager becomes its parent.
+    let sub = create_item(&rig, "mt-sub", "Sub project", Some(&p.planning)).await;
+    update_item(&rig, "mt-sub-mark", &sub, json!({ "isProject": true })).await.unwrap();
+    let err = run("mt-adopt-loose", json!([{ "op": "adopt_manager", "projectId": sub, "chatId": "mt-loose" }])).await.unwrap_err();
+    assert!(err.contains("below it") || err.contains("own project") || err.contains("nauthorized"), "{err}");
+    let done = run("mt-adopt", json!([{ "op": "adopt_manager", "projectId": sub, "chatId": "mt-assigned" }])).await.unwrap();
+    assert_eq!(done["applied"], 1, "{done}");
+    let role = rig.core.workspace.standing_role(mast_proto::StandingRoleKind::Manager, &sub).unwrap();
+    assert_eq!(role.current_chat_id.as_deref(), Some("mt-assigned"));
+    assert_eq!(parent_of("mt-assigned").as_deref(), Some(CHAT));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_manager_started_by_a_manager_takes_the_manager_default_model() {
+    let (rig, p) = manager_rig().await;
+    let sub = create_item(&rig, "mdm-sub", "Sub project", Some(&p.planning)).await;
+    update_item(&rig, "mdm-sub-mark", &sub, json!({ "isProject": true })).await.unwrap();
+    for (role, model) in [("worker", "model-worker"), ("manager", "model-manager")] {
+        rig.client
+            .call(methods::WORK_OUTLINE_MUTATE, json!({
+                "op": "setRoleModelDefault", "spaceId": SPACE, "role": role,
+                "model": { "value": { "harness": "mock", "model": model } },
+                "operationId": format!("mdm-{role}"),
+            }))
+            .await
+            .unwrap();
+    }
+    let (_lease, token) = mint_token(&rig, CHAT);
+    let args = json!({
+        "idempotencyKey": "mdm-launch", "workItemId": sub, "prompt": "go",
+        "standingRole": "manager", "harnessOmitted": true, "modelOmitted": true,
+        "config": { "harness": "mock", "model": null, "reasoning": null,
+                    "modelOptions": {}, "sandbox": "read-only", "autoApprove": false },
+    });
+    let launched = tool(&rig, &token, "chat_launch_child_for_item", args).await.unwrap();
+    let chat = launched["chatId"].as_str().unwrap();
+    let config = rig.core.workspace.chat_config(chat).unwrap();
+    assert_eq!(config.model.as_deref(), Some("model-manager"), "{launched}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_read_only_manager_cannot_start_commands_until_the_project_turns_it_off() {
     let (rig, p) = manager_rig().await;
     let (_lease, token) = mint_token(&rig, CHAT);
@@ -10040,7 +10267,7 @@ async fn a_projects_worker_model_applies_to_the_managers_next_worker_and_survive
     let (rig, p) = manager_rig().await;
     let (_lease, token) = mint_token(&rig, CHAT);
     let args = |key: &str| json!({
-        "idempotencyKey": key, "workItemId": p.ticket, "prompt": "go", "newChat": true,
+        "idempotencyKey": key, "workItemId": p.ticket, "prompt": "go", "separate": true,
         "harnessOmitted": true, "modelOmitted": true,
         "config": { "harness": "mock", "model": null, "reasoning": null,
                     "modelOptions": {}, "sandbox": "read-only", "autoApprove": false },
@@ -11259,6 +11486,192 @@ async fn await_background_declares_a_capped_wait_for_this_chat() {
     assert!(!mast_engine::agent_tools::is_awaiting_background(CHAT, now + 61 * 60_000), "capped at an hour");
     mast_engine::agent_tools::clear_awaiting_background(CHAT, Some(now + 60_000));
     assert!(!mast_engine::agent_tools::is_awaiting_background(CHAT, now));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finished_watched_job_wakes_the_chat_and_clears_its_waiting_state() {
+    let rig = rig().await;
+    let chat = "chat-job-wake";
+    rig.core.workspace.create_chat(chat, Some(SPACE), Some(&rig.core.device_id), None, None).unwrap();
+    let lease = rig.core.sessions.agent_tokens().mint(chat, "job-wake", SPACE, &rig.core.device_id);
+    let name = format!("jobwake-{}", unique_key("n"));
+    let reply = tool(
+        &rig,
+        lease.token(),
+        "await_background",
+        json!({ "reason": "nextest on slot h", "maxMinutes": 30, "job": { "host": "local", "name": name, "slot": "h" } }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply["watching"], true);
+    let waits = mast_engine::agent_tools::chat_job_waits(chat);
+    assert_eq!(waits.len(), 1);
+    assert_eq!(waits[0].slot.as_deref(), Some("h"));
+    assert!(tool(&rig, lease.token(), "await_background", json!({ "reason": "x", "maxMinutes": 1, "job": { "host": "-oProxy", "name": "a" } })).await.is_err());
+    let id = mast_proto::work_outline::derive_id(&format!("{chat}:{name}:{}", waits[0].since_ms), "job-wake");
+    assert_eq!(wake_count(&rig, chat, &id), 0, "still running: no wake");
+    std::fs::write(format!("/tmp/{name}.done"), "name=x\nexit=0\n").unwrap();
+    wait_for(|| wake_count(&rig, chat, &id) == 1, "the job-finish wake").await;
+    wait_for(|| mast_engine::agent_tools::chat_job_waits(chat).is_empty(), "the waiting state to clear").await;
+    let _ = std::fs::remove_file(format!("/tmp/{name}.done"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_watched_job_that_was_never_registered_wakes_the_chat_as_lost() {
+    let rig = rig().await;
+    let chat = "chat-job-lost";
+    rig.core.workspace.create_chat(chat, Some(SPACE), Some(&rig.core.device_id), None, None).unwrap();
+    let lease = rig.core.sessions.agent_tokens().mint(chat, "job-lost", SPACE, &rig.core.device_id);
+    let name = format!("joblost-{}", unique_key("n"));
+    tool(&rig, lease.token(), "await_background", json!({ "reason": "ghost", "maxMinutes": 5, "job": { "host": "local", "name": name } })).await.unwrap();
+    let since = mast_engine::agent_tools::chat_job_waits(chat)[0].since_ms;
+    let id = mast_proto::work_outline::derive_id(&format!("{chat}:{name}:{since}"), "job-wake");
+    wait_for(|| wake_count(&rig, chat, &id) == 1, "the lost-job wake").await;
+    assert!(wake_text_of(&rig, chat, &id).unwrap().contains("is lost"));
+    wait_for(|| mast_engine::agent_tools::chat_job_waits(chat).is_empty(), "the waiting state to clear").await;
+}
+
+fn job_wake_id(chat: &str, name: &str, since_ms: i64) -> String {
+    mast_proto::work_outline::derive_id(&format!("{chat}:{name}:{since_ms}"), "job-wake")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reused_job_name_wakes_the_chat_again() {
+    let rig = rig().await;
+    let chat = "chat-job-reuse";
+    rig.core.workspace.create_chat(chat, Some(SPACE), Some(&rig.core.device_id), None, None).unwrap();
+    let lease = rig.core.sessions.agent_tokens().mint(chat, "job-reuse", SPACE, &rig.core.device_id);
+    let name = format!("jobreuse-{}", unique_key("n"));
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        tool(&rig, lease.token(), "await_background", json!({ "reason": "again", "maxMinutes": 5, "job": { "host": "local", "name": name } })).await.unwrap();
+        let since = mast_engine::agent_tools::chat_job_waits(chat)[0].since_ms;
+        let id = job_wake_id(chat, &name, since);
+        std::fs::write(format!("/tmp/{name}.done"), "exit=0\n").unwrap();
+        wait_for(|| wake_count(&rig, chat, &id) == 1, "the wake of this run").await;
+        wait_for(|| mast_engine::agent_tools::chat_job_waits(chat).is_empty(), "the watch to clear").await;
+        std::fs::remove_file(format!("/tmp/{name}.done")).unwrap();
+        ids.push(id);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_ne!(ids[0], ids[1]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_whose_start_was_abandoned_wakes_the_chat_as_lost() {
+    let rig = rig().await;
+    let chat = "chat-job-abandoned";
+    rig.core.workspace.create_chat(chat, Some(SPACE), Some(&rig.core.device_id), None, None).unwrap();
+    let lease = rig.core.sessions.agent_tokens().mint(chat, "job-abandoned", SPACE, &rig.core.device_id);
+    let name = format!("jobabandon-{}", unique_key("n"));
+    std::fs::write(format!("/tmp/{name}.claim"), "abandoned\n").unwrap();
+    tool(&rig, lease.token(), "await_background", json!({ "reason": "x", "maxMinutes": 5, "job": { "host": "local", "name": name } })).await.unwrap();
+    // The first probe already finds it lost, so the watch can be gone before this
+    // reads it: find the wake by its text.
+    let wake_text = || {
+        let doc = rig.core.doc_host.open(chat).unwrap();
+        let doc = doc.doc();
+        let queued = doc.read_queue().unwrap().into_iter().map(|row| format!("{row:?}"));
+        let entries = doc.read_entries().unwrap().into_iter().map(|entry| format!("{entry:?}"));
+        queued.chain(entries).find(|text| text.contains(&name) && text.contains("is lost"))
+    };
+    wait_for(|| wake_text().is_some(), "the abandoned-job wake").await;
+    let _ = std::fs::remove_file(format!("/tmp/{name}.claim"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_persisted_job_wait_is_rearmed_after_a_restart_and_ends_with_a_wake() {
+    let rig = rig().await;
+    let chat = "chat-job-restart";
+    rig.core.workspace.create_chat(chat, Some(SPACE), Some(&rig.core.device_id), None, None).unwrap();
+    let name = format!("jobrestart-{}", unique_key("n"));
+    let since = chrono::Utc::now().timestamp_millis() - 60_000;
+    // What a previous engine run left behind: a waiting row and no live watch.
+    rig.core.workspace.record_session(&mast_proto::Session {
+        last_completed_turn: None,
+        awaiting_input: None,
+        last_turn_tool_failures: None,
+        todo_progress: None,
+        job_wait: Some(mast_proto::JobWait { host: "local".into(), name: name.clone(), slot: Some("a".into()), since_ms: since }),
+        chat_id: chat.into(),
+        device_id: rig.core.device_id.clone(),
+        status: mast_proto::SessionStatus::Idle,
+        started_at: None,
+        updated_at: chrono::Utc::now(),
+    });
+    assert!(mast_engine::agent_tools::chat_job_waits(chat).is_empty());
+    std::fs::write(format!("/tmp/{name}.done"), "exit=0\n").unwrap();
+    rig.service.agent_tools().resume_job_watches();
+    let id = job_wake_id(chat, &name, since);
+    wait_for(|| wake_count(&rig, chat, &id) == 1, "the wake after the restart").await;
+    wait_for(
+        || rig.core.workspace.session(chat).is_some_and(|session| session.job_wait.is_none()),
+        "the persisted waiting state to clear",
+    )
+    .await;
+    let _ = std::fs::remove_file(format!("/tmp/{name}.done"));
+}
+
+fn persisted_wait_row(rig: &Rig, chat: &str, name: &str) -> mast_proto::Session {
+    mast_proto::Session {
+        last_completed_turn: Some("turn-7".into()),
+        awaiting_input: None,
+        last_turn_tool_failures: None,
+        todo_progress: Some(mast_proto::TodoProgress { done: 2, total: 5 }),
+        job_wait: Some(mast_proto::JobWait { host: "local".into(), name: name.into(), slot: None, since_ms: chrono::Utc::now().timestamp_millis() - 60_000 }),
+        chat_id: chat.into(),
+        device_id: rig.core.device_id.clone(),
+        status: mast_proto::SessionStatus::Idle,
+        started_at: None,
+        updated_at: chrono::Utc::now(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_clears_the_waiting_state_of_an_archived_chat() {
+    let rig = rig().await;
+    let chat = "chat-job-restart-archived";
+    rig.core.workspace.create_chat(chat, Some(SPACE), Some(&rig.core.device_id), None, None).unwrap();
+    rig.core.workspace.record_session(&persisted_wait_row(&rig, chat, &format!("jobarch-{}", unique_key("n"))));
+    rig.core.workspace.set_chat_archived(chat, true).unwrap();
+    rig.service.agent_tools().resume_job_watches();
+    assert!(rig.core.workspace.session(chat).unwrap().job_wait.is_none(), "an archived chat must not stay waiting");
+    assert!(mast_engine::agent_tools::chat_job_waits(chat).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rearmed_wait_keeps_the_persisted_todo_progress_and_last_turn() {
+    let rig = rig().await;
+    let chat = "chat-job-restart-keeps";
+    rig.core.workspace.create_chat(chat, Some(SPACE), Some(&rig.core.device_id), None, None).unwrap();
+    let name = format!("jobkeep-{}", unique_key("n"));
+    rig.core.workspace.record_session(&persisted_wait_row(&rig, chat, &name));
+    // A new wait on a chat with no live row (as after a restart) seeds from the stored row.
+    let lease = rig.core.sessions.agent_tokens().mint(chat, "job-keep", SPACE, &rig.core.device_id);
+    tool(&rig, lease.token(), "await_background", json!({ "reason": "x", "maxMinutes": 5, "job": { "host": "local", "name": format!("{name}-b") } })).await.unwrap();
+    let row = rig.core.workspace.session(chat).unwrap();
+    assert_eq!(row.todo_progress, Some(mast_proto::TodoProgress { done: 2, total: 5 }));
+    assert_eq!(row.last_completed_turn.as_deref(), Some("turn-7"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn archiving_the_chat_stops_its_job_watch_without_a_wake() {
+    let rig = rig().await;
+    let chat = "chat-job-archive-cancel";
+    rig.core.workspace.create_chat(chat, Some(SPACE), Some(&rig.core.device_id), None, None).unwrap();
+    let lease = rig.core.sessions.agent_tokens().mint(chat, "job-cancel", SPACE, &rig.core.device_id);
+    let name = format!("jobcancel-{}", unique_key("n"));
+    // A running job: a pid file naming this test process.
+    std::fs::write(format!("/tmp/{name}.pid"), format!("{}\n", std::process::id())).unwrap();
+    tool(&rig, lease.token(), "await_background", json!({ "reason": "x", "maxMinutes": 5, "job": { "host": "local", "name": name } })).await.unwrap();
+    let since = mast_engine::agent_tools::chat_job_waits(chat)[0].since_ms;
+    rig.core.workspace.set_chat_archived(chat, true).unwrap();
+    wait_for(|| mast_engine::agent_tools::chat_job_waits(chat).is_empty(), "the watch to stop").await;
+    std::fs::write(format!("/tmp/{name}.done"), "exit=0\n").unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(wake_count(&rig, chat, &job_wake_id(chat, &name, since)), 0);
+    let _ = std::fs::remove_file(format!("/tmp/{name}.pid"));
+    let _ = std::fs::remove_file(format!("/tmp/{name}.done"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -13340,6 +13753,40 @@ async fn a_verifier_reads_the_builds_of_its_own_work_item_only() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_launched_child_without_a_task_spec_authenticates_as_worker() {
+    let rig = rig().await;
+    let item = create_item(&rig, "catalog-item", "Catalog", None).await;
+    assign_chat(&rig, "catalog-parent", CHAT, &item).await;
+    let lease = build_token(&rig, CHAT);
+    let mut args = launch_args("catalog-worker", &item, "workspace-write");
+    args["separate"] = json!(true);
+    let reply = tool(&rig, lease.token(), "chat_launch_child_for_item", args).await.unwrap();
+    let chat = reply["chatId"].as_str().unwrap();
+    assert_eq!(rig.core.workspace.chat_launch_role(chat).as_deref(), Some("worker"));
+
+    wait_for(
+        || !rig.harness.spawns.lock().unwrap().is_empty(),
+        "worker harness spawn",
+    )
+    .await;
+    let Spawn::WithTools { tools, .. } = rig.harness.spawns.lock().unwrap()[0].clone() else {
+        panic!("worker must receive Mast agent tools");
+    };
+    assert_eq!(tools.env["MAST_MCP_CATALOG"], "compact");
+
+    let token = &tools.env["MAST_AGENT_TOKEN"];
+    let origin = rig.client
+        .call(mast_proto::agent_tools::AUTHENTICATE_METHOD, json!({ "token": token }))
+        .await
+        .unwrap();
+    assert_eq!(origin["chatId"], chat);
+    assert_eq!(origin["catalogRole"], "worker");
+    let refused = tool(&rig, token, "work_outline_set_status", json!({})).await.unwrap_err();
+    assert!(refused.contains("not available to this role"), "{refused}");
+    rig.harness.release.notify_one();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_worker_and_its_reviewer_on_one_item_get_different_catalogs_by_the_chats_own_role() {
     use mast_proto::LaunchRole;
 
@@ -14109,6 +14556,138 @@ async fn only_a_manager_or_admin_can_exempt_a_land_and_must_give_a_reason() {
     assert_eq!(exempt(admin, "ex-admin", json!("typo")).await.unwrap()["exempt"], true);
 }
 
+fn owed_row(doc: &str, owner: &str) -> mast_engine::living_docs::LivingDocRow {
+    use mast_engine::living_docs::{DocDriftStatus, LivingDocRow};
+    LivingDocRow {
+        doc_id: doc.into(),
+        owner_scope_item_id: owner.into(),
+        drift_status: DocDriftStatus::OwedUpdate,
+        owed_since_commit: Some("abc1234567890".into()),
+        current_hash: "h1".into(),
+        ..LivingDocRow::default()
+    }
+}
+
+fn status_of(rig: &Rig, id: &str) -> mast_proto::WorkItemStatus {
+    snapshot(rig).item(id).expect("item").status
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn completing_a_project_or_item_is_refused_while_its_docs_are_owed() {
+    use mast_proto::WorkItemStatus::Completed;
+    let (rig, p) = living_doc_rig().await;
+    let store = rig.core.sessions.agent_tokens().test_living_docs().expect("ledger");
+    store.update(&p.project, |ledger| ledger.rows.push(owed_row("artifact:arch", &p.ticket))).unwrap();
+    extra_chat(&rig, "chat-dg-admin", &p.bystander).await;
+    rig.core.sessions.agent_tokens().admin().grant("chat-dg-admin", SPACE, Some(600), true);
+    let (_l, manager) = mint_token(&rig, "chat-dg-admin");
+    // The owning ticket, the container above it and the project are held.
+    for (target, key) in [(&p.ticket, "dg-item"), (&p.tickets, "dg-container"), (&p.project, "dg-project")] {
+        let err = tool(&rig, &manager, "work_outline_set_status", json!({ "workItemId": target, "status": "completed", "idempotencyKey": key })).await.unwrap_err();
+        assert!(err.contains("artifact:arch") && err.contains("no override") && err.contains("publish"), "{target}: {err}");
+        assert_ne!(status_of(&rig, target), Completed, "{target} stays open");
+    }
+    // The work_outline_admin batch op is held too.
+    let err = admin(&rig, &manager, json!({ "idempotencyKey": "dg-admin", "steps": [{ "op": "status", "itemId": p.ticket, "status": "completed" }] })).await.unwrap_err();
+    assert!(err.contains("artifact:arch") && err.contains("no override"), "{err}");
+    assert_ne!(status_of(&rig, &p.ticket), Completed);
+    // An item that owns nothing and sits outside the owner's line is not held.
+    tool(&rig, &manager, "work_outline_set_status", json!({ "workItemId": p.planning, "status": "completed", "idempotencyKey": "dg-planning" })).await.unwrap();
+    assert_eq!(status_of(&rig, &p.planning), Completed);
+    // Publishing the artifact clears the debt, which lifts the refusal.
+    store.on_artifact_published(&p.project, "artifact:arch", "h2").unwrap();
+    tool(&rig, &manager, "work_outline_set_status", json!({ "workItemId": p.ticket, "status": "completed", "idempotencyKey": "dg-done" })).await.unwrap();
+    assert_eq!(status_of(&rig, &p.ticket), Completed);
+    assert_ne!(status_of(&rig, &p.project), Completed);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn completing_is_refused_while_a_land_is_pending_its_doc_apply() {
+    use mast_proto::WorkItemStatus::Completed;
+    let (rig, p) = living_doc_rig().await;
+    let store = rig.core.sessions.agent_tokens().test_living_docs().expect("ledger");
+    extra_chat(&rig, "chat-dg-pend", &p.bystander).await;
+    rig.core.sessions.agent_tokens().admin().grant("chat-dg-pend", SPACE, Some(600), true);
+    let (_l, manager) = mint_token(&rig, "chat-dg-pend");
+    let set = |key: &'static str, target: String| {
+        let (rig, manager) = (&rig, manager.clone());
+        async move { tool(rig, &manager, "work_outline_set_status", json!({ "workItemId": target, "status": "completed", "idempotencyKey": key })).await }
+    };
+    // A land is marked but its debt is not recorded: no row owes anything, yet every item is held.
+    store.mark_apply_pending(&p.project, "abc123");
+    for (target, key) in [(&p.planning, "pd-plan"), (&p.ticket, "pd-item"), (&p.project, "pd-project")] {
+        let err = set(key, target.clone()).await.unwrap_err();
+        assert!(err.contains("still being checked for doc debt") && err.contains("retry shortly"), "{target}: {err}");
+        assert_ne!(status_of(&rig, target), Completed);
+    }
+    // Once the apply has recorded the debt and cleared the marker, the ordinary gate applies.
+    store.update(&p.project, |ledger| ledger.rows.push(owed_row("artifact:arch", &p.ticket))).unwrap();
+    store.clear_apply_pending(&p.project, "abc123");
+    let err = set("pd-after", p.ticket.clone()).await.unwrap_err();
+    assert!(err.contains("artifact:arch") && err.contains("no override"), "{err}");
+    set("pd-free", p.planning.clone()).await.unwrap();
+    assert_eq!(status_of(&rig, &p.planning), Completed);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn creating_an_item_already_completed_is_held_like_completing_it() {
+    use mast_engine::living_docs::debt_gate::completion_refusal;
+    use mast_proto::{CreateWorkItemParams, WorkOutlineActor, WorkOutlineActorKind, WorkOutlineMutation};
+    let (rig, p) = living_doc_rig().await;
+    let store = rig.core.sessions.agent_tokens().test_living_docs().expect("ledger");
+    store.update(&p.project, |ledger| ledger.rows.push(owed_row("artifact:arch", &p.ticket))).unwrap();
+    let snap = snapshot(&rig);
+    let create = |parent: &str, status: Option<mast_proto::WorkItemStatus>| {
+        WorkOutlineMutation::CreateWorkItem(CreateWorkItemParams {
+            space_id: SPACE.into(),
+            parent_work_item_id: Some(parent.to_owned()),
+            placement: Default::default(),
+            title: "Sneaky".into(),
+            description: None,
+            status,
+            operation_id: "op-create".into(),
+        })
+    };
+    let done = Some(mast_proto::WorkItemStatus::Completed);
+    let system = WorkOutlineActor { kind: WorkOutlineActorKind::System, ..Default::default() };
+    let user = WorkOutlineActor { kind: WorkOutlineActorKind::User, ..Default::default() };
+    // Under the owning ticket, the container above it and the project: refused.
+    for parent in [&p.ticket, &p.tickets, &p.project] {
+        let text = completion_refusal(&store, &snap, &create(parent, done), &system).unwrap_or_else(|| panic!("{parent} not held"));
+        assert!(text.contains("artifact:arch") && text.contains("no override"), "{parent}: {text}");
+    }
+    // The user is exempt, an open item is no completion, and a line the owner is not in is free.
+    assert!(completion_refusal(&store, &snap, &create(&p.ticket, done), &user).is_none());
+    assert!(completion_refusal(&store, &snap, &create(&p.ticket, None), &system).is_none());
+    assert!(completion_refusal(&store, &snap, &create(&p.planning, done), &system).is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ownerless_owed_row_holds_only_the_project_root() {
+    use mast_proto::WorkItemStatus::Completed;
+    let (rig, p) = living_doc_rig().await;
+    let store = rig.core.sessions.agent_tokens().test_living_docs().expect("ledger");
+    store.update(&p.project, |ledger| ledger.rows.push(owed_row("repo:docs/a.md", ""))).unwrap();
+    extra_chat(&rig, "chat-dg-own", &p.bystander).await;
+    rig.core.sessions.agent_tokens().admin().grant("chat-dg-own", SPACE, Some(600), true);
+    let (_l, manager) = mint_token(&rig, "chat-dg-own");
+    tool(&rig, &manager, "work_outline_set_status", json!({ "workItemId": p.ticket, "status": "completed", "idempotencyKey": "own-item" })).await.unwrap();
+    assert_eq!(status_of(&rig, &p.ticket), Completed);
+    let err = tool(&rig, &manager, "work_outline_set_status", json!({ "workItemId": p.project, "status": "completed", "idempotencyKey": "own-root" })).await.unwrap_err();
+    assert!(err.contains("repo:docs/a.md"), "{err}");
+    assert_ne!(status_of(&rig, &p.project), Completed);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_users_own_status_change_is_exempt_from_the_doc_gate() {
+    use mast_proto::WorkItemStatus::Completed;
+    let (rig, p) = living_doc_rig().await;
+    let store = rig.core.sessions.agent_tokens().test_living_docs().expect("ledger");
+    store.update(&p.project, |ledger| ledger.rows.push(owed_row("artifact:arch", &p.ticket))).unwrap();
+    update_item(&rig, "ui-done", &p.ticket, json!({ "status": "completed" })).await.unwrap();
+    assert_eq!(status_of(&rig, &p.ticket), Completed);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn living_doc_register_tool_takes_watch_globs_and_refuses_unsafe_ones() {
     let (rig, p) = living_doc_rig().await;
@@ -14459,4 +15038,118 @@ mod coordination_approval {
         assert_ne!(coordination_of(&rig, &p.project), Some(MANAGER_ON));
         rig.core.shutdown().await;
     }
+}
+
+// ---- spec_loop --------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn spec_loop_is_the_managers_explicit_start_and_never_starts_by_itself() {
+    use crate::spec_orchestrator::{Memory, World, driver_for};
+    use mast_engine::spec_orchestrator::StateStore;
+    let (rig, p) = manager_rig().await;
+    let (_l, manager) = mint_token(&rig, CHAT);
+    let (store, world) = (Arc::new(Memory::default()), World::new());
+    let gate = Arc::new(tokio::sync::Notify::new());
+    world.with(|w| w.gate = Some(gate.clone()));
+    rig.service.agent_tools().set_spec_loop(driver_for(&store, &world));
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let idle = tool(&rig, &manager, "spec_loop", json!({ "op": "status", "projectId": p.project })).await.unwrap();
+    assert_eq!(idle["running"], false, "{idle}");
+    assert!(idle["stage"].is_null(), "no row until the Manager starts it: {idle}");
+
+    // Only the project's Manager or an admin chat may call it.
+    let (_l, worker) = mint_token(&rig, HAND_CHAT);
+    let err = tool(&rig, &worker, "spec_loop", json!({ "op": "start", "specArtifactId": "spec-artifact" })).await.unwrap_err();
+    assert!(err.contains("only the project's Manager") || err.contains("not available"), "{err}");
+    let (_l, outsider) = mint_token(&rig, OTHER_CHAT);
+    assert!(tool(&rig, &outsider, "spec_loop", json!({ "op": "start", "projectId": p.project, "specArtifactId": "x" })).await.is_err());
+    assert!(store.load(&p.project).unwrap().is_none());
+
+    // start needs the spec the first time, then runs.
+    let err = tool(&rig, &manager, "spec_loop", json!({ "op": "start" })).await.unwrap_err();
+    assert!(err.contains("specArtifactId"), "{err}");
+    let started = tool(&rig, &manager, "spec_loop", json!({ "op": "start", "specArtifactId": "spec-artifact" })).await.unwrap();
+    assert_eq!(started["running"], true, "{started}");
+    let again = tool(&rig, &manager, "spec_loop", json!({ "op": "start" })).await.unwrap();
+    assert_eq!(again["result"], "already running");
+
+    // Stop mid-stage, let the stage finish, and the loop halts at a later stage.
+    let stopping = tool(&rig, &manager, "spec_loop", json!({ "op": "stop" })).await.unwrap();
+    assert_eq!(stopping["result"], "stop requested");
+    gate.notify_one();
+    let mut halted = Value::Null;
+    for _ in 0..400 {
+        halted = tool(&rig, &manager, "spec_loop", json!({ "op": "status" })).await.unwrap();
+        if halted["running"] == false {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(halted["halted"], true, "{halted}");
+
+    // Start resumes it and it runs on to the end of what the world allows.
+    world.with(|w| w.gate = None);
+    tool(&rig, &manager, "spec_loop", json!({ "op": "start" })).await.unwrap();
+    let mut last = Value::Null;
+    for _ in 0..400 {
+        last = tool(&rig, &manager, "spec_loop", json!({ "op": "status" })).await.unwrap();
+        if last["running"] == false {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(last["halted"], false, "{last}");
+    assert_eq!(last["running"], false, "{last}");
+    // The test world answers every stage, so the loop runs on to the end.
+    assert_eq!(last["stage"], "done", "{last}");
+    assert!(last["blocked"].is_null(), "{last}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn spec_loop_refuses_leads_verifiers_superseded_managers_and_non_projects() {
+    use crate::spec_orchestrator::{Memory, World, driver_for};
+    use mast_engine::spec_orchestrator::StateStore;
+    use mast_proto::StandingRoleKind;
+    let (rig, p) = manager_rig().await;
+    let (store, world) = (Arc::new(Memory::default()), World::new());
+    rig.service.agent_tools().set_spec_loop(driver_for(&store, &world));
+    let config = command_config(false, false, SandboxLevel::WorkspaceWrite);
+    let args = |op: &str| json!({ "op": op, "projectId": p.project, "specArtifactId": "spec-artifact" });
+
+    // A Lead of the project's tickets.
+    rig.core.workspace.create_chat_with_parent("lead-chat", Some(SPACE), Some(&rig.core.device_id), Some(config.clone()),
+        Some(rig.space_path.clone()), Some(CHAT.into())).unwrap();
+    assign_chat(&rig, "assign-lead", "lead-chat", &p.tickets).await;
+    rig.core.workspace.adopt_standing_role(StandingRoleKind::Lead, &p.tickets, "lead-chat", &[]).unwrap();
+    // A Verifier: a child chat on a reviewer item.
+    update_item(&rig, "rv-spec", &p.ticket, json!({ "taskSpec": { "requiredReport": true, "taskClass": { "role": "reviewer" } } })).await.unwrap();
+    rig.core.workspace.create_chat_with_parent("verifier-chat", Some(SPACE), Some(&rig.core.device_id), Some(config),
+        Some(rig.space_path.clone()), Some(OTHER_CHAT.into())).unwrap();
+    assign_chat(&rig, "assign-verifier", "verifier-chat", &p.ticket).await;
+    for chat in ["lead-chat", "verifier-chat", OUTSIDE_CHAT] {
+        let (_l, token) = mint_token(&rig, chat);
+        for op in ["start", "stop", "status"] {
+            let err = tool(&rig, &token, "spec_loop", args(op)).await.unwrap_err();
+            assert!(err.contains("only the project's Manager") || err.contains("not available to this role"), "{chat} {op}: {err}");
+        }
+    }
+    assert!(store.load(&p.project).unwrap().is_none(), "no refused call touched the loop");
+
+    // Not a project, and an archived one.
+    let (_l, manager) = mint_token(&rig, CHAT);
+    let ticket = tool(&rig, &manager, "spec_loop", json!({ "op": "status", "projectId": p.ticket })).await.unwrap_err();
+    assert!(ticket.contains("not a live project") || ticket.contains("own project"), "{ticket}");
+    rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({
+        "op": "archiveWorkItem", "workItemId": p.other, "descendantArchivePolicy": { "type": "archiveDescendants" }, "operationId": "arch-other",
+    })).await.unwrap();
+    let archived = tool(&rig, &manager, "spec_loop", json!({ "op": "status", "projectId": p.other })).await.unwrap_err();
+    assert!(!archived.is_empty(), "{archived}");
+
+    // A superseded Manager is refused on its next call, same token.
+    rig.core.workspace.rotate_standing_role_for_chat(CHAT, HAND_CHAT).unwrap();
+    let old = tool(&rig, &manager, "spec_loop", args("start")).await.unwrap_err();
+    assert!(old.contains("only the successor can act"), "{old}");
+    assert!(store.load(&p.project).unwrap().is_none());
+    let (_l, new) = mint_token(&rig, HAND_CHAT);
+    assert_eq!(tool(&rig, &new, "spec_loop", json!({ "op": "status" })).await.unwrap()["running"], false);
 }

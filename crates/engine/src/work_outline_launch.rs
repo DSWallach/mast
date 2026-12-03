@@ -335,6 +335,14 @@ fn ledger_launch_inputs_key(inputs_hash: &str, operation_id: &str) -> String {
     )
 }
 
+fn manager_recovery_key(alias: &str, original: &str) -> String {
+    format!(
+        "{}manager-handoff-recovery:{alias}:{}",
+        crate::work_outline::LEDGER_KEY_PREFIX,
+        derive_id(original, "manager-handoff-alias"),
+    )
+}
+
 /// Ledger key: this operation is about to create the worktree at `path`
 /// (claimed BEFORE `git worktree add`, so a retry can tell its own worktree
 /// from someone else's).
@@ -369,6 +377,8 @@ pub enum LaunchStep {
     Assigned,
     BindingCaptured,
     WorkersTransferred,
+    /// A reopened Manager operation is durably bound to the original launch.
+    ManagerRecoveryClaimed,
     RevisionCreated,
     RevisionApplied,
     /// The provisional chat, its binding and records are saved (role launches).
@@ -493,6 +503,20 @@ struct LaunchInputs<'a> {
     hand_off_archive: Option<bool>,
 }
 
+fn launch_inputs_hash(p: &CreateChatForWorkItemParams, archive: Option<bool>) -> String {
+    mast_doc::registry::work_outline::inputs_hash(&LaunchInputs {
+        work_item_id: &p.work_item_id,
+        initial_prompt: &p.initial_prompt,
+        config: &p.config,
+        execution_override: &p.execution_override,
+        worktree_choice: &p.worktree_choice,
+        parent_chat_id: &p.parent_chat_id,
+        standing_role: &p.standing_role,
+        launch_role: &p.launch_role,
+        hand_off_archive: archive,
+    })
+}
+
 /// The history header to put before a hand-off prompt, empty when the prompt
 /// is a seed that already opens with it.
 fn history_header_prefix(prompt: &str) -> String {
@@ -558,7 +582,19 @@ pub(crate) trait LaunchQuotaGate: Send + Sync {
         model: Option<&str>,
         allow_reroute: bool,
         read_only: bool,
+        space_id: &str,
+        work_items: &[String],
     ) -> (crate::quota_probes::LaunchQuota, Option<crate::quota_probes::LaunchReservation>);
+
+    /// The "ignore quota limits" override covering a launch under
+    /// `work_items` (innermost first) in `space_id`, if one is active.
+    fn override_for(
+        &self,
+        _space_id: &str,
+        _work_items: &[String],
+    ) -> Option<crate::quota_settings::QuotaOverride> {
+        None
+    }
 }
 
 /// What a launch attempt holds from the quota broker: a reservation to give
@@ -566,7 +602,12 @@ pub(crate) trait LaunchQuotaGate: Send + Sync {
 #[derive(Default)]
 struct QuotaTicket {
     reservation: Option<crate::quota_probes::LaunchReservation>,
-    rerouted: Option<(mast_proto::HarnessId, mast_proto::HarnessId)>,
+    /// The override note for the launch detail, when one applied.
+    override_note: Option<String>,
+    /// The note for a launch the broker moved: what the balancer chose and why.
+    rerouted: Option<String>,
+    /// What the caller asked for, when the broker moved the launch.
+    requested: Option<(mast_proto::HarnessId, Option<String>)>,
 }
 
 impl QuotaTicket {
@@ -713,12 +754,18 @@ impl WorkItemLaunchService {
         if read_only && !mast_harness::capabilities(config.harness).read_only {
             return Err(read_only_unsupported(config.harness));
         }
+        let work_items = crate::quota_override::work_item_chain(snapshot, &p.work_item_id);
+        ticket.override_note = gate
+            .override_for(&snapshot.space_id, &work_items)
+            .map(|entry| crate::quota_override::note(&entry, Some(snapshot)));
         let (quota, reservation) = gate
             .admit(
                 config.harness,
                 config.model.as_deref(),
                 allow_reroute,
                 read_only,
+                &snapshot.space_id,
+                &work_items,
             )
             .await;
         ticket.reservation = reservation;
@@ -730,16 +777,27 @@ impl WorkItemLaunchService {
             }
             // A review runs on the reviewer its dispatch recorded and chose for
             // family independence; moving it would leave the record wrong and
-            // a retry's stored config on another harness. It waits instead.
-            crate::quota_probes::LaunchQuota::Reroute(_) if p.launch_role == Some(mast_proto::LaunchRole::Reviewer) => {
+            // a retry's stored config on another harness. It stays there while
+            // that harness fits under its hard cap, and otherwise waits.
+            crate::quota_probes::LaunchQuota::Reroute(_, why)
+                if p.launch_role == Some(mast_proto::LaunchRole::Reviewer) =>
+            {
+                if why.pinned_fits {
+                    tracing::info!(target: "usage", harness = ?config.harness, why = %why.detail, "quota failover skipped for a reviewer");
+                    return Ok(resumed);
+                }
                 Err(error(
                     WorkOutlineErrorCode::LimitExceeded,
-                    format!("The reviewer's harness {:?} is over its usage limit; the review starts when it has room.", config.harness),
+                    format!(
+                        "The reviewer's harness {:?} cannot take the review yet; it starts when it can. {}",
+                        config.harness, why.detail
+                    ),
                 ))
             }
-            crate::quota_probes::LaunchQuota::Reroute(harness) => {
-                tracing::info!(target: "usage", from = ?config.harness, to = ?harness, "quota failover");
-                ticket.rerouted = Some((config.harness, harness));
+            crate::quota_probes::LaunchQuota::Reroute(harness, why) => {
+                tracing::info!(target: "usage", from = ?config.harness, to = ?harness, why = %why.detail, "quota failover");
+                ticket.requested = Some((config.harness, config.model.clone()));
+                ticket.rerouted = Some(why.detail);
                 let mut moved = p.clone();
                 if let Some(config) = moved.config.as_mut() {
                     // Model ids and options mean nothing on another harness.
@@ -752,6 +810,27 @@ impl WorkItemLaunchService {
                 Ok(Some(moved))
             }
         }
+    }
+
+    /// A launch the broker moved off the requested harness is recorded on the
+    /// chat (first value wins), so the move is never silent; a replay reports
+    /// the recorded move. Kept out of the launch workflow's future: that async
+    /// fn is large and its frame is already near the worker-stack budget.
+    #[inline(never)]
+    fn record_failover(&self, chat_id: &str, ticket: &QuotaTicket) -> Result<Option<Box<mast_proto::LaunchFailover>>, WorkOutlineError> {
+        if let (Some(why), Some((requested_harness, requested_model))) = (ticket.rerouted.as_deref(), ticket.requested.clone()) {
+            let actual = self.workspace.chat_config(chat_id);
+            let record = mast_proto::LaunchFailover {
+                requested_harness,
+                requested_model,
+                actual_harness: actual.as_ref().map_or(requested_harness, |c| c.harness),
+                actual_model: actual.and_then(|c| c.model),
+                reason: why.to_owned(),
+            };
+            self.workspace.set_chat_launch_failover_if_absent(chat_id, &record).map_err(engine_error)?;
+            return Ok(Some(Box::new(record)));
+        }
+        Ok(self.workspace.chat_launch_failover(chat_id).map(Box::new))
     }
 
     /// Record the Lead items paired device `peer` holds (replacing its last list).
@@ -1072,8 +1151,8 @@ impl WorkItemLaunchService {
                 standing_role: None,
                 launch_role: None,
             };
-            self.create_orchestrator_successor_locked(&params, wakes, source,
-                HandOffOrigin::User { archive: Some(true), observed_roles: &observed, automatic: true }, Some((&run.snapshot, generation.as_deref())), true).await
+            Box::pin(self.create_orchestrator_successor_locked(&params, wakes, source,
+                HandOffOrigin::User { archive: Some(true), observed_roles: &observed, automatic: true }, Some((&run.snapshot, generation.as_deref())), true)).await
                 .map_err(|e| EngineError::Other(e.message))?;
         } else if target == candidate && current.is_none() {
             let params = CreateChatForWorkItemParams {
@@ -1091,7 +1170,7 @@ impl WorkItemLaunchService {
                 standing_role: Some(role),
                 launch_role: None,
             };
-            self.launch_chat_for_work_item_locked(&params, None, None, Some((&run.snapshot, generation.as_deref()))).await
+            Box::pin(self.launch_chat_for_work_item_locked(&params, None, None, Some((&run.snapshot, generation.as_deref())), false)).await
                 .map_err(|e| EngineError::Other(e.message))?;
         } else {
             // The Manager hand-off path takes the source drain lock before the
@@ -1145,8 +1224,12 @@ impl WorkItemLaunchService {
         });
         let reply = {
             let _gate = self.gate.lock().await;
-            self.create_orchestrator_successor_locked(p, wakes, source, origin, None, true).await?
+            Box::pin(self.create_orchestrator_successor_locked(p, wakes, source, origin, None, true)).await
         };
+        // A recovery can return from the saved command before entering the
+        // regular launch. A prepared tool call still needs to leave its source.
+        self.sessions.agent_tokens().release_prepared(&p.operation_id);
+        let reply = reply?;
         // A hand-off that archived nothing (the dialog's archive declined)
         // still ends the running turn, once, when this call made it. The
         // terminal ones end theirs inside the launch.
@@ -1180,40 +1263,485 @@ impl WorkItemLaunchService {
         if !inherit_account {
             successor.account_id = None;
         }
-        // A hand-off that stopped after workers moved is finished by asking
-        // again with the same summary and settings, even from a reopened
-        // dialog or after a restart that minted a fresh operation id.
         let swap = crate::credit_fallback::worker_swap_holds_turn(&self.workspace, source);
-        if !swap && let Some(operation) = self
-            .workspace
-            .completed_hand_off_retry_operation(source, &requested_successor)
+        let role = self.workspace.standing_role_of_chat(source);
+        let manager = role
+            .as_ref()
+            .filter(|role| role.role == mast_proto::StandingRoleKind::Manager);
+        let submitted_hash = launch_inputs_hash(&successor, origin.archive_choice());
+        if !swap
+            && self.workspace.superseded_by(source).as_deref() == Some(requested_successor.as_str())
+            && self
+                .workspace
+                .standing_role_of_chat(&requested_successor)
+                .is_some_and(|role| role.role == mast_proto::StandingRoleKind::Manager)
+            && self.operation_claimed(&p.operation_id)
+        {
+            self.claim_inputs(&p.operation_id, &submitted_hash)?;
+            return self.finish_committed_manager_handoff(
+                wakes,
+                source,
+                &requested_successor,
+                &p.operation_id,
+            );
+        }
+        let mut legacy_recovery = false;
+        let tokens = self.sessions.agent_tokens();
+        let mut saved_transfer = None;
+        // Startup may complete the canonical operation after the reopened
+        // request saved its alias, but before that request recorded a reply.
+        // Resolve the alias against the canonical successor on the source.
+        if !swap
+            && let Some(to) = self.workspace.superseded_by(source)
+            && let Some(binding) = self.workspace.chat_execution_binding(&to)
+            && let Some(op) = binding.operation_id
+            && derive_id(&op, roles::CHAT) == to
+            && self.workspace.ledger_holds(&manager_recovery_key(&p.operation_id, &op))
+        {
+            self.claim_inputs(&p.operation_id, &submitted_hash)?;
+            return self.finish_committed_manager_handoff(wakes, source, &to, &op);
+        }
+        if !swap
+            && let Some(operation) = self
+                .workspace
+                .completed_hand_off_retry_operation(source, &requested_successor)
         {
             successor.operation_id = operation;
-        } else if !swap && let Some(pending) = self.workspace.part_done_hand_off_from(source)
-            && pending.operation_id != successor.operation_id
-        {
-            let hash = mast_doc::registry::work_outline::inputs_hash(&LaunchInputs {
-                work_item_id: &successor.work_item_id,
-                initial_prompt: &successor.initial_prompt,
-                config: &successor.config,
-                execution_override: &successor.execution_override,
-                worktree_choice: &successor.worktree_choice,
-                parent_chat_id: &successor.parent_chat_id,
-                standing_role: &successor.standing_role,
-                launch_role: &successor.launch_role,
-                hand_off_archive: origin.archive_choice(),
-            });
-            if self
-                .workspace
-                .ledger_holds(&ledger_launch_inputs_key(&hash, &pending.operation_id))
+        } else if !swap {
+            let pending = self.workspace.part_done_hand_off_from(source);
+            if let Some(manager) = manager
+                && let Some(reserved) = self
+                    .workspace
+                    .pending_standing_hand_off(manager.role, &manager.scope_item_id)
+            {
+                let op = &reserved.operation_id;
+                let is_automatic = tokens.pending_handoffs.automatic_successor(source, op);
+                let has_turn = self.has_handoff_turn(&reserved)?;
+                if pending.is_some() || has_turn {
+                    if is_automatic {
+                        return Err(conflict(format!(
+                            "Automatic handoff {op} to chat {} is already in progress. See the original Manager chat for its recovery status.",
+                            reserved.to_chat_id
+                        )));
+                    }
+                    let same_inputs = self
+                        .workspace
+                        .ledger_holds(&ledger_launch_inputs_key(&submitted_hash, op));
+                    if op == &successor.operation_id && !same_inputs {
+                        return Err(conflict(
+                            "operationId was already used for a different launch",
+                        ));
+                    }
+                    if has_turn {
+                        // The saved first turn is the journal. Once workers
+                        // moved, any request finishes it as saved. Before
+                        // that, a request with a changed summary or archive
+                        // choice is refused rather than silently dropped.
+                        if !same_inputs && pending.is_none() {
+                            return Err(conflict(format!(
+                                "Handoff {op} to chat {} was saved with a different summary or archive choice. Retry with the original inputs to finish it.",
+                                reserved.to_chat_id
+                            )));
+                        }
+                        if p.operation_id != *op {
+                            self.claim_manager_recovery(&p.operation_id, &submitted_hash, op)?;
+                        }
+                        return Box::pin(self.finish_saved_manager_handoff(
+                            manager,
+                            &reserved,
+                            &requested_successor,
+                            wakes,
+                        ))
+                        .await;
+                    }
+                    // An older launch could move workers before saving its
+                    // first command. A fresh manual request may supply the
+                    // missing summary on that same successor and binding.
+                    if !same_inputs
+                        && !matches!(
+                            origin,
+                            HandOffOrigin::User {
+                                automatic: false,
+                                ..
+                            }
+                        )
+                    {
+                        return Err(conflict(format!(
+                            "Handoff {op} to chat {} has no saved first turn. Retry Hand Off on the original Manager to supply a continuation summary.",
+                            reserved.to_chat_id
+                        )));
+                    }
+                    let (space, item) = self.validate_saved_manager_handoff(manager, &reserved)?;
+                    if p.operation_id != *op {
+                        self.claim_manager_recovery(&p.operation_id, &submitted_hash, op)?;
+                    }
+                    saved_transfer = tokens.pending_handoffs.manager_transfer(
+                        source,
+                        &reserved.to_chat_id,
+                        self.workspace.device_id(),
+                        &space,
+                    );
+                    successor.operation_id = op.clone();
+                    successor.work_item_id = item;
+                    if !same_inputs {
+                        legacy_recovery = true;
+                        let stored = self
+                            .workspace
+                            .chat(&reserved.to_chat_id)
+                            .map_err(engine_error)?
+                            .ok_or_else(|| {
+                                conflict("The reserved Manager successor no longer exists")
+                            })?;
+                        successor.account_id = stored.config.as_ref().and_then(|config| {
+                            self.sessions.chat_account_pin(&stored.id, config.harness)
+                        });
+                        successor.config = stored.config;
+                    }
+                } else if self
+                    .workspace
+                    .ledger_holds(&ledger_launch_inputs_key(&submitted_hash, op))
+                {
+                    // The reservation was saved but neither the transfer
+                    // record nor the first turn: the same inputs under a
+                    // fresh operation id finish the reserved launch.
+                    successor.operation_id = op.clone();
+                }
+            } else if let Some(pending) = pending
+                && self.workspace.ledger_holds(&ledger_launch_inputs_key(
+                    &launch_inputs_hash(&successor, origin.archive_choice()),
+                    &pending.operation_id,
+                ))
             {
                 successor.operation_id = pending.operation_id;
             }
         }
-        self.launch_chat_for_work_item_locked(&successor, Some((wakes, source, origin, &requested_successor)), None, scheduled)
-            .await
+        let origin = match &saved_transfer {
+            Some((archive, observed_roles, automatic)) => HandOffOrigin::User {
+                archive: *archive,
+                observed_roles,
+                automatic: *automatic,
+            },
+            None if legacy_recovery => HandOffOrigin::Agent,
+            None => origin,
+        };
+        Box::pin(self.launch_chat_for_work_item_locked(
+            &successor,
+            Some((wakes, source, origin, &requested_successor)),
+            None,
+            scheduled,
+            legacy_recovery,
+        ))
+        .await
     }
 
+    fn claim_manager_recovery(
+        &self,
+        alias: &str,
+        hash: &str,
+        original: &str,
+    ) -> Result<(), WorkOutlineError> {
+        check_operation_id(alias)?;
+        self.claim_inputs(alias, hash)?;
+        self.workspace
+            .ledger_mark(&manager_recovery_key(alias, original))
+            .map_err(engine_error)?;
+        self.workspace.persist_registry_now().map_err(engine_error)?;
+        self.checkpoint(LaunchStep::ManagerRecoveryClaimed)
+    }
+
+    fn has_handoff_turn(
+        &self,
+        pending: &mast_proto::PendingStandingHandOff,
+    ) -> Result<bool, WorkOutlineError> {
+        let to = &pending.to_chat_id;
+        if self.workspace.chat(to).map_err(engine_error)?.is_none() {
+            return Ok(false);
+        }
+        let message = derive_id(&pending.operation_id, roles::MESSAGE);
+        let (command, landed) = self
+            .doc_host
+            .message_command_state(to, &message)
+            .map_err(engine_error)?;
+        if let Some(command) = command {
+            let source = format!("[Mast: source chat {}.", pending.from_chat_id);
+            if !command_request(&command.payload).is_some_and(|request| {
+                request
+                    .prompt
+                    .starts_with("[Mast system message, not from the user: coordinator hand-off.]")
+                    && request.prompt.contains(source.as_str())
+            }) {
+                return Err(conflict(
+                    "The saved first command does not belong to this Manager handoff",
+                ));
+            }
+            return Ok(true);
+        }
+        if landed && !self.workspace.hand_off_recorded(&pending.from_chat_id, to) {
+            return Err(conflict(
+                "The saved first message has no matching Manager handoff record",
+            ));
+        }
+        Ok(landed)
+    }
+
+    fn validate_saved_manager_handoff(
+        &self,
+        manager: &mast_proto::StandingRole,
+        pending: &mast_proto::PendingStandingHandOff,
+    ) -> Result<(String, String), WorkOutlineError> {
+        let from = &pending.from_chat_id;
+        let to = &pending.to_chat_id;
+        if manager.current_chat_id.as_ref() != Some(from)
+            || derive_id(&pending.operation_id, roles::CHAT) != *to
+        {
+            return Err(conflict(
+                "The saved Manager reservation does not match its original launch",
+            ));
+        }
+        self.workspace
+            .check_standing_role_hand_off(from, to, None)
+            .map_err(conflict)?;
+        let source = self
+            .workspace
+            .chat(from)
+            .map_err(engine_error)?
+            .filter(|chat| !chat.archived && chat.device_id == self.workspace.device_id())
+            .ok_or_else(|| conflict("The original Manager is no longer active on this device"))?;
+        let space = source
+            .space_id
+            .ok_or_else(|| conflict("The original Manager no longer belongs to a Space"))?;
+        let snapshot =
+            mast_doc::materialize_work_outline(&space, &self.workspace.work_outline_inputs(&space));
+        let project = &manager.scope_item_id;
+        if !snapshot
+            .item(project)
+            .is_some_and(|item| item.is_project && item.archived_at.is_none())
+        {
+            return Err(conflict("The Manager project is no longer active"));
+        }
+        let assigned = self
+            .workspace
+            .chat_assigned_work_item(to, &space)
+            .filter(|item| {
+                snapshot
+                    .item(item)
+                    .is_some_and(|item| item.archived_at.is_none())
+            })
+            .filter(|item| {
+                item == project
+                    || self
+                        .workspace
+                        .chat_assigned_work_item(from, &space)
+                        .as_ref()
+                        == Some(item)
+            })
+            .ok_or_else(|| {
+                conflict("The reserved successor lost its original work item assignment")
+            })?;
+        let chat = self
+            .workspace
+            .chat(to)
+            .map_err(engine_error)?
+            .filter(|chat| {
+                chat.device_id == source.device_id
+                    && chat.space_id.as_ref() == Some(&space)
+                    && chat.scheduled_task_info.is_none()
+            })
+            .ok_or_else(|| {
+                conflict("The reserved successor is missing or no longer eligible on this device")
+            })?;
+        self.workspace
+            .chat_execution_binding_state(&chat.id)
+            .checked()
+            .map_err(|error| validation_error(&[error]))?
+            .filter(|binding| binding.operation_id.as_ref() == Some(&pending.operation_id))
+            .ok_or_else(|| {
+                conflict("The reserved successor lost its original launch execution binding")
+            })?;
+        Ok((space, assigned))
+    }
+
+    /// Recover from the launch command itself. Its immutable prompt, settings
+    /// and instruction pin survive the request and the process that queued it.
+    async fn finish_saved_manager_handoff(
+        &self,
+        manager: &mast_proto::StandingRole,
+        pending: &mast_proto::PendingStandingHandOff,
+        requested: &str,
+        wakes: &crate::orchestrator_wakes::OrchestratorWakes,
+    ) -> Result<CreateChatForWorkItemReply, WorkOutlineError> {
+        if crate::work_outline::writes_disabled() {
+            return Err(error(
+                WorkOutlineErrorCode::WritesDisabled,
+                "Work Outline changes are turned off on this device",
+            ));
+        }
+        let (space, _) = self.validate_saved_manager_handoff(manager, pending)?;
+        let from = &pending.from_chat_id;
+        let to = &pending.to_chat_id;
+        let op = &pending.operation_id;
+        let message_id = derive_id(op, roles::MESSAGE);
+        let mut reply = self.saved_manager_reply(to, op)?;
+        let tokens = self.sessions.agent_tokens();
+        let transfer =
+            tokens
+                .pending_handoffs
+                .manager_transfer(from, to, self.workspace.device_id(), &space);
+        let origin = match &transfer {
+            Some((archive, observed_roles, automatic)) => HandOffOrigin::User {
+                archive: *archive,
+                observed_roles,
+                automatic: *automatic,
+            },
+            None => HandOffOrigin::Agent,
+        };
+        let _hold = self.doc_host.hold_first_dispatch(to);
+        self.doc_host.persist_chat_now(to).map_err(engine_error)?;
+        wakes
+            .hand_off_orchestrator_without_delivery(from, to, from)
+            .await
+            .map_err(conflict)?;
+        self.record_handoff_notice(from, to, op)?;
+        self.complete_hand_off(
+            from,
+            to,
+            requested,
+            op,
+            &space,
+            origin,
+            Some(&manager.scope_item_id),
+        )?;
+        self.finish_terminal_handoff(wakes, from, to, &message_id);
+        if reply.state == WorkItemLaunchState::Rejected {
+            reply.state = WorkItemLaunchState::Queued;
+        }
+        Ok(reply)
+    }
+
+    fn finish_committed_manager_handoff(
+        &self,
+        wakes: &crate::orchestrator_wakes::OrchestratorWakes,
+        source: &str,
+        successor: &str,
+        operation: &str,
+    ) -> Result<CreateChatForWorkItemReply, WorkOutlineError> {
+        let reply = self.saved_manager_reply(successor, operation)?;
+        let from = self
+            .workspace
+            .chat(source)
+            .map_err(engine_error)?
+            .ok_or_else(|| conflict("The original Manager no longer exists"))?;
+        let tokens = self.sessions.agent_tokens();
+        self.workspace
+            .persist_registry_now()
+            .map_err(engine_error)?;
+        if let Some(space) = from.space_id.as_deref()
+            && let Some((archive, _, _)) = tokens.pending_handoffs.manager_transfer(
+                source,
+                successor,
+                self.workspace.device_id(),
+                space,
+            )
+            && let Some(intent) = PendingHandoff::new(&from, successor, archive)
+        {
+            tokens
+                .pending_handoffs
+                .finish(&self.workspace, &tokens, &intent, successor)
+                .map_err(engine_error)?;
+        }
+        self.doc_host.forward_handed_off_queue_soon(source);
+        self.finish_terminal_handoff(wakes, source, successor, &reply.message_id);
+        Ok(reply)
+    }
+
+    fn saved_manager_reply(
+        &self,
+        to: &str,
+        op: &str,
+    ) -> Result<CreateChatForWorkItemReply, WorkOutlineError> {
+        let execution_root = self
+            .workspace
+            .chat(to)
+            .map_err(engine_error)?
+            .and_then(|chat| chat.cwd)
+            .ok_or_else(|| {
+                conflict("The saved Manager successor no longer has an execution root")
+            })?;
+        let message_id = derive_id(op, roles::MESSAGE);
+        let (state, detail) = self.turn_state(to, &message_id)?;
+        let revision_id = derive_id(op, roles::REVISION);
+        let revision_id = self
+            .workspace
+            .instruction_revision(&revision_id)
+            .map(|revision| revision.id);
+        Ok(CreateChatForWorkItemReply {
+            chat_id: to.to_owned(),
+            message_id,
+            command_id: derive_id(op, roles::COMMAND),
+            application_id: revision_id
+                .as_ref()
+                .map(|_| derive_id(op, roles::APPLICATION)),
+            revision_id,
+            execution_root,
+            state,
+            detail,
+            failover: None,
+        })
+    }
+
+    /// Startup recovery of saved manual Manager operations. An older build
+    /// may have saved the transfer but lost the summary before queuing it.
+    pub(crate) async fn recover_manual_manager_handoffs(
+        &self,
+        wakes: &crate::orchestrator_wakes::OrchestratorWakes,
+    ) {
+        let _gate = self.gate.lock().await;
+        let tokens = self.sessions.agent_tokens();
+        for role in self.workspace.standing_roles().into_iter().filter(|role| {
+            role.role == mast_proto::StandingRoleKind::Manager
+                && role.state == mast_proto::StandingRoleState::HandingOff
+        }) {
+            let Some(pending) = self
+                .workspace
+                .pending_standing_hand_off(role.role, &role.scope_item_id)
+            else {
+                continue;
+            };
+            let from = &pending.from_chat_id;
+            let to = &pending.to_chat_id;
+            let operation = &pending.operation_id;
+            if !self.workspace.hosted_here(from)
+                || tokens.pending_handoffs.automatic_successor(from, operation)
+            {
+                continue;
+            }
+            let result = match self.has_handoff_turn(&pending) {
+                Ok(true) => Box::pin(self.finish_saved_manager_handoff(&role, &pending, to, wakes))
+                    .await
+                    .map(drop),
+                Ok(false) if self.workspace.hand_off_recorded(from, to) => self
+                    .validate_saved_manager_handoff(&role, &pending)
+                    .and_then(|_| Err(conflict(
+                        "The first turn was not saved. Retry Hand Off on this Manager with a continuation summary.",
+                    ))),
+                Ok(false) => continue,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = result {
+                let text = format!(
+                    "Manager handoff {operation} to chat {to} needs attention. {}",
+                    error.message
+                );
+                tracing::warn!(chat = %from, %text);
+                if self
+                    .notify_chat(from, &derive_id(operation, &text), &text)
+                    .is_ok()
+                {
+                    let _ = self.doc_host.persist_chat_now(from);
+                }
+            }
+        }
+    }
     /// Start a successor worker for `stalled` on `harness`, in the stalled
     /// chat's own execution root, under the same work item and parent. The
     /// launch is idempotent per `operation_id`, so a retry or a restart
@@ -1305,18 +1833,18 @@ impl WorkItemLaunchService {
             // The stalled chat's account pin is always dropped, on its own harness
             // too: a successor never inherits it.
             request.account_id = None;
-            let reply = self.launch_chat_for_work_item_locked(&request, None, None, None).await?;
+            let reply = Box::pin(self.launch_chat_for_work_item_locked(&request, None, None, None, false)).await?;
             self.mark_continued(&reply.chat_id, stalled);
             return Ok(reply);
         };
         let observed = crate::handoff_roles::RoleObservations::capture(
             &self.workspace, &self.sessions.agent_tokens(), &source_chat,
         );
-        let reply = self.create_orchestrator_successor_locked(
+        let reply = Box::pin(self.create_orchestrator_successor_locked(
             &request, wakes, stalled,
             HandOffOrigin::User { archive: Some(false), observed_roles: &observed, automatic: false },
             None, false,
-        ).await?;
+        )).await?;
         self.mark_continued(&reply.chat_id, stalled);
         Ok(reply)
     }
@@ -1641,10 +2169,16 @@ impl WorkItemLaunchService {
             reservation.from_chat_id == intent.source && reservation.to_chat_id == successor
                 && reservation.operation_id == p.operation_id
         });
-        if (reservation.is_some() && !own)
-            || (role.state != mast_proto::StandingRoleState::Idle && !own)
-        {
-            return Err(conflict("Another handoff owns this standing role"));
+        if !own {
+            if let Some(reservation) = reservation {
+                return Err(conflict(format!(
+                    "Handoff {} to chat {} owns this standing role. Retry Hand Off on the original Manager to resume the saved operation.",
+                    reservation.operation_id, reservation.to_chat_id
+                )));
+            }
+            if role.state != mast_proto::StandingRoleState::Idle {
+                return Err(conflict("The standing role is mid-handoff, but its reservation is missing"));
+            }
         }
         let source = self.workspace.chat(&intent.source).map_err(engine_error)?
             .ok_or_else(|| conflict("The original chat no longer exists"))?;
@@ -1706,7 +2240,7 @@ No active workers.");
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         let _gate = self.gate.lock().await;
-        self.launch_chat_for_work_item_locked(p, hand_off, automatic, None).await
+        Box::pin(self.launch_chat_for_work_item_locked(p, hand_off, automatic, None, false)).await
     }
 
     async fn launch_chat_for_work_item_locked(
@@ -1715,9 +2249,10 @@ No active workers.");
         hand_off: Option<(&crate::orchestrator_wakes::OrchestratorWakes, &str, HandOffOrigin<'_>, &str)>,
         automatic: Option<&AutomaticHandoff>,
         scheduled: Option<(&mast_proto::ScheduledTaskDraft, Option<&str>)>,
+        legacy_recovery: bool,
     ) -> Result<CreateChatForWorkItemReply, WorkOutlineError> {
         let mut ticket = QuotaTicket::default();
-        let result = self.launch_chat_for_work_item_attempt(p, hand_off, automatic, scheduled, &mut ticket).await;
+        let result = self.launch_chat_for_work_item_attempt(p, hand_off, automatic, scheduled, legacy_recovery, &mut ticket).await;
         // The launch a tool call prepared has run (or failed): its call leaves
         // the chat's in-flight count.
         self.sessions.agent_tokens().release_prepared(&p.operation_id);
@@ -1735,6 +2270,7 @@ No active workers.");
         hand_off: Option<(&crate::orchestrator_wakes::OrchestratorWakes, &str, HandOffOrigin<'_>, &str)>,
         automatic: Option<&AutomaticHandoff>,
         scheduled: Option<(&mast_proto::ScheduledTaskDraft, Option<&str>)>,
+        legacy_recovery: bool,
         ticket: &mut QuotaTicket,
     ) -> Result<CreateChatForWorkItemReply, WorkOutlineError> {
         if crate::work_outline::writes_disabled() {
@@ -1755,17 +2291,7 @@ No active workers.");
         }
         let message_id = derive_id(op, roles::MESSAGE);
         let command_id = derive_id(op, roles::COMMAND);
-        let inputs_hash = mast_doc::registry::work_outline::inputs_hash(&LaunchInputs {
-            work_item_id: &p.work_item_id,
-            initial_prompt: &p.initial_prompt,
-            config: &p.config,
-            execution_override: &p.execution_override,
-            worktree_choice: &p.worktree_choice,
-            parent_chat_id: &p.parent_chat_id,
-            standing_role: &p.standing_role,
-            launch_role: &p.launch_role,
-            hand_off_archive: hand_off.and_then(|(_, _, origin, _)| origin.archive_choice()),
-        });
+        let inputs_hash = launch_inputs_hash(p, hand_off.and_then(|(_, _, origin, _)| origin.archive_choice()));
         // The hash above covers what the caller sent; from here on the chat
         // always carries a concrete model, so the harness never inherits its
         // CLI default (a retry reuses the model its first attempt stored).
@@ -1888,16 +2414,6 @@ No active workers.");
                 }
             }
         }
-        // Reserve the successor on the source's role before anything is
-        // created, moved or queued. A source a role already replaced, a Space
-        // the role cannot follow, or another part-done hand-off ends the
-        // launch here, with nothing written. The gate held above serializes
-        // launches; the reservation survives a restart.
-        if let Some((_, source, _, _)) = hand_off {
-            self.workspace
-                .reserve_standing_role_hand_off(source, &chat_id, op, Some(&space_id))
-                .map_err(conflict)?;
-        }
         if self
             .workspace
             .registry_row_state(mast_doc::KIND_CHATS, &chat_id)
@@ -1945,8 +2461,14 @@ No active workers.");
             }
         };
         let manager_role = is_manager.then_some(mast_proto::StandingRoleKind::Manager);
+        let manager_manual = manager_role.is_some() && hand_off.is_some() && automatic.is_none();
+        let manager_reservation_scope = hand_off
+            .and_then(|(_, source, _, _)| self.workspace.standing_role_of_chat(source))
+            .filter(|role| role.role == mast_proto::StandingRoleKind::Manager)
+            .map(|role| role.scope_item_id);
         let effective = snapshot.effective_instructions(&p.work_item_id);
         if let Some(intent) = automatic
+            && manager_role.is_none()
             && effective != intent.instructions
             && !intent.instructions.entries.is_empty()
             && self.workspace.instruction_revision(&derive_id(op, roles::REVISION)).is_none()
@@ -2000,17 +2522,15 @@ No active workers.");
         // A retry keeps the immutable revision its operation already wrote,
         // so project instructions edited since cannot block recovery after
         // workers moved.
-        if manager_role.is_some() && existing_revision.is_none() {
-            let role = self
-                .workspace
-                .standing_role(mast_proto::StandingRoleKind::Manager, &p.work_item_id);
-            let entries = mast_proto::stack_manager_role_entry(
-                snapshot
-                    .effective_instructions(&p.work_item_id)
-                    .revision_entries(),
-                role.as_ref(),
-            );
-            let body = mast_proto::build_revision_body(entries)?;
+        let revision_params = CreateInstructionRevisionParams {
+            work_item_id: p.work_item_id.clone(),
+            operation_id: op.to_owned(),
+            role: manager_role,
+            base_revision_id: None,
+            directives: true,
+        };
+        let prepared_revision = if manager_role.is_some() && existing_revision.is_none() {
+            let body = self.workspace.prepare_launch_instruction_revision(&revision_params)?;
             let envelope = mast_proto::InstructionEnvelope::from_revision("preflight", &body)
                 .map_err(|err| error(WorkOutlineErrorCode::Invalid, err.to_string()))?;
             let support = self.sessions.instruction_support(harness).map_err(|err| {
@@ -2021,19 +2541,45 @@ No active workers.");
             })?;
             crate::instruction_delivery::check_support(harness, &support, &envelope)
                 .map_err(|message| error(WorkOutlineErrorCode::Capability, message))?;
-        }
+            Some(body)
+        } else {
+            None
+        };
+        let saved_automatic_command = if automatic.is_some()
+            && let Some(scope) = manager_reservation_scope.as_deref()
+            && let Some(pending) = self.workspace.pending_standing_hand_off(
+                mast_proto::StandingRoleKind::Manager, scope,
+            )
+            && self.has_handoff_turn(&pending)?
+        {
+            self.doc_host.message_command_state(&chat_id, &message_id).map_err(engine_error)?.0
+        } else {
+            None
+        };
 
         if let Some(source) = swap_source {
             self.check_worker_swap_source(source, &chat_id, op, Some(&p.work_item_id))?;
         }
-        self.claim_inputs(op, &inputs_hash)?;
+        // Reserve the successor on the source's role before anything is
+        // created, moved or queued. A source a role already replaced, a Space
+        // the role cannot follow, or another part-done hand-off ends the
+        // launch here, with nothing written. The gate held above serializes
+        // launches; the reservation survives a restart.
+        if let Some((_, source, _, _)) = hand_off {
+            self.workspace
+                .reserve_standing_role_hand_off(source, &chat_id, op, Some(&space_id))
+                .map_err(conflict)?;
+        }
+        if !legacy_recovery {
+            self.claim_inputs(op, &inputs_hash)?;
+        }
         if let Some((
             _,
             source,
             HandOffOrigin::User {
                 archive,
                 observed_roles,
-                ..
+                automatic,
             },
             _,
         )) = hand_off
@@ -2057,7 +2603,7 @@ No active workers.");
             self.sessions
                 .agent_tokens()
                 .pending_handoffs
-                .prepare(&intent, observed_roles, &self.workspace)
+                .prepare(&intent, observed_roles, &self.workspace, automatic)
                 .map_err(|err| engine_error(err.into()))?;
         }
 
@@ -2149,8 +2695,9 @@ No active workers.");
             p.parent_chat_id.as_deref(),
             p.standing_role.map(|kind| ProvisionalRole {
                 tag: mast_proto::standing_role_provisional_marker(kind, &p.work_item_id, op),
-                // Only a Lead has a parent (its Manager); other roles start unparented.
-                keeps_parent: lead_role::is_item_role(kind),
+                // Item roles and a Manager keep the parent that started them
+                // (the Manager or Lead above); a launch from the UI has none.
+                keeps_parent: true,
             }),
         )?;
         // A Work Outline launch has no Run worktree directive, so stamp the
@@ -2228,6 +2775,7 @@ No active workers.");
         if let Some(role) = chat_launch_role(&self.workspace, hand_off.map(|(_, source, _, _)| source), p) {
             self.workspace.set_chat_launch_role_if_absent(&chat_id, role).map_err(engine_error)?;
         }
+        let failover = self.record_failover(&chat_id, ticket)?;
         self.checkpoint(LaunchStep::ChatCreated)?;
 
         // ── 4. assignment ──
@@ -2273,7 +2821,7 @@ No active workers.");
                 .check_standing_role_hand_off(source, &chat_id, None)
                 .map_err(conflict)?;
         }
-        if let Some((wakes, source, _, _)) = hand_off {
+        if saved_automatic_command.is_none() && let Some((wakes, source, _, _)) = hand_off {
             // The summary is the predecessor's own words: history. A seed that
             // already carries the header is not labelled twice.
             let header = history_header_prefix(&request.prompt);
@@ -2305,9 +2853,10 @@ No active workers.");
             if let Some(intent) = automatic {
                 request.prompt.push_str(&intent.worker_appendix);
             } else {
-                let workers = if swap_source.is_some() {
+                let workers = if swap_source.is_some() || manager_manual {
                     self.workspace.read_chats().map_err(engine_error)?.into_iter()
-                        .filter(|chat| !chat.archived && chat.parent_chat_id.as_deref() == Some(source))
+                        .filter(|chat| !chat.archived && (chat.parent_chat_id.as_deref() == Some(source)
+                            || (manager_manual && chat.parent_chat_id.as_deref() == Some(chat_id.as_str()))))
                         .map(|chat| chat.id).collect()
                 } else {
                     wakes.hand_off_orchestrator_without_delivery(source, &chat_id, source).await
@@ -2319,18 +2868,13 @@ No active workers.");
 
         // ── 6. revision + launch application (only with instructions) ──
         let (revision_id, application_id, payload) = if deliver_instructions {
-            let revision_id = self
-                .mutate(WorkOutlineMutation::CreateInstructionRevision(
-                    CreateInstructionRevisionParams {
-                        work_item_id: p.work_item_id.clone(),
-                        operation_id: op.to_owned(),
-                        role: manager_role,
-                        base_revision_id: None,
-                        // A launch runs on this host, which reads version 2.
-                        directives: true,
-                    },
-                ))?
-                .into_revision_id()?;
+            let revision_id = match prepared_revision {
+                Some(body) => self.workspace.save_launch_instruction_revision(
+                    &revision_params, &self.actor(), body,
+                )?,
+                None => self.mutate(WorkOutlineMutation::CreateInstructionRevision(revision_params))?
+                    .into_revision_id()?,
+            };
             self.checkpoint(LaunchStep::RevisionCreated)?;
             let application_id = self
                 .mutate(WorkOutlineMutation::ApplyInstructionRevision(
@@ -2386,7 +2930,7 @@ No active workers.");
         // is saved: the registry row, assignment and binding are what mark the
         // chat provisional and tie it to its folder, and the queued command
         // can start running at once.
-        if p.standing_role.is_some() {
+        if p.standing_role.is_some() || manager_manual {
             self.workspace.persist_registry_now().map_err(engine_error)?;
         }
         if let Some(intent) = automatic {
@@ -2423,8 +2967,21 @@ No active workers.");
         self.doc_host.quota_store()
             .bind_quota_operation(&chat_id, &message_id, op)
             .map_err(|error| engine_error(error.into()))?;
+        let payload = saved_automatic_command.map_or(payload, |entry| entry.payload);
         self.ensure_turn_queued(&chat_id, &command_id, &message_id, payload)?;
+        if manager_reservation_scope.is_some() && (manager_manual || automatic.is_some()) {
+            // The launch command is the recovery journal. Manual transfer
+            // must save it before moving workers. Automatic recovery reuses
+            // that exact command once it exists.
+            self.doc_host.persist_chat_now(&chat_id).map_err(engine_error)?;
+        }
         self.checkpoint(LaunchStep::TurnQueued)?;
+        if manager_manual && let Some((wakes, source, _, _)) = hand_off {
+            wakes.hand_off_orchestrator_without_delivery(source, &chat_id, source).await
+                .map_err(|detail| error(WorkOutlineErrorCode::Invalid, detail))?;
+            self.workspace.persist_registry_now().map_err(engine_error)?;
+            self.checkpoint(LaunchStep::WorkersTransferred)?;
+        }
 
         // ── 8. standing role ──
         // Last: the Chat stays hidden until its first message is queued AND
@@ -2477,15 +3034,11 @@ No active workers.");
                     wakes.hand_off_orchestrator_without_delivery(source, &chat_id, source).await
                         .map_err(|detail| error(WorkOutlineErrorCode::Invalid, detail))?;
                 }
-                let handle = self.doc_host.open(source).map_err(engine_error)?;
-                handle
-                    .write_user_message(
-                        &derive_id(op, "hand-off-notice"),
-                        &format!("[Mast hand-off: {chat_id}]"),
-                        chrono::Utc::now().timestamp_millis(),
-                    )
-                    .map_err(|err| error(WorkOutlineErrorCode::Invalid, err.to_string()))?;
-                self.complete_hand_off(source, &chat_id, requested, op, &space_id, origin)?;
+                self.record_handoff_notice(source, &chat_id, op)?;
+                self.complete_hand_off(
+                    source, &chat_id, requested, op, &space_id, origin,
+                    manager_reservation_scope.as_deref(),
+                )?;
             }
             if automatic.is_some() && source_is_assistant {
                 self.doc_host.kick_drains();
@@ -2505,20 +3058,7 @@ No active workers.");
                     // already in flight. A replay lands here too and finishes a
                     // hand-off that committed but did not get this far.
                     drop(first_dispatch_hold.take());
-                    let host = self.doc_host.clone();
-                    let wakes = wakes.clone();
-                    let (ended, successor, first_turn) = (source.to_owned(), chat_id.clone(), message_id.clone());
-                    self.doc_host.spawn_worker(async move {
-                        host.confirm_handed_off_stopped(&ended).await;
-                        wakes.finish_orchestrator_hand_off(&successor);
-                        wakes.evaluate(&successor, false).await;
-                        if to_assistant {
-                            host.kick_drains();
-                        }
-                        // A first turn the successor could not start is retried
-                        // on the successor, never on the predecessor.
-                        host.retry_rejected_first_turn(&successor, &first_turn).await;
-                    });
+                    self.finish_terminal_handoff(wakes, source, &chat_id, &message_id);
                 } else {
                     wakes.finish_orchestrator_hand_off(&chat_id);
                     wakes.evaluate(&chat_id, false).await;
@@ -2535,16 +3075,16 @@ No active workers.");
         // Nothing left to wait for (no hand-off, one that archived nothing, or
         // one that failed): the successor's turn may run.
         drop(first_dispatch_hold);
-        let detail = launch_notes.into_iter().fold(detail, |detail, note| {
+        let detail = launch_notes.into_iter().chain(ticket.override_note.take()).fold(detail, |detail, note| {
             Some(match detail {
                 Some(existing) => format!("{existing} {note}"),
                 None => note,
             })
         });
         // A launch the broker moved to another provider says so.
-        let detail = match ticket.rerouted {
-            Some((from, to)) => {
-                let note = format!("Quota: {from:?} was over its cap, so this worker started on {to:?} (balanced failover).");
+        let detail = match ticket.rerouted.as_deref() {
+            Some(why) => {
+                let note = format!("Quota: {why}");
                 Some(match detail {
                     Some(existing) => format!("{existing} {note}"),
                     None => note,
@@ -2561,9 +3101,48 @@ No active workers.");
             execution_root: validated.execution_root,
             state,
             detail,
+            failover,
         })
     }
 
+    fn record_handoff_notice(
+        &self,
+        source: &str,
+        successor: &str,
+        operation: &str,
+    ) -> Result<(), WorkOutlineError> {
+        self.doc_host
+            .open(source)
+            .map_err(engine_error)?
+            .write_user_message(
+                &derive_id(operation, "hand-off-notice"),
+                &format!("[Mast hand-off: {successor}]"),
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .map_err(|err| error(WorkOutlineErrorCode::Invalid, err.to_string()))
+    }
+
+    fn finish_terminal_handoff(
+        &self,
+        wakes: &crate::orchestrator_wakes::OrchestratorWakes,
+        source: &str,
+        successor: &str,
+        message: &str,
+    ) {
+        let host = self.doc_host.clone();
+        let wakes = wakes.clone();
+        let (source, successor, message) =
+            (source.to_owned(), successor.to_owned(), message.to_owned());
+        self.doc_host.spawn_worker(async move {
+            host.confirm_handed_off_stopped(&source).await;
+            wakes.finish_orchestrator_hand_off(&successor);
+            wakes.evaluate(&successor, false).await;
+            host.kick_drains();
+            host.retry_rejected_first_turn(&successor, &message).await;
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn complete_hand_off(
         &self,
         source: &str,
@@ -2572,24 +3151,21 @@ No active workers.");
         operation_id: &str,
         space_id: &str,
         origin: HandOffOrigin<'_>,
+        manager_scope: Option<&str>,
     ) -> Result<(), WorkOutlineError> {
         let invalid = |detail: String| error(WorkOutlineErrorCode::Invalid, detail);
         let HandOffOrigin::User { archive, automatic, .. } = origin else {
             let rotated = self
                 .workspace
-                .rotate_standing_role_for_chat(source, successor)
+                .rotate_standing_role_for_handoff(source, successor, operation_id, manager_scope)
                 .map_err(invalid)?;
             // An agent's own hand-off of a chat with no role ends that chat
             // too: archived and marked in one batch, saved before returning.
             if rotated.is_none() {
-                self.workspace
-                    .end_chat_by_hand_off(source, successor)
-                    .map_err(invalid)?;
-                self.workspace
-                    .persist_registry_now()
-                    .map_err(engine_error)?;
-                self.doc_host.forward_handed_off_queue_soon(source);
+                self.workspace.end_chat_by_hand_off(source, successor).map_err(invalid)?;
             }
+            self.workspace.persist_registry_now().map_err(engine_error)?;
+            self.doc_host.forward_handed_off_queue_soon(source);
             return Ok(());
         };
         let chat = |id| {
@@ -2618,7 +3194,7 @@ No active workers.");
             .persist_chat_now(successor)
             .map_err(engine_error)?;
         self.workspace
-            .complete_user_chat_hand_off(source, successor, requested, operation_id, archive, automatic)
+            .complete_user_chat_hand_off(source, successor, requested, operation_id, archive, automatic, manager_scope)
             .map_err(invalid)?;
         self.workspace
             .persist_registry_now()
@@ -3660,13 +4236,7 @@ No active workers.");
             .registry_row(mast_doc::KIND_WORK_ITEM_CHAT_ASSIGNMENTS, child_id)
             .filter(|row| !row.deleted);
         if child_assignment.is_none() {
-            self.mutate(WorkOutlineMutation::AssignChatToWorkItem(
-                AssignChatToWorkItemParams {
-                    chat_id: child_id.to_owned(),
-                    work_item_id: item,
-                    operation_id: derive_id(&op, roles::ASSIGNMENT),
-                },
-            ))?;
+            self.inherit_assignment(child_id, item, &op)?;
         }
         if let Some(binding) = self.workspace.chat_execution_binding(parent_id)
             && self.workspace.chat_execution_binding(child_id).is_none()
@@ -3683,16 +4253,33 @@ No active workers.");
             )?;
         }
         if let Some(pin) = self.workspace.selected_instruction_revision(parent_id) {
-            self.mutate(WorkOutlineMutation::ApplyInstructionRevision(
-                ApplyInstructionRevisionParams {
-                    chat_id: child_id.to_owned(),
-                    revision_id: pin.revision_id,
-                    reason: InstructionApplicationReason::ForkInherit,
-                    turn_boundary: None,
-                    operation_id: op,
-                },
-            ))?;
+            self.inherit_instruction_pin(child_id, pin.revision_id, op)?;
         }
+        Ok(())
+    }
+
+    // The two mutations below are built in their own frames: a work-outline mutation is a
+    // large value, and holding both in `inherit_from_parent` costs stack on the launch path,
+    // which runs close to the debug worker-stack budget (see the STACK RULE in `rpc.rs`).
+    #[inline(never)]
+    fn inherit_assignment(&self, child_id: &str, item: String, op: &str) -> Result<(), WorkOutlineError> {
+        self.mutate(WorkOutlineMutation::AssignChatToWorkItem(AssignChatToWorkItemParams {
+            chat_id: child_id.to_owned(),
+            work_item_id: item,
+            operation_id: derive_id(op, roles::ASSIGNMENT),
+        }))?;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn inherit_instruction_pin(&self, child_id: &str, revision_id: String, op: String) -> Result<(), WorkOutlineError> {
+        self.mutate(WorkOutlineMutation::ApplyInstructionRevision(ApplyInstructionRevisionParams {
+            chat_id: child_id.to_owned(),
+            revision_id,
+            reason: InstructionApplicationReason::ForkInherit,
+            turn_boundary: None,
+            operation_id: op,
+        }))?;
         Ok(())
     }
 }
@@ -4000,7 +4587,7 @@ mod launch_quota_tests {
 
     #[async_trait]
     impl LaunchQuotaGate for FakeGate {
-        async fn admit(&self, _: HarnessId, _: Option<&str>, _: bool, _: bool) -> (LaunchQuota, Option<LaunchReservation>) {
+        async fn admit(&self, _: HarnessId, _: Option<&str>, _: bool, _: bool, _: &str, _: &[String]) -> (LaunchQuota, Option<LaunchReservation>) {
             self.admissions.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let (quota, id) = self.script.lock().unwrap().pop_front().expect("one scripted answer per admission");
             let released = self.released.clone();
@@ -4059,6 +4646,10 @@ mod launch_quota_tests {
             json!({"op":"createWorkItem","spaceId":"space-1","title":"w","operationId":"item-w"})).await.unwrap();
         let launch = &core.work_item_launch;
         let script = |answers: Vec<(LaunchQuota, Option<u64>)>| *gate.script.lock().unwrap() = answers.into();
+        let why = |pinned_fits| crate::quota_broker::RerouteWhy {
+            pinned_fits,
+            detail: "Balanced failover preferred Codex (the current provider, under the 78% soft cap); Codex Session 10%; Claude Code Session 12% / Week 74%.".into(),
+        };
 
         // Refused: nothing is created, nothing was reserved, and the same
         // operation id launches once the broker has room.
@@ -4072,23 +4663,71 @@ mod launch_quota_tests {
         assert!(gate.released.lock().unwrap().is_empty(), "a launch that started keeps its reservation");
 
         // Rerouted: the chat runs on the other harness and the reply says so.
-        script(vec![(LaunchQuota::Reroute(HarnessId::Codex), Some(2))]);
+        script(vec![(LaunchQuota::Reroute(HarnessId::Codex, why(false)), Some(2))]);
         let moved = launch.create_chat_for_work_item(&params("quota-reroute", HarnessId::ClaudeCode)).await.unwrap();
         assert_eq!(core.workspace.chat_config(&moved.chat_id).unwrap().harness, HarnessId::Codex);
-        assert!(moved.detail.as_deref().is_some_and(|detail| detail.contains("balanced failover")), "{:?}", moved.detail);
+        assert!(moved.detail.as_deref().is_some_and(|detail| detail.contains("Balanced failover preferred Codex") && !detail.contains("over its cap")), "{:?}", moved.detail);
+        // The move is structured in the reply and recorded on the chat, and a
+        // replay of the same operation still reports it.
+        let failover = moved.failover.clone().expect("a rerouted launch reports its failover");
+        // The requested model is the one the launch resolved before the broker moved it.
+        assert_eq!((failover.requested_harness, failover.requested_model.as_deref()), (HarnessId::ClaudeCode, Some("claude-sonnet-5-5")));
+        assert_eq!(failover.actual_harness, HarnessId::Codex);
+        assert!(failover.reason.contains("Balanced failover preferred Codex"), "{failover:?}");
+        assert_eq!(core.workspace.chat_launch_failover(&moved.chat_id), Some((*failover).clone()));
+        script(vec![(LaunchQuota::Proceed, Some(2))]);
+        let replayed = launch.create_chat_for_work_item(&params("quota-reroute", HarnessId::ClaudeCode)).await.unwrap();
+        assert_eq!(replayed.failover, Some(failover));
+        // A launch that stays where it was asked reports no failover.
+        assert!(retried.failover.is_none() && core.workspace.chat_launch_failover(&retried.chat_id).is_none());
 
         // A review never moves off the reviewer its dispatch recorded: it is
         // refused, nothing is made, and it starts on that harness later.
         let mut review = params("quota-review", HarnessId::Codex);
         review.launch_role = Some(mast_proto::LaunchRole::Reviewer);
         review.config.as_mut().unwrap().model = Some("gpt-6.2-sol".into());
-        script(vec![(LaunchQuota::Reroute(HarnessId::ClaudeCode), None), (LaunchQuota::Proceed, Some(4))]);
+        script(vec![(LaunchQuota::Reroute(HarnessId::ClaudeCode, why(false)), None), (LaunchQuota::Proceed, Some(4))]);
         let held = launch.create_chat_for_work_item(&review).await.unwrap_err();
         assert_eq!(held.code, WorkOutlineErrorCode::LimitExceeded);
         assert!(core.workspace.chat(&derive_id("quota-review", roles::CHAT)).unwrap().is_none());
         let started = launch.create_chat_for_work_item(&review).await.unwrap();
         let config = core.workspace.chat_config(&started.chat_id).unwrap();
         assert_eq!((config.harness, config.model.as_deref()), (HarnessId::Codex, Some("gpt-6.2-sol")));
+        // A reviewer whose own harness still fits under the hard cap is not
+        // refused because the balancer prefers another provider: it starts.
+        let mut fits = params("quota-review-fits", HarnessId::Codex);
+        fits.launch_role = Some(mast_proto::LaunchRole::Reviewer);
+        script(vec![(LaunchQuota::Reroute(HarnessId::ClaudeCode, why(true)), None)]);
+        let stayed = launch.create_chat_for_work_item(&fits).await.unwrap();
+        assert_eq!(core.workspace.chat_config(&stayed.chat_id).unwrap().harness, HarnessId::Codex);
+        assert!(!stayed.detail.as_deref().unwrap_or_default().contains("Quota:"), "{:?}", stayed.detail);
+        // Replaying the stayed-put reviewer takes no second admission and keeps its harness & role.
+        let admitted_before_review_replay = gate.admissions.load(std::sync::atomic::Ordering::SeqCst);
+        let stayed_replay = launch.create_chat_for_work_item(&fits).await.unwrap();
+        assert_eq!(stayed_replay.chat_id, stayed.chat_id);
+        assert_eq!(gate.admissions.load(std::sync::atomic::Ordering::SeqCst), admitted_before_review_replay);
+        assert_eq!(core.workspace.chat_config(&stayed.chat_id).unwrap().harness, HarnessId::Codex);
+        assert_eq!(core.workspace.chat_launch_role(&stayed.chat_id).as_deref(), Some("reviewer"));
+
+        // A reviewer whose own harness has a stale reading (pinned_fits = false)
+        // is refused with the stale explanation and creates no chat; retry succeeds once fresh.
+        let mut stale_review = params("quota-review-stale", HarnessId::ClaudeCode);
+        stale_review.launch_role = Some(mast_proto::LaunchRole::Reviewer);
+        let stale_why = crate::quota_broker::RerouteWhy {
+            pinned_fits: false,
+            detail: "Balanced failover preferred Codex; Claude Code's reading is stale (Session 20% + 0% in flight + 2% launch cost = 22% vs the 85% hard cap).".into(),
+        };
+        script(vec![
+            (LaunchQuota::Reroute(HarnessId::Codex, stale_why), None),
+            (LaunchQuota::Proceed, Some(5)),
+        ]);
+        let stale_err = launch.create_chat_for_work_item(&stale_review).await.unwrap_err();
+        assert_eq!(stale_err.code, WorkOutlineErrorCode::LimitExceeded);
+        assert!(stale_err.message.contains("reading is stale"), "{stale_err:?}");
+        assert!(core.workspace.chat(&derive_id("quota-review-stale", roles::CHAT)).unwrap().is_none());
+        let stale_ok = launch.create_chat_for_work_item(&stale_review).await.unwrap();
+        assert_eq!(core.workspace.chat_config(&stale_ok.chat_id).unwrap().harness, HarnessId::ClaudeCode);
+
         // The launch role is stored on the chat once, and a replay keeps it.
         assert_eq!(core.workspace.chat_launch_role(&started.chat_id).as_deref(), Some("reviewer"));
         assert!(!core.workspace.set_chat_launch_role_if_absent(&started.chat_id, mast_proto::LaunchRole::Worker).unwrap());
@@ -4109,7 +4748,7 @@ mod launch_quota_tests {
         // A row created before the first command was queued still needs a
         // new admission. A refused retry leaves the first command absent.
         script(vec![
-            (LaunchQuota::Reroute(HarnessId::Codex), Some(3)),
+            (LaunchQuota::Reroute(HarnessId::Codex, why(false)), Some(3)),
             (LaunchQuota::Refuse("no room".into()), None),
             (LaunchQuota::Proceed, Some(4)),
         ]);

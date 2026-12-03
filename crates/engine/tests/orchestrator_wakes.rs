@@ -521,6 +521,43 @@ async fn hand_off_reparents_workers_and_moves_held_reports() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reparented_worker_takes_its_held_reports_to_the_new_parent() {
+    let rig = Rig::new().await;
+    rig.core.workspace.create_space("reparent-space", &rig.core.device_id, "/tmp", None, false).unwrap();
+    for (id, parent) in [("old", None), ("new", None), ("moving", Some("old")), ("staying", Some("old"))] {
+        rig.core.workspace.create_chat_with_parent(id, Some("reparent-space"), Some(&rig.core.device_id), None, None, parent.map(str::to_owned)).unwrap();
+    }
+    let settings = WakeSettings { auto_continue: true, ..WakeSettings::default() };
+    rig.wakes.set_settings("old", settings).await;
+    rig.wakes.set_settings("new", settings).await;
+    rig.wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
+    rig.wakes.report_to_parent("moving", "before the move").await.unwrap();
+    rig.wakes.report_to_parent("staying", "unrelated").await.unwrap();
+    assert_eq!(rig.wakes.status("old").held.len(), 2);
+    assert!(rig.core.workspace.set_chat_parent("moving", Some("new"), "test", 1).unwrap());
+    rig.wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
+    let old: Vec<String> = rig.wakes.status("old").held.iter().map(|e| e.worker_chat_id.clone()).collect();
+    let new: Vec<String> = rig.wakes.status("new").held.iter().map(|e| e.worker_chat_id.clone()).collect();
+    assert_eq!(old, vec!["staying"]);
+    assert_eq!(new, vec!["moving"]);
+    let result = rig.wakes.report_to_parent("moving", "after the move").await.unwrap();
+    assert_eq!(result.parent_chat_id, "new");
+    assert_eq!(rig.wakes.status("new").held.len(), 2);
+
+    // A detached worker's held events stay where they were; moving it under a
+    // parent later takes them along, though its previous parent was none.
+    assert!(rig.core.workspace.set_chat_parent("staying", None, "test", 2).unwrap());
+    rig.wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
+    assert_eq!(rig.wakes.status("old").held.len(), 1);
+    assert!(rig.core.workspace.set_chat_parent("staying", Some("new"), "test", 3).unwrap());
+    rig.wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
+    assert!(rig.wakes.status("old").held.is_empty());
+    let new: Vec<String> = rig.wakes.status("new").held.iter().map(|e| e.worker_chat_id.clone()).collect();
+    assert_eq!(new, vec!["moving", "moving", "staying"]);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_hand_off_reparents_an_idle_and_a_running_worker_with_their_settings_and_held_reports() {
     let rig = Rig::new().await;
     rig.core.workspace.create_space("mixed-space", &rig.core.device_id, "/tmp", None, false).unwrap();
@@ -1030,7 +1067,7 @@ fn session(chat: &str, status: SessionStatus) -> Session {
     Session {
         last_completed_turn: None,
         awaiting_input: None,
-        last_turn_tool_failures: None, todo_progress: None,
+        last_turn_tool_failures: None, todo_progress: None, job_wait: None,
         chat_id: chat.into(),
         device_id: "d".into(),
         status,
@@ -1147,6 +1184,51 @@ async fn auto_continue_finish(rig: &Rig, chat: &str) {
     let mut done = session(chat, SessionStatus::Idle);
     done.last_completed_turn = Some(format!("completed-{chat}"));
     rig.wakes.ingest_sessions(&[done]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_side_chat_never_gets_auto_continue_but_its_worker_does() {
+    let rig = Rig::new().await;
+    let space = "space-side";
+    let ws = &rig.core.workspace;
+    ws.create_space(space, &rig.core.device_id, "/tmp", None, false).unwrap();
+    // Routed through the project's worker destination, not a parent link, as
+    // a side chat has no parent chat.
+    ws.create_chat_with_parent("main-worker", Some(space), None, None, None, None).unwrap();
+    ws.rename_chat("main-worker", "main-worker").unwrap();
+    ws.create_chat_with_parent("side-orch", Some(space), None, None, None, None).unwrap();
+    let actor = mast_proto::WorkOutlineActor {
+        kind: mast_proto::WorkOutlineActorKind::User,
+        device_id: rig.core.device_id.clone(),
+        ..Default::default()
+    };
+    let mutate = |value: serde_json::Value| {
+        let mutation: mast_proto::WorkOutlineMutation = serde_json::from_value(value).unwrap();
+        ws.work_outline_mutate(&mutation, &actor, &[])
+    };
+    let id = |operation: &str| mast_proto::derive_id(operation, mast_proto::roles::ITEM);
+    for (op, title, parent, status) in [
+        ("sc-project", "Project", None, "active"),
+        ("sc-tickets", "Tickets", Some(id("sc-project")), "active"),
+        ("sc-ticket", "Ticket", Some(id("sc-tickets")), "active"),
+    ] {
+        let mut create = serde_json::json!({"op": "createWorkItem", "spaceId": space, "title": title, "status": status, "operationId": op});
+        if let Some(parent) = parent { create["parentWorkItemId"] = parent.into(); }
+        mutate(create).unwrap();
+    }
+    mutate(serde_json::json!({"op": "updateWorkItem", "workItemId": id("sc-project"), "changes": {"isProject": true}, "operationId": "sc-mark"})).unwrap();
+    mutate(serde_json::json!({"op": "updateWorkItem", "workItemId": id("sc-project"), "changes": {"workerDestination": id("sc-tickets")}, "operationId": "sc-dest"})).unwrap();
+    ws.create_side_chat("side-chat", "main-worker").unwrap();
+    for (chat, item) in [("side-orch", "sc-project"), ("main-worker", "sc-ticket"), ("side-chat", "sc-ticket")] {
+        mutate(serde_json::json!({"op": "assignChatToWorkItem", "chatId": chat, "workItemId": id(item), "operationId": format!("sc-assign-{chat}")})).unwrap();
+    }
+    rig.wakes.set_settings("side-orch", WakeSettings { auto_continue: true, ..Default::default() }).await;
+    auto_continue_finish(&rig, "side-chat").await;
+    rig.settle().await;
+    assert!(!rig.nudge_issued("side-chat").await, "a side chat gets no auto-continue");
+    auto_continue_finish(&rig, "main-worker").await;
+    assert!(rig.nudge_issued("main-worker").await, "the assigned worker still does");
+    rig.core.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

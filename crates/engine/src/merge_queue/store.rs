@@ -75,6 +75,8 @@ impl Store {
                    request_id TEXT PRIMARY KEY, work_item_id TEXT NOT NULL,
                    landed_at INTEGER NOT NULL, data TEXT NOT NULL);
                  CREATE INDEX IF NOT EXISTS landings_item ON landings(work_item_id, landed_at);
+                 CREATE TABLE IF NOT EXISTS doc_apply_pending(
+                   request_id TEXT PRIMARY KEY, data TEXT NOT NULL);
                  CREATE TABLE IF NOT EXISTS completion_attempts(
                    operation_id TEXT PRIMARY KEY, request_id TEXT NOT NULL);
                  CREATE TABLE IF NOT EXISTS autoland_arm(
@@ -224,7 +226,45 @@ impl Store {
                     record
                 ],
             )?;
+            // The land's doc-apply marker is part of the land itself: it is
+            // there or the land is not, and it stays until the owed rows are
+            // persisted (or a restart finds it and applies them again).
+            tx.execute(
+                "INSERT OR REPLACE INTO doc_apply_pending(request_id, data) VALUES(?1,?2)",
+                params![landing.request_id, record],
+            )?;
             tx.commit()
+        })
+    }
+
+    /// Lands whose document debt has not been recorded yet, in landing
+    /// order (the order the markers were saved). A marker that does not parse
+    /// is logged and deleted: it can never be applied.
+    pub fn pending_doc_applies(&self) -> Result<Vec<LandedRecord>, MergeQueueError> {
+        self.with(|c| {
+            let rows: Vec<(String, String)> = {
+                let mut stmt = c.prepare("SELECT request_id, data FROM doc_apply_pending ORDER BY rowid")?;
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?
+            };
+            let mut out = Vec::new();
+            for (request_id, data) in rows {
+                match serde_json::from_str::<LandedRecord>(&data) {
+                    Ok(record) => out.push(record),
+                    Err(error) => {
+                        tracing::error!(request = %request_id, %error, "merge queue: dropping a pending doc apply that does not parse");
+                        c.execute("DELETE FROM doc_apply_pending WHERE request_id=?1", [&request_id])?;
+                    }
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn clear_doc_apply(&self, request_id: &str) -> Result<(), MergeQueueError> {
+        self.with(|c| {
+            c.execute("DELETE FROM doc_apply_pending WHERE request_id=?1", [request_id])
+                .map(|_| ())
         })
     }
 

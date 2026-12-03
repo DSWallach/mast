@@ -572,6 +572,7 @@ async fn collect_text_observed(
         }),
         steering: steer_rx,
         interrupt: interrupt.clone(),
+        context_profile: None,
         approval: None,
     };
     let mut stream = harness.run_title(request, controls).await?;

@@ -275,3 +275,24 @@ mod tests {
         }
     }
 }
+
+/// "Waiting on build · h · 12m": a chat waiting on a background job, with its
+/// slot (or name) and how long, so it reads apart from idle.
+pub fn job_wait_label(wait: &mast_proto::JobWait, now_ms: i64) -> String {
+    let minutes = (now_ms.saturating_sub(wait.since_ms) / 60_000).max(0);
+    let what = wait.slot.as_deref().map(|slot| format!("slot {slot}")).unwrap_or_else(|| wait.name.clone());
+    format!("Waiting on build · {what} · {minutes}m")
+}
+
+#[cfg(test)]
+mod job_wait_tests {
+    use super::job_wait_label;
+
+    #[test]
+    fn the_label_names_the_slot_and_elapsed_minutes() {
+        let wait = mast_proto::JobWait { host: "desktop".into(), name: "job-1".into(), slot: Some("h".into()), since_ms: 0 };
+        assert_eq!(job_wait_label(&wait, 12 * 60_000 + 5), "Waiting on build · slot h · 12m");
+        let unslotted = mast_proto::JobWait { slot: None, ..wait };
+        assert_eq!(job_wait_label(&unslotted, 0), "Waiting on build · job-1 · 0m");
+    }
+}

@@ -36,6 +36,7 @@ struct World {
     alpha_auto_approve: bool,
     /// When set, alpha's assistant reply is this many bytes long.
     big_reply: Option<usize>,
+    transcript_messages: Option<Value>,
     /// When set, alpha has a working session row.
     working: bool,
     /// When set, alpha has a working session row that was just updated, so
@@ -54,6 +55,9 @@ struct World {
     relay_message: Option<&'static str>,
     /// When set, `list_harnesses` reports Codex as installed.
     installed_codex: bool,
+    /// The agent (chat-beta-2) is a Lead, and Antigravity is installed.
+    caller_is_lead: bool,
+    with_antigravity: bool,
     /// When set, the work item's launch chats include alpha, so a
     /// `create_chat` may reuse it (alpha is working; see `working`).
     reuse_candidates: bool,
@@ -162,12 +166,20 @@ impl RpcService for World {
                 "lastTurnToolFailures": { "count": 2, "tools": ["bind_chat_worktree"] }
             }])),
             methods::WATCH_SESSIONS => stream(json!([])),
-            methods::LIST_HARNESSES => RpcReply::Value(json!([
-                { "id": "claude-code", "name": "Claude Code", "supportsSteering": true,
-                  "steeringMode": "step-boundary", "reasoningLevels": [], "installed": true, "enabled": true },
-                { "id": "codex", "name": "Codex", "supportsSteering": true,
-                  "steeringMode": "turn-boundary", "reasoningLevels": [], "installed": self.installed_codex, "enabled": true }
-            ])),
+            methods::LIST_HARNESSES => {
+                let mut harnesses = json!([
+                    { "id": "claude-code", "name": "Claude Code", "supportsSteering": true,
+                      "steeringMode": "step-boundary", "reasoningLevels": [], "installed": true, "enabled": true },
+                    { "id": "codex", "name": "Codex", "supportsSteering": true,
+                      "steeringMode": "turn-boundary", "reasoningLevels": [], "installed": self.installed_codex, "enabled": true }
+                ]);
+                if self.with_antigravity {
+                    harnesses.as_array_mut().unwrap().push(json!(
+                        { "id": "antigravity", "name": "Antigravity", "supportsSteering": false,
+                          "steeringMode": "turn-boundary", "reasoningLevels": [], "installed": true, "enabled": true }));
+                }
+                RpcReply::Value(harnesses)
+            }
             methods::LIST_MODELS => RpcReply::Value(json!([
                 { "id": "opus", "label": "Opus" },
                 { "id": "sonnet", "label": "Sonnet", "options": [
@@ -179,6 +191,9 @@ impl RpcService for World {
                       ] }
                 ] }
             ])),
+            methods::WATCH_DOC_MESSAGES if self.transcript_messages.is_some() => {
+                stream(json!({ "reset": self.transcript_messages }))
+            }
             methods::WATCH_DOC_MESSAGES if self.relay_message.is_some() => {
                 stream(json!({ "reset": [
                     { "id": "u1", "role": "user", "createdAt": 1, "deviceId": "dev-local",
@@ -252,10 +267,12 @@ impl RpcService for World {
                     })));
                 }
                 if params["tool"] == agent_tool_names::READ_CURRENT {
-                    return Ok(RpcReply::Value(match self.destination {
+                    let mut current = match self.destination {
                         Some(id) => json!({ "workerDestinationId": id }),
                         None => json!({}),
-                    }));
+                    };
+                    current["callerIsLead"] = json!(self.caller_is_lead);
+                    return Ok(RpcReply::Value(current));
                 }
                 if params["tool"] == agent_tool_names::PROJECT_SCOPE_CHATS {
                     if let Some(chat) = params["arguments"]["sameProjectAsChatId"].as_str() {
@@ -446,6 +463,8 @@ async fn catalog_is_well_formed() {
             && def.name != agent_tool_names::QUOTA_STATUS
             // Arming is made idempotent by `expectedGeneration`, not a key.
             && def.name != agent_tool_names::MERGE_QUEUE_ARM
+            // Start, stop and status are idempotent by their own state.
+            && def.name != agent_tool_names::SPEC_LOOP
             && !WORKFLOW_PACK_TOOLS.contains(&def.name)
         {
             assert!(
@@ -787,6 +806,20 @@ fn render_check_returns_no_images_unless_asked() {
 }
 
 #[test]
+fn render_check_passes_through_local_screenshot_paths() {
+    let reply = json!({
+        "renderUnavailable": false,
+        "warnings": [],
+        "screenshots": [{ "path": "/tmp/render.png", "width": 800, "height": 800, "bytes": 42 }],
+    });
+    for with_images in [false, true] {
+        let (value, content) = render_check_content(reply.clone(), with_images);
+        assert_eq!(value, reply);
+        assert!(content.is_empty());
+    }
+}
+
+#[test]
 fn render_check_schema_lists_viewports_and_themes() {
     let catalog = artifact_catalog();
     let tool = catalog
@@ -913,6 +946,78 @@ async fn paired_chat_distinguishes_live_requests_from_transcript_chips() {
         assert_eq!(chat["awaitingInput"], chat["pendingInput"]);
         assert_eq!(chat["transcriptPendingInput"]["requestId"], "r1");
     }
+}
+
+#[tokio::test]
+async fn w5_payload_sizes() {
+    let world = Arc::new(World {
+        alpha_parent: Some("chat-beta-2"),
+        transcript_messages: Some(json!((0..24).map(|i| json!({
+            "id": format!("message-{i}"), "role": if i % 2 == 0 { "user" } else { "assistant" },
+            "deviceId": "dev-local", "createdAt": i + 1,
+            "parts": [{ "kind": "text", "id": "t", "text": "é".repeat(if i == 23 { 4000 } else { 500 }) }]
+        })).collect::<Vec<_>>())),
+        ..World::default()
+    });
+    for i in 0..12 {
+        world.created.lock().unwrap().push(json!({
+            "id": format!("chat-child-{i}"), "deviceId": "dev-local", "title": format!("Child {i}"),
+            "archived": i == 11, "spaceId": if i < 4 { "space-1" } else { "space-2" },
+            "parentChatId": "chat-beta-2", "createdAt": "2026-09-03T00:00:00Z"
+        }));
+    }
+    let tools = tools(world, Some(BETA_TOKEN));
+    let waited = tools.call("wait_for_turn", json!({ "chat": "alpha" })).await.unwrap();
+    let turn = &waited["turn"];
+    let replies = turn["replies"].as_array().unwrap();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0]["id"], "message-23");
+    assert_eq!(replies[0]["text"], "é".repeat(2000)); // tail kept
+    assert_eq!(turn["chars"], 4000);
+    assert_payload_size("wait_for_turn", &waited, 4_500);
+
+    let read = tools.call("read_chat", json!({ "chat": "alpha" })).await.unwrap();
+    assert_eq!(read["returned"], 6);
+    assert_eq!(read["olderRemaining"], 18);
+    assert_eq!(read["nextOffset"], 6);
+    assert_eq!(read["messages"][5]["text"], "é".repeat(4000));
+    assert_payload_size("read_chat", &read, 14_500);
+    let older = tools.call("read_chat", json!({ "chat": "alpha", "offset": read["nextOffset"], "limit": 8 })).await.unwrap();
+    assert_eq!(older["returned"], 8);
+    assert_eq!(older["messages"][7]["id"], "message-17");
+
+    let listed = tools.call("list_chats", json!({})).await.unwrap();
+    assert_eq!(listed["total"], 6);
+    assert_payload_size("list_chats", &listed, 3_500);
+    let other = tools.call("list_chats", json!({ "project": "nova", "include_archived": true })).await.unwrap();
+    assert_eq!(other["total"], 8);
+    let across = tools.call("list_chats", json!({ "all_projects": true })).await.unwrap();
+    assert_eq!(across["total"], 13);
+}
+
+#[tokio::test]
+async fn a_standalone_wait_falls_back_to_the_last_message_with_text() {
+    let world = Arc::new(World {
+        alpha_parent: Some("chat-beta-2"),
+        transcript_messages: Some(json!([
+            { "id": "m1", "role": "user", "deviceId": "dev-local", "createdAt": 1,
+              "parts": [{ "kind": "text", "id": "t", "text": "go" }] },
+            { "id": "m2", "role": "assistant", "deviceId": "dev-local", "createdAt": 2,
+              "parts": [{ "kind": "text", "id": "t", "text": "STATUS: done" }] },
+            { "id": "m3", "role": "assistant", "deviceId": "dev-local", "createdAt": 3,
+              "parts": [] }
+        ])),
+        ..World::default()
+    });
+    let tools = tools(world, Some(BETA_TOKEN));
+    let waited = tools.call("wait_for_turn", json!({ "chat": "alpha" })).await.unwrap();
+    assert_eq!(waited["turn"]["replies"][0]["text"], "STATUS: done");
+}
+
+fn assert_payload_size(name: &str, reply: &Value, ceiling: usize) {
+    let bytes = serde_json::to_vec(reply).unwrap().len();
+    eprintln!("{name}: {bytes} bytes");
+    assert!(bytes <= ceiling, "{name}: {bytes} bytes exceeds {ceiling}");
 }
 
 #[tokio::test]
@@ -1550,6 +1655,13 @@ async fn a_project_manager_reaches_its_projects_chats_and_no_others() {
     let ids: Vec<&str> = listed["chats"].as_array().unwrap().iter().filter_map(|c| c["id"].as_str()).collect();
     assert!(ids.contains(&"chat-hand-4"), "{ids:?}");
     assert!(!ids.contains(&"chat-other-5") && !ids.contains(&"chat-nova-3"), "{ids:?}");
+    let worker = listed["chats"].as_array().unwrap().iter()
+        .find(|chat| chat["id"] == "chat-hand-4").unwrap();
+    assert_eq!(worker["status"], "idle");
+    let waited = manager.call("wait_for_turn", json!({ "chat": "chat-hand-4" })).await.unwrap();
+    assert_eq!(waited["turn"]["outcome"], "completed");
+    assert_eq!(waited["turn"]["status"], "idle");
+    assert_eq!(waited["turn"]["replies"][0]["text"], "hello back");
     let sent = world.writes_of(methods::QUEUE_COMMAND);
     assert!(sent.iter().any(|w| w.to_string().contains("manager chat")), "{sent:?}");
 }
@@ -2148,6 +2260,48 @@ async fn read_only_parent_clamps_every_child_to_read_only() {
 }
 
 #[tokio::test]
+async fn a_lead_starts_workspace_write_children_on_every_harness() {
+    for harness in ["claude-code", "codex", "antigravity"] {
+        let world = Arc::new(World {
+            beta_sandbox: Some("read-only"),
+            caller_is_lead: true,
+            installed_codex: true,
+            with_antigravity: true,
+            ..Default::default()
+        });
+        let tools = tools(world.clone(), Some(BETA_TOKEN));
+        // Explicit workspace-write and the default both give a workspace-write child.
+        tools
+            .call("create_chat", json!({ "idempotency_key": "explicit", "harness": harness, "sandbox": "workspace-write" }))
+            .await
+            .unwrap_or_else(|e| panic!("{harness}: {e}"));
+        tools
+            .call("create_chat", json!({ "idempotency_key": "default", "harness": harness }))
+            .await
+            .unwrap_or_else(|e| panic!("{harness}: {e}"));
+        // Never beyond workspace-write.
+        let err = tools
+            .call("create_chat", json!({ "idempotency_key": "full", "harness": harness, "sandbox": "danger-full-access" }))
+            .await
+            .unwrap_err();
+        assert!(err.contains("more permissive"), "{harness}: {err}");
+        let creates: Vec<Value> = world.writes_of(methods::MUTATE).into_iter().filter(|m| m["op"] == "createChat").collect();
+        assert_eq!(creates.len(), 2, "{harness}");
+        for create in &creates {
+            assert_eq!(create["config"]["sandbox"], "workspace-write", "{harness}");
+            assert_eq!(create["config"]["harness"], harness);
+        }
+    }
+    // A read-only parent that is not a Lead is still refused.
+    let world = Arc::new(World { beta_sandbox: Some("read-only"), with_antigravity: true, ..Default::default() });
+    let err = tools(world, Some(BETA_TOKEN))
+        .call("create_chat", json!({ "idempotency_key": "wide", "harness": "antigravity", "sandbox": "workspace-write" }))
+        .await
+        .unwrap_err();
+    assert!(err.contains("more permissive"), "{err}");
+}
+
+#[tokio::test]
 async fn create_chat_writes_the_row_and_validates_model() {
     let world = Arc::new(World::default());
     let tools = tools(world.clone(), None);
@@ -2203,7 +2357,7 @@ async fn create_chat_accepts_the_models_default_context_window_choice() {
 
 #[tokio::test]
 async fn create_chat_context_window_is_checked_against_the_models_choices() {
-    for window in [json!("200000"), json!(200_000)] {
+    for window in [json!("200000"), json!(200_000), json!("200k"), json!("200K"), json!(" 200k ")] {
         let world = Arc::new(World::default());
         let tools = tools(world.clone(), None);
         tools
@@ -2219,7 +2373,7 @@ async fn create_chat_context_window_is_checked_against_the_models_choices() {
 
     let world = Arc::new(World::default());
     let tools = tools(world.clone(), None);
-    for (model, window) in [("sonnet", json!("300000")), ("opus", json!("200000"))] {
+    for (model, window) in [("sonnet", json!("300000")), ("sonnet", json!("1m")), ("sonnet", json!("2k")), ("opus", json!("200000"))] {
         let err = tools
             .call(
                 "create_chat",
@@ -2499,10 +2653,10 @@ async fn create_chat_standing_role_lead_reaches_the_launch_and_needs_an_item() {
         .unwrap_err();
     assert!(err.to_string().contains("needs a workItemId"), "{err}");
     let err = tools
-        .call("create_chat", json!({ "idempotencyKey": "lead-3", "workItemId": "item-slice", "prompt": "x", "standingRole": "manager" }))
+        .call("create_chat", json!({ "idempotencyKey": "lead-3", "workItemId": "item-slice", "prompt": "x", "standingRole": "assistant" }))
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("must be \"lead\""), "{err}");
+    assert!(err.to_string().contains("must be \"lead\" or \"manager\""), "{err}");
     assert_eq!(world.agent_calls(agent_tool_names::LAUNCH_CHILD_CHAT).len(), 2);
 }
 
@@ -3132,7 +3286,7 @@ async fn a_wait_on_a_working_chat_reports_still_running_and_can_be_repeated() {
 }
 
 #[tokio::test]
-async fn an_oversized_reply_is_cut_to_its_tail_with_a_pointer() {
+async fn an_oversized_wait_reply_keeps_its_tail_and_says_the_head_was_dropped() {
     let world = Arc::new(World {
         big_reply: Some(100_000),
         ..World::default()
@@ -3150,12 +3304,10 @@ async fn an_oversized_reply_is_cut_to_its_tail_with_a_pointer() {
     assert_eq!(turn["truncated"], true);
     let reply = &turn["replies"][0];
     let text = reply["text"].as_str().unwrap();
-    assert!(text.len() <= MAX_MESSAGE_BYTES);
+    assert_eq!(text.chars().count(), WAIT_REPLY_CHARS);
     assert!(text.ends_with("TAIL") && !text.contains("HEAD"));
-    assert_eq!(
-        reply["textOmittedBytes"].as_u64().unwrap() as usize + text.len(),
-        100_008
-    );
+    assert_eq!(turn["chars"], 100_008);
+    assert!(turn["truncatedHint"].as_str().unwrap().contains("head of the reply was dropped"));
 
     let read = tools
         .call("read_chat", json!({ "chat": "alpha" }))
@@ -3363,4 +3515,28 @@ async fn create_chat_hands_the_named_account_to_the_engine_and_refuses_a_plain_c
         .await
         .unwrap_err();
     assert!(err.contains("accountId needs a workItemId"), "{err}");
+}
+
+#[test]
+fn context_window_shorthand_means_the_same_on_every_harness() {
+    // Claude Code lists `200k`/`1m`; Codex and Antigravity list token counts.
+    let catalogs: [(&str, [&str; 4], [&str; 2]); 3] = [
+        ("claude-code", ["default", "200k", "250k", "1m"], ["200k", "1m"]),
+        ("codex", ["default", "200000", "250000", "1000000"], ["200000", "1000000"]),
+        ("antigravity", ["default", "200000", "250000", "1000000"], ["200000", "1000000"]),
+    ];
+    for (harness, choices, [window_200k, window_1m]) in catalogs {
+        for asked in ["200k", "200K", "200000"] {
+            assert_eq!(resolve_context_window(asked, &choices).as_deref(), Some(window_200k), "{asked} on {harness}");
+        }
+        for asked in ["1m", "1M", "1000000"] {
+            assert_eq!(resolve_context_window(asked, &choices).as_deref(), Some(window_1m), "{asked} on {harness}");
+        }
+        assert_eq!(resolve_context_window("250k", &choices).map(|id| id.len() > 2), Some(true), "{harness}");
+        assert_eq!(resolve_context_window("default", &choices).as_deref(), Some("default"));
+        // Sizes a model does not list, and junk, stay refused.
+        for asked in ["300k", "2m", "k", "", "abc", "0"] {
+            assert_eq!(resolve_context_window(asked, &choices), None, "{asked} on {harness}");
+        }
+    }
 }
