@@ -211,13 +211,10 @@ impl Overview {
                         true,
                     )
                 } else {
-                    crate::components::button_with_identity(
+                    parts::mast_manager_start_button(
                         "overview-mast-manager-start",
                         mast_manager::START_LABEL,
-                        crate::components::ButtonVariant::Primary,
-                        crate::components::ButtonSize::Sm,
                         theme,
-                        parts::mast_manager_hue(theme),
                     )
                 }
                 .debug_selector(|| "overview-mast-manager-start".into());

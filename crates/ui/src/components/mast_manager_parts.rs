@@ -59,6 +59,26 @@ pub(crate) fn mast_manager_slot_frame(
         .when(hued, |el| el.bg(mast_manager_hue(theme).opacity(0.05)))
 }
 
+/// The Start button, filled with the Manager hue in every UI style
+/// (`button_with_identity` only uses the identity colour in Horizon).
+pub(crate) fn mast_manager_start_button(
+    id: &'static str,
+    label: &'static str,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let hue = mast_manager_hue(theme);
+    crate::components::button_with_identity(
+        id,
+        label,
+        crate::components::ButtonVariant::Primary,
+        crate::components::ButtonSize::Sm,
+        theme,
+        hue,
+    )
+    .bg(hue)
+    .text_color(theme.identity_text(hue))
+}
+
 /// The small capitalised "MAST MANAGER" kicker above the chat title.
 pub(crate) fn mast_manager_kicker(theme: &Theme) -> Div {
     div()
