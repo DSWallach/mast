@@ -1,0 +1,100 @@
+# Set Role C (Dark): the quick popover beside the item's row. The roles-rows world seeds engine data
+# only: "Features" is a project whose Manager is "Review the workspace", "Add search to the sidebar"
+# has a Lead and "Dark theme polish" a Coordinator. "Keyboard navigation" and "Search results
+# grouping" (under the Lead) hold no role. Every step below is a UI action. The test window is 800 px
+# tall; the item menu's Set Role… entry is clicked directly, without scrolling.
+name: roles-set-role-c-dark
+world: { preset: roles-rows, seed: 1 }
+screenshot: every-step
+steps:
+  - expect:
+      visible: "button[name='Keyboard navigation']"
+      timeout_ms: 10000
+    caption: The outline shows the items under the Features project.
+  - key: "mod-,"
+    caption: Open Settings.
+  - click: "#settings-nav-Appearance"
+    caption: Open Appearance.
+  - click: "#appearance-Dark"
+    caption: Use the Dark appearance.
+  - click: "#settings-back"
+    caption: Leave Settings.
+  - right_click: "button[name='Keyboard navigation']"
+    caption: Open the menu of "Keyboard navigation".
+  - expect:
+      visible: "#outline-menu-set-role"
+    criterion: SR-C-menu-800.dark
+    caption: Set Role… is near the top of the menu, in view in the 800 px window without scrolling.
+  - click: "#outline-menu-set-role"
+    caption: Choose Set Role….
+  - expect:
+      visible: "#set-role-popover"
+      timeout_ms: 10000
+    criterion: SR-C-1.dark
+    caption: In Dark the popover opens beside the row, with no scrim.
+  - key: "escape"
+    caption: Press Esc.
+  - expect:
+      not_visible: "#set-role-popover"
+    caption: Esc dismisses it.
+  - right_click: "button[name='Keyboard navigation']"
+    caption: Open the menu of "Keyboard navigation".
+  - expect:
+      visible: "#outline-menu-set-role"
+    caption: Set Role… is near the top of the menu, in view in the 800 px window without scrolling.
+  - click: "#outline-menu-set-role"
+    caption: Choose Set Role….
+  - click: "#set-role-card-coordinator"
+    caption: Pick the Coordinator card.
+  - click: "#set-role-mode-existing"
+    caption: Use an existing chat.
+  - click: "#set-role-adopt:*"
+    caption: Pick the first chat that can take the role.
+  - click: "#set-role-submit"
+    caption: Use this chat as the item's Coordinator.
+  - expect:
+      not_visible: "#set-role-popover"
+      timeout_ms: 10000
+    caption: The popover closes once the engine accepts the role.
+  - expect:
+      not_visible: "button[name='Keyboard navigation']"
+      timeout_ms: 10000
+    caption: The plain item row is gone; it is now a Coordinator role row, named by its chat.
+  - right_click: "button[name='Search results grouping']"
+    caption: Open the menu of "Search results grouping".
+  - expect:
+      visible: "#outline-menu-set-role"
+    caption: Set Role… is near the top of the menu, in view in the 800 px window without scrolling.
+  - click: "#outline-menu-set-role"
+    caption: Choose Set Role….
+  - click: "#set-role-mode-existing"
+    caption: Use an existing chat.
+  - click: "#set-role-adopt:*"
+    caption: Pick the first chat that can take the role.
+  - click: "#set-role-submit"
+    caption: Use this chat as the item's Lead.
+  - expect:
+      not_visible: "#set-role-popover"
+      timeout_ms: 10000
+    caption: The popover closes once the engine accepts the role.
+  - expect:
+      not_visible: "button[name='Search results grouping']"
+      timeout_ms: 10000
+    caption: The plain item row is gone; it is now a Lead role row, named by its chat.
+  - right_click: "button[name='Export transcript']"
+    caption: Open the menu of "Export transcript".
+  - expect:
+      visible: "#outline-menu-set-role"
+    caption: Set Role… is near the top of the menu, in view in the 800 px window without scrolling.
+  - click: "#outline-menu-set-role"
+    caption: Choose Set Role….
+  - expect:
+      visible: "#set-role-refusal"
+      timeout_ms: 10000
+    criterion: SR-C-3.dark
+    caption: The project already runs four Leads and Coordinators; in Dark the refusal shows inline and Start is off.
+  - key: "escape"
+    caption: Dismiss it.
+  - expect:
+      not_visible: "#set-role-popover"
+    caption: Esc dismisses it.

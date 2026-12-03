@@ -754,26 +754,22 @@ impl OutlineView {
             .disabled((!archived).then_some("This work item is not archived")),
         ];
         // A project's Manager has its own row; any other item can be given a
-        // Lead or Coordinator. Each entry opens the Set Role popover beside
-        // the row, which shows a refusal inline; only an item with no popover
-        // to show (archived, not loaded) greys the entries out.
+        // Lead or Coordinator. One "Set Role…" entry near the top opens the
+        // Set Role popover beside the row (on the Lead card), which shows a
+        // refusal inline; only an item with no popover to show (archived,
+        // not loaded) greys it out.
         if !snapshot.and_then(|s| s.item(&item.item_id)).is_some_and(|i| i.is_project) {
-            for (id, choice) in [
-                ("set-lead", crate::work_outline::set_role::RoleChoice::Lead),
-                ("set-coordinator", crate::work_outline::set_role::RoleChoice::Coordinator),
-            ] {
-                let mut entry = MenuEntry::new(
-                    id,
-                    format!("Set {}\u{2026}", choice.name()),
+            let at = entries.iter().position(|e| e.id == "start-chat").map_or(1, |ix| ix + 1);
+            entries.insert(
+                at,
+                MenuEntry::new(
+                    "set-role",
+                    "Set Role\u{2026}",
                     icons::SHIELD,
-                    MenuAction::SetRole(choice),
+                    MenuAction::SetRole(crate::work_outline::set_role::RoleChoice::Lead),
                 )
-                .disabled(crate::work_outline::set_role::entry_refusal(snapshot, &item.item_id));
-                if id == "set-lead" {
-                    entry = entry.separated();
-                }
-                entries.push(entry);
-            }
+                .disabled(crate::work_outline::set_role::entry_refusal(snapshot, &item.item_id)),
+            );
         }
         if let Some(chat) = compact_chat {
             // A folded role Chat is archived through its role's hand-off, not

@@ -14,7 +14,7 @@ An authorized admin chat or the Personal Assistant can use `setProjectCoordinati
 
 ## Set role
 
-Right-click a work item and choose **Set Lead…** or **Set Coordinator…**. A popover opens beside the row and does not dim the rest of the window. It shows a card for each role, the chain the new role would report to, and how much context it starts with. Use the arrow keys or Tab to switch cards and Enter to start. Press Esc or click outside the popover to close it.
+Right-click a work item and choose **Set Role…**, near the top of the menu. A popover opens beside the row and does not dim the rest of the window. It shows a card for each role, the chain the new role would report to, and how much context it starts with. Use the arrow keys or Tab to switch cards and Enter to start. Press Esc or click outside the popover to close it.
 
 Choose **New chat** to continue in Start Chat, or **Existing…** to give the role to one of the Space's ordinary chats. If Mast would refuse the role, the popover shows the reason in place and Start stays off. A role is refused when:
 

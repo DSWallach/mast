@@ -65,8 +65,10 @@ impl SetRoleDialog {
 /// Where the popover sits.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Placement {
-    /// Beside the row, with a short connector at the row's middle.
-    Beside { origin: Point<Pixels>, connector: Point<Pixels> },
+    /// Beside the row, with a short connector at the row's middle. In the
+    /// window's lower half the popover grows up from the row (`origin` is
+    /// then its bottom-left), so it never snaps away from its connector.
+    Beside { origin: Point<Pixels>, connector: Point<Pixels>, upward: bool },
     /// Under the row (the Outline is too wide to fit the popover beside it).
     Below { origin: Point<Pixels> },
     /// No row on screen (the Details button with the Outline hidden).
@@ -91,9 +93,15 @@ pub(super) fn placement(row: Option<Bounds<Pixels>>, viewport: gpui::Size<Pixels
     };
     let beside = row.right() + px(ROW_GAP);
     if beside + width + px(8.0) <= viewport.width {
+        let connector = point(row.right(), row.center().y);
+        if row.center().y > viewport.height / 2.0 {
+            let bottom = (row.bottom() + px(HEADER_LIFT)).min(viewport.height - px(8.0));
+            return Placement::Beside { origin: point(beside, bottom), connector, upward: true };
+        }
         return Placement::Beside {
             origin: point(beside, (row.top() - px(HEADER_LIFT)).max(px(8.0))),
-            connector: point(row.right(), row.center().y),
+            connector,
+            upward: false,
         };
     }
     let left = (row.left() + px(24.0)).min(viewport.width - width - px(8.0)).max(px(8.0));
@@ -656,7 +664,11 @@ pub(super) fn set_role_popover(
     let popover = gpui::deferred(
         gpui::anchored()
             .position(placement.origin())
-            .anchor(gpui::Anchor::TopLeft)
+            .anchor(if matches!(placement, Placement::Beside { upward: true, .. }) {
+                gpui::Anchor::BottomLeft
+            } else {
+                gpui::Anchor::TopLeft
+            })
             .snap_to_window_with_margin(px(8.0))
             .child(crate::motion::dialog_in("set-role-popover-in", card)),
     )

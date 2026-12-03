@@ -19,6 +19,17 @@ fn placement_sits_beside_the_row_when_it_fits() {
         Placement::Beside {
             origin: point(px(612.0), px(286.0)),
             connector: point(px(600.0), px(314.0)),
+            upward: false,
+        }
+    );
+    // In the lower half it grows up from the row, keeping the connector on it.
+    let row = bounds(240.0, 700.0, 360.0, 28.0);
+    assert_eq!(
+        placement(Some(row), gpui::size(px(1400.0), px(900.0))),
+        Placement::Beside {
+            origin: point(px(612.0), px(742.0)),
+            connector: point(px(600.0), px(714.0)),
+            upward: true,
         }
     );
 }
@@ -171,13 +182,14 @@ fn set_role_popover_anchors_to_row(cx: &mut gpui::TestAppContext) {
     let popover = cx.debug_bounds("set-role-popover").expect("the popover renders");
     assert!(cx.debug_bounds("set-role-dialog").is_some());
     assert!(
-        (popover.left() >= row.right() && (popover.top() - row.top()).abs() <= px(HEADER_LIFT + 1.0))
+        (popover.left() >= row.right() && popover.top() <= row.top() && popover.bottom() >= row.bottom())
             || popover.top() >= row.bottom(),
         "popover {popover:?} anchors to row {row:?}"
     );
     if popover.left() >= row.right() {
         let connector = cx.debug_bounds("set-role-connector").expect("the connector renders");
         assert!(connector.top() >= row.top() && connector.bottom() <= row.bottom());
+        assert!(connector.top() >= popover.top() && connector.bottom() <= popover.bottom(), "the connector meets the card");
     }
     // Both role cards, the chain, the meter; Start is live for a Lead here.
     for id in ["set-role-card-lead", "set-role-card-coordinator", "set-role-chain", "set-role-packet", "set-role-submit"] {

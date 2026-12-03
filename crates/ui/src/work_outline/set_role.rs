@@ -386,9 +386,6 @@ fn refusal_with(
     if let Some(reason) = tier_refusal(snapshot, item_id) {
         return Some(reason);
     }
-    if nearest_live_role(snapshot, item_id).is_none() {
-        return Some("A running Manager or Lead above this item must exist first".into());
-    }
     let packet = role_packet(snapshot, item_id);
     if packet.over() {
         return Some(format!(
