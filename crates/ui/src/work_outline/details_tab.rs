@@ -481,6 +481,7 @@ impl WorkItemDetails {
             .aria_label(SharedString::from(label))
             .hover(|el| el.bg(theme.element_hover))
             .track_focus(&focus)
+            .focus_visible(|style| style.border_1().border_color(theme.accent))
             .on_key_down(on_key)
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_tab_section(id, forced_open, cx)))
             .child(

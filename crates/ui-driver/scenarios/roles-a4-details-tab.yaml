@@ -2,7 +2,7 @@
 # workspace" holds the Lead role on "Add search to the sidebar", which carries one open Required
 # Action; chat "Design review" is the Manager of "Features" (a project), "Fresh chat" the Coordinator
 # of "Keyboard navigation" (under the Lead's item), so the role tree is three levels deep. Every step is a UI action. roles-a4-details-tab-dark.yaml is the same
-# flow in Dark with the same criterion ids.
+# flow in Dark, its criterion ids suffixed .dark.
 name: roles-a4-details-tab
 world: { preset: roles-details-tab, seed: 1 }
 screenshot: every-step
