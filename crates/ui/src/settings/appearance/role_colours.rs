@@ -2,7 +2,7 @@ use super::*;
 use mast_theme::{Color, OutlineColor, RoleColorKey, RoleColors};
 
 use crate::settings::{self, SavePolicy};
-use crate::theme::{ROLE_HUE_FLOOR, ROLE_HUE_GAP, contrast_ratio, hue_distance};
+use crate::theme::{ROLE_HUE_GAP, contrast_ratio, hue_distance};
 
 /// Every role in the role list, then Pinned, in the order the section lists them.
 pub(super) const VISIBLE_ROLES: [RoleColorKey; 8] = [
@@ -91,12 +91,14 @@ fn role_colour_warnings(theme: &Theme) -> Vec<SharedString> {
                 continue;
             }
             let other_fill = theme.role_strip(*other);
-            // Eight defaults can't all keep the full gap in a crowded
-            // palette, so two defaults warn only below the floor the theme
-            // guarantees; a colour the user picked keeps the full gap.
-            let chosen = |key: RoleColorKey| theme.role_colors(key).highlight != OutlineColor::ThemeDefault;
-            let gap = if chosen(key) || chosen(*other) { ROLE_HUE_GAP } else { ROLE_HUE_FLOOR };
-            if fill.s >= 0.15 && other_fill.s >= 0.15 && hue_distance(fill, other_fill) < gap {
+            // Only a colour the user changed is judged, against the other
+            // roles' current colours; untouched defaults never warn (their
+            // spacing is held by the theme's all-theme test).
+            let changed = |key: RoleColorKey| theme.role_colors(key).highlight != OutlineColor::ThemeDefault;
+            if !changed(key) && !changed(*other) {
+                continue;
+            }
+            if fill.s >= 0.15 && other_fill.s >= 0.15 && hue_distance(fill, other_fill) < ROLE_HUE_GAP {
                 warnings.push(SharedString::from(format!(
                     "{} and {} have similar highlights.",
                     other.label(),
@@ -518,6 +520,35 @@ impl AppearancePage {
 mod tests {
     use super::*;
     use mast_theme::{AccentPreset, AccentSelection, SurfacePreference, ThemeRegistry};
+
+    /// A colour the user changed is judged at the full gap against the other
+    /// roles' current colours, defaults included.
+    #[test]
+    fn a_changed_role_colour_still_warns_next_to_a_default() {
+        for appearance in [crate::theme::Appearance::Light, crate::theme::Appearance::Dark] {
+            let theme = Theme::for_appearance(appearance);
+            let space_manager = theme.role_strip(RoleColorKey::SpaceManager);
+            let nearest = AccentPreset::ALL
+                .into_iter()
+                .map(|preset| {
+                    let mut custom = theme.clone();
+                    custom.set_role_colors_for_test(
+                        RoleColorKey::Reviewer,
+                        RoleColors { highlight: OutlineColor::Preset(preset), border: OutlineColor::ThemeDefault },
+                    );
+                    let distance = hue_distance(custom.role_strip(RoleColorKey::Reviewer), space_manager);
+                    (custom, distance)
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .unwrap();
+            assert!(nearest.1 < ROLE_HUE_GAP, "{appearance:?}: no preset near the Space Manager hue");
+            let warnings = role_colour_warnings(&nearest.0);
+            assert!(
+                warnings.iter().any(|warning| warning.as_ref() == "Space Manager and Reviewer have similar highlights."),
+                "{appearance:?}: {warnings:?}"
+            );
+        }
+    }
 
     #[test]
     fn default_role_colours_show_no_similar_highlight_warning() {

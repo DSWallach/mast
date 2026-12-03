@@ -907,10 +907,24 @@ impl Theme {
         best.map_or_else(|| flatten(self.text_muted, self.bg), |(color, _)| color)
     }
 
-    /// The Lead strip as painted: the lighter Manager strip over the
-    /// background, whose hue drifts on tinted backgrounds.
+    /// The Lead strip: the Manager hue at 60% over the page. Where that
+    /// blend fades below a hue (a muted Manager on a pale or tinted page,
+    /// nord and tokyo-night-light), the same lightness at the Manager's own
+    /// hue and saturation, so a Lead never reads as grey ("no role"). Only a
+    /// monochrome palette, whose Manager is itself grey, keeps a grey Lead.
+    fn lead_strip(&self) -> Hsla {
+        let manager = self.manager_accent();
+        let lighter = manager.opacity(0.6);
+        let painted = flatten(lighter, self.bg);
+        if painted.s >= 0.15 || manager.s < 0.15 {
+            return lighter;
+        }
+        hsla(manager.h, manager.s, painted.l, 1.0)
+    }
+
+    /// The Lead strip as painted, whose hue drifts on tinted backgrounds.
     fn lead_paint(&self) -> Hsla {
-        flatten(self.manager_accent().opacity(0.6), self.bg)
+        flatten(self.lead_strip(), self.bg)
     }
 
     /// The four roles every later default must stay clear of: Manager, the
@@ -1072,7 +1086,7 @@ impl Theme {
             RoleColorKey::Pinned => self.pinned_accent(),
             RoleColorKey::ProjectManager => self.manager_accent(),
             RoleColorKey::SpaceManager => self.space_manager_accent(),
-            RoleColorKey::Lead => self.manager_accent().opacity(0.6),
+            RoleColorKey::Lead => self.lead_strip(),
             RoleColorKey::Coordinator => self.coordinator_accent(),
             RoleColorKey::Verifier => self.verifier_accent(),
             RoleColorKey::Reviewer => self.reviewer_accent(),
@@ -2277,9 +2291,9 @@ const ALERT_HUE_FLOOR: f32 = 0.05;
 /// (role gap, danger and warning gap) tiers a later role default tries in
 /// order. The last tier is the floor the role-colour test holds every
 /// default to, outside its listed exceptions.
-/// The smallest hue gap two default role colours keep: the last of
-/// [`ROLE_HUE_TIERS`]. Settings warns about a pair of defaults only below it.
-pub(crate) const ROLE_HUE_FLOOR: f32 = ROLE_HUE_TIERS[ROLE_HUE_TIERS.len() - 1].0;
+/// The smallest hue gap two default role colours keep, outside the listed
+/// exceptions of the all-theme test: the last of [`ROLE_HUE_TIERS`].
+const ROLE_HUE_FLOOR: f32 = ROLE_HUE_TIERS[ROLE_HUE_TIERS.len() - 1].0;
 const ROLE_HUE_TIERS: [(f32, f32); 4] = [
     (ROLE_HUE_GAP, 0.08),
     (ROLE_HUE_GAP, ALERT_HUE_FLOOR),
@@ -2377,7 +2391,15 @@ mod tests {
                     assert_eq!(theme.role_strip(ProjectManager).h, manager.h);
                     assert_eq!(theme.role_strip(Lead).h, manager.h);
                     assert_eq!(theme.role_strip(ProjectManager), manager);
-                    assert_eq!(theme.role_strip(Lead), manager.opacity(0.6));
+                    let lead = theme.role_strip(Lead);
+                    // The lighter Manager strip, or where that fades below a
+                    // hue, an opaque one at the Manager's hue (never grey).
+                    assert!(
+                        lead == manager.opacity(0.6)
+                            || (lead.a == 1.0 && flatten(lead, theme.bg).s >= 0.15),
+                        "{} {selection:?} Lead {lead:?}",
+                        variant.id
+                    );
                     assert_eq!(theme.role_strip(SpaceManager), theme.space_manager_accent());
                     // The border is the strip, deepened only where the strip
                     // is too faint on the page (industrial-light).
@@ -2516,11 +2538,9 @@ mod tests {
     /// Built-in themes where a role colour misses the hue floor, each with
     /// the fallback it paints instead: (theme id, check, fallback).
     /// `check` is "<Role> grey", "<Role>~<Role>" or "<Role>~<alert>".
-    // Every exception is in the four roles that keep today's look (REQ-34):
-    // Manager, Lead, pinned and Coordinator. The later roles have none.
+    // Every exception is pinned (the theme's own accent) or Coordinator
+    // against warning, accepted by Lead 1. The later roles have none.
     const ROLE_HUE_EXCEPTIONS: &[(&str, &str, &str)] = &[
-        ("tokyo-night-light", "Lead grey", "Lead is the Manager hue at 60% over the page; a muted Manager fades it below a hue, so it reads as the lighter Manager strip"),
-        ("nord", "Lead grey", "Lead is the Manager hue at 60% over the page; a muted Manager fades it below a hue, so it reads as the lighter Manager strip"),
         ("ayu-light", "Pinned~warning", "Pinned is the theme accent, which shares the warning hue; it keeps the accent"),
         ("ayu-dark", "Pinned~warning", "Pinned is the theme accent, which shares the warning hue; it keeps the accent"),
         ("ayu-mirage", "Pinned~warning", "Pinned is the theme accent, which shares the warning hue; it keeps the accent"),
