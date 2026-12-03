@@ -2942,58 +2942,79 @@ fn saved_intents(rig: &Rig) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-fn has_notice(rig: &Rig, chat: &str, needle: &str) -> bool {
+fn transcript_has(rig: &Rig, chat: &str, needle: &str) -> bool {
     rig.core.doc_host.open(chat).unwrap().doc().read_entries().unwrap().iter().any(|entry| entry.parts.iter()
         .any(|part| matches!(part, mast_doc::MessagePart::Text { text, .. } if text.contains(needle))))
 }
 
-// Regression (07c92b4e): the successor's first turn started after the launch
-// stopped waiting, and the source never fell quiet again, so the commit never
-// ran: the successor worked as Manager without the role's scope.
+// Regression (07c92b4e): the 1 s settle race. The successor's first turn
+// started more than 1 s after it was queued, so the launch returned Queued;
+// the retry waited for a quiet source, and the user kept the old Manager busy,
+// so the commit never ran and the successor worked without the scope.
 #[tokio::test(flavor = "multi_thread")]
-async fn automatic_handoff_commits_a_started_successor_while_the_source_stays_busy() {
-    use std::sync::atomic::Ordering::SeqCst;
+async fn automatic_handoff_gives_the_scope_to_a_successor_that_started_after_the_settle() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
     let rig = rig().await;
     mark_project(&rig).await;
-    let (source, worker, pending, permits) =
-        interrupted_automatic_handoff(&rig, "busy-source", LaunchStep::TurnQueued, Some("busy-source-parent")).await;
-    let successor = pending.to_chat_id.clone();
-    wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains("coordinator hand-off")),
-        "the successor's first turn to start").await;
-    settle(&rig, &successor).await;
-    // The user keeps the old Manager busy, as on the real desktop.
-    let busy = "The user keeps talking to the old Manager";
-    rig.mock.hold_matching(Some(busy));
-    continue_chat(&rig, &source, "busy-source-user", busy).await.unwrap();
-    wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains(busy)), "busy source turn").await;
-    assert_eq!(manager_chat(&rig).as_deref(), Some(source.as_str()));
-    permits.store(usize::MAX, SeqCst);
-    wait_for(|| manager_chat(&rig).as_deref() == Some(successor.as_str()), "the started successor to take the role").await;
-    wait_for(|| rig.core.workspace.chat(&source).unwrap().unwrap().archived, "the source to be retired").await;
-    assert!(rig.core.workspace.part_done_hand_off_from(&source).is_none());
-    assert_eq!(rig.core.workspace.chat(&worker).unwrap().unwrap().parent_chat_id.as_deref(), Some(successor.as_str()));
-    publish_manager_status(&rig.core, &rig.client, &successor, "busy-source-successor-status").await;
-    wait_for(|| saved_intents(&rig).is_empty(), "the intent to clear").await;
+    let source = launch(&rig, &manager_params(&rig, "late-start-source", "Start managing")).await.unwrap().chat_id;
+    settle(&rig, &source).await;
+    let worker = "late-start-worker";
+    rig.core.workspace.create_chat_with_parent(worker, Some(SPACE), Some(DEVICE), None, None, Some(source.clone())).unwrap();
+    // Every chat but the source dispatches late while `late` is set.
+    let late = Arc::new(AtomicBool::new(true));
+    let (holding, owner) = (late.clone(), source.clone());
+    rig.core.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(move |event, chat| {
+        event == "hold_command_drain" && chat != owner && holding.load(SeqCst)
+    })));
+    let threshold = "Threshold turn for the late successor";
+    rig.mock.hold_matching(Some(threshold));
+    continue_chat(&rig, &source, "late-start-trigger", threshold).await.unwrap();
+    wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains(threshold)), "threshold turn").await;
+    rig.core.doc_host.open(&source).unwrap().doc().update_context_usage(Some(92), Some(100)).unwrap();
     rig.mock.hold_matching(None);
     rig.mock.release();
+    wait_for(|| rig.core.workspace.part_done_hand_off_from(&source).is_some(), "the reserved, part-done hand-off").await;
+    let successor = rig.core.workspace.part_done_hand_off_from(&source).unwrap().to_chat_id;
+    // Past the launch's 1 s settle: it has returned Queued without committing.
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert_eq!(manager_chat(&rig).as_deref(), Some(source.as_str()));
+    // The user keeps the old Manager busy, as on the real desktop, and queues
+    // one more message behind its running turn.
+    let busy = "The user keeps talking to the old Manager";
+    rig.mock.hold_matching(Some(busy));
+    continue_chat(&rig, &source, "late-start-busy", busy).await.unwrap();
+    wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains(busy)), "busy source turn").await;
+    let queued = "Queued behind the old Manager's busy turn";
+    rig.client.call(methods::QUEUE_MESSAGE, json!({
+        "chatId": source, "messageId": "late-start-queued", "text": queued, "attachments": [], "holdForTurnEnd": true,
+    })).await.unwrap();
+    // Let any retry begun before the source got busy finish its settle.
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    assert_eq!(manager_chat(&rig).as_deref(), Some(source.as_str()));
+    // Now the successor's first turn starts, well after it was queued.
+    late.store(false, SeqCst);
+    rig.core.doc_host.kick_drains();
+    wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains("coordinator hand-off")),
+        "the successor's late first turn").await;
+    // The wait for the busy source is bounded: the scope moves anyway.
+    wait_for(|| manager_chat(&rig).as_deref() == Some(successor.as_str()), "the started successor to take the role").await;
+    let source_row = rig.core.workspace.chat(&source).unwrap().unwrap();
+    assert!(source_row.archived, "the source is retired in the commit itself");
+    assert!(rig.core.workspace.part_done_hand_off_from(&source).is_none());
+    assert_eq!(rig.core.workspace.chat(worker).unwrap().unwrap().parent_chat_id.as_deref(), Some(successor.as_str()));
+    publish_manager_status(&rig.core, &rig.client, &successor, "late-start-successor-status").await;
+    rig.mock.hold_matching(None);
+    rig.mock.release();
+    wait_for(|| transcript_has(&rig, &successor, queued), "the queued message to reach the successor").await;
+    wait_for(|| saved_intents(&rig).is_empty(), "the intent to clear").await;
+    rig.core.sessions.agent_tokens().manager_status().set_test_hook(None);
     rig.core.shutdown().await;
 }
 
-// Regression (07c92b4e): a parked intent whose successor was moved under
-// another parent (by its own parent's hand-off) failed forever on the parent
-// check of the launch it froze.
-#[tokio::test(flavor = "multi_thread")]
-async fn parked_automatic_handoff_resumes_after_its_successor_was_reparented() {
-    let rig = rig().await;
-    mark_project(&rig).await;
-    let (source, worker, pending, _permits) =
-        interrupted_automatic_handoff(&rig, "moved-successor", LaunchStep::WorkersTransferred, Some("moved-old-parent")).await;
-    let successor = pending.to_chat_id.clone();
-    rig.core.workspace.create_chat_with_parent("moved-new-parent", Some(SPACE), Some(DEVICE), None, None, None).unwrap();
-    assert!(rig.core.workspace.set_chat_parent(&successor, Some("moved-new-parent"), "test", 2).unwrap());
-
-    // Restart with the intent parked, as a conflicting change left it.
+/// A Manager under `old_parent`, whose automatic hand-off stopped after
+/// moving its Worker, restarted with the intent parked.
+async fn restart_with_parked_intent(rig: Rig) -> Rig {
     let Rig { _tmp, core, mock, client, root, repo, item } = rig;
     drop(client);
     core.shutdown().await;
@@ -3007,13 +3028,58 @@ async fn parked_automatic_handoff_resumes_after_its_successor_was_reparented() {
     registry.register(Arc::new(mock.clone()));
     let core = EngineCore::assemble(&root.join("data"), Arc::new(registry), HarnessId::Mock, None).unwrap();
     let client = mast_rpc::memory_client(core.rpc_service());
-    let rig = Rig { _tmp, core, mock, client, root, repo, item };
+    Rig { _tmp, core, mock, client, root, repo, item }
+}
 
+// Regression (07c92b4e): a parked intent whose successor moved with its
+// source's parent (that parent handed off) failed forever on the parent check
+// of the launch it froze.
+#[tokio::test(flavor = "multi_thread")]
+async fn parked_automatic_handoff_resumes_after_its_parent_handed_off() {
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let (source, worker, pending, _permits) =
+        interrupted_automatic_handoff(&rig, "moved-successor", LaunchStep::WorkersTransferred, Some("moved-old-parent")).await;
+    let successor = pending.to_chat_id.clone();
+    assert_eq!(rig.core.workspace.chat(&successor).unwrap().unwrap().parent_chat_id.as_deref(), Some("moved-old-parent"));
+    // The Manager's parent hands off: its children (the Manager and the
+    // reserved successor) move to the new parent.
+    rig.core.workspace.create_chat_with_parent("moved-new-parent", Some(SPACE), Some(DEVICE), None, None, None).unwrap();
+    rig.core.workspace.hand_off_chat_children("moved-old-parent", "moved-new-parent", "moved-old-parent", 2).unwrap();
+    rig.core.workspace.set_chat_archived("moved-old-parent", true).unwrap();
+    assert_eq!(rig.core.workspace.chat(&successor).unwrap().unwrap().parent_chat_id.as_deref(), Some("moved-new-parent"));
+
+    let rig = restart_with_parked_intent(rig).await;
     wait_for(|| manager_chat(&rig).as_deref() == Some(successor.as_str()), "the parked intent to resume").await;
-    wait_for(|| rig.core.workspace.chat(&source).unwrap().unwrap().archived, "the source to be retired").await;
+    assert!(rig.core.workspace.chat(&source).unwrap().unwrap().archived);
     assert_eq!(rig.core.workspace.chat(&successor).unwrap().unwrap().parent_chat_id.as_deref(), Some("moved-new-parent"));
     assert_eq!(rig.core.workspace.chat(&worker).unwrap().unwrap().parent_chat_id.as_deref(), Some(successor.as_str()));
     publish_manager_status(&rig.core, &rig.client, &successor, "moved-successor-status").await;
+    wait_for(|| saved_intents(&rig).is_empty(), "the intent to clear").await;
+    rig.core.shutdown().await;
+}
+
+// The parent re-derived at resume is the only move accepted: a successor put
+// under an unrelated chat is refused, and the parked intent is then cancelled
+// whole instead of left holding the role.
+#[tokio::test(flavor = "multi_thread")]
+async fn parked_automatic_handoff_refuses_a_successor_moved_elsewhere() {
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let (source, worker, pending, _permits) =
+        interrupted_automatic_handoff(&rig, "stray-successor", LaunchStep::WorkersTransferred, Some("stray-parent")).await;
+    let successor = pending.to_chat_id.clone();
+    rig.core.workspace.create_chat_with_parent("stray-elsewhere", Some(SPACE), Some(DEVICE), None, None, None).unwrap();
+    assert!(rig.core.workspace.set_chat_parent(&successor, Some("stray-elsewhere"), "test", 2).unwrap());
+
+    let rig = restart_with_parked_intent(rig).await;
+    wait_for(|| transcript_has(&rig, &source, "was cancelled"), "the refused intent to be cancelled").await;
+    assert!(transcript_has(&rig, &source, &format!("Chat {source} holds the Manager role")));
+    assert!(transcript_has(&rig, &source, "another parent"));
+    assert_eq!(manager_chat(&rig).as_deref(), Some(source.as_str()));
+    assert!(!rig.core.workspace.chat(&source).unwrap().unwrap().archived);
+    assert!(rig.core.workspace.chat(&successor).unwrap().unwrap().archived);
+    assert_eq!(rig.core.workspace.chat(&worker).unwrap().unwrap().parent_chat_id.as_deref(), Some(source.as_str()));
     wait_for(|| saved_intents(&rig).is_empty(), "the intent to clear").await;
     rig.core.shutdown().await;
 }
@@ -3031,8 +3097,9 @@ async fn parked_automatic_handoff_that_cannot_finish_is_cancelled_visibly() {
     let successor = pending.to_chat_id.clone();
     rig.core.workspace.set_chat_archived(&successor, true).unwrap();
     permits.store(usize::MAX, SeqCst);
-    wait_for(|| has_notice(&rig, &source, "was cancelled"), "a visible cancellation notice").await;
-    assert!(has_notice(&rig, &source, "Automatic handoff paused"));
+    wait_for(|| transcript_has(&rig, &source, "was cancelled"), "a visible cancellation notice").await;
+    assert!(transcript_has(&rig, &source, "Automatic handoff paused"));
+    assert!(transcript_has(&rig, &source, &format!("Chat {source} holds the Manager role")));
     wait_for(|| saved_intents(&rig).is_empty(), "the intent to clear").await;
     // Whole: the source keeps the role with no reservation and its Worker.
     assert_eq!(manager_chat(&rig).as_deref(), Some(source.as_str()));
@@ -3071,7 +3138,7 @@ async fn manual_handoff_replaces_a_parked_automatic_handoff() {
 
     let manual = hand_off_by_hand(&rig, &source, "replaced-intent-manual").await;
     assert_ne!(manual, automatic);
-    assert!(has_notice(&rig, &source, "a manual hand-off replaced it"));
+    assert!(transcript_has(&rig, &source, &format!("a manual hand-off to chat {manual} replaced it")));
     assert!(saved_intents(&rig).is_empty());
     assert_eq!(rig.core.workspace.chat(&worker).unwrap().unwrap().parent_chat_id.as_deref(), Some(manual.as_str()));
     wait_for(|| rig.core.workspace.chat(&source).unwrap().unwrap().archived, "the source to be retired").await;
