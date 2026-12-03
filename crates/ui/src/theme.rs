@@ -1105,12 +1105,32 @@ impl Theme {
     }
 
     /// Shared background for the editor host and the adjacent Files column.
+    /// Every panel but the Overview rail sits on the opaque page background
+    /// (D-61), so this is [`Self::page_bg`] on glass and opaque windows alike.
     pub fn panel_bg(&self) -> Hsla {
-        if self.is_glass() {
-            self.bg.opacity(0.4)
-        } else {
-            self.bg
-        }
+        self.page_bg()
+    }
+
+    /// The page background (`--bg`) for every panel except the Overview rail:
+    /// main content, the right pane, settings navigation, review and
+    /// walkthrough lists, the artifact contents rail, popover header and
+    /// footer strips and the title bar. Always opaque, so a frosted window
+    /// keeps its glass only on the rail ([`Self::rail_bg`]).
+    pub fn page_bg(&self) -> Hsla {
+        hsla(self.bg.h, self.bg.s, self.bg.l, 1.0)
+    }
+
+    /// The Overview rail of chats and work items: the only panel on the
+    /// sidebar grey (`--shell`), frosted when the window is glass (D-61).
+    pub fn rail_bg(&self) -> Hsla {
+        self.glass()
+    }
+
+    /// Inset fill (`--inset`, the mockup's hover tint) for user bubbles,
+    /// answer inputs, callouts, code blocks and menu cards. These used the
+    /// sidebar grey before the rail became its only owner.
+    pub fn inset_bg(&self) -> Hsla {
+        self.element_hover
     }
 
     /// Whether FLOATING surfaces (popovers, the composer pill) paint their
@@ -2349,6 +2369,37 @@ mod tests {
                 let token: Hsla = gpui::rgb(role.hex(model)).into();
                 assert_eq!(theme.role_stripe(stripe), token, "{id} {role:?}");
             }
+        }
+    }
+
+    #[test]
+    fn only_the_rail_wears_the_sidebar_grey_and_glass() {
+        let registry = ThemeRegistry::builtin();
+        for variant in registry.families.iter().flat_map(|family| &family.variants) {
+            for preference in SurfacePreference::ALL {
+                let theme = Theme::from_variant(variant, AccentSelection::ThemeDefault, preference);
+                let page = theme.page_bg();
+                assert_eq!(page.a, 1.0, "{}: content stays opaque under {preference:?}", variant.id);
+                assert_eq!((page.h, page.s, page.l), (theme.bg.h, theme.bg.s, theme.bg.l));
+                assert_eq!(theme.panel_bg(), page, "{}: the right pane is page background", variant.id);
+                assert_eq!(theme.rail_bg(), theme.glass(), "{}: the rail keeps its glass", variant.id);
+                assert_eq!(theme.inset_bg(), theme.element_hover, "{}: inset fills are the hover tint", variant.id);
+            }
+        }
+        // Translucency still works where it is on: the rail is glass, the page
+        // is not.
+        let frosted = Theme::for_selection(
+            Appearance::Dark,
+            "mast-dark",
+            AccentSelection::ThemeDefault,
+            SurfacePreference::Frosted,
+        );
+        if frosted.is_glass() {
+            assert!(frosted.rail_bg().a < 1.0);
+        }
+        assert_eq!(frosted.page_bg().a, 1.0);
+        for theme in [Theme::light(), Theme::dark()] {
+            assert_ne!(theme.page_bg(), theme.surface, "page and rail must differ");
         }
     }
 

@@ -600,7 +600,7 @@ impl Shell {
         // Glass: per-glyph EdgeFade scope over the chips' own opacity ramps;
         // opaque: painted gradients in the shell surface tone.
         let glass = theme.is_glass();
-        let bar_bg = theme.surface;
+        let bar_bg = theme.page_bg();
         let region = div()
             .relative()
             .min_w_0()

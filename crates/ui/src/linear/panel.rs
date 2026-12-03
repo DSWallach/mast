@@ -1790,7 +1790,7 @@ impl Render for LinearPanel {
             .flex_col()
             .border_r_1()
             .border_color(theme.border)
-            .bg(theme.surface)
+            .bg(theme.page_bg())
             .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 this.space_menu_key_down(event, window, cx)
             }))

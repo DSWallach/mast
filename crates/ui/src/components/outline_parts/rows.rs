@@ -8,7 +8,7 @@ pub fn outline_tree(theme: &Theme) -> Stateful<Div> {
         .debug_selector(|| "work-outline".into())
         .when_some(
             theme.ui_style.design_roles.outline_page_surface,
-            |el, page| el.bg(if page { theme.bg } else { theme.surface }),
+            |el, page| el.when(page, |el| el.bg(theme.page_bg())),
         )
 }
 
@@ -16,7 +16,7 @@ pub fn outline_overview_header(theme: &Theme) -> Div {
     div()
         .when_some(
             theme.ui_style.design_roles.outline_page_surface,
-            |el, page| el.bg(if page { theme.bg } else { theme.surface }),
+            |el, page| el.when(page, |el| el.bg(theme.page_bg())),
         )
 }
 

@@ -502,7 +502,7 @@ pub fn conversation_answer_input(theme: &Theme, selector: String) -> Div {
         .rounded(px(theme.ui_style.tokens.control_radius.unwrap_or(6.0)))
         .border_1()
         .border_color(theme.border_strong)
-        .bg(theme.surface)
+        .bg(theme.inset_bg())
         .px(crate::typography::ui_rems(8.0))
         .py(crate::typography::ui_rems(5.0))
 }

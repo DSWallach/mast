@@ -2411,7 +2411,7 @@ fn render_code_block(
                         .border_color(theme.border)
                         .rounded(px(6.0))
                         .p(px(6.0))
-                        .bg(theme.surface)
+                        .bg(theme.inset_bg())
                         .child(input),
                 )
                 .child(

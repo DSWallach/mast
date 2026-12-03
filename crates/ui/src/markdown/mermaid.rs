@@ -39,7 +39,7 @@ impl Palette {
         Self {
             dark: theme.appearance.is_dark(),
             font: theme.font_sans.to_string(),
-            background: color(theme.surface, theme.bg),
+            background: color(theme.inset_bg(), theme.bg),
             raised: color(theme.surface_raised, theme.bg),
             text: color(theme.text, theme.bg),
             muted: color(theme.text_muted, theme.bg),

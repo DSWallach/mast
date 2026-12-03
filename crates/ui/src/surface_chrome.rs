@@ -38,9 +38,5 @@ pub(crate) fn toolbar(theme: &Theme) -> Div {
         .border_t_1()
         .border_b_1()
         .border_color(theme.border)
-        .bg(if theme.is_glass() {
-            theme.surface.opacity(0.26)
-        } else {
-            theme.surface
-        })
+        .bg(theme.page_bg())
 }

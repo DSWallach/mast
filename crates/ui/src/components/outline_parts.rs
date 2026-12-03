@@ -368,7 +368,7 @@ pub fn outline_input_frame(
         .rounded(px(theme.ui_style.tokens.control_radius.unwrap_or(4.0)))
         .border_1()
         .border_color(theme.accent)
-        .bg(theme.surface)
+        .bg(theme.inset_bg())
         .child(input.clone())
 }
 
@@ -426,7 +426,7 @@ pub fn outline_code_block(text: String, muted: bool, theme: &Theme) -> Div {
         .rounded(px(theme.ui_style.tokens.control_radius.unwrap_or(4.0)))
         .border_1()
         .border_color(theme.border.opacity(0.7))
-        .bg(theme.surface)
+        .bg(theme.inset_bg())
         .font_family(theme.font_mono.clone())
         .text_size(crate::typography::ui_rems(10.5))
         .text_color(if muted { theme.text_muted } else { theme.text })
@@ -573,18 +573,8 @@ pub fn outline_details_frame(theme: &Theme) -> Stateful<Div> {
         .flex_col()
         .border_l_1()
         .border_color(theme.border)
-        .bg(
-            if theme
-                .ui_style
-                .design_roles
-                .details_page_surface
-                .unwrap_or(false)
-            {
-                theme.bg
-            } else {
-                theme.surface
-            },
-        )
+        // A right pane: always the page background (D-61).
+        .bg(theme.page_bg())
         .when_some(theme.ui_style.design_roles.details_border, |el, visible| {
             el.border_color(if visible {
                 theme.border

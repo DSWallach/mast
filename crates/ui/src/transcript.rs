@@ -1553,7 +1553,7 @@ impl Render for BlobFetchErrorTooltip {
             .rounded(px(8.0))
             .border_1()
             .border_color(crate::theme::hairline(0.1))
-            .bg(theme.surface)
+            .bg(theme.surface_overlay)
             .text_size(px(12.0))
             .line_height(px(17.0))
             .text_color(theme.text_muted)
