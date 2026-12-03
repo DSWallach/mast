@@ -8490,6 +8490,7 @@ async fn adopting_a_manager_does_not_trigger_a_reminder() {
     use mast_proto::StandingRoleKind;
     let rig = rig().await;
     let item = create_item(&rig, "status-first-item", "Manager", None).await;
+    update_item(&rig, "status-first-project", &item, json!({ "isProject": true })).await.unwrap();
     plant_stamped_status(&rig, "status-first-doc", &item, 2).await;
     let first = "first-manager-chat";
     rig.core

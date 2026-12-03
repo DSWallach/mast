@@ -3333,6 +3333,7 @@ async fn scheduled_shutdown_cancels_wait_for_handoff_gate() {
 #[tokio::test(flavor = "multi_thread")]
 async fn manager_send_allows_rowless_chat_but_rejects_incomplete_handoff() {
     let rig = rig().await;
+    mark_project(&rig).await;
     let rowless = "document-only-send";
     assert!(rig.core.workspace.chat(rowless).unwrap().is_none());
     rig.client.call(methods::QUEUE_MESSAGE, json!({ "chatId": rowless, "messageId": "rowless-message", "text": "Document-only message", "attachments": [], "holdForTurnEnd": true })).await.expect("rowless send remains supported");

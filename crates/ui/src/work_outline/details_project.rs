@@ -230,7 +230,6 @@ impl WorkItemDetails {
             picker = picker
                 .px(px(8.0))
                 .py(px(6.0))
-                .rounded(px(6.0))
                 .bg(theme.surface_raised)
                 .border_l(px(3.0))
                 .border_color(if active { theme.accent } else { theme.border });
