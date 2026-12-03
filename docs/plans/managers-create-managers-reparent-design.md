@@ -23,7 +23,7 @@ No new stored fields.
 | Lead / worker | no | no | no | no | no |
 | Admin chat | yes (existing) | existing UI/mast_manage only | existing | any, **always needs David's approval** | with approval |
 
-Rules common to every path: same Space; neither chat archived; the moved chat is not the caller's own ancestor; a chat holding a standing role may be reparented but keeps its slot; one live holder per slot (`adopt_standing_role` owns that); role budget checks stay in the existing launch path. A reparent also moves wake routing and `report_to_parent`, because both read `parentChatId` at call time. Pending queued wakes for the moved chat are re-targeted to the new parent in the same operation.
+Rules common to every path: same Space; neither chat archived; the moved chat is not the caller's own ancestor; a chat holding a standing role may be reparented but keeps its slot; one live holder per slot (`adopt_standing_role` owns that); role budget checks stay in the existing launch path. A reparent also moves wake routing and `report_to_parent`, because both read `parentChatId` at call time. Wake routing reads the parent from the chat list the wake service ingests, not at delivery time, so events already held for the old parent would stay with it. Instead `ingest_chats` notices a parent change and moves the events still held for that worker from the old parent to the new one (`WakeCore::retarget_worker_held`, plus the persisted wake store), so every reparent path is covered. Events already queued in a turn or delivered stay with the old parent.
 
 ## 3. Tool / RPC surface
 - `create_chat`: `standingRole: "manager"` accepted from a Manager caller when `workItemId` is a project strictly inside the caller's project (the project step may come first in a `work_outline_admin` batch). New chat gets `parent = caller` and is placed in the project's Manager slot via the existing `adopt_standing_role`/Lead launch path (`keeps_parent: true`). Other roles stay refused. Schema cost: one enum value, no new tool.
@@ -37,13 +37,13 @@ Rules common to every path: same Space; neither chat archived; the moved chat is
 `chat_parent_cycle`: starting at `new_parent`, follow `parentChatId`; refuse if `chat_id` is met, if `new_parent == chat_id`, or the walk exceeds the chat count (an existing cycle). Also refuse a new parent that is archived. Checked inside the registry transaction right before the write, so a racing reparent cannot create a loop.
 
 ## 5. Admin ownership approval
-- In admin mode, any `reparent_chat` step (and `adopt_manager` into a slot of a project outside the admin's own scope) is forced down the approval path regardless of weight or `skip_bulk_confirmation`: `bulk = bulk || has_ownership_step`, and the skip flag is ignored for it.
-- The request is the existing `Approve` user action request with text "Approve ownership change: <chat> from <old parent> to <new parent>", preview lines naming both chats' titles and ids. Same `confirmToken` handshake (30 min, one use, tied to the exec key and preview hash).
+- In admin mode, any `reparent_chat` step (an admin `adopt_manager` is refused outright; the user adopts from the Details tab) is forced down the approval path regardless of weight or `skip_bulk_confirmation`: `bulk = bulk || has_ownership_step`, and the skip flag is ignored for it.
+- The request is the existing `Approve` user action request with text "Approve ownership change: <chat> from <old parent> to <new parent>", preview lines naming both chats' titles and ids. Every chat and new parent must be in the admin grant's Space (refused otherwise), and the request text names the Space. Same `confirmToken` handshake (30 min, one use, tied to the exec key and preview hash).
 - Approval counts only when the resolution is `by.kind == User` and outcome `approved`. No policy file, no auto-approve, no Manager approval substitutes. A Manager reaching for an out-of-scope reparent gets `forbidden`, not a request.
 - UI-driven reparents are the user acting directly and need no extra approval.
 
 ## 6. UI entry points
-- Chat context menu (sidebar and chat header): "Move under…" opens a picker of eligible parents (non-archived, same Space and project, excluding the chat's own descendants, computed with the same cycle check). Error text from `ReparentRefusal`.
+- Chat context menu (sidebar and chat header): "Move under…" opens a picker of eligible parents (non-archived, same Space and project, excluding the chat's own descendants, computed with the same cycle check). A refusal is shown as a notice ("Could not move the chat: <reason>").
 - Project Details tab, Manager row: when the slot is vacant, "Use Existing Chat" already lists ordinary chats; it additionally lists chats the viewer could reparent. No new surface otherwise.
 - Follow the mast-ui-render skill for the picker.
 

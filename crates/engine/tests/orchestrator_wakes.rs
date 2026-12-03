@@ -521,6 +521,32 @@ async fn hand_off_reparents_workers_and_moves_held_reports() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reparented_worker_takes_its_held_reports_to_the_new_parent() {
+    let rig = Rig::new().await;
+    rig.core.workspace.create_space("reparent-space", &rig.core.device_id, "/tmp", None, false).unwrap();
+    for (id, parent) in [("old", None), ("new", None), ("moving", Some("old")), ("staying", Some("old"))] {
+        rig.core.workspace.create_chat_with_parent(id, Some("reparent-space"), Some(&rig.core.device_id), None, None, parent.map(str::to_owned)).unwrap();
+    }
+    let settings = WakeSettings { auto_continue: true, ..WakeSettings::default() };
+    rig.wakes.set_settings("old", settings).await;
+    rig.wakes.set_settings("new", settings).await;
+    rig.wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
+    rig.wakes.report_to_parent("moving", "before the move").await.unwrap();
+    rig.wakes.report_to_parent("staying", "unrelated").await.unwrap();
+    assert_eq!(rig.wakes.status("old").held.len(), 2);
+    assert!(rig.core.workspace.set_chat_parent("moving", Some("new"), "test", 1).unwrap());
+    rig.wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
+    let old: Vec<String> = rig.wakes.status("old").held.iter().map(|e| e.worker_chat_id.clone()).collect();
+    let new: Vec<String> = rig.wakes.status("new").held.iter().map(|e| e.worker_chat_id.clone()).collect();
+    assert_eq!(old, vec!["staying"]);
+    assert_eq!(new, vec!["moving"]);
+    let result = rig.wakes.report_to_parent("moving", "after the move").await.unwrap();
+    assert_eq!(result.parent_chat_id, "new");
+    assert_eq!(rig.wakes.status("new").held.len(), 2);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_hand_off_reparents_an_idle_and_a_running_worker_with_their_settings_and_held_reports() {
     let rig = Rig::new().await;
     rig.core.workspace.create_space("mixed-space", &rig.core.device_id, "/tmp", None, false).unwrap();

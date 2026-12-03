@@ -683,9 +683,20 @@ impl AgentToolsService {
         enum Op { Reparent(mast_proto::ReparentChatParams), Adopt(mast_proto::AdoptManagerChatParams) }
         let mut ops = Vec::new();
         let mut lines = Vec::new();
+        // An admin grant covers one Space: every chat it moves, and every new
+        // parent, must live in it.
+        let in_admin_space = |id: &str| manager_root.is_some() || self.workspace.chat(id).ok().flatten().is_some_and(|chat| chat.space_id.as_deref() == Some(space));
         for (i, step) in actions.iter().enumerate() {
             let at = |e: AgentToolError| step_error(i, e);
             let chat_id = text(step, "chatId").map_err(at)?;
+            if !in_admin_space(&chat_id) {
+                return Err(step_error(i, forbidden(format!("chat {chat_id} is not in this admin chat's Space"))));
+            }
+            if let Some(Value::String(parent)) = step.get("parentChatId")
+                && !in_admin_space(parent)
+            {
+                return Err(step_error(i, forbidden(format!("parent chat {parent} is not in this admin chat's Space"))));
+            }
             if step.get("op").and_then(Value::as_str) == Some("adopt_manager") {
                 let project = text(step, "projectId").map_err(at)?;
                 lines.push(format!("Make chat {} the Manager of {}", title(&chat_id), project));
@@ -1089,7 +1100,16 @@ impl AgentToolsService {
         let request_text = format!(
             "{} {}",
             if ownership {
-                format!("Approve ownership change: {count} chat parent change{}", if count == 1 { "" } else { "s" })
+                let space_name = context
+                    .admin_space
+                    .as_deref()
+                    .and_then(|id| self.workspace.space(id).ok().flatten())
+                    .map(|space| {
+                        let name = space.name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| space.path.rsplit('/').find(|part| !part.is_empty()).unwrap_or(&space.path).to_owned());
+                        format!(" in Space \"{name}\"")
+                    })
+                    .unwrap_or_default();
+                format!("Approve ownership change: {count} chat parent change{}{space_name}", if count == 1 { "" } else { "s" })
             } else {
                 format!("Approve bulk change: {count} outline changes")
             },

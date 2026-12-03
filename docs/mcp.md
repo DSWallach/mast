@@ -234,17 +234,22 @@ vacant. Make the item a project first with a `work_outline_admin` `project` or
 reports up with `report_to_parent` and the caller can message it. To put an
 existing chat in the slot instead, send a `work_outline_admin` `adopt_manager`
 step `{projectId, chatId}` in its own call; the chat may be one the caller
-started.
+started. An admin chat cannot adopt a Manager at all: the call is refused and
+the user does it from the project's Details tab.
 
 Reparenting: `work_outline_admin` takes `reparent_chat {chatId, parentChatId|null}`
 in its own call (never mixed with outline steps). A Manager may move chats
 assigned inside its project under itself or another chat of the project; cycles,
 archived chats and cross-Space moves are refused. An admin chat may reparent any
-chat in its Space, but every such call opens an "Approve ownership change"
-Required Action and runs only after the user themself approves it
+chat in its Space (the moved chat and the new parent must both be in the Space
+the admin grant covers), but every such call opens an "Approve ownership change"
+Required Action naming the Space and runs only after the user themself approves it
 (`skipBulkConfirmation` does not apply, and an agent's resolve does not count).
 The UI offers "Move under <Manager or Lead>" and "Detach from parent chat" on a
-chat's menu, through the `ReparentChat` RPC (`chat-reparent-v1`).
+chat's menu, through the `ReparentChat` RPC (`chat-reparent-v1`); a refused move shows a
+notice with the reason. Held Worker updates about a moved chat follow it to its
+new parent; updates already delivered stay with the old one, and later reports
+go to the new parent.
 
 `create_chat` takes an optional `role` of `verifier` or `reviewer`. It narrows the
 child to the Verifier list, needs a `workItemId`, never goes with `standingRole`,

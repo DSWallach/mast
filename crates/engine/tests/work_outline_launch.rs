@@ -8906,6 +8906,16 @@ async fn a_manager_started_by_a_chat_keeps_that_chat_as_its_parent() {
     rig.core.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_manager_started_from_the_ui_has_no_parent() {
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let chat = launch(&rig, &manager_params(&rig, "ui-manager", "Manage this project")).await.unwrap().chat_id;
+    wait_for(|| manager_chat(&rig).as_deref() == Some(chat.as_str()), "Manager role").await;
+    assert_eq!(rig.core.workspace.chat(&chat).unwrap().unwrap().parent_chat_id, None);
+    rig.core.shutdown().await;
+}
+
 fn reparent_params(chat: &str, parent: Option<&str>, op: &str) -> mast_proto::ReparentChatParams {
     mast_proto::ReparentChatParams { chat_id: chat.into(), parent_chat_id: parent.map(Into::into), operation_id: op.into(), target_device_id: None }
 }

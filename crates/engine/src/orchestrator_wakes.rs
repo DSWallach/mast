@@ -2348,6 +2348,27 @@ impl OrchestratorWakes {
                     last_active: chat.last_message_at.unwrap_or(chat.created_at).timestamp_millis(),
                 };
                 let prev = state.chats.insert(chat.id.clone(), info.clone());
+                // A reparented worker's events still held for its old parent
+                // follow it to the new one; events already delivered stay.
+                if seeded
+                    && let Some(old) = prev.as_ref().and_then(|p| p.parent.clone())
+                    && prev.as_ref().is_some_and(|p| p.parent != info.parent)
+                {
+                    let from = hand_off_destination(&state.handed_off_to, &old).to_owned();
+                    if let Some(to) = parents_of(&state, &chat.id).into_iter().next() {
+                        let ids = state.core.retarget_worker_held(&from, &to, &chat.id);
+                        if !ids.is_empty() {
+                            let ids: HashSet<String> = ids.into_iter().collect();
+                            if let Some(persistence) = lock(&self.inner.event_turns.persistence).as_mut() {
+                                persistence.store.transfer(&from, &to, &ids);
+                                if let Err(error) = persistence.write() {
+                                    tracing::warn!(%error, "could not save wake events moved with a reparented chat");
+                                }
+                            }
+                            recorded.insert(to);
+                        }
+                    }
+                }
                 if info.archived && prev.as_ref().is_none_or(|previous| !previous.archived) {
                     archived.push(chat.id.clone());
                     // An archived worker's autonomous-rail state is dropped.

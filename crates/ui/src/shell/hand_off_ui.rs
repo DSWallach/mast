@@ -99,11 +99,12 @@ impl Shell {
             operation_id: crate::work_outline::actions::new_operation_id(),
             target_device_id: None,
         });
-        cx.spawn(async move |_, _| {
+        cx.spawn(async move |this, cx| {
             // The registry change reaches the chat list through its own watch;
-            // a refusal has nowhere to show here yet, so it is only logged.
+            // a refusal is shown as a notice.
             if let Err(error) = task.await {
                 tracing::warn!(error = %error.message, "could not reparent the chat");
+                this.update(cx, |this, cx| this.show_notice(format!("Could not move the chat: {}", error.message), None, cx)).ok();
             }
         })
         .detach();
