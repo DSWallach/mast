@@ -1993,6 +1993,16 @@ impl EngineRpc {
                     capability: mast_proto::capabilities::MANAGER_ROLE_V1.into(),
                 }));
             }
+            // An older owner would not hold a Space Manager's worker to
+            // read-only and Ask, nor refuse it inside a coordinated project.
+            if p.parent_chat_id.as_deref().is_some_and(|parent| self.workspace.chat_was_space_manager(parent))
+                && !device.supports(mast_proto::capabilities::SPACE_MANAGER_V1)
+            {
+                return Err(blocked(ExecutionValidationError::HostUnsupported {
+                    device_id: owner,
+                    capability: mast_proto::capabilities::SPACE_MANAGER_V1.into(),
+                }));
+            }
             let mut forwarded = p.clone();
             forwarded.target_device_id = Some(owner.clone());
             let params = serde_json::to_value(&forwarded)

@@ -288,7 +288,19 @@ fn check_manager_handoff_reservation(
     scope: Option<&str>,
 ) -> Result<(), String> {
     let Some(scope) = scope else { return Ok(()) };
-    let kind = mast_proto::StandingRoleKind::Manager;
+    check_standing_handoff_reservation(doc, mast_proto::StandingRoleKind::Manager, from, to, operation, scope)
+}
+
+/// `from` still holds the `kind` role on `scope`, the reservation for `to`
+/// under `operation` is the saved one, and `from` is not archived.
+fn check_standing_handoff_reservation(
+    doc: &RegistryDoc,
+    kind: mast_proto::StandingRoleKind,
+    from: &str,
+    to: &str,
+    operation: &str,
+    scope: &str,
+) -> Result<(), String> {
     let owns_role = doc.standing_role_chat(kind, scope).as_deref() == Some(from);
     let owns_reservation = doc
         .pending_standing_hand_off(kind, scope)
@@ -303,7 +315,10 @@ fn check_manager_handoff_reservation(
         .is_some_and(|chat| !chat.archived);
     if !owns_role || !owns_reservation || !active {
         return Err(
-            "The Manager role or its saved reservation changed before handoff could commit".into(),
+            format!(
+                "The {} role or its saved reservation changed before handoff could commit",
+                if kind == mast_proto::StandingRoleKind::SpaceManager { "Space Manager" } else { "Manager" },
+            ),
         );
     }
     Ok(())
@@ -1463,6 +1478,22 @@ impl WorkspaceHost {
     ) -> Result<Option<mast_proto::StandingRole>, String> {
         self.mutate(|doc| {
             check_manager_handoff_reservation(doc, from, to, operation, manager_scope)?;
+            doc.rotate_standing_role_for_chat(from, to)
+        })
+    }
+
+    /// [`Self::rotate_standing_role_for_handoff`] for a Space Manager: the
+    /// rotation commits only while `from` still holds the Space's role and
+    /// the reservation `operation` made for `to`.
+    pub(crate) fn rotate_space_manager_for_handoff(
+        &self,
+        from: &str,
+        to: &str,
+        operation: &str,
+        space_id: &str,
+    ) -> Result<Option<mast_proto::StandingRole>, String> {
+        self.mutate(|doc| {
+            check_standing_handoff_reservation(doc, mast_proto::StandingRoleKind::SpaceManager, from, to, operation, space_id)?;
             doc.rotate_standing_role_for_chat(from, to)
         })
     }

@@ -24,6 +24,12 @@ pub const MAX_SPACE_MANAGER_OPERATION_ID_LEN: usize = 128;
 /// device wrote it.
 const DISABLE_HANDLED: &str = "disableHandledAtMs";
 
+/// Fields recording the newest turn-off as an event: its time and the chat
+/// that held the role. Turning on again clears `disabledAtMs` but keeps
+/// these, so an off-then-on before the owner's pass is still acted on.
+const LAST_DISABLED_AT: &str = "lastDisabledAtMs";
+const LAST_DISABLED_HOLDER: &str = "lastDisabledHolder";
+
 /// Field holding the user's choice to skip the bulk-change confirmation for
 /// this Space Manager. Written only by the user-facing RPC.
 const SKIP_BULK_CONFIRMATION: &str = "skipBulkConfirmation";
@@ -149,7 +155,13 @@ impl RegistryDoc {
                 self.write_space_manager_fields(space_id, operation_id, BTreeMap::new())?;
                 return Ok(unchanged);
             }
-            self.write_space_manager_fields(space_id, operation_id, fields([("disabledAtMs", Value::Null)]))?;
+            // Clear the holder too: one a concurrent adoption wrote after an
+            // older turn-off must not come back with the role.
+            self.write_space_manager_fields(
+                space_id,
+                operation_id,
+                fields([("disabledAtMs", Value::Null), ("currentChatId", Value::Null)]),
+            )?;
             return Ok(SpaceManagerToggle { changed: true, previous_holder: None });
         }
         if existing.as_ref().is_some_and(|role| role.disabled_at_ms.is_some()) {
@@ -163,11 +175,19 @@ impl RegistryDoc {
             ));
         }
         let previous_holder = existing.and_then(|role| role.current_chat_id);
+        // Later than the previous turn-off, so two in one millisecond are
+        // still two events.
+        let previous_disable = self
+            .space_manager_row_fields(space_id)
+            .and_then(|fields| fields.get(LAST_DISABLED_AT).and_then(Value::as_i64));
+        let now = previous_disable.map_or(Self::now_ms(), |at| Self::now_ms().max(at + 1));
         self.write_space_manager_fields(
             space_id,
             operation_id,
             fields([
-                ("disabledAtMs", json!(Self::now_ms())),
+                ("disabledAtMs", json!(now)),
+                (LAST_DISABLED_AT, json!(now)),
+                (LAST_DISABLED_HOLDER, json!(previous_holder)),
                 ("currentChatId", Value::Null),
                 ("state", json!(StandingRoleState::Idle)),
             ]),
@@ -221,7 +241,9 @@ impl RegistryDoc {
 
     /// Whether `chat_id` ever held a Space Manager role (it is in a chain,
     /// on or off). Such a chat stays read-only after the role is turned off
-    /// or handed on: it never gains write access by losing the role.
+    /// or handed on: it never gains write access by losing the role. Known
+    /// gap, a T10 follow-up: the chain keeps the newest 64 holders, so an
+    /// older one trimmed off it is no longer found here.
     pub fn chat_was_space_manager(&self, chat_id: &str) -> bool {
         self.standing_roles().into_iter().any(|role| {
             role.role == StandingRoleKind::SpaceManager && role.chain.iter().any(|id| id == chat_id)
@@ -251,24 +273,44 @@ impl RegistryDoc {
     }
 
     /// Turn-offs of Space Managers in Spaces `device_id` owns that the owner
-    /// has not acted on yet, whichever device wrote them.
+    /// has not acted on yet, whichever device wrote them. Keyed to the newest
+    /// turn-off event, not the current state: one followed by a turn-on
+    /// before the owner's pass is still pending.
     pub fn space_manager_disables_pending(&self, device_id: &str) -> Vec<SpaceManagerDisablePending> {
         self.standing_roles()
             .into_iter()
             .filter(|role| role.role == StandingRoleKind::SpaceManager)
             .filter_map(|role| {
-                let disabled_at_ms = role.disabled_at_ms?;
+                let fields = self.space_manager_row_fields(&role.scope_item_id)?;
+                let disabled_at_ms = fields
+                    .get(LAST_DISABLED_AT)
+                    .and_then(Value::as_i64)
+                    .or(role.disabled_at_ms)?;
                 let owner = self.space(&role.scope_item_id).ok().flatten()?;
                 if owner.device_id != device_id {
                     return None;
                 }
-                let handled = self
-                    .space_manager_row_fields(&role.scope_item_id)
-                    .and_then(|fields| fields.get(DISABLE_HANDLED).and_then(Value::as_i64));
-                (handled != Some(disabled_at_ms)).then(|| SpaceManagerDisablePending {
+                let handled = fields.get(DISABLE_HANDLED).and_then(Value::as_i64);
+                if handled == Some(disabled_at_ms) {
+                    return None;
+                }
+                // Still off: the chain's last chat, which also covers one a
+                // concurrent adoption added. Back on: the chat that held it
+                // at the turn-off, not a later holder, and none when that
+                // chat holds the role again.
+                let last_holder = if role.disabled_at_ms.is_some() {
+                    role.chain.last().cloned()
+                } else {
+                    fields
+                        .get(LAST_DISABLED_HOLDER)
+                        .and_then(Value::as_str)
+                        .filter(|holder| role.current_chat_id.as_deref() != Some(*holder))
+                        .map(str::to_owned)
+                };
+                Some(SpaceManagerDisablePending {
                     space_id: role.scope_item_id.clone(),
                     disabled_at_ms,
-                    last_holder: role.chain.last().cloned(),
+                    last_holder,
                 })
             })
             .collect()

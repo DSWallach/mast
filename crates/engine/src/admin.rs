@@ -702,6 +702,12 @@ pub fn attribution(chat_title: &str) -> String {
     format!("by admin chat {chat_title} (granted by Mikey)")
 }
 
+/// "Space Manager <title>": how a Space Manager's outline changes are
+/// attributed. The role is the user's choice for the Space, not a grant.
+pub fn space_manager_attribution(chat_title: &str) -> String {
+    format!("by Space Manager {chat_title}")
+}
+
 /// "project manager <title>": how a manager's outline changes are
 /// attributed. It is an agent acting on standing authority, never the user.
 pub fn manager_attribution(chat_title: &str) -> String {

@@ -610,7 +610,6 @@ fn start_inner(
                     );
                     match launch.hand_off_space_manager(&wakes, &session.chat_id, prompt, chat.config.clone(), &operation).await {
                         Ok(_) => {
-                            host.forward_handed_off_queue_soon(&session.chat_id);
                             forget_checkpoint(&tokens, &mut checkpoints, &session.chat_id);
                             deferred.remove(&session.chat_id);
                             previous.insert(session.chat_id.clone(), Some(turn.into()));

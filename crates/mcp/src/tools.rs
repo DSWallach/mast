@@ -2498,6 +2498,8 @@ impl Tools {
         };
         let admin = if origin.is_some_and(|o| o.personal_assistant) {
             " (the user's personal assistant chat; this is not the user's own message)"
+        } else if origin.is_some_and(|o| o.space_manager_space_id.is_some()) {
+            " (the Space's Space Manager chat; this is not the user's own message)"
         } else if origin.is_some_and(|o| o.admin_space_id.is_some()) {
             " (an admin chat, granted by Mikey; this is not Mikey's own message)"
         } else if origin.is_some_and(|o| o.manager_scope_item_id.is_some()) {

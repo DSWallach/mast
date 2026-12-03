@@ -69,6 +69,7 @@ impl WorkItemLaunchService {
                 )));
             }
         }
+        self.check_read_only_harness(&chat_id, p.config.as_ref())?;
         self.ensure_chat(
             &chat_id,
             &p.space_id,
@@ -133,6 +134,9 @@ impl WorkItemLaunchService {
             error(WorkOutlineErrorCode::Invalid, "The chat is not this Space's Space Manager")
         })?;
         if role.current_chat_id.as_deref() == Some(to.as_str()) {
+            // A replay after the commit: finish what a crash may have cut off.
+            self.doc_host.forward_handed_off_queue_soon(from);
+            self.finish_terminal_handoff(wakes, from, &to, &message_id);
             let cwd = self.workspace.chat(&to).map_err(engine_error)?.and_then(|chat| chat.cwd).unwrap_or_default();
             return self.space_manager_hand_off_reply(to, message_id, command_id, cwd);
         }
@@ -150,10 +154,15 @@ impl WorkItemLaunchService {
             .space(&space_id)
             .map_err(engine_error)?
             .ok_or_else(|| error(WorkOutlineErrorCode::NotFound, "The Space does not exist"))?;
+        let config = config.or(source.config);
+        self.check_read_only_harness(&to, config.as_ref())?;
         self.workspace
             .reserve_standing_role_hand_off(from, &to, operation_id, Some(&space_id))
             .map_err(conflict)?;
-        self.ensure_chat(&to, &space_id, &space.path, config.or(source.config), None, None)?;
+        // The successor's first turn waits until the hand-off commits and the
+        // predecessor has stopped (the registry holds it from the commit on).
+        let _hold = self.doc_host.hold_first_dispatch(&to);
+        self.ensure_chat(&to, &space_id, &space.path, config, None, None)?;
         if let Some(title) = source.title.as_deref()
             && self.workspace.chat(&to).map_err(engine_error)?.is_some_and(|chat| chat.title.is_none())
         {
@@ -168,15 +177,20 @@ impl WorkItemLaunchService {
         self.ensure_turn_queued(&to, &command_id, &message_id, payload)?;
         self.doc_host.persist_chat_now(&to).map_err(engine_error)?;
         wakes
-            .hand_off_orchestrator(from, &to, from)
+            .hand_off_orchestrator_without_delivery(from, &to, from)
             .await
             .map_err(|detail| error(WorkOutlineErrorCode::Invalid, detail))?;
+        self.record_handoff_notice(from, &to, operation_id)?;
         self.workspace
-            .rotate_standing_role_for_chat(from, &to)
+            .rotate_space_manager_for_handoff(from, &to, operation_id, &space_id)
             .map_err(conflict)?
             .filter(|role| role.role == kind)
             .ok_or_else(|| conflict("The Space Manager role moved elsewhere during the hand-off"))?;
         self.workspace.persist_registry_now().map_err(engine_error)?;
+        // What reached the predecessor while it was handing off moves on; its
+        // turn is ended and confirmed stopped before the successor's starts.
+        self.doc_host.forward_handed_off_queue_soon(from);
+        self.finish_terminal_handoff(wakes, from, &to, &message_id);
         self.space_manager_hand_off_reply(to, message_id, command_id, space.path)
     }
 
@@ -255,6 +269,19 @@ impl WorkItemLaunchService {
                 "Project \"{}\" ({project}) is coordinated: ask {who} to start this work, or set the project's coordination to Off first",
                 view.title
             ),
+        ))
+    }
+
+    /// A Space Manager always runs read-only: refuse a harness that cannot
+    /// enforce it (Antigravity) before the chat exists.
+    fn check_read_only_harness(&self, chat_id: &str, config: Option<&ChatConfig>) -> Result<(), WorkOutlineError> {
+        let harness = config.map_or_else(|| self.doc_host.harness_for(chat_id), |config| config.harness);
+        if mast_harness::capabilities(harness).read_only {
+            return Ok(());
+        }
+        Err(error(
+            WorkOutlineErrorCode::Invalid,
+            format!("{harness:?} has no read-only mode, which a Space Manager needs; use Claude Code or Codex"),
         ))
     }
 

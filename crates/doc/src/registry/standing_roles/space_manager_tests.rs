@@ -103,6 +103,69 @@ fn space_manager_turn_off_is_handled_once() {
 }
 
 #[test]
+fn space_manager_off_then_on_before_the_owners_pass_is_still_handled() {
+    // The handling is keyed to the turn-off event: turning the role on
+    // again, even with a new holder, does not hide it, and the old holder is
+    // the one told.
+    let mut doc = doc_with(&["first", "second"]);
+    doc.set_space_manager_enabled(SPACE, true, "on-1").unwrap();
+    doc.adopt_standing_role(StandingRoleKind::SpaceManager, SPACE, "first", &[]).unwrap();
+    doc.set_space_manager_enabled(SPACE, false, "off-1").unwrap();
+    doc.set_space_manager_enabled(SPACE, true, "on-2").unwrap();
+    doc.adopt_standing_role(StandingRoleKind::SpaceManager, SPACE, "second", &[]).unwrap();
+    let pending = doc.space_manager_disables_pending("dev-a");
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0].last_holder.as_deref(), Some("first"));
+    doc.mark_space_manager_disable_handled(SPACE, pending[0].disabled_at_ms).unwrap();
+    assert!(doc.space_manager_disables_pending("dev-a").is_empty());
+    // A second turn-off, even in the same millisecond, is a new event.
+    doc.set_space_manager_enabled(SPACE, false, "off-2").unwrap();
+    let again = doc.space_manager_disables_pending("dev-a");
+    assert_eq!(again.len(), 1);
+    assert!(again[0].disabled_at_ms > pending[0].disabled_at_ms);
+    assert_eq!(again[0].last_holder.as_deref(), Some("second"));
+}
+
+#[test]
+fn space_manager_adoption_racing_a_turn_off_does_not_bring_a_holder_back() {
+    // One device turns the role off while another adopts a holder. In either
+    // merge order the role is off with no holder, and turning it on again
+    // does not restore the adopted chat.
+    let mut a = doc_with(&["first"]);
+    a.set_space_manager_enabled(SPACE, true, "on-1").unwrap();
+    let id = standing_role_id(StandingRoleKind::SpaceManager, SPACE);
+    let base = a.row(KIND_STANDING_ROLES, &id).unwrap();
+    a.take_pushable();
+    let mut b = RegistryDoc::new("dev-b");
+    let rows = vec![
+        a.row(KIND_SPACES, SPACE).unwrap(),
+        a.row(KIND_CHATS, "first").unwrap(),
+        base.clone(),
+    ];
+    let _ = b.apply_rows(1, rows);
+    a.set_space_manager_enabled(SPACE, false, "off-a").unwrap();
+    b.adopt_standing_role(StandingRoleKind::SpaceManager, SPACE, "first", &[]).unwrap();
+    let from_a = role_ops(&mut a);
+    let from_b = role_ops(&mut b);
+    for (first, second) in [(&from_a, &from_b), (&from_b, &from_a)] {
+        let mut row = Some(base.clone());
+        for op in first.iter().chain(second.iter()) {
+            row = apply_op(row.as_ref(), op).0;
+        }
+        let mut merged = doc_with(&["first"]);
+        let _ = merged.apply_rows(1, vec![row.unwrap()]);
+        let role = merged.space_manager(SPACE).unwrap();
+        assert!(role.disabled_at_ms.is_some());
+        assert_eq!(role.current_chat_id, None, "the adoption does not outrank the turn-off");
+        assert_eq!(merged.standing_role_of_chat("first"), None);
+        assert!(!merged.chat_is_space_manager("first"));
+        assert!(merged.set_space_manager_enabled(SPACE, true, "on-again").unwrap().changed);
+        assert_eq!(merged.space_manager(SPACE).unwrap().current_chat_id, None);
+        assert_eq!(merged.space_manager_space_of_chat("first"), None, "turning on again starts with no holder");
+    }
+}
+
+#[test]
 fn space_manager_turn_off_waits_for_a_pending_hand_off() {
     // F4 and F9: a turn-off mid hand-off is refused and retryable; the
     // rotation moves the rights to the successor.

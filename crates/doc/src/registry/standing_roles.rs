@@ -12,6 +12,9 @@ pub const KIND_STANDING_ROLES: &str = "standingRoles";
 /// Newest chain entries kept on the role row so its op stays far under the
 /// registry op size limit. Superseded chats keep their own
 /// `standingRoleSuccessor` marker, so dropping old ids loses no visibility.
+// Known gap (T10 follow-up): `chat_was_space_manager` reads the chain, so a
+// Space Manager holder trimmed off the front of a chain longer than this
+// loses its read-only rule. It needs a durable marker on the chat instead.
 const MAX_CHAIN: usize = 64;
 
 /// Field on a chat row naming the chat a terminal hand-off made out of it.
@@ -53,13 +56,27 @@ struct RawStandingRole {
     disabled_at_ms: Option<i64>,
 }
 
+impl RawStandingRole {
+    /// The chat holding the role. A Space Manager that is turned off has
+    /// none, even when a concurrent adoption on another device wrote its
+    /// holder after the turn-off: fields merge last-writer-wins, and the
+    /// adoption must not bring a holder back over the turn-off.
+    fn holder(&self) -> Option<&str> {
+        if self.role == StandingRoleKind::SpaceManager && self.disabled_at_ms.is_some() {
+            return None;
+        }
+        self.current_chat_id.as_deref()
+    }
+}
+
 impl From<RawStandingRole> for StandingRole {
     fn from(raw: RawStandingRole) -> Self {
+        let current_chat_id = raw.holder().map(str::to_owned);
         Self {
             id: raw.id,
             role: raw.role,
             scope_item_id: raw.scope_item_id,
-            current_chat_id: raw.current_chat_id,
+            current_chat_id,
             chain: raw.chain,
             fallback_chain: raw.fallback_chain,
             state: raw.state,
@@ -111,7 +128,7 @@ impl RegistryDoc {
         // Decode and convert only the match: this runs on every agent call.
         self.read_kind::<RawStandingRole>(KIND_STANDING_ROLES)
             .into_iter()
-            .find(|raw| raw.current_chat_id.as_deref() == Some(chat_id))
+            .find(|raw| raw.holder() == Some(chat_id))
             .map(StandingRole::from)
     }
 

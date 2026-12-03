@@ -757,7 +757,7 @@ impl AgentToolsService {
         for (i, op) in ops.iter().enumerate() {
             let still_allowed = match manager_root {
                 Some(root) => self.manager_scope_now(caller).as_deref() == Some(root),
-                None => admin.live(caller).is_some_and(|g| g.space_id == space),
+                None => self.space_admin_still_live(context, caller, space),
             };
             if !still_allowed {
                 return Err(forbidden(format!("admin or the manager role was revoked or handed off after {i} of {} steps", ops.len())));
@@ -795,6 +795,7 @@ impl AgentToolsService {
         };
         let who = || match manager_root {
             Some(_) => crate::admin::manager_attribution(&context.chat_title),
+            None if context.space_manager_space.is_some() => crate::admin::space_manager_attribution(&context.chat_title),
             None => crate::admin::attribution(&context.chat_title),
         };
         let admin = self.tokens.admin();
@@ -937,9 +938,13 @@ impl AgentToolsService {
         // per-step plan the user approved. One that already committed steps but
         // has lost its record cannot prove what it spent, so it is not started
         // over (the admission below enforces this atomically too).
-        let stored = manager_root.as_ref().and_then(|_| admin.batch_state(&exec_key));
+        // A Space Manager's batch keeps the same record: the bulk threshold is
+        // its only guard, so retries and restarts must not reset it.
+        let space_manager = manager_root.is_none() && context.space_manager_space.as_deref() == Some(space.as_str());
+        let budgeted = manager_root.is_some() || space_manager;
+        let stored = budgeted.then(|| admin.batch_state(&exec_key)).flatten();
         let resumed = sequence.committed > 0 && sequence.committed < actions.len();
-        if manager_root.is_some() && stored.is_none() && resumed {
+        if budgeted && stored.is_none() && resumed {
             return Err(forbidden(
                 "this batch already committed some steps but its budget record is gone, so what it \
                  spent cannot be proven: start it again under a new idempotencyKey",
@@ -1002,13 +1007,14 @@ impl AgentToolsService {
         let mut results = Vec::new();
         // Admit the batch: one durable record shared by its steps, its retries
         // and restarts, created here with the plan that was previewed.
-        let budget = match &manager_root {
-            Some(_) => Some(
+        let budget = if budgeted {
+            Some(
                 admin
                     .admit_batch(&exec_key, ADMIN_BULK_THRESHOLD, &sequence.digests, resumed)
                     .map_err(forbidden)?,
-            ),
-            None => None,
+            )
+        } else {
+            None
         };
         // Claim the approval and install what it allows and the plan it
         // approved (what is left to do, on top of what is already spent) as
@@ -1024,7 +1030,7 @@ impl AgentToolsService {
         for (i, step) in actions.iter().enumerate() {
             let still_allowed = match &manager_root {
                 Some(root) => self.manager_scope_now(&context.grant.chat_id).as_ref() == Some(root),
-                None => admin.live(&context.grant.chat_id).is_some_and(|g| g.space_id == space),
+                None => self.space_admin_still_live(context, &context.grant.chat_id, &space),
             };
             if !still_allowed {
                 return Err(forbidden(format!(
@@ -1063,7 +1069,18 @@ impl AgentToolsService {
                     budget: budget.clone(),
                     ..Default::default()
                 }
-            });
+            }).or_else(|| space_manager.then(|| {
+                // The whole Space is in reach: the writer re-checks the live
+                // role, the step's plan and the batch budget.
+                let (op, item) = step_target(&snapshot, &with_refs(step, &refs));
+                crate::work_outline::ManagerGuard {
+                    chat_id: context.grant.chat_id.clone(),
+                    effects: vec![(op, item.unwrap_or_default(), approved_plan.get(i).cloned().unwrap_or_default())],
+                    budget: budget.clone(),
+                    space_manager: true,
+                    ..Default::default()
+                }
+            }));
             let actor = self.work_outline.agent_actor(&context.grant.chat_id, None);
             let (reply, committed) = self.work_outline.mutate_guarded_with_receipt(
                 &built.mutation, &actor, Some(&space), guard.as_ref()
@@ -1108,6 +1125,15 @@ impl AgentToolsService {
             "attribution": who(),
             "note": "Recorded in the outline's Recent Changes; the user can undo this whole turn.",
         }))
+    }
+
+    /// Whether a Space-wide caller (an admin grant, or a live Space Manager
+    /// role, which inherits every admin power in its Space) still holds it,
+    /// re-read before every step.
+    fn space_admin_still_live(&self, context: &CallContext, chat: &str, space: &str) -> bool {
+        self.tokens.admin().live(chat).is_some_and(|g| g.space_id == space)
+            || (context.space_manager_space.as_deref() == Some(space)
+                && self.workspace.space_manager_space_of_chat(chat).as_deref() == Some(space))
     }
 
     #[allow(clippy::too_many_arguments)]
