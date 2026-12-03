@@ -278,7 +278,8 @@ impl Shell {
                 MenuAction::HandOffChat(chat_id.clone()),
             ));
         }
-        if !is_manager && !chat.archived {
+        // A Manager or Lead chat moves too; it keeps its role.
+        if !chat.archived {
             for (parent, title) in self.reparent_targets(&chat_id, cx) {
                 menu.entries.push(MenuEntry::new(
                     "move-under-chat",

@@ -1,0 +1,48 @@
+# Reparent a chat from its row menu on the embedded engine. The world seeds engine data only: a Manager
+# (Review the workspace), a Lead (Design review), a worker parented to the Manager (Retry after failure)
+# and a chat hosted on another device (Fresh chat). Every step below is a UI action.
+name: reparent-chat
+world: { preset: reparent, seed: 1 }
+screenshot: every-step
+steps:
+  - right_click: "button[name='Retry after failure']"
+    caption: Open the row menu of the worker that sits under the Manager.
+  - expect:
+      visible: "#outline-menu-move-under-chat"
+      text: "Move under Design review"
+      within: "#outline-menu-move-under-chat"
+    criterion: reparent-chat.1
+    caption: The menu offers to move the worker under the Lead, which is not its parent.
+  - expect:
+      visible: "#outline-menu-detach-from-parent"
+    criterion: reparent-chat.3
+    caption: The menu offers Detach from parent chat, because the worker has a parent.
+  - click: "#outline-menu-move-under-chat"
+    caption: Move the worker under the Lead.
+  - right_click: "button[name='Retry after failure']"
+    caption: Open the worker's menu again.
+  - expect:
+      visible: "#outline-menu-detach-from-parent"
+      text: "Move under Review the workspace"
+      within: "#outline-menu-move-under-chat"
+    criterion: reparent-chat.2
+    caption: The move took effect, so the Manager is now offered as a new parent.
+  - click: "#outline-menu-detach-from-parent"
+    caption: Detach the worker from its parent.
+  - right_click: "button[name='Retry after failure']"
+    caption: Open the worker's menu once more.
+  - expect:
+      not_visible: "#outline-menu-detach-from-parent"
+      visible: "#outline-menu-move-under-chat"
+    criterion: reparent-chat.4
+    caption: The worker has no parent now, so only Move under is offered.
+  - right_click: "button[name='Fresh chat']"
+    caption: Open the menu of the chat that lives on another device.
+  - click: "#outline-menu-move-under-chat"
+    caption: Try to move it under the Manager.
+  - expect:
+      visible: "#shell-notice"
+      text: "Could not move the chat"
+      within: "#shell-notice"
+    criterion: reparent-chat.5
+    caption: The engine refuses, and a notice says the chat could not be moved.

@@ -85,6 +85,12 @@ pub fn reparent_chat(
         return Err(ReparentRefusal::Other("operationId is required".into()));
     }
     let chat = workspace.chat(&p.chat_id).ok().flatten().ok_or(ReparentRefusal::ChatMissing)?;
+    // A chat's registry row belongs to its host: the RPC forwards there, and
+    // the tool path (which cannot forward) refuses instead of writing a row
+    // the host owns.
+    if chat.device_id != workspace.device_id() {
+        return Err(ReparentRefusal::Other("the chat lives on another device; move it from there".into()));
+    }
     let replay = ReparentChatReply { chat_id: p.chat_id.clone(), parent_chat_id: p.parent_chat_id.clone(), replayed: true };
     if let Actor::Chat(caller) = actor {
         let held = workspace.standing_role_of_chat(caller).filter(|role| role.role == StandingRoleKind::Manager);
