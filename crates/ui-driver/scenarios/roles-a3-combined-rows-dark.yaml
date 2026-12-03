@@ -91,7 +91,7 @@ steps:
   - click: "#set-role-submit"
     caption: Start the new chat.
   - expect:
-      visible: "[role='dialog']"
+      visible: "#start-chat"
       timeout_ms: 10000
     criterion: REQ-23.start
     caption: Start Chat opens for the item's Lead, reporting to the Lead above it.
