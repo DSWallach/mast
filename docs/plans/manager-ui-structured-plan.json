@@ -1,0 +1,2369 @@
+{
+  "kind": "plan",
+  "title": "Mast roles · Manager-UI release (Part A + Space Manager + Mast Manager)",
+  "summary": "Revision of 2026-12-03 for David's decisions: one feature branch Manager-UI, pushed after every merge, reaching main once as the next 0.3.x; one real-app light/dark gallery approval instead of the A0 mockup gate and the three-variant gallery; picks Outline C, Set Role C, Details C with a connector tree, Role colours A for all six roles, Coordination picker B, Space Manager C, Mast Manager A; Item Manager renamed Lead. Workstreams: MUI-0 (T1–T3), Lead 1 Part A UI (T4–T8), Lead 2 Space Manager (T9–T11), Lead 3 Mast Manager (T12–T14), Final (T15–T17). REQ-1..71 keep their ids (13 replaced in place); REQ-72+ are new. Matrix: docs/plans/manager-ui-matrix.md.",
+  "scope": {
+    "constraints": [
+      "No builds on the laptop (D-35): nextest, clippy, ui-flow and gallery captures run on desktop slots that pass the D-25 gate, a–d first; wait if none is free.",
+      "Hot paths need a serialised lease, one holder at a time across all workstreams: crates/proto/** (serialised lease); crates/engine/src/rpc.rs and crates/engine/src/rpc/** (serialised lease); Cargo.lock (serialised lease). Also leased: crates/ui/src/settings.rs, crates/ui/src/work_outline/model.rs (owned by T4; T11 leases it), crates/theme/src/lib.rs (owned by T7; T11 and T14 lease it).",
+      "ownedPaths per workstream are the tickets' where lists. MUI-0 runs alone before any Lead starts; Lead 1 tickets are path-disjoint; Lead 2 and Lead 3 touch only engine/proto/registry paths plus new UI files until T11/T14 merge Lead 1's work.",
+      "rpc.rs or crates/proto changes need cargo nextest run --workspace (the assistant_management stack guard), not per-crate runs.",
+      "Each Lead merges into Manager-UI and pushes origin/Manager-UI after every merge. Nothing merges to main until T16 (David's gallery approval) and T17.",
+      "Use Mast's existing components and theme tokens; role type shows as a partial rail/edge, never a full tint; no tiny text-only UI."
+    ],
+    "in": [
+      "Part A UI per picks",
+      "Space Manager B1–B3",
+      "Mast Manager C1–C3",
+      "variant strip-down",
+      "Lead rename",
+      "docs, gallery, release gate"
+    ],
+    "out": [
+      {
+        "item": "Three in-app variations behind MAST_ROLES_VARIANT",
+        "livesIn": "retired 2026-12-03"
+      },
+      {
+        "item": "Separate Release 1 and Release 2",
+        "livesIn": "retired 2026-12-03"
+      }
+    ],
+    "optional": []
+  },
+  "findings": [
+    {
+      "id": "F-1",
+      "claim": "work/roles-a7-integration (8a28362c0) already contains A1 1782c673f, A2 0eff6fe2f, A3 a683ce96f, A4 e0b10b356 and A5 c92eafe81 (git merge-base --is-ancestor).",
+      "cite": {
+        "path": "crates/ui-driver/scenarios/roles-a3-combined-rows.yaml"
+      },
+      "status": "measured",
+      "section": "reused"
+    },
+    {
+      "id": "F-2",
+      "claim": "The A2 nit commit b67e3e18f and the re-parent retry fix 08b37023d are on work/roles-a2-coordinator but not in A7; T1 merges them (08b37023d after its review).",
+      "cite": {
+        "path": "docs/internal/roles-a2-failure-matrix.md"
+      },
+      "status": "measured",
+      "section": "reused"
+    },
+    {
+      "id": "F-3",
+      "claim": "MAST_ROLES_VARIANT is read in role_accent.rs, set_role.rs, details_tab.rs, outline_parts/rows.rs, details_project.rs and project-coordination.yaml at the approved heads.",
+      "cite": {
+        "path": "crates/ui/src/work_outline/outline_view/role_accent.rs"
+      },
+      "status": "measured",
+      "section": "variants"
+    },
+    {
+      "id": "F-4",
+      "claim": "\"Item Manager\" appears in crates/theme/src/lib.rs, role_colours.rs, roles-a5-colours.yaml, docs/guide/roles.md and docs/changelog.d/roles-a5.md on A7.",
+      "cite": {
+        "path": "crates/ui/src/settings/appearance/role_colours.rs"
+      },
+      "status": "measured",
+      "section": "rename"
+    },
+    {
+      "id": "F-5",
+      "claim": "The quota-reservation fix 87d701e30 (work/v031-quota-reservation-agy-cap) is not in A7.",
+      "cite": {
+        "path": "docs/plans/manager-ui-matrix.md"
+      },
+      "status": "measured",
+      "section": "reused"
+    }
+  ],
+  "decisions": [
+    {
+      "id": "D-MUI-1",
+      "title": "One branch, one release",
+      "text": "All roles work lands on Manager-UI, pushed after every merge, and reaches main once as the next 0.3.x.",
+      "rows": [
+        "REQ-72",
+        "REQ-73"
+      ],
+      "origin": "David 2026-12-03"
+    },
+    {
+      "id": "D-MUI-2",
+      "title": "Gallery instead of variants",
+      "text": "David approves one real-app light/dark gallery of every changed screen; MAST_ROLES_VARIANT is removed.",
+      "rows": [
+        "REQ-1",
+        "REQ-75",
+        "REQ-95"
+      ],
+      "origin": "David 2026-12-03"
+    },
+    {
+      "id": "D-MUI-3",
+      "title": "Design picks",
+      "text": "Outline C; Set Role C; Details C with a connector role tree; Role colours A for all six roles; Coordination picker B; Space Manager C; Mast Manager A.",
+      "rows": [
+        "REQ-26",
+        "REQ-33",
+        "REQ-40",
+        "REQ-55",
+        "REQ-71",
+        "REQ-82",
+        "REQ-86",
+        "REQ-87",
+        "REQ-88",
+        "REQ-89",
+        "REQ-90",
+        "REQ-92",
+        "REQ-93",
+        "REQ-94"
+      ],
+      "origin": "David 2026-12-03"
+    },
+    {
+      "id": "D-MUI-4",
+      "title": "Roles everywhere and Lead rename",
+      "text": "Colours and flows cover Coordinator, Manager, Lead, Verifier, Reviewer, Worker; Item Manager is Lead; Reviewer and Verifier rows get rail + label; Worker plain by default with an optional colour; Pinned keeps its accent.",
+      "rows": [
+        "REQ-37",
+        "REQ-81",
+        "REQ-83",
+        "REQ-84",
+        "REQ-85",
+        "REQ-90",
+        "REQ-91"
+      ],
+      "origin": "David 2026-12-03"
+    }
+  ],
+  "tickets": [
+    {
+      "id": "T1",
+      "title": "MUI-0 · Cut Manager-UI from the approved roles heads and push it",
+      "goal": "Manager-UI is cut from work/roles-a7-integration (which already holds A1 1782c673f, A2 0eff6fe2f, A3 a683ce96f, A4 e0b10b356, A5 c92eafe81), merges the A2 nit commit b67e3e18f and the A2 re-parent fix once its review passes, and is pushed to origin after every merge.",
+      "behavior": [
+        {
+          "text": "Manager-UI is cut from work/roles-a7-integration (which already holds A1 1782c673f, A2 0eff6fe2f, A3 a683ce96f, A4 e0b10b356, A5 c92eafe81), merges the A2 nit commit b67e3e18f and the A2 re-parent fix once its review passes, and is pushed to origin after every merge.",
+          "row": "David 2026-12-03: one branch, Manager-UI"
+        }
+      ],
+      "acceptance": [
+        "Manager-UI exists on origin and its head equals the local head after every merge",
+        "git merge-base --is-ancestor holds for 1782c673f, 0eff6fe2f, b67e3e18f, a683ce96f, e0b10b356, c92eafe81 and the A7 head",
+        "cargo nextest run --workspace green on a desktop slot (D-25 gate) at the cut head"
+      ],
+      "outOfScope": [],
+      "where": [
+        {
+          "path": "Manager-UI (branch)"
+        },
+        {
+          "path": "crates/engine/src/lead_role.rs"
+        },
+        {
+          "path": "crates/engine/src/orchestrator_wakes.rs"
+        }
+      ],
+      "dependsOn": [],
+      "status": {
+        "state": "buildable",
+        "questions": []
+      },
+      "size": {
+        "label": "S",
+        "lines": [
+          50,
+          150
+        ]
+      },
+      "contextPacket": {
+        "tier": 1,
+        "estimatedTokens": 2000
+      }
+    },
+    {
+      "id": "T2",
+      "title": "MUI-0 · Remove MAST_ROLES_VARIANT and apply the A3/A4/A5 post-pick fixes",
+      "goal": "The in-app variant switch and every unchosen variant are removed; the A3, A4 and A5 review conditions deferred to the strip-down are applied in one commit series.",
+      "behavior": [
+        {
+          "text": "The in-app variant switch and every unchosen variant are removed; the A3, A4 and A5 review conditions deferred to the strip-down are applied in one commit series.",
+          "row": "David 2026-12-03: no in-app variant switch"
+        }
+      ],
+      "acceptance": [
+        "git grep MAST_ROLES_VARIANT and roles_variant( find nothing under crates/",
+        "A3: hoisted pinned combined row keeps only combined_kids; no duplicate Manager in the placeholder summary; row_kind_name gives coordinator",
+        "A4: on_state_changed gates only the chat-switch block; the Details header strip uses the active chat's role colour; roles-a4-details-tab.yaml opens the right pane and checks Keep Editing / Discard and Reports to",
+        "A5: default role colours show no similar-highlight warning"
+      ],
+      "outOfScope": [],
+      "where": [
+        {
+          "path": "crates/ui/src/work_outline/outline_view/role_accent.rs"
+        },
+        {
+          "path": "crates/ui/src/work_outline/set_role.rs"
+        },
+        {
+          "path": "crates/ui/src/work_outline/details_tab.rs"
+        },
+        {
+          "path": "crates/ui/src/components/outline_parts/rows.rs"
+        },
+        {
+          "path": "crates/ui/src/work_outline/details_project.rs"
+        },
+        {
+          "path": "crates/ui/src/shell.rs"
+        },
+        {
+          "path": "crates/ui-driver/scenarios/roles-a4-details-tab.yaml"
+        }
+      ],
+      "dependsOn": [
+        {
+          "id": "T1",
+          "mode": "build"
+        }
+      ],
+      "status": {
+        "state": "blocked-by-tickets",
+        "questions": []
+      },
+      "size": {
+        "label": "M",
+        "lines": [
+          150,
+          400
+        ]
+      },
+      "contextPacket": {
+        "tier": 2,
+        "estimatedTokens": 4500
+      }
+    },
+    {
+      "id": "T3",
+      "title": "MUI-0 · Rename Item Manager to Lead across the UI",
+      "goal": "Every user-facing \"Item Manager\" becomes Lead (theme key labels, Role colours, scenarios, guide, changelog fragment); stored keys stay readable.",
+      "behavior": [
+        {
+          "text": "Every user-facing \"Item Manager\" becomes Lead (theme key labels, Role colours, scenarios, guide, changelog fragment); stored keys stay readable.",
+          "row": "David 2026-12-03: Item Manager renamed Lead"
+        }
+      ],
+      "acceptance": [
+        "git grep -n 'Item Manager' -- crates docs/guide docs/changelog.d finds nothing",
+        "an old settings file with the item-manager colour key still loads into the Lead colour"
+      ],
+      "outOfScope": [],
+      "where": [
+        {
+          "path": "crates/theme/src/lib.rs"
+        },
+        {
+          "path": "crates/ui/src/settings/appearance/role_colours.rs"
+        },
+        {
+          "path": "crates/ui-driver/scenarios/roles-a5-colours.yaml"
+        },
+        {
+          "path": "docs/guide/roles.md"
+        },
+        {
+          "path": "docs/changelog.d/roles-a5.md"
+        }
+      ],
+      "dependsOn": [
+        {
+          "id": "T2",
+          "mode": "build"
+        }
+      ],
+      "status": {
+        "state": "blocked-by-tickets",
+        "questions": []
+      },
+      "size": {
+        "label": "S",
+        "lines": [
+          50,
+          150
+        ]
+      },
+      "contextPacket": {
+        "tier": 1,
+        "estimatedTokens": 2000
+      }
+    },
+    {
+      "id": "T4",
+      "title": "Lead 1 · Outline C: left rail and label for role rows",
+      "goal": "Coordinator, Manager, Lead, Reviewer and Verifier rows draw a left rail and a text label in their role colour (a partial strip, never a full tint); Worker rows stay plain unless the Worker colour is on; pinned rows keep the accent.",
+      "behavior": [
+        {
+          "text": "Coordinator, Manager, Lead, Reviewer and Verifier rows draw a left rail and a text label in their role colour (a partial strip, never a full tint); Worker rows stay plain unless the Worker colour is on; pinned rows keep the accent.",
+          "row": "David pick: Outline C"
+        }
+      ],
+      "acceptance": [
+        "rail and label per role; Worker plain by default; pinned keeps accent",
+        "ui-flow roles-outline-c.yaml OUT-C-1..4 pass, light and dark"
+      ],
+      "outOfScope": [],
+      "where": [
+        {
+          "path": "crates/ui/src/work_outline/outline_view.rs"
+        },
+        {
+          "path": "crates/ui/src/work_outline/outline_view/role_accent.rs"
+        },
+        {
+          "path": "crates/ui/src/components/outline_parts/rows.rs"
+        },
+        {
+          "path": "crates/ui/src/work_outline/model.rs"
+        },
+        {
+          "path": "crates/ui-driver/scenarios/roles-outline-c.yaml"
+        }
+      ],
+      "dependsOn": [
+        {
+          "id": "T3",
+          "mode": "build"
+        }
+      ],
+      "status": {
+        "state": "blocked-by-tickets",
+        "questions": []
+      },
+      "size": {
+        "label": "M",
+        "lines": [
+          150,
+          400
+        ]
+      },
+      "contextPacket": {
+        "tier": 2,
+        "estimatedTokens": 4500
+      }
+    },
+    {
+      "id": "T5",
+      "title": "Lead 1 · Set Role C: quick popover anchored to the row",
+      "goal": "Set Manager / Coordinator / Lead opens a light popover anchored to the item row with the role cards and reports-to chain; it replaces the dialog.",
+      "behavior": [
+        {
+          "text": "Set Manager / Coordinator / Lead opens a light popover anchored to the item row with the role cards and reports-to chain; it replaces the dialog.",
+          "row": "David pick: Set Role C"
+        }
+      ],
+      "acceptance": [
+        "popover anchors to the row, applies the role, Esc and outside click dismiss",
+        "ui-flow roles-set-role-c.yaml SR-C-1..3 pass"
+      ],
+      "outOfScope": [],
+      "where": [
+        {
+          "path": "crates/ui/src/work_outline/set_role.rs"
+        },
+        {
+          "path": "crates/ui/src/shell/set_role_ui.rs"
+        },
+        {
+          "path": "crates/ui/src/work_outline/context_menu.rs"
+        },
+        {
+          "path": "crates/ui-driver/scenarios/roles-set-role-c.yaml"
+        }
+      ],
+      "dependsOn": [
+        {
+          "id": "T3",
+          "mode": "build"
+        }
+      ],
+      "status": {
+        "state": "blocked-by-tickets",
+        "questions": []
+      },
+      "size": {
+        "label": "M",
+        "lines": [
+          150,
+          400
+        ]
+      },
+      "contextPacket": {
+        "tier": 2,
+        "estimatedTokens": 4500
+      }
+    },
+    {
+      "id": "T6",
+      "title": "Lead 1 · Details C: smart accordion with a connector role tree",
+      "goal": "The Details tab becomes an accordion whose sections open by what needs attention; the role tree is drawn as a connector tree (Manager, Leads, Coordinators to depth 3) in role colours.",
+      "behavior": [
+        {
+          "text": "The Details tab becomes an accordion whose sections open by what needs attention; the role tree is drawn as a connector tree (Manager, Leads, Coordinators to depth 3) in role colours.",
+          "row": "David pick: Details C + connector tree"
+        }
+      ],
+      "acceptance": [
+        "sections needing attention open, others collapse, user toggles persist per item",
+        "connector tree to depth 3 with role colours",
+        "ui-flow roles-a4-details-tab.yaml DET-C-1..4 pass"
+      ],
+      "outOfScope": [],
+      "where": [
+        {
+          "path": "crates/ui/src/work_outline/details_tab.rs"
+        },
+        {
+          "path": "crates/ui/src/shell/details_tab_ui.rs"
+        },
+        {
+          "path": "crates/ui/src/work_outline/details_swarm.rs"
+        },
+        {
+          "path": "crates/ui/src/work_outline/details_role_tree.rs (new)"
+        },
+        {
+          "path": "crates/ui/src/work_outline/details_panel.rs"
+        }
+      ],
+      "dependsOn": [
+        {
+          "id": "T3",
+          "mode": "build"
+        }
+      ],
+      "status": {
+        "state": "blocked-by-tickets",
+        "questions": []
+      },
+      "size": {
+        "label": "M",
+        "lines": [
+          150,
+          400
+        ]
+      },
+      "contextPacket": {
+        "tier": 2,
+        "estimatedTokens": 5000
+      }
+    },
+    {
+      "id": "T7",
+      "title": "Lead 1 · Role colours A for all six roles, Worker toggle, pinned accent",
+      "goal": "The as-built Role colours section lists Coordinator, Manager, Lead, Verifier, Reviewer and Worker plus Pinned; Worker colour is off by default and can be turned on.",
+      "behavior": [
+        {
+          "text": "The as-built Role colours section lists Coordinator, Manager, Lead, Verifier, Reviewer and Worker plus Pinned; Worker colour is off by default and can be turned on.",
+          "row": "David pick: Role colours A"
+        }
+      ],
+      "acceptance": [
+        "every role in the role list has a light and dark key, preset and Reset",
+        "Worker colour off by default; turning it on paints Worker rows",
+        "ui-flow roles-a5-colours.yaml COL-A-1..3 pass"
+      ],
+      "outOfScope": [],
+      "where": [
+        {
+          "path": "crates/ui/src/settings/appearance/role_colours.rs"
+        },
+        {
+          "path": "crates/ui/src/theme.rs"
+        },
+        {
+          "path": "crates/theme/src/lib.rs"
+        },
+        {
+          "path": "crates/ui-driver/scenarios/roles-a5-colours.yaml"
+        }
+      ],
+      "dependsOn": [
+        {
+          "id": "T3",
+          "mode": "build"
+        }
+      ],
+      "status": {
+        "state": "blocked-by-tickets",
+        "questions": []
+      },
+      "size": {
+        "label": "M",
+        "lines": [
+          150,
+          400
+        ]
+      },
+      "contextPacket": {
+        "tier": 2,
+        "estimatedTokens": 4500
+      }
+    },
+    {
+      "id": "T8",
+      "title": "Lead 1 · Coordination picker B: three role cards",
+      "goal": "The project coordination setting is chosen from three cards (Off, Manager, Coordinator), each saying what it starts.",
+      "behavior": [
+        {
+          "text": "The project coordination setting is chosen from three cards (Off, Manager, Coordinator), each saying what it starts.",
+          "row": "David pick: Coordination picker B"
+        }
+      ],
+      "acceptance": [
+        "three cards, selection persists, placeholder rule unchanged",
+        "ui-flow roles-a1-project-coordination.yaml CP-B-1..2 pass"
+      ],
+      "outOfScope": [],
+      "where": [
+        {
+          "path": "crates/ui/src/work_outline/details_project.rs"
+        },
+        {
+          "path": "crates/ui-driver/scenarios/roles-a1-project-coordination.yaml"
+        }
+      ],
+      "dependsOn": [
+        {
+          "id": "T3",
+          "mode": "build"
+        }
+      ],
+      "status": {
+        "state": "blocked-by-tickets",
+        "questions": []
+      },
+      "size": {
+        "label": "S",
+        "lines": [
+          50,
+          150
+        ]
+      },
+      "contextPacket": {
+        "tier": 2,
+        "estimatedTokens": 3500
+      }
+    },
+    {
+      "id": "T9",
+      "title": "Lead 2 · B1 Space Manager role, enablement and authority",
+      "goal": "A Space Manager role with enablement, Space-wide authority and read-only file access.",
+      "behavior": [
+        {
+          "text": "A Space Manager role with enablement, Space-wide authority and read-only file access.",
+          "row": "manager-ux plan §6 B1"
+        }
+      ],
+      "acceptance": [
+        "enable gives a placeholder; disable runs completion steps and keeps the chain for re-enable",
+        "authority reaches every chat in its Space and none in another; work_outline_admin works Space-wide; a bulk change over 10 items needs approval; a file-write tool is refused",
+        "it cannot start a Worker inside a coordinated project",
+        "an older peer decodes the snapshot (the kind is skipped)",
+        "cargo nextest run --workspace passes"
+      ],
+      "outOfScope": [],
+      "where": [
+        {
+          "path": "crates/engine/src/space_manager.rs (new)"
+        },
+        {
+          "path": "crates/doc/src/registry/standing_roles.rs"
+        },
+        {
+          "path": "crates/proto/src/standing_role.rs (hot: lease)"
+        },
+        {
+          "path": "crates/engine/src/agent_tools/admin_tool.rs"
+        }
+      ],
+      "dependsOn": [
+        {
+          "id": "T1",
+          "mode": "build"
+        }
+      ],
+      "status": {
+        "state": "blocked-by-tickets",
+        "questions": []
+      },
+      "size": {
+        "label": "L",
+        "lines": [
+          400,
+          900
+        ]
+      },
+      "contextPacket": {
+        "tier": 2,
+        "estimatedTokens": 5500
+      }
+    },
+    {
+      "id": "T10",
+      "title": "Lead 2 · B2 Space Manager reporting, tidying and digests",
+      "goal": "Space Manager reporting (Space status artifact), tidying duties and digest routing.",
+      "behavior": [
+        {
+          "text": "Space Manager reporting (Space status artifact), tidying duties and digest routing.",
+          "row": "manager-ux plan §6 B2"
+        }
+      ],
+      "acceptance": [
+        "instruction text snapshot",
+        "digest routing with and without a Space Manager",
+        "a worker event never reaches the Space Manager",
+        "scripted engine test: two projects report digests and the Space Manager wakes once per batch"
+      ],
+      "outOfScope": [],
+      "where": [
+        {
+          "path": "crates/engine/src/manager_status.rs"
+        },
+        {
+          "path": "crates/proto/src/manager_status.rs (hot: lease)"
+        },
+        {
+          "path": "crates/engine/src/space_manager/digest.rs (new)"
+        }
+      ],
+      "dependsOn": [
+        {
+          "id": "T9",
+          "mode": "build"
+        }
+      ],
+      "status": {
+        "state": "blocked-by-tickets",
+        "questions": []
+      },
+      "size": {
+        "label": "M",
+        "lines": [
+          150,
+          400
+        ]
+      },
+      "contextPacket": {
+        "tier": 2,
+        "estimatedTokens": 4500
+      }
+    },
+    {
+      "id": "T11",
+      "title": "Lead 2 · B3 Space Manager UI, option C (morning briefing)",
+      "goal": "The Space row combines with the Space Manager role; its Details page is a morning briefing (written summary and numbered asks); a settings toggle enables it.",
+      "behavior": [
+        {
+          "text": "The Space row combines with the Space Manager role; its Details page is a morning briefing (written summary and numbered asks); a settings toggle enables it.",
+          "row": "David pick: Space Manager C"
+        }
+      ],
+      "acceptance": [
+        "model tests for the Space row combine and placeholder",
+        "briefing renders the summary and numbered asks",
+        "ui-flow roles-b3-space-manager-ui.yaml SM-C-1..3 pass, light and dark"
+      ],
+      "outOfScope": [],
+      "where": [
+        {
+          "path": "crates/ui/src/overview/space_briefing.rs (new)"
+        },
+        {
+          "path": "crates/ui/src/settings/space_manager.rs (new)"
+        },
+        {
+          "path": "crates/ui-driver/scenarios/roles-b3-space-manager-ui.yaml"
+        }
+      ],
+      "dependsOn": [
+        {
+          "id": "T6",
+          "mode": "merge"
+        },
+        {
+          "id": "T7",
+          "mode": "merge"
+        },
+        {
+          "id": "T10",
+          "mode": "build"
+        }
+      ],
+      "status": {
+        "state": "blocked-by-tickets",
+        "questions": []
+      },
+      "size": {
+        "label": "M",
+        "lines": [
+          150,
+          400
+        ]
+      },
+      "contextPacket": {
+        "tier": 2,
+        "estimatedTokens": 4500
+      }
+    },
+    {
+      "id": "T12",
+      "title": "Lead 3 · C1 Mast Manager designation replaces the Personal Assistant",
+      "goal": "The Mast Manager designation replaces the Personal Assistant, with migration, enablement and hand-off.",
+      "behavior": [
+        {
+          "text": "The Mast Manager designation replaces the Personal Assistant, with migration, enablement and hand-off.",
+          "row": "manager-ux plan §7 C1"
+        }
+      ],
+      "acceptance": [
+        "migration: designated gives enabled; none gives disabled",
+        "old RPC names still work",
+        "disable removes authority at the next authenticate",
+        "start creates a chat without a Space",
+        "a hand-off keeps the designation and appends to chain",
+        "a scheduled-task designation still shows the latest run",
+        "cargo nextest run --workspace passes"
+      ],
+      "outOfScope": [],
+      "where": [
+        {
+          "path": "crates/engine/src/personal_assistant.rs"
+        },
+        {
+          "path": "crates/proto/src/personal_assistant.rs (hot: lease)"
+        },
+        {
+          "path": "crates/engine/src/rpc/assistant_management.rs (hot: lease)"
+        }
+      ],
+      "dependsOn": [
+        {
+          "id": "T9",
+          "mode": "build"
+        }
+      ],
+      "status": {
+        "state": "blocked-by-tickets",
+        "questions": []
+      },
+      "size": {
+        "label": "L",
+        "lines": [
+          400,
+          900
+        ]
+      },
+      "contextPacket": {
+        "tier": 2,
+        "estimatedTokens": 5500
+      }
+    },
+    {
+      "id": "T13",
+      "title": "Lead 3 · C2 Mast Manager authority, digests and instructions",
+      "goal": "The Mast Manager may message role holders in any Space, with digests and instructions.",
+      "behavior": [
+        {
+          "text": "The Mast Manager may message role holders in any Space, with digests and instructions.",
+          "row": "manager-ux plan §7 C2"
+        }
+      ],
+      "acceptance": [
+        "can send to a role holder in another Space",
+        "refused when sending to a plain worker in another Space",
+        "digest routing with and without Space Managers",
+        "the propose-only path raises a Required Action",
+        "ordinary chats are unchanged"
+      ],
+      "outOfScope": [],
+      "where": [
+        {
+          "path": "crates/engine/src/personal_assistant/authority.rs (new)"
+        },
+        {
+          "path": "crates/engine/src/personal_assistant/digest.rs (new)"
+        }
+      ],
+      "dependsOn": [
+        {
+          "id": "T10",
+          "mode": "build"
+        },
+        {
+          "id": "T12",
+          "mode": "build"
+        }
+      ],
+      "status": {
+        "state": "blocked-by-tickets",
+        "questions": []
+      },
+      "size": {
+        "label": "M",
+        "lines": [
+          150,
+          400
+        ]
+      },
+      "contextPacket": {
+        "tier": 2,
+        "estimatedTokens": 5000
+      }
+    },
+    {
+      "id": "T14",
+      "title": "Lead 3 · C3 Mast Manager UI, option A (same header slot)",
+      "goal": "The Mast Manager reuses the existing header slot in the Overview and Sessions; a disabled Mast Manager shows only its Settings toggle.",
+      "behavior": [
+        {
+          "text": "The Mast Manager reuses the existing header slot in the Overview and Sessions; a disabled Mast Manager shows only its Settings toggle.",
+          "row": "David pick: Mast Manager A"
+        }
+      ],
+      "acceptance": [
+        "UI tests for the slot enabled, disabled and with no chat",
+        "ui-flow roles-c3-mast-manager-ui.yaml MM-A-1..3 pass, light and dark"
+      ],
+      "outOfScope": [],
+      "where": [
+        {
+          "path": "crates/ui/src/overview/top_sessions.rs"
+        },
+        {
+          "path": "crates/ui/src/settings/mast_manager.rs (new)"
+        },
+        {
+          "path": "crates/ui-driver/scenarios/roles-c3-mast-manager-ui.yaml"
+        }
+      ],
+      "dependsOn": [
+        {
+          "id": "T7",
+          "mode": "merge"
+        },
+        {
+          "id": "T12",
+          "mode": "build"
+        }
+      ],
+      "status": {
+        "state": "blocked-by-tickets",
+        "questions": []
+      },
+      "size": {
+        "label": "M",
+        "lines": [
+          150,
+          400
+        ]
+      },
+      "contextPacket": {
+        "tier": 2,
+        "estimatedTokens": 4000
+      }
+    },
+    {
+      "id": "T15",
+      "title": "Final · Docs: roles guide, orchestrating, MCP, DECISIONS, release changelog fragment",
+      "goal": "docs/guide/roles.md covers all six roles, Lead naming, the picks, Space and Mast Manager; orchestrating.md and docs/mcp.md link it; one release fragment replaces roles-a1..a5.",
+      "behavior": [
+        {
+          "text": "docs/guide/roles.md covers all six roles, Lead naming, the picks, Space and Mast Manager; orchestrating.md and docs/mcp.md link it; one release fragment replaces roles-a1..a5.",
+          "row": "manager-ux plan §4 A6"
+        }
+      ],
+      "acceptance": [
+        "every docRequirements anchor in this plan exists",
+        "docs/changelog.d/manager-ui.md present; roles-a1..a5 fragments folded into it"
+      ],
+      "outOfScope": [],
+      "where": [
+        {
+          "path": "docs/guide/roles.md"
+        },
+        {
+          "path": "docs/guide/orchestrating.md"
+        },
+        {
+          "path": "docs/mcp.md"
+        },
+        {
+          "path": "docs/design/roles/DECISIONS.md"
+        },
+        {
+          "path": "docs/changelog.d/manager-ui.md (new)"
+        }
+      ],
+      "dependsOn": [
+        {
+          "id": "T8",
+          "mode": "build"
+        },
+        {
+          "id": "T11",
+          "mode": "build"
+        },
+        {
+          "id": "T14",
+          "mode": "build"
+        }
+      ],
+      "status": {
+        "state": "blocked-by-tickets",
+        "questions": []
+      },
+      "size": {
+        "label": "S",
+        "lines": [
+          50,
+          150
+        ]
+      },
+      "contextPacket": {
+        "tier": 1,
+        "estimatedTokens": 2500
+      }
+    },
+    {
+      "id": "T16",
+      "title": "Final · Real-app screenshot gallery for David (approval gate)",
+      "goal": "One gallery of real-app screenshots, light and dark, of every changed screen, captured offscreen from the final Manager-UI head; David approves it before main.",
+      "behavior": [
+        {
+          "text": "One gallery of real-app screenshots, light and dark, of every changed screen, captured offscreen from the final Manager-UI head; David approves it before main.",
+          "row": "David 2026-12-03: one real-app gallery"
+        }
+      ],
+      "acceptance": [
+        "gallery covers GAL-1..10 in light and dark",
+        "David's approval recorded on the plan item"
+      ],
+      "outOfScope": [],
+      "where": [
+        {
+          "path": "crates/ui-driver/scenarios/manager-ui-gallery.yaml (new)"
+        },
+        {
+          "path": "docs/design/roles/gallery/ (artifact output)"
+        }
+      ],
+      "dependsOn": [
+        {
+          "id": "T15",
+          "mode": "build"
+        }
+      ],
+      "status": {
+        "state": "blocked-by-tickets",
+        "questions": []
+      },
+      "size": {
+        "label": "S",
+        "lines": [
+          50,
+          150
+        ]
+      },
+      "contextPacket": {
+        "tier": 1,
+        "estimatedTokens": 2500
+      }
+    },
+    {
+      "id": "T17",
+      "title": "Final · A6 release gate: one merge to main as the next 0.3.x",
+      "goal": "At the exact release SHA: version bumped to the next 0.3.x, nextest and clippy green on a desktop slot, byte-identity tests pass, then Manager-UI merges to main once.",
+      "behavior": [
+        {
+          "text": "At the exact release SHA: version bumped to the next 0.3.x, nextest and clippy green on a desktop slot, byte-identity tests pass, then Manager-UI merges to main once.",
+          "row": "Space root: every main merge is a 0.3.x release"
+        }
+      ],
+      "acceptance": [
+        "cargo nextest run --workspace and clippy green on the desktop at the release SHA",
+        "workspace version is the next 0.3.x",
+        "Manager-UI merges to main once"
+      ],
+      "outOfScope": [],
+      "where": [
+        {
+          "path": "Cargo.toml (version)"
+        },
+        {
+          "path": "Cargo.lock (hot: lease)"
+        }
+      ],
+      "dependsOn": [
+        {
+          "id": "T16",
+          "mode": "build"
+        }
+      ],
+      "status": {
+        "state": "blocked-by-tickets",
+        "questions": []
+      },
+      "size": {
+        "label": "S",
+        "lines": [
+          50,
+          150
+        ]
+      },
+      "contextPacket": {
+        "tier": 1,
+        "estimatedTokens": 2000
+      }
+    }
+  ],
+  "questions": [
+    {
+      "id": "Q-1",
+      "text": "Does Manager-UI also carry the quota-reservation fix (87d701e30)? D-44 that would require it is proposed, not in force, so this plan does not merge it.",
+      "row": "F-5",
+      "blocking": false,
+      "blocks": []
+    }
+  ],
+  "superseded": [
+    {
+      "item": "T1 A0 mockup approval gate (old REQ-1)",
+      "reason": "Replaced by the single real-app gallery approval (T16, REQ-1).",
+      "date": "2026-12-03"
+    },
+    {
+      "item": "Three in-app variations per section behind MAST_ROLES_VARIANT and their gallery",
+      "reason": "David picked the designs; variants are removed (T2).",
+      "date": "2026-12-03"
+    },
+    {
+      "item": "Release 1 (Part A) / Release 2 (B + C) split",
+      "reason": "One branch Manager-UI, one release.",
+      "date": "2026-12-03"
+    },
+    {
+      "item": "Light-only offscreen previews per ticket (old REQ-25/32/39/54/70)",
+      "reason": "Captured light and dark into the gallery instead.",
+      "date": "2026-12-03"
+    }
+  ],
+  "verification": [
+    {
+      "ticket": "T17",
+      "text": "Final verification runs only at the final Manager-UI head after every ticket landed and was reviewed."
+    },
+    {
+      "text": "A2 failure matrix rows 1–22 (docs/internal/roles-a2-failure-matrix.md) are carried by reference under REQ-9..18 and REQ-74; their named tests stay green at the release SHA."
+    }
+  ],
+  "requirements": [
+    {
+      "id": "REQ-1",
+      "text": "Gallery: David approves one real-app screenshot gallery, light and dark, of every changed screen before Manager-UI merges to main (replaces the A0 mockup gate and the three-variant gallery).",
+      "tickets": [
+        "T16"
+      ],
+      "acceptanceCommands": [
+        "scripts/ui-flow.sh crates/ui-driver/scenarios/manager-ui-gallery.yaml#GAL-APPROVED"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#surfaces"
+      ]
+    },
+    {
+      "id": "REQ-2",
+      "text": "A1: field round-trip; old JSON without the field reads as None",
+      "tickets": [
+        "T1"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(coordination_survives_sync_restart_and_legacy_field_updates)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#project-coordination"
+      ]
+    },
+    {
+      "id": "REQ-3",
+      "text": "A1: inference table: no role gives Off; a role with a chain gives Manager; explicit Off overrides an existing role",
+      "tickets": [
+        "T1"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(project_coordination_inference_table)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#project-coordination"
+      ]
+    },
+    {
+      "id": "REQ-4",
+      "text": "A1: the placeholder shows only for Manager or Coordinator",
+      "tickets": [
+        "T1"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(placeholder_follows_the_project_coordination_mode)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#project-coordination"
+      ]
+    },
+    {
+      "id": "REQ-5",
+      "text": "A1: making an item a project adds no row",
+      "tickets": [
+        "T1"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(an_item_with_a_manager_gets_a_role_row_and_no_placeholder_without_one)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#project-coordination"
+      ]
+    },
+    {
+      "id": "REQ-6",
+      "text": "A1: a template copy keeps the coordination field",
+      "tickets": [
+        "T1"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(template_node_sets_coordination)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#project-coordination"
+      ]
+    },
+    {
+      "id": "REQ-7",
+      "text": "A1: an older peer's snapshot decodes",
+      "tickets": [
+        "T1"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(older_peer_decodes_project_coordination_snapshot)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#project-coordination"
+      ]
+    },
+    {
+      "id": "REQ-8",
+      "text": "A1: ui-flow: make a project gives no Manager row; pick Manager gives the placeholder; start gives the Manager row",
+      "tickets": [
+        "T1"
+      ],
+      "acceptanceCommands": [
+        "scripts/ui-flow.sh crates/ui-driver/scenarios/roles-a1-project-coordination.yaml#all"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#project-coordination"
+      ]
+    },
+    {
+      "id": "REQ-9",
+      "text": "A2: policy: a Lead parent is allowed inside its scope and refused outside; a Coordinator parent is refused; depth 4 is refused; a third sub-role is refused; a fifth role in the project is refused at any depth",
+      "tickets": [
+        "T1"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(lead_parent_allowed_in_scope_and_coordinator_parent_refused)'",
+        "cargo nextest run --workspace -E 'test(depth_four_is_refused)'",
+        "cargo nextest run --workspace -E 'test(third_sub_role_is_refused)'",
+        "cargo nextest run --workspace -E 'test(fifth_project_role_is_refused)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#limits-and-completion"
+      ]
+    },
+    {
+      "id": "REQ-10",
+      "text": "A2: deepest-role routing",
+      "tickets": [
+        "T1"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(deepest_role_routing_picks_the_innermost_live_role)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#hierarchy"
+      ]
+    },
+    {
+      "id": "REQ-11",
+      "text": "A2: hand-off at depth 3 keeps role, parent and lease",
+      "tickets": [
+        "T1"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(handoff_at_depth_three_keeps_role_parent_and_lease_shape)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#coordinators"
+      ]
+    },
+    {
+      "id": "REQ-12",
+      "text": "A2: archive before completion is refused for agents",
+      "tickets": [
+        "T1"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(an_agent_cannot_archive_a_role_holder_before_its_item_completes)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#limits-and-completion"
+      ]
+    },
+    {
+      "id": "REQ-13",
+      "text": "A2: on completion, sub-roles re-parent and wakes move",
+      "tickets": [
+        "T1"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(completion_reparents_sub_roles_and_workers_moves_wakes_and_tells_the_holder_once)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#limits-and-completion"
+      ]
+    },
+    {
+      "id": "REQ-14",
+      "text": "A2: a Coordinator launches workspace-write with its instructions",
+      "tickets": [
+        "T1"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(a_coordinators_first_prompt_starts_with_its_instructions)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#coordinators"
+      ]
+    },
+    {
+      "id": "REQ-15",
+      "text": "A2: an older peer decodes a snapshot holding a Coordinator role and skips it",
+      "tickets": [
+        "T1"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(snapshot_decode_keeps_a_coordinator_and_skips_an_unknown_kind)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#coordinators"
+      ]
+    },
+    {
+      "id": "REQ-16",
+      "text": "A2: a forwarded launch to an owner without COORDINATOR_ROLE_V1 is refused",
+      "tickets": [
+        "T1"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(a_forwarded_coordinator_launch_needs_the_owners_coordinator_capability)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#coordinators"
+      ]
+    },
+    {
+      "id": "REQ-17",
+      "text": "A2: cargo nextest run --workspace passes, because rpc.rs changes",
+      "tickets": [
+        "T1"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#coordinators"
+      ]
+    },
+    {
+      "id": "REQ-18",
+      "text": "A2: ordinary-chat byte-identity test passes",
+      "tickets": [
+        "T1"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(ordinary_launch_request_is_byte_identical_after_enabling_coordination)'",
+        "cargo nextest run --workspace -E 'test(an_ordinary_chat_launch_carries_no_role_text)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#hierarchy"
+      ]
+    },
+    {
+      "id": "REQ-19",
+      "text": "A3: combined row keeps child order; placeholder is not combined; other chats stay",
+      "tickets": [
+        "T1"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(combined_role_folds_into_the_item_row_in_child_order)'",
+        "cargo nextest run --workspace -E 'test(a_placeholder_role_never_combines)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#combining"
+      ]
+    },
+    {
+      "id": "REQ-20",
+      "text": "A3: successor rebuild after a rotation, and the pin carries",
+      "tickets": [
+        "T1"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(the_combined_row_follows_a_successor_and_the_pin_carries)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#combining"
+      ]
+    },
+    {
+      "id": "REQ-21",
+      "text": "A3: key resolution",
+      "tickets": [
+        "T1"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(combined_row_keys_all_resolve_to_the_item_row)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#combining"
+      ]
+    },
+    {
+      "id": "REQ-22",
+      "text": "A3: setting off gives a separate role row as today",
+      "tickets": [
+        "T1"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(setting_off_gives_separate_role_row)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#combining"
+      ]
+    },
+    {
+      "id": "REQ-23",
+      "text": "A3: item roles get rows",
+      "tickets": [
+        "T1"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(item_roles_get_rows)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#combining"
+      ]
+    },
+    {
+      "id": "REQ-24",
+      "text": "A3: ui-flow: toggle the setting and the row combines; hand off a Manager and the row follows",
+      "tickets": [
+        "T1"
+      ],
+      "acceptanceCommands": [
+        "scripts/ui-flow.sh crates/ui-driver/scenarios/roles-a3-combined-rows.yaml#all"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#combining"
+      ]
+    },
+    {
+      "id": "REQ-25",
+      "text": "A3: the outline with a combined Manager, an item Coordinator, a Lead, a pinned chat and plain chats is captured offscreen in light and dark for the gallery (replaces the light-only preview).",
+      "tickets": [
+        "T4",
+        "T16"
+      ],
+      "acceptanceCommands": [
+        "scripts/ui-flow.sh crates/ui-driver/scenarios/manager-ui-gallery.yaml#GAL-1"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#combining"
+      ]
+    },
+    {
+      "id": "REQ-26",
+      "text": "A3: the outline matches pick Outline C (left rail + label) in light and dark (replaces 'matches the A0 mockup').",
+      "tickets": [
+        "T4"
+      ],
+      "acceptanceCommands": [
+        "scripts/ui-flow.sh crates/ui-driver/scenarios/roles-outline-c.yaml#OUT-C-1"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#outline"
+      ]
+    },
+    {
+      "id": "REQ-27",
+      "text": "A4: the tab is present only when combined and on a role chat",
+      "tickets": [
+        "T1"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(the_tab_is_present_for_a_role_chat_only)'",
+        "cargo nextest run --workspace -E 'test(the_combine_setting_off_removes_the_details_tab)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#details-tab"
+      ]
+    },
+    {
+      "id": "REQ-28",
+      "text": "A4: tab order and labels",
+      "tickets": [
+        "T1"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(the_strip_reads_details_chat_team_in_that_order)'",
+        "cargo nextest run --workspace -E 'test(the_tab_orders_its_sections_as_the_plan_does)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#details-tab"
+      ]
+    },
+    {
+      "id": "REQ-29",
+      "text": "A4: the glyph opens the tab",
+      "tickets": [
+        "T1"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(a_combined_role_rows_glyph_opens_the_role_chats_details_tab)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#details-tab"
+      ]
+    },
+    {
+      "id": "REQ-30",
+      "text": "A4: shared draft: editing in one shows in the other, and the discard guard fires once",
+      "tickets": [
+        "T1"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(typing_in_one_surface_shows_in_the_other)'",
+        "cargo nextest run --workspace -E 'test(leaving_with_a_dirty_shared_draft_asks_once)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#details-tab"
+      ]
+    },
+    {
+      "id": "REQ-31",
+      "text": "A4: ui-flow: open a combined row, Details is active, change the status, resolve a Required Action from the tab",
+      "tickets": [
+        "T1"
+      ],
+      "acceptanceCommands": [
+        "scripts/ui-flow.sh crates/ui-driver/scenarios/roles-a4-details-tab.yaml#all"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#details-tab"
+      ]
+    },
+    {
+      "id": "REQ-32",
+      "text": "A4: the Details tab is captured offscreen in light and dark for the gallery.",
+      "tickets": [
+        "T6",
+        "T16"
+      ],
+      "acceptanceCommands": [
+        "scripts/ui-flow.sh crates/ui-driver/scenarios/manager-ui-gallery.yaml#GAL-3"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#details-tab"
+      ]
+    },
+    {
+      "id": "REQ-33",
+      "text": "A4: the Details tab matches pick Details C (smart accordion with a connector role tree) in light and dark.",
+      "tickets": [
+        "T6"
+      ],
+      "acceptanceCommands": [
+        "scripts/ui-flow.sh crates/ui-driver/scenarios/roles-a4-details-tab.yaml#DET-C-1"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#details-tab"
+      ]
+    },
+    {
+      "id": "REQ-34",
+      "text": "A5: defaults equal today's look (pixel-equivalence test)",
+      "tickets": [
+        "T1"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(role_colour_defaults_match_todays_look)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#colours"
+      ]
+    },
+    {
+      "id": "REQ-35",
+      "text": "A5: every key resolves in light and dark",
+      "tickets": [
+        "T1"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(every_role_colour_key_resolves_in_light_and_dark)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#colours"
+      ]
+    },
+    {
+      "id": "REQ-36",
+      "text": "A5: malformed hex falls back",
+      "tickets": [
+        "T1"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(malformed_role_colour_hex_falls_back)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#colours"
+      ]
+    },
+    {
+      "id": "REQ-37",
+      "text": "A5: distinctness test covers every role in the role list (Coordinator, Manager, Lead, Verifier, Reviewer, Worker) plus Pinned, in light and dark.",
+      "tickets": [
+        "T7"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(role_colour_defaults_are_distinct)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#colours"
+      ]
+    },
+    {
+      "id": "REQ-38",
+      "text": "A5: ui-flow: pick a Coordinator highlight preset and the row repaints; Reset restores the default",
+      "tickets": [
+        "T1"
+      ],
+      "acceptanceCommands": [
+        "scripts/ui-flow.sh crates/ui-driver/scenarios/roles-a5-colours.yaml#all"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#colours"
+      ]
+    },
+    {
+      "id": "REQ-39",
+      "text": "A5: the Role colours section is captured offscreen in light and dark for the gallery.",
+      "tickets": [
+        "T7",
+        "T16"
+      ],
+      "acceptanceCommands": [
+        "scripts/ui-flow.sh crates/ui-driver/scenarios/manager-ui-gallery.yaml#GAL-4"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#colours"
+      ]
+    },
+    {
+      "id": "REQ-40",
+      "text": "A5: Role colours matches pick A (as built) extended to all six roles, in light and dark.",
+      "tickets": [
+        "T7"
+      ],
+      "acceptanceCommands": [
+        "scripts/ui-flow.sh crates/ui-driver/scenarios/roles-a5-colours.yaml#COL-A-1"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#colours"
+      ]
+    },
+    {
+      "id": "REQ-41",
+      "text": "A6: cargo nextest run --workspace and clippy green on a desktop slot (D-25 gate) at the exact Manager-UI release SHA; never on the laptop.",
+      "tickets": [
+        "T17"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace",
+        "cargo clippy --workspace --all-targets -- -D warnings"
+      ],
+      "docRequirements": [
+        "docs/changelog.d/manager-ui.md"
+      ]
+    },
+    {
+      "id": "REQ-42",
+      "text": "A6: byte-identity tests for ordinary chats pass at the release SHA",
+      "tickets": [
+        "T17"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(ordinary_launch_request_is_byte_identical_after_enabling_coordination)'",
+        "cargo nextest run --workspace -E 'test(an_ordinary_chat_launch_carries_no_role_text)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#hierarchy"
+      ]
+    },
+    {
+      "id": "REQ-43",
+      "text": "B1: enable gives a placeholder; disable runs completion steps and keeps the chain for re-enable",
+      "tickets": [
+        "T9"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(space_manager_enable_placeholder_and_disable_keeps_chain)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#space-manager"
+      ]
+    },
+    {
+      "id": "REQ-44",
+      "text": "B1: authority reaches every chat in its Space and none in another; work_outline_admin works Space-wide; a bulk change over 10 items needs approval; a file-write tool is refused",
+      "tickets": [
+        "T9"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(space_manager_authority_is_space_scoped_and_read_only)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#space-manager"
+      ]
+    },
+    {
+      "id": "REQ-45",
+      "text": "B1: it cannot start a Worker inside a coordinated project",
+      "tickets": [
+        "T9"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(space_manager_cannot_start_worker_in_coordinated_project)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#space-manager"
+      ]
+    },
+    {
+      "id": "REQ-46",
+      "text": "B1: an older peer decodes the snapshot (the kind is skipped)",
+      "tickets": [
+        "T9"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(older_peer_skips_space_manager_kind)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#space-manager"
+      ]
+    },
+    {
+      "id": "REQ-47",
+      "text": "B1: cargo nextest run --workspace passes",
+      "tickets": [
+        "T9"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#space-manager"
+      ]
+    },
+    {
+      "id": "REQ-48",
+      "text": "B2: instruction text snapshot",
+      "tickets": [
+        "T10"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(space_manager_instruction_text_snapshot)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#space-manager"
+      ]
+    },
+    {
+      "id": "REQ-49",
+      "text": "B2: digest routing with and without a Space Manager",
+      "tickets": [
+        "T10"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(digest_routing_with_and_without_space_manager)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#space-manager"
+      ]
+    },
+    {
+      "id": "REQ-50",
+      "text": "B2: a worker event never reaches the Space Manager",
+      "tickets": [
+        "T10"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(worker_event_never_reaches_space_manager)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#space-manager"
+      ]
+    },
+    {
+      "id": "REQ-51",
+      "text": "B2: scripted engine test: two projects report digests and the Space Manager wakes once per batch",
+      "tickets": [
+        "T10"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(space_manager_wakes_once_per_digest_batch)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#space-manager"
+      ]
+    },
+    {
+      "id": "REQ-52",
+      "text": "B3: model tests: Space row combine and placeholder",
+      "tickets": [
+        "T11"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(space_row_combines_role_and_shows_placeholder)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#space-manager"
+      ]
+    },
+    {
+      "id": "REQ-53",
+      "text": "B3: ui-flow: enable, start, and the Details tab shows the Space status",
+      "tickets": [
+        "T11"
+      ],
+      "acceptanceCommands": [
+        "scripts/ui-flow.sh crates/ui-driver/scenarios/roles-b3-space-manager-ui.yaml#all"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#space-manager"
+      ]
+    },
+    {
+      "id": "REQ-54",
+      "text": "B3: the Space Manager briefing and settings row are captured offscreen in light and dark for the gallery.",
+      "tickets": [
+        "T11",
+        "T16"
+      ],
+      "acceptanceCommands": [
+        "scripts/ui-flow.sh crates/ui-driver/scenarios/manager-ui-gallery.yaml#GAL-7"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#space-manager"
+      ]
+    },
+    {
+      "id": "REQ-55",
+      "text": "B3: the Space Manager UI matches pick C (morning briefing) in light and dark.",
+      "tickets": [
+        "T11"
+      ],
+      "acceptanceCommands": [
+        "scripts/ui-flow.sh crates/ui-driver/scenarios/roles-b3-space-manager-ui.yaml#SM-C-1"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#space-manager"
+      ]
+    },
+    {
+      "id": "REQ-56",
+      "text": "C1: migration: designated gives enabled; none gives disabled",
+      "tickets": [
+        "T12"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(mast_manager_migration_maps_designation_to_enabled)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#mast-manager"
+      ]
+    },
+    {
+      "id": "REQ-57",
+      "text": "C1: old RPC names still work",
+      "tickets": [
+        "T12"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(old_personal_assistant_rpc_names_still_work)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#mast-manager"
+      ]
+    },
+    {
+      "id": "REQ-58",
+      "text": "C1: disable removes authority at the next authenticate",
+      "tickets": [
+        "T12"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(disable_removes_mast_manager_authority_on_next_authenticate)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#mast-manager"
+      ]
+    },
+    {
+      "id": "REQ-59",
+      "text": "C1: start creates a chat without a Space",
+      "tickets": [
+        "T12"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(start_mast_manager_creates_chat_without_space)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#mast-manager"
+      ]
+    },
+    {
+      "id": "REQ-60",
+      "text": "C1: a hand-off keeps the designation and appends to chain",
+      "tickets": [
+        "T12"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(handoff_keeps_mast_manager_designation)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#mast-manager"
+      ]
+    },
+    {
+      "id": "REQ-61",
+      "text": "C1: a scheduled-task designation still shows the latest run",
+      "tickets": [
+        "T12"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(scheduled_designation_shows_latest_run)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#mast-manager"
+      ]
+    },
+    {
+      "id": "REQ-62",
+      "text": "C1: cargo nextest run --workspace passes",
+      "tickets": [
+        "T12"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#mast-manager"
+      ]
+    },
+    {
+      "id": "REQ-63",
+      "text": "C2: can send to a role holder in another Space",
+      "tickets": [
+        "T13"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(mast_manager_sends_to_role_holder_in_other_space)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#mast-manager"
+      ]
+    },
+    {
+      "id": "REQ-64",
+      "text": "C2: refused when sending to a plain worker in another Space",
+      "tickets": [
+        "T13"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(mast_manager_refused_for_plain_worker_in_other_space)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#mast-manager"
+      ]
+    },
+    {
+      "id": "REQ-65",
+      "text": "C2: digest routing with and without Space Managers",
+      "tickets": [
+        "T13"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(mast_manager_digest_routing_with_and_without_space_managers)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#mast-manager"
+      ]
+    },
+    {
+      "id": "REQ-66",
+      "text": "C2: the propose-only path raises a Required Action",
+      "tickets": [
+        "T13"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(mast_manager_propose_only_raises_required_action)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#mast-manager"
+      ]
+    },
+    {
+      "id": "REQ-67",
+      "text": "C2: ordinary chats are unchanged",
+      "tickets": [
+        "T13"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(ordinary_chats_unchanged_by_mast_manager_authority)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#mast-manager"
+      ]
+    },
+    {
+      "id": "REQ-68",
+      "text": "C3: UI tests for the slot when enabled, disabled and with no chat",
+      "tickets": [
+        "T14"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(mast_manager_slot_enabled_disabled_and_no_chat)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#mast-manager"
+      ]
+    },
+    {
+      "id": "REQ-69",
+      "text": "C3: ui-flow: toggle off, slot gone; toggle on, Start Mast Manager",
+      "tickets": [
+        "T14"
+      ],
+      "acceptanceCommands": [
+        "scripts/ui-flow.sh crates/ui-driver/scenarios/roles-c3-mast-manager-ui.yaml#all"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#mast-manager"
+      ]
+    },
+    {
+      "id": "REQ-70",
+      "text": "C3: the Mast Manager slot and settings row are captured offscreen in light and dark for the gallery.",
+      "tickets": [
+        "T14",
+        "T16"
+      ],
+      "acceptanceCommands": [
+        "scripts/ui-flow.sh crates/ui-driver/scenarios/manager-ui-gallery.yaml#GAL-8"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#mast-manager"
+      ]
+    },
+    {
+      "id": "REQ-71",
+      "text": "C3: the Mast Manager UI matches pick A (same header slot) in light and dark.",
+      "tickets": [
+        "T14"
+      ],
+      "acceptanceCommands": [
+        "scripts/ui-flow.sh crates/ui-driver/scenarios/roles-c3-mast-manager-ui.yaml#MM-A-1"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#mast-manager"
+      ]
+    },
+    {
+      "id": "REQ-72",
+      "text": "Branch: all roles work (Part A, Space Manager, Mast Manager, engine and UI) is built on the single feature branch Manager-UI, pushed to origin after every merge into it.",
+      "tickets": [
+        "T1"
+      ],
+      "acceptanceCommands": [
+        "manual:MUI-BR-1 git rev-parse Manager-UI == git rev-parse origin/Manager-UI after each merge"
+      ],
+      "docRequirements": [
+        "docs/plans/manager-ui-matrix.md#branch"
+      ]
+    },
+    {
+      "id": "REQ-73",
+      "text": "Release: Manager-UI merges to main once, as a single release taking the next 0.3.x version; no Release 1/Release 2 split.",
+      "tickets": [
+        "T17"
+      ],
+      "acceptanceCommands": [
+        "manual:MUI-REL-1 workspace version is the next 0.3.x at the release SHA and main gains exactly one merge of Manager-UI"
+      ],
+      "docRequirements": [
+        "docs/changelog.d/manager-ui.md"
+      ]
+    },
+    {
+      "id": "REQ-74",
+      "text": "Approved work is reused: A1 1782c673f, A2 0eff6fe2f + b67e3e18f (+ the re-parent fix once reviewed), A3 a683ce96f, A4 e0b10b356, A5 c92eafe81 and A7 work/roles-a7-integration are ancestors of Manager-UI and are not rebuilt.",
+      "tickets": [
+        "T1"
+      ],
+      "acceptanceCommands": [
+        "manual:MUI-BR-2 git merge-base --is-ancestor <head> Manager-UI for each listed head"
+      ],
+      "docRequirements": [
+        "docs/plans/manager-ui-matrix.md#reused"
+      ]
+    },
+    {
+      "id": "REQ-75",
+      "text": "Variants: MAST_ROLES_VARIANT and every roles_variant() branch are removed; the chosen layouts are the only code path.",
+      "tickets": [
+        "T2"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(no_roles_variant_switch_remains)'",
+        "manual:MUI-VAR-1 git grep -n MAST_ROLES_VARIANT -- crates is empty"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#surfaces"
+      ]
+    },
+    {
+      "id": "REQ-76",
+      "text": "A3 post-pick: a hoisted pinned combined row under a collapsed ancestor keeps only its combined children.",
+      "tickets": [
+        "T2"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(hoisted_pinned_combined_row_keeps_only_combined_kids)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#combining"
+      ]
+    },
+    {
+      "id": "REQ-77",
+      "text": "A3 post-pick: the placeholder summary names Manager once, and row_kind_name gives coordinator for Coordinator roles.",
+      "tickets": [
+        "T2"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(placeholder_summary_names_manager_once)'",
+        "cargo nextest run --workspace -E 'test(row_kind_name_names_coordinator)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#combining"
+      ]
+    },
+    {
+      "id": "REQ-78",
+      "text": "A4 post-pick: only the chat-switch block of on_state_changed is guarded, and the Details header strip uses the colour of the role the active chat holds.",
+      "tickets": [
+        "T2"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(state_change_guard_only_blocks_chat_switch)'",
+        "cargo nextest run --workspace -E 'test(details_header_strip_uses_active_role_colour)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#details-tab"
+      ]
+    },
+    {
+      "id": "REQ-79",
+      "text": "A4 post-pick: roles-a4-details-tab.yaml opens the right pane explicitly and checks the Keep Editing / Discard guard and the Reports to line.",
+      "tickets": [
+        "T2"
+      ],
+      "acceptanceCommands": [
+        "scripts/ui-flow.sh crates/ui-driver/scenarios/roles-a4-details-tab.yaml#DET-GUARD-1"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#details-tab"
+      ]
+    },
+    {
+      "id": "REQ-80",
+      "text": "A5 post-pick: the default role colours raise no similar-highlight warning.",
+      "tickets": [
+        "T2"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(default_role_colours_show_no_similar_highlight_warning)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#colours"
+      ]
+    },
+    {
+      "id": "REQ-81",
+      "text": "Rename: \"Item Manager\" is called Lead everywhere in the UI, scenarios, guide and changelog; old stored colour keys still load.",
+      "tickets": [
+        "T3"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(item_manager_colour_key_loads_as_lead)'",
+        "manual:MUI-REN-1 git grep -n 'Item Manager' -- crates docs/guide docs/changelog.d is empty"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#roles"
+      ]
+    },
+    {
+      "id": "REQ-82",
+      "text": "Outline C: Coordinator, Manager and Lead rows draw a left rail and a text label in their role colour, as a partial strip, never a full-row tint.",
+      "tickets": [
+        "T4"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(outline_role_rows_draw_rail_and_label)'",
+        "scripts/ui-flow.sh crates/ui-driver/scenarios/roles-outline-c.yaml#OUT-C-1"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#outline"
+      ]
+    },
+    {
+      "id": "REQ-83",
+      "text": "Outline C: Reviewer and Verifier rows get a rail and label.",
+      "tickets": [
+        "T4"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(reviewer_and_verifier_rows_draw_rail_and_label)'",
+        "scripts/ui-flow.sh crates/ui-driver/scenarios/roles-outline-c.yaml#OUT-C-2"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#outline"
+      ]
+    },
+    {
+      "id": "REQ-84",
+      "text": "Outline C: Worker rows stay plain by default and get a rail only when the Worker colour is turned on.",
+      "tickets": [
+        "T4",
+        "T7"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(worker_rows_plain_unless_worker_colour_enabled)'",
+        "scripts/ui-flow.sh crates/ui-driver/scenarios/roles-outline-c.yaml#OUT-C-3"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#outline"
+      ]
+    },
+    {
+      "id": "REQ-85",
+      "text": "Pinned rows keep the pinned accent colour; a role rail never replaces it.",
+      "tickets": [
+        "T4"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(pinned_row_keeps_accent_with_role_rail)'",
+        "scripts/ui-flow.sh crates/ui-driver/scenarios/roles-outline-c.yaml#OUT-C-4"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#colours"
+      ]
+    },
+    {
+      "id": "REQ-86",
+      "text": "Set Role C: Set Manager / Coordinator / Lead opens a quick popover anchored to the row (role cards and reports-to chain), replacing the dialog; Esc and an outside click dismiss it.",
+      "tickets": [
+        "T5"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(set_role_popover_anchors_to_row)'",
+        "cargo nextest run --workspace -E 'test(set_role_popover_dismisses_on_escape_and_outside_click)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#set-role"
+      ]
+    },
+    {
+      "id": "REQ-87",
+      "text": "Set Role C ui-flow: right-click an item, Set Role, pick Coordinator; the row shows the Coordinator rail; pick Lead under it; the popover reports refusal reasons inline.",
+      "tickets": [
+        "T5"
+      ],
+      "acceptanceCommands": [
+        "scripts/ui-flow.sh crates/ui-driver/scenarios/roles-set-role-c.yaml#SR-C-1",
+        "scripts/ui-flow.sh crates/ui-driver/scenarios/roles-set-role-c.yaml#SR-C-2",
+        "scripts/ui-flow.sh crates/ui-driver/scenarios/roles-set-role-c.yaml#SR-C-3"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#set-role"
+      ]
+    },
+    {
+      "id": "REQ-88",
+      "text": "Details C: the Details tab is an accordion; sections needing attention (open Required Actions, blocked or failing status) open, the rest collapse, and user toggles persist per item.",
+      "tickets": [
+        "T6"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(details_accordion_opens_sections_needing_attention)'",
+        "cargo nextest run --workspace -E 'test(details_accordion_toggle_persists_per_item)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#details-tab"
+      ]
+    },
+    {
+      "id": "REQ-89",
+      "text": "Details C: the role tree is a connector tree (Manager, Leads, Coordinators, Reviewers, Verifiers to depth 3), each node in its role colour.",
+      "tickets": [
+        "T6"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(details_role_tree_draws_connectors_to_depth_three)'",
+        "scripts/ui-flow.sh crates/ui-driver/scenarios/roles-a4-details-tab.yaml#DET-C-2"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#details-tab"
+      ]
+    },
+    {
+      "id": "REQ-90",
+      "text": "Role colours A: the section lists every role in the model's role list (Coordinator, Manager, Lead, Verifier, Reviewer, Worker) plus Pinned, each with presets and Reset in light and dark.",
+      "tickets": [
+        "T7"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(role_colours_section_lists_every_role)'",
+        "scripts/ui-flow.sh crates/ui-driver/scenarios/roles-a5-colours.yaml#COL-A-2"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#colours"
+      ]
+    },
+    {
+      "id": "REQ-91",
+      "text": "Role colours A: the Worker colour is off by default and can be turned on.",
+      "tickets": [
+        "T7"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(worker_colour_off_by_default_and_toggles)'",
+        "scripts/ui-flow.sh crates/ui-driver/scenarios/roles-a5-colours.yaml#COL-A-3"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#colours"
+      ]
+    },
+    {
+      "id": "REQ-92",
+      "text": "Coordination picker B: the project's coordination is chosen from three role cards (Off, Manager, Coordinator), each saying what it starts; the choice persists and the placeholder rule is unchanged.",
+      "tickets": [
+        "T8"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(coordination_picker_shows_three_role_cards)'",
+        "scripts/ui-flow.sh crates/ui-driver/scenarios/roles-a1-project-coordination.yaml#CP-B-1"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#project-coordination"
+      ]
+    },
+    {
+      "id": "REQ-93",
+      "text": "Space Manager C: the Space Manager Details page is a morning briefing: a written summary of the Space status and numbered asks for David, built from the Space status artifact.",
+      "tickets": [
+        "T11"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(space_manager_briefing_renders_summary_and_numbered_asks)'",
+        "scripts/ui-flow.sh crates/ui-driver/scenarios/roles-b3-space-manager-ui.yaml#SM-C-2"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#space-manager"
+      ]
+    },
+    {
+      "id": "REQ-94",
+      "text": "Mast Manager A: the Mast Manager uses the existing header slot; disabled, it shows nothing but its Settings toggle.",
+      "tickets": [
+        "T14"
+      ],
+      "acceptanceCommands": [
+        "cargo nextest run --workspace -E 'test(mast_manager_uses_existing_header_slot)'",
+        "cargo nextest run --workspace -E 'test(disabled_mast_manager_shows_only_settings_toggle)'"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#mast-manager"
+      ]
+    },
+    {
+      "id": "REQ-95",
+      "text": "Gallery coverage: the real-app gallery captures, light and dark, the outline (GAL-1), Set Role popover (GAL-2), Details accordion (GAL-3), Role colours (GAL-4), Coordination picker (GAL-5), Lead labels (GAL-6), Space Manager briefing (GAL-7), Mast Manager slot (GAL-8), Space and Mast Manager settings rows (GAL-9) and the Worker colour on (GAL-10).",
+      "tickets": [
+        "T16"
+      ],
+      "acceptanceCommands": [
+        "scripts/ui-flow.sh crates/ui-driver/scenarios/manager-ui-gallery.yaml#GAL-1..10"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#surfaces"
+      ]
+    },
+    {
+      "id": "REQ-96",
+      "text": "Docs: docs/guide/roles.md documents all six roles, the Lead name, the outline rails, Set Role, Details, colours, the coordination picker, the Space Manager and the Mast Manager; orchestrating.md and docs/mcp.md link it; DECISIONS.md records the picks.",
+      "tickets": [
+        "T15"
+      ],
+      "acceptanceCommands": [
+        "manual:MUI-DOC-1 every docRequirements anchor in this plan resolves in docs/guide/roles.md"
+      ],
+      "docRequirements": [
+        "docs/guide/roles.md#roles",
+        "docs/design/roles/DECISIONS.md"
+      ]
+    },
+    {
+      "id": "REQ-97",
+      "text": "Changelog: one release fragment docs/changelog.d/manager-ui.md replaces roles-a1..a5 and describes the release.",
+      "tickets": [
+        "T15"
+      ],
+      "acceptanceCommands": [
+        "manual:MUI-DOC-2 docs/changelog.d/manager-ui.md exists and roles-a1..a5.md are folded into it"
+      ],
+      "docRequirements": [
+        "docs/changelog.d/manager-ui.md"
+      ]
+    }
+  ]
+}
