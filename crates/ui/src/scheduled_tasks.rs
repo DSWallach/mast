@@ -61,6 +61,15 @@ pub struct ScheduledTasksPage {
     sections: table::PaneSections,
     /// The Runs section lists every run, not the first three or five.
     show_all_runs: bool,
+    /// The task table's measured width (0 before it paints); columns drop
+    /// as it narrows.
+    table_width: std::rc::Rc<std::cell::Cell<f32>>,
+    /// The task whose Pause or Enable is in flight; its reply keeps the
+    /// open editor's unsaved edits.
+    toggling: Option<String>,
+    /// Where a click or key wants to take a definition with unsaved edits,
+    /// while the guard asks.
+    leaving: Option<table::Leave>,
     _observe: Subscription,
 }
 impl EventEmitter<TaskPageEvent> for ScheduledTasksPage {}
@@ -124,6 +133,9 @@ impl ScheduledTasksPage {
             dock: Default::default(),
             sections: Default::default(),
             show_all_runs: false,
+            table_width: Default::default(),
+            toggling: None,
+            leaving: None,
             _observe: observe,
         };
         page.refresh(cx);
@@ -198,6 +210,10 @@ impl ScheduledTasksPage {
         self.cleanup = None;
         self.requested_task = Some(id);
         self.editor = None;
+        self.leaving = None;
+        // An expanded Compact dock would otherwise cover the definition.
+        self.dock
+            .apply(crate::pane_dock::DockEvent::PaneOpened, true);
         self.open_requested_task(cx);
         self.refresh(cx);
         cx.notify();
@@ -205,6 +221,7 @@ impl ScheduledTasksPage {
     pub fn show_tasks(&mut self, cx: &mut Context<Self>) {
         self.cleanup = None;
         self.editor = None;
+        self.leaving = None;
         self.requested_task = None;
         self.choices = None;
         self.snapshot.preview.clear();
@@ -433,6 +450,9 @@ impl ScheduledTasksPage {
 
     fn finish_task_load(&mut self, saved_id: Option<&str>, cx: &mut Context<Self>) {
         if let Some(id) = saved_id {
+            if self.finish_toggle(id) {
+                return;
+            }
             if self.editor.as_ref().is_some_and(|e| e.id == id)
                 && let Some(task) = self.snapshot.tasks.iter().find(|t| t.id == id).cloned() {
                 self.edit(Some(task), cx);
@@ -576,6 +596,7 @@ impl ScheduledTasksPage {
 
     fn edit(&mut self, task: Option<ScheduledTask>, cx: &mut Context<Self>) {
         self.show_all_runs = false;
+        self.leaving = None;
         let (id, revision, draft) = if let Some(t) = task {
             (t.id, t.revision, t.draft)
         } else {
@@ -1327,6 +1348,10 @@ impl ScheduledTasksPage {
                 );
             }
             let enabled = e.draft.enabled;
+            // A saved task's enabled state is stored, and set by the pane's
+            // Pause or Enable and the row switch; only a new task picks it
+            // here, saved with the rest.
+            let saved = self.snapshot.tasks.iter().any(|t| t.id == e.id);
             // A task saved before the setting existed already runs unrestricted.
             let notion_writes = e.draft.write_to_notion.unwrap_or(true);
             let notion_writes_supported = self.notion_writes_supported(cx);
@@ -1336,24 +1361,26 @@ impl ScheduledTasksPage {
                     .flex()
                     .flex_wrap()
                     .gap(px(8.0))
-                    .child(
-                        popover::btn_ghost(
-                            &theme,
-                            if enabled {
-                                "✓ Scheduled runs enabled"
-                            } else {
-                                "○ Scheduled runs paused"
-                            },
-                            "task-enabled",
+                    .when(!saved, |row| {
+                        row.child(
+                            popover::btn_ghost(
+                                &theme,
+                                if enabled {
+                                    "✓ Scheduled runs enabled"
+                                } else {
+                                    "○ Scheduled runs paused"
+                                },
+                                "task-enabled",
+                            )
+                            .id("task-enabled")
+                            .on_click(cx.listener(|p, _, _, cx| {
+                                if let Some(e) = p.editor.as_mut() {
+                                    e.draft.enabled = !e.draft.enabled;
+                                }
+                                cx.notify();
+                            })),
                         )
-                        .id("task-enabled")
-                        .on_click(cx.listener(|p, _, _, cx| {
-                            if let Some(e) = p.editor.as_mut() {
-                                e.draft.enabled = !e.draft.enabled;
-                            }
-                            cx.notify();
-                        })),
-                    )
+                    })
                     .when(notion_writes_supported, |row| {
                         row.child(
                             popover::btn_ghost(
@@ -1717,11 +1744,11 @@ impl Render for ScheduledTasksPage {
                     )),
             );
         }
-        // T13 writes the card; the mockup draws its slot here in Guided.
+        // Guided only (mockup slot); T13 may revise the wording.
         content = content.children(crate::components::help_card(
             "scheduled",
-            "TODO: Scheduled tasks help",
-            "TODO: what runs when, and where the results go.",
+            "Scheduled tasks",
+            "A task starts an agent chat on its schedule, on the device above, while Mast's engine runs there. A background task publishes its results to its work item; an interactive one opens a chat that waits for you. Pause keeps the definition and its history without running it.",
             &theme,
             cx,
         ));
@@ -2595,6 +2622,92 @@ mod tests {
         });
         cx.simulate_resize(gpui::size(px(800.0), px(900.0)));
         cx.run_until_parked();
+    }
+
+    fn saved_task(id: &str, name: &str, revision: u64, enabled: bool) -> ScheduledTask {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "revision": revision, "deviceId": "local",
+            "draft": {
+                "name": name, "prompt": "Read the procedure.", "cwd": "/tmp",
+                "spaceId": null,
+                "config": {"harness": "claude-code", "model": null, "sandbox": "workspace-write"},
+                "schedule": {"type": "cron", "expression": "0 7 * * *", "timezone": "UTC"},
+                "graceMinutes": 60, "enabled": enabled, "output": "interactive",
+            },
+            "createdAt": 0, "updatedAt": 0, "nextDue": null,
+        }))
+        .expect("test task")
+    }
+
+    #[gpui::test]
+    fn pause_keeps_unsaved_edits_and_the_stored_state_rules(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.set_global(Theme::default()));
+        let state = cx.new(|_| AppState::new());
+        let (page, cx) = cx.add_window_view(|_, cx| ScheduledTasksPage::new(state, cx));
+        page.update(cx, |p, cx| {
+            p.snapshot.tasks = vec![saved_task("brief", "Briefing", 1, true)];
+            p.edit(Some(p.snapshot.tasks[0].clone()), cx);
+            let e = p.editor.as_ref().unwrap();
+            e.name.update(cx, |i, cx| i.set_text("Morning briefing".to_owned(), cx));
+            assert!(p.editor_dirty(cx));
+            // The host's reply to Pause: the stored task, paused, one
+            // revision on.
+            p.toggling = Some("brief".into());
+            p.snapshot.tasks = vec![saved_task("brief", "Briefing", 2, false)];
+            p.finish_task_load(Some("brief"), cx);
+            let e = p.editor.as_ref().unwrap();
+            assert_eq!(e.name.read(cx).text(), "Morning briefing", "the edit stays");
+            assert_eq!(e.revision, 2, "the next Save expects the new revision");
+            assert!(!e.draft.enabled, "the editor follows the stored state");
+            assert!(p.toggling.is_none());
+            assert!(p.editor_dirty(cx), "the name edit is still unsaved");
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("task-pause").is_some(),
+            "a saved task is paused or enabled from the pane"
+        );
+        assert!(
+            cx.debug_bounds("task-enabled").is_none(),
+            "and has no second toggle in the editor"
+        );
+    }
+
+    #[gpui::test]
+    fn leaving_unsaved_edits_asks_first(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.set_global(Theme::default()));
+        let state = cx.new(|_| AppState::new());
+        let (page, cx) = cx.add_window_view(|_, cx| ScheduledTasksPage::new(state, cx));
+        let other = saved_task("digest", "Digest", 1, true);
+        page.update(cx, |p, cx| {
+            p.snapshot.tasks = vec![saved_task("brief", "Briefing", 1, true), other.clone()];
+            p.edit(Some(p.snapshot.tasks[0].clone()), cx);
+            // Nothing changed: the row click opens the other task at once.
+            p.leave(table::Leave::Open(Box::new(other.clone())), cx);
+            assert_eq!(p.editor.as_ref().unwrap().id, "digest");
+            p.leave(table::Leave::Open(Box::new(p.snapshot.tasks[0].clone())), cx);
+            let e = p.editor.as_ref().unwrap();
+            e.prompt.update(cx, |i, cx| i.set_text("Changed.".to_owned(), cx));
+            // Row click, then esc: each asks, and esc on the question keeps editing.
+            p.leave(table::Leave::Open(Box::new(other.clone())), cx);
+            assert_eq!(p.editor.as_ref().unwrap().id, "brief");
+            assert!(p.leaving.is_some());
+            p.close_pane(cx);
+            assert!(p.leaving.is_none() && p.editor.is_some(), "esc keeps editing");
+            p.close_pane(cx);
+            assert!(matches!(p.leaving, Some(table::Leave::Close)));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("task-leave-guard").is_some());
+        let at = cx.debug_bounds("task-discard").unwrap().center();
+        cx.simulate_click(at, gpui::Modifiers::default());
+        cx.run_until_parked();
+        page.read_with(cx, |p, _| {
+            assert!(p.editor.is_none(), "Discard closes the definition");
+            assert!(p.leaving.is_none());
+        });
     }
 
     #[gpui::test]

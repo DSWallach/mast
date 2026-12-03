@@ -24,6 +24,38 @@ steps:
     caption: Minimal shows the definition beside the table, not in a dock.
   - expect: { visible: "#scheduled-task-table" }
     caption: The table stays visible beside the pane.
+  - expect:
+      visible: "#task-toggle-fixture-task-1-0"
+      bounds:
+        task-toggle-fixture-task-1-0: { right_edge_within: [400, 4000] }
+    criterion: scheduled-dock.fits-beside-pane
+    caption: With the sidebar showing, the table drops columns so each row's switch stays clear of the 400 px pane.
+  - key: "escape"
+    caption: Press esc to close the definition.
+  - expect:
+      visible: "#scheduled-task-table"
+      not_visible: "#scheduled-task-pane"
+    caption: Nothing was edited, so esc closes at once.
+  - key: "mod-,"
+    caption: Open Settings.
+  - click: "#settings-nav-Appearance"
+    caption: Open Appearance.
+  - scroll: { at: "#appearance-page", dy: -600 }
+    caption: Scroll down to the Layout chooser.
+  - click: "#layout-card-Guided"
+    caption: Pick the Guided layout, the widest table.
+  - click: "#settings-back"
+    caption: Leave Settings.
+  - click: "#scheduled-tasks-navigation"
+    caption: Open Scheduled tasks again.
+  - click: "#task-row-fixture-task-1-0"
+    caption: Open Weekly report.
+  - expect:
+      visible: "#task-toggle-fixture-task-1-0"
+      bounds:
+        task-toggle-fixture-task-1-0: { right_edge_within: [400, 4000] }
+    criterion: scheduled-dock.guided-fits
+    caption: Guided drops columns beside the pane too; Task, Next run and the switch stay.
   - click: "#tasks-manage"
     caption: Close the definition.
   - key: "mod-,"
