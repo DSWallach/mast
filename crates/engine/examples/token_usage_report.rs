@@ -220,6 +220,7 @@ fn print_attribution(report: &AttributionReport, runs: usize) {
     }
 }
 
+#[allow(clippy::manual_checked_ops)] // zero requests print "?"
 fn print_groups(title: &str, groups: &[TurnGroup]) {
     println!("\n== {title} ==");
     for g in groups {
