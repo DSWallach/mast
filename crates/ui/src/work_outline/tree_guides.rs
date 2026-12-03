@@ -35,15 +35,6 @@ pub(crate) fn indent(depth: u16) -> f32 {
     INDENT_BASE + depth as f32 * INDENT_STEP
 }
 
-/// Width of the D-68 role stripe, in px.
-pub(crate) const ROLE_STRIPE_WIDTH: f32 = 3.0;
-
-/// The x (row-local, px) of the role stripe on a row at `depth` (D-72): at the
-/// row's indent, just left of its content and after its guide arm.
-pub(crate) fn role_stripe_x(depth: u16) -> f32 {
-    indent(depth) - ROLE_STRIPE_WIDTH
-}
-
 /// The x (row-local, px) of the vertical guide for an ancestor at `depth`:
 /// centred under that ancestor's disclosure triangle.
 pub(crate) fn guide_x(depth: u16) -> f32 {

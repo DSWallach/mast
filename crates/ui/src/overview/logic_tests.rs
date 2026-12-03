@@ -2737,10 +2737,13 @@ fn outline_renders_compact_rows_with_stable_selectors(cx: &mut gpui::TestAppCont
 
 /// D-72: the role stripe sits at the row's indent (just left of its content,
 /// after the guide arm), not at the rail edge, at every depth and in every
-/// layout.
+/// layout; hover and selection fills stay full width.
 #[gpui::test]
 fn role_stripes_sit_at_the_row_indent_in_every_layout(cx: &mut gpui::TestAppContext) {
-    use crate::work_outline::tree_guides::{INDENT_STEP, ROLE_STRIPE_WIDTH, role_stripe_x};
+    use crate::components::{
+        ROLE_STRIPE_WIDTH, outline_role_stripe_geometry, outline_role_stripe_x,
+    };
+    use crate::work_outline::outline_view::OutlineView;
     let dir = tempfile::tempdir().unwrap();
     let (overview, _state, vcx) = outline_overview(cx, dir.path());
     overview.update(vcx, |o, cx| o.set_mode(OverviewMode::Outline, cx));
@@ -2751,6 +2754,8 @@ fn role_stripes_sit_at_the_row_indent_in_every_layout(cx: &mut gpui::TestAppCont
             cx.set_global(Theme::default().with_ui_style(style));
         });
         draw(vcx);
+        let (_, inset) = outline_role_stripe_geometry(layout);
+        let mut border = None;
         let mut depths = Vec::new();
         for id in [LAUNCH, API, API_AUTH] {
             let key = row_key::item("s1", id);
@@ -2759,19 +2764,25 @@ fn role_stripes_sit_at_the_row_indent_in_every_layout(cx: &mut gpui::TestAppCont
             });
             let row = row_bounds(vcx, format!("outline-row-{key}")).unwrap();
             let stripe = row_bounds(vcx, format!("outline-role-stripe-{key}")).unwrap();
-            assert_eq!(
-                f32::from(stripe.origin.x - row.origin.x),
-                role_stripe_x(depth),
-                "{layout:?} {key} at depth {depth}"
-            );
+            let left = outline_role_stripe_x(OutlineView::indent(depth), layout);
+            // Measured from the row's outer edge; its 1 px border may offset
+            // absolute children, the same for every row.
+            let offset = f32::from(stripe.origin.x - row.origin.x) - left;
+            assert!(offset == 0.0 || offset == 1.0, "{layout:?} {key}: {offset}");
+            assert_eq!(*border.get_or_insert(offset), offset, "{layout:?} {key}");
             assert_eq!(f32::from(stripe.size.width), ROLE_STRIPE_WIDTH);
-            depths.push((depth, f32::from(stripe.origin.x)));
+            assert_eq!(
+                f32::from(stripe.origin.y - row.origin.y) - offset,
+                inset,
+                "{layout:?} {key} inset"
+            );
+            depths.push(depth);
         }
-        // Depth 0, 1 and 2 relative to the first, one indent step apart.
-        for pair in depths.windows(2) {
-            assert_eq!(pair[1].0, pair[0].0 + 1, "{layout:?}");
-            assert_eq!(pair[1].1 - pair[0].1, INDENT_STEP, "{layout:?}");
-        }
+        assert_eq!(
+            depths,
+            [depths[0], depths[0] + 1, depths[0] + 2],
+            "{layout:?}"
+        );
     }
 }
 
