@@ -7627,6 +7627,52 @@ async fn a_lead_runs_six_workers_and_depth_three_is_refused() {
     rig.core.shutdown().await;
 }
 
+/// A project item inside `rig.item`.
+async fn child_project(rig: &Rig, op: &str) -> String {
+    rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({ "op": "createWorkItem", "spaceId": SPACE, "title": op, "parentWorkItemId": rig.item, "operationId": op })).await.unwrap();
+    let id = derive_id(op, roles::ITEM);
+    rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({ "op": "updateWorkItem", "workItemId": id, "changes": { "isProject": true }, "operationId": format!("{op}-mark") })).await.unwrap();
+    id
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_parented_manager_runs_its_own_lead_tier_from_depth_zero() {
+    use mast_engine::manager_controls::{Actor, reparent_chat};
+    let (rig, manager) = lead_rig().await;
+    // A sub-Manager started by the Manager: Manager → Manager → Lead → Worker.
+    let child = child_project(&rig, "nested-child").await;
+    let mut sub = manager_params(&rig, "nested-sub-manager", "Manage the child");
+    sub.work_item_id = child.clone();
+    sub.parent_chat_id = Some(manager.clone());
+    let sub = launch(&rig, &sub).await.unwrap().chat_id;
+    wait_for(|| rig.core.workspace.standing_role_chat(mast_proto::StandingRoleKind::Manager, &child).as_deref() == Some(sub.as_str()), "sub-Manager role").await;
+    let slice = lead_item(&rig, "Nested slice", Some(&child), json!({})).await;
+    let lead = start_lead(&rig, &slice, "nested-lead", Some(&sub)).await.unwrap();
+    let leaf = lead_item(&rig, "Nested leaf", Some(&slice), json!({})).await;
+    let worker = start_worker(&rig, &leaf, "nested-leaf", &lead).await.unwrap();
+    // The limit still applies below the Lead.
+    let deeper = lead_item(&rig, "Nested deeper", Some(&slice), json!({})).await;
+    let refused = start_worker(&rig, &deeper, "nested-deeper", &worker).await.unwrap_err();
+    assert!(refused.message.contains("depth 3 is over the limit of 2"), "{}", refused.message);
+    // A Manager the user moved under another Manager behaves the same.
+    let other = child_project(&rig, "moved-child").await;
+    let mut moved = manager_params(&rig, "moved-manager", "Manage the other child");
+    moved.work_item_id = other.clone();
+    let moved = launch(&rig, &moved).await.unwrap().chat_id;
+    wait_for(|| rig.core.workspace.standing_role_chat(mast_proto::StandingRoleKind::Manager, &other).as_deref() == Some(moved.as_str()), "moved Manager role").await;
+    let outline = mast_engine::work_outline::WorkOutlineService::new(rig.core.workspace.clone());
+    reparent_chat(&rig.core.workspace, &outline, Actor::User, &reparent_params(&moved, Some(&manager), "moved-under")).unwrap();
+    assert_eq!(rig.core.workspace.chat(&moved).unwrap().unwrap().parent_chat_id.as_deref(), Some(manager.as_str()));
+    let slice = lead_item(&rig, "Moved slice", Some(&other), json!({})).await;
+    let lead = start_lead(&rig, &slice, "moved-lead", Some(&moved)).await.unwrap();
+    let leaf = lead_item(&rig, "Moved leaf", Some(&slice), json!({})).await;
+    let worker = start_worker(&rig, &leaf, "moved-leaf", &lead).await.unwrap();
+    let deeper = lead_item(&rig, "Moved deeper", Some(&slice), json!({})).await;
+    let refused = start_worker(&rig, &deeper, "moved-deeper", &worker).await.unwrap_err();
+    assert!(refused.message.contains("depth 3 is over the limit of 2"), "{}", refused.message);
+    rig.core.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn lead_workers_stay_inside_the_leads_paths_and_budget() {
     let (rig, manager) = lead_rig().await;
@@ -8917,6 +8963,34 @@ async fn only_the_manager_of_an_enclosing_project_may_adopt_for_a_descendant() {
     assert!(ask(Actor::Chat(&parent_manager), &child, &target).unwrap().replayed);
     assert_eq!(rig.core.workspace.chat(&target).unwrap().unwrap().parent_chat_id.as_deref(), Some(parent_manager.as_str()));
     assert!(ask(Actor::User, &child, &target).unwrap().replayed);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn adopting_an_assigned_worker_moves_its_assignment_to_the_project() {
+    use mast_engine::manager_controls::{Actor, adopt_manager_chat};
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let manager = launch(&rig, &manager_params(&rig, "aw-manager", "Manager")).await.unwrap().chat_id;
+    wait_for(|| manager_chat(&rig).as_deref() == Some(manager.as_str()), "Manager role").await;
+    let child = child_project(&rig, "aw-child").await;
+    // The Manager's Worker on a task item of its project.
+    rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({ "op": "createWorkItem", "spaceId": SPACE, "title": "Task", "parentWorkItemId": rig.item, "operationId": "aw-task" })).await.unwrap();
+    let task = derive_id("aw-task", roles::ITEM);
+    let mut worker = params(&rig, "aw-worker", "Do the task");
+    worker.work_item_id = task.clone();
+    worker.parent_chat_id = Some(manager.clone());
+    let worker = launch(&rig, &worker).await.unwrap().chat_id;
+    assert_eq!(rig.core.workspace.chat_assigned_work_item(&worker, SPACE).as_deref(), Some(task.as_str()));
+    let outline = mast_engine::work_outline::WorkOutlineService::new(rig.core.workspace.clone());
+    let ask = |op: &str| adopt_manager_chat(&rig.core.workspace, &outline, Actor::Chat(&manager), &mast_proto::AdoptManagerChatParams { operation_id: op.into(), ..adopt_params(&child, &worker) });
+    assert!(!ask("aw-adopt").unwrap().replayed);
+    // It no longer holds the Worker's item: it sits on the project it manages.
+    assert_eq!(rig.core.workspace.chat_assigned_work_item(&worker, SPACE).as_deref(), Some(child.as_str()));
+    assert_eq!(rig.core.workspace.chat(&worker).unwrap().unwrap().parent_chat_id.as_deref(), Some(manager.as_str()));
+    // A retry with another operationId replays and leaves it there.
+    assert!(ask("aw-adopt-again").unwrap().replayed);
+    assert_eq!(rig.core.workspace.chat_assigned_work_item(&worker, SPACE).as_deref(), Some(child.as_str()));
     rig.core.shutdown().await;
 }
 

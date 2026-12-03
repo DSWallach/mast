@@ -103,6 +103,8 @@ A big project can add a middle tier. A **Lead** owns one slice of the project (o
 | Lead | 1 | read-only runs; its Workers can still write | its Workers |
 | Worker | 2 | writes in its own worktree | nothing |
 
+Depth counts from the nearest Manager. A Manager that another Manager started, adopted or was moved under is depth 0 for its own project, so its Leads and their Workers are depths 1 and 2 as usual.
+
 Start a Lead with `create_chat` on the slice's item, `standingRole: lead` and the Manager's chat as `parentChatId`. Mast refuses:
 
 - a Lead whose parent is not the project's Manager, a Lead on the project itself, and a fifth Lead in one project;

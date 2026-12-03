@@ -70,6 +70,7 @@ pub fn adopt_manager_chat(
             let now = chrono::Utc::now().timestamp_millis();
             workspace.set_chat_parent(&p.chat_id, Some(caller), caller, now).map_err(AdoptRefusal::Other)?;
         }
+        assign_to_project(workspace, actor, p, &space_id)?;
         return Ok(AdoptManagerChatReply { role, replayed: true });
     }
     if chat.space_id.as_deref() != Some(space_id.as_str()) {
@@ -101,6 +102,7 @@ pub fn adopt_manager_chat(
     let role = workspace
         .adopt_standing_role(StandingRoleKind::Manager, &p.project_item_id, &p.chat_id, &[])
         .map_err(AdoptRefusal::Other)?;
+    assign_to_project(workspace, actor, p, &space_id)?;
     // The adopting Manager becomes the new Manager's parent, so it reports
     // there (a descendant moves up to a direct child).
     if let Some((caller, _)) = caller_scope
@@ -110,6 +112,30 @@ pub fn adopt_manager_chat(
         workspace.set_chat_parent(&p.chat_id, Some(caller), caller, now).map_err(AdoptRefusal::Other)?;
     }
     Ok(AdoptManagerChatReply { role, replayed: false })
+}
+
+/// An adopted chat that was assigned to another item (a Worker's task) is
+/// moved to the project it now manages, as a started Manager is: it no longer
+/// holds the Worker's item. An unassigned chat stays unassigned. A replay
+/// repeats the write with the same derived `operationId`, so it repairs one
+/// that did not happen and is a no-op otherwise.
+fn assign_to_project(workspace: &WorkspaceHost, actor: Actor<'_>, p: &AdoptManagerChatParams, space_id: &str) -> Result<(), AdoptRefusal> {
+    use mast_proto::work_outline::{derive_id, roles};
+    let Some(item) = workspace.chat_assigned_work_item(&p.chat_id, space_id) else { return Ok(()) };
+    if item == p.project_item_id {
+        return Ok(());
+    }
+    let (kind, chat_id) = match actor {
+        Actor::Chat(caller) => (mast_proto::WorkOutlineActorKind::Agent, Some(caller.to_owned())),
+        Actor::User | Actor::ApprovedAdmin => (mast_proto::WorkOutlineActorKind::User, None),
+    };
+    let actor = mast_proto::WorkOutlineActor { kind, device_id: workspace.device_id().to_owned(), chat_id, message_id: None };
+    let mutation = mast_proto::WorkOutlineMutation::AssignChatToWorkItem(mast_proto::AssignChatToWorkItemParams {
+        chat_id: p.chat_id.clone(),
+        work_item_id: p.project_item_id.clone(),
+        operation_id: derive_id(&format!("adopt-manager:{}:{}", p.project_item_id, p.chat_id), roles::ASSIGNMENT),
+    });
+    workspace.work_outline_mutate(&mutation, &actor, &[]).map(|_| ()).map_err(|e| AdoptRefusal::Other(e.message))
 }
 
 /// True when `caller` is on `chat`'s parent chain (bounded, so a damaged

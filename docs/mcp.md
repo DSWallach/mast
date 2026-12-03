@@ -254,7 +254,10 @@ for it stay with the old parent (or move to the Manager or Lead its work item
 routes to) and are delivered there; moving it under a parent later takes any
 still held along. A Lead or Manager chat moves only under a Manager (or the
 Manager moving it), never under a worker or a Lead. A Manager that adopts a
-chat with `adopt_manager` becomes its parent.
+chat with `adopt_manager` becomes its parent. An adopted chat that was assigned
+to another work item (a Worker's task) is moved to the project it now manages,
+as a started Manager is. Lead-tier depth counts from the nearest Manager, so a
+Manager with a Manager parent runs its own Manager → Lead → Worker tier.
 
 `create_chat` takes an optional `role` of `verifier` or `reviewer`. It narrows the
 child to the Verifier list, needs a `workItemId`, never goes with `standingRole`,
