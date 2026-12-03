@@ -16,7 +16,11 @@ Read this before you start. These rules are in force, and the plan is `docs/plan
    If either limit is exceeded, wait a few minutes and check again. Never fall back to the laptop.
 2. Push your branch to origin, then make the desktop see the commit:
    `ssh -o BatchMode=yes desktop 'git -C ~/Work/mast fetch -q origin <your-branch>'`
-3. Start on a free slot, trying a, b, c and d first; use e or f only if a–d are all busy and the gate passes:
+3. Start on a free slot under the D-73 slot policy:
+   - Use slots a, b and c by default; their targets are on /mnt/rust-builds.
+   - Use slot d or e only when CPU and RAM are idle but /mnt/rust-builds lacks disk; their targets are on /home.
+   - Never use slot f.
+   - Report any refusal on d or e to the Manager with the exact text.
    ```
    sha=$(git rev-parse HEAD); s=a; name=uio-<ticket>-<what>-$(date +%H%M%S)
    scripts/remote-cargo.sh start --admit --checkout Work/mast $sha Work/mast-target-$s 1 desktop Work/mast-wt-build-$s $s $name -- cargo nextest run -p mast-ui --no-fail-fast
