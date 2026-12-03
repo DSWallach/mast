@@ -35,7 +35,7 @@ A role whose chat has been archived is no longer live: the popover skips it, and
 
 Besides its Lead or Coordinator, an item can have one **Reviewer** and one **Verifier**. Choose them in the Set Role popover; they sit on the second row of cards.
 
-- A **Reviewer** reads the item's work and reports what it finds. It can run commands in its worktree, but it never commits, pushes, merges or rebases. It runs at most workspace-write and never wider than the role it reports to lets its chats run, whether started new or given to an existing chat. It never runs on Auto.
+- A **Reviewer** reads the item's work and reports what it finds. It can run commands in its worktree, but it never commits, pushes, merges or rebases. It runs at most workspace-write and never wider than the role it reports to lets its chats run, whether started new, handed off to a successor, or given to an existing chat. It never runs on Auto.
 - A **Verifier** runs the item's builds and tests through the usual build slots and reports the results.
 
 Each reports to the item's nearest live Manager, Lead or Coordinator, including one on the item itself. Its finished turns and its report go to that chat. Neither can change the status of the item it checks, or of anything under it; the role it reports to decides. They are leaf roles: nothing can be set under them, and they start no Workers or other chats. They do not count toward a Lead's two sub-roles or six Workers, or the project's four Leads and Coordinators. A second Reviewer or Verifier on the same item is refused with "This item already has a Reviewer" (or Verifier). Once the holder's chat is archived, the item can take a new one.
