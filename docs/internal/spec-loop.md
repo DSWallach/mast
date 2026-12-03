@@ -10,6 +10,7 @@ and what the engine saves so any Manager can resume it. Design: plan v3 section 
 | State machine | `crates/engine/src/spec_orchestrator.rs` | `SpecOrchestrator`: stages `S0`-`S7`, gates, the three-loop remediation counter. Owns order and policy. |
 | Driver | `crates/engine/src/spec_loop_driver.rs` | `SpecLoopDriver`: one background task per project, start, stop, status, one-line stop notice. |
 | World | `crates/engine/src/spec_world.rs` | `RealSpecWorld`: maps each stage effect onto the engine through three ports. |
+| Project port | `crates/engine/src/spec_project.rs` | `OutlineProject`: `S3`-`S7` from the work outline, the merge queue and git; closeout and requests through the registry. |
 | State | `mast_proto::OrchestrationState` | One registry row per project (`KIND_ORCHESTRATION_STATES`), saved after every stage. |
 | Tool | `agent_tools/spec_loop_tools.rs` | `spec_loop` `op` `start`, `stop` or `status`. |
 
@@ -55,20 +56,35 @@ Errors: the tool answers `agent-tools/invalid` only for a bad call (a first star
 | `S1` clarify | upfront decision sheet | the Manager raises its own; the driver finds none |
 | `S2` decompose and trace | `SpecTraceabilityMatrix` | the project's pinned `plan.json`, checked by `check_trace`; the driver never writes a plan |
 | `S3` execute | tickets done | `OutlineProject`: every live descendant of the project is completed, else `Waiting`. Managers and Leads launch the workers. |
-| `S4` lead merge | merge Lead subtrees | `ProjectPort::merge_leads` |
-| `S5` integrate | integrated commit, doc re-sync | `ProjectPort::integrate`; doc debt read from the ledger |
+| `S4` lead merge | Lead subtrees on `main` | every armed merge-queue lane of the project (`mast/int/<project>/<lead>`) is on `main`, else `Blocked` with the Leads still off it. The driver never promotes one: that is the Manager's fast-forward. |
+| `S5` integrate | integrated commit, doc re-sync | of the project's merge-queue landings on `main` and its Lead branch tips, the one commit that holds all the others (all must be on `main`); doc debt read from the ledger |
 | `S6` spec audit | independent auditor, verdict | `SpecAuditPort`, owned by Lead-Audit (below) |
-| `S7` closeout | archive chats, prune worktrees, hand-off | `ProjectPort::closeout`, `closeout_guard`, `raise_ready_to_merge` |
+| `S7` closeout | archive chats, remove worktrees, hand-off | `OutlineProject::closeout` after `closeout_guard` on `worktrees`, then `raise_ready_to_merge` |
 
 Doc debt hard-blocks `S6` and `S7` (see `docs/internal/living-docs.md`, "Doc debt gate").
 
-**Not wired yet.** `OutlineProject` answers `S3` from the work outline. `merge_leads`, `integrate`,
-`worktrees`, `closeout`, `raise_required_action` and `raise_ready_to_merge` return an error that says
-so; the loop blocks at that stage with the reason, never guesses. Until each has an engine
-implementation the Manager does it and records it, then starts the loop again. The audit port is
-`UnwiredAudit` (answers "no independent auditor") until the production port is wired with the
-report source (ticket 525247f0), so `S6` blocks and never passes. The Manager is not woken on a stop;
-it polls `status`.
+The integrated commit stays put while nothing of the project lands: other work moving `main` on
+does not change it, so an audit in progress keeps its key. It is an error, and the loop blocks with
+the reason, when the project has landed nothing on `main`, landed in more than one repository, its
+Lead lanes are in another repository, a candidate is not on `main` yet, or two lines of its work met
+only in a later merge (no single commit holds both). An engine with no merge queue has no Lead lanes
+(`S4` passes) and no integrated commit (`S5` blocks).
+
+Closeout (`S7`) works on the unarchived chats assigned to items below the project, never the
+project's own chats (its Manager). `worktrees` is each such chat's `cwd`, measured against `main`.
+Each chat `archivable::reconcile` calls finished (its item completed, idle, no open Required Action)
+is archived, judged again under the archive lock; the rest are kept with the reason. Then each
+linked worktree used only by chats it archived is removed with `git worktree remove` (no `--force`)
+after it is checked clean and landed once more. A repository's main checkout is never removed. A
+repeat archives and removes nothing new.
+
+`raise_required_action` and `raise_ready_to_merge` create a system-origin request on the project
+item with the key as `dedupeKey` and an operation id derived from it, so a repeat returns the same
+request. Ready to merge is a `handoff` request.
+
+**Not wired yet.** The audit port is `UnwiredAudit` (answers "no independent auditor") until the
+production port is wired with the report source (ticket 525247f0), so `S6` blocks and never passes.
+The Manager is not woken on a stop; it polls `status`.
 
 ## S6 interface
 
@@ -77,9 +93,16 @@ The driver calls only `SpecWorld::audit`; `RealSpecWorld::audit` forwards to
 
 Each auditor is one dispatch record keyed by the integrated commit, the shard and a hash of the
 shard's requirements (`AuditShard::sha_key`), for a single auditor too, so a changed requirement set
-at the same commit starts a new audit. A record left `Claimed` (a crash, or a launch that failed
-before it recorded its chat) is finished with its recorded launch inputs on the next call, never
-overwritten with fresh ones; a call that overlaps a launch in flight starts nothing. Lead-Audit implements
+at the same commit starts a new audit. Every call first names the auditors already started (or
+being launched by a concurrent call) for each shard, before the doc-debt gate and the auditor
+choice: a pending audit whose auditor has since signed out, or whose documents went owed, stays
+pending and never blocks `S6` or raises a Required Action. The record keeps the auditor it chose
+(`reviewer`), and the reply's `choice` is always the auditor that runs. A record left `Claimed` (a
+crash, or a launch that failed before it recorded its chat) is finished with its recorded launch
+inputs when its chat exists or the same auditor is chosen again: never a second auditor. When the
+launch made no chat and another independent auditor is chosen now, the record is replaced: its
+`attempt` goes up and the new launch has its own operation id. A call that overlaps a launch in
+flight starts nothing. Lead-Audit implements
 the port: dispatch through `review_dispatch::dispatch_spec_audit`, the verdict, and the mapping of
 "no auditor from another family" to `NoIndependentAuditor`. The remediation counter and the
 hand-back of gaps to `S3` stay in `SpecOrchestrator::audit`.
@@ -88,6 +111,10 @@ hand-back of gaps to `S3` stay in `SpecOrchestrator::audit`.
 
 `crates/engine/tests/spec_orchestrator.rs` (state machine and driver: no start without a call, one
 task per project, stop between stages, halted row refused, resume, a pending audit kept at `S6` and
-asked again, a stop waking that wait, a start or a stop racing the end of a stage) and `tests/agent_tools.rs`
+asked again, a stop waking that wait, a start or a stop racing the end of a stage, Lead branches off
+`main` blocking `S4`), `src/spec_project.rs` unit tests (Lead lanes against `main`, the integrated
+commit, requests once per key, closeout archiving and removing only clean worktrees of finished
+chats), `tests/work_outline_launch.rs` spec-audit dispatch (a `Claimed` record finished or replaced,
+a started audit named with no auditor signed in) and `tests/agent_tools.rs`
 `spec_loop_is_the_managers_explicit_start_and_never_starts_by_itself` (the tool end to end: role gate,
 start, stop mid-stage, resume).

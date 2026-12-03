@@ -115,6 +115,8 @@ pub(crate) struct Inner {
     worktrees_error: Option<String>,
     /// The next audits answer `Pending` (auditors still running).
     pending_audits: u32,
+    /// What the next Lead merges answer instead of `Merged`.
+    leads_waiting: Option<String>,
     /// `execute` answers `Waiting` (workers still busy).
     waiting: bool,
     /// Every call to `execute`, waiting or not.
@@ -178,8 +180,10 @@ impl SpecWorld for World {
         Ok(Executed::Complete)
     }
     async fn merge_leads(&self) -> Result<LeadMerge, String> {
-        self.with(|w| w.merges += 1);
-        Ok(LeadMerge::Merged)
+        Ok(self.with(|w| {
+            w.merges += 1;
+            w.leads_waiting.clone().map_or(LeadMerge::Merged, LeadMerge::Waiting)
+        }))
     }
     async fn consolidate_docs(&self, _: &Integrated) -> Result<(), String> {
         self.with(|w| w.consolidations += 1);
@@ -571,6 +575,20 @@ async fn a_pending_audit_keeps_s6_and_is_not_a_remediation_loop() {
     assert_eq!(world.with(|w| (w.audits, w.required_actions.len())), (0, 0));
     // The auditors report: the same stage resolves the verdict.
     assert_eq!(orchestrator(&store, &world, false).run("p").await.unwrap(), Step::Finished);
+}
+
+#[tokio::test]
+async fn lead_branches_not_on_main_block_s4_without_another_execution_round() {
+    let (store, world) = started();
+    world.with(|w| w.leads_waiting = Some("Lead integration branch(es) not on main yet: lead".into()));
+    let step = orchestrator(&store, &world, false).run("p").await.unwrap();
+    assert!(matches!(&step, Step::Blocked(reason) if reason.contains("not on main")), "{step:?}");
+    let state = store.load("p").unwrap().unwrap();
+    assert_eq!((state.stage, state.execution_rounds), (SpecStage::S4LeadSubtreeMerge, 1));
+    // Once promoted, the next run carries on from S4.
+    world.with(|w| w.leads_waiting = None);
+    assert_eq!(orchestrator(&store, &world, false).run("p").await.unwrap(), Step::Finished);
+    assert_eq!(store.load("p").unwrap().unwrap().execution_rounds, 1);
 }
 
 /// A store whose row cannot be read.
