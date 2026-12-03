@@ -271,13 +271,16 @@ fn details_accordion_toggle_persists_per_item(cx: &mut gpui::TestAppContext) {
         assert!(tab.tab_section_open("required-actions", true, cx));
     });
 
-    // Ending the attention episode resets its fold, so the next blocker opens.
+    // A fold made during attention belongs to that episode: a later blocker
+    // opens the section again.
     let tab = surface_on(&state, LAUNCH, cx);
     tab.update(cx, |tab, cx| {
-        tab.note_attention_episode("required-actions", true, cx);
-        assert!(!tab.tab_section_open("required-actions", true, cx), "the fold holds while the episode lasts");
-        tab.note_attention_episode("required-actions", false, cx);
-        assert!(tab.tab_section_open("required-actions", true, cx), "a new blocker opens again");
+        tab.tab_attention.insert("coordination");
+        tab.tab_episode.insert("coordination", 1);
+        tab.toggle_tab_section("coordination", false, cx);
+        assert!(!tab.tab_section_open("coordination", false, cx), "the fold holds while the episode lasts");
+        tab.tab_episode.insert("coordination", 2);
+        assert!(tab.tab_section_open("coordination", false, cx), "a later blocker opens again");
     });
 
     // The overview page's own section state is untouched.
@@ -286,5 +289,52 @@ fn details_accordion_toggle_persists_per_item(cx: &mut gpui::TestAppContext) {
         let kind = page.detail_kind();
         assert_eq!(page.sections.choice(kind, "description"), None);
         let _ = cx;
+    });
+}
+
+/// REQ-88: folding a section while it needs attention does not outlast that
+/// attention, even when it ends while the tab shows another item or the app
+/// restarts; the episode is the set of roles that need attention and why.
+#[gpui::test]
+fn a_fold_during_attention_does_not_outlast_it(cx: &mut gpui::TestAppContext) {
+    use super::super::role_tree_section::{RoleTreeNode, TreeRole};
+    let node = |chat: &str, state: &'static str| RoleTreeNode {
+        depth: 1,
+        role: TreeRole::Lead,
+        title: "Lead".into(),
+        chat_id: Some(chat.into()),
+        state,
+        summary: String::new(),
+        blockers: 0,
+        is_self: false,
+    };
+    let snapshot = fixture_snapshot("s");
+    let launch = snapshot.item(LAUNCH).unwrap().clone();
+    let first = tab_episodes(&launch, &snapshot, &[node("c-a", "blocked")])["coordination"];
+    assert_eq!(first, tab_episodes(&launch, &snapshot, &[node("c-a", "blocked")])["coordination"], "stable across frames");
+    assert_ne!(first, tab_episodes(&launch, &snapshot, &[node("c-b", "blocked")])["coordination"], "another role is a new episode");
+    assert_ne!(first, tab_episodes(&launch, &snapshot, &[node("c-a", "failing")])["coordination"], "a new reason is too");
+    assert_ne!(first, tab_episodes(&launch, &snapshot, &[node("c-a", "idle")])["coordination"], "calm is not the episode");
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_in(dir.path(), cx);
+    let tab = surface_on(&state, LAUNCH, cx);
+    tab.update(cx, |tab, cx| {
+        tab.tab_attention.insert("coordination");
+        tab.tab_episode.insert("coordination", first);
+        tab.toggle_tab_section("coordination", false, cx);
+        assert!(!tab.tab_section_open("coordination", false, cx));
+    });
+    // The episode ends and a new one starts while nothing renders this item.
+    let again = surface_on(&state, LAUNCH, cx);
+    again.update(cx, |tab, cx| {
+        tab.tab_attention.insert("coordination");
+        tab.tab_episode.insert("coordination", first);
+        assert!(!tab.tab_section_open("coordination", false, cx), "the same episode stays folded in a new tab");
+        let next = tab_episodes(&launch, &snapshot, &[node("c-b", "blocked")])["coordination"];
+        tab.tab_episode.insert("coordination", next);
+        assert!(tab.tab_section_open("coordination", false, cx), "the next blocker opens");
+        tab.tab_attention.clear();
+        assert!(!tab.tab_section_open("coordination", false, cx), "calm, it keeps its own fold");
     });
 }

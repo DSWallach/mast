@@ -152,6 +152,7 @@ impl WorkItemDetails {
         // reads it to decide what opens.
         let nodes = self.tab_role_nodes(snapshot);
         self.tab_attention = tab_attention(item, snapshot, &nodes);
+        self.tab_episode = tab_episodes(item, snapshot, &nodes);
         let coordination = self.render_coordination_item(&nodes, theme, cx);
         let sections = vec![
             coordination,
@@ -205,6 +206,16 @@ const SECTION_LOOKS: &[(&str, &str, SectionTone)] = &[
     ("references", crate::icons::GLOBAL, SectionTone::Info),
 ];
 
+/// An accordion header: the gap between its parts, its vertical padding, its
+/// icon badge and the badge's icon, and the chevron.
+const HEAD_GAP: f32 = 10.0;
+const HEAD_PAD_Y: f32 = 9.0;
+const BADGE_SIZE: f32 = 28.0;
+const BADGE_ICON_SIZE: f32 = 14.0;
+const CHEVRON_SIZE: f32 = 12.0;
+/// Vertical padding of an open section's body.
+const BODY_PAD_Y: f32 = 10.0;
+
 /// Sections whose forcing rule is an open editor or draft rather than
 /// attention: they stay open, and cannot be folded, while it lasts.
 const HELD_OPEN_WHEN_FORCED: &[&str] =
@@ -230,13 +241,62 @@ fn tone_colour(tone: SectionTone, theme: &Theme) -> gpui::Hsla {
 }
 
 /// The stored-choice id of a tab section on one item. A section that needs
-/// attention keeps a separate choice for the current attention episode:
-/// closing it while calm does not hide a blocker, closing a blocker keeps it
-/// closed while that episode lasts, and the episode's end resets the choice
-/// so the next blocker opens again (`note_attention_episode`). An episode
-/// that ends while the tab shows another item is not seen.
-pub(crate) fn tab_section_key(item_id: &str, id: &str, attention: bool) -> String {
-    format!("tab/{item_id}/{id}{}", if attention { "/attention" } else { "" })
+/// attention keys its choice by the attention episode, a hash of what needs
+/// attention (`tab_episodes`, or the open requests): closing it while calm
+/// does not hide a blocker, closing a blocker keeps it closed while that
+/// episode lasts, and a later blocker or request is a new episode, so it
+/// opens again even if the earlier one ended while the tab was elsewhere.
+pub(crate) fn tab_section_key(item_id: &str, id: &str, episode: Option<u64>) -> String {
+    match episode {
+        Some(episode) => format!("tab/{item_id}/{id}/attention/{episode:016x}"),
+        None => format!("tab/{item_id}/{id}"),
+    }
+}
+
+/// FNV-1a over `parts`: a hash that stays the same across builds, since the
+/// episode it names is stored on disk.
+fn episode_hash<'a>(parts: impl IntoIterator<Item = &'a str>) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for part in parts {
+        for byte in part.bytes().chain([0xff]) {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    hash
+}
+
+/// The attention episode of each section in `tab_attention`: which roles need
+/// attention and why, or which children wait on the user.
+pub(crate) fn tab_episodes(
+    item: &WorkItemView,
+    snapshot: &WorkOutlineSnapshot,
+    nodes: &[super::role_tree_section::RoleTreeNode],
+) -> HashMap<&'static str, u64> {
+    let roles: Vec<String> = nodes
+        .iter()
+        .filter(|node| node.needs_attention() || node.review_due())
+        .map(|node| {
+            let who = node.chat_id.as_deref().unwrap_or(&node.title);
+            format!("{}:{who}:{}:{}", node.role.slug(), node.state, node.blockers)
+        })
+        .collect();
+    let mut waiting: Vec<&str> = item
+        .child_ids
+        .iter()
+        .filter_map(|id| snapshot.item(id))
+        .filter(|child| {
+            child.archived_at.is_none()
+                && (child.rollup.unresolved_user_action_count > 0
+                    || child.effective_status == mast_proto::WorkItemEffectiveStatus::UserActionRequired)
+        })
+        .map(|child| child.id.as_str())
+        .collect();
+    waiting.sort_unstable();
+    HashMap::from([
+        ("coordination", episode_hash(roles.iter().map(String::as_str))),
+        ("items", episode_hash(waiting)),
+    ])
 }
 
 /// The tab's sections that need attention from the item and its role tree:
@@ -320,27 +380,20 @@ impl WorkItemDetails {
         let attention = forced_open || self.tab_attention.contains(id);
         let dir = self.state.read(cx).data_dir.clone();
         self.sections.ensure_loaded(dir.as_deref());
-        let key = tab_section_key(&self.item_id, id, attention);
+        let key = tab_section_key(&self.item_id, id, attention.then(|| self.attention_episode(id, cx)));
         self.sections.choice(DetailKind::Item, &key).unwrap_or(attention)
     }
 
-    /// Track attention episodes: when a section that needed attention on this
-    /// item is calm again, its attention choice resets to open, so a later
-    /// blocker is not hidden by a fold made during an earlier one.
-    pub(crate) fn note_attention_episode(&mut self, id: &'static str, attention: bool, cx: &Context<Self>) {
-        let seen = (self.item_id.clone(), id);
-        if attention {
-            self.tab_attention_seen.insert(seen);
-            return;
+    /// The current attention episode of a tab section: the open requests for
+    /// Required Actions, else what `tab_episodes` found this frame.
+    fn attention_episode(&self, id: &str, cx: &Context<Self>) -> u64 {
+        if id == "required-actions" {
+            let rows = self.required_actions.read(cx).rows();
+            let mut open: Vec<&str> = rows.open.iter().map(|row| row.request_id.as_str()).collect();
+            open.sort_unstable();
+            return episode_hash(open);
         }
-        if !self.tab_attention_seen.remove(&seen) {
-            return;
-        }
-        let key = tab_section_key(&self.item_id, id, true);
-        if self.sections.choice(DetailKind::Item, &key) == Some(false) {
-            let dir = self.state.read(cx).data_dir.clone();
-            self.sections.set(DetailKind::Item, &key, true, dir.as_deref());
-        }
+        self.tab_episode.get(id).copied().unwrap_or(0)
     }
 
     /// Fold or unfold a tab section and remember it for this item.
@@ -350,7 +403,7 @@ impl WorkItemDetails {
         }
         let open = self.tab_section_open(id, forced_open, cx);
         let attention = forced_open || self.tab_attention.contains(id);
-        let key = tab_section_key(&self.item_id, id, attention);
+        let key = tab_section_key(&self.item_id, id, attention.then(|| self.attention_episode(id, cx)));
         let dir = self.state.read(cx).data_dir.clone();
         self.sections.set(DetailKind::Item, &key, !open, dir.as_deref());
         if open {
@@ -374,8 +427,6 @@ impl WorkItemDetails {
         cx: &mut Context<Self>,
         body: impl FnOnce(&mut Self, &mut Context<Self>) -> AnyElement,
     ) -> AnyElement {
-        let attention = forced_open || self.tab_attention.contains(id);
-        self.note_attention_episode(id, attention, cx);
         let open = self.tab_section_open(id, forced_open, cx);
         // Nested sections fold when a forcing rule (a draft, an open request)
         // ends, as on the full page.
@@ -399,7 +450,7 @@ impl WorkItemDetails {
             .filter(|chip| matches!(chip.tone, crate::components::SummaryTone::Attention))
             .map(|chip| chip.label.clone())
             .collect();
-        let mut text = div().flex_1().min_w_0().flex().flex_col().gap(px(1.0)).child(
+        let mut text = div().flex_1().min_w_0().flex().flex_col().gap(px(Theme::TEXT_STACK_GAP)).child(
             div()
                 .text_size(crate::typography::ui_rems(crate::settings::widgets::ROW_TITLE_SIZE))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -422,9 +473,9 @@ impl WorkItemDetails {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(10.0))
-            .px(px(12.0))
-            .py(px(9.0))
+            .gap(px(HEAD_GAP))
+            .px(px(Theme::SPACE_MD))
+            .py(px(HEAD_PAD_Y))
             .cursor_pointer()
             .role(gpui::Role::Button)
             .aria_label(SharedString::from(label))
@@ -435,20 +486,20 @@ impl WorkItemDetails {
             .child(
                 div()
                     .flex_none()
-                    .size(px(28.0))
+                    .size(px(BADGE_SIZE))
                     .rounded(px(Theme::CONTROL_RADIUS))
                     .flex()
                     .items_center()
                     .justify_center()
                     .bg(tone.opacity(0.16))
-                    .child(crate::icons::icon(icon).size(px(14.0)).text_color(tone)),
+                    .child(crate::icons::icon(icon).size(px(BADGE_ICON_SIZE)).text_color(tone)),
             )
             .child(text)
             .children(counts.into_iter().map(|label| {
                 div()
                     .flex_none()
-                    .px(px(8.0))
-                    .py(px(1.0))
+                    .px(px(Theme::SPACE_SM))
+                    .py(px(Theme::TEXT_STACK_GAP))
                     .rounded_full()
                     .bg(tone.opacity(0.14))
                     .text_size(crate::typography::ui_rems(crate::typography::CAPTION_SIZE))
@@ -458,7 +509,7 @@ impl WorkItemDetails {
             }))
             .child(
                 crate::icons::icon(if open { crate::icons::ALT_ARROW_DOWN } else { crate::icons::ALT_ARROW_RIGHT })
-                    .size(px(12.0))
+                    .size(px(CHEVRON_SIZE))
                     .text_color(theme.text_muted),
             );
         div()
@@ -479,8 +530,8 @@ impl WorkItemDetails {
                         .debug_selector(move || format!("detail-section-{id}-body"))
                         .border_t_1()
                         .border_color(theme.border)
-                        .px(px(12.0))
-                        .py(px(10.0))
+                        .px(px(Theme::SPACE_MD))
+                        .py(px(BODY_PAD_Y))
                         .child(built),
                 )
             })

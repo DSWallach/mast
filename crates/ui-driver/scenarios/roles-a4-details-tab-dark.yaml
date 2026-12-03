@@ -48,8 +48,15 @@ steps:
     caption: Unfold Coordination.
   - expect:
       visible: "#details-role-elbow-d2-*"
+    caption: The role tree joins Manager, Lead and the Coordinator under the Lead with elbow connectors, three levels deep.
+  - key: "tab"
+    caption: Tab from the Coordination header into the role tree.
+  - expect:
+      visible: "#details-role-node-manager-0"
+      focused: true
+      text: "Open chat, Manager:"
     criterion: DET-C-3.dark
-    caption: The role tree joins Manager, Lead, and the Verifier and Coordinator under the Lead with elbow connectors, three levels deep.
+    caption: The role tree (Manager, Lead, and the Coordinator under the Lead, three levels deep) is reachable by keyboard; the Manager node is a focused button that opens its chat.
   - click: "button[name='Chat']"
     caption: Switch to the Chat tab.
   - expect:

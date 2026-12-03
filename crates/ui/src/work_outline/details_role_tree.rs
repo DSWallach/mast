@@ -242,6 +242,16 @@ const LINE_W: f32 = 2.0;
 const ELBOW_Y: f32 = 19.0;
 /// Space above and below each node card; the guides run through it.
 const ROW_PAD: f32 = 3.0;
+/// The state chip: its side padding and its dot.
+const CHIP_PAD_X: f32 = 7.0;
+const CHIP_DOT: f32 = 6.0;
+/// A node card: the gap between its head's parts and between its lines, its
+/// padding, and the width of its role rail.
+const HEAD_GAP: f32 = 6.0;
+const LINE_GAP: f32 = 3.0;
+const CARD_PAD_X: f32 = 10.0;
+const CARD_PAD_Y: f32 = 7.0;
+const RAIL_W: f32 = 3.0;
 
 fn guide_cell(cell: Option<GuideKind>, colour: Hsla, selector: Option<String>) -> gpui::Div {
     let line = || div().absolute().left(px(LINE_X)).w(px(LINE_W)).bg(colour);
@@ -275,15 +285,15 @@ fn state_chip(state: &'static str, theme: &Theme) -> gpui::Div {
         .flex_none()
         .flex()
         .items_center()
-        .gap(px(4.0))
-        .px(px(7.0))
-        .py(px(1.0))
+        .gap(px(Theme::SPACE_XS))
+        .px(px(CHIP_PAD_X))
+        .py(px(Theme::TEXT_STACK_GAP))
         .rounded_full()
         .border_1()
         .border_color(tone.opacity(0.45))
         .text_size(crate::typography::ui_rems(crate::typography::CAPTION_SIZE))
         .text_color(tone)
-        .child(div().size(px(6.0)).rounded_full().bg(tone))
+        .child(div().size(px(CHIP_DOT)).rounded_full().bg(tone))
         .child(SharedString::from(state))
 }
 
@@ -346,7 +356,7 @@ impl WorkItemDetails {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(HEAD_GAP))
             .child(
                 div()
                     .flex_none()
@@ -369,7 +379,7 @@ impl WorkItemDetails {
             head = head.child(
                 div()
                     .flex_none()
-                    .px(px(6.0))
+                    .px(px(HEAD_GAP))
                     .rounded(px(Theme::CONTROL_RADIUS))
                     .bg(theme.accent_wash)
                     .text_size(crate::typography::ui_rems(crate::typography::CAPTION_SIZE))
@@ -378,7 +388,7 @@ impl WorkItemDetails {
             );
         }
         head = head.child(state_chip(node.state, theme));
-        let mut body = div().flex_1().min_w_0().flex().flex_col().gap(px(3.0)).px(px(10.0)).py(px(7.0)).child(head);
+        let mut body = div().flex_1().min_w_0().flex().flex_col().gap(px(LINE_GAP)).px(px(CARD_PAD_X)).py(px(CARD_PAD_Y)).child(head);
         if !node.summary.is_empty() {
             body = body.child(
                 div()
@@ -390,8 +400,8 @@ impl WorkItemDetails {
         if node.blockers > 0 {
             body = body.child(
                 div()
-                    .px(px(7.0))
-                    .py(px(3.0))
+                    .px(px(CHIP_PAD_X))
+                    .py(px(LINE_GAP))
                     .rounded(px(Theme::CONTROL_RADIUS))
                     .bg(theme.danger.opacity(0.1))
                     .text_size(crate::typography::ui_rems(crate::typography::CAPTION_SIZE))
@@ -403,6 +413,9 @@ impl WorkItemDetails {
                     ))),
             );
         }
+        // Screen readers (and the UI driver) read a node as its role, title
+        // and state; one that opens a chat is a button the keyboard reaches.
+        let label = format!("{}: {}, {}", node.role.label(), node.title, node.state);
         // The role shows as an edge on the card, never a tint behind it.
         let mut card = div()
             .id(SharedString::from(selector.clone()))
@@ -415,13 +428,20 @@ impl WorkItemDetails {
             .border_1()
             .border_color(if node.is_self { theme.accent.opacity(0.6) } else { theme.border })
             .bg(theme.surface_card)
-            .child(div().flex_none().w(px(3.0)).bg(colour.unwrap_or(theme.border)))
+            .child(div().flex_none().w(px(RAIL_W)).bg(colour.unwrap_or(theme.border)))
             .child(body);
         if let Some(chat) = node.chat_id.clone() {
+            let accent = theme.accent;
             card = card
+                .role(gpui::Role::Button)
+                .aria_label(SharedString::from(format!("Open chat, {label}")))
+                .tab_index(0)
+                .focus_visible(move |style| style.border_color(accent))
                 .cursor_pointer()
                 .hover(|el| el.bg(theme.surface_raised_hover))
                 .on_click(cx.listener(move |_, _, _, cx| cx.emit(super::DetailsEvent::OpenChat(chat.clone()))));
+        } else {
+            card = card.role(gpui::Role::Group).aria_label(SharedString::from(label));
         }
         card
     }
