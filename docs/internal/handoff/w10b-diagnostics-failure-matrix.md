@@ -25,4 +25,4 @@ Cases: **R** replay (same compile arrives again, or tool call retried), **S** en
 | **X** slice left out of the packet | Rows are written with zero delivered bytes and stage `dropped:packet`. | `an_oversized_profile_slice_is_left_out_and_the_reply_says_so` |
 | **C** late tool reply after a replacement run | The write carries the run id; it is dropped unless that run is the chat's active one, so a stale reply never lands on the replacement run. | Run-id guard in `record_profile_diagnostics` (code path only; the existing test uses one run id) |
 | **C** other turns' rows | Deletion is scoped to the turn and to `category`/`kind GLOB 'context_profile:*'`; other categories and turns are untouched. | same test |
-| **C** harness differences | The compile takes no harness input; the same files give identical envelope text on every harness. | `compiled_envelope_text_is_harness_independent_and_locks_compiled_text_only` |
+| **C** harness differences | The compile takes no harness input. The golden locks the compiled envelope text only; how each harness delivers it is not covered here. | `compiled_envelope_text_is_harness_independent_and_locks_compiled_text_only` |
