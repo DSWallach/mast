@@ -327,7 +327,9 @@ mod tests {
             assert_eq!(ids.len(), unique.len(), "{kind:?} lists an id twice");
         }
         assert_eq!(registry(DetailKind::SpaceRoot).len(), 17);
-        assert_eq!(registry(DetailKind::Project).len(), 21);
+        assert_eq!(registry(DetailKind::Project).len(), 22);
+        assert!(registry(DetailKind::Project).iter().any(|s| s.id == "living-docs"), "the ledger is on the project page");
+        assert!(!registry(DetailKind::Item).iter().any(|s| s.id == "living-docs"));
         assert_eq!(registry(DetailKind::Item).len(), 17);
         assert!(registry(DetailKind::Project).iter().any(|s| s.id == "manager"));
         assert!(!registry(DetailKind::Item).iter().any(|s| matches!(s.id, "manager" | "swarm" | "resync" | "directives")));
