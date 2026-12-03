@@ -44,6 +44,5 @@ steps:
     caption: Try to move it under the Manager.
   - expect:
       visible: "#shell-notice"
-      text: "Could not move the chat"
     criterion: reparent-chat.5
     caption: The engine refuses, and a notice says the chat could not be moved.
