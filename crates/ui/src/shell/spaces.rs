@@ -529,7 +529,6 @@ pub(super) enum SidebarGroupTarget {
     Scheduled { task: Option<String> },
 }
 
-pub(super) use crate::components::shell_parts::sidebar_separator;
 
 fn sidebar_disclosure_header(theme: &Theme, label: SharedString, chevron: AnyElement) -> gpui::Div {
     div()
