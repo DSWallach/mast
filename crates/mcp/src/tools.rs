@@ -1066,8 +1066,8 @@ impl Tools {
         Ok(result)
     }
 
-    /// The sandbox a new child gets, never wider than its caller's. A Lead
-    /// always runs read-only but its workers do not, so a Lead caller may start
+    /// The sandbox a new child gets, never wider than its caller's. A Lead's
+    /// stored sandbox caps its workers; a Lead stored read-only may still start
     /// children up to workspace-write (the engine re-checks it). Out of
     /// `create_chat`: its frame sits near the debug worker-stack budget.
     #[inline(never)]
