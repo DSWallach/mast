@@ -6,6 +6,12 @@
 use super::*;
 use mast_theme::RoleColorKey;
 
+/// White or black, whichever reads better on the role-coloured avatar.
+fn on_fill(fill: gpui::Hsla) -> gpui::Hsla {
+    let (white, black) = (gpui::white(), gpui::black());
+    if crate::theme::contrast_ratio(white, fill) >= crate::theme::contrast_ratio(black, fill) { white } else { black }
+}
+
 impl WorkItemDetails {
     /// The embedded Space root: the Details tab beside the Space Manager's chat.
     pub(super) fn render_space_manager_details(
@@ -82,7 +88,7 @@ impl WorkItemDetails {
                     .child(
                         crate::icons::icon(crate::icons::SHIELD)
                             .size(px(18.0))
-                            .text_color(theme.identity_foreground(colour)),
+                            .text_color(on_fill(colour)),
                     ),
             )
             .child(
