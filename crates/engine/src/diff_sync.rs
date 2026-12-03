@@ -1965,7 +1965,6 @@ fn repository_tips(inner: &DiffSyncInner, git_dir: &Path) -> Arc<Vec<String>> {
     let entry = caches.entry(common_dir.clone()).or_insert_with(|| RepositoryTips {
         cache: None,
     });
-    
     crate::provenance::TipsCache::refresh(&mut entry.cache, &common_dir)
 }
 

@@ -8872,7 +8872,6 @@ async fn a_worker_launch_refuses_an_unsupported_read_only_sandbox_before_creatin
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lead_is_refused_on_a_harness_with_no_read_only_mode() {
-    
     let mock = InstructionMockHarness::default();
     let rig = rig_with_extra(mock.clone(), true, Some(Arc::new(NoReadOnlyHarness(mock)))).await;
     mark_project(&rig).await;

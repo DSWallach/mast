@@ -1992,17 +1992,17 @@ impl WorkspaceHost {
         if let mast_proto::WorkOutlineMutation::SetApprovalRule(params) = &prepared
             && actor.kind == mast_proto::WorkOutlineActorKind::User
             && let Some(script) = params.rule.constraints.as_ref().and_then(|policy| policy.repository_executable.as_ref()) {
-        let hosted = self.space(&params.space_id).ok().flatten().map(|space| space.device_id);
-        if hosted.as_deref() != Some(self.inner.config.device_id.as_str()) {
-            let host = hosted.and_then(|id| self.read_devices().ok()?.into_iter().find(|device| device.id == id).map(|device| device.name)).unwrap_or_else(|| "the device that hosts this Space".into());
-            // Only a save that needs a fingerprint is refused; a toggle
-            // that keeps the stored digest is fine from any device.
-            not_host_error = Some(mast_proto::WorkOutlineError::new(mast_proto::WorkOutlineErrorCode::Invalid,
-                format!("Approve a repository executable on {host}; only the Space's host can fingerprint it")));
+            let hosted = self.space(&params.space_id).ok().flatten().map(|space| space.device_id);
+            if hosted.as_deref() != Some(self.inner.config.device_id.as_str()) {
+                let host = hosted.and_then(|id| self.read_devices().ok()?.into_iter().find(|device| device.id == id).map(|device| device.name)).unwrap_or_else(|| "the device that hosts this Space".into());
+                // Only a save that needs a fingerprint is refused; a toggle
+                // that keeps the stored digest is fine from any device.
+                not_host_error = Some(mast_proto::WorkOutlineError::new(mast_proto::WorkOutlineErrorCode::Invalid,
+                    format!("Approve a repository executable on {host}; only the Space's host can fingerprint it")));
+            }
+            let scope = params.rule.cwd_scope.as_deref();
+            if not_host_error.is_none() { fresh_digest = scope.and_then(|scope| crate::approval_commands::fingerprint_repository_executable(scope, &script.path)); }
         }
-        let scope = params.rule.cwd_scope.as_deref();
-        if not_host_error.is_none() { fresh_digest = scope.and_then(|scope| crate::approval_commands::fingerprint_repository_executable(scope, &script.path)); }
-    }
         // A user save of a rule still marked agent-made (Accepting a card) needs the host's
         // record of the proposal, whatever else the save changes. The Settings editor takes a
         // rule over by saving it as `user`, which is the user's own edit and is not checked.
@@ -2024,23 +2024,23 @@ impl WorkspaceHost {
             if let mast_proto::WorkOutlineMutation::SetApprovalRule(params) = &mut prepared
                 && actor.kind == mast_proto::WorkOutlineActorKind::User
                 && let Some(script) = params.rule.constraints.as_mut().and_then(|policy| policy.repository_executable.as_mut()) {
-            let invalid = || mast_proto::WorkOutlineError::new(mast_proto::WorkOutlineErrorCode::Invalid, "Select an executable inside the checkout to approve it");
-            let snapshot = doc.work_outline_snapshot(&params.space_id, synced);
-            let previous = snapshot.space_settings.approval_rules.iter().find(|rule| rule.id == params.rule.id)
-                .and_then(|rule| rule.constraints.as_ref()).and_then(|policy| policy.repository_executable.as_ref());
-            // An absent digest is an explicit save: pin the file as it is now.
-            // A digest the rule already stores (a toggle) is kept; a new one
-            // must match the file the user was shown.
-            match script.sha256.as_deref() {
-                None => {
-                    if let Some(error) = not_host_error.clone() { return Err(error); }
-                    script.sha256 = Some(fresh_digest.clone().ok_or_else(invalid)?);
+                let invalid = || mast_proto::WorkOutlineError::new(mast_proto::WorkOutlineErrorCode::Invalid, "Select an executable inside the checkout to approve it");
+                let snapshot = doc.work_outline_snapshot(&params.space_id, synced);
+                let previous = snapshot.space_settings.approval_rules.iter().find(|rule| rule.id == params.rule.id)
+                    .and_then(|rule| rule.constraints.as_ref()).and_then(|policy| policy.repository_executable.as_ref());
+                // An absent digest is an explicit save: pin the file as it is now.
+                // A digest the rule already stores (a toggle) is kept; a new one
+                // must match the file the user was shown.
+                match script.sha256.as_deref() {
+                    None => {
+                        if let Some(error) = not_host_error.clone() { return Err(error); }
+                        script.sha256 = Some(fresh_digest.clone().ok_or_else(invalid)?);
+                    }
+                    Some(sent) if previous.is_some_and(|existing| existing.path == script.path && existing.sha256.as_deref() == Some(sent)) => {}
+                    Some(sent) if fresh_digest.as_deref() == Some(sent) => {}
+                    Some(_) => return Err(not_host_error.clone().unwrap_or_else(invalid)),
                 }
-                Some(sent) if previous.is_some_and(|existing| existing.path == script.path && existing.sha256.as_deref() == Some(sent)) => {}
-                Some(sent) if fresh_digest.as_deref() == Some(sent) => {}
-                Some(_) => return Err(not_host_error.clone().unwrap_or_else(invalid)),
             }
-        }
             // After the digest checks above, so a wrong digest still reports itself. Saving an
             // agent-made rule again with only its toggle changed needs no proposal.
             if let (Some(params), mast_proto::WorkOutlineMutation::SetApprovalRule(saved)) = (&vouched_rule, &prepared) {

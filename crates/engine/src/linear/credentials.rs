@@ -8,6 +8,8 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+#[cfg(target_os = "macos")]
+use std::time::{Duration, Instant};
 
 /// Keychain service and account of the stored key.
 pub const KEYCHAIN_SERVICE: &str = "computer.mikey.mast.linear";

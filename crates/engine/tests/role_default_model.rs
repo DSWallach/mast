@@ -99,7 +99,6 @@ async fn launch(rig: &Rig, name: &str, parent: Option<&str>, model: Option<&str>
 }
 
 fn launch_params(item: &str, op: &str, parent: Option<&str>, model: Option<&str>) -> CreateChatForWorkItemParams {
-    
     CreateChatForWorkItemParams {
         work_item_id: derive_id(&format!("item-{item}"), roles::ITEM),
         initial_prompt: WorkItemPrompt { text: "go".into(), attachments: Vec::new() },

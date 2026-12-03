@@ -381,7 +381,6 @@ async fn git_bytes(root: &Path, args: &[&str], max: usize) -> Result<Vec<u8>, St
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| e.to_string())?;
-    
     tokio::time::timeout(GIT_TIMEOUT, async {
         let mut bytes = Vec::new();
         let mut stdout = child.stdout.take().ok_or("no stdout")?.take(max as u64 + 1);
