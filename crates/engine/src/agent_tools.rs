@@ -1060,6 +1060,37 @@ fn check_child_auto_approve(
     Ok(())
 }
 
+/// The widest effective sandbox rank a child of `parent` may have. A
+/// read-only Lead's cap is plain workspace-write: its own Auto does not lift
+/// it to full access.
+fn child_cap_rank(parent: Option<&mast_proto::ChatConfig>, parent_is_lead: bool) -> u8 {
+    let parent_auto = parent.is_some_and(|c| c.auto_approve);
+    match parent {
+        Some(c) if parent_is_lead && c.sandbox == SandboxLevel::ReadOnly => sandbox_rank(SandboxLevel::WorkspaceWrite),
+        Some(c) => effective_rank(c.sandbox, parent_auto),
+        None => effective_rank(SandboxLevel::WorkspaceWrite, parent_auto),
+    }
+}
+
+/// A Reviewer's config under `parent`: Auto is resolved to the sandbox it
+/// would run (full access unless read-only) and dropped, then the sandbox is
+/// narrowed to workspace-write and to the parent's child cap
+/// ([`check_child_config`]). It is never wider than the request, nor than
+/// the parent allows its children.
+pub(crate) fn narrow_reviewer_config(
+    config: &mast_proto::ChatConfig,
+    parent: Option<&mast_proto::ChatConfig>,
+    parent_is_lead: bool,
+) -> mast_proto::ChatConfig {
+    let rank = effective_rank(config.sandbox, config.auto_approve)
+        .min(sandbox_rank(SandboxLevel::WorkspaceWrite))
+        .min(child_cap_rank(parent, parent_is_lead));
+    let mut narrowed = config.clone();
+    narrowed.auto_approve = false;
+    narrowed.sandbox = if rank == 0 { SandboxLevel::ReadOnly } else { SandboxLevel::WorkspaceWrite };
+    narrowed
+}
+
 /// A child chat's config may never be wider than its parent's. Auto (full
 /// access, never asks) needs an Auto parent; it forces full access in the
 /// Codex harness (read-only is never widened), so an Auto child counts as
@@ -1077,12 +1108,7 @@ fn check_child_config(
     parent_is_lead: bool,
 ) -> Result<(), AgentToolError> {
     let parent_auto = parent.is_some_and(|c| c.auto_approve);
-    // A read-only Lead's cap is plain workspace-write: its own Auto does not lift it to full access.
-    let cap_rank = match parent {
-        Some(c) if parent_is_lead && c.sandbox == SandboxLevel::ReadOnly => sandbox_rank(SandboxLevel::WorkspaceWrite),
-        Some(c) => effective_rank(c.sandbox, parent_auto),
-        None => effective_rank(SandboxLevel::WorkspaceWrite, parent_auto),
-    };
+    let cap_rank = child_cap_rank(parent, parent_is_lead);
     check_child_auto_approve(parent, child.auto_approve)?;
     let parent_rules = parent.is_some_and(|c| c.approval_rules);
     if child.approval_rules && !child.auto_approve && !parent_auto && !parent_rules {
@@ -5559,6 +5585,27 @@ mod tests {
         assert!(check_child_config(Some(&manager), &wide_lead, false).is_err(), "a Lead is no wider than the Manager");
         // A Lead stored with full access (under a full-access Manager) keeps that reach for its workers.
         assert!(check_child_config(Some(&wide_lead), &worker, true).is_ok(), "a full-access Lead's worker");
+    }
+
+    #[test]
+    fn a_reviewer_is_narrowed_to_its_parents_cap_with_auto_resolved() {
+        let with = |sandbox, auto_approve| mast_proto::ChatConfig { sandbox, auto_approve, ..worker_config(None) };
+        let narrowed = |child: &mast_proto::ChatConfig, parent: Option<&mast_proto::ChatConfig>, lead| {
+            let out = narrow_reviewer_config(child, parent, lead);
+            check_child_config(parent, &out, lead).expect("a narrowed Reviewer passes the child check");
+            (out.sandbox, out.auto_approve)
+        };
+        let (ro, ww, full) = (SandboxLevel::ReadOnly, SandboxLevel::WorkspaceWrite, SandboxLevel::DangerFullAccess);
+        // Auto would run full access: it is dropped and the sandbox capped at workspace-write.
+        assert_eq!(narrowed(&with(ww, true), Some(&with(full, true)), false), (ww, false));
+        assert_eq!(narrowed(&with(full, false), None, false), (ww, false));
+        // A read-only parent that is not a Lead keeps its Reviewer read-only.
+        assert_eq!(narrowed(&with(ww, true), Some(&with(ro, false)), false), (ro, false));
+        // A read-only Lead's cap is workspace-write.
+        assert_eq!(narrowed(&with(ww, true), Some(&with(ro, false)), true), (ww, false));
+        // A read-only request is never widened, and read-only on Auto stays read-only.
+        assert_eq!(narrowed(&with(ro, false), Some(&with(full, false)), false), (ro, false));
+        assert_eq!(narrowed(&with(ro, true), None, false), (ro, false));
     }
 
     #[test]

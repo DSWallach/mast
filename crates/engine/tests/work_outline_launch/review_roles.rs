@@ -11,13 +11,24 @@ async fn start_check(
     op: &str,
     parent: Option<&str>,
 ) -> Result<String, WorkOutlineError> {
+    start_check_in(rig, kind, item, op, parent, None).await
+}
+
+/// [`start_check`] asking for `sandbox` (else the rig's workspace-write on Auto).
+async fn start_check_in(
+    rig: &Rig,
+    kind: mast_proto::StandingRoleKind,
+    item: &str,
+    op: &str,
+    parent: Option<&str>,
+    sandbox: Option<SandboxLevel>,
+) -> Result<String, WorkOutlineError> {
     let mut p = params(rig, op, &format!("Check this slice {op}"));
     p.work_item_id = item.into();
     p.parent_chat_id = parent.map(str::to_owned);
     p.standing_role = Some(kind);
-    // A Reviewer asked for read-only is narrowed to workspace-write.
-    if let Some(config) = p.config.as_mut() {
-        config.sandbox = SandboxLevel::ReadOnly;
+    if let Some(sandbox) = sandbox {
+        p.config.as_mut().unwrap().sandbox = sandbox;
     }
     let chat = launch(rig, &p).await?.chat_id;
     wait_for(|| rig.core.workspace.standing_role_chat(kind, item).as_deref() == Some(chat.as_str()), "check role holder").await;
@@ -41,8 +52,10 @@ async fn reviewer_and_verifier_sit_under_the_nearest_role_one_of_each() {
         assert!(refused.message.contains("nearest live Manager, Lead or Coordinator"), "{}", refused.message);
     }
     let reviewer = start_check(&rig, Reviewer, &leaf, "reviewer", Some(&lead)).await.unwrap();
-    // Rule 6: workspace-write, with the no-commit role text.
-    assert_eq!(rig.core.workspace.chat(&reviewer).unwrap().unwrap().config.unwrap().sandbox, SandboxLevel::WorkspaceWrite);
+    // Rule 6: workspace-write, with the no-commit role text. The request was
+    // workspace-write on Auto: Auto would run full access, so it is dropped.
+    let config = rig.core.workspace.chat(&reviewer).unwrap().unwrap().config.unwrap();
+    assert_eq!((config.sandbox, config.auto_approve), (SandboxLevel::WorkspaceWrite, false));
     wait_for(|| !first_prompt(&rig, "reviewer").is_empty(), "the Reviewer's first turn").await;
     assert!(first_prompt(&rig, "reviewer").contains("Never commit, push, merge"), "{}", first_prompt(&rig, "reviewer"));
     // Rule 3: one Reviewer per item; a Verifier sits beside it.
@@ -102,5 +115,58 @@ async fn a_coordinator_takes_a_reviewer_but_no_sub_role() {
     assert!(refused.message.contains("nearest live"), "{}", refused.message);
     let reviewer = start_check(&rig, Reviewer, &leaf, "reviewer", Some(&coordinator)).await.unwrap();
     assert_eq!(parent_of(&rig, &reviewer).as_deref(), Some(coordinator.as_str()));
+    rig.core.shutdown().await;
+}
+
+fn sandbox_of(rig: &Rig, chat: &str) -> (SandboxLevel, bool) {
+    let config = rig.core.workspace.chat(chat).unwrap().unwrap().config.unwrap();
+    (config.sandbox, config.auto_approve)
+}
+
+/// A Reviewer is never wider than its parent allows a child, on launch and
+/// on adopt: Auto is resolved and dropped, and a read-only Manager (not a
+/// Lead, whose read-only cap is workspace-write) keeps it read-only. A
+/// read-only request is never widened.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reviewer_is_never_wider_than_its_parent_on_launch_or_adopt() {
+    let (rig, manager) = lead_rig().await;
+    let mut read_only = rig.core.workspace.chat(&manager).unwrap().unwrap().config.unwrap();
+    read_only.sandbox = SandboxLevel::ReadOnly;
+    read_only.auto_approve = false;
+    rig.core.workspace.set_chat_config(&manager, &read_only).unwrap();
+    // Launch: the item's nearest role is the read-only Manager.
+    let launched = lead_item(&rig, "Launched check", None, json!({})).await;
+    let reviewer = start_check(&rig, Reviewer, &launched, "ro-parent-reviewer", Some(&manager)).await.unwrap();
+    assert_eq!(sandbox_of(&rig, &reviewer), (SandboxLevel::ReadOnly, false), "launch narrows to the parent");
+    // Adopt: an ordinary workspace-write chat on Auto is narrowed before it
+    // takes the role.
+    let adopted_item = lead_item(&rig, "Adopted check", None, json!({})).await;
+    let chat = ordinary_chat(&rig, "ro-parent-ordinary").await;
+    assert_eq!(sandbox_of(&rig, &chat), (SandboxLevel::WorkspaceWrite, true));
+    adopt_item_role(&rig, &adopted_item, &chat, "reviewer", "ro-parent-adopt").await.unwrap();
+    assert_eq!(rig.core.workspace.standing_role_chat(Reviewer, &adopted_item).as_deref(), Some(chat.as_str()));
+    assert_eq!(sandbox_of(&rig, &chat), (SandboxLevel::ReadOnly, false), "adopt narrows to the parent");
+    // Under a Lead, read-only asked stays read-only.
+    let slice = lead_item(&rig, "Slice", None, json!({})).await;
+    let lead = start_lead(&rig, &slice, "lead", Some(&manager)).await.unwrap();
+    let asked = start_check_in(&rig, Reviewer, &slice, "ro-request", Some(&lead), Some(SandboxLevel::ReadOnly)).await.unwrap();
+    assert_eq!(sandbox_of(&rig, &asked), (SandboxLevel::ReadOnly, false), "a read-only request is never widened");
+    rig.core.shutdown().await;
+}
+
+/// A Reviewer or Verifier starts no Worker or child chat, whatever role it
+/// reports to: under a Manager too, where no Lead is above it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_role_under_a_manager_starts_no_worker() {
+    let (rig, manager) = lead_rig().await;
+    let item = lead_item(&rig, "Checked", None, json!({})).await;
+    let reviewer = start_check(&rig, Reviewer, &item, "reviewer", Some(&manager)).await.unwrap();
+    let verifier = start_check(&rig, Verifier, &item, "verifier", Some(&manager)).await.unwrap();
+    for parent in [&reviewer, &verifier] {
+        let refused = start_worker(&rig, &item, &format!("worker-under-{parent}"), parent).await.unwrap_err();
+        assert!(refused.message.contains("Nothing can be set under a Reviewer, Verifier or Coordinator"), "{}", refused.message);
+    }
+    // The Manager itself still starts Workers.
+    start_worker(&rig, &item, "worker-under-manager", &manager).await.unwrap();
     rig.core.shutdown().await;
 }

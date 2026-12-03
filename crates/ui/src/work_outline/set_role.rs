@@ -195,6 +195,13 @@ fn parent_role(snapshot: &WorkOutlineSnapshot, role: &mast_proto::StandingRole) 
 /// The role a Reviewer or Verifier on `item_id` reports to: the deepest live
 /// Manager, Lead or Coordinator whose item is `item_id` or encloses it, as
 /// the engine's `deepest_live_role` picks it.
+///
+/// The engine takes the role with the greatest item depth
+/// (`max_by_key(item_depth)`) among those whose scope contains the item.
+/// Walking the item's path from the item itself upward and stopping at the
+/// first item with a live role finds that same depth. Should one item hold
+/// two such roles, `max_by_key` keeps the last in registry order, so this
+/// keeps the last too.
 pub(crate) fn nearest_check_parent(
     snapshot: &WorkOutlineSnapshot,
     chats: Option<&[mast_proto::Chat]>,
@@ -206,7 +213,8 @@ pub(crate) fn nearest_check_parent(
             .standing_roles
             .iter()
             .filter(|role| role.scope_item_id == item.id && is_check_parent(role.role) && role_live(snapshot, chats, role))
-            .find_map(|role| parent_role(snapshot, role))
+            .filter_map(|role| parent_role(snapshot, role))
+            .last()
     })
 }
 
@@ -993,5 +1001,20 @@ mod tests {
             StandingRoleKind::Manager,
             StandingRoleKind::Lead
         ]);
+    }
+
+    #[test]
+    fn a_check_parent_is_the_engines_deepest_live_role() {
+        let mut snapshot = snapshot();
+        let parent = |snapshot: &WorkOutlineSnapshot, item| nearest_check_parent(snapshot, None, item).map(|p| p.chat_id);
+        // The Manager on API is the nearest role for API itself and its child.
+        assert_eq!(parent(&snapshot, API_AUTH).as_deref(), Some(CHAT_API));
+        // A role on the item itself is deeper, so it wins.
+        snapshot.standing_roles.push(role(StandingRoleKind::Lead, API_AUTH, "lead"));
+        assert_eq!(parent(&snapshot, API_AUTH).as_deref(), Some("lead"));
+        assert_eq!(parent(&snapshot, API).as_deref(), Some(CHAT_API), "a role below the item is not above it");
+        // Two at one depth: the engine's max_by_key keeps the last, and so does this.
+        snapshot.standing_roles.push(role(StandingRoleKind::Coordinator, API_AUTH, "coord"));
+        assert_eq!(parent(&snapshot, API_AUTH).as_deref(), Some("coord"));
     }
 }

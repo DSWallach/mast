@@ -222,7 +222,8 @@ pub fn check_lead_count(live_leads: usize) -> Result<(), LeadRefusal> {
     (live_leads < MAX_LEADS_PER_PROJECT).then_some(()).ok_or(LeadRefusal::TooManyLeads)
 }
 
-/// Admit a Worker launched under `parent`. Returns the Lead chat the Worker
+/// Admit a Worker launched under `parent`. A Reviewer or Verifier parent is
+/// refused outright. Returns the Lead chat the Worker
 /// belongs to, or `None` when no Lead is in its ancestry (a plain Manager's
 /// Worker, which this tier does not touch). Depth counts from the nearest
 /// Manager, which is depth 0 whatever its own parent: a Manager started or
@@ -236,6 +237,12 @@ pub fn check_worker_parent(
     live_workers_of_parent: usize,
 ) -> Result<Option<String>, LeadRefusal> {
     let Some(parent_node) = node(parent) else { return Ok(None) };
+    // A Reviewer or Verifier is a leaf whatever role it reports to: it
+    // starts no Worker, so nothing it starts can change the status of the
+    // item it checks.
+    if parent_node.role.is_some_and(StandingRoleKind::is_check_role) {
+        return Err(LeadRefusal::CheckRoleHasNoSubRoles);
+    }
     if parent_node.role == Some(StandingRoleKind::Manager) {
         return Ok(None);
     }

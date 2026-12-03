@@ -82,11 +82,15 @@ fn nothing_can_be_set_under_a_reviewer_verifier_or_coordinator() {
         ("l", Some("m"), Some(Lead)),
         ("r", Some("l"), Some(Reviewer)),
         ("v", Some("l"), Some(Verifier)),
+        ("mr", Some("m"), Some(Reviewer)),
+        ("mv", Some("m"), Some(Verifier)),
         ("c", Some("m"), Some(Coordinator)),
     ]);
     let node = lookup(&t);
-    for leaf in ["r", "v"] {
+    for leaf in ["r", "v", "mr", "mv"] {
         assert_eq!(check_role_parent(Some(leaf), &node), Err(LeadRefusal::CheckRoleHasNoSubRoles));
+        // No Worker either, under a Lead or straight under a Manager.
+        assert_eq!(check_worker_parent(leaf, &node, 0), Err(LeadRefusal::CheckRoleHasNoSubRoles), "{leaf}");
         assert_eq!(check_check_role_parent(Some(leaf), Some(leaf), &node), Err(LeadRefusal::CheckRoleHasNoSubRoles));
     }
     assert_eq!(check_role_parent(Some("c"), &node), Err(LeadRefusal::CoordinatorHasNoSubRoles));

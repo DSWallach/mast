@@ -31,3 +31,21 @@ fn a_check_role_is_taken_over_only_after_its_holder_is_archived() {
     let refused = doc.adopt_standing_role(StandingRoleKind::Lead, &item, "first", &[]).unwrap_err();
     assert!(refused.contains("rotate it instead"), "{refused}");
 }
+
+#[test]
+fn a_check_role_whose_holder_row_is_missing_is_not_vacated() {
+    let (mut doc, item) = role_doc(&["gone", "next"]);
+    for id in ["gone", "next"] {
+        let mut row = crate::registry::tests::chat(id, "dev-a");
+        row.space_id = Some("space".into());
+        doc.upsert_chat(&row).unwrap();
+    }
+    doc.adopt_standing_role(StandingRoleKind::Reviewer, &item, "gone", &[]).unwrap();
+    // The holder's row goes missing (as before a peer's copy arrives). A
+    // holder that cannot be read back as archived still holds the role:
+    // only a confirmed archive frees the item for a second Reviewer.
+    doc.delete_row_ops(&[(KIND_CHATS, "gone")]);
+    assert!(doc.chat("gone").unwrap().is_none());
+    let refused = doc.adopt_standing_role(StandingRoleKind::Reviewer, &item, "next", &[]).unwrap_err();
+    assert!(refused.contains("rotate it instead"), "{refused}");
+}

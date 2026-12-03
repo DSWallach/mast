@@ -1030,6 +1030,19 @@ impl WorkItemLaunchService {
             launch_role: None,
         };
         self.admit_lead_tier(&p, chat_id, &snapshot, &inputs, item, true, false)?;
+        // An adopted Reviewer is narrowed as a launched one is, before it
+        // takes the role. A chat with no stored config has run nothing yet:
+        // its first send picks one.
+        if kind == mast_proto::StandingRoleKind::Reviewer
+            && let Some(config) = self.workspace.chat_config(chat_id)
+        {
+            let narrowed = self.narrow_reviewer(&config, parent_chat_id.as_deref());
+            if narrowed != config {
+                self.workspace
+                    .set_chat_config(chat_id, &narrowed)
+                    .map_err(|e| error(WorkOutlineErrorCode::Invalid, format!("Could not narrow the Reviewer's sandbox: {e}")))?;
+            }
+        }
         let role = self
             .workspace
             .adopt_item_role(kind, item_id, chat_id, parent_chat_id.as_deref())
@@ -2369,17 +2382,22 @@ No active workers.");
         } else {
             p
         };
-        // A Reviewer runs workspace-write: read-only would drop its shell, and
-        // its role text forbids commits. Any other sandbox is narrowed to it.
+        // A Reviewer is never wider than workspace-write (its role text
+        // forbids commits) nor than its parent allows a child: Auto is
+        // resolved and dropped, then the sandbox narrowed. A narrower request,
+        // such as read-only, is kept.
         let reviewer_config;
         let p = match p.config.as_ref() {
-            Some(config) if p.standing_role == Some(mast_proto::StandingRoleKind::Reviewer) && config.sandbox != SandboxLevel::WorkspaceWrite => {
-                let mut narrowed = p.clone();
-                if let Some(config) = narrowed.config.as_mut() {
-                    config.sandbox = SandboxLevel::WorkspaceWrite;
+            Some(config) if p.standing_role == Some(mast_proto::StandingRoleKind::Reviewer) => {
+                let narrowed = self.narrow_reviewer(config, p.parent_chat_id.as_deref());
+                if narrowed == *config {
+                    p
+                } else {
+                    let mut params = p.clone();
+                    params.config = Some(narrowed);
+                    reviewer_config = params;
+                    &reviewer_config
                 }
-                reviewer_config = narrowed;
-                &reviewer_config
             }
             _ => p,
         };
@@ -3512,13 +3530,26 @@ No active workers.");
 
     /// The chat holding `kind` on `item` for a new launch to clash with. A
     /// Reviewer or Verifier whose chat is archived has left the item: a new
-    /// one may take its place, so it does not count.
+    /// one may take its place, so it does not count. Only a chat read back as
+    /// archived is vacated; a read error or a missing row still holds it.
     fn launch_role_holder(&self, kind: mast_proto::StandingRoleKind, item: &str) -> Option<String> {
         let holder = self.workspace.standing_role_chat(kind, item)?;
-        if kind.is_check_role() && self.workspace.chat(&holder).ok().flatten().is_none_or(|chat| chat.archived) {
+        if kind.is_check_role() && matches!(self.workspace.chat(&holder), Ok(Some(chat)) if chat.archived) {
             return None;
         }
         Some(holder)
+    }
+
+    /// `config` narrowed for a Reviewer under `parent`
+    /// ([`crate::agent_tools::narrow_reviewer_config`]): the parent's stored
+    /// config sets the cap, as it does for an agent's `create_chat`.
+    fn narrow_reviewer(&self, config: &mast_proto::ChatConfig, parent: Option<&str>) -> mast_proto::ChatConfig {
+        let parent_config = parent.and_then(|id| self.workspace.chat_config(id));
+        let parent_is_lead = parent.is_some_and(|id| {
+            self.workspace.standing_role_of_chat(id).is_some_and(|role| role.role == mast_proto::StandingRoleKind::Lead)
+                || self.workspace.peer_lead_item(id).is_some()
+        });
+        crate::agent_tools::narrow_reviewer_config(config, parent_config.as_ref(), parent_is_lead)
     }
 
     /// A Lead or Coordinator here, or a Lead a paired Manager started on this device.

@@ -518,13 +518,15 @@ impl RegistryDoc {
         }
         let existed = existing.is_some();
         // A Reviewer or Verifier whose chat is archived has left its item: a
-        // new check of the same kind takes the vacant row over.
+        // new check of the same kind takes the vacant row over. Only a chat
+        // read back as archived counts; a read error or a missing row keeps
+        // the holder, so the item never gets a second one by mistake.
         let vacated_check = existing.as_ref().is_some_and(|existing| {
             role.is_check_role()
                 && existing
                     .current_chat_id
                     .as_deref()
-                    .is_some_and(|holder| self.chat(holder).ok().flatten().is_none_or(|chat| chat.archived))
+                    .is_some_and(|holder| matches!(self.chat(holder), Ok(Some(chat)) if chat.archived))
         });
         let record = match existing {
             Some(existing) if existing.current_chat_id.is_some() && !vacated_check => {
