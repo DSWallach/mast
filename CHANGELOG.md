@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.9]
+
+- Desktop auto-prune: a slot whose build output changed recently is skipped only within a quiet window that shrinks as the volume fills. The window is 30 minutes with at least 50 GiB free, 10 minutes below 50 GiB, and 2 minutes below 25 GiB, where only the hard checks still apply: slot locks, running jobs, processes in the slot, and Cargo's own locks. Free space is measured again before each delete. Before this, back-to-back jobs kept every slot "recent", and `/mnt/rust-builds` ran down to 11 GiB. Each pass now ends with one line that lists every skipped slot and why.
+
 ## [0.3.8]
 
 - Desktop builds: the slot policy is D-73 as amended by D-75. Slots `a`, `b` and `c` are the default, with targets on `/mnt/rust-builds`. The overflow slots `d` and `e` keep their targets on `/home` and take builds when the live gate passes and either `a`, `b` and `c` are all busy or `/mnt/rust-builds` is short on disk. Slot `f` is retired, and `remote-cargo.sh` refuses it like `g` and `h`.
