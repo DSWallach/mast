@@ -499,7 +499,8 @@ impl Render for PopoutWindow {
             .size_full()
             .flex()
             .flex_col()
-            .bg(theme.glass())
+            // A popped-out surface is content, not the Overview rail (D-61).
+            .bg(theme.page_bg())
             .text_color(theme.text)
             .font_family(theme.font_sans.clone())
             .text_size(crate::typography::ui_rems(14.0))

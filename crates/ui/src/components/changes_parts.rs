@@ -247,8 +247,9 @@ pub(crate) fn changes_file_row<T: Styled + StatefulInteractiveElement + FluentBu
         .hover(move |style| style.bg(hover))
 }
 
-pub(crate) fn changes_file_list<T: Styled + FluentBuilder>(element: T, _theme: &Theme) -> T {
-    element
+pub(crate) fn changes_file_list<T: Styled + FluentBuilder>(element: T, theme: &Theme) -> T {
+    // The review file list sits on the page background, never the rail grey.
+    element.bg(theme.page_bg())
 }
 
 pub(crate) fn file_reveal<T: Styled + InteractiveElement>(

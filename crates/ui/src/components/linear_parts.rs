@@ -604,7 +604,7 @@ pub(crate) fn key_input(focused: bool, theme: &Theme) -> gpui::Stateful<gpui::Di
         .rounded(px(theme.ui_style.radius_roles().control.unwrap_or(6.0)))
         .border_1()
         .border_color(if focused { theme.accent } else { theme.border })
-        .bg(theme.surface)
+        .bg(theme.inset_bg())
         .cursor_text()
         .text_size(crate::typography::ui_rems(
             theme.ui_style.type_roles().body.unwrap_or(12.5) + super::layout_type_adjustment(theme),
