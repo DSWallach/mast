@@ -13082,7 +13082,7 @@ async fn worker_event_never_reaches_space_manager() {
     let helper = launch(&rig, &params(&rig, "sm-helper", "Space Manager helper")).await.unwrap().chat_id;
     rig.core.workspace.set_chat_parent(&helper, Some(&sm), "user", 1).unwrap();
     rig.core.orchestrator_wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
-    for status in [mast_proto::SessionStatus::Running, mast_proto::SessionStatus::Idle, mast_proto::SessionStatus::Errored] {
+    for status in [mast_proto::SessionStatus::Working, mast_proto::SessionStatus::Idle, mast_proto::SessionStatus::Errored] {
         rig.core.orchestrator_wakes.ingest_sessions(&[leaf_session(&helper, status)]).await;
     }
     assert_manager_hears_nothing_of(&rig, &sm, &helper);
