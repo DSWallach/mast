@@ -69,3 +69,14 @@ In **Settings → Appearance → Role colours**, choose a highlight (a slim acce
 Choose **Off** to remove a border. A pinned role keeps its role highlight and uses the pinned border when enabled. The preview updates in the current appearance and flags similar highlights and low-contrast borders. A role's **Reset** clears that role's overrides; **Reset to defaults** clears all of them and turns the Worker colour off.
 
 Worker rows stay plain by default. Turn on **Worker colour** in the Worker entry to give them a rail; the setting persists. Settings saved with the old Item Manager key load as Lead.
+
+<a id="details-tab"></a>
+## Details tab
+
+Open the right pane beside a role chat (Manager, Coordinator or Lead) and choose **Details** to see that chat's work item. A strip in the role's colour runs along the header.
+
+The tab is an accordion. **Required Actions** comes first, directly under the header, and **Coordination** comes last. Sections that need you open on their own: open Required Actions, a role that is blocked or failing, a Reviewer or Verifier with a review due, and child items waiting on you. Other sections fold to one line with a short summary, such as **Manager · 5 roles** or **0 open**. Click a section header to open or fold it. Mast remembers your choice for each item. If you fold a section while it needs you, it stays folded only until that need passes: the next blocker or request opens it again. Once a section no longer needs you, it goes back to your choice. **Expand all** and **Collapse all** in the tab header open or fold every section of the tab for this item; they don't change the Overview page. You can reply to or resolve a Required Action from its section without leaving the tab.
+
+**Coordination**, at the bottom of the tab, shows the item's roles as a connector tree to three levels: the Manager, then Leads, then the Coordinators, Reviewers and Verifiers under them. Each node shows its role colour as an edge, its state and any blockers. The chat beside the tab is marked **this chat**. Click a node, or Tab to it and press Enter, to open its chat. Reviewers and Verifiers are the chats a role chat started in that role; chats started before Mast recorded launch roles don't appear.
+
+If you leave the tab with an unsaved instruction edit, Mast asks before it drops the edit: **Keep Editing** or **Discard**. The chat item tab for a chat started under a role chat shows who it **Reports to**.
