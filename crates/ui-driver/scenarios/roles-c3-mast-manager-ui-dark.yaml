@@ -1,0 +1,65 @@
+# The same flow as roles-c3-mast-manager-ui.yaml in the dark appearance: Settings switches
+# Appearance to Dark first, then every step and criterion matches the light flow.
+name: roles-c3-mast-manager-ui-dark
+world: { preset: small, seed: 1 }
+screenshot: every-step
+steps:
+  - key: "mod-,"
+    caption: Open Settings.
+  - click: "#settings-nav-Appearance"
+    caption: Open Appearance.
+  - click: "#appearance-Dark"
+    caption: Switch to the dark appearance.
+  - click: "#settings-back"
+    caption: Leave Settings.
+  - expect:
+      visible: "#overview-mast-manager-off"
+      timeout_ms: 10000
+    criterion: C3-A.off
+    caption: With no Mast Manager set, the Overview's top card reads "Mast Manager is off".
+  - click: "#overview-mast-manager-settings"
+    caption: Click Settings on the card.
+  - expect:
+      visible: "#settings-mast-manager"
+      timeout_ms: 10000
+    criterion: C3-A.settings-general
+    caption: Settings opens on General, which holds only the Mast Manager row.
+  - click: "#settings-mast-manager-toggle"
+    caption: Turn the Mast Manager on.
+  - expect:
+      visible: "#settings-mast-manager-none"
+      timeout_ms: 10000
+    criterion: C3-A.settings-none
+    caption: With no chat yet, General offers Start and Change chat.
+  - click: "#settings-back"
+    caption: Leave Settings.
+  - expect:
+      visible: "#overview-mast-manager-none"
+      timeout_ms: 10000
+    criterion: C3-A.no-chat
+    caption: The card reads "No Mast Manager chat yet".
+  - click: "#overview-mast-manager-start"
+    caption: Click Start Mast Manager.
+  - expect:
+      visible: "#overview-assistant"
+      timeout_ms: 15000
+    criterion: C3-A.enabled
+    caption: The card now shows the new Mast Manager chat in the Manager colour.
+  - key: "mod-,"
+    caption: Open Settings again.
+  - click: "#settings-nav-General"
+    caption: Open General.
+  - expect:
+      visible: "#settings-mast-manager-holder"
+      timeout_ms: 10000
+    criterion: C3-A.settings-holder
+    caption: General shows the holder chat with Open and Change chat.
+  - click: "#settings-mast-manager-toggle"
+    caption: Turn the Mast Manager off.
+  - click: "#settings-back"
+    caption: Leave Settings.
+  - expect:
+      visible: "#overview-mast-manager-off"
+      timeout_ms: 10000
+    criterion: C3-A.off-again
+    caption: The card is back to "Mast Manager is off".
