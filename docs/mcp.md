@@ -250,8 +250,11 @@ chat's menu, through the `ReparentChat` RPC (`chat-reparent-v1`); a refused move
 notice with the reason. Held Worker updates about a moved chat follow it to its
 new parent; updates already delivered stay with the old one, and later reports
 go to the new parent. A detached chat has no new parent, so updates still held
-for it stay with the old parent and are delivered there; later reports from the
-detached chat have no parent to reach.
+for it stay with the old parent (or move to the Manager or Lead its work item
+routes to) and are delivered there; moving it under a parent later takes any
+still held along. A Lead or Manager chat moves only under a Manager (or the
+Manager moving it), never under a worker or a Lead. A Manager that adopts a
+chat with `adopt_manager` becomes its parent.
 
 `create_chat` takes an optional `role` of `verifier` or `reviewer`. It narrows the
 child to the Verifier list, needs a `workItemId`, never goes with `standingRole`,

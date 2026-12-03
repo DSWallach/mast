@@ -543,6 +543,17 @@ async fn a_reparented_worker_takes_its_held_reports_to_the_new_parent() {
     let result = rig.wakes.report_to_parent("moving", "after the move").await.unwrap();
     assert_eq!(result.parent_chat_id, "new");
     assert_eq!(rig.wakes.status("new").held.len(), 2);
+
+    // A detached worker's held events stay where they were; moving it under a
+    // parent later takes them along, though its previous parent was none.
+    assert!(rig.core.workspace.set_chat_parent("staying", None, "test", 2).unwrap());
+    rig.wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
+    assert_eq!(rig.wakes.status("old").held.len(), 1);
+    assert!(rig.core.workspace.set_chat_parent("staying", Some("new"), "test", 3).unwrap());
+    rig.wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
+    assert!(rig.wakes.status("old").held.is_empty());
+    let new: Vec<String> = rig.wakes.status("new").held.iter().map(|e| e.worker_chat_id.clone()).collect();
+    assert_eq!(new, vec!["moving", "moving", "staying"]);
     rig.core.shutdown().await;
 }
 

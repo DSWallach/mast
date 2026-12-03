@@ -10016,6 +10016,41 @@ async fn only_a_manager_starts_or_adopts_a_manager_and_only_for_a_project_strict
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_manager_reparents_and_adopts_through_its_admin_tool_only_inside_its_project() {
+    let (rig, p) = manager_rig().await;
+    let (_lease, manager) = mint_token(&rig, CHAT);
+    let parent_of = |id: &str| rig.core.workspace.chat(id).unwrap().unwrap().parent_chat_id;
+    for id in ["mt-inside", "mt-assigned", "mt-loose"] {
+        rig.client.call(methods::MUTATE, json!({"op":"createChat", "chatId":id, "spaceId":SPACE, "deviceId":rig.core.device_id})).await.unwrap();
+    }
+    assign_chat(&rig, "mt-inside-assign", "mt-inside", &p.ticket).await;
+    assign_chat(&rig, "mt-assigned-assign", "mt-assigned", &p.ticket).await;
+    let run = |key: &str, steps: Value| admin(&rig, &manager, json!({ "idempotencyKey": key, "steps": steps }));
+
+    // reparent_chat: in scope it applies at once, with no approval.
+    let done = run("mt-rp", json!([{ "op": "reparent_chat", "chatId": HAND_CHAT, "parentChatId": "mt-inside" }])).await.unwrap();
+    assert_eq!(done["applied"], 1, "{done}");
+    assert_eq!(parent_of(HAND_CHAT).as_deref(), Some("mt-inside"));
+    // A chat or a new parent outside the project is refused and nothing moves.
+    run("mt-rp-out", json!([{ "op": "reparent_chat", "chatId": OUTSIDE_CHAT, "parentChatId": CHAT }])).await.unwrap_err();
+    run("mt-rp-out-parent", json!([{ "op": "reparent_chat", "chatId": HAND_CHAT, "parentChatId": OUTSIDE_CHAT }])).await.unwrap_err();
+    assert_eq!(parent_of(OUTSIDE_CHAT), None);
+    assert_eq!(parent_of(HAND_CHAT).as_deref(), Some("mt-inside"));
+
+    // adopt_manager: an unparented chat assigned inside the project is adopted,
+    // and the adopting Manager becomes its parent.
+    let sub = create_item(&rig, "mt-sub", "Sub project", Some(&p.planning)).await;
+    update_item(&rig, "mt-sub-mark", &sub, json!({ "isProject": true })).await.unwrap();
+    let err = run("mt-adopt-loose", json!([{ "op": "adopt_manager", "projectId": sub, "chatId": "mt-loose" }])).await.unwrap_err();
+    assert!(err.contains("below it") || err.contains("own project") || err.contains("nauthorized"), "{err}");
+    let done = run("mt-adopt", json!([{ "op": "adopt_manager", "projectId": sub, "chatId": "mt-assigned" }])).await.unwrap();
+    assert_eq!(done["applied"], 1, "{done}");
+    let role = rig.core.workspace.standing_role(mast_proto::StandingRoleKind::Manager, &sub).unwrap();
+    assert_eq!(role.current_chat_id.as_deref(), Some("mt-assigned"));
+    assert_eq!(parent_of("mt-assigned").as_deref(), Some(CHAT));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_manager_started_by_a_manager_takes_the_manager_default_model() {
     let (rig, p) = manager_rig().await;
     let sub = create_item(&rig, "mdm-sub", "Sub project", Some(&p.planning)).await;

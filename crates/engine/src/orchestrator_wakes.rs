@@ -2349,15 +2349,24 @@ impl OrchestratorWakes {
                 };
                 let prev = state.chats.insert(chat.id.clone(), info.clone());
                 // A reparented worker's events still held for its old parent
-                // follow it to the new one; events already delivered stay.
+                // follow it to the new one; events already delivered stay. A
+                // worker that had no parent had its events held wherever its
+                // work item routed them; those follow it too.
                 if seeded
-                    && let Some(old) = prev.as_ref().and_then(|p| p.parent.clone())
-                    && prev.as_ref().is_some_and(|p| p.parent != info.parent)
+                    && let Some(previous) = prev.as_ref()
+                    && previous.parent != info.parent
+                    && (previous.parent.is_some() || info.parent.is_some())
                 {
-                    let from = hand_off_destination(&state.handed_off_to, &old).to_owned();
+                    let sources = match previous.parent.as_deref() {
+                        Some(old) => vec![hand_off_destination(&state.handed_off_to, old).to_owned()],
+                        None => state.core.holders_of_worker_held(&chat.id),
+                    };
                     if let Some(to) = parents_of(&state, &chat.id).into_iter().next() {
-                        let ids = state.core.retarget_worker_held(&from, &to, &chat.id);
-                        if !ids.is_empty() {
+                        for from in sources {
+                            let ids = state.core.retarget_worker_held(&from, &to, &chat.id);
+                            if ids.is_empty() {
+                                continue;
+                            }
                             let ids: HashSet<String> = ids.into_iter().collect();
                             if let Some(persistence) = lock(&self.inner.event_turns.persistence).as_mut() {
                                 persistence.store.transfer(&from, &to, &ids);
@@ -2365,7 +2374,7 @@ impl OrchestratorWakes {
                                     tracing::warn!(%error, "could not save wake events moved with a reparented chat");
                                 }
                             }
-                            recorded.insert(to);
+                            recorded.insert(to.clone());
                         }
                     }
                 }

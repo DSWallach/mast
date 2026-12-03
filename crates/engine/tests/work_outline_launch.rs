@@ -8904,6 +8904,8 @@ async fn only_the_manager_of_an_enclosing_project_may_adopt_for_a_descendant() {
     let reply = ask(Actor::Chat(&parent_manager), &child, &target).unwrap();
     assert!(!reply.replayed);
     assert_eq!(reply.role.current_chat_id.as_deref(), Some(target.as_str()));
+    // The adopting Manager becomes the parent of a chat that had none.
+    assert_eq!(rig.core.workspace.chat(&target).unwrap().unwrap().parent_chat_id.as_deref(), Some(parent_manager.as_str()));
     assert!(ask(Actor::User, &child, &target).unwrap().replayed);
     rig.core.shutdown().await;
 }
@@ -8992,6 +8994,19 @@ async fn a_manager_reparents_only_chats_inside_its_project_under_itself_or_a_pro
     assert_eq!(rig.core.workspace.chat(&inside_b).unwrap().unwrap().parent_chat_id.as_deref(), Some(inside_a.as_str()));
     // A cycle is still refused for a Manager.
     assert!(ask(Actor::Chat(&manager), &inside_a, Some(&inside_b), "m8").is_err());
+    // A Lead moves only under a Manager (or the Manager moving it), never under a worker,
+    // whoever asks.
+    rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({ "op": "createWorkItem", "spaceId": SPACE, "title": "Lead item", "parentWorkItemId": rig.item, "operationId": "rp-lead-item" })).await.unwrap();
+    let lead_item = derive_id("rp-lead-item", roles::ITEM);
+    let lead = launch(&rig, &params(&rig, "rp-lead", "Lead")).await.unwrap().chat_id;
+    rig.core.workspace.adopt_standing_role(mast_proto::StandingRoleKind::Lead, &lead_item, &lead, &[]).unwrap();
+    let under_worker = |r: Result<mast_proto::ReparentChatReply, mast_proto::ReparentRefusal>| assert_eq!(r.unwrap_err(), mast_proto::ReparentRefusal::RoleNeedsManagerParent);
+    under_worker(ask(Actor::Chat(&manager), &lead, Some(&inside_a), "m9"));
+    under_worker(ask(Actor::User, &lead, Some(&inside_a), "m10"));
+    assert_eq!(rig.core.workspace.chat(&lead).unwrap().unwrap().parent_chat_id, None);
+    assert!(!ask(Actor::Chat(&manager), &lead, Some(&manager), "m11").unwrap().replayed);
+    assert!(!ask(Actor::User, &lead, None, "m12").unwrap().replayed);
+    assert!(!ask(Actor::User, &lead, Some(&manager), "m13").unwrap().replayed);
     rig.core.shutdown().await;
 }
 

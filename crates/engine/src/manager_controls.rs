@@ -58,7 +58,7 @@ pub fn adopt_manager_chat(
         return Err(AdoptRefusal::OtherSpace);
     }
     // A Manager may adopt only a chat below it (its child or a descendant), or
-    // one assigned inside its own project. The new Manager keeps its parent.
+    // one assigned inside its own project. The new Manager reports to the caller.
     let mut parented_by_actor = false;
     if let Some((caller, scope)) = &caller_scope {
         parented_by_actor = descends_from(workspace, &chat, caller);
@@ -83,6 +83,14 @@ pub fn adopt_manager_chat(
     let role = workspace
         .adopt_standing_role(StandingRoleKind::Manager, &p.project_item_id, &p.chat_id, &[])
         .map_err(AdoptRefusal::Other)?;
+    // The adopting Manager becomes the new Manager's parent, so it reports
+    // there (a descendant moves up to a direct child).
+    if let Some((caller, _)) = caller_scope
+        && chat.parent_chat_id.as_deref() != Some(caller)
+    {
+        let now = chrono::Utc::now().timestamp_millis();
+        workspace.set_chat_parent(&p.chat_id, Some(caller), caller, now).map_err(AdoptRefusal::Other)?;
+    }
     Ok(AdoptManagerChatReply { role, replayed: false })
 }
 
@@ -132,6 +140,15 @@ pub fn reparent_chat(
         if p.chat_id == caller || !assigned_in_scope(&p.chat_id) || !parent_ok {
             return Err(ReparentRefusal::NotInScope);
         }
+    }
+    // A Lead or Manager reports to a Manager (or the Manager moving it),
+    // never to a plain worker or a Lead.
+    if workspace.standing_role_of_chat(&p.chat_id).is_some()
+        && let Some(parent) = p.parent_chat_id.as_deref()
+        && !matches!(actor, Actor::Chat(caller) if caller == parent)
+        && workspace.standing_role_of_chat(parent).is_none_or(|role| role.role != StandingRoleKind::Manager)
+    {
+        return Err(ReparentRefusal::RoleNeedsManagerParent);
     }
     let now = chrono::Utc::now().timestamp_millis();
     let actor_label = match actor {

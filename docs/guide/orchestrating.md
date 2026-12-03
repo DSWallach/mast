@@ -99,7 +99,7 @@ A big project can add a middle tier. A **Lead** owns one slice of the project (o
 
 | Tier | Depth | Sandbox | Starts |
 | --- | --- | --- | --- |
-| Manager | 0 | read-only | Leads and its own Workers |
+| Manager | 0 | read-only | Leads, its own Workers, and the Manager of a project inside its own |
 | Lead | 1 | read-only runs; its Workers can still write | its Workers |
 | Worker | 2 | writes in its own worktree | nothing |
 
@@ -115,6 +115,21 @@ A Lead's Workers are your ordinary Workers: they report to the Lead with `report
 When a Lead reports to the Manager, Mast sends a *Lead digest*: the first part of the report, cut to about 350 tokens, with the Lead's item and chat ids. Put the outcome, blockers and PR links first. A Manager that needs the detail reads the Lead's chat with `read_chat`.
 
 A Lead hands off like any other chat (`hand_off_orchestrator`), and an automatic hand-off at 80% context uses a Lead prompt, not the assistant's. The successor takes over the Lead role for the same item, stays read-only under the same Manager, and its Workers follow it. A hand-off does not count as a new Lead.
+
+### Managers of projects inside a project
+
+A Manager can make an item inside its project a project of its own (the `project` step of `work_outline_admin`) and give it a Manager:
+
+- **Start one** with `create_chat` on that project, `standingRole: manager`. The new Manager takes the Manager role's default model and has the starting Manager as its parent, so it reports there.
+- **Adopt an existing chat** with the `work_outline_admin` step `adopt_manager {projectId, chatId}`. The chat must be below the calling Manager (its child or a descendant) or assigned to an item inside the caller's project. An unparented chat elsewhere in the Space, or a chat of another project, is refused. The adopting Manager becomes the chat's parent.
+
+Only the Manager of a project that strictly encloses the new one can do either. The project's own Manager, a Lead and a Worker are refused, and so is a slot that already has a Manager.
+
+### Moving a chat under another chat
+
+`work_outline_admin` takes `reparent_chat {chatId, parentChatId|null}` in its own call. A Manager may move a chat assigned inside its project under itself or under another chat of that project. A Lead or Manager chat moves only under a Manager (or the Manager moving it), never under a Worker or a Lead. Cycles, archived chats and moves across Spaces are refused. In an admin chat every move needs your approval first.
+
+In the app, right-click a chat in the Outline: **Move under <name>** lists the Managers and Leads it can move under (only Managers, for a Lead or Manager chat), and **Detach from parent chat** removes its parent. A chat hosted on another device is moved through that device, which must be connected and running a Mast that supports it; a refused move shows a notice with the reason. Held Worker updates follow a moved chat to its new parent, and its later reports go there.
 
 ### A Lead on a paired device
 

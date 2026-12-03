@@ -94,6 +94,9 @@ pub enum ReparentRefusal {
     /// The caller is not the user and the chat or the new parent is outside
     /// its scope.
     NotInScope,
+    /// The chat holds a Lead or Manager role, and the new parent is neither
+    /// the acting Manager nor a Manager.
+    RoleNeedsManagerParent,
     Other(String),
 }
 
@@ -102,6 +105,7 @@ impl std::fmt::Display for ReparentRefusal {
         match self {
             Self::ChatMissing => f.write_str("chat does not exist"),
             Self::NotInScope => f.write_str("unauthorized: a Manager can only reparent chats inside its own project, under itself or another chat of that project"),
+            Self::RoleNeedsManagerParent => f.write_str("a Lead or Manager chat can move only under a Manager"),
             Self::Other(message) => f.write_str(message),
         }
     }

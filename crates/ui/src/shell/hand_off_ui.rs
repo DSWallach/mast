@@ -78,9 +78,12 @@ impl Shell {
             if chat.space_id.as_deref() != Some(space.id.as_str()) { continue; }
             let outline = state.work_outline(&space.id);
             let Some(snapshot) = outline.snapshot() else { continue };
+            // A Lead or Manager chat moves only under a Manager.
+            let holds_role = snapshot.standing_roles.iter().any(|r| r.current_chat_id.as_deref() == Some(chat_id));
             for role in &snapshot.standing_roles {
                 let Some(holder) = role.current_chat_id.as_deref() else { continue };
                 if chat.parent_chat_id.as_deref() == Some(holder) || descends_from_chat(holder) { continue; }
+                if holds_role && role.role != mast_proto::StandingRoleKind::Manager { continue; }
                 if let Some(target) = state.chats.iter().find(|c| c.id == holder && !c.archived) {
                     let title = target.title.clone().filter(|t| !t.is_empty()).unwrap_or_else(|| holder.to_owned());
                     if !targets.iter().any(|(id, _)| id == holder) {

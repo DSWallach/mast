@@ -25,19 +25,26 @@ steps:
   - right_click: "#outline-row-manager:space-910a2dec89025cc1:d927b2df6cedf5cd1de2bec17f695966"
     caption: Open the Manager's row menu.
   - expect:
-      visible: "#outline-menu-move-under-chat-chat-f893a2eefb32555e"
+      not_visible: "#outline-menu-move-under-chat-chat-f893a2eefb32555e"
+    caption: A Manager chat moves only under another Manager, so it is not offered the Lead.
+  - key: "escape"
+    caption: Close the menu.
+  - right_click: "button[name='Design review']"
+    caption: Open the Lead's row menu.
+  - expect:
+      visible: "#outline-menu-move-under-chat-chat-beeb8da1658eec67"
       not_visible: "#outline-menu-detach-from-parent"
-    caption: The Manager has no parent, so it can only be moved under the Lead.
-  - click: "#outline-menu-move-under-chat-chat-f893a2eefb32555e"
-    caption: Move the Manager chat under the Lead.
-  - right_click: "#outline-row-manager:space-910a2dec89025cc1:d927b2df6cedf5cd1de2bec17f695966"
-    caption: Open the Manager's menu again.
+    caption: The Lead has no parent, and a Lead can be moved only under a Manager.
+  - click: "#outline-menu-move-under-chat-chat-beeb8da1658eec67"
+    caption: Move the Lead chat under the Manager.
+  - right_click: "button[name='Design review']"
+    caption: Open the Lead's menu again.
   - expect:
       visible: "#outline-menu-detach-from-parent"
     criterion: reparent-chat.2
-    caption: The move took effect, so the Manager chat now has a parent to detach from.
+    caption: The move took effect, so the Lead chat now has a parent to detach from.
   - click: "#outline-menu-detach-from-parent"
-    caption: Put the Manager back at the top.
+    caption: Put the Lead back at the top.
   - right_click: "button[name='Fresh chat']"
     caption: Open the menu of the chat that lives on another device.
   - click: "#outline-menu-move-under-chat-chat-beeb8da1658eec67"

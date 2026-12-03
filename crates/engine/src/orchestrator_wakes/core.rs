@@ -369,6 +369,18 @@ impl WakeCore {
         }
     }
 
+    /// The orchestrators holding undelivered events about `worker`, sorted.
+    pub fn holders_of_worker_held(&self, worker: &str) -> Vec<String> {
+        let mut holders: Vec<String> = self
+            .orchs
+            .iter()
+            .filter(|(_, orch)| orch.held.iter().any(|event| event.worker_chat_id == worker))
+            .map(|(id, _)| id.clone())
+            .collect();
+        holders.sort();
+        holders
+    }
+
     /// Move the events still held for `from` about one `worker` to `to`, when
     /// that worker was reparented. Delivered history stays with `from`. Returns
     /// the moved event ids. The caller serializes this with delivery.
