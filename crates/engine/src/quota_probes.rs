@@ -876,12 +876,7 @@ impl TurnGate {
                 // cap only earns a warning; the provider refuses if it must.
                 lock(&self.service.0.user_warnings).insert(
                     attempt.attempt_id.to_owned(),
-                    format!(
-                        "{} is past Mast's {} quota cap ({}). Your message was sent anyway.",
-                        provider.harness_id(),
-                        format_args!("{:.0}%", admission.cap * 100.0),
-                        hold_reason(&admission),
-                    ),
+                    user_warning(provider.harness_id(), &admission),
                 );
                 Ok(None)
             }
@@ -1023,6 +1018,22 @@ impl TurnGate {
             mast_sync::QuotaWrite::AlreadyClaimed => EngineError::QuotaAlreadyClaimed,
             mast_sync::QuotaWrite::Mismatch => EngineError::QuotaMismatch,
         })
+    }
+}
+
+/// The non-blocking notice for a user turn that went out although an agent
+/// turn would have been held. Only a cap is a cap; a login or reading problem
+/// says what it is.
+pub(crate) fn user_warning(harness: &str, admission: &AccountAdmission) -> String {
+    let reason = hold_reason(admission);
+    match admission.verdict {
+        AdmissionVerdict::Capped | AdmissionVerdict::Reserved => format!(
+            "{harness} is past Mast's {:.0}% quota cap ({reason}). Your message was sent anyway.",
+            admission.cap * 100.0,
+        ),
+        _ => format!(
+            "Mast could not check {harness}'s quota ({reason}). Your message was sent anyway; the provider refuses it if its own limit is reached."
+        ),
     }
 }
 

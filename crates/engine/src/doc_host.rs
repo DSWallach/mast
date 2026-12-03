@@ -897,6 +897,16 @@ impl Drop for RelayedWork<'_> {
 /// when the entry already says what it is.
 pub(crate) fn agent_led_entry(entry: &SessionCommandEntry) -> Option<Box<SessionCommandEntry>> {
     let from_agent = entry.source_chat_id.is_some();
+    if let SessionCommandPayload::RespondInput { origin, .. } = &entry.payload {
+        if !from_agent || origin.is_agent() {
+            return None;
+        }
+        let mut owned = entry.clone();
+        if let SessionCommandPayload::RespondInput { origin, .. } = &mut owned.payload {
+            *origin = mast_proto::TurnOrigin::Agent;
+        }
+        return Some(Box::new(owned));
+    }
     let mut owned = entry.clone();
     let requests = match &mut owned.payload {
         SessionCommandPayload::AutoMessage { request, .. } => Some((request, true)),
@@ -911,6 +921,16 @@ pub(crate) fn agent_led_entry(entry: &SessionCommandEntry) -> Option<Box<Session
     }
     request.origin = mast_proto::TurnOrigin::Agent;
     Some(Box::new(owned))
+}
+
+/// The origin a Run keeps when it is re-queued (busy turn, revision change):
+/// its request's, except that a command another chat sent is agent-led.
+pub(crate) fn queued_origin(entry: &SessionCommandEntry, request: &mast_proto::RunRequest) -> mast_proto::TurnOrigin {
+    if entry.source_chat_id.is_some() {
+        mast_proto::TurnOrigin::Agent
+    } else {
+        request.origin
+    }
 }
 
 impl ChatDocHandle {
@@ -977,7 +997,7 @@ impl ChatDocHandle {
         rx
     }
 
-#[cfg(test)]
+    #[cfg(test)]
     pub(crate) fn message_watcher_count(&self) -> usize {
         self.messages_tx.receiver_count()
     }
@@ -3531,8 +3551,11 @@ impl DocHost {
                         "\n({} attachment(s) stayed in chat {source}; their files are at: {})",
                         row.attachments.len(), row.attachments.join(", ")));
                 }
+                // The row keeps its origin across the hand-off: a message the
+                // user typed to the previous Manager is still the user's.
+                let origin = if row.source_chat_id.is_some() { mast_proto::TurnOrigin::Agent } else { row.origin };
                 if let Err(error) = self.queue_message_inner(
-                    target, &text, Vec::new(), row.hold_for_turn_end, true, Some(&row.id), None, mast_proto::TurnOrigin::Agent,
+                    target, &text, Vec::new(), row.hold_for_turn_end, true, Some(&row.id), None, origin,
                 ) {
                     tracing::warn!(chat = %source, %error, "a queued message could not be forwarded to the successor yet");
                     outcome = QueueForward::Retry;
@@ -7775,6 +7798,7 @@ impl DocHost {
             SessionCommandPayload::RespondInput {
                 request_id,
                 answers,
+                origin: answered_by,
             } => {
                 // Approval protocols accept option labels only. A custom reply is
                 // a new instruction, not a malformed verdict. Interrupt first so
@@ -7859,8 +7883,14 @@ impl DocHost {
                     ));
                 };
                 request.prompt = respond_input_prompt(&questions, &validated_answers);
-                // The user's own answer to a question.
-                request.origin = mast_proto::TurnOrigin::User;
+                // Whoever answered owns the new turn: the user's answer from the
+                // question UI is never held; an agent's answer (or one another
+                // chat sent) stays under the caps.
+                request.origin = if entry.source_chat_id.is_some() {
+                    mast_proto::TurnOrigin::Agent
+                } else {
+                    *answered_by
+                };
                 request.resume = None; // dispatch re-derives the harness session
                 request.attachments = Vec::new();
                 self.apply_chat_approval(chat_id, &mut request);
@@ -8292,7 +8322,8 @@ impl DocHost {
                     ));
                 }
                 handle.doc.push_queued_with_instructions(
-                    &QueuedMessage { origin: Default::default(),
+                    &QueuedMessage {
+                        origin: queued_origin(entry, &request),
                         id: message_id.clone(),
                         text: request.prompt.clone(),
                         attachments: request.attachments.clone(),
@@ -8894,7 +8925,7 @@ impl DocHost {
                     && !is_revival_command(entry)
                     && !prompt.trim_start().starts_with(mast_proto::SYSTEM_MESSAGE_PREFIX);
                 let queued = sessions.unless_awaiting_input(chat_id, ||
-                    handle.doc.push_queued_marked(&QueuedMessage { origin: Default::default(),
+                    handle.doc.push_queued_marked(&QueuedMessage { origin: queued_origin(entry, &request),
                         id: message_id.to_owned(), text: prompt.to_owned(), attachments: request.attachments.clone(),
                         hold_for_turn_end: true, issued_by: entry.issued_by.clone(),
                         issued_at: entry.issued_at, edited_at: None, delivery_gate: None,

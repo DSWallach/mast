@@ -77,6 +77,11 @@ pub enum SessionCommandPayload {
     RespondInput {
         request_id: String,
         answers: Vec<UserInputAnswer>,
+        /// Who answered: `User` only from the question UI. An agent's
+        /// `respond_to_input` stays agent-led, so a dead-run fallback that
+        /// turns the answer into a new turn is still under the quota caps.
+        #[serde(default, skip_serializing_if = "mast_proto::TurnOrigin::is_agent")]
+        origin: mast_proto::TurnOrigin,
     },
     /// A reply from a shared request surface. Only the original live resolver
     /// may consume it. An older host must skip this distinct command kind.

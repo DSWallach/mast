@@ -2998,6 +2998,125 @@ fn an_auto_continue_message_is_agent_led_even_if_its_request_says_user() {
     assert!(crate::doc_host::agent_led_entry(&run).is_some());
 }
 
+fn user_run_request(prompt: &str) -> RunRequest {
+    RunRequest {
+        origin: mast_proto::TurnOrigin::User,
+        scheduled_task: None,
+        scheduled_notion_writes: None,
+        approval_rules: false,
+        prompt: prompt.into(),
+        harness: Some(HarnessId::ClaudeCode),
+        model: None,
+        reasoning: None,
+        model_options: Default::default(),
+        cwd: "/tmp".into(),
+        sandbox: SandboxLevel::WorkspaceWrite,
+        auto_approve: false,
+        attachments: Vec::new(),
+        worktree: None,
+        resume: None,
+        fork_from: None,
+        instructions: None,
+    }
+}
+
+fn command_entry(payload: mast_doc::SessionCommandPayload, source: Option<&str>) -> mast_doc::SessionCommandEntry {
+    mast_doc::SessionCommandEntry {
+        id: "e".into(),
+        payload,
+        issued_by: "dev".into(),
+        issued_at: 0,
+        based_on: None,
+        expires_at: None,
+        status: SessionCommandStatus::Pending,
+        resolution: None,
+        source_chat_id: source.map(str::to_owned),
+    }
+}
+
+#[test]
+fn an_answer_to_a_question_is_the_users_only_from_the_question_ui() {
+    let respond = |origin| mast_doc::SessionCommandPayload::RespondInput {
+        request_id: "q".into(),
+        answers: Vec::new(),
+        origin,
+    };
+    // An agent's respond_to_input (no origin on the wire) is agent-led.
+    let wire: mast_doc::SessionCommandPayload =
+        serde_json::from_value(json!({"kind": "respondInput", "requestId": "q", "answers": []})).unwrap();
+    assert_eq!(wire, respond(mast_proto::TurnOrigin::Agent));
+    // The question UI's answer says User and keeps it without a sender chat.
+    let user = command_entry(respond(mast_proto::TurnOrigin::User), None);
+    assert!(crate::doc_host::agent_led_entry(&user).is_none());
+    // A sender chat claiming User is forced back to agent-led.
+    let relayed = command_entry(respond(mast_proto::TurnOrigin::User), Some("mgr"));
+    let forced = crate::doc_host::agent_led_entry(&relayed).expect("a sender chat is agent-led");
+    assert_eq!(forced.payload, respond(mast_proto::TurnOrigin::Agent));
+}
+
+#[test]
+fn a_requeued_run_keeps_its_origin_unless_another_chat_sent_it() {
+    let request = user_run_request("requeue");
+    let payload = || mast_doc::SessionCommandPayload::Run { request: request.clone(), message_id: "m".into() };
+    let user = command_entry(payload(), None);
+    assert_eq!(crate::doc_host::queued_origin(&user, &request), mast_proto::TurnOrigin::User);
+    let sent = command_entry(payload(), Some("mgr"));
+    assert_eq!(crate::doc_host::queued_origin(&sent, &request), mast_proto::TurnOrigin::Agent);
+}
+
+#[tokio::test]
+async fn a_user_run_requeued_while_the_turn_was_busy_goes_out_at_the_cap() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    let chat = chat_at(&fixture, "user-busy-requeue", 1.0).await;
+    let text = "quota fixture user run requeued while busy";
+    // The row the busy-turn and revision-change paths write for a user Run.
+    let request = user_run_request(text);
+    let entry = command_entry(
+        mast_doc::SessionCommandPayload::Run { request: request.clone(), message_id: "u-busy".into() },
+        None,
+    );
+    let handle = fixture.core.doc_host.open(&chat).unwrap();
+    handle
+        .doc()
+        .push_queued(&mast_doc::QueuedMessage {
+            origin: crate::doc_host::queued_origin(&entry, &request),
+            ..mast_doc::QueuedMessage::new("u-busy", text, "dev")
+        })
+        .unwrap();
+    fixture.core.doc_host.drain_queue(&handle).await;
+    fixture.wait_for_start(text).await;
+    assert_eq!(fixture.starts(text), [HarnessId::ClaudeCode]);
+    assert!(hold_notices(&fixture, &chat).is_empty());
+    fixture.core.shutdown().await;
+}
+
+#[test]
+fn the_user_warning_names_a_cap_only_when_it_is_one() {
+    let admission = |verdict| AccountAdmission {
+        verdict,
+        checked_at: Utc::now(),
+        polled_at: None,
+        probe_outcome: None,
+        account_matched: true,
+        estimated_attempt_fraction: 0.0,
+        usage_fraction: None,
+        limiting_source: None,
+        limiting_reset_at: None,
+        pending_fraction: None,
+        policy: ProviderQuotaPolicy::PinnedFreeze,
+        cap: 1.0,
+        reservation: None,
+        reading_detail: None,
+    };
+    let capped = crate::quota_probes::user_warning("claude-code", &admission(AdmissionVerdict::Capped));
+    assert!(capped.contains("past Mast's 100% quota cap"), "{capped}");
+    for verdict in [AdmissionVerdict::NeedsSignIn, AdmissionVerdict::TokenExpired, AdmissionVerdict::ReadingStale] {
+        let text = crate::quota_probes::user_warning("claude-code", &admission(verdict));
+        assert!(!text.contains("cap"), "{text}");
+        assert!(text.contains("could not check") && text.contains("sent anyway"), "{text}");
+    }
+}
+
 fn agent_attempt<'a>(id: &'a str, chat: &'a str) -> SubmissionAttempt<'a> {
     SubmissionAttempt {
         attempt_id: id,

@@ -3244,6 +3244,14 @@ impl Inner {
         }
     }
 
+    /// Drop the pending warning of a user turn that was admitted but never
+    /// went out, so the map does not keep it.
+    fn discard_user_quota_warning(&self, attempt_id: &str) {
+        if let Some(gate) = self.turn_gate() {
+            let _ = gate.take_user_warning(attempt_id);
+        }
+    }
+
     /// The visible label for a turn that started without a quota check
     /// because its harness has no quota provider.
     fn note_provider_untracked(&self, chat_id: &str, attempt_id: &str, harness_id: HarnessId) {
@@ -5030,7 +5038,6 @@ async fn drive_run(
             match admitted {
                 Ok(admitted) => {
                     permit = admitted;
-                    inner.note_user_quota_warning(&chat_id, attempt_id);
                     if crate::quota_probes::provider_untracked(harness_id) {
                         inner.note_provider_untracked(&chat_id, attempt_id, harness_id);
                     }
@@ -5045,6 +5052,7 @@ async fn drive_run(
                 if let Some(permit) = permit.take() {
                     permit.release();
                 }
+                inner.discard_user_quota_warning(attempt_id);
                 inner.retire_run(&chat_id, &run_id, None);
                 let _ = start.result.send(Err(EngineError::Other("Turn cancelled before submission".into())));
                 return;
@@ -5057,6 +5065,7 @@ async fn drive_run(
                 if let Some(permit) = permit.take() {
                     permit.release();
                 }
+                inner.discard_user_quota_warning(attempt_id);
                 inner.retire_run(&chat_id, &run_id, None);
                 let _ = start.result.send(Err(error));
                 return;
@@ -5067,10 +5076,13 @@ async fn drive_run(
                 if let Some(permit) = permit {
                     permit.release();
                 }
+                inner.discard_user_quota_warning(attempt_id);
                 inner.retire_run(&chat_id, &run_id, None);
                 let _ = start.result.send(Err(error));
                 return;
             }
+            // Only a turn that is really going out says it was sent past a cap.
+            inner.note_user_quota_warning(&chat_id, attempt_id);
         }
         {
             let transition = inner.transition(&chat_id);

@@ -127,11 +127,9 @@ pub fn claim_submission(
         (Ok(QuotaWrite::Written), reservation) if checked.admitted() => {
             Ok(SubmissionQuota::Proceed { reservation })
         }
-        (Ok(QuotaWrite::Written), reservation) if user_turn => {
-            // Keep any reservation the broker made; the caller shows a warning.
-            let _ = reservation;
-            Ok(SubmissionQuota::UserOverride(checked))
-        }
+        // Not admitted, so the broker reserved nothing; the user's turn is
+        // claimed all the same and the caller shows a warning.
+        (Ok(QuotaWrite::Written), _) if user_turn => Ok(SubmissionQuota::UserOverride(checked)),
         (Ok(QuotaWrite::Written), _) => Ok(SubmissionQuota::Hold(checked)),
         (refused, reservation) => {
             if let Some(reservation) = reservation {

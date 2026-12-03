@@ -2181,6 +2181,7 @@ impl Tools {
                 &SessionCommandPayload::RespondInput {
                     request_id: request_id.clone(),
                     answers,
+                    origin: mast_proto::TurnOrigin::Agent,
                 },
             )
             .await?;
