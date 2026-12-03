@@ -34,6 +34,9 @@ pub(crate) struct SpaceManagerSummary {
     pub chat_id: Option<String>,
     /// Live projects in the Space.
     pub watching: usize,
+    /// "Skip bulk confirmation" as the snapshot carries it (off from an
+    /// older peer).
+    pub skip_bulk: bool,
 }
 
 pub(crate) fn summary(snapshot: &WorkOutlineSnapshot) -> SpaceManagerSummary {
@@ -52,6 +55,7 @@ pub(crate) fn summary(snapshot: &WorkOutlineSnapshot) -> SpaceManagerSummary {
             .iter()
             .filter(|item| item.is_project && item.archived_at.is_none())
             .count(),
+        skip_bulk: role.is_some_and(|role| snapshot.skips_bulk_confirmation(&role.id)),
     }
 }
 
@@ -98,9 +102,8 @@ pub(crate) struct SpaceManagerSettings {
     /// One operation id per call, reused on retry and dropped on success.
     ops: HashMap<Op, String>,
     error: Option<String>,
-    /// The switch as last set here. The snapshot does not carry it yet, so a
-    /// fresh view shows the default (off).
-    skip_bulk_confirmation: bool,
+    /// The switch as the last reply set it, until the snapshot catches up.
+    skip_bulk_confirmation: Option<bool>,
 }
 
 impl SpaceManagerSettings {
@@ -118,7 +121,7 @@ impl SpaceManagerSettings {
             busy: None,
             ops: HashMap::new(),
             error: None,
-            skip_bulk_confirmation: false,
+            skip_bulk_confirmation: None,
         }
     }
 
@@ -215,7 +218,7 @@ impl SpaceManagerSettings {
                 skip_bulk_confirmation: skip,
                 operation_id,
             });
-        self.run(Op::Bulk, task, move |this, _, _| this.skip_bulk_confirmation = skip, cx);
+        self.run(Op::Bulk, task, move |this, _, _| this.skip_bulk_confirmation = Some(skip), cx);
     }
 
     fn open_chat(&self, chat_id: String, cx: &mut Context<Self>) {
@@ -382,7 +385,10 @@ impl gpui::Render for SpaceManagerSettings {
                         })),
                 );
             }
-            let skip = self.skip_bulk_confirmation;
+            if self.skip_bulk_confirmation == Some(summary.skip_bulk) {
+                self.skip_bulk_confirmation = None;
+            }
+            let skip = self.skip_bulk_confirmation.unwrap_or(summary.skip_bulk);
             let bulk = div()
                 .debug_selector(|| "space-manager-bulk-row".into())
                 .flex()
@@ -467,7 +473,7 @@ mod tests {
     #[test]
     fn the_roles_row_reads_the_space_manager_and_counts_live_projects() {
         let off = summary(&snapshot(vec![]));
-        assert_eq!(off, SpaceManagerSummary { enabled: false, chat_id: None, watching: 2 });
+        assert_eq!(off, SpaceManagerSummary { enabled: false, chat_id: None, watching: 2, skip_bulk: false });
         assert_eq!(headline(&off), "Add a Space Manager");
 
         let placeholder = summary(&snapshot(vec![role(false, None)]));
@@ -478,10 +484,14 @@ mod tests {
         assert_eq!(running.chat_id.as_deref(), Some("sm-chat"));
 
         let turned_off = summary(&snapshot(vec![role(true, Some("sm-chat"))]));
-        assert_eq!(turned_off, SpaceManagerSummary { enabled: false, chat_id: None, watching: 2 });
+        assert_eq!(turned_off, SpaceManagerSummary { enabled: false, chat_id: None, watching: 2, skip_bulk: false });
+
+        let mut skipping = snapshot(vec![role(false, Some("sm-chat"))]);
+        skipping.skip_bulk_confirmation.insert("spaceManager:space".into(), true);
+        assert!(summary(&skipping).skip_bulk, "the switch reads the snapshot's choice");
 
         assert_eq!(
-            headline(&SpaceManagerSummary { enabled: true, chat_id: None, watching: 1 }),
+            headline(&SpaceManagerSummary { enabled: true, watching: 1, ..Default::default() }),
             "Space Manager \u{b7} watching 1 project"
         );
     }

@@ -54,6 +54,9 @@ struct RawStandingRole {
     /// Set on a Space Manager that is turned off.
     #[serde(default)]
     disabled_at_ms: Option<i64>,
+    /// Space Manager: skip the bulk-change confirmation. Older rows: off.
+    #[serde(default)]
+    skip_bulk_confirmation: bool,
 }
 
 impl RawStandingRole {
@@ -100,6 +103,16 @@ impl RegistryDoc {
         self.overlay_row(KIND_STANDING_ROLES, id)
             .and_then(|row| row_to::<RawStandingRole>(&row))
             .map(StandingRole::from)
+    }
+
+    /// Role id → `true` for each role that skips the bulk-change
+    /// confirmation (the Work Outline snapshot's map).
+    pub fn standing_role_bulk_skips(&self) -> std::collections::BTreeMap<String, bool> {
+        self.read_kind::<RawStandingRole>(KIND_STANDING_ROLES)
+            .into_iter()
+            .filter(|raw| raw.skip_bulk_confirmation)
+            .map(|raw| (raw.id, true))
+            .collect()
     }
 
     pub fn standing_roles(&self) -> Vec<StandingRole> {

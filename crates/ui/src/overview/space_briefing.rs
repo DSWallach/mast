@@ -30,6 +30,8 @@ pub(crate) struct AskView {
     pub actions: Vec<String>,
     /// The project's name when the ask names one.
     pub project: Option<String>,
+    /// The project's item, for the chip's click.
+    pub project_id: Option<String>,
     pub dedupe_key: String,
 }
 
@@ -86,6 +88,7 @@ pub(crate) struct ProjectRowView {
     pub digest: Option<String>,
     pub blocker: Option<String>,
     pub role_chat: Option<String>,
+    pub role_chat_id: Option<String>,
     pub open_actions: u32,
     /// "stale 3 d" once the project went quiet.
     pub stale: Option<String>,
@@ -213,6 +216,7 @@ pub(crate) fn briefing_view(
                 .cloned()
                 .collect(),
             project: ask.project.as_deref().map(project_name),
+            project_id: ask.project.clone(),
             dedupe_key: ask.dedupe_key.clone(),
         })
         .collect::<Vec<_>>();
@@ -248,6 +252,7 @@ pub(crate) fn briefing_view(
                 .role_chat
                 .as_deref()
                 .map(|chat| chat_title(chat).unwrap_or_else(|| "Role chat".into())),
+            role_chat_id: project.role_chat.clone(),
             open_actions: project.open_actions,
             stale: project
                 .stale_since_ms
@@ -275,11 +280,19 @@ pub(crate) fn briefing_view(
 
 // ── Rendering ────────────────────────────────────────────────────────────
 
+/// The user message an ask's button sends the Space Manager holder chat.
+pub(crate) fn ask_message(action: &str, title: &str, dedupe_key: &str) -> String {
+    format!("{} \u{b7} {} [{}]", action.trim(), title.trim(), dedupe_key.trim())
+}
+
 /// What a click on the briefing asks its host to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BriefingAction {
-    /// An ask's button: the ask and the action label chosen.
-    Ask { dedupe_key: String, action: String },
+    /// An ask's button: the message for the Space Manager holder chat
+    /// ([`ask_message`]).
+    Ask { message: String },
+    /// An ask's project chip.
+    OpenProject(String),
     /// A project's role chat pill.
     OpenChat(String),
     /// Retry a failed load.
@@ -317,7 +330,7 @@ fn kicker(text: String, theme: &Theme) -> Div {
         .child(text.to_uppercase())
 }
 
-fn ask_card(ask: &AskView, theme: &Theme, on_action: &OnAction) -> AnyElement {
+fn ask_card(ask: &AskView, can_ask: bool, theme: &Theme, on_action: &OnAction) -> AnyElement {
     let colour = theme.role_strip(RoleColorKey::SpaceManager);
     let number = div()
         .flex_none()
@@ -333,12 +346,18 @@ fn ask_card(ask: &AskView, theme: &Theme, on_action: &OnAction) -> AnyElement {
     let buttons = ask.actions.iter().enumerate().map(|(index, label)| {
         let variant = if index == 0 { ButtonVariant::Primary } else { ButtonVariant::Secondary };
         let id = SharedString::from(format!("space-briefing-ask-{}-{index}", ask.number));
-        let action = BriefingAction::Ask { dedupe_key: ask.dedupe_key.clone(), action: label.clone() };
+        let action = BriefingAction::Ask { message: ask_message(label, &ask.title, &ask.dedupe_key) };
         let on_action = on_action.clone();
         let selector = format!("space-briefing-ask-{}-action-{index}", ask.number);
-        button(id, label.clone(), variant, ButtonSize::Md, theme)
-            .debug_selector(move || selector.clone())
-            .on_click(move |_, window, cx| on_action(action.clone(), window, cx))
+        let button = crate::components::button_disabled(id, label.clone(), variant, ButtonSize::Md, theme, !can_ask)
+            .debug_selector(move || selector.clone());
+        if can_ask {
+            button.on_click(move |_, window, cx| on_action(action.clone(), window, cx))
+        } else {
+            button.tooltip(|_, cx| {
+                cx.new(|_| crate::work_outline::chips::TextTooltip("Start the Space Manager to answer here".into())).into()
+            })
+        }
     });
     let selector = format!("space-briefing-ask-{}", ask.number);
     card(theme)
@@ -374,7 +393,16 @@ fn ask_card(ask: &AskView, theme: &Theme, on_action: &OnAction) -> AnyElement {
                         .gap(px(8.0))
                         .children(buttons)
                         .child(div().flex_1())
-                        .children(ask.project.clone().map(|project| badge(theme, project))),
+                        .children(ask.project.clone().zip(ask.project_id.clone()).map(|(project, item)| {
+                            let on_action = on_action.clone();
+                            let selector = format!("space-briefing-ask-{}-project", ask.number);
+                            div()
+                                .id(SharedString::from(selector.clone()))
+                                .debug_selector(move || selector.clone())
+                                .cursor_pointer()
+                                .child(badge(theme, project))
+                                .on_click(move |_, window, cx| on_action(BriefingAction::OpenProject(item.clone()), window, cx))
+                        })),
                 ),
         )
         .into_any_element()
@@ -406,7 +434,7 @@ fn project_row(project: &ProjectRowView, theme: &Theme, on_action: &OnAction) ->
             .child(text)
     });
     let pill = project.role_chat.clone().map(|title| {
-        let chat = project.item_id.clone();
+        let chat = project.role_chat_id.clone().unwrap_or_default();
         let on_action = on_action.clone();
         let selector = format!("space-briefing-role-chat-{}", project.item_id);
         let id = SharedString::from(selector.clone());
@@ -498,7 +526,9 @@ fn project_row(project: &ProjectRowView, theme: &Theme, on_action: &OnAction) ->
 }
 
 /// The briefing page.
-pub(crate) fn render_briefing(view: &BriefingView, theme: &Theme, on_action: OnAction) -> AnyElement {
+/// `can_ask`: the Space Manager has a holder chat; without one the ask
+/// buttons are disabled with a tooltip.
+pub(crate) fn render_briefing(view: &BriefingView, can_ask: bool, theme: &Theme, on_action: OnAction) -> AnyElement {
     let colour = theme.role_strip(RoleColorKey::SpaceManager);
     let headline = div()
         .debug_selector(|| "space-briefing-headline".into())
@@ -528,7 +558,7 @@ pub(crate) fn render_briefing(view: &BriefingView, theme: &Theme, on_action: OnA
                 .text_color(theme.text_muted)
                 .child(view.updated.clone()),
         );
-    page = page.children(view.asks.iter().map(|ask| ask_card(ask, theme, &on_action)));
+    page = page.children(view.asks.iter().map(|ask| ask_card(ask, can_ask, theme, &on_action)));
     if !view.projects.is_empty() {
         page = page
             .child(
@@ -716,6 +746,18 @@ mod tests {
         assert_eq!(docs.stale.as_deref(), Some("stale 3 d"));
         assert_eq!(docs.digest, None);
         assert_eq!(docs.role_chat, None);
+    }
+
+    #[test]
+    fn an_ask_button_sends_action_title_and_key() {
+        let view = briefing_view(&status(), NOW, None, &|_| None);
+        let ask = &view.asks[0];
+        assert_eq!(ask.project_id.as_deref(), Some("p1"));
+        assert_eq!(
+            ask_message(&ask.actions[0], &ask.title, &ask.dedupe_key),
+            "Approve \u{b7} Approve the 0.3.2 release [release-0.3.2]"
+        );
+        assert_eq!(view.projects[0].role_chat_id.as_deref(), Some("c1"));
     }
 
     #[test]

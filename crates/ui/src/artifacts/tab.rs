@@ -1601,9 +1601,9 @@ impl ArtifactTab {
 }
 
 impl ArtifactTab {
-    /// The Space Manager's briefing. Asks open the chat that raised the
-    /// matching Required Action (the Space Manager's when none matches), where
-    /// the card answers it; role chat pills open that chat.
+    /// The Space Manager's briefing. An ask's button sends the Space
+    /// Manager holder chat "<action> · <title> [<dedupeKey>]" (disabled with
+    /// no holder); a project chip opens the project item, a role pill its chat.
     fn render_space_status(
         &self,
         status: &mast_proto::SpaceStatus,
@@ -1611,11 +1611,13 @@ impl ArtifactTab {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         use crate::overview::space_briefing::{BriefingAction, briefing_view, render_briefing};
-        let artifact = self.artifact(cx);
-        let space_id = artifact.as_ref().map(|artifact| artifact.space_id.clone()).unwrap_or_default();
-        let host_chat = artifact.and_then(|artifact| artifact.chat_id);
+        let space_id = self.artifact(cx).map(|artifact| artifact.space_id).unwrap_or_default();
         let state = self.state.read(cx);
         let snapshot = state.work_outline(&space_id).snapshot().cloned();
+        let holder = snapshot
+            .as_deref()
+            .map(crate::settings::space_manager::summary)
+            .and_then(|summary| summary.chat_id);
         let title = |chat_id: &str| {
             state
                 .chats
@@ -1626,30 +1628,47 @@ impl ArtifactTab {
         };
         let view = briefing_view(status, model::now_ms(), snapshot.as_deref(), &title);
         let shell = self.shell.clone();
+        let app_state = self.state.clone();
         let this = cx.entity().downgrade();
+        let can_ask = holder.is_some();
         let on_action = Rc::new(move |action: BriefingAction, window: &mut Window, cx: &mut App| {
-            let chat = match action {
-                BriefingAction::OpenChat(chat) => Some(chat),
-                BriefingAction::Ask { dedupe_key, .. } => snapshot
-                    .as_ref()
-                    .and_then(|snapshot| {
-                        snapshot.user_action_requests.iter().find(|request| {
-                            request.state == mast_proto::UserActionRequestState::Open
-                                && request.dedupe_key.as_deref() == Some(dedupe_key.as_str())
-                        })
+            let shell = shell.as_ref().and_then(|shell| shell.upgrade());
+            match action {
+                BriefingAction::Ask { message } => {
+                    let Some(chat_id) = holder.clone() else { return };
+                    let state = app_state.clone();
+                    this.update(cx, |_, cx| {
+                        crate::work_outline::required_actions_view::deliver_user_message(
+                            state,
+                            chat_id.clone(),
+                            message,
+                            crate::work_outline::actions::new_operation_id(),
+                            cx,
+                        )
+                        .detach();
                     })
-                    .map(|request| request.chat_id.clone())
-                    .or_else(|| host_chat.clone()),
+                    .ok();
+                    if let Some(shell) = shell {
+                        shell.update(cx, |shell, cx| shell.open_chat(chat_id, cx));
+                    }
+                }
+                BriefingAction::OpenProject(item_id) => {
+                    if let Some(shell) = shell {
+                        let space_id = space_id.clone();
+                        shell.update(cx, |shell, cx| shell.open_work_item_in_overview(space_id, item_id, cx));
+                    }
+                }
+                BriefingAction::OpenChat(chat_id) => {
+                    if let Some(shell) = shell {
+                        shell.update(cx, |shell, cx| shell.open_chat(chat_id, cx));
+                    }
+                }
                 BriefingAction::Retry => {
                     this.update(cx, |tab, cx| tab.load(None, window, cx)).ok();
-                    None
                 }
-            };
-            if let (Some(chat), Some(shell)) = (chat, shell.as_ref().and_then(|shell| shell.upgrade())) {
-                shell.update(cx, |shell, cx| shell.open_chat(chat, cx));
             }
         });
-        render_briefing(&view, theme, on_action)
+        render_briefing(&view, can_ask, theme, on_action)
     }
 }
 
