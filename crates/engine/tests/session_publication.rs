@@ -245,7 +245,9 @@ async fn turn(core: &EngineCore, cwd: &std::path::Path, live: bool, second: bool
         .dispatch(
             CHAT,
             HarnessId::Codex,
-            RunRequest { scheduled_task: None, scheduled_notion_writes: None, approval_rules: false,
+            RunRequest {
+                origin: Default::default(),
+                scheduled_task: None, scheduled_notion_writes: None, approval_rules: false,
                 prompt: prompt.into(),
                 harness: None,
                 model: live

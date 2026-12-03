@@ -250,6 +250,15 @@ impl ReviewDispatcher {
         self
     }
 
+    /// The reviewers signed in now: none without a reviewer source.
+    pub async fn reviewer_candidates(&self) -> Vec<ReviewerCandidate> {
+        match &self.reviewers {
+            ReviewerSource::None => Vec::new(),
+            ReviewerSource::Accounts(accounts) => signed_in_reviewers(accounts).await,
+            ReviewerSource::Fixed(candidates) => candidates.clone(),
+        }
+    }
+
     /// The reviewer of a review of `worker`'s commit on `item` and its launch
     /// config: the Reviewer default, or another signed-in family when the
     /// default shares the implementer's ([`select_reviewer`]). Nothing without a reviewer source, a recorded
@@ -261,11 +270,10 @@ impl ReviewDispatcher {
         item: &str,
         worker: &mast_proto::Chat,
     ) -> (Option<RecordedReviewer>, Option<ChatConfig>) {
-        let signed_in = match &self.reviewers {
-            ReviewerSource::None => return (None, None),
-            ReviewerSource::Accounts(accounts) => signed_in_reviewers(accounts).await,
-            ReviewerSource::Fixed(candidates) => candidates.clone(),
-        };
+        if matches!(self.reviewers, ReviewerSource::None) {
+            return (None, None);
+        }
+        let signed_in = self.reviewer_candidates().await;
         let Some(implementer) = worker.config.as_ref() else { return (None, None) };
         let snapshot = mast_doc::materialize_work_outline(space, &self.workspace.work_outline_inputs(space));
         match reviewer_config(&snapshot, item, implementer, signed_in) {
@@ -684,6 +692,37 @@ impl ReviewDispatcher {
                 "Spec audit dispatch needs one authoritative engine; start the auditor by hand.".into(),
             ));
         }
+        let shards = Self::plan_audit(request)?;
+        // Auditors already running are named first, before the gates below:
+        // the pending poll must not turn a running audit into a block because
+        // its auditor signed out or a document went owed since it started.
+        let mut choice: Option<ReviewerChoice> = None;
+        let mut started = Vec::with_capacity(shards.len());
+        for shard in &shards {
+            let operation_id =
+                dispatch_operation_id(DispatchKind::SpecAudit, &request.project_item_id, &shard.sha_key(&request.integrated_sha));
+            if let Some(running) = self.running_spec_audit(request, &operation_id) {
+                started.push(running);
+                continue;
+            }
+            // A launch left `Claimed` whose chat exists is finished with its
+            // recorded auditor, also ahead of the gates.
+            if let Some(recorded) = self.claimed_with_chat(request, &operation_id) {
+                started.push(self.dispatch_spec_audit_shard(request, shard, &recorded, operation_id).await?);
+                continue;
+            }
+            if choice.is_none() {
+                choice = Some(self.spec_audit_choice(request)?);
+            }
+            let choice = choice.as_ref().expect("chosen above");
+            started.push(self.dispatch_spec_audit_shard(request, shard, choice, operation_id).await?);
+        }
+        Ok(started)
+    }
+
+    /// The gates in front of a new auditor: no owed documents, and an auditor
+    /// from another family than the implementer.
+    fn spec_audit_choice(&self, request: &SpecAuditRequest) -> Result<ReviewerChoice, SpecAuditError> {
         if let Some(store) = &self.living_docs
             && let Some(refusal) = crate::living_docs::debt_gate::pending_refusal("the spec audit", store, &request.project_item_id)
                 .or_else(|| crate::living_docs::debt_gate::refusal("the spec audit", &store.ledger(&request.project_item_id).rows))
@@ -697,12 +736,55 @@ impl ReviewDispatcher {
         if let Some(reason) = &choice.fallback_reason {
             return Err(SpecAuditError::NoIndependentAuditor(reason.clone()));
         }
-        let shards = Self::plan_audit(request)?;
-        let mut started = Vec::with_capacity(shards.len());
-        for shard in &shards {
-            started.push(self.dispatch_spec_audit_shard(request, shard, &choice).await?);
+        Ok(choice)
+    }
+
+    /// The auditor the record names, as a choice for `request`'s implementer.
+    fn recorded_choice(request: &SpecAuditRequest, record: &DispatchRecord) -> Option<ReviewerChoice> {
+        let (harness, model) = match (&record.reviewer, record.launch.as_ref().and_then(|l| l.config.as_ref())) {
+            (Some(reviewer), _) => (reviewer.harness, reviewer.model.clone()),
+            (None, Some(config)) => (config.harness, config.model.clone()),
+            (None, None) => return None,
+        };
+        Some(ReviewerChoice {
+            harness,
+            family: model_family(harness, model.as_deref()),
+            model,
+            implementer_family: model_family(request.implementer_harness, request.implementer_model.as_deref()),
+            fallback_reason: None,
+        })
+    }
+
+    /// The recorded auditor of a `Claimed` record whose launch already made its chat.
+    fn claimed_with_chat(&self, request: &SpecAuditRequest, operation_id: &str) -> Option<ReviewerChoice> {
+        let record = lock(&self.records).get(operation_id).cloned()?;
+        if !matches!(record.state, DispatchState::Claimed) {
+            return None;
         }
-        Ok(started)
+        let launch = record.launch.as_ref()?;
+        let chat = mast_proto::work_outline::derive_id(&launch.operation_id, mast_proto::work_outline::roles::CHAT);
+        matches!(self.workspace.chat(&chat), Ok(Some(_))).then(|| Self::recorded_choice(request, &record)).flatten()
+    }
+
+    /// A started auditor, or one whose launch is running now (a concurrent
+    /// call owns it), named without starting anything.
+    fn running_spec_audit(&self, request: &SpecAuditRequest, operation_id: &str) -> Option<SpecAuditDispatch> {
+        let records = lock(&self.records);
+        let record = records.get(operation_id)?;
+        let chat_id = match &record.state {
+            DispatchState::Started { chat_id } => chat_id.clone(),
+            _ if lock(&self.launching).contains(operation_id) => mast_proto::work_outline::derive_id(
+                &record.launch.as_ref()?.operation_id,
+                mast_proto::work_outline::roles::CHAT,
+            ),
+            _ => return None,
+        };
+        Some(SpecAuditDispatch {
+            operation_id: operation_id.to_owned(),
+            chat_id,
+            choice: Self::recorded_choice(request, record)?,
+            replayed: true,
+        })
     }
 
     async fn dispatch_spec_audit_shard(
@@ -710,46 +792,87 @@ impl ReviewDispatcher {
         request: &SpecAuditRequest,
         shard: &crate::spec_audit::AuditShard,
         choice: &ReviewerChoice,
+        operation_id: String,
     ) -> Result<SpecAuditDispatch, SpecAuditError> {
-        let choice = choice.clone();
-        let operation_id =
-            dispatch_operation_id(DispatchKind::SpecAudit, &request.project_item_id, &shard.sha_key(&request.integrated_sha));
-        let launch = {
+        let (launch, choice) = {
             let mut records = lock(&self.records);
-            if let Some(record) = records.get(&operation_id)
+            let earlier = records.get(&operation_id).cloned();
+            if let Some(record) = &earlier
                 && let DispatchState::Started { chat_id } = &record.state
             {
+                let choice = Self::recorded_choice(request, record).unwrap_or_else(|| choice.clone());
                 return Ok(SpecAuditDispatch { operation_id, chat_id: chat_id.clone(), choice, replayed: true });
             }
-            let launch = spec_audit_launch(request, shard, &choice, &operation_id);
-            let record = DispatchRecord {
-                queue_key: None,
-                boot_id: String::new(),
-                attempt: 0,
-                start_path: false,
-                kind: DispatchKind::SpecAudit,
-                work_item_id: request.project_item_id.clone(),
-                commit_sha: shard.sha_key(&request.integrated_sha),
-                operation_id: operation_id.clone(),
-                worker_chat_id: String::new(),
-                manager_chat_id: request.manager_chat_id.clone(),
-                evidence: cut(&request.pr_review_evidence, mast_proto::MAX_DISPATCH_EVIDENCE_BYTES).to_owned(),
-                launch: Some(launch.clone()),
-                reviewer: None,
-                pointers: Default::default(),
-                state: DispatchState::Claimed,
-                updated_at: now_ms(),
-            };
-            let previous = records.insert(operation_id.clone(), record);
-            if let Err(error) = self.save(&records) {
-                match previous {
-                    Some(previous) => records.insert(operation_id.clone(), previous),
-                    None => records.remove(&operation_id),
-                };
-                return Err(SpecAuditError::Other(error));
+            if lock(&self.launching).contains(&operation_id) {
+                // Raced a launch that began since the caller looked.
+                drop(records);
+                return self
+                    .running_spec_audit(request, &operation_id)
+                    .ok_or_else(|| SpecAuditError::Other("the spec auditor's launch is still being recorded; ask again".into()));
             }
-            launch
+            // Claimed by an earlier call that never recorded its chat (a crash
+            // or a failed launch). Its launch is finished as recorded while its
+            // chat exists or the same auditor is chosen again: never a second
+            // auditor. A launch that made no chat and whose auditor is no
+            // longer the choice (it signed out) is replaced by a new attempt,
+            // with its own launch operation, for the auditor chosen now.
+            let recorded = earlier.as_ref().filter(|r| matches!(r.state, DispatchState::Claimed)).and_then(|record| {
+                let launch = record.launch.clone()?;
+                let made_chat = matches!(
+                    self.workspace.chat(&mast_proto::work_outline::derive_id(&launch.operation_id, mast_proto::work_outline::roles::CHAT)),
+                    Ok(Some(_))
+                );
+                let recorded = Self::recorded_choice(request, record)?;
+                let same = recorded.harness == choice.harness && recorded.model == choice.model;
+                (made_chat || same).then_some((launch, recorded))
+            });
+            if let Some((launch, recorded)) = recorded {
+                lock(&self.launching).insert(operation_id.clone());
+                (launch, recorded)
+            } else {
+                let attempt = earlier.as_ref().filter(|r| r.launch.is_some()).map_or(0, |r| r.attempt + 1);
+                let launch_operation = if attempt == 0 {
+                    operation_id.clone()
+                } else {
+                    mast_proto::work_outline::derive_id(&format!("{operation_id}:attempt:{attempt}"), "spec-audit-launch")
+                };
+                let launch = spec_audit_launch(request, shard, choice, &launch_operation);
+                let record = DispatchRecord {
+                    queue_key: None,
+                    boot_id: String::new(),
+                    attempt,
+                    start_path: false,
+                    kind: DispatchKind::SpecAudit,
+                    work_item_id: request.project_item_id.clone(),
+                    commit_sha: shard.sha_key(&request.integrated_sha),
+                    operation_id: operation_id.clone(),
+                    worker_chat_id: String::new(),
+                    manager_chat_id: request.manager_chat_id.clone(),
+                    evidence: cut(&request.pr_review_evidence, mast_proto::MAX_DISPATCH_EVIDENCE_BYTES).to_owned(),
+                    launch: Some(launch.clone()),
+                    reviewer: Some(mast_proto::RecordedReviewer {
+                        harness: choice.harness,
+                        model: choice.model.clone(),
+                        substituted: false,
+                        fallback_reason: None,
+                    }),
+                    pointers: Default::default(),
+                    state: DispatchState::Claimed,
+                    updated_at: now_ms(),
+                };
+                let previous = records.insert(operation_id.clone(), record);
+                if let Err(error) = self.save(&records) {
+                    match previous {
+                        Some(previous) => records.insert(operation_id.clone(), previous),
+                        None => records.remove(&operation_id),
+                    };
+                    return Err(SpecAuditError::Other(error));
+                }
+                lock(&self.launching).insert(operation_id.clone());
+                (launch, choice.clone())
+            }
         };
+        let _launching = Launching { set: self.launching.clone(), operation_id: operation_id.clone() };
         let reply = self.launch.create_chat_for_work_item(&launch).await.map_err(|e| SpecAuditError::Other(e.message))?;
         let (_, unsaved) = self.set_state(&operation_id, DispatchState::Started { chat_id: reply.chat_id.clone() });
         if let Some(error) = unsaved {
@@ -958,19 +1081,6 @@ fn spec_audit_launch(
         account_id: None,
         standing_role: None,
         launch_role: Some(mast_proto::LaunchRole::Verifier),
-    }
-}
-
-/// What the orchestrator's audit stage does with a dispatch result. No
-/// independent auditor waits and tells the user; owed documents, a bad packet
-/// and other failures stop the stage with their text.
-pub fn audit_dispatch_outcome(
-    result: Result<Vec<SpecAuditDispatch>, SpecAuditError>,
-) -> Result<Option<Vec<SpecAuditDispatch>>, String> {
-    match result {
-        Ok(started) => Ok(Some(started)),
-        Err(SpecAuditError::NoIndependentAuditor(_)) => Ok(None),
-        Err(other) => Err(other.to_string()),
     }
 }
 

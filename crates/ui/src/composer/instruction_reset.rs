@@ -741,7 +741,9 @@ pub(crate) mod tests {
         InstructionRejectedSend {
             command_id: command_id.into(),
             message_id: message_id.into(),
-            request: RunRequest { scheduled_task: None, scheduled_notion_writes: None, approval_rules: false,
+            request: RunRequest {
+                origin: Default::default(),
+                scheduled_task: None, scheduled_notion_writes: None, approval_rules: false,
                 prompt: format!("prompt {message_id}"),
                 harness: Some(HarnessId::Codex),
                 model: None,

@@ -1,1 +1,0 @@
-- Scheduled tasks: the context-heavy rotation of a task chat now reads the largest context the session reported, so a chat that compacted after crossing the limit still rotates on its next run.

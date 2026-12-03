@@ -1,2 +1,0 @@
-- Quota: in-flight reservations that a fresh usage reading already counts are dropped after a 60-second settle, so a provider at 94% with a few launches in flight is no longer held as if full. The "capped" note never shows a total above 100%.
-- Quota: "Ignore quota limits" now skips every check, including the provider's exhaustion and the login check; Mast no longer holds or reroutes an overridden chat, and the provider's own error reaches it unchanged.
