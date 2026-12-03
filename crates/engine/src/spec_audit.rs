@@ -353,7 +353,8 @@ mod tests {
     fn pr_review_must_end_clear() {
         assert!(pr_review_is_clear("notes\npr-review: CLEAR"));
         assert!(!pr_review_is_clear("CLEAR"), "a bare CLEAR is ignored");
-        assert!(!pr_review_is_clear("pr-review: CLEAR\nCLEAR"), "a bare CLEAR after a prefixed verdict is ignored too");
+        assert!(!pr_review_is_clear("pr-review: FAILED\nCLEAR"), "a bare CLEAR never overrides a prefixed verdict");
+        assert!(pr_review_is_clear("pr-review: CLEAR\nCLEAR"), "a bare CLEAR is ignored, not counted against");
         assert!(!pr_review_is_clear("pr-review: CLEAR\nnotes\npr-review: FAILED"));
         assert!(!pr_review_is_clear("pr-review: MOSTLY CLEAR"));
         assert!(!pr_review_is_clear("pr-review: CLEAR\nVERDICT: CHANGES REQUESTED"));
