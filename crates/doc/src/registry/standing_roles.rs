@@ -5,6 +5,9 @@ use mast_proto::{
 };
 
 mod space_manager;
+#[cfg(test)]
+#[path = "standing_roles/check_role_tests.rs"]
+mod check_role_tests;
 pub use space_manager::{MAX_SPACE_MANAGER_OPERATION_ID_LEN, SpaceManagerDisablePending, SpaceManagerToggle};
 use space_manager::FORMER_SPACE_MANAGER;
 
@@ -514,8 +517,17 @@ impl RegistryDoc {
             return Err("an archived or superseded chat cannot hold a role".into());
         }
         let existed = existing.is_some();
+        // A Reviewer or Verifier whose chat is archived has left its item: a
+        // new check of the same kind takes the vacant row over.
+        let vacated_check = existing.as_ref().is_some_and(|existing| {
+            role.is_check_role()
+                && existing
+                    .current_chat_id
+                    .as_deref()
+                    .is_some_and(|holder| self.chat(holder).ok().flatten().is_none_or(|chat| chat.archived))
+        });
         let record = match existing {
-            Some(existing) if existing.current_chat_id.is_some() => {
+            Some(existing) if existing.current_chat_id.is_some() && !vacated_check => {
                 return Err("role already has a different chat; rotate it instead".into());
             }
             Some(existing) => existing,

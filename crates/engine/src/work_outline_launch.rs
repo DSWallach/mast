@@ -980,8 +980,9 @@ impl WorkItemLaunchService {
         chat_id: &str,
         operation_id: &str,
     ) -> Result<(mast_proto::StandingRole, bool), WorkOutlineError> {
-        if !lead_role::is_item_role(kind) {
-            return Err(error(WorkOutlineErrorCode::Invalid, "Only a Lead or Coordinator slot is filled here"));
+        let check_role = kind.is_check_role();
+        if !lead_role::is_item_role(kind) && !check_role {
+            return Err(error(WorkOutlineErrorCode::Invalid, "Only a Lead, Coordinator, Reviewer or Verifier slot is filled here"));
         }
         let _gate = self.gate.lock().await;
         let not_found = || error(WorkOutlineErrorCode::NotFound, "Work item not found");
@@ -1004,9 +1005,15 @@ impl WorkItemLaunchService {
                 .workspace
                 .standing_roles()
                 .into_iter()
-                .filter(|role| matches!(role.role, mast_proto::StandingRoleKind::Manager | mast_proto::StandingRoleKind::Lead))
+                // A Reviewer or Verifier also reports to a Coordinator, and to
+                // the role on its own item.
+                .filter(|role| {
+                    matches!(role.role, mast_proto::StandingRoleKind::Manager | mast_proto::StandingRoleKind::Lead)
+                        || (check_role && role.role == mast_proto::StandingRoleKind::Coordinator)
+                })
                 .collect();
-            lead_role::deepest_live_role(&above, &snapshot, &live, item_id, Some(item_id))
+            let skip = (!check_role).then_some(item_id);
+            lead_role::deepest_live_role(&above, &snapshot, &live, item_id, skip)
                 .and_then(|role| role.current_chat_id)
         };
         let p = CreateChatForWorkItemParams {
@@ -2362,6 +2369,20 @@ No active workers.");
         } else {
             p
         };
+        // A Reviewer runs workspace-write: read-only would drop its shell, and
+        // its role text forbids commits. Any other sandbox is narrowed to it.
+        let reviewer_config;
+        let p = match p.config.as_ref() {
+            Some(config) if p.standing_role == Some(mast_proto::StandingRoleKind::Reviewer) && config.sandbox != SandboxLevel::WorkspaceWrite => {
+                let mut narrowed = p.clone();
+                if let Some(config) = narrowed.config.as_mut() {
+                    config.sandbox = SandboxLevel::WorkspaceWrite;
+                }
+                reviewer_config = narrowed;
+                &reviewer_config
+            }
+            _ => p,
+        };
         // Lead tier admission (parent, depth, limits, budget, lease). A Lead's
         // stored sandbox stays the cap for its Workers; its own runs are
         // restricted to read-only at dispatch, like a Manager's. A hand-off
@@ -2389,9 +2410,12 @@ No active workers.");
             {
                 return Err(error(WorkOutlineErrorCode::Invalid, "The project is not configured for a Manager"));
             }
-            match self.workspace.standing_role_chat(kind, &p.work_item_id) {
+            match self.launch_role_holder(kind, &p.work_item_id) {
                 // This operation's own, already adopted chat: a retry.
                 Some(current) if current == chat_id => {}
+                Some(_) if kind.is_check_role() => {
+                    return Err(conflict(lead_role::LeadRefusal::CheckRoleTaken { kind }.to_string()));
+                }
                 Some(_) => return Err(conflict(MANAGER_ALREADY_STARTED)),
                 None => {
                     for candidate in self.workspace.provisional_role_chats(kind, &p.work_item_id) {
@@ -2931,11 +2955,11 @@ No active workers.");
         // ── 7. first Turn, last ──
         self.check_space_manager_worker(p, &space_id)?;
         if let Some(kind) = p.standing_role
-            && self
-                .workspace
-                .standing_role_chat(kind, &p.work_item_id)
-                .is_some_and(|current| current != chat_id)
+            && self.launch_role_holder(kind, &p.work_item_id).is_some_and(|current| current != chat_id)
         {
+            if kind.is_check_role() {
+                return Err(conflict(lead_role::LeadRefusal::CheckRoleTaken { kind }.to_string()));
+            }
             return Err(conflict(MANAGER_ALREADY_STARTED));
         }
         // A role's first message is queued only once the chat that carries it
@@ -3463,10 +3487,12 @@ No active workers.");
         hand_off_source: Option<&str>,
         snapshot: &mast_proto::work_outline::WorkOutlineSnapshot,
     ) -> Option<String> {
-        use mast_proto::StandingRoleKind::{Coordinator, Lead, Manager};
+        use mast_proto::StandingRoleKind::{Coordinator, Lead, Manager, Reviewer, Verifier};
         let source_role = hand_off_source.and_then(|source| self.workspace.standing_role_of_chat(source));
         let kind = p.standing_role.or_else(|| source_role.as_ref().map(|role| role.role))?;
         match kind {
+            Reviewer => Some(mast_proto::reviewer_role_instructions().to_owned()),
+            Verifier => Some(mast_proto::verifier_role_instructions().to_owned()),
             Coordinator => {
                 // The Worker model the Space and project role settings give
                 // this item, as its Workers will launch with it.
@@ -3482,6 +3508,17 @@ No active workers.");
                 .map(|_| mast_proto::ROLE_DELEGATION_PARAGRAPH.to_owned()),
             _ => None,
         }
+    }
+
+    /// The chat holding `kind` on `item` for a new launch to clash with. A
+    /// Reviewer or Verifier whose chat is archived has left the item: a new
+    /// one may take its place, so it does not count.
+    fn launch_role_holder(&self, kind: mast_proto::StandingRoleKind, item: &str) -> Option<String> {
+        let holder = self.workspace.standing_role_chat(kind, item)?;
+        if kind.is_check_role() && self.workspace.chat(&holder).ok().flatten().is_none_or(|chat| chat.archived) {
+            return None;
+        }
+        Some(holder)
     }
 
     /// A Lead or Coordinator here, or a Lead a paired Manager started on this device.
@@ -3521,6 +3558,22 @@ No active workers.");
         let specs = path_leases::task_specs(inputs);
         let project = snapshot.project_root(&item.id).map(|root| root.id.clone());
         let chats = self.workspace.read_chats().unwrap_or_default();
+        // A Reviewer or Verifier: a leaf that checks the item and reports to
+        // its nearest live Manager, Lead or Coordinator. One of each per item;
+        // it takes no sub-role, project or Worker slot, no budget and no lease.
+        if let Some(kind) = p.standing_role.filter(|kind| kind.is_check_role()) {
+            if hand_off || self.workspace.standing_role_chat(kind, &item.id).as_deref() == Some(chat_id) {
+                return Ok(None);
+            }
+            if self.launch_role_holder(kind, &item.id).is_some() {
+                return Err(refuse(lead_role::LeadRefusal::CheckRoleTaken { kind }));
+            }
+            let live = |id: &str| chats.iter().any(|chat| chat.id == id && !chat.archived);
+            let roles = self.workspace.standing_roles();
+            let expected = lead_role::deepest_live_role(&roles, snapshot, &live, &item.id, None).and_then(|role| role.current_chat_id);
+            lead_role::check_check_role_parent(p.parent_chat_id.as_deref(), expected.as_deref(), &node).map_err(refuse)?;
+            return Ok(None);
+        }
         if role_launch {
             lead_role::check_context_size(&p.initial_prompt.text).map_err(refuse)?;
             let holds_here = [mast_proto::StandingRoleKind::Lead, mast_proto::StandingRoleKind::Coordinator]
@@ -3572,6 +3625,8 @@ No active workers.");
             let children_of_parent: Vec<&mast_proto::Chat> = chats
                 .iter()
                 .filter(|chat| chat.parent_chat_id.as_deref() == Some(parent_chat) && !chat.archived && chat.id != chat_id)
+                // A Reviewer or Verifier takes none of the parent's Worker slots.
+                .filter(|chat| !lead_role::is_check_role_chat(&self.workspace, chat))
                 .collect();
             if parent_role.is_some() {
                 let sub_roles = children_of_parent

@@ -189,6 +189,8 @@ fn role_name(kind: StandingRoleKind) -> &'static str {
         StandingRoleKind::Coordinator => "Coordinator",
         StandingRoleKind::Assistant => "Assistant",
         StandingRoleKind::SpaceManager => "Space Manager",
+        StandingRoleKind::Reviewer => "Reviewer",
+        StandingRoleKind::Verifier => "Verifier",
     }
 }
 

@@ -542,7 +542,7 @@ fn hand_off_chat_children_refuses_archived_cross_space_and_child() {
 
 /// A registry with one Space on `dev-a`, a work item to scope roles to, and
 /// the given chats in that Space. Returns the doc and the item id.
-fn role_doc(ids: &[&str]) -> (RegistryDoc, String) {
+pub(super) fn role_doc(ids: &[&str]) -> (RegistryDoc, String) {
     use mast_proto::work_outline::{
         CreateWorkItemParams, WorkOutlineActor, WorkOutlineActorKind, WorkOutlineMutation,
         WorkOutlinePlacement,

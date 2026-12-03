@@ -3118,6 +3118,18 @@ impl AgentToolsService {
                  Report your findings to the parent chat with report_to_parent.",
             ).into());
         }
+        // A Reviewer or Verifier checks its item and reports; the role it
+        // reports to decides the status, of the item and of anything under it.
+        if let Some(role) = self.workspace.standing_role_of_chat(&context.grant.chat_id)
+            && role.role.is_check_role()
+            && in_subtree(&self.work_outline.snapshot(&context.grant.space_id), &role.scope_item_id, &target)
+        {
+            return Err(WorkOutlineError::unauthorized(format!(
+                "A {} cannot change the status of the item it checks. \
+                 Report your verdict to the parent chat with report_to_parent.",
+                crate::coordination_tier::check_role_name(role.role),
+            )).into());
+        }
         if context.admin_space.is_none() {
             let own_item = context.require_item("changing status")?;
             let snapshot = self.work_outline.snapshot(&context.grant.space_id);

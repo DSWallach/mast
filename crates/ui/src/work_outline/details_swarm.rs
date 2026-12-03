@@ -148,6 +148,8 @@ fn push_roles_of(
         StandingRoleKind::Lead => 2,
         StandingRoleKind::Coordinator => 3,
         StandingRoleKind::SpaceManager => 4,
+        StandingRoleKind::Reviewer => 5,
+        StandingRoleKind::Verifier => 6,
     });
     for role in &roles {
         // A digest is a Lead's report; Managers and Assistants have none.
@@ -177,6 +179,8 @@ pub(crate) fn role_accent(kind: StandingRoleKind, theme: &Theme) -> gpui::Hsla {
         StandingRoleKind::Coordinator => theme.role_strip(RoleColorKey::Coordinator),
         StandingRoleKind::Assistant => theme.text_muted,
         StandingRoleKind::SpaceManager => theme.role_strip(RoleColorKey::SpaceManager),
+        StandingRoleKind::Reviewer => theme.role_strip(RoleColorKey::Reviewer),
+        StandingRoleKind::Verifier => theme.role_strip(RoleColorKey::Verifier),
     }
 }
 
@@ -522,6 +526,8 @@ impl WorkItemDetails {
                 StandingRoleKind::Lead => "Lead",
                 StandingRoleKind::Coordinator => "Coordinator",
                 StandingRoleKind::SpaceManager => "Space Manager",
+                StandingRoleKind::Reviewer => "Reviewer",
+                StandingRoleKind::Verifier => "Verifier",
             };
             let chat = row.chat_id.clone();
             let mut line = div()
