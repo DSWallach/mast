@@ -889,7 +889,8 @@ pub(crate) async fn materialize_engine(
     materialize_feature_data(scratch, world, core, &client).await
 }
 
-/// A Manager over project item 3, a Lead over item 4 and a worker parented to the Manager.
+/// A Manager over project item 3, a Lead over item 4, a worker parented to the Manager and a chat on
+/// another device parented to the Lead.
 async fn seed_reparent(
     core: &EngineCore,
     client: &mast_rpc::RpcClient,
@@ -910,6 +911,8 @@ async fn seed_reparent(
         .adopt_standing_role(mast_proto::StandingRoleKind::Lead, &lead_item.id, chat(SmallWorld::REPARENT_LEAD_CHAT), &[])?;
     core.workspace
         .set_chat_parent(chat(SmallWorld::REPARENT_WORKER_CHAT), Some(chat(SmallWorld::REPARENT_MANAGER_CHAT)), "fixture", world.clock_ms)?;
+    core.workspace
+        .set_chat_parent(chat(SmallWorld::REPARENT_REMOTE_CHAT), Some(chat(SmallWorld::REPARENT_LEAD_CHAT)), "fixture", world.clock_ms)?;
     Ok(())
 }
 

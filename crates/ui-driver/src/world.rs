@@ -144,7 +144,7 @@ impl SmallWorld {
     pub const HANDOFF_DIRECTIVES_PROJECT_B_ID: &'static str = "18e028c64e0d1712f617b405fde1acea";
 
     /// The small world with a Manager (chat 0, project item 3), a Lead (chat 1, item 4) and a worker
-    /// (chat 3) parented to the Manager. Chat 4 is hosted on another device, so moving it is refused.
+    /// (chat 3) parented to the Manager. Chat 4 is hosted on another device and parented to the Lead, so moving it is refused.
     pub const REPARENT: &'static str = "reparent";
     pub const REPARENT_PROJECT: usize = 3;
     pub const REPARENT_LEAD_ITEM: usize = 4;
