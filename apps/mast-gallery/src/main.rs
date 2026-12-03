@@ -20,6 +20,7 @@ struct Gallery {
     story: Story,
     #[cfg(target_os = "macos")]
     screen_view: Option<(screens::Screen, gpui::AnyView)>,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // read only by the macOS screens
     data_dir: std::path::PathBuf,
     appearance_page: gpui::Entity<settings::appearance::AppearancePage>,
     toggled: bool,
@@ -253,7 +254,7 @@ impl Gallery {
 }
 
 impl Render for Gallery {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(target_os = "macos")]
         if let Story::Screen(screen) = self.story
             && self

@@ -450,7 +450,7 @@ fn free_space(path: &Path) -> Option<u64> {
         return None;
     }
     let stats = unsafe { stats.assume_init() };
-    Some((stats.f_bavail as u64).saturating_mul(stats.f_frsize))
+    Some(stats.f_bavail.saturating_mul(stats.f_frsize))
 }
 fn directory_size(path: &Path) -> std::io::Result<u64> {
     let mut total = 0u64;
