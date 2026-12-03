@@ -613,6 +613,8 @@ mod tests {
         let base = Theme::dark().with_ui_style(UiStyle::resolve(UiStyleId::Default, UiLayout::Minimal));
         let changed = Theme::dark().with_ui_style(overrides.apply(base.ui_style));
         assert_ne!(toolbar_control(div(), &base, true).style(), toolbar_control(div(), &changed, true).style());
+        // The default composer border already is `theme.border`, so start from another colour to see the override replace it.
+        assert_ne!(conversation_parts::conversation_input_surface(div(), &base, base.accent, 8.0, base.accent).style(), conversation_parts::conversation_input_surface(div(), &changed, base.accent, 8.0, base.accent).style());
         assert_ne!(conversation_parts::conversation_tool_chip_frame(false, 32.0, 28.0, 4.0, 1.0, &base).style(), conversation_parts::conversation_tool_chip_frame(false, 32.0, 28.0, 4.0, 1.0, &changed).style());
         assert_ne!(conversation_parts::conversation_code_frame("base".into(), None, vec![], div().into_any_element(), &base).style(), conversation_parts::conversation_code_frame("changed".into(), None, vec![], div().into_any_element(), &changed).style());
     }
