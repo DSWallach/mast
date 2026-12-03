@@ -2,7 +2,9 @@
 # "Features" is a project whose Manager is "Review the workspace", "Add search to the sidebar" has a
 # Lead and "Dark theme polish" a Coordinator. "Keyboard navigation" and "Search results grouping"
 # (under the Lead) hold no role. Every step below is a UI action. The scenario runs in Light, then
-# switches to Dark and opens the popover again.
+# switches to Dark and opens the popover again. The item menu is taller than the test window, so
+# its Set Lead / Set Coordinator entries are reached with End and Up (Recent changes, Redo and
+# Undo sit below them).
 name: roles-set-role-c
 world: { preset: roles-rows, seed: 1 }
 screenshot: every-step
@@ -23,7 +25,17 @@ steps:
   # SR-C-1: the popover anchors to the row; Esc and an outside click dismiss it.
   - right_click: "button[name='Keyboard navigation']"
     caption: Open the menu of "Keyboard navigation", an item under the Lead.
-  - click: "#outline-menu-set-lead"
+  - key: "end"
+    caption: Jump to the last menu entry (the menu is taller than the test window).
+  - key: "up"
+    caption: Step up.
+  - key: "up"
+    caption: Step up.
+  - key: "up"
+    caption: Step up.
+  - key: "up"
+    caption: Step up.
+  - key: "enter"
     caption: Choose Set Lead.
   - expect:
       visible: "#set-role-popover"
@@ -42,7 +54,15 @@ steps:
     caption: Esc dismisses the popover.
   - right_click: "button[name='Keyboard navigation']"
     caption: Open the menu again.
-  - click: "#outline-menu-set-coordinator"
+  - key: "end"
+    caption: Jump to the last menu entry (the menu is taller than the test window).
+  - key: "up"
+    caption: Step up.
+  - key: "up"
+    caption: Step up.
+  - key: "up"
+    caption: Step up.
+  - key: "enter"
     caption: Choose Set Coordinator.
   - expect:
       visible: "#set-role-popover"
@@ -58,7 +78,15 @@ steps:
   # SR-C-2: picking Coordinator turns the row into a Coordinator role row.
   - right_click: "button[name='Keyboard navigation']"
     caption: Open the menu of "Keyboard navigation".
-  - click: "#outline-menu-set-coordinator"
+  - key: "end"
+    caption: Jump to the last menu entry (the menu is taller than the test window).
+  - key: "up"
+    caption: Step up.
+  - key: "up"
+    caption: Step up.
+  - key: "up"
+    caption: Step up.
+  - key: "enter"
     caption: Choose Set Coordinator.
   - expect:
       visible: "#set-role-card-coordinator"
@@ -83,7 +111,17 @@ steps:
   # SR-C-3: a Lead under the same Lead works; an over-limit pick is refused inline.
   - right_click: "button[name='Search results grouping']"
     caption: Open the menu of "Search results grouping", the Lead's other child.
-  - click: "#outline-menu-set-lead"
+  - key: "end"
+    caption: Jump to the last menu entry (the menu is taller than the test window).
+  - key: "up"
+    caption: Step up.
+  - key: "up"
+    caption: Step up.
+  - key: "up"
+    caption: Step up.
+  - key: "up"
+    caption: Step up.
+  - key: "enter"
     caption: Choose Set Lead.
   - expect:
       visible: "#set-role-popover"
@@ -109,7 +147,17 @@ steps:
     caption: Search results grouping is now a Lead role row.
   - right_click: "button[name='Export transcript']"
     caption: Open the menu of "Export transcript", a fifth role in the project.
-  - click: "#outline-menu-set-lead"
+  - key: "end"
+    caption: Jump to the last menu entry (the menu is taller than the test window).
+  - key: "up"
+    caption: Step up.
+  - key: "up"
+    caption: Step up.
+  - key: "up"
+    caption: Step up.
+  - key: "up"
+    caption: Step up.
+  - key: "enter"
     caption: Choose Set Lead.
   - expect:
       visible: "#set-role-refusal"
@@ -130,7 +178,15 @@ steps:
     caption: Leave Settings.
   - right_click: "button[name='Export transcript']"
     caption: Open the menu of "Export transcript" in Dark.
-  - click: "#outline-menu-set-coordinator"
+  - key: "end"
+    caption: Jump to the last menu entry (the menu is taller than the test window).
+  - key: "up"
+    caption: Step up.
+  - key: "up"
+    caption: Step up.
+  - key: "up"
+    caption: Step up.
+  - key: "enter"
     caption: Choose Set Coordinator.
   - expect:
       visible: "#set-role-refusal"
