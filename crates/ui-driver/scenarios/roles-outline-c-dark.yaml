@@ -39,6 +39,8 @@ steps:
       timeout_ms: 10000
     criterion: OUT-C-1.dark
     caption: The Manager and Lead rows draw a rail and a label in their role colour, with no row tint.
+  - scroll: { at: "button[name='Keyboard navigation']", dy: -200 }
+    caption: Scroll the outline down to the Chats in Add search to the sidebar.
   - expect:
       visible: "#outline-rail-reviewer"
     criterion: OUT-C-1.reviewer.dark
@@ -71,13 +73,13 @@ steps:
       timeout_ms: 10000
     criterion: OUT-C-2.dark
     caption: With the Worker colour on, the Worker row draws its rail and label.
-  - scroll: { at: "button[name='Keyboard navigation']", dy: -300 }
+  - scroll: { at: "#outline-row-chat:chat-outline-c-0000000000000001", dy: -300 }
     caption: Scroll the outline down to the Dark theme polish item.
   - expect:
       visible: "#outline-rail-coordinator"
     criterion: OUT-C-5.dark
     caption: The item Coordinator's row draws the Coordinator rail and label.
-  - scroll: { at: "#outline-rail-coordinator", dy: 300 }
+  - scroll: { at: "#outline-rail-coordinator", dy: 800 }
     caption: Scroll the outline back up to the Manager.
   - right_click: "#outline-row-manager:*"
     caption: Open the Manager row's menu.
