@@ -1092,8 +1092,9 @@ impl Shell {
         let shown = self.archived_shown.max(INITIAL);
         let visible_count = total.min(shown);
         let has_more = total > shown;
-        // "Show more" matches the row slot: compact rows are 29px, so the
-        // button shrinks with them instead of towering over the list.
+        // "Show more" matches the row slot: compact rows follow the layout's
+        // row height, so the button shrinks with them instead of towering
+        // over the list.
         let more_height = if self.settings.sidebar_compact {
             super::sidebar_row_height(
                 true,

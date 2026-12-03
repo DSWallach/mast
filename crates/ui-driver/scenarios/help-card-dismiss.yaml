@@ -1,0 +1,45 @@
+# Switch to the Guided layout from Appearance, dismiss the page's help card, then bring it back
+# with "Show help cards again". Seeds engine data only; the layout change and the dismissal are
+# UI actions.
+name: help-card-dismiss
+world: { preset: small, seed: 1 }
+screenshot: every-step
+steps:
+  - key: "mod-,"
+    caption: Open Settings.
+  - click: "#settings-nav-Appearance"
+    caption: Open Appearance.
+  - expect:
+      visible: "#appearance-page"
+      not_visible: "#help-card-appearance"
+    criterion: help-card-dismiss.1
+    caption: The default Minimal layout shows no help card.
+  - scroll: { at: "#appearance-page", dy: -600 }
+    caption: Scroll down to the Layout chooser.
+  - click: "#layout-card-Guided"
+    caption: Pick the Guided layout.
+  - scroll: { at: "#appearance-page", dy: 2000 }
+    caption: Scroll back to the top of the page.
+  - expect:
+      visible: "#help-card-appearance"
+      timeout_ms: 10000
+    criterion: help-card-dismiss.2
+    caption: Guided shows the Appearance help card.
+  - click: "#dismiss-help-appearance"
+    caption: Dismiss the help card.
+  - expect:
+      not_visible: "#help-card-appearance"
+      timeout_ms: 10000
+    criterion: help-card-dismiss.3
+    caption: The dismissed card is gone.
+  - scroll: { at: "#appearance-page", dy: -600 }
+    caption: Scroll down to the Help cards row under the Layout chooser.
+  - click: "button[name='Show help cards again']"
+    caption: Show help cards again.
+  - scroll: { at: "#appearance-page", dy: 2000 }
+    caption: Scroll back to the top of the page.
+  - expect:
+      visible: "#help-card-appearance"
+      timeout_ms: 10000
+    criterion: help-card-dismiss.4
+    caption: The Appearance help card is back.
