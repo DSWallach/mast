@@ -1576,12 +1576,23 @@ impl OrchestratorWakes {
         let mut recorded: HashSet<String> = HashSet::new();
         for role in roles.iter().filter(|r| crate::coordination_tier::is_item_role(r.role)) {
             let Some(holder) = role.current_chat_id.as_deref() else { continue };
-            let done = snapshot.items.iter().any(|i| {
-                i.id == role.scope_item_id && i.status == mast_proto::WorkItemStatus::Completed
-            });
+            let completed_at = snapshot.items.iter()
+                .find(|i| i.id == role.scope_item_id && i.status == mast_proto::WorkItemStatus::Completed)
+                .map(|i| i.updated_at);
+            let done = completed_at.is_some();
             let notified = self.inner.workspace.standing_role_completion_notified(role.role, &role.scope_item_id);
             if !done && notified {
-                // The item reopened: its next completion tells the holder again.
+                // The item reopened: an untold final-status wake is stale, and
+                // its next completion tells the holder again.
+                {
+                    let mut state = lock(&self.inner.state);
+                    let stale = state.core.take_held_with_prefix(holder, &format!("role-complete:{}:", role.scope_item_id));
+                    if !stale.is_empty()
+                        && let Err(error) = self.inner.event_turns.synchronize_held(&state.core.held_events())
+                    {
+                        tracing::warn!(%error, "could not save held wake events");
+                    }
+                }
                 let this = self.clone();
                 let (kind, scope) = (role.role, role.scope_item_id.clone());
                 let _ = tokio::task::spawn_blocking(move || this.inner.workspace.set_standing_role_completion_notified(kind, &scope, false)).await;
@@ -1653,7 +1664,9 @@ impl OrchestratorWakes {
                     &mut state,
                     holder,
                     WakeEventKind::WorkerReport,
-                    format!("role-complete:{}", role.scope_item_id),
+                    // One key per completion, so a reopened item's next
+                    // completion is not taken for a repeat of the last one.
+                    format!("role-complete:{}:{}", role.scope_item_id, completed_at.unwrap_or_default()),
                     "Your item is complete: send your final status to your parent with report_to_parent, then you can be archived.",
                     now,
                 );

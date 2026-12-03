@@ -10108,6 +10108,7 @@ async fn an_item_role_reaches_its_chats_but_has_no_manager_powers() {
     use mast_proto::StandingRoleKind;
     for kind in [StandingRoleKind::Lead, StandingRoleKind::Coordinator] {
         let (rig, p) = manager_rig().await;
+        build_queue(&rig);
         rig.core.workspace.adopt_standing_role(kind, &p.ticket, HAND_CHAT, &[]).unwrap();
         rig.core
             .workspace
