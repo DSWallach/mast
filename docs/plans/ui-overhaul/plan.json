@@ -1,0 +1,1003 @@
+{
+ "kind": "plan",
+ "title": "Mast UI overhaul: plan and verification matrix",
+ "summary": "Build the approved rev 2 mockups (11 pages x Minimal/Compact/Guided) into Mast on `work/mast-ui-overhaul`. REQ-n here is Rn in `docs/plans/ui-overhaul/PLAN.md`; living doc `docs/design/overhaul/IMPLEMENTATION.md`.",
+ "scope": {
+  "constraints": [
+   "No Cargo on the laptop; desktop slots under the D-25 gate",
+   "Push to origin only; every merge to the feature branch is pushed (D-53)",
+   "David approves in-app screenshots before main (D-54)"
+  ],
+  "in": [
+   "All 11 mockup pages in three layouts",
+   "Removal of Industrial and Horizon",
+   "Guided explainers"
+  ],
+  "out": [],
+  "optional": []
+ },
+ "tickets": [
+  {
+   "id": "T1",
+   "title": "Remove the Industrial and Horizon styles (3e17c796)",
+   "goal": "Implement REQ-1 to the approved mockups in `docs/design/overhaul/`.",
+   "behavior": [
+    {
+     "text": "Industrial and Horizon styles removed (UiStyleId, ConversationVariant, theme families, Appearance Style row); old uiStyle and theme ids migrate silently to the Mast default with the matching layout.",
+     "row": "R1"
+    }
+   ],
+   "acceptance": [
+    "cargo nextest run -p mast-ui -p mast-theme (desktop)",
+    "ui-preview --light-only --screens appearance --layouts minimal,compact,guided"
+   ],
+   "outOfScope": [],
+   "contract": null,
+   "where": [],
+   "dependsOn": [],
+   "status": {
+    "state": "buildable",
+    "questions": []
+   },
+   "size": {
+    "label": "M",
+    "lines": [
+     300,
+     1200
+    ]
+   },
+   "contextPacket": {
+    "tier": 2,
+    "estimatedTokens": 6000
+   }
+  },
+  {
+   "id": "T2",
+   "title": "Move under... submenu (a696f7c1)",
+   "goal": "Implement REQ-11 to the approved mockups in `docs/design/overhaul/`.",
+   "behavior": [
+    {
+     "text": "Move under... is one row-menu line opening a pop-up grouped by project, current parent greyed, filter box, keys right/enter open and left/esc close, scrolling and on-screen positioning.",
+     "row": "R11"
+    }
+   ],
+   "acceptance": [
+    "cargo nextest run -p mast-ui move_under (desktop)",
+    "ui-flow scenario for the Move under pop-up"
+   ],
+   "outOfScope": [],
+   "contract": null,
+   "where": [],
+   "dependsOn": [],
+   "status": {
+    "state": "buildable",
+    "questions": []
+   },
+   "size": {
+    "label": "S",
+    "lines": [
+     50,
+     300
+    ]
+   },
+   "contextPacket": {
+    "tier": 2,
+    "estimatedTokens": 6000
+   }
+  },
+  {
+   "id": "T3",
+   "title": "Layout tokens, behaviours and the Appearance Layout chooser (9658c8d7)",
+   "goal": "Implement REQ-2, REQ-5, REQ-6 to the approved mockups in `docs/design/overhaul/`.",
+   "behavior": [
+    {
+     "text": "Layout tokens: rows 30/24/32 px; Compact 12 px type and 232 px rail; the dense toggle is removed.",
+     "row": "R2"
+    },
+    {
+     "text": "Appearance has Theme, Accent, Fonts, a Layout chooser, Overview options and Status light; no Style row.",
+     "row": "R5"
+    },
+    {
+     "text": "Minimal: dots, icon-only controls with tooltips, no hints. Guided: status words, labels, hints and a dismissible help card per page.",
+     "row": "R6"
+    }
+   ],
+   "acceptance": [
+    "cargo nextest run -p mast-ui ui_style (desktop)",
+    "ui-preview --light-only --screens chat,overview-column",
+    "ui-preview --light-only --screens appearance --layouts minimal,compact,guided",
+    "ui-preview --light-only all layouts",
+    "ui-flow scenario dismissing a help card"
+   ],
+   "outOfScope": [],
+   "contract": null,
+   "where": [],
+   "dependsOn": [
+    {
+     "id": "T1",
+     "mode": "build"
+    }
+   ],
+   "status": {
+    "state": "blocked-by-tickets",
+    "questions": []
+   },
+   "size": {
+    "label": "M",
+    "lines": [
+     300,
+     1200
+    ]
+   },
+   "contextPacket": {
+    "tier": 2,
+    "estimatedTokens": 6000
+   }
+  },
+  {
+   "id": "T4",
+   "title": "Colour rules for the rail grey and role colours (b4f5b14c)",
+   "goal": "Implement REQ-3, REQ-4 to the approved mockups in `docs/design/overhaul/`.",
+   "behavior": [
+    {
+     "text": "Sidebar grey only on the Overview rail; right pane, settings nav, review file list, contents rail, popover headers and title bar on the page background behind a border; inset fills use the hover tint.",
+     "row": "R3"
+    },
+    {
+     "text": "Role colour only on role rows, badge avatars and role chips; Queued/Building is a hollow accent ring; Needs-you card edges use status colours.",
+     "row": "R4"
+    }
+   ],
+   "acceptance": [
+    "cargo nextest run -p mast-ui -p mast-theme (desktop)",
+    "ui-preview --light-only --screens chat,appearance,walkthrough,artifact",
+    "ui-preview --light-only --screens overview-column,needs-you"
+   ],
+   "outOfScope": [],
+   "contract": null,
+   "where": [],
+   "dependsOn": [
+    {
+     "id": "T1",
+     "mode": "build"
+    }
+   ],
+   "status": {
+    "state": "blocked-by-tickets",
+    "questions": []
+   },
+   "size": {
+    "label": "M",
+    "lines": [
+     300,
+     1200
+    ]
+   },
+   "contextPacket": {
+    "tier": 2,
+    "estimatedTokens": 6000
+   }
+  },
+  {
+   "id": "T5",
+   "title": "Compact right-pane icon rail with drawer and status bar (a1dd3558)",
+   "goal": "Implement REQ-7, REQ-8 to the approved mockups in `docs/design/overhaul/`.",
+   "behavior": [
+    {
+     "text": "Compact right pane is a 40 px icon rail that opens a drawer; editor panes (Scheduled definition, Review walkthrough) stay open at 280-300 px.",
+     "row": "R7"
+    },
+    {
+     "text": "Compact status bar shows running, needs you, build, branch and quota.",
+     "row": "R8"
+    }
+   ],
+   "acceptance": [
+    "ui-flow scenario opening and closing the drawer",
+    "ui-preview --light-only --screens chat --layouts compact",
+    "cargo nextest run -p mast-ui status_bar (desktop)",
+    "ui-preview --light-only --layouts compact"
+   ],
+   "outOfScope": [],
+   "contract": null,
+   "where": [],
+   "dependsOn": [
+    {
+     "id": "T3",
+     "mode": "build"
+    }
+   ],
+   "status": {
+    "state": "blocked-by-tickets",
+    "questions": []
+   },
+   "size": {
+    "label": "M",
+    "lines": [
+     300,
+     1200
+    ]
+   },
+   "contextPacket": {
+    "tier": 2,
+    "estimatedTokens": 6000
+   }
+  },
+  {
+   "id": "T6",
+   "title": "Workspace, Overview rail and status surfaces (c796de53)",
+   "goal": "Implement REQ-9, REQ-10, REQ-19 to the approved mockups in `docs/design/overhaul/`.",
+   "behavior": [
+    {
+     "text": "Workspace page (01): rail, chat with folded tool rows, composer and Item pane per the mockup.",
+     "row": "R9"
+    },
+    {
+     "text": "Overview rail (02): row anatomy per layout, hover actions and view options.",
+     "row": "R10"
+    },
+    {
+     "text": "Status surfaces (10): command palette, running chats popover with Builds, menu bar item.",
+     "row": "R19"
+    }
+   ],
+   "acceptance": [
+    "ui-preview --light-only --screens chat all layouts",
+    "ui-preview --light-only --screens overview-column all layouts",
+    "ui-preview --light-only --screens builds all layouts"
+   ],
+   "outOfScope": [],
+   "contract": null,
+   "where": [],
+   "dependsOn": [
+    {
+     "id": "T3",
+     "mode": "build"
+    },
+    {
+     "id": "T4",
+     "mode": "build"
+    }
+   ],
+   "status": {
+    "state": "blocked-by-tickets",
+    "questions": []
+   },
+   "size": {
+    "label": "L",
+    "lines": [
+     800,
+     3000
+    ]
+   },
+   "contextPacket": {
+    "tier": 2,
+    "estimatedTokens": 6000
+   }
+  },
+  {
+   "id": "T7",
+   "title": "Work item page and Needs you (5da49068)",
+   "goal": "Implement REQ-12, REQ-13 to the approved mockups in `docs/design/overhaul/`.",
+   "behavior": [
+    {
+     "text": "Work item page (03): header facts, Work group open, Context and Project closed with summary chips, glance rail.",
+     "row": "R12"
+    },
+    {
+     "text": "Needs you (04): cards grouped by consequence, every kind answerable in place, origin chat tail beside.",
+     "row": "R13"
+    }
+   ],
+   "acceptance": [
+    "ui-preview --light-only --screens details all layouts",
+    "ui-preview --light-only --screens needs-you all layouts",
+    "ui-flow scenario answering a card in place"
+   ],
+   "outOfScope": [],
+   "contract": null,
+   "where": [],
+   "dependsOn": [
+    {
+     "id": "T3",
+     "mode": "build"
+    },
+    {
+     "id": "T4",
+     "mode": "build"
+    }
+   ],
+   "status": {
+    "state": "blocked-by-tickets",
+    "questions": []
+   },
+   "size": {
+    "label": "L",
+    "lines": [
+     800,
+     3000
+    ]
+   },
+   "contextPacket": {
+    "tier": 2,
+    "estimatedTokens": 6000
+   }
+  },
+  {
+   "id": "T8",
+   "title": "Dialogs: Start Chat, New item, Hand off (9471d3bf)",
+   "goal": "Implement REQ-14 to the approved mockups in `docs/design/overhaul/`.",
+   "behavior": [
+    {
+     "text": "Dialogs (05): Start Chat, New item, Hand off with the directives strip (Accept all on by default).",
+     "row": "R14"
+    }
+   ],
+   "acceptance": [
+    "ui-preview --light-only --screens hand-off-directives all layouts"
+   ],
+   "outOfScope": [],
+   "contract": null,
+   "where": [],
+   "dependsOn": [
+    {
+     "id": "T3",
+     "mode": "build"
+    },
+    {
+     "id": "T4",
+     "mode": "build"
+    }
+   ],
+   "status": {
+    "state": "blocked-by-tickets",
+    "questions": []
+   },
+   "size": {
+    "label": "M",
+    "lines": [
+     300,
+     1200
+    ]
+   },
+   "contextPacket": {
+    "tier": 2,
+    "estimatedTokens": 6000
+   }
+  },
+  {
+   "id": "T9",
+   "title": "Settings, Scheduled, Review and Artifacts pages (b5fe05f8)",
+   "goal": "Implement REQ-15, REQ-16, REQ-17, REQ-18 to the approved mockups in `docs/design/overhaul/`.",
+   "behavior": [
+    {
+     "text": "Settings (06): Token usage ledger and Accounts with caps per the mockup.",
+     "row": "R15"
+    },
+    {
+     "text": "Scheduled tasks (07): table with next and last run, definition and run-history pane.",
+     "row": "R16"
+    },
+    {
+     "text": "Review (08): viewed state, diff threads and suggestions, walkthrough, checks, submit.",
+     "row": "R17"
+    },
+    {
+     "text": "Artifacts (09): plan with questions in place and contents rail; options side by side.",
+     "row": "R18"
+    }
+   ],
+   "acceptance": [
+    "ui-preview --light-only --screens token-usage,settings-accounts all layouts",
+    "ui-preview --light-only scheduled screen all layouts",
+    "ui-preview --light-only --screens walkthrough all layouts",
+    "ui-preview --light-only --screens artifact all layouts"
+   ],
+   "outOfScope": [],
+   "contract": null,
+   "where": [],
+   "dependsOn": [
+    {
+     "id": "T3",
+     "mode": "build"
+    },
+    {
+     "id": "T4",
+     "mode": "build"
+    }
+   ],
+   "status": {
+    "state": "blocked-by-tickets",
+    "questions": []
+   },
+   "size": {
+    "label": "L",
+    "lines": [
+     800,
+     3000
+    ]
+   },
+   "contextPacket": {
+    "tier": 2,
+    "estimatedTokens": 6000
+   }
+  },
+  {
+   "id": "T10",
+   "title": "Directive-change routes, Hand-off contents card, Open diff (876f132b)",
+   "goal": "Implement REQ-20 to the approved mockups in `docs/design/overhaul/`.",
+   "behavior": [
+    {
+     "text": "Directive changes reach David by six routes (bell FYI count, header/top-bar chip, Compact status bar and menu bar count, hand-off strip, per-project notice, item Directives entry), plus the Hand-off contents card and Open diff table.",
+     "row": "R20"
+    }
+   ],
+   "acceptance": [
+    "ui-preview --light-only --screens needs-you-directives,hand-off-directives all layouts"
+   ],
+   "outOfScope": [],
+   "contract": null,
+   "where": [],
+   "dependsOn": [
+    {
+     "id": "T3",
+     "mode": "build"
+    },
+    {
+     "id": "T4",
+     "mode": "build"
+    }
+   ],
+   "status": {
+    "state": "blocked-by-tickets",
+    "questions": []
+   },
+   "size": {
+    "label": "L",
+    "lines": [
+     800,
+     3000
+    ]
+   },
+   "contextPacket": {
+    "tier": 2,
+    "estimatedTokens": 6000
+   }
+  },
+  {
+   "id": "T11",
+   "title": "Swarm Active Leads, quota and the verification matrix table (d873acfa)",
+   "goal": "Implement REQ-21, REQ-22 to the approved mockups in `docs/design/overhaul/`.",
+   "behavior": [
+    {
+     "text": "Swarm: Active Leads table, quota per provider window with burn per Lead and projection, Guided S0-S7 strip.",
+     "row": "R21"
+    },
+    {
+     "text": "Verification matrix table: filters All/Gaps/Blocked/Docs owed, progress bar, gap row expanding with actions.",
+     "row": "R22"
+    }
+   ],
+   "acceptance": [
+    "ui-preview --light-only --screens details-swarm all layouts",
+    "ui-preview --light-only --screens details-swarm",
+    "ui-flow scenario expanding a gap row"
+   ],
+   "outOfScope": [],
+   "contract": null,
+   "where": [],
+   "dependsOn": [
+    {
+     "id": "T3",
+     "mode": "build"
+    },
+    {
+     "id": "T4",
+     "mode": "build"
+    }
+   ],
+   "status": {
+    "state": "blocked-by-tickets",
+    "questions": []
+   },
+   "size": {
+    "label": "L",
+    "lines": [
+     800,
+     3000
+    ]
+   },
+   "contextPacket": {
+    "tier": 2,
+    "estimatedTokens": 6000
+   }
+  },
+  {
+   "id": "T12",
+   "title": "Living-docs ledger: engine data (phase A, 3cc3c8f3) then UI",
+   "goal": "Implement REQ-23 to the approved mockups in `docs/design/overhaul/`.",
+   "behavior": [
+    {
+     "text": "Living-docs ledger with status, class, owner, linked REQs, filters, and a detail pane (owed updates, drift findings, exempt form, watch paths, history, register form in Guided).",
+     "row": "R23"
+    }
+   ],
+   "acceptance": [
+    "cargo nextest run --workspace (desktop, engine RPC)",
+    "ui-preview --light-only living docs screen all layouts"
+   ],
+   "outOfScope": [],
+   "contract": null,
+   "where": [],
+   "dependsOn": [
+    {
+     "id": "T3",
+     "mode": "merge"
+    },
+    {
+     "id": "T4",
+     "mode": "merge"
+    }
+   ],
+   "status": {
+    "state": "buildable",
+    "questions": []
+   },
+   "size": {
+    "label": "L",
+    "lines": [
+     800,
+     3000
+    ]
+   },
+   "contextPacket": {
+    "tier": 2,
+    "estimatedTokens": 6000
+   }
+  },
+  {
+   "id": "T13",
+   "title": "Guided explainers in the app (8cdafdf2)",
+   "goal": "Implement REQ-24 to the approved mockups in `docs/design/overhaul/`.",
+   "behavior": [
+    {
+     "text": "Guided explainers: explainer blocks beside each feature and the What / How / Use strip on pages 1, 3, 4, 7, 8, 9, 10, Guided only.",
+     "row": "R24"
+    }
+   ],
+   "acceptance": [
+    "ui-preview --light-only every screen Guided vs Minimal"
+   ],
+   "outOfScope": [],
+   "contract": null,
+   "where": [],
+   "dependsOn": [
+    {
+     "id": "T6",
+     "mode": "build"
+    },
+    {
+     "id": "T7",
+     "mode": "build"
+    },
+    {
+     "id": "T8",
+     "mode": "build"
+    },
+    {
+     "id": "T9",
+     "mode": "build"
+    },
+    {
+     "id": "T10",
+     "mode": "build"
+    },
+    {
+     "id": "T11",
+     "mode": "build"
+    },
+    {
+     "id": "T12",
+     "mode": "build"
+    }
+   ],
+   "status": {
+    "state": "blocked-by-tickets",
+    "questions": []
+   },
+   "size": {
+    "label": "M",
+    "lines": [
+     300,
+     1200
+    ]
+   },
+   "contextPacket": {
+    "tier": 2,
+    "estimatedTokens": 6000
+   }
+  },
+  {
+   "id": "T14",
+   "title": "Final in-app screenshots and PR to main",
+   "goal": "Implement REQ-25 to the approved mockups in `docs/design/overhaul/`.",
+   "behavior": [
+    {
+     "text": "In-app light and dark screenshots of every page in the three layouts; PR to main approved by David (D-54).",
+     "row": "R25"
+    }
+   ],
+   "acceptance": [
+    "ui-preview full set, light and dark, all layouts"
+   ],
+   "outOfScope": [],
+   "contract": null,
+   "where": [],
+   "dependsOn": [
+    {
+     "id": "T13",
+     "mode": "build"
+    }
+   ],
+   "status": {
+    "state": "blocked-by-tickets",
+    "questions": []
+   },
+   "size": {
+    "label": "S",
+    "lines": [
+     50,
+     300
+    ]
+   },
+   "contextPacket": {
+    "tier": 2,
+    "estimatedTokens": 6000
+   }
+  }
+ ],
+ "requirements": [
+  {
+   "id": "REQ-1",
+   "text": "Industrial and Horizon styles removed (UiStyleId, ConversationVariant, theme families, Appearance Style row); old uiStyle and theme ids migrate silently to the Mast default with the matching layout.",
+   "tickets": [
+    "T1"
+   ],
+   "acceptanceCommands": [
+    "cargo nextest run -p mast-ui -p mast-theme (desktop)",
+    "ui-preview --light-only --screens appearance --layouts minimal,compact,guided"
+   ],
+   "docRequirements": [
+    "docs/design/overhaul/IMPLEMENTATION.md § Styles (R1)"
+   ]
+  },
+  {
+   "id": "REQ-2",
+   "text": "Layout tokens: rows 30/24/32 px; Compact 12 px type and 232 px rail; the dense toggle is removed.",
+   "tickets": [
+    "T3"
+   ],
+   "acceptanceCommands": [
+    "cargo nextest run -p mast-ui ui_style (desktop)",
+    "ui-preview --light-only --screens chat,overview-column"
+   ],
+   "docRequirements": [
+    "docs/design/overhaul/IMPLEMENTATION.md § Layouts (R2, R6)"
+   ]
+  },
+  {
+   "id": "REQ-3",
+   "text": "Sidebar grey only on the Overview rail; right pane, settings nav, review file list, contents rail, popover headers and title bar on the page background behind a border; inset fills use the hover tint.",
+   "tickets": [
+    "T4"
+   ],
+   "acceptanceCommands": [
+    "cargo nextest run -p mast-ui -p mast-theme (desktop)",
+    "ui-preview --light-only --screens chat,appearance,walkthrough,artifact"
+   ],
+   "docRequirements": [
+    "docs/design/overhaul/IMPLEMENTATION.md § Colour rules (R3, R4)"
+   ]
+  },
+  {
+   "id": "REQ-4",
+   "text": "Role colour only on role rows, badge avatars and role chips; Queued/Building is a hollow accent ring; Needs-you card edges use status colours.",
+   "tickets": [
+    "T4"
+   ],
+   "acceptanceCommands": [
+    "ui-preview --light-only --screens overview-column,needs-you"
+   ],
+   "docRequirements": [
+    "docs/design/overhaul/IMPLEMENTATION.md § Colour rules (R3, R4)"
+   ]
+  },
+  {
+   "id": "REQ-5",
+   "text": "Appearance has Theme, Accent, Fonts, a Layout chooser, Overview options and Status light; no Style row.",
+   "tickets": [
+    "T3"
+   ],
+   "acceptanceCommands": [
+    "ui-preview --light-only --screens appearance --layouts minimal,compact,guided"
+   ],
+   "docRequirements": [
+    "docs/design/overhaul/IMPLEMENTATION.md § Settings (R5, R15)"
+   ]
+  },
+  {
+   "id": "REQ-6",
+   "text": "Minimal: dots, icon-only controls with tooltips, no hints. Guided: status words, labels, hints and a dismissible help card per page.",
+   "tickets": [
+    "T3"
+   ],
+   "acceptanceCommands": [
+    "ui-preview --light-only all layouts",
+    "ui-flow scenario dismissing a help card"
+   ],
+   "docRequirements": [
+    "docs/design/overhaul/IMPLEMENTATION.md § Layouts (R2, R6)"
+   ]
+  },
+  {
+   "id": "REQ-7",
+   "text": "Compact right pane is a 40 px icon rail that opens a drawer; editor panes (Scheduled definition, Review walkthrough) stay open at 280-300 px.",
+   "tickets": [
+    "T5"
+   ],
+   "acceptanceCommands": [
+    "ui-flow scenario opening and closing the drawer",
+    "ui-preview --light-only --screens chat --layouts compact"
+   ],
+   "docRequirements": [
+    "docs/design/overhaul/IMPLEMENTATION.md § Workspace (R7-R9)"
+   ]
+  },
+  {
+   "id": "REQ-8",
+   "text": "Compact status bar shows running, needs you, build, branch and quota.",
+   "tickets": [
+    "T5"
+   ],
+   "acceptanceCommands": [
+    "cargo nextest run -p mast-ui status_bar (desktop)",
+    "ui-preview --light-only --layouts compact"
+   ],
+   "docRequirements": [
+    "docs/design/overhaul/IMPLEMENTATION.md § Workspace (R7-R9)"
+   ]
+  },
+  {
+   "id": "REQ-9",
+   "text": "Workspace page (01): rail, chat with folded tool rows, composer and Item pane per the mockup.",
+   "tickets": [
+    "T6"
+   ],
+   "acceptanceCommands": [
+    "ui-preview --light-only --screens chat all layouts"
+   ],
+   "docRequirements": [
+    "docs/design/overhaul/IMPLEMENTATION.md § Workspace (R7-R9)"
+   ]
+  },
+  {
+   "id": "REQ-10",
+   "text": "Overview rail (02): row anatomy per layout, hover actions and view options.",
+   "tickets": [
+    "T6"
+   ],
+   "acceptanceCommands": [
+    "ui-preview --light-only --screens overview-column all layouts"
+   ],
+   "docRequirements": [
+    "docs/design/overhaul/IMPLEMENTATION.md § Overview (R10, R11)"
+   ]
+  },
+  {
+   "id": "REQ-11",
+   "text": "Move under... is one row-menu line opening a pop-up grouped by project, current parent greyed, filter box, keys right/enter open and left/esc close, scrolling and on-screen positioning.",
+   "tickets": [
+    "T2"
+   ],
+   "acceptanceCommands": [
+    "cargo nextest run -p mast-ui move_under (desktop)",
+    "ui-flow scenario for the Move under pop-up"
+   ],
+   "docRequirements": [
+    "docs/design/overhaul/IMPLEMENTATION.md § Overview (R10, R11)"
+   ]
+  },
+  {
+   "id": "REQ-12",
+   "text": "Work item page (03): header facts, Work group open, Context and Project closed with summary chips, glance rail.",
+   "tickets": [
+    "T7"
+   ],
+   "acceptanceCommands": [
+    "ui-preview --light-only --screens details all layouts"
+   ],
+   "docRequirements": [
+    "docs/design/overhaul/IMPLEMENTATION.md § Item page (R12)"
+   ]
+  },
+  {
+   "id": "REQ-13",
+   "text": "Needs you (04): cards grouped by consequence, every kind answerable in place, origin chat tail beside.",
+   "tickets": [
+    "T7"
+   ],
+   "acceptanceCommands": [
+    "ui-preview --light-only --screens needs-you all layouts",
+    "ui-flow scenario answering a card in place"
+   ],
+   "docRequirements": [
+    "docs/design/overhaul/IMPLEMENTATION.md § Needs you (R13)"
+   ]
+  },
+  {
+   "id": "REQ-14",
+   "text": "Dialogs (05): Start Chat, New item, Hand off with the directives strip (Accept all on by default).",
+   "tickets": [
+    "T8"
+   ],
+   "acceptanceCommands": [
+    "ui-preview --light-only --screens hand-off-directives all layouts"
+   ],
+   "docRequirements": [
+    "docs/design/overhaul/IMPLEMENTATION.md § Dialogs (R14)"
+   ]
+  },
+  {
+   "id": "REQ-15",
+   "text": "Settings (06): Token usage ledger and Accounts with caps per the mockup.",
+   "tickets": [
+    "T9"
+   ],
+   "acceptanceCommands": [
+    "ui-preview --light-only --screens token-usage,settings-accounts all layouts"
+   ],
+   "docRequirements": [
+    "docs/design/overhaul/IMPLEMENTATION.md § Settings (R5, R15)"
+   ]
+  },
+  {
+   "id": "REQ-16",
+   "text": "Scheduled tasks (07): table with next and last run, definition and run-history pane.",
+   "tickets": [
+    "T9"
+   ],
+   "acceptanceCommands": [
+    "ui-preview --light-only scheduled screen all layouts"
+   ],
+   "docRequirements": [
+    "docs/design/overhaul/IMPLEMENTATION.md § Scheduled (R16)"
+   ]
+  },
+  {
+   "id": "REQ-17",
+   "text": "Review (08): viewed state, diff threads and suggestions, walkthrough, checks, submit.",
+   "tickets": [
+    "T9"
+   ],
+   "acceptanceCommands": [
+    "ui-preview --light-only --screens walkthrough all layouts"
+   ],
+   "docRequirements": [
+    "docs/design/overhaul/IMPLEMENTATION.md § Review (R17)"
+   ]
+  },
+  {
+   "id": "REQ-18",
+   "text": "Artifacts (09): plan with questions in place and contents rail; options side by side.",
+   "tickets": [
+    "T9"
+   ],
+   "acceptanceCommands": [
+    "ui-preview --light-only --screens artifact all layouts"
+   ],
+   "docRequirements": [
+    "docs/design/overhaul/IMPLEMENTATION.md § Artifacts (R18)"
+   ]
+  },
+  {
+   "id": "REQ-19",
+   "text": "Status surfaces (10): command palette, running chats popover with Builds, menu bar item.",
+   "tickets": [
+    "T6"
+   ],
+   "acceptanceCommands": [
+    "ui-preview --light-only --screens builds all layouts"
+   ],
+   "docRequirements": [
+    "docs/design/overhaul/IMPLEMENTATION.md § Status (R19)"
+   ]
+  },
+  {
+   "id": "REQ-20",
+   "text": "Directive changes reach David by six routes (bell FYI count, header/top-bar chip, Compact status bar and menu bar count, hand-off strip, per-project notice, item Directives entry), plus the Hand-off contents card and Open diff table.",
+   "tickets": [
+    "T10"
+   ],
+   "acceptanceCommands": [
+    "ui-preview --light-only --screens needs-you-directives,hand-off-directives all layouts"
+   ],
+   "docRequirements": [
+    "docs/design/overhaul/IMPLEMENTATION.md § Directives (R20)"
+   ]
+  },
+  {
+   "id": "REQ-21",
+   "text": "Swarm: Active Leads table, quota per provider window with burn per Lead and projection, Guided S0-S7 strip.",
+   "tickets": [
+    "T11"
+   ],
+   "acceptanceCommands": [
+    "ui-preview --light-only --screens details-swarm all layouts"
+   ],
+   "docRequirements": [
+    "docs/design/overhaul/IMPLEMENTATION.md § Swarm (R21, R22)"
+   ]
+  },
+  {
+   "id": "REQ-22",
+   "text": "Verification matrix table: filters All/Gaps/Blocked/Docs owed, progress bar, gap row expanding with actions.",
+   "tickets": [
+    "T11"
+   ],
+   "acceptanceCommands": [
+    "ui-preview --light-only --screens details-swarm",
+    "ui-flow scenario expanding a gap row"
+   ],
+   "docRequirements": [
+    "docs/design/overhaul/IMPLEMENTATION.md § Swarm (R21, R22)"
+   ]
+  },
+  {
+   "id": "REQ-23",
+   "text": "Living-docs ledger with status, class, owner, linked REQs, filters, and a detail pane (owed updates, drift findings, exempt form, watch paths, history, register form in Guided).",
+   "tickets": [
+    "T12"
+   ],
+   "acceptanceCommands": [
+    "cargo nextest run --workspace (desktop, engine RPC)",
+    "ui-preview --light-only living docs screen all layouts"
+   ],
+   "docRequirements": [
+    "docs/design/overhaul/IMPLEMENTATION.md § Living docs (R23)"
+   ]
+  },
+  {
+   "id": "REQ-24",
+   "text": "Guided explainers: explainer blocks beside each feature and the What / How / Use strip on pages 1, 3, 4, 7, 8, 9, 10, Guided only.",
+   "tickets": [
+    "T13"
+   ],
+   "acceptanceCommands": [
+    "ui-preview --light-only every screen Guided vs Minimal"
+   ],
+   "docRequirements": [
+    "docs/design/overhaul/IMPLEMENTATION.md § Guided help (R24)"
+   ]
+  },
+  {
+   "id": "REQ-25",
+   "text": "In-app light and dark screenshots of every page in the three layouts; PR to main approved by David (D-54).",
+   "tickets": [
+    "T14"
+   ],
+   "acceptanceCommands": [
+    "ui-preview full set, light and dark, all layouts"
+   ],
+   "docRequirements": [
+    "docs/design/overhaul/IMPLEMENTATION.md § Guided help (R24)"
+   ]
+  }
+ ],
+ "verification": [
+  {
+   "ticket": null,
+   "text": "Each ticket: desktop clippy and nextest for touched crates, light-only previews of its screens in all three layouts, independent review, then merge into work/mast-ui-overhaul and push."
+  }
+ ]
+}
