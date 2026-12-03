@@ -710,7 +710,7 @@ struct Inner {
     /// Runs once inside a chat ingest, after it re-read the stored rows and
     /// before it applies them (see [`OrchestratorWakes::test_pause_next_ingest`]).
     #[cfg(debug_assertions)]
-    test_ingest_pause: Mutex<Option<(String, Box<dyn FnOnce() + Send>)>>,
+    test_ingest_pause: Mutex<Option<IngestPause>>,
     store: Option<PathBuf>,
     /// Ends the watchers: they hold the sessions/doc-host graph alive.
     cancel: tokio_util::sync::CancellationToken,
@@ -736,6 +736,10 @@ pub enum PeerReportOutcome {
     /// Undeliverable for good (the parent is gone or lives elsewhere).
     Dropped(&'static str),
 }
+
+/// A one-shot test hook: the chat id it waits for and what it runs.
+#[cfg(debug_assertions)]
+type IngestPause = (String, Box<dyn FnOnce() + Send>);
 
 #[derive(Clone)]
 pub struct OrchestratorWakes {

@@ -238,14 +238,6 @@ impl OutlineIndex {
     }
 }
 
-/// Items of `project_id`'s subtree (the project included) touched on each of
-/// the last [`SPARK_DAYS`] days, oldest first.
-#[cfg(test)]
-pub(crate) fn activity(snapshot: &WorkOutlineSnapshot, project_id: &str, now_ms: i64) -> Vec<u32> {
-    let (mut days, _) = OutlineIndex::new(snapshot).activity(snapshot, &[project_id], now_ms);
-    days.remove(project_id).unwrap_or_else(|| vec![0; SPARK_DAYS])
-}
-
 /// The briefing for `status` at `now_ms`. `chat_title` names a role chat;
 /// `snapshot` (when loaded) supplies project names for asks and activity.
 /// `index` is the snapshot's [`OutlineIndex`] when the caller keeps one;
