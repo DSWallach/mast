@@ -15587,6 +15587,86 @@ mod mast_manager {
         assert_eq!(store.get(), None);
     }
 
+    /// (I) An orphan start chat, once archived, is off the archive list:
+    /// the user unarchives it, makes it the Manager, then clears it, and it
+    /// is never archived again. A same-key retry stays refused.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unarchived_orphan_made_mm_is_not_rearchived() {
+        use mast_engine::personal_assistant::{StartPlan, StartRefusal};
+        let rig = rig().await;
+        let tokens = rig.core.sessions.agent_tokens();
+        let store = tokens.personal_assistant();
+        call(&rig, methods::SET_MAST_MANAGER_ENABLED, json!({ "enabled": true })).await.unwrap();
+        let StartPlan::Create(chat_id) = store.begin_start("mm-rearchive", &rig.core.device_id, &[]).unwrap() else {
+            panic!("a fresh start creates a chat")
+        };
+        call(&rig, methods::CLEAR_MAST_MANAGER, json!({})).await.unwrap();
+        assert_eq!(store.complete_start(&rig.core.workspace, "mm-rearchive", &chat_id), Err(StartRefusal::Superseded));
+        assert!(rig.core.workspace.chat(&chat_id).unwrap().unwrap().archived);
+        assert!(store.superseded_start_chats().is_empty(), "an archived orphan leaves the list");
+
+        rig.core.workspace.set_chat_archived(&chat_id, false).unwrap();
+        let set = call(&rig, methods::SET_MAST_MANAGER, json!({ "chatId": chat_id })).await.unwrap();
+        assert_eq!(assistant_chat(&set), Some(chat_id.as_str()));
+        call(&rig, methods::CLEAR_MAST_MANAGER, json!({})).await.unwrap();
+        call(&rig, methods::SET_MAST_MANAGER_ENABLED, json!({ "enabled": true })).await.unwrap();
+        assert!(!rig.core.workspace.chat(&chat_id).unwrap().unwrap().archived, "never archived again");
+        let retry = call(&rig, methods::START_MAST_MANAGER, json!({ "idempotencyKey": "mm-rearchive" })).await.unwrap_err();
+        assert!(retry.contains("StartSuperseded"), "{retry}");
+        assert!(!rig.core.workspace.chat(&chat_id).unwrap().unwrap().archived);
+    }
+
+    /// (I) Set on a pending start's own chat takes it off the archive list,
+    /// so a later Set of another chat leaves it unarchived. (Nit) Get alone
+    /// never archives.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn set_superseded_chat_then_set_other_keeps_first_unarchived() {
+        use mast_engine::personal_assistant::StartPlan;
+        let rig = rig().await;
+        let device = rig.core.device_id.clone();
+        let tokens = rig.core.sessions.agent_tokens();
+        let store = tokens.personal_assistant();
+        call(&rig, methods::SET_MAST_MANAGER_ENABLED, json!({ "enabled": true })).await.unwrap();
+        let StartPlan::Create(first) = store.begin_start("mm-set-own", &device, &[]).unwrap() else {
+            panic!("a fresh start creates a chat")
+        };
+        rig.core.workspace.create_chat(&first, None, Some(&device), None, None).unwrap();
+        rig.core.workspace.persist_registry_now().unwrap();
+        // A user change made outside the RPCs: the start is superseded.
+        store.clear().unwrap();
+        assert_eq!(store.superseded_start_chats(), vec![first.clone()]);
+        call(&rig, methods::GET_MAST_MANAGER, json!({})).await.unwrap();
+        assert!(!rig.core.workspace.chat(&first).unwrap().unwrap().archived, "Get does not archive");
+
+        call(&rig, methods::SET_MAST_MANAGER, json!({ "chatId": first })).await.unwrap();
+        assert!(store.superseded_start_chats().is_empty(), "the designated chat leaves the list");
+        const OTHER: &str = "mm-set-other";
+        rig.core.workspace.create_chat(OTHER, None, Some(&device), None, None).unwrap();
+        let set = call(&rig, methods::SET_MAST_MANAGER, json!({ "chatId": OTHER })).await.unwrap();
+        assert_eq!(assistant_chat(&set), Some(OTHER));
+        assert!(!rig.core.workspace.chat(&first).unwrap().unwrap().archived);
+    }
+
+    /// (J) A user change after a finished Start retires its key: a same-key
+    /// retry is Superseded, designates nothing and archives nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn same_key_retry_after_completed_start_and_clear_is_superseded() {
+        let rig = rig().await;
+        call(&rig, methods::SET_MAST_MANAGER_ENABLED, json!({ "enabled": true })).await.unwrap();
+        let started = call(&rig, methods::START_MAST_MANAGER, json!({ "idempotencyKey": "mm-done" })).await.unwrap();
+        let chat_id = start_id(&rig, "mm-done");
+        assert_eq!(assistant_chat(&started), Some(chat_id.as_str()));
+        // Before any change the retry is Done.
+        let again = call(&rig, methods::START_MAST_MANAGER, json!({ "idempotencyKey": "mm-done" })).await.unwrap();
+        assert_eq!(assistant_chat(&again), Some(chat_id.as_str()));
+        call(&rig, methods::CLEAR_MAST_MANAGER, json!({})).await.unwrap();
+        let retry = call(&rig, methods::START_MAST_MANAGER, json!({ "idempotencyKey": "mm-done" })).await.unwrap_err();
+        assert!(retry.contains("StartSuperseded"), "{retry}");
+        let got = call(&rig, methods::GET_MAST_MANAGER, json!({})).await.unwrap();
+        assert_eq!(assistant_chat(&got), None);
+        assert!(!rig.core.workspace.chat(&chat_id).unwrap().unwrap().archived, "the user's chat is kept");
+    }
+
     /// A stale journal whose chat was made is dropped by the next Start,
     /// and that chat is archived; the new key then starts normally.
     #[tokio::test(flavor = "multi_thread")]

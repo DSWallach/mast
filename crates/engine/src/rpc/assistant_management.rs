@@ -205,10 +205,10 @@ impl EngineRpc {
                     store.complete_start(&self.workspace, key, &chat_id).map_err(refused)?;
                 }
             }
-            _ => {}
+            _ => return RpcReply::value(&self.mast_manager_reply()),
         }
         // A user change or a Start may have overtaken a start whose chat
-        // exists: archive it.
+        // exists: archive it. Reads (Get) never archive.
         store.archive_superseded_starts(&self.workspace);
         RpcReply::value(&self.mast_manager_reply())
     }

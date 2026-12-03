@@ -68,6 +68,10 @@ struct Snapshot {
     pending_start: Option<PendingStart>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     superseded_starts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    retired_starts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_start: Option<String>,
 }
 
 /// How many superseded start chats the file remembers.
@@ -81,9 +85,15 @@ struct State {
     parked: Option<StoredAssistant>,
     enabled: Option<bool>,
     pending_start: Option<PendingStart>,
-    /// Chats of starts a change overtook, newest last. A same-key retry
-    /// of one is refused, and the chat, if it was made, is archived.
+    /// Chats of starts a change overtook that are still to be archived,
+    /// newest last. Archiving one, or designating it, takes it off.
     superseded_starts: Vec<String>,
+    /// Chats of starts a same-key retry may never designate again: every
+    /// superseded start, and a finished start a user change moved past.
+    /// Never archived from here.
+    retired_starts: Vec<String>,
+    /// The chat the last finished start designated, until a user change.
+    last_start: Option<String>,
     generation: String,
     store: HandoffRoleFile,
 }
@@ -91,6 +101,11 @@ struct State {
 impl State {
     fn is_enabled(&self) -> bool {
         !self.store.load_failed() && self.enabled.unwrap_or(self.current.is_some())
+    }
+
+    /// `chat_id` is the chat of the live or the parked designation.
+    fn designates(&self, chat_id: &str) -> bool {
+        [&self.current, &self.parked].into_iter().flatten().any(|entry| entry.assistant.chat_id == chat_id)
     }
 
     /// Off by the user's choice, or because the file could not be read.
@@ -107,15 +122,22 @@ impl State {
             parked: self.parked.clone(),
             pending_start: self.pending_start.clone(),
             superseded_starts: self.superseded_starts.clone(),
+            retired_starts: self.retired_starts.clone(),
+            last_start: self.last_start.clone(),
         }
     }
 
-    /// `superseded_starts` with the pending start's chat added.
-    fn superseding_pending(&self) -> Vec<String> {
-        match &self.pending_start {
-            Some(pending) => with_superseded(&self.superseded_starts, &pending.chat_id),
-            None => self.superseded_starts.clone(),
-        }
+    /// Mark `chat_id`'s start superseded: to archive, and refused on retry.
+    fn supersede(&mut self, chat_id: &str) {
+        self.superseded_starts = with_superseded(&self.superseded_starts, chat_id);
+        self.retired_starts = with_superseded(&self.retired_starts, chat_id);
+    }
+
+    /// A designated chat is never archived as a superseded start.
+    fn unlist_designated(&mut self) {
+        let designated: Vec<String> =
+            [&self.current, &self.parked].into_iter().flatten().map(|entry| entry.assistant.chat_id.clone()).collect();
+        self.superseded_starts.retain(|id| !designated.contains(id));
     }
 
     /// Drop a journal the generation or the switch has moved past, and
@@ -127,8 +149,10 @@ impl State {
         if !stale {
             return None;
         }
-        self.superseded_starts = self.superseding_pending();
         let dropped = self.pending_start.take();
+        if let Some(pending) = &dropped {
+            self.supersede(&pending.chat_id);
+        }
         if let Err(error) = self.save() {
             tracing::warn!(%error, "could not drop a stale Mast Manager start");
         }
@@ -147,29 +171,44 @@ impl State {
     }
 
     /// A user change: save the new designation, parked one and switch with a
-    /// new generation and no pending start, then adopt them. A failed save
-    /// changes nothing in memory, so it leaves no authority behind.
+    /// new generation and no pending start, then adopt them. The pending
+    /// start, and a finished one whose chat is no longer the live
+    /// designation, are superseded; a chat the change designates is not
+    /// archived. A failed save changes nothing in memory, so it leaves no
+    /// authority behind.
     fn commit_user(
         &mut self,
         current: Option<StoredAssistant>,
         parked: Option<StoredAssistant>,
         enabled: Option<bool>,
     ) -> io::Result<()> {
-        let generation = crate::new_id();
-        let mut snapshot = self.snapshot();
-        snapshot.roles = current.clone();
-        snapshot.parked = parked.clone();
-        snapshot.enabled = enabled;
-        snapshot.generation = Some(generation.clone());
-        snapshot.pending_start = None;
-        snapshot.superseded_starts = self.superseding_pending();
+        let mut next = State {
+            current,
+            parked,
+            enabled,
+            pending_start: None,
+            superseded_starts: self.superseded_starts.clone(),
+            retired_starts: self.retired_starts.clone(),
+            last_start: self.last_start.clone(),
+            generation: crate::new_id(),
+            store: HandoffRoleFile::default(),
+        };
+        if let Some(pending) = &self.pending_start {
+            next.supersede(&pending.chat_id);
+        }
+        if let Some(started) = next.last_start.take() {
+            if next.current.as_ref().is_some_and(|entry| entry.assistant.chat_id == started) {
+                next.last_start = Some(started);
+            } else {
+                next.retired_starts = with_superseded(&next.retired_starts, &started);
+            }
+        }
+        next.unlist_designated();
+        let mut snapshot = next.snapshot();
+        snapshot.completed_handoffs = self.store.completed().clone();
         self.store.write_user(&snapshot)?;
-        self.current = current;
-        self.parked = parked;
-        self.enabled = enabled;
-        self.generation = generation;
-        self.pending_start = None;
-        self.superseded_starts = snapshot.superseded_starts;
+        next.store = std::mem::take(&mut self.store);
+        *self = next;
         Ok(())
     }
 }
@@ -249,6 +288,8 @@ impl PersonalAssistantStore {
             state.enabled = saved.enabled;
             state.pending_start = saved.pending_start;
             state.superseded_starts = saved.superseded_starts;
+            state.retired_starts = saved.retired_starts;
+            state.last_start = saved.last_start;
             state.generation = saved.generation.unwrap_or_default();
             if state.enabled == Some(false)
                 && let Some(current) = state.current.take()
@@ -292,11 +333,13 @@ impl PersonalAssistantStore {
         snapshot.parked = None;
         snapshot.enabled = Some(true);
         snapshot.generation = Some(generation.clone());
+        snapshot.superseded_starts.retain(|id| *id != chat.id);
         state.store.write(&snapshot)?;
         state.current = snapshot.roles;
         state.parked = None;
         state.enabled = Some(true);
         state.generation = generation;
+        state.superseded_starts = snapshot.superseded_starts;
         Ok(true)
     }
 
@@ -366,8 +409,9 @@ impl PersonalAssistantStore {
         if state.current.as_ref().is_some_and(|entry| entry.assistant.chat_id == chat_id) {
             return if live(&chat_id) { Ok(StartPlan::Done(chat_id)) } else { Err(StartRefusal::StartChatArchived) };
         }
-        // A retry of a start a change overtook never designates.
-        if state.superseded_starts.contains(&chat_id) {
+        // A retry of a start a change overtook, or of a finished start a
+        // user change moved past, never designates.
+        if state.retired_starts.contains(&chat_id) || state.superseded_starts.contains(&chat_id) {
             return Err(StartRefusal::Superseded);
         }
         if chats.iter().any(|chat| chat.id == chat_id && chat.archived) {
@@ -411,9 +455,15 @@ impl PersonalAssistantStore {
         };
         state.pending_start = None;
         let designated = match Self::set_if_generation_locked(&mut state, chat, &pending.observed_generation) {
-            Ok(true) => true,
+            Ok(true) => {
+                state.last_start = Some(chat.id.clone());
+                if let Err(error) = state.save() {
+                    tracing::warn!(%error, "could not record the finished Mast Manager start");
+                }
+                true
+            }
             Ok(false) => {
-                state.superseded_starts = with_superseded(&state.superseded_starts, &pending.chat_id);
+                state.supersede(&pending.chat_id);
                 state.save().map(|()| false)?
             }
             Err(error) => {
@@ -433,28 +483,45 @@ impl PersonalAssistantStore {
         state.pending_start.clone().map(|pending| (pending.key, pending.chat_id))
     }
 
-    /// Chats of superseded starts that this store does not designate.
+    /// Chats of superseded starts still to be archived that this store
+    /// does not designate.
     pub(crate) fn superseded_start_chats(&self) -> Vec<String> {
         let state = lock(&self.state);
-        state
-            .superseded_starts
-            .iter()
-            .filter(|id| ![&state.current, &state.parked].into_iter().flatten().any(|entry| &entry.assistant.chat_id == *id))
-            .cloned()
-            .collect()
+        state.superseded_starts.iter().filter(|id| !state.designates(id)).cloned().collect()
     }
 
     /// Archive every chat a superseded start made and left unarchived, so
-    /// no orphan Manager chat stays in the sidebar.
+    /// no orphan Manager chat stays in the sidebar, then take it off the
+    /// list: a chat the user unarchives later is never archived again. Each
+    /// is checked again under the lock just before it is archived, so a
+    /// concurrent Set that designates it wins. A chat not made yet stays
+    /// listed for a start still creating it.
     pub(crate) fn archive_superseded_starts(&self, workspace: &crate::WorkspaceHost) {
         let mut archived_any = false;
         for chat_id in self.superseded_start_chats() {
-            match workspace.chat(&chat_id) {
-                Ok(Some(chat)) if !chat.archived => match workspace.set_chat_archived(&chat_id, true) {
-                    Ok(_) => archived_any = true,
-                    Err(error) => tracing::warn!(%error, chat_id, "could not archive a superseded Mast Manager chat"),
+            let mut state = lock(&self.state);
+            if !state.superseded_starts.contains(&chat_id) || state.designates(&chat_id) {
+                continue;
+            }
+            let done = match workspace.chat(&chat_id) {
+                Ok(Some(chat)) if chat.archived => true,
+                Ok(Some(_)) => match workspace.set_chat_archived(&chat_id, true) {
+                    Ok(_) => {
+                        archived_any = true;
+                        true
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, chat_id, "could not archive a superseded Mast Manager chat");
+                        false
+                    }
                 },
-                _ => {}
+                _ => false,
+            };
+            if done {
+                state.superseded_starts.retain(|id| *id != chat_id);
+                if let Err(error) = state.save() {
+                    tracing::warn!(%error, chat_id, "could not save the archived Mast Manager start");
+                }
             }
         }
         if archived_any && let Err(error) = workspace.persist_registry_now() {
@@ -536,11 +603,13 @@ impl PersonalAssistantStore {
         snapshot.parked = parked.clone();
         snapshot.generation = Some(generation.clone());
         snapshot.completed_handoffs.insert(successor.to_owned());
+        snapshot.superseded_starts.retain(|id| id != successor);
         state.store.write(&snapshot)?;
         state.store.set_completed(snapshot.completed_handoffs);
         state.current = current;
         state.parked = parked;
         state.generation = generation;
+        state.superseded_starts = snapshot.superseded_starts;
         Ok(())
     }
 
@@ -574,11 +643,13 @@ impl PersonalAssistantStore {
         snapshot.parked = parked.clone();
         snapshot.generation = Some(generation.clone());
         snapshot.completed_handoffs.insert(successor.to_owned());
+        snapshot.superseded_starts.retain(|id| id != successor);
         state.store.write(&snapshot)?;
         state.store.set_completed(snapshot.completed_handoffs);
         state.current = current;
         state.parked = parked;
         state.generation = generation;
+        state.superseded_starts = snapshot.superseded_starts;
         Ok(true)
     }
 
@@ -594,8 +665,7 @@ impl PersonalAssistantStore {
 
     /// `chat_id` is the chat of the live or the parked designation.
     pub(crate) fn designates(&self, chat_id: &str) -> bool {
-        let state = lock(&self.state);
-        [&state.current, &state.parked].into_iter().flatten().any(|entry| entry.assistant.chat_id == chat_id)
+        lock(&self.state).designates(chat_id)
     }
 
     pub fn get(&self) -> Option<PersonalAssistant> {
@@ -1139,7 +1209,7 @@ mod tests {
         assert_eq!(store.begin_start("k", "dev", &[]), Err(StartRefusal::StartChatArchived));
         // Its archived chat cannot be designated by a retry after a Clear.
         store.clear().unwrap();
-        assert_eq!(store.begin_start("k", "dev", &[archived(&chat_id)]), Err(StartRefusal::StartChatArchived));
+        assert_eq!(store.begin_start("k", "dev", &[archived(&chat_id)]), Err(StartRefusal::Superseded));
         assert!(matches!(store.begin_start("k-new", "dev", &[archived(&chat_id)]), Ok(StartPlan::Create(_))));
     }
 
