@@ -50,7 +50,31 @@ Not started.
 Not started. The existing code is `work_outline/details_swarm.rs` (`MatrixRow`).
 
 ## Living docs (R23)
-Not started. Today only freshness rows in Swarm and `details_documentation.rs` exist.
+Phase A (data and RPCs) is done on `work/uio-t12a-living-docs-data`. Phase B (the ledger UI) is not started. Today the only UI is the freshness rows in Swarm and `details_documentation.rs`. A peer that advertises capability `living-docs-ledger-v1` (`crates/proto/src/workspace.rs`) offers all of the surface below. Wire types are in `crates/proto/src/project_document_inventory.rs`.
+
+- **Read:** `GetLivingDocs {projectId, spaceId?}` returns `GetLivingDocsReply`:
+  - `rows`: `LivingDocRow` (path or artifact, class, owner item, linked REQs, watch globs, verified commit and hash, owed updates)
+  - `details`: one `LivingDocDetail` per row, in the same order:
+    - `status` (`fresh`, `owed`, `drifted` or `pendingReview`) and a one-line `reason`
+    - `since {commit, deltaKey, at}`
+    - `findings [{kind, symbol, line}]`
+    - `exemptions [{commit, reason}]`
+    - `history [{at, kind, status, commit, text}]`, at most 50 per row
+  - `staleReqIds` (only with `spaceId`)
+  - `driftCheckedCommit`
+
+  Each owed update (`DocDeltaRef`) carries its `summary`, and a directive retirement also carries the doc `line` where the stale wording starts. Engine code: `living_docs/read.rs`, with the history in `living_docs/history.rs`.
+- **Register, Unregister, edit links and watch paths:** `RegisterLivingDoc {spaceId, projectId, op: register|unregister, docId, ownerScopeItemId, linkedReqIds?, watchGlobs, removeWatchGlobs, operationId}`.
+  - `linkedReqIds: []` clears the links.
+  - A glob added by a built-in seed rule cannot be removed.
+- **Exempt a commit:** `ExemptLivingDocCommit {spaceId, projectId, docId, commit, reason}` returns `{docId, commit, applies, releasedLand}`.
+  - A short id is resolved in the Space repository. A full id is also accepted for a commit that repository does not have.
+  - `applies: false` means the commit already landed, so the exemption does not clear existing debt.
+- **Check drift now:** `CheckLivingDocDrift {spaceId, projectId}` returns `{commit, changes [{docId, from, to}]}`. It checks the commit checked out in the Space folder.
+- **Dismiss:** `DismissOwedUpdate`. This is unchanged and only applies to owed updates that have a key.
+- **Update in a chat:** `CreateChatForWorkItem` with the row's owner item. The owed update's summary goes in the first prompt.
+
+All of these RPCs are forwardable with `targetDeviceId` to the device that hosts the project's ledger. Engine code: `crates/engine/src/rpc/living_docs.rs`.
 
 ## Guided help (R24)
 Not started. The mockup text is in each page's `.exp` blocks and `.learn` strip.

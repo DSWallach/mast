@@ -86,6 +86,7 @@ mod build_watch;
 mod context_profile;
 mod directives;
 mod forwarding_policy;
+mod living_docs;
 mod model_recommendations;
 mod quota_settings;
 mod transcript_streams;
@@ -2859,6 +2860,8 @@ impl RpcService for EngineRpc {
             }
             methods::GET_LIVING_DOCS => self.get_living_docs(&params),
             methods::REGISTER_LIVING_DOC => self.register_living_doc(params),
+            methods::EXEMPT_LIVING_DOC_COMMIT => self.exempt_living_doc_commit(params).await,
+            methods::CHECK_LIVING_DOC_DRIFT => self.check_living_doc_drift(params).await,
             methods::GET_MODEL_STATS => {
                 let stats = crate::model_fit::read_model_stats(&self.workspace.store_root())
                     .map_err(|e| RpcError::Failed(e.to_string()))?;

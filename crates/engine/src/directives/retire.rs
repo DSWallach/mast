@@ -316,8 +316,9 @@ impl Reconciler {
             Some(t) => {
                 // Retiring again settles an earlier "back in force" note.
                 let _ = store.clear_delta(&project, &doc_id, &restored_key);
-                if let Some(text) = self.read_doc(space, &doc_id)
-                    && !holds_stale_wording(&text, &view.text)
+                let text = self.read_doc(space, &doc_id);
+                if let Some(text) = &text
+                    && !holds_stale_wording(text, &view.text)
                 {
                     // The document no longer says it: nothing is owed.
                     let _ = store.clear_delta(&project, &doc_id, &key);
@@ -325,7 +326,8 @@ impl Reconciler {
                     return;
                 }
                 let summary = delta_summary(view, t);
-                match store.owe_update(&project, &doc_id, &project, &key, &summary) {
+                let line = text.as_deref().and_then(|text| stale_wording_line(text, &view.text));
+                match store.owe_update_at(&project, &doc_id, &project, &key, &summary, line) {
                     Ok(_) => self.write(copy, RetirementOutcome::Owed, None, Some(t), false, report),
                     Err(error) => {
                         tracing::warn!(%error, "owed update not recorded");
@@ -691,6 +693,30 @@ pub fn holds_stale_wording(text: &str, stale: &str) -> bool {
     let collapse = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
     let stale = collapse(stale);
     !stale.is_empty() && collapse(text).contains(&stale)
+}
+
+/// The 1-based line where `stale` starts in `text`, matched as
+/// [`holds_stale_wording`] matches it (runs of whitespace collapsed).
+pub fn stale_wording_line(text: &str, stale: &str) -> Option<u32> {
+    let stale = stale.split_whitespace().collect::<Vec<_>>().join(" ");
+    if stale.is_empty() {
+        return None;
+    }
+    let mut collapsed = String::new();
+    // (offset in `collapsed` where a word starts, its 1-based line)
+    let mut starts: Vec<(usize, usize)> = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        for word in line.split_whitespace() {
+            if !collapsed.is_empty() {
+                collapsed.push(' ');
+            }
+            starts.push((collapsed.len(), index + 1));
+            collapsed.push_str(word);
+        }
+    }
+    let at = collapsed.find(&stale)?;
+    let word = starts.partition_point(|(start, _)| *start <= at).checked_sub(1)?;
+    u32::try_from(starts[word].1).ok()
 }
 
 fn delta_summary(view: &DirectiveView, target: &RetireTarget) -> String {

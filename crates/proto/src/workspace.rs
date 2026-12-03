@@ -165,6 +165,11 @@ pub mod capabilities {
     /// `DismissDirectiveCopy`, `DismissOwedUpdate` and `ImportDirectives`
     /// RPCs). Peers without it show "peer cannot retire".
     pub const DIRECTIVE_RETIRE_V1: &str = "directive-retire-v1";
+    /// The host answers the living-docs ledger surface: `GetLivingDocs`
+    /// `details`, `RegisterLivingDoc` `removeWatchGlobs`,
+    /// `ExemptLivingDocCommit` and `CheckLivingDocDrift`. Clients hide those
+    /// actions for a host without it.
+    pub const LIVING_DOCS_LEDGER_V1: &str = "living-docs-ledger-v1";
 
     /// Per-harness token: `work-outline-instruction-envelope-v1/<harness>`,
     /// where `<harness>` is the harness id's wire spelling (`claude-code`,
@@ -222,6 +227,7 @@ pub mod capabilities {
         DIRECTIVE_LEDGER_V1,
         PEER_KEYED_CALL_V1,
         DIRECTIVE_RETIRE_V1,
+        LIVING_DOCS_LEDGER_V1,
     ];
 
     pub fn current() -> Vec<String> {
@@ -371,7 +377,8 @@ mod tests {
                     "role-model-defaults-v1",
                     "directive-ledger-v1",
                     "peer-keyed-call-v1",
-                    "directive-retire-v1"
+                    "directive-retire-v1",
+                    "living-docs-ledger-v1"
                 ],
             })
         );

@@ -60,6 +60,12 @@ pub mod methods {
     /// `RegisterLivingDocParams` → `RegisterLivingDocReply`. Forwardable with
     /// `targetDeviceId`: the ledger lives on the project's owning device.
     pub const REGISTER_LIVING_DOC: &str = "RegisterLivingDoc";
+    /// `ExemptLivingDocCommitParams` → `ExemptLivingDocCommitReply`: record that
+    /// one commit needs no update to a Living Doc. Forwardable, like `RegisterLivingDoc`.
+    pub const EXEMPT_LIVING_DOC_COMMIT: &str = "ExemptLivingDocCommit";
+    /// `CheckLivingDocDriftParams` → `CheckLivingDocDriftReply`: run the
+    /// structural drift check now. Forwardable, like `RegisterLivingDoc`.
+    pub const CHECK_LIVING_DOC_DRIFT: &str = "CheckLivingDocDrift";
     /// Read-only: the model-fit ledger aggregated by launch role, plus the raw runs.
     pub const GET_MODEL_STATS: &str = "GetModelStats";
     /// Read-only: the model, effort and window the ledger suggests per launch role.

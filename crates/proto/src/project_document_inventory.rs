@@ -141,6 +141,10 @@ pub struct DocDeltaRef {
     /// for a retired directive's owed edit); empty for a worker note.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub key: String,
+    /// 1-based line of the document where the stale text was found, when the
+    /// recorder could read the document. Absent from older peers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,9 +182,13 @@ pub struct RegisterLivingDocParams {
     pub owner_scope_item_id: String,
     /// `None` keeps the row's links; `Some(vec![])` clears them.
     pub linked_req_ids: Option<Vec<String>>,
-    /// Repo-relative globs merged into the row's watch globs (deduped, never removed). Empty keeps them.
+    /// Repo-relative globs merged into the row's watch globs (deduped). Empty keeps them.
     pub watch_globs: Vec<String>,
     pub operation_id: String,
+    /// Globs removed from the row's watch globs (register only). A glob a
+    /// built-in seed rule adds is refused: the next land would add it back.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub remove_watch_globs: Vec<String>,
 }
 
 /// The reply: the row after the call (absent once unregistered or when none existed).
@@ -206,6 +214,196 @@ pub struct DocLedgerSummary {
     pub resync_job: Option<ResyncJob>,
 }
 
+/// The one status the living-docs ledger shows for a row. Derived from
+/// [`LivingDocRow::drift_status`] and its owed updates: a row carrying an owed
+/// update reads as owed even while its drift status is fresh.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LivingDocLedgerStatus {
+    #[default]
+    Fresh,
+    Owed,
+    Drifted,
+    PendingReview,
+    #[serde(other)]
+    Unknown,
+}
+
+impl LivingDocLedgerStatus {
+    /// Drifted wins over owed, owed over a pending review.
+    pub fn of(row: &LivingDocRow) -> Self {
+        match row.drift_status {
+            DocDriftStatus::DriftDetected => Self::Drifted,
+            DocDriftStatus::OwedUpdate => Self::Owed,
+            _ if !row.pending_deltas.is_empty() => Self::Owed,
+            DocDriftStatus::PendingReview => Self::PendingReview,
+            DocDriftStatus::Fresh => Self::Fresh,
+        }
+    }
+}
+
+/// What put a row in its current status.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct LivingDocSince {
+    /// The landed or checked commit; for a fresh row, the commit it was verified at.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    /// The owed update's key (`directive:<directive id>`) when a delta, not a
+    /// commit, made the row owed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delta_key: Option<String>,
+    /// Unix milliseconds; absent for rows recorded before history existed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at: Option<i64>,
+}
+
+/// One reference in the document that no longer matches the code.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct LivingDocFinding {
+    /// `missingFile`, `linePastEof`, `unknownTool`, `unknownCliSubcommand` or `other`.
+    pub kind: String,
+    /// The reference as written, or the missing tool or command.
+    pub symbol: String,
+    /// 1-based line in the document.
+    pub line: u32,
+}
+
+/// A declaration that one commit needed no update to the document.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct LivingDocExemption {
+    pub commit: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LivingDocEventKind {
+    /// The row appeared (seeded, registered, or created by an owed update).
+    Added,
+    Registered,
+    Unregistered,
+    /// The ledger status changed; `status` holds the new one.
+    StatusChanged,
+    /// The document was verified fresh at a new commit.
+    Verified,
+    DeltaAdded,
+    DeltaCleared,
+    Exempted,
+    WatchGlobsChanged,
+    LinksChanged,
+    OwnerChanged,
+    #[default]
+    #[serde(other)]
+    Other,
+}
+
+/// One line of a row's history, newest last.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct LivingDocEvent {
+    /// Unix milliseconds.
+    pub at: i64,
+    pub kind: LivingDocEventKind,
+    /// The ledger status after the event, on `added` and `statusChanged`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<LivingDocLedgerStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub text: String,
+}
+
+/// What the ledger's detail pane shows for one row, beyond the row itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct LivingDocDetail {
+    pub doc_id: String,
+    pub status: LivingDocLedgerStatus,
+    /// Why the row is owed or drifted, in one line; empty when fresh.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since: Option<LivingDocSince>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<LivingDocFinding>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub exemptions: Vec<LivingDocExemption>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<LivingDocEvent>,
+}
+
+/// The reply to `GetLivingDocs { projectId, spaceId? }`. `details` follows
+/// `rows` one to one, in the same order.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct GetLivingDocsReply {
+    pub rows: Vec<LivingDocRow>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub details: Vec<LivingDocDetail>,
+    /// `{docId: [reqId]}`: linked ids the pinned plan no longer has (only with `spaceId`).
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub stale_req_ids: std::collections::BTreeMap<String, Vec<String>>,
+    /// The commit the last structural drift check read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drift_checked_commit: Option<String>,
+}
+
+/// `ExemptLivingDocCommit`: record that `commit` needs no update to `docId`.
+/// Forwardable with `targetDeviceId` (the device hosting the project's ledger).
+/// Repeating the call with the same document and commit replaces the reason.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ExemptLivingDocCommitParams {
+    pub space_id: String,
+    pub project_id: String,
+    pub doc_id: String,
+    /// A full commit id, or a prefix the project's repository resolves.
+    pub commit: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ExemptLivingDocCommitReply {
+    pub doc_id: String,
+    /// The full commit id recorded.
+    pub commit: String,
+    /// `false`: the commit already landed, so any debt it created stays.
+    pub applies: bool,
+    /// A land whose doc-debt apply had failed and is now released.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub released_land: Option<String>,
+}
+
+/// `CheckLivingDocDrift`: run the structural drift check now, against the
+/// commit checked out in the Space folder. Forwardable with `targetDeviceId`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CheckLivingDocDriftParams {
+    pub space_id: String,
+    pub project_id: String,
+}
+
+/// A row whose drift status the check changed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct LivingDocStatusChange {
+    pub doc_id: String,
+    pub from: DocDriftStatus,
+    pub to: DocDriftStatus,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CheckLivingDocDriftReply {
+    /// The commit the check read.
+    pub commit: String,
+    pub changes: Vec<LivingDocStatusChange>,
+}
+
 /// Digest of the inputs a re-sync depends on: which artifacts the project
 /// owns, which one is the primary plan, and each current revision's hash.
 pub fn fingerprint(artifacts: &[InventoryArtifact]) -> String {
@@ -225,6 +423,40 @@ pub fn fingerprint(artifacts: &[InventoryArtifact]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn living_doc_wire_additions_read_older_and_newer_peers() {
+        // An older peer's delta and register params lack the new fields.
+        let delta: DocDeltaRef = serde_json::from_value(serde_json::json!({"workItemId": "w", "summary": "s"})).unwrap();
+        assert_eq!(delta.line, None);
+        assert!(!serde_json::to_string(&delta).unwrap().contains("line"));
+        let params: RegisterLivingDocParams = serde_json::from_value(serde_json::json!({"projectId": "p", "docId": "a.md"})).unwrap();
+        assert!(params.remove_watch_globs.is_empty());
+        assert!(!serde_json::to_string(&params).unwrap().contains("removeWatchGlobs"));
+        // A newer peer's status or event kind reads as unknown, not as an error.
+        let status: LivingDocLedgerStatus = serde_json::from_value(serde_json::json!("archived")).unwrap();
+        assert_eq!(status, LivingDocLedgerStatus::Unknown);
+        let event: LivingDocEvent = serde_json::from_value(serde_json::json!({"at": 1, "kind": "renamed"})).unwrap();
+        assert_eq!(event.kind, LivingDocEventKind::Other);
+        // An empty reply is just the rows, as before.
+        assert_eq!(serde_json::to_value(GetLivingDocsReply::default()).unwrap(), serde_json::json!({"rows": []}));
+    }
+
+    #[test]
+    fn ledger_status_puts_drift_over_owed_over_pending_review() {
+        let row = |drift_status, deltas: usize| LivingDocRow {
+            drift_status,
+            pending_deltas: vec![DocDeltaRef::default(); deltas],
+            ..Default::default()
+        };
+        use LivingDocLedgerStatus as S;
+        assert_eq!(S::of(&row(DocDriftStatus::Fresh, 0)), S::Fresh);
+        assert_eq!(S::of(&row(DocDriftStatus::Fresh, 1)), S::Owed);
+        assert_eq!(S::of(&row(DocDriftStatus::OwedUpdate, 0)), S::Owed);
+        assert_eq!(S::of(&row(DocDriftStatus::PendingReview, 0)), S::PendingReview);
+        assert_eq!(S::of(&row(DocDriftStatus::PendingReview, 1)), S::Owed);
+        assert_eq!(S::of(&row(DocDriftStatus::DriftDetected, 1)), S::Drifted);
+    }
 
     fn artifact(id: &str, revision: u32, hash: &str, primary: bool) -> InventoryArtifact {
         InventoryArtifact {

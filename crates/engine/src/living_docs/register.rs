@@ -82,6 +82,18 @@ fn normalize_watch_glob(raw: &str) -> Result<String, String> {
     }
 }
 
+/// The watch globs a built-in seed rule gives `doc_id`; seeding adds them back.
+fn seed_rule_globs(doc_id: &str) -> &'static [&'static str] {
+    let Some(path) = doc_id.strip_prefix(REPO_PREFIX) else {
+        return &[];
+    };
+    default_seed_rules()
+        .iter()
+        .find(|rule| rule.doc_path == path)
+        .map(|rule| rule.watch_globs)
+        .unwrap_or(&[])
+}
+
 fn seed_rule_class(doc_id: &str) -> Option<LivingDocClass> {
     let path = doc_id.strip_prefix(REPO_PREFIX)?;
     default_seed_rules()
@@ -117,7 +129,9 @@ pub fn apply(
         ids.dedup();
         ids
     });
-    if !register && (!owner.is_empty() || linked.is_some() || !params.watch_globs.is_empty()) {
+    if !register
+        && (!owner.is_empty() || linked.is_some() || !params.watch_globs.is_empty() || !params.remove_watch_globs.is_empty())
+    {
         return Err("unregister takes only the document".to_owned());
     }
     if params.watch_globs.len() > MAX_WATCH_GLOBS {
@@ -130,7 +144,28 @@ pub fn apply(
         .collect::<Result<Vec<_>, _>>()?;
     globs.sort();
     globs.dedup();
-    let inputs = format!("{register}|{doc_id}|{owner}|{linked:?}|{globs:?}");
+    if params.remove_watch_globs.len() > MAX_WATCH_GLOBS {
+        return Err(format!("removeWatchGlobs takes at most {MAX_WATCH_GLOBS} globs"));
+    }
+    let mut removed = params
+        .remove_watch_globs
+        .iter()
+        .map(|glob| normalize_watch_glob(glob))
+        .collect::<Result<Vec<_>, _>>()?;
+    removed.sort();
+    removed.dedup();
+    if let Some(both) = removed.iter().find(|glob| globs.contains(glob)) {
+        return Err(format!("{both:?} is both added and removed"));
+    }
+    if let Some(seeded) = removed.iter().find(|glob| seed_rule_globs(&doc_id).contains(&glob.as_str())) {
+        return Err(format!("{seeded:?} comes from a built-in rule for this document and cannot be removed"));
+    }
+    // Older callers never send removals, so their inputs keep the same shape.
+    let inputs = if removed.is_empty() {
+        format!("{register}|{doc_id}|{owner}|{linked:?}|{globs:?}")
+    } else {
+        format!("{register}|{doc_id}|{owner}|{linked:?}|{globs:?}|-{removed:?}")
+    };
     let current_row = || {
         store
             .ledger(project)
@@ -173,17 +208,18 @@ pub fn apply(
             .ok_or_else(|| format!("{doc_id} does not exist in this project"))?;
         let class = seed_rule_class(&doc_id).unwrap_or_default();
         let (mut row, mut changed) = store.register(project, &doc_id, class, owner, linked, &hash)?;
-        if !globs.is_empty() {
+        if !globs.is_empty() || !removed.is_empty() {
             let (merged, added) = store
                 .update(project, |ledger| {
                     let row = ledger.rows.iter_mut().find(|row| row.doc_id == doc_id)?;
-                    let before = row.watch_globs.len();
+                    let before = row.watch_globs.clone();
+                    row.watch_globs.retain(|glob| !removed.contains(glob));
                     for glob in &globs {
                         if !row.watch_globs.contains(glob) {
                             row.watch_globs.push(glob.clone());
                         }
                     }
-                    Some((row.clone(), row.watch_globs.len() != before))
+                    Some((row.clone(), row.watch_globs != before))
                 })?
                 .ok_or_else(|| format!("{doc_id} was unregistered while its watchGlobs were being added; retry"))?;
             row = merged;
@@ -426,6 +462,40 @@ mod tests {
         assert!(!rows[0].registered && rows[0].linked_req_ids.is_empty());
         // Unknown or already unregistered: nothing changes.
         assert!(!apply(&store, &env, &params("unregister", "docs/a.md", "k5", None)).unwrap().changed);
+    }
+
+    #[test]
+    fn register_removes_watch_globs_but_not_a_seed_rules_own() {
+        let (_dir, store) = store();
+        let seeded = default_seed_rules().first().unwrap();
+        let seeded_id = format!("{REPO_PREFIX}{}", seeded.doc_path);
+        let env = Fake::with_docs(&["repo:docs/a.md", seeded_id.as_str()]);
+        let mut add = params("register", "docs/a.md", "g1", None);
+        add.watch_globs = vec!["src/**".into(), "lib/**".into()];
+        apply(&store, &env, &add).unwrap();
+        let mut swap = params("register", "docs/a.md", "g2", None);
+        swap.remove_watch_globs = vec!["src/**".into()];
+        swap.watch_globs = vec!["app/**".into()];
+        let reply = apply(&store, &env, &swap).unwrap();
+        assert!(reply.changed);
+        assert_eq!(reply.row.unwrap().watch_globs, ["lib/**", "app/**"]);
+        // A replay with the same key answers without writing again.
+        assert!(apply(&store, &env, &swap).unwrap().replayed);
+        // Removing a glob the row lacks changes nothing.
+        let mut absent = params("register", "docs/a.md", "g3", None);
+        absent.remove_watch_globs = vec!["src/**".into()];
+        assert!(!apply(&store, &env, &absent).unwrap().changed);
+        let mut both = params("register", "docs/a.md", "g4", None);
+        both.watch_globs = vec!["x/**".into()];
+        both.remove_watch_globs = vec!["x/**".into()];
+        assert!(apply(&store, &env, &both).is_err());
+        let mut builtin = params("register", seeded.doc_path, "g5", None);
+        builtin.remove_watch_globs = vec![seeded.watch_globs[0].to_owned()];
+        let err = apply(&store, &env, &builtin).unwrap_err();
+        assert!(err.contains("built-in rule"), "{err}");
+        let mut unreg = params("unregister", "docs/a.md", "g6", None);
+        unreg.remove_watch_globs = vec!["lib/**".into()];
+        assert!(apply(&store, &env, &unreg).is_err());
     }
 
     #[test]

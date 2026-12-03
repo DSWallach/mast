@@ -14676,6 +14676,134 @@ async fn register_living_doc_rpc_registers_replays_and_flags_a_requirement_the_p
     assert!(register("rpc-3", json!(["REQ-2"])).await.is_err(), "a dropped id cannot be linked again");
 }
 
+/// The R23 ledger actions through the RPC client: edit watch globs, check
+/// drift now, exempt a commit; the details GetLivingDocs carries for them;
+/// and all of it read back after a restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn living_doc_ledger_rpcs_check_drift_exempt_and_edit_globs_and_survive_a_restart() {
+    let (rig, p) = living_doc_rig().await;
+    let space = std::path::PathBuf::from(&rig.space_path);
+    std::fs::write(space.join("docs/a.md"), "# A\n\nSee [the engine](missing.rs).\n").unwrap();
+    git(&space, &["init", "-q"]);
+    git(&space, &["add", "-A"]);
+    git(&space, &["commit", "-q", "-m", "docs"]);
+    let head = git(&space, &["rev-parse", "HEAD"]);
+    let register = |extra: Value, key: &'static str| {
+        let mut params = json!({ "spaceId": SPACE, "projectId": p.project, "docId": "docs/a.md", "operationId": key });
+        params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        rig.client.call(methods::REGISTER_LIVING_DOC, params)
+    };
+    let globs = |reply: &Value| -> Vec<String> {
+        reply["row"]["watchGlobs"].as_array().unwrap().iter().map(|g| g.as_str().unwrap().to_owned()).collect()
+    };
+    let added = register(json!({ "watchGlobs": ["src/**", "crates/**"] }), "lx-reg").await.unwrap();
+    assert!(globs(&added).iter().any(|g| g == "src/**"), "{added}");
+    let removed = register(json!({ "removeWatchGlobs": ["src/**"] }), "lx-rm").await.unwrap();
+    assert_eq!(removed["changed"], true);
+    assert!(!globs(&removed).iter().any(|g| g == "src/**") && globs(&removed).iter().any(|g| g == "crates/**"), "{removed}");
+    assert!(
+        register(json!({ "watchGlobs": ["x/**"], "removeWatchGlobs": ["x/**"] }), "lx-both").await.is_err(),
+        "adding and removing the same glob"
+    );
+    assert!(
+        register(json!({ "op": "unregister", "removeWatchGlobs": ["crates/**"] }), "lx-unreg").await.is_err(),
+        "removing globs on an unregister"
+    );
+
+    // Check drift now reads the newest landed commit, not what the Space folder
+    // has checked out: here a feature commit that fixes the link.
+    let store = rig.core.sessions.agent_tokens().test_living_docs().expect("ledger");
+    store.update(&p.project, |ledger| ledger.landed_commits.push(head.clone())).unwrap();
+    git(&space, &["checkout", "-q", "-b", "feature"]);
+    std::fs::write(space.join("docs/a.md"), "# A\n\nSee the engine.\n").unwrap();
+    git(&space, &["commit", "-q", "-am", "fix the link"]);
+    assert_ne!(git(&space, &["rev-parse", "HEAD"]), head);
+    // The link to a missing file is found at its line.
+    let drift = rig.client.call(methods::CHECK_LIVING_DOC_DRIFT, json!({ "spaceId": SPACE, "projectId": p.project })).await.unwrap();
+    assert_eq!(drift["commit"], head);
+    assert_eq!(drift["changes"][0]["docId"], "repo:docs/a.md", "{drift}");
+
+    // Exempt a commit by its short id; the Space's repository resolves it.
+    let exempt = |commit: &str| {
+        rig.client.call(
+            methods::EXEMPT_LIVING_DOC_COMMIT,
+            json!({ "spaceId": SPACE, "projectId": p.project, "docId": "docs/a.md", "commit": commit, "reason": "typo fix" }),
+        )
+    };
+    let reply = exempt(&head[..8]).await.unwrap();
+    assert_eq!((reply["commit"].as_str(), reply["docId"].as_str()), (Some(head.as_str()), Some("repo:docs/a.md")));
+    assert_eq!(reply["applies"], false, "the commit already landed");
+    let unknown_full = "ab".repeat(20);
+    assert_eq!(exempt(&unknown_full).await.unwrap()["commit"], unknown_full, "a full id the repo lacks is kept");
+    for bad in ["zzzz", "abcdef", "abcdef1", "--all"] {
+        assert!(exempt(bad).await.is_err(), "{bad} is refused");
+    }
+    let other_doc = rig.client.call(
+        methods::EXEMPT_LIVING_DOC_COMMIT,
+        json!({ "spaceId": SPACE, "projectId": p.project, "docId": "docs/none.md", "commit": head, "reason": "r" }),
+    );
+    assert!(other_doc.await.is_err(), "an untracked document");
+    let not_project = rig.client.call(methods::CHECK_LIVING_DOC_DRIFT, json!({ "spaceId": SPACE, "projectId": p.ticket }));
+    assert!(not_project.await.is_err(), "a ticket is not a project");
+
+    let check = |reply: &Value| {
+        assert_eq!(reply["driftCheckedCommit"], head, "{reply}");
+        let detail = &reply["details"].as_array().unwrap().iter().find(|d| d["docId"] == "repo:docs/a.md").unwrap();
+        assert_eq!(detail["status"], "drifted", "{detail}");
+        assert_eq!(detail["reason"], "1 finding");
+        assert_eq!(detail["since"]["commit"], head);
+        assert_eq!(detail["findings"], json!([{ "kind": "missingFile", "symbol": "missing.rs", "line": 3 }]));
+        let exempted: Vec<&str> = detail["exemptions"].as_array().unwrap().iter().map(|e| e["commit"].as_str().unwrap()).collect();
+        assert_eq!(exempted, [head.as_str(), unknown_full.as_str()]);
+        let kinds: Vec<&str> = detail["history"].as_array().unwrap().iter().map(|e| e["kind"].as_str().unwrap()).collect();
+        for kind in ["added", "watchGlobsChanged", "statusChanged", "exempted"] {
+            assert!(kinds.contains(&kind), "{kind} in {kinds:?}");
+        }
+    };
+    let read = json!({ "spaceId": SPACE, "projectId": p.project });
+    check(&rig.client.call(methods::GET_LIVING_DOCS, read.clone()).await.unwrap());
+    let rig = restarted(rig, || {}).await;
+    check(&rig.client.call(methods::GET_LIVING_DOCS, read).await.unwrap());
+}
+
+/// Concurrent ledger edits through the RPC client all land: none is lost to
+/// another's read-modify-write.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_living_doc_ledger_edits_are_all_kept() {
+    let (rig, p) = living_doc_rig().await;
+    rig.client
+        .call(methods::REGISTER_LIVING_DOC, json!({ "spaceId": SPACE, "projectId": p.project, "docId": "docs/a.md", "operationId": "cc-reg" }))
+        .await
+        .unwrap();
+    let calls = (0..8).map(|n| {
+        let (client, project) = (&rig.client, p.project.clone());
+        async move {
+            let glob = client.call(
+                methods::REGISTER_LIVING_DOC,
+                json!({ "spaceId": SPACE, "projectId": project, "docId": "docs/a.md", "watchGlobs": [format!("dir{n}/**")], "operationId": format!("cc-glob-{n}") }),
+            );
+            let exempt = client.call(
+                methods::EXEMPT_LIVING_DOC_COMMIT,
+                json!({ "spaceId": SPACE, "projectId": project, "docId": "docs/a.md", "commit": format!("{n:040x}"), "reason": format!("r{n}") }),
+            );
+            let (glob, exempt) = tokio::join!(glob, exempt);
+            glob.unwrap();
+            exempt.unwrap();
+        }
+    });
+    futures::future::join_all(calls).await;
+    let reply = rig.client.call(methods::GET_LIVING_DOCS, json!({ "projectId": p.project })).await.unwrap();
+    let globs = reply["rows"][0]["watchGlobs"].as_array().unwrap();
+    let exemptions = reply["details"][0]["exemptions"].as_array().unwrap();
+    for n in 0..8 {
+        assert!(globs.iter().any(|g| g == &json!(format!("dir{n}/**"))), "dir{n} kept: {reply}");
+        assert!(exemptions.iter().any(|e| e["commit"] == format!("{n:040x}")), "exemption {n} kept: {reply}");
+    }
+    let history = reply["details"][0]["history"].as_array().unwrap();
+    assert_eq!(history.iter().filter(|e| e["kind"] == "exempted").count(), 8);
+    assert_eq!(history.iter().filter(|e| e["kind"] == "watchGlobsChanged").count(), 8);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn artifact_get_plan_falls_back_to_the_project_plan_and_lists_its_living_docs() {
     use mast_proto::StandingRoleKind;

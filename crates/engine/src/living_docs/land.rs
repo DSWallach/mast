@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use super::{DocStatusChange, KnownSymbols, LivingDocStore, REPO_PREFIX, RepoTree};
 use crate::merge_queue::{LandHook, LandMarker, LandedRecord, MergeQueue};
 
-fn git(dir: &Path, args: &[&str]) -> Result<Output, String> {
+pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<Output, String> {
     let mut command = mast_harness::git_command();
     command
         .current_dir(dir)

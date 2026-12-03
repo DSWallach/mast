@@ -248,6 +248,7 @@ mod tests {
                 work_item_id: "proj".into(),
                 summary: format!("D-{n} is replaced by D-99: replace 'old {n}' with 'new {n}'"),
                 key: format!("directive:d{n}"),
+                ..Default::default()
             })
             .collect();
         owed

@@ -17,6 +17,7 @@ pub mod doc_gate;
 pub mod dreaming;
 pub mod drift;
 pub mod env;
+pub mod history;
 pub mod inventory;
 pub mod land;
 pub mod read;
