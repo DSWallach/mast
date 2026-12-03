@@ -236,6 +236,7 @@ impl ScheduledTasksPage {
         self.editor.is_some() || self.requested_task.is_some()
     }
 
+    #[cfg(feature = "snapshot")]
     /// Five tasks in every state, their runs, and the first open in the
     /// definition pane: the `scheduled` preview and the ui-driver scenario.
     pub(crate) fn offline_table_fixture(
