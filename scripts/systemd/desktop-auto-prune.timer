@@ -1,0 +1,9 @@
+[Unit]
+Description=Run desktop-auto-prune every 10 minutes
+
+[Timer]
+OnCalendar=*:0/10
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target
