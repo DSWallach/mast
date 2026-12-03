@@ -30,7 +30,7 @@ steps:
   - expect:
       visible: "#combine-role-with-item-toggle-off"
     caption: The setting reads off.
-  - key: "escape"
+  - click: "#settings-back"
     caption: Close Settings.
   - expect:
       visible: "#outline-row-manager:*"
@@ -54,7 +54,7 @@ steps:
   - expect:
       visible: "#combine-role-with-item-toggle-on"
     caption: The setting reads on.
-  - key: "escape"
+  - click: "#settings-back"
     caption: Close Settings.
   - expect:
       not_visible: "#outline-row-manager:*"
