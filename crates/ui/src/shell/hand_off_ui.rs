@@ -25,6 +25,7 @@ impl HandOffWorker {
     }
 
     /// One line: title, status and open requests.
+    #[cfg(test)]
     pub(super) fn label(&self) -> String {
         let requests = self
             .requests

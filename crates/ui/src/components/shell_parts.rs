@@ -2045,17 +2045,6 @@ pub(crate) fn start_chat_validation_issue(
         )
 }
 
-pub(crate) fn start_chat_worktree_input(theme: &Theme) -> gpui::Div {
-    div()
-        .ml(px(22.0))
-        .px(px(8.0))
-        .py(px(4.0))
-        .rounded(px(6.0))
-        .border_1()
-        .border_color(theme.border_strong)
-        .bg(theme.input_bg)
-}
-
 pub(crate) fn start_chat_prompt(theme: &Theme) -> gpui::Div {
     div()
         .relative()
