@@ -28,7 +28,7 @@ steps:
   - click: "#right-surface-item-tab"
     caption: Pick the Item tab.
   - expect:
-      visible: "#work-item-details"
+      visible: "#chat-item-path"
     criterion: compact-dock.pane-is-main
     caption: The Item tab is the main window.
   - expect:
@@ -56,13 +56,13 @@ steps:
     caption: Press ⌘J to expand the dock.
   - expect:
       visible: "#pane-dock"
-      not_visible: "#work-item-details"
+      not_visible: "#chat-item-path"
     criterion: compact-dock.expand
     caption: The dock fills the column; the pane keeps only its tab strip.
   - key: "mod-j"
     caption: Press ⌘J again to collapse the dock.
   - expect:
-      visible: "#work-item-details"
+      visible: "#chat-item-path"
     criterion: compact-dock.collapse
     caption: The Item tab is back above the dock.
   - key: "escape"
