@@ -2118,13 +2118,11 @@ impl QuotaBroker {
             }
             Freshness::Fresh | Freshness::Expired => true,
         };
+        let (fraction, scaled) =
+            admission_figures(limiting.used, limiting.pending, limiting.cost, receipt.cap);
         if freshness == Freshness::Expired || !aged_fits {
             receipt.verdict = AdmissionVerdict::ReadingStale;
-        } else if {
-            let (fraction, scaled) =
-                admission_figures(limiting.used, limiting.pending, limiting.cost, receipt.cap);
-            fits(fraction, scaled, receipt.cap)
-        } {
+        } else if fits(fraction, scaled, receipt.cap) {
             receipt.verdict = AdmissionVerdict::Reserved;
             receipt.reservation = Some(Self::reserve_locked(
                 &mut state, provider, source, res_scope, cost, now,
