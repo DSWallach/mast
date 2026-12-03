@@ -260,8 +260,8 @@ impl Shell {
         cx: &Context<Self>,
     ) -> [Option<String>; 2] {
         let state = self.state.read(cx);
-        let snapshot = state.work_outline(space_id).snapshot();
-        CHOICES.map(|choice| set_role::refusal_with_chats(snapshot.map(|s| &**s), &state.chats, item_id, adopting, choice))
+        let snapshot = state.work_outline(space_id).snapshot().cloned();
+        CHOICES.map(|choice| set_role::refusal_with_chats(snapshot.as_deref(), &state.chats, item_id, adopting, choice))
     }
 }
 
