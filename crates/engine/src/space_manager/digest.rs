@@ -19,6 +19,7 @@ use crate::workspace_host::WorkspaceHost;
 pub struct DigestRoute {
     /// The Space Manager's chat (before any hand-off redirect).
     pub space_manager_chat: String,
+    pub space_id: String,
     /// The project the report is about: the role's scope item.
     pub project_item_id: String,
     pub from_role: StandingRoleKind,
@@ -47,8 +48,9 @@ pub fn live_space_manager(workspace: &WorkspaceHost, space_id: &str, device_id: 
     (!chat.archived && chat.device_id == device_id && chat.space_id.as_deref() == Some(space_id)).then_some(holder)
 }
 
-/// Where `from`'s report goes when it is a project digest for the Space
-/// Manager, or `None` when it follows the parent link as before.
+/// Where `from`'s project digest goes, when `from` holds a project role and
+/// its Space has a live Space Manager here. The report itself still goes to
+/// a live parent; the Space Manager then gets a digest copy.
 pub fn route(workspace: &WorkspaceHost, from: &str, device_id: &str) -> Option<DigestRoute> {
     let chat = workspace.chat(from).ok().flatten()?;
     let space_id = chat.space_id?;
@@ -59,6 +61,7 @@ pub fn route(workspace: &WorkspaceHost, from: &str, device_id: &str) -> Option<D
     let space_manager_chat = live_space_manager(workspace, &space_id, device_id)?;
     (space_manager_chat != from).then_some(DigestRoute {
         space_manager_chat,
+        space_id,
         project_item_id: role.scope_item_id,
         from_role: role.role,
     })
@@ -67,12 +70,44 @@ pub fn route(workspace: &WorkspaceHost, from: &str, device_id: &str) -> Option<D
 /// The digest the Space Manager reads for a project role's `report`, within
 /// [`mast_proto::MAX_LEAD_DIGEST_TOKENS`]. `done` marks a completion.
 pub fn project_digest(route: &DigestRoute, from: &str, report: &str, done: bool) -> String {
-    let mut digest = LeadDigest::from_report(&route.project_item_id, from, report);
+    let (blockers, rest): (Vec<&str>, Vec<&str>) = report.lines().partition(|line| blocker_text(line).is_some());
+    let mut digest = LeadDigest::from_report(&route.project_item_id, from, &rest.join("\n"));
+    digest.blockers = blockers.into_iter().filter_map(blocker_text).map(str::to_owned).collect();
     digest.from_role = Some(route.from_role);
     if done {
         digest.status = LeadDigestStatus::Done;
     }
     digest.bounded().render()
+}
+
+/// When `space_id`'s current Space status says it was written
+/// (`updatedAtMs`), or 0 when it has none or it cannot be read.
+pub fn space_status_updated_at(workspace: &WorkspaceHost, space_id: &str) -> i64 {
+    workspace
+        .artifacts_of_space(space_id)
+        .into_iter()
+        .filter(|artifact| artifact.archived_at.is_none())
+        .filter(|artifact| artifact.role.as_deref().is_some_and(mast_proto::is_space_status_role))
+        .filter_map(|artifact| std::fs::read_to_string(&artifact.stored_path).ok())
+        .filter_map(|content| mast_proto::validate_space_status(&content).ok())
+        .map(|status| status.updated_at_ms)
+        .max()
+        .unwrap_or(0)
+}
+
+/// The text of a `Blocker: …` or `Blocked: …` line (any case), if it is one.
+fn blocker_text(line: &str) -> Option<&str> {
+    let line = line.trim();
+    let (head, text) = line.split_once(':')?;
+    let head = head.trim().trim_start_matches(['-', '*']).trim();
+    (head.eq_ignore_ascii_case("blocker") || head.eq_ignore_ascii_case("blocked"))
+        .then(|| text.trim())
+        .filter(|text| !text.is_empty())
+}
+
+/// Whether a rendered project digest says Done.
+pub fn is_done(rendered: &str) -> bool {
+    rendered.lines().next().is_some_and(|header| header.ends_with("status: Done"))
 }
 
 /// The key prefix of `project`'s held digests: a newer one replaces them.
@@ -87,6 +122,7 @@ mod tests {
     fn route() -> DigestRoute {
         DigestRoute {
             space_manager_chat: "sm".into(),
+            space_id: "space".into(),
             project_item_id: "proj".into(),
             from_role: StandingRoleKind::Manager,
         }
@@ -100,6 +136,15 @@ mod tests {
         assert!(digest.contains("Release cut."));
         assert!(mast_proto::approx_tokens(&digest) <= mast_proto::MAX_LEAD_DIGEST_TOKENS);
         assert!(project_digest(&route(), "mgr", "All done", true).contains("status: Done"));
+    }
+
+    #[test]
+    fn blocker_lines_become_the_digests_blockers() {
+        let digest = project_digest(&route(), "mgr", "Release slipped\nBlocker: CI is red\n- blocked: waiting on keys", false);
+        assert!(digest.contains("\nBlocker: CI is red") && digest.contains("\nBlocker: waiting on keys"), "{digest}");
+        assert!(!digest.contains("blocked:"), "{digest}");
+        assert!(!is_done(&digest));
+        assert!(is_done(&project_digest(&route(), "mgr", "Shipped", true)));
     }
 
     #[test]

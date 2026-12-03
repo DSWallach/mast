@@ -28,7 +28,9 @@ Turning the role off takes its rights away at the chat's next call, drops its pe
 
 The Space Manager reads its duties from built-in instructions placed ahead of your Space root instructions: report, tidy and coordinate. It keeps a **Space status** current, with one ask per topic and one line per project. It tidies the outline: it archives finished chats whose reports are in, completes items whose children are all done, merges duplicate Required Actions, and flags items idle for 14 days, closing them only with your approval. It routes requests that belong to no project and never does project work.
 
-While the Space Manager is on and its chat is live, each project's Manager or Coordinator reports to it as a short project digest, whatever chat started that role. Digests that arrive together wake it once, and a newer digest from the same project replaces the older one. Workers' events never reach it; it hears about a project only through that project's digest. With the role off, project reports go where they did before.
+While the Space Manager is on and its chat is live, it gets a short digest of each report from a project's Manager or Coordinator. If that role has a live parent chat, the parent still gets the full report and the Space Manager gets a copy of the digest; with no parent, or an archived one, the digest goes to the Space Manager alone. Digests that arrive together wake it once. A newer digest from the same project replaces the older one, keeps its blockers, and stays Done if either digest said Done. Workers' events never reach it; it hears about a project only through that project's digest. Chats it starts itself report to it as usual. With the role off, project reports go where they did before.
+
+If the Space status is more than 24 hours old and a digest or outline change has arrived since, the Space Manager is woken once to refresh it, at most once a day. An idle Space is never nudged.
 
 ## Colours
 

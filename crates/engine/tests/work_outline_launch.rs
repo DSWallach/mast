@@ -12995,10 +12995,40 @@ async fn digest_routing_with_and_without_space_manager() {
     assert_eq!(sent.parent_chat_id, manager);
     assert!(held_reports(&rig, &sm).iter().all(|r| !r.contains("LEAD-NOTE")));
 
+    // The Space Manager's own direct child reports to it as any child does.
+    let child = launch(&rig, &params(&rig, "sm-child", "Space Manager helper")).await.unwrap().chat_id;
+    rig.core.workspace.set_chat_parent(&child, Some(&sm), "user", 1).unwrap();
+    rig.core.orchestrator_wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
+    let sent = rig.core.orchestrator_wakes.report_to_parent(&child, "SM-CHILD sweep done").await.unwrap();
+    assert_eq!(sent.parent_chat_id, sm);
+    assert_eq!(held_reports(&rig, &sm).iter().filter(|r| r.contains("SM-CHILD")).count(), 1);
+
+    // A live parent keeps the report; the Space Manager gets a digest copy.
+    let (_, boss) = second_project_manager(&rig, "project-boss").await;
+    rig.core.workspace.set_chat_parent(&manager, Some(&boss), "user", 2).unwrap();
+    rig.core.orchestrator_wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
+    let sent = rig.core.orchestrator_wakes.report_to_parent(&manager, "PROJ-A copied up").await.unwrap();
+    assert_eq!(sent.parent_chat_id, boss);
+    wait_for(
+        || held_reports(&rig, &boss).iter().any(|r| r.contains("PROJ-A copied up")) || rig.mock.turns().iter().any(|t| t.prompt.contains("PROJ-A copied up")),
+        "the parent's report",
+    )
+    .await;
+    let copies: Vec<String> = held_reports(&rig, &sm).into_iter().filter(|r| r.contains("PROJ-A copied up")).collect();
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    assert!(copies[0].starts_with(&header), "{}", copies[0]);
+    // The parent gone: the Space Manager gets the digest alone.
+    rig.core.workspace.set_chat_archived(&boss, true).unwrap();
+    rig.core.orchestrator_wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
+    let sent = rig.core.orchestrator_wakes.report_to_parent(&manager, "PROJ-A orphaned").await.unwrap();
+    assert_eq!(sent.parent_chat_id, sm);
+    assert!(held_reports(&rig, &sm).iter().any(|r| r.starts_with(&header) && r.contains("PROJ-A orphaned")));
+
     // Turned off: back to the behaviour without one.
     space_manager_enabled(&rig, false, "sm-off").await;
     let refused = rig.core.orchestrator_wakes.report_to_parent(&manager, "PROJ-A after").await.unwrap_err();
-    assert!(refused.contains("no parent chat"), "{refused}");
+    assert!(refused.contains("archived"), "{refused}");
+    assert!(held_reports(&rig, &sm).iter().all(|r| !r.contains("PROJ-A after")));
     rig.core.shutdown().await;
 }
 
@@ -13065,6 +13095,63 @@ async fn space_manager_wakes_once_per_digest_batch() {
     assert!(woken[0].prompt.contains("PROJ-B-ONLY"), "{}", woken[0].prompt);
     assert!(!woken[0].prompt.contains("PROJ-A-FIRST"), "{}", woken[0].prompt);
     assert!(held_reports(&rig, &sm).is_empty());
+
+    // Coalescing: Done holds if either digest said it; the newest blockers win.
+    let done = mast_proto::ReportCompletion { tested_sha: "abcdef1".into(), evidence: "tests green".into(), ..Default::default() };
+    wakes.report_to_parent_with(&manager_b, "PROJ-B shipped\nBlocker: old CI red", Some(&done)).await.unwrap();
+    wakes.report_to_parent(&manager_b, "PROJ-B follow-up\nBlocker: keys pending").await.unwrap();
+    let held = held_reports(&rig, &sm);
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert!(held[0].lines().next().unwrap().ends_with("status: Done"), "{}", held[0]);
+    assert!(held[0].contains("\nBlocker: keys pending") && !held[0].contains("old CI red"), "{}", held[0]);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn space_manager_is_nudged_once_when_its_status_is_stale_and_the_space_moved() {
+    use mast_engine::orchestrator_wakes::SPACE_STATUS_NUDGE_MS;
+    let (rig, manager) = lead_rig().await;
+    let sm = live_space_manager(&rig).await;
+    let wakes = &rig.core.orchestrator_wakes;
+    // Held or delivered, by id: a delivered nudge still counts.
+    let held_nudges = || {
+        let status = wakes.status(&sm);
+        let ids: std::collections::HashSet<String> = status
+            .held
+            .iter()
+            .chain(&status.recent)
+            .filter(|e| e.summary.contains("Space status is more than 24 h old"))
+            .map(|e| e.id.clone())
+            .collect();
+        ids.len()
+    };
+    // A fresh status: activity does not nudge.
+    let status = json!({ "updatedAtMs": chrono::Utc::now().timestamp_millis(), "summary": "One project moving" }).to_string();
+    role_tool(&rig, &sm, "sm-status", "artifact_publish",
+        json!({ "title": "Space status", "role": "space-status", "content": status, "idempotencyKey": "space-status" })).await.unwrap();
+    wakes.test_advance_clock(1_000);
+    wakes.report_to_parent(&manager, "PROJ-A moved").await.unwrap();
+    wakes.nudge_stale_space_statuses().await;
+    assert_eq!(held_nudges(), 0, "the status is fresh");
+
+    // Past 24 h with activity since the status: exactly one nudge.
+    wakes.test_advance_clock(SPACE_STATUS_NUDGE_MS + 60_000);
+    wakes.nudge_stale_space_statuses().await;
+    wakes.nudge_stale_space_statuses().await;
+    assert_eq!(held_nudges(), 1);
+    // More activity, but within 24 h of the nudge: none.
+    wakes.test_advance_clock(60_000);
+    wakes.report_to_parent(&manager, "PROJ-A moved again").await.unwrap();
+    wakes.nudge_stale_space_statuses().await;
+    assert_eq!(held_nudges(), 1);
+    // 24 h later, with that activity since the nudge: one more.
+    wakes.test_advance_clock(SPACE_STATUS_NUDGE_MS);
+    wakes.nudge_stale_space_statuses().await;
+    assert_eq!(held_nudges(), 2);
+    // Idle for another day: an idle Space is never nudged.
+    wakes.test_advance_clock(SPACE_STATUS_NUDGE_MS + 60_000);
+    wakes.nudge_stale_space_statuses().await;
+    assert_eq!(held_nudges(), 2);
     rig.core.shutdown().await;
 }
 
