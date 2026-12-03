@@ -1640,8 +1640,20 @@ impl OrchestratorWakes {
             if let Some(target) = target {
                 let this = self.clone();
                 let (from, to) = (holder.to_owned(), target.clone());
-                let moved = tokio::task::spawn_blocking(move || this.inner.workspace.reparent_chat_children(&from, &to)).await;
-                if let Ok(Ok(moved)) = moved {
+                let moved = match tokio::task::spawn_blocking(move || this.inner.workspace.reparent_chat_children(&from, &to)).await {
+                    Ok(Ok(moved)) => moved,
+                    // Nothing moves and the marker stays unset, so a later
+                    // pass or a restart retries.
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, holder, target = %target, "could not re-parent a completed role's children; retrying on a later pass");
+                        continue;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, holder, target = %target, "could not re-parent a completed role's children; retrying on a later pass");
+                        continue;
+                    }
+                };
+                {
                     let sub_roles = roles.iter()
                         .filter(|r| crate::coordination_tier::is_item_role(r.role))
                         .filter_map(|r| r.current_chat_id.as_deref())

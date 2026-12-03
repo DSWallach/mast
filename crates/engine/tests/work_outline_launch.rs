@@ -10537,6 +10537,44 @@ async fn a_reopened_item_tells_its_new_holder_again() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_failed_reparent_on_completion_moves_nothing_and_a_later_pass_converges() {
+    let (rig, manager) = lead_rig().await;
+    let slice = lead_item(&rig, "Slice", None, json!({})).await;
+    let lead = start_lead(&rig, &slice, "lead", Some(&manager)).await.unwrap();
+    let nested = lead_item(&rig, "Nested", Some(&slice), json!({})).await;
+    let sub = start_role(&rig, Lead, &nested, "sub", Some(&lead)).await.unwrap();
+    let leaf = lead_item(&rig, "Leaf", Some(&slice), json!({})).await;
+    let worker = start_worker(&rig, &leaf, "leaf", &lead).await.unwrap();
+    rig.core.orchestrator_wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
+    rig.core.orchestrator_wakes.report_to_parent(&worker, "RETRY-REPORT").await.unwrap();
+    assert!(held_report(&rig.core, &lead, "RETRY-REPORT"));
+
+    rig.core.workspace.set_fail_reparent_chat_children(true);
+    complete_item(&rig, &slice, "complete-slice").await;
+    wake_pass(&rig).await;
+    // The failed pass moved nothing and recorded nothing.
+    assert_eq!(parent_of(&rig, &sub).as_deref(), Some(lead.as_str()));
+    assert_eq!(parent_of(&rig, &worker).as_deref(), Some(lead.as_str()));
+    assert!(held_report(&rig.core, &lead, "RETRY-REPORT"), "the wakes stay with the holder");
+    assert!(!held_report(&rig.core, &manager, "RETRY-REPORT"));
+    assert_eq!(final_status_wakes(&rig.core, &lead), 0);
+    assert!(!rig.core.workspace.standing_role_completion_notified(Lead, &slice));
+
+    // Once the write works again, the next pass retries and converges, once.
+    rig.core.workspace.set_fail_reparent_chat_children(false);
+    wake_pass(&rig).await;
+    assert_eq!(parent_of(&rig, &sub).as_deref(), Some(manager.as_str()));
+    assert_eq!(parent_of(&rig, &worker).as_deref(), Some(manager.as_str()));
+    assert!(held_report(&rig.core, &manager, "RETRY-REPORT"));
+    assert!(!held_report(&rig.core, &lead, "RETRY-REPORT"));
+    assert_eq!(final_status_wakes(&rig.core, &lead), 1);
+    assert!(rig.core.workspace.standing_role_completion_notified(Lead, &slice));
+    wake_pass(&rig).await;
+    assert_eq!(final_status_wakes(&rig.core, &lead), 1, "a further pass changes nothing");
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_archived_holder_is_not_told_but_its_work_still_moves_up() {
     let (rig, manager) = lead_rig().await;
     let slice = lead_item(&rig, "Slice", None, json!({})).await;
@@ -10693,6 +10731,27 @@ async fn a_coordinators_first_prompt_starts_with_its_instructions() {
     let at = turn.prompt.find(first_line).unwrap_or_else(|| panic!("no Coordinator instructions: {}", turn.prompt));
     assert!(turn.prompt.contains("You cannot start sub-roles."), "{}", turn.prompt);
     assert!(at < turn.prompt.find("Run this slice").unwrap(), "the instructions come before the task: {}", turn.prompt);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_coordinators_preface_names_the_configured_worker_model() {
+    let (rig, manager) = lead_rig().await;
+    rig.client
+        .call(methods::WORK_OUTLINE_MUTATE, json!({
+            "op": "setRoleModelDefault", "spaceId": SPACE, "role": "worker",
+            "model": { "value": { "harness": "mock", "model": "model-configured" } },
+            "operationId": "coord-worker-model"
+        }))
+        .await
+        .unwrap();
+    let slice = lead_item(&rig, "Coordinated", None, json!({})).await;
+    start_role(&rig, Coordinator, &slice, "coordinator", Some(&manager)).await.unwrap();
+    wait_for(|| rig.mock.turns().iter().any(|t| t.prompt.contains("Run this slice")), "the Coordinator's first turn").await;
+    let turn = rig.mock.turns().into_iter().find(|t| t.prompt.contains("Run this slice")).unwrap();
+    assert!(turn.prompt.contains("Workers start on mock (model-configured)"), "{}", turn.prompt);
+    let default = mast_proto::default_manager_worker_model();
+    assert_ne!(default.model.as_deref(), Some("model-configured"));
     rig.core.shutdown().await;
 }
 

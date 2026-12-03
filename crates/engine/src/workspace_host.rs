@@ -267,6 +267,8 @@ struct WorkspaceHostInner {
     /// whole truth, so local writes settle into it instead of queueing
     /// forever (see `RegistryDoc::settle_pending_locally`).
     local_authority: std::sync::atomic::AtomicBool,
+    /// Test hook: `reparent_chat_children` fails while set.
+    fail_reparent: std::sync::atomic::AtomicBool,
 }
 
 /// "This peer is alive" callback (device id) — see `WorkspaceHost::set_peer_alive_hook`.
@@ -522,6 +524,7 @@ impl WorkspaceHost {
                 pending_ledger_marks: Mutex::new(Vec::new()),
                 approval_proposals: Default::default(),
                 local_authority: std::sync::atomic::AtomicBool::new(local_authority),
+                fail_reparent: std::sync::atomic::AtomicBool::new(false),
             }),
         };
         // Persist immediately: after this boot the migration source is never
@@ -952,7 +955,17 @@ impl WorkspaceHost {
 
     /// Re-parent `from`'s children under `to` without hand-off provenance.
     pub fn reparent_chat_children(&self, from: &str, to: &str) -> Result<Vec<String>, String> {
+        if self.inner.fail_reparent.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("injected re-parent failure".into());
+        }
         self.mutate(|doc| Ok(doc.reparent_chat_children(from, to)))
+    }
+
+    /// Make `reparent_chat_children` fail until cleared. For tests of that
+    /// error path.
+    #[doc(hidden)]
+    pub fn set_fail_reparent_chat_children(&self, fail: bool) {
+        self.inner.fail_reparent.store(fail, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub fn hand_off_chat_children(&self, from: &str, to: &str, actor: &str, at_ms: i64) -> Result<(Vec<String>, bool), String> {
