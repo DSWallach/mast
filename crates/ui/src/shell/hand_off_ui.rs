@@ -14,14 +14,14 @@ pub(super) struct HandOffWorker {
 }
 
 impl HandOffWorker {
-    fn status_word(&self) -> &'static str {
-        match self.status {
-            Some(mast_proto::SessionStatus::Idle) => "Idle",
-            Some(mast_proto::SessionStatus::Working) => "Working",
-            Some(mast_proto::SessionStatus::AwaitingInput) => "Awaiting input",
-            Some(mast_proto::SessionStatus::Errored) => "Errored",
-            None => "Unknown",
-        }
+    /// `None` when the worker has no live status yet: the row then shows only its title.
+    fn status_word(&self) -> Option<&'static str> {
+        Some(match self.status? {
+            mast_proto::SessionStatus::Idle => "Idle",
+            mast_proto::SessionStatus::Working => "Working",
+            mast_proto::SessionStatus::AwaitingInput => "Awaiting input",
+            mast_proto::SessionStatus::Errored => "Errored",
+        })
     }
 
     /// One line: title, status and open requests.
@@ -31,7 +31,8 @@ impl HandOffWorker {
             .requests
             .map(|count| format!("{count} open requests"))
             .unwrap_or_else(|| "Request count unavailable".into());
-        format!("{} \u{b7} {} \u{b7} {}", self.title, self.status_word(), requests)
+        let status = self.status_word().unwrap_or("No status");
+        format!("{} \u{b7} {status} \u{b7} {requests}", self.title)
     }
 }
 
@@ -588,10 +589,9 @@ pub(super) fn hand_off_card(
             let tag = worker.requests.filter(|count| *count > 0).map(|count| {
                 parts::dialog_tag(theme, if count == 1 { "1 open request".to_string() } else { format!("{count} open requests") }, theme.warning).ml(px(4.0))
             });
-            let title = if parts::shows_detail(theme) {
-                format!("{} \u{b7} {}", worker.title, worker.status_word())
-            } else {
-                worker.title.clone()
+            let title = match worker.status_word() {
+                Some(status) if parts::shows_detail(theme) => format!("{} \u{b7} {status}", worker.title),
+                _ => worker.title.clone(),
             };
             list = list.child(parts::dialog_worker_row(theme, index, worker_dot(theme, worker), title, tag));
         }
@@ -632,7 +632,7 @@ pub(super) fn hand_off_card(
                 .items_center()
                 .gap(px(6.0))
                 .min_w_0()
-                .child(parts::dialog_footer_meta(theme, "Successor:"))
+                .child(parts::dialog_footer_meta(theme, "Successor:").flex_none())
                 .child(dialog.pickers.clone()),
         )
         .child(div().flex_1())
