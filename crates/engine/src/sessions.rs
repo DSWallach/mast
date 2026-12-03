@@ -693,6 +693,7 @@ impl SessionsEngine {
             match standing.role {
                 StandingRoleKind::Manager => ProfileRole::Manager,
                 StandingRoleKind::Lead => ProfileRole::Lead,
+                StandingRoleKind::Coordinator => ProfileRole::Coordinator,
                 StandingRoleKind::Assistant => ProfileRole::Interactive,
             }
         } else if workspace.peer_lead_item(chat_id).is_some() {

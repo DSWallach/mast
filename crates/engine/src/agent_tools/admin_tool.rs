@@ -701,7 +701,7 @@ impl AgentToolsService {
             if step.get("op").and_then(Value::as_str) == Some("adopt_manager") {
                 let project = text(step, "projectId").map_err(at)?;
                 lines.push(format!("Make chat {} the Manager of {}", title(&chat_id), project));
-                ops.push(Op::Adopt(mast_proto::AdoptManagerChatParams { project_item_id: project, chat_id, operation_id: op_for(i), target_device_id: None }));
+                ops.push(Op::Adopt(mast_proto::AdoptManagerChatParams { project_item_id: project, chat_id, operation_id: op_for(i), target_device_id: None, role: None }));
             } else {
                 let parent = match step.get("parentChatId") {
                     None | Some(Value::Null) => None,
