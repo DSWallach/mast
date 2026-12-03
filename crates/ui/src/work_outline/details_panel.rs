@@ -413,8 +413,6 @@ pub(crate) struct WorkItemDetails {
     /// Milestone 4: the Space-level Required Actions list (this item's
     /// subtree, or the whole Space on the Space-root variant).
     required_actions: Entity<super::required_actions_view::RequiredActionsList>,
-    /// Space settings → Roles: the Space Manager row (Space root only), made on first render.
-    pub(crate) space_manager_settings: Option<Entity<crate::settings::space_manager::SpaceManagerSettings>>,
     pub(crate) template_proposals_open: bool,
     pub(crate) proposal_review: Option<ProposalReview>,
     proposal_input: Entity<ComposerInput>,
@@ -718,7 +716,6 @@ impl WorkItemDetails {
             execution_validation: Default::default(),
             execution_error: None,
             required_actions,
-            space_manager_settings: None,
             template_proposals_open: false,
             proposal_review: None,
             proposal_input,

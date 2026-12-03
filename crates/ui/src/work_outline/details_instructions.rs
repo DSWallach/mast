@@ -1227,22 +1227,6 @@ impl WorkItemDetails {
             vec![one(models), one(Some(review_launch)), one(Some(pr_prompts))],
             theme,
         );
-        let space_manager = self
-            .space_manager_settings
-            .clone()
-            .filter(|settings| settings.read(cx).space_id() == self.space_id)
-            .unwrap_or_else(|| {
-                let (state, shell, space_id) = (self.state.clone(), self.shell.clone(), self.space_id.clone());
-                let settings = cx.new(|cx| crate::settings::space_manager::SpaceManagerSettings::new(state, shell, space_id, cx));
-                self.space_manager_settings = Some(settings.clone());
-                settings
-            });
-        let roles = section_group(
-            "details-group-roles",
-            "Roles",
-            vec![Some(space_manager.into_any_element())],
-            theme,
-        );
         let integrations = section_group(
             "details-group-integrations",
             "Integrations",
@@ -1254,7 +1238,6 @@ impl WorkItemDetails {
                 .debug_selector(|| "space-root-details".into())
                 .child(crate::components::outline_space_title(theme))
                 .children(attention)
-                .children(roles)
                 .children(instruction_group)
                 .children(automation)
                 .children(models_review)

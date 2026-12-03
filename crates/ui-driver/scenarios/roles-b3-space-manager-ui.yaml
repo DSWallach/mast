@@ -7,16 +7,18 @@ world: { preset: space-manager, seed: 1 }
 screenshot: every-step
 steps:
   - settle
-  - click: "#outline-space-root-entry"
-    caption: Open the Space root page.
-  # Settings: Space settings → Roles.
+  - key: "mod-,"
+    caption: Open Settings.
+  - click: "#settings-nav-Space Manager"
+    caption: Open Settings → Space Manager.
+  # Settings → Space Manager (Phase 1 placement; Space root Details hosting is Phase 2).
   - expect:
       visible: "#space-manager-row"
       within: "#space-manager-headline"
       text: "Space Manager · watching 2 projects"
       timeout_ms: 10000
     criterion: SM-C-1.settings.light
-    caption: Roles shows the Space Manager row in magenta, on, watching both projects.
+    caption: Settings → Space Manager shows the row in magenta, on, watching both projects.
   - expect: { visible: "#space-manager-perks" }
     caption: The perk grid lists Reports, Tidies, Read-only and Full Space rights.
   - expect: { visible: "#space-manager-open" }
@@ -57,8 +59,10 @@ steps:
     criterion: SM-C-1.ask.light
     caption: Approve sends the Space Manager chat "Approve · Approve the search release [release-search]" and opens that chat.
   - settle
-  - click: "#outline-space-root-entry"
-    caption: Back to the Space root page.
+  - key: "mod-,"
+    caption: Back to Settings.
+  - click: "#settings-nav-Space Manager"
+    caption: Open Settings → Space Manager.
   - click: "#space-manager-open-status"
     caption: Open the Space status again.
   - click: "#space-briefing-ask-1-project"
@@ -66,8 +70,10 @@ steps:
     caption: The project chip opens the Features item.
   - settle
   # The off state.
-  - click: "#outline-space-root-entry"
-    caption: Back to the Space root page.
+  - key: "mod-,"
+    caption: Back to Settings.
+  - click: "#settings-nav-Space Manager"
+    caption: Open Settings → Space Manager.
   - click: "#space-manager-switch"
     caption: Turn the Space Manager off.
   - expect:

@@ -20,6 +20,49 @@ impl Shell {
         page.into_any_element()
     }
 
+    /// Settings → Space Manager for the selected Space: the same card the
+    /// Space root Details will host once T6's accordion lands.
+    pub(super) fn space_manager_settings_outlet(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        use crate::settings::{space_manager::SpaceManagerSettings, widgets};
+        let theme = Theme::of(cx).clone();
+        let state = self.state.read(cx);
+        let space = state.selected_space.clone().and_then(|id| {
+            let name = state.spaces.iter().find(|space| space.id == id).map(|space| space.display_name().to_owned())?;
+            Some((id, name))
+        });
+        let subtitle = match &space {
+            Some((_, name)) => format!(
+                "The Space Manager reads every project in {name}, publishes a morning briefing and asks you only what needs you."
+            ),
+            None => "Select a Space in the sidebar to set up its Space Manager.".to_owned(),
+        };
+        let page = space.as_ref().map(|(id, _)| {
+            match &self.space_manager_page {
+                Some(page) if page.read(cx).space_id() == id => page.clone(),
+                _ => {
+                    let state = self.state.clone();
+                    let shell = cx.entity().downgrade();
+                    let id = id.clone();
+                    let page = cx.new(|cx| SpaceManagerSettings::new(state, shell, id, cx));
+                    self.space_manager_page = Some(page.clone());
+                    page
+                }
+            }
+        });
+        div()
+            .id("space-manager-page")
+            .debug_selector(|| "space-manager-page".into())
+            .size_full()
+            .overflow_y_scroll()
+            .child(
+                widgets::page_column()
+                    .child(widgets::page_header(&theme, "Space Manager", None))
+                    .child(widgets::page_subtitle(&theme, subtitle))
+                    .children(page.map(|page| page.into_any_element())),
+            )
+            .into_any_element()
+    }
+
     /// Open Settings → Linear (Connect / Reconnect from Linear surfaces).
     pub(crate) fn open_linear_settings(&mut self, cx: &mut Context<Self>) {
         self.open_settings(SettingsSection::Linear, cx);

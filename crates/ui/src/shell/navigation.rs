@@ -157,10 +157,13 @@ pub enum SettingsSection {
     Archived,
     /// Export and import a Space's instructions and templates.
     WorkflowPack,
+    /// The selected Space's Space Manager: on/off, its chat, its Space
+    /// status and the bulk-confirmation choice.
+    SpaceManager,
 }
 
 impl SettingsSection {
-    pub const ALL: [SettingsSection; 13] = [
+    pub const ALL: [SettingsSection; 14] = [
         SettingsSection::Devices,
         SettingsSection::Harnesses,
         SettingsSection::Agents,
@@ -174,6 +177,7 @@ impl SettingsSection {
         SettingsSection::Appshots,
         SettingsSection::Archived,
         SettingsSection::WorkflowPack,
+        SettingsSection::SpaceManager,
     ];
 
     /// Sidebar + header label (zeron settings-sidebar.tsx SECTIONS / __root.tsx
@@ -193,6 +197,7 @@ impl SettingsSection {
             SettingsSection::Appshots => "Appshots",
             SettingsSection::Archived => "Archived sessions",
             SettingsSection::WorkflowPack => "Workflow pack",
+            SettingsSection::SpaceManager => "Space Manager",
         }
     }
 }
