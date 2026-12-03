@@ -97,7 +97,7 @@ steps:
   - click: "#required-actions-resolve-*"
     caption: Dismiss "Approve the search plan?" from the tab.
   - expect:
-      visible: "#detail-section-required-actions-summary"
+      visible: "#detail-section-required-actions-toggle"
       text: "Required actions: 0 open"
       timeout_ms: 10000
     criterion: DET-C-4.dark
