@@ -942,6 +942,12 @@ async fn adopt_manager_chat_routes_to_the_chats_host_and_requires_its_capability
     assert!(core_b.workspace.standing_role(mast_proto::StandingRoleKind::Manager, &project).is_none_or(|role| role.current_chat_id.is_none()));
     device.capabilities.push(mast_proto::capabilities::MANAGER_ADOPT_V1.into());
     core_a.workspace.upsert_device_row(&device);
+    // An item role goes only to a host that reads `role`: this one would
+    // ignore it and fill the Manager slot instead.
+    let mut item_role = params.clone();
+    item_role["role"] = serde_json::json!("lead");
+    let error = client.call(methods::ADOPT_MANAGER_CHAT, item_role).await.unwrap_err();
+    assert!(error.to_string().contains("to use this chat in this role"), "{error}");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     let reply = loop {
         match client.call(methods::ADOPT_MANAGER_CHAT, params.clone()).await {

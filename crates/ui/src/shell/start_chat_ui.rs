@@ -2644,8 +2644,8 @@ mod tests {
     }
 
     /// "Set Manager…" on an item hands over to Start Chat as the engine's
-    /// Lead under the project's Manager; "Use an existing chat" is blocked
-    /// with its reason, since adoption only fills a project's Manager slot.
+    /// Lead under the project's Manager; "Use an existing chat" needs a pick
+    /// before it submits.
     #[gpui::test]
     fn set_role_dialog_starts_an_item_manager_as_a_lead(cx: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
@@ -2671,7 +2671,6 @@ mod tests {
         assert!(cx.debug_bounds("set-role-dialog").is_some());
         click(cx, "set-role-mode-existing");
         draw(cx);
-        assert!(cx.debug_bounds("set-role-existing-unavailable").is_some());
         click(cx, "set-role-submit");
         assert!(matches!(shell.read_with(cx, |shell, _| shell.work_outline_modal.as_ref().map(|m| matches!(m, WorkOutlineModal::SetRole(_)))), Some(true)));
         click(cx, "set-role-mode-new");
@@ -2683,6 +2682,53 @@ mod tests {
             };
             assert_eq!(dialog.standing_role, Some(mast_proto::StandingRoleKind::Lead));
             assert_eq!(dialog.role_parent_chat_id.as_deref(), Some(CHAT_API));
+        });
+    }
+
+    /// "Use an existing chat" offers the Space's ordinary chats, never the
+    /// role holder, and sends `AdoptManagerChat` with the item role; a host
+    /// refusal keeps the dialog open with the reason.
+    #[gpui::test]
+    fn set_role_dialog_adopts_an_existing_chat_into_the_item_role(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (shell, cx) = test_shell(cx, dir.path());
+        let mut snapshot = execution_fixture::snapshot("s1");
+        snapshot.items.iter_mut().find(|item| item.id == LAUNCH).unwrap().is_project = true;
+        snapshot.standing_roles.push(mast_proto::StandingRole {
+            id: mast_proto::standing_role_id(mast_proto::StandingRoleKind::Manager, LAUNCH),
+            role: mast_proto::StandingRoleKind::Manager,
+            scope_item_id: LAUNCH.into(),
+            current_chat_id: Some(CHAT_API.into()),
+            chain: vec![CHAT_API.into()],
+            fallback_chain: Vec::new(),
+            state: mast_proto::StandingRoleState::Idle,
+            worker_model: None,
+            read_only: None,
+        });
+        let calls = seed(&shell, cx, snapshot, true, validated_ok(), launched("unused"));
+        shell.update(cx, |shell, cx| {
+            shell.open_set_role("s1", API, crate::work_outline::set_role::RoleChoice::Coordinator, cx)
+        });
+        draw(cx);
+        click(cx, "set-role-mode-existing");
+        draw(cx);
+        assert!(cx.debug_bounds(format!("set-role-adopt:{CHAT_API}").leak()).is_none(), "the Manager is not offered");
+        let pick: &'static str = format!("set-role-adopt:{CHAT_AUTH}").leak();
+        click(cx, pick);
+        click(cx, "set-role-submit");
+        draw(cx);
+        let adopts = calls_to(&calls, mast_rpc::methods::ADOPT_MANAGER_CHAT);
+        assert_eq!(adopts.len(), 1);
+        assert_eq!(adopts[0]["role"], "coordinator");
+        assert_eq!(adopts[0]["chatId"], CHAT_AUTH);
+        assert_eq!(adopts[0]["projectItemId"], API);
+        assert!(calls_to(&calls, mast_rpc::methods::CREATE_CHAT_FOR_WORK_ITEM).is_empty());
+        // The scripted host answers with no role: the dialog stays, with an error.
+        shell.read_with(cx, |shell, _| {
+            let Some(WorkOutlineModal::SetRole(dialog)) = &shell.work_outline_modal else {
+                panic!("the dialog stays open on a refusal");
+            };
+            assert!(!dialog.is_submitting());
         });
     }
 

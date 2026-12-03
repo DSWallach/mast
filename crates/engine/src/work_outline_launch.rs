@@ -883,6 +883,71 @@ impl WorkItemLaunchService {
         Ok(path_leases::task_specs(&inputs).get(&item.id).map(|spec| spec.owned_paths.clone()).unwrap_or_default())
     }
 
+    /// "Use an existing chat" for an item role: put `chat_id` into the Lead
+    /// or Coordinator slot of `item_id` with the checks a launch of that role
+    /// runs (the parent role, depth, the role cap, one role per item, scope,
+    /// budget and lease), under the launch gate, then move the chat under its
+    /// parent role's chat. The parent is the deepest live Manager or Lead
+    /// above the item; a project in Coordinator mode takes its Coordinator
+    /// with no parent. The caller has checked the chat is an ordinary chat
+    /// in the item's Space. Returns the role and whether it was a replay.
+    pub async fn adopt_item_role(
+        &self,
+        item_id: &str,
+        kind: mast_proto::StandingRoleKind,
+        chat_id: &str,
+        operation_id: &str,
+    ) -> Result<(mast_proto::StandingRole, bool), WorkOutlineError> {
+        if !lead_role::is_item_role(kind) {
+            return Err(error(WorkOutlineErrorCode::Invalid, "Only a Lead or Coordinator slot is filled here"));
+        }
+        let _gate = self.gate.lock().await;
+        let not_found = || error(WorkOutlineErrorCode::NotFound, "Work item not found");
+        let space_id = self.workspace.work_item_space(item_id).ok_or_else(not_found)?;
+        let inputs = self.workspace.work_outline_inputs(&space_id);
+        let snapshot = mast_doc::materialize_work_outline(&space_id, &inputs);
+        let item = snapshot.item(item_id).ok_or_else(not_found)?;
+        if let Some(role) = self.workspace.standing_role(kind, item_id)
+            && role.current_chat_id.as_deref() == Some(chat_id)
+        {
+            return Ok((role, true));
+        }
+        let chats = self.workspace.read_chats().unwrap_or_default();
+        let live = |id: &str| chats.iter().any(|chat| chat.id == id && !chat.archived);
+        let project_top = item.is_project && kind == mast_proto::StandingRoleKind::Coordinator;
+        let parent_chat_id = if project_top {
+            None
+        } else {
+            let above: Vec<mast_proto::StandingRole> = self
+                .workspace
+                .standing_roles()
+                .into_iter()
+                .filter(|role| matches!(role.role, mast_proto::StandingRoleKind::Manager | mast_proto::StandingRoleKind::Lead))
+                .collect();
+            lead_role::deepest_live_role(&above, &snapshot, &live, item_id, Some(item_id))
+                .and_then(|role| role.current_chat_id)
+        };
+        let p = CreateChatForWorkItemParams {
+            work_item_id: item_id.to_owned(),
+            initial_prompt: mast_proto::WorkItemPrompt { text: String::new(), attachments: Vec::new() },
+            config: None,
+            execution_override: None,
+            worktree_choice: None,
+            operation_id: operation_id.to_owned(),
+            parent_chat_id: parent_chat_id.clone(),
+            target_device_id: None,
+            account_id: None,
+            standing_role: Some(kind),
+            launch_role: None,
+        };
+        self.admit_lead_tier(&p, chat_id, &snapshot, &inputs, item, true, false)?;
+        let role = self
+            .workspace
+            .adopt_item_role(kind, item_id, chat_id, parent_chat_id.as_deref())
+            .map_err(conflict)?;
+        Ok((role, false))
+    }
+
     /// Hold the launch gate: the one lock every launch and every Lead-tier
     /// count (Leads per project, Workers per Lead) is taken under.
     pub async fn lock_gate(&self) -> tokio::sync::OwnedMutexGuard<()> {

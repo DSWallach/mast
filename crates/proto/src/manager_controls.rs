@@ -22,6 +22,14 @@ pub struct AdoptManagerChatParams {
     /// Set by the engine when it forwards the call to the chat's host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_device_id: Option<String>,
+    /// The slot to fill. Absent = the project's Manager (`projectItemId` is a
+    /// project). `lead` or `coordinator` fills an item role on
+    /// `projectItemId` with the same checks as starting one: the item, its
+    /// parent role, depth, the role cap, one role per item, the parent's
+    /// budget and lease; the chat is moved under its parent role's chat.
+    /// Only hosts with `item-role-adopt-v1` read it, so callers gate on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<crate::StandingRoleKind>,
 }
 
 /// Reply of `AdoptManagerChat`.
@@ -51,7 +59,7 @@ impl std::fmt::Display for AdoptRefusal {
             Self::NotAProject => f.write_str("only a project has a Manager slot"),
             Self::ChatMissing => f.write_str("chat does not exist"),
             Self::OtherSpace => f.write_str("the chat belongs to another Space"),
-            Self::NotOrdinary => f.write_str("only an ordinary chat can become the Manager: not a worker, side chat, scheduled run, or a chat that holds a role"),
+            Self::NotOrdinary => f.write_str("only an ordinary chat can take a role: not a worker, side chat, scheduled run, or a chat that holds a role"),
             Self::NotAncestor => f.write_str("unauthorized: only the user, or the Manager of an enclosing project, can put a chat into this project's Manager slot"),
             Self::Other(message) => f.write_str(message),
         }
@@ -64,7 +72,7 @@ mod tests {
 
     #[test]
     fn params_use_camel_case_and_omit_the_forward_target() {
-        let p = AdoptManagerChatParams { project_item_id: "p".into(), chat_id: "c".into(), operation_id: "o".into(), target_device_id: None };
+        let p = AdoptManagerChatParams { project_item_id: "p".into(), chat_id: "c".into(), operation_id: "o".into(), target_device_id: None, role: None };
         assert_eq!(serde_json::to_value(&p).unwrap(), serde_json::json!({"projectItemId":"p","chatId":"c","operationId":"o"}));
     }
 }

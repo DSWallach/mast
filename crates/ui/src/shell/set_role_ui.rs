@@ -1,9 +1,9 @@
 //! "Set Manager… / Set Coordinator…": a modal front end to the engine's item
 //! role launch (Start Chat with a Lead or Coordinator role under the nearest
 //! live Manager). It lays out role cards, the reports-to chain and the
-//! context-packet meter; it never creates or reparents a role itself.
-//! `AdoptManagerChat` only fills a project's Manager slot, so "Use an existing
-//! chat" is shown disabled here with the reason.
+//! context-packet meter. "Use an existing chat" sends `AdoptManagerChat` with
+//! the role: the host runs a launch's checks and moves the chat under its
+//! parent role; the dialog never reparents a chat itself.
 use super::*;
 
 use super::work_outline_ui::WorkOutlineModal;
@@ -18,8 +18,10 @@ pub(super) struct SetRoleDialog {
     /// The reports-to chain per role, by `RoleChoice::index`.
     chains: [Vec<String>; 2],
     refusals: [Option<String>; 2],
-    /// "Use an existing chat" is picked; it shows why it is unavailable.
+    /// "Use an existing chat" is picked: the chats it may use, and the pick.
     use_existing: bool,
+    candidates: Vec<(String, String)>,
+    picked: Option<String>,
     submitting: bool,
     error: Option<String>,
 }
@@ -43,6 +45,10 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let snapshot = self.state.read(cx).work_outline(space_id).snapshot().cloned();
+        let candidates = snapshot
+            .as_deref()
+            .map(|snapshot| set_role::adoptable_role_chats(snapshot, &self.state.read(cx).chats, space_id))
+            .unwrap_or_default();
         let refusals = [RoleChoice::Manager, RoleChoice::Coordinator]
             .map(|choice| set_role::refusal(snapshot.as_deref(), item_id, choice));
         let (item_title, packet, chains) = match snapshot.as_deref() {
@@ -71,6 +77,8 @@ impl Shell {
                 chains,
                 refusals,
                 use_existing: false,
+                candidates,
+                picked: None,
                 submitting: false,
                 error: None,
             }),
@@ -88,7 +96,40 @@ impl Shell {
         let (space_id, item_id) = (dialog.space_id.clone(), dialog.item_id.clone());
         let kind = dialog.choice.standing_kind();
         if dialog.use_existing {
-            dialog.error = Some(set_role::ITEM_ROLE_ADOPT_UNAVAILABLE.into());
+            let Some(chat_id) = dialog.picked.clone() else {
+                return;
+            };
+            dialog.submitting = true;
+            dialog.error = None;
+            let task = self.state.read(cx).work_outline_actions().adopt_manager_chat(mast_proto::AdoptManagerChatParams {
+                project_item_id: item_id,
+                chat_id: chat_id.clone(),
+                operation_id: crate::work_outline::actions::new_operation_id(),
+                target_device_id: None,
+                role: Some(kind),
+            });
+            cx.spawn(async move |this, cx| {
+                let result = task.await;
+                this.update(cx, |this, cx| {
+                    match result {
+                        Ok(_) => {
+                            this.work_outline_modal = None;
+                            this.work_outline_modal_focus_pending = false;
+                            this.work_outline_prior_focus = None;
+                            this.open_chat(chat_id, cx);
+                        }
+                        Err(error) => {
+                            if let Some(WorkOutlineModal::SetRole(dialog)) = this.work_outline_modal.as_mut() {
+                                dialog.submitting = false;
+                                dialog.error = Some(error.message);
+                            }
+                        }
+                    }
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
             cx.notify();
             return;
         }
@@ -203,17 +244,40 @@ pub(super) fn set_role_card(dialog: &SetRoleDialog, viewport_height: f32, theme:
                 with_dialog(this, cx, |dialog| dialog.use_existing = existing);
             }))
     };
-    let existing = div().when(dialog.use_existing, |el| {
-        el.pl(px(16.0))
-            .debug_selector(|| "set-role-existing-unavailable".into())
-            .text_color(theme.text_muted)
-            .child(set_role::ITEM_ROLE_ADOPT_UNAVAILABLE)
-    });
+    let mut existing = div()
+        .pl(px(16.0))
+        .flex()
+        .flex_wrap()
+        .gap(px(4.0))
+        .when(dialog.use_existing, |el| el.debug_selector(|| "set-role-existing".into()));
+    if dialog.use_existing && dialog.candidates.is_empty() {
+        existing = existing.child(
+            div()
+                .debug_selector(|| "set-role-existing-none".into())
+                .text_color(theme.text_muted)
+                .child(set_role::ITEM_ROLE_NO_CANDIDATES),
+        );
+    }
+    for (ix, (id, title)) in dialog.candidates.iter().enumerate().filter(|_| dialog.use_existing) {
+        let selector = format!("set-role-adopt:{id}");
+        let picked = dialog.picked.as_deref() == Some(id.as_str());
+        let id = id.clone();
+        existing = existing.child(
+            crate::components::outline_destination_choice(500 + ix, title.clone(), picked, theme)
+                .debug_selector(move || selector.clone())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let id = id.clone();
+                    with_dialog(this, cx, |dialog| dialog.picked = Some(id));
+                })),
+        );
+    }
 
     let refusal = dialog.refusal().map(str::to_owned);
-    let blocked = refusal.is_some() || over || dialog.use_existing;
+    let blocked = refusal.is_some() || (over && !dialog.use_existing) || (dialog.use_existing && dialog.picked.is_none());
     let submit_label = if dialog.submitting {
         "Setting…"
+    } else if dialog.use_existing {
+        "Use this chat"
     } else {
         "Start new chat"
     };

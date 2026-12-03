@@ -378,6 +378,28 @@ impl RegistryDoc {
         self.adopt_standing_role_inner(role, scope_item_id, chat_id, fallback_chain, false)
     }
 
+    /// Put an existing chat into an item role (a Lead or Coordinator), with
+    /// the same checks as [`Self::adopt_standing_role`], and move it under
+    /// `parent_chat_id` (its parent role's chat) in the same batch, so it
+    /// reports where a started role would. The engine checks the launch
+    /// rules (depth, cap, scope, budget) first, under its launch gate.
+    pub fn adopt_item_role(
+        &mut self,
+        role: StandingRoleKind,
+        scope_item_id: &str,
+        chat_id: &str,
+        parent_chat_id: Option<&str>,
+    ) -> Result<StandingRole, String> {
+        let replay = self
+            .standing_role_by_id(&standing_role_id(role, scope_item_id))
+            .is_some_and(|existing| existing.current_chat_id.as_deref() == Some(chat_id));
+        let adopted = self.adopt_standing_role_inner(role, scope_item_id, chat_id, &[], false)?;
+        if !replay && let Some(parent) = parent_chat_id {
+            self.write(KIND_CHATS, chat_id, OpKind::Update, fields([("parentChatId", json!(parent))]));
+        }
+        Ok(adopted)
+    }
+
     /// Adopt the role's provisional first-start chat: the same checks as
     /// [`Self::adopt_standing_role`], plus the chat must carry this role's
     /// provisional marker, which the same batch clears so the chat appears

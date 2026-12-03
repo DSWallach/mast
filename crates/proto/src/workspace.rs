@@ -148,6 +148,11 @@ pub mod capabilities {
     /// The host adopts an existing chat into a project's vacant Manager slot
     /// (`AdoptManagerChat`).
     pub const MANAGER_ADOPT_V1: &str = "manager-adopt-v1";
+    /// `AdoptManagerChat` reads `role` and fills an item's Lead or
+    /// Coordinator slot. An older host ignores `role` and would treat the
+    /// call as a Manager adoption, so callers send `role` only to hosts
+    /// that advertise this.
+    pub const ITEM_ROLE_ADOPT_V1: &str = "item-role-adopt-v1";
     /// The host stores and applies per-role model defaults
     /// (`SetRoleModelDefault`, `roleModelDefaults`, item `modelDefaults`).
     /// Clients send the mutation only to hosts that advertise it: an older
@@ -219,6 +224,7 @@ pub mod capabilities {
         LEAD_TIER_V1,
         COORDINATOR_ROLE_V1,
         MANAGER_ADOPT_V1,
+        ITEM_ROLE_ADOPT_V1,
         ROLE_MODEL_DEFAULTS_V1,
         DIRECTIVE_LEDGER_V1,
         PEER_KEYED_CALL_V1,

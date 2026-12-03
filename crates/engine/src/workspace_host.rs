@@ -1141,6 +1141,23 @@ impl WorkspaceHost {
         })
     }
 
+    /// Put an existing chat into an item role and move it under its parent
+    /// role's chat, in one registry batch (see `RegistryDoc::adopt_item_role`).
+    pub(crate) fn adopt_item_role(
+        &self,
+        role: mast_proto::StandingRoleKind,
+        item_id: &str,
+        chat_id: &str,
+        parent_chat_id: Option<&str>,
+    ) -> Result<mast_proto::StandingRole, String> {
+        self.mutate(|doc| {
+            if !doc.chat(chat_id).ok().flatten().is_some_and(|chat| chat.device_id == self.device_id()) {
+                return Err("a role can only be adopted on the chat's own host".into());
+            }
+            doc.adopt_item_role(role, item_id, chat_id, parent_chat_id)
+        })
+    }
+
     /// Adopt the role's provisional first-start chat and clear its marker in
     /// one registry batch (see `RegistryDoc::activate_standing_role_chat`).
     pub fn activate_standing_role_chat(

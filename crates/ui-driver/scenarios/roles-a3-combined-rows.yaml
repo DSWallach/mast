@@ -68,9 +68,9 @@ steps:
   - click: "#set-role-mode-existing"
     caption: Pick Use an existing chat.
   - expect:
-      visible: "#set-role-existing-unavailable"
-    criterion: REQ-23.adopt-unavailable
-    caption: An item role starts as a new chat, and the dialog says why.
+      visible: "#set-role-existing"
+    criterion: REQ-23.adopt-existing
+    caption: It lists the Space's ordinary chats that can take the role.
   - click: "#set-role-mode-new"
     caption: Back to Start a new chat.
   - click: "#set-role-submit"

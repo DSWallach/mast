@@ -7526,6 +7526,59 @@ async fn a_project_has_at_most_four_leads_and_a_released_slot_is_reusable() {
     rig.core.shutdown().await;
 }
 
+async fn adopt_item_role(rig: &Rig, item: &str, chat: &str, role: &str, op: &str) -> Result<Value, mast_rpc::RpcError> {
+    rig.client
+        .call(
+            methods::ADOPT_MANAGER_CHAT,
+            json!({ "projectItemId": item, "chatId": chat, "operationId": op, "role": role }),
+        )
+        .await
+}
+
+/// A plain top-level chat in the project, to be adopted.
+async fn ordinary_chat(rig: &Rig, op: &str) -> String {
+    let chat = launch(rig, &params(rig, op, "An ordinary chat")).await.unwrap().chat_id;
+    settle(rig, &chat).await;
+    chat
+}
+
+/// "Use an existing chat" for an item role runs a launch's checks: the chat
+/// takes the slot under the nearest Manager, a retry replays, and the
+/// project, a second role on the item, a chat already in a role and the
+/// project's Lead cap are each refused, leaving the slot as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_existing_chat_fills_an_item_role_with_the_launch_checks() {
+    let (rig, manager) = lead_rig().await;
+    let item = lead_item(&rig, "Adopted slice", None, json!({ "ownedPaths": ["crates/adopted/**"] })).await;
+    let chat = ordinary_chat(&rig, "adopt-ordinary").await;
+    // Refused: the project is not an item role's slot.
+    let project = adopt_item_role(&rig, &rig.item.clone(), &chat, "lead", "adopt-project").await.unwrap_err();
+    assert!(project.to_string().contains("takes a work item inside a project"), "{project}");
+    // Accepted: the chat holds the Lead and now reports to the Manager.
+    let reply = adopt_item_role(&rig, &item, &chat, "lead", "adopt-lead").await.unwrap();
+    assert_eq!(reply["replayed"], false);
+    assert_eq!(rig.core.workspace.standing_role_chat(Lead, &item).as_deref(), Some(chat.as_str()));
+    assert_eq!(rig.core.workspace.chat(&chat).unwrap().unwrap().parent_chat_id.as_deref(), Some(manager.as_str()));
+    assert_eq!(adopt_item_role(&rig, &item, &chat, "lead", "adopt-lead").await.unwrap()["replayed"], true);
+    // Refused: a second role on the same item, and a chat that holds a role.
+    let second = ordinary_chat(&rig, "adopt-second").await;
+    let taken = adopt_item_role(&rig, &item, &second, "coordinator", "adopt-second-role").await.unwrap_err();
+    assert!(taken.to_string().contains("already has a Lead or Coordinator"), "{taken}");
+    let other = lead_item(&rig, "Other slice", None, json!({ "ownedPaths": ["crates/other/**"] })).await;
+    let held = adopt_item_role(&rig, &other, &chat, "coordinator", "adopt-held").await.unwrap_err();
+    assert!(held.to_string().contains("only an ordinary chat"), "{held}");
+    // Refused at the cap: three more Leads fill the project's four.
+    for n in 0..3 {
+        let slice = lead_item(&rig, &format!("Cap slice {n}"), None, json!({ "ownedPaths": [format!("crates/cap{n}/**")] })).await;
+        start_lead(&rig, &slice, &format!("adopt-cap-{n}"), Some(&manager)).await.unwrap();
+    }
+    let capped = adopt_item_role(&rig, &other, &second, "coordinator", "adopt-capped").await.unwrap_err();
+    assert!(capped.to_string().contains("already has 4 Leads"), "{capped}");
+    assert!(rig.core.workspace.standing_role_chat(Coordinator, &other).is_none());
+    assert!(rig.core.workspace.chat(&second).unwrap().unwrap().parent_chat_id.is_none(), "a refusal moves nothing");
+    rig.core.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn leads_hold_disjoint_subtree_leases_and_carved_budgets() {
     let (rig, manager) = lead_rig().await;
@@ -8695,7 +8748,7 @@ async fn adopt(rig: &Rig, project: &str, chat: &str, op: &str) -> Result<Value, 
 }
 
 fn adopt_params(project: &str, chat: &str) -> mast_proto::AdoptManagerChatParams {
-    mast_proto::AdoptManagerChatParams { project_item_id: project.into(), chat_id: chat.into(), operation_id: "adopt-op".into(), target_device_id: None }
+    mast_proto::AdoptManagerChatParams { project_item_id: project.into(), chat_id: chat.into(), operation_id: "adopt-op".into(), target_device_id: None, role: None }
 }
 
 #[tokio::test(flavor = "multi_thread")]

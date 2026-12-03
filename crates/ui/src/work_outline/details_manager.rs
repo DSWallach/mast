@@ -119,6 +119,7 @@ impl WorkItemDetails {
             chat_id,
             operation_id: new_operation_id(),
             target_device_id: None,
+            role: None,
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;

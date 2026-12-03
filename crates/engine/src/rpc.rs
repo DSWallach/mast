@@ -318,6 +318,11 @@ impl EngineRpc {
         p: mast_proto::AdoptManagerChatParams,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<RpcReply, RpcError>> + Send + '_>> {
         Box::pin(async move {
+            let item_role = match p.role {
+                None | Some(mast_proto::StandingRoleKind::Manager) => false,
+                Some(kind) if crate::coordination_tier::is_item_role(kind) => true,
+                Some(_) => return Err(RpcError::Failed("Only a Manager, Lead or Coordinator slot can take an existing chat".into())),
+            };
             let chat = self.workspace.chat(&p.chat_id).map_err(|e| RpcError::Failed(e.to_string()))?;
             // Only the chat's own host adopts it; any other device forwards.
             if let Some(chat) = chat.filter(|chat| chat.device_id != self.workspace.device_id()) {
@@ -326,15 +331,24 @@ impl EngineRpc {
                 }
                 let supported = self.workspace.read_devices().ok().and_then(|devices| devices.into_iter().find(|device| device.id == chat.device_id))
                     .is_some_and(|device| device.supports(mast_proto::capabilities::MANAGER_ADOPT_V1));
-                if !supported {
-                    return Err(RpcError::Failed(format!("Update Mast on {} and reconnect to use this chat as the Manager.", self.device_label(&chat.device_id))));
+                // An older host ignores `role`: send an item role only where it is read.
+                let item_supported = !item_role
+                    || self.workspace.read_devices().ok().and_then(|devices| devices.into_iter().find(|device| device.id == chat.device_id))
+                        .is_some_and(|device| device.supports(mast_proto::capabilities::ITEM_ROLE_ADOPT_V1));
+                if !supported || !item_supported {
+                    let role = if item_role { "in this role" } else { "as the Manager" };
+                    return Err(RpcError::Failed(format!("Update Mast on {} and reconnect to use this chat {role}.", self.device_label(&chat.device_id))));
                 }
                 let mut forwarded = serde_json::to_value(&p).map_err(|e| RpcError::Failed(e.to_string()))?;
                 forwarded["targetDeviceId"] = serde_json::json!(chat.device_id);
                 return self.forward(&chat.device_id, methods::ADOPT_MANAGER_CHAT, forwarded).await;
             }
-            let reply = crate::manager_controls::adopt_manager_chat(&self.workspace, &self.work_outline, crate::manager_controls::Actor::User, &p)
-                .map_err(|refusal| RpcError::Failed(refusal.to_string()))?;
+            let reply = if item_role {
+                crate::manager_controls::adopt_item_role_chat(&self.workspace, &self.work_outline, &self.launch, crate::manager_controls::Actor::User, &p).await
+            } else {
+                crate::manager_controls::adopt_manager_chat(&self.workspace, &self.work_outline, crate::manager_controls::Actor::User, &p)
+            }
+            .map_err(|refusal| RpcError::Failed(refusal.to_string()))?;
             RpcReply::value(&reply)
         })
     }

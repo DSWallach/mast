@@ -31,10 +31,40 @@ pub(crate) const COORDINATORS_SUPPORTED: bool = true;
 /// Whether this host can start a role on a non-project item.
 pub(crate) const ITEM_ROLES_SUPPORTED: bool = true;
 
-/// Why "Use an existing chat" is unavailable: `AdoptManagerChat` only fills a
-/// project's Manager slot, and this dialog only sets item roles.
-pub(crate) const ITEM_ROLE_ADOPT_UNAVAILABLE: &str =
-    "An item role starts as a new chat; only a project's Manager can adopt an existing one";
+/// "Use an existing chat" with nothing to pick.
+pub(crate) const ITEM_ROLE_NO_CANDIDATES: &str = "No ordinary chat in this Space can take this role";
+
+/// At most this many chats are offered for "Use an existing chat".
+const MAX_ADOPT_CANDIDATES: usize = 8;
+
+/// Chats that may fill an item role: live, in this Space, top-level, not a
+/// side chat or scheduled run, and never in a role. Most recent first. The
+/// host checks the rest (and the launch rules) when it adopts.
+pub(crate) fn adoptable_role_chats(
+    snapshot: &mast_proto::WorkOutlineSnapshot,
+    chats: &[mast_proto::Chat],
+    space_id: &str,
+) -> Vec<(String, String)> {
+    let in_a_role = |id: &str| snapshot.standing_roles.iter().any(|role| role.chain.iter().any(|chat| chat == id));
+    let mut rows: Vec<&mast_proto::Chat> = chats
+        .iter()
+        .filter(|chat| {
+            chat.space_id.as_deref() == Some(space_id)
+                && !chat.archived
+                && chat.parent_chat_id.is_none()
+                && chat.side_of.is_none()
+                && chat.scheduled_task.is_none()
+                && chat.standing_role_successor.is_none()
+                && !in_a_role(&chat.id)
+        })
+        .collect();
+    let recent = |chat: &mast_proto::Chat| chat.last_message_at.unwrap_or(chat.created_at);
+    rows.sort_by(|a, b| recent(b).cmp(&recent(a)).then_with(|| a.id.cmp(&b.id)));
+    rows.into_iter()
+        .take(MAX_ADOPT_CANDIDATES)
+        .map(|chat| (chat.id.clone(), chat.title.clone().unwrap_or_else(|| "Untitled chat".into())))
+        .collect()
+}
 
 /// The reason the entries show while [`ITEM_ROLES_SUPPORTED`] is off.
 pub(crate) const ITEM_ROLES_PENDING: &str = "Available once item roles are enabled";
