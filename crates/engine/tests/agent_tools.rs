@@ -15470,6 +15470,26 @@ mod mast_manager {
         assert_eq!(got["assistant"]["chain"], json!([first, second]));
     }
 
+    /// (K) A Mast Manager successor's first turn is the hand-off summary
+    /// with no Space Manager role text.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mm_handoff_first_turn_has_no_space_manager_role_text() {
+        let rig = rig().await;
+        call(&rig, methods::SET_MAST_MANAGER_ENABLED, json!({ "enabled": true })).await.unwrap();
+        call(&rig, methods::START_MAST_MANAGER, json!({ "idempotencyKey": "mm-k" })).await.unwrap();
+        let first = start_id(&rig, "mm-k");
+        const SUMMARY: &str = "Carry on with the Mast Manager hand-off K";
+        let params = json!({ "chatId": first, "summary": SUMMARY, "operationId": "mm-k-handoff" });
+        call(&rig, methods::HAND_OFF_ORCHESTRATOR, params).await.unwrap();
+        let prompt = || {
+            rig.harness.requests.lock().unwrap().iter().find(|r| r.prompt.contains(SUMMARY)).map(|r| r.prompt.clone())
+        };
+        wait_for(|| prompt().is_some(), "the successor's first turn").await;
+        let prompt = prompt().unwrap();
+        assert!(!prompt.contains("Space Manager"), "{prompt}");
+        rig.core.shutdown().await;
+    }
+
     /// An ordinary chat with no Space does not take the Mast Manager path:
     /// the hand-off files it in the Personal Space as before, and its
     /// successor is neither spaceless nor designated.

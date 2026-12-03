@@ -307,17 +307,29 @@ impl WorkItemLaunchService {
             Ok(envelope) => format!("{envelope}\n{text}"),
             Err(_) => text,
         };
+        Ok(self.first_turn(&chat, message_id, text, cwd))
+    }
+
+    /// A handed-off chat's first turn running `text` as it is, with no
+    /// role envelope.
+    pub(super) fn first_turn(
+        &self,
+        chat: &mast_proto::Chat,
+        message_id: &str,
+        text: String,
+        cwd: &str,
+    ) -> SessionCommandPayload {
         let prompt = WorkItemPrompt { text, attachments: Vec::new() };
         let mut request = prompt_request(&prompt, chat.config.as_ref(), cwd);
         if request.harness.is_none() {
-            request.harness = Some(self.doc_host.harness_for(chat_id));
+            request.harness = Some(self.doc_host.harness_for(&chat.id));
         }
         if let Some(harness) = request.harness
             && request.model.as_deref().is_none_or(|model| model.trim().is_empty())
         {
             request.model = mast_proto::resolve_model(harness, None);
         }
-        Ok(SessionCommandPayload::Run { request, message_id: message_id.to_owned() })
+        SessionCommandPayload::Run { request, message_id: message_id.to_owned() }
     }
 }
 

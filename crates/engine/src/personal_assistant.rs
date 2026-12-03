@@ -493,21 +493,24 @@ impl PersonalAssistantStore {
     /// Archive every chat a superseded start made and left unarchived, so
     /// no orphan Manager chat stays in the sidebar, then take it off the
     /// list: a chat the user unarchives later is never archived again. Each
-    /// is checked again under the lock just before it is archived, so a
-    /// concurrent Set that designates it wins. A chat not made yet stays
-    /// listed for a start still creating it.
+    /// is checked under the lock just before it is archived, with the lock
+    /// released for the archive itself; a Set that designates it meanwhile
+    /// wins, and the chat is unarchived again. A chat not made yet stays
+    /// listed for a start still creating it, and one whose removal cannot
+    /// be saved stays listed too.
     pub(crate) fn archive_superseded_starts(&self, workspace: &crate::WorkspaceHost) {
-        let mut archived_any = false;
+        let mut changed = false;
+        let still_superseded =
+            |state: &State, chat_id: &str| state.superseded_starts.iter().any(|id| id == chat_id) && !state.designates(chat_id);
         for chat_id in self.superseded_start_chats() {
-            let mut state = lock(&self.state);
-            if !state.superseded_starts.contains(&chat_id) || state.designates(&chat_id) {
+            if !still_superseded(&lock(&self.state), &chat_id) {
                 continue;
             }
-            let done = match workspace.chat(&chat_id) {
+            let archived = match workspace.chat(&chat_id) {
                 Ok(Some(chat)) if chat.archived => true,
                 Ok(Some(_)) => match workspace.set_chat_archived(&chat_id, true) {
                     Ok(_) => {
-                        archived_any = true;
+                        changed = true;
                         true
                     }
                     Err(error) => {
@@ -517,14 +520,29 @@ impl PersonalAssistantStore {
                 },
                 _ => false,
             };
-            if done {
-                state.superseded_starts.retain(|id| *id != chat_id);
-                if let Err(error) = state.save() {
-                    tracing::warn!(%error, chat_id, "could not save the archived Mast Manager start");
+            if !archived {
+                continue;
+            }
+            let mut state = lock(&self.state);
+            if !still_superseded(&state, &chat_id) {
+                // Designated while it was being archived: the Set wins.
+                if state.designates(&chat_id) {
+                    drop(state);
+                    if let Err(error) = workspace.set_chat_archived(&chat_id, false) {
+                        tracing::warn!(%error, chat_id, "could not unarchive a newly designated Mast Manager chat");
+                    }
+                    changed = true;
                 }
+                continue;
+            }
+            let kept = std::mem::take(&mut state.superseded_starts);
+            state.superseded_starts = kept.iter().filter(|id| **id != chat_id).cloned().collect();
+            if let Err(error) = state.save() {
+                tracing::warn!(%error, chat_id, "could not save the archived Mast Manager start");
+                state.superseded_starts = kept;
             }
         }
-        if archived_any && let Err(error) = workspace.persist_registry_now() {
+        if changed && let Err(error) = workspace.persist_registry_now() {
             tracing::warn!(%error, "could not save the archived Mast Manager chats");
         }
     }

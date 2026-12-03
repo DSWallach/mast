@@ -103,7 +103,14 @@ impl WorkItemLaunchService {
             self.workspace.rename_chat(&to, title).map_err(engine_error)?;
         }
         self.workspace.persist_registry_now().map_err(engine_error)?;
-        let payload = self.space_manager_turn(&to, &message_id, summary, &cwd)?;
+        // The Mast Manager's own first turn: the hand-off summary, with no
+        // Space Manager role text.
+        let successor = self
+            .workspace
+            .chat(&to)
+            .map_err(engine_error)?
+            .ok_or_else(|| error(WorkOutlineErrorCode::NotFound, "Mast Manager chat not found"))?;
+        let payload = self.first_turn(&successor, &message_id, summary, &cwd);
         self.doc_host
             .quota_store()
             .bind_quota_operation(&to, &message_id, operation_id)
