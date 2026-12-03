@@ -839,6 +839,27 @@ pub fn scheduled_tasks_briefing_index_fixture(cx: &mut App) -> Entity<impl Rende
     cx.new(|cx| crate::scheduled_tasks::ScheduledTasksPage::offline_list_fixture(state, cx))
 }
 
+/// Offline Scheduled page: five tasks in every state, Morning briefing open
+/// in the definition pane (R16, mockup 07-scheduled).
+pub fn scheduled_fixture(cx: &mut App) -> Entity<impl Render + use<>> {
+    let state = cx.new(|_| {
+        let mut state = crate::state::AppState::new();
+        state.devices.push(
+            serde_json::from_value(serde_json::json!({
+                "id": "local", "name": "laptop", "platform": "linux",
+                "capabilities": [
+                    mast_proto::capabilities::SCHEDULED_TASK_WORK_ITEM_V1,
+                    mast_proto::capabilities::SCHEDULED_TASK_OUTPUT_V1,
+                ],
+            }))
+            .unwrap(),
+        );
+        state.local_device_id = Some("local".into());
+        state
+    });
+    cx.new(|cx| crate::scheduled_tasks::ScheduledTasksPage::offline_table_fixture(state, cx))
+}
+
 /// The editor taller than the preview window, shifted up so its lower controls show.
 struct ScrolledEditorFixture(Entity<crate::scheduled_tasks::ScheduledTasksPage>);
 impl Render for ScrolledEditorFixture {

@@ -40,6 +40,8 @@ Behaviour (`StyleBehavior`). These components read the flags:
 - `help_cards` (Guided): `components::help_card` (`components/help_card_parts.rs`) and `changes_parts.rs` walkthrough guidance.
 - `full_breadcrumbs` (new, Guided): `components::breadcrumb_depth`, read by the chat header breadcrumb (`shell/chat_item_ui.rs`). Minimal and Compact show the last two path segments.
 - `single_summary_chip` (new, Minimal): `components::visible_summary_chips`, read by `detail_section_keyed` (`components/outline_parts/sections.rs`), so a closed section shows one summary chip.
+- `secondary_columns` (new, T9; Minimal and Guided, the mockups' `.mg`): tables and KPI rows keep their secondary columns. Readers: the Scheduled table's Agent and Run/Open columns, its Paused filter and the next-24-hours strip (`scheduled_tasks/table.rs`); the Token usage Share column and side column beside the ledger (`settings/token_usage/ledger.rs`).
+- `detail_columns` (new, T9; Guided only, the mockups' `.g`): detail columns and fields. Readers: the Scheduled Work item column, `interactive` tag and device note; the Token usage trend bar, the fifth and sixth KPIs and the filter row labels; six account windows instead of four (`settings/accounts/windows.rs`).
 
 Help cards: one component, `components::help_card(page, title, body, theme, cx)`. It renders only when the layout has help cards and the page id isn't in `UiSettings.dismissed_help_cards`. "Dismiss" calls `ui_style::dismiss_help_card` (saved immediately); Settings → Appearance → Layout → "Show help cards again" calls `ui_style::show_help_cards_again`. Pages with a card: Appearance (`appearance`), review walkthrough (`review-walkthrough`), Overview sidebar (`sidebar`), item details (`item-details`), work outline (`outline`). Selectors: `help-card-<page>`, `dismiss-help-<page>`.
 
@@ -91,6 +93,13 @@ Appearance page built (ticket T3, R5) in `crates/ui/src/settings/appearance.rs`.
 - Status light: the Live app icon toggle (`appearance-live-app-icon-toggle`), the same `live_app_icon` setting as on the Notifications page.
 - Settings: `UiSettings.dismissed_help_cards` (list of page ids) and `UiSettings.compact_sidebar_width` (new, default 232) round-trip with the rest of the settings file.
 
+Token usage and Accounts built (ticket T9a, R15):
+- Token usage (`settings/token_usage.rs`, `settings/token_usage/ledger.rs`): a KPI row (Total tokens, Cache read share, Output, Runs; Guided adds Failed or partial and Findings), then on Overview an activity ledger (`usage-ledger`, rows `usage-activity-<n>`: Activity, Runs, Tokens, Share in Minimal and Guided, a trend bar in Guided) beside a side column (By role, top three Efficiency findings). Compact puts the side column under the ledger. Filter rows lose their labels outside Guided. All six existing tabs stay, so every view is reachable in every layout (D-63).
+- Accounts (`settings/accounts.rs`, `settings/accounts/windows.rs`): under the subtitle, a strip of the active accounts' usage windows (`accounts-windows`): percent used, reset and the cap that applies (hard cap, or freeze cap once past it). Four tiles, six in Guided. A help-card slot (`accounts`) with TODO text for T13. Caps, overrides and headroom stay in the Quota caps section below.
+- Shared parts: `components/table_parts.rs` (data table, header, row, cells, state dot, chip, KPI tile and row, segmented control, page top bar, pane section header).
+
+Data gaps (shown as `—` or left out, not faked): no per-group cost, output or cache figures, so no Cost column or Estimated cost KPI and no per-activity Agent type, Output or Trend columns; no By model or By token type breakdown; no Headroom KPI on Token usage; no Export CSV; Accounts has no "Used by N chats" count, no reservation list or Release reservation action, and no credit fallback order editor.
+
 Deviations: the mockup puts Layout first; the ticket order (Theme, Accent, Fonts, Layout, Overview, Status light) is used. The mockup's per-state status light toggles don't exist in the app, so the section holds the single Live app icon toggle. Background effect and Panels hold existing rows the mockup doesn't place.
 
 ## Workspace (R7–R9)
@@ -130,7 +139,18 @@ Not started.
 Not started.
 
 ## Scheduled (R16)
-Not started.
+Built (ticket T9a) in `crates/ui/src/scheduled_tasks.rs` and `scheduled_tasks/table.rs`.
+- Top bar: device segments (`task-host-<id>`), filter segments All, Due (next run within 24 h), Failing (newest run failed or interrupted) and Paused (Minimal and Guided; `tasks-filter-<name>`), Refresh, New task.
+- Table (`scheduled-task-table`, rows `task-row-<id>`): state dot, Task, Schedule, Next run, Last run (`ok · 6h · 2m 10s`; the state word only in Guided), Agent and Run/Open (Minimal and Guided), Work item (Guided), and the enabled switch (`task-toggle-<id>`). Clicking a row opens its definition.
+- Next 24 hours strip (`scheduled-day-strip`, Minimal and Guided): one mark per enabled task at its first run, `×N` for repeats, counted with the engine's schedule evaluator.
+- Definition pane (`scheduled-task-pane`): name, active or paused chip, run count and Close (`tasks-manage`); sections Definition (the existing editor fields, then Save, Preview, Run now, Pause or Enable, Delete), Last result (the newest results artifact's title and revision, Open run chat) and Runs (`N ok · M failed`; three rows in Compact, five otherwise, then Show all).
+- Minimal and Guided put the pane on the right at 400 px on the pane fill (`pane_bg`). Compact (D-70, `pane_dock`) makes the definition the main window with the table docked under it at 188 px (`scheduled-tasks-dock`, header `▴ Tasks ⌘J`). ⌘J expands the dock and esc closes the definition; the shell routes both to the page while it owns them (`Shell::scheduled_dock_page`).
+- Guided help-card slot (`scheduled`) with TODO text for T13.
+- Tests: view-model units in `scheduled_tasks/table.rs`; ui-driver scenario `scheduled-dock`; preview screen `scheduled`.
+
+Data gaps: no task order field, so no reordering; no per-task account; runs carry no tokens or cost, so the Runs rows show date, title and state only; the page can open a run's chat but not the results artifact itself (`TaskPageEvent` has only `OpenChat`).
+
+Deviations: the import, cleanup, briefing index, retention, retired tasks and import candidates controls stay under the table. The editor keeps every field in every layout so nothing becomes unreachable.
 
 ## Review (R17)
 Not started.

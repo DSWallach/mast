@@ -236,6 +236,65 @@ impl ScheduledTasksPage {
         self.editor.is_some() || self.requested_task.is_some()
     }
 
+    /// Five tasks in every state, their runs, and the first open in the
+    /// definition pane: the `scheduled` preview and the ui-driver scenario.
+    pub(crate) fn offline_table_fixture(state: gpui::Entity<crate::state::AppState>, cx: &mut Context<Self>) -> Self {
+        let mut page = Self::new(state, cx);
+        page.target = Some("local".into());
+        let now = chrono::Utc::now().timestamp_millis();
+        let hour = 3_600_000;
+        let task = |id: &str, name: &str, cron: &str, enabled: bool, next: i64, output: &str| -> ScheduledTask {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "revision": 1, "deviceId": "local",
+                "draft": {
+                    "name": name, "prompt": "Read the procedure and publish the results.", "cwd": "/home/you/Work/mast",
+                    "spaceId": null,
+                    "config": {"harness": "claude-code", "model": "claude-sonnet-5-5", "sandbox": "workspace-write"},
+                    "schedule": {"type": "cron", "expression": cron, "timezone": "UTC"},
+                    "graceMinutes": 60, "enabled": enabled, "output": output,
+                },
+                "createdAt": 0, "updatedAt": 0, "nextDue": next,
+            }))
+            .expect("fixture task")
+        };
+        let tasks = vec![
+            task("morning", "Morning briefing", "0 7 * * *", true, now + 5 * hour, "background"),
+            task("triage", "Bug triage", "*/30 * * * *", true, now + 12 * 60_000, "background"),
+            task("deps", "Dependency audit", "0 9 * * 1", true, now + 3 * DAY_MS, "background"),
+            task("nightly", "Nightly e2e", "0 2 * * *", true, now + 14 * hour, "interactive"),
+            task("digest", "Release digest", "0 17 * * 5", false, now + 2 * DAY_MS, "background"),
+        ];
+        let run = |task: &ScheduledTask, n: i64, state: &str, ago: i64, took: Option<i64>, detail: Option<&str>| -> ScheduledRun {
+            let created = now - ago;
+            serde_json::from_value(serde_json::json!({
+                "id": format!("{}-{n}", task.id), "taskId": task.id, "scheduledFor": created,
+                "createdAt": created, "finishedAt": took.map(|t| created + t), "manual": false,
+                "state": state, "detail": detail, "chatId": format!("{}-{n}", task.id),
+                "taskRevision": 1, "snapshot": task.draft,
+            }))
+            .expect("fixture run")
+        };
+        let mut runs = vec![
+            run(&tasks[1], 9, "running", 40_000, None, None),
+            run(&tasks[0], 6, "completed", 19 * hour, Some(130_000), None),
+            run(&tasks[3], 3, "failed", 22 * hour, Some(400_000), Some("exit 101")),
+            run(&tasks[2], 2, "completed", 4 * DAY_MS, Some(610_000), None),
+        ];
+        for n in 1..=5 {
+            runs.push(run(&tasks[0], 6 - n, if n == 3 { "failed" } else { "completed" }, (19 + 24 * n) * hour, Some(120_000), None));
+        }
+        runs.sort_by_key(|r| std::cmp::Reverse(r.created_at));
+        page.snapshot = ScheduledTasksSnapshot {
+            device_id: "local".into(),
+            tasks: tasks.clone(),
+            runs,
+            ..Default::default()
+        };
+        page.edit(Some(tasks[0].clone()), cx);
+        page.error = None;
+        page
+    }
+
     /// Whether ⌘J and esc belong to the page's dock (Compact, pane open).
     pub(crate) fn dock_owns_keys(&self, cx: &gpui::App) -> bool {
         crate::pane_dock::owns_keys(

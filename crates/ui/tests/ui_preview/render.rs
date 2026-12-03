@@ -220,6 +220,7 @@ pub fn render(
                 "token-usage-efficiency" => mast_ui::snapshot::token_usage_fixture(4,cx).into(),
                 "token-usage-turns" => mast_ui::snapshot::token_usage_fixture(5,cx).into(),
                 "scheduled-task-editor" => mast_ui::snapshot::scheduled_task_editor_fixture(cx).into(),
+                "scheduled" => mast_ui::snapshot::scheduled_fixture(cx).into(),
                 "scheduled-tasks-briefing-index" => mast_ui::snapshot::scheduled_tasks_briefing_index_fixture(cx).into(),
                 "space-settings" => mast_ui::snapshot::space_settings_fixture(data_dir.clone(), cx).into(),
                 "settings-accounts" => mast_ui::settings::accounts::preview_fixture(cx).into(),
