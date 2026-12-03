@@ -1744,11 +1744,18 @@ impl RegistryDoc {
         if from == to || source.archived || destination.archived {
             return Err("hand-off requires two distinct, active chats".into());
         }
-        if source.space_id.is_none() || source.space_id != destination.space_id {
-            return Err("chats must belong to the same Space".into());
-        }
-        if !self.chats_share_project(source.space_id.as_deref().unwrap(), from, to) {
-            return Err("chats must belong to the same project".into());
+        // Two chats with no Space on one device: the engine hands off only
+        // the Mast Manager this way.
+        let spaceless = source.space_id.is_none()
+            && destination.space_id.is_none()
+            && source.device_id == destination.device_id;
+        if !spaceless {
+            if source.space_id.is_none() || source.space_id != destination.space_id {
+                return Err("chats must belong to the same Space".into());
+            }
+            if !self.chats_share_project(source.space_id.as_deref().unwrap(), from, to) {
+                return Err("chats must belong to the same project".into());
+            }
         }
         let mut ancestor = destination.parent_chat_id.as_deref();
         let chats = self.read_chats().map_err(|e| e.to_string())?;
