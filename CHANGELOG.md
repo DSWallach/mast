@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.4]
+
+- Dev tooling: `scripts/desktop-auto-prune.py` and a systemd --user timer (`scripts/systemd/`) free the desktop build volume every 10 minutes. Below 100G free on /mnt/rust-builds it deletes build output (debug/, incremental/ caches, stale profiles) from the biggest idle slot targets until 200G is free, one directory at a time. It skips a slot whose remote-cargo lock is held, whose recorded job still runs, that a process uses (cwd or CARGO_TARGET_DIR, sccache excepted), whose Cargo lock is held, or whose output changed in the last 30 minutes. Runs are logged to /mnt/rust-builds/desktop-auto-prune.log; `--dry-run` only reports.
+
 ## [0.3.3]
 
 - Feature: a project's Manager or an admin chat can start, resume, stop and read the spec loop (stages S0-S7) with the new `spec_loop` tool. The loop never starts on its own, a stop finishes the stage in flight and saves a `halted` flag, and a start resumes from the saved stage. Closeout-side effects (lead merge, integrate, worktrees, archive, hand-off) are not wired to the engine yet and block the loop with a reason. See `docs/internal/spec-loop.md`.
