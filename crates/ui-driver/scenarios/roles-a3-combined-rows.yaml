@@ -41,7 +41,7 @@ steps:
     caption: Scroll the outline down to the Dark theme polish item.
   - expect:
       visible: "#outline-row-coordinator:*"
-    criterion: REQ-23
+    criterion: REQ-23.coordinator-row
     caption: The item Coordinator has its own row too.
   - key: "mod-,"
     caption: Open Settings again.
