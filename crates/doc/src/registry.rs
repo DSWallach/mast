@@ -1746,8 +1746,7 @@ impl RegistryDoc {
         }
         // Two chats with no Space on one device: the engine hands off only
         // the Mast Manager this way.
-        let spaceless = source.space_id.is_none()
-            && destination.space_id.is_none()
+        let spaceless = has_no_space(&source) && has_no_space(&destination)
             && source.device_id == destination.device_id;
         if !spaceless {
             if source.space_id.is_none() || source.space_id != destination.space_id {
@@ -2623,4 +2622,10 @@ fn row_to<T: serde::de::DeserializeOwned>(row: &RegistryRow) -> Option<T> {
 // the compile-time check lives in the tests below.
 
 #[cfg(test)]
+
+/// A chat with no Space: none, or an empty id, as the engine reads it.
+fn has_no_space(chat: &Chat) -> bool {
+    chat.space_id.as_deref().is_none_or(str::is_empty)
+}
+
 mod tests;

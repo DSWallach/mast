@@ -354,6 +354,22 @@ fn hand_off_chat_children_records_provenance_and_replays() {
     assert_eq!(provenance["at"], 123);
 }
 
+// Two chats with no Space on one device hand off (the Mast Manager); an
+// empty Space id counts as none. Another device, or one chat in a Space,
+// still refuses.
+#[test]
+fn hand_off_chat_children_between_spaceless_chats_on_one_device() {
+    let mut doc = RegistryDoc::new("dev-a");
+    for (id, space, device) in [("mm", None, "dev-a"), ("mm-next", Some(""), "dev-a"), ("away", None, "dev-b"), ("spaced", Some("space"), "dev-a")] {
+        let mut row = chat(id, device);
+        row.space_id = space.map(str::to_owned);
+        doc.upsert_chat(&row).unwrap();
+    }
+    assert_eq!(doc.hand_off_chat_children("mm", "mm-next", "mm", 1).unwrap(), (Vec::new(), false));
+    assert_eq!(doc.hand_off_chat_children("mm-next", "away", "mm-next", 2).unwrap_err(), "chats must belong to the same Space");
+    assert_eq!(doc.hand_off_chat_children("mm-next", "spaced", "mm-next", 3).unwrap_err(), "chats must belong to the same Space");
+}
+
 #[test]
 fn completion_reparent_moves_children_up_without_provenance_and_is_idempotent() {
     let mut doc = chain_doc(&[("mgr", None, false), ("role", Some("mgr"), false), ("w1", Some("role"), false), ("w2", Some("role"), false)]);

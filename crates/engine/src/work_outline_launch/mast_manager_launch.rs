@@ -1,9 +1,9 @@
 //! Handing off a Mast Manager chat that has no Space. It has no work item, so
-//! the item launch cannot carry it: the successor is made with no Space on
-//! this device, its first turn queued, the wakes moved, the designation
-//! moved by a compare-and-set on what was observed, and the source ended.
-//! Idempotent by operation id: the successor id derives from it, and a retry
-//! after the designation moved only finishes the hand-off.
+//! the item launch cannot carry it. The designation moves first, by a
+//! compare-and-set on what was observed; then the successor is made with no
+//! Space on this device, its first turn queued, the wakes moved and the
+//! source ended. Idempotent by operation id: the successor id derives from
+//! it, and a retry after the designation moved redoes the remaining steps.
 
 use super::space_manager_launch::ReleasePrepared;
 use super::*;
@@ -51,39 +51,48 @@ impl WorkItemLaunchService {
             .ok_or_else(|| error(WorkOutlineErrorCode::NotFound, "Chat not found"))?;
         let cwd = source.cwd.clone().filter(|cwd| !cwd.is_empty()).unwrap_or_else(|| PROJECTLESS_CWD.to_owned());
         if store.designates(&to) {
-            // A replay after the designation moved: finish what a crash may
-            // have cut off.
-            self.end_mast_manager_source(from, &to, archive)?;
-            self.doc_host.forward_handed_off_queue_soon(from);
-            self.finish_terminal_handoff(wakes, from, &to, &message_id);
-            return self.space_manager_hand_off_reply(to, message_id, command_id, cwd);
-        }
-        if !self.is_spaceless_mast_manager_hand_off(&source, operation_id) {
-            return Err(error(
-                WorkOutlineErrorCode::Invalid,
-                "Only the Mast Manager hands off a chat with no Space",
-            ));
-        }
-        if source.archived {
-            return Err(error(WorkOutlineErrorCode::Invalid, "An archived chat cannot hand off orchestration"));
-        }
-        let observed = store
-            .observe_hand_off(&source, &[])
-            .ok_or_else(|| conflict("The chat is no longer the Mast Manager"))?;
-        let config = config.or(source.config.clone());
-        // The successor's first turn waits until the designation has moved.
-        let _hold = self.doc_host.hold_first_dispatch(&to);
-        match self.workspace.chat(&to).map_err(engine_error)? {
-            Some(chat) if chat.space_id.as_deref().is_some_and(|space| !space.is_empty())
-                || chat.device_id != self.workspace.device_id() =>
+            // A replay after the designation moved: only the hand-off that
+            // moved it, from this source, may finish it.
+            if !store.designates_hand_off(from, &to) {
+                return Err(conflict("This hand-off's successor was handed the Mast Manager from another chat"));
+            }
+        } else {
+            if !self.is_spaceless_mast_manager_hand_off(&source, operation_id) {
+                return Err(error(
+                    WorkOutlineErrorCode::Invalid,
+                    "Only the Mast Manager hands off a chat with no Space",
+                ));
+            }
+            if source.archived {
+                return Err(error(WorkOutlineErrorCode::Invalid, "An archived chat cannot hand off orchestration"));
+            }
+            if let Some(existing) = self.workspace.chat(&to).map_err(engine_error)?
+                && (existing.space_id.as_deref().is_some_and(|space| !space.is_empty())
+                    || existing.device_id != self.workspace.device_id())
             {
                 return Err(conflict("The hand-off's chat belongs to a Space or another device"));
             }
-            Some(_) => {}
-            None => self
-                .workspace
+            let observed = store
+                .observe_hand_off(&source, &[])
+                .ok_or_else(|| conflict("The chat is no longer the Mast Manager"))?;
+            // Move the designation first: a user change that wins leaves no
+            // successor, no queued turn and no moved wakes behind.
+            let moved = store
+                .transfer_mast_manager(&source, &to, &observed)
+                .map_err(|err| engine_error(crate::EngineError::Other(format!("Could not save the Mast Manager hand-off: {err}"))))?;
+            if !moved {
+                self.archive_lost_successor(&to)?;
+                return Err(conflict("The Mast Manager changed during the hand-off"));
+            }
+        }
+        // From here every step is idempotent, so a replay redoes what a
+        // crash cut off.
+        let config = config.or(source.config.clone());
+        let _hold = self.doc_host.hold_first_dispatch(&to);
+        if self.workspace.chat(&to).map_err(engine_error)?.is_none() {
+            self.workspace
                 .create_chat(&to, None, Some(self.workspace.device_id()), config, Some(cwd.clone()))
-                .map_err(engine_error)?,
+                .map_err(engine_error)?;
         }
         if let Some(title) = source.title.as_deref()
             && self.workspace.chat(&to).map_err(engine_error)?.is_some_and(|chat| chat.title.is_none())
@@ -103,16 +112,20 @@ impl WorkItemLaunchService {
             .await
             .map_err(|detail| error(WorkOutlineErrorCode::Invalid, detail))?;
         self.record_handoff_notice(from, &to, operation_id)?;
-        store
-            .transfer_for_hand_off(&source, &to, &[], Some(&observed))
-            .map_err(|err| engine_error(crate::EngineError::Other(format!("Could not save the Mast Manager hand-off: {err}"))))?;
-        if !store.designates(&to) {
-            return Err(conflict("The Mast Manager changed during the hand-off"));
-        }
         self.end_mast_manager_source(from, &to, archive)?;
         self.doc_host.forward_handed_off_queue_soon(from);
         self.finish_terminal_handoff(wakes, from, &to, &message_id);
         self.space_manager_hand_off_reply(to, message_id, command_id, cwd)
+    }
+
+    /// A successor a lost hand-off left behind (none, normally: the
+    /// designation moves before it is made) is archived.
+    fn archive_lost_successor(&self, to: &str) -> Result<(), WorkOutlineError> {
+        if self.workspace.chat(to).map_err(engine_error)?.is_some_and(|chat| !chat.archived) {
+            self.workspace.set_chat_archived(to, true).map_err(engine_error)?;
+            self.workspace.persist_registry_now().map_err(engine_error)?;
+        }
+        Ok(())
     }
 
     fn end_mast_manager_source(&self, from: &str, to: &str, archive: Option<bool>) -> Result<(), WorkOutlineError> {

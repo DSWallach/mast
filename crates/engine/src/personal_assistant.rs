@@ -544,6 +544,54 @@ impl PersonalAssistantStore {
         Ok(())
     }
 
+    /// The Mast Manager's own hand-off: move the designation `observed` saw
+    /// on `from` to `successor`, only if it is still that one. `Ok(false)`
+    /// when a user change or another hand-off won: nothing is written, and
+    /// `successor` is not recorded as completed, so a retry is refused
+    /// rather than replayed.
+    pub(crate) fn transfer_mast_manager(&self, from: &Chat, successor: &str, observed: &StoredAssistant) -> io::Result<bool> {
+        let mut state = lock(&self.state);
+        if state.store.load_failed() {
+            return Ok(false);
+        }
+        let mut current = state.current.clone();
+        let mut parked = state.parked.clone();
+        let Some(entry) = [&mut current, &mut parked]
+            .into_iter()
+            .find(|slot| slot.as_ref() == Some(observed))
+            .and_then(Option::as_mut)
+            .filter(|entry| entry.assistant.chat_id == from.id)
+        else {
+            return Ok(false);
+        };
+        entry.assistant.push_chain(&from.id);
+        entry.assistant.chat_id = successor.to_owned();
+        entry.assistant.scheduled_task = None;
+        entry.revision = Some(crate::new_id());
+        let generation = crate::new_id();
+        let mut snapshot = state.snapshot();
+        snapshot.roles = current.clone();
+        snapshot.parked = parked.clone();
+        snapshot.generation = Some(generation.clone());
+        snapshot.completed_handoffs.insert(successor.to_owned());
+        state.store.write(&snapshot)?;
+        state.store.set_completed(snapshot.completed_handoffs);
+        state.current = current;
+        state.parked = parked;
+        state.generation = generation;
+        Ok(true)
+    }
+
+    /// The designation (live or parked) names `to`, handed off from `from`:
+    /// `from` is the last chat in its chain.
+    pub(crate) fn designates_hand_off(&self, from: &str, to: &str) -> bool {
+        let state = lock(&self.state);
+        from != to
+            && [&state.current, &state.parked].into_iter().flatten().any(|entry| {
+                entry.assistant.chat_id == to && entry.assistant.chain.last().is_some_and(|last| last == from)
+            })
+    }
+
     /// `chat_id` is the chat of the live or the parked designation.
     pub(crate) fn designates(&self, chat_id: &str) -> bool {
         let state = lock(&self.state);
@@ -926,6 +974,37 @@ mod tests {
         store.set(&c).unwrap();
         store.transfer_for_hand_off(&c, "d", &[], stale.as_ref()).unwrap();
         assert_eq!(store.get().unwrap().chat_id, "c");
+    }
+
+    // F': the Mast Manager's own hand-off moves the designation only if it
+    // is still the one observed. A user Clear or Set in between wins, writes
+    // nothing and records no completed hand-off.
+    #[test]
+    fn mast_manager_transfer_loses_to_user_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("personal-assistant.json");
+        let store = opened(&path);
+        let a = chat("a", None);
+        store.set(&a).unwrap();
+        let observed = store.observe_hand_off(&a, &[]).unwrap();
+        store.clear().unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(!store.transfer_mast_manager(&a, "b", &observed).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(file(&path)["completedHandoffs"].as_array().unwrap().is_empty());
+
+        store.set(&a).unwrap();
+        let observed = store.observe_hand_off(&a, &[]).unwrap();
+        store.set(&chat("picked", None)).unwrap();
+        assert!(!store.transfer_mast_manager(&a, "b", &observed).unwrap());
+        assert_eq!(store.get().map(|m| m.chat_id), Some("picked".into()));
+
+        store.set(&a).unwrap();
+        let observed = store.observe_hand_off(&a, &[]).unwrap();
+        assert!(store.transfer_mast_manager(&a, "b", &observed).unwrap());
+        assert!(store.designates_hand_off("a", "b"));
+        assert!(!store.designates_hand_off("other", "b"));
+        assert!(!store.designates_hand_off("b", "b"));
     }
 
     // F8/F10: the journal survives a crash, and a user change in between wins.

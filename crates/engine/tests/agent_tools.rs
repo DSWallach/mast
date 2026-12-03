@@ -15471,23 +15471,89 @@ mod mast_manager {
     }
 
     /// An ordinary chat with no Space does not take the Mast Manager path:
-    /// it never ends up spaceless and designated.
+    /// its hand-off is refused, and nothing is made or designated.
     #[tokio::test(flavor = "multi_thread")]
-    async fn ordinary_spaceless_chat_hand_off_is_not_mast_manager() {
+    async fn ordinary_spaceless_chat_handoff_refuses() {
         let rig = rig().await;
         call(&rig, methods::SET_MAST_MANAGER_ENABLED, json!({ "enabled": true })).await.unwrap();
         rig.core.workspace.create_chat("plain-spaceless", None, Some(&rig.core.device_id), None, None).unwrap();
-        let result = call(&rig, methods::HAND_OFF_ORCHESTRATOR, json!({
+        let err = call(&rig, methods::HAND_OFF_ORCHESTRATOR, json!({
             "chatId": "plain-spaceless", "summary": "Carry on", "operationId": "plain-handoff",
         }))
-        .await;
-        if let Ok(reply) = result {
-            let successor = rig.core.workspace.chat(reply["chatId"].as_str().unwrap()).unwrap().unwrap();
-            assert!(successor.space_id.as_deref().is_some_and(|space| !space.is_empty()), "{successor:?}");
-        }
-        assert!(rig.core.workspace.chat(&derive_id("plain-handoff", roles::CHAT)).unwrap()
-            .is_none_or(|chat| chat.space_id.as_deref().is_some_and(|space| !space.is_empty())));
+        .await
+        .unwrap_err();
+        assert!(err.contains("Hand-off source has no Space"), "{err}");
+        assert!(rig.core.workspace.chat(&derive_id("plain-handoff", roles::CHAT)).unwrap().is_none());
         assert_eq!(rig.core.sessions.agent_tokens().personal_assistant().get(), None);
+    }
+
+    /// F': a user Clear or Set that lands before the hand-off moves the
+    /// designation wins: the hand-off is refused, no successor is made, and
+    /// a retry is refused the same way instead of replaying.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn user_clear_or_set_racing_mm_handoff_leaves_no_successor() {
+        let rig = rig().await;
+        call(&rig, methods::SET_MAST_MANAGER_ENABLED, json!({ "enabled": true })).await.unwrap();
+        call(&rig, methods::START_MAST_MANAGER, json!({ "idempotencyKey": "mm-race" })).await.unwrap();
+        let first = start_id(&rig, "mm-race");
+        let tokens = rig.core.sessions.agent_tokens();
+        let lease = tokens.mint(&first, "mm-race-run", "", &rig.core.device_id);
+
+        call(&rig, methods::CLEAR_MAST_MANAGER, json!({})).await.unwrap();
+        for _ in 0..2 {
+            let err = call(&rig, methods::HAND_OFF_ORCHESTRATOR, json!({
+                "chatId": first, "summary": "Carry on", "operationId": "mm-race-cleared",
+            }))
+            .await
+            .unwrap_err();
+            assert!(!err.is_empty());
+        }
+        assert!(rig.core.workspace.chat(&derive_id("mm-race-cleared", roles::CHAT)).unwrap().is_none());
+
+        // A Set to another chat: the old Manager's own tool hand-off loses.
+        rig.core.workspace.create_chat("mm-race-picked", None, Some(&rig.core.device_id), None, None).unwrap();
+        call(&rig, methods::SET_MAST_MANAGER, json!({ "chatId": "mm-race-picked" })).await.unwrap();
+        let refused = tool(&rig, lease.token(), "hand_off_orchestrator", json!({
+            "summary": "Next", "idempotencyKey": "mm-race-set",
+        }))
+        .await;
+        assert!(refused.is_err(), "{refused:?}");
+        assert!(rig.core.workspace.chat(&derive_id("mm-race-set", roles::CHAT)).unwrap().is_none_or(|chat| chat.archived));
+        assert!(!rig.core.workspace.chat(&first).unwrap().unwrap().archived, "the source is not ended");
+        let got = call(&rig, methods::GET_MAST_MANAGER, json!({})).await.unwrap();
+        assert_eq!(assistant_chat(&got), Some("mm-race-picked"));
+        assert_eq!(got["assistant"]["chain"], json!([]));
+    }
+
+    /// H: a replay finishes only the hand-off that moved the designation:
+    /// the same operation id from another chat, or from the successor
+    /// itself, is refused.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mm_handoff_replay_with_mismatched_from_refused() {
+        let rig = rig().await;
+        call(&rig, methods::SET_MAST_MANAGER_ENABLED, json!({ "enabled": true })).await.unwrap();
+        call(&rig, methods::START_MAST_MANAGER, json!({ "idempotencyKey": "mm-replay" })).await.unwrap();
+        let first = start_id(&rig, "mm-replay");
+        call(&rig, methods::HAND_OFF_ORCHESTRATOR, json!({
+            "chatId": first, "summary": "Carry on", "operationId": "mm-replay-op",
+        }))
+        .await
+        .unwrap();
+        let second = derive_id("mm-replay-op", roles::CHAT);
+        rig.core.workspace.create_chat("mm-replay-other", None, Some(&rig.core.device_id), None, None).unwrap();
+        for from in ["mm-replay-other", second.as_str()] {
+            let err = call(&rig, methods::HAND_OFF_ORCHESTRATOR, json!({
+                "chatId": from, "summary": "Carry on", "operationId": "mm-replay-op",
+            }))
+            .await
+            .unwrap_err();
+            assert!(err.contains("from another chat"), "{from}: {err}");
+        }
+        assert!(!rig.core.workspace.chat("mm-replay-other").unwrap().unwrap().archived);
+        assert!(!rig.core.workspace.chat(&second).unwrap().unwrap().archived);
+        let got = call(&rig, methods::GET_MAST_MANAGER, json!({})).await.unwrap();
+        assert_eq!(assistant_chat(&got), Some(second.as_str()));
+        assert_eq!(got["assistant"]["chain"], json!([first]));
     }
 
     /// A start a user change superseded archives the chat it made.
