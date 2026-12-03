@@ -17,6 +17,7 @@ fn role(kind: StandingRoleKind, scope: &str, chat: &str) -> StandingRole {
         state: StandingRoleState::Idle,
         worker_model: None,
         read_only: None,
+        disabled_at_ms: None,
     }
 }
 
@@ -175,5 +176,6 @@ fn each_role_takes_its_role_colours_entry() {
     assert_eq!(TreeRole::Reviewer.color_key(), Some(RoleColorKey::Reviewer));
     assert_eq!(TreeRole::Verifier.color_key(), Some(RoleColorKey::Verifier));
     assert_eq!(TreeRole::Worker.color_key(), Some(RoleColorKey::Worker));
+    assert_eq!(TreeRole::SpaceManager.color_key(), Some(RoleColorKey::SpaceManager));
     assert_eq!(TreeRole::Assistant.color_key(), None);
 }

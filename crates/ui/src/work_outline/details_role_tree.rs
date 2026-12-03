@@ -35,6 +35,7 @@ pub(crate) enum TreeRole {
     Verifier,
     Worker,
     Assistant,
+    SpaceManager,
 }
 
 impl TreeRole {
@@ -44,6 +45,7 @@ impl TreeRole {
             StandingRoleKind::Lead => Self::Lead,
             StandingRoleKind::Coordinator => Self::Coordinator,
             StandingRoleKind::Assistant => Self::Assistant,
+            StandingRoleKind::SpaceManager => Self::SpaceManager,
         }
     }
 
@@ -56,6 +58,7 @@ impl TreeRole {
             Self::Verifier => "Verifier",
             Self::Worker => "Worker",
             Self::Assistant => "Assistant",
+            Self::SpaceManager => "Space Manager",
         }
     }
 
@@ -69,6 +72,7 @@ impl TreeRole {
             Self::Verifier => "verifier",
             Self::Worker => "worker",
             Self::Assistant => "assistant",
+            Self::SpaceManager => "space-manager",
         }
     }
 
@@ -82,6 +86,7 @@ impl TreeRole {
             Self::Verifier => Some(RoleColorKey::Verifier),
             Self::Worker => Some(RoleColorKey::Worker),
             Self::Assistant => None,
+            Self::SpaceManager => Some(RoleColorKey::SpaceManager),
         }
     }
 
