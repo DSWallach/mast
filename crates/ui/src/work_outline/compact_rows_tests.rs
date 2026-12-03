@@ -920,3 +920,39 @@ fn horizon_outline_nesting_tracks_depth_selection_and_collapse(cx: &mut gpui::Te
     assert!(!shown(vcx, &auth), "collapsed branch hides descendants");
     assert!(shown(vcx, &api));
 }
+
+#[gpui::test]
+fn the_space_manager_folds_into_the_space_or_is_its_own_row(cx: &mut gpui::TestAppContext) {
+    use mast_proto::StandingRoleKind;
+    let mut snapshot = crate::work_outline::store::fixture_snapshot("s1");
+    snapshot.standing_roles.push(mast_proto::StandingRole {
+        id: mast_proto::standing_role_id(StandingRoleKind::SpaceManager, "s1"),
+        role: StandingRoleKind::SpaceManager,
+        scope_item_id: "s1".into(),
+        current_chat_id: None,
+        chain: Vec::new(),
+        fallback_chain: Vec::new(),
+        state: mast_proto::StandingRoleState::Idle,
+        worker_model: None,
+        read_only: None,
+        disabled_at_ms: None,
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let (_overview, outline, _calls, _events, vcx) = compact_overview(cx, dir.path(), snapshot);
+    let own_row = format!("outline-row-{}", row_key::space_manager("s1"));
+    // Combined (the default): the entry above the Space's rows, no own row.
+    outline.update(vcx, |outline, cx| outline.set_combine_role_with_item(true, cx));
+    draw(vcx);
+    assert!(row_bounds(vcx, "outline-space-manager-row".to_owned()).is_some());
+    assert!(row_bounds(vcx, own_row.clone()).is_none());
+    // Not combined: its own first row with the rail, sub-line and chip.
+    outline.update(vcx, |outline, cx| outline.set_combine_role_with_item(false, cx));
+    draw(vcx);
+    assert!(row_bounds(vcx, "outline-space-manager-row".to_owned()).is_none());
+    let row = row_bounds(vcx, own_row).expect("the Space Manager's own row");
+    let first = row_bounds(vcx, format!("outline-row-{}", item_key(LAUNCH))).unwrap();
+    assert!(row.top() < first.top(), "first under the Space root");
+    assert!(row_bounds(vcx, "outline-rail-space-manager".to_owned()).is_some());
+    assert!(row_bounds(vcx, "outline-space-manager-s1-state".to_owned()).is_some());
+    assert!(row_bounds(vcx, "outline-space-manager-s1-chip".to_owned()).is_some());
+}

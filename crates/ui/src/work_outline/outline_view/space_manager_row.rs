@@ -2,7 +2,8 @@
 //! rail, a "Space Manager \u{b7} <state>" sub-line and an SM chip. Clicking it
 //! opens the role's chat, or starts the chat when the row is a placeholder.
 //! A single-Space outline has no Space row, so it shows the same entry above
-//! the Space-root instructions entry.
+//! the Space-root instructions entry. With roles not combined with their
+//! item, the Space Manager is instead its own row, first under its Space.
 
 use gpui::{AnyElement, Context, IntoElement, SharedString, div, prelude::*, px};
 use mast_theme::RoleColorKey;
@@ -180,12 +181,17 @@ impl OutlineView {
             .items_center()
             .gap(px(4.0))
             .cursor_pointer()
-            .child(
+            .child({
+                let state = format!("{id}-state");
                 div()
+                    .id(SharedString::from(state.clone()))
+                    .debug_selector(move || state.clone())
+                    .role(gpui::Role::Group)
+                    .aria_label(SharedString::from(self.space_manager_state(row)))
                     .text_size(crate::typography::ui_rems(crate::typography::CAPTION_SIZE))
                     .text_color(theme.text_muted)
-                    .child(SharedString::from(self.space_manager_state(row))),
-            )
+                    .child(SharedString::from(self.space_manager_state(row)))
+            })
             .child(chip(&format!("{id}-chip"), theme))
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
@@ -193,6 +199,33 @@ impl OutlineView {
                     this.open_space_manager(&open, cx);
                 }
             }))
+            .into_any_element()
+    }
+
+    /// The body of the Space Manager's own row (roles not combined): the
+    /// holder's title, then the sub-line and chip. The row's click opens the
+    /// chat, or starts it from the placeholder.
+    pub(super) fn render_space_manager_row_body(
+        &self,
+        row: &SpaceManagerRow,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(theme.text)
+                    .child(SharedString::from(row.label().to_owned())),
+            )
+            .child(self.render_space_manager_inline(row, theme, cx))
             .into_any_element()
     }
 }

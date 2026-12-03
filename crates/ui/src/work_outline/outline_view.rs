@@ -399,6 +399,7 @@ fn row_kind_name(kind: &OutlineRowKind) -> &'static str {
         OutlineRowKind::Item(_) => "item",
         OutlineRowKind::Role(role) if role.kind.is_coordinator() => "coordinator",
         OutlineRowKind::Role(_) => "manager",
+        OutlineRowKind::SpaceManager(_) => "space-manager",
         OutlineRowKind::Chat(_) => "chat",
         OutlineRowKind::Unassociated { .. } => "unassociated",
         OutlineRowKind::Notice { .. } => "notice",
@@ -1210,6 +1211,8 @@ impl OutlineView {
                 space_id: manager.space_id.clone(),
                 item_id: manager.item_id.clone(),
             }),
+            // Opens the chat, or starts it from the placeholder.
+            OutlineRowKind::SpaceManager(sm) => self.open_space_manager(sm, cx),
             OutlineRowKind::Space { .. } | OutlineRowKind::Unassociated { .. } => {
                 if row.has_children {
                     let collapse = !row.collapsed;
@@ -3219,6 +3222,7 @@ impl OutlineView {
                 .child(SharedString::from(text.clone()))
                 .into_any_element(),
             OutlineRowKind::Role(manager) => self.manager_body(&key, manager, paint.label, theme),
+            OutlineRowKind::SpaceManager(sm) => self.render_space_manager_row_body(sm, theme, cx),
             OutlineRowKind::Item(item) if self.sidebar && !renaming => {
                 self.quiet_item_body(&key, item, paint.label, theme, cx)
             }
@@ -3423,6 +3427,11 @@ impl OutlineView {
         .when_some(
             match &row.kind {
                 OutlineRowKind::Item(item) if row.open_chat().is_none() => Some(item.title.clone()),
+                OutlineRowKind::SpaceManager(sm) => Some(format!(
+                    "{}, {}",
+                    sm.label(),
+                    space_manager_row::sub_line(sm)
+                )),
                 _ => None,
             },
             |el, title| el.role(gpui::Role::Button).aria_label(title),
@@ -3442,13 +3451,20 @@ impl OutlineView {
                 el.child(strip.debug_selector(move || selector.clone()))
             },
         )
-        // Space Manager C: a Space row with the role draws its rail.
+        // Space Manager C: a Space row with the role draws its rail, as does
+        // the role's own row when roles are not combined.
         .when_some(
             match &row.kind {
                 OutlineRowKind::Space { space_id, .. }
                     if !(selected || in_group)
                         && self.model.space_managers.contains_key(space_id) =>
                 {
+                    crate::components::role_accent_strip(
+                        theme.role_strip(mast_theme::RoleColorKey::SpaceManager),
+                        theme,
+                    )
+                }
+                OutlineRowKind::SpaceManager(_) if !(selected || in_group) => {
                     crate::components::role_accent_strip(
                         theme.role_strip(mast_theme::RoleColorKey::SpaceManager),
                         theme,
