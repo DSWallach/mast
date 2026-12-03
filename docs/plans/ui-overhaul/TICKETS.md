@@ -145,3 +145,4 @@ The first T1 and T2 workers ran in-session and stopped at a session restart. The
 - **T1 Swift check:** the iOS changes in T1 haven't been built (there is no Swift on Linux). They need a build and a simulator check on a Mac before the PR to main.
 - **T2 nits:** hover reopens the pop-up after Esc or ←; the placeholder says "items and chats"; `MoveUnder::has_choice` is unused; the pop-up keeps keyboard focus while other rows are hovered.
 - **T12a docs (fold into T12 phase B):** the `CheckLivingDocDriftParams` doc in crates/proto/src/project_document_inventory.rs and the "Check drift now" bullet in IMPLEMENTATION.md still say Space-folder HEAD. Correct both to the last landed commit.
+- **After D-70 sign-off:** redraw the Appearance Layout card previews (crates/ui/src/components/settings_parts.rs). They still draw a right pane in every layout. T3 only fixed the Compact card text.
