@@ -1068,22 +1068,22 @@ impl ToolCatalogProfile {
                 tool.description = "List chats (default own Space) with device, model, status and session url. Link as [title](url).";
             }
             "hand_off_orchestrator" => {
-                tool.description = "Start a successor on this item (or sourceChat's item) transferring workers and wakes. Supply summary and idempotencyKey; hand off last.";
+                tool.description = "Start a successor on this item (or sourceChat's) transferring workers and wakes. Needs summary, idempotencyKey; hand off last.";
             }
             agent_tool_names::SWAP_WORKER => {
                 tool.description = "Move a worker chat to another harness, model or account on its item, checkpointing first. Needs chat, idempotencyKey.";
             }
             "create_chat" => {
-                tool.description = "Start or reuse a child chat. With workItemId, pass prompt and omit cwd/branch; newChat skips reuse. Defaults to Ask; autoApprove needs Auto.";
+                tool.description = "Start or reuse a child chat. With workItemId, pass prompt, omit cwd/branch; newChat skips reuse. Ask by default; autoApprove needs Auto.";
             }
             "read_chat" => {
-                tool.description = "Read the newest 6 messages (up to ~48 KB; use offset: nextOffset to page back). Reads own, child, subtree, project and handoff chats.";
+                tool.description = "Read the newest 6 messages (up to ~48 KB; offset: nextOffset pages back). Own, child, subtree, project and handoff chats.";
             }
             "send_message" => {
-                tool.description = "Message a non-parent chat (report_to_parent for your parent). mode: auto, run, queue or steer (redirects work); wait collects the reply. holdUntilWork holds a note.";
+                tool.description = "Message a non-parent chat (report_to_parent for your parent). mode auto|run|queue|steer; wait collects the reply; holdUntilWork holds a note.";
             }
             "report_to_parent" => {
-                tool.description = "Report to parent in at most 5 lines (STATUS / RESULT / NEXT). completion (testedSha, evidence) starts review. finalHandback uses assignmentGeneration + idempotencyKey.";
+                tool.description = "Report to parent, max 5 lines (STATUS/RESULT/NEXT). completion (testedSha, evidence) starts review. finalHandback uses assignmentGeneration + idempotencyKey.";
             }
             "wait_for_turn" => {
                 tool.description = "Wait for a turn (max 1500 s, then stillRunning). Returns status, pendingInput and the last message's final 2,000 chars.";
@@ -1155,13 +1155,13 @@ impl ToolCatalogProfile {
                 tool.description = "List external runs. observed=false omits observation and capacity; observed=\"full\" adds exit code, idle seconds.";
             }
             agent_tool_names::CODESPACE_TASK => {
-                tool.description = "Run Space Codespace playbook (launch, resume, inspect, stop, cleanup); mode requestApproval, execute or status. launch/resume need scope.";
+                tool.description = "Run the Codespace playbook (launch, resume, inspect, stop, cleanup); mode requestApproval, execute or status. launch/resume need scope.";
             }
             agent_tool_names::ASSOCIATE_CURRENT_CHAT => {
                 tool.description = "Associate this chat with a work item (workItemId, optional idempotencyKey).";
             }
             agent_tool_names::SET_STATUS => {
-                tool.description = "Set item status (active|completed) or waitingUntil (epoch ms)/waitingReason (null clears). Waiting changes need idempotencyKey.";
+                tool.description = "Set item status (active|completed) or waitingUntil (epoch ms)/waitingReason (null clears); waiting needs idempotencyKey.";
             }
             agent_tool_names::CREATE_USER_ACTION_REQUEST => {
                 tool.description = "Raise a Required Action when blocked: one-line request, detail, dedupeKey (or idempotencyKey), optional kind/options/links/facts.";
@@ -1171,10 +1171,10 @@ impl ToolCatalogProfile {
                 tool.description = "Read a Required Action in your scope with kind and resolution (requestId or 6+ char prefix).";
             }
             agent_tool_names::RESOLVE_USER_ACTION_REQUEST => {
-                tool.description = "Resolve an open Required Action (userActionRequestId, resolution, outcome). If the user answered in chat, use answer_user_action_request.";
+                tool.description = "Resolve an open Required Action (userActionRequestId, resolution, outcome). A chat answer: use answer_user_action_request.";
             }
             agent_tool_names::ANSWER_USER_ACTION_REQUEST => {
-                tool.description = "Forward the user's chat message (userMessageId from read_chat) to answer an open Required Action (requestId, idempotencyKey).";
+                tool.description = "Forward the user's chat message (userMessageId from read_chat) as the answer to a Required Action (requestId).";
             }
             agent_tool_names::APPLY_CONTAINER_TEMPLATE => {
                 tool.description = "Apply a container's child template to workItemId (or its children), creating missing sub-items by title.";
@@ -1204,7 +1204,7 @@ impl ToolCatalogProfile {
                 tool.description = "Publish a file (or Manager status content) as an artifact; link mast-artifact:<id>. pinAsPlan pins; addressedComments resolves comments.";
             }
             agent_tool_names::ARTIFACT_GET_PLAN => {
-                tool.description = "Read your item's pinned plan (else nearest ancestor's, read only), answers, comments, picked options, livingDocs. Call at chat start.";
+                tool.description = "Read your item's pinned plan (else nearest ancestor's), answers, comments, picked options, livingDocs. Call at chat start.";
             }
             agent_tool_names::ARTIFACT_GET_DECISIONS => {
                 tool.description = "Read sent decisions for a decision sheet (artifactId): row IDs, outcomes, notes and revisions.";
