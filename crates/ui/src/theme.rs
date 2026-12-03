@@ -927,7 +927,7 @@ impl Theme {
             self.coordinator_accent(),
         ];
         self.extra_role_accent(&taken)
-            .unwrap_or_else(|| self.role_grey(0.75))
+            .unwrap_or_else(|| self.role_grey(0.85))
     }
 
     fn reviewer_accent(&self) -> Hsla {
@@ -939,7 +939,7 @@ impl Theme {
             self.verifier_accent(),
         ];
         self.extra_role_accent(&taken)
-            .unwrap_or_else(|| self.role_grey(0.5))
+            .unwrap_or_else(|| self.role_grey(0.7))
     }
 
     /// Workers are the plainest role: a hue clear of every other role when the
@@ -954,7 +954,7 @@ impl Theme {
             self.reviewer_accent(),
         ];
         self.extra_role_accent(&taken)
-            .unwrap_or_else(|| self.role_grey(0.3))
+            .unwrap_or_else(|| self.role_grey(0.55))
     }
 
     /// A default for a role added after the Manager, pinned and Coordinator
