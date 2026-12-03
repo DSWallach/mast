@@ -2345,7 +2345,11 @@ mod tests {
                     assert_eq!(theme.role_strip(ProjectManager), manager);
                     assert_eq!(theme.role_strip(Lead), manager.opacity(0.6));
                     assert_eq!(theme.role_strip(SpaceManager), theme.space_manager_accent());
-                    assert_eq!(theme.role_border(SpaceManager), Some(theme.space_manager_accent()));
+                    // The border is the strip, deepened only where the strip
+                    // is too faint on the page (industrial-light).
+                    let accent = theme.space_manager_accent();
+                    let border = theme.role_border(SpaceManager).expect("a Space Manager border");
+                    assert!(border == accent || contrast_ratio(accent, theme.bg) < 1.6, "{}", variant.id);
                     assert_eq!(theme.role_strip(MastManager).a, 0.0);
                     assert_eq!(theme.assistant_slot_border(), theme.border);
                     assert_eq!(theme.pinned_role_border(), Some(pinned));

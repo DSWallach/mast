@@ -457,7 +457,7 @@ mod tests {
             current_chat_id: chat.map(str::to_owned),
             disabled_at_ms: disabled.then_some(1),
             ..serde_json::from_value(serde_json::json!({
-                "id": "x", "role": "spaceManager", "scopeItemId": "space", "chain": []
+                "id": "x", "role": "spaceManager", "scopeItemId": "space", "chain": [], "fallbackChain": [], "state": "idle"
             }))
             .unwrap()
         }
