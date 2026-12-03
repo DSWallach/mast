@@ -325,6 +325,7 @@ impl gpui::Render for SpaceManagerSettings {
                     .gap(px(2.0))
                     .child(
                         crate::components::settings_row_title(&theme, headline(&summary))
+                            .id("space-manager-headline")
                             .debug_selector(|| "space-manager-headline".into()),
                     )
                     .child(
