@@ -1240,10 +1240,16 @@ impl AgentToolsService {
             });
         // The project item may sit above the manager chat's own item, so the
         // request is written under the same holder and target re-check.
+        // A Space Manager has no item of its own: its request is raised on
+        // the target's item under the same live-role re-check.
+        let space_manager_guard = (manager_item.is_none() && context.space_manager_space.is_some())
+            .then(|| crate::work_outline::ManagerGuard {
+                chat_id: context.grant.chat_id.clone(), request_item: Some(item.clone()), space_manager: true, ..Default::default()
+            });
         let guard = manager_item.as_ref().map(|root| crate::work_outline::ManagerGuard {
             chat_id: context.grant.chat_id.clone(), root: root.clone(),
             inside: vec![root.clone()], request_item: Some(root.clone()), ..Default::default()
-        });
+        }).or(space_manager_guard);
         let actor = self.work_outline.agent_actor(&context.grant.chat_id, None);
         let admin_space = if manager_item.is_some() { Some(context.grant.space_id.as_str()) } else { context.admin_space.as_deref() };
         let (reply, committed) = self.work_outline.mutate_guarded_with_receipt(&request, &actor, admin_space, guard.as_ref())?;

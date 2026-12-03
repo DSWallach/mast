@@ -259,7 +259,7 @@ pub struct ManagerGuard {
     /// than what is left, and its effects are debited once it commits.
     pub budget: Option<std::sync::Arc<crate::admin::BatchBudget>>,
     /// A Space Manager's step: the whole Space is in reach, so `root` and the
-    /// scope lists are unused. The writer re-checks that the chat still holds
+    /// scope lists are unused (`request_item` must be an item of the Space). The writer re-checks that the chat still holds
     /// the Space's live Space Manager role, then the plan and the budget.
     pub space_manager: bool,
 }
@@ -395,7 +395,11 @@ impl ManagerGuard {
                     "the Space Manager role was turned off or handed off; nothing was changed",
                 ));
             }
-            return self.charge(&doc.work_outline_snapshot(space_id, synced));
+            let snapshot = doc.work_outline_snapshot(space_id, synced);
+            if self.request_item.as_ref().is_some_and(|item| snapshot.item(item).is_none()) {
+                return Err(WorkOutlineError::unauthorized("approval requests belong on an item of the Space"));
+            }
+            return self.charge(&snapshot);
         }
         let holds = doc.standing_role_of_chat(&self.chat_id).is_some_and(|role| {
             role.role == mast_proto::StandingRoleKind::Manager && role.scope_item_id == self.root
