@@ -3,11 +3,13 @@
 //! child gets the workers agents create without naming a parent (e.g.
 //! "Tickets"). A child module of `details_panel`, so it uses the surface's
 //! private state directly.
-use gpui::{AnyElement, Context, div, prelude::*, px};
+use gpui::{AnyElement, Context, Hsla, div, prelude::*, px};
+use mast_theme::RoleColorKey;
 use mast_proto::{FieldPatch, ProjectCoordination, WorkItemChanges, WorkItemView, WorkOutlineSnapshot};
 
 use super::WorkItemDetails;
 use crate::components::SummaryChip;
+use crate::icons;
 use crate::theme::Theme;
 
 impl WorkItemDetails {
@@ -164,41 +166,208 @@ impl WorkItemDetails {
     }
 }
 
+/// One card of the Coordination picker.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct CoordinationCard {
+    /// The card's debug selector and element id.
+    pub id: &'static str,
+    pub title: &'static str,
+    /// One line saying what the mode starts.
+    pub line: &'static str,
+    pub icon: &'static str,
+    /// The mode the card saves.
+    pub mode: ProjectCoordination,
+    /// Whose colour the selected card's edge takes; `None` is neutral (Off).
+    pub role: Option<RoleColorKey>,
+    pub selected: bool,
+}
+
+/// The three cards (Off, Manager, Coordinator) for the current mode. Picking
+/// Manager saves it with delegation on, as the as-built picker did.
+pub(super) fn coordination_cards(current: ProjectCoordination) -> [CoordinationCard; 3] {
+    [
+        CoordinationCard {
+            id: "project-coordination-off",
+            title: "Off",
+            line: "You start each worker yourself. No standing chat and no extra row.",
+            icon: icons::CHECKLIST,
+            mode: ProjectCoordination::Off,
+            role: None,
+            selected: current == ProjectCoordination::Off,
+        },
+        CoordinationCard {
+            id: "project-coordination-manager",
+            title: "Manager",
+            line: "Starts a Manager chat that dispatches one worker per item and reports to you.",
+            icon: icons::FILE_TREE,
+            mode: ProjectCoordination::Manager { delegate: true },
+            role: Some(RoleColorKey::ProjectManager),
+            selected: matches!(current, ProjectCoordination::Manager { .. }),
+        },
+        CoordinationCard {
+            id: "project-coordination-coordinator",
+            title: "Coordinator",
+            line: "Starts a Coordinator chat that dispatches workers and can also land code itself.",
+            icon: icons::ACTION_BUILD,
+            mode: ProjectCoordination::Coordinator,
+            role: Some(RoleColorKey::Coordinator),
+            selected: current == ProjectCoordination::Coordinator,
+        },
+    ]
+}
+
+/// The selected card's edge: the role's colour, or a neutral one for Off.
+pub(super) fn coordination_card_edge(theme: &Theme, role: Option<RoleColorKey>) -> Hsla {
+    match role {
+        Some(key) => theme.role_strip(key),
+        None => theme.text_muted,
+    }
+}
+
 impl WorkItemDetails {
-    /// The Coordination picker: a plain button row per mode.
+    /// The Coordination picker: three stacked role cards, one per mode. The
+    /// selected card takes its role's colour as a left rail and border.
+    /// Tab focuses a card, Enter or Space picks it, and the arrow keys pick
+    /// the next or previous card.
     fn render_coordination_picker(
         &mut self,
         item: &WorkItemView,
         snapshot: &WorkOutlineSnapshot,
         is_project: bool,
-        theme: &crate::theme::Theme,
+        theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let coordination = item.effective_coordination(snapshot);
-        let mut choices = div().flex().flex_wrap().gap(px(4.0));
-        for (id, label, mode, selected) in [
-            ("project-coordination-off", "Off", ProjectCoordination::Off,
-                coordination == ProjectCoordination::Off),
-            ("project-coordination-manager", "Manager", ProjectCoordination::Manager { delegate: true },
-                matches!(coordination, ProjectCoordination::Manager { .. })),
-        ] {
-            choices = choices.child(
-                crate::work_outline::hints::details_button(id, label, theme)
-                    .when(selected, |button| button.border_color(theme.accent))
+        let cards = coordination_cards(item.effective_coordination(snapshot));
+        let radius = px(theme.ui_style.tokens.control_radius.unwrap_or(6.0) + 2.0);
+        let mut list = div()
+            .id("project-coordination")
+            .debug_selector(|| "project-coordination".into())
+            .role(gpui::Role::RadioGroup)
+            .aria_label("Coordination")
+            .flex()
+            .flex_col()
+            .gap(px(6.0));
+        for (ix, card) in cards.iter().enumerate() {
+            let selected = card.selected;
+            let mode = card.mode;
+            let edge = coordination_card_edge(theme, card.role);
+            let neighbours = (
+                ix.checked_sub(1).map(|prev| cards[prev].mode),
+                cards.get(ix + 1).map(|next| next.mode),
+            );
+            let id = card.id;
+            let accent = theme.accent;
+            let icon_colour = if card.role.is_some() { edge } else { theme.text_muted };
+            list = list.child(
+                div()
+                    .id(id)
                     .debug_selector(move || id.into())
+                    .role(gpui::Role::RadioButton)
+                    .aria_label(card.title)
+                    .aria_selected(selected)
+                    .tab_index(0)
+                    .w_full()
+                    .flex()
+                    .overflow_hidden()
+                    .rounded(radius)
+                    .border_1()
+                    .border_color(if selected { edge } else { theme.border })
+                    .bg(theme.surface_card)
+                    .cursor_pointer()
+                    .hover(|el| el.bg(theme.element_hover))
+                    .focus_visible(move |style| style.border_color(accent))
+                    .child(div().w(px(3.0)).flex_none().when(selected, |rail| rail.bg(edge)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .px(px(10.0))
+                            .py(px(8.0))
+                            .child(
+                                div()
+                                    .size(px(30.0))
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(7.0))
+                                    .bg(icon_colour.opacity(0.14))
+                                    .child(icons::icon(card.icon).size(px(17.0)).text_color(icon_colour)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(crate::typography::ui_rems(13.0))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme.text)
+                                            .child(card.title),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(crate::typography::ui_rems(11.5))
+                                            .text_color(theme.text_muted)
+                                            .child(card.line),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .size(px(16.0))
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(if selected { edge } else { theme.border_strong })
+                                    .when(selected, |dot| {
+                                        // The scenario reads the selection from this mark.
+                                        dot.debug_selector(move || format!("{id}-selected")).bg(edge).child(
+                                            icons::icon(icons::CHECK).size(px(11.0)).text_color(theme.surface_card),
+                                        )
+                                    }),
+                            ),
+                    )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !is_project || !selected {
                             this.set_coordination(mode, !is_project, cx);
                         }
+                    }))
+                    .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                        let (target, forward) = match event.keystroke.key.as_str() {
+                            "up" | "left" => (neighbours.0, false),
+                            "down" | "right" => (neighbours.1, true),
+                            _ => return,
+                        };
+                        let Some(target) = target else { return };
+                        cx.stop_propagation();
+                        if forward {
+                            window.focus_next(cx);
+                        } else {
+                            window.focus_prev(cx);
+                        }
+                        this.set_coordination(target, !is_project, cx);
                     })),
             );
         }
-        if coordination == ProjectCoordination::Coordinator {
-            choices = choices.child(crate::components::outline_secondary_text("Coordinator".into(), theme));
-        }
-        let picker = div().flex().flex_col().gap(px(4.0))
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
             .child(crate::components::outline_secondary_text("Coordination".into(), theme))
-            .child(choices);
-        picker.into_any_element()
+            .child(list)
+            .into_any_element()
     }
 }
+
+#[cfg(test)]
+#[path = "details_project_tests.rs"]
+mod tests;

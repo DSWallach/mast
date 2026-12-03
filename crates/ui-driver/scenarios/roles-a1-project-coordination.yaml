@@ -1,12 +1,11 @@
-# A project's Coordination picker, on the embedded engine: open the project's details, see that Off shows no
-# Manager row, switch to Manager and see the Manager placeholder row appear under the project, then start the
-# Manager from it. The world seeds engine data only; every step below is a UI action. Not yet run: it is
-# executed with the flow manifest during the A7 integration and gallery pass on an admitted desktop slot.
-# Same preset and navigation as item-model-defaults.yaml: the project is reached through its chat.
-# UNVERIFIED: needs a run on Fedora: the ids below come from the picker's debug selectors
-# (#project-coordination-off, #project-coordination-manager) and the outline's row selector
-# (outline-row-manager:<space>:<project item id>); the project's item id is not known to the scenario, so the
-# placeholder is looked up by the row-id prefix.
+# A project's Coordination picker (picker B: three role cards), on the embedded engine. Open the project's
+# details and see the three cards with Off selected and no Manager row. Pick Manager: the Manager placeholder
+# row appears, and the choice is still selected after the details are closed and reopened (CP-B-1). Pick Off:
+# the placeholder goes. Pick Manager again and start the Manager from its placeholder: the row becomes the
+# live Manager (CP-B-2). The world seeds engine data only; every step below is a UI action. Same preset and
+# navigation as item-model-defaults.yaml: the project is reached through its chat.
+# The selected card carries a `#<card id>-selected` mark; the Manager row's selector is
+# outline-row-manager:<space>:<project item id>, looked up by prefix because the item id is not known here.
 name: roles-a1-project-coordination
 world: { preset: item-model-defaults, seed: 1 }
 screenshot: every-step
@@ -27,32 +26,87 @@ steps:
     caption: Scroll the details down to the Project section.
   - click: "#detail-section-project-toggle"
     caption: Open the Project section, which holds the Coordination picker.
+  # CP-B-1: three cards, and the choice persists.
   - expect:
       visible: "#project-coordination-off"
-    criterion: REQ-8.picker
-    caption: The picker shows Off and Manager; a project starts on Off.
+    criterion: CP-B-1.cards
+    caption: The Off card shows.
+  - expect:
+      visible: "#project-coordination-manager"
+    criterion: CP-B-1.cards
+    caption: The Manager card shows.
+  - expect:
+      visible: "#project-coordination-coordinator"
+    criterion: CP-B-1.cards
+    caption: The Coordinator card shows.
+  - expect:
+      text: "dispatches one worker per item"
+      within: "#project-coordination"
+    criterion: CP-B-1.cards
+    caption: Each card says what it starts.
+  - expect:
+      visible: "#project-coordination-off-selected"
+    criterion: CP-B-1.default
+    caption: A project starts on Off.
   - expect:
       not_visible: "#outline-row-manager:*"
     criterion: REQ-8.no-row
     caption: With Coordination Off the outline has no Manager row under the project.
   - click: "#project-coordination-manager"
-    caption: Choose Manager.
+    caption: Pick the Manager card.
+  - expect:
+      visible: "#project-coordination-manager-selected"
+      timeout_ms: 10000
+    criterion: CP-B-1.select
+    caption: The Manager card is selected and takes the Manager colour.
+  - click: "#work-item-details-close"
+    caption: Close the details.
+  - expect:
+      not_visible: "#project-coordination"
+    caption: The details are closed.
+  - key: "mod-i"
+    caption: Reopen the project's details.
+  - expect:
+      visible: "#work-item-start-chat"
+      timeout_ms: 10000
+    caption: The project's details are open again.
+  - expect:
+      visible: "#project-coordination-manager-selected"
+    criterion: CP-B-1.persists
+    caption: Manager is still selected after reopening.
+  # CP-B-2: the placeholder rule is unchanged.
   - expect:
       visible: "#outline-row-manager:*"
       timeout_ms: 10000
-    criterion: REQ-8.placeholder
-    caption: The Manager placeholder row appears under the project.
-  - click: "#outline-row-manager:*"
-    caption: Select the Manager placeholder row.
-  - key: "mod-i"
-    caption: Open its details.
+    criterion: CP-B-2.placeholder
+    caption: Manager gives the Manager placeholder row under the project.
+  - click: "#project-coordination-off"
+    caption: Pick the Off card.
   - expect:
-      visible: "#start-manager"
-    criterion: REQ-8.start
-    caption: The placeholder offers Start Manager.
+      not_visible: "#outline-row-manager:*"
+      timeout_ms: 10000
+    criterion: CP-B-2.off
+    caption: Off removes the placeholder.
+  - click: "#project-coordination-manager"
+    caption: Pick the Manager card again.
+  - expect:
+      visible: "#outline-row-manager:*"
+      timeout_ms: 10000
+    caption: The placeholder is back.
+  - right_click: "#outline-row-manager:*"
+    caption: Open the placeholder's menu.
   - click: "#start-manager"
-    caption: Start the Manager.
+    caption: Start Manager.
   - expect:
       visible: "#start-chat-start"
       timeout_ms: 10000
     caption: The start-chat dialog opens for the Manager.
+  - click: "#start-chat-start"
+    caption: Start the chat.
+  - expect:
+      visible: "#outline-row-manager:*"
+      not_text: "Start Manager"
+      within: "#outline-row-manager:*"
+      timeout_ms: 20000
+    criterion: CP-B-2.start
+    caption: The placeholder becomes the live Manager row.
