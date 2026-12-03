@@ -2448,6 +2448,9 @@ pub struct SetLinearAssignedDestinationParams {
 /// `{"op":"moveWorkItem","workItemId":"…","placement":{"type":"last"},"operationId":"…"}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase")]
+// A short-lived wire value, not stored in bulk; boxing `UpdateWorkItem` would touch every
+// construction and match site across the workspace for no measurable gain.
+#[allow(clippy::large_enum_variant)]
 pub enum WorkOutlineMutation {
     CreateWorkItem(CreateWorkItemParams),
     UpdateWorkItem(UpdateWorkItemParams),
