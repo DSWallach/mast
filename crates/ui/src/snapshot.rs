@@ -924,7 +924,6 @@ pub fn question_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<crate::shell:
     shell
 }
 
-/// Workflow pack settings with an import preview and recent imports, no RPC.
 /// Settings → General: the Mast Manager row. `MAST_PREVIEW_MAST_MANAGER`
 /// picks the state: `on` (default, a holder), `off`, `none` (on, no chat) or
 /// `change` (a holder with "Change chat…" open).
@@ -958,6 +957,7 @@ pub fn general_settings_fixture(cx: &mut App) -> Entity<impl Render + use<>> {
     page
 }
 
+/// Workflow pack settings with an import preview and recent imports, no RPC.
 pub fn workflow_pack_fixture(cx: &mut App) -> Entity<impl Render + use<>> {
     use crate::settings::workflow_pack::{
         Choice, ImportPreview, ImportReview, ReceiptRow, ReceiptSummary, WorkflowPackPage,

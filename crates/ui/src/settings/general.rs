@@ -75,7 +75,8 @@ impl GeneralPage {
     }
 
     /// The chats "Change chat…" offers: live, not a scheduled run, not the
-    /// holder, newest first.
+    /// holder, and in a Space or on this device (the engine's rule), newest
+    /// first.
     fn choices(&self, holder: Option<&str>, cx: &gpui::App) -> Vec<(String, String, String)> {
         let state = self.state.read(cx);
         let mut chats: Vec<_> = state
@@ -83,6 +84,10 @@ impl GeneralPage {
             .iter()
             .filter(|chat| !chat.archived && !chat.is_background_task_run())
             .filter(|chat| Some(chat.id.as_str()) != holder)
+            .filter(|chat| {
+                chat.space_id.as_deref().is_some_and(|id| !id.is_empty())
+                    || state.local_device_id.as_deref() == Some(chat.device_id.as_str())
+            })
             .collect();
         chats.sort_by_key(|chat| std::cmp::Reverse(chat.last_message_at.unwrap_or(chat.created_at)));
         chats

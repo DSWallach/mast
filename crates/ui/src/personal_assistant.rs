@@ -145,9 +145,12 @@ impl PersonalAssistantState {
         }
     }
 
-    /// Include designation changes in view invalidation once, independent of chat count.
+    /// Include designation changes in view invalidation once, independent of
+    /// chat count. The load and on/off state count too, so Loading → Off and
+    /// Off → on with no chat redraw the Overview slot.
     pub(crate) fn hash_designation(&self, hasher: &mut impl std::hash::Hasher) {
         use std::hash::Hash;
+        (self.loaded, self.enabled()).hash(hasher);
         self.assistant
             .as_ref()
             .map(|assistant| {
@@ -381,6 +384,23 @@ mod tests {
         assert_eq!(need_you_tag(0), None);
         assert_eq!(need_you_tag(1).as_deref(), Some("1 need you"));
         assert!(need_you_tooltip(2).ends_with("across all Spaces"));
+    }
+
+    #[test]
+    fn the_fingerprint_follows_load_and_the_switch_without_a_chat() {
+        use std::hash::Hasher;
+        let print = |state: &PersonalAssistantState| {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            state.hash_designation(&mut hasher);
+            hasher.finish()
+        };
+        let mut state = PersonalAssistantState::default();
+        let loading = print(&state);
+        state.apply(PersonalAssistantReply { assistant: None, enabled: Some(false) });
+        let off = print(&state);
+        assert_ne!(loading, off, "Loading → Off");
+        state.apply(PersonalAssistantReply { assistant: None, enabled: Some(true) });
+        assert_ne!(off, print(&state), "Off → on with no chat");
     }
 
     #[test]
