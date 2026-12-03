@@ -36,7 +36,7 @@ fn roles_variant() -> u8 {
 /// A section on a card, using the theme's own surface and border.
 fn on_card(element: AnyElement, theme: &Theme) -> AnyElement {
     div()
-        .rounded(px(8.0))
+        .rounded(px(theme.ui_style.radius_roles().panel.unwrap_or(8.0)))
         .border_1()
         .border_color(theme.border)
         .bg(theme.surface)
@@ -168,13 +168,13 @@ impl WorkItemDetails {
             .flex_row()
             .gap(px(8.0))
             .when(variant >= 3, |el| {
-                el.rounded(px(10.0)).border_1().border_color(theme.border).bg(theme.surface).p(px(10.0))
+                el.rounded(px(theme.ui_style.radius_roles().panel.unwrap_or(8.0))).border_1().border_color(theme.border).bg(theme.surface).p(px(10.0))
             })
             .child(
                 div()
                     .flex_none()
                     .w(px(3.0))
-                    .rounded(px(1.5))
+                    
                     .bg(role.map_or(theme.border, |kind| super::swarm_section::role_accent(kind, theme))),
             )
             .child(div().flex_1().min_w_0().flex().flex_col().gap(px(8.0)).child(title).child(chips).child(actions));

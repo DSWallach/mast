@@ -522,9 +522,9 @@ impl WorkItemDetails {
                 .items_stretch()
                 .gap(px(6.0))
                 .ml(px(12.0 * row.depth as f32))
-                .when(node_cards, |el| el.rounded(px(6.0)).border_1().border_color(theme.border).bg(theme.surface).p(px(6.0)))
+                .when(node_cards, |el| el.rounded(px(theme.ui_style.radius_roles().panel.unwrap_or(6.0))).border_1().border_color(theme.border).bg(theme.surface).p(px(6.0)))
                 .when(chat.is_some(), |el| el.cursor_pointer().hover(|el| el.bg(theme.element_hover)))
-                .child(div().flex_none().w(px(2.0)).rounded(px(1.0)).bg(accent))
+                .child(div().flex_none().w(px(2.0)).bg(accent))
                 .child(
                     div()
                         .flex_1()
