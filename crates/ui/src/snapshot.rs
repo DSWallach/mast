@@ -1059,6 +1059,28 @@ fn outline_with_requests(space: &str) -> mast_proto::WorkOutlineSnapshot {
             read_only: None,
         });
     }
+    if std::env::var_os("MAST_PREVIEW_ROLE_STRIPES").is_some() {
+        // D-68 stripes: a Manager on API, a Lead on API › Auth, plain rows elsewhere.
+        if let Some(auth) = snapshot.items.iter_mut().find(|item| item.id == fixture_ids::API_AUTH) {
+            auth.chat_ids.push("fixture-design".into());
+        }
+        for (role, scope, chat) in [
+            (mast_proto::StandingRoleKind::Manager, fixture_ids::API, "fixture-chat"),
+            (mast_proto::StandingRoleKind::Lead, fixture_ids::API_AUTH, "fixture-design"),
+        ] {
+            snapshot.standing_roles.push(mast_proto::StandingRole {
+                id: mast_proto::standing_role_id(role, scope),
+                role,
+                scope_item_id: scope.into(),
+                current_chat_id: Some(chat.into()),
+                chain: vec![chat.into()],
+                fallback_chain: Vec::new(),
+                state: mast_proto::StandingRoleState::Idle,
+                worker_model: None,
+                read_only: None,
+            });
+        }
+    }
     if std::env::var_os("MAST_PREVIEW_INSTRUCTION_PROPOSALS").is_some() {
         snapshot.instruction_proposals.push(
             serde_json::from_value(serde_json::json!({

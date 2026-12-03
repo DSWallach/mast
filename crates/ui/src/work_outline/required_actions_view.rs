@@ -2198,6 +2198,9 @@ impl RequiredActionsList {
             crate::markdown::render::render_tree(&tree, &options, theme, window, &|_| None)
         });
         crate::components::outline_required_action_row(SharedString::from(selector), theme)
+            // The card edge is the status colour of what it asks for.
+            .border_l(px(3.0))
+            .border_color(crate::status_style::needs_you_edge(row.kind, theme))
             .when_some(choice_focus, |el, focus| el.track_focus(&focus))
             .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
                 if !keyboard_enabled || event.is_held || event.keystroke.modifiers != gpui::Modifiers::default() { return; }
