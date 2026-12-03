@@ -979,27 +979,14 @@ impl RegistryDoc {
         })
     }
 
-    /// `createInstructionRevision`: snapshot the item's current effective
-    /// instructions into an immutable revision (one upsert of the whole
-    /// `body`). Over budget fails before any write. A new operation id over
-    /// unchanged content writes a new row with the same hash.
-    pub fn create_instruction_revision(
-        &mut self,
+    /// Build the exact revision body, including the currently effective
+    /// directives and the encoding they require, without writing a row.
+    pub fn instruction_revision_body(
+        &self,
         p: &CreateInstructionRevisionParams,
-        actor: &WorkOutlineActor,
         now_ms: i64,
-    ) -> Outcome<String> {
-        check_operation_id(&p.operation_id)?;
-        let id = derive_id(&p.operation_id, roles::REVISION);
-        let hash = inputs_hash(p);
-        if let Some(id) =
-            self.existing_write_once(KIND_INSTRUCTION_REVISIONS, &id, &hash, "revision")?
-        {
-            return Ok(id);
-        }
-        check_id("work item", &p.work_item_id)?;
+    ) -> Outcome<mast_proto::InstructionRevisionBody> {
         let item = self.live_item(&p.work_item_id)?;
-        self.require_space(&item.space_id)?;
         let effective = self.effective_instructions_of(&p.work_item_id)?;
         let mut entries = effective.revision_entries();
         if let Some(base_id) = &p.base_revision_id {
@@ -1031,7 +1018,45 @@ impl RegistryDoc {
             .directives
             .then(|| self.directives_section(&item.space_id, &p.work_item_id, now_ms))
             .flatten();
-        let body = build_revision_body_with(entries, directives)?;
+        build_revision_body_with(entries, directives)
+    }
+
+    /// `createInstructionRevision`: snapshot the item's current effective
+    /// instructions into an immutable revision (one upsert of the whole
+    /// `body`). Over budget fails before any write. A new operation id over
+    /// unchanged content writes a new row with the same hash.
+    pub fn create_instruction_revision(
+        &mut self,
+        p: &CreateInstructionRevisionParams,
+        actor: &WorkOutlineActor,
+        now_ms: i64,
+    ) -> Outcome<String> {
+        self.save_instruction_revision(p, actor, now_ms, None)
+    }
+
+    /// Save the already validated body captured by a host launch preflight.
+    pub fn save_instruction_revision(
+        &mut self,
+        p: &CreateInstructionRevisionParams,
+        actor: &WorkOutlineActor,
+        now_ms: i64,
+        prepared: Option<mast_proto::InstructionRevisionBody>,
+    ) -> Outcome<String> {
+        check_operation_id(&p.operation_id)?;
+        let id = derive_id(&p.operation_id, roles::REVISION);
+        let hash = inputs_hash(p);
+        if let Some(id) =
+            self.existing_write_once(KIND_INSTRUCTION_REVISIONS, &id, &hash, "revision")?
+        {
+            return Ok(id);
+        }
+        check_id("work item", &p.work_item_id)?;
+        let item = self.live_item(&p.work_item_id)?;
+        self.require_space(&item.space_id)?;
+        let body = match prepared {
+            Some(body) => body,
+            None => self.instruction_revision_body(p, now_ms)?,
+        };
         let set = BTreeMap::from([
             ("spaceId".to_owned(), json!(item.space_id)),
             ("workItemId".to_owned(), json!(p.work_item_id)),

@@ -2178,7 +2178,7 @@ impl EngineRpc {
         }
         let tokens = self.sessions.agent_tokens();
         if let Some((intent, roles)) = &handoff_intent {
-            tokens.pending_handoffs.prepare(intent, roles, &self.workspace).map_err(|err| {
+            tokens.pending_handoffs.prepare(intent, roles, &self.workspace, false).map_err(|err| {
                 RpcError::Failed(format!("Could not record the forwarded hand-off: {err}"))
             })?;
         }
