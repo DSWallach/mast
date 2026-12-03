@@ -34,6 +34,8 @@ use crate::settings::widgets;
 use crate::state::AppState;
 use crate::theme::Theme;
 
+mod windows;
+
 // ---------------------------------------------------------------------------
 // Pure: usage meters + labels
 // ---------------------------------------------------------------------------
@@ -1621,6 +1623,22 @@ impl Render for AccountsPage {
             popover::modal("account-flow-dialog", window.viewport_size(), card)
         });
         let refreshing = matches!(self.snapshot, Loadable::Loading);
+        let window_strip = self.snapshot.ready().and_then(|snapshot| {
+            windows::render_window_strip(
+                &snapshot.accounts,
+                self.quota.read(cx).saved_settings(),
+                &theme,
+                now,
+            )
+        });
+        // T13 writes the card; the mockup draws its slot here in Guided.
+        let help = crate::components::help_card(
+            "accounts",
+            "TODO: Accounts and caps help",
+            "TODO: what the hard cap, freeze cap and credit fallback do.",
+            &theme,
+            cx,
+        );
         let account_count = self
             .snapshot
             .ready()
@@ -1880,6 +1898,8 @@ impl Render for AccountsPage {
                                  detects the live session, keeps each account backed up, and can \
                                  swap between them.",
                             ))
+                            .children(help)
+                            .when(!self.quota_only, |el| el.children(window_strip))
                             .when_some(self.error.clone(), |el, message| {
                                 el.child(
                                     widgets::error_strip(&theme, message)
