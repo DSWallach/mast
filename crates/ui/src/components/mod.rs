@@ -30,6 +30,7 @@ mod changes_parts;
 pub(crate) use changes_parts::*;
 pub use outline_parts::*;
 pub(crate) use outline_parts::{outline_proposal_diff, outline_revision_line};
+pub(crate) mod dock_parts;
 pub(crate) mod shell_parts;
 pub(crate) mod side_chat_parts;
 pub(crate) mod scheduled_task_parts;

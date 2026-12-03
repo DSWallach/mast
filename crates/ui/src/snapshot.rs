@@ -1004,6 +1004,14 @@ pub fn model_selector_fixture(data_dir: PathBuf, window: &mut Window, cx: &mut A
     shell
 }
 
+/// The chat fixture with its work item open on the Item tab. In Compact the
+/// Item tab is the main window and the chat docks below it (D-70).
+pub fn chat_item_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<crate::shell::Shell> {
+    let shell = chat_fixture_with(data_dir, |state, _| preview_chat_outline(state), cx);
+    shell.update(cx, |shell, cx| shell.open_item_tab(cx));
+    shell
+}
+
 pub fn tracker_expanded_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<crate::shell::Shell> {
     let shell = chat_fixture(data_dir, cx);
     shell.update(cx, |shell, cx| shell.fixture_snapshot_tracker_expanded(cx));

@@ -1,0 +1,79 @@
+# Compact (D-70): opening the Item tab makes it the main window and docks the chat
+# below; typing and sending work in the dock; ⌘J expands the dock and esc gives the
+# chat the window back. The status bar (R8) runs along the bottom throughout.
+name: compact-dock
+world: { preset: small, seed: 1 }
+screenshot: every-step
+steps:
+  - open: { chat: "Review the workspace" }
+    caption: Open Review the workspace (assigned to Add search to the sidebar).
+  - key: "mod-,"
+    caption: Open Settings.
+  - click: "#settings-nav-Appearance"
+    caption: Open Appearance.
+  - scroll: { at: "#appearance-page", dy: -600 }
+    caption: Scroll down to the Layout chooser.
+  - click: "#layout-card-Compact"
+    caption: Pick the Compact layout.
+  - click: "#settings-back"
+    caption: Back to the chat.
+  - expect:
+      visible: "#status-bar"
+      not_visible: "#pane-dock"
+      timeout_ms: 10000
+    criterion: compact-dock.full-window
+    caption: With no pane open the chat has the whole window; the status bar runs along the bottom.
+  - key: "mod-r"
+    caption: Open the pane.
+  - click: "#right-surface-item-tab"
+    caption: Pick the Item tab.
+  - expect:
+      visible: "#chat-item-path"
+    criterion: compact-dock.pane-is-main
+    caption: The Item tab is the main window.
+  - expect:
+      visible: "#pane-dock"
+    caption: The chat docks along the bottom.
+  - expect:
+      visible: "#pane-close"
+      not_visible: "#expand-changes"
+    criterion: compact-dock.close-control
+    caption: The tab strip carries Close (esc) instead of the expand toggle.
+  - expect:
+      visible: "#dock-expand"
+    caption: The dock header shows the expand control.
+  - type: { into: "multilinetextinput[name='Do anything…']", text: "typed in the dock" }
+    caption: Type in the docked composer.
+  - expect: { visible: "multilinetextinput[name='Do anything…']", focused: true, value: "typed in the dock" }
+    criterion: compact-dock.type-docked
+    caption: The docked composer is focused and holds the draft.
+  - key: "enter"
+    caption: Send from the dock.
+  - expect: { visible: "multilinetextinput[name='Do anything…']", value: "" }
+    criterion: compact-dock.send-docked
+    caption: The message is sent from the dock and the draft clears.
+  - key: "mod-j"
+    caption: Press ⌘J to expand the dock.
+  - expect:
+      visible: "#pane-dock"
+      not_visible: "#chat-item-path"
+    criterion: compact-dock.expand
+    caption: The dock fills the column; the pane keeps only its tab strip.
+  - expect: { text: "typed in the dock", within: "#transcript-region" }
+    caption: Expanded, the transcript shows the message sent from the dock.
+  - key: "mod-j"
+    caption: Press ⌘J again to collapse the dock.
+  - expect:
+      visible: "#chat-item-path"
+    criterion: compact-dock.collapse
+    caption: The Item tab is back above the dock.
+  - key: "escape"
+    caption: Press esc.
+  - expect:
+      not_visible: "#pane-dock"
+    criterion: compact-dock.esc-closes
+    caption: esc shuts the pane and the chat gets the full window back.
+  - expect:
+      not_visible: "#pane-close"
+      visible: "#status-bar"
+    caption: The Close control is gone; the status bar stays.

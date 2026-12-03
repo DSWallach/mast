@@ -298,7 +298,10 @@ impl Shell {
         // click. Closed, it is just the stable open/close toggle. Hidden on
         // the new-session canvas (user request) — nothing to diff yet.
         let right_pane_open = !on_canvas && self.right_pane_open(cx);
-        let takeover = right_pane_open && self.right_pane_expanded;
+        let takeover = right_pane_open && self.pane_takeover(cx);
+        // Compact (D-70): the pane is the main window, so its strip ends in
+        // Close (esc) instead of the expand toggle.
+        let docked = right_pane_open && self.dock_layout(cx).is_docked();
         // In takeover the title hides and the strip owns the whole band, so
         // the row's left inset pulls back to the sidebar seam — the title
         // inset would push the scope dropdown off the pane's own left gutter
@@ -399,14 +402,25 @@ impl Shell {
                                 .overflow_hidden()
                                 .child(tabs),
                         )
-                        .child(header_icon_button(
-                            "expand-changes",
-                            right_pane_expand_icon(self.right_pane_expanded),
-                            "Expand",
-                            widths.surface_reveal >= 220.0,
-                            &theme,
-                            cx.listener(|this, _, _, cx| this.toggle_right_pane_expand(cx)),
-                        )),
+                        .when(docked, |el| {
+                            el.child(
+                                crate::components::dock_parts::pane_close(&theme).on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.close_docked_pane(window, cx)
+                                    }),
+                                ),
+                            )
+                        })
+                        .when(!docked, |el| {
+                            el.child(header_icon_button(
+                                "expand-changes",
+                                right_pane_expand_icon(self.right_pane_expanded),
+                                "Expand",
+                                widths.surface_reveal >= 220.0,
+                                &theme,
+                                cx.listener(|this, _, _, cx| this.toggle_right_pane_expand(cx)),
+                            ))
+                        }),
                 );
             }
             // The explorer slot sits over the explorer column and carries the
