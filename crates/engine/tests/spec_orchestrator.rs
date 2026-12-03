@@ -258,7 +258,7 @@ impl SpecWorld for World {
             w.closeouts += 1;
             w.archived = plan.archive.clone();
         });
-        Ok(Closeout { archived_chats: plan.archive, kept_chats: plan.keep, pruned_worktrees: vec![".worktrees/p/a".into()] })
+        Ok(Closeout { archived_chats: plan.archive, kept_chats: plan.keep, pruned_worktrees: vec![".worktrees/p/a".into()], kept_worktrees: vec![] })
     }
     async fn raise_ready_to_merge(&self, key: &str, _: &str) -> Result<String, String> {
         Ok(self.with(|w| {

@@ -197,6 +197,8 @@ pub struct Closeout {
     pub archived_chats: Vec<String>,
     pub kept_chats: Vec<(String, String)>,
     pub pruned_worktrees: Vec<String>,
+    /// Worktrees closeout meant to remove but could not, with the reason.
+    pub kept_worktrees: Vec<(String, String)>,
 }
 
 /// The loop's effects. Each call may be repeated after a restart.
@@ -562,11 +564,13 @@ impl SpecOrchestrator {
             // restart or a rotation returns the hand-off it already raised.
             let key = format!("ready-to-merge:{}:{}:{}", state.project_id, content_hash(spec.as_bytes()), integrated.sha);
             let summary = format!(
-                "Spec audit CLEAR at {} after {} remediation loop(s); {} chat(s) archived, {} kept; {} requirement(s) traced.",
+                "Spec audit CLEAR at {} after {} remediation loop(s); {} chat(s) archived, {} kept; {} worktree(s) removed, {} left in place; {} requirement(s) traced.",
                 integrated.sha,
                 state.audit_loops,
                 closed.archived_chats.len(),
                 closed.kept_chats.len(),
+                closed.pruned_worktrees.len(),
+                closed.kept_worktrees.len(),
                 state.req_ids.len()
             );
             state.ready_handoff_id = Some(self.world.raise_ready_to_merge(&key, &summary).await?);

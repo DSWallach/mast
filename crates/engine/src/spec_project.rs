@@ -77,6 +77,31 @@ impl OutlineProject {
         Ok((snapshot, chats))
     }
 
+    /// The checkouts a chat works in: the worktrees it bound with
+    /// `bind_chat_worktree` (or the Changes pane), else its `cwd`. Canonical.
+    fn chat_worktrees(&self, chat: &mast_proto::Chat) -> Result<Vec<String>, String> {
+        let bound = self.workspace.chat_diff_targets(&chat.id).map_err(|e| e.to_string())?.map(|row| row.targets).unwrap_or_default();
+        let paths: Vec<String> = if bound.is_empty() { chat.cwd.iter().cloned().collect() } else { bound.into_iter().map(|t| t.path).collect() };
+        Ok(paths.into_iter().map(|p| canonical(&p)).collect())
+    }
+
+    /// Every checkout a live chat anywhere uses: its `cwd` and each bound worktree.
+    fn paths_in_use(&self) -> Result<HashSet<String>, String> {
+        let rows: HashMap<String, Vec<String>> = self
+            .workspace
+            .all_chat_diff_targets()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|row| (row.chat_id, row.targets.into_iter().map(|t| t.path).collect()))
+            .collect();
+        let mut in_use = HashSet::new();
+        for chat in self.workspace.read_chats().map_err(|e| e.to_string())?.into_iter().filter(|c| !c.archived) {
+            in_use.extend(chat.cwd.iter().map(|p| canonical(p)));
+            in_use.extend(rows.get(&chat.id).into_iter().flatten().map(|p| canonical(p)));
+        }
+        Ok(in_use)
+    }
+
     fn request(&self, project_id: &str, key: &str, text: &str, kind: Option<UserActionKind>) -> Result<String, String> {
         let actor = mast_proto::WorkOutlineActor {
             kind: mast_proto::WorkOutlineActorKind::System,
@@ -104,6 +129,11 @@ impl OutlineProject {
             .user_action_request_id
             .ok_or_else(|| "the request was not created".to_owned())
     }
+}
+
+/// `path` with symlinks resolved, or as given when it does not exist.
+fn canonical(path: &str) -> String {
+    std::fs::canonicalize(path).map(|p| p.display().to_string()).unwrap_or_else(|_| path.to_owned())
 }
 
 /// One git command, read-only unless the caller says otherwise, under the git gate.
@@ -140,6 +170,30 @@ fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> Result<bool, St
             String::from_utf8_lossy(&out.stderr).trim()
         )),
     }
+}
+
+/// Remove `dir` when it is a clean, landed linked worktree. `Ok(false)` when
+/// it is gone already or is a repository's main checkout.
+fn remove_worktree(dir: &Path) -> Result<bool, String> {
+    if !dir.exists() {
+        return Ok(false);
+    }
+    let git_dir = git_ok(dir, &["rev-parse", "--absolute-git-dir"])?;
+    let common = git_ok(dir, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+    if Path::new(&git_dir) == Path::new(&common) {
+        return Ok(false);
+    }
+    // Clean and landed, checked again now: `git worktree remove` without
+    // --force also refuses a dirty one.
+    let state = crate::archivable::inspect_worktree(dir, MAIN_REF)?;
+    if state.dirty {
+        return Err("it has uncommitted changes".into());
+    }
+    if state.unlanded_commits > 0 {
+        return Err(format!("{} commit(s) are not on main", state.unlanded_commits));
+    }
+    git_ok(Path::new(&common), &["worktree", "remove", &dir.display().to_string()])?;
+    Ok(true)
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
@@ -225,7 +279,7 @@ impl ProjectPort for OutlineProject {
             .arm_records()
             .map_err(|e| e.to_string())?
             .into_iter()
-            .filter(|arm| arm.project_id == project_id)
+            .filter(|arm| arm.armed && arm.project_id == project_id)
             .collect();
         let lanes: Vec<(PathBuf, String, String)> =
             lanes.into_iter().map(|lane| (PathBuf::from(lane.repo), lane.integration_ref, lane.lead)).collect();
@@ -255,7 +309,7 @@ impl ProjectPort for OutlineProject {
                 }
             }
         }
-        let lanes: Vec<_> = queue.arm_records().map_err(|e| e.to_string())?.into_iter().filter(|a| a.project_id == project_id).collect();
+        let lanes: Vec<_> = queue.arm_records().map_err(|e| e.to_string())?.into_iter().filter(|a| a.armed && a.project_id == project_id).collect();
         if by_repo.len() > 1 {
             return Err(format!("the project landed on main in {} repositories; the loop audits one", by_repo.len()));
         }
@@ -278,10 +332,14 @@ impl ProjectPort for OutlineProject {
         Ok(())
     }
 
-    /// The worktrees the project's open chats run in, measured against `main`.
+    /// The worktrees the project's open chats work in (bound, else `cwd`),
+    /// measured against `main`.
     async fn worktrees(&self, project_id: &str) -> Result<Vec<WorktreeState>, String> {
         let (_, chats) = self.project_chats(project_id)?;
-        let paths: HashSet<String> = chats.into_iter().filter_map(|c| c.cwd).filter(|p| Path::new(p).exists()).collect();
+        let mut paths = HashSet::new();
+        for chat in &chats {
+            paths.extend(self.chat_worktrees(chat)?.into_iter().filter(|p| Path::new(p).exists()));
+        }
         let mut out = Vec::new();
         for path in paths {
             out.push(inspect_worktree_async(PathBuf::from(path), MAIN_REF.to_owned()).await?);
@@ -339,39 +397,32 @@ impl ProjectPort for OutlineProject {
                 closed.kept_chats.push((chat.id.clone(), "changed while closing out".into()));
             }
         }
-        // A worktree another open chat still uses stays.
-        let kept: HashSet<&str> = closed.kept_chats.iter().map(|(id, _)| id.as_str()).collect();
-        let in_use: HashSet<String> = chats.iter().filter(|c| kept.contains(c.id.as_str())).filter_map(|c| c.cwd.clone()).collect();
+        // A worktree any live chat still uses (in any project, the Manager,
+        // or no item at all), by `cwd` or binding, stays.
+        let in_use = self.paths_in_use()?;
         let archived: HashSet<&str> = closed.archived_chats.iter().map(String::as_str).collect();
-        let mut prune: Vec<String> =
-            chats.iter().filter(|c| archived.contains(c.id.as_str())).filter_map(|c| c.cwd.clone()).filter(|p| !in_use.contains(p)).collect();
+        let mut prune = Vec::new();
+        for chat in chats.iter().filter(|c| archived.contains(c.id.as_str())) {
+            prune.extend(self.chat_worktrees(chat)?.into_iter().filter(|p| !in_use.contains(p)));
+        }
         prune.sort();
         prune.dedup();
-        closed.pruned_worktrees = blocking(move || {
-            let mut pruned = Vec::new();
+        // A worktree that cannot be removed is reported, never an error: the
+        // chats are archived already.
+        let (pruned, kept) = blocking(move || {
+            let (mut pruned, mut kept) = (Vec::new(), Vec::new());
             for path in prune {
-                let dir = Path::new(&path);
-                if !dir.exists() {
-                    continue;
+                match remove_worktree(Path::new(&path)) {
+                    Ok(true) => pruned.push(path),
+                    Ok(false) => {}
+                    Err(why) => kept.push((path, why)),
                 }
-                // Only a linked worktree, never a repository's main checkout.
-                let git_dir = git_ok(dir, &["rev-parse", "--absolute-git-dir"])?;
-                let common = git_ok(dir, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
-                if Path::new(&git_dir) == Path::new(&common) {
-                    continue;
-                }
-                // Clean and landed, checked again now: `git worktree remove`
-                // without --force also refuses a dirty one.
-                let state = crate::archivable::inspect_worktree(dir, MAIN_REF)?;
-                if state.dirty || state.unlanded_commits > 0 {
-                    continue;
-                }
-                git_ok(Path::new(&common), &["worktree", "remove", &path])?;
-                pruned.push(path);
             }
-            Ok(pruned)
+            Ok((pruned, kept))
         })
         .await?;
+        closed.pruned_worktrees = pruned;
+        closed.kept_worktrees = kept;
         Ok(closed)
     }
 
@@ -569,7 +620,7 @@ mod tests {
         assert_eq!(archived, ["done-chat", "shared-chat"]);
         assert_eq!(closed.kept_chats.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["open-chat"]);
         // The done worktree is removed; the one the open chat still uses stays.
-        assert_eq!(closed.pruned_worktrees, [done_wt.display().to_string()]);
+        assert_eq!(closed.pruned_worktrees, [canonical(&done_wt.display().to_string())]);
         assert!(!done_wt.exists() && shared_wt.exists());
         assert!(!workspace.chat("manager").unwrap().unwrap().archived, "the project's own chat is never closed out");
         // A repeat archives nothing new.
@@ -595,6 +646,62 @@ mod tests {
         // Even called directly, closeout keeps the files.
         let closed = port.closeout(&project).await.unwrap();
         assert!(closed.pruned_worktrees.is_empty() && path.join("scratch").exists());
+        assert_eq!(closed.kept_worktrees.len(), 1, "{closed:?}");
+        assert!(closed.kept_worktrees[0].1.contains("uncommitted"));
+    }
+
+    fn bind(workspace: &WorkspaceHost, chat: &str, path: &Path) {
+        let path = canonical(&path.display().to_string());
+        workspace
+            .update_chat_diff_targets(chat, |row| {
+                row.targets.push(mast_proto::StoredChatDiffTarget {
+                    path,
+                    source: mast_proto::ChatDiffTargetSource::Agent,
+                    repo_id: "repo:test".into(),
+                    worktree_id: "wt:test".into(),
+                    bound_at: 1,
+                })
+            })
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn closeout_reads_bound_worktrees_and_keeps_any_a_live_chat_uses() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_repo_dir, repo) = repo();
+        let workspace = host(dir.path());
+        let project = item(&workspace, "project", None, WorkItemStatus::Active);
+        let a = item(&workspace, "a", Some(&project), WorkItemStatus::Completed);
+        let b = item(&workspace, "b", Some(&project), WorkItemStatus::Completed);
+        let c = item(&workspace, "c", Some(&project), WorkItemStatus::Completed);
+        let worktree = |name: &str| {
+            let path = repo.parent().unwrap().join(name);
+            run(&repo, &["worktree", "add", "-q", "-b", name, path.to_str().unwrap()]);
+            path
+        };
+        let (bound_wt, manager_wt, loose_wt) = (worktree("bound-wt"), worktree("manager-wt"), worktree("loose-wt"));
+        // Workers start in the Space checkout and bind their worktree.
+        chat(&workspace, "bound-chat", &a, Some(&repo));
+        bind(&workspace, "bound-chat", &bound_wt);
+        chat(&workspace, "manager-shared", &b, Some(&repo));
+        bind(&workspace, "manager-shared", &manager_wt);
+        chat(&workspace, "loose-shared", &c, Some(&loose_wt));
+        // The project's Manager works in one; an unassigned chat binds another.
+        chat(&workspace, "manager", &project, Some(&manager_wt));
+        workspace.create_chat("unassigned", Some("space"), Some("device"), None, Some(repo.display().to_string())).unwrap();
+        bind(&workspace, "unassigned", &loose_wt);
+        let port = port(&workspace);
+        let seen: Vec<String> = port.worktrees(&project).await.unwrap().into_iter().map(|w| w.path).collect();
+        let mut want: Vec<String> = [&bound_wt, &manager_wt, &loose_wt].iter().map(|p| canonical(&p.display().to_string())).collect();
+        want.sort();
+        let mut got: Vec<String> = seen.iter().map(|p| canonical(p)).collect();
+        got.sort();
+        assert_eq!(got, want, "the bound worktree, not the Space checkout");
+        let closed = port.closeout(&project).await.unwrap();
+        assert_eq!(closed.archived_chats.len(), 3, "{closed:?}");
+        assert_eq!(closed.pruned_worktrees, [canonical(&bound_wt.display().to_string())]);
+        assert!(closed.kept_worktrees.is_empty(), "{closed:?}");
+        assert!(!bound_wt.exists() && manager_wt.exists() && loose_wt.exists() && repo.exists());
     }
 
     #[tokio::test(flavor = "multi_thread")]

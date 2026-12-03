@@ -71,12 +71,15 @@ only in a later merge (no single commit holds both). An engine with no merge que
 (`S4` passes) and no integrated commit (`S5` blocks).
 
 Closeout (`S7`) works on the unarchived chats assigned to items below the project, never the
-project's own chats (its Manager). `worktrees` is each such chat's `cwd`, measured against `main`.
+project's own chats (its Manager). `worktrees` is each such chat's bound worktrees (`bind_chat_worktree`
+or the Changes pane), or its `cwd` when it bound none, measured against `main`.
 Each chat `archivable::reconcile` calls finished (its item completed, idle, no open Required Action)
 is archived, judged again under the archive lock; the rest are kept with the reason. Then each
-linked worktree used only by chats it archived is removed with `git worktree remove` (no `--force`)
-after it is checked clean and landed once more. A repository's main checkout is never removed. A
-repeat archives and removes nothing new.
+linked worktree of a chat it archived is removed with `git worktree remove` (no `--force`) after it
+is checked clean and landed once more, unless any unarchived chat (in any project, the Manager, or
+one with no item) still has it as `cwd` or a bound worktree. A repository's main checkout is never
+removed. A worktree that cannot be removed is listed with the reason (`kept_worktrees`, counted in
+the hand-off) and is not an error. A repeat archives and removes nothing new.
 
 `raise_required_action` and `raise_ready_to_merge` create a system-origin request on the project
 item with the key as `dedupeKey` and an operation id derived from it, so a repeat returns the same
@@ -114,7 +117,7 @@ task per project, stop between stages, halted row refused, resume, a pending aud
 asked again, a stop waking that wait, a start or a stop racing the end of a stage, Lead branches off
 `main` blocking `S4`), `src/spec_project.rs` unit tests (Lead lanes against `main`, the integrated
 commit, requests once per key, closeout archiving and removing only clean worktrees of finished
-chats), `tests/work_outline_launch.rs` spec-audit dispatch (a `Claimed` record finished or replaced,
+chats, read from bound worktrees and kept while the Manager or any live chat uses them), `tests/work_outline_launch.rs` spec-audit dispatch (a `Claimed` record finished or replaced,
 a started audit named with no auditor signed in) and `tests/agent_tools.rs`
 `spec_loop_is_the_managers_explicit_start_and_never_starts_by_itself` (the tool end to end: role gate,
 start, stop mid-stage, resume).
