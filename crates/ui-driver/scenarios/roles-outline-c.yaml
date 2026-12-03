@@ -91,18 +91,16 @@ steps:
       timeout_ms: 10000
     criterion: OUT-C-3.light
     caption: The pinned Manager keeps the pinned accent outline beside its Manager rail and label.
-  - right_click: "#outline-row-manager:*"
-    caption: Open the Manager row's menu again.
-  - click: "#outline-menu-hand-off-chat"
-    caption: Choose Hand off to new chat.
-  - click: "#hand-off-submit"
-    caption: Hand the Manager off with the defaults.
+  - click: "button[name='Features']"
+    caption: Open the Features project, whose Details hold its Manager.
+  - click: "#project-manager-hand-off"
+    caption: Choose Hand Off for the Manager.
+  - click: "#project-manager-hand-off-confirm"
+    caption: Confirm the hand-off.
   - expect:
-      visible: "#shell-notice-dismiss"
+      visible: "#project-manager-hand-off-pending"
       timeout_ms: 10000
-    caption: The hand-off notice appears.
-  - click: "#shell-notice-dismiss"
-    caption: Dismiss the notice.
+    caption: The Manager hand-off is under way.
   - key: "mod-,"
     caption: Open Settings again.
   - click: "#settings-nav-Appearance"
