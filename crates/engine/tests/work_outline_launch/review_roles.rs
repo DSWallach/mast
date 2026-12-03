@@ -354,3 +354,36 @@ async fn a_verifier_is_capped_on_launch_and_first_send() {
     assert_eq!(sandbox_of(&rig, chat), (SandboxLevel::ReadOnly, false), "the stamped config keeps the cap");
     rig.core.shutdown().await;
 }
+
+/// A Verifier's hand-off successor keeps the Verifier's own reach, with no
+/// workspace-write ceiling: under a full-access Manager not on Auto, a
+/// predecessor stored full access stays full access, and one stored
+/// workspace-write on Auto drops Auto without widening to full access.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_verifier_hand_off_successor_keeps_its_reach_within_its_parent() {
+    let (rig, manager) = lead_rig().await;
+    let mut parent = rig.core.workspace.chat(&manager).unwrap().unwrap().config.unwrap();
+    parent.sandbox = SandboxLevel::DangerFullAccess;
+    parent.auto_approve = false;
+    rig.core.workspace.set_chat_config(&manager, &parent).unwrap();
+    for (op, stored, expected) in [
+        ("full", (SandboxLevel::DangerFullAccess, false), (SandboxLevel::DangerFullAccess, false)),
+        ("ww-auto", (SandboxLevel::WorkspaceWrite, true), (SandboxLevel::WorkspaceWrite, false)),
+    ] {
+        let item = lead_item(&rig, &format!("Handed verify {op}"), None, json!({})).await;
+        let verifier = start_check_in(&rig, Verifier, &item, &format!("verifier-{op}"), Some(&manager), Some(SandboxLevel::ReadOnly)).await.unwrap();
+        settle(&rig, &verifier).await;
+        let mut config = rig.core.workspace.chat(&verifier).unwrap().unwrap().config.unwrap();
+        (config.sandbox, config.auto_approve) = stored;
+        rig.core.workspace.set_chat_config(&verifier, &config).unwrap();
+        rig.client
+            .call(methods::HAND_OFF_ORCHESTRATOR, json!({ "chatId": verifier, "summary": "Continue verifying", "operationId": format!("verifier-{op}-handoff") }))
+            .await
+            .unwrap();
+        wait_for(|| rig.core.workspace.standing_role_chat(Verifier, &item).is_some_and(|chat| chat != verifier), "Verifier successor").await;
+        let successor = rig.core.workspace.standing_role_chat(Verifier, &item).unwrap();
+        assert_eq!(rig.core.workspace.chat(&successor).unwrap().unwrap().parent_chat_id.as_deref(), Some(manager.as_str()));
+        assert_eq!(sandbox_of(&rig, &successor), expected, "the {op} Verifier's successor");
+    }
+    rig.core.shutdown().await;
+}

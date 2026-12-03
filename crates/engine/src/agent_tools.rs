@@ -1096,7 +1096,8 @@ pub(crate) fn narrow_check_role_config(
 ///   when the parent itself runs on Auto and the result still fits the cap.
 ///   Under a read-only parent it runs read-only and cannot build.
 ///
-/// A narrower request, such as read-only, is never widened.
+/// Once Auto is dropped, the result is never wider than the sandbox asked
+/// for; a narrower request, such as read-only, is never widened.
 pub(crate) fn narrow_check_role_run(
     kind: mast_proto::StandingRoleKind,
     sandbox: SandboxLevel,
@@ -1116,6 +1117,8 @@ pub(crate) fn narrow_check_role_run(
             return (kept, true);
         }
     }
+    // Auto is dropped: never wider than the sandbox asked for, either.
+    let rank = rank.min(sandbox_rank(sandbox));
     let level = match rank {
         0 => SandboxLevel::ReadOnly,
         1 => SandboxLevel::WorkspaceWrite,
@@ -5687,9 +5690,10 @@ mod tests {
         assert_eq!(narrowed(&with(full, false), Some(&with(ww, false)), false), (ww, false));
         // No workspace-write ceiling: full access under a full-access parent.
         assert_eq!(narrowed(&with(full, false), Some(&with(full, false)), false), (full, false));
-        // Auto is kept under an Auto parent, and resolved and dropped under any other.
+        // Auto is kept under an Auto parent; under any other it is dropped,
+        // leaving no more than the sandbox asked for.
         assert_eq!(narrowed(&with(ww, true), Some(&with(ww, true)), false), (ww, true));
-        assert_eq!(narrowed(&with(ww, true), Some(&with(full, false)), false), (full, false));
+        assert_eq!(narrowed(&with(ww, true), Some(&with(full, false)), false), (ww, false));
         assert_eq!(narrowed(&with(ww, true), Some(&with(ww, false)), false), (ww, false));
         // A read-only Auto Lead caps at workspace-write, which Auto would exceed.
         assert_eq!(narrowed(&with(ww, true), Some(&with(ro, true)), true), (ww, false));

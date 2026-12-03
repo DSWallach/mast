@@ -1054,7 +1054,7 @@ impl WorkItemLaunchService {
             if narrowed != config {
                 self.workspace
                     .set_chat_config(chat_id, &narrowed)
-                    .map_err(|e| error(WorkOutlineErrorCode::Invalid, format!("Could not narrow the {kind:?}'s sandbox: {e}")))?;
+                    .map_err(|e| error(WorkOutlineErrorCode::Invalid, format!("Could not narrow the {}'s sandbox: {e}", lead_role::check_role_name(kind))))?;
             }
         }
         let role = self
