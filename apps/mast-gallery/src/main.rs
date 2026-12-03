@@ -254,7 +254,8 @@ impl Gallery {
 }
 
 impl Render for Gallery {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] // window is used only by the macOS screens
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(target_os = "macos")]
         if let Story::Screen(screen) = self.story
             && self
