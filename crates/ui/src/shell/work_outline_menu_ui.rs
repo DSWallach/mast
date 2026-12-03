@@ -1141,7 +1141,7 @@ mod tests {
         "copy-path",
         "archive",
         "restore",
-        "set-manager",
+        "set-lead",
         "set-coordinator",
         "undo",
         "redo",

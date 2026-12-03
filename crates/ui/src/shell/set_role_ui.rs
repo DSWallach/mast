@@ -1,4 +1,4 @@
-//! "Set Manager… / Set Coordinator…": a modal front end to the engine's item
+//! "Set Lead… / Set Coordinator…": a modal front end to the engine's item
 //! role launch (Start Chat with a Lead or Coordinator role under the nearest
 //! live Manager). It lays out role cards, the reports-to chain and the
 //! context-packet meter. "Use an existing chat" sends `AdoptManagerChat` with
@@ -49,13 +49,13 @@ impl Shell {
             .as_deref()
             .map(|snapshot| set_role::adoptable_role_chats(snapshot, &self.state.read(cx).chats, space_id))
             .unwrap_or_default();
-        let refusals = [RoleChoice::Manager, RoleChoice::Coordinator]
+        let refusals = [RoleChoice::Lead, RoleChoice::Coordinator]
             .map(|choice| set_role::refusal(snapshot.as_deref(), item_id, choice));
         let (item_title, packet, chains) = match snapshot.as_deref() {
             Some(snapshot) => (
                 snapshot.item(item_id).map(|item| item.title.clone()).unwrap_or_default(),
                 set_role::role_packet(snapshot, item_id),
-                [RoleChoice::Manager, RoleChoice::Coordinator]
+                [RoleChoice::Lead, RoleChoice::Coordinator]
                     .map(|choice| set_role::reports_to_chain(snapshot, item_id, choice)),
             ),
             None => (String::new(), RolePacket { chars: 0, limit: set_role::PACKET_LIMIT }, [Vec::new(), Vec::new()]),
@@ -63,7 +63,7 @@ impl Shell {
         // Start on the first role that is not refused, so the dialog opens on
         // something usable when only one of the two is.
         let choice = if refusals[choice.index()].is_some() && refusals[1 - choice.index()].is_none() {
-            [RoleChoice::Manager, RoleChoice::Coordinator][1 - choice.index()]
+            [RoleChoice::Lead, RoleChoice::Coordinator][1 - choice.index()]
         } else {
             choice
         };
@@ -153,32 +153,28 @@ fn with_dialog(shell: &mut Shell, cx: &mut Context<Shell>, edit: impl FnOnce(&mu
 }
 
 pub(super) fn set_role_card(dialog: &SetRoleDialog, viewport_height: f32, theme: &Theme, cx: &mut Context<Shell>) -> AnyElement {
-    let variant = set_role::roles_variant();
-    let mut cards = div().flex().gap(px(8.0));
-    if variant == 1 {
-        cards = cards.flex_col().gap(px(2.0));
-    }
-    for (ix, choice) in [RoleChoice::Manager, RoleChoice::Coordinator].into_iter().enumerate() {
+    let mut cards = div().flex().flex_col().gap(px(2.0));
+    for (ix, choice) in [RoleChoice::Lead, RoleChoice::Coordinator].into_iter().enumerate() {
         let selected = dialog.choice == choice;
         let refused = dialog.refusals[ix].clone();
         let accent = theme.role_strip(match choice {
-            RoleChoice::Manager => mast_theme::RoleColorKey::ItemManager,
+            RoleChoice::Lead => mast_theme::RoleColorKey::Lead,
             RoleChoice::Coordinator => mast_theme::RoleColorKey::Coordinator,
         });
         let selector = format!("set-role-card-{}", choice.name().to_lowercase());
         let mut card = div()
             .id(SharedString::from(selector.clone()))
             .debug_selector(move || selector.clone())
-            .when(variant != 1, |el| el.flex_1().p(px(10.0)).rounded(px(theme.ui_style.radius_roles().panel.unwrap_or(6.0))).border_1())
-            .when(variant == 1, |el| el.py(px(2.0)).pl(px(8.0)).border_l_2())
-            .border_color(if selected { accent } else if variant == 1 { gpui::transparent_black() } else { theme.border })
-            .when(variant == 3 && selected, |el| el.bg(accent.opacity(0.1)))
+            .py(px(2.0))
+            .pl(px(8.0))
+            .border_l_2()
+            .border_color(if selected { accent } else { gpui::transparent_black() })
             .flex()
             .flex_col()
             .gap(px(4.0))
             .child(div().font_weight(gpui::FontWeight::SEMIBOLD).text_color(accent).child(choice.name()))
             .child(div().text_sm().text_color(theme.text_muted).child(choice.blurb()));
-        if variant == 1 && !selected {
+        if !selected {
             card = div()
                 .id(SharedString::from(format!("set-role-card-{}", choice.name().to_lowercase())))
                 .py(px(2.0))
@@ -199,20 +195,12 @@ pub(super) fn set_role_card(dialog: &SetRoleDialog, viewport_height: f32, theme:
     }
 
     let chain_labels = &dialog.chains[dialog.choice.index()];
-    let mut chain = div().flex().flex_col().gap(px(2.0));
-    if variant == 1 {
-        chain = chain.child(div().text_color(theme.text_muted).child(SharedString::from(chain_labels.join(" \u{203a} "))));
-    }
-    for (ix, label) in chain_labels.iter().enumerate().filter(|_| variant != 1) {
-        chain = chain.child(
-            div()
-                .pl(px(12.0 * ix as f32))
-                .text_color(if ix + 1 == chain_labels.len() { theme.text } else { theme.text_muted })
-                .child(SharedString::from(format!("{} {label}", if ix == 0 { "" } else { "\u{21b3}" }))),
-        );
-    }
+    let chain = div()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .child(div().text_color(theme.text_muted).child(SharedString::from(chain_labels.join(" \u{203a} "))));
 
-    let fraction = dialog.packet.fraction().clamp(0.0, 1.0);
     let over = dialog.packet.over();
     let meter = div()
         .debug_selector(|| "set-role-packet".into())
@@ -222,16 +210,7 @@ pub(super) fn set_role_card(dialog: &SetRoleDialog, viewport_height: f32, theme:
         .child(div().text_sm().text_color(theme.text_muted).child(SharedString::from(format!(
             "Context packet: {} / {} characters",
             dialog.packet.chars, dialog.packet.limit
-        ))))
-        .when(variant != 1, |el| el.child(
-            div().h(px(if variant == 3 { 6.0 } else { 3.0 })).w_full().rounded_full().bg(theme.border).child(
-                div()
-                    .h_full()
-                    .w(gpui::relative(fraction))
-                    .rounded_full()
-                    .bg(if over { theme.warning } else { theme.accent }),
-            ),
-        ));
+        ))));
 
     let mode = |label: &'static str, existing: bool, selector: &'static str, cx: &mut Context<Shell>| {
         let on = dialog.use_existing == existing;

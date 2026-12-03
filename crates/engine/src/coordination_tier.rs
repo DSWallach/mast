@@ -37,7 +37,7 @@ pub struct ChatNode {
 /// Why a Lead-tier launch is refused. `Display` is the message the caller sees.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LeadRefusal {
-    /// A role's parent must be the project's Manager or an item Manager.
+    /// A role's parent must be the project's Manager or a Lead.
     LeadNeedsManager,
     /// A Coordinator never has role children.
     CoordinatorHasNoSubRoles,
@@ -64,7 +64,7 @@ impl std::fmt::Display for LeadRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::LeadNeedsManager => {
-                write!(f, "A Lead or Coordinator must be started by the project's Manager or an item Manager")
+                write!(f, "A Lead or Coordinator must be started by the project's Manager or a Lead")
             }
             Self::CoordinatorHasNoSubRoles => write!(f, "A Coordinator cannot start sub-roles"),
             Self::ParentScopeMismatch => {
@@ -110,7 +110,7 @@ fn ancestors(chat: &str, node: &dyn Fn(&str) -> Option<ChatNode>) -> Vec<(String
     out
 }
 
-/// A role's parent must hold the Manager role or be an item Manager (Lead)
+/// A role's parent must hold the Manager role or be a Lead
 /// shallow enough to take a sub-role. The caller checks scope containment
 /// (needs the outline) and the sub-role count.
 pub fn check_role_parent(

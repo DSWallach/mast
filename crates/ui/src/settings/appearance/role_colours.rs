@@ -7,7 +7,7 @@ use crate::theme::{contrast_ratio, hue_distance};
 const VISIBLE_ROLES: [RoleColorKey; 4] = [
     RoleColorKey::Pinned,
     RoleColorKey::ProjectManager,
-    RoleColorKey::ItemManager,
+    RoleColorKey::Lead,
     RoleColorKey::Coordinator,
 ];
 
@@ -69,9 +69,9 @@ fn action(
         .child(label.into())
 }
 
-/// Project and Item Managers share the Manager hue by design.
+/// Project Managers and Leads share the Manager hue by design.
 fn shares_manager_hue(a: RoleColorKey, b: RoleColorKey) -> bool {
-    let family = [RoleColorKey::ProjectManager, RoleColorKey::ItemManager];
+    let family = [RoleColorKey::ProjectManager, RoleColorKey::Lead];
     family.contains(&a) && family.contains(&b)
 }
 
@@ -442,11 +442,7 @@ mod tests {
                     SurfacePreference::Opaque,
                 );
                 let warnings = role_colour_warnings(&theme);
-                assert!(
-                    !warnings.iter().any(|w| w.contains("Project Manager and Item Manager")),
-                    "{}: {warnings:?}",
-                    variant.id
-                );
+                assert!(warnings.is_empty(), "{}: {warnings:?}", variant.id);
             }
         }
     }

@@ -21,30 +21,6 @@ pub(crate) const TAB_SECTION_ORDER: [&str; 8] = [
     "references",
 ];
 
-/// Which of the three layouts of the stacked-card design to draw: 1 is closest
-/// to today's Details panel, 2 puts each section on a card, 3 is nearer the
-/// mockup (hero header card, node cards in the role tree).
-// TODO(roles-variants): remove after David's pick
-fn roles_variant() -> u8 {
-    std::env::var("MAST_ROLES_VARIANT")
-        .ok()
-        .and_then(|value| value.trim().parse::<u8>().ok())
-        .filter(|variant| (1..=3).contains(variant))
-        .unwrap_or(1)
-}
-
-/// A section on a card, using the theme's own surface and border.
-fn on_card(element: AnyElement, theme: &Theme) -> AnyElement {
-    div()
-        .rounded(px(theme.ui_style.radius_roles().panel.unwrap_or(8.0)))
-        .border_1()
-        .border_color(theme.border)
-        .bg(theme.surface)
-        .p(px(8.0))
-        .child(element)
-        .into_any_element()
-}
-
 impl WorkItemDetails {
     /// The tab's copy of the item Details.
     pub(crate) fn new_embedded(
@@ -52,10 +28,12 @@ impl WorkItemDetails {
         shell: WeakEntity<Shell>,
         space_id: String,
         item_id: String,
+        role_chat_id: String,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut details = Self::new(state, shell, space_id, item_id, cx);
         details.embedded = true;
+        details.role_chat_id = Some(role_chat_id);
         details
     }
 
@@ -150,8 +128,7 @@ impl WorkItemDetails {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let _ = window;
-        let variant = roles_variant();
-        let strip_key = header_strip_key(snapshot, item);
+        let strip_key = header_strip_key(snapshot, item, self.role_chat_id.as_deref());
         let title = self.render_title(item, theme, cx);
         let chips = self.render_header_chips(item, snapshot, theme, cx);
         let actions = self.render_action_bar(item, snapshot, theme, cx);
@@ -162,9 +139,6 @@ impl WorkItemDetails {
             .flex()
             .flex_row()
             .gap(px(8.0))
-            .when(variant >= 3, |el| {
-                el.rounded(px(theme.ui_style.radius_roles().panel.unwrap_or(8.0))).border_1().border_color(theme.border).bg(theme.surface).p(px(10.0))
-            })
             .child(
                 div()
                     .flex_none()
@@ -173,13 +147,9 @@ impl WorkItemDetails {
                     .bg(strip_key.map_or(theme.border, |key| theme.role_strip(key))),
             )
             .child(div().flex_1().min_w_0().flex().flex_col().gap(px(8.0)).child(title).child(chips).child(actions));
-        let tree = self.render_role_tree(snapshot, variant >= 3, theme, cx);
+        let tree = self.render_role_tree(snapshot, theme, cx);
         let manager = self.render_manager_section(snapshot, theme, cx);
-        let mut coordination = section_group("details-tab-coordination", "Coordination", vec![manager, tree], theme);
-        if variant >= 2 {
-            // The group label stays bare; the cards under it sit on surfaces.
-            coordination = coordination.into_iter().enumerate().map(|(ix, el)| if ix == 0 { el } else { on_card(el, theme) }).collect();
-        }
+        let coordination = section_group("details-tab-coordination", "Coordination", vec![manager, tree], theme);
         let sections = vec![
             self.render_required_actions_section(snapshot, theme, cx),
             self.render_artifacts_section(item, snapshot, theme, cx),
@@ -194,7 +164,7 @@ impl WorkItemDetails {
             crate::components::outline_details_body(theme)
                 .child(header)
                 .children(coordination)
-                .children(sections.into_iter().flatten().map(|el| if variant >= 2 { on_card(el, theme) } else { el }))
+                .children(sections.into_iter().flatten())
                 .when_some(error, |el, error| {
                     el.child(
                         crate::components::outline_detail_text(error, 11.0, theme.warning, theme)
@@ -209,14 +179,19 @@ impl WorkItemDetails {
 #[path = "details_tab_tests.rs"]
 mod tests;
 
-/// The Role colours entry of the tab's header strip: the role held on the
-/// item (one per item: a project's Manager, or an item's Manager or
-/// Coordinator), so the strip matches that role's row in the Outline.
-pub(crate) fn header_strip_key(snapshot: &WorkOutlineSnapshot, item: &WorkItemView) -> Option<mast_theme::RoleColorKey> {
-    snapshot
-        .standing_roles
-        .iter()
-        .filter(|role| role.scope_item_id == item.id)
+/// The Role colours entry of the tab's header strip: the role the tab's chat
+/// holds on the item, else the role held on the item (a project's Manager or
+/// Coordinator, or an item's Lead or Coordinator), so the strip matches that
+/// role's row in the Outline.
+pub(crate) fn header_strip_key(
+    snapshot: &WorkOutlineSnapshot,
+    item: &WorkItemView,
+    chat_id: Option<&str>,
+) -> Option<mast_theme::RoleColorKey> {
+    let on_item = || snapshot.standing_roles.iter().filter(|role| role.scope_item_id == item.id);
+    let held = chat_id.and_then(|chat| on_item().find(|role| role.current_chat_id.as_deref() == Some(chat)));
+    held.into_iter()
+        .chain(on_item())
         .find_map(|role| super::model::RoleRowKind::for_role(role.role, item.is_project))
         .map(super::model::RoleRowKind::color_key)
 }

@@ -191,9 +191,9 @@ pub fn coordinator_role_instructions(worker_model: &StandingRoleModel) -> String
     )
 }
 
-/// Appended to an item Manager's (and a delegating project Manager's) role
+/// Appended to a Lead's (and a delegating project Manager's) role
 /// text: when to start a sub-role instead of a Worker.
-pub const ROLE_DELEGATION_PARAGRAPH: &str = "When a task splits into 3 or more sub-items or needs more than 2 Workers, create the parent item and start an item Manager (`standingRole: \"lead\"`) or, for a bounded piece of work that must be integrated and landed, an item Coordinator (`standingRole: \"coordinator\"`). Small tasks go straight to one Worker.";
+pub const ROLE_DELEGATION_PARAGRAPH: &str = "When a task splits into 3 or more sub-items or needs more than 2 Workers, create the parent item and start a Lead (`standingRole: \"lead\"`) or, for a bounded piece of work that must be integrated and landed, an item Coordinator (`standingRole: \"coordinator\"`). Small tasks go straight to one Worker.";
 
 /// Row id: one role of one kind per scope item.
 pub fn standing_role_id(role: StandingRoleKind, scope_item_id: &str) -> String {

@@ -156,7 +156,7 @@ impl WorkItemDetails {
                 use crate::work_outline::set_role::{RoleChoice, refusal};
                 let mut el = el;
                 for (id, label, choice) in [
-                    ("work-item-set-manager", "Set Manager\u{2026}", RoleChoice::Manager),
+                    ("work-item-set-lead", "Set Lead\u{2026}", RoleChoice::Lead),
                     ("work-item-set-coordinator", "Set Coordinator\u{2026}", RoleChoice::Coordinator),
                 ] {
                     let refused = refusal(Some(snapshot), &item.id, choice);

@@ -169,7 +169,8 @@ impl OutlineView {
         let mut summary = match (&manager.model, manager.chat_id.is_some()) {
             (Some(model), _) => model.clone(),
             (None, true) => String::new(),
-            (None, false) => format!("Starts on your first message \u{b7} {}", manager.kind.name()),
+            // The label already names the role.
+            (None, false) => "Starts on your first message".to_owned(),
         };
         if manager.handing_off {
             summary = if summary.is_empty() {

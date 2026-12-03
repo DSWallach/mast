@@ -1,26 +1,15 @@
-//! "Set Manager… / Set Coordinator…": the rules behind the entry and its
+//! "Set Lead… / Set Coordinator…": the rules behind the entry and its
 //! dialog. Pure functions over the Work Outline snapshot, so the context menu,
 //! the Details button and the dialog all refuse for the same reason.
 //!
 //! The dialog is a front end to the engine's role launch (Start Chat with a
 //! standing role and the parent role's chat); nothing here creates, adopts or
-//! reparents a role itself. An item's "Manager" is the engine's Lead: only a
+//! reparents a role itself. An item takes a Lead or a Coordinator: only a
 //! project has a `StandingRoleKind::Manager`.
 
 use mast_proto::{StandingRoleKind, WorkItemView, WorkOutlineSnapshot};
 
 use super::model;
-
-/// Which of the three design-A variations the dialog draws:
-/// `MAST_ROLES_VARIANT` = 1, 2 or 3 (default 1).
-// TODO(roles-variants): remove after David's pick
-pub(crate) fn roles_variant() -> u8 {
-    match std::env::var("MAST_ROLES_VARIANT").as_deref() {
-        Ok("2") => 2,
-        Ok("3") => 3,
-        _ => 1,
-    }
-}
 
 /// Largest context packet a role's first prompt may carry, in characters.
 pub(crate) const PACKET_LIMIT: usize = 8_000;
@@ -72,30 +61,29 @@ pub(crate) const ITEM_ROLES_PENDING: &str = "Available once item roles are enabl
 /// The role the user is setting on an item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RoleChoice {
-    Manager,
+    Lead,
     Coordinator,
 }
 
 impl RoleChoice {
     pub(crate) fn index(self) -> usize {
         match self {
-            Self::Manager => 0,
+            Self::Lead => 0,
             Self::Coordinator => 1,
         }
     }
 
     pub(crate) fn name(self) -> &'static str {
         match self {
-            Self::Manager => "Manager",
+            Self::Lead => "Lead",
             Self::Coordinator => "Coordinator",
         }
     }
 
-    /// The engine role this choice starts on a non-project item: an item's
-    /// Manager is a Lead.
+    /// The engine role this choice starts on a non-project item.
     pub(crate) fn standing_kind(self) -> StandingRoleKind {
         match self {
-            Self::Manager => StandingRoleKind::Lead,
+            Self::Lead => StandingRoleKind::Lead,
             Self::Coordinator => StandingRoleKind::Coordinator,
         }
     }
@@ -103,7 +91,7 @@ impl RoleChoice {
     /// What the role does, for its card.
     pub(crate) fn blurb(self) -> &'static str {
         match self {
-            Self::Manager => "Reads, plans and delegates. Read-only: its workers do the writing.",
+            Self::Lead => "Reads, plans and delegates. Read-only: its workers do the writing.",
             Self::Coordinator => "Writes and lands the item's work itself, reporting to the role above.",
         }
     }
@@ -119,11 +107,6 @@ pub(crate) struct RolePacket {
 impl RolePacket {
     pub(crate) fn over(&self) -> bool {
         self.chars > self.limit
-    }
-
-    /// Filled fraction of the meter, capped at 1.
-    pub(crate) fn fraction(&self) -> f32 {
-        (self.chars as f32 / self.limit as f32).min(1.0)
     }
 }
 
@@ -147,7 +130,7 @@ pub(crate) fn role_packet(snapshot: &WorkOutlineSnapshot, item_id: &str) -> Role
 }
 
 /// The nearest live role above `item_id` that can take a sub-role (a Manager
-/// or an item Manager): the role the new one reports to. A Coordinator has no
+/// or a Lead): the role the new one reports to. A Coordinator has no
 /// role children, so it is passed over.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ParentRole {
@@ -202,7 +185,8 @@ pub(crate) fn reports_to_chain(
             // A Coordinator above takes no sub-roles: the new role reports
             // past it, so it is not in the chain.
             let name = match role.role {
-                StandingRoleKind::Manager | StandingRoleKind::Lead => "Manager",
+                StandingRoleKind::Manager => "Manager",
+                StandingRoleKind::Lead => "Lead",
                 _ => continue,
             };
             chain.push(format!("{name} \u{b7} {}", item.title.trim()));
@@ -211,7 +195,7 @@ pub(crate) fn reports_to_chain(
     chain
 }
 
-/// Why Set Manager / Set Coordinator would be refused for `item_id`, if so.
+/// Why Set Lead / Set Coordinator would be refused for `item_id`, if so.
 pub(crate) fn refusal(
     snapshot: Option<&WorkOutlineSnapshot>,
     item_id: &str,
@@ -251,11 +235,11 @@ fn refusal_with(
         .into_iter()
         .find(|kind| snapshot.standing_role(*kind, item_id).is_some_and(|role| role.current_chat_id.is_some()))
     {
-        let name = if held == StandingRoleKind::Coordinator { "Coordinator" } else { "Manager" };
+        let name = if held == StandingRoleKind::Coordinator { "Coordinator" } else { "Lead" };
         return Some(format!("This item already has a {name}"));
     }
     if nearest_live_role(snapshot, item_id).is_none() {
-        return Some("A running Manager above this item must exist first".into());
+        return Some("A running Manager or Lead above this item must exist first".into());
     }
     let packet = role_packet(snapshot, item_id);
     if packet.over() {
@@ -303,10 +287,10 @@ mod tests {
     #[test]
     fn a_child_of_a_live_role_may_set_a_manager_and_reports_to_it() {
         let snapshot = snapshot();
-        assert_eq!(refusal_with(Some(&snapshot), API_AUTH, RoleChoice::Manager, true), None);
+        assert_eq!(refusal_with(Some(&snapshot), API_AUTH, RoleChoice::Lead, true), None);
         let parent = nearest_live_role(&snapshot, API_AUTH).unwrap();
         assert_eq!((parent.scope_item_id.as_str(), parent.chat_id.as_str()), (API, CHAT_API));
-        let chain = reports_to_chain(&snapshot, API_AUTH, RoleChoice::Manager);
+        let chain = reports_to_chain(&snapshot, API_AUTH, RoleChoice::Lead);
         assert_eq!(chain.len(), 2);
         assert!(chain[0].starts_with("Manager \u{b7} ") && chain[1].ends_with("(new)"));
     }
@@ -315,18 +299,18 @@ mod tests {
     fn refusals_name_their_reason() {
         let mut snapshot = snapshot();
         let reason = |snapshot: &WorkOutlineSnapshot, item: &str, choice| refusal_with(Some(snapshot), item, choice, true).unwrap();
-        assert!(reason(&snapshot, API, RoleChoice::Manager).contains("project"));
-        assert_eq!(refusal(None, API_AUTH, RoleChoice::Manager).unwrap(), "This Space's outline is not loaded");
-        // An item Manager is the engine's Lead; one item role per item.
+        assert!(reason(&snapshot, API, RoleChoice::Lead).contains("project"));
+        assert_eq!(refusal(None, API_AUTH, RoleChoice::Lead).unwrap(), "This Space's outline is not loaded");
+        // An Lead is the engine's Lead; one item role per item.
         snapshot.standing_roles.push(role(StandingRoleKind::Lead, API_AUTH, "other"));
-        assert!(reason(&snapshot, API_AUTH, RoleChoice::Manager).contains("already has a Manager"));
-        assert!(reason(&snapshot, API_AUTH, RoleChoice::Coordinator).contains("already has a Manager"));
+        assert!(reason(&snapshot, API_AUTH, RoleChoice::Lead).contains("already has a Lead"));
+        assert!(reason(&snapshot, API_AUTH, RoleChoice::Coordinator).contains("already has a Lead"));
         snapshot.standing_roles.retain(|role| role.scope_item_id != API_AUTH);
         snapshot.standing_roles.push(role(StandingRoleKind::Coordinator, API_AUTH, "other"));
-        assert!(reason(&snapshot, API_AUTH, RoleChoice::Manager).contains("already has a Coordinator"));
+        assert!(reason(&snapshot, API_AUTH, RoleChoice::Lead).contains("already has a Coordinator"));
         snapshot.standing_roles.retain(|role| role.scope_item_id != API);
         snapshot.standing_roles.retain(|role| role.scope_item_id != API_AUTH);
-        assert!(reason(&snapshot, API_AUTH, RoleChoice::Manager).contains("running Manager above"));
+        assert!(reason(&snapshot, API_AUTH, RoleChoice::Lead).contains("running Manager or Lead above"));
     }
 
     #[test]
@@ -335,18 +319,18 @@ mod tests {
         snapshot.items.iter_mut().find(|i| i.id == API_AUTH).unwrap().description =
             Some("x".repeat(PACKET_LIMIT + 10));
         let packet = role_packet(&snapshot, API_AUTH);
-        assert!(packet.over() && packet.fraction() == 1.0);
-        assert!(refusal_with(Some(&snapshot), API_AUTH, RoleChoice::Manager, true).unwrap().contains("over the 8000 limit"));
+        assert!(packet.over());
+        assert!(refusal_with(Some(&snapshot), API_AUTH, RoleChoice::Lead, true).unwrap().contains("over the 8000 limit"));
     }
 
     #[test]
     fn item_role_entries_are_enabled_and_start_the_engine_item_roles() {
         const { assert!(ITEM_ROLES_SUPPORTED && COORDINATORS_SUPPORTED) };
         let snapshot = snapshot();
-        for choice in [RoleChoice::Manager, RoleChoice::Coordinator] {
+        for choice in [RoleChoice::Lead, RoleChoice::Coordinator] {
             assert_eq!(refusal(Some(&snapshot), API_AUTH, choice), None);
         }
-        assert_eq!(RoleChoice::Manager.standing_kind(), StandingRoleKind::Lead);
+        assert_eq!(RoleChoice::Lead.standing_kind(), StandingRoleKind::Lead);
         assert_eq!(RoleChoice::Coordinator.standing_kind(), StandingRoleKind::Coordinator);
     }
 
@@ -365,7 +349,7 @@ mod tests {
         snapshot.standing_roles.push(role(StandingRoleKind::Coordinator, API_AUTH, "coord"));
         let parent = nearest_live_role(&snapshot, "auth-child").unwrap();
         assert_eq!(parent.chat_id, CHAT_API);
-        let chain = reports_to_chain(&snapshot, "auth-child", RoleChoice::Manager);
+        let chain = reports_to_chain(&snapshot, "auth-child", RoleChoice::Lead);
         assert_eq!(chain.len(), 2, "{chain:?}");
         snapshot.standing_roles.push(role(StandingRoleKind::Lead, API_AUTH, "lead"));
         snapshot.standing_roles.retain(|role| role.role != StandingRoleKind::Coordinator);

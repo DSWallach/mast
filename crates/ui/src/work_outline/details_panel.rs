@@ -211,7 +211,7 @@ pub(crate) enum DetailsEvent {
         space_id: String,
         item_id: String,
     },
-    /// "Set Manager… / Set Coordinator…" on this item (the shell opens the dialog).
+    /// "Set Lead… / Set Coordinator…" on this item (the shell opens the dialog).
     SetRole {
         space_id: String,
         item_id: String,
@@ -359,6 +359,8 @@ pub(crate) struct WorkItemDetails {
     /// The right-pane Details tab's copy: no close button or breadcrumb, the
     /// sections in the tab's order (`details_tab.rs`).
     embedded: bool,
+    /// The chat the Details tab sits beside: its role colours the header.
+    pub(crate) role_chat_id: Option<String>,
     /// The draft text this surface last saw in the shared store.
     draft_seen: Option<String>,
     instruction_input: Entity<ComposerInput>,
@@ -653,6 +655,7 @@ impl WorkItemDetails {
             error: None,
             instruction_draft: None,
             embedded: false,
+            role_chat_id: None,
             draft_seen: None,
             instruction_input,
             pr_review_input,

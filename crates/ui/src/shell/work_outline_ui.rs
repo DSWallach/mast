@@ -105,7 +105,7 @@ pub(super) enum WorkOutlineModal {
     /// Start Chat from a work item (`start_chat_ui`).
     StartChat(super::start_chat_ui::StartChatDialog),
     HandOff(super::hand_off_ui::HandOffDialog),
-    /// Set Manager / Set Coordinator on an item (`set_role_ui`).
+    /// Set Lead / Set Coordinator on an item (`set_role_ui`).
     SetRole(super::set_role_ui::SetRoleDialog),
     /// A project's hand-off contents (`work_outline::directive_diff`).
     DirectiveDiff(gpui::Entity<crate::work_outline::directive_diff::DirectiveDiffView>),

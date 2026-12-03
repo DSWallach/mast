@@ -1870,10 +1870,9 @@ impl Shell {
         if !selected.is_empty() {
             self.last_appshot_chat = Some(selected.clone());
         }
-        if selected != self.active_chat {
-            if self.guard_switching_chat(&selected, cx) {
-                return;
-            }
+        // An unsaved Details edit holds back only the switch itself; the
+        // tracker refresh, search prewarm and splash below still run.
+        if selected != self.active_chat && !self.guard_switching_chat(&selected, cx) {
             // The tab's Details belong to the chat just left.
             self.details_tab = None;
             self.suspend_file_images(cx);

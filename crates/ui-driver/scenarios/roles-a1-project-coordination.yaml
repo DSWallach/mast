@@ -3,7 +3,6 @@
 # Manager from it. The world seeds engine data only; every step below is a UI action. Not yet run: it is
 # executed with the flow manifest during the A7 integration and gallery pass on an admitted desktop slot.
 # Same preset and navigation as item-model-defaults.yaml: the project is reached through its chat.
-# Set MAST_ROLES_VARIANT to 1, 2 or 3 to run the picker in each variant (dev-only switch).
 # UNVERIFIED: needs a run on Fedora: the ids below come from the picker's debug selectors
 # (#project-coordination-off, #project-coordination-manager) and the outline's row selector
 # (outline-row-manager:<space>:<project item id>); the project's item id is not known to the scenario, so the

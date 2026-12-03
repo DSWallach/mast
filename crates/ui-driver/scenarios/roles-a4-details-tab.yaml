@@ -1,4 +1,4 @@
-# A chat that holds the Lead (item Manager) role on an item opens with the item's Details beside it. The world is the
+# A chat that holds the Lead role on an item opens with the item's Details beside it. The world is the
 # small one with chat "Review the workspace" holding the Lead role on "Add search to the sidebar", which
 # carries one open Required Action. Every step is a UI action.
 # TODO(roles-a4): the selectors below follow the shell's own debug selectors; settle them on the first

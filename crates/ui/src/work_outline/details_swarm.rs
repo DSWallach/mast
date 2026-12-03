@@ -172,7 +172,7 @@ pub(crate) fn role_accent(kind: StandingRoleKind, theme: &Theme) -> gpui::Hsla {
     use mast_theme::RoleColorKey;
     match kind {
         StandingRoleKind::Manager => theme.role_strip(RoleColorKey::ProjectManager),
-        StandingRoleKind::Lead => theme.role_strip(RoleColorKey::ItemManager),
+        StandingRoleKind::Lead => theme.role_strip(RoleColorKey::Lead),
         StandingRoleKind::Coordinator => theme.role_strip(RoleColorKey::Coordinator),
         StandingRoleKind::Assistant => theme.text_muted,
     }
@@ -506,7 +506,7 @@ impl WorkItemDetails {
     /// The role tree: one row per role, indented by level, each with an accent
     /// strip for its kind, its state, last digest and blockers. A row with a
     /// chat opens it. `None` when nothing holds a role around the item.
-    pub(super) fn render_role_tree(&mut self, snapshot: &WorkOutlineSnapshot, node_cards: bool, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_role_tree(&mut self, snapshot: &WorkOutlineSnapshot, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let rows = role_tree_rows(snapshot, &self.item_id, &self.swarm.digests);
         if rows.is_empty() {
             return None;
@@ -529,7 +529,6 @@ impl WorkItemDetails {
                 .items_stretch()
                 .gap(px(6.0))
                 .ml(px(12.0 * row.depth as f32))
-                .when(node_cards, |el| el.rounded(px(theme.ui_style.radius_roles().panel.unwrap_or(6.0))).border_1().border_color(theme.border).bg(theme.surface).p(px(6.0)))
                 .when(chat.is_some(), |el| el.cursor_pointer().hover(|el| el.bg(theme.element_hover)))
                 .child(div().flex_none().w(px(2.0)).bg(accent))
                 .child(

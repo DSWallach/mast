@@ -396,6 +396,7 @@ fn row_kind_name(kind: &OutlineRowKind) -> &'static str {
     match kind {
         OutlineRowKind::Space { .. } => "space",
         OutlineRowKind::Item(_) => "item",
+        OutlineRowKind::Role(role) if role.kind.is_coordinator() => "coordinator",
         OutlineRowKind::Role(_) => "manager",
         OutlineRowKind::Chat(_) => "chat",
         OutlineRowKind::Unassociated { .. } => "unassociated",

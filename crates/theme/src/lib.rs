@@ -361,7 +361,10 @@ pub struct RoleColors {
 pub enum RoleColorKey {
     Pinned,
     ProjectManager,
-    ItemManager,
+    /// An item's Lead role. Settings written before the rename used
+    /// `itemManager`; it still reads as Lead.
+    #[serde(alias = "itemManager")]
+    Lead,
     Coordinator,
     SpaceManager,
     MastManager,
@@ -372,7 +375,7 @@ impl RoleColorKey {
         match self {
             Self::Pinned => "Pinned",
             Self::ProjectManager => "Project Manager",
-            Self::ItemManager => "Item Manager",
+            Self::Lead => "Lead",
             Self::Coordinator => "Coordinator",
             Self::SpaceManager => "Space Manager",
             Self::MastManager => "Mast Manager",

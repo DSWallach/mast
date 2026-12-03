@@ -31,6 +31,26 @@ fn malformed_role_colour_hex_falls_back() {
 }
 
 #[test]
+fn role_colour_item_manager_key_reads_as_lead() {
+    use mast_theme::{AccentPreset, OutlineColor, RoleColorKey};
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        UiSettings::path(dir.path()),
+        r#"{"roleColors":{"itemManager":{"highlight":{"preset":"blue"}}}}"#,
+    )
+    .unwrap();
+    let settings = UiSettings::load(dir.path());
+    assert_eq!(
+        settings.role_colors[&RoleColorKey::Lead].highlight,
+        OutlineColor::Preset(AccentPreset::Blue)
+    );
+    settings.save(dir.path()).unwrap();
+    let saved = std::fs::read_to_string(UiSettings::path(dir.path())).unwrap();
+    assert!(saved.contains("\"lead\"") && !saved.contains("itemManager"), "{saved}");
+}
+
+#[test]
 fn role_colour_bad_entries_never_reset_other_settings() {
     use mast_theme::{AccentPreset, OutlineColor, RoleColorKey};
 

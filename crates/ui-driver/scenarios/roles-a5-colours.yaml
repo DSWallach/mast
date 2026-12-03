@@ -1,5 +1,5 @@
 # Role colours on the embedded engine. The roles-rows world seeds engine data only (a project
-# Manager, an item Manager and an item Coordinator); no view state or colour setting is seeded.
+# Manager, a Lead and an item Coordinator); no view state or colour setting is seeded.
 # Every step below is a UI action. The repaint itself is checked on the storyboard frames.
 # UNVERIFIED until the first desktop run: the preset buttons are
 # #role-colour-<key>-<channel>-<label>, as in the settings page's debug selectors.
@@ -20,7 +20,7 @@ steps:
   - expect:
       visible: "#role-colours"
     criterion: REQ-39
-    caption: The Role colours section lists Pinned, Project Manager, Item Manager and Coordinator, with a preview.
+    caption: The Role colours section lists Pinned, Project Manager, Lead and Coordinator, with a preview.
   - expect:
       visible: "#role-colour-Coordinator-Highlight"
       text: "Highlight · Theme default"

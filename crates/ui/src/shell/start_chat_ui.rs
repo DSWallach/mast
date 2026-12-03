@@ -60,7 +60,7 @@ pub(super) struct StartChatDialog {
     /// Chat) instead of an ordinary Chat in the item.
     pub(super) standing_role: Option<mast_proto::StandingRoleKind>,
     /// The chat of the role an item role (Lead or Coordinator) starts under:
-    /// the nearest live Manager or item Manager above the item.
+    /// the nearest live Manager or Lead above the item.
     pub(super) role_parent_chat_id: Option<String>,
     /// PR mode: a review of this PR instead of a work-item launch. The
     /// prompt, the checkout and the PR link come from the host's
@@ -2053,10 +2053,6 @@ fn pr_start_chat_card(
         .into_any_element()
 }
 
-/// The checks a role start makes before its dialog opens, and the chat of the
-/// role an item role starts under. A project's role is its Manager; an item's
-/// is a Lead (shown as its Manager) or a Coordinator, under the nearest live
-/// Manager or Lead above it.
 /// A project's top role: its Coordinator in Coordinator mode, else its Manager.
 pub(crate) fn project_top_role(snapshot: &WorkOutlineSnapshot, item_id: &str) -> mast_proto::StandingRoleKind {
     match snapshot.item(item_id) {
@@ -2069,6 +2065,9 @@ pub(crate) fn project_top_role(snapshot: &WorkOutlineSnapshot, item_id: &str) ->
     }
 }
 
+/// The checks a role start makes before its dialog opens, and the chat of the
+/// role an item role starts under. A project's role is its Manager; an item's
+/// is a Lead or a Coordinator, under the nearest live Manager or Lead above it.
 pub(super) fn role_launch_parent(
     snapshot: &WorkOutlineSnapshot,
     item: &mast_proto::WorkItemView,
@@ -2081,7 +2080,12 @@ pub(super) fn role_launch_parent(
             if !item.is_project {
                 return Err("Only a project has a Manager");
             }
-            if !matches!(item.effective_coordination(snapshot), mast_proto::ProjectCoordination::Manager { .. }) {
+            // The engine's gate: only an explicit Off or Coordinator mode
+            // refuses; a project with no saved mode may start its Manager.
+            if matches!(
+                item.coordination,
+                Some(mast_proto::ProjectCoordination::Off | mast_proto::ProjectCoordination::Coordinator)
+            ) {
                 return Err("Choose Manager in the project's Coordination settings first");
             }
             Ok(None)
@@ -2099,7 +2103,7 @@ pub(super) fn role_launch_parent(
             }
             crate::work_outline::set_role::nearest_live_role(snapshot, &item.id)
                 .map(|parent| Some(parent.chat_id))
-                .ok_or("A running Manager above this item must exist first")
+                .ok_or("A running Manager or Lead above this item must exist first")
         }
         Some(_) => Err("That role can't be started from a work item"),
     }
@@ -2562,7 +2566,7 @@ mod tests {
         assert!(cx.debug_bounds("start-chat-failure").is_some());
     }
 
-    /// A3's item "Set Manager…" / "Set Coordinator…" start the engine's item
+    /// A3's item "Set Lead…" / "Set Coordinator…" start the engine's item
     /// roles: a Lead or a Coordinator launched under the nearest live Manager,
     /// whose chat goes as the parent. Without one, or on a project, the start
     /// is refused before the dialog opens.
@@ -2590,7 +2594,7 @@ mod tests {
             assert!(role_launch_parent(&snapshot, &item(&snapshot, LAUNCH), Some(kind)).is_err());
             assert_eq!(
                 role_launch_parent(&no_manager, &item(&no_manager, API), Some(kind)),
-                Err("A running Manager above this item must exist first")
+                Err("A running Manager or Lead above this item must exist first")
             );
         }
         assert_eq!(
@@ -2620,6 +2624,25 @@ mod tests {
         assert_eq!(creates[0]["workItemId"], API);
     }
 
+    /// The Manager gate matches the engine's: only an explicit Off or
+    /// Coordinator mode refuses; a project with no saved mode may start one.
+    #[test]
+    fn a_manager_start_is_refused_only_by_an_explicit_mode() {
+        use mast_proto::{ProjectCoordination, StandingRoleKind as Kind};
+        let mut snapshot = execution_fixture::snapshot("s1");
+        snapshot.items.iter_mut().find(|item| item.id == LAUNCH).unwrap().is_project = true;
+        for (mode, ok) in [
+            (None, true),
+            (Some(ProjectCoordination::Manager { delegate: true }), true),
+            (Some(ProjectCoordination::Off), false),
+            (Some(ProjectCoordination::Coordinator), false),
+        ] {
+            snapshot.items.iter_mut().find(|item| item.id == LAUNCH).unwrap().coordination = mode;
+            let item = snapshot.item(LAUNCH).unwrap().clone();
+            assert_eq!(role_launch_parent(&snapshot, &item, Some(Kind::Manager)).is_ok(), ok, "{mode:?}");
+        }
+    }
+
     /// A project in Coordinator mode starts its Coordinator as its top role,
     /// with no parent; in Manager or Off mode a Coordinator on it is refused.
     #[test]
@@ -2644,7 +2667,7 @@ mod tests {
         }
     }
 
-    /// "Set Manager…" on an item hands over to Start Chat as the engine's
+    /// "Set Lead…" on an item hands over to Start Chat as the engine's
     /// Lead under the project's Manager; "Use an existing chat" needs a pick
     /// before it submits.
     #[gpui::test]
@@ -2666,7 +2689,7 @@ mod tests {
         });
         let _calls = seed(&shell, cx, snapshot, true, validated_ok(), launched("chat-lead"));
         shell.update(cx, |shell, cx| {
-            shell.open_set_role("s1", API, crate::work_outline::set_role::RoleChoice::Manager, cx)
+            shell.open_set_role("s1", API, crate::work_outline::set_role::RoleChoice::Lead, cx)
         });
         draw(cx);
         assert!(cx.debug_bounds("set-role-dialog").is_some());

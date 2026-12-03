@@ -69,7 +69,7 @@ impl Shell {
         }
         let state = self.state.clone();
         let shell = cx.weak_entity();
-        let details = cx.new(|cx| WorkItemDetails::new_embedded(state, shell, space_id, item_id, cx));
+        let details = cx.new(|cx| WorkItemDetails::new_embedded(state, shell, space_id, item_id, key.0.clone(), cx));
         let subscription = cx.subscribe(&details, |this, _, event: &DetailsEvent, cx| match event {
             DetailsEvent::Close => this.set_right_active(RightSurface::Item, cx),
             DetailsEvent::OpenChat(chat_id) => this.open_chat(chat_id.clone(), cx),

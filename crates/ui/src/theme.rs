@@ -887,6 +887,12 @@ impl Theme {
             {
                 return color;
             }
+            // Never a hue the Role colours check would call similar to the
+            // Manager or pinned highlight; a palette with none left falls
+            // back to the muted neutral.
+            if !protected[..2].iter().all(|&(other, gap)| hue_clear(color, other, gap)) {
+                continue;
+            }
             let distance = protected
                 .iter()
                 .filter(|(other, _)| other.s >= 0.15)
@@ -929,7 +935,7 @@ impl Theme {
         match key {
             RoleColorKey::Pinned => self.pinned_accent(),
             RoleColorKey::ProjectManager | RoleColorKey::SpaceManager => self.manager_accent(),
-            RoleColorKey::ItemManager => self.manager_accent().opacity(0.6),
+            RoleColorKey::Lead => self.manager_accent().opacity(0.6),
             RoleColorKey::Coordinator => self.coordinator_accent(),
             RoleColorKey::MastManager => hsla(0.0, 0.0, 0.0, 0.0),
         }
@@ -2172,15 +2178,15 @@ mod tests {
                     // Today's hues, now drawn as strips rather than washes.
                     assert_eq!(theme.role_strip(Pinned).h, pinned.h);
                     assert_eq!(theme.role_strip(ProjectManager).h, manager.h);
-                    assert_eq!(theme.role_strip(ItemManager).h, manager.h);
+                    assert_eq!(theme.role_strip(Lead).h, manager.h);
                     assert_eq!(theme.role_strip(ProjectManager), manager);
-                    assert_eq!(theme.role_strip(ItemManager), manager.opacity(0.6));
+                    assert_eq!(theme.role_strip(Lead), manager.opacity(0.6));
                     assert_eq!(theme.role_strip(SpaceManager), theme.role_strip(ProjectManager));
                     assert_eq!(theme.role_border(SpaceManager), Some(manager));
                     assert_eq!(theme.role_strip(MastManager).a, 0.0);
                     assert_eq!(theme.assistant_slot_border(), theme.border);
                     assert_eq!(theme.pinned_role_border(), Some(pinned));
-                    for key in [Pinned, ProjectManager, ItemManager, Coordinator, MastManager] {
+                    for key in [Pinned, ProjectManager, Lead, Coordinator, MastManager] {
                         assert_eq!(theme.role_border(key), None);
                     }
 
@@ -2200,8 +2206,12 @@ mod tests {
                             .filter(|(other, _)| other.s >= 0.15)
                             .map(|(other, _)| hue_distance(candidate.h, other.h))
                             .fold(1.0_f32, f32::min);
+                        // Never similar to the Manager or pinned highlight.
                         let expected = candidates.into_iter().rev()
                             .filter(|candidate| candidate.s >= 0.15)
+                            .filter(|candidate| protected[..2].iter().all(|&(other, gap)| {
+                                other.s < 0.15 || hue_distance(candidate.h, other.h) > gap
+                            }))
                             .max_by(|a, b| score(*a).total_cmp(&score(*b)))
                             .unwrap_or_else(|| flatten(theme.text_muted, theme.bg));
                         assert_eq!(fill, expected, "{} {selection:?}", variant.id);
@@ -2214,7 +2224,7 @@ mod tests {
     const ALL_ROLE_KEYS: [RoleColorKey; 6] = [
         RoleColorKey::Pinned,
         RoleColorKey::ProjectManager,
-        RoleColorKey::ItemManager,
+        RoleColorKey::Lead,
         RoleColorKey::Coordinator,
         RoleColorKey::SpaceManager,
         RoleColorKey::MastManager,
@@ -2249,7 +2259,7 @@ mod tests {
                 let theme = Theme::from_variant(variant, AccentSelection::ThemeDefault, SurfacePreference::Opaque);
                 // Manager-family keys share one hue by design; every other pair differs.
                 let alias = |a: RoleColorKey, b: RoleColorKey| {
-                    let family = [ProjectManager, ItemManager, SpaceManager];
+                    let family = [ProjectManager, Lead, SpaceManager];
                     family.contains(&a) && family.contains(&b)
                 };
                 for (i, a) in ALL_ROLE_KEYS.iter().enumerate() {

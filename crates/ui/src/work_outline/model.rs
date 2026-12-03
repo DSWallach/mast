@@ -182,6 +182,10 @@ pub(crate) struct ItemRow {
     pub combined_role: Option<Box<RoleRow>>,
     /// The combined role's Chat, so the row opens it like a compact Chat.
     pub combined_chat: Option<Box<ChatRow>>,
+    /// Keys of the combined role's own sub-rows among this row's children:
+    /// all a pinned combined row carries when it is hoisted out of a
+    /// collapsed ancestor, as the role row would have.
+    pub combined_kid_keys: Vec<String>,
 }
 
 impl ItemRow {
@@ -202,7 +206,7 @@ impl ItemRow {
 pub(crate) enum RoleRowKind {
     ProjectManager,
     ProjectCoordinator,
-    ItemManager,
+    Lead,
     ItemCoordinator,
 }
 
@@ -212,9 +216,9 @@ impl RoleRowKind {
     pub(crate) fn for_role(role: StandingRoleKind, is_project: bool) -> Option<Self> {
         match (role, is_project) {
             (StandingRoleKind::Manager, true) => Some(Self::ProjectManager),
-            (StandingRoleKind::Manager, false) => Some(Self::ItemManager),
-            // An item's Manager is the engine's Lead; a project has none.
-            (StandingRoleKind::Lead, false) => Some(Self::ItemManager),
+            (StandingRoleKind::Manager, false) => Some(Self::Lead),
+            // An item's Lead; a project has none.
+            (StandingRoleKind::Lead, false) => Some(Self::Lead),
             (StandingRoleKind::Coordinator, true) => Some(Self::ProjectCoordinator),
             (StandingRoleKind::Coordinator, false) => Some(Self::ItemCoordinator),
             _ => None,
@@ -235,17 +239,17 @@ impl RoleRowKind {
         use mast_theme::RoleColorKey;
         match self {
             Self::ProjectManager => RoleColorKey::ProjectManager,
-            Self::ItemManager => RoleColorKey::ItemManager,
+            Self::Lead => RoleColorKey::Lead,
             Self::ProjectCoordinator | Self::ItemCoordinator => RoleColorKey::Coordinator,
         }
     }
 
-    /// "Manager" or "Coordinator".
+    /// "Manager", "Lead" or "Coordinator".
     pub(crate) fn name(self) -> &'static str {
-        if self.is_coordinator() {
-            "Coordinator"
-        } else {
-            "Manager"
+        match self {
+            Self::ProjectManager => "Manager",
+            Self::Lead => "Lead",
+            Self::ProjectCoordinator | Self::ItemCoordinator => "Coordinator",
         }
     }
 }
@@ -258,7 +262,7 @@ pub(crate) struct RoleRow {
     pub kind: RoleRowKind,
     pub space_id: String,
     pub item_id: String,
-    /// The item's title, for the "Manager · <item>" label of an item role.
+    /// The item's title, for the "Lead · <item>" label of an item role.
     pub item_title: String,
     pub chat_id: Option<String>,
     /// The holder's model label (the Overview's model badge); `None` until
@@ -272,7 +276,7 @@ pub(crate) struct RoleRow {
 }
 
 impl RoleRow {
-    /// The holder's title, else the role name ("Manager", "Coordinator").
+    /// The holder's title, else the role name ("Manager", "Lead", "Coordinator").
     pub(crate) fn label(&self) -> &str {
         self.title
             .as_deref()
@@ -282,7 +286,7 @@ impl RoleRow {
     }
 
     /// [`Self::label`], with an item role's fallback naming its item:
-    /// "Manager \u{b7} <item>".
+    /// "Lead \u{b7} <item>".
     pub(crate) fn display_label(&self) -> String {
         let label = self.label();
         if self.title.as_deref().is_some_and(|t| !t.trim().is_empty())
@@ -956,6 +960,7 @@ fn item_node<'s>(
     let (pinned, other): (Vec<_>, Vec<_>) = chat_nodes.into_iter().partition(|node| {
         matches!(&node.kind, OutlineRowKind::Chat(row) if options.pinned_chats.contains(&row.chat.id))
     });
+    let combined_kid_keys: Vec<String> = combined_kids.iter().map(|node| node.key.clone()).collect();
     let mut ordered: Vec<Node> = role_rows;
     ordered.extend(pinned);
     ordered.extend(combined_kids);
@@ -990,6 +995,7 @@ fn item_node<'s>(
             compact_chat,
             combined_role: combined_role.map(Box::new),
             combined_chat: combined_chat.map(Box::new),
+            combined_kid_keys,
         }),
         children,
     })
@@ -1151,17 +1157,29 @@ struct Pins<'a> {
 }
 
 /// Pinned sessions below `children` that a collapsed ancestor would hide,
-/// outermost first. A pinned session's own subtree stays with it.
+/// outermost first. A pinned session's own subtree stays with it; a pinned
+/// combined item brings only its role's sub-rows, not the item's subtree.
 fn hoisted_pins(children: Vec<Node>, pins: Pins) -> Vec<Node> {
     let mut found = Vec::new();
     for mut child in children {
         if is_pinned_session(&child, pins.ids) {
-            found.push(child);
+            found.push(kept_pin(child));
         } else {
             found.extend(hoisted_pins(std::mem::take(&mut child.children), pins));
         }
     }
     found
+}
+
+/// A pinned session kept in view under a collapsed ancestor. A combined item
+/// row keeps only its role's sub-rows, as the role's own row would.
+fn kept_pin(mut node: Node) -> Node {
+    if let OutlineRowKind::Item(ItemRow { combined_chat: Some(_), combined_kid_keys, .. }) = &node.kind {
+        let keep: HashSet<&str> = combined_kid_keys.iter().map(String::as_str).collect();
+        let children = std::mem::take(&mut node.children);
+        node.children = children.into_iter().filter(|kid| keep.contains(kid.key.as_str())).collect();
+    }
+    node
 }
 
 fn emit(
@@ -1225,6 +1243,7 @@ fn emit(
         node.children
             .into_iter()
             .filter(|child| is_pinned_session(child, pins.ids))
+            .map(kept_pin)
             .collect()
     };
     for child in children {
@@ -1741,12 +1760,12 @@ pub(crate) mod tests {
         }
     }
 
-    /// REQ-23: the engine's item roles (a Lead, shown as the item's Manager,
+    /// REQ-23: the engine's item roles (a Lead
     /// and a Coordinator) each get a role row of their own kind.
     #[test]
     fn item_roles_get_rows() {
         for (kind, row_kind) in [
-            (StandingRoleKind::Lead, RoleRowKind::ItemManager),
+            (StandingRoleKind::Lead, RoleRowKind::Lead),
             (StandingRoleKind::Coordinator, RoleRowKind::ItemCoordinator),
         ] {
             let mut snapshot = project_snapshot(Some(manager_role(API, Some(CHAT_API), &[CHAT_API])));
@@ -1764,7 +1783,7 @@ pub(crate) mod tests {
             assert_eq!(role.kind, row_kind);
             assert_eq!(role.chat_id.as_deref(), Some(CHAT_AUTH));
             assert_eq!(row_kind.color_key(), match row_kind {
-                RoleRowKind::ItemManager => mast_theme::RoleColorKey::ItemManager,
+                RoleRowKind::Lead => mast_theme::RoleColorKey::Lead,
                 _ => mast_theme::RoleColorKey::Coordinator,
             });
         }
@@ -1896,7 +1915,7 @@ pub(crate) mod tests {
         let item = model.position(&row_key::item("s1", API_AUTH)).unwrap();
         let role = model.position(&row_key::manager("s1", API_AUTH)).unwrap();
         assert_eq!(role, item + 1, "the role row comes first among the children");
-        assert_eq!(model.rows[role].role().unwrap().kind, RoleRowKind::ItemManager);
+        assert_eq!(model.rows[role].role().unwrap().kind, RoleRowKind::Lead);
         assert!(model.row(&row_key::manager("s1", UI)).is_none(), "no placeholder for a plain item");
     }
 
@@ -1921,6 +1940,40 @@ pub(crate) mod tests {
         let at = model.position(&item).expect("the pinned combined row stays visible");
         assert!(model.rows[at].item().unwrap().combined_role.is_some());
         assert_eq!(model.position(&row_key::chat(CHAT_AUTH)), Some(at));
+    }
+
+    /// A pinned combined row kept under a collapsed ancestor brings only its
+    /// role's sub-chats, not the rest of the item's subtree, with or without
+    /// "Pinned items are always visible".
+    #[test]
+    fn a_kept_pinned_combined_row_brings_only_its_role_sub_chats() {
+        let mut snapshot = fixture_snapshot("s1");
+        snapshot.standing_roles.push(manager_role(API_AUTH, Some(CHAT_AUTH), &[CHAT_AUTH]));
+        add_chats(&mut snapshot, API_AUTH, &["other"]);
+        let spaces = [ready("s1", "Repo", snapshot)];
+        let mut chats = fixture_chats("s1");
+        chats.push(chat("other", Some("s1")));
+        let mut sub = chat("sub", Some("s1"));
+        sub.parent_chat_id = Some(CHAT_AUTH.into());
+        chats.push(sub);
+        let collapsed: HashSet<String> = [row_key::item("s1", API)].into();
+        let item = row_key::item("s1", API_AUTH);
+        for always_visible in [false, true] {
+            let options = combined(OutlineOptions {
+                pinned_chats: [CHAT_AUTH.to_string()].into_iter().collect(),
+                pinned_always_visible: always_visible,
+                ..opts()
+            });
+            let open = flatten(&spaces, &chats, &HashSet::new(), &options);
+            assert!(open.position(&row_key::chat("other")).is_some(), "the item's own chat shows when open");
+            let model = flatten(&spaces, &chats, &collapsed, &options);
+            assert_unique_rows(&model);
+            let at = model.position(&item).expect("the pinned combined row stays visible");
+            assert!(model.rows[at].item().unwrap().combined_role.is_some());
+            let sub = model.position(&row_key::chat("sub")).expect("the role's sub-chat comes along");
+            assert_eq!(model.rows[sub].parent, Some(at), "{always_visible}");
+            assert!(model.position(&row_key::chat("other")).is_none(), "{always_visible}");
+        }
     }
 
     #[test]

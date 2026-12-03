@@ -164,21 +164,8 @@ impl WorkItemDetails {
     }
 }
 
-// TODO(roles-variants): remove after David's pick
-/// Dev-only picker styling switch: `MAST_ROLES_VARIANT` = 1, 2 or 3 (default 1).
-fn roles_variant() -> u8 {
-    static VARIANT: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *VARIANT.get_or_init(|| match std::env::var("MAST_ROLES_VARIANT").ok().as_deref() {
-        Some("2") => 2,
-        Some("3") => 3,
-        _ => 1,
-    })
-}
-
 impl WorkItemDetails {
-    /// The Coordination picker. Variant 1 is the plain button row; 2 adds a one-line
-    /// description per mode and the disabled Coordinator option; 3 also frames the
-    /// picker with a partial accent strip on the raised surface.
+    /// The Coordination picker: a plain button row per mode.
     fn render_coordination_picker(
         &mut self,
         item: &WorkItemView,
@@ -187,7 +174,6 @@ impl WorkItemDetails {
         theme: &crate::theme::Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let variant = roles_variant();
         let coordination = item.effective_coordination(snapshot);
         let mut choices = div().flex().flex_wrap().gap(px(4.0));
         for (id, label, mode, selected) in [
@@ -210,31 +196,9 @@ impl WorkItemDetails {
         if coordination == ProjectCoordination::Coordinator {
             choices = choices.child(crate::components::outline_secondary_text("Coordinator".into(), theme));
         }
-        let mut picker = div().flex().flex_col().gap(px(4.0))
+        let picker = div().flex().flex_col().gap(px(4.0))
             .child(crate::components::outline_secondary_text("Coordination".into(), theme))
             .child(choices);
-        if variant >= 2 {
-            let blurb = match coordination {
-                ProjectCoordination::Off => "No standing chat. You start workers yourself.",
-                ProjectCoordination::Manager { .. } => "A Manager chat plans and delegates this project's work.",
-                ProjectCoordination::Coordinator => "A Coordinator chat runs this project's work.",
-            };
-            picker = picker
-                .child(crate::components::outline_secondary_text(blurb.into(), theme))
-                .child(crate::components::outline_secondary_text(
-                    "Coordinator: coming with Coordinator role".into(),
-                    theme,
-                ));
-        }
-        if variant >= 3 {
-            let active = coordination != ProjectCoordination::Off;
-            picker = picker
-                .px(px(8.0))
-                .py(px(6.0))
-                .bg(theme.surface_raised)
-                .border_l(px(3.0))
-                .border_color(if active { theme.accent } else { theme.border });
-        }
         picker.into_any_element()
     }
 }

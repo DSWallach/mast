@@ -6,17 +6,6 @@ use gpui::{AnyElement, Hsla, IntoElement, SharedString, div, prelude::*, px};
 use super::super::model::RoleRowKind;
 use crate::theme::Theme;
 
-/// Which of the three design-A variations to draw: `MAST_ROLES_VARIANT` = 1, 2
-/// or 3 (default 1).
-// TODO(roles-variants): remove after David's pick
-pub(super) fn roles_variant() -> u8 {
-    match std::env::var("MAST_ROLES_VARIANT").as_deref() {
-        Ok("2") => 2,
-        Ok("3") => 3,
-        _ => 1,
-    }
-}
-
 /// The accent of a role: its configured Role colours strip (Settings →
 /// Appearance → Role colours), so a preset repaints every row of that role.
 pub(super) fn role_accent(theme: &Theme, kind: RoleRowKind) -> Hsla {
@@ -50,13 +39,7 @@ pub(super) fn role_chips(
             .px(px(5.0))
             .rounded(px(theme.ui_style.radius_roles().chip.unwrap_or(4.0)))
             .border_1()
-            .border_color(match roles_variant() {
-                1 => color.opacity(0.5),
-                2 => gpui::transparent_black(),
-                _ => color.opacity(0.45),
-            })
-            .when(roles_variant() >= 2, |el| el.bg(color.opacity(if roles_variant() == 2 { 0.14 } else { 0.2 })))
-            .when(roles_variant() == 3, |el| el.font_weight(gpui::FontWeight::SEMIBOLD))
+            .border_color(color.opacity(0.5))
             .text_size(crate::typography::ui_rems(crate::typography::CAPTION_SIZE))
             .text_color(theme.identity_foreground(color))
             .child(text)
@@ -86,7 +69,7 @@ mod paint_tests {
     fn every_role_row_paints_its_own_role_colours() {
         let cases = [
             (RoleRowKind::ProjectManager, RoleColorKey::ProjectManager),
-            (RoleRowKind::ItemManager, RoleColorKey::ItemManager),
+            (RoleRowKind::Lead, RoleColorKey::Lead),
             (RoleRowKind::ProjectCoordinator, RoleColorKey::Coordinator),
             (RoleRowKind::ItemCoordinator, RoleColorKey::Coordinator),
         ];

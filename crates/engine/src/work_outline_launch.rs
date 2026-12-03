@@ -2960,7 +2960,7 @@ No active workers.");
             }) {
                 return Err(conflict("This item already has a Lead or Coordinator"));
             }
-            // The parent role, when the new role is a sub-role of an item Manager.
+            // The parent role, when the new role is a sub-role of a Lead.
             let parent_role = p
                 .parent_chat_id
                 .as_deref()

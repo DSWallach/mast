@@ -182,31 +182,17 @@ pub fn outline_selected_dot_color(theme: &Theme, selected: bool, color: gpui::Hs
 /// paint nothing.
 pub fn role_accent_strip(color: gpui::Hsla, theme: &Theme) -> Option<Div> {
     let radius = px(theme.ui_style.tokens.panel_radius.unwrap_or(4.0));
-    // 1: inset 3px strip. 2: flush 3px edge. 3: flush 4px rail, as the mockup.
-    let (width, inset) = match roles_variant() {
-        2 => (3.0, 0.0),
-        3 => (4.0, 0.0),
-        _ => (3.0, 3.0),
-    };
+    // A flush 4px rail on the leading edge.
     (color.a > 0.0).then(|| {
         div()
             .absolute()
             .left_0()
-            .top(px(inset))
-            .bottom(px(inset))
-            .w(px(width))
+            .top_0()
+            .bottom_0()
+            .w(px(4.0))
             .bg(color)
             .rounded(radius)
     })
-}
-
-// TODO(roles-variants): remove after David's pick
-fn roles_variant() -> u8 {
-    std::env::var("MAST_ROLES_VARIANT")
-        .ok()
-        .and_then(|value| value.trim().parse().ok())
-        .filter(|variant| (1..=3).contains(variant))
-        .unwrap_or(1)
 }
 
 pub fn outline_row_highlight(theme: &Theme) -> gpui::Hsla {

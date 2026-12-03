@@ -134,7 +134,7 @@ impl SmallWorld {
     /// The small world with "Features" (item 1) a project whose Manager is chat 0, chat 1 the
     /// Manager (Lead) of its child "Add search to the sidebar" (item 3) and chat 2 the Coordinator
     /// of its child "Dark theme polish" (item 7): one row per role kind. "Keyboard navigation"
-    /// (item 4, under item 3) holds no role, so Set Manager can start one under the Lead.
+    /// (item 4, under item 3) holds no role, so Set Lead can start one under the Lead.
     pub const ROLES_ROWS: &'static str = "roles-rows";
     pub const ROLES_ROWS_PROJECT: usize = 1;
     /// `(role, item index, chat index)` for every role the preset adopts.
@@ -725,7 +725,7 @@ mod tests {
         items.dedup();
         chats.dedup();
         assert_eq!((items.len(), chats.len()), (3, 3));
-        // The scenario's Set Manager target holds no role and sits under the item Manager.
+        // The scenario's Set Lead target holds no role and sits under the Lead.
         let free = world.items.iter().position(|item| item.title == "Keyboard navigation").unwrap();
         assert_eq!(world.items[free].parent, Some(SmallWorld::ROLES_ROWS_ROLES[1].1));
         assert!(!items.contains(&free));
