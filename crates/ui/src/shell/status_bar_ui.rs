@@ -89,8 +89,10 @@ impl Shell {
         let user_menu = self.render_user_menu(user_line, menu_identity, theme, cx);
         let hover_bg = theme.glass_hover();
         let text = theme.text;
+        let muted = theme.text_muted;
         let settings = div()
             .id("status-bar-settings")
+            .group("status-bar-settings")
             .debug_selector(|| "status-bar-settings".into())
             .role(gpui::Role::Button)
             .aria_label("Settings")
@@ -99,12 +101,17 @@ impl Shell {
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(5.0))
-            .text_color(theme.text_muted)
+            .rounded(px(Theme::CONTROL_RADIUS))
             .cursor_pointer()
-            .hover(move |style| style.bg(hover_bg).text_color(text))
+            .hover(move |style| style.bg(hover_bg))
             .on_click(cx.listener(|this, _, _, cx| this.open_account_settings(cx)))
-            .child(icon(icons::SETTINGS_MINIMALISTIC).size(px(13.0)));
+            // An svg does not inherit the parent's text colour.
+            .child(
+                icon(icons::SETTINGS_MINIMALISTIC)
+                    .size(px(13.0))
+                    .text_color(muted)
+                    .group_hover("status-bar-settings", move |style| style.text_color(text)),
+            );
         div()
             .flex_none()
             .flex()
