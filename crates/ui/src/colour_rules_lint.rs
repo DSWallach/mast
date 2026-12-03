@@ -63,7 +63,9 @@ fn count_role_colour(source: &str) -> usize {
     ]
     .iter()
     .map(|token| source.matches(token).count())
-    .sum()
+    .sum::<usize>()
+        // `manager_accent(` also matches inside `space_manager_accent(`.
+        - source.matches("space_manager_accent(").count()
 }
 
 fn count_role_stripe(source: &str) -> usize {

@@ -612,6 +612,9 @@ const ROLE_GAPS: RoleGaps = RoleGaps {
     pinned: 0.06,
     status: 0.05,
 };
+/// The least hue gap between two role colours. The mockups' Lead blue and
+/// Manager cyan sit 0.07 apart in dark and 0.079 in light.
+const ROLE_HUE_APART: f32 = 0.06;
 
 /// The role a chat or work-item row's left stripe is coloured for (D-68),
 /// in order of precedence when one item holds several roles.
@@ -960,7 +963,7 @@ impl Theme {
             && clear(flatten(self.pinned_accent(), self.bg), gaps.pinned)
             && clear(self.danger, gaps.status)
             && clear(self.warning, gaps.status)
-            && taken.iter().all(|other| clear(*other, 0.08))
+            && taken.iter().all(|other| clear(*other, ROLE_HUE_APART))
     }
 
     /// Low-emphasis Manager row fill, at the weight of [`Self::accent_wash`].
@@ -2317,7 +2320,7 @@ mod tests {
                 for b in &roles[i + 1..] {
                     if a.s >= 0.15 && b.s >= 0.15 {
                         assert!(
-                            hue_gap(*a, *b) > 0.08,
+                            hue_gap(*a, *b) > ROLE_HUE_APART,
                             "{}: two roles share a hue",
                             variant.id
                         );
