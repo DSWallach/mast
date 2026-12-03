@@ -201,7 +201,7 @@ pub(crate) fn doc_freshness(rows: &[LivingDocRow]) -> DocFreshness {
 /// A doc id without its `repo:` style prefix, for display.
 pub(crate) fn doc_display(doc_id: &str) -> &str {
     match doc_id.split_once(':') {
-        Some((kind, rest)) if kind == "repo" => rest,
+        Some(("repo", rest)) => rest,
         _ => doc_id,
     }
 }
