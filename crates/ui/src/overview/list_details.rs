@@ -136,6 +136,7 @@ impl Overview {
     /// "Open full chat →" actually leaves the overview. Row body clicks
     /// toggle expand in place instead — see `toggle_expanded`.
     #[cfg(test)]
+    #[allow(dead_code)] // test helper with no caller yet
     pub(crate) fn expanded_is_empty(&self) -> bool {
         self.expanded.is_empty()
     }

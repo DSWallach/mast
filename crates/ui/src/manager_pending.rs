@@ -156,7 +156,7 @@ impl ManagerPending {
         let item = self.items.entry(item_id.to_owned()).or_default();
         let (slot, send) = Slot::started(item.read_only.take(), seq, value);
         item.read_only = Some(slot);
-        send.then(|| (Ticket { setting: Setting::ReadOnly, seq }, PendingValue::ReadOnly(value)))
+        send.then_some((Ticket { setting: Setting::ReadOnly, seq }, PendingValue::ReadOnly(value)))
     }
 
     pub(crate) fn start_worker_model(&mut self, item_id: &str, value: Option<StandingRoleModel>) -> Option<Dispatch> {
@@ -164,7 +164,7 @@ impl ManagerPending {
         let item = self.items.entry(item_id.to_owned()).or_default();
         let (slot, send) = Slot::started(item.worker_model.take(), seq, value.clone());
         item.worker_model = Some(slot);
-        send.then(|| (Ticket { setting: Setting::WorkerModel, seq }, PendingValue::WorkerModel(value)))
+        send.then_some((Ticket { setting: Setting::WorkerModel, seq }, PendingValue::WorkerModel(value)))
     }
 
     pub(crate) fn start_fallback_chain(&mut self, item_id: &str, value: Vec<StandingRoleModel>) -> Option<Dispatch> {
@@ -172,7 +172,7 @@ impl ManagerPending {
         let item = self.items.entry(item_id.to_owned()).or_default();
         let (slot, send) = Slot::started(item.fallback_chain.take(), seq, value.clone());
         item.fallback_chain = Some(slot);
-        send.then(|| (Ticket { setting: Setting::FallbackChain, seq }, PendingValue::FallbackChain(value)))
+        send.then_some((Ticket { setting: Setting::FallbackChain, seq }, PendingValue::FallbackChain(value)))
     }
 
     /// One mutation ended. Returns the queued newer edit of the same setting,

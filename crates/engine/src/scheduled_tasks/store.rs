@@ -368,10 +368,9 @@ impl Store {
         blocking(|| {
             let mut c = self.0.lock().map_err(fail)?;
             let tx = c.transaction().map_err(fail)?;
-            if let Some((op, input)) = manual {
-                if replay(&tx, op, input)? {
-                    return Ok(());
-                }
+            if let Some((op, input)) = manual
+                && replay(&tx, op, input)? {
+                return Ok(());
             }
             let slot = manual
                 .map(|(op, _)| format!("manual:{op}"))
@@ -534,6 +533,17 @@ fn replay(c: &Connection, op: &str, input: &str) -> Result<bool, EngineError> {
         Some(old) if old != input => Err(fail("Operation ID reused with different inputs")),
         Some(_) => Ok(true),
         None => Ok(false),
+    }
+}
+
+/// SQLite fsync and its connection mutex must not pin a Tokio core thread.
+pub(crate) fn blocking<T>(work: impl FnOnce() -> T) -> T {
+    if tokio::runtime::Handle::try_current()
+        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        tokio::task::block_in_place(work)
+    } else {
+        work()
     }
 }
 
@@ -828,16 +838,5 @@ mod tests {
         assert!(store.briefing_index().unwrap());
         store.set_briefing_index(false).unwrap();
         assert!(!store.briefing_index().unwrap());
-    }
-}
-
-/// SQLite fsync and its connection mutex must not pin a Tokio core thread.
-pub(crate) fn blocking<T>(work: impl FnOnce() -> T) -> T {
-    if tokio::runtime::Handle::try_current()
-        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
-    {
-        tokio::task::block_in_place(work)
-    } else {
-        work()
     }
 }

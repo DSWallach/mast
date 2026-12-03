@@ -106,6 +106,7 @@ pub(crate) fn initial_active(rows: &[ChoiceRow]) -> Option<usize> {
 
 /// The rows of a choice menu. A click picks (`on_pick` with the row index);
 /// hovering moves the keyboard cursor (`on_hover`).
+#[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
 pub(crate) fn choice_menu_body<V: 'static>(
     rows: &[ChoiceRow],
     active: Option<usize>,

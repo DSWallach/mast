@@ -2,6 +2,8 @@
 //! properties, convergence through a simulated room, Space suppression, and
 //! the large-outline budget.
 
+#![allow(clippy::cloned_ref_to_slice_refs)] // assert_eq! against one-element array literals
+
 use std::collections::HashMap;
 
 use super::*;
@@ -2643,7 +2645,7 @@ fn two_clients_registering_the_same_run_converge_on_one_row_and_a_fresh_client_s
     // A client that joins later gets the server's rows in its hello reply and
     // reads the same run.
     let mut fresh = RegistryDoc::new("dev-c");
-    fresh.apply_rows(seq, server.values().cloned().collect());
+    let _ = fresh.apply_rows(seq, server.values().cloned().collect());
     assert_eq!(snap(&fresh).external_runs, snap(&a).external_runs);
     assert_eq!(snap(&fresh).external_runs.len(), 1);
 }

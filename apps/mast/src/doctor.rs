@@ -442,6 +442,7 @@ fn writable(path: &Path) -> bool {
         .ok()
         .is_some_and(|p| unsafe { libc::access(p.as_ptr(), libc::W_OK | libc::X_OK) == 0 })
 }
+#[allow(clippy::unnecessary_cast)] // fsblkcnt_t is u32 on macOS
 fn free_space(path: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;

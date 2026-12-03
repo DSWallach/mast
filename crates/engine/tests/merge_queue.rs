@@ -1,6 +1,7 @@
 //! The merge queue against real temporary git repositories and a real build
 //! queue whose executor is a fake (no Cargo, no network).
 
+#![allow(clippy::cloned_ref_to_slice_refs)] // assert_eq! against one-element array literals
 #![allow(clippy::disallowed_methods)] // test repositories are built with plain `git`
 
 use mast_engine::build_jobs::{
@@ -1509,7 +1510,7 @@ fn outline(workspace: &WorkspaceHost, mutation: Value) -> mast_proto::WorkOutlin
 
 fn completion_event(f: &Fixture, worker: &str, sha: &str) -> (WorkspaceHost, CompletionEvent) {
     let workspace = WorkspaceHost::open(
-        Arc::new(mast_sync::DocsStore::open(&f.root.join("registry")).unwrap()),
+        Arc::new(mast_sync::DocsStore::open(f.root.join("registry")).unwrap()),
         WorkspaceHostConfig {
             device_id: "device".into(),
             device_name: "Test".into(),

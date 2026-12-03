@@ -1896,15 +1896,11 @@ async fn closing_consumer_during_pending_prompt_reaps_child() {
     let mut stream = adapter.run(req, ctl).await.unwrap();
     let pid: libc::pid_t = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            match stream
+            if let AgentEvent::TextDelta { text } = stream
                 .next()
                 .await
                 .expect("stream closed before child identified")
-                .unwrap()
-            {
-                AgentEvent::TextDelta { text } => break text.parse().unwrap(),
-                _ => {}
-            }
+                .unwrap() { break text.parse().unwrap() }
         }
     })
     .await

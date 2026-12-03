@@ -52,6 +52,7 @@ impl Shell {
             })
             .collect();
         let ordered = {
+            #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
             let mut groups: Vec<(Option<(String, String)>, Vec<mast_proto::Chat>)> = Vec::new();
             for chat in chats {
                 let key = sidebar_group_key(self.settings.sidebar_organization, &chat)
@@ -257,6 +258,7 @@ impl Shell {
                 )
             })
             .collect();
+        #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
         let mut regular_groups: Vec<(Option<(String, String)>, Vec<ActiveChatRow>)> = Vec::new();
         for row in regular_rows {
             if let Some(index) = custom_sections

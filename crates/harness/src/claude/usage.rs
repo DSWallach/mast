@@ -15,16 +15,15 @@ impl UsageTracker {
     }
 
     pub(super) fn observe(&mut self, frame: &Frame) -> Vec<AgentEvent> {
-        if let Frame::Result(f) = frame {
-            if let Some(id) = &f.uuid {
-                if self.results.contains(id) {
-                    return Vec::new();
-                }
-                if self.results.len() >= 256 {
-                    self.results.pop_front();
-                }
-                self.results.push_back(id.clone());
+        if let Frame::Result(f) = frame
+            && let Some(id) = &f.uuid {
+            if self.results.contains(id) {
+                return Vec::new();
             }
+            if self.results.len() >= 256 {
+                self.results.pop_front();
+            }
+            self.results.push_back(id.clone());
         }
         let baseline_only = matches!(frame,Frame::Result(f) if !f.model_usage.is_empty())
             && self.needs_resume_baseline;
@@ -37,22 +36,21 @@ impl UsageTracker {
                 if let AgentEvent::UsageMeasurement { measurement } = event {
                     let model = measurement.model.clone().unwrap_or_default();
                     let current = measurement.counts.clone();
-                    if let Some(previous) = self.previous.get(&model) {
-                        if current.input >= previous.input && current.output >= previous.output {
-                            measurement.counts = TokenCounts {
-                                input: current.input - previous.input,
-                                output: current.output - previous.output,
-                                cache_read: current
-                                    .cache_read
-                                    .zip(previous.cache_read)
-                                    .map(|(a, b)| a.saturating_sub(b)),
-                                cache_write: current
-                                    .cache_write
-                                    .zip(previous.cache_write)
-                                    .map(|(a, b)| a.saturating_sub(b)),
-                                reasoning: None,
-                            };
-                        }
+                    if let Some(previous) = self.previous.get(&model)
+                        && current.input >= previous.input && current.output >= previous.output {
+                        measurement.counts = TokenCounts {
+                            input: current.input - previous.input,
+                            output: current.output - previous.output,
+                            cache_read: current
+                                .cache_read
+                                .zip(previous.cache_read)
+                                .map(|(a, b)| a.saturating_sub(b)),
+                            cache_write: current
+                                .cache_write
+                                .zip(previous.cache_write)
+                                .map(|(a, b)| a.saturating_sub(b)),
+                            reasoning: None,
+                        };
                     }
                     self.previous.insert(model, current);
                     if baseline_only {

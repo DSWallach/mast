@@ -18,6 +18,7 @@ pub struct HumanOnlyGate {
 }
 
 impl HumanOnlyGate {
+    #[allow(clippy::new_ret_no_self)] // returns the gate already wrapped as the RpcService it decorates
     pub fn new(inner: Arc<dyn RpcService>, transport: &'static str) -> Arc<dyn RpcService> {
         Arc::new(Self { inner, transport })
     }

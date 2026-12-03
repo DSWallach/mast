@@ -1238,6 +1238,7 @@ impl LinearPanel {
     /// checkbox, summary, Linked · Reveal, Create (named after the
     /// destination rule's item when there is one), Link. Double-click or ↩
     /// (row focused) runs Create; drag it onto an Outline item to choose.
+    #[allow(clippy::too_many_arguments)] // flat parameters; a params struct would reshape every caller
     fn render_issue_row(
         &self,
         issue: &LinearIssueSummary,

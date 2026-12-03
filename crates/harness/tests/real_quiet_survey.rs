@@ -200,6 +200,7 @@ async fn real_all_harnesses_quiet_survey() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(3);
+    #[allow(clippy::type_complexity)] // test table of constructor fns
     let agents: Vec<(&str, fn() -> AcpHarness)> = vec![
         ("devin", AcpHarness::devin),
         ("grok", AcpHarness::grok),

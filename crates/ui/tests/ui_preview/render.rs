@@ -162,6 +162,7 @@ fn initialize(
     );
 }
 
+#[allow(clippy::too_many_arguments)] // flat parameters; a params struct would reshape every caller
 pub fn render(
     screen: &str,
     style: UiStyleId,

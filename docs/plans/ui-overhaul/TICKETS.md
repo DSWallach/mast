@@ -264,3 +264,6 @@ When the Manager lands those branches, the merge is already in, so it lands clea
 - In the mockup: the ledger table with filters, the detail pane (owed updates with Update… and Dismiss, drift findings with Go, the Exempt form, watch paths and linked REQs with Add, history, Unregister), Check drift now, and the Guided Register form.
 - Screens: add a living-docs screen.
 - Interactive: dismiss an owed update; exempt a commit.
+- **T4b deviations, to T9:** no Scheduled definition pane fill or artifact contents rail yet. Those panes arrive with T9, and T9 must give them `--pane` or the page background per the D-70 rule. Toolbar, walkthrough and artifact roots are transparent.
+- **T4b review follow-ups:** remove the dead `details_page_surface` toggle (crates/ui/src/settings/design_panel.rs:411/597/683). Also, the `page_colour=false` override makes resting Sidebar and Outline rows paint `inset_bg`; resting rows should stay unpainted.
+- **T4 follow-up:** cache the role accents (lead, coordinator and the others) per theme instead of recomputing them per row per frame. This needs Theme fields that every accent and `with_*` call refreshes.

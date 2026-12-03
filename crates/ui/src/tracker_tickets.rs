@@ -113,9 +113,8 @@ fn branch_issue(branch: &str, issues: &HashMap<String, usize>) -> Option<usize> 
             let digits = end + 1;
             end = digits;
             while end < bytes.len() && bytes[end].is_ascii_digit() { end += 1; }
-            if end > digits && (end == bytes.len() || !bytes[end].is_ascii_alphanumeric()) {
-                if let Some(index) = issues.get(&upper[start..end]) { return Some(*index); }
-            }
+            if end > digits && (end == bytes.len() || !bytes[end].is_ascii_alphanumeric())
+                && let Some(index) = issues.get(&upper[start..end]) { return Some(*index); }
         }
         start = end.max(start + 1);
     }

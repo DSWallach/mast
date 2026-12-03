@@ -955,6 +955,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::disallowed_methods)] // test spawns plain sh/kill
     async fn a_timed_out_gh_child_is_killed() {
         let dir = std::env::temp_dir().join(format!("mast-gh-kill-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

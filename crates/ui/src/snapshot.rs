@@ -843,7 +843,7 @@ pub fn scheduled_tasks_briefing_index_fixture(cx: &mut App) -> Entity<impl Rende
 struct ScrolledEditorFixture(Entity<crate::scheduled_tasks::ScheduledTasksPage>);
 impl Render for ScrolledEditorFixture {
     fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
-        use gpui::{IntoElement, ParentElement, Styled, div, px};
+        use gpui::{ParentElement, Styled, div, px};
         div().size_full().relative().overflow_hidden().child(
             div().absolute().top(px(-520.0)).left_0().w_full().h(px(1500.0)).child(self.0.clone()),
         )
@@ -1210,10 +1210,9 @@ fn outline_with_requests(space: &str) -> mast_proto::WorkOutlineSnapshot {
             project.is_project = true;
         }
     }
-    if std::env::var_os("MAST_PREVIEW_RESYNC").is_some() {
-        if let Some(project) = snapshot.items.iter_mut().find(|item| item.id == fixture_ids::LAUNCH) {
-            project.is_project = true;
-        }
+    if std::env::var_os("MAST_PREVIEW_RESYNC").is_some()
+        && let Some(project) = snapshot.items.iter_mut().find(|item| item.id == fixture_ids::LAUNCH) {
+        project.is_project = true;
     }
     snapshot
 }

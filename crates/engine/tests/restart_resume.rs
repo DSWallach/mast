@@ -313,6 +313,7 @@ fn pre_title(core: &EngineCore) {
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)] // test-only; holding the guard across the await is intended
 async fn retry_errored_turn_resends_once_with_attachments() {
     let tmp = tempfile::tempdir().unwrap();
     let requests: RequestLog = Arc::new(Mutex::new(Vec::new()));
@@ -355,6 +356,7 @@ async fn retry_errored_turn_refuses_live_run() {
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)] // test-only; holding the guard across the await is intended
 async fn retry_falls_back_to_fresh_when_saved_session_is_rejected() {
     let tmp = tempfile::tempdir().unwrap();
     let requests: RequestLog = Arc::new(Mutex::new(Vec::new()));
@@ -484,6 +486,7 @@ async fn cursor_agent_gone_then_fresh_agent_failing_is_tried_once_and_shown() {
 /// A refusal that names some other agent is not this chat's agent going
 /// missing: it is not replaced behind the user's back.
 #[tokio::test]
+#[allow(clippy::await_holding_lock)] // test-only; holding the guard across the await is intended
 async fn cursor_refusal_naming_another_agent_does_not_start_a_fresh_one() {
     let tmp = tempfile::tempdir().unwrap();
     let requests: RequestLog = Arc::new(Mutex::new(Vec::new()));

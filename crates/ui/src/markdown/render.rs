@@ -32,7 +32,6 @@ mod code_block_render;
 mod table_render;
 #[cfg(test)]
 mod tests;
-use code_block_render::*;
 pub use table_render::*;
 
 /// Gap between markdown blocks inside one message (zeron mdBlockGap).
@@ -122,6 +121,7 @@ pub struct RenderOptions {
 #[derive(Clone)]
 pub struct QuestionUi {
     pub expanded: Rc<std::collections::HashSet<String>>,
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     pub toggle: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
     /// Answers given in Mast and the inline Answer affordance (artifact
     /// tabs only). `None` renders cards from the document alone.
@@ -140,12 +140,16 @@ pub struct AnswerUi {
     /// The shared text input shown under the editing card.
     pub input: Option<gpui::AnyView>,
     /// Open the input for a question.
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     pub begin: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
     /// Send what is typed as the answer to a question.
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     pub send: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
     /// Close the input without sending.
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     pub cancel: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     /// Remove one staged answer.
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     pub undo: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
 }
 
@@ -165,21 +169,27 @@ pub struct FindHighlight {
 
 #[derive(Clone)]
 pub struct TaskUi {
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     pub toggle: Option<Rc<dyn Fn(&super::parser::TaskMarker, &mut Window, &mut gpui::App)>>,
 }
 
 #[derive(Clone)]
 pub struct MediaUi {
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     pub diagram: Option<Rc<dyn Fn(&str, SharedString, &Theme) -> DiagramUi>>,
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     pub image: Rc<dyn Fn(&super::parser::InlineImage, SharedString, &Theme) -> AnyElement>,
 }
 
 pub struct DiagramUi {
     pub body: AnyElement,
     pub show_source: bool,
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     pub toggle_source: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     pub is_editing: bool,
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     pub toggle_edit: Option<Rc<dyn Fn(&mut Window, &mut gpui::App)>>,
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     pub save_edit: Option<Rc<dyn Fn(&mut Window, &mut gpui::App)>>,
     pub editor_input: Option<AnyElement>,
 }
@@ -189,6 +199,7 @@ pub struct DiagramUi {
 /// transcript entity; `copied_ix` is the block currently showing feedback.
 #[derive(Clone)]
 pub struct CopyUi {
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     pub handler: Rc<dyn Fn(usize, SharedString, &mut Window, &mut gpui::App)>,
     pub copied_ix: Option<usize>,
 }
@@ -198,6 +209,7 @@ pub use super::links::{LinkAction, LinkActivation, LinkOutcome, LinkTarget};
 #[derive(Clone)]
 pub struct LinkUi {
     pub source_session: Option<String>,
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     pub handler: Rc<dyn Fn(&LinkActivation, &mut Window, &mut gpui::App) -> LinkOutcome>,
 }
 
@@ -239,6 +251,7 @@ pub struct CodeUi {
     pub fit_content: bool,
     pub scroll: gpui::ScrollHandle,
     pub scrollbar: Option<CodeScrollbarUi>,
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     pub toggle_fit: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     pub viewport_hover: HoverHandler,
     pub drag_move: PointerHandler,
@@ -549,6 +562,7 @@ thread_local! {
 thread_local! {
     /// `(key, status pill, answer row, Answer affordance)` of every question
     /// card drawn.
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     static ANSWER_LOG: RefCell<Vec<(String, &'static str, Option<String>, bool)>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -862,15 +876,15 @@ fn list_child_ix(ix: usize, item_ix: usize, child_ix: usize) -> usize {
     ix * 100 + item_ix * 10 + child_ix
 }
 
-/// Element discriminators for every code block below `block`. Transcript rows
-/// use this to provision one independent scroll handle per nested fence before
-/// the renderer recursively reaches it.
 #[cfg(test)]
 thread_local! {
     /// Calls to [`code_block_indices`] on this thread (budget tests).
     pub(crate) static CODE_BLOCK_INDEX_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Element discriminators for every code block below `block`. Transcript rows
+/// use this to provision one independent scroll handle per nested fence before
+/// the renderer recursively reaches it.
 pub(crate) fn code_block_indices(block: &Block, ix: usize) -> Vec<usize> {
     #[cfg(test)]
     CODE_BLOCK_INDEX_CALLS.with(|count| count.set(count.get() + 1));
@@ -1137,7 +1151,7 @@ fn heading_metrics(level: u8) -> (f32, f32) {
 }
 
 /// Flattened inline runs: one string + gpui `TextRun`s + clickable link ranges
-/// + inline-code ranges (their rounded washes are painted by a canvas UNDER
+/// plus inline-code ranges (their rounded washes are painted by a canvas UNDER
 /// the text — `TextRun::background_color` can only paint square boxes).
 /// `text` is a `SharedString` so cached reuse across frames is an Arc clone.
 #[derive(Clone)]
@@ -2456,6 +2470,7 @@ fn render_code_block(
     render_code_block_source(language, code, top_ix, ix, opts, theme, highlight)
 }
 
+#[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
 fn code_icon_action(
     id: SharedString,
     label: &'static str,
@@ -2714,7 +2729,7 @@ fn render_code_block_source_with_actions(
     };
 
     let scrollbar = (!fit_content)
-        .then(|| code_ui.as_ref())
+        .then_some(code_ui.as_ref())
         .flatten()
         .and_then(|ui| {
             let bar = ui.scrollbar.as_ref()?;
