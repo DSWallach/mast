@@ -23,6 +23,7 @@ pub struct Provenance {
 }
 
 fn checkout_output(root: &Path, program: &str, args: &[&str]) -> Option<String> {
+    #[allow(clippy::disallowed_methods)] // test helper spawns the process directly
     let output = Command::new(program)
         .current_dir(root)
         .args(args)
@@ -48,6 +49,7 @@ fn preview_provenance_ignores_stale_env() -> anyhow::Result<()> {
     let repo = tempfile::tempdir()?;
     let root = repo.path();
     let git = |args: &[&str]| -> anyhow::Result<String> {
+        #[allow(clippy::disallowed_methods)] // test helper spawns the process directly
         let output = Command::new("git")
             .current_dir(root)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -78,6 +80,7 @@ fn preview_provenance_ignores_stale_env() -> anyhow::Result<()> {
     git(&["add", "scripts/build-revision.sh", "tracked.txt"])?;
     git(&["commit", "-qm", "Preview fixture"])?;
     let expected = git(&["log", "-1", "--format=%H"])?;
+    #[allow(clippy::disallowed_methods)] // test helper spawns the process directly
     let output = Command::new(env::current_exe()?)
         .args([
             "--ignored",

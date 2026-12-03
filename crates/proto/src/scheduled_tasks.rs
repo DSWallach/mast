@@ -937,8 +937,10 @@ mod tests {
         // from an older host has none and reads as off.
         let off = serde_json::to_value(ScheduledTasksSnapshot::default()).unwrap();
         assert!(off.get("briefingIndex").is_none());
-        let mut on = ScheduledTasksSnapshot::default();
-        on.briefing_index = true;
+        let on = ScheduledTasksSnapshot {
+            briefing_index: true,
+            ..Default::default()
+        };
         assert_eq!(serde_json::to_value(&on).unwrap()["briefingIndex"], true);
         let old: ScheduledTasksSnapshot =
             serde_json::from_value(serde_json::json!({"deviceId": "d", "tasks": [], "runs": []})).unwrap();
@@ -957,8 +959,10 @@ mod tests {
         // setting has none and reads as off.
         let off = serde_json::to_value(ScheduledTasksSnapshot::default()).unwrap();
         assert!(off.get("retentionDays").is_none());
-        let mut on = ScheduledTasksSnapshot::default();
-        on.retention_days = Some(14);
+        let on = ScheduledTasksSnapshot {
+            retention_days: Some(14),
+            ..Default::default()
+        };
         assert_eq!(serde_json::to_value(&on).unwrap()["retentionDays"], 14);
         let old: ScheduledTasksSnapshot =
             serde_json::from_value(serde_json::json!({"deviceId": "d", "tasks": [], "runs": []})).unwrap();

@@ -112,13 +112,12 @@ pub fn display_time(schedule: &TaskSchedule, at: i64) -> String {
     let Some(utc) = Utc.timestamp_millis_opt(at).single() else {
         return "Invalid time".into();
     };
-    if let TaskSchedule::Cron { timezone, .. } = schedule {
-        if let Ok(zone) = timezone.parse::<Tz>() {
-            return utc
-                .with_timezone(&zone)
-                .format("%a, %b %e · %H:%M %Z (UTC%:z)")
-                .to_string();
-        }
+    if let TaskSchedule::Cron { timezone, .. } = schedule
+        && let Ok(zone) = timezone.parse::<Tz>() {
+        return utc
+            .with_timezone(&zone)
+            .format("%a, %b %e · %H:%M %Z (UTC%:z)")
+            .to_string();
     }
     utc.format("%a, %b %e · %H:%M UTC").to_string()
 }

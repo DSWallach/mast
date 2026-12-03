@@ -667,8 +667,10 @@ mod tests {
 
     #[test]
     fn churn_text_is_code_only_with_superscript() {
-        let mut diff = PrDashDiff::default();
-        diff.code_new_lines = 1200;
+        let mut diff = PrDashDiff {
+            code_new_lines: 1200,
+            ..Default::default()
+        };
         assert_eq!(churn(&diff), ("⊕1.2k new".to_owned(), None));
         diff.code_churn = 40;
         assert_eq!(churn(&diff).0, "40 ⊕1.2k");

@@ -8,7 +8,6 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 
 use mast_engine::{EngineCore, HarnessRegistry};
 use mast_proto::{
@@ -100,7 +99,7 @@ async fn launch(rig: &Rig, name: &str, parent: Option<&str>, model: Option<&str>
 }
 
 fn launch_params(item: &str, op: &str, parent: Option<&str>, model: Option<&str>) -> CreateChatForWorkItemParams {
-    let request = CreateChatForWorkItemParams {
+    CreateChatForWorkItemParams {
         work_item_id: derive_id(&format!("item-{item}"), roles::ITEM),
         initial_prompt: WorkItemPrompt { text: "go".into(), attachments: Vec::new() },
         config: Some(mast_proto::ChatConfig {
@@ -120,8 +119,7 @@ fn launch_params(item: &str, op: &str, parent: Option<&str>, model: Option<&str>
         account_id: None,
         standing_role: None,
         launch_role: None,
-    };
-    request
+    }
 }
 
 async fn launch_item(rig: &Rig, item: &str, op: &str, parent: Option<&str>, model: Option<&str>) -> String {

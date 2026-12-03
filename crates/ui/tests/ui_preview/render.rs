@@ -162,6 +162,7 @@ fn initialize(
     );
 }
 
+#[allow(clippy::too_many_arguments)] // flat parameters; a params struct would reshape every caller
 pub fn render(
     screen: &str,
     style: UiStyleId,
@@ -434,7 +435,7 @@ pub fn render_component_matrix(
         UiStyleId::Default,
         UiLayout::Minimal,
         appearance,
-        move |window, cx| {
+        move |_window, cx| {
             initialize(
                 &data_dir,
                 UiStyleId::Default,

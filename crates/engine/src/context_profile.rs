@@ -846,10 +846,9 @@ pub fn read_agents(sections: &[AgentSection], heading: Option<&str>, max_tokens:
     if let Some((title, text)) = find(heading) {
         return cut(&title, &text, None);
     }
-    if let Some((name, anchor)) = heading.rsplit_once('#') {
-        if let Some((title, text)) = find(name.trim()) {
-            return cut(&title, &text, Some(anchor));
-        }
+    if let Some((name, anchor)) = heading.rsplit_once('#')
+        && let Some((title, text)) = find(name.trim()) {
+        return cut(&title, &text, Some(anchor));
     }
     if sections.is_empty() {
         Err("this Space has no .mast/AGENTS.md".to_owned())

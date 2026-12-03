@@ -1049,12 +1049,11 @@ impl EngineCore {
                 .ok(),
             _ => None,
         };
-        if !soak && let (Some(queue), Some(ledger)) = (&merge_queue, model_fit) {
-            if let Err(error) = ledger.observe_merge_queue(
-                queue, workspace.clone(), artifacts.clone(), sessions.token_usage(),
-            ) {
-                tracing::warn!(%error, "model-fit queue capture unavailable");
-            }
+        if !soak && let (Some(queue), Some(ledger)) = (&merge_queue, model_fit)
+            && let Err(error) = ledger.observe_merge_queue(
+            queue, workspace.clone(), artifacts.clone(), sessions.token_usage(),
+        ) {
+            tracing::warn!(%error, "model-fit queue capture unavailable");
         }
         if !soak && let Some(queue) = &merge_queue {
             merge_queue::host::install(

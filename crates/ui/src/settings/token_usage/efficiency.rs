@@ -85,6 +85,7 @@ impl TokenUsagePage {
             ));
         }
         let summary = &snapshot.efficiency;
+        #[allow(clippy::manual_checked_ops)] // zero branch shows its own message
         let average = if summary.completed == 0 {
             "No completed turns in this selection.".to_owned()
         } else {

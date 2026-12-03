@@ -1,6 +1,7 @@
 use super::*;
 
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)] // no caller: markdown/render.rs has its own copy of this renderer
 pub(super) fn render_code_block(
     language: Option<&str>,
     code: &str,
@@ -53,6 +54,8 @@ pub(super) fn render_code_block(
     render_code_block_source(language, code, top_ix, ix, opts, theme, highlight)
 }
 
+#[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
+#[allow(dead_code)] // no caller: markdown/render.rs has its own copy of this renderer
 pub(super) fn code_icon_action(
     id: SharedString,
     label: &'static str,
@@ -69,6 +72,7 @@ pub(super) fn code_icon_action(
         .into_any_element()
 }
 
+#[allow(dead_code)] // no caller: markdown/render.rs has its own copy of this renderer
 pub(super) fn code_copy_button(
     code: &str,
     ix: usize,
@@ -90,6 +94,7 @@ pub(super) fn code_copy_button(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)] // no caller: markdown/render.rs has its own copy of this renderer
 pub(super) fn render_code_block_source(
     language: Option<&str>,
     code: &str,
@@ -112,6 +117,7 @@ pub(super) fn render_code_block_source(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)] // no caller: markdown/render.rs has its own copy of this renderer
 pub(super) fn render_code_block_source_with_actions(
     language: Option<&str>,
     code: &str,

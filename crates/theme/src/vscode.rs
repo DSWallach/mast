@@ -1060,6 +1060,7 @@ fn flatten_foundation(
     resolved
 }
 
+#[allow(clippy::too_many_arguments)] // flat import inputs; a params struct would reshape every caller
 fn harden_foreground(
     source: &NormalizedTheme,
     report: &mut ImportReport,

@@ -1263,6 +1263,7 @@ pub(super) fn line_hash(path: &str, side: CommentSide, text: &str) -> String {
 
 impl DraftAnchorIndex {
     /// Partition once per revision so unplaceable drafts remain available locally.
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     pub(super) fn partition_drafts<'a>(
         &self,
         drafts: &'a [ReviewDraft],

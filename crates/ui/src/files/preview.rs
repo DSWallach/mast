@@ -3303,6 +3303,7 @@ fn editor_comment_overlay_top(
 fn editor_comment_overlay_horizontal(layout: &EditorOverlayLayout) -> (f32, f32) {
     let anchored_left =
         (layout.gutter_width - EDITOR_COMMENT_CARD_MARGIN).max(EDITOR_COMMENT_CARD_MARGIN);
+    #[allow(clippy::manual_clamp)] // min/max maps NaN to the bound; clamp would return NaN
     let anchored_width = (layout.viewport_width - anchored_left - EDITOR_COMMENT_CARD_MARGIN)
         .min(EDITOR_COMMENT_CARD_WIDTH)
         .max(0.0);

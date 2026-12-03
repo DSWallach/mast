@@ -768,6 +768,7 @@ impl Render for TokenUsagePage {
                         }
                     }
                     for (i, cohort) in snapshot.configurations.iter().enumerate() {
+                        #[allow(clippy::manual_checked_ops)] // zero branch shows its own message
                         let average = if cohort.completed == 0 {
                             "No completed samples".into()
                         } else {
@@ -857,7 +858,6 @@ fn format_time(ms: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::AppContext as _;
 
     #[gpui::test]
     fn old_engine_responses_cannot_silently_ignore_agent_filters(cx: &mut gpui::TestAppContext) {

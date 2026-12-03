@@ -1889,6 +1889,7 @@ async fn queue_completion_markers_distinguish_normal_turns_from_interrupts() {
 /// path (snapshot or the outbox replay on open) brings it back, they come back
 /// together.
 fn crash_after_take(core: &EngineCore, armed: bool) {
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     let hook: Option<Arc<dyn Fn(&str, &str) -> bool + Send + Sync>> = armed.then(|| {
         Arc::new(|event: &str, chat: &str| event == "queued_delivery_crash_after_take" && chat == CHAT)
             as Arc<dyn Fn(&str, &str) -> bool + Send + Sync>

@@ -415,7 +415,7 @@ impl Composer {
         &self,
         chat_id: &str,
         ix: usize,
-        count: usize,
+        _count: usize,
         item: &QueuedMessage,
         drag: Option<(usize, usize, usize, usize)>,
         editing: &Option<String>,
@@ -969,6 +969,7 @@ impl Composer {
 
     /// A permanently-visible trailing glyph button. The queue reference keeps
     /// edit and remove present instead of revealing them only on hover.
+    #[allow(clippy::too_many_arguments)] // flat parameters; a params struct would reshape every caller
     fn queue_action(
         &self,
         key: &SharedString,

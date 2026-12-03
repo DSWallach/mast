@@ -422,6 +422,7 @@ impl GithubPanel {
             PanelMenu::Destination => ("github-sync-menu", 280.0),
             PanelMenu::Row { .. } => ("github-pr-menu", 220.0),
         };
+        #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
         let pick: Rc<dyn Fn(&mut Self, usize, &mut Window, &mut Context<Self>)> =
             Rc::new(|this, ix, window, cx| this.pick_menu_row(ix, window, cx));
         let body = choice_menu::choice_menu_body(&rows, self.menu_active, theme, pick, cx);

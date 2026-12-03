@@ -1417,7 +1417,7 @@ mod tests {
         let second = &plan.tickets.as_ref().unwrap()[1];
         assert!(extract.task_slice.starts_with(&format!("## T2 · {}", second.title)), "{}", extract.task_slice);
         assert!(extract.task_slice.contains("### Goal"), "{}", extract.task_slice);
-        assert!(!extract.task_slice.contains(&format!("## T3 · ")), "only its own ticket");
+        assert!(!extract.task_slice.contains("## T3 · "), "only its own ticket");
         let contract = &plan.contracts.as_ref().unwrap()[0];
         assert!(extract.contracts.contains(&contract.name), "{}", extract.contracts);
         assert!(!extract.contracts.contains("### Contract\n"), "no per-ticket Contract subsections");

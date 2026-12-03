@@ -11,7 +11,7 @@ struct Budget {
 impl Budget {
     fn acquire(&'static self) -> Option<Permit> {
         self.used
-            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |used| {
+            .try_update(Ordering::AcqRel, Ordering::Relaxed, |used| {
                 (used < self.limit).then_some(used + 1)
             })
             .ok()

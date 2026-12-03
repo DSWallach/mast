@@ -46,6 +46,7 @@ impl Overview {
         let outlines_loaded = outline_spaces
             .iter()
             .all(|space| !matches!(space.load, WorkOutlineLoad::Loading));
+        #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
         let (raw, spaces): (
             Vec<(ChatIndicator, Chat, Option<mast_proto::ToolFailures>)>,
             HashMap<String, Space>,

@@ -249,6 +249,7 @@ pub(crate) struct WorkOutlineArchiveRequest {
     pub item_title: SharedString,
     pub descendant_count: usize,
     pub parents: Vec<WorkOutlineParentChoice>,
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     pub on_decision:
         Box<dyn FnOnce(Option<DescendantArchivePolicy>, &mut Window, &mut gpui::App) + 'static>,
 }
@@ -264,6 +265,7 @@ pub(crate) struct WorkOutlineConfirmRequest {
     pub cancel_label: SharedString,
     /// Render the confirm button as destructive.
     pub destructive: bool,
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     pub on_decision: Box<dyn FnOnce(bool, &mut Window, &mut gpui::App) + 'static>,
 }
 
@@ -277,6 +279,7 @@ pub(crate) struct WorkOutlineDriftRequest {
     pub title: SharedString,
     pub confirm_label: SharedString,
     pub impact: super::instructions::DriftImpact,
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     pub on_decision: Box<dyn FnOnce(bool, &mut Window, &mut gpui::App) + 'static>,
 }
 

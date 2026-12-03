@@ -1,5 +1,6 @@
 //! Engine integration suite. Run with nextest for process isolation: several tests set
 //! process-wide environment variables, so plain `cargo test` of the whole binary fails.
+#![allow(clippy::duplicate_mod)] // each test target shares the one isolation helper file
 
 #[path = "../../../../test_support/isolation.rs"]
 mod test_isolation;

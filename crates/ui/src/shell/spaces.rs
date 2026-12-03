@@ -29,6 +29,7 @@ struct VisibleSidebarRow {
     height: f32,
     child: AnyElement,
     /// Runs with the slot's bounds every frame, whether or not it is visible.
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     on_slot: Option<Box<dyn FnOnce(gpui::Bounds<gpui::Pixels>, &mut gpui::App)>>,
 }
 
@@ -450,6 +451,7 @@ pub(super) const SIDEBAR_DISCLOSURE_TWEEN_GRACE: std::time::Duration =
 /// Put this machine's device group first without disturbing the recency-based
 /// order of any remote groups. A targeted promotion is more truthful than a
 /// full name sort: local context leads, then the user's chosen chat sort wins.
+#[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
 fn promote_local_device_group<T>(
     groups: &mut Vec<(Option<(String, String)>, Vec<T>)>,
     local_device_id: Option<&str>,
@@ -489,6 +491,7 @@ fn sidebar_group_key(organization: SidebarOrganization, chat: &mast_proto::Chat)
     }
 }
 
+#[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
 fn move_scheduled_group_last<T>(groups: &mut Vec<(Option<(String, String)>, Vec<T>)>) {
     if let Some(index) = groups.iter().position(|(group, _)| {
         group
@@ -615,6 +618,7 @@ pub(super) struct FolderPickMode {
     confirm_label: SharedString,
     /// Execution roots: the home directory itself cannot be confirmed.
     reject_home_directory: bool,
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     on_pick: Option<Box<dyn FnOnce(String, &mut App) + 'static>>,
 }
 

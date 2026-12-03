@@ -293,7 +293,7 @@ fn retrying_a_failed_move_reuses_its_operation_id(cx: &mut gpui::TestAppContext)
         crate::work_outline::store::fixture_snapshot("s1"),
         move |params| {
             if remaining
-                .fetch_update(
+                .try_update(
                     std::sync::atomic::Ordering::SeqCst,
                     std::sync::atomic::Ordering::SeqCst,
                     |n| n.checked_sub(1),

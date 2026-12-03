@@ -982,9 +982,7 @@ pub fn serve_scenario(
             Action::Expect(e) => runner.expect(e, &last),
             action => runner.act(action, &mut last),
         };
-        let (draws, animated, draw_ms) = if matches!(step.action, Action::Expect(_)) {
-            (0, 0, 0.0)
-        } else if last == before {
+        let (draws, animated, draw_ms) = if matches!(step.action, Action::Expect(_)) || last == before {
             (0, 0, 0.0)
         } else {
             (last.draws, last.animated, last.draw_ms)

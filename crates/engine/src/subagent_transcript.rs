@@ -388,6 +388,7 @@ fn build_transcript(path: &Path) -> Result<SubagentTranscript, EngineError> {
 /// `ContextUsageProvider`.
 #[derive(Clone, Default)]
 pub struct TranscriptCache {
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     inner: Arc<Mutex<HashMap<PathBuf, (SystemTime, Arc<SubagentTranscript>)>>>,
 }
 

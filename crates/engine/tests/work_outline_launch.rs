@@ -14,6 +14,7 @@
 //!   carrying another cwd) and skip branch auto-rename; unbound Chats keep
 //!   today's behavior.
 
+#![allow(clippy::cloned_ref_to_slice_refs)] // assert_eq! against one-element array literals
 #![allow(clippy::disallowed_methods)] // spawn sites here are tests/build scripts (post-mortem P3)
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -7796,6 +7797,7 @@ async fn a_report_without_a_manager_or_with_a_bad_commit_starts_nothing() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::await_holding_lock)] // test-only; holding the guard across the await is intended
 async fn the_completion_hook_sees_each_dispatch_of_a_manager_project() {
     use mast_engine::review_dispatch::{CompletionEvent, ReviewDispatcher};
     use mast_proto::DispatchState;
@@ -7923,7 +7925,7 @@ async fn the_manager_reads_the_dispatch_line_and_a_corrupt_store_is_kept_aside()
     let record = rig.core.review_dispatch.records_for_item(&item).remove(0);
 
     // A reviewer that reports with a completion does not start another review.
-    let DispatchStateStarted(reviewer) = started(&record) else { panic!() };
+    let DispatchStateStarted(reviewer) = started(&record);
     let before = all_chats(&rig);
     let via_reviewer = rig.core.review_dispatch.dispatch(&reviewer, &completion("fedcba9")).await.unwrap();
     assert_eq!(via_reviewer, None);
@@ -9156,7 +9158,6 @@ async fn a_worker_launch_refuses_an_unsupported_read_only_sandbox_before_creatin
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lead_is_refused_on_a_harness_with_no_read_only_mode() {
-    use mast_harness::Harness as _;
     let mock = InstructionMockHarness::default();
     let rig = rig_with_extra(mock.clone(), true, Some(Arc::new(NoReadOnlyHarness(mock)))).await;
     mark_project(&rig).await;

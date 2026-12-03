@@ -166,10 +166,9 @@ pub(crate) fn thumbnail<V: 'static>(
     // Match the card so the preview has no contrasting letterbox.
     let card_variable = if crate::components::is_horizon(theme) { "--accent" } else { "--secondary" };
     let card_background = fragment_theme.vars.iter().find(|(name, _)| *name == card_variable).map(|(_, value)| value.clone());
-    if let Some(background) = card_background {
-        if let Some((_, value)) = fragment_theme.vars.iter_mut().find(|(name, _)| *name == "--background") {
-            *value = background;
-        }
+    if let Some(background) = card_background
+        && let Some((_, value)) = fragment_theme.vars.iter_mut().find(|(name, _)| *name == "--background") {
+        *value = background;
     }
     let target_device_id = (state.read(cx).local_device_id.as_deref()
         != Some(artifact.device.as_str()))
