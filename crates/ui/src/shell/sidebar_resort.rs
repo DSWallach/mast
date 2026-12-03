@@ -221,7 +221,6 @@ impl Shell {
             &theme,
             width,
             inner,
-            cx.listener(|this, _, _, cx| this.open_new_session(cx)),
         )
     }
     /// Settings-mode sidebar (zeron settings-sidebar.tsx): window-control
@@ -345,7 +344,6 @@ impl Shell {
                         .child(section),
                 )
             })
-            .children(crate::components::shell_parts::sidebar_grille(theme))
             // Global connection pill (durable-by-design UI truth): appears
             // whenever the edge posture is degraded; hidden while healthy —
             // appearing IS the signal.

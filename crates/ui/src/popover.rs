@@ -330,11 +330,7 @@ pub fn popover_card(theme: &Theme) -> gpui::Div {
             .tokens
             .panel_radius
             .unwrap_or(CARD_RADIUS)))
-        .when(
-            !theme.is_frost()
-                && theme.ui_style.surface == crate::ui_style::SurfaceModel::ThemeDefault,
-            |el| el.shadow_lg(),
-        )
+        .when(!theme.is_frost(), |el| el.shadow_lg())
         .bg(surface_bg(theme))
         .p(px(CARD_INSET))
         .gap(px(MENU_GAP))
@@ -1102,7 +1098,7 @@ pub fn dialog_card(theme: &Theme) -> gpui::Div {
         .bg(surface_bg(theme))
         .border_1()
         .border_color(if theme.ui_style.tokens.rule_width.is_some() { theme.border } else { hairline(0.10) })
-        .when(!theme.is_frost() && theme.ui_style.surface == crate::ui_style::SurfaceModel::ThemeDefault, |el| el.shadow_lg())
+        .when(!theme.is_frost(), |el| el.shadow_lg())
         .flex()
         .flex_col()
         .text_color(theme.text)
@@ -1148,7 +1144,6 @@ pub fn btn_ghost(theme: &Theme, label: &str, fade_key: impl Into<SharedString>) 
             crate::theme::wash(0.0),
             ink(0.06),
         ))
-        .when(true, |el| crate::surface_chrome::segmented_key(el, theme, false))
         .cursor_pointer()
         .child(SharedString::from(label.to_string()));
     btn.interactivity()
@@ -1163,10 +1158,9 @@ pub fn btn_primary(theme: &Theme, label: &str) -> gpui::Div {
         .py(px(6.0))
         .rounded(px(theme.ui_style.tokens.control_radius.unwrap_or(8.0)))
         .bg(theme.text)
-        .when(theme.ui_style.controls == crate::ui_style::ControlVariant::Key, |el| el.rounded(px(4.0)).bg(theme.accent).border_1().border_color(theme.border).shadow(vec![gpui::BoxShadow { color: crate::surface_chrome::key_ledge(theme), offset: gpui::point(px(0.0), px(2.0)), blur_radius: px(0.0), spread_radius: px(0.0), inset: false }]))
         .text_size(crate::typography::ui_rems(13.0))
         .font_weight(gpui::FontWeight::MEDIUM)
-        .text_color(if theme.ui_style.controls == crate::ui_style::ControlVariant::Key { theme.on_accent } else { theme.on_solid })
+        .text_color(theme.on_solid)
         .cursor_pointer()
         .hover(|s| s.opacity(0.9))
         .child(SharedString::from(label.to_string()))

@@ -279,7 +279,7 @@ impl Composer {
     ) -> Option<gpui::AnyElement> {
         let theme = &theme.for_popup();
         let token = self.mention.token.as_ref()?;
-        let mut card = crate::components::conversation_menu_card(theme, false)
+        let mut card = crate::popover::popover_card(theme)
             .w_full()
             .max_h(px(320.0))
             .overflow_hidden()
@@ -331,11 +331,7 @@ impl Composer {
                     None => (String::new(), result.path.clone()),
                 };
                 rows.push(
-                    crate::components::conversation_menu_row(
-                        theme,
-                        selected,
-                        format!("file-mention-result-{ix}"),
-                    )
+                    crate::components::menu_row(theme, selected, format!("file-mention-result-{ix}"))
                     .id(("file-mention-result", ix))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.mention.active = Some(ix);

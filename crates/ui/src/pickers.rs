@@ -1752,25 +1752,6 @@ impl Pickers {
         }
     }
 
-    pub(crate) fn horizon_harnesses(&self, cx: &App) -> Vec<HarnessId> {
-        let mut ids: Vec<_> = self
-            .harnesses
-            .ready()
-            .map(|list| {
-                offered_harnesses(list)
-                    .into_iter()
-                    .map(|item| item.id)
-                    .collect()
-            })
-            .unwrap_or_default();
-        if let Some(selected) = self.effective_harness(cx)
-            && !ids.contains(&selected)
-        {
-            ids.insert(0, selected);
-        }
-        ids
-    }
-
     fn toggle(&mut self, kind: PickerKind, window: &mut Window, cx: &mut Context<Self>) {
         // A press that found this picker open closes it — the card's
         // `on_mouse_down_out` already began the close on that same press,
@@ -3439,12 +3420,7 @@ impl Pickers {
                                 let label: SharedString = device.name.clone().into();
                                 let is_selected = effective.as_deref() == Some(device.id.as_str());
                                 let pick_id = device.id.clone();
-                                crate::components::conversation_menu_row_nav(
-                                    &theme,
-                                    is_selected,
-                                    ix == active,
-                                    format!("device-row-{ix}"),
-                                )
+                                crate::popover::menu_row_nav(&theme, is_selected, ix == active, format!("device-row-{ix}"))
                                 .id(("device-row", ix))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.pick_device(pick_id.clone(), cx);
@@ -3562,7 +3538,7 @@ impl Pickers {
                             let pick = candidate.clone();
                             let checkbox_id = candidate.session_id.clone();
                             let toggle_entity = entity.clone();
-                            crate::components::conversation_menu_row_nav(&theme, false, ix == active, format!("import-row-{ix}"))
+                            crate::popover::menu_row_nav(&theme, false, ix == active, format!("import-row-{ix}"))
                                 .id(("import-row", ix))
                                 .when(!is_busy, |el| {
                                     el.on_click(cx.listener(move |this, _, _, cx| {
@@ -3690,7 +3666,7 @@ impl Pickers {
                 .px(px(Theme::SPACE_SM))
                 .py(px(6.0))
                 .border_t_1()
-                .border_color(crate::components::conversation_menu_rule(theme, theme.border))
+                .border_color(theme.border)
                 .child(
                     div()
                         .w_full()
@@ -3726,10 +3702,7 @@ impl Pickers {
                 .px(px(Theme::SPACE_SM))
                 .py(px(6.0))
                 .border_t_1()
-                .border_color(crate::components::conversation_menu_rule(
-                    theme,
-                    theme.border,
-                ))
+                .border_color(theme.border)
                 .text_size(crate::typography::ui_rems(11.0))
                 .text_color(theme.text_muted)
                 .child(SharedString::from(format!("Importing {done} of {total}…")))
@@ -3746,10 +3719,7 @@ impl Pickers {
             .px(px(Theme::SPACE_SM))
             .py(px(6.0))
             .border_t_1()
-            .border_color(crate::components::conversation_menu_rule(
-                theme,
-                theme.border,
-            ))
+            .border_color(theme.border)
             .child(
                 div()
                     .text_size(crate::typography::ui_rems(11.0))
@@ -3817,12 +3787,7 @@ impl Pickers {
                             let label: SharedString = space.display_name().to_string().into();
                             let is_selected = selected.as_deref() == Some(space.id.as_str());
                             let pick_id = space.id.clone();
-                            crate::components::conversation_menu_row_nav(
-                                &theme,
-                                is_selected,
-                                ix == active,
-                                format!("space-row-{ix}"),
-                            )
+                            crate::popover::menu_row_nav(&theme, is_selected, ix == active, format!("space-row-{ix}"))
                             .id(("space-row", ix))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.pick_space(pick_id.clone(), cx);
@@ -3833,12 +3798,7 @@ impl Pickers {
                 .children(scrollbar)
                 .into_any_element()
         };
-        let no_project = crate::components::conversation_menu_row_nav(
-            &theme,
-            self.state.read(cx).no_project,
-            active == no_project_index,
-            "project-none".to_string(),
-        )
+        let no_project = crate::popover::menu_row_nav(&theme, self.state.read(cx).no_project, active == no_project_index, "project-none".to_string())
         .id("project-none")
         .on_click(cx.listener(|this, _, _, cx| this.pick_no_project(cx)))
         .child(
@@ -3855,12 +3815,7 @@ impl Pickers {
                 .child("Don't work in a Space"),
         );
         // Action row under a hairline: mint a project.
-        let new_project = crate::components::conversation_menu_row_nav(
-            &theme,
-            false,
-            false,
-            "project-new".to_string(),
-        )
+        let new_project = crate::popover::menu_row_nav(&theme, false, false, "project-new".to_string())
         .id("project-new")
         .on_click(cx.listener(|this, _, window, cx| {
             this.dismiss(cx);
@@ -3895,10 +3850,7 @@ impl Pickers {
                     .mx(px(-popover::CARD_INSET))
                     .h(px(1.0))
                     .flex_none()
-                    .bg(crate::components::conversation_menu_rule(
-                        &theme,
-                        theme.border.opacity(0.6),
-                    )),
+                    .bg(theme.border.opacity(0.6)),
             )
             .child(new_project)
             .child(no_project)
@@ -4095,12 +4047,11 @@ impl Pickers {
             .when_some(
                 (!icon_loading).then_some(chip_icon).flatten(),
                 |el, (path, tint)| {
-                    el.child(crate::components::conversation_picker_icon(
-                        theme,
+                    el.child(
                         crate::icons::icon(path)
                             .size(px(16.0))
                             .text_color(tint.unwrap_or(theme.text_muted)),
-                    ))
+                    )
                 },
             )
             .when(label_loading, |el| {
@@ -4586,7 +4537,7 @@ impl Pickers {
 
     fn popover_frame(&self, width: f32, content: AnyElement, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::of(cx).for_popup();
-        crate::components::conversation_menu_card(&theme, false)
+        crate::popover::popover_card(&theme)
             .w(px(width))
             // zeron caps its tallest picker at min(640px, 75vh).
             .max_h(px(640.0))
@@ -4633,7 +4584,7 @@ impl Pickers {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = Theme::of(cx).for_popup();
-        crate::components::conversation_menu_card(&theme, true)
+        crate::popover::popover_card_flush(&theme)
             .w(px(width))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
@@ -4669,7 +4620,7 @@ impl Pickers {
     }
 
     fn search_box(&self, theme: &Theme) -> AnyElement {
-        crate::components::conversation_menu_search(theme, self.search.clone().into_any_element())
+        crate::popover::search_input_frame(theme, self.search.clone().into_any_element())
             .into_any_element()
     }
 
@@ -4811,12 +4762,7 @@ impl Pickers {
                                     };
                                     let is_switching =
                                         switching.as_deref() == Some(row.name.as_str());
-                                    crate::components::conversation_menu_row_nav(
-                                        &theme,
-                                        is_selected,
-                                        ix == active,
-                                        format!("branch-row-{ix}"),
-                                    )
+                                    crate::popover::menu_row_nav(&theme, is_selected, ix == active, format!("branch-row-{ix}"))
                                     .id(("branch-row", ix))
                                     .when(switching.is_some(), |el| el.opacity(0.55))
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -4860,7 +4806,7 @@ impl Pickers {
         // git's own message, under a hairline.
         if let Some(error) = &self.switch_error {
             popover = popover.child(
-                crate::components::conversation_menu_section(&theme).child(
+                crate::popover::menu_section().border_color(crate::theme::hairline(0.06)).child(
                     div()
                         .px(px(Theme::SPACE_SM))
                         .py(px(4.0))
@@ -4872,7 +4818,7 @@ impl Pickers {
         }
         if total > shown {
             popover = popover.child(
-                crate::components::conversation_menu_section(&theme).child(
+                crate::popover::menu_section().border_color(crate::theme::hairline(0.06)).child(
                     div()
                         .px(px(Theme::SPACE_SM))
                         .py(px(4.0))
@@ -4996,12 +4942,7 @@ impl Pickers {
                     .enumerate()
                     .map(|(ix, (kind, label, icon_path))| {
                         let is_selected = current == kind;
-                        crate::components::conversation_menu_row_nav(
-                            &theme,
-                            is_selected,
-                            ix == active,
-                            format!("checkout-row-{ix}"),
-                        )
+                        crate::popover::menu_row_nav(&theme, is_selected, ix == active, format!("checkout-row-{ix}"))
                         .id(("checkout-row", ix))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.pick_checkout(kind, cx);
@@ -5140,10 +5081,7 @@ impl Pickers {
             .h(px(40.0))
             .px(px(popover::CARD_INSET))
             .border_b_1()
-            .border_color(crate::components::conversation_menu_rule(
-                &theme,
-                crate::theme::hairline(0.08),
-            ))
+            .border_color(crate::theme::hairline(0.08))
             .flex()
             .flex_row()
             .items_center()
@@ -5155,9 +5093,6 @@ impl Pickers {
                 .w(px(32.0))
                 .h(px(32.0))
                 .rounded(px(8.0))
-                .when(true, |el| {
-                    crate::components::conversation_menu_tab(el, &theme, favorites_view)
-                })
                 .flex()
                 .items_center()
                 .justify_center()
@@ -5186,7 +5121,7 @@ impl Pickers {
                         }),
                 )
                 .when(
-                    favorites_view && crate::components::conversation_menu_tab_indicator(&theme),
+                    favorites_view,
                     |el| el.child(tab_indicator(theme.accent)),
                 ),
         );
@@ -5203,9 +5138,6 @@ impl Pickers {
                         .w(px(32.0))
                         .h(px(32.0))
                         .rounded(px(8.0))
-                        .when(true, |el| {
-                            crate::components::conversation_menu_tab(el, &theme, is_viewed)
-                        })
                         .flex()
                         .items_center()
                         .justify_center()
@@ -5228,7 +5160,7 @@ impl Pickers {
                             }),
                         ))
                         .when(
-                            is_viewed && crate::components::conversation_menu_tab_indicator(&theme),
+                            is_viewed,
                             |el| el.child(tab_indicator(theme.accent)),
                         ),
                 );
@@ -5242,10 +5174,7 @@ impl Pickers {
             .h(px(40.0))
             .px(px(10.0))
             .border_b_1()
-            .border_color(crate::components::conversation_menu_rule(
-                &theme,
-                crate::theme::hairline(0.08),
-            ))
+            .border_color(crate::theme::hairline(0.08))
             .flex()
             .flex_row()
             .items_center()
@@ -5350,10 +5279,7 @@ impl Pickers {
             .py(px(popover::CARD_INSET))
             // A whisper of wash keeps the scrolling band readable between
             // the pinned chrome above and the traits tray below.
-            .bg(crate::components::conversation_menu_band(
-                &theme,
-                crate::theme::ink(0.02),
-            ))
+            .bg(crate::theme::ink(0.02))
             .on_hover(cx.listener(Self::on_menu_list_hover))
             .child(match model_list {
                 Some(list) => list,
@@ -5385,10 +5311,7 @@ impl Pickers {
                 .id("model-traits-tray")
                 .flex_none()
                 .border_t_1()
-                .border_color(crate::components::conversation_menu_rule(
-                    &theme,
-                    crate::theme::hairline(0.08),
-                ))
+                .border_color(crate::theme::hairline(0.08))
                 // Long option stacks scroll inside the tray rather than
                 // growing the card past the viewport.
                 .max_h(px(236.0))
@@ -5469,13 +5392,6 @@ impl Pickers {
         } else if is_active {
             el = el.bg(crate::theme::ink(0.05));
         }
-        el = crate::components::conversation_menu_model_row(
-            el,
-            &theme,
-            is_selected,
-            is_active,
-            compact,
-        );
         el = el.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
             if *hovered && this.active != ix {
                 this.active = ix;
@@ -5773,17 +5689,11 @@ impl Pickers {
             let exit_id = id.clone();
             let exit_entity = cx.entity().downgrade();
             let entity = cx.entity().downgrade();
-            let mut row = crate::components::conversation_menu_row(
-                &theme,
-                open || self.active == base_index + ix,
-                format!("model-setting-{ix}"),
-            )
+            let mut row = crate::components::menu_row(&theme, open || self.active == base_index + ix, format!("model-setting-{ix}"))
             .id(("model-setting", ix))
             .debug_selector(move || format!("model-setting-{ix}"))
             .relative()
-            .h(px(crate::components::conversation_menu_row_height(
-                &theme, 30.0,
-            )))
+            .h(px(30.0))
             .py(px(0.0))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.active = base_index + ix;
@@ -5878,7 +5788,7 @@ impl Pickers {
             );
             if open {
                 let entity = cx.entity().downgrade();
-                let menu = crate::components::conversation_menu_card(&theme, false)
+                let menu = crate::popover::popover_card(&theme)
                     .w(px(232.0))
                     .relative()
                     .child(popover::menu_heading(&theme, &group.label))
@@ -5893,19 +5803,13 @@ impl Pickers {
                             .gap(px(2.0))
                             .children(group.choices.into_iter().enumerate().map(
                                 |(choice_ix, choice)| {
-                                    crate::components::conversation_menu_row(
-                                        &theme,
-                                        choice_ix == self.setting_active,
-                                        format!("setting-choice-{ix}-{choice_ix}"),
-                                    )
+                                    crate::components::menu_row(&theme, choice_ix == self.setting_active, format!("setting-choice-{ix}-{choice_ix}"))
                                     .id(("setting-choice", choice_ix))
                                     .debug_selector({
                                         let choice_id = choice.value.clone();
                                         move || format!("setting-choice-{choice_id}")
                                     })
-                                    .h(px(crate::components::conversation_menu_row_height(
-                                        &theme, 30.0,
-                                    )))
+                                    .h(px(30.0))
                                     .py(px(0.0))
                                     .flex_none()
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -6444,8 +6348,6 @@ impl Render for Pickers {
                 traits_active.then(|| theme.text.opacity(0.85)),
             )
         });
-        let (model_label, chip_suffix) =
-            crate::components::conversation_model_label(&theme, model_label, chip_suffix);
         let model_chip = self.trigger_chip(
             PickerKind::HarnessModel,
             model_label,

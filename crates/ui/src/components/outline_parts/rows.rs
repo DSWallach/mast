@@ -6,11 +6,6 @@ pub fn outline_tree(theme: &Theme) -> Stateful<Div> {
         .id("work-outline")
         .relative()
         .debug_selector(|| "work-outline".into())
-        .when(
-            theme.ui_style.surface == crate::ui_style::SurfaceModel::Opaque,
-            |el| el.bg(theme.surface),
-        )
-        .when(super::is_horizon(theme), |el| el.bg(theme.bg))
         .when_some(
             theme.ui_style.design_roles.outline_page_surface,
             |el, page| el.bg(if page { theme.bg } else { theme.surface }),
@@ -19,51 +14,10 @@ pub fn outline_tree(theme: &Theme) -> Stateful<Div> {
 
 pub fn outline_overview_header(theme: &Theme) -> Div {
     div()
-        .when(super::is_horizon(theme), |el| el.bg(theme.bg))
         .when_some(
             theme.ui_style.design_roles.outline_page_surface,
             |el, page| el.bg(if page { theme.bg } else { theme.surface }),
         )
-}
-
-/// Horizon presents descendants inside a continuous rounded surface per ancestor.
-pub fn outline_uses_rounded_nesting(theme: &Theme) -> bool {
-    super::is_horizon(theme)
-}
-
-pub fn outline_nested_row(
-    key: &str,
-    depth: u16,
-    previous: u16,
-    next: u16,
-    row: gpui::AnyElement,
-    theme: &Theme,
-) -> gpui::AnyElement {
-    let offset = |level: u16| level as f32 * 20.0;
-    let backgrounds = (1..=depth).map(|level| {
-        let selector = format!("horizon-outline-nesting-{key}-{level}");
-        div()
-            .id(selector.clone())
-            .debug_selector(move || selector.clone())
-            .absolute()
-            .top_0()
-            .bottom_0()
-            .right_0()
-            .left(px(offset(level)))
-            .when(level <= 2, |el| el.bg(theme.text.opacity(0.025)))
-            .when(previous < level, |el| {
-                el.rounded_tl(px(12.)).rounded_tr(px(12.))
-            })
-            .when(next < level, |el| {
-                el.rounded_bl(px(12.)).rounded_br(px(12.))
-            })
-    });
-    div()
-        .relative()
-        .w_full()
-        .children(backgrounds)
-        .child(div().w_full().flex().pl(px(offset(depth))).child(row))
-        .into_any_element()
 }
 
 /// Row chrome; selection, drag handling and content remain with the caller.
@@ -120,15 +74,6 @@ pub fn outline_row_theme(theme: &Theme, selected: bool) -> Theme {
 }
 
 pub fn outline_row_selection<T: gpui::Styled>(element: T, theme: &Theme, selected: bool) -> T {
-    let element = if super::is_horizon(theme) && selected {
-        element
-            .max_w(px(400.0))
-            .rounded_full()
-            .bg(theme.text.opacity(0.10))
-            .border_color(gpui::transparent_black())
-    } else {
-        element
-    };
     let element = if let Some(radius) = theme.ui_style.design_roles.panel_radius {
         element.rounded(px(radius))
     } else {
@@ -152,74 +97,6 @@ pub fn outline_row_selection<T: gpui::Styled>(element: T, theme: &Theme, selecte
     )
 }
 
-pub fn outline_row_extras(theme: &Theme) -> bool {
-    !super::is_horizon(theme)
-}
-
-pub fn outline_attention_color(
-    theme: &Theme,
-    needs_attention: bool,
-    color: gpui::Hsla,
-) -> gpui::Hsla {
-    if super::is_horizon(theme) && needs_attention {
-        theme.accent
-    } else {
-        color
-    }
-}
-
-pub fn outline_selected_dot_color(theme: &Theme, selected: bool, color: gpui::Hsla) -> gpui::Hsla {
-    if super::is_horizon(theme) && selected && theme.ui_style.design_roles.primary_colour.is_some()
-    {
-        theme.identity_text(theme.accent)
-    } else {
-        color
-    }
-}
-
-pub fn outline_row_highlight(theme: &Theme) -> gpui::Hsla {
-    if super::is_horizon(theme) {
-        gpui::transparent_black()
-    } else {
-        theme.accent.opacity(0.6)
-    }
-}
-
-pub fn outline_space_dot(
-    theme: &Theme,
-    id: &str,
-    needs_attention: bool,
-    selected: bool,
-) -> Option<Div> {
-    super::is_horizon(theme).then(|| {
-        div()
-            .flex_none()
-            .size(px(8.0))
-            .rounded_full()
-            .bg(outline_selected_dot_color(
-                theme,
-                selected,
-                if needs_attention {
-                    theme.accent
-                } else {
-                    theme.identity_color(id)
-                },
-            ))
-    })
-}
-
-pub fn outline_missing_chat(theme: &Theme, id: &str) -> Option<gpui::AnyElement> {
-    super::is_horizon(theme).then(|| {
-        div()
-            .flex_1()
-            .min_w_0()
-            .truncate()
-            .text_color(theme.text_muted)
-            .child(SharedString::from(format!("Missing chat · {id}")))
-            .into_any_element()
-    })
-}
-
 /// Overview filter menu trigger.
 pub fn outline_filter_trigger(theme: &Theme) -> Stateful<Div> {
     let scale = super::layout_spacing(theme);
@@ -234,11 +111,10 @@ pub fn outline_filter_trigger(theme: &Theme) -> Stateful<Div> {
         .text_color(theme.text_muted)
         .bg(theme.element_hover.opacity(0.5));
     super::toolbar_control(
-        crate::surface_chrome::segmented_key(trigger, theme, false),
+        trigger,
         theme,
         false,
     )
-    .when(super::is_horizon(theme), |el| el.rounded_full())
     .child("⋯")
 }
 
@@ -262,8 +138,7 @@ pub fn outline_filter_row(
         ))
         .text_color(theme.text)
         .hover(|el| el.bg(theme.element_hover));
-    crate::surface_chrome::segmented_key(row, theme, checked)
-        .when(super::is_horizon(theme), |el| el.rounded_full())
+    row
         .child(format!("{}  {}", if checked { "✓" } else { "　" }, label))
 }
 
@@ -345,10 +220,6 @@ pub fn outline_required_action_row(id: SharedString, theme: &Theme) -> Stateful<
         .py(px(4.0 * scale))
         .rounded(px(theme.ui_style.tokens.panel_radius.unwrap_or(4.0)))
         .hover(|el| el.bg(theme.element_hover.opacity(0.5)))
-        .when(super::is_industrial(theme), |el| {
-            el.border_1().border_color(theme.industrial_colors().rule)
-        })
-        .when(super::is_horizon(theme), |el| el.py(px(8.0 * scale)))
 }
 
 /// Template editor node header.
@@ -411,13 +282,6 @@ pub fn outline_waiting_section(theme: &Theme) -> Div {
                 .text_size(crate::typography::ui_rems(
                     11.0 + super::layout_type_adjustment(theme),
                 ))
-                .when(super::is_horizon(theme), |el| {
-                    el.text_size(crate::typography::ui_rems(
-                        theme.ui_style.tokens.body_size.unwrap_or(13.0)
-                            + super::layout_type_adjustment(theme),
-                    ))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                })
                 .child("Waiting until…"),
         )
 }

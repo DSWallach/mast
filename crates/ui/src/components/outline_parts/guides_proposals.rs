@@ -153,12 +153,8 @@ pub fn outline_move_flash(selector: String, theme: &Theme) -> Div {
 }
 
 /// Metadata row beneath a required action.
-pub fn outline_request_attention(theme: &Theme, color: gpui::Hsla) -> gpui::Hsla {
-    if super::is_horizon(theme) {
-        theme.text_muted
-    } else {
-        color
-    }
+pub fn outline_request_attention(_theme: &Theme, color: gpui::Hsla) -> gpui::Hsla {
+    color
 }
 
 pub fn outline_action_metadata(theme: &Theme) -> Div {
@@ -177,7 +173,7 @@ pub fn outline_action_metadata(theme: &Theme) -> Div {
 pub fn outline_request_link(id: SharedString, label: String, theme: &Theme) -> Stateful<Div> {
     let selector = id.to_string();
     let scale = super::layout_spacing(theme);
-    let button = div()
+    div()
         .id(id)
         .debug_selector(move || selector.clone())
         .px(px(6.0 * scale))
@@ -190,13 +186,7 @@ pub fn outline_request_link(id: SharedString, label: String, theme: &Theme) -> S
             10.5 + super::layout_type_adjustment(theme),
         ))
         .cursor_pointer()
-        .hover(|el| el.bg(theme.element_hover));
-    crate::surface_chrome::segmented_key(button, theme, false)
-        .when(super::is_horizon(theme), |el| {
-            el.rounded_full()
-                .border_color(theme.bg)
-                .text_color(theme.text_muted)
-        })
+        .hover(|el| el.bg(theme.element_hover))
         .child(SharedString::from(label))
 }
 
@@ -230,11 +220,7 @@ pub fn outline_needs_heading(
     color: gpui::Hsla,
     theme: &Theme,
 ) -> Div {
-    let displayed = if super::is_industrial(theme) {
-        crate::popover::tracked_upper(label)
-    } else {
-        label.to_owned()
-    };
+    let displayed = label.to_owned();
     div()
         .debug_selector(move || format!("required-actions-group-{label}"))
         .px(px(6.0))
@@ -246,11 +232,7 @@ pub fn outline_needs_heading(
             10.5 + super::layout_type_adjustment(theme),
         ))
         .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(if super::is_horizon(theme) {
-            theme.text_muted
-        } else {
-            color
-        })
+        .text_color(color)
         .child(SharedString::from(displayed))
         .child(
             div()
@@ -271,16 +253,6 @@ pub fn outline_approval_card(selector: String, theme: &Theme) -> Div {
         .py(px(4.0 * scale))
         .border_1()
         .border_color(theme.border)
-        .when(super::is_industrial(theme), |el| {
-            el.bg(theme.industrial_colors().panel)
-                .border_color(theme.industrial_colors().rule)
-        })
-        .when(super::is_horizon(theme), |el| {
-            el.rounded(px(theme.ui_style.tokens.panel_radius.unwrap_or(12.0)))
-                .border_color(theme.bg)
-                .bg(theme.bg)
-                .py(px(8.0 * scale))
-        })
 }
 
 /// Proposal section in item details.

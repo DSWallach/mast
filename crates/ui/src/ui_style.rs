@@ -2,53 +2,33 @@
 
 use serde::{Deserialize, Deserializer, Serialize};
 
+/// The single remaining visual style. Saved values from removed styles
+/// (`industrial`, `horizon`, `area`) and unknown strings load as `Default`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UiStyleId {
     #[default]
     Default,
-    Industrial,
-    Horizon,
 }
 
 impl UiStyleId {
-    pub const ALL: &'static [Self] = &[Self::Default, Self::Industrial, Self::Horizon];
+    pub const ALL: &'static [Self] = &[Self::Default];
     pub const fn label(self) -> &'static str {
         match self {
             Self::Default => "Default",
-            Self::Industrial => "Industrial",
-            Self::Horizon => "Horizon",
         }
     }
     pub const fn recommended_themes(self) -> (&'static str, &'static str) {
         match self {
             Self::Default => ("mast-light", "mast-dark"),
-            Self::Industrial => ("industrial-light", "industrial-dark"),
-            Self::Horizon => ("horizon-light", "horizon-dark"),
-        }
-    }
-    pub const fn description(self) -> &'static str {
-        match self {
-            Self::Default => "Standard controls",
-            Self::Industrial => "Instrument panel",
-            Self::Horizon => "Character conversation",
-        }
-    }
-    pub const fn preview_gap(self) -> f32 {
-        match self {
-            Self::Default => 4.0,
-            Self::Industrial | Self::Horizon => 8.0,
         }
     }
 }
 
 impl<'de> Deserialize<'de> for UiStyleId {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Ok(match String::deserialize(deserializer)?.as_str() {
-            "industrial" => Self::Industrial,
-            "horizon" | "area" => Self::Horizon,
-            _ => Self::Default,
-        })
+        String::deserialize(deserializer)?;
+        Ok(Self::Default)
     }
 }
 
@@ -122,40 +102,6 @@ pub struct RadiusRoles {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SurfaceModel {
-    ThemeDefault,
-    Opaque,
-    Glass,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ControlVariant {
-    Minimal,
-    Key,
-    FlatOutline,
-}
-
-/// Conversation and composer presentation, independent of theme colours.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConversationVariant {
-    Standard,
-    Industrial,
-    Horizon,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StatusIndicator {
-    Minimal,
-    Dot,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FontPreference {
-    UserDefault,
-    Geist,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LabelMode {
     IconOnly,
     Primary,
@@ -197,11 +143,6 @@ pub struct UiStyle {
     pub layout: UiLayout,
     pub tokens: StyleTokens,
     pub behavior: StyleBehavior,
-    pub surface: SurfaceModel,
-    pub controls: ControlVariant,
-    pub conversation: ConversationVariant,
-    pub status_indicator: StatusIndicator,
-    pub font_preference: FontPreference,
     pub design_roles: crate::style_overrides::DesignRoles,
 }
 
@@ -228,11 +169,6 @@ impl UiStyle {
             title_size: None,
             display_size: None,
         },
-        surface: SurfaceModel::ThemeDefault,
-        controls: ControlVariant::Minimal,
-        conversation: ConversationVariant::Standard,
-        status_indicator: StatusIndicator::Minimal,
-        font_preference: FontPreference::UserDefault,
         design_roles: crate::style_overrides::DesignRoles::NONE,
         behavior: StyleBehavior {
             compact_overview_navigation: false,
@@ -269,11 +205,6 @@ impl UiStyle {
             title_size: None,
             display_size: None,
         },
-        surface: SurfaceModel::ThemeDefault,
-        controls: ControlVariant::Minimal,
-        conversation: ConversationVariant::Standard,
-        status_indicator: StatusIndicator::Minimal,
-        font_preference: FontPreference::UserDefault,
         design_roles: crate::style_overrides::DesignRoles::NONE,
         behavior: StyleBehavior {
             compact_overview_navigation: true,
@@ -310,11 +241,6 @@ impl UiStyle {
             title_size: None,
             display_size: None,
         },
-        surface: SurfaceModel::ThemeDefault,
-        controls: ControlVariant::Minimal,
-        conversation: ConversationVariant::Standard,
-        status_indicator: StatusIndicator::Minimal,
-        font_preference: FontPreference::UserDefault,
         design_roles: crate::style_overrides::DesignRoles::NONE,
         behavior: StyleBehavior {
             compact_overview_navigation: false,
@@ -329,71 +255,9 @@ impl UiStyle {
             walkthrough_rail: false,
         },
     };
-    pub const INDUSTRIAL: Self = Self {
-        id: UiStyleId::Industrial,
-        layout: UiLayout::Minimal,
-        tokens: StyleTokens {
-            sidebar_row_compact_h: 32.0,
-            control_size: 32.0,
-            control_radius: Some(4.0),
-            panel_radius: Some(0.0),
-            chip_radius: Some(4.0),
-            bubble_radius: Some(0.0),
-            rule_width: Some(1.0),
-            grid: Some(8.0),
-            label_size: Some(10.0),
-            secondary_size: Some(12.0),
-            body_size: Some(13.0),
-            title_size: Some(16.0),
-            display_size: Some(10.0),
-            ..Self::MINIMAL.tokens
-        },
-        surface: SurfaceModel::Opaque,
-        controls: ControlVariant::Key,
-        conversation: ConversationVariant::Industrial,
-        status_indicator: StatusIndicator::Dot,
-        font_preference: FontPreference::Geist,
-        design_roles: crate::style_overrides::DesignRoles::NONE,
-        behavior: StyleBehavior {
-            motion: Motion::Instant,
-            ..Self::MINIMAL.behavior
-        },
-    };
-    pub const HORIZON: Self = Self {
-        id: UiStyleId::Horizon,
-        layout: UiLayout::Minimal,
-        tokens: StyleTokens {
-            sidebar_row_compact_h: 36.0,
-            control_size: 36.0,
-            control_radius: Some(12.0),
-            panel_radius: Some(14.0),
-            chip_radius: Some(12.0),
-            bubble_radius: Some(14.0),
-            rule_width: None,
-            grid: Some(8.0),
-            label_size: Some(10.0),
-            secondary_size: Some(12.0),
-            body_size: Some(13.0),
-            title_size: Some(20.0),
-            display_size: Some(20.0),
-            ..Self::MINIMAL.tokens
-        },
-        surface: SurfaceModel::Opaque,
-        controls: ControlVariant::Minimal,
-        conversation: ConversationVariant::Horizon,
-        status_indicator: StatusIndicator::Dot,
-        font_preference: FontPreference::Geist,
-        design_roles: crate::style_overrides::DesignRoles::NONE,
-        behavior: StyleBehavior {
-            motion: Motion::Soft,
-            ..Self::MINIMAL.behavior
-        },
-    };
     pub const fn of(id: UiStyleId) -> Self {
         match id {
             UiStyleId::Default => Self::MINIMAL,
-            UiStyleId::Industrial => Self::INDUSTRIAL,
-            UiStyleId::Horizon => Self::HORIZON,
         }
     }
 
@@ -571,10 +435,7 @@ pub fn help_card(
             .gap(px(8.0))
             .p(px(8.0))
             .rounded(px(6.0))
-            .when(
-                theme.ui_style.id != UiStyleId::Horizon,
-                |el| el.bg(theme.surface_raised),
-            )
+            .bg(theme.surface_raised)
             .text_size(crate::typography::ui_rems(11.0))
             .text_color(theme.text_muted)
             .child(div().flex_1().min_w_0().child(message))
@@ -607,7 +468,7 @@ mod tests {
     #[test]
     fn overview_sidebar_behavior_follows_layout() {
         use super::{UiLayout, UiStyle, UiStyleId};
-        for id in [UiStyleId::Default, UiStyleId::Industrial, UiStyleId::Horizon] {
+        for &id in UiStyleId::ALL {
             for (layout, compact) in [(UiLayout::Minimal, false), (UiLayout::Compact, true), (UiLayout::Guided, false)] {
                 let behavior = UiStyle::resolve(id, layout).behavior;
                 assert_eq!(behavior.compact_overview_navigation, compact);
@@ -648,8 +509,6 @@ mod tests {
                     resolved.tokens.sidebar_row_compact_h,
                     layout_metrics.sidebar_row_compact_h
                 );
-                assert_eq!(resolved.controls, look.controls);
-                assert_eq!(resolved.conversation, look.conversation);
                 assert_eq!(resolved.tokens.panel_radius, look.tokens.panel_radius);
                 assert_eq!(
                     resolved.behavior.labels,
@@ -664,27 +523,27 @@ mod tests {
     }
 
     #[test]
-    fn legacy_settings_migrate_and_explicit_layout_wins() {
-        assert_eq!(serde_json::from_str::<UiStyleId>("\"area\"").unwrap(), UiStyleId::Horizon);
-        assert_eq!(serde_json::to_string(&UiStyleId::Horizon).unwrap(), "\"horizon\"");
+    fn removed_styles_load_silently_as_default_and_keep_layout() {
+        for removed in ["industrial", "horizon", "area", "bogus"] {
+            assert_eq!(
+                serde_json::from_str::<UiStyleId>(&format!("\"{removed}\"")).unwrap(),
+                UiStyleId::Default
+            );
+        }
+        assert_eq!(serde_json::to_string(&UiStyleId::Default).unwrap(), "\"default\"");
         let directory = tempfile::tempdir().unwrap();
         let path = crate::settings::UiSettings::path(directory.path());
-        std::fs::write(&path, r#"{"uiStyle":"area","themeSelection":{"light":"area-light","dark":"area-dark"}}"#).unwrap();
-        let saved = crate::settings::UiSettings::load(directory.path());
-        assert_eq!(saved.ui_style, UiStyleId::Horizon);
-        assert_eq!(saved.theme_selection.variant_id(mast_theme::Appearance::Light), "horizon-light");
-        assert_eq!(saved.theme_selection.variant_id(mast_theme::Appearance::Dark), "horizon-dark");
-        for (legacy, style, layout) in [
-            ("minimal", UiStyleId::Default, UiLayout::Minimal),
-            ("dense", UiStyleId::Default, UiLayout::Compact),
-            ("guided", UiStyleId::Default, UiLayout::Guided),
-            ("industrial", UiStyleId::Industrial, UiLayout::Minimal),
-            ("horizon", UiStyleId::Horizon, UiLayout::Minimal),
-            ("area", UiStyleId::Horizon, UiLayout::Minimal),
+        for (legacy, layout) in [
+            ("minimal", UiLayout::Minimal),
+            ("dense", UiLayout::Compact),
+            ("guided", UiLayout::Guided),
+            ("industrial", UiLayout::Minimal),
+            ("horizon", UiLayout::Minimal),
+            ("area", UiLayout::Minimal),
         ] {
             std::fs::write(&path, format!(r#"{{"uiStyle":"{legacy}"}}"#)).unwrap();
             let settings = crate::settings::UiSettings::load(directory.path());
-            assert_eq!((settings.ui_style, settings.ui_layout), (style, layout));
+            assert_eq!((settings.ui_style, settings.ui_layout), (UiStyleId::Default, layout));
             std::fs::write(
                 &path,
                 format!(r#"{{"uiStyle":"{legacy}","uiLayout":"guided"}}"#),
@@ -698,21 +557,31 @@ mod tests {
     }
 
     #[test]
-    fn styles_recommend_their_theme_pairs() {
-        assert_eq!(UiStyleId::Default.recommended_themes(), ("mast-light", "mast-dark"));
-        assert_eq!(UiStyleId::Industrial.recommended_themes(), ("industrial-light", "industrial-dark"));
-        assert_eq!(UiStyleId::Horizon.recommended_themes(), ("horizon-light", "horizon-dark"));
+    fn removed_style_themes_fall_back_to_mast_defaults() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = crate::settings::UiSettings::path(directory.path());
+        for (light, dark) in [
+            ("industrial-light", "industrial-dark"),
+            ("horizon-light", "horizon-dark"),
+            ("area-light", "area-dark"),
+        ] {
+            std::fs::write(
+                &path,
+                format!(r#"{{"uiStyle":"industrial","themeSelection":{{"light":"{light}","dark":"{dark}"}}}}"#),
+            )
+            .unwrap();
+            let saved = crate::settings::UiSettings::load(directory.path());
+            assert_eq!(saved.ui_style, UiStyleId::Default);
+            assert_eq!(saved.theme_selection.variant_id(mast_theme::Appearance::Light), "mast-light");
+            assert_eq!(saved.theme_selection.variant_id(mast_theme::Appearance::Dark), "mast-dark");
+        }
     }
 
     #[test]
-    fn conversation_variants_keep_styles_independent() {
-        assert_eq!(UiStyle::MINIMAL.conversation, ConversationVariant::Standard);
-        assert_eq!(
-            UiStyle::INDUSTRIAL.conversation,
-            ConversationVariant::Industrial
-        );
-        assert_eq!(UiStyle::HORIZON.conversation, ConversationVariant::Horizon);
+    fn styles_recommend_their_theme_pairs() {
+        assert_eq!(UiStyleId::Default.recommended_themes(), ("mast-light", "mast-dark"));
     }
+
     #[test]
     fn registry_has_unique_labels_and_round_trips() {
         let mut labels = std::collections::HashSet::new();
@@ -756,16 +625,6 @@ mod tests {
                 crate::theme::Theme::of(cx).variant_id.as_ref(),
                 "github-light"
             );
-            set_style(UiStyleId::Industrial, window, cx);
-            assert_eq!(
-                crate::theme::Theme::of(cx).variant_id.as_ref(),
-                "github-light"
-            );
-            set_style(UiStyleId::Horizon, window, cx);
-            assert_eq!(
-                crate::theme::Theme::of(cx).variant_id.as_ref(),
-                "github-light"
-            );
             crate::appearance::set_mode(crate::appearance::AppearanceMode::Dark, cx);
             assert_eq!(
                 crate::theme::Theme::of(cx).variant_id.as_ref(),
@@ -780,105 +639,6 @@ mod tests {
         });
     }
 
-    #[test]
-    fn horizon_uses_soft_character_geometry() {
-        let style = UiStyle::HORIZON;
-        assert_eq!(style.tokens.control_radius, Some(12.0));
-        assert_eq!(style.tokens.panel_radius, Some(14.0));
-        assert_eq!(style.tokens.rule_width, None);
-        assert_eq!(style.status_indicator, StatusIndicator::Dot);
-        assert_eq!(style.font_preference, FontPreference::Geist);
-        assert_eq!(UiStyle::MINIMAL.tokens.control_radius, None);
-    }
-
-    #[test]
-    fn industrial_uses_key_controls_and_opaque_surfaces() {
-        let style = UiStyle::INDUSTRIAL;
-        assert_eq!(style.controls, ControlVariant::Key);
-        assert_eq!(style.status_indicator, StatusIndicator::Dot);
-        assert_eq!(style.surface, SurfaceModel::Opaque);
-        assert_eq!(
-            (
-                style.tokens.grid,
-                style.tokens.label_size,
-                style.tokens.secondary_size,
-                style.tokens.body_size,
-                style.tokens.title_size
-            ),
-            (Some(8.0), Some(10.0), Some(12.0), Some(13.0), Some(16.0))
-        );
-        assert_eq!(
-            (
-                style.tokens.control_radius,
-                style.tokens.panel_radius,
-                style.tokens.chip_radius,
-                style.tokens.rule_width
-            ),
-            (Some(4.0), Some(0.0), Some(4.0), Some(1.0))
-        );
-        assert_eq!(
-            serde_json::from_str::<UiStyleId>("\"industrial\"").unwrap(),
-            UiStyleId::Industrial
-        );
-    }
-
-    #[gpui::test]
-    fn industrial_shared_controls_render_in_both_appearances(cx: &mut gpui::TestAppContext) {
-        use gpui::{Context, Render, Window, div, prelude::*};
-        struct Host;
-        impl Render for Host {
-            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
-                div().children(
-                    [
-                        crate::theme::Appearance::Light,
-                        crate::theme::Appearance::Dark,
-                    ]
-                    .map(|appearance| {
-                        let id = if appearance.is_dark() {
-                            "industrial-dark"
-                        } else {
-                            "industrial-light"
-                        };
-                        let theme = crate::theme::Theme::for_selection(
-                            appearance,
-                            id,
-                            Default::default(),
-                            mast_theme::SurfacePreference::Opaque,
-                        )
-                        .with_ui_style(UiStyle::INDUSTRIAL);
-                        div()
-                            .child(
-                                crate::settings::widgets::section_card(&theme)
-                                    .child(crate::settings::widgets::badge(&theme, "Idle"))
-                                    .child(crate::settings::widgets::toggle_switch(&theme, true))
-                                    .child(crate::settings::widgets::toggle_switch(&theme, false))
-                                    .child(
-                                        crate::settings::widgets::ghost_action(&theme)
-                                            .child("Action"),
-                                    ),
-                            )
-                            .child(crate::popover::popover_card(&theme).child("Menu"))
-                            .child(
-                                crate::popover::dialog_card(&theme)
-                                    .child(crate::popover::dialog_title(&theme, "Title"))
-                                    .child(crate::popover::dialog_field(
-                                        &theme,
-                                        div().child("Input").into_any_element(),
-                                    ))
-                                    .child(crate::popover::btn_primary(&theme, "Apply"))
-                                    .child(crate::popover::btn_ghost(
-                                        &theme,
-                                        "Cancel",
-                                        "industrial-test-cancel",
-                                    )),
-                            )
-                    }),
-                )
-            }
-        }
-        let (_, vcx) = cx.add_window_view(|_, _| Host);
-        vcx.update(|window, cx| window.draw(cx).clear());
-    }
     #[gpui::test]
     fn help_card_dismissal_persists(cx: &mut gpui::TestAppContext) {
         use gpui::{Context, Render, Window, div, prelude::*};
@@ -924,13 +684,6 @@ mod tests {
                 t.rule_width
             ),
             (None, None, None, None)
-        );
-        assert_eq!(UiStyle::MINIMAL.surface, SurfaceModel::ThemeDefault);
-        assert_eq!(UiStyle::MINIMAL.controls, ControlVariant::Minimal);
-        assert_eq!(UiStyle::MINIMAL.status_indicator, StatusIndicator::Minimal);
-        assert_eq!(
-            UiStyle::MINIMAL.font_preference,
-            FontPreference::UserDefault
         );
         assert_eq!(
             (

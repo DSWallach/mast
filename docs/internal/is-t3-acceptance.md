@@ -331,7 +331,7 @@ Run with `scripts/ui-flow.sh crates/ui-driver/scenarios/handoff-directives.yaml`
 1. `cargo nextest run -p mast-proto -p mast-doc -E 'test(/directive|auto_accept|work_outline_mutation|delayed_retry|operations_list|assistant_cannot/)'` (S1 proto and registry).
 2. `cargo nextest run -p mast-engine -E 'test(/directives::|assistant_management/)'` (S1: the card reconciler, `directives::list_returns_approved_base`, and the `rpc::assistant_management` refusal test for the new op).
 3. `cargo test -p mast-ui --lib work_outline -- --test-threads=1` and `cargo test -p mast-ui --lib shell:: -- --test-threads=1` (S2 to S7; includes `hand_off`, `required_actions`, `details_sections`, `section_state`).
-4. `scripts/ui-preview.sh --light-only --screens needs-you-directives,directive-diff,details-directives,hand-off-directives --styles default --layouts minimal` (one image each).
+4. `scripts/ui-preview.sh --light-only --screens needs-you-directives,directive-diff,details-directives,hand-off-directives --layouts minimal` (one image each).
 5. `scripts/ui-flow.sh crates/ui-driver/scenarios/handoff-directives.yaml` plus the existing flows the preservation rows name (`handoff-model-options`, `handoff-open-successor`, `item-model-defaults`).
 6. `cargo test -p mast-ui-driver` (the preset parse test and the materializer test, C7).
 7. `cargo clippy -p mast-proto -p mast-doc -p mast-engine -p mast-ui -p mast-ui-driver`.

@@ -20,10 +20,10 @@ The driver uses `sandbox-exec` on macOS and requires `/usr/bin/bwrap` with user 
 
 ## UI preview
 
-`scripts/ui-preview.sh` renders offscreen previews. Use comma-separated selections with `--themes`, `--screens`, `--styles`, and `--layouts`, for example:
+`scripts/ui-preview.sh` renders offscreen previews. Use comma-separated selections with `--themes`, `--screens`, and `--layouts`, for example:
 
 ```sh
-scripts/ui-preview.sh --screens chat,details --styles default --layouts minimal
+scripts/ui-preview.sh --screens chat,details --layouts minimal
 ```
 
 `MAST_PREVIEW_WIDTH` changes the width. `MAST_PREVIEW_CODE_REF=1` and `MAST_SNAPSHOT_POPULATED_CHANGES=1` populate the code reference and Changes fixtures. `--serve <request-directory>` starts the persistent preview server. Previews run a Cargo test on macOS with a Metal device, or on Linux with the lavapipe Vulkan driver and no window system (see `docs/internal/ui-preview.md`); outputs are under `target/ui-preview/` unless `CARGO_TARGET_DIR` is set.

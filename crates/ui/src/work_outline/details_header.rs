@@ -64,7 +64,6 @@ impl WorkItemDetails {
             .flex_wrap()
             .items_center()
             .gap(px(8.0))
-            .children(crate::components::outline_status_readout(chips::base_status_label(item.status), theme))
             .child(crate::components::outline_status_group(theme).children(status_pills))
             .when_some(attention, |el, attention| el.child(attention))
             .when_some(waiting, |el, label| {

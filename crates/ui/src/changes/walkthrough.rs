@@ -1111,7 +1111,6 @@ impl Render for Walkthrough {
             .when(true, crate::components::changes_body_text)
             .text_color(theme.text)
             .bg(theme.bg)
-            .children(crate::components::walkthrough_empty_decoration(&theme, self.files.is_empty()))
             .children(crate::ui_style::help_card(
                 "review-walkthrough",
                 "Follow each step to understand the change, then mark it reviewed.",
@@ -1122,8 +1121,7 @@ impl Render for Walkthrough {
                 view.child(
                     div().flex().flex_col().gap(px(Theme::SPACE_MD))
                         .text_color(theme.text_muted)
-                        .child("Select the review target in Changes to track progress.")
-                        .children(crate::components::walkthrough_empty_decoration(&theme, true)),
+                        .child("Select the review target in Changes to track progress."),
                 )
             })
             .when_some(self.stale_head.clone(), |view, head| {
@@ -1510,70 +1508,6 @@ mod tests {
                 "{id:?}"
             );
         }
-    }
-
-    #[gpui::test]
-    fn industrial_walkthrough_renders_light_and_dark(cx: &mut gpui::TestAppContext) {
-        cx.update(|cx| {
-            gpui_base::init(cx);
-            cx.set_global(Theme::for_selection(crate::theme::Appearance::Light, "industrial-light", Default::default(), mast_theme::SurfacePreference::Opaque).with_ui_style(crate::ui_style::UiStyle::INDUSTRIAL));
-        });
-        let (mut review, files) = fixture();
-        review.steps[0].what = "Short".into();
-        review.steps[0].why.clear();
-        review.steps[0].risk_note.clear();
-        let (view, vcx) = cx.add_window_view(|_, cx| Walkthrough {
-            review: review.into(),
-            scope_map_risks: Arc::default(),
-            scope_map_revision: None,
-            files: Arc::new(files),
-            coverage: None,
-            viewed: BTreeSet::new(),
-            file_progress: None,
-            seen: HashSet::new(),
-            target_selected: true,
-            selected: 0,
-            note_expanded: false,
-            note_height: Rc::new(Cell::new(0.0)),
-            tour: true,
-            stale_head: None,
-            focus: cx.focus_handle(),
-            changes: None,
-            _changes_observer: None,
-            step_input: None,
-            _step_input_events: None,
-            step_panel: None,
-            step_task: None,
-            step_cancelled: None,
-        });
-        for (appearance, id) in [
-            (crate::theme::Appearance::Light, "industrial-light"),
-            (crate::theme::Appearance::Dark, "industrial-dark"),
-        ] {
-            vcx.update(|window, cx| {
-                cx.set_global(
-                    Theme::for_selection(
-                        appearance,
-                        id,
-                        Default::default(),
-                        mast_theme::SurfacePreference::Opaque,
-                    )
-                    .with_ui_style(crate::ui_style::UiStyle::INDUSTRIAL),
-                );
-                window.refresh();
-                window.draw(cx).clear();
-            });
-            assert!(vcx.debug_bounds("review-progress").is_some());
-            assert!(vcx.debug_bounds("review-note").is_some());
-        }
-        vcx.run_until_parked();
-        vcx.update(|window, cx| window.draw(cx).clear());
-        assert!(vcx.debug_bounds("review-note-more").is_none());
-        view.update(vcx, |view, cx| { view.review.steps[0].what = "Long note ".repeat(80); cx.notify(); });
-        vcx.update(|window, cx| window.draw(cx).clear());
-        vcx.run_until_parked();
-        vcx.update(|window, cx| window.draw(cx).clear());
-        assert!(vcx.debug_bounds("review-note-more").is_some());
     }
 
     #[gpui::test]

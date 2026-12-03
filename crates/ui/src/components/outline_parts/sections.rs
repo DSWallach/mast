@@ -130,9 +130,7 @@ pub fn detail_section_keyed(
     let header_selector: SharedString =
         header_selector.unwrap_or_else(|| format!("detail-section-{id}-toggle").into());
     let header_id = header_selector.clone();
-    let industrial = theme.ui_style.controls == crate::ui_style::ControlVariant::Key;
     let title: SharedString = title.into();
-    let title = if industrial { SharedString::from(crate::popover::tracked_upper(&title)) } else { title };
     let header = div()
         .id(header_id)
         .debug_selector({
@@ -145,11 +143,7 @@ pub fn detail_section_keyed(
         .gap(px(4.0 * layout_spacing(theme)))
         .cursor_pointer()
         .text_size(crate::typography::ui_rems(
-            if is_horizon(theme) {
-                theme.ui_style.tokens.body_size.unwrap_or(13.0)
-            } else {
-                theme.ui_style.tokens.label_size.unwrap_or(11.0)
-            } + layout_type_adjustment(theme),
+            theme.ui_style.tokens.label_size.unwrap_or(11.0) + layout_type_adjustment(theme),
         ))
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(theme.text_muted)

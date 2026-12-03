@@ -12,15 +12,7 @@ pub fn outline_required_panel(theme: &Theme) -> Stateful<Div> {
         .flex_col()
         .border_l_1()
         .border_color(theme.border)
-        .bg(if super::is_horizon(theme) {
-            theme.bg
-        } else {
-            theme.surface
-        })
-        .when(super::is_horizon(theme), |el| el.border_color(theme.bg))
-        .when(super::is_industrial(theme), |el| {
-            el.border_l_2().border_color(theme.industrial_colors().rule)
-        })
+        .bg(theme.surface)
 }
 pub fn outline_required_close(theme: &Theme) -> Stateful<Div> {
     div()
@@ -28,9 +20,6 @@ pub fn outline_required_close(theme: &Theme) -> Stateful<Div> {
         .debug_selector(|| "required-actions-close".into())
         .flex_none()
         .size(px(22.0))
-        .when(super::is_horizon(theme), |el| {
-            el.h(px(theme.ui_style.tokens.control_size))
-        })
         .flex()
         .items_center()
         .justify_center()

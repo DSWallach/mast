@@ -115,8 +115,6 @@ impl Token {
 fn style_name(id: UiStyleId) -> &'static str {
     match id {
         UiStyleId::Default => "default",
-        UiStyleId::Industrial => "industrial",
-        UiStyleId::Horizon => "horizon",
     }
 }
 fn layout_name(layout: UiLayout) -> &'static str {
@@ -407,19 +405,19 @@ impl Render for DesignPanel {
             let selected = if index == 0 {
                 roles
                     .details_border
-                    .unwrap_or(current.id != UiStyleId::Horizon)
+                    .unwrap_or(true)
             } else if index == 1 {
                 roles
                     .details_page_surface
-                    .unwrap_or(current.id == UiStyleId::Horizon)
+                    .unwrap_or(false)
             } else if index == 2 {
                 roles
                     .outline_page_surface
-                    .unwrap_or(current.id == UiStyleId::Horizon)
+                    .unwrap_or(false)
             } else {
                 roles
                     .sidebar_border
-                    .unwrap_or(current.id != UiStyleId::Horizon)
+                    .unwrap_or(true)
             };
             content = content.child(
                 div()
@@ -592,28 +590,28 @@ impl Render for DesignPanel {
                         if let Some(value) = tokens.details_border {
                             patch.push_str(&format!(
                                 "Details border: {} → {}\n",
-                                style.id != UiStyleId::Horizon,
+                                true,
                                 value
                             ));
                         }
                         if let Some(value) = tokens.details_page_surface {
                             patch.push_str(&format!(
                                 "Details uses page colour: {} → {}\n",
-                                style.id == UiStyleId::Horizon,
+                                false,
                                 value
                             ));
                         }
                         if let Some(value) = tokens.sidebar_border {
                             patch.push_str(&format!(
                                 "Sidebar separator: {} → {}\n",
-                                style.id != UiStyleId::Horizon,
+                                true,
                                 value
                             ));
                         }
                         if let Some(value) = tokens.outline_page_surface {
                             patch.push_str(&format!(
                                 "Outline uses page colour: {} → {}\n",
-                                style.id == UiStyleId::Horizon,
+                                false,
                                 value
                             ));
                         }
@@ -640,7 +638,7 @@ impl Render for DesignPanel {
                         if let Some(v) = tokens.tracked_caps {
                             patch.push_str(&format!(
                                 "Settings heading tracked caps: {} → {v}\n",
-                                style.id == UiStyleId::Industrial
+                                false
                             ));
                         }
                         if let Some(style_overrides) = overrides.styles.get(style_name(style.id)) {

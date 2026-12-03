@@ -351,8 +351,6 @@ mod tracker_tests {
     fn stage_track_uses_theme_colors() {
         for (appearance, variant) in [
             (crate::theme::Appearance::Light, "mast-light"), (crate::theme::Appearance::Dark, "mast-dark"),
-            (crate::theme::Appearance::Light, "industrial-light"), (crate::theme::Appearance::Dark, "industrial-dark"),
-            (crate::theme::Appearance::Light, "horizon-light"), (crate::theme::Appearance::Dark, "horizon-dark"),
         ] {
             let theme = Theme::for_selection(appearance, variant, mast_theme::AccentSelection::ThemeDefault, mast_theme::SurfacePreference::default());
             for index in 0..6 {
