@@ -303,6 +303,7 @@ mod tests {
     fn only_coordinating_roles_have_an_absolute_limit() {
         assert_eq!(absolute_limit(StandingRoleKind::Manager, 250_000), 250_000);
         assert_eq!(absolute_limit(StandingRoleKind::Lead, 250_000), 250_000);
+        assert_eq!(absolute_limit(StandingRoleKind::Coordinator, 250_000), 250_000);
         assert_eq!(absolute_limit(StandingRoleKind::Assistant, 250_000), 0);
     }
 

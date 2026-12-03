@@ -2864,6 +2864,15 @@ No active workers.");
             }
             lead_role::check_role_parent(p.parent_chat_id.as_deref(), &node).map_err(refuse)?;
             let roles = self.workspace.standing_roles();
+            // One item role per item, whichever kind: a Lead and a Coordinator
+            // on the same item would both claim its routing and lease.
+            if roles.iter().any(|role| {
+                lead_role::is_item_role(role.role)
+                    && role.scope_item_id == item.id
+                    && role.current_chat_id.as_deref().is_some_and(|id| id != chat_id && chats.iter().any(|c| c.id == id && !c.archived))
+            }) {
+                return Err(conflict("This item already has a Lead or Coordinator"));
+            }
             // The parent role, when the new role is a sub-role of an item Manager.
             let parent_role = p
                 .parent_chat_id

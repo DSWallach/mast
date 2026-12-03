@@ -1605,6 +1605,14 @@ impl OrchestratorWakes {
                 let (from, to) = (holder.to_owned(), target.clone());
                 let moved = tokio::task::spawn_blocking(move || this.inner.workspace.reparent_chat_children(&from, &to)).await;
                 if let Ok(Ok(moved)) = moved {
+                    let sub_roles = roles.iter()
+                        .filter(|r| crate::coordination_tier::is_item_role(r.role))
+                        .filter_map(|r| r.current_chat_id.as_deref())
+                        .filter(|id| state_parent_is(self, id, &target, &moved))
+                        .count();
+                    if sub_roles > mast_proto::MAX_SUB_ROLES_PER_ROLE {
+                        tracing::warn!(target = %target, sub_roles, "re-parenting on completion exceeds the sub-role cap; new sub-roles are refused until it is back under");
+                    }
                     let mut state = lock(&self.inner.state);
                     for id in &moved {
                         if let Some(info) = state.chats.get_mut(id) {
@@ -2405,7 +2413,7 @@ impl OrchestratorWakes {
                 self.inner
                     .workspace
                     .standing_role_of_chat(&chat.id)
-                    .is_some_and(|role| role.role == mast_proto::StandingRoleKind::Lead)
+                    .is_some_and(|role| crate::coordination_tier::is_item_role(role.role))
                     || self.inner.workspace.peer_lead_item(&chat.id).is_some()
             })
             .map(|chat| chat.id.as_str())
@@ -2898,7 +2906,7 @@ impl OrchestratorWakes {
                 .workspace
                 .standing_roles()
                 .iter()
-                .any(|role| role.role == mast_proto::StandingRoleKind::Lead && role.chain.iter().any(|id| id == chat))
+                .any(|role| crate::coordination_tier::is_item_role(role.role) && role.chain.iter().any(|id| id == chat))
     }
 
     /// The Manager's device's view of a Lead running on a paired device:
@@ -3843,4 +3851,10 @@ mod firm_link_tests {
         );
         assert_eq!(firm_link(Some(&id), Some(ChatLinkSource::Branch)), Some(id));
     }
+}
+
+/// Whether `chat` is under `target` already or was just moved there.
+fn state_parent_is(wakes: &OrchestratorWakes, chat: &str, target: &str, moved: &[String]) -> bool {
+    moved.iter().any(|id| id == chat)
+        || lock(&wakes.inner.state).chats.get(chat).and_then(|c| c.parent.as_deref()) == Some(target)
 }

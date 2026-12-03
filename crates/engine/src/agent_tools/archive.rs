@@ -130,7 +130,7 @@ impl AgentToolsService {
             .find(|a| a.chat_id == chat.id)
             .and_then(|a| a.work_item_id.as_deref())
             .and_then(|id| snapshot.item(id));
-        rule(&ArchivableInput {
+        let verdict = rule(&ArchivableInput {
             chat,
             indicator,
             queued: self
@@ -141,7 +141,13 @@ impl AgentToolsService {
             requests: requests_of(snapshot, &chat.id),
             pr_states,
             now,
-        })
+        });
+        // Every path (info, the archive tool, the daily sweep) shares this rule:
+        // a role holder whose item is open is handed off, never archived.
+        if self.holds_open_role(chat, snapshot) {
+            return Archivable { archivable: false, reason: "holds a role whose item is not complete".into() };
+        }
+        verdict
     }
 
     /// Archive only eligible workers using already cached PR state. This does
