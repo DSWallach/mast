@@ -4398,6 +4398,9 @@ impl AgentToolsService {
                 "agents may only start Chats they created",
             ));
         }
+        // A first Turn is a message: the Mast Manager's rule applies to it.
+        crate::mast_manager_authority::refuse_send(&self.workspace, self.tokens.personal_assistant(), &context.grant.chat_id, &chat_id)
+            .map_err(|reason| AgentToolError::refused(AgentToolErrorCode::Forbidden, reason))?;
         if args.prompt.trim().is_empty() {
             return Err(AgentToolError::invalid("prompt is empty"));
         }

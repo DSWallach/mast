@@ -3365,8 +3365,9 @@ impl OrchestratorWakes {
         }
         let recorded_alone = match alone {
             Some(route) => {
+                let mast_manager = self.live_mast_manager();
                 let mut state = lock(&self.inner.state);
-                match self.record_project_digest(&mut state, from, &route, text, digest.as_deref(), done) {
+                match self.record_project_digest(&mut state, mast_manager, from, &route, text, digest.as_deref(), done) {
                     Ok(recorded) => Some(recorded),
                     Err(DigestRefused::ReportsOff(target, truncated)) => {
                         return Ok(mast_proto::ReportToParentResult {
@@ -3557,6 +3558,12 @@ impl OrchestratorWakes {
         })
     }
 
+    /// The live Mast Manager here, read before the wake lock is taken.
+    fn live_mast_manager(&self) -> Option<String> {
+        let tokens = self.inner.sessions.agent_tokens();
+        crate::mast_manager_authority::live_mast_manager(&self.inner.workspace, tokens.personal_assistant(), self.inner.doc_host.device_id())
+    }
+
     /// Hold `from`'s digest copy for the Space Manager and wake it as usual.
     async fn copy_project_digest(
         &self,
@@ -3567,8 +3574,9 @@ impl OrchestratorWakes {
         done: bool,
     ) {
         let target = {
+            let mast_manager = self.live_mast_manager();
             let mut state = lock(&self.inner.state);
-            self.record_project_digest(&mut state, from, route, text, extra, done).ok().map(|(target, _)| target)
+            self.record_project_digest(&mut state, mast_manager, from, route, text, extra, done).ok().map(|(target, _)| target)
         };
         let Some(target) = target else { return };
         let this = self.clone();
@@ -3639,9 +3647,11 @@ impl OrchestratorWakes {
     /// one digest, replacing a digest of the same project still held, so a
     /// batch wakes it once. Returns the Space Manager chat and whether the
     /// report was cut; `Err` carries the same when its reports are off.
+    #[allow(clippy::too_many_arguments)]
     fn record_project_digest(
         &self,
         state: &mut State,
+        mast_manager: Option<String>,
         from: &str,
         route: &crate::space_manager::digest::DigestRoute,
         text: &str,
@@ -3652,10 +3662,9 @@ impl OrchestratorWakes {
         // Re-read under the lock: the role may have moved or ended since the
         // route was read.
         let device = self.inner.doc_host.device_id();
-        let tokens = self.inner.sessions.agent_tokens();
         let holder = crate::mast_manager_authority::digest_holder(
             &self.inner.workspace,
-            tokens.personal_assistant(),
+            mast_manager,
             &route.space_id,
             from,
             device,

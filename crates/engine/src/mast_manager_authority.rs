@@ -12,8 +12,8 @@
 //!   a Space with no Space Manager, the project roles' digests do. With no
 //!   live Mast Manager, nothing changes. Worker reports never reach it.
 //! - **Instructions.** It proposes, never applies, changes to another
-//!   Space's instructions and directives: each becomes a Required Action in
-//!   that Space for the user to decide.
+//!   Space's instructions, directives and templates: each becomes a
+//!   Required Action in that Space for the user to decide.
 
 use mast_proto::{
     Chat, CreateUserActionRequestParams, InstructionRevisionEntry, InstructionSourceKind,
@@ -202,25 +202,28 @@ pub fn digest_route(workspace: &WorkspaceHost, store: &PersonalAssistantStore, f
 
 /// Who holds `from`'s digest for `space_id` right now, re-read under the
 /// wake lock: the Mast Manager for a live Space Manager's report, else the
-/// live Space Manager, else the live Mast Manager.
+/// live Space Manager, else the live Mast Manager. `mast_manager` is
+/// [`live_mast_manager`], read by the caller before it took the lock: a
+/// scheduled-task designation reads the whole chat list, which the lock
+/// must not wait on.
 pub fn digest_holder(
     workspace: &WorkspaceHost,
-    store: &PersonalAssistantStore,
+    mast_manager: Option<String>,
     space_id: &str,
     from: &str,
     device_id: &str,
 ) -> Option<String> {
     if workspace.space_manager_space_of_chat(from).as_deref() == Some(space_id) {
-        return live_mast_manager(workspace, store, device_id);
+        return mast_manager;
     }
-    digest::live_space_manager(workspace, space_id, device_id).or_else(|| live_mast_manager(workspace, store, device_id))
+    digest::live_space_manager(workspace, space_id, device_id).or(mast_manager)
 }
 
 // ── Instructions ───────────────────────────────────────────────────────
 
-/// Built-in instructions of the Mast Manager, delivered as the envelope of
-/// a hand-off successor's first turn (it has no work item, so no revision
-/// carries it).
+/// Built-in instructions of the Mast Manager, delivered once as an envelope:
+/// on a hand-off successor's first turn, and see [`envelope_first_run`] (it
+/// has no work item, so no revision carries it).
 pub fn mast_manager_role_instructions() -> String {
     "You are the user's Mast Manager: one chat per device that oversees every Space. You do no project work yourself. Rules marked (*) are enforced by Mast: a call that breaks one is refused.\n\
 Reach:\n\
@@ -255,6 +258,39 @@ pub fn with_role_envelope(text: String) -> String {
         Ok(envelope) => format!("{envelope}\n{text}"),
         Err(_) => text,
     }
+}
+
+/// Put the role envelope in front of `payload` when it is a Run for the live
+/// Mast Manager whose chat has never had the role text: its first turn
+/// after a Start, or its next turn after the user made an existing chat the
+/// Mast Manager. A hand-off successor's first turn already carries it.
+/// `history` is the chat's earlier messages and commands, serialized; it is
+/// read only for the live Mast Manager and only until the text is seen.
+#[inline(never)]
+pub fn envelope_first_run(
+    workspace: &WorkspaceHost,
+    store: &PersonalAssistantStore,
+    chat_id: &str,
+    payload: &mut mast_doc::SessionCommandPayload,
+    history: impl FnOnce() -> Vec<String>,
+) {
+    use mast_doc::SessionCommandPayload::{Run, RunWithInstructions};
+    let (Run { request, .. } | RunWithInstructions { request, .. }) = payload else {
+        return;
+    };
+    if !store.is_enabled() || store.get().is_none() || store.role_text_seen(chat_id) {
+        return;
+    }
+    let Some(chat) = workspace.chat(chat_id).ok().flatten() else { return };
+    if !is_live_mast_manager(workspace, store, &chat) {
+        return;
+    }
+    let role = mast_manager_role_instructions();
+    let marker = role.lines().next().unwrap_or_default();
+    if !request.prompt.contains(marker) && !history().iter().any(|earlier| earlier.contains(marker)) {
+        request.prompt = with_role_envelope(std::mem::take(&mut request.prompt));
+    }
+    store.mark_role_text_seen(chat_id);
 }
 
 /// A change to another Space's instructions or directives, as the Required
@@ -300,8 +336,8 @@ pub fn foreign_instruction_change(
     Some(Ok(ProposedChange { space_id, work_item_id, summary }))
 }
 
-/// The Space, item (if the change names one) and summary of an instruction
-/// or directive write; `None` for any other mutation.
+/// The Space, item (if the change names one) and summary of an instruction,
+/// directive or template write; `None` for any other mutation.
 fn instruction_target(workspace: &WorkspaceHost, params: &serde_json::Value) -> Option<(String, Option<String>, String)> {
     let op = params.get("op").and_then(serde_json::Value::as_str)?;
     if mast_doc::registry::work_outline::directives::is_directive_op(op) {
@@ -340,6 +376,14 @@ fn instruction_target(workspace: &WorkspaceHost, params: &serde_json::Value) -> 
         WorkOutlineMutation::RejectWorkItemInstructionProposal(p) => {
             let proposal = find_proposal(workspace, &p.proposal_id)?;
             Some((proposal.space_id, proposal.target.work_item_id, format!("Reject instruction proposal {}", p.proposal_id)))
+        }
+        // Templates carry instruction text into the items they shape.
+        WorkOutlineMutation::ImportWorkItemTemplate(p) => {
+            Some((p.space_id, None, format!("Import the project template \"{}\"", clip(&p.name))))
+        }
+        WorkOutlineMutation::SetContainerTemplate(p) => {
+            let what = if p.template.is_some() { "Set" } else { "Clear" };
+            Some((p.space_id, Some(p.work_item_id), format!("{what} the container template of an item")))
         }
         _ => None,
     }

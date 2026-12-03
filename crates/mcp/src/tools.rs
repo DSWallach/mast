@@ -2157,9 +2157,11 @@ impl Tools {
         args: ChatArgs,
     ) -> anyhow::Result<Value> {
         let chat = self.reach_chat(origin, &args.chat, Reach::Child).await?;
+        // The source lets the engine apply the Mast Manager's rule; a
+        // non-Run command is queued the same either way.
         let command_id = self
             .mast
-            .queue_command(&chat.id, &SessionCommandPayload::Interrupt {})
+            .queue_command_from(&chat.id, &SessionCommandPayload::Interrupt {}, origin.map(|o| o.chat_id.as_str()))
             .await?;
         Ok(json!({ "chatId": chat.id, "commandId": command_id }))
     }
@@ -2211,12 +2213,13 @@ impl Tools {
         }
         let command_id = self
             .mast
-            .queue_command(
+            .queue_command_from(
                 &chat.id,
                 &SessionCommandPayload::RespondInput {
                     request_id: request_id.clone(),
                     answers,
                 },
+                origin.map(|o| o.chat_id.as_str()),
             )
             .await?;
         Ok(json!({ "chatId": chat.id, "requestId": request_id, "commandId": command_id }))

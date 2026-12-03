@@ -265,6 +265,9 @@ pub enum StartPlan {
 #[derive(Default)]
 pub struct PersonalAssistantStore {
     state: Mutex<State>,
+    /// Chats known to have had the Mast Manager's role text (a memo: the
+    /// chat's own history is the record, so a restart only re-reads it).
+    role_text_seen: Mutex<HashSet<String>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -272,6 +275,16 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl PersonalAssistantStore {
+    /// Whether `chat_id` is memoized as having had the role text.
+    pub fn role_text_seen(&self, chat_id: &str) -> bool {
+        lock(&self.role_text_seen).contains(chat_id)
+    }
+
+    /// Remember that `chat_id` has had the role text.
+    pub fn mark_role_text_seen(&self, chat_id: &str) {
+        lock(&self.role_text_seen).insert(chat_id.to_owned());
+    }
+
     /// Persist at `path` (device-local) and load the saved designation.
     /// Loading never writes: an old file stays as it is until a change.
     pub fn set_store(&self, path: PathBuf) {
