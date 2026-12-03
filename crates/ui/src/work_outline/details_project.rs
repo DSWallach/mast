@@ -8,7 +8,7 @@ use mast_proto::{FieldPatch, ProjectCoordination, WorkItemChanges, WorkItemView,
 use mast_theme::RoleColorKey;
 
 use super::WorkItemDetails;
-use crate::components::SummaryChip;
+use crate::components::{SummaryChip, outline_detail_text};
 use crate::icons;
 use crate::theme::Theme;
 
@@ -242,6 +242,9 @@ impl WorkItemDetails {
     ) -> AnyElement {
         let cards = coordination_cards(item.effective_coordination(snapshot));
         let radius = px(theme.ui_style.tokens.control_radius.unwrap_or(6.0) + 2.0);
+        // The focus ring wraps the cards; the icon chip sits just inside them.
+        let group_radius = radius + px(2.0);
+        let chip_radius = radius - px(1.0);
         let accent = theme.accent;
         let current = cards.iter().position(|card| card.selected).unwrap_or(0);
         let modes = cards.each_ref().map(|card| card.mode);
@@ -255,7 +258,7 @@ impl WorkItemDetails {
             .flex_col()
             .gap(px(6.0))
             .p(px(2.0))
-            .rounded(radius + px(2.0))
+            .rounded(group_radius)
             .border_1()
             .border_color(gpui::transparent_black())
             .focus_visible(move |style| style.border_color(accent))
@@ -316,7 +319,7 @@ impl WorkItemDetails {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .rounded(px(7.0))
+                                    .rounded(chip_radius)
                                     .bg(icon_colour.opacity(0.14))
                                     .child(
                                         icons::icon(card.icon)
@@ -332,18 +335,20 @@ impl WorkItemDetails {
                                     .flex_col()
                                     .gap(px(2.0))
                                     .child(
-                                        div()
-                                            .text_size(crate::typography::ui_rems(13.0))
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(theme.text)
-                                            .child(card.title),
+                                        outline_detail_text(
+                                            card.title.into(),
+                                            13.0,
+                                            theme.text,
+                                            theme,
+                                        )
+                                        .font_weight(gpui::FontWeight::SEMIBOLD),
                                     )
-                                    .child(
-                                        div()
-                                            .text_size(crate::typography::ui_rems(11.5))
-                                            .text_color(theme.text_muted)
-                                            .child(card.line),
-                                    ),
+                                    .child(outline_detail_text(
+                                        card.line.into(),
+                                        11.5,
+                                        theme.text_muted,
+                                        theme,
+                                    )),
                             )
                             .child(
                                 div()
