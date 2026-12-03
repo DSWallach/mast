@@ -2087,3 +2087,31 @@ fn a_collapsed_request_card_keeps_answer_and_reply_controls(cx: &mut gpui::TestA
         assert!(row_bounds(vcx, selector.clone()).is_some(), "{selector} stays on a collapsed card");
     }
 }
+
+/// Directive notices and the Manager chat's chip open the project's details
+/// with the Directives section revealed, even when David collapsed it, from
+/// the same item's page and from another one.
+#[gpui::test]
+fn open_directives_reveals_the_section(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut snapshot = m4::snapshot("s1");
+    for item in &mut snapshot.items {
+        if item.id == API {
+            item.is_project = true;
+        }
+    }
+    let (overview, _calls, vcx) = m4_overview(cx, dir.path(), snapshot, reply_ok);
+    let details = open_details(&overview, vcx, API);
+    details.update(vcx, |d, cx| d.set_all_sections_for_test(false, cx));
+    assert!(!details.update(vcx, |d, cx| d.section_open_for_test("directives", cx)));
+    overview.update(vcx, |o, cx| o.open_directives("s1".into(), API.into(), cx));
+    vcx.run_until_parked();
+    assert!(details.update(vcx, |d, cx| d.section_open_for_test("directives", cx)), "same page");
+
+    let _ = open_details(&overview, vcx, UI);
+    overview.update(vcx, |o, cx| o.open_directives("s1".into(), API.into(), cx));
+    vcx.run_until_parked();
+    let details = overview.read_with(vcx, |o, _| o.work_item_details.clone().unwrap());
+    assert_eq!(details.read_with(vcx, |d, _| d.item_id.clone()), API);
+    assert!(details.update(vcx, |d, cx| d.section_open_for_test("directives", cx)), "from another page");
+}

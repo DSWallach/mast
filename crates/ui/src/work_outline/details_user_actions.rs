@@ -133,6 +133,12 @@ impl WorkItemDetails {
         cx.notify();
     }
 
+    /// Whether a section is open now (tests).
+    #[cfg(test)]
+    pub(crate) fn section_open_for_test(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
+        self.section_open(id, false, cx)
+    }
+
     /// Open a section for this session only, as an indicator or a result does (tests).
     #[cfg(test)]
     pub(crate) fn reveal_section_for_test(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -144,6 +150,12 @@ impl WorkItemDetails {
     #[cfg(test)]
     pub(crate) fn section_focus_for_test(&self, id: &'static str) -> gpui::FocusHandle {
         self.section_focus.get(id).expect("the section header has been drawn").clone()
+    }
+
+    /// Reveal the Directives section (directive notices, the Manager chat's chip).
+    pub(crate) fn open_directives(&mut self, cx: &mut Context<Self>) {
+        self.reveal_section("directives", cx);
+        cx.notify();
     }
 
     /// Expand Proposed instructions (the Outline / chat-header indicators).

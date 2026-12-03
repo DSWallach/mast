@@ -46,6 +46,15 @@ fn spaces(requests: Vec<UserActionRequestView>) -> Vec<SpaceSnapshot> {
     }]
 }
 
+/// Every open card in `spaces`.
+fn summary_of(spaces: &[SpaceSnapshot]) -> DirectiveSummary {
+    let cards: Vec<ProjectCard> = spaces
+        .iter()
+        .flat_map(|space| project_cards(&space.space_id, &space.snapshot).collect::<Vec<_>>())
+        .collect();
+    DirectiveSummary::of(&cards)
+}
+
 #[test]
 fn cards_read_counts_and_countdown_from_facts() {
     let spaces = spaces(vec![
@@ -56,7 +65,7 @@ fn cards_read_counts_and_countdown_from_facts() {
     let cards: Vec<ProjectCard> = project_cards("s1", &spaces[0].snapshot).collect();
     assert_eq!(cards.len(), 2);
     assert_eq!((cards[0].project_id.as_str(), cards[0].pending), (API, 3));
-    let summary = DirectiveSummary::of_spaces(&spaces);
+    let summary = summary_of(&spaces);
     assert_eq!((summary.cards, summary.pending), (2, 4));
     assert_eq!(summary.confirm_at, Some(NOW + 5 * HOUR + 12 * 60_000));
     assert_eq!(
@@ -67,24 +76,15 @@ fn cards_read_counts_and_countdown_from_facts() {
         summary.chip_label(NOW, false).as_deref(),
         Some("Directives: 4 to review")
     );
-    assert_eq!(
-        summary.status_label(NOW, true).as_deref(),
-        Some("directives 4 \u{b7} 5h")
-    );
-    assert_eq!(
-        summary.status_label(NOW, false).as_deref(),
-        Some("directives 4")
-    );
     assert_eq!(summary.menu_line(NOW), summary.chip_label(NOW, true));
 }
 
 #[test]
 fn no_card_means_no_chip_and_a_passed_countdown_is_dropped() {
-    let empty = DirectiveSummary::of_spaces(&spaces(vec![]));
+    let empty = summary_of(&spaces(vec![]));
     assert!(empty.is_empty());
     assert_eq!(empty.chip_label(NOW, true), None);
-    assert_eq!(empty.status_label(NOW, true), None);
-    let summary = DirectiveSummary::of_spaces(&spaces(vec![card("c", API, 1, 0, Some(NOW - 1))]));
+    let summary = summary_of(&spaces(vec![card("c", API, 1, 0, Some(NOW - 1))]));
     assert_eq!(
         summary.chip_label(NOW, true).as_deref(),
         Some("Directives: 1 to review")
@@ -99,7 +99,7 @@ fn closed_deduped_and_other_keys_are_not_cards() {
     deduped.deduped = true;
     let mut notice = card("notice", UI, 1, 0, None);
     notice.dedupe_key = Some(format!("directive-autoconfirm:{UI}"));
-    assert!(DirectiveSummary::of_spaces(&spaces(vec![closed, deduped, notice])).is_empty());
+    assert!(summary_of(&spaces(vec![closed, deduped, notice])).is_empty());
 }
 
 #[test]
@@ -198,4 +198,24 @@ fn short_countdown_rounds_down_to_one_unit() {
     assert_eq!(short_countdown(12 * 60_000), "12m");
     assert_eq!(short_countdown(5 * HOUR + 59 * 60_000), "5h");
     assert_eq!(short_countdown(50 * HOUR), "2d");
+}
+
+#[test]
+fn a_card_on_an_archived_item_is_left_out() {
+    let mut snapshot = crate::work_outline::store::fixture_snapshot("s1");
+    snapshot.user_action_requests =
+        vec![card("c-api", API, 1, 0, None), card("c-ui", UI, 2, 0, None)];
+    for item in &mut snapshot.items {
+        if item.id == API {
+            item.archived_at = Some(NOW - HOUR);
+        }
+    }
+    let cards: Vec<ProjectCard> = project_cards("s1", &snapshot).collect();
+    assert_eq!(
+        cards
+            .iter()
+            .map(|card| card.project_id.as_str())
+            .collect::<Vec<_>>(),
+        [UI]
+    );
 }

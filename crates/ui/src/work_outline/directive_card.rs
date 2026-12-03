@@ -182,7 +182,7 @@ pub(super) fn render(
                                 }),
                         )
                         .child(rows::text(source.join(" \u{00b7} "), 10.5, theme.text_muted).debug_selector({
-                            let selector = format!("directive-chip-merged-{project}");
+                            let selector = format!("directive-card-source-{project}");
                             move || selector
                         })),
                 )
@@ -263,9 +263,16 @@ pub(super) fn render(
     if diff_rows.is_empty() && matches!(load, Load::Ready) {
         card = card.child(rows::text("No pending directive changes", 11.0, theme.text_muted));
     }
-    // TODO(T13): the Guided explainer of the review ("What changed since the
-    // hand-off you approved, and what each button does").
-    card = card.children(crate::components::help_card("directive-review", "TODO(T13): Directive review", "", theme, cx));
+    // T13 may reword this Guided explainer; the text says what the card compares and what the buttons do.
+    card = card.children(crate::components::help_card(
+        "directive-review",
+        "Directive review",
+        "This compares the directives you approved at the last hand-off with the set now. Accept or Confirm keeps a row, \
+         Undo or Reject drops it, and Edit changes its text. Your cited changes confirm themselves when the countdown ends; \
+         agent proposals wait for you.",
+        theme,
+        cx,
+    ));
     for group in [Group::New, Group::Changed, Group::Dropped] {
         let in_group: Vec<&DiffRow> = diff_rows.iter().filter(|row| row.group == group).collect();
         if in_group.is_empty() {

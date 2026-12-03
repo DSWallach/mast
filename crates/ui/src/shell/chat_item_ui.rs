@@ -257,7 +257,7 @@ impl Shell {
         Some(
             crate::components::directive_review_chip("chat-header-directives-chip", label, theme)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.open_work_item_in_overview(space_id.clone(), item_id.clone(), cx)
+                    this.open_directives_in_overview(space_id.clone(), item_id.clone(), cx)
                 }))
                 .into_any_element(),
         )
@@ -858,7 +858,7 @@ impl Shell {
                         this.open_directive_diff(space_id.clone(), item_id.clone(), cx)
                     }
                     RequiredActionsEvent::OpenDirectives { space_id, item_id } => {
-                        this.open_work_item_in_overview(space_id.clone(), item_id.clone(), cx)
+                        this.open_directives_in_overview(space_id.clone(), item_id.clone(), cx)
                     }
                     RequiredActionsEvent::OpenProposals { .. } | RequiredActionsEvent::Close => {}
                 });

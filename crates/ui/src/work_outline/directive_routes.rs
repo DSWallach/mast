@@ -111,15 +111,6 @@ impl DirectiveSummary {
             })
     }
 
-    /// Every open card in `spaces`.
-    pub(crate) fn of_spaces(spaces: &[SpaceSnapshot]) -> Self {
-        let cards: Vec<ProjectCard> = spaces
-            .iter()
-            .flat_map(|space| project_cards(&space.space_id, &space.snapshot).collect::<Vec<_>>())
-            .collect();
-        Self::of(&cards)
-    }
-
     pub(crate) fn is_empty(&self) -> bool {
         self.cards == 0
     }
@@ -144,18 +135,6 @@ impl DirectiveSummary {
         };
         if countdown && let Some(left) = self.countdown(now_ms) {
             label.push_str(&format!(" \u{00b7} confirms {left}"));
-        }
-        Some(label)
-    }
-
-    /// Route 3, the Compact status bar item: `directives 4 · 5h`.
-    pub(crate) fn status_label(&self, now_ms: i64, countdown: bool) -> Option<String> {
-        if self.is_empty() {
-            return None;
-        }
-        let mut label = format!("directives {}", self.pending);
-        if countdown && let Some(left) = self.countdown(now_ms) {
-            label.push_str(&format!(" \u{00b7} {left}"));
         }
         Some(label)
     }

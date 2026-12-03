@@ -298,7 +298,7 @@ fn buttons_present_and_generic_ones_absent(cx: &mut TestAppContext) {
         format!("directive-chip-dropped-{API}"),
         format!("directive-chip-changed-{API}"),
         format!("directive-chip-carried-{API}"),
-        format!("directive-chip-merged-{API}"),
+        format!("directive-card-source-{API}"),
         card_sel("facts"),
     ] {
         assert!(drawn(vcx, &selector), "{selector}");
@@ -726,4 +726,47 @@ fn an_edit_whose_row_left_the_diff_is_closed(cx: &mut TestAppContext) {
     assert!(!drawn(vcx, &row_sel("D-21-save")), "its row is gone");
     let editing = harness.list.read_with(vcx, |list, _| list.directive_cards.get(API).unwrap().edit.is_some());
     assert!(!editing, "so the Accept buttons are not left disabled");
+}
+
+#[gpui::test]
+fn compact_keeps_the_decision_chips_and_drops_carried(cx: &mut TestAppContext) {
+    let (harness, vcx) = harness(cx, true, quiet());
+    assert!(drawn(vcx, &format!("directive-chip-carried-{API}")), "carried shows outside Compact");
+    vcx.update(|_, cx| cx.set_global(Theme::default().with_ui_style(crate::ui_style::UiStyle::COMPACT)));
+    harness.list.update(vcx, |_, cx| cx.notify());
+    draw(vcx);
+    for slug in ["new", "dropped", "changed"] {
+        assert!(drawn(vcx, &format!("directive-chip-{slug}-{API}")), "Compact keeps {slug}");
+    }
+    assert!(!drawn(vcx, &format!("directive-chip-carried-{API}")), "Compact drops carried");
+}
+
+#[gpui::test]
+fn a_notice_button_opens_the_directives_section(cx: &mut TestAppContext) {
+    let (harness, vcx) = harness(cx, true, quiet());
+    let mut notice = request("req-notice", "s1", API, "", "D-10 confirmed itself");
+    notice.priority = Some(UserActionPriority::Fyi);
+    notice.origin_kind = mast_proto::UserActionOriginKind::System;
+    notice.dedupe_key = Some(format!("directive-autoconfirm:{API}"));
+    let mut with_notice = snapshot();
+    with_notice.user_action_requests.push(notice);
+    harness.list.update(vcx, |list, cx| {
+        list.set_data(
+            vec![SpaceSnapshot { space_id: "s1".into(), label: "alpha".into(), snapshot: Arc::new(with_notice) }],
+            Arc::default(),
+        );
+        cx.notify();
+    });
+    draw(vcx);
+    let events: Arc<Mutex<Vec<RequiredActionsEvent>>> = Arc::default();
+    let sink = events.clone();
+    vcx.update(|_, cx| {
+        cx.subscribe(&harness.list, move |_, event: &RequiredActionsEvent, _| sink.lock().unwrap().push(event.clone())).detach();
+    });
+    click(vcx, "directive-notice-undo-req-notice");
+    assert_eq!(
+        events.lock().unwrap().as_slice(),
+        [RequiredActionsEvent::OpenDirectives { space_id: "s1".into(), item_id: API.into() }],
+        "Undo opens the project's Directives section"
+    );
 }

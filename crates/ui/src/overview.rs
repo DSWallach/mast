@@ -1662,6 +1662,9 @@ pub struct Overview {
     /// Expand Proposed instructions once details for this `(space, item)`
     /// open (Outline / chat-header proposal indicators).
     pending_proposals: Option<(String, String)>,
+    /// Reveal the Directives section once details for this `(space, item)`
+    /// open (directive notices and the Manager chat's directive chip).
+    pending_directives: Option<(String, String)>,
     /// The global Required Actions surface (Milestone 4): renders in the
     /// right slot under Work Item Details (details opened from it stack on
     /// top; closing them shows it again) and above the chat panel / peek.

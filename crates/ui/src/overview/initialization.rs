@@ -224,6 +224,7 @@ impl Overview {
             work_item_details: None,
             pending_effective: None,
             pending_proposals: None,
+            pending_directives: None,
             required_actions_panel: None,
             _required_actions_events: None,
             linear_panel: None,

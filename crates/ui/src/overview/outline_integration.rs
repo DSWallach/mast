@@ -709,7 +709,10 @@ impl Overview {
         });
         self.outline
             .update(cx, |outline, cx| outline.select(&key, cx));
-        if self.pending_effective.is_some() || self.pending_proposals.is_some() {
+        if self.pending_effective.is_some()
+            || self.pending_proposals.is_some()
+            || self.pending_directives.is_some()
+        {
             // A section opens under the page's kind, which needs the snapshot.
             let space_id = details.read(cx).space_id.clone();
             let snapshot = self.outline_snapshot(&space_id, cx);
@@ -727,6 +730,13 @@ impl Overview {
             details.update(cx, |details, cx| {
                 if details.space_id == space && details.item_id == item {
                     details.open_proposals(cx);
+                }
+            });
+        }
+        if let Some((space, item)) = self.pending_directives.take() {
+            details.update(cx, |details, cx| {
+                if details.space_id == space && details.item_id == item {
+                    details.open_directives(cx);
                 }
             });
         }
@@ -1200,6 +1210,25 @@ impl Overview {
         self.open_work_item_details(space_id, item_id, cx);
     }
 
+    /// Open Work Item Details of `item_id` with its Directives section
+    /// revealed (directive notices, the Manager chat's directive chip).
+    pub(crate) fn open_directives(
+        &mut self,
+        space_id: String,
+        item_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(details) = self.work_item_details.as_ref().filter(|details| {
+            let details = details.read(cx);
+            details.space_id == space_id && details.item_id == item_id
+        }) {
+            details.update(cx, |details, cx| details.open_directives(cx));
+            return;
+        }
+        self.pending_directives = Some((space_id.clone(), item_id.clone()));
+        self.open_work_item_details(space_id, item_id, cx);
+    }
+
     /// Every loaded Space's snapshot, in Outline Space order (the global
     /// Required Actions view).
     pub(super) fn required_action_spaces(
@@ -1252,7 +1281,7 @@ impl Overview {
                     this.open_directive_diff(space_id.clone(), item_id.clone(), cx);
                 }
                 RequiredActionsEvent::OpenDirectives { space_id, item_id } => {
-                    this.open_work_item_details(space_id.clone(), item_id.clone(), cx);
+                    this.open_directives(space_id.clone(), item_id.clone(), cx);
                 }
             });
             self.required_actions_panel = Some(list);
