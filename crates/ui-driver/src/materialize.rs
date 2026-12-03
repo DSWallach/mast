@@ -704,8 +704,10 @@ pub(crate) async fn materialize_engine(
     }
     for (index, chat) in world.chats.iter().enumerate() {
         let cwd = worktree_path(scratch, &chat.worktree);
-        // `roles-details-tab`: chat 3 sits under the role chat, so it shows "Reports to".
-        let parent = (world.preset == SmallWorld::ROLES_DETAILS_TAB && index == SmallWorld::ROLES_DETAILS_TAB_REPORT)
+        // `roles-details-tab`: the Lead started chat 3 (its Reviewer, which shows "Reports to") and
+        // chat 2 (its Verifier); `seed_details_tab_tree` records their launch roles.
+        let under_lead = [SmallWorld::ROLES_DETAILS_TAB_REPORT, SmallWorld::ROLES_DETAILS_TAB_VERIFIER];
+        let parent = (world.preset == SmallWorld::ROLES_DETAILS_TAB && under_lead.contains(&index))
             .then(|| world.chats[SmallWorld::ROLES_DETAILS_TAB_CHAT].id.clone());
         core.workspace
             .create_chat_with_parent(
@@ -891,6 +893,7 @@ pub(crate) async fn materialize_engine(
         core.workspace
             .adopt_standing_role(mast_proto::StandingRoleKind::Lead, &item.id, &chat.id, &[])
             .map_err(|error| format!("adopting the Lead role: {error}"))?;
+        seed_details_tab_tree(core, &client, world).await?;
     }
     if world.preset == SmallWorld::ROLES_ROWS
         || world.preset == SmallWorld::SPACE_MANAGER
@@ -908,6 +911,36 @@ pub(crate) async fn materialize_engine(
         seed_reparent(core, &client, world).await?;
     }
     materialize_feature_data(scratch, world, core, &client).await
+}
+
+/// The rest of the `roles-details-tab` role tree: a Manager over the Lead's project, a
+/// Coordinator under the Lead's item, and the Lead's Reviewer and Verifier chats, so the Details
+/// tab draws three levels with every role kind.
+async fn seed_details_tab_tree(core: &EngineCore, client: &mast_rpc::RpcClient, world: &SmallWorld) -> Result<(), String> {
+    let (manager_item, manager_chat) = SmallWorld::ROLES_DETAILS_TAB_MANAGER;
+    let project = &world.items[manager_item];
+    let mark_project = mast_proto::WorkOutlineMutation::UpdateWorkItem(mast_proto::UpdateWorkItemParams {
+        work_item_id: project.id.clone(),
+        changes: mast_proto::WorkItemChanges { is_project: Some(true), ..Default::default() },
+        operation_id: format!("{}-details-tab-project", project.operation_id),
+    });
+    outline(client, serde_json::to_value(mark_project).map_err(|e| e.to_string())?).await?;
+    let (coordinator_item, coordinator_chat) = SmallWorld::ROLES_DETAILS_TAB_COORDINATOR;
+    for (role, item, chat) in [
+        (mast_proto::StandingRoleKind::Manager, manager_item, manager_chat),
+        (mast_proto::StandingRoleKind::Coordinator, coordinator_item, coordinator_chat),
+    ] {
+        core.workspace
+            .adopt_standing_role(role, &world.items[item].id, &world.chats[chat].id, &[])
+            .map_err(|error| format!("adopting the {role:?} role: {error}"))?;
+    }
+    for (chat, role) in [
+        (SmallWorld::ROLES_DETAILS_TAB_REPORT, mast_proto::LaunchRole::Reviewer),
+        (SmallWorld::ROLES_DETAILS_TAB_VERIFIER, mast_proto::LaunchRole::Verifier),
+    ] {
+        seed_launch_role(core, &world.chats[chat].id, role)?;
+    }
+    Ok(())
 }
 
 /// The `roles-rows` preset: the project goes through the same mutation the UI sends, then each

@@ -210,6 +210,17 @@ pub(crate) fn cap_entries(set: &mut BTreeSet<String>) {
     }
 }
 
+/// The entries of `kind` whose id starts with `prefix`, except `keep`'s.
+fn stale_entries(set: &BTreeSet<String>, kind: DetailKind, prefix: &str, keep: &str) -> Vec<String> {
+    let mut stale = Vec::new();
+    for open in [true, false] {
+        let start = entry(open, kind, prefix);
+        let kept = entry(open, kind, keep);
+        stale.extend(set.range(start.clone()..).take_while(|e| e.starts_with(&start)).filter(|e| **e != kept).cloned());
+    }
+    stale
+}
+
 /// Read-modify-write the file: the change is applied to what is on disk now,
 /// so another window's entries for other sections survive.
 fn update_file(dir: &Path, change: impl FnOnce(&mut BTreeSet<String>)) {
@@ -286,6 +297,29 @@ impl SectionStore {
             _ => {
                 self.pending.insert((kind, id.to_owned()), open);
             }
+        }
+    }
+
+    /// Forget every choice whose id starts with `prefix`, except `keep`, and
+    /// rewrite the file only when one was there. The Details tab drops a
+    /// section's past attention episodes this way.
+    pub(crate) fn prune_prefix(&mut self, kind: DetailKind, prefix: &str, keep: &str, data_dir: Option<&Path>) {
+        let stale_id = |id: &str| id.starts_with(prefix) && id != keep;
+        self.pending.retain(|(k, id), _| *k != kind || !stale_id(id));
+        self.revealed.retain(|(k, id)| *k != kind || !stale_id(id));
+        let stale = stale_entries(&self.entries, kind, prefix, keep);
+        if stale.is_empty() {
+            return;
+        }
+        for gone in &stale {
+            self.entries.remove(gone);
+        }
+        if let (true, Some(dir)) = (self.loaded, data_dir) {
+            update_file(dir, |set| {
+                for gone in stale_entries(set, kind, prefix, keep) {
+                    set.remove(&gone);
+                }
+            });
         }
     }
 
@@ -554,5 +588,22 @@ mod tests {
             assert!(fresh.is_open(DetailKind::Project, spec.id, false), "{}", spec.id);
         }
         assert_eq!(fresh.choice(DetailKind::Item, "chats"), None, "another kind is untouched");
+    }
+
+    #[test]
+    fn prune_prefix_drops_stale_entries_under_the_prefix_and_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = loaded(dir.path());
+        for id in ["tab/a/x/attention/1", "tab/a/x/attention/2", "tab/a/x", "tab/b/x/attention/1"] {
+            store.set(DetailKind::Item, id, false, Some(dir.path()));
+        }
+        store.prune_prefix(DetailKind::Item, "tab/a/x/attention/", "tab/a/x/attention/2", Some(dir.path()));
+        let fresh = loaded(dir.path());
+        for s in [&store, &fresh] {
+            assert_eq!(s.choice(DetailKind::Item, "tab/a/x/attention/1"), None, "a past episode is gone");
+            assert_eq!(s.choice(DetailKind::Item, "tab/a/x/attention/2"), Some(false), "the kept one stays");
+            assert_eq!(s.choice(DetailKind::Item, "tab/a/x"), Some(false), "the calm key is not under the prefix");
+            assert_eq!(s.choice(DetailKind::Item, "tab/b/x/attention/1"), Some(false), "another item is untouched");
+        }
     }
 }
