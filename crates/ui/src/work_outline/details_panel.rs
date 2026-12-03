@@ -62,7 +62,7 @@ mod friction_section;
 #[path = "details_swarm.rs"]
 mod swarm_section;
 #[cfg(feature = "snapshot")]
-pub(crate) use swarm_section::preview_snapshot as swarm_preview_snapshot;
+pub(crate) use swarm_section::{preview_chats as swarm_preview_chats, preview_snapshot as swarm_preview_snapshot};
 
 #[path = "details_models.rs"]
 mod models_section;

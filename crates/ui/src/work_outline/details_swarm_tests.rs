@@ -17,6 +17,24 @@ fn lead(scope: &str, chat: Option<&str>) -> StandingRole {
     }
 }
 
+fn chat(id: &str, status: ChatIndicator, activity: i64) -> OutlineChat {
+    OutlineChat {
+        id: id.into(),
+        space_id: Some("s".into()),
+        parent_chat_id: None,
+        title: format!("{id} title"),
+        status,
+        archived: false,
+        stale: false,
+        branch: None,
+        harness: None,
+        pr_number: None,
+        visible: true,
+        activity,
+        tool_failures: None,
+    }
+}
+
 #[test]
 fn leads_are_active_and_scoped_to_the_project_subtree() {
     let mut snapshot = fixture_snapshot("s");
@@ -25,10 +43,43 @@ fn leads_are_active_and_scoped_to_the_project_subtree() {
         lead(UI, Some("c2")),
         lead(API, None),
     ];
-    let rows = lead_rows(&snapshot, API, &[]);
+    let rows = lead_rows(&snapshot, API, &[], &[]);
     assert_eq!(rows.len(), 1, "UI is outside API; API's role has no chat");
     assert_eq!(rows[0].chat_id.as_deref(), Some("c1"));
     assert_eq!(rows[0].state, "in progress");
+    assert_eq!(
+        (
+            rows[0].status,
+            rows[0].chat_title.as_str(),
+            rows[0].activity
+        ),
+        (Status::Idle, "", 0),
+        "an unknown chat reads idle"
+    );
+}
+
+#[test]
+fn a_lead_counts_working_and_waiting_chats_below_its_item_but_not_its_own() {
+    let mut snapshot = fixture_snapshot("s");
+    snapshot.standing_roles = vec![lead(API, Some(CHAT_API))];
+    let mut archived = chat(CHAT_GHOST, ChatIndicator::Working, 0);
+    archived.archived = true;
+    let chats = [
+        chat(CHAT_API, ChatIndicator::Working, 42),
+        chat(CHAT_AUTH, ChatIndicator::AwaitingInput, 0),
+        chat(CHAT_UI, ChatIndicator::Working, 0),
+        archived,
+    ];
+    let rows = lead_rows(&snapshot, LAUNCH, &[], &chats);
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(
+        (row.workers_working, row.workers_waiting),
+        (0, 1),
+        "own chat, UI's chat and archived chats are not workers"
+    );
+    assert_eq!((row.status, row.activity), (Status::Working, 42));
+    assert_eq!(row.chat_title, format!("{CHAT_API} title"));
 }
 
 #[test]
@@ -41,71 +92,410 @@ fn a_blocked_digest_shows_blocked_with_its_blocker_count() {
         blockers: vec!["x".into(), "y".into()],
         ..LeadDigest::default()
     };
-    let rows = lead_rows(&snapshot, API, &[digest]);
-    assert_eq!((rows[0].state, rows[0].blockers), ("blocked", 2));
+    let rows = lead_rows(&snapshot, API, &[digest], &[]);
+    assert_eq!(
+        (rows[0].state, rows[0].blockers, rows[0].status),
+        ("blocked", 2, Status::Waiting)
+    );
 }
 
 #[test]
-fn doc_freshness_counts_each_status_and_lists_only_non_fresh() {
-    let row = |id: &str, status| LivingDocRow { doc_id: id.into(), drift_status: status, ..LivingDocRow::default() };
+fn doc_freshness_counts_each_status_and_lists_drift_first() {
+    let row = |id: &str, status| LivingDocRow {
+        doc_id: id.into(),
+        drift_status: status,
+        ..LivingDocRow::default()
+    };
     let docs = doc_freshness(&[
         row("a", DocDriftStatus::Fresh),
         row("b", DocDriftStatus::OwedUpdate),
         row("c", DocDriftStatus::DriftDetected),
         row("d", DocDriftStatus::PendingReview),
     ]);
-    assert_eq!((docs.fresh, docs.owed, docs.drift, docs.review), (1, 1, 1, 1));
-    assert_eq!(docs.attention.len(), 3);
-    assert_eq!(docs.attention[1], ("c".to_owned(), "Drift detected"));
+    assert_eq!(
+        (docs.fresh, docs.owed, docs.drift, docs.review),
+        (1, 1, 1, 1)
+    );
+    assert_eq!(
+        docs.attention,
+        [
+            ("c".to_owned(), DocDriftStatus::DriftDetected),
+            ("b".to_owned(), DocDriftStatus::OwedUpdate),
+            ("d".to_owned(), DocDriftStatus::PendingReview),
+        ]
+    );
+    assert_eq!(doc_display("repo:docs/a.md"), "docs/a.md");
+    assert_eq!(doc_display("docs/a.md"), "docs/a.md");
 }
 
-#[test]
-fn quota_row_uses_the_fullest_window_and_falls_back_to_the_estimate() {
-    let window = |label: &str, used: f32, credit| ScopedUsageWindow {
+fn window(label: &str, used: f32, credit: Option<f32>) -> ScopedUsageWindow {
+    ScopedUsageWindow {
         label: label.into(),
         used_fraction: used,
         resets_at: None,
         scope: UsageWindowScope::AccountWide,
         credit_budget_fraction: credit,
         models: Vec::new(),
-    };
+    }
+}
+
+#[test]
+fn quota_row_uses_the_fullest_window_and_falls_back_to_the_estimate() {
     let headroom = QuotaHeadroom {
         providers: vec![
-            ProviderHeadroom { harness: "codex".into(), windows: vec![window("5h", 0.2, None), window("Week", 0.1, Some(0.6))], ..Default::default() },
-            ProviderHeadroom { harness: "antigravity".into(), estimated: Some(0.4), ..Default::default() },
-            ProviderHeadroom { harness: "claude-code".into(), ..Default::default() },
+            ProviderHeadroom {
+                harness: "codex".into(),
+                windows: vec![window("5h", 0.2, None), window("Week", 0.1, Some(0.6))],
+                ..Default::default()
+            },
+            ProviderHeadroom {
+                harness: "antigravity".into(),
+                estimated: Some(0.4),
+                ..Default::default()
+            },
+            ProviderHeadroom {
+                harness: "claude-code".into(),
+                ..Default::default()
+            },
         ],
     };
     let rows = quota_rows(&headroom);
     assert_eq!((rows[0].window.as_str(), rows[0].used), ("Week", 0.6));
+    assert_eq!(
+        rows[0]
+            .windows
+            .iter()
+            .map(|w| w.label.as_str())
+            .collect::<Vec<_>>(),
+        ["Week", "5h"],
+        "fullest first"
+    );
     assert_eq!((rows[1].window.as_str(), rows[1].used), ("Estimated", 0.4));
     assert!(rows[2].window.is_empty());
+    assert_eq!(
+        quota_note(&rows[2]).as_deref(),
+        Some("Claude: usage unavailable")
+    );
+    assert_eq!(quota_note(&rows[0]), None);
+    assert_eq!(fullest_quota(&rows), Some(("Codex 60%".to_owned(), 0.6)));
+}
+
+#[test]
+fn window_lengths_come_from_their_labels() {
+    let hours = |label: &str| window_length(label).map(|d| d.num_hours());
+    assert_eq!(hours("5h"), Some(5));
+    assert_eq!(hours("Week"), Some(24 * 7));
+    assert_eq!(hours("weekly (Opus)"), Some(24 * 7));
+    assert_eq!(hours("Daily"), Some(24));
+    assert_eq!(hours("7d"), Some(24 * 7));
+    assert_eq!(hours("Monthly"), Some(24 * 30));
+    assert_eq!(hours("Credits"), None);
+}
+
+#[test]
+fn a_window_projects_whether_it_fills_before_it_resets() {
+    let now = chrono::Utc::now();
+    let row = |label: &str, used, resets_in_hours| QuotaWindowRow {
+        label: label.into(),
+        used,
+        resets_at: Some(now + chrono::Duration::hours(resets_in_hours)),
+    };
+    // Half the 5 h window used in 1 h: full in 1 h more, 3 h before the reset.
+    assert_eq!(
+        window_projection("claude-code", &row("5h", 0.5, 4), now).as_deref(),
+        Some("At this rate Claude's 5h window fills in 1 h, 3 h before it resets.")
+    );
+    // 20% used with half the week gone: ends near 40%.
+    assert_eq!(
+        window_projection("codex", &row("Week", 0.2, 84), now).as_deref(),
+        Some("At this rate Codex's Week window ends near 40% when it resets in 3 d.")
+    );
+    assert_eq!(
+        window_projection("codex", &row("5h", 0.5, 5), now),
+        None,
+        "too early to say"
+    );
+    assert_eq!(
+        window_projection("codex", &row("Credits", 0.5, 5), now),
+        None,
+        "no length"
+    );
+    let unknown_reset = QuotaWindowRow {
+        label: "5h".into(),
+        used: 0.5,
+        resets_at: None,
+    };
+    assert_eq!(window_projection("codex", &unknown_reset, now), None);
 }
 
 #[test]
 fn matrix_rows_come_from_a_plan_with_requirements_only() {
     let plan = include_str!("../../../../docs/artifact-kit/plan-example.json");
-    assert_eq!(matrix_rows(plan), None, "the example plan has no requirements");
+    assert_eq!(
+        matrix_rows(plan),
+        None,
+        "the example plan has no requirements"
+    );
     assert_eq!(matrix_rows("not json"), None);
     let mut value: serde_json::Value = serde_json::from_str(plan).unwrap();
     for ticket in value["tickets"].as_array_mut().unwrap() {
         ticket["contextPacket"] = serde_json::json!({"tier": 2, "estimatedTokens": 4000});
     }
     let first = value["tickets"][0]["id"].as_str().unwrap().to_owned();
+    let title = value["tickets"][0]["title"].as_str().unwrap().to_owned();
     value["requirements"] = serde_json::json!([
         {"id": "REQ-1", "text": "first", "tickets": [first], "acceptanceCommands": ["cargo test", "cargo clippy"], "docRequirements": ["docs/a.md"]}
     ]);
     let rows = matrix_rows(&value.to_string()).expect("a valid matrix");
-    assert_eq!(rows, [MatrixRow { req_id: "REQ-1".into(), text: "first".into(), tickets: 1, commands: 2, docs: 1 }]);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (rows[0].req_id.as_str(), rows[0].text.as_str()),
+        ("REQ-1", "first")
+    );
+    assert_eq!(
+        (
+            rows[0].tickets[0].id.as_str(),
+            rows[0].tickets[0].title.as_str()
+        ),
+        (first.as_str(), title.as_str())
+    );
+    assert_eq!(rows[0].commands, ["cargo test", "cargo clippy"]);
+    assert_eq!(rows[0].docs, ["docs/a.md"]);
     // An empty matrix does not validate, so it is not shown.
     value["requirements"] = serde_json::json!([]);
     assert_eq!(matrix_rows(&value.to_string()), None);
 }
 
+fn proof(id: &str, state: TicketState) -> TicketProof {
+    TicketProof {
+        id: id.into(),
+        title: String::new(),
+        state,
+    }
+}
+
+fn matrix_row(id: &str, tickets: Vec<TicketProof>, commands: &[&str], docs: &[&str]) -> MatrixRow {
+    MatrixRow {
+        req_id: id.into(),
+        text: format!("{id} text"),
+        tickets,
+        commands: commands.iter().map(|c| (*c).to_owned()).collect(),
+        docs: docs.iter().map(|d| (*d).to_owned()).collect(),
+    }
+}
+
+fn living(id: &str, status: DocDriftStatus, linked: &[&str]) -> LivingDocRow {
+    LivingDocRow {
+        doc_id: id.into(),
+        drift_status: status,
+        linked_req_ids: linked.iter().map(|r| (*r).to_owned()).collect(),
+        ..LivingDocRow::default()
+    }
+}
+
+#[test]
+fn req_states_follow_gap_then_blocked_then_docs_owed() {
+    let ok = || proof("T1", TicketState::Buildable);
+    let rows = [
+        matrix_row("REQ-1", vec![ok()], &["c"], &["docs/fresh.md"]),
+        matrix_row("REQ-2", vec![ok()], &["c"], &["docs/owed.md"]),
+        matrix_row(
+            "REQ-3",
+            vec![
+                proof(
+                    "T2",
+                    TicketState::BlockedByQuestions(vec!["Q-1".into(), "Q-2".into()]),
+                ),
+                proof("T3", TicketState::BlockedByQuestions(vec!["Q-1".into()])),
+            ],
+            &["c"],
+            &["docs/fresh.md"],
+        ),
+        matrix_row("REQ-4", vec![ok()], &[], &["docs/fresh.md"]),
+        matrix_row(
+            "REQ-5",
+            vec![proof("T9", TicketState::NotInPlan)],
+            &["c"],
+            &["docs/fresh.md"],
+        ),
+        matrix_row("REQ-6", vec![ok()], &["c"], &["docs/drift.md"]),
+        matrix_row(
+            "REQ-7",
+            vec![proof(
+                "T2",
+                TicketState::BlockedByQuestions(vec!["Q-3".into()]),
+            )],
+            &["c"],
+            &["docs/drift.md"],
+        ),
+    ];
+    let docs = [
+        living("repo:docs/fresh.md", DocDriftStatus::Fresh, &[]),
+        living("repo:docs/owed.md", DocDriftStatus::OwedUpdate, &[]),
+        living("repo:docs/drift.md", DocDriftStatus::DriftDetected, &[]),
+    ];
+    let reqs = req_rows(&rows, Some(&docs));
+    let states: Vec<_> = reqs.iter().map(|r| r.state).collect();
+    use ReqState::*;
+    assert_eq!(states, [Traced, DocsOwed, Blocked, Gap, Gap, Gap, Gap]);
+    assert_eq!(
+        reqs[2].questions,
+        ["Q-1", "Q-2"],
+        "questions are de-duplicated in order"
+    );
+    assert_eq!(reqs[3].reasons, ["maps to no acceptance command"]);
+    assert_eq!(reqs[4].reasons, ["T9 is not in the plan"]);
+    assert_eq!(reqs[5].reasons, ["docs/drift.md drifted"]);
+    assert!(
+        reqs[6].blocked(),
+        "a gap can also be blocked; the Blocked filter still finds it"
+    );
+    assert_eq!(
+        reqs[1].docs[0].status,
+        Some(DocDriftStatus::OwedUpdate),
+        "matched by path under the prefix"
+    );
+}
+
+#[test]
+fn a_req_without_the_docs_read_keeps_its_docs_unresolved() {
+    let reqs = req_rows(
+        &[matrix_row(
+            "REQ-1",
+            vec![proof("T1", TicketState::Buildable)],
+            &["c"],
+            &["docs/a.md"],
+        )],
+        None,
+    );
+    assert_eq!(
+        reqs[0].docs,
+        [DocProof {
+            doc: "docs/a.md".into(),
+            status: None
+        }]
+    );
+    assert_eq!(reqs[0].state, ReqState::Traced);
+    let empty = req_rows(&[matrix_row("REQ-2", Vec::new(), &[], &[])], None);
+    assert_eq!(empty[0].state, ReqState::Gap);
+    assert_eq!(
+        empty[0].reasons,
+        [
+            "maps to no ticket",
+            "maps to no acceptance command",
+            "maps to no doc"
+        ]
+    );
+}
+
+#[test]
+fn a_living_doc_that_links_a_req_joins_its_docs() {
+    let rows = [matrix_row(
+        "REQ-1",
+        vec![proof("T1", TicketState::Buildable)],
+        &["c"],
+        &[],
+    )];
+    let docs = [
+        living(
+            "repo:docs/linked.md",
+            DocDriftStatus::OwedUpdate,
+            &["REQ-1"],
+        ),
+        living("repo:docs/other.md", DocDriftStatus::Fresh, &["REQ-2"]),
+    ];
+    let reqs = req_rows(&rows, Some(&docs));
+    assert_eq!(
+        reqs[0].docs,
+        [DocProof {
+            doc: "docs/linked.md".into(),
+            status: Some(DocDriftStatus::OwedUpdate)
+        }]
+    );
+    assert_eq!(
+        reqs[0].state,
+        ReqState::DocsOwed,
+        "the linked doc counts as the REQ's doc proof"
+    );
+}
+
+#[test]
+fn filters_count_their_rows_and_compact_drops_the_secondary_ones() {
+    let rows = [
+        matrix_row(
+            "REQ-1",
+            vec![proof("T1", TicketState::Buildable)],
+            &["c"],
+            &["a.md"],
+        ),
+        matrix_row(
+            "REQ-2",
+            vec![proof(
+                "T2",
+                TicketState::BlockedByQuestions(vec!["Q-1".into()]),
+            )],
+            &["c"],
+            &["a.md"],
+        ),
+        matrix_row("REQ-3", Vec::new(), &["c"], &["owed.md"]),
+    ];
+    let docs = [
+        living("a.md", DocDriftStatus::Fresh, &[]),
+        living("owed.md", DocDriftStatus::OwedUpdate, &[]),
+    ];
+    let reqs = req_rows(&rows, Some(&docs));
+    let counts: Vec<_> = MatrixFilter::ALL
+        .iter()
+        .map(|f| filter_count(&reqs, *f))
+        .collect();
+    assert_eq!(counts, [3, 1, 1, 1]);
+    assert_eq!(
+        ReqCounts::of(&reqs),
+        ReqCounts {
+            traced: 1,
+            docs_owed: 0,
+            blocked: 1,
+            gap: 1
+        }
+    );
+    let primary: Vec<_> = MatrixFilter::ALL
+        .iter()
+        .filter(|f| !f.secondary())
+        .map(|f| f.label())
+        .collect();
+    assert_eq!(primary, ["All", "Gaps"]);
+    assert_eq!(MatrixFilter::Gaps.selector(), "swarm-filter-gaps");
+}
+
+#[test]
+fn the_header_summary_counts_leads_traced_reqs_and_gaps() {
+    let reqs = req_rows(
+        &[
+            matrix_row(
+                "REQ-1",
+                vec![proof("T1", TicketState::Buildable)],
+                &["c"],
+                &["a"],
+            ),
+            matrix_row("REQ-2", Vec::new(), &[], &[]),
+        ],
+        None,
+    );
+    let labels = |chips: Vec<crate::components::SummaryChip>| {
+        chips
+            .into_iter()
+            .map(|c| c.label.to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        labels(view::swarm_summary(2, Some(&reqs))),
+        ["2 Leads", "1 / 2 REQ traced", "1 gap"]
+    );
+    assert_eq!(labels(view::swarm_summary(1, None)), ["1 Lead"]);
+}
+
 #[gpui::test]
-fn opening_details_swarm_requests_living_docs_from_the_owner_device(
-    cx: &mut gpui::TestAppContext,
-) {
+fn opening_details_swarm_requests_living_docs_from_the_owner_device(cx: &mut gpui::TestAppContext) {
     use gpui::AppContext;
     use std::sync::Arc;
 
@@ -154,7 +544,10 @@ fn opening_details_swarm_requests_living_docs_from_the_owner_device(
         };
 
         cx.run_until_parked();
-        assert!(living_docs_requests().is_empty(), "closed Swarm must do no reads");
+        assert!(
+            living_docs_requests().is_empty(),
+            "closed Swarm must do no reads"
+        );
         details.update(cx, |details, cx| {
             details.reveal_section("swarm", cx);
             let open = details.section_open("swarm", false, cx);
@@ -173,29 +566,48 @@ fn opening_details_swarm_requests_living_docs_from_the_owner_device(
 }
 
 #[test]
-fn docs_say_why_they_are_empty_and_never_read_as_all_clear() {
-    let doc = |status| LivingDocRow { doc_id: "repo:a.md".into(), drift_status: status, ..LivingDocRow::default() };
-    assert_eq!(docs_lines(&Load::Idle), ["Reading Living Docs\u{2026}"]);
-    assert_eq!(docs_lines(&Load::Loading), ["Reading Living Docs\u{2026}"]);
-    assert_eq!(docs_lines(&Load::Failed), ["Living Docs unavailable."]);
-    assert_eq!(docs_lines(&Load::Ready(Vec::new())), ["No Living Docs recorded."]);
-    let lines = docs_lines(&Load::Ready(vec![doc(DocDriftStatus::DriftDetected)]));
-    assert_eq!(lines[0], "0 fresh, 0 owed update, 1 drift detected");
-    assert_eq!(lines[1], "Drift detected: repo:a.md");
-}
-
-#[test]
-fn matrix_states_never_flash_a_wrong_answer() {
-    let body = |state: MatrixState| matrix_lines(&state).1;
-    assert_eq!(body(MatrixState::Idle), ["Reading the pinned plan\u{2026}"]);
-    assert_eq!(body(MatrixState::Loading), ["Reading the pinned plan\u{2026}"]);
-    assert_eq!(body(MatrixState::NoPinnedPlan), ["No pinned plan."]);
-    assert_eq!(body(MatrixState::NoRequirements), ["The pinned plan has no requirements matrix."]);
-    assert_eq!(body(MatrixState::Unavailable), ["Pinned plan unavailable."]);
-    let row = MatrixRow { req_id: "REQ-1".into(), text: "first".into(), tickets: 1, commands: 2, docs: 3 };
-    let (heading, lines) = matrix_lines(&MatrixState::Ready(vec![row]));
-    assert_eq!(heading, "Verification matrix (1 requirements)");
-    assert_eq!(lines, ["REQ-1: first \u{2014} 1 ticket(s), 2 command(s), 3 doc(s)"]);
+fn docs_and_matrix_say_why_they_are_empty_and_never_read_as_all_clear() {
+    assert_eq!(
+        docs_empty_line(&Load::Idle),
+        Some("Reading Living Docs\u{2026}")
+    );
+    assert_eq!(
+        docs_empty_line(&Load::Loading),
+        Some("Reading Living Docs\u{2026}")
+    );
+    assert_eq!(
+        docs_empty_line(&Load::Failed),
+        Some("Living Docs unavailable.")
+    );
+    assert_eq!(
+        docs_empty_line(&Load::Ready(Vec::new())),
+        Some("No Living Docs recorded.")
+    );
+    assert_eq!(
+        docs_empty_line(&Load::Ready(vec![living("a", DocDriftStatus::Fresh, &[])])),
+        None
+    );
+    assert_eq!(
+        matrix_empty_line(&MatrixState::Idle),
+        Some("Reading the pinned plan\u{2026}")
+    );
+    assert_eq!(
+        matrix_empty_line(&MatrixState::Loading),
+        Some("Reading the pinned plan\u{2026}")
+    );
+    assert_eq!(
+        matrix_empty_line(&MatrixState::NoPinnedPlan),
+        Some("No pinned plan.")
+    );
+    assert_eq!(
+        matrix_empty_line(&MatrixState::NoRequirements),
+        Some("The pinned plan has no requirements matrix.")
+    );
+    assert_eq!(
+        matrix_empty_line(&MatrixState::Unavailable),
+        Some("Pinned plan unavailable.")
+    );
+    assert_eq!(matrix_empty_line(&MatrixState::Ready(Vec::new())), None);
 }
 
 #[test]
@@ -206,4 +618,8 @@ fn a_section_nobody_opened_has_asked_for_nothing() {
     assert_eq!(state.docs, Load::Idle);
     assert_eq!(state.headroom, Load::Idle);
     assert_eq!(state.matrix, MatrixState::Idle);
+    assert_eq!(
+        (state.filter, state.expanded, state.show_all),
+        (MatrixFilter::All, None, false)
+    );
 }

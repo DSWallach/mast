@@ -1479,7 +1479,9 @@ fn outline_fixture_with(data_dir: PathBuf, preview: DetailsPreview, cx: &mut App
         preseed_detail_sections(&dir, kind, open);
         dir
     });
-    let chats = if preview.on_project() {
+    let chats = if preview == DetailsPreview::Swarm {
+        crate::work_outline::details_panel::swarm_preview_chats()
+    } else if preview.on_project() {
         crate::work_outline::details_panel::manager_preview_chats()
     } else if std::env::var_os("MAST_PREVIEW_REQUEST_OPTIONS").is_some() {
         vec![OutlineChat {

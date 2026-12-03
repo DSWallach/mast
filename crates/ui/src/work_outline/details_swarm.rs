@@ -11,33 +11,49 @@
 //! `GetLivingDocs` (asked of the project's owner device), quota from
 //! `GetQuotaHeadroom`, and the matrix from the pinned plan's `requirements`.
 //! Lead digests and token burn have no source yet; the section says so.
-use gpui::{AnyElement, Context, div, prelude::*, px};
+use gpui::{AnyElement, Context};
 use mast_engine::quota_probes::QuotaHeadroom;
 use mast_proto::{
     DocDriftStatus, LeadDigest, LeadDigestStatus, LivingDocRow, StandingRoleKind,
     StandingRoleState, WorkOutlineSnapshot,
 };
 
+use super::model::OutlineChat;
 use super::WorkItemDetails;
-use crate::components::{outline_detail_section, outline_secondary_text, SummaryChip};
+use crate::status_style::Status;
 use crate::theme::Theme;
+use mast_proto::ChatIndicator;
 
-/// One active Lead: the item it leads, its state and its last digest.
+#[path = "details_swarm_view.rs"]
+mod view;
+
+/// One active Lead: the item it leads, its chat, its state and its last digest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LeadRow {
     pub item_title: String,
     pub chat_id: Option<String>,
+    /// The Lead chat's title; empty when the chat is not in the chat list.
+    pub chat_title: String,
     pub state: &'static str,
+    pub status: Status,
     pub summary: String,
     pub blockers: usize,
+    /// Chats under the Lead's item, other than the Lead's own, that are working.
+    pub workers_working: usize,
+    /// Chats under the Lead's item that are waiting for an answer.
+    pub workers_waiting: usize,
+    /// Last activity of the Lead's chat, unix millis; 0 when unknown.
+    pub activity: i64,
 }
 
 /// Leads scoped to `project_id` or any item below it. A role with no chat is
-/// a placeholder, not active.
+/// a placeholder, not active. `chats` supplies titles, live status and
+/// activity; a chat missing from it counts as idle.
 pub(crate) fn lead_rows(
     snapshot: &WorkOutlineSnapshot,
     project_id: &str,
     digests: &[LeadDigest],
+    chats: &[OutlineChat],
 ) -> Vec<LeadRow> {
     snapshot
         .standing_roles
@@ -46,25 +62,72 @@ pub(crate) fn lead_rows(
         .filter(|role| role.current_chat_id.is_some())
         .filter(|role| is_within(snapshot, &role.scope_item_id, project_id))
         .map(|role| {
-            let digest = digests.iter().find(|d| d.lead_item_id == role.scope_item_id);
+            let digest = digests
+                .iter()
+                .find(|d| d.lead_item_id == role.scope_item_id);
+            let lead_chat = role
+                .current_chat_id
+                .as_deref()
+                .and_then(|id| chats.iter().find(|chat| chat.id == id));
+            let (workers_working, workers_waiting) = subtree_chats(snapshot, &role.scope_item_id)
+                .into_iter()
+                .filter(|id| Some(id.as_str()) != role.current_chat_id.as_deref())
+                .filter_map(|id| chats.iter().find(|chat| chat.id == id && !chat.archived))
+                .fold((0, 0), |(working, waiting), chat| match chat.status {
+                    ChatIndicator::Working => (working + 1, waiting),
+                    ChatIndicator::AwaitingInput => (working, waiting + 1),
+                    _ => (working, waiting),
+                });
+            let state = match (role.state, digest.map(|d| d.status)) {
+                (StandingRoleState::HandingOff, _) => "handing off",
+                (_, Some(LeadDigestStatus::Blocked)) => "blocked",
+                (_, Some(LeadDigestStatus::Done)) => "done",
+                (_, Some(LeadDigestStatus::Unknown)) => "unknown",
+                _ => "in progress",
+            };
+            let status = match state {
+                "blocked" => Status::Waiting,
+                "done" => Status::Done,
+                "unknown" => Status::Idle,
+                _ => lead_chat.map_or(Status::Idle, |chat| chat.status.into()),
+            };
             LeadRow {
                 item_title: snapshot
                     .item(&role.scope_item_id)
                     .map(|item| item.title.clone())
                     .unwrap_or_else(|| role.scope_item_id.clone()),
                 chat_id: role.current_chat_id.clone(),
-                state: match (role.state, digest.map(|d| d.status)) {
-                    (StandingRoleState::HandingOff, _) => "handing off",
-                    (_, Some(LeadDigestStatus::Blocked)) => "blocked",
-                    (_, Some(LeadDigestStatus::Done)) => "done",
-                    (_, Some(LeadDigestStatus::Unknown)) => "unknown",
-                    _ => "in progress",
-                },
+                chat_title: lead_chat.map(|chat| chat.title.clone()).unwrap_or_default(),
+                state,
+                status,
                 summary: digest.map(|d| d.summary.clone()).unwrap_or_default(),
                 blockers: digest.map_or(0, |d| d.blockers.len()),
+                workers_working,
+                workers_waiting,
+                activity: lead_chat.map_or(0, |chat| chat.activity),
             }
         })
         .collect()
+}
+
+/// Chat ids on `item_id` and every item below it. Bounded like `is_within`.
+fn subtree_chats(snapshot: &WorkOutlineSnapshot, item_id: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![(item_id.to_owned(), 0)];
+    while let Some((id, depth)) = stack.pop() {
+        let Some(item) = snapshot.item(&id) else {
+            continue;
+        };
+        out.extend(item.chat_ids.iter().cloned());
+        if depth < 64 {
+            stack.extend(
+                item.child_ids
+                    .iter()
+                    .map(|child| (child.clone(), depth + 1)),
+            );
+        }
+    }
+    out
 }
 
 /// Whether `item_id` is `ancestor_id` or one of its descendants. Bounded so a
@@ -76,7 +139,9 @@ fn is_within(snapshot: &WorkOutlineSnapshot, item_id: &str, ancestor_id: &str) -
         if id == ancestor_id {
             return true;
         }
-        current = snapshot.item(&id).and_then(|item| item.parent_work_item_id.clone());
+        current = snapshot
+            .item(&id)
+            .and_then(|item| item.parent_work_item_id.clone());
     }
     false
 }
@@ -88,8 +153,8 @@ pub(crate) struct DocFreshness {
     pub owed: usize,
     pub drift: usize,
     pub review: usize,
-    /// Doc id and label of each non-fresh doc.
-    pub attention: Vec<(String, &'static str)>,
+    /// Doc id and status of each non-fresh doc, drift first.
+    pub attention: Vec<(String, DocDriftStatus)>,
 }
 
 pub(crate) fn doc_status_label(status: DocDriftStatus) -> &'static str {
@@ -98,6 +163,16 @@ pub(crate) fn doc_status_label(status: DocDriftStatus) -> &'static str {
         DocDriftStatus::OwedUpdate => "Owed update",
         DocDriftStatus::DriftDetected => "Drift detected",
         DocDriftStatus::PendingReview => "Pending review",
+    }
+}
+
+/// The short chip word for a doc status, as the matrix and the docs list show it.
+pub(crate) fn doc_status_word(status: DocDriftStatus) -> &'static str {
+    match status {
+        DocDriftStatus::Fresh => "fresh",
+        DocDriftStatus::OwedUpdate => "owed",
+        DocDriftStatus::DriftDetected => "drifted",
+        DocDriftStatus::PendingReview => "pending review",
     }
 }
 
@@ -111,20 +186,44 @@ pub(crate) fn doc_freshness(rows: &[LivingDocRow]) -> DocFreshness {
             DocDriftStatus::PendingReview => out.review += 1,
         }
         if row.drift_status != DocDriftStatus::Fresh {
-            out.attention
-                .push((row.doc_id.clone(), doc_status_label(row.drift_status)));
+            out.attention.push((row.doc_id.clone(), row.drift_status));
         }
     }
+    let rank = |status: &DocDriftStatus| match status {
+        DocDriftStatus::DriftDetected => 0,
+        DocDriftStatus::OwedUpdate => 1,
+        _ => 2,
+    };
+    out.attention.sort_by_key(|(_, status)| rank(status));
     out
 }
 
-/// One provider's quota line: its fullest window.
+/// A doc id without its `repo:` style prefix, for display.
+pub(crate) fn doc_display(doc_id: &str) -> &str {
+    match doc_id.split_once(':') {
+        Some((kind, rest)) if kind == "repo" => rest,
+        _ => doc_id,
+    }
+}
+
+/// One quota window of one provider.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct QuotaWindowRow {
+    pub label: String,
+    /// 0.0..=1.0.
+    pub used: f32,
+    pub resets_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// One provider's quota: every window it reports, fullest first.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct QuotaRow {
     pub provider: String,
+    /// Label and use of the fullest window, or "Estimated" from the local estimate.
     pub window: String,
     /// 0.0..=1.0 of the fullest window.
     pub used: f32,
+    pub windows: Vec<QuotaWindowRow>,
     pub needs_sign_in: bool,
     pub pending: bool,
 }
@@ -134,20 +233,29 @@ pub(crate) fn quota_rows(headroom: &QuotaHeadroom) -> Vec<QuotaRow> {
         .providers
         .iter()
         .map(|provider| {
-            let fullest = provider
+            let mut windows: Vec<QuotaWindowRow> = provider
                 .windows
                 .iter()
-                .map(|w| (w.label.as_str(), w.used_fraction.max(w.credit_budget_fraction.unwrap_or(0.0))))
-                .max_by(|a, b| a.1.total_cmp(&b.1));
-            let (window, used) = match (fullest, provider.estimated) {
-                (Some((label, used)), _) => (label.to_owned(), used),
-                (None, Some(estimate)) => ("Estimated".to_owned(), estimate),
+                .map(|w| QuotaWindowRow {
+                    label: w.label.clone(),
+                    used: w
+                        .used_fraction
+                        .max(w.credit_budget_fraction.unwrap_or(0.0))
+                        .clamp(0.0, 1.0),
+                    resets_at: w.resets_at,
+                })
+                .collect();
+            windows.sort_by(|a, b| b.used.total_cmp(&a.used));
+            let (window, used) = match (windows.first(), provider.estimated) {
+                (Some(w), _) => (w.label.clone(), w.used),
+                (None, Some(estimate)) => ("Estimated".to_owned(), estimate.clamp(0.0, 1.0)),
                 (None, None) => (String::new(), 0.0),
             };
             QuotaRow {
                 provider: provider.harness.clone(),
                 window,
-                used: used.clamp(0.0, 1.0),
+                used,
+                windows,
                 needs_sign_in: provider.needs_sign_in,
                 pending: provider.pending,
             }
@@ -155,33 +263,421 @@ pub(crate) fn quota_rows(headroom: &QuotaHeadroom) -> Vec<QuotaRow> {
         .collect()
 }
 
-/// One REQ row of the plan's spec traceability matrix: what maps to it.
+/// The provider's display name and its one-letter badge.
+pub(crate) fn provider_name(harness: &str) -> (&str, &'static str) {
+    match harness {
+        "claude-code" | "claude" => ("Claude", "C"),
+        "codex" => ("Codex", "X"),
+        "antigravity" | "agy" => ("Antigravity", "A"),
+        other => (other, "?"),
+    }
+}
+
+/// How long a window lasts, read from its label ("5h", "Week", "daily", "7d").
+/// `None` for a label that names no length; such a window gets no projection.
+pub(crate) fn window_length(label: &str) -> Option<chrono::Duration> {
+    let label = label.trim().to_ascii_lowercase();
+    if label.contains("week") {
+        return Some(chrono::Duration::days(7));
+    }
+    if label.contains("day") || label == "daily" {
+        return Some(chrono::Duration::days(1));
+    }
+    if label.contains("month") {
+        return Some(chrono::Duration::days(30));
+    }
+    let digits: String = label.chars().take_while(char::is_ascii_digit).collect();
+    let count: i64 = digits.parse().ok()?;
+    match label[digits.len()..].trim_start().chars().next()? {
+        'h' => Some(chrono::Duration::hours(count)),
+        'd' => Some(chrono::Duration::days(count)),
+        _ => None,
+    }
+}
+
+fn span_label(span: chrono::Duration) -> String {
+    let minutes = span.num_minutes().max(1);
+    match (minutes / 60, minutes % 60) {
+        (0, m) => format!("{m} m"),
+        (h, 0) if h < 48 => format!("{h} h"),
+        (h, m) if h < 48 => format!("{h} h {m} m"),
+        (h, _) => format!("{} d", h / 24),
+    }
+}
+
+/// The projection line for one window: at the use rate so far, whether it
+/// fills before it resets. `None` when the window's length or reset is
+/// unknown, or too little of it has passed to say.
+pub(crate) fn window_projection(
+    provider: &str,
+    window: &QuotaWindowRow,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<String> {
+    let length = window_length(&window.label)?;
+    let remaining = window.resets_at? - now;
+    let elapsed = length - remaining;
+    if remaining <= chrono::Duration::zero()
+        || elapsed.num_seconds() * 20 < length.num_seconds()
+        || window.used <= 0.0
+    {
+        return None;
+    }
+    let (name, _) = provider_name(provider);
+    let rate = f64::from(window.used) / elapsed.num_seconds() as f64;
+    let to_full = chrono::Duration::seconds(((1.0 - f64::from(window.used)) / rate) as i64);
+    Some(if to_full < remaining {
+        format!(
+            "At this rate {name}'s {} window fills in {}, {} before it resets.",
+            window.label,
+            span_label(to_full),
+            span_label(remaining - to_full)
+        )
+    } else {
+        let at_reset = (f64::from(window.used) / elapsed.num_seconds() as f64
+            * length.num_seconds() as f64)
+            .min(1.0);
+        format!(
+            "At this rate {name}'s {} window ends near {:.0}% when it resets in {}.",
+            window.label,
+            at_reset * 100.0,
+            span_label(remaining)
+        )
+    })
+}
+
+/// The reset of a window, as "17:40" today, a weekday within the week, or a
+/// span such as "2 h" when it is under a day away.
+pub(crate) fn reset_label(
+    at: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> String {
+    let left = at - now;
+    if left <= chrono::Duration::zero() {
+        "now".into()
+    } else if left < chrono::Duration::days(1) {
+        span_label(left)
+    } else {
+        at.with_timezone(&chrono::Local).format("%a").to_string()
+    }
+}
+
+/// A plan ticket's readiness, as the plan records it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TicketState {
+    Buildable,
+    BlockedByTickets,
+    /// Waiting on these plan questions.
+    BlockedByQuestions(Vec<String>),
+    /// The REQ names a ticket the plan does not have.
+    NotInPlan,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TicketProof {
+    pub id: String,
+    pub title: String,
+    pub state: TicketState,
+}
+
+/// One REQ row of the plan's spec traceability matrix: the three proofs
+/// mapped to it. Docs carry their Living Docs status once that read answers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MatrixRow {
     pub req_id: String,
     pub text: String,
-    pub tickets: usize,
-    pub commands: usize,
-    pub docs: usize,
+    pub tickets: Vec<TicketProof>,
+    pub commands: Vec<String>,
+    pub docs: Vec<String>,
 }
 
 /// The matrix of a plan's source. `None` for a plan that does not parse or
 /// has no `requirements` (the matrix is opt-in).
 pub(crate) fn matrix_rows(plan_source: &str) -> Option<Vec<MatrixRow>> {
     let plan = mast_proto::plan::Plan::parse(plan_source).ok()?;
+    let tickets = plan.tickets.unwrap_or_default();
     Some(
         plan.requirements?
             .into_iter()
             .map(|req| MatrixRow {
                 req_id: req.id,
                 text: req.text,
-                tickets: req.tickets.len(),
-                commands: req.acceptance_commands.len(),
-                docs: req.doc_requirements.len(),
+                tickets: req
+                    .tickets
+                    .iter()
+                    .map(|id| match tickets.iter().find(|t| &t.id == id) {
+                        None => TicketProof {
+                            id: id.clone(),
+                            title: String::new(),
+                            state: TicketState::NotInPlan,
+                        },
+                        Some(t) => TicketProof {
+                            id: id.clone(),
+                            title: t.title.clone(),
+                            state: match t.status.state.as_str() {
+                                "blocked-by-questions" => {
+                                    TicketState::BlockedByQuestions(t.status.questions.clone())
+                                }
+                                "blocked-by-tickets" => TicketState::BlockedByTickets,
+                                _ => TicketState::Buildable,
+                            },
+                        },
+                    })
+                    .collect(),
+                commands: req.acceptance_commands,
+                docs: req.doc_requirements,
             })
             .collect(),
     )
 }
+
+/// What the matrix can say about a REQ from the plan and the Living Docs.
+/// "Verified" needs landed tickets and passing command runs, which the app
+/// does not receive; a fully mapped REQ with fresh docs reads "Traced".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ReqState {
+    Traced,
+    DocsOwed,
+    Blocked,
+    Gap,
+}
+
+impl ReqState {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Traced => "Traced",
+            Self::DocsOwed => "Docs owed",
+            Self::Blocked => "Blocked",
+            Self::Gap => "Gap",
+        }
+    }
+}
+
+/// One doc proof of a REQ. `status` is `None` when the doc is not a
+/// registered Living Doc (or the docs read has not answered).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DocProof {
+    pub doc: String,
+    pub status: Option<DocDriftStatus>,
+}
+
+/// A matrix row with its docs resolved and its state worked out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReqRow {
+    pub req_id: String,
+    pub text: String,
+    pub tickets: Vec<TicketProof>,
+    pub commands: Vec<String>,
+    pub docs: Vec<DocProof>,
+    pub state: ReqState,
+    /// Why the row is not Traced, one reason per entry.
+    pub reasons: Vec<String>,
+    /// Plan questions blocking its tickets, in order, without repeats.
+    pub questions: Vec<String>,
+}
+
+impl ReqRow {
+    pub(crate) fn blocked(&self) -> bool {
+        !self.questions.is_empty()
+    }
+
+    pub(crate) fn docs_owed(&self) -> bool {
+        self.docs
+            .iter()
+            .any(|doc| doc.status.is_some_and(|s| s != DocDriftStatus::Fresh))
+    }
+}
+
+/// Whether a Living Doc is the doc a REQ names: the same id, or the same path
+/// under the doc's `repo:` style prefix.
+fn names_doc(row: &LivingDocRow, doc: &str) -> bool {
+    row.doc_id == doc
+        || row
+            .doc_id
+            .split_once(':')
+            .is_some_and(|(_, path)| path == doc)
+}
+
+/// Resolve each REQ's docs against the Living Docs and work out its state.
+/// A Living Doc that links a REQ (`linkedReqIds`) joins its docs too.
+pub(crate) fn req_rows(rows: &[MatrixRow], docs: Option<&[LivingDocRow]>) -> Vec<ReqRow> {
+    let docs = docs.unwrap_or_default();
+    rows.iter()
+        .map(|row| {
+            let mut proofs: Vec<DocProof> = row
+                .docs
+                .iter()
+                .map(|doc| DocProof {
+                    doc: doc.clone(),
+                    status: docs
+                        .iter()
+                        .find(|d| names_doc(d, doc))
+                        .map(|d| d.drift_status),
+                })
+                .collect();
+            for linked in docs
+                .iter()
+                .filter(|d| d.linked_req_ids.contains(&row.req_id))
+            {
+                if !row.docs.iter().any(|doc| names_doc(linked, doc)) {
+                    proofs.push(DocProof {
+                        doc: doc_display(&linked.doc_id).to_owned(),
+                        status: Some(linked.drift_status),
+                    });
+                }
+            }
+            let mut reasons = Vec::new();
+            let mut gap = false;
+            for (missing, what) in [
+                (row.tickets.is_empty(), "no ticket"),
+                (row.commands.is_empty(), "no acceptance command"),
+                (proofs.is_empty(), "no doc"),
+            ] {
+                if missing {
+                    gap = true;
+                    reasons.push(format!("maps to {what}"));
+                }
+            }
+            for ticket in row
+                .tickets
+                .iter()
+                .filter(|t| t.state == TicketState::NotInPlan)
+            {
+                gap = true;
+                reasons.push(format!("{} is not in the plan", ticket.id));
+            }
+            for doc in &proofs {
+                if doc.status == Some(DocDriftStatus::DriftDetected) {
+                    gap = true;
+                    reasons.push(format!("{} drifted", doc.doc));
+                }
+            }
+            let mut questions: Vec<String> = Vec::new();
+            for ticket in &row.tickets {
+                if let TicketState::BlockedByQuestions(ids) = &ticket.state {
+                    for id in ids {
+                        if !questions.contains(id) {
+                            questions.push(id.clone());
+                        }
+                    }
+                }
+            }
+            if !questions.is_empty() {
+                reasons.push(format!("blocked on {}", questions.join(", ")));
+            }
+            let owed: Vec<&str> = proofs
+                .iter()
+                .filter(|d| {
+                    matches!(
+                        d.status,
+                        Some(DocDriftStatus::OwedUpdate | DocDriftStatus::PendingReview)
+                    )
+                })
+                .map(|d| d.doc.as_str())
+                .collect();
+            if !owed.is_empty() {
+                reasons.push(format!("update owed: {}", owed.join(", ")));
+            }
+            let state = if gap {
+                ReqState::Gap
+            } else if !questions.is_empty() {
+                ReqState::Blocked
+            } else if !owed.is_empty() {
+                ReqState::DocsOwed
+            } else {
+                ReqState::Traced
+            };
+            ReqRow {
+                req_id: row.req_id.clone(),
+                text: row.text.clone(),
+                tickets: row.tickets.clone(),
+                commands: row.commands.clone(),
+                docs: proofs,
+                state,
+                reasons,
+                questions,
+            }
+        })
+        .collect()
+}
+
+/// The matrix filter chips.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum MatrixFilter {
+    #[default]
+    All,
+    Gaps,
+    Blocked,
+    DocsOwed,
+}
+
+impl MatrixFilter {
+    pub(crate) const ALL: [Self; 4] = [Self::All, Self::Gaps, Self::Blocked, Self::DocsOwed];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Gaps => "Gaps",
+            Self::Blocked => "Blocked",
+            Self::DocsOwed => "Docs owed",
+        }
+    }
+
+    /// The chip's selector, `swarm-filter-<slug>`.
+    pub(crate) fn selector(self) -> &'static str {
+        match self {
+            Self::All => "swarm-filter-all",
+            Self::Gaps => "swarm-filter-gaps",
+            Self::Blocked => "swarm-filter-blocked",
+            Self::DocsOwed => "swarm-filter-docs-owed",
+        }
+    }
+
+    pub(crate) fn matches(self, row: &ReqRow) -> bool {
+        match self {
+            Self::All => true,
+            Self::Gaps => row.state == ReqState::Gap,
+            Self::Blocked => row.blocked(),
+            Self::DocsOwed => row.docs_owed(),
+        }
+    }
+
+    /// Secondary filters drop in Compact, like the mockup's `.mg` chips.
+    pub(crate) fn secondary(self) -> bool {
+        matches!(self, Self::Blocked | Self::DocsOwed)
+    }
+}
+
+/// Rows per state, in the progress bar's order.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ReqCounts {
+    pub traced: usize,
+    pub docs_owed: usize,
+    pub blocked: usize,
+    pub gap: usize,
+}
+
+impl ReqCounts {
+    pub(crate) fn of(rows: &[ReqRow]) -> Self {
+        let mut out = Self::default();
+        for row in rows {
+            match row.state {
+                ReqState::Traced => out.traced += 1,
+                ReqState::DocsOwed => out.docs_owed += 1,
+                ReqState::Blocked => out.blocked += 1,
+                ReqState::Gap => out.gap += 1,
+            }
+        }
+        out
+    }
+}
+
+/// How many rows each filter keeps.
+pub(crate) fn filter_count(rows: &[ReqRow], filter: MatrixFilter) -> usize {
+    rows.iter().filter(|row| filter.matches(row)).count()
+}
+
+/// Compact shows this many matrix rows until "Show all".
+pub(crate) const COMPACT_MATRIX_ROWS: usize = 8;
 
 /// Where a read of the Swarm section stands. A read that has not answered is
 /// never shown as an empty result.
@@ -215,59 +711,82 @@ pub(crate) struct SwarmState {
     /// section closes so the next open reads again.
     pub started: bool,
     /// Lead digests are not stored yet, so this stays empty; the Lead rows
-    /// take their state from the standing roles alone.
+    /// take their state from the standing roles and their chats.
     pub digests: Vec<LeadDigest>,
     pub docs: Load<Vec<LivingDocRow>>,
     pub headroom: Load<QuotaHeadroom>,
     pub matrix: MatrixState,
+    pub filter: MatrixFilter,
+    /// The REQ whose row is expanded, if any.
+    pub expanded: Option<String>,
+    /// Compact: every matrix row is shown, not only the first eight.
+    pub show_all: bool,
 }
 
 fn percent(fraction: f32) -> String {
     format!("{:.0}%", (fraction * 100.0).clamp(0.0, 100.0))
 }
 
-/// The line for the Living Docs counts, or the reason there are none.
-pub(crate) fn docs_lines(docs: &Load<Vec<LivingDocRow>>) -> Vec<String> {
-    match docs {
-        Load::Idle | Load::Loading => vec!["Reading Living Docs\u{2026}".into()],
-        Load::Failed => vec!["Living Docs unavailable.".into()],
-        Load::Ready(rows) if rows.is_empty() => vec!["No Living Docs recorded.".into()],
-        Load::Ready(rows) => {
-            let docs = doc_freshness(rows);
-            let mut lines = vec![format!(
-                "{} fresh, {} owed update, {} drift detected{}",
-                docs.fresh,
-                docs.owed,
-                docs.drift,
-                if docs.review > 0 { format!(", {} pending review", docs.review) } else { String::new() },
-            )];
-            lines.extend(docs.attention.iter().take(8).map(|(doc_id, label)| format!("{label}: {doc_id}")));
-            lines
-        }
+/// Why the matrix has no rows, or `None` when it has them.
+pub(crate) fn matrix_empty_line(matrix: &MatrixState) -> Option<&'static str> {
+    match matrix {
+        MatrixState::Idle | MatrixState::Loading => Some("Reading the pinned plan\u{2026}"),
+        MatrixState::NoPinnedPlan => Some("No pinned plan."),
+        MatrixState::NoRequirements => Some("The pinned plan has no requirements matrix."),
+        MatrixState::Unavailable => Some("Pinned plan unavailable."),
+        MatrixState::Ready(_) => None,
     }
 }
 
-/// The heading and lines of the matrix block.
-pub(crate) fn matrix_lines(matrix: &MatrixState) -> (String, Vec<String>) {
-    let heading = "Verification matrix".to_owned();
-    match matrix {
-        MatrixState::Idle | MatrixState::Loading => (heading, vec!["Reading the pinned plan\u{2026}".into()]),
-        MatrixState::NoPinnedPlan => (heading, vec!["No pinned plan.".into()]),
-        MatrixState::NoRequirements => (heading, vec!["The pinned plan has no requirements matrix.".into()]),
-        MatrixState::Unavailable => (heading, vec!["Pinned plan unavailable.".into()]),
-        MatrixState::Ready(rows) => (
-            format!("{heading} ({} requirements)", rows.len()),
-            rows.iter()
-                .map(|row| {
-                    format!(
-                        "{}: {} \u{2014} {} ticket(s), {} command(s), {} doc(s)",
-                        row.req_id, row.text, row.tickets, row.commands, row.docs
-                    )
-                })
-                .collect(),
-        ),
+/// Why the docs list is empty, or `None` when it has rows.
+pub(crate) fn docs_empty_line(docs: &Load<Vec<LivingDocRow>>) -> Option<&'static str> {
+    match docs {
+        Load::Idle | Load::Loading => Some("Reading Living Docs\u{2026}"),
+        Load::Failed => Some("Living Docs unavailable."),
+        Load::Ready(rows) if rows.is_empty() => Some("No Living Docs recorded."),
+        Load::Ready(_) => None,
     }
 }
+
+/// The text of one quota line for a provider with nothing to chart, or `None`
+/// when it has windows (or an estimate) to draw.
+pub(crate) fn quota_note(row: &QuotaRow) -> Option<String> {
+    let (name, _) = provider_name(&row.provider);
+    if row.needs_sign_in {
+        Some(format!("{name}: sign in to read usage"))
+    } else if row.pending {
+        Some(format!("{name}: reading\u{2026}"))
+    } else if row.window.is_empty() {
+        Some(format!("{name}: usage unavailable"))
+    } else {
+        None
+    }
+}
+
+/// The quota chip on the section header: the fullest provider, e.g. "Claude 62%".
+pub(crate) fn fullest_quota(rows: &[QuotaRow]) -> Option<(String, f32)> {
+    rows.iter()
+        .filter(|row| !row.window.is_empty())
+        .max_by(|a, b| a.used.total_cmp(&b.used))
+        .map(|row| {
+            (
+                format!("{} {}", provider_name(&row.provider).0, percent(row.used)),
+                row.used,
+            )
+        })
+}
+
+/// The spec loop's stages, as the control-loop strip names them.
+pub(crate) const SPEC_STAGES: [&str; 8] = [
+    "S0 spec",
+    "S1 plan",
+    "S2 trace",
+    "S3 execute",
+    "S4 merge",
+    "S5 docs",
+    "S6 audit",
+    "S7 done",
+];
 
 /// Parameters for `GET_LIVING_DOCS`. `targetDeviceId` names the device that
 /// owns the project so a remote project is read there; it is null (read
@@ -305,12 +824,16 @@ impl WorkItemDetails {
         let target_device_id = self
             .artifact_params(&artifact_id, cx)
             .and_then(|(local, device)| (!local).then_some(device));
-        let call = self.state.read(cx).artifact_actions().content(mast_proto::ArtifactContentParams {
-            artifact_id,
-            revision: None,
-            companion: None,
-            target_device_id,
-        });
+        let call =
+            self.state
+                .read(cx)
+                .artifact_actions()
+                .content(mast_proto::ArtifactContentParams {
+                    artifact_id,
+                    revision: None,
+                    companion: None,
+                    target_device_id,
+                });
         self.swarm.matrix = MatrixState::Loading;
         let project = self.item_id.clone();
         cx.spawn(async move |this, cx| {
@@ -349,7 +872,10 @@ impl WorkItemDetails {
         self.swarm.docs = Load::Loading;
         let project = self.item_id.clone();
         cx.spawn(async move |this, cx| {
-            let result = engine.client().call(mast_rpc::methods::GET_LIVING_DOCS, params).await;
+            let result = engine
+                .client()
+                .call(mast_rpc::methods::GET_LIVING_DOCS, params)
+                .await;
             this.update(cx, |this, cx| {
                 if this.item_id == project {
                     this.swarm.docs = result
@@ -408,64 +934,19 @@ impl WorkItemDetails {
         let summary = if matches!(self.swarm.docs, Load::Idle) {
             Vec::new()
         } else {
-            let workers = lead_rows(snapshot, &self.item_id, &self.swarm.digests).len();
-            vec![SummaryChip::neutral(format!("{workers} worker{}", if workers == 1 { "" } else { "s" }))]
+            let leads = lead_rows(snapshot, &self.item_id, &self.swarm.digests, &self.chats).len();
+            let reqs = match (&self.swarm.matrix, &self.swarm.docs) {
+                (MatrixState::Ready(rows), Load::Ready(docs)) => Some(req_rows(rows, Some(docs))),
+                (MatrixState::Ready(rows), _) => Some(req_rows(rows, None)),
+                _ => None,
+            };
+            view::swarm_summary(leads, reqs.as_deref())
         };
-        Some(self.section("swarm", "Swarm", summary, false, theme, cx, |this, _| {
-            let mut section = outline_detail_section(theme);
-            let heading = |text: &str| outline_secondary_text(text.to_owned(), theme).text_color(theme.text);
-            let line = |text: String| div().pl(px(8.0)).child(outline_secondary_text(text, theme));
-
-            let leads = lead_rows(snapshot, &this.item_id, &this.swarm.digests);
-            section = section.child(heading(&format!("Active Leads ({})", leads.len())));
-            if leads.is_empty() {
-                section = section.child(line("No Leads running.".into()));
-            }
-            for lead in &leads {
-                let mut text = format!("{} \u{2014} {}", lead.item_title, lead.state);
-                if lead.blockers > 0 {
-                    text.push_str(&format!(", {} blocker(s)", lead.blockers));
-                }
-                if !lead.summary.is_empty() {
-                    text.push_str(&format!(": {}", lead.summary.lines().next().unwrap_or("")));
-                }
-                section = section.child(line(text));
-            }
-            section = section.child(line("Lead digests: not available yet.".into()));
-
-            section = section.child(heading("Living Docs"));
-            for text in docs_lines(&this.swarm.docs) {
-                section = section.child(line(text));
-            }
-
-            section = section.child(heading("Quota and token burn"));
-            match &this.swarm.headroom {
-                Load::Idle | Load::Loading => section = section.child(line("Reading quota\u{2026}".into())),
-                Load::Failed => section = section.child(line("Quota unavailable.".into())),
-                Load::Ready(headroom) => {
-                    for row in quota_rows(headroom) {
-                        let text = if row.needs_sign_in {
-                            format!("{}: sign in to read usage", row.provider)
-                        } else if row.pending {
-                            format!("{}: reading\u{2026}", row.provider)
-                        } else if row.window.is_empty() {
-                            format!("{}: usage unavailable", row.provider)
-                        } else {
-                            format!("{}: {} of {}", row.provider, percent(row.used), row.window)
-                        };
-                        section = section.child(line(text));
-                    }
-                }
-            }
-            section = section.child(line("Token burn: not available yet.".into()));
-
-            let (matrix_heading, matrix_body) = matrix_lines(&this.swarm.matrix);
-            section = section.child(heading(&matrix_heading));
-            for text in matrix_body {
-                section = section.child(line(text));
-            }
-            section.into_any_element()
-        }))
+        Some(
+            self.section("swarm", "Swarm", summary, false, theme, cx, |this, cx| {
+                this.swarm_body(snapshot, theme, cx)
+            }),
+        )
     }
 }
 
@@ -496,45 +977,156 @@ pub(crate) fn preview_snapshot(mut snapshot: WorkOutlineSnapshot) -> WorkOutline
     snapshot
 }
 
+/// Preview chats: the two Lead chats and the workers under their items.
+#[cfg(feature = "snapshot")]
+pub(crate) fn preview_chats() -> Vec<OutlineChat> {
+    use crate::work_outline::store::fixture_ids::{CHAT_API, CHAT_AUTH, CHAT_UI};
+    let now = chrono::Utc::now().timestamp_millis();
+    let chat = |id: &str, title: &str, status, minutes: i64| OutlineChat {
+        id: id.into(),
+        space_id: Some("s1".into()),
+        parent_chat_id: None,
+        title: title.into(),
+        status,
+        archived: false,
+        stale: false,
+        branch: None,
+        harness: None,
+        pr_number: None,
+        visible: true,
+        activity: now - minutes * 60_000,
+        tool_failures: None,
+    };
+    vec![
+        chat("lead-api", "Lead \u{00b7} API", ChatIndicator::Working, 2),
+        chat(
+            "lead-ui",
+            "Lead \u{00b7} UI",
+            ChatIndicator::AwaitingInput,
+            9,
+        ),
+        chat(CHAT_API, "Token refresh", ChatIndicator::Working, 1),
+        chat(CHAT_AUTH, "Session store", ChatIndicator::AwaitingInput, 4),
+        chat(CHAT_UI, "Tracker rows", ChatIndicator::Working, 3),
+    ]
+}
+
 #[cfg(feature = "snapshot")]
 impl WorkItemDetails {
     /// Open the Swarm section with fixed data, so the preview needs no engine.
+    /// The matrix has one row in each state, so every chip and filter shows.
     pub(crate) fn set_preview_swarm(&mut self, cx: &mut Context<Self>) {
         use mast_engine::quota_probes::ProviderHeadroom;
         use mast_proto::{ScopedUsageWindow, UsageWindowScope};
-        let window = |label: &str, used| ScopedUsageWindow {
+        let now = chrono::Utc::now();
+        let window = |label: &str, used, resets_in_hours: i64| ScopedUsageWindow {
             label: label.into(),
             used_fraction: used,
-            resets_at: None,
+            resets_at: Some(now + chrono::Duration::hours(resets_in_hours)),
             scope: UsageWindowScope::AccountWide,
             credit_budget_fraction: None,
             models: Vec::new(),
         };
-        let doc = |id: &str, status| LivingDocRow { doc_id: id.into(), drift_status: status, ..LivingDocRow::default() };
+        let doc = |id: &str, status| LivingDocRow {
+            doc_id: id.into(),
+            drift_status: status,
+            ..LivingDocRow::default()
+        };
+        let ticket = |id: &str, title: &str, state| TicketProof {
+            id: id.into(),
+            title: title.into(),
+            state,
+        };
+        let strings = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let row = |id: &str, text: &str, tickets, commands: &[&str], docs: &[&str]| MatrixRow {
+            req_id: id.into(),
+            text: text.into(),
+            tickets,
+            commands: strings(commands),
+            docs: strings(docs),
+        };
         let dir = self.state.read(cx).data_dir.clone();
         self.sections.ensure_loaded(dir.as_deref());
-        self.sections.reveal(crate::work_outline::section_state::DetailKind::Project, "swarm");
+        self.sections.reveal(
+            crate::work_outline::section_state::DetailKind::Project,
+            "swarm",
+        );
         self.swarm = SwarmState {
             started: true,
-            digests: Vec::new(),
             docs: Load::Ready(vec![
-                doc("repo:docs/guide/work-outline.md", DocDriftStatus::OwedUpdate),
+                doc(
+                    "repo:docs/guide/work-outline.md",
+                    DocDriftStatus::OwedUpdate,
+                ),
                 doc("repo:ARCHITECTURE.md", DocDriftStatus::Fresh),
                 doc("repo:docs/mcp.md", DocDriftStatus::DriftDetected),
                 doc("repo:README.md", DocDriftStatus::Fresh),
+                doc("repo:docs/quota.md", DocDriftStatus::Fresh),
             ]),
             headroom: Load::Ready(QuotaHeadroom {
                 providers: vec![
-                    ProviderHeadroom { harness: "claude-code".into(), windows: vec![window("5h", 0.41), window("Week", 0.63)], ..Default::default() },
-                    ProviderHeadroom { harness: "codex".into(), windows: vec![window("Week", 0.78)], ..Default::default() },
-                    ProviderHeadroom { harness: "antigravity".into(), estimated: Some(0.22), ..Default::default() },
+                    ProviderHeadroom {
+                        harness: "claude-code".into(),
+                        windows: vec![window("5h", 0.41, 2), window("Week", 0.63, 50)],
+                        ..Default::default()
+                    },
+                    ProviderHeadroom {
+                        harness: "codex".into(),
+                        windows: vec![window("Week", 0.78, 30)],
+                        ..Default::default()
+                    },
+                    ProviderHeadroom {
+                        harness: "antigravity".into(),
+                        estimated: Some(0.22),
+                        ..Default::default()
+                    },
                 ],
             }),
             matrix: MatrixState::Ready(vec![
-                MatrixRow { req_id: "REQ-1".into(), text: "Leads show in the Tracker".into(), tickets: 2, commands: 1, docs: 1 },
-                MatrixRow { req_id: "REQ-2".into(), text: "Docs show their freshness".into(), tickets: 1, commands: 1, docs: 1 },
-                MatrixRow { req_id: "REQ-3".into(), text: "Quota rolls up".into(), tickets: 1, commands: 2, docs: 1 },
+                row(
+                    "REQ-1",
+                    "Leads show in the Tracker",
+                    vec![
+                        ticket("T1", "Lead rows", TicketState::Buildable),
+                        ticket("T2", "Lead digests", TicketState::BlockedByTickets),
+                    ],
+                    &["cargo nextest run -p mast-ui swarm", "ui-flow swarm"],
+                    &["ARCHITECTURE.md"],
+                ),
+                row(
+                    "REQ-2",
+                    "Docs show their freshness",
+                    vec![ticket("T3", "Docs ledger", TicketState::Buildable)],
+                    &["cargo nextest run -p mast-engine living_docs"],
+                    &["docs/guide/work-outline.md"],
+                ),
+                row(
+                    "REQ-3",
+                    "Quota rolls up per provider",
+                    vec![ticket(
+                        "T4",
+                        "Quota windows",
+                        TicketState::BlockedByQuestions(vec!["Q-1".into()]),
+                    )],
+                    &["cargo nextest run -p mast-engine quota"],
+                    &["docs/quota.md"],
+                ),
+                row(
+                    "REQ-4",
+                    "MCP tools list the Lead's workers",
+                    vec![ticket("T5", "Worker list", TicketState::Buildable)],
+                    &[],
+                    &["docs/mcp.md"],
+                ),
+                row(
+                    "REQ-5",
+                    "A gap row explains itself",
+                    vec![ticket("T6", "Gap detail", TicketState::Buildable)],
+                    &["cargo nextest run -p mast-ui req_rows"],
+                    &["README.md"],
+                ),
             ]),
+            ..SwarmState::default()
         };
         cx.notify();
     }
