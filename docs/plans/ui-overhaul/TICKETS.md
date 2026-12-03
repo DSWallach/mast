@@ -285,3 +285,9 @@ When the Manager lands those branches, the merge is already in, so it lands clea
 | T11 | 43a7450b | d873acfa | work/uio-t11-swarm-matrix |
 
 T4 and T4b are merged (4beac82f9, 970d8bb70). Merge order: T4, T4b, T5, T9a, then the rest as they clear.
+- **Engine data gaps found by the page tickets:**
+  - token usage needs per-model prices (`GetPricingStatus`) and a per-model usage split, so T9a can show a cost column;
+  - tool calls have no recorded durations (T6);
+  - there is no file index for the palette (T6);
+  - Lead digests and burn per hour (T11).
+- **T6b** (work/uio-t6b-workspace-rest, a fresh worker after T6 hands in): rail hover actions (open, pin, archive), flat View options, and the composer's effort, context and Auto/Ask controls on top of T5's dock.
