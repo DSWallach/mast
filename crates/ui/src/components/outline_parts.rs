@@ -224,7 +224,7 @@ pub fn outline_status_word(label: &'static str, color: gpui::Hsla, theme: &Theme
 /// First-use outline action; callers add labels, shortcuts, and handlers.
 pub fn outline_first_use_button(id: &'static str, primary: bool, theme: &Theme) -> Stateful<Div> {
     let scale = super::layout_spacing(theme);
-    let button = div()
+    div()
         .id(id)
         .debug_selector(move || id.into())
         .flex_none()
@@ -249,8 +249,7 @@ pub fn outline_first_use_button(id: &'static str, primary: bool, theme: &Theme) 
                     .text_color(theme.on_solid)
                     .hover(|el| el.bg(theme.solid).text_color(theme.on_solid).opacity(0.85))
             },
-        );
-    button
+        )
 }
 
 /// Worker count and attention indicator for an outline row.

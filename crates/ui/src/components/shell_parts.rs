@@ -76,7 +76,7 @@ pub(crate) fn settings_sidebar_row(
     selected: bool,
 ) -> gpui::Stateful<gpui::Div> {
     let selector = id.clone();
-    let row = div()
+    div()
         .id(id)
         .debug_selector(move || selector.to_string())
         .flex()
@@ -97,12 +97,11 @@ pub(crate) fn settings_sidebar_row(
             theme.text_muted
         })
         .cursor_pointer()
-        .hover(|el| el.bg(theme.glass_hover()).text_color(theme.text));
-    row
+        .hover(|el| el.bg(theme.glass_hover()).text_color(theme.text))
 }
 
 pub(crate) fn settings_sidebar_back(theme: &Theme) -> gpui::Stateful<gpui::Div> {
-    let row = div()
+    div()
         .id("settings-back")
         .debug_selector(|| "settings-back".into())
         .flex()
@@ -115,8 +114,7 @@ pub(crate) fn settings_sidebar_back(theme: &Theme) -> gpui::Stateful<gpui::Div> 
         .text_size(crate::typography::ui_rems(13.0))
         .text_color(theme.text_muted)
         .cursor_pointer()
-        .hover(|el| el.bg(theme.glass_hover()).text_color(theme.text));
-    row
+        .hover(|el| el.bg(theme.glass_hover()).text_color(theme.text))
 }
 
 pub(crate) fn update_strip(
@@ -131,7 +129,7 @@ pub(crate) fn update_strip(
     } else {
         (theme.accent_wash, theme.accent.opacity(0.16))
     };
-    let strip = div()
+    div()
         .id("update-strip")
         .mx(px(Theme::SPACE_SM))
         .px(px(Theme::SPACE_SM))
@@ -147,8 +145,7 @@ pub(crate) fn update_strip(
         .child(div().flex_1().min_w_0().child(label))
         .when(clickable, |el| {
             el.cursor_pointer().hover(move |el| el.bg(hover))
-        });
-    strip
+        })
 }
 
 pub(crate) fn offline_indicator(theme: &Theme) -> AnyElement {
@@ -308,7 +305,7 @@ pub(crate) fn surface_dirty_indicator(theme: &Theme) -> gpui::Div {
 
 pub(crate) fn surface_add_button(_theme: &Theme) -> gpui::Stateful<gpui::Div> {
     let fade = "right-surface-add-fade";
-    let button = div()
+    div()
         .id("right-surface-add")
         .debug_selector(|| "right-surface-add".into())
         .size(px(24.0))
@@ -324,8 +321,7 @@ pub(crate) fn surface_add_button(_theme: &Theme) -> gpui::Stateful<gpui::Div> {
             crate::theme::wash(0.11),
         ))
         .on_hover(motion::hover_listener(fade))
-        .block_mouse_except_scroll();
-    button
+        .block_mouse_except_scroll()
 }
 
 pub(crate) fn activity_indicator(
@@ -412,7 +408,7 @@ pub(crate) fn header_attention_badge(
     count: usize,
     color: gpui::Hsla,
 ) -> gpui::Stateful<gpui::Div> {
-    let badge = div()
+    div()
         .id(id)
         .debug_selector(move || id.into())
         .flex_none()
@@ -431,8 +427,7 @@ pub(crate) fn header_attention_badge(
         .child(glyph)
         .when(count > 0, |el| {
             el.child(SharedString::from(count.to_string()))
-        });
-    badge
+        })
 }
 
 pub(crate) fn admin_badge(
@@ -442,7 +437,7 @@ pub(crate) fn admin_badge(
     border: gpui::Hsla,
     color: gpui::Hsla,
 ) -> gpui::Stateful<gpui::Div> {
-    let badge = div()
+    div()
         .id(SharedString::from(selector.clone()))
         .debug_selector(move || selector.clone())
         .flex_none()
@@ -459,8 +454,7 @@ pub(crate) fn admin_badge(
         .text_size(crate::typography::ui_rems(11.0))
         .text_color(color)
         .child(icon(crate::icons::SHIELD).size(px(12.0)).text_color(color))
-        .child(div().min_w_0().truncate().child(SharedString::from(text)));
-    badge
+        .child(div().min_w_0().truncate().child(SharedString::from(text)))
 }
 
 pub(crate) fn admin_revoke_button(
@@ -482,7 +476,7 @@ pub(crate) fn admin_revoke_button(
 }
 
 pub(crate) fn chat_header_menu(theme: &Theme) -> gpui::Stateful<gpui::Div> {
-    let menu = div()
+    div()
         .id("chat-header-menu")
         .debug_selector(|| "chat-header-menu".into())
         .cursor_pointer()
@@ -490,8 +484,7 @@ pub(crate) fn chat_header_menu(theme: &Theme) -> gpui::Stateful<gpui::Div> {
             icon(crate::icons::MORE_HORIZONTAL)
                 .size(px(16.0))
                 .text_color(theme.text_muted),
-        );
-    menu
+        )
 }
 
 pub(crate) fn review_chip(theme: &Theme, selector: String) -> gpui::Stateful<gpui::Div> {
@@ -583,7 +576,7 @@ pub(crate) fn item_needs_count(theme: &Theme, count: usize) -> gpui::Div {
 }
 
 pub(crate) fn item_account_badge(theme: &Theme, account: String) -> gpui::Div {
-    let badge = div()
+    div()
         .debug_selector(|| "chat-item-account-badge".into())
         .flex_none()
         .h(px(20.0))
@@ -602,8 +595,7 @@ pub(crate) fn item_account_badge(theme: &Theme, account: String) -> gpui::Div {
                 .size(px(11.0))
                 .text_color(theme.text),
         )
-        .child(SharedString::from(account));
-    badge
+        .child(SharedString::from(account))
 }
 
 pub(crate) fn instruction_entry(theme: &Theme, entry: &str) -> gpui::Div {
@@ -1345,7 +1337,7 @@ pub(crate) fn team_notice(theme: &Theme, selector: &'static str, text: &'static 
 }
 
 pub(crate) fn item_team_rollup(theme: &Theme) -> gpui::Stateful<gpui::Div> {
-    let row = div()
+    div()
         .id("chat-item-team-rollup")
         .debug_selector(|| "chat-item-team-rollup".into())
         .cursor_pointer()
@@ -1356,8 +1348,7 @@ pub(crate) fn item_team_rollup(theme: &Theme) -> gpui::Stateful<gpui::Div> {
         .flex()
         .items_center()
         .gap(px(Theme::SPACE_XS))
-        .child("Tracker ·");
-    row
+        .child("Tracker ·")
 }
 
 pub(crate) fn item_team_all(theme: &Theme, count: usize) -> gpui::Stateful<gpui::Div> {
@@ -1467,7 +1458,7 @@ pub(crate) fn worker_jump_button(
     selector: String,
     color: gpui::Hsla,
 ) -> gpui::Stateful<gpui::Div> {
-    let button = div()
+    div()
         .id(SharedString::from(selector.clone()))
         .debug_selector(move || selector.clone())
         .flex_none()
@@ -1479,8 +1470,7 @@ pub(crate) fn worker_jump_button(
         .text_color(color)
         .cursor_pointer()
         .hover(|el| el.bg(color.opacity(0.12)))
-        .child("Jump");
-    button
+        .child("Jump")
 }
 
 pub(crate) fn archive_confirmation(theme: &Theme, count: usize) -> gpui::Div {
@@ -1565,7 +1555,7 @@ pub(crate) fn worker_report_toggle(
 }
 
 pub(crate) fn worker_unseen_badge(theme: &Theme, selector: String) -> gpui::Stateful<gpui::Div> {
-    let badge = div()
+    div()
         .id(SharedString::from(selector.clone()))
         .debug_selector(move || selector.clone())
         .flex_none()
@@ -1575,8 +1565,7 @@ pub(crate) fn worker_unseen_badge(theme: &Theme, selector: String) -> gpui::Stat
         .text_size(crate::typography::ui_rems(10.5))
         .text_color(theme.warning)
         .child(div().size(px(5.0)).rounded_full().bg(theme.warning))
-        .child("unseen");
-    badge
+        .child("unseen")
 }
 
 pub(crate) fn archived_worker_toggle(
@@ -1584,7 +1573,7 @@ pub(crate) fn archived_worker_toggle(
     shown: bool,
     count: usize,
 ) -> gpui::Stateful<gpui::Div> {
-    let button = div()
+    div()
         .id("team-show-archived")
         .debug_selector(|| "team-show-archived".into())
         .cursor_pointer()
@@ -1594,8 +1583,7 @@ pub(crate) fn archived_worker_toggle(
         .child(SharedString::from(format!(
             "{} archived ({count})",
             if shown { "Hide" } else { "Show" }
-        )));
-    button
+        )))
 }
 
 pub(crate) fn archived_worker_row(_theme: &Theme, selector: String) -> gpui::Stateful<gpui::Div> {
@@ -1698,7 +1686,7 @@ pub(crate) fn identifier_copy_button(
     copied: bool,
 ) -> gpui::Stateful<gpui::Div> {
     let selector = id.to_string();
-    let button = div()
+    div()
         .id(id)
         .debug_selector(move || selector.clone())
         .flex_none()
@@ -1707,8 +1695,7 @@ pub(crate) fn identifier_copy_button(
         .cursor_pointer()
         .text_color(theme.accent)
         .hover(|el| el.bg(theme.element_hover))
-        .child(if copied { "Copied" } else { "Copy" });
-    button
+        .child(if copied { "Copied" } else { "Copy" })
 }
 
 pub(crate) fn identifier_row(theme: &Theme) -> gpui::Div {
@@ -1781,7 +1768,7 @@ pub(crate) fn wake_toggle(
     _active: bool,
     dimmed: bool,
 ) -> gpui::Stateful<gpui::Div> {
-    let button = div()
+    div()
         .id(SharedString::from(selector.clone()))
         .debug_selector(move || selector.clone())
         .flex_none()
@@ -1799,8 +1786,7 @@ pub(crate) fn wake_toggle(
         .hover(|el| el.bg(theme.element_hover.opacity(0.5)))
         .role(gpui::Role::Button)
         .aria_label(SharedString::from(accessible))
-        .child(SharedString::from(label));
-    button
+        .child(SharedString::from(label))
 }
 
 pub(crate) fn held_wake_badge(
@@ -1810,7 +1796,7 @@ pub(crate) fn held_wake_badge(
     border: gpui::Hsla,
     text: gpui::Hsla,
 ) -> gpui::Div {
-    let badge = div()
+    div()
         .debug_selector(move || selector.clone())
         .flex_none()
         .h(px(18.0))
@@ -1822,8 +1808,7 @@ pub(crate) fn held_wake_badge(
         .border_color(border)
         .text_size(crate::typography::ui_rems(10.5))
         .text_color(text)
-        .child(SharedString::from(label));
-    badge
+        .child(SharedString::from(label))
 }
 
 pub(crate) fn held_wake_reason(theme: &Theme, selector: String, reason: &str) -> gpui::Div {
@@ -1836,7 +1821,7 @@ pub(crate) fn held_wake_reason(theme: &Theme, selector: String, reason: &str) ->
 }
 
 pub(crate) fn deliver_wake_button(theme: &Theme, selector: String) -> gpui::Stateful<gpui::Div> {
-    let button = div()
+    div()
         .id(SharedString::from(selector.clone()))
         .debug_selector(move || selector.clone())
         .flex_none()
@@ -1848,12 +1833,11 @@ pub(crate) fn deliver_wake_button(theme: &Theme, selector: String) -> gpui::Stat
         .text_color(theme.accent)
         .cursor_pointer()
         .hover(|el| el.bg(theme.accent.opacity(0.12)))
-        .child("Deliver now");
-    button
+        .child("Deliver now")
 }
 
 pub(crate) fn spaces_filter(theme: &Theme, open: bool) -> gpui::Stateful<gpui::Div> {
-    let frame = div()
+    div()
         .id("spaces-filter")
         .flex_1()
         .min_w_0()
@@ -1881,8 +1865,7 @@ pub(crate) fn spaces_filter(theme: &Theme, open: bool) -> gpui::Stateful<gpui::D
             )
         })
         .on_hover(motion::hover_listener("spaces-filter"))
-        .cursor_pointer();
-    frame
+        .cursor_pointer()
 }
 
 pub(crate) fn account_menu_trigger(
@@ -1906,7 +1889,7 @@ pub(crate) fn account_menu_trigger(
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(theme.bg)
         .child(div().w_full().text_center().child(initial));
-    let trigger = div()
+    div()
         .id("user-menu")
         .debug_selector(|| "user-menu".into())
         .role(gpui::Role::Button)
@@ -1931,8 +1914,7 @@ pub(crate) fn account_menu_trigger(
             )
         })
         .on_hover(motion::hover_listener("user-menu-trigger"))
-        .child(avatar);
-    trigger
+        .child(avatar)
 }
 
 /// A Linux caption button in Mast's own cluster style (24px, rounded-6,
@@ -2089,7 +2071,7 @@ pub(crate) fn start_chat_instructions_toggle(
     open: bool,
     count: usize,
 ) -> gpui::Stateful<gpui::Div> {
-    let toggle = div()
+    div()
         .id("start-chat-instructions-toggle")
         .debug_selector(|| "start-chat-instructions-toggle".into())
         .mt(px(10.0))
@@ -2112,8 +2094,7 @@ pub(crate) fn start_chat_instructions_toggle(
         )
         .child(SharedString::from(format!(
             "Effective instructions ({count})"
-        )));
-    toggle
+        )))
 }
 
 pub(crate) fn start_chat_instruction(
@@ -2164,7 +2145,7 @@ pub(crate) fn start_chat_account_toggle(
     open: bool,
     label: String,
 ) -> gpui::Stateful<gpui::Div> {
-    let toggle = div()
+    div()
         .id("start-chat-account-chip")
         .debug_selector(|| "start-chat-account-chip".into())
         .flex()
@@ -2183,8 +2164,7 @@ pub(crate) fn start_chat_account_toggle(
             .size(px(10.0))
             .text_color(theme.text_muted),
         )
-        .child(SharedString::from(label));
-    toggle
+        .child(SharedString::from(label))
 }
 
 pub(crate) fn team_button(
@@ -2223,7 +2203,7 @@ pub(crate) fn running_button(
         .cursor_pointer()
         .border_1()
         .text_size(crate::typography::ui_rems(12.0));
-    let button = if primary {
+    if primary {
         button
             .border_color(theme.accent)
             .bg(theme.accent)
@@ -2233,8 +2213,7 @@ pub(crate) fn running_button(
             .border_color(theme.border_strong)
             .hover(|el| el.bg(theme.glass_hover()))
     }
-    .child(SharedString::from(label));
-    button
+    .child(SharedString::from(label))
 }
 
 /// Persistent copy-identity button beside the titlebar's chat name. The text

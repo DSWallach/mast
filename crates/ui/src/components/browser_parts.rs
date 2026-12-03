@@ -27,7 +27,7 @@ pub(crate) fn browser_preview_row(
     theme: &Theme,
 ) -> Stateful<Div> {
     let border_strong = theme.border_strong;
-    let row = div()
+    div()
         .id(id)
         .w_full()
         .h(px(56.0))
@@ -45,8 +45,7 @@ pub(crate) fn browser_preview_row(
                     .bg(crate::theme::ink(0.05))
                     .border_color(border_strong)
             })
-        });
-    row
+        })
 }
 
 pub(crate) fn artifact_action_button(
@@ -56,7 +55,7 @@ pub(crate) fn artifact_action_button(
     theme: &Theme,
 ) -> Stateful<Div> {
     let debug = id.to_string();
-    let button = div()
+    div()
         .id(id)
         .debug_selector(move || debug.clone())
         .px(px(8.0))
@@ -72,8 +71,7 @@ pub(crate) fn artifact_action_button(
         .when(!primary, |el| el.text_color(theme.text_muted))
         .text_size(crate::typography::ui_rems(11.0))
         .cursor_pointer()
-        .child(label);
-    button
+        .child(label)
 }
 
 pub(crate) fn artifact_compare_button(
@@ -83,7 +81,7 @@ pub(crate) fn artifact_compare_button(
     theme: &Theme,
 ) -> Stateful<Div> {
     let selector = id.to_string();
-    let button = div()
+    div()
         .id(id)
         .debug_selector(move || selector.clone())
         .flex_none()
@@ -101,8 +99,7 @@ pub(crate) fn artifact_compare_button(
         .text_color(if active { theme.text } else { theme.text_muted })
         .when(active, |el| el.bg(crate::theme::wash(0.12)))
         .hover(|el| el.bg(crate::theme::wash(0.14)).text_color(theme.text))
-        .child(label);
-    button
+        .child(label)
 }
 
 pub(crate) fn artifact_option_button(
@@ -113,7 +110,7 @@ pub(crate) fn artifact_option_button(
     theme: &Theme,
 ) -> Stateful<Div> {
     let selector = id.clone();
-    let button = div()
+    div()
         .id(SharedString::from(id))
         .debug_selector(move || selector.clone())
         .flex_none()
@@ -133,8 +130,7 @@ pub(crate) fn artifact_option_button(
                 .hover(|el| el.text_color(theme.text).bg(crate::theme::wash(0.10)))
         })
         .when(busy, |el| el.opacity(0.5))
-        .child(label);
-    button
+        .child(label)
 }
 
 pub(crate) fn artifact_option_toggle(
@@ -144,7 +140,7 @@ pub(crate) fn artifact_option_toggle(
     theme: &Theme,
 ) -> Stateful<Div> {
     let selector = id.clone();
-    let button = div()
+    div()
         .id(SharedString::from(id))
         .debug_selector(move || selector.clone())
         .px(px(6.0))
@@ -154,8 +150,7 @@ pub(crate) fn artifact_option_toggle(
         .border_1()
         .border_color(if active { theme.accent } else { theme.border })
         .text_color(if active { theme.text } else { theme.text_muted })
-        .child(SharedString::from(label));
-    button
+        .child(SharedString::from(label))
 }
 
 pub(crate) fn artifact_find_button(
@@ -164,7 +159,7 @@ pub(crate) fn artifact_find_button(
     enabled: bool,
     theme: &Theme,
 ) -> Stateful<Div> {
-    let button = div()
+    div()
         .id(id)
         .debug_selector(move || id.into())
         .size(px(20.0))
@@ -184,8 +179,7 @@ pub(crate) fn artifact_find_button(
             icons::icon(glyph)
                 .size(px(11.0))
                 .text_color(theme.text_muted),
-        );
-    button
+        )
 }
 
 pub(crate) fn artifact_zoom_button(
@@ -194,7 +188,7 @@ pub(crate) fn artifact_zoom_button(
     enabled: bool,
     theme: &Theme,
 ) -> Stateful<Div> {
-    let button = div()
+    div()
         .id(id)
         .debug_selector(move || id.into())
         .flex_none()
@@ -216,8 +210,7 @@ pub(crate) fn artifact_zoom_button(
                 .hover(|el| el.bg(crate::theme::wash(0.14)).text_color(theme.text))
         })
         .when(!enabled, |el| el.cursor_default().opacity(0.35))
-        .child(text);
-    button
+        .child(text)
 }
 
 pub(crate) fn browser_status_button(
@@ -225,7 +218,7 @@ pub(crate) fn browser_status_button(
     label: &'static str,
     theme: &Theme,
 ) -> Stateful<Div> {
-    let button = div()
+    div()
         .id(id)
         .h(px(28.0))
         .px(px(10.0))
@@ -241,8 +234,7 @@ pub(crate) fn browser_status_button(
         .items_center()
         .text_size(crate::typography::ui_rems(12.0))
         .text_color(theme.text)
-        .child(label);
-    button
+        .child(label)
 }
 
 pub(crate) fn artifact_picker_button(
@@ -251,7 +243,7 @@ pub(crate) fn artifact_picker_button(
     open: bool,
     theme: &Theme,
 ) -> Stateful<Div> {
-    let button = div()
+    div()
         .id(id)
         .debug_selector(move || id.into())
         .flex_none()
@@ -271,13 +263,12 @@ pub(crate) fn artifact_picker_button(
         .when(open, |el| el.bg(crate::theme::wash(0.10)))
         .hover(|el| el.bg(crate::theme::wash(0.14)).text_color(theme.text))
         .child(label)
-        .child(icons::icon(icons::ALT_ARROW_DOWN).size(px(9.0)));
-    button
+        .child(icons::icon(icons::ALT_ARROW_DOWN).size(px(9.0)))
 }
 
 pub(crate) fn artifact_card_frame(id: SharedString, label: String, theme: &Theme) -> Stateful<Div> {
     let selector = id.to_string();
-    let card = div()
+    div()
         .id(id)
         .debug_selector(move || selector.clone())
         .w_full()
@@ -294,8 +285,7 @@ pub(crate) fn artifact_card_frame(id: SharedString, label: String, theme: &Theme
         .cursor_pointer()
         .role(gpui::Role::Button)
         .aria_label(label)
-        .hover(|card| card.bg(theme.element_hover));
-    card
+        .hover(|card| card.bg(theme.element_hover))
 }
 
 pub(crate) fn artifact_card_thumbnail(theme: &Theme) -> Div {
@@ -348,7 +338,7 @@ pub(crate) fn browser_empty_action(has_error: bool, theme: &Theme) -> Stateful<D
     } else {
         "Enter an address"
     };
-    let button = div()
+    div()
         .mt(px(6.0))
         .id("browser-empty-action")
         .h(px(28.0))
@@ -365,12 +355,11 @@ pub(crate) fn browser_empty_action(has_error: bool, theme: &Theme) -> Stateful<D
         .items_center()
         .gap(px(8.0))
         .text_size(crate::typography::ui_rems(12.0))
-        .text_color(theme.text);
-    button
+        .text_color(theme.text)
 }
 
 pub(crate) fn browser_go_button(theme: &Theme) -> Stateful<Div> {
-    let button = div()
+    div()
         .id("browser-go")
         .size(px(18.0))
         .flex_none()
@@ -381,8 +370,7 @@ pub(crate) fn browser_go_button(theme: &Theme) -> Stateful<Div> {
         .cursor_pointer()
         .role(gpui::Role::Button)
         .aria_label("Go to address")
-        .hover(|s| s.bg(crate::theme::wash(0.10)));
-    button
+        .hover(|s| s.bg(crate::theme::wash(0.10)))
 }
 
 pub(crate) fn artifact_comment_control(
@@ -392,7 +380,7 @@ pub(crate) fn artifact_comment_control(
     enabled: bool,
     theme: &Theme,
 ) -> Stateful<Div> {
-    let button = div()
+    div()
         .id(id)
         .debug_selector(move || id.into())
         .flex_none()
@@ -414,13 +402,12 @@ pub(crate) fn artifact_comment_control(
         .when(enabled, |el| {
             el.hover(|el| el.bg(crate::theme::wash(0.14)).text_color(theme.text))
         })
-        .child(text);
-    button
+        .child(text)
 }
 
 pub(crate) fn artifact_option_row(id: SharedString, theme: &Theme) -> Stateful<Div> {
     let selector = id.to_string();
-    let row = div()
+    div()
         .id(id)
         .debug_selector(move || selector.clone())
         .px(px(10.0))
@@ -432,8 +419,7 @@ pub(crate) fn artifact_option_row(id: SharedString, theme: &Theme) -> Stateful<D
         .items_center()
         .gap(px(8.0))
         .cursor_pointer()
-        .hover(|el| el.bg(theme.element_hover));
-    row
+        .hover(|el| el.bg(theme.element_hover))
 }
 
 pub(crate) fn artifact_metadata_chip(text: String, color: gpui::Hsla, theme: &Theme) -> AnyElement {
@@ -457,7 +443,7 @@ pub(crate) fn artifact_comment_card(
     theme: &Theme,
 ) -> Stateful<Div> {
     let selector = id.to_string();
-    let card = div()
+    div()
         .id(id)
         .debug_selector(move || selector.clone())
         .flex()
@@ -473,8 +459,7 @@ pub(crate) fn artifact_comment_card(
         } else {
             theme.border
         })
-        .when(resolved, |el| el.opacity(0.65));
-    card
+        .when(resolved, |el| el.opacity(0.65))
 }
 
 pub(crate) fn artifact_plan_frame(id: SharedString, theme: &Theme) -> Stateful<Div> {
@@ -504,7 +489,7 @@ pub(crate) fn artifact_index_row(
     theme: &Theme,
 ) -> Stateful<Div> {
     let selector = id.to_string();
-    let row = div()
+    div()
         .id(id)
         .debug_selector(move || selector.clone())
         .flex_none()
@@ -521,8 +506,7 @@ pub(crate) fn artifact_index_row(
         .when(active, |el| {
             el.bg(crate::theme::wash(if focused { 0.20 } else { 0.10 }))
         })
-        .hover(|el| el.bg(crate::theme::wash(0.14)));
-    row
+        .hover(|el| el.bg(crate::theme::wash(0.14)))
 }
 
 pub(crate) fn browser_preview_open(
@@ -532,7 +516,7 @@ pub(crate) fn browser_preview_open(
     available: bool,
     theme: &Theme,
 ) -> Stateful<Div> {
-    let button = element
+    element
         .id(id)
         .h(px(28.0))
         .px(px(6.0))
@@ -550,8 +534,7 @@ pub(crate) fn browser_preview_open(
                 .hover(|style| style.bg(crate::theme::ink(0.05)))
         })
         .when(!available, |el| el.opacity(0.4))
-        .child("Open");
-    button
+        .child("Open")
 }
 
 pub(crate) fn browser_empty_notice(theme: &Theme) -> Div {
@@ -570,7 +553,7 @@ pub(crate) fn artifact_index_toggle(
     icon_size: f32,
     theme: &Theme,
 ) -> Stateful<Div> {
-    let button = div()
+    div()
         .id("artifact-index-toggle")
         .debug_selector(|| "artifact-index-toggle".into())
         .size(px(20.0))
@@ -588,8 +571,7 @@ pub(crate) fn artifact_index_toggle(
             icons::icon(glyph)
                 .size(px(icon_size))
                 .text_color(theme.text_muted),
-        );
-    button
+        )
 }
 
 pub(crate) fn artifact_question_badge(
@@ -598,7 +580,7 @@ pub(crate) fn artifact_question_badge(
     color: gpui::Hsla,
     theme: &Theme,
 ) -> Stateful<Div> {
-    let badge = div()
+    div()
         .id(id)
         .debug_selector(move || id.to_owned())
         .flex_none()
@@ -612,12 +594,11 @@ pub(crate) fn artifact_question_badge(
         .bg(color.opacity(0.10))
         .text_size(crate::typography::ui_rems(10.5))
         .text_color(color)
-        .child(SharedString::from(label));
-    badge
+        .child(SharedString::from(label))
 }
 
 pub(crate) fn artifact_comment_badge(label: &'static str, color: gpui::Hsla, theme: &Theme) -> Div {
-    let badge = div()
+    div()
         .px(px(6.0))
         .h(px(16.0))
         .flex()
@@ -628,8 +609,7 @@ pub(crate) fn artifact_comment_badge(label: &'static str, color: gpui::Hsla, the
         .bg(color.opacity(0.10))
         .text_size(crate::typography::ui_rems(10.0))
         .text_color(color)
-        .child(label);
-    badge
+        .child(label)
 }
 
 pub(crate) fn artifact_review_card(id: SharedString, theme: &Theme) -> Stateful<Div> {
@@ -719,7 +699,7 @@ pub(crate) fn artifact_picker_row(
     theme: &Theme,
 ) -> Stateful<Div> {
     let selector = id.to_string();
-    let row = div()
+    div()
         .id(id)
         .debug_selector(move || selector.clone())
         .px(px(10.0))
@@ -731,6 +711,5 @@ pub(crate) fn artifact_picker_row(
         .text_size(crate::typography::ui_rems(11.5))
         .text_color(theme.text)
         .hover(|el| el.bg(theme.element_hover))
-        .when(selected, |el| el.bg(crate::theme::wash(0.08)));
-    row
+        .when(selected, |el| el.bg(crate::theme::wash(0.08)))
 }
