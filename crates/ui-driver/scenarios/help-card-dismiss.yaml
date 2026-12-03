@@ -32,9 +32,12 @@ steps:
       timeout_ms: 10000
     criterion: help-card-dismiss.3
     caption: The dismissed card is gone.
-  - scroll: { at: "#appearance-page", dy: -600 }
+  - scroll: { at: "#appearance-page", dy: -800 }
     caption: Scroll down to the Help cards row under the Layout chooser.
-  - click: "button[name='Show help cards again']"
+  - expect:
+      text: "1 page's card is dismissed."
+    caption: The Help cards row counts the dismissed card.
+  - click: "#show-help-cards-again"
     caption: Show help cards again.
   - scroll: { at: "#appearance-page", dy: 2000 }
     caption: Scroll back to the top of the page.

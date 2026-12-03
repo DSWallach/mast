@@ -2618,6 +2618,7 @@ impl Render for AppearancePage {
             )
             .child(
                 compact_action(&theme, "Show help cards again", "show-help-cards-again")
+                    .debug_selector(|| "show-help-cards-again".into())
                     .when(dismissed_help_cards == 0, |el| el.opacity(0.5).cursor_default())
                     .on_click(cx.listener(|_, _, _, cx| {
                         crate::ui_style::show_help_cards_again(cx);
