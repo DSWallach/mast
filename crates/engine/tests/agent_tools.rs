@@ -2618,7 +2618,7 @@ async fn launching_a_child_with_a_standing_role_reaches_the_lead_rules() {
     other["standingRole"] = json!("manager");
     let err = tool(&rig, &token, "chat_launch_child_for_item", other.clone()).await.unwrap_err();
     assert!(err.contains("agent-tools/invalid") && err.contains("only a Manager can start a Manager"), "{err}");
-    other["standingRole"] = json!("worker");
+    other["standingRole"] = json!("assistant");
     let err = tool(&rig, &token, "chat_launch_child_for_item", other).await.unwrap_err();
     assert!(err.contains("agent-tools/invalid") && err.contains("lead or a manager"), "{err}");
     // The request reaches the Lead launch rules: this coordinator is no Manager.

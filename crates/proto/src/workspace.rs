@@ -367,6 +367,7 @@ mod tests {
                     "respond-scoped-live-input-v1",
                     "lead-tier-v1",
                     "manager-adopt-v1",
+                    "chat-reparent-v1",
                     "role-model-defaults-v1",
                     "directive-ledger-v1",
                     "peer-keyed-call-v1",
