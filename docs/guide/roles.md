@@ -1,4 +1,6 @@
-# Project coordination
+# Roles
+
+## Project coordination
 
 Open a work item's Details and expand **Project** to configure **Coordination**. **Off** is the default when you mark an item as a project. Choose **Manager** to add its launch row, then select the row and send the first message. A new Manager selection saves delegation as enabled.
 
@@ -7,3 +9,9 @@ For older projects with no saved mode, Mast treats a recorded Manager history as
 Set coordination on the device hosting the Space. While a Manager holds the role, starts, or hands off, Mast keeps the project in Manager mode.
 
 An authorized admin chat or the Personal Assistant can use `setProjectCoordination` with a project ID, a stable operation ID, and a mode such as `{"kind":"manager","delegate":true}` or `{"kind":"off"}`. The tool opens a Required Action unless it can verify the exact request in that chat. To authorize the change in chat, type `Set project coordination for PROJECT_ID to Manager with delegation.` and cite that message when calling the operation. After approving a Required Action, the chat retries the same operation.
+
+## Colours
+
+In **Settings → Appearance → Role colours**, choose a highlight (a slim accent strip along the row edge) and border for pinned chats, Project Managers, Item Managers, and Coordinators. Use the theme defaults, choose a preset, or enter custom hex colours. Custom colours can have separate light and dark values. Turn on **Same for both** to share one value.
+
+Choose **Off** to remove a border. A pinned role keeps its role highlight and uses the pinned border when enabled. The preview updates in the current appearance and flags similar highlights and low-contrast borders. **Reset to defaults** clears all role colour overrides.

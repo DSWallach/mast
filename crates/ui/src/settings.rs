@@ -7,7 +7,7 @@
 //! defaults, and loaded values are clamped so a hand-edited file can't wedge the
 //! layout.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -324,6 +324,57 @@ pub fn current_ref(cx: &App) -> Option<&UiSettings> {
     cx.try_global::<SettingsStore>().map(|store| &store.current)
 }
 
+fn deserialize_role_colors<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<mast_theme::RoleColorKey, mast_theme::RoleColors>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use mast_theme::{OutlineColor, RoleColors};
+
+    // Read loosely: an unknown key or a malformed entry is skipped with a
+    // warning and never fails the whole settings file.
+    let raw = match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::Object(map) => map,
+        serde_json::Value::Null => return Ok(BTreeMap::new()),
+        other => {
+            tracing::warn!(value = %other, "roleColors is not an object, using theme defaults");
+            return Ok(BTreeMap::new());
+        }
+    };
+    Ok(raw
+        .into_iter()
+        .filter_map(|(name, value)| {
+            let Ok(key) = serde_json::from_value::<mast_theme::RoleColorKey>(
+                serde_json::Value::String(name.clone()),
+            ) else {
+                tracing::warn!(key = %name, "Unknown role colour key, ignoring it");
+                return None;
+            };
+            if !value.is_object() {
+                tracing::warn!(?key, "Role colour entry is not an object, using theme default");
+                return None;
+            }
+            let read = |field| match value.get(field).cloned().map(serde_json::from_value) {
+                Some(Ok(color)) => color,
+                Some(Err(error)) => {
+                    tracing::warn!(?key, field, %error, "Invalid role colour, using theme default");
+                    OutlineColor::ThemeDefault
+                }
+                None => OutlineColor::ThemeDefault,
+            };
+            let colors = RoleColors {
+                highlight: match read("highlight") {
+                    OutlineColor::Off => OutlineColor::ThemeDefault,
+                    color => color,
+                },
+                border: read("border"),
+            };
+            (colors != RoleColors::default()).then_some((key, colors))
+        })
+        .collect())
+}
+
 /// Active default model preference at `now`: an unexpired temporary quota
 /// override wins; an expired override falls back to its `previous` selection.
 pub fn effective_default_model(
@@ -487,6 +538,7 @@ pub fn update(policy: SavePolicy, cx: &mut App, mutate: impl FnOnce(&mut UiSetti
     if !cx.global_mut::<SettingsStore>().update_current(mutate) {
         return false;
     }
+    crate::theme::Theme::refresh_role_colors(cx);
     schedule(policy, cx);
     true
 }
@@ -876,6 +928,13 @@ pub struct UiSettings {
     pub files_show_all: bool,
     /// Interactive identity overlay; imported themes default to their own accent.
     pub accent: mast_theme::AccentSelection,
+    /// Device-local overrides for outline highlights and borders.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_role_colors",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub role_colors: BTreeMap<mast_theme::RoleColorKey, mast_theme::RoleColors>,
     /// Glass policy, independent from the selected appearance, theme, and accent.
     pub surface: mast_theme::SurfacePreference,
     /// Optional device-local artwork behind the blank new-thread composer.
@@ -1061,6 +1120,7 @@ impl Default for UiSettings {
             files_word_wrap: false,
             files_show_all: false,
             accent: mast_theme::AccentSelection::default(),
+            role_colors: BTreeMap::new(),
             surface: mast_theme::SurfacePreference::default(),
             new_thread_composer_background: None,
             new_thread_background_effect: NewThreadBackgroundEffect::None,

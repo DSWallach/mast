@@ -226,6 +226,10 @@ On a big project the workers pile up. A worker is **finished** (`archivable: tru
 - Put big or noisy work (screenshots, design rounds, long searches) in workers.
 - Long Required Action details come back cut short. Use `read_chat` on the action's origin chat for the full text.
 
+## Role colours
+
+See [Roles → Colours](roles.md#colours).
+
 ## Prompts
 
 Put the standing rules in the instructions on the coordinator's item, so every chat started from it inherits them. For example:

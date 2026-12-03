@@ -2994,7 +2994,7 @@ impl OutlineView {
                         .text_color(if selected {
                             theme.text
                         } else {
-                            theme.pinned_accent()
+                            theme.pinned_icon()
                         }),
                 )
                 .hint("Pinned", HintKey::None)
@@ -3387,6 +3387,13 @@ impl OutlineView {
         let drop_label = drop_zone.and_then(|_| self.drop_label_element(theme));
         let guides = self.guide_layer(ix, compact, theme, cx);
         let flash = self.move_flash_overlay(&key, theme);
+        // Each role row paints its own role's colours (Project Manager, Item
+        // Manager or Coordinator); a pinned plain Chat paints the pinned ones.
+        let paint_key = role_accent::role_paint_key(role_kind, pinned);
+        let role_border = (pinned && manager)
+            .then(|| theme.pinned_role_border())
+            .flatten()
+            .or_else(|| paint_key.and_then(|key| theme.role_border(key)));
         crate::components::outline_row(
             SharedString::from(format!("outline-row-{key}")),
             self.rendered_row_height(compact, theme.ui_style.tokens, cx),
@@ -3400,19 +3407,20 @@ impl OutlineView {
         .when_some(row.open_chat().filter(|chat| !chat.dangling), |el, chat| {
             el.role(gpui::Role::Button).aria_label(chat.chat.title.clone())
         })
+        // A Manager keeps its own accent strip; pinning one adds the pinned
+        // accent as its outline.
+        .when_some(
+            paint_key
+                .filter(|_| !(selected || in_group))
+                .and_then(|key| crate::components::role_accent_strip(theme.role_strip(key), theme)),
+            |el, strip| el.child(strip),
+        )
+        .when_some(role_border, |el, border| {
+            el.border_color(border)
+        })
+        // The keyboard highlight wins over any role border.
         .when(highlighted, |el| {
             el.border_color(crate::components::outline_row_highlight(theme))
-        })
-        // A role row shows its role by a strip on its leading edge, not a
-        // tinted row; pinning one adds the pinned accent as its outline.
-        .when_some(role_kind, |el, kind| {
-            el.child(role_accent::accent_strip(role_accent::role_accent(theme, kind)))
-        })
-        .when(pinned && !manager && !(selected || in_group), |el| {
-            el.bg(theme.accent_wash)
-        })
-        .when(pinned && manager, |el| {
-            el.border_color(theme.pinned_accent())
         })
         .when((selected || in_group) && focused, |el| {
             el.bg(theme.element_active)

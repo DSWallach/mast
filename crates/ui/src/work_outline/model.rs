@@ -227,6 +227,17 @@ impl RoleRowKind {
         matches!(self, Self::ProjectCoordinator | Self::ItemCoordinator)
     }
 
+    /// The Role colours entry (Settings → Appearance) this row paints with.
+    /// Project and Item Coordinators share the one Coordinator entry.
+    pub(crate) fn color_key(self) -> mast_theme::RoleColorKey {
+        use mast_theme::RoleColorKey;
+        match self {
+            Self::ProjectManager => RoleColorKey::ProjectManager,
+            Self::ItemManager => RoleColorKey::ItemManager,
+            Self::ProjectCoordinator | Self::ItemCoordinator => RoleColorKey::Coordinator,
+        }
+    }
+
     /// "Manager" or "Coordinator".
     pub(crate) fn name(self) -> &'static str {
         if self.is_coordinator() {

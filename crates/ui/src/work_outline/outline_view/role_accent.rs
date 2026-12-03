@@ -17,28 +17,20 @@ pub(super) fn roles_variant() -> u8 {
     }
 }
 
-/// The accent of a role.
-// TODO(A5): swap for `theme.role_border(..)` / `theme.role_fill(..)` once
-// work/roles-a5-colours-v2 lands; this is the only call site to change.
+/// The accent of a role: its configured Role colours strip (Settings →
+/// Appearance → Role colours), so a preset repaints every row of that role.
 pub(super) fn role_accent(theme: &Theme, kind: RoleRowKind) -> Hsla {
-    if kind.is_coordinator() {
-        theme.success
-    } else {
-        theme.manager_accent()
-    }
+    theme.role_strip(kind.color_key())
 }
 
-/// The leading-edge strip that marks a role row. Absolutely positioned: the
-/// row paints it as a child, so only a thin part of the row carries colour.
-pub(super) fn accent_strip(accent: Hsla) -> impl IntoElement {
-    div()
-        .absolute()
-        .left(px(0.0))
-        .top(px(3.0))
-        .bottom(px(3.0))
-        .w(px(if roles_variant() == 3 { 4.0 } else { 3.0 }))
-        .rounded_full()
-        .bg(accent)
+/// The Role colours entry a row paints with: its role's own (folded into an
+/// item row too), else the pinned entry for a pinned plain Chat.
+pub(super) fn role_paint_key(
+    role: Option<RoleRowKind>,
+    pinned: bool,
+) -> Option<mast_theme::RoleColorKey> {
+    role.map(RoleRowKind::color_key)
+        .or(pinned.then_some(mast_theme::RoleColorKey::Pinned))
 }
 
 /// The "Manager" / "Coordinator" chip, plus a "handing off" chip while a
@@ -83,4 +75,27 @@ pub(super) fn role_chips(
             ))
         })
         .into_any_element()
+}
+
+#[cfg(test)]
+mod paint_tests {
+    use super::*;
+    use mast_theme::RoleColorKey;
+
+    #[test]
+    fn every_role_row_paints_its_own_role_colours() {
+        let cases = [
+            (RoleRowKind::ProjectManager, RoleColorKey::ProjectManager),
+            (RoleRowKind::ItemManager, RoleColorKey::ItemManager),
+            (RoleRowKind::ProjectCoordinator, RoleColorKey::Coordinator),
+            (RoleRowKind::ItemCoordinator, RoleColorKey::Coordinator),
+        ];
+        for (kind, key) in cases {
+            assert_eq!(role_paint_key(Some(kind), false), Some(key));
+            // A pinned role keeps its role strip; the pin shows as its border.
+            assert_eq!(role_paint_key(Some(kind), true), Some(key));
+        }
+        assert_eq!(role_paint_key(None, true), Some(RoleColorKey::Pinned));
+        assert_eq!(role_paint_key(None, false), None);
+    }
 }
