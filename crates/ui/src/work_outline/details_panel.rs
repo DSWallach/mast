@@ -64,6 +64,9 @@ mod tab_section;
 
 #[path = "details_swarm.rs"]
 mod swarm_section;
+
+#[path = "details_role_tree.rs"]
+mod role_tree_section;
 #[cfg(feature = "snapshot")]
 pub(crate) use swarm_section::preview_snapshot as swarm_preview_snapshot;
 
@@ -366,6 +369,9 @@ pub(crate) struct WorkItemDetails {
     embedded: bool,
     /// The chat the Details tab sits beside: its role colours the header.
     pub(crate) role_chat_id: Option<String>,
+    /// The Details tab's sections that need attention this frame (beyond a
+    /// renderer's own forcing rule); they open unless the user closed them.
+    tab_attention: HashSet<&'static str>,
     /// The draft text this surface last saw in the shared store.
     draft_seen: Option<String>,
     instruction_input: Entity<ComposerInput>,
@@ -683,6 +689,7 @@ impl WorkItemDetails {
             instruction_draft: None,
             embedded: false,
             role_chat_id: None,
+            tab_attention: HashSet::new(),
             draft_seen: None,
             instruction_input,
             pr_review_input,

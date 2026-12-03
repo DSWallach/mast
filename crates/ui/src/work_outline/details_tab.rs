@@ -5,6 +5,7 @@
 //! page through `AppState`.
 use super::*;
 use crate::state::instruction_drafts::{DraftSync, SharedInstructionDraft, plan_draft_sync};
+use crate::work_outline::section_state::DetailKind;
 
 /// Section order of the tab, for the tests and the doc: title and status,
 /// coordination (roles), required actions, plan and artifacts, description,
@@ -147,10 +148,14 @@ impl WorkItemDetails {
                     .bg(strip_key.map_or(theme.border, |key| theme.role_strip(key))),
             )
             .child(div().flex_1().min_w_0().flex().flex_col().gap(px(8.0)).child(title).child(chips).child(actions));
-        let tree = self.render_role_tree(snapshot, theme, cx);
-        let manager = self.render_manager_section(snapshot, theme, cx);
-        let coordination = section_group("details-tab-coordination", "Coordination", vec![manager, tree], theme);
+        // Attention is worked out before any section renders: `section()`
+        // reads it to decide what opens.
+        let nodes = self.tab_role_nodes(snapshot);
+        self.tab_attention = tab_attention(item, snapshot, &nodes);
+        let coordination = self.render_coordination_item(&nodes, theme, cx);
         let sections = vec![
+            coordination,
+            self.render_manager_section(snapshot, theme, cx),
             self.render_required_actions_section(snapshot, theme, cx),
             self.render_artifacts_section(item, snapshot, theme, cx),
             self.render_description_section(item, snapshot, theme, cx),
@@ -163,7 +168,6 @@ impl WorkItemDetails {
         frame.child(
             crate::components::outline_details_body(theme)
                 .child(header)
-                .children(coordination)
                 .children(sections.into_iter().flatten())
                 .when_some(error, |el, error| {
                     el.child(
@@ -172,6 +176,282 @@ impl WorkItemDetails {
                     )
                 }),
         )
+    }
+}
+
+/// How an accordion item looks: its icon and the colour of its badge.
+#[derive(Clone, Copy)]
+enum SectionTone {
+    Info,
+    Danger,
+    Warning,
+    Success,
+    Muted,
+    Accent,
+    Role(mast_theme::RoleColorKey),
+}
+
+/// Icon and badge colour per section id (Details C). A section not listed
+/// takes the document icon in the muted tone.
+const SECTION_LOOKS: &[(&str, &str, SectionTone)] = &[
+    ("coordination", crate::icons::FILE_TREE, SectionTone::Role(mast_theme::RoleColorKey::Coordinator)),
+    ("manager", crate::icons::BOT, SectionTone::Role(mast_theme::RoleColorKey::ProjectManager)),
+    ("required-actions", crate::icons::BELL, SectionTone::Danger),
+    ("artifacts", crate::icons::PAPERCLIP, SectionTone::Warning),
+    ("description", crate::icons::DOCUMENT, SectionTone::Muted),
+    ("instructions", crate::icons::PEN, SectionTone::Accent),
+    ("effective", crate::icons::CHECKLIST, SectionTone::Accent),
+    ("items", crate::icons::LIST, SectionTone::Success),
+    ("references", crate::icons::GLOBAL, SectionTone::Info),
+];
+
+/// Sections whose forcing rule is an open editor or draft rather than
+/// attention: they stay open, and cannot be folded, while it lasts.
+const HELD_OPEN_WHEN_FORCED: &[&str] =
+    &["instructions", "description", "references", "container-template", "project", "approval-rules"];
+
+fn section_look(id: &str) -> (&'static str, SectionTone) {
+    SECTION_LOOKS
+        .iter()
+        .find(|(look_id, _, _)| *look_id == id)
+        .map_or((crate::icons::DOCUMENT, SectionTone::Muted), |(_, icon, tone)| (*icon, *tone))
+}
+
+fn tone_colour(tone: SectionTone, theme: &Theme) -> gpui::Hsla {
+    match tone {
+        SectionTone::Info => theme.accent,
+        SectionTone::Danger => theme.danger,
+        SectionTone::Warning => theme.warning,
+        SectionTone::Success => theme.success,
+        SectionTone::Muted => theme.text_muted,
+        SectionTone::Accent => theme.accent,
+        SectionTone::Role(key) => Some(theme.role_strip(key)).filter(|c| c.a > 0.0).unwrap_or(theme.accent),
+    }
+}
+
+/// The stored-choice id of a tab section on one item. A section that needs
+/// attention keeps a separate choice, so closing it while calm does not hide
+/// the next blocker, and closing a blocker stays closed while it lasts.
+pub(crate) fn tab_section_key(item_id: &str, id: &str, attention: bool) -> String {
+    format!("tab/{item_id}/{id}{}", if attention { "/attention" } else { "" })
+}
+
+/// The tab's sections that need attention from the item and its role tree:
+/// coordination when a role is blocked, failing or holds blockers, or a
+/// review is due; items when a child waits on the user. Required actions and
+/// drafts open through their renderers' own forcing rule.
+pub(crate) fn tab_attention(
+    item: &WorkItemView,
+    snapshot: &WorkOutlineSnapshot,
+    nodes: &[super::role_tree_section::RoleTreeNode],
+) -> HashSet<&'static str> {
+    let mut attention = HashSet::new();
+    if nodes.iter().any(|node| node.needs_attention() || node.review_due()) {
+        attention.insert("coordination");
+    }
+    let child_waits = item.child_ids.iter().filter_map(|id| snapshot.item(id)).any(|child| {
+        child.archived_at.is_none()
+            && (child.rollup.unresolved_user_action_count > 0
+                || child.effective_status == mast_proto::WorkItemEffectiveStatus::UserActionRequired)
+    });
+    if child_waits {
+        attention.insert("items");
+    }
+    attention
+}
+
+impl WorkItemDetails {
+    fn tab_role_nodes(&self, snapshot: &WorkOutlineSnapshot) -> Vec<super::role_tree_section::RoleTreeNode> {
+        super::role_tree_section::role_tree_nodes(
+            snapshot,
+            &self.item_id,
+            &self.swarm.digests,
+            &self.chats,
+            self.role_chat_id.as_deref(),
+        )
+    }
+
+    /// The Coordination item: the connector tree, summed up as the root
+    /// role, the number of roles and their blockers when folded.
+    fn render_coordination_item(
+        &mut self,
+        nodes: &[super::role_tree_section::RoleTreeNode],
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let root = nodes.first()?.role.label();
+        let blockers: usize = nodes.iter().map(|node| node.blockers).sum();
+        let failing = nodes.iter().filter(|node| node.needs_attention()).count();
+        let mut summary = vec![
+            crate::components::SummaryChip::neutral(root),
+            crate::components::SummaryChip::neutral(format!(
+                "{} role{}",
+                nodes.len(),
+                if nodes.len() == 1 { "" } else { "s" }
+            )),
+        ];
+        if blockers > 0 {
+            summary.push(crate::components::SummaryChip::new(
+                format!("{blockers} blocker{}", if blockers == 1 { "" } else { "s" }),
+                crate::components::SummaryTone::Attention,
+            ));
+        } else if failing > 0 {
+            summary.push(crate::components::SummaryChip::new(
+                format!("{failing} need{} you", if failing == 1 { "s" } else { "" }),
+                crate::components::SummaryTone::Attention,
+            ));
+        }
+        let nodes = nodes.to_vec();
+        Some(self.accordion_section("coordination", "Coordination", summary, false, theme, cx, move |this, cx| {
+            this.render_connector_tree(&nodes, theme, cx).unwrap_or_else(|| div().into_any_element())
+        }))
+    }
+
+    /// Whether a tab section is open: held open by an editor, else the
+    /// user's choice for this item, else open exactly when it needs attention.
+    pub(crate) fn tab_section_open(&mut self, id: &str, forced_open: bool, cx: &Context<Self>) -> bool {
+        if forced_open && HELD_OPEN_WHEN_FORCED.contains(&id) {
+            return true;
+        }
+        let attention = forced_open || self.tab_attention.contains(id);
+        let dir = self.state.read(cx).data_dir.clone();
+        self.sections.ensure_loaded(dir.as_deref());
+        let key = tab_section_key(&self.item_id, id, attention);
+        self.sections.choice(DetailKind::Item, &key).unwrap_or(attention)
+    }
+
+    /// Fold or unfold a tab section and remember it for this item.
+    pub(crate) fn toggle_tab_section(&mut self, id: &'static str, forced_open: bool, cx: &mut Context<Self>) {
+        if forced_open && HELD_OPEN_WHEN_FORCED.contains(&id) {
+            return;
+        }
+        let open = self.tab_section_open(id, forced_open, cx);
+        let attention = forced_open || self.tab_attention.contains(id);
+        let key = tab_section_key(&self.item_id, id, attention);
+        let dir = self.state.read(cx).data_dir.clone();
+        self.sections.set(DetailKind::Item, &key, !open, dir.as_deref());
+        if open {
+            self.collapse_nested(id, cx);
+        }
+        cx.notify();
+    }
+
+    /// One accordion item (Details C): a card whose header holds the
+    /// section's icon badge, its title, a one-line summary while folded, any
+    /// attention counts and a chevron; the body shows only while open. It
+    /// keeps the `detail-section-{id}` selectors of the Overview's sections.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn accordion_section(
+        &mut self,
+        id: &'static str,
+        title: &'static str,
+        summary: Vec<crate::components::SummaryChip>,
+        forced_open: bool,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+        body: impl FnOnce(&mut Self, &mut Context<Self>) -> AnyElement,
+    ) -> AnyElement {
+        let open = self.tab_section_open(id, forced_open, cx);
+        let built = open.then(|| body(self, cx));
+        let (icon, tone) = section_look(id);
+        let tone = tone_colour(tone, theme);
+        let focus = self.section_focus.entry(id).or_insert_with(|| cx.focus_handle()).clone();
+        let on_key = cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
+            if crate::components::is_toggle_key(event) {
+                cx.stop_propagation();
+                this.toggle_tab_section(id, forced_open, cx);
+            }
+        });
+        let line: Vec<String> = summary.iter().map(|chip| chip.label.to_string()).collect();
+        let counts: Vec<SharedString> = summary
+            .iter()
+            .filter(|chip| matches!(chip.tone, crate::components::SummaryTone::Attention))
+            .map(|chip| chip.label.clone())
+            .collect();
+        let mut text = div().flex_1().min_w_0().flex().flex_col().gap(px(1.0)).child(
+            div()
+                .text_size(crate::typography::ui_rems(13.0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme.text)
+                .child(title),
+        );
+        if !open && !line.is_empty() {
+            text = text.child(
+                div()
+                    .debug_selector(move || format!("detail-section-{id}-summary"))
+                    .truncate()
+                    .text_size(crate::typography::ui_rems(11.5))
+                    .text_color(theme.text_muted)
+                    .child(SharedString::from(line.join(" \u{b7} "))),
+            );
+        }
+        let head = div()
+            .id(SharedString::from(format!("detail-section-{id}-toggle")))
+            .debug_selector(move || format!("detail-section-{id}-toggle"))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(10.0))
+            .px(px(12.0))
+            .py(px(9.0))
+            .cursor_pointer()
+            .hover(|el| el.bg(theme.element_hover))
+            .track_focus(&focus)
+            .on_key_down(on_key)
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_tab_section(id, forced_open, cx)))
+            .child(
+                div()
+                    .flex_none()
+                    .size(px(28.0))
+                    .rounded(px(8.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(tone.opacity(0.16))
+                    .child(crate::icons::icon(icon).size(px(14.0)).text_color(tone)),
+            )
+            .child(text)
+            .children(counts.into_iter().map(|label| {
+                div()
+                    .flex_none()
+                    .px(px(8.0))
+                    .py(px(1.0))
+                    .rounded(px(9.0))
+                    .bg(tone.opacity(0.14))
+                    .text_size(crate::typography::ui_rems(11.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(tone)
+                    .child(label)
+            }))
+            .child(
+                crate::icons::icon(if open { crate::icons::ALT_ARROW_DOWN } else { crate::icons::ALT_ARROW_RIGHT })
+                    .size(px(12.0))
+                    .text_color(theme.text_muted),
+            );
+        div()
+            .id(SharedString::from(format!("detail-section-{id}")))
+            .debug_selector(move || format!("detail-section-{id}"))
+            .flex()
+            .flex_col()
+            .flex_none()
+            .overflow_hidden()
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(if open { theme.accent.opacity(0.35) } else { theme.border })
+            .bg(theme.surface_card)
+            .child(head)
+            .when_some(built, |el, built| {
+                el.child(
+                    div()
+                        .debug_selector(move || format!("detail-section-{id}-body"))
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .px(px(12.0))
+                        .py(px(10.0))
+                        .child(built),
+                )
+            })
+            .into_any_element()
     }
 }
 

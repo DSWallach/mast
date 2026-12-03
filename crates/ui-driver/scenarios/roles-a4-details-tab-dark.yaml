@@ -1,0 +1,112 @@
+# Details C (smart accordion) in the right pane, Dark: roles-a4-details-tab.yaml after switching to
+# the Dark appearance from Settings. Same world and steps; criterion ids carry a .dark suffix.
+name: roles-a4-details-tab-dark
+world: { preset: roles-details-tab, seed: 1 }
+screenshot: every-step
+steps:
+  - expect:
+      visible: "button[name='Review the workspace']"
+      timeout_ms: 10000
+    caption: The sidebar lists the chats.
+  - key: "mod-,"
+    caption: Open Settings.
+  - click: "#settings-nav-Appearance"
+    caption: Open Appearance.
+  - click: "#appearance-Dark"
+    caption: Switch to the Dark appearance.
+  - key: "escape"
+    caption: Leave Settings.
+  - click: "button[name='Review the workspace']"
+    caption: Open the role chat.
+  - key: "mod-r"
+    caption: Open the right pane explicitly.
+  - expect:
+      visible: "#right-surface-details-tab"
+    criterion: REQ-28.tab.dark
+    caption: The right pane's strip leads with the Details tab.
+  - expect:
+      visible: "#details-tab-header"
+    criterion: REQ-27.dark
+    caption: Details is the tab the pane opens on, with the header strip in the Lead's colour.
+  - expect:
+      visible: "#right-surface-item-tab"
+      text: "Chat"
+    criterion: REQ-28.labels.dark
+    caption: The old Item tab now reads Chat.
+  # Details C: what needs attention opens, the rest folds to one line.
+  - expect:
+      visible: "#work-item-required-actions"
+      text: "Approve the search plan?"
+    criterion: REQ-31.required-action.dark
+    caption: The open Required Action's section opens by itself and lists it.
+  - expect:
+      visible: "#detail-section-coordination-summary"
+      text: "4 roles"
+    criterion: DET-C-1.dark
+    caption: Calm sections are accordion cards folded to a one-line summary; Coordination reads Manager, 4 roles.
+  - click: "#detail-section-coordination-toggle"
+    caption: Unfold Coordination.
+  - expect:
+      visible: "#details-role-elbow-d2-*"
+    criterion: DET-C-3.dark
+    caption: The role tree joins Manager, Lead, and the Verifier and Coordinator under the Lead with elbow connectors, three levels deep.
+  - click: "button[name='Chat']"
+    caption: Switch to the Chat tab.
+  - expect:
+      visible: "#chat-item-tab"
+    criterion: REQ-28.switch.dark
+    caption: The Chat tab opens, with no question since nothing was edited.
+  - click: "#right-surface-details-tab"
+    caption: Back to the Details tab.
+  - expect:
+      visible: "#details-role-tree"
+    criterion: DET-C-2.dark
+    caption: Coordination is still unfolded; the toggle is kept for this item.
+  # Leaving the tab with an unsaved edit asks first.
+  - click: "#detail-section-instructions-toggle"
+    caption: Unfold Instructions.
+  - click: "#work-item-instruction-add"
+    caption: Add an instruction.
+  - type: { into: "#work-item-instruction-editor", text: "Keep the sidebar filter." }
+    caption: Start an instruction edit without saving it.
+  - click: "#right-surface-item-tab"
+    caption: Try to switch to the Chat tab.
+  - expect:
+      visible: "#work-outline-confirm-cancel"
+      text: "Keep Editing"
+    criterion: DET-GUARD-1.dark
+    caption: Mast asks before dropping the edit, offering Keep Editing or Discard.
+  - click: "#work-outline-confirm-cancel"
+    caption: Keep Editing.
+  - expect:
+      visible: "#details-tab"
+    criterion: REQ-30.keep.dark
+    caption: The Details tab stays, with the edit in place.
+  - click: "#right-surface-item-tab"
+    caption: Try the Chat tab again.
+  - click: "#work-outline-confirm-accept"
+    caption: Discard.
+  - expect:
+      visible: "#chat-item-tab"
+    criterion: REQ-30.discard.dark
+    caption: The edit is dropped and the Chat tab opens.
+  # Resolve the Required Action from the tab.
+  - click: "#right-surface-details-tab"
+    caption: Back to the Details tab.
+  - click: "#required-actions-resolve-*"
+    caption: Dismiss "Approve the search plan?" from the tab.
+  - expect:
+      visible: "#detail-section-required-actions-summary"
+      text: "0 open"
+      timeout_ms: 10000
+    criterion: DET-C-4.dark
+    caption: The request resolves and its section folds to "0 open".
+  # A chat under the role chat says who it reports to.
+  - click: "button[name='Retry after failure']"
+    caption: Open "Retry after failure", which was started under the role chat.
+  - expect:
+      visible: "#chat-item-reports-to"
+      text: "Review the workspace"
+      timeout_ms: 10000
+    criterion: REQ-28.reports-to.dark
+    caption: Its Chat tab shows Reports to the role chat.

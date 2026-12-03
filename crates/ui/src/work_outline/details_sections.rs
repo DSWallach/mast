@@ -128,6 +128,10 @@ impl WorkItemDetails {
         cx: &mut Context<Self>,
         body: impl FnOnce(&mut Self, &mut Context<Self>) -> AnyElement,
     ) -> AnyElement {
+        // The right-pane Details tab draws its sections as an accordion.
+        if self.embedded {
+            return self.accordion_section(id, title, summary, forced_open, theme, cx, body);
+        }
         let open = self.section_open(id, forced_open, cx);
         self.note_forced_open(id, forced_open, open, cx);
         let built = open.then(|| body(self, cx));
