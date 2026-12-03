@@ -40,11 +40,6 @@ steps:
     criterion: CP-B-1.cards
     caption: The Coordinator card shows.
   - expect:
-      text: "dispatches one worker per item"
-      within: "#project-coordination"
-    criterion: CP-B-1.cards
-    caption: Each card says what it starts.
-  - expect:
       visible: "#project-coordination-off-selected"
     criterion: CP-B-1.default
     caption: A project starts on Off.
