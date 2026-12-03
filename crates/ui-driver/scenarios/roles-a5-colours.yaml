@@ -1,8 +1,7 @@
-# Role colours on the embedded engine. The roles-rows world seeds engine data only (a project
+# Role colours A on the embedded engine. The roles-rows world seeds engine data only (a project
 # Manager, a Lead and an item Coordinator); no view state or colour setting is seeded.
 # Every step below is a UI action. The repaint itself is checked on the storyboard frames.
-# UNVERIFIED until the first desktop run: the preset buttons are
-# #role-colour-<key>-<channel>-<label>, as in the settings page's debug selectors.
+# Preset buttons are #role-colour-<key>-<channel>-<label>, as in the settings page's debug selectors.
 name: roles-a5-colours
 world: { preset: roles-rows, seed: 1 }
 screenshot: every-step
@@ -17,10 +16,29 @@ steps:
     caption: Open Appearance.
   - scroll: { at: "#appearance-page", dy: -4000 }
     caption: Scroll down to Role colours.
+  # COL-A-1: the section lists all seven entries.
   - expect:
       visible: "#role-colours"
-    criterion: REQ-39
-    caption: The Role colours section lists Pinned, Project Manager, Lead and Coordinator, with a preview.
+    criterion: COL-A-1
+    caption: The Role colours section lists Coordinator, Manager, Lead, Verifier, Reviewer, Worker and Pinned, with a preview.
+  - expect: { visible: "#role-colour-Coordinator-Highlight" }
+    criterion: COL-A-1.coordinator
+  - expect: { visible: "#role-colour-ProjectManager-Highlight" }
+    criterion: COL-A-1.manager
+  - expect: { visible: "#role-colour-Lead-Highlight" }
+    criterion: COL-A-1.lead
+  - expect: { visible: "#role-colour-Verifier-Highlight" }
+    criterion: COL-A-1.verifier
+  - expect: { visible: "#role-colour-Reviewer-Highlight" }
+    criterion: COL-A-1.reviewer
+  - expect: { visible: "#role-colour-worker-toggle" }
+    criterion: COL-A-1.worker
+  - expect: { not_visible: "#role-colour-Worker-Highlight" }
+    criterion: COL-A-1.worker-off
+    caption: Worker has a toggle and starts off, so Worker rows stay plain.
+  - expect: { visible: "#role-colour-Pinned-Highlight" }
+    criterion: COL-A-1.pinned
+  # COL-A-2: a Coordinator preset repaints, and Reset restores it.
   - expect:
       visible: "#role-colour-Coordinator-Highlight"
       text: "Highlight · Theme default"
@@ -32,13 +50,13 @@ steps:
   - expect:
       visible: "#role-colour-Coordinator-Highlight"
       text: "Highlight · Pink"
-    criterion: REQ-38.pick
+    criterion: COL-A-2.pick
     caption: The Coordinator highlight now reads Pink, and the preview strip repaints.
   - key: "escape"
     caption: Close Settings.
   - expect:
       visible: "button[name='Keyboard navigation']"
-    criterion: REQ-38.repaint
+    criterion: COL-A-2.repaint
     caption: The Coordinator's row strip repaints in pink (checked on this frame).
   - key: "mod-,"
     caption: Open Settings again.
@@ -46,10 +64,35 @@ steps:
     caption: Open Appearance.
   - scroll: { at: "#appearance-page", dy: -4000 }
     caption: Scroll down to Role colours.
-  - click: "#role-colours-reset"
-    caption: Reset to defaults.
+  - click: "#role-colour-Coordinator-reset"
+    caption: Reset the Coordinator entry.
   - expect:
       visible: "#role-colour-Coordinator-Highlight"
       text: "Highlight · Theme default"
-    criterion: REQ-38.reset
+    criterion: COL-A-2.reset
     caption: Reset restores the Coordinator's default highlight.
+  # COL-A-3: turning the Worker colour on persists.
+  - click: "#role-colour-worker-toggle"
+    caption: Turn the Worker colour on.
+  - expect:
+      visible: "#role-colour-Worker-Highlight"
+      text: "Highlight · Theme default"
+    caption: Worker now shows its Highlight and Border controls and a coloured preview strip.
+  - key: "escape"
+    caption: Close Settings.
+  - key: "mod-,"
+    caption: Open Settings again.
+  - click: "#settings-nav-Appearance"
+    caption: Open Appearance.
+  - scroll: { at: "#appearance-page", dy: -4000 }
+    caption: Scroll down to Role colours.
+  - expect:
+      visible: "#role-colour-Worker-Highlight"
+    criterion: COL-A-3
+    caption: The Worker colour is still on after reopening Settings.
+  - click: "#role-colours-reset"
+    caption: Reset to defaults turns the Worker colour back off.
+  - expect:
+      not_visible: "#role-colour-Worker-Highlight"
+    criterion: COL-A-3.reset
+    caption: Worker rows are plain again.

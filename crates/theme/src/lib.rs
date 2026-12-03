@@ -368,17 +368,24 @@ pub enum RoleColorKey {
     Coordinator,
     SpaceManager,
     MastManager,
+    Verifier,
+    Reviewer,
+    /// Worker rows stay plain unless the Worker colour is turned on.
+    Worker,
 }
 
 impl RoleColorKey {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Pinned => "Pinned",
-            Self::ProjectManager => "Project Manager",
+            Self::ProjectManager => "Manager",
             Self::Lead => "Lead",
             Self::Coordinator => "Coordinator",
             Self::SpaceManager => "Space Manager",
             Self::MastManager => "Mast Manager",
+            Self::Verifier => "Verifier",
+            Self::Reviewer => "Reviewer",
+            Self::Worker => "Worker",
         }
     }
 }
