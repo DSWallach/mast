@@ -97,6 +97,8 @@ steps:
   # A chat under the role chat says who it reports to.
   - click: "button[name='Retry after failure']"
     caption: Open "Retry after failure", which was started under the role chat.
+  - key: "mod-r"
+    caption: Open the right pane for this chat.
   - expect:
       visible: "#chat-item-reports-to"
       text: "Review the workspace"
