@@ -68,11 +68,17 @@ steps:
   - click: "#set-role-submit"
     caption: Use this chat as the item's Verifier.
   - expect:
+      visible: "#outline-rail-verifier"
+      not_visible: "#set-role-popover"
+      timeout_ms: 10000
+    caption: The popover closes and the Verifier's row draws its rail and label.
+  - scroll: { at: "button[name='Export transcript']", dy: -300 }
+    caption: Scroll the outline so both of the item's check-role rows are in view.
+  - expect:
       visible: "#outline-rail-reviewer"
     caption: The Reviewer row keeps its rail.
   - expect:
       visible: "#outline-rail-verifier"
-      not_visible: "#set-role-popover"
       timeout_ms: 10000
     criterion: SR-C-4.outline.dark
     caption: The outline shows a Reviewer row and a Verifier row, each with its rail and label.
