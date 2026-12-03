@@ -8,18 +8,18 @@ use crate::state::instruction_drafts::{DraftSync, SharedInstructionDraft, plan_d
 use crate::work_outline::section_state::DetailKind;
 
 /// Section order of the tab, for the tests and the doc: title and status,
-/// coordination (roles), required actions, plan and artifacts, description,
-/// instructions, children, references.
+/// required actions, plan and artifacts, description, instructions,
+/// children, references, and coordination (roles) last.
 #[cfg(test)]
 pub(crate) const TAB_SECTION_ORDER: [&str; 8] = [
     "title-status",
-    "coordination",
     "required-actions",
     "artifacts",
     "description",
     "instructions",
     "children",
     "references",
+    "coordination",
 ];
 
 impl WorkItemDetails {
@@ -150,16 +150,17 @@ impl WorkItemDetails {
             .child(div().flex_1().min_w_0().flex().flex_col().gap(px(8.0)).child(title).child(chips).child(actions));
         let nodes = self.prepare_tab_attention(item, snapshot, cx);
         let coordination = self.render_coordination_item(&nodes, theme, cx);
+        // Required Actions first, under the header; the role tree last.
         let sections = vec![
-            coordination,
-            self.render_manager_section(snapshot, theme, cx),
             self.render_required_actions_section(snapshot, theme, cx),
+            self.render_manager_section(snapshot, theme, cx),
             self.render_artifacts_section(item, snapshot, theme, cx),
             self.render_description_section(item, snapshot, theme, cx),
             self.render_instructions_section(Some(item), snapshot, theme, cx),
             self.render_effective_section(item, snapshot, theme, cx),
             self.render_items_section(item, snapshot, theme, cx),
             self.render_references_section(item, snapshot, theme, cx),
+            coordination,
         ];
         let error = self.error.clone();
         frame.child(
@@ -205,9 +206,8 @@ const SECTION_LOOKS: &[(&str, &str, SectionTone)] = &[
 /// Every accordion section the tab can draw. Expand all and Collapse all
 /// set each one; a section this item lacks keeps an unused entry.
 const TAB_ACCORDION: &[&str] = &[
-    "coordination",
-    "manager",
     "required-actions",
+    "manager",
     "directives",
     "proposals",
     "artifacts",
@@ -216,6 +216,7 @@ const TAB_ACCORDION: &[&str] = &[
     "effective",
     "items",
     "references",
+    "coordination",
 ];
 
 /// The tab sections whose attention changes episode by episode, so their
