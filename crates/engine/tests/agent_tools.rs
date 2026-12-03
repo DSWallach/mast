@@ -15495,7 +15495,8 @@ mod mast_manager {
     async fn superseded_start_archives_orphan_chat() {
         use mast_engine::personal_assistant::{StartPlan, StartRefusal};
         let rig = rig().await;
-        let store = rig.core.sessions.agent_tokens().personal_assistant();
+        let tokens = rig.core.sessions.agent_tokens();
+        let store = tokens.personal_assistant();
         call(&rig, methods::SET_MAST_MANAGER_ENABLED, json!({ "enabled": true })).await.unwrap();
         let StartPlan::Create(chat_id) = store.begin_start("mm-orphan", &rig.core.device_id, &[]).unwrap() else {
             panic!("a fresh start creates a chat")
