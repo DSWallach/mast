@@ -1071,7 +1071,7 @@ impl ToolCatalogProfile {
                 tool.description = "Start a successor on this item (or sourceChat's item) transferring workers and wakes. Supply summary and idempotencyKey; hand off last.";
             }
             agent_tool_names::SWAP_WORKER => {
-                tool.description = "Move a worker chat to another harness, model or account on the same item, checkpointing first. Supply chat and idempotencyKey.";
+                tool.description = "Move a worker chat to another harness, model or account on its item, checkpointing first. Needs chat, idempotencyKey.";
             }
             "create_chat" => {
                 tool.description = "Start or reuse a child chat. With workItemId, pass prompt and omit cwd/branch; newChat skips reuse. Defaults to Ask; autoApprove needs Auto.";
@@ -1086,13 +1086,13 @@ impl ToolCatalogProfile {
                 tool.description = "Report to parent in at most 5 lines (STATUS / RESULT / NEXT). completion (testedSha, evidence) starts review. finalHandback uses assignmentGeneration + idempotencyKey.";
             }
             "wait_for_turn" => {
-                tool.description = "Wait for a turn (max 1500 s, then stillRunning). Returns status, pendingInput and the last message's final 2,000 characters (see read_chat).";
+                tool.description = "Wait for a turn (max 1500 s, then stillRunning). Returns status, pendingInput and the last message's final 2,000 chars.";
             }
             "respond_to_input" => {
-                tool.description = "Answer a pending question on a child or project chat using option labels or free text. Omit question_id for a single question.";
+                tool.description = "Answer a pending question on a child or project chat (option labels or free text). Omit question_id for a single question.";
             }
             "archive_chat" => {
-                tool.description = "Archive (or restore with archived=false) a child, project worker, or Space chat (admin). Non-archivable project workers need force=true and reason.";
+                tool.description = "Archive (archived=false restores) a child, project worker or Space chat (admin). Non-archivable workers need force=true, reason.";
             }
             "model_stats" => {
                 tool.description = "Read-only model-fit ledger stats: runs, outcomes, terminal_attempts, and per-launch_role token and cost totals.";
@@ -1104,7 +1104,7 @@ impl ToolCatalogProfile {
                 tool.description = "Read your work item, status, effective instructions and open user action requests. Returns null if unassigned.";
             }
             agent_tool_names::READ_SUBTREE => {
-                tool.description = "Read your item (or workItemId) and descendants with attached chats and open requests. Completed subtrees omitted unless includeCompleted=true.";
+                tool.description = "Read your item (or workItemId) and descendants with chats and open requests. includeCompleted=true adds completed subtrees.";
             }
             agent_tool_names::HEALTH => {
                 tool.description = "Read-only cleanup checks for your work item or a descendant using cached Linear and PR facts.";
@@ -1113,13 +1113,23 @@ impl ToolCatalogProfile {
                 tool.description = "Read your project's work queue order, entry states, waiting reasons and pause state (Manager/admin only).";
             }
             agent_tool_names::WORK_QUEUE_SET => {
-                tool.description = "Update project work queue (Manager/admin): place (position), remove, prerequisites, completion (reported|landed), offload (reason, waitingUntil), resume. Needs idempotencyKey.";
+                tool.description = "Update work queue (Manager/admin): place, remove, prerequisites, completion (reported|landed), offload (reason, waitingUntil), resume. Needs idempotencyKey.";
             }
             agent_tool_names::WORK_QUEUE_PAUSE => {
                 tool.description = "Pause/resume project work-queue auto-start (Manager/admin; Manager gives reason). Needs idempotencyKey.";
             }
             agent_tool_names::MERGE_QUEUE_ARM => {
                 tool.description = "Arm or disarm auto-landing onto mast/int/<project>/<lead> (Manager only). Arming needs buildArgv, expectedGeneration.";
+            }
+            agent_tool_names::SPEC_LOOP => {
+                tool.description = "Manager/admin: start, stop or status of the project spec loop (S0-S7).";
+                if let Some(properties) = tool.input_schema["properties"].as_object_mut() {
+                    for property in properties.values_mut() {
+                        if let Some(property) = property.as_object_mut() {
+                            property.remove("description");
+                        }
+                    }
+                }
             }
             agent_tool_names::LIVING_DOC_REGISTER => {
                 tool.description = "Register/unregister a project Living Doc, link plan REQ ids (Manager/Lead/admin); op exempt (commit, reason) excuses a land.";
@@ -1133,16 +1143,16 @@ impl ToolCatalogProfile {
                 }
             }
             agent_tool_names::CREATE_CHILD => {
-                tool.description = "Create a work item under parentWorkItemId (default: project worker destination or your item). Needs title, idempotencyKey.";
+                tool.description = "Create a work item under parentWorkItemId (default: project worker destination or your item). Needs title.";
             }
             agent_tool_names::LINK => {
                 tool.description = "Attach a Linear issue, Linear project or GitHub PR to your work item or a descendant (offline).";
             }
             agent_tool_names::EXTERNAL_RUN_UPSERT => {
-                tool.description = "Record or update an external run (e.g. Codespace) by (workItemId, runTag). expectedAlive=false or outcome ends it; reopen resumes.";
+                tool.description = "Record an external run (e.g. Codespace) by (workItemId, runTag). expectedAlive=false or outcome ends it; reopen resumes.";
             }
             agent_tool_names::EXTERNAL_RUN_LIST => {
-                tool.description = "List external runs. observed=false omits observation and capacity; observed=\"full\" adds exit code and idle seconds.";
+                tool.description = "List external runs. observed=false omits observation and capacity; observed=\"full\" adds exit code, idle seconds.";
             }
             agent_tool_names::CODESPACE_TASK => {
                 tool.description = "Run Space Codespace playbook (launch, resume, inspect, stop, cleanup); mode requestApproval, execute or status. launch/resume need scope.";
@@ -1167,16 +1177,16 @@ impl ToolCatalogProfile {
                 tool.description = "Forward the user's chat message (userMessageId from read_chat) to answer an open Required Action (requestId, idempotencyKey).";
             }
             agent_tool_names::APPLY_CONTAINER_TEMPLATE => {
-                tool.description = "Apply a container's child template to workItemId (or its direct children), matching existing titles and creating missing sub-items.";
+                tool.description = "Apply a container's child template to workItemId (or its children), creating missing sub-items by title.";
             }
             agent_tool_names::PROPOSE_INSTRUCTION => {
-                tool.description = "Propose an instruction add/edit/remove for user review (target item|parent|spaceRoot|childTemplate). Needs idempotencyKey and text for add/edit.";
+                tool.description = "Propose an instruction add/edit/remove for user review (target item|parent|spaceRoot|childTemplate). add/edit need text.";
             }
             agent_tool_names::PROPOSE_APPROVAL_RULE => {
                 tool.description = "Propose a command approval rule for user review via a Required Action; never enables a rule.";
             }
             agent_tool_names::ADMIN => {
-                tool.description = "Admin/Manager batch outline tool: pass read:true to inspect, or steps[] (dryRun:true previews; >10 steps returns confirmToken). Needs idempotencyKey.";
+                tool.description = "Admin/Manager batch outline tool: read:true inspects; steps[] (dryRun previews; >10 steps returns confirmToken). Needs idempotencyKey.";
             }
             agent_tool_names::WORKFLOW_PACK_EXPORT => {
                 tool.description = "Admin only: export Space instructions and templates as a workflow pack (mode share|full).";
@@ -1191,7 +1201,7 @@ impl ToolCatalogProfile {
                 tool.description = "Admin only: undo a workflow pack import by receiptId if untouched since apply.";
             }
             agent_tool_names::ARTIFACT_PUBLISH => {
-                tool.description = "Publish a file (or Manager status content) as an artifact and link mast-artifact:<id>. Reuse idempotencyKey; pinAsPlan pins it; addressedComments resolves comments.";
+                tool.description = "Publish a file (or Manager status content) as an artifact; link mast-artifact:<id>. pinAsPlan pins; addressedComments resolves comments.";
             }
             agent_tool_names::ARTIFACT_GET_PLAN => {
                 tool.description = "Read your item's pinned plan (else nearest ancestor's, read only), answers, comments, picked options, livingDocs. Call at chat start.";
