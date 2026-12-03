@@ -857,14 +857,9 @@ mod tests {
             crate::app_menus::init(cx);
             // These tests drive the Manager's own row; combining is tested in
             // the model tests (`combined_role_*`).
-            settings::init(
-                settings::UiSettings {
-                    combine_role_with_item: false,
-                    ..settings::UiSettings::default()
-                },
-                &settings_dir,
-                cx,
-            );
+            let mut ui_settings = settings::UiSettings::default();
+            ui_settings.combine_role_with_item = false;
+            settings::init(ui_settings, &settings_dir, cx);
             // The chat route renders the transcript too.
             crate::history::init(
                 Default::default(),
