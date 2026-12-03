@@ -75,6 +75,9 @@ impl WorkItemLaunchService {
             let observed = store
                 .observe_hand_off(&source, &[])
                 .ok_or_else(|| conflict("The chat is no longer the Mast Manager"))?;
+            // Test seam: a user change landing between the observation and
+            // the compare-and-set.
+            tokens.manager_status().test_hook("mast_manager_hand_off_observed", operation_id);
             // Move the designation first: a user change that wins leaves no
             // successor, no queued turn and no moved wakes behind.
             let moved = store
