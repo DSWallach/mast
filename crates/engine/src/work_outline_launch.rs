@@ -2385,12 +2385,18 @@ No active workers.");
         // A Reviewer is never wider than workspace-write (its role text
         // forbids commits) nor than its parent allows a child: Auto is
         // resolved and dropped, then the sandbox narrowed. A narrower request,
-        // such as read-only, is kept.
+        // such as read-only, is kept. A hand-off successor of a Reviewer (it
+        // carries no standing role of its own) is narrowed the same way; with
+        // no config asked, it starts from its predecessor's stored one.
+        let reviewer_source = hand_off
+            .map(|(_, source, _, _)| source)
+            .filter(|source| self.chat_holds_reviewer(source));
+        let reviewer_launch = p.standing_role == Some(mast_proto::StandingRoleKind::Reviewer) || reviewer_source.is_some();
         let reviewer_config;
-        let p = match p.config.as_ref() {
-            Some(config) if p.standing_role == Some(mast_proto::StandingRoleKind::Reviewer) => {
-                let narrowed = self.narrow_reviewer(config, p.parent_chat_id.as_deref());
-                if narrowed == *config {
+        let p = match p.config.clone().or_else(|| reviewer_source.and_then(|source| self.workspace.chat_config(source))) {
+            Some(config) if reviewer_launch => {
+                let narrowed = self.narrow_reviewer(&config, p.parent_chat_id.as_deref());
+                if p.config.as_ref() == Some(&narrowed) {
                     p
                 } else {
                     let mut params = p.clone();
@@ -2453,6 +2459,9 @@ No active workers.");
                             // An earlier start queued its message and stopped
                             // before adopting: surface it, and send nothing more.
                             self.activate_role_chat(kind, &p.work_item_id, &candidate.id)?;
+                            if kind.is_check_role() {
+                                return Err(conflict(lead_role::LeadRefusal::CheckRoleTaken { kind }.to_string()));
+                            }
                             return Err(conflict(MANAGER_ALREADY_STARTED));
                         }
                     }
@@ -3556,6 +3565,12 @@ No active workers.");
     fn chat_holds_item_role(&self, chat: &str) -> bool {
         self.workspace.standing_role_of_chat(chat).is_some_and(|role| lead_role::is_item_role(role.role))
             || self.workspace.peer_lead_item(chat).is_some()
+    }
+
+    /// Whether `chat` holds a Reviewer: its hand-off successor is narrowed
+    /// like the Reviewer it replaces.
+    fn chat_holds_reviewer(&self, chat: &str) -> bool {
+        self.workspace.standing_role_of_chat(chat).is_some_and(|role| role.role == mast_proto::StandingRoleKind::Reviewer)
     }
 
     /// A Lead here, or one a paired Manager started on this device: its

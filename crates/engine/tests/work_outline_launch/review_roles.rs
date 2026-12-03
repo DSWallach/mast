@@ -170,3 +170,58 @@ async fn a_check_role_under_a_manager_starts_no_worker() {
     start_worker(&rig, &item, "worker-under-manager", &manager).await.unwrap();
     rig.core.shutdown().await;
 }
+
+/// A Reviewer's hand-off successor carries no standing role of its own on
+/// launch, yet it is narrowed like the Reviewer: a wider stored config on the
+/// predecessor (workspace-write on Auto) does not reach it under a read-only
+/// Manager.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reviewer_hand_off_successor_is_never_wider_than_its_parent() {
+    let (rig, manager) = lead_rig().await;
+    let mut read_only = rig.core.workspace.chat(&manager).unwrap().unwrap().config.unwrap();
+    read_only.sandbox = SandboxLevel::ReadOnly;
+    read_only.auto_approve = false;
+    rig.core.workspace.set_chat_config(&manager, &read_only).unwrap();
+    let item = lead_item(&rig, "Handed check", None, json!({})).await;
+    let reviewer = start_check(&rig, Reviewer, &item, "reviewer", Some(&manager)).await.unwrap();
+    settle(&rig, &reviewer).await;
+    // The predecessor's stored config is wider than its parent allows.
+    let mut wide = rig.core.workspace.chat(&reviewer).unwrap().unwrap().config.unwrap();
+    wide.sandbox = SandboxLevel::WorkspaceWrite;
+    wide.auto_approve = true;
+    rig.core.workspace.set_chat_config(&reviewer, &wide).unwrap();
+    rig.client
+        .call(methods::HAND_OFF_ORCHESTRATOR, json!({ "chatId": reviewer, "summary": "Continue the review", "operationId": "reviewer-handoff" }))
+        .await
+        .unwrap();
+    wait_for(|| rig.core.workspace.standing_role_chat(Reviewer, &item).is_some_and(|chat| chat != reviewer), "Reviewer successor").await;
+    let successor = rig.core.workspace.standing_role_chat(Reviewer, &item).unwrap();
+    assert_eq!(rig.core.workspace.chat(&successor).unwrap().unwrap().parent_chat_id.as_deref(), Some(manager.as_str()));
+    assert_eq!(sandbox_of(&rig, &successor), (SandboxLevel::ReadOnly, false), "the successor is narrowed to the parent");
+    rig.core.shutdown().await;
+}
+
+/// A Reviewer start that queued its message and stopped before adopting is
+/// surfaced by the next start, which is refused with the check-role wording,
+/// not the Manager's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_half_started_reviewer_refuses_a_second_start_in_check_role_words() {
+    let (rig, manager) = lead_rig().await;
+    let item = lead_item(&rig, "Half started", None, json!({})).await;
+    let check = |op: &str| {
+        let mut p = params(&rig, op, &format!("Check this slice {op}"));
+        p.work_item_id = item.clone();
+        p.parent_chat_id = Some(manager.clone());
+        p.standing_role = Some(Reviewer);
+        p
+    };
+    let launcher = service(&rig);
+    launcher.inject_fault(Some(LaunchStep::RoleAdopted));
+    assert!(launcher.create_chat_for_work_item(&check("half")).await.is_err(), "stops before adopting");
+    launcher.inject_fault(None);
+    let refused = launcher.create_chat_for_work_item(&check("second")).await.unwrap_err();
+    assert!(refused.message.contains("This item already has a Reviewer"), "{}", refused.message);
+    assert!(!refused.message.contains("Manager already started"), "{}", refused.message);
+    assert_eq!(rig.core.workspace.standing_role_chat(Reviewer, &item).as_deref(), Some(derive_id("half", roles::CHAT).as_str()));
+    rig.core.shutdown().await;
+}
