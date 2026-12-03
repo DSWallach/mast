@@ -2293,6 +2293,7 @@ const ALERT_HUE_FLOOR: f32 = 0.05;
 /// default to, outside its listed exceptions.
 /// The smallest hue gap two default role colours keep, outside the listed
 /// exceptions of the all-theme test: the last of [`ROLE_HUE_TIERS`].
+#[cfg(test)]
 const ROLE_HUE_FLOOR: f32 = ROLE_HUE_TIERS[ROLE_HUE_TIERS.len() - 1].0;
 const ROLE_HUE_TIERS: [(f32, f32); 4] = [
     (ROLE_HUE_GAP, 0.08),
