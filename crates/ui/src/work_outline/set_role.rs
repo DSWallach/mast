@@ -30,6 +30,16 @@ pub(crate) const PACKET_LIMIT: usize = 8_000;
 // path in `open_start_chat_as`. True once `StandingRoleKind::Coordinator` and item roles land.
 pub(crate) const COORDINATORS_SUPPORTED: bool = false;
 
+/// Whether this host can start or adopt a role on a non-project item.
+// TODO(A7): wire the dialog's Start / Use existing to the item-role start path
+// A2 exposes (create_chat standingRole lead/coordinator), then flip this.
+// Until then every Set Manager / Set Coordinator entry is disabled, never an
+// entry that always errors.
+pub(crate) const ITEM_ROLES_SUPPORTED: bool = false;
+
+/// The reason the entries show while [`ITEM_ROLES_SUPPORTED`] is off.
+pub(crate) const ITEM_ROLES_PENDING: &str = "Available once item roles are enabled";
+
 /// The role the user is setting on an item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RoleChoice {
@@ -170,6 +180,17 @@ pub(crate) fn refusal(
     item_id: &str,
     choice: RoleChoice,
 ) -> Option<String> {
+    refusal_with(snapshot, item_id, choice, ITEM_ROLES_SUPPORTED)
+}
+
+/// [`refusal`] with the item-roles gate given, so the rules behind it stay
+/// testable while the gate is off.
+fn refusal_with(
+    snapshot: Option<&WorkOutlineSnapshot>,
+    item_id: &str,
+    choice: RoleChoice,
+    item_roles: bool,
+) -> Option<String> {
     let Some(snapshot) = snapshot else {
         return Some("This Space's outline is not loaded".into());
     };
@@ -181,6 +202,9 @@ pub(crate) fn refusal(
     }
     if item.is_project {
         return Some("A project's Manager is set from its own row".into());
+    }
+    if !item_roles {
+        return Some(ITEM_ROLES_PENDING.into());
     }
     let gated = choice == RoleChoice::Coordinator && !COORDINATORS_SUPPORTED;
     let Some(kind) = choice.standing_kind().filter(|_| !gated) else {
@@ -237,7 +261,7 @@ mod tests {
     #[test]
     fn a_child_of_a_live_role_may_set_a_manager_and_reports_to_it() {
         let snapshot = snapshot();
-        assert_eq!(refusal(Some(&snapshot), API_AUTH, RoleChoice::Manager), None);
+        assert_eq!(refusal_with(Some(&snapshot), API_AUTH, RoleChoice::Manager, true), None);
         let parent = nearest_live_role(&snapshot, API_AUTH).unwrap();
         assert_eq!((parent.scope_item_id.as_str(), parent.chat_id.as_str()), (API, CHAT_API));
         let chain = reports_to_chain(&snapshot, API_AUTH, RoleChoice::Manager);
@@ -248,7 +272,7 @@ mod tests {
     #[test]
     fn refusals_name_their_reason() {
         let mut snapshot = snapshot();
-        let reason = |snapshot: &WorkOutlineSnapshot, item: &str, choice| refusal(Some(snapshot), item, choice).unwrap();
+        let reason = |snapshot: &WorkOutlineSnapshot, item: &str, choice| refusal_with(Some(snapshot), item, choice, true).unwrap();
         assert!(reason(&snapshot, API, RoleChoice::Manager).contains("project"));
         assert!(reason(&snapshot, API_AUTH, RoleChoice::Coordinator).contains("not available"));
         assert_eq!(refusal(None, API_AUTH, RoleChoice::Manager).unwrap(), "This Space's outline is not loaded");
@@ -266,6 +290,15 @@ mod tests {
             Some("x".repeat(PACKET_LIMIT + 10));
         let packet = role_packet(&snapshot, API_AUTH);
         assert!(packet.over() && packet.fraction() == 1.0);
-        assert!(refusal(Some(&snapshot), API_AUTH, RoleChoice::Manager).unwrap().contains("over the 8000 limit"));
+        assert!(refusal_with(Some(&snapshot), API_AUTH, RoleChoice::Manager, true).unwrap().contains("over the 8000 limit"));
+    }
+
+    #[test]
+    fn every_item_role_entry_is_disabled_while_item_roles_are_off() {
+        assert!(!ITEM_ROLES_SUPPORTED);
+        let snapshot = snapshot();
+        for choice in [RoleChoice::Manager, RoleChoice::Coordinator] {
+            assert_eq!(refusal(Some(&snapshot), API_AUTH, choice).as_deref(), Some(ITEM_ROLES_PENDING));
+        }
     }
 }

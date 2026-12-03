@@ -771,29 +771,9 @@ impl OutlineView {
             }
         }
         if let Some(chat) = compact_chat {
-            let mut chat_entries = vec![
-                MenuEntry::new(
-                    "open-chat",
-                    "Open Chat",
-                    icons::CHAT_ROUND_LINE,
-                    MenuAction::Outline(OutlineNavKey::OpenSelected),
-                ),
-                MenuEntry::new(
-                    "open-full-chat",
-                    "Open Full Chat",
-                    icons::WINDOW_MAXIMIZE,
-                    MenuAction::Command(WorkOutlineCommand::OpenFullChat),
-                ),
-                MenuEntry::new(
-                    "archive-chat",
-                    "Archive Chat",
-                    icons::ARCHIVE_MINIMALISTIC,
-                    MenuAction::ArchiveChat(chat.chat.id.clone()),
-                ),
-            ];
-            // The Archive shortcut stays the item's; this one is the Chat's.
-            chat_entries[2].hint = HintKey::None;
-            chat_entries[0].separator_before = true;
+            // A folded role Chat is archived through its role's hand-off, not
+            // from here.
+            let chat_entries = folded_chat_entries(&chat.chat.id, item.compact_chat.is_none());
             let at = entries
                 .iter()
                 .position(|e| e.id == "start-chat")
@@ -1103,6 +1083,39 @@ pub(crate) fn space_root_listener(
     })
 }
 
+/// The Chat entries of an item row with a Chat folded into it. A combined
+/// role's Chat gets no "Archive Chat": archiving the role's holder from the
+/// item menu would orphan the role.
+fn folded_chat_entries(chat_id: &str, combined_role: bool) -> Vec<MenuEntry> {
+    let mut entries = vec![
+        MenuEntry::new(
+            "open-chat",
+            "Open Chat",
+            icons::CHAT_ROUND_LINE,
+            MenuAction::Outline(OutlineNavKey::OpenSelected),
+        ),
+        MenuEntry::new(
+            "open-full-chat",
+            "Open Full Chat",
+            icons::WINDOW_MAXIMIZE,
+            MenuAction::Command(WorkOutlineCommand::OpenFullChat),
+        ),
+    ];
+    if !combined_role {
+        let mut archive = MenuEntry::new(
+            "archive-chat",
+            "Archive Chat",
+            icons::ARCHIVE_MINIMALISTIC,
+            MenuAction::ArchiveChat(chat_id.to_owned()),
+        );
+        // The Archive shortcut stays the item's; this one is the Chat's.
+        archive.hint = HintKey::None;
+        entries.push(archive);
+    }
+    entries[0].separator_before = true;
+    entries
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1296,5 +1309,13 @@ mod tests {
         let ids: Vec<_> = menu.entries.iter().map(|entry| entry.id).collect();
         assert_eq!(ids, ["start-manager"]);
         assert_eq!(menu.entries[0].label, "Start Manager");
+    }
+
+    #[test]
+    fn a_combined_role_chat_gets_no_archive_chat_entry() {
+        let ids = |combined| folded_chat_entries("c1", combined).iter().map(|e| e.id).collect::<Vec<_>>();
+        assert_eq!(ids(false), ["open-chat", "open-full-chat", "archive-chat"]);
+        assert_eq!(ids(true), ["open-chat", "open-full-chat"]);
+        assert_eq!(folded_chat_entries("c1", false)[2].hint, HintKey::None);
     }
 }

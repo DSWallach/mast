@@ -17,7 +17,8 @@ pub(super) struct SetRoleDialog {
     item_title: String,
     choice: RoleChoice,
     packet: RolePacket,
-    chain: Vec<String>,
+    /// The reports-to chain per role, by `RoleChoice::index`.
+    chains: [Vec<String>; 2],
     refusals: [Option<String>; 2],
     /// Ordinary chats that could be adopted, newest first.
     candidates: Vec<(String, String)>,
@@ -49,7 +50,7 @@ impl Shell {
         let snapshot = state.work_outline(space_id).snapshot().cloned();
         let refusals = [RoleChoice::Manager, RoleChoice::Coordinator]
             .map(|choice| set_role::refusal(snapshot.as_deref(), item_id, choice));
-        let (item_title, packet, chain, candidates) = match snapshot.as_deref() {
+        let (item_title, packet, chains, candidates) = match snapshot.as_deref() {
             Some(snapshot) => {
                 let in_a_role = |id: &str| {
                     snapshot
@@ -73,7 +74,8 @@ impl Shell {
                 (
                     snapshot.item(item_id).map(|item| item.title.clone()).unwrap_or_default(),
                     set_role::role_packet(snapshot, item_id),
-                    set_role::reports_to_chain(snapshot, item_id, choice),
+                    [RoleChoice::Manager, RoleChoice::Coordinator]
+                        .map(|choice| set_role::reports_to_chain(snapshot, item_id, choice)),
                     chats
                         .into_iter()
                         .take(MAX_CANDIDATES)
@@ -81,7 +83,7 @@ impl Shell {
                         .collect(),
                 )
             }
-            None => (String::new(), RolePacket { chars: 0, limit: set_role::PACKET_LIMIT }, Vec::new(), Vec::new()),
+            None => (String::new(), RolePacket { chars: 0, limit: set_role::PACKET_LIMIT }, [Vec::new(), Vec::new()], Vec::new()),
         };
         // Start on the first role that is not refused, so the dialog opens on
         // something usable when only one of the two is.
@@ -97,7 +99,7 @@ impl Shell {
                 item_title,
                 choice,
                 packet,
-                chain,
+                chains,
                 refusals,
                 candidates,
                 use_existing: false,
@@ -220,15 +222,16 @@ pub(super) fn set_role_card(dialog: &SetRoleDialog, viewport_height: f32, theme:
         cards = cards.child(card);
     }
 
+    let chain_labels = &dialog.chains[dialog.choice.index()];
     let mut chain = div().flex().flex_col().gap(px(2.0));
     if variant == 1 {
-        chain = chain.child(div().text_color(theme.text_muted).child(SharedString::from(dialog.chain.join(" \u{203a} "))));
+        chain = chain.child(div().text_color(theme.text_muted).child(SharedString::from(chain_labels.join(" \u{203a} "))));
     }
-    for (ix, label) in dialog.chain.iter().enumerate().filter(|_| variant != 1) {
+    for (ix, label) in chain_labels.iter().enumerate().filter(|_| variant != 1) {
         chain = chain.child(
             div()
                 .pl(px(12.0 * ix as f32))
-                .text_color(if ix + 1 == dialog.chain.len() { theme.text } else { theme.text_muted })
+                .text_color(if ix + 1 == chain_labels.len() { theme.text } else { theme.text_muted })
                 .child(SharedString::from(format!("{} {label}", if ix == 0 { "" } else { "\u{21b3}" }))),
         );
     }

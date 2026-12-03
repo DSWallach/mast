@@ -601,9 +601,14 @@ pub(crate) fn flatten(
     model
 }
 
-/// A pinned session row: a Chat, or a Manager whose current Chat is pinned.
+/// A pinned session row: a Chat, a role whose current Chat is pinned, or an
+/// item row with a pinned role Chat folded into it.
 fn is_pinned_session(node: &Node, pins: &HashSet<String>) -> bool {
     match &node.kind {
+        OutlineRowKind::Item(ItemRow {
+            combined_chat: Some(chat),
+            ..
+        }) => pins.contains(&chat.chat.id),
         OutlineRowKind::Chat(row) => !row.dangling && pins.contains(&row.chat.id),
         OutlineRowKind::Role(RoleRow {
             chat_id: Some(chat_id),
@@ -1788,6 +1793,29 @@ pub(crate) mod tests {
         assert_eq!(role, item + 1, "the role row comes first among the children");
         assert_eq!(model.rows[role].role().unwrap().kind, RoleRowKind::ItemManager);
         assert!(model.row(&row_key::manager("s1", UI)).is_none(), "no placeholder for a plain item");
+    }
+
+    #[test]
+    fn a_pinned_item_manager_folded_into_its_item_stays_under_a_collapsed_ancestor() {
+        let mut snapshot = fixture_snapshot("s1");
+        snapshot.standing_roles.push(manager_role(API_AUTH, Some(CHAT_AUTH), &[CHAT_AUTH]));
+        let spaces = [ready("s1", "Repo", snapshot)];
+        let chats = fixture_chats("s1");
+        let collapsed: HashSet<String> = [row_key::item("s1", API)].into();
+        let item = row_key::item("s1", API_AUTH);
+
+        let unpinned = flatten(&spaces, &chats, &collapsed, &combined(opts()));
+        assert!(unpinned.position(&item).is_none());
+
+        let options = combined(OutlineOptions {
+            pinned_chats: [CHAT_AUTH.to_string()].into_iter().collect(),
+            ..opts()
+        });
+        let model = flatten(&spaces, &chats, &collapsed, &options);
+        assert_unique_rows(&model);
+        let at = model.position(&item).expect("the pinned combined row stays visible");
+        assert!(model.rows[at].item().unwrap().combined_role.is_some());
+        assert_eq!(model.position(&row_key::chat(CHAT_AUTH)), Some(at));
     }
 
     #[test]
