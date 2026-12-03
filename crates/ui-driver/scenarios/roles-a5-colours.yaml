@@ -8,7 +8,7 @@ world: { preset: roles-rows, seed: 1 }
 screenshot: every-step
 steps:
   - expect:
-      visible: "button[name='Dark theme polish']"
+      visible: "button[name='Keyboard navigation']"
       timeout_ms: 10000
     caption: The outline shows the role rows in their default colours.
   - key: "mod-,"
@@ -37,7 +37,7 @@ steps:
   - key: "escape"
     caption: Close Settings.
   - expect:
-      visible: "button[name='Dark theme polish']"
+      visible: "button[name='Keyboard navigation']"
     criterion: REQ-38.repaint
     caption: The Coordinator's row strip repaints in pink (checked on this frame).
   - key: "mod-,"
