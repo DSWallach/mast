@@ -440,14 +440,6 @@ pub(crate) fn walkthrough_step_row<T: Styled + FluentBuilder>(
         .when(selected, |row| row.bg(theme.element_active))
 }
 
-pub(crate) fn walkthrough_navigation<T: Styled + FluentBuilder>(element: T, _theme: &Theme) -> T {
-    element
-}
-
-pub(crate) fn walkthrough_notes<T: Styled + FluentBuilder>(element: T, _theme: &Theme) -> T {
-    element
-}
-
 /// Icon action in the changes pane header.
 pub(crate) fn changes_header_toggle(
     id: &'static str,

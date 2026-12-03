@@ -35,7 +35,7 @@ impl ArtifactTab {
     ) -> Vec<AnyElement> {
         let guided = theme.ui_style.behavior.detail_columns;
         let header = |label: &'static str| {
-            crate::components::table_parts::rail_label(&theme)
+            crate::components::table_parts::rail_label(theme)
                 .child(label)
                 .into_any_element()
         };
@@ -120,7 +120,7 @@ impl ArtifactTab {
             }
             out.push(header("Stored"));
             out.push(
-                crate::components::table_parts::rail_note(&theme)
+                crate::components::table_parts::rail_note(theme)
                     .debug_selector(|| "artifact-rail-stored".into())
                     .child(SharedString::from(format!(
                         "{} · not in git",
