@@ -913,7 +913,7 @@ async fn seed_reparent(
     let remote = core.workspace.chat(chat(SmallWorld::REPARENT_REMOTE_CHAT)).map_err(|e| e.to_string())?
         .ok_or("the remote chat row is missing")?;
     core.workspace
-        .import_chat_row(&mast_doc::Chat { device_id: "other-device".into(), ..remote })
+        .import_chat_row(&mast_proto::Chat { device_id: "other-device".into(), ..remote })
         .map_err(|e| e.to_string())?;
     core.workspace
         .set_chat_parent(chat(SmallWorld::REPARENT_REMOTE_CHAT), Some(chat(SmallWorld::REPARENT_LEAD_CHAT)), "fixture", world.clock_ms)?;
