@@ -324,6 +324,7 @@ impl Overview {
                         .last_message_at
                         .unwrap_or(chat.created_at)
                         .timestamp_millis(),
+                    launch_role: chat.launch_role,
                     tool_failures,
                 }
             })

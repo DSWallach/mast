@@ -356,6 +356,7 @@ pub(crate) fn preview_chats() -> Vec<OutlineChat> {
         pr_number: None,
         visible: true,
         activity,
+        launch_role: None,
         tool_failures: None,
     };
     vec![chat("preview-manager-1", "Release Manager (earlier)", 1), chat("preview-manager-2", "Release Manager", 3), chat("preview-spare", "Spec cleanup", 2)]

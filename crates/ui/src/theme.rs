@@ -620,6 +620,9 @@ pub struct Theme {
     role_colors: Arc<BTreeMap<RoleColorKey, RoleColors>>,
     /// Whether Worker rows wear the Worker colour; off by default.
     worker_colour: bool,
+    /// The derived role accents, computed once per palette (see
+    /// [`RoleAccentCache`]).
+    role_accent_cache: RoleAccentCache,
     /// The persisted policy that resolved [`Self::surface_treatment`].
     pub surface_preference: SurfacePreference,
     /// The effective treatment after applying [`Self::surface_preference`] to
@@ -846,6 +849,73 @@ impl Theme {
     /// clear of the pinned accent and the danger and warning roles, so the
     /// two never read alike after a palette or accent change.
     pub fn manager_accent(&self) -> Hsla {
+        self.role_accents().manager
+    }
+
+    fn coordinator_accent(&self) -> Hsla {
+        self.role_accents().coordinator
+    }
+
+    fn verifier_accent(&self) -> Hsla {
+        self.role_accents().verifier
+    }
+
+    fn reviewer_accent(&self) -> Hsla {
+        self.role_accents().reviewer
+    }
+
+    /// Workers are the plainest role: a hue clear of every other role when the
+    /// palette has one left, otherwise a quiet neutral.
+    fn worker_accent(&self) -> Hsla {
+        self.role_accents().worker
+    }
+
+    /// The derived role accents for the current palette. Every outline row
+    /// asks for them, so they are computed once and reused until a colour
+    /// they derive from changes.
+    fn role_accents(&self) -> RoleAccents {
+        let inputs = RoleAccentInputs::of(self);
+        let mut cache = self
+            .role_accent_cache
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((cached_inputs, accents)) = *cache
+            && cached_inputs == inputs
+        {
+            return accents;
+        }
+        let accents = self.compute_role_accents();
+        *cache = Some((inputs, accents));
+        accents
+    }
+
+    fn compute_role_accents(&self) -> RoleAccents {
+        let manager = self.compute_manager_accent();
+        let coordinator = self.compute_coordinator_accent(manager);
+        // The Lead strip as painted: the lighter Manager strip over the
+        // background, whose hue drifts on tinted backgrounds.
+        let lead_paint = flatten(manager.opacity(0.6), self.bg);
+        let pinned = self.pinned_accent();
+        let verifier = self
+            .extra_role_accent(&[manager, lead_paint, pinned, coordinator])
+            .unwrap_or_else(|| self.role_grey(0.85));
+        let reviewer = self
+            .extra_role_accent(&[manager, lead_paint, pinned, coordinator, verifier])
+            .unwrap_or_else(|| self.role_grey(0.7));
+        let worker = self
+            .extra_role_accent(&[manager, lead_paint, pinned, coordinator, verifier, reviewer])
+            .unwrap_or_else(|| self.role_grey(0.55));
+        RoleAccents {
+            manager,
+            coordinator,
+            verifier,
+            reviewer,
+            worker,
+        }
+    }
+
+    fn compute_manager_accent(&self) -> Hsla {
         let pinned = self.pinned_accent();
         [5, 6, 4, 2, 3]
             .into_iter()
@@ -870,9 +940,9 @@ impl Theme {
             })
     }
 
-    fn coordinator_accent(&self) -> Hsla {
+    fn compute_coordinator_accent(&self, manager: Hsla) -> Hsla {
         let protected = [
-            (self.manager_accent(), 0.12),
+            (manager, 0.12),
             (self.pinned_accent(), 0.12),
             (self.danger, 0.08),
             (self.warning, 0.08),
@@ -907,54 +977,10 @@ impl Theme {
         best.map_or_else(|| flatten(self.text_muted, self.bg), |(color, _)| color)
     }
 
-    /// The Lead strip as painted: the lighter Manager strip over the
-    /// background, whose hue drifts on tinted backgrounds.
-    fn lead_paint(&self) -> Hsla {
-        flatten(self.manager_accent().opacity(0.6), self.bg)
-    }
-
     /// A true grey (no hue for the similarity check to trip on) at the
     /// lightness of the muted text blended `weight` over the background.
     fn role_grey(&self, weight: f32) -> Hsla {
         hsla(0.0, 0.0, flatten(self.text_muted.opacity(weight), self.bg).l, 1.0)
-    }
-
-    fn verifier_accent(&self) -> Hsla {
-        let taken = [
-            self.manager_accent(),
-            self.lead_paint(),
-            self.pinned_accent(),
-            self.coordinator_accent(),
-        ];
-        self.extra_role_accent(&taken)
-            .unwrap_or_else(|| self.role_grey(0.85))
-    }
-
-    fn reviewer_accent(&self) -> Hsla {
-        let taken = [
-            self.manager_accent(),
-            self.lead_paint(),
-            self.pinned_accent(),
-            self.coordinator_accent(),
-            self.verifier_accent(),
-        ];
-        self.extra_role_accent(&taken)
-            .unwrap_or_else(|| self.role_grey(0.7))
-    }
-
-    /// Workers are the plainest role: a hue clear of every other role when the
-    /// palette has one left, otherwise a quiet neutral.
-    fn worker_accent(&self) -> Hsla {
-        let taken = [
-            self.manager_accent(),
-            self.lead_paint(),
-            self.pinned_accent(),
-            self.coordinator_accent(),
-            self.verifier_accent(),
-            self.reviewer_accent(),
-        ];
-        self.extra_role_accent(&taken)
-            .unwrap_or_else(|| self.role_grey(0.55))
     }
 
     /// A default for a role added after the Manager, pinned and Coordinator
@@ -1424,6 +1450,7 @@ impl Theme {
             accent_selection: AccentSelection::Preset(accent_color.into()),
             role_colors: Arc::default(),
             worker_colour: false,
+            role_accent_cache: RoleAccentCache::default(),
             surface_preference: SurfacePreference::ThemeDefault,
             surface_treatment: SurfaceTreatment::Frosted,
             accent_color,
@@ -1507,6 +1534,7 @@ impl Theme {
             accent_selection: AccentSelection::Preset(accent_color.into()),
             role_colors: Arc::default(),
             worker_colour: false,
+            role_accent_cache: RoleAccentCache::default(),
             surface_preference: SurfacePreference::ThemeDefault,
             surface_treatment: SurfaceTreatment::Frosted,
             accent_color,
@@ -2217,6 +2245,62 @@ pub fn relative_luminance(color: Hsla) -> f32 {
     0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
 }
 
+/// The role accents derived from a palette (see [`Theme::role_accents`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct RoleAccents {
+    manager: Hsla,
+    coordinator: Hsla,
+    verifier: Hsla,
+    reviewer: Hsla,
+    worker: Hsla,
+}
+
+/// Every theme colour the role accents derive from. Theme fields are public
+/// and can change after construction, so the cache compares these instead of
+/// trusting a fill-once value.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct RoleAccentInputs {
+    ansi: [Hsla; 5],
+    bg: Hsla,
+    accent: Hsla,
+    danger: Hsla,
+    warning: Hsla,
+    text: Hsla,
+    text_muted: Hsla,
+    dark: bool,
+}
+
+impl RoleAccentInputs {
+    fn of(theme: &Theme) -> Self {
+        let ansi = &theme.terminal.ansi;
+        Self {
+            ansi: [ansi[2], ansi[3], ansi[4], ansi[5], ansi[6]],
+            bg: theme.bg,
+            accent: theme.pinned_accent(),
+            danger: theme.danger,
+            warning: theme.warning,
+            text: theme.text,
+            text_muted: theme.text_muted,
+            dark: theme.appearance.is_dark(),
+        }
+    }
+}
+
+/// The last computed [`RoleAccents`] with the inputs they came from. A clone
+/// carries the cached value along (it is still valid for the same inputs).
+#[derive(Debug, Default)]
+struct RoleAccentCache(std::sync::Mutex<Option<(RoleAccentInputs, RoleAccents)>>);
+
+impl Clone for RoleAccentCache {
+    fn clone(&self) -> Self {
+        let cached = *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self(std::sync::Mutex::new(cached))
+    }
+}
+
 pub(crate) fn hue_distance(a: Hsla, b: Hsla) -> f32 {
     let distance = (a.h - b.h).abs();
     distance.min(1.0 - distance)
@@ -2464,6 +2548,23 @@ mod tests {
             let painted = painted.with_worker_colour(true);
             assert_eq!(painted.role_strip(RoleColorKey::Worker).a, 1.0);
             assert!(painted.role_border(RoleColorKey::Worker).is_some());
+        }
+    }
+
+    #[test]
+    fn cached_role_accents_follow_a_changed_palette() {
+        for appearance in [Appearance::Light, Appearance::Dark] {
+            let mut theme = Theme::for_appearance(appearance);
+            let first = theme.role_accents();
+            assert_eq!(first, theme.compute_role_accents());
+            assert_eq!(theme.clone().role_accents(), first, "a clone keeps the cached accents");
+            // Moving the pinned accent onto the Manager hue must recompute.
+            theme.accent = first.manager;
+            let moved = theme.role_accents();
+            assert_eq!(moved, theme.compute_role_accents());
+            assert_ne!(moved.manager, first.manager);
+            theme.terminal.ansi[5] = theme.danger;
+            assert_eq!(theme.role_accents(), theme.compute_role_accents());
         }
     }
 
