@@ -2653,10 +2653,10 @@ async fn create_chat_standing_role_lead_reaches_the_launch_and_needs_an_item() {
         .unwrap_err();
     assert!(err.to_string().contains("needs a workItemId"), "{err}");
     let err = tools
-        .call("create_chat", json!({ "idempotencyKey": "lead-3", "workItemId": "item-slice", "prompt": "x", "standingRole": "manager" }))
+        .call("create_chat", json!({ "idempotencyKey": "lead-3", "workItemId": "item-slice", "prompt": "x", "standingRole": "assistant" }))
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("must be \"lead\""), "{err}");
+    assert!(err.to_string().contains("must be \"lead\" or \"manager\""), "{err}");
     assert_eq!(world.agent_calls(agent_tool_names::LAUNCH_CHILD_CHAT).len(), 2);
 }
 

@@ -2348,6 +2348,36 @@ impl OrchestratorWakes {
                     last_active: chat.last_message_at.unwrap_or(chat.created_at).timestamp_millis(),
                 };
                 let prev = state.chats.insert(chat.id.clone(), info.clone());
+                // A reparented worker's events still held for its old parent
+                // follow it to the new one; events already delivered stay. A
+                // worker that had no parent had its events held wherever its
+                // work item routed them; those follow it too.
+                if seeded
+                    && let Some(previous) = prev.as_ref()
+                    && previous.parent != info.parent
+                    && (previous.parent.is_some() || info.parent.is_some())
+                {
+                    let sources = match previous.parent.as_deref() {
+                        Some(old) => vec![hand_off_destination(&state.handed_off_to, old).to_owned()],
+                        None => state.core.holders_of_worker_held(&chat.id),
+                    };
+                    if let Some(to) = parents_of(&state, &chat.id).into_iter().next() {
+                        for from in sources {
+                            let ids = state.core.retarget_worker_held(&from, &to, &chat.id);
+                            if ids.is_empty() {
+                                continue;
+                            }
+                            let ids: HashSet<String> = ids.into_iter().collect();
+                            if let Some(persistence) = lock(&self.inner.event_turns.persistence).as_mut() {
+                                persistence.store.transfer(&from, &to, &ids);
+                                if let Err(error) = persistence.write() {
+                                    tracing::warn!(%error, "could not save wake events moved with a reparented chat");
+                                }
+                            }
+                            recorded.insert(to.clone());
+                        }
+                    }
+                }
                 if info.archived && prev.as_ref().is_none_or(|previous| !previous.archived) {
                     archived.push(chat.id.clone());
                     // An archived worker's autonomous-rail state is dropped.

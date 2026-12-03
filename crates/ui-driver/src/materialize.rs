@@ -881,7 +881,43 @@ pub(crate) async fn materialize_engine(
     if world.preset == SmallWorld::HANDOFF_DIRECTIVES {
         seed_directives(core, &client, world).await?;
     }
+    if world.preset == SmallWorld::REPARENT {
+        seed_reparent(core, &client, world).await?;
+    }
     materialize_feature_data(scratch, world, core, &client).await
+}
+
+/// A Manager over project item 3, a Lead over item 4, a worker parented to the Manager and a chat on
+/// another device parented to the Lead.
+async fn seed_reparent(
+    core: &EngineCore,
+    client: &mast_rpc::RpcClient,
+    world: &SmallWorld,
+) -> Result<(), String> {
+    let project = &world.items[SmallWorld::REPARENT_PROJECT];
+    let lead_item = &world.items[SmallWorld::REPARENT_LEAD_ITEM];
+    let chat = |index: usize| world.chats[index].id.as_str();
+    let mark_project = WorkOutlineMutation::UpdateWorkItem(mast_proto::UpdateWorkItemParams {
+        work_item_id: project.id.clone(),
+        changes: mast_proto::WorkItemChanges { is_project: Some(true), ..Default::default() },
+        operation_id: format!("{}-project", project.operation_id),
+    });
+    outline(client, serde_json::to_value(mark_project).map_err(|e| e.to_string())?).await?;
+    core.workspace
+        .adopt_standing_role(mast_proto::StandingRoleKind::Manager, &project.id, chat(SmallWorld::REPARENT_MANAGER_CHAT), &[])?;
+    core.workspace
+        .adopt_standing_role(mast_proto::StandingRoleKind::Lead, &lead_item.id, chat(SmallWorld::REPARENT_LEAD_CHAT), &[])?;
+    core.workspace
+        .set_chat_parent(chat(SmallWorld::REPARENT_WORKER_CHAT), Some(chat(SmallWorld::REPARENT_MANAGER_CHAT)), "fixture", world.clock_ms)?;
+    // The row as another device's sync would deliver it: hosted elsewhere.
+    let remote = core.workspace.chat(chat(SmallWorld::REPARENT_REMOTE_CHAT)).map_err(|e| e.to_string())?
+        .ok_or("the remote chat row is missing")?;
+    core.workspace
+        .import_chat_row(&mast_proto::Chat { device_id: "other-device".into(), ..remote })
+        .map_err(|e| e.to_string())?;
+    core.workspace
+        .set_chat_parent(chat(SmallWorld::REPARENT_REMOTE_CHAT), Some(chat(SmallWorld::REPARENT_LEAD_CHAT)), "fixture", world.clock_ms)?;
+    Ok(())
 }
 
 async fn materialize_feature_data(

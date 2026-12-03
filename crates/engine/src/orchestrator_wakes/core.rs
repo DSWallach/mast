@@ -369,6 +369,49 @@ impl WakeCore {
         }
     }
 
+    /// The orchestrators holding undelivered events about `worker`, sorted.
+    pub fn holders_of_worker_held(&self, worker: &str) -> Vec<String> {
+        let mut holders: Vec<String> = self
+            .orchs
+            .iter()
+            .filter(|(_, orch)| orch.held.iter().any(|event| event.worker_chat_id == worker))
+            .map(|(id, _)| id.clone())
+            .collect();
+        holders.sort();
+        holders
+    }
+
+    /// Move the events still held for `from` about one `worker` to `to`, when
+    /// that worker was reparented. Delivered history stays with `from`. Returns
+    /// the moved event ids. The caller serializes this with delivery.
+    pub fn retarget_worker_held(&mut self, from: &str, to: &str, worker: &str) -> Vec<String> {
+        if from == to {
+            return Vec::new();
+        }
+        let Some(source) = self.orchs.get_mut(from) else {
+            return Vec::new();
+        };
+        let (moved, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut source.held).into_iter().partition(|event| event.worker_chat_id == worker);
+        source.held = kept;
+        if source.held.is_empty() {
+            source.window_start_ms = None;
+        }
+        let mut ids = Vec::new();
+        let destination = self.orchs.entry(to.to_owned()).or_default();
+        for event in moved {
+            if destination.held.iter().any(|existing| existing.id == event.id) {
+                continue;
+            }
+            ids.push(event.id.clone());
+            push_log(destination, event.clone(), false);
+            destination.held.push(event);
+        }
+        if !ids.is_empty() && destination.window_start_ms.is_none() {
+            destination.window_start_ms = Some(destination.held.iter().map(|event| event.at_ms).min().unwrap_or_default());
+        }
+        ids
+    }
+
     /// Orchestrators with held events, for re-evaluation after a state change.
     pub fn orchestrators_with_held(&self) -> Vec<String> {
         self.orchs

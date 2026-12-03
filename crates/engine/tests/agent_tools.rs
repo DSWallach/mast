@@ -2617,11 +2617,14 @@ async fn launching_a_child_with_a_standing_role_reaches_the_lead_rules() {
     assign_chat(&rig, "role-root-assignment", CHAT, &root).await;
     let lease = rig.core.sessions.agent_tokens().mint(CHAT, "run-role", SPACE, &rig.core.device_id);
     let token = lease.token().to_owned();
-    // Only a Lead can be asked for.
+    // Only a Lead or a Manager can be asked for, and only by a Manager.
     let mut other = launch_args("role-manager", &task, "workspace-write");
     other["standingRole"] = json!("manager");
+    let err = tool(&rig, &token, "chat_launch_child_for_item", other.clone()).await.unwrap_err();
+    assert!(err.contains("agent-tools/invalid") && err.contains("only a Manager can start a Manager"), "{err}");
+    other["standingRole"] = json!("assistant");
     let err = tool(&rig, &token, "chat_launch_child_for_item", other).await.unwrap_err();
-    assert!(err.contains("agent-tools/invalid") && err.contains("lead"), "{err}");
+    assert!(err.contains("agent-tools/invalid") && err.contains("lead or a manager"), "{err}");
     // The request reaches the Lead launch rules: this coordinator is no Manager.
     let mut lead = launch_args("role-lead", &task, "read-only");
     lead["standingRole"] = json!("lead");
@@ -5438,6 +5441,110 @@ async fn an_admin_resolves_requests_and_accepts_proposals_with_its_own_attributi
     assert_eq!(resolution.by.chat_id.as_deref(), Some(CHAT));
     assert!(resolution.note.as_deref().unwrap().contains("by admin chat"));
     assert_eq!(snap.instructions.iter().find(|i| i.id == rule).unwrap().text, "New rule.");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_admin_reparent_always_waits_for_the_users_approval_even_when_bulk_confirmation_is_skipped() {
+    let rig = rig().await;
+    let a = create_item(&rig, "op-a", "Alpha", None).await;
+    assign_chat(&rig, "assign-admin", CHAT, &a).await;
+    for id in ["rp-child", "rp-parent"] {
+        rig.client.call(methods::MUTATE, json!({"op":"createChat", "chatId":id, "spaceId":SPACE, "deviceId":rig.core.device_id})).await.unwrap();
+    }
+    let lease = rig.core.sessions.agent_tokens().mint(CHAT, "run-1", SPACE, &rig.core.device_id);
+    let token = lease.token().to_owned();
+    grant(&rig, CHAT, Some(36000), true).await;
+    let steps = json!([{ "op": "reparent_chat", "chatId": "rp-child", "parentChatId": "rp-parent" }]);
+    let parent_of = || rig.core.workspace.chat("rp-child").unwrap().unwrap().parent_chat_id;
+    let ask = admin(&rig, &token, json!({ "idempotencyKey": "rp1", "steps": steps })).await.unwrap();
+    assert_eq!(ask["needsApproval"], true, "{ask}");
+    assert_eq!(parent_of(), None, "nothing ran");
+    let confirm = ask["confirmToken"].as_str().unwrap().to_owned();
+    let request_id = ask["requestId"].as_str().unwrap().to_owned();
+    let request = snapshot(&rig).user_action_requests.into_iter().find(|r| r.id == request_id).unwrap();
+    assert!(request.text.starts_with("Approve ownership change"), "{}", request.text);
+    let with_token = json!({ "idempotencyKey": "rp1", "steps": steps, "confirmToken": confirm });
+    let err = admin(&rig, &token, with_token.clone()).await.unwrap_err();
+    assert!(err.contains("not approved"), "{err}");
+    assert_eq!(parent_of(), None);
+    // An outline step cannot ride along in the same call.
+    let mixed = json!([{ "op": "reparent_chat", "chatId": "rp-child", "parentChatId": "rp-parent" }, { "op": "rename", "itemId": a, "title": "X" }]);
+    assert!(admin(&rig, &token, json!({ "idempotencyKey": "rp2", "steps": mixed })).await.unwrap_err().contains("own call"));
+    // Only the user's own approval counts.
+    rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({
+        "op": "resolveUserActionRequest", "userActionRequestId": request_id,
+        "outcome": "approved", "via": "card", "operationId": "user-approves-rp" })).await.unwrap();
+    let done = admin(&rig, &token, with_token).await.unwrap();
+    assert_eq!(done["applied"], 1, "{done}");
+    assert_eq!(parent_of().as_deref(), Some("rp-parent"));
+    // An admin cannot adopt a Manager.
+    let adopt = json!([{ "op": "adopt_manager", "projectId": a, "chatId": "rp-child" }]);
+    assert!(admin(&rig, &token, json!({ "idempotencyKey": "rp3", "steps": adopt })).await.unwrap_err().contains("cannot adopt"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_admin_reparent_is_refused_across_spaces_and_applies_only_after_a_user_approval_once() {
+    let rig = rig().await;
+    let a = create_item(&rig, "op-a", "Alpha", None).await;
+    assign_chat(&rig, "assign-admin", CHAT, &a).await;
+    rig.core.workspace.create_space("other-space", &rig.core.device_id, "/tmp/other", None, false).unwrap();
+    for id in ["x-child", "x-parent"] {
+        rig.client.call(methods::MUTATE, json!({"op":"createChat", "chatId":id, "spaceId":SPACE, "deviceId":rig.core.device_id})).await.unwrap();
+    }
+    rig.client.call(methods::MUTATE, json!({"op":"createChat", "chatId":"x-foreign", "spaceId":"other-space", "deviceId":rig.core.device_id})).await.unwrap();
+    let lease = rig.core.sessions.agent_tokens().mint(CHAT, "run-1", SPACE, &rig.core.device_id);
+    let token = lease.token().to_owned();
+    grant(&rig, CHAT, Some(36000), true).await;
+    let parent_of = |id: &str| rig.core.workspace.chat(id).unwrap().unwrap().parent_chat_id;
+
+    // Both the moved chat and the new parent must be in the admin's Space.
+    for steps in [
+        json!([{ "op": "reparent_chat", "chatId": "x-foreign", "parentChatId": "x-parent" }]),
+        json!([{ "op": "reparent_chat", "chatId": "x-child", "parentChatId": "x-foreign" }]),
+    ] {
+        let err = admin(&rig, &token, json!({ "idempotencyKey": "xs", "steps": steps })).await.unwrap_err();
+        assert!(err.contains("not in this admin chat's Space"), "{err}");
+    }
+    assert_eq!(parent_of("x-foreign"), None);
+
+    let steps = json!([{ "op": "reparent_chat", "chatId": "x-child", "parentChatId": "x-parent" }]);
+    let ask = admin(&rig, &token, json!({ "idempotencyKey": "k1", "steps": steps })).await.unwrap();
+    let confirm = ask["confirmToken"].as_str().unwrap().to_owned();
+    let request_id = ask["requestId"].as_str().unwrap().to_owned();
+    let request = snapshot(&rig).user_action_requests.into_iter().find(|r| r.id == request_id).unwrap();
+    assert!(request.text.contains("in Space"), "the Space is named: {}", request.text);
+    let with_token = json!({ "idempotencyKey": "k1", "steps": steps, "confirmToken": confirm });
+
+    // An agent's resolve does not count, and nothing is applied.
+    let err = tool(&rig, &token, "work_outline_resolve_user_action_request", json!({ "userActionRequestId": request_id, "idempotencyKey": "self" })).await.unwrap_err();
+    assert!(err.contains("nauthorized") || err.contains("approve"), "{err}");
+    assert!(admin(&rig, &token, with_token.clone()).await.unwrap_err().contains("not approved"));
+    assert_eq!(parent_of("x-child"), None);
+
+    // A denied request applies nothing.
+    rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({
+        "op": "resolveUserActionRequest", "userActionRequestId": request_id,
+        "outcome": "declined", "via": "card", "operationId": "user-declines" })).await.unwrap();
+    assert!(admin(&rig, &token, with_token.clone()).await.unwrap_err().contains("not approved"));
+    assert_eq!(parent_of("x-child"), None);
+
+    // A fresh request, approved by the user, applies once; its token is single-use.
+    let ask2 = admin(&rig, &token, json!({ "idempotencyKey": "k2", "steps": steps })).await.unwrap();
+    let confirm2 = ask2["confirmToken"].as_str().unwrap().to_owned();
+    let request2 = ask2["requestId"].as_str().unwrap().to_owned();
+    let with2 = |key: &str| json!({ "idempotencyKey": key, "steps": steps, "confirmToken": confirm2 });
+    assert!(admin(&rig, &token, with2("k2")).await.unwrap_err().contains("not approved"));
+    rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({
+        "op": "resolveUserActionRequest", "userActionRequestId": request2,
+        "outcome": "approved", "via": "card", "operationId": "user-approves-2" })).await.unwrap();
+    let done = admin(&rig, &token, with2("k2")).await.unwrap();
+    assert_eq!(done["applied"], 1, "{done}");
+    assert_eq!(parent_of("x-child").as_deref(), Some("x-parent"));
+    // Move it away again; the spent token cannot apply it a second time.
+    rig.core.workspace.set_chat_parent("x-child", None, "test", 5).unwrap();
+    let err = admin(&rig, &token, with2("k3")).await.unwrap_err();
+    assert!(err.contains("another batch"), "{err}");
+    assert_eq!(parent_of("x-child"), None);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -9859,6 +9966,120 @@ fn mint_token(rig: &Rig, chat: &str) -> (mast_engine::agent_tools::AgentTokenLea
 
 fn ids(value: &Value) -> Vec<String> {
     value.as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_owned()).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_manager_starts_or_adopts_a_manager_and_only_for_a_project_strictly_inside_its_own() {
+    use mast_proto::StandingRoleKind;
+    let (rig, p) = manager_rig().await;
+    let sub = create_item(&rig, "mm-sub", "Sub project", Some(&p.planning)).await;
+    update_item(&rig, "mm-sub-mark", &sub, json!({ "isProject": true })).await.unwrap();
+    let not_project = create_item(&rig, "mm-plain", "Plain item", Some(&p.planning)).await;
+    let (_manager_lease, manager) = mint_token(&rig, CHAT);
+    let manager_request = |key: &str, item: &str| {
+        let mut args = launch_args(key, item, "workspace-write");
+        args["standingRole"] = json!("manager");
+        args
+    };
+
+    // A worker or a Lead cannot start a Manager, even for a project in reach.
+    rig.core.workspace.adopt_standing_role(StandingRoleKind::Lead, &p.ticket, HAND_CHAT, &[]).unwrap();
+    for caller in [HAND_CHAT, OUTSIDE_CHAT] {
+        let (_lease, token) = mint_token(&rig, caller);
+        let err = tool(&rig, &token, "chat_launch_child_for_item", manager_request("mm-denied", &sub)).await.unwrap_err();
+        assert!(err.contains("only a Manager can start a Manager") || err.contains("Agents may only start chats"), "{caller}: {err}");
+    }
+    // A Manager cannot start the Manager of its own project, or of a plain item.
+    let err = tool(&rig, &manager, "chat_launch_child_for_item", manager_request("mm-same", &p.project)).await.unwrap_err();
+    assert!(err.contains("strictly inside"), "{err}");
+    let err = tool(&rig, &manager, "chat_launch_child_for_item", manager_request("mm-plain", &not_project)).await.unwrap_err();
+    assert!(err.contains("only a project has a Manager"), "{err}");
+    // An occupied slot is refused, and no chat is started for it.
+    rig.client.call(methods::MUTATE, json!({"op":"createChat", "chatId":"mm-holder", "spaceId":SPACE, "deviceId":rig.core.device_id})).await.unwrap();
+    rig.core.workspace.adopt_standing_role(StandingRoleKind::Manager, &sub, "mm-holder", &[]).unwrap();
+    let before = rig.core.workspace.read_chats().unwrap().len();
+    tool(&rig, &manager, "chat_launch_child_for_item", manager_request("mm-occupied", &sub)).await.unwrap_err();
+    assert_eq!(rig.core.workspace.read_chats().unwrap().len(), before);
+
+    // A Manager adopts a chat it parents into a vacant project slot, and the chat keeps its parent.
+    let sub2 = create_item(&rig, "mm-sub2", "Second sub project", Some(&p.planning)).await;
+    update_item(&rig, "mm-sub2-mark", &sub2, json!({ "isProject": true })).await.unwrap();
+    rig.core.workspace.create_chat_with_parent("mm-kid", Some(SPACE), Some(&rig.core.device_id), None, None, Some(CHAT.to_owned())).unwrap();
+    let steps = json!([{ "op": "adopt_manager", "projectId": sub2, "chatId": "mm-kid" }]);
+    let done = admin(&rig, &manager, json!({ "idempotencyKey": "mm-adopt", "steps": steps })).await.unwrap();
+    assert_eq!(done["applied"], 1, "{done}");
+    let role = rig.core.workspace.standing_role(StandingRoleKind::Manager, &sub2).unwrap();
+    assert_eq!(role.current_chat_id.as_deref(), Some("mm-kid"));
+    assert_eq!(rig.core.workspace.chat("mm-kid").unwrap().unwrap().parent_chat_id.as_deref(), Some(CHAT));
+    // A chat someone else parents is not adoptable by this Manager.
+    rig.core.workspace.create_chat_with_parent("mm-other-kid", Some(SPACE), Some(&rig.core.device_id), None, None, Some("mm-holder".to_owned())).unwrap();
+    let sub3 = create_item(&rig, "mm-sub3", "Third sub project", Some(&p.planning)).await;
+    update_item(&rig, "mm-sub3-mark", &sub3, json!({ "isProject": true })).await.unwrap();
+    let steps = json!([{ "op": "adopt_manager", "projectId": sub3, "chatId": "mm-other-kid" }]);
+    admin(&rig, &manager, json!({ "idempotencyKey": "mm-adopt-other", "steps": steps })).await.unwrap_err();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_manager_reparents_and_adopts_through_its_admin_tool_only_inside_its_project() {
+    let (rig, p) = manager_rig().await;
+    let (_lease, manager) = mint_token(&rig, CHAT);
+    let parent_of = |id: &str| rig.core.workspace.chat(id).unwrap().unwrap().parent_chat_id;
+    for id in ["mt-inside", "mt-assigned", "mt-loose"] {
+        rig.client.call(methods::MUTATE, json!({"op":"createChat", "chatId":id, "spaceId":SPACE, "deviceId":rig.core.device_id})).await.unwrap();
+    }
+    assign_chat(&rig, "mt-inside-assign", "mt-inside", &p.ticket).await;
+    assign_chat(&rig, "mt-assigned-assign", "mt-assigned", &p.ticket).await;
+    let run = |key: &str, steps: Value| admin(&rig, &manager, json!({ "idempotencyKey": key, "steps": steps }));
+
+    // reparent_chat: in scope it applies at once, with no approval.
+    let done = run("mt-rp", json!([{ "op": "reparent_chat", "chatId": HAND_CHAT, "parentChatId": "mt-inside" }])).await.unwrap();
+    assert_eq!(done["applied"], 1, "{done}");
+    assert_eq!(parent_of(HAND_CHAT).as_deref(), Some("mt-inside"));
+    // A chat or a new parent outside the project is refused and nothing moves.
+    run("mt-rp-out", json!([{ "op": "reparent_chat", "chatId": OUTSIDE_CHAT, "parentChatId": CHAT }])).await.unwrap_err();
+    run("mt-rp-out-parent", json!([{ "op": "reparent_chat", "chatId": HAND_CHAT, "parentChatId": OUTSIDE_CHAT }])).await.unwrap_err();
+    assert_eq!(parent_of(OUTSIDE_CHAT), None);
+    assert_eq!(parent_of(HAND_CHAT).as_deref(), Some("mt-inside"));
+
+    // adopt_manager: an unparented chat assigned inside the project is adopted,
+    // and the adopting Manager becomes its parent.
+    let sub = create_item(&rig, "mt-sub", "Sub project", Some(&p.planning)).await;
+    update_item(&rig, "mt-sub-mark", &sub, json!({ "isProject": true })).await.unwrap();
+    let err = run("mt-adopt-loose", json!([{ "op": "adopt_manager", "projectId": sub, "chatId": "mt-loose" }])).await.unwrap_err();
+    assert!(err.contains("below it") || err.contains("own project") || err.contains("nauthorized"), "{err}");
+    let done = run("mt-adopt", json!([{ "op": "adopt_manager", "projectId": sub, "chatId": "mt-assigned" }])).await.unwrap();
+    assert_eq!(done["applied"], 1, "{done}");
+    let role = rig.core.workspace.standing_role(mast_proto::StandingRoleKind::Manager, &sub).unwrap();
+    assert_eq!(role.current_chat_id.as_deref(), Some("mt-assigned"));
+    assert_eq!(parent_of("mt-assigned").as_deref(), Some(CHAT));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_manager_started_by_a_manager_takes_the_manager_default_model() {
+    let (rig, p) = manager_rig().await;
+    let sub = create_item(&rig, "mdm-sub", "Sub project", Some(&p.planning)).await;
+    update_item(&rig, "mdm-sub-mark", &sub, json!({ "isProject": true })).await.unwrap();
+    for (role, model) in [("worker", "model-worker"), ("manager", "model-manager")] {
+        rig.client
+            .call(methods::WORK_OUTLINE_MUTATE, json!({
+                "op": "setRoleModelDefault", "spaceId": SPACE, "role": role,
+                "model": { "value": { "harness": "mock", "model": model } },
+                "operationId": format!("mdm-{role}"),
+            }))
+            .await
+            .unwrap();
+    }
+    let (_lease, token) = mint_token(&rig, CHAT);
+    let args = json!({
+        "idempotencyKey": "mdm-launch", "workItemId": sub, "prompt": "go",
+        "standingRole": "manager", "harnessOmitted": true, "modelOmitted": true,
+        "config": { "harness": "mock", "model": null, "reasoning": null,
+                    "modelOptions": {}, "sandbox": "read-only", "autoApprove": false },
+    });
+    let launched = tool(&rig, &token, "chat_launch_child_for_item", args).await.unwrap();
+    let chat = launched["chatId"].as_str().unwrap();
+    let config = rig.core.workspace.chat_config(chat).unwrap();
+    assert_eq!(config.model.as_deref(), Some("model-manager"), "{launched}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

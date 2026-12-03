@@ -4495,9 +4495,14 @@ impl AgentToolsService {
             )
             .into());
         }
-        // The project itself stands for its worker destination.
+        // The project itself stands for its worker destination, except when a
+        // Manager starts that project's own Manager.
         let mut args = args;
-        if let Some(item) = snapshot.item(&args.work_item_id)
+        if args.standing_role == Some(mast_proto::StandingRoleKind::Manager) {
+            self.check_manager_launch(&context, &snapshot, &args.work_item_id)?;
+        }
+        if args.standing_role != Some(mast_proto::StandingRoleKind::Manager)
+            && let Some(item) = snapshot.item(&args.work_item_id)
             && item.is_project
             && let Some(destination) = snapshot.worker_destination_for(&args.work_item_id)
             && !snapshot.is_within(destination, &root)
@@ -4520,7 +4525,13 @@ impl AgentToolsService {
                 mast_proto::resolve(
                     &snapshot,
                     &args.work_item_id,
-                    mast_proto::LaunchRole::Worker,
+                    // A Manager child takes the project's Manager default,
+                    // not the Worker one.
+                    if args.standing_role == Some(mast_proto::StandingRoleKind::Manager) {
+                        mast_proto::LaunchRole::Manager
+                    } else {
+                        mast_proto::LaunchRole::Worker
+                    },
                     &mast_proto::ExplicitChoice::default(),
                 )
                 .model
@@ -4549,8 +4560,8 @@ impl AgentToolsService {
         )?;
         // A caller that names a harness or model chose a new worker on purpose;
         // only an unqualified launch continues the item's stopped one.
-        if args.standing_role.is_some_and(|role| role != mast_proto::StandingRoleKind::Lead) {
-            return Err(AgentToolError::invalid("a child can only be started as a lead"));
+        if args.standing_role.is_some_and(|role| !matches!(role, mast_proto::StandingRoleKind::Lead | mast_proto::StandingRoleKind::Manager)) {
+            return Err(AgentToolError::invalid("a child can only be started as a lead or a manager"));
         }
         // A caller can only narrow a child to a review; any other role is refused.
         if args.launch_role.is_some_and(|role| !matches!(role, mast_proto::LaunchRole::Reviewer | mast_proto::LaunchRole::Verifier))
@@ -4586,6 +4597,23 @@ impl AgentToolsService {
             requested_sandbox,
             requested_auto,
         })
+    }
+
+    /// A Manager may start the Manager of a project strictly inside its own
+    /// project, while that slot is vacant (the launch's slot check also
+    /// enforces one live holder). The new Manager keeps the caller as parent.
+    fn check_manager_launch(&self, context: &CallContext, snapshot: &mast_proto::WorkOutlineSnapshot, project: &str) -> Result<(), AgentToolError> {
+        let held = self.workspace.standing_role_of_chat(&context.grant.chat_id).filter(|role| role.role == mast_proto::StandingRoleKind::Manager);
+        let Some(role) = held else {
+            return Err(AgentToolError::invalid("only a Manager can start a Manager"));
+        };
+        if !snapshot.item(project).is_some_and(|item| item.is_project) {
+            return Err(AgentToolError::invalid("only a project has a Manager: make the item a project first (work_outline_admin project step)"));
+        }
+        if role.scope_item_id == project || !snapshot.is_within(&role.scope_item_id, project) {
+            return Err(WorkOutlineError::unauthorized("a Manager can only start the Manager of a project strictly inside its own project").into());
+        }
+        Ok(())
     }
 
     /// Authorize a Manager's Lead launch on a paired device, counted like a child launch.

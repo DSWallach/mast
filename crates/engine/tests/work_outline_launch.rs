@@ -8529,6 +8529,52 @@ async fn a_lead_runs_six_workers_and_depth_three_is_refused() {
     rig.core.shutdown().await;
 }
 
+/// A project item inside `rig.item`.
+async fn child_project(rig: &Rig, op: &str) -> String {
+    rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({ "op": "createWorkItem", "spaceId": SPACE, "title": op, "parentWorkItemId": rig.item, "operationId": op })).await.unwrap();
+    let id = derive_id(op, roles::ITEM);
+    rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({ "op": "updateWorkItem", "workItemId": id, "changes": { "isProject": true }, "operationId": format!("{op}-mark") })).await.unwrap();
+    id
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_parented_manager_runs_its_own_lead_tier_from_depth_zero() {
+    use mast_engine::manager_controls::{Actor, reparent_chat};
+    let (rig, manager) = lead_rig().await;
+    // A sub-Manager started by the Manager: Manager → Manager → Lead → Worker.
+    let child = child_project(&rig, "nested-child").await;
+    let mut sub = manager_params(&rig, "nested-sub-manager", "Manage the child");
+    sub.work_item_id = child.clone();
+    sub.parent_chat_id = Some(manager.clone());
+    let sub = launch(&rig, &sub).await.unwrap().chat_id;
+    wait_for(|| rig.core.workspace.standing_role_chat(mast_proto::StandingRoleKind::Manager, &child).as_deref() == Some(sub.as_str()), "sub-Manager role").await;
+    let slice = lead_item(&rig, "Nested slice", Some(&child), json!({})).await;
+    let lead = start_lead(&rig, &slice, "nested-lead", Some(&sub)).await.unwrap();
+    let leaf = lead_item(&rig, "Nested leaf", Some(&slice), json!({})).await;
+    let worker = start_worker(&rig, &leaf, "nested-leaf", &lead).await.unwrap();
+    // The limit still applies below the Lead.
+    let deeper = lead_item(&rig, "Nested deeper", Some(&slice), json!({})).await;
+    let refused = start_worker(&rig, &deeper, "nested-deeper", &worker).await.unwrap_err();
+    assert!(refused.message.contains("depth 3 is over the limit of 2"), "{}", refused.message);
+    // A Manager the user moved under another Manager behaves the same.
+    let other = child_project(&rig, "moved-child").await;
+    let mut moved = manager_params(&rig, "moved-manager", "Manage the other child");
+    moved.work_item_id = other.clone();
+    let moved = launch(&rig, &moved).await.unwrap().chat_id;
+    wait_for(|| rig.core.workspace.standing_role_chat(mast_proto::StandingRoleKind::Manager, &other).as_deref() == Some(moved.as_str()), "moved Manager role").await;
+    let outline = mast_engine::work_outline::WorkOutlineService::new(rig.core.workspace.clone());
+    reparent_chat(&rig.core.workspace, &outline, Actor::User, &reparent_params(&moved, Some(&manager), "moved-under")).unwrap();
+    assert_eq!(rig.core.workspace.chat(&moved).unwrap().unwrap().parent_chat_id.as_deref(), Some(manager.as_str()));
+    let slice = lead_item(&rig, "Moved slice", Some(&other), json!({})).await;
+    let lead = start_lead(&rig, &slice, "moved-lead", Some(&moved)).await.unwrap();
+    let leaf = lead_item(&rig, "Moved leaf", Some(&slice), json!({})).await;
+    let worker = start_worker(&rig, &leaf, "moved-leaf", &lead).await.unwrap();
+    let deeper = lead_item(&rig, "Moved deeper", Some(&slice), json!({})).await;
+    let refused = start_worker(&rig, &deeper, "moved-deeper", &worker).await.unwrap_err();
+    assert!(refused.message.contains("depth 3 is over the limit of 2"), "{}", refused.message);
+    rig.core.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn lead_workers_stay_inside_the_leads_paths_and_budget() {
     let (rig, manager) = lead_rig().await;
@@ -9787,11 +9833,166 @@ async fn only_the_manager_of_an_enclosing_project_may_adopt_for_a_descendant() {
     }
     assert_eq!(ask(Actor::Chat(&parent_manager), &rig.item, &target).unwrap_err(), mast_proto::AdoptRefusal::NotAncestor);
     assert!(rig.core.workspace.standing_role(mast_proto::StandingRoleKind::Manager, &child).and_then(|role| role.current_chat_id).is_none());
+    // Refused for the enclosing Manager: an unparented, unassigned chat of the Space, and a chat
+    // of another project. Allowed: the Manager's own child, which keeps it as its parent.
+    rig.core.workspace.create_chat("adopt-loose", Some(SPACE), None, None, None).unwrap();
+    assert_eq!(ask(Actor::Chat(&parent_manager), &child, "adopt-loose").unwrap_err(), mast_proto::AdoptRefusal::NotInCallerScope);
+    let mut elsewhere = params(&rig, "adopt-elsewhere", "Chat of another project");
+    elsewhere.work_item_id = unrelated.clone();
+    let elsewhere = launch(&rig, &elsewhere).await.unwrap().chat_id;
+    assert_eq!(ask(Actor::Chat(&parent_manager), &child, &elsewhere).unwrap_err(), mast_proto::AdoptRefusal::NotInCallerScope);
+    rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({ "op": "createWorkItem", "spaceId": SPACE, "title": "Second child project", "parentWorkItemId": rig.item, "operationId": "adopt-child-2" })).await.unwrap();
+    let child_2 = derive_id("adopt-child-2", roles::ITEM);
+    rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({ "op": "updateWorkItem", "workItemId": child_2, "changes": { "isProject": true }, "operationId": "adopt-mark-child-2" })).await.unwrap();
+    // A chat hosted on another device is adopted from there, never written here by a Manager.
+    rig.core.workspace.create_chat_with_parent("adopt-remote", Some(SPACE), None, None, None, Some(parent_manager.clone())).unwrap();
+    let local = rig.core.workspace.chat("adopt-remote").unwrap().unwrap();
+    rig.core.workspace.import_chat_row(&mast_proto::Chat { device_id: "other-device".into(), ..local }).unwrap();
+    assert!(matches!(ask(Actor::Chat(&parent_manager), &child_2, "adopt-remote").unwrap_err(), mast_proto::AdoptRefusal::Other(m) if m.contains("another device")));
+    assert!(rig.core.workspace.standing_role(mast_proto::StandingRoleKind::Manager, &child_2).and_then(|role| role.current_chat_id).is_none());
+    rig.core.workspace.create_chat_with_parent("adopt-own-child", Some(SPACE), None, None, None, Some(parent_manager.clone())).unwrap();
+    let reply = ask(Actor::Chat(&parent_manager), &child_2, "adopt-own-child").unwrap();
+    assert_eq!(reply.role.current_chat_id.as_deref(), Some("adopt-own-child"));
+    assert_eq!(rig.core.workspace.chat("adopt-own-child").unwrap().unwrap().parent_chat_id.as_deref(), Some(parent_manager.as_str()));
     // Allowed: the enclosing project's Manager, and the user.
     let reply = ask(Actor::Chat(&parent_manager), &child, &target).unwrap();
     assert!(!reply.replayed);
     assert_eq!(reply.role.current_chat_id.as_deref(), Some(target.as_str()));
+    // The adopting Manager becomes the parent of a chat that had none.
+    assert_eq!(rig.core.workspace.chat(&target).unwrap().unwrap().parent_chat_id.as_deref(), Some(parent_manager.as_str()));
+    // A retry repairs a parent write that did not happen.
+    assert!(rig.core.workspace.set_chat_parent(&target, None, "test", 1).unwrap());
+    assert!(ask(Actor::Chat(&parent_manager), &child, &target).unwrap().replayed);
+    assert_eq!(rig.core.workspace.chat(&target).unwrap().unwrap().parent_chat_id.as_deref(), Some(parent_manager.as_str()));
     assert!(ask(Actor::User, &child, &target).unwrap().replayed);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn adopting_an_assigned_worker_moves_its_assignment_to_the_project() {
+    use mast_engine::manager_controls::{Actor, adopt_manager_chat};
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let manager = launch(&rig, &manager_params(&rig, "aw-manager", "Manager")).await.unwrap().chat_id;
+    wait_for(|| manager_chat(&rig).as_deref() == Some(manager.as_str()), "Manager role").await;
+    let child = child_project(&rig, "aw-child").await;
+    // The Manager's Worker on a task item of its project.
+    rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({ "op": "createWorkItem", "spaceId": SPACE, "title": "Task", "parentWorkItemId": rig.item, "operationId": "aw-task" })).await.unwrap();
+    let task = derive_id("aw-task", roles::ITEM);
+    let mut worker = params(&rig, "aw-worker", "Do the task");
+    worker.work_item_id = task.clone();
+    worker.parent_chat_id = Some(manager.clone());
+    let worker = launch(&rig, &worker).await.unwrap().chat_id;
+    assert_eq!(rig.core.workspace.chat_assigned_work_item(&worker, SPACE).as_deref(), Some(task.as_str()));
+    let outline = mast_engine::work_outline::WorkOutlineService::new(rig.core.workspace.clone());
+    let ask = |op: &str| adopt_manager_chat(&rig.core.workspace, &outline, Actor::Chat(&manager), &mast_proto::AdoptManagerChatParams { operation_id: op.into(), ..adopt_params(&child, &worker) });
+    assert!(!ask("aw-adopt").unwrap().replayed);
+    // It no longer holds the Worker's item: it sits on the project it manages.
+    assert_eq!(rig.core.workspace.chat_assigned_work_item(&worker, SPACE).as_deref(), Some(child.as_str()));
+    assert_eq!(rig.core.workspace.chat(&worker).unwrap().unwrap().parent_chat_id.as_deref(), Some(manager.as_str()));
+    // A retry with another operationId replays and leaves it there.
+    assert!(ask("aw-adopt-again").unwrap().replayed);
+    assert_eq!(rig.core.workspace.chat_assigned_work_item(&worker, SPACE).as_deref(), Some(child.as_str()));
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_manager_started_by_a_chat_keeps_that_chat_as_its_parent() {
+    let rig = rig().await;
+    mark_project(&rig).await;
+    rig.client.call(methods::MUTATE, json!({"op":"createChat", "chatId":"above", "spaceId":SPACE, "deviceId":DEVICE})).await.unwrap();
+    let mut started = manager_params(&rig, "keeps-parent", "Manage this project");
+    started.parent_chat_id = Some("above".into());
+    let chat = launch(&rig, &started).await.unwrap().chat_id;
+    wait_for(|| manager_chat(&rig).as_deref() == Some(chat.as_str()), "Manager role").await;
+    assert_eq!(rig.core.workspace.chat(&chat).unwrap().unwrap().parent_chat_id.as_deref(), Some("above"));
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_manager_started_from_the_ui_has_no_parent() {
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let chat = launch(&rig, &manager_params(&rig, "ui-manager", "Manage this project")).await.unwrap().chat_id;
+    wait_for(|| manager_chat(&rig).as_deref() == Some(chat.as_str()), "Manager role").await;
+    assert_eq!(rig.core.workspace.chat(&chat).unwrap().unwrap().parent_chat_id, None);
+    rig.core.shutdown().await;
+}
+
+fn reparent_params(chat: &str, parent: Option<&str>, op: &str) -> mast_proto::ReparentChatParams {
+    mast_proto::ReparentChatParams { chat_id: chat.into(), parent_chat_id: parent.map(Into::into), operation_id: op.into(), target_device_id: None }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_user_reparents_a_chat_replays_a_retry_and_refuses_a_cycle() {
+    use mast_engine::manager_controls::{Actor, reparent_chat};
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let a = launch(&rig, &params(&rig, "rp-a", "Chat a")).await.unwrap().chat_id;
+    let b = launch(&rig, &params(&rig, "rp-b", "Chat b")).await.unwrap().chat_id;
+    let outline = mast_engine::work_outline::WorkOutlineService::new(rig.core.workspace.clone());
+    let ask = |chat: &str, parent: Option<&str>, op: &str| reparent_chat(&rig.core.workspace, &outline, Actor::User, &reparent_params(chat, parent, op));
+    assert!(!ask(&b, Some(&a), "rp-1").unwrap().replayed);
+    assert_eq!(rig.core.workspace.chat(&b).unwrap().unwrap().parent_chat_id.as_deref(), Some(a.as_str()));
+    assert!(ask(&b, Some(&a), "rp-1").unwrap().replayed);
+    // a under its own child b would close a loop; so would a under itself.
+    assert!(matches!(ask(&a, Some(&b), "rp-2").unwrap_err(), mast_proto::ReparentRefusal::Other(m) if m.contains("cycle")));
+    assert!(ask(&a, Some(&a), "rp-3").is_err());
+    assert!(matches!(ask("no-such-chat", Some(&a), "rp-4").unwrap_err(), mast_proto::ReparentRefusal::ChatMissing));
+    assert!(!ask(&b, None, "rp-5").unwrap().replayed);
+    assert_eq!(rig.core.workspace.chat(&b).unwrap().unwrap().parent_chat_id, None);
+    // A chat hosted on another device is moved by that device, never written here.
+    rig.core.workspace.create_chat_with_parent("rp-remote", Some(SPACE), None, None, None, None).unwrap();
+    let local = rig.core.workspace.chat("rp-remote").unwrap().unwrap();
+    rig.core.workspace.import_chat_row(&mast_proto::Chat { device_id: "other-device".into(), ..local }).unwrap();
+    assert!(matches!(ask("rp-remote", Some(&a), "rp-6").unwrap_err(), mast_proto::ReparentRefusal::Other(m) if m.contains("another device")));
+    assert_eq!(rig.core.workspace.chat("rp-remote").unwrap().unwrap().parent_chat_id, None);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_manager_reparents_only_chats_inside_its_project_under_itself_or_a_project_chat() {
+    use mast_engine::manager_controls::{Actor, reparent_chat};
+    let rig = rig().await;
+    mark_project(&rig).await;
+    rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({ "op": "createWorkItem", "spaceId": SPACE, "title": "Unrelated", "operationId": "rp-unrelated" })).await.unwrap();
+    let unrelated = derive_id("rp-unrelated", roles::ITEM);
+    let manager = launch(&rig, &manager_params(&rig, "rp-manager", "Manager")).await.unwrap().chat_id;
+    wait_for(|| manager_chat(&rig).as_deref() == Some(manager.as_str()), "Manager role").await;
+    let inside_a = launch(&rig, &params(&rig, "rp-in-a", "Inside a")).await.unwrap().chat_id;
+    let inside_b = launch(&rig, &params(&rig, "rp-in-b", "Inside b")).await.unwrap().chat_id;
+    let mut elsewhere = params(&rig, "rp-out", "Outside");
+    elsewhere.work_item_id = unrelated;
+    let outside = launch(&rig, &elsewhere).await.unwrap().chat_id;
+    let outline = mast_engine::work_outline::WorkOutlineService::new(rig.core.workspace.clone());
+    let ask = |actor: Actor<'_>, chat: &str, parent: Option<&str>, op: &str| reparent_chat(&rig.core.workspace, &outline, actor, &reparent_params(chat, parent, op));
+    let denied = |r: Result<mast_proto::ReparentChatReply, mast_proto::ReparentRefusal>| assert_eq!(r.unwrap_err(), mast_proto::ReparentRefusal::NotInScope);
+    // Refused: a chat outside the project, a parent outside it, an ordinary chat as the caller,
+    // detaching, and the Manager moving itself.
+    denied(ask(Actor::Chat(&manager), &outside, Some(&manager), "m1"));
+    denied(ask(Actor::Chat(&manager), &inside_a, Some(&outside), "m2"));
+    denied(ask(Actor::Chat(&inside_a), &inside_b, Some(&inside_a), "m3"));
+    denied(ask(Actor::Chat(&manager), &inside_a, None, "m4"));
+    denied(ask(Actor::Chat(&manager), &manager, Some(&inside_a), "m5"));
+    // Allowed: under itself, and under another chat of the project.
+    assert!(!ask(Actor::Chat(&manager), &inside_a, Some(&manager), "m6").unwrap().replayed);
+    assert!(!ask(Actor::Chat(&manager), &inside_b, Some(&inside_a), "m7").unwrap().replayed);
+    assert_eq!(rig.core.workspace.chat(&inside_b).unwrap().unwrap().parent_chat_id.as_deref(), Some(inside_a.as_str()));
+    // A cycle is still refused for a Manager.
+    assert!(ask(Actor::Chat(&manager), &inside_a, Some(&inside_b), "m8").is_err());
+    // A Lead moves only under a Manager (or the Manager moving it), never under a worker,
+    // whoever asks.
+    rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({ "op": "createWorkItem", "spaceId": SPACE, "title": "Lead item", "parentWorkItemId": rig.item, "operationId": "rp-lead-item" })).await.unwrap();
+    let lead_item = derive_id("rp-lead-item", roles::ITEM);
+    let lead = launch(&rig, &params(&rig, "rp-lead", "Lead")).await.unwrap().chat_id;
+    rig.core.workspace.adopt_standing_role(mast_proto::StandingRoleKind::Lead, &lead_item, &lead, &[]).unwrap();
+    let under_worker = |r: Result<mast_proto::ReparentChatReply, mast_proto::ReparentRefusal>| assert_eq!(r.unwrap_err(), mast_proto::ReparentRefusal::RoleNeedsManagerParent);
+    under_worker(ask(Actor::Chat(&manager), &lead, Some(&inside_a), "m9"));
+    under_worker(ask(Actor::User, &lead, Some(&inside_a), "m10"));
+    assert_eq!(rig.core.workspace.chat(&lead).unwrap().unwrap().parent_chat_id, None);
+    assert!(!ask(Actor::Chat(&manager), &lead, Some(&manager), "m11").unwrap().replayed);
+    assert!(!ask(Actor::User, &lead, None, "m12").unwrap().replayed);
+    assert!(!ask(Actor::User, &lead, Some(&manager), "m13").unwrap().replayed);
     rig.core.shutdown().await;
 }
 

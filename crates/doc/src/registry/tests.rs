@@ -2825,3 +2825,26 @@ fn registry_snapshot_preserves_unrecognized_roles_beside_lead() {
         json!("future"),
     );
 }
+
+#[test]
+fn set_chat_parent_moves_detaches_and_refuses_cycles() {
+    let mut doc = RegistryDoc::new("dev-a");
+    for (id, parent) in [("a", None), ("b", Some("a")), ("c", Some("b")), ("x", None)] {
+        let mut row = chat(id, "dev-a");
+        row.space_id = Some("space".into());
+        row.parent_chat_id = parent.map(Into::into);
+        doc.upsert_chat(&row).unwrap();
+    }
+    let parent_of = |doc: &RegistryDoc, id: &str| doc.chat(id).unwrap().unwrap().parent_chat_id;
+    assert_eq!(doc.set_chat_parent("c", Some("x"), "u", 1), Ok(true));
+    assert_eq!(parent_of(&doc, "c").as_deref(), Some("x"));
+    assert_eq!(doc.set_chat_parent("c", Some("x"), "u", 2), Ok(false));
+    assert!(doc.set_chat_parent("a", Some("a"), "u", 3).is_err());
+    assert!(doc.set_chat_parent("a", Some("b"), "u", 3).unwrap_err().contains("cycle"));
+    assert_eq!(doc.set_chat_parent("c", None, "u", 4), Ok(true));
+    assert_eq!(parent_of(&doc, "c"), None);
+    let mut other = chat("o", "dev-a");
+    other.space_id = Some("other".into());
+    doc.upsert_chat(&other).unwrap();
+    assert!(doc.set_chat_parent("o", Some("a"), "u", 5).unwrap_err().contains("Spaces"));
+}

@@ -227,6 +227,38 @@ starts on a Worker's item gets the Verifier list. A stored `worker` never widens
 a Reviewer item's role, and the first stored value wins. A Verifier reads builds
 only for chats on the same item.
 
+`create_chat` with `standingRole: "manager"` (Manager callers only) starts the
+Manager of a project strictly inside the caller's own project, while that slot is
+vacant. Make the item a project first with a `work_outline_admin` `project` or
+`convert_to_project` step. The new Manager keeps the caller as its parent, so it
+reports up with `report_to_parent` and the caller can message it. To put an
+existing chat in the slot instead, send a `work_outline_admin` `adopt_manager`
+step `{projectId, chatId}` in its own call; the chat may be one the caller
+started. An admin chat cannot adopt a Manager at all: the call is refused and
+the user does it from the project's Details tab.
+
+Reparenting: `work_outline_admin` takes `reparent_chat {chatId, parentChatId|null}`
+in its own call (never mixed with outline steps). A Manager may move chats
+assigned inside its project under itself or another chat of the project; cycles,
+archived chats and cross-Space moves are refused. An admin chat may reparent any
+chat in its Space (the moved chat and the new parent must both be in the Space
+the admin grant covers), but every such call opens an "Approve ownership change"
+Required Action naming the Space and runs only after the user themself approves it
+(`skipBulkConfirmation` does not apply, and an agent's resolve does not count).
+The UI offers "Move under <Manager or Lead>" and "Detach from parent chat" on a
+chat's menu, through the `ReparentChat` RPC (`chat-reparent-v1`); a refused move shows a
+notice with the reason. Held Worker updates about a moved chat follow it to its
+new parent; updates already delivered stay with the old one, and later reports
+go to the new parent. A detached chat has no new parent, so updates still held
+for it stay with the old parent (or move to the Manager or Lead its work item
+routes to) and are delivered there; moving it under a parent later takes any
+still held along. A Lead or Manager chat moves only under a Manager (or the
+Manager moving it), never under a worker or a Lead. A Manager that adopts a
+chat with `adopt_manager` becomes its parent. An adopted chat that was assigned
+to another work item (a Worker's task) is moved to the project it now manages,
+as a started Manager is. Lead-tier depth counts from the nearest Manager, so a
+Manager with a Manager parent runs its own Manager → Lead → Worker tier.
+
 `create_chat` takes an optional `role` of `verifier` or `reviewer`. It narrows the
 child to the Verifier list, needs a `workItemId`, never goes with `standingRole`,
 and always creates a separate chat. A `reviewer` child also takes the Reviewer
