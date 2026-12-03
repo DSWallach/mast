@@ -36,7 +36,7 @@ steps:
       timeout_ms: 10000
     criterion: REQ-22
     caption: With the setting off each role is a row of its own again.
-  - scroll: { at: "button[name='Design review']", dy: -300 }
+  - scroll: { at: "button[name='Keyboard navigation']", dy: -300 }
     caption: Scroll the outline down to the Dark theme polish item.
   - expect:
       visible: "#outline-row-coordinator:*"
