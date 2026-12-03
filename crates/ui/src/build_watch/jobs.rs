@@ -347,6 +347,8 @@ pub struct PanelRow {
     /// The first line of the failure report or reason, when there is one.
     pub detail: Option<String>,
     pub can_cancel: bool,
+    /// Queued or Building: the row wears the hollow accent ring.
+    pub in_flight: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -472,6 +474,7 @@ fn row_of(job: &BuildJobView, now_ms: i64, chat_title: Option<String>) -> PanelR
             job.state,
             BuildJobState::AwaitingApproval | BuildJobState::Queued | BuildJobState::Running
         ),
+        in_flight: matches!(job.state, BuildJobState::Queued | BuildJobState::Running),
     }
 }
 
