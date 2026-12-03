@@ -49,9 +49,9 @@ steps:
     caption: The docked composer is focused and holds the draft.
   - key: "enter"
     caption: Send from the dock.
-  - expect: { text: "typed in the dock", within: "#transcript-region" }
+  - expect: { visible: "multilinetextinput[name='Do anything…']", value: "" }
     criterion: compact-dock.send-docked
-    caption: The message is sent and shows in the docked transcript.
+    caption: The message is sent from the dock and the draft clears.
   - key: "mod-j"
     caption: Press ⌘J to expand the dock.
   - expect:
@@ -59,6 +59,8 @@ steps:
       not_visible: "#chat-item-path"
     criterion: compact-dock.expand
     caption: The dock fills the column; the pane keeps only its tab strip.
+  - expect: { text: "typed in the dock", within: "#transcript-region" }
+    caption: Expanded, the transcript shows the message sent from the dock.
   - key: "mod-j"
     caption: Press ⌘J again to collapse the dock.
   - expect:
