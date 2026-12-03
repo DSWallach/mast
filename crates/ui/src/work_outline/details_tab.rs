@@ -460,18 +460,14 @@ impl WorkItemDetails {
     }
 
     /// Whether a section's episode inputs have loaded, so pruning is safe:
-    /// Required Actions has open requests, coordination has its chats, items
-    /// has every child in the snapshot.
-    fn episode_inputs_loaded(
-        &self,
-        id: &str,
-        item: &WorkItemView,
-        snapshot: &WorkOutlineSnapshot,
-        cx: &Context<Self>,
-    ) -> bool {
+    /// Required Actions always (fed from the loaded snapshot), coordination
+    /// once it has its chats, items once every child is in the snapshot.
+    fn episode_inputs_loaded(&self, id: &str, item: &WorkItemView, snapshot: &WorkOutlineSnapshot) -> bool {
         match id {
-            // An empty list is indistinguishable from requests not yet loaded.
-            "required-actions" => !self.required_actions.read(cx).rows().open.is_empty(),
+            // The list is fed from this same loaded snapshot just before
+            // pruning, so an empty list means nothing is open, and the
+            // finished episodes' folds go.
+            "required-actions" => true,
             "coordination" => !self.chats.is_empty(),
             "items" => item.child_ids.iter().all(|child| snapshot.item(child).is_some()),
             _ => false,
@@ -487,7 +483,7 @@ impl WorkItemDetails {
         let dir = self.state.read(cx).data_dir.clone();
         self.sections.ensure_loaded(dir.as_deref());
         for &id in TAB_EPISODIC {
-            if !self.episode_inputs_loaded(id, item, snapshot, cx) {
+            if !self.episode_inputs_loaded(id, item, snapshot) {
                 continue;
             }
             let prefix = format!("{}/attention/", tab_section_key(&self.item_id, id, None));

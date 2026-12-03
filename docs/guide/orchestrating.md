@@ -2,6 +2,8 @@
 
 One chat (the coordinator) can start other chats (workers) on items below its own and collect their results. You talk to the coordinator. The workers do the work in their own worktrees.
 
+For the standing roles (Coordinator, Manager, Lead, Reviewer, Verifier and Worker), the Space Manager and the Mast Manager, see [Roles](roles.md).
+
 ## How it works
 
 Every Claude Code and Codex chat in a project gets the `mast-agent` MCP server. The coordinator uses these tools:

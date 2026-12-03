@@ -508,7 +508,7 @@ impl PersonalAssistantStore {
     /// list: a chat the user unarchives later is never archived again. Each
     /// is checked under the lock just before it is archived, with the lock
     /// released for the archive itself; a Set that designates it meanwhile
-    /// wins, and the chat is unarchived again. A chat not made yet stays
+    /// wins, and the chat is unarchived again if this pass archived it. A chat not made yet stays
     /// listed for a start still creating it, and one whose removal cannot
     /// be saved stays listed too.
     pub(crate) fn archive_superseded_starts(&self, workspace: &crate::WorkspaceHost) {
@@ -519,27 +519,29 @@ impl PersonalAssistantStore {
             if !still_superseded(&lock(&self.state), &chat_id) {
                 continue;
             }
-            let archived = match workspace.chat(&chat_id) {
-                Ok(Some(chat)) if chat.archived => true,
+            // `made`: this pass archived it, so only this pass may undo it.
+            let (archived, made) = match workspace.chat(&chat_id) {
+                Ok(Some(chat)) if chat.archived => (true, false),
                 Ok(Some(_)) => match workspace.set_chat_archived(&chat_id, true) {
                     Ok(_) => {
                         changed = true;
-                        true
+                        (true, true)
                     }
                     Err(error) => {
                         tracing::warn!(%error, chat_id, "could not archive a superseded Mast Manager chat");
-                        false
+                        (false, false)
                     }
                 },
-                _ => false,
+                _ => (false, false),
             };
             if !archived {
                 continue;
             }
             let mut state = lock(&self.state);
             if !still_superseded(&state, &chat_id) {
-                // Designated while it was being archived: the Set wins.
-                if state.designates(&chat_id) {
+                // Designated while it was being archived: the Set wins. An
+                // archive someone else made (the user's) stays.
+                if made && state.designates(&chat_id) {
                     drop(state);
                     if let Err(error) = workspace.set_chat_archived(&chat_id, false) {
                         tracing::warn!(%error, chat_id, "could not unarchive a newly designated Mast Manager chat");

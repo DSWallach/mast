@@ -1,5 +1,41 @@
 # Roles
 
+<a id="roles"></a>
+Mast has six roles for the chats that work on a project:
+
+- **Coordinator**: a standing chat on a project or item that dispatches Workers and can land code itself.
+- **Manager**: a standing chat on a project that dispatches one Worker per item and reports to you.
+- **Lead**: a role on an item inside a Manager's project that runs that slice of the work and reports to the role above it. Lead was called Item Manager in earlier versions; saved settings with the old name load as Lead.
+- **Reviewer** and **Verifier**: leaf roles on one item that check its work and report to the item's nearest live Manager, Lead or Coordinator.
+- **Worker**: an ordinary chat started to do one item's work.
+
+Two more roles sit above projects: each Space can have a [Space Manager](#space-manager), and each device a [Mast Manager](#mast-manager).
+
+<a id="surfaces"></a>
+### Where roles appear
+
+Roles show in the [outline](#outline) as a rail and label, in the [Set Role](#set-role) popover, in the [Details tab](#details-tab), in **Settings → Appearance → [Role colours](#colours)**, in the project's [Coordination](#project-coordination) picker, and on the Space Manager and Mast Manager rows.
+
+<a id="hierarchy"></a>
+### Hierarchy and routing
+
+A Manager may have Leads under it, and a Lead may have its own Leads, down to three levels of chats below the Manager. A report or wake about an item goes to the deepest live Manager, Lead or Coordinator whose item is that item or encloses it. A role on the item itself counts. Should one item hold two such roles, the one with the greater role id is chosen, so the pick never depends on registration order. Reviewers and Verifiers are never routing targets. Ordinary chats outside any role are unaffected: their reports and wakes behave exactly as before.
+
+<a id="coordinators"></a>
+### Coordinators
+
+A Coordinator starts with workspace-write access and its built-in Coordinator instructions. It dispatches Workers but takes no sub-roles: nothing can be set under it. Its role is shared with other devices in the Space. An older device that doesn't know the Coordinator role skips it when it reads the outline. A Coordinator launch forwarded to a device without Coordinator support is refused.
+
+<a id="limits-and-completion"></a>
+### Limits and completion
+
+- A Lead's parent must be a Manager or Lead whose item encloses the Lead's item; a Coordinator can't be a parent.
+- A role deeper than three levels below the Manager is refused.
+- A Lead can have two sub-roles and six Workers.
+- A project runs at most four Leads and Coordinators, at any depth.
+
+An agent can't archive a Lead or Coordinator chat before its item is complete. When the item is marked Completed, its sub-roles and Workers move to the nearest live Manager or Lead above it (never a Coordinator), and so do their pending reports. The holder is told once to send its final status with `report_to_parent`, after which it can be archived. Reopening the item drops an unsent final-status wake, and the next completion tells the holder again.
+
 ## Project coordination
 
 Open a work item's Details and expand **Project** to configure **Coordination**. It shows three cards, each saying what it starts:
@@ -68,7 +104,7 @@ Turning the role off takes its rights away at the chat's next call, drops its pe
 
 The Space Manager reads its duties from built-in instructions placed ahead of your Space root instructions: report, tidy and coordinate. It keeps a **Space status** current, with one ask per topic and one line per project. It tidies the outline: it archives finished chats whose reports are in, completes items whose children are all done, merges duplicate Required Actions, and flags items idle for 14 days, closing them only with your approval. It routes requests that belong to no project and never does project work.
 
-While the Space Manager is on and its chat is live, it gets a short digest of each report from a project's Manager or Coordinator. If that role has a live parent chat, the parent still gets the full report and the Space Manager gets a copy of the digest, even when the parent has worker reports turned off. A parent on a paired device gets the report through the peer link and the Space Manager still gets the copy. With no parent, or an archived one, the digest goes to the Space Manager alone. Digests that arrive together wake it once. A newer digest from the same project replaces the older one, keeps its blockers, and stays Done if either digest said Done. Workers' events never reach it; it hears about a project only through that project's digest. Chats it starts itself report to it with `report_to_parent`; their turn ends, errors and other automatic events do not wake it. It cannot force an archive, so a chat with a running turn or an open question stays. With the role off, project reports go where they did before.
+While the Space Manager is on and its chat is live, it gets a short digest of each report from a project's Manager or Coordinator. If that role has a live parent chat, the parent still gets the full report and the Space Manager gets a copy of the digest, even when the parent has worker reports turned off. A parent on a paired device gets the report through the peer link and the Space Manager still gets the copy. With no parent, or an archived one, the digest goes to the Space Manager alone. Digests that arrive together wake it once. A newer digest from the same project replaces the older one, takes the newer blockers, and stays Done if either digest said Done. Workers' events never reach it; it hears about a project only through that project's digest. Chats it starts itself report to it with `report_to_parent`; their turn ends, errors and other automatic events do not wake it. It cannot force an archive, so a chat with a running turn or an open question stays. With the role off, project reports go where they did before.
 
 A Space status dated more than 5 minutes ahead is refused. If the Space status is more than 24 hours old and a digest or outline change has arrived since, the Space Manager is woken once to refresh it, at most once a day. An idle Space is never nudged.
 
@@ -92,7 +128,8 @@ In the outline, a role's row shows its role with a slim rail along the left edge
 
 Worker rows stay plain unless you turn on **Worker colour** (see [Colours](#colours)). A chat outside any project, and the Personal Assistant, have no role and stay plain.
 
-When **Combine role chats with their item** is on, a project's or item's role chat folds into the item's row, and that row draws the role's rail and label. The combined row keeps them while the role hands off to a successor. A pinned row keeps its pinned outline beside its role rail; a pinned chat with no visible role shows the pinned rail instead.
+<a id="combining"></a>
+**Combine role chats with their item** (in the outline's view options, on by default): when it is on, a project's or item's role chat folds into the item's row, and that row draws the role's rail and label. The item's other children keep their order, with the role chat's own children first, and other chats on the item stay as their own rows. A role that has no chat yet shows as a placeholder row of its own and is not combined. The combined row keeps them while the role hands off to a successor, and a pin on the role chat carries to the successor. Reviewer, Verifier and Lead chats combine with their items the same way. With the setting off, each role chat is its own row under its item, as before. A pinned row keeps its pinned outline beside its role rail; a pinned chat with no visible role shows the pinned rail instead.
 
 ## Colours
 

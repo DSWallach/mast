@@ -371,7 +371,7 @@ pub mod methods {
     /// Forwarded to the Space's host (`space-manager-v1`).
     pub const START_SPACE_MANAGER: &str = "StartSpaceManager";
     /// The user's "Skip bulk confirmation" choice for a Space Manager.
-    /// `mast_proto::SetSpaceManagerBulkConfirmationParams` → `null`. Never in
+    /// `mast_proto::SetSpaceManagerBulkConfirmationParams` → `{"ok":true}` (a unary `null` reads as no reply). Never in
     /// the `mast_manage` catalog.
     pub const SET_SPACE_MANAGER_BULK_CONFIRMATION: &str = "SetSpaceManagerBulkConfirmation";
     /// Make a chat a child of another chat (or detach it).

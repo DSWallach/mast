@@ -17,6 +17,7 @@ These picks replace the "Recommended" lines below, which are kept as the design 
 - Roles everywhere (colours and flows): Coordinator, Manager, Lead, Verifier, Reviewer, Worker. "Item Manager" is renamed **Lead** throughout the UI.
 - Outline rows: Coordinator, Manager, Lead, Reviewer and Verifier rows get a rail and a label. Worker rows stay plain by default; Worker has a colour in Role colours that can be turned on.
 - Pinned keeps its accent colour.
+- Details order (D-52): Required Actions is the first section, under the item header; Coordination (the role tree) is the last. The same order applies to the Space Manager's Details.
 - No in-app variant switch: `MAST_ROLES_VARIANT` and the unchosen variants are removed. Before the release reaches main, David approves one real-app screenshot gallery, light and dark, of every changed screen.
 - All of it ships on the feature branch `Manager-UI` as one release (the next 0.3.x). Plan and matrix: [manager-ui-structured-plan.json](../../plans/manager-ui-structured-plan.json), [manager-ui-matrix.md](../../plans/manager-ui-matrix.md).
 
@@ -24,7 +25,7 @@ These picks replace the "Recommended" lines below, which are kept as the design 
 
 Open `index.html` from disk (file://) for the gallery. Every page has a Light/Dark toggle (key `d`) and an option switch (keys `1`–`3`). The state lives in the URL hash, so a link such as `outline-rows/index.html#dark,B` opens a specific view.
 
-Role colours in every page come from `_shared/mast-tokens.css`: Manager cyan, Coordinator green, pinned = accent, Space Manager magenta. The mockups predate the Lead rename and show "Item Manager".
+Role colours in every page come from `_shared/mast-tokens.css`: Manager cyan, Coordinator green, pinned = accent, Space Manager magenta, and `--lead`, the Manager hue at 60% as the app draws the Lead rail. The mockups predate the Lead rename and show "Item Manager".
 
 ## 1. Outline sidebar ([outline-rows](outline-rows/index.html))
 - **A Tinted rows**: the whole row is washed in the role colour.
