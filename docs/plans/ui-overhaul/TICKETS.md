@@ -186,3 +186,4 @@ The first T1 and T2 workers ran in-session and stopped at a session restart. The
 > 5. Tests: unit tests for the pane/dock state machine (open, close, expand, switch tab, navigate away), and a ui-driver scenario `compact-dock` that opens the Item tab in Compact, types in the docked composer, presses ⌘J and esc. Run it on the desktop and publish the storyboard.
 > 6. Verify: clippy (no new diagnostics in touched files), nextest for mast-ui and mast-ui-driver, and light and dark previews of chat with the Item tab open, details, scheduled and walkthrough in Compact. Publish them.
 > 7. Update IMPLEMENTATION.md §Workspace and add a changelog fragment. Report to de48a21f with the branch, full SHA, base, tests and counts, and the evidence links.
+- **T3 review nit:** remove the inline `let compact = true;` at crates/ui/src/work_outline/outline_view.rs:2660 (left over from the removed Compact rows toggle).
