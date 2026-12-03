@@ -218,8 +218,8 @@ impl Shell {
         let details_available = item.is_some();
         let config = chat.config.clone();
         let device = chat.space_id.as_deref().and_then(|id| state.space_row(id)).map(|space| space.device_id.clone());
-        let workers = live_workers(state, snapshot, &chat_id);
-        let source_label = source_label(chat, snapshot, item);
+        let workers = live_workers(state, snapshot.map(|s| &**s), &chat_id);
+        let source_label = source_label(chat, snapshot.map(|s| &**s), item);
         let composer_pickers = self.composer.read(cx).pickers().clone();
         let pickers = cx.new(|cx| {
             let mut pickers = Pickers::new_chat_launcher(&composer_pickers, device, cx);
@@ -642,7 +642,9 @@ pub(super) fn hand_off_card(
                 .flex()
                 .items_center()
                 .children(parts::dialog_key(theme, "escape"))
-                .on_click(cx.listener(|this, _, window, cx| this.cancel_work_outline_modal(window, cx))),
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.cancel_work_outline_modal(window, cx);
+                })),
         )
         .child(
             popover::btn_primary(theme, if dialog.submitting { "Handing off\u{2026}" } else { "Hand off" })
