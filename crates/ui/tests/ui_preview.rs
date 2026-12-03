@@ -172,7 +172,6 @@ fn render_preview(request: Option<&serde_json::Value>) -> anyhow::Result<std::pa
         !screens.is_empty() && screens.iter().all(|s| all_screens.contains(&s.as_str())),
         "invalid or empty screen selection"
     );
-    // Industrial and Horizon are gone, so the default style is the only one.
     let style_names: Vec<String> = UiStyleId::ALL
         .iter()
         .map(|s| s.label().to_ascii_lowercase())
