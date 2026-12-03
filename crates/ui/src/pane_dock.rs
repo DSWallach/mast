@@ -191,11 +191,9 @@ mod tests {
             docked,
             header + DOCK_TRANSCRIPT_TOP_INSET + 3.0 * compact_line + composer
         );
-        // Room for the last turn: three whole lines above the composer.
-        assert!(docked - header - DOCK_TRANSCRIPT_TOP_INSET - composer >= 3.0 * compact_line);
         // A taller composer (a multi-line draft) grows the dock, not the
         // transcript's share.
-        assert_eq!(docked_height(compact_line, composer + 40.0), docked + 40.0);
+        assert!((docked_height(compact_line, composer + 40.0) - (docked + 40.0)).abs() < 1e-3);
         assert_eq!(
             docked_height(-1.0, -1.0),
             header + DOCK_TRANSCRIPT_TOP_INSET

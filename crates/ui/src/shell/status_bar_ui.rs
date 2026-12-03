@@ -99,7 +99,7 @@ impl Shell {
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(5.0))
+            .rounded(px(Theme::CONTROL_RADIUS))
             .text_color(theme.text_muted)
             .cursor_pointer()
             .hover(move |style| style.bg(hover_bg).text_color(text))
