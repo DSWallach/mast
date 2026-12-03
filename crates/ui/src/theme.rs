@@ -958,50 +958,45 @@ impl Theme {
     }
 
     /// A default for a role added after the Manager, pinned and Coordinator
-    /// hues: the first ANSI hue clear of every `taken` hue (and of danger and
-    /// warning), else a hue placed in the widest gap the palette leaves, in
-    /// the palette's own saturation and lightness. `None` when no hue can stay
-    /// clear of the Role colours similarity check.
+    /// hues: the hue with the most room from every `taken` role hue, kept
+    /// clear of danger and warning. ANSI hues of the palette win unless a hue
+    /// in the palette's own saturation and lightness has clearly more room.
+    /// `None` when no hue can stay clear of the Role colours similarity check.
     fn extra_role_accent(&self, taken: &[Hsla]) -> Option<Hsla> {
         const GAP: f32 = 0.12;
-        let alarms = [(self.danger, 0.08), (self.warning, 0.08)];
-        let clear_of_roles = |color: Hsla| taken.iter().all(|&other| hue_clear(color, other, GAP));
+        const ANSI_BONUS: f32 = 0.04;
+        let saturated: Vec<Hsla> = taken.iter().copied().filter(|color| color.s >= 0.15).collect();
+        let room = |color: Hsla| {
+            saturated
+                .iter()
+                .map(|other| hue_distance(color, *other))
+                .fold(0.5_f32, f32::min)
+        };
+        let usable = |color: Hsla| {
+            color.s >= 0.15
+                && room(color) > GAP
+                && hue_clear(color, self.danger, 0.08)
+                && hue_clear(color, self.warning, 0.08)
+        };
+        let reference = saturated.first().copied().unwrap_or_else(|| {
+            let l = if self.appearance.is_dark() { 0.62 } else { 0.42 };
+            hsla(0.0, 0.6, l, 1.0)
+        });
         let ansi = [5, 6, 4, 2, 3]
             .into_iter()
             .map(|index| flatten(self.terminal.ansi[index], self.bg))
-            .find(|&color| {
-                color.s >= 0.15
-                    && clear_of_roles(color)
-                    && alarms.iter().all(|&(other, gap)| hue_clear(color, other, gap))
-            });
-        if ansi.is_some() {
-            return ansi;
-        }
-        let reference = taken
-            .iter()
-            .copied()
-            .find(|color| color.s >= 0.15)
-            .unwrap_or_else(|| {
-                let l = if self.appearance.is_dark() { 0.62 } else { 0.42 };
-                hsla(0.0, 0.6, l, 1.0)
-            });
-        let saturated: Vec<Hsla> = taken
-            .iter()
-            .chain(alarms.iter().map(|(color, _)| color))
-            .copied()
-            .filter(|color| color.s >= 0.15)
-            .collect();
-        (0..72)
+            .filter(|&color| usable(color))
+            .map(|color| (color, room(color) + ANSI_BONUS));
+        let synthesized = (0..72)
             .map(|step| hsla(step as f32 / 72.0, reference.s.max(0.45), reference.l, 1.0))
-            .filter(|&color| clear_of_roles(color))
-            .map(|color| {
-                let room = saturated
-                    .iter()
-                    .map(|other| hue_distance(color, *other))
-                    .fold(1.0_f32, f32::min);
-                (color, room)
+            .filter(|&color| usable(color))
+            .map(|color| (color, room(color)));
+        // Stable: the first of equally roomy candidates wins.
+        ansi.chain(synthesized)
+            .fold(None::<(Hsla, f32)>, |best, candidate| match best {
+                Some(best) if best.1 >= candidate.1 => Some(best),
+                _ => Some(candidate),
             })
-            .max_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(color, _)| color)
     }
 
