@@ -207,7 +207,7 @@ impl Overview {
                     .debug_selector(|| "overview-mast-manager-settings".into())
                     .on_click(|_, window, cx| {
                         cx.stop_propagation();
-                        window.dispatch_action(Box::new(crate::shell::OpenSettings), cx);
+                        window.dispatch_action(Box::new(crate::shell::OpenGeneralSettings), cx);
                     }),
                 )
                 .into_any_element(),

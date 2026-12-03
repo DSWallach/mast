@@ -925,6 +925,39 @@ pub fn question_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<crate::shell:
 }
 
 /// Workflow pack settings with an import preview and recent imports, no RPC.
+/// Settings → General: the Mast Manager row. `MAST_PREVIEW_MAST_MANAGER`
+/// picks the state: `on` (default, a holder), `off`, `none` (on, no chat) or
+/// `change` (a holder with "Change chat…" open).
+pub fn general_settings_fixture(cx: &mut App) -> Entity<impl Render + use<>> {
+    let variant = std::env::var("MAST_PREVIEW_MAST_MANAGER").unwrap_or_else(|_| "on".into());
+    let state = cx.new(|_| {
+        let mut state = crate::state::AppState::new();
+        state.connection = mast_proto::view::ConnectionStatus::Ready;
+        state.local_device_id = Some("local".into());
+        state.spaces = vec![serde_json::from_value(serde_json::json!({
+            "id": "space-1", "deviceId": "local", "path": "/work/harbor",
+            "name": "Harbor", "createdAt": "2026-01-01T00:00:00Z"
+        }))
+        .expect("space fixture")];
+        for (id, title, minutes) in [("chat-api", "API coordinator", 9), ("chat-docs", "Docs sweep", 30)] {
+            let at = chrono::Utc::now() - chrono::Duration::minutes(minutes);
+            state.chats.push(serde_json::from_value(serde_json::json!({
+                "id": id, "deviceId": "local", "title": title, "spaceId": "space-1",
+                "archived": false, "createdAt": "2026-09-08T00:00:00Z",
+                "lastMessageAt": at.to_rfc3339(),
+            })).expect("chat fixture"));
+        }
+        let held = if variant == "change" { "on" } else { variant.as_str() };
+        preview_mast_manager(&mut state, held, "claude-code", "Claude Opus 5.5");
+        state
+    });
+    let page = cx.new(|cx| crate::settings::general::GeneralPage::new(state, cx));
+    if variant == "change" {
+        page.update(cx, |page, cx| page.open_change_list(cx));
+    }
+    page
+}
+
 pub fn workflow_pack_fixture(cx: &mut App) -> Entity<impl Render + use<>> {
     use crate::settings::workflow_pack::{
         Choice, ImportPreview, ImportReview, ReceiptRow, ReceiptSummary, WorkflowPackPage,
