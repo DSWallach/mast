@@ -155,26 +155,61 @@ fn outline_role_rows_draw_rail_and_label_on_a_combined_row() {
     }
 }
 
+/// A row drawn plain: no role, so no rail, label or border, even with the
+/// Worker colour on; pinned, it wears only the pinned rail.
+fn assert_drawn_plain(theme: &Theme, outline_row: &OutlineRow, what: &str) {
+    assert_eq!(outline_row.row_role(), None, "{what}");
+    let on = theme.clone().with_worker_colour(true);
+    let paint = row_paint(&on, outline_row.row_role(), false);
+    assert_eq!((paint.rail, paint.label, paint.border), (None, None, None), "{what}");
+    let pinned = row_paint(&on, outline_row.row_role(), true);
+    assert_eq!(pinned.rail, Some(on.role_strip(RoleColorKey::Pinned)), "{what} pinned");
+    assert_eq!(pinned.label, None, "{what} pinned");
+}
+
+/// The Chat row of a hand-off source or a replaced holder: launched in a
+/// standing role it no longer holds.
+fn former_holder(id: &str) -> OutlineRow {
+    row(OutlineRowKind::Chat(chat(id, true)))
+}
+
 #[test]
-fn standing_launch_role_on_a_plain_chat_row_draws_no_standing_rail() {
-    // A Chat launched as Coordinator, Manager or Lead keeps that launch role
-    // after it hands off or is replaced through Set Role. Its own row then
-    // reads as unmarked: a Worker in a work item, else no role.
+fn standing_launch_role_without_a_standing_role_is_drawn_plain() {
+    // Coordinator, Manager and Lead come only from the standing role; a
+    // Chat that was launched as one but holds none is drawn plain.
     for theme in themes() {
         for id in ["former-coordinator", "former-manager", "former-lead"] {
-            let in_item = row(OutlineRowKind::Chat(chat(id, true)));
-            assert_eq!(in_item.row_role(), Some(RowRole::Worker), "{id}");
-            assert_eq!(row_paint(&theme, in_item.row_role(), false).label, None, "{id}");
-            let loose = row(OutlineRowKind::Chat(chat(id, false)));
-            assert_eq!(loose.row_role(), None, "{id}");
+            assert_drawn_plain(&theme, &former_holder(id), id);
+            assert_drawn_plain(&theme, &row(OutlineRowKind::Chat(chat(id, false))), id);
         }
     }
 }
 
 #[test]
+fn unarchived_hand_off_source_shows_no_manager_rail() {
+    // (a) The hand-off source stays unarchived beside its successor.
+    for theme in themes() {
+        assert_drawn_plain(&theme, &former_holder("former-manager"), "hand-off source");
+    }
+}
+
+#[test]
+fn holder_replaced_by_set_role_loses_its_rail_and_the_new_holder_gains_it() {
+    // (b) Set Role gives the Lead to another Chat: the standing role row now
+    // names the new holder, and the old holder's own row is plain.
+    for theme in themes() {
+        let mut lead = role_row(RoleRowKind::Lead);
+        lead.chat_id = Some("new-holder".into());
+        assert_rail_and_label(&theme, &row(OutlineRowKind::Role(lead.clone())), RowRole::Lead);
+        assert_rail_and_label(&theme, &combined_row(lead, "new-holder"), RowRole::Lead);
+        assert_drawn_plain(&theme, &former_holder("former-lead"), "replaced Lead");
+    }
+}
+
+#[test]
 fn combined_row_shows_manager_on_successor_after_hand_off() {
-    // After a hand-off the successor (launched as Manager) holds the role and
-    // the combined item row draws the Manager rail and label for it; the
+    // (c) After a hand-off the successor (launched as Manager) holds the role
+    // and the combined item row draws the Manager rail and label for it; the
     // archived predecessor's row draws no Manager rail.
     for theme in themes() {
         let mut held = role_row(RoleRowKind::ProjectManager);
@@ -189,9 +224,20 @@ fn combined_row_shows_manager_on_successor_after_hand_off() {
 
         let mut predecessor = chat("former-manager", true);
         predecessor.chat.archived = true;
-        let predecessor = row(OutlineRowKind::Chat(predecessor));
-        assert_ne!(predecessor.row_role(), Some(RowRole::Manager));
-        assert_eq!(row_paint(&theme, predecessor.row_role(), false).label, None);
+        assert_drawn_plain(&theme, &row(OutlineRowKind::Chat(predecessor)), "archived predecessor");
+    }
+}
+
+#[test]
+fn reviewer_and_verifier_launch_roles_draw_rails_without_a_standing_role() {
+    // (d) Reviewer and Verifier have no standing role; the launch role alone
+    // draws their rail and label.
+    for theme in themes() {
+        for (id, role) in [("reviewer", RowRole::Reviewer), ("verifier", RowRole::Verifier)] {
+            let outline_row = row(OutlineRowKind::Chat(chat(id, true)));
+            assert!(outline_row.role().is_none() && outline_row.item().is_none());
+            assert_rail_and_label(&theme, &outline_row, role);
+        }
     }
 }
 
