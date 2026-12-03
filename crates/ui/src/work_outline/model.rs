@@ -115,6 +115,10 @@ pub(crate) struct OutlineChat {
     pub activity: i64,
     /// Mast agent-tool calls that failed in the session's last completed turn.
     pub tool_failures: Option<mast_proto::ToolFailures>,
+    /// The role the Chat was launched in; picks its row's rail and label
+    /// (Reviewer, Verifier, ...). `None` for a Chat launched before roles
+    /// were stored.
+    pub launch_role: Option<mast_proto::LaunchRole>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -448,12 +452,9 @@ impl OutlineRow {
 
     /// The role this row's rail and label show: a standing role row's own,
     /// the role folded into a combined item row, else the role marker of the
-    /// Chat the row opens (`chat_role`). A Chat in a work item with no marker
-    /// is a Worker; a projectless Chat has no role.
-    pub(crate) fn row_role(
-        &self,
-        chat_role: impl Fn(&str) -> Option<mast_proto::LaunchRole>,
-    ) -> Option<RowRole> {
+    /// Chat the row opens (its launch role). A Chat in a work item with no
+    /// marker is a Worker; a projectless Chat has no role.
+    pub(crate) fn row_role(&self) -> Option<RowRole> {
         if let Some(role) = self.role() {
             return Some(RowRole::of_kind(role.kind));
         }
@@ -461,7 +462,7 @@ impl OutlineRow {
             return Some(RowRole::of_kind(role.kind));
         }
         let chat = self.open_chat().filter(|chat| !chat.dangling)?;
-        match chat_role(&chat.chat.id) {
+        match chat.chat.launch_role {
             Some(role) => RowRole::of_launch_role(role),
             None => chat.work_item.is_some().then_some(RowRole::Worker),
         }
@@ -1186,6 +1187,7 @@ fn missing_chat(chat_id: &str, space_id: &str) -> OutlineChat {
         pr_number: None,
         visible: true,
         activity: 0,
+        launch_role: None,
         tool_failures: None,
     }
 }
@@ -1518,6 +1520,7 @@ pub(crate) mod tests {
             pr_number: None,
             visible: true,
             activity: 0,
+            launch_role: None,
             tool_failures: None,
         }
     }

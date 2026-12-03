@@ -56,6 +56,7 @@ fn chat(id: &str, in_item: bool) -> ChatRow {
             pr_number: None,
             visible: true,
             activity: 0,
+            launch_role: marker(id),
             tool_failures: None,
         },
         work_item: in_item.then(|| ("s1".to_owned(), "item".to_owned())),
@@ -63,7 +64,7 @@ fn chat(id: &str, in_item: bool) -> ChatRow {
     }
 }
 
-/// The marker the outline would read for each test Chat.
+/// The launch role each test Chat carries.
 fn marker(id: &str) -> Option<LaunchRole> {
     match id {
         "reviewer" => Some(LaunchRole::Reviewer),
@@ -76,7 +77,7 @@ fn marker(id: &str) -> Option<LaunchRole> {
 /// A role row draws its role's rail and a label in the same colour, and no
 /// fill: the paint has no field for one.
 fn assert_rail_and_label(theme: &Theme, outline_row: &OutlineRow, expected: RowRole) {
-    let role = outline_row.row_role(marker);
+    let role = outline_row.row_role();
     assert_eq!(role, Some(expected));
     let strip = theme.role_strip(expected.color_key());
     assert!(strip.a > 0.0, "{expected:?} has a visible rail");
@@ -166,7 +167,7 @@ fn reviewer_and_verifier_rows_draw_rail_and_label_verifier() {
 fn worker_rows_plain_unless_worker_colour_enabled() {
     for theme in themes() {
         let worker = row(OutlineRowKind::Chat(chat("plain", true)));
-        assert_eq!(worker.row_role(marker), Some(RowRole::Worker));
+        assert_eq!(worker.row_role(), Some(RowRole::Worker));
         let plain = RowPaint {
             rail: None,
             label: None,
@@ -179,9 +180,9 @@ fn worker_rows_plain_unless_worker_colour_enabled() {
 
         // A projectless Chat and the Assistant have no role at all.
         let loose = row(OutlineRowKind::Chat(chat("plain", false)));
-        assert_eq!(loose.row_role(marker), None);
+        assert_eq!(loose.row_role(), None);
         let assistant = row(OutlineRowKind::Chat(chat("assistant", true)));
-        assert_eq!(assistant.row_role(marker), None);
+        assert_eq!(assistant.row_role(), None);
         assert_eq!(row_paint(&on, None, false), plain);
     }
 }

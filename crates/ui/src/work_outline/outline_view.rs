@@ -11,7 +11,7 @@
 //!
 //! The view never updates the `Overview` synchronously (the Overview calls
 //! into it); it reports opens through [`OutlineEvent`].
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::ops::Range;
 use std::time::Duration;
 
@@ -502,10 +502,6 @@ pub(crate) struct OutlineView {
     /// Chat shown in the Overview's chat panel (row highlight).
     panel_chat: Option<String>,
     pinned_chats: HashSet<String>,
-    /// Each Chat's role marker (its launch role), which picks the rail and
-    /// label of its row (Reviewer, Verifier, ...). A Chat missing here is a
-    /// Worker when it sits in a work item.
-    chat_roles: HashMap<String, mast_proto::LaunchRole>,
     pinned_always_visible: bool,
     /// Owner of the drift confirmation and the revision comparison.
     shell: Option<WeakEntity<Shell>>,
@@ -628,7 +624,6 @@ impl OutlineView {
             details_key: None,
             panel_chat: None,
             pinned_chats: HashSet::new(),
-            chat_roles: HashMap::new(),
             pinned_always_visible: crate::settings::current(cx).pinned_always_visible,
             shell: None,
             attempt: None,
@@ -859,18 +854,6 @@ impl OutlineView {
         if self.pinned_chats != pins {
             self.pinned_chats = pins;
             self.reflatten();
-            cx.notify();
-        }
-    }
-
-    /// Replace the Chats' role markers; a change repaints the rows.
-    pub(crate) fn set_chat_roles(
-        &mut self,
-        roles: HashMap<String, mast_proto::LaunchRole>,
-        cx: &mut Context<Self>,
-    ) {
-        if self.chat_roles != roles {
-            self.chat_roles = roles;
             cx.notify();
         }
     }
@@ -2990,8 +2973,8 @@ impl OutlineView {
                 .open_chat()
                 .is_some_and(|chat| self.panel_chat.as_deref() == Some(chat.chat.id.as_str()));
         // The role a row shows: its own, the one folded into its item, or
-        // its Chat's role marker.
-        let row_role = row.row_role(|chat_id| self.chat_roles.get(chat_id).copied());
+        // its Chat's launch role.
+        let row_role = row.row_role();
         let pinned_chat = row
             .open_chat()
             .filter(|chat| !chat.dangling)
@@ -3444,7 +3427,13 @@ impl OutlineView {
                 .rail
                 .filter(|_| !(selected || in_group))
                 .and_then(|rail| crate::components::role_accent_strip(rail, theme)),
-            |el, strip| el.child(strip),
+            |el, strip| {
+                // `outline-rail-<role>` (or `-pinned`) lets a flow check
+                // which rail a row draws.
+                let role = paint.label.map_or("pinned", |(role, _)| role.name());
+                let selector = format!("outline-rail-{}", role.to_lowercase());
+                el.child(strip.debug_selector(move || selector.clone()))
+            },
         )
         .when_some(paint.border, |el, border| {
             el.border_color(border)

@@ -1482,6 +1482,7 @@ fn outline_fixture_with(data_dir: PathBuf, preview: DetailsPreview, cx: &mut App
             pr_number: None,
             visible: true,
             activity: 0,
+            launch_role: None,
             tool_failures: None,
         }]
     } else {
