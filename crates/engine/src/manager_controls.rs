@@ -125,11 +125,13 @@ fn assign_to_project(workspace: &WorkspaceHost, actor: Actor<'_>, p: &AdoptManag
     if item == p.project_item_id {
         return Ok(());
     }
-    let (kind, chat_id) = match actor {
-        Actor::Chat(caller) => (mast_proto::WorkOutlineActorKind::Agent, Some(caller.to_owned())),
-        Actor::User | Actor::ApprovedAdmin => (mast_proto::WorkOutlineActorKind::User, None),
+    // The adoption is already authorized, so a Manager's adoption writes the
+    // assignment as this device (an agent may only assign its own chat).
+    let kind = match actor {
+        Actor::Chat(_) => mast_proto::WorkOutlineActorKind::System,
+        Actor::User | Actor::ApprovedAdmin => mast_proto::WorkOutlineActorKind::User,
     };
-    let actor = mast_proto::WorkOutlineActor { kind, device_id: workspace.device_id().to_owned(), chat_id, message_id: None };
+    let actor = mast_proto::WorkOutlineActor { kind, device_id: workspace.device_id().to_owned(), chat_id: None, message_id: None };
     let mutation = mast_proto::WorkOutlineMutation::AssignChatToWorkItem(mast_proto::AssignChatToWorkItemParams {
         chat_id: p.chat_id.clone(),
         work_item_id: p.project_item_id.clone(),
