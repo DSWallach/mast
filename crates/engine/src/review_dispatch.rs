@@ -697,6 +697,12 @@ impl ReviewDispatcher {
                 started.push(running);
                 continue;
             }
+            // A launch left `Claimed` whose chat exists is finished with its
+            // recorded auditor, also ahead of the gates.
+            if let Some(recorded) = self.claimed_with_chat(request, &operation_id) {
+                started.push(self.dispatch_spec_audit_shard(request, shard, &recorded, operation_id).await?);
+                continue;
+            }
             if choice.is_none() {
                 choice = Some(self.spec_audit_choice(request)?);
             }
@@ -739,6 +745,17 @@ impl ReviewDispatcher {
             implementer_family: model_family(request.implementer_harness, request.implementer_model.as_deref()),
             fallback_reason: None,
         })
+    }
+
+    /// The recorded auditor of a `Claimed` record whose launch already made its chat.
+    fn claimed_with_chat(&self, request: &SpecAuditRequest, operation_id: &str) -> Option<ReviewerChoice> {
+        let record = lock(&self.records).get(operation_id).cloned()?;
+        if !matches!(record.state, DispatchState::Claimed) {
+            return None;
+        }
+        let launch = record.launch.as_ref()?;
+        let chat = mast_proto::work_outline::derive_id(&launch.operation_id, mast_proto::work_outline::roles::CHAT);
+        matches!(self.workspace.chat(&chat), Ok(Some(_))).then(|| Self::recorded_choice(request, &record)).flatten()
     }
 
     /// A started auditor, or one whose launch is running now (a concurrent

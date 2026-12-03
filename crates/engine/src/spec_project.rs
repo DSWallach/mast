@@ -268,17 +268,20 @@ fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> Result<bool, St
     }
 }
 
+/// Whether `dir` is a linked worktree, not a repository's main checkout.
+fn is_linked_worktree(dir: &Path) -> Result<bool, String> {
+    let git_dir = git_ok(dir, &["rev-parse", "--absolute-git-dir"])?;
+    let common = git_ok(dir, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+    Ok(Path::new(&git_dir) != Path::new(&common))
+}
+
 /// Remove `dir` when it is a clean, landed linked worktree. `Ok(false)` when
 /// it is gone already or is a repository's main checkout.
 fn remove_worktree(dir: &Path) -> Result<bool, String> {
-    if !dir.exists() {
+    if !dir.exists() || !is_linked_worktree(dir)? {
         return Ok(false);
     }
-    let git_dir = git_ok(dir, &["rev-parse", "--absolute-git-dir"])?;
     let common = git_ok(dir, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
-    if Path::new(&git_dir) == Path::new(&common) {
-        return Ok(false);
-    }
     // Clean and landed, checked again now: `git worktree remove` without
     // --force also refuses a dirty one.
     let state = crate::archivable::inspect_worktree(dir, MAIN_REF)?;
@@ -368,14 +371,16 @@ impl ProjectPort for OutlineProject {
         })
     }
 
-    /// Merged once every armed Lead lane's integration branch is on `main`.
+    /// Merged once every Lead lane's integration branch is on `main`. A lane
+    /// disarmed (by the Manager, or after failed auto-lands) still counts:
+    /// its branch may hold landed work.
     async fn merge_leads(&self, project_id: &str) -> Result<LeadMerge, String> {
         let Some(queue) = &self.merge_queue else { return Ok(LeadMerge::Merged) };
         let lanes: Vec<_> = queue
             .arm_records()
             .map_err(|e| e.to_string())?
             .into_iter()
-            .filter(|arm| arm.armed && arm.project_id == project_id)
+            .filter(|arm| arm.project_id == project_id)
             .collect();
         let lanes: Vec<(PathBuf, String, String)> =
             lanes.into_iter().map(|lane| (PathBuf::from(lane.repo), lane.integration_ref, lane.lead)).collect();
@@ -405,7 +410,7 @@ impl ProjectPort for OutlineProject {
                 }
             }
         }
-        let lanes: Vec<_> = queue.arm_records().map_err(|e| e.to_string())?.into_iter().filter(|a| a.armed && a.project_id == project_id).collect();
+        let lanes: Vec<_> = queue.arm_records().map_err(|e| e.to_string())?.into_iter().filter(|a| a.project_id == project_id).collect();
         if by_repo.len() > 1 {
             return Err(format!("the project landed on main in {} repositories; the loop audits one", by_repo.len()));
         }
@@ -436,6 +441,19 @@ impl ProjectPort for OutlineProject {
         for chat in &chats {
             paths.extend(self.chat_worktrees(chat)?.into_iter().filter(|p| Path::new(p).exists()));
         }
+        // A repository's main checkout (the Space checkout) is shared, never
+        // the project's to close out, so its state does not hold `S7`.
+        let paths: Vec<String> = blocking(move || {
+            let mut linked = Vec::new();
+            for path in paths {
+                // Not a git checkout at all: nothing to close out either.
+                if is_linked_worktree(Path::new(&path)).unwrap_or(false) {
+                    linked.push(path);
+                }
+            }
+            Ok(linked)
+        })
+        .await?;
         let mut out = Vec::new();
         for path in paths {
             out.push(inspect_worktree_async(PathBuf::from(path), MAIN_REF.to_owned()).await?);
@@ -920,6 +938,60 @@ mod tests {
         assert_eq!(closed.pruned_worktrees, [canonical(&bound_wt.display().to_string())]);
         assert!(closed.kept_worktrees.is_empty(), "{closed:?}");
         assert!(!bound_wt.exists() && manager_wt.exists() && loose_wt.exists() && repo.exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_disarmed_lead_lane_with_work_off_main_still_blocks_s4() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_repo_dir, repo) = repo();
+        let workspace = host(dir.path());
+        let project = item(&workspace, "project", None, WorkItemStatus::Active);
+        let lane = format!("mast/int/{project}/lead");
+        run(&repo, &["branch", &lane]);
+        run(&repo, &["checkout", "-q", &lane]);
+        commit(&repo, "lead-work");
+        run(&repo, &["checkout", "-q", "main"]);
+        let host_profile = crate::build_jobs::HostProfile::local(dir.path().to_path_buf());
+        let builds = crate::build_jobs::BuildJobs::builder(crate::build_jobs::BuildJobsConfig::new(dir.path().join("builds"), vec![host_profile]))
+            .open()
+            .unwrap();
+        let queue = MergeQueue::open(&dir.path().join("queue"), builds).unwrap();
+        queue
+            .arm(crate::merge_queue::autoland::ArmRequest {
+                project_id: project.clone(),
+                lead: "lead".into(),
+                repo: repo.clone(),
+                build: crate::merge_queue::BuildSpec { argv: vec!["true".into()], timeout_secs: None, awaiting_approval: false },
+                armer_chat_id: "manager".into(),
+                accept_same_family_reviewer: false,
+                expected_generation: 0,
+            })
+            .unwrap();
+        // Disarmed (as after three failed auto-lands) with its landed work still off main.
+        queue.disarm(&project, "lead", "three failed auto-lands").unwrap();
+        assert!(queue.arm_records().unwrap().iter().all(|arm| !arm.armed));
+        let port = OutlineProject { merge_queue: Some(queue), ..port(&workspace) };
+        assert!(matches!(port.merge_leads(&project).await.unwrap(), LeadMerge::Waiting(why) if why.contains("lead")));
+        run(&repo, &["merge", "-q", "--ff-only", &lane]);
+        assert_eq!(port.merge_leads(&project).await.unwrap(), LeadMerge::Merged);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dirty_space_checkout_does_not_hold_closeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_repo_dir, repo) = repo();
+        let workspace = host(dir.path());
+        let project = item(&workspace, "project", None, WorkItemStatus::Active);
+        let task = item(&workspace, "task", Some(&project), WorkItemStatus::Completed);
+        std::fs::write(repo.join("scratch"), "x").unwrap();
+        // An unbound worker whose cwd is the (dirty) main checkout.
+        chat(&workspace, "worker", &task, Some(&repo));
+        let port = port(&workspace);
+        let seen = port.worktrees(&project).await.unwrap();
+        assert!(seen.is_empty(), "{seen:?}");
+        assert!(crate::archivable::closeout_guard(&seen).is_ok());
+        let closed = port.closeout(&project).await.unwrap();
+        assert!(closed.pruned_worktrees.is_empty() && repo.join("scratch").exists());
     }
 
     #[tokio::test(flavor = "multi_thread")]

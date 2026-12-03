@@ -9519,8 +9519,9 @@ async fn a_spec_audit_whose_launch_made_a_chat_keeps_its_auditor_after_a_sign_ou
     assert!(dispatcher.dispatch_spec_audit(&spec_audit_request(&item, &manager, &["claude-test"])).await.is_err());
     assert_eq!(dispatcher.records_for_item(&item)[0].state, DispatchState::Claimed);
     assert_eq!(all_chats(&rig), before + 1);
-    // Another auditor is on offer now, but the chat exists: finish that launch.
-    let started = dispatcher.dispatch_spec_audit(&spec_audit_request(&item, &manager, &["claude-other"])).await.unwrap();
+    // Its auditor signed out (no candidate at all, so the gates would refuse),
+    // but the chat exists: finish that launch, ahead of the gates.
+    let started = dispatcher.dispatch_spec_audit(&spec_audit_request(&item, &manager, &[])).await.unwrap();
     assert_eq!(started.choice.model.as_deref(), Some("claude-test"), "the auditor that runs");
     let records = dispatcher.records_for_item(&item);
     assert_eq!((records[0].attempt, audit_model(&records[0]).as_deref()), (0, Some("claude-test")));

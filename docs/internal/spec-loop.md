@@ -56,7 +56,7 @@ Errors: the tool answers `agent-tools/invalid` only for a bad call (a first star
 | `S1` clarify | upfront decision sheet | the Manager raises its own; the driver finds none |
 | `S2` decompose and trace | `SpecTraceabilityMatrix` | the project's pinned `plan.json`, checked by `check_trace`; the driver never writes a plan |
 | `S3` execute | tickets done | `OutlineProject`: every live descendant of the project is completed, else `Waiting`. Managers and Leads launch the workers. |
-| `S4` lead merge | Lead subtrees on `main` | every armed merge-queue lane of the project (`mast/int/<project>/<lead>`) is on `main`, else `Blocked` with the Leads still off it. The driver never promotes one: that is the Manager's fast-forward. |
+| `S4` lead merge | Lead subtrees on `main` | every merge-queue lane of the project (`mast/int/<project>/<lead>`) whose branch exists is on `main`, armed or not (a lane disarmed by hand or after failed auto-lands can still hold landed work), else `Blocked` with the Leads still off it. The driver never promotes one: that is the Manager's fast-forward. |
 | `S5` integrate | integrated commit, doc re-sync | of the project's merge-queue landings on `main` and its Lead branch tips, the one commit that holds all the others (all must be on `main`); doc debt read from the ledger |
 | `S6` spec audit | independent auditor, verdict | `SpecAuditPort`, owned by Lead-Audit (below) |
 | `S7` closeout | archive chats, remove worktrees, hand-off | `OutlineProject::closeout` after `closeout_guard` on `worktrees`, then `raise_ready_to_merge` |
@@ -71,8 +71,9 @@ only in a later merge (no single commit holds both). An engine with no merge que
 (`S4` passes) and no integrated commit (`S5` blocks).
 
 Closeout (`S7`) works on the unarchived chats assigned to items below the project, never the
-project's own chats (its Manager). `worktrees` is each such chat's bound worktrees (`bind_chat_worktree`
-or the Changes pane), or its `cwd` when it bound none, measured against `main`.
+project's own chats (its Manager). `worktrees` is the linked worktrees among each such chat's bound worktrees (`bind_chat_worktree`
+or the Changes pane), or its `cwd` when it bound none, measured against `main`. A repository's main
+checkout (the Space checkout) is shared and never measured, so its state does not hold `S7`.
 Each chat `archivable::reconcile` calls finished (its item completed, idle, no open Required Action)
 is archived, judged again under the archive lock. As in the worker archive sweep, closeout holds the
 chat's dispatch lock while it does so, reads the live session and the turn queue (`ChatActivity`),
@@ -104,7 +105,8 @@ shard's requirements (`AuditShard::sha_key`), for a single auditor too, so a cha
 at the same commit starts a new audit. Every call first names the auditors already started (or
 being launched by a concurrent call) for each shard, before the doc-debt gate and the auditor
 choice: a pending audit whose auditor has since signed out, or whose documents went owed, stays
-pending and never blocks `S6` or raises a Required Action. The record keeps the auditor it chose
+pending and never blocks `S6` or raises a Required Action. So does a `Claimed` record whose launch
+already made its chat. The record keeps the auditor it chose
 (`reviewer`), and the reply's `choice` is always the auditor that runs. A record left `Claimed` (a
 crash, or a launch that failed before it recorded its chat) is finished with its recorded launch
 inputs when its chat exists or the same auditor is chosen again: never a second auditor. When the
