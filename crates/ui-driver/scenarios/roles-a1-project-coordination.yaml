@@ -26,6 +26,8 @@ steps:
     caption: Scroll the details down to the Project section.
   - click: "#detail-section-project-toggle"
     caption: Open the Project section, which holds the Coordination picker.
+  - scroll: { at: "#detail-section-project-toggle", dy: -800 }
+    caption: Scroll until all three cards are in view.
   # CP-B-1: three cards, and the choice persists.
   - expect:
       visible: "#project-coordination-off"
