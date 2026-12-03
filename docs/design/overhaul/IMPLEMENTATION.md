@@ -22,6 +22,8 @@ Not started.
 ## Overview (R10, R11)
 Not started. The row menu is in `work_outline/context_menu.rs` and `shell/work_outline_menu_ui.rs`.
 
+**R11 (T2) Move under… submenu: built.** The row menu shows one `Move under…` line (id `move-under`, chevron) in place of one line per target. Hovering it, clicking it, or `→` / `↩` on it opens a pop-up beside the menu (`render_move_under` in `shell/work_outline_menu_ui.rs`, hung off the row with `popover::nested_menu`, which flips left or right and snaps to the window). The target model, with grouping, filter and the cursor that skips disabled rows, is `work_outline/move_under.rs`. Targets come from `Shell::reparent_targets` (`shell/hand_off_ui.rs`) with the same eligibility as before; the only change is that the present parent is now listed greyed with a `current` tag instead of being left out. The line is shown only when at least one other target exists. Targets are grouped under `Space › project` headers. The pop-up has a filter box (typing filters, `↑`/`↓` move, `↩` moves the chat, `←` or `esc` closes the pop-up and `esc` again the menu) and scrolls past 320 px. It uses the popover card on the page surface, with no role colour. Only the Outline row menu offers Move under; the sidebar has no separate builder. Deviations: the filter box always shows (the mockup shows it only past eight targets), and the Guided one-line hint is not drawn. Moving the pointer from the line to another menu row does not close the pop-up; `esc`, `←` or a click elsewhere does.
+
 ## Item page (R12)
 Not started.
 

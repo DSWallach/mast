@@ -1,0 +1,1 @@
+- Changed the chat row menu's "Move under {title}" lines into one "Move under…" line that opens a pop-up of targets grouped by project, with a filter box, arrow-key selection and the current parent greyed.

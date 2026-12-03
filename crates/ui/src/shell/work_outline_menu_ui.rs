@@ -20,7 +20,20 @@ use crate::work_outline::outline_view::OutlineView;
 use crate::work_outline::outline_view::context_menu::{
     MenuAction, MenuEntry, MenuKind, OutlineContextMenu,
 };
+use crate::work_outline::move_under::{MoveRow, MoveUnder};
 use crate::work_outline::templates::TemplateMenuAction;
+
+/// Width of the "Move under…" pop-up and of the menu it hangs from.
+const MOVE_UNDER_WIDTH: f32 = 280.0;
+const MENU_WIDTH: f32 = 264.0;
+
+/// The open "Move under…" pop-up: its target model and list scroll.
+pub(super) struct MoveUnderState {
+    model: MoveUnder,
+    scroll: gpui::ScrollHandle,
+    /// Painted bounds, so a click inside the pop-up is not "outside the menu".
+    bounds: Option<gpui::Bounds<Pixels>>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MenuPage {
@@ -41,6 +54,9 @@ pub(super) struct WorkOutlineMenu {
     /// The Outline's focus, restored on close.
     restore_focus: FocusHandle,
     outline: WeakEntity<OutlineView>,
+    /// The "Move under…" pop-up beside the menu, when open. It takes the
+    /// keyboard; the menu's cursor stays on its "Move under…" line.
+    move_under: Option<MoveUnderState>,
 }
 
 impl WorkOutlineMenu {
@@ -111,6 +127,7 @@ impl Shell {
             focus_pending: true,
             restore_focus,
             outline,
+            move_under: None,
         };
         if from_keyboard {
             state.step(1);
@@ -280,12 +297,13 @@ impl Shell {
         }
         // A Manager or Lead chat moves too; it keeps its role.
         if !chat.archived {
-            for (parent, title) in self.reparent_targets(&chat_id, cx) {
+            // One line; the targets open in a pop-up beside the menu.
+            if self.reparent_targets(&chat_id, cx).iter().any(|t| !t.current) {
                 menu.entries.push(MenuEntry::new(
-                    move_under_id(&parent),
-                    format!("Move under {title}"),
+                    "move-under",
+                    "Move under\u{2026}",
                     icons::CHAT_ROUND_LINE,
-                    MenuAction::ReparentChat(chat_id.clone(), Some(parent)),
+                    MenuAction::MoveUnder(chat_id.clone()),
                 ));
             }
             if chat.parent_chat_id.is_some() {
@@ -413,6 +431,14 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .work_outline_menu
+            .get()
+            .is_some_and(|state| state.move_under.is_some())
+        {
+            self.move_under_key(event, window, cx);
+            return;
+        }
         let keystroke = &event.keystroke;
         let Some(state) = self.work_outline_menu.open_mut() else {
             return;
@@ -424,7 +450,7 @@ impl Shell {
         ) {
             popover::MenuKey::Up => state.step(-1),
             popover::MenuKey::Down => state.step(1),
-            popover::MenuKey::Escape => self.dismiss_work_outline_menu(window, cx),
+            popover::MenuKey::Escape => self.escape_work_outline_menu(window, cx),
             popover::MenuKey::Enter => {
                 if let Some(ix) = state.active {
                     self.activate_work_outline_menu_entry(ix, window, cx);
@@ -463,7 +489,11 @@ impl Shell {
     fn work_outline_menu_back(&mut self, cx: &mut Context<Self>) {
         if let Some(state) = self.work_outline_menu.open_mut() {
             state.page = MenuPage::Root;
-            state.active = state.menu.entries.iter().position(MenuEntry::opens_page);
+            state.active = state
+                .menu
+                .entries
+                .iter()
+                .position(|entry| entry.action == MenuAction::StatusPage);
             cx.notify();
         }
     }
@@ -496,8 +526,141 @@ impl Shell {
                 self.work_outline_menu_back(cx);
                 return;
             }
-            _ => {}
+            MenuAction::MoveUnder(chat_id) => {
+                state.active = Some(ix);
+                self.open_move_under(chat_id, cx);
+                return;
+            }
+            action => self.finish_work_outline_menu(action, window, cx),
         }
+    }
+
+    /// Escape: the pop-up closes first (focus stays on the menu line), then
+    /// the menu.
+    pub(super) fn escape_work_outline_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_move_under(cx) {
+            return;
+        }
+        self.dismiss_work_outline_menu(window, cx);
+    }
+
+    fn close_move_under(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(state) = self.work_outline_menu.open_mut() else {
+            return false;
+        };
+        let was_open = state.move_under.take().is_some();
+        if was_open {
+            cx.notify();
+        }
+        was_open
+    }
+
+    /// Open the pop-up for `chat_id` (the targets are read fresh).
+    fn open_move_under(&mut self, chat_id: String, cx: &mut Context<Self>) {
+        let targets = self.reparent_targets(&chat_id, cx);
+        let Some(state) = self.work_outline_menu.open_mut() else {
+            return;
+        };
+        if state.move_under.is_none() {
+            state.move_under = Some(MoveUnderState {
+                model: MoveUnder::new(chat_id, targets),
+                scroll: gpui::ScrollHandle::new(),
+                bounds: None,
+            });
+        }
+        cx.notify();
+    }
+
+    /// The pop-up's keys: arrows move over enabled targets, Enter moves the
+    /// row, Left or Escape close it, typing filters.
+    fn move_under_key(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let keystroke = &event.keystroke;
+        let Some(sub) = self
+            .work_outline_menu
+            .open_mut()
+            .and_then(|state| state.move_under.as_mut())
+        else {
+            return;
+        };
+        match popover::classify_key(
+            &keystroke.key,
+            keystroke.modifiers.platform,
+            keystroke.modifiers.control,
+        ) {
+            popover::MenuKey::Up => sub.model.step(-1),
+            popover::MenuKey::Down => sub.model.step(1),
+            popover::MenuKey::Escape => {
+                self.close_move_under(cx);
+            }
+            popover::MenuKey::Enter => {
+                self.activate_move_under_target(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            popover::MenuKey::Backspace => sub.model.pop_filter(),
+            popover::MenuKey::ModEnter | popover::MenuKey::Other => {
+                let plain = !keystroke.modifiers.control
+                    && !keystroke.modifiers.platform
+                    && !keystroke.modifiers.alt;
+                match (keystroke.key.as_str(), keystroke.key_char.as_deref()) {
+                    ("left", _) => {
+                        self.close_move_under(cx);
+                    }
+                    ("right" | "tab" | "home" | "end", _) => {}
+                    (_, Some(text)) if plain && !text.chars().any(char::is_control) => {
+                        sub.model.push_filter(text)
+                    }
+                    _ => return,
+                }
+            }
+        }
+        // Keep the cursor row in view.
+        if let Some(state) = self.work_outline_menu.open_mut()
+            && let Some(sub) = state.move_under.as_ref()
+            && let Some(active) = sub.model.active()
+            && let Some(at) = sub
+                .model
+                .rows()
+                .iter()
+                .position(|row| *row == MoveRow::Target(active))
+        {
+            // Child 0 of the list is its first row.
+            sub.scroll.scroll_to_item(at);
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn activate_move_under_target(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sub) = self
+            .work_outline_menu
+            .get()
+            .and_then(|state| state.move_under.as_ref())
+        else {
+            return;
+        };
+        let Some(target) = sub.model.selected() else {
+            return;
+        };
+        let action = MenuAction::ReparentChat(sub.model.chat_id.clone(), Some(target.id.clone()));
+        self.finish_work_outline_menu(action, window, cx);
+    }
+
+    /// Close the menu, refocus the Outline, re-select the row and run `action`.
+    fn finish_work_outline_menu(
+        &mut self,
+        action: MenuAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.work_outline_menu.open_mut() else {
+            return;
+        };
         let menu = state.menu.clone();
         let outline = state.outline.clone();
         let restore = state.restore_focus.clone();
@@ -506,7 +669,7 @@ impl Shell {
         if let (Some(outline), Some(key)) = (outline.upgrade(), menu.row_key.as_deref()) {
             outline.update(cx, |outline, cx| outline.select(key, cx));
         }
-        self.run_work_outline_menu_action(entry.action, &menu, &outline, window, cx);
+        self.run_work_outline_menu_action(action, &menu, &outline, window, cx);
     }
 
     fn run_work_outline_menu_action(
@@ -646,6 +809,7 @@ impl Shell {
             MenuAction::Outline(_)
             | MenuAction::Command(_)
             | MenuAction::StatusPage
+            | MenuAction::MoveUnder(_)
             | MenuAction::Back => {}
         }
     }
@@ -743,8 +907,15 @@ impl Shell {
         let closing = self.work_outline_menu.closing_since();
         let rows = self.work_outline_menu_rows(cx);
         let theme = Theme::of(cx).for_popup();
+        // The pop-up goes left of the menu when the right side has no room.
+        let sub_left = f32::from(position.x) + MENU_WIDTH + MOVE_UNDER_WIDTH + 24.0
+            > f32::from(window.viewport_size().width);
+        let sub = state.move_under.as_ref().map(|sub| {
+            render_move_under(sub, sub_left, &theme, cx)
+        });
+        let mut sub = sub;
         let mut card = popover::popover_card(&theme)
-            .w(px(264.0))
+            .w(px(MENU_WIDTH))
             .flex()
             .flex_col()
             .debug_selector(|| "outline-menu".into())
@@ -752,14 +923,24 @@ impl Shell {
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 this.work_outline_menu_key(event, window, cx)
             }))
-            .on_mouse_down_out(
-                cx.listener(|this, _, window, cx| this.dismiss_work_outline_menu(window, cx)),
-            );
+            .on_mouse_down_out(cx.listener(
+                |this, event: &gpui::MouseDownEvent, window, cx| {
+                    let in_pop_up = this
+                        .work_outline_menu
+                        .get()
+                        .and_then(|state| state.move_under.as_ref()?.bounds)
+                        .is_some_and(|bounds| bounds.contains(&event.position));
+                    if !in_pop_up {
+                        this.dismiss_work_outline_menu(window, cx);
+                    }
+                },
+            ));
         for (ix, row) in rows.into_iter().enumerate() {
             if row.separator_before {
                 card = card.child(popover::menu_separator(&theme));
             }
-            card = card.child(menu_row(ix, row, page, &theme, cx));
+            let submenu = if row.id == "move-under" { sub.take() } else { None };
+            card = card.child(menu_row(ix, row, page, submenu, &theme, cx));
         }
         Some(popover::menu_at(
             "work-outline-context-menu",
@@ -770,13 +951,183 @@ impl Shell {
     }
 }
 
+impl Shell {
+    /// Hovering the "Move under…" line: put the cursor on it and open the pop-up.
+    fn hover_move_under(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(state) = self.work_outline_menu.open_mut() else {
+            return;
+        };
+        if state.move_under.is_some() || state.page != MenuPage::Root {
+            return;
+        }
+        let Some(MenuAction::MoveUnder(chat_id)) =
+            state.entries().get(ix).map(|entry| entry.action.clone())
+        else {
+            return;
+        };
+        state.active = Some(ix);
+        self.open_move_under(chat_id, cx);
+    }
+}
+
+/// The "Move under…" pop-up: a filter box over the targets grouped by
+/// project, the current parent greyed. It sits on the page background
+/// behind a border, like the menu itself.
+fn render_move_under(
+    sub: &MoveUnderState,
+    left: bool,
+    theme: &Theme,
+    cx: &mut Context<Shell>,
+) -> AnyElement {
+    let model = &sub.model;
+    let active = model.active();
+    let filter = if model.filter().is_empty() {
+        div()
+            .text_color(theme.text_faint)
+            .child("Filter items and chats\u{2026}")
+    } else {
+        div().child(model.filter().to_owned())
+    };
+    let mut list = div()
+        .id("move-under-list")
+        .max_h(px(320.0))
+        .overflow_y_scroll()
+        .track_scroll(&sub.scroll)
+        .flex()
+        .flex_col()
+        .gap(px(2.0));
+    let rows = model.rows();
+    if rows.is_empty() {
+        list = list.child(
+            div()
+                .px(px(8.0))
+                .py(px(6.0))
+                .text_color(theme.text_faint)
+                .child("No matching chats"),
+        );
+    }
+    for row in rows {
+        match row {
+            MoveRow::Header(group) => {
+                list = list.child(
+                    div()
+                        .px(px(8.0))
+                        .pt(px(6.0))
+                        .pb(px(2.0))
+                        .text_size(crate::typography::ui_rems(11.0))
+                        .text_color(theme.text_muted)
+                        .truncate()
+                        .child(group),
+                );
+            }
+            MoveRow::Target(ix) => {
+                let target = &model.targets()[ix];
+                let selector = format!("move-under-target-{}", target.id);
+                let mut el = popover::menu_row_nav(
+                    theme,
+                    false,
+                    active == Some(ix),
+                    format!("move-under-row-{}", target.id),
+                )
+                .id(SharedString::from(selector.clone()))
+                .debug_selector(move || selector.clone())
+                .child(
+                    icon(icons::CHAT_ROUND_LINE)
+                        .size(px(16.0))
+                        .flex_none()
+                        .text_color(theme.text_muted),
+                )
+                .child(div().flex_1().min_w_0().truncate().child(target.title.clone()));
+                el = if target.current {
+                    el.bg(gpui::transparent_black())
+                        .text_color(theme.text_faint)
+                        .cursor_default()
+                        .child(div().flex_none().text_size(crate::typography::ui_rems(11.0)).child("current"))
+                } else {
+                    el.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        if *hovered
+                            && let Some(sub) = this
+                                .work_outline_menu
+                                .open_mut()
+                                .and_then(|state| state.move_under.as_mut())
+                        {
+                            sub.model.hover(ix);
+                            cx.notify();
+                        }
+                    }))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(sub) = this
+                            .work_outline_menu
+                            .open_mut()
+                            .and_then(|state| state.move_under.as_mut())
+                        {
+                            sub.model.hover(ix);
+                        }
+                        this.activate_move_under_target(window, cx);
+                        cx.stop_propagation();
+                    }))
+                };
+                list = list.child(el);
+            }
+        }
+    }
+    let entity = cx.entity().downgrade();
+    let card = popover::popover_card(theme)
+        .w(px(MOVE_UNDER_WIDTH))
+        .flex()
+        .flex_col()
+        .debug_selector(|| "move-under-menu".into())
+        .child(
+            div()
+                .debug_selector(|| "move-under-filter".into())
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .px(px(8.0))
+                .h(px(28.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(theme.border)
+                .child(
+                    icon(icons::MAGNIFER)
+                        .size(px(14.0))
+                        .flex_none()
+                        .text_color(theme.text_muted),
+                )
+                .child(filter),
+        )
+        .child(list)
+        .relative()
+        .child(
+            gpui::canvas(
+                move |bounds, _, cx| {
+                    let _ = entity.update(cx, |this, _| {
+                        if let Some(sub) = this
+                            .work_outline_menu
+                            .open_mut()
+                            .and_then(|state| state.move_under.as_mut())
+                        {
+                            sub.bounds = Some(bounds);
+                        }
+                    });
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0(),
+        );
+    popover::nested_menu("move-under-pop-up", card.into_any_element(), left)
+}
+
 fn menu_row(
     ix: usize,
     row: MenuRow,
     page: MenuPage,
+    submenu: Option<AnyElement>,
     theme: &Theme,
     cx: &mut Context<Shell>,
 ) -> AnyElement {
+    let opens_move_under = row.id == "move-under";
     let selector = format!("outline-menu-{}", row.id);
     let fade = format!("outline-menu-{page:?}-{}", row.id);
     let glyph = if row.checked {
@@ -812,13 +1163,22 @@ fn menu_row(
         )
         .child(div().flex_1().min_w_0().truncate().child(row.label))
         .children(keys)
+        .when(opens_move_under, |el| {
+            el.relative().on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                // Hovering the line opens the pop-up beside the menu.
+                if *hovered {
+                    this.hover_move_under(ix, cx);
+                }
+            }))
+        })
         .when(row.opens_page, |el| {
             el.child(
                 icon(icons::ALT_ARROW_RIGHT)
                     .size(px(14.0))
                     .text_color(theme.text_muted),
             )
-        });
+        })
+        .children(submenu);
     match row.disabled {
         Some(reason) => row_el
             .bg(gpui::transparent_black())
@@ -833,22 +1193,6 @@ fn menu_row(
             }))
             .into_any_element(),
     }
-}
-
-/// The menu id of one "Move under" row, `move-under-chat-<parent id>`, so each
-/// target has its own selector. Interned: each distinct id leaks once.
-fn move_under_id(parent: &str) -> &'static str {
-    use std::collections::HashSet;
-    use std::sync::{Mutex, OnceLock};
-    static IDS: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
-    let id = format!("move-under-chat-{parent}");
-    let mut ids = IDS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(known) = ids.get(id.as_str()) {
-        return known;
-    }
-    let leaked: &'static str = Box::leak(id.into_boxed_str());
-    ids.insert(leaked);
-    leaked
 }
 
 #[cfg(test)]
@@ -1390,9 +1734,6 @@ mod tests {
             worker_model: None,
             read_only: None,
         };
-        let move_under = |shell: &Entity<Shell>, cx: &mut gpui::VisualTestContext| {
-            ids(shell, cx).into_iter().filter(|id| id.starts_with("move-under-chat")).collect::<Vec<_>>()
-        };
         let dir = tempfile::tempdir().unwrap();
         let mut fixture = crate::work_outline::instructions::fixture::snapshot("s1");
         fixture.items.iter_mut().find(|item| item.id == API).unwrap().is_project = true;
@@ -1400,7 +1741,26 @@ mod tests {
         fixture.standing_roles.push(role(mast_proto::StandingRoleKind::Assistant, CHAT_AUTH));
         let (shell, _outline, _calls, cx) = menu_shell(cx, dir.path(), fixture);
         right_click(cx, &row_key::chat(CHAT_API));
-        assert_eq!(move_under(&shell, cx), [format!("move-under-chat-{CHAT_UI}")], "the Assistant is no parent target");
+        assert_eq!(
+            ids(&shell, cx).into_iter().filter(|id| id.starts_with("move-under")).collect::<Vec<_>>(),
+            ["move-under"],
+            "one line, however many targets"
+        );
+        assert_eq!(row(&shell, cx, "move-under").label, "Move under\u{2026}");
+        assert!(row(&shell, cx, "move-under").opens_page);
+        click(cx, "move-under");
+        let targets = shell.read_with(cx, |shell, _| {
+            let sub = shell.work_outline_menu.get().unwrap().move_under.as_ref().unwrap();
+            sub.model.targets().iter().map(|t| t.id.clone()).collect::<Vec<_>>()
+        });
+        assert_eq!(targets, [CHAT_UI.to_string()], "the Assistant is no parent target");
+        assert!(cx.debug_bounds("move-under-menu").is_some(), "the pop-up is open");
+        // Escape closes the pop-up first, then the menu.
+        press(cx, "escape");
+        assert!(menu_open(&shell, cx));
+        assert!(cx.debug_bounds("move-under-menu").is_none());
+        press(cx, "escape");
+        assert!(!menu_open(&shell, cx));
     }
 
     /// Chat rows, the Space root, and the Unassociated group get their own
