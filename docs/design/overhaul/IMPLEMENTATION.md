@@ -153,10 +153,27 @@ Data gaps: no task order field, so no reordering; no per-task account; runs carr
 Deviations: the import, cleanup, briefing index, retention, retired tasks and import candidates controls stay under the table. The editor keeps every field in every layout so nothing becomes unreachable.
 
 ## Review (R17)
-Not started.
+Built (ticket T9b) in `crates/ui/src/changes/walkthrough.rs` and `changes/walkthrough/pane.rs`.
+- Review pane (`review-pane`): header with Review, the target (`PR #312` or the branch) and Close (`review-pane-close`); a scrolling body with the help card, the stale-head banner (`review-stale`; Guided explains the re-anchoring), the Tour / All changes switch and progress (`review-progress`), the Walkthrough heading with step and risk chips (numbers only outside Guided), the steps (`review-steps`; Guided adds `N hunks · what` under each), the current step's note and Not in the tour, then Agent review, Checks and Your review (draft count chip, one chip per draft as `rows.rs:260`, and in Guided the note on how Submit posts).
+- Minimal and Guided put the pane on the right at 380 px on the pane fill (`pane_bg`), the diff with its toolbar on the page background to its left. Compact (D-70, `pane_dock`) makes the pane the main window with the diff docked under it at 188 px (`review-diff-dock`, header `▴ Diff ⌘J` and the target) and lists only the current step. ⌘J expands the dock and esc closes the pane; the shell routes both to the walkthrough while it owns them (`Shell::review_dock_page`, `ReviewHost::walkthrough`). A closed pane leaves a `▸ Review` bar (`review-pane-open`) to reopen it.
+- Viewed state, threads and suggestions stay in the Changes diff, which the pane hosts unchanged.
+- Tests: units in `changes/walkthrough/pane.rs` (listed steps, risk count, chip labels, draft place, stale text); ui-driver scenario `review-dock` with the `review-dock` world preset (a review artifact on chat 0); preview screen `walkthrough`.
+
+Data gaps: no agent-review verdict or findings reach the page, so Agent review is an empty state; no CI or check results reach it, so Checks is an empty state; there is no Refresh walkthrough action; drafts carry no "placeable" state; viewed time per hunk is not tracked.
+
+Deviations: Submit stays the popover in the diff toolbar (`Submit review…`), so the pane shows the drafts and the posting note instead of an inline Comment / Approve / Request changes form. The file list's "changed since you reviewed" grouping is not built. Compact keeps branch and keys in the pane rather than the status bar.
 
 ## Artifacts (R18)
-Not started.
+Built (ticket T9b) in `crates/ui/src/artifacts/tab/find_view.rs` and `artifacts/tab/contents_rail.rs`.
+- Contents rail (`artifact-index`): moved to the right of the document, on the page background behind a left border, titled Contents. Under the section rows it lists the plan's questions (`artifact-rail-question-<id>`, `!` on an open blocking one, answered ones muted) and the comments (`artifact-rail-comment-<id>`, outdated or addressed marks); Guided adds Revisions (up to five, `rev N · note`) and Stored (the stored path, `not in git`). It still shows only when the document has enough headings, since it is the index.
+- Compact (`pane_dock`) starts with the rail folded to its strip; the toggle opens it.
+- Side-by-side options keep their equal design width, widen/narrow and one-click pick; Compact (no `secondary_columns`) drops the pick note.
+- Help-card slot on a pinned plan (`artifact-plan`) with TODO text for T13.
+- Tests: `the_contents_rail_sits_right_and_lists_the_questions` and the rail units in `contents_rail.rs`; preview screen `artifact` now shows a pinned Markdown plan with questions.
+
+Data gaps: options manifests carry no pros text or recommended flag, so option cards show the label only; there is no per-comment section link, so comments are not grouped under their section; question examples ("Example: …") are not a field.
+
+Deviations: Compact folds the rail but does not move question and comment state to the status bar.
 
 ## Status (R19)
 Not started.

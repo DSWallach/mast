@@ -666,10 +666,13 @@ impl ArtifactTab {
                                 )),
                             ),
                     )
-                    .child(
-                        crate::components::browser_parts::artifact_pick_note(theme)
-                            .children(note),
-                    ),
+                    // Compact drops the pick note (mockup 09): one click picks.
+                    .when(theme.ui_style.behavior.secondary_columns, |el| {
+                        el.child(
+                            crate::components::browser_parts::artifact_pick_note(theme)
+                                .children(note),
+                        )
+                    }),
             )
             .child(
                 div()

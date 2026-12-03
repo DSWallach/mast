@@ -1,0 +1,2 @@
+- UI: Review shows the walkthrough, agent review, checks and your drafts in a pane beside the diff. In the Compact layout the pane takes the window and the diff docks below it (⌘J expands it, esc closes the pane).
+- UI: An artifact's contents rail now sits on the right and also lists the plan's questions and comments; Guided adds the revisions and where the artifact is stored. Compact starts with the rail folded.
