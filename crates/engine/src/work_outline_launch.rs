@@ -1269,11 +1269,11 @@ impl WorkItemLaunchService {
                         ));
                     }
                     if has_turn {
-                        // The saved first turn is the journal: a fresh request
-                        // finishes it only with the inputs it was saved with,
-                        // so a changed summary or archive choice is never
-                        // silently dropped.
-                        if !same_inputs {
+                        // The saved first turn is the journal. Once workers
+                        // moved, any request finishes it as saved. Before
+                        // that, a request with a changed summary or archive
+                        // choice is refused rather than silently dropped.
+                        if !same_inputs && pending.is_none() {
                             return Err(conflict(format!(
                                 "Handoff {op} to chat {} was saved with a different summary or archive choice. Retry with the original inputs to finish it.",
                                 reserved.to_chat_id
