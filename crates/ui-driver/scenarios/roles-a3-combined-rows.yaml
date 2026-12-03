@@ -55,7 +55,7 @@ steps:
     caption: Turning the setting on folds the role rows back into their items.
   - right_click: "button[name='Keyboard navigation']"
     caption: Open the menu of "Keyboard navigation", an item under the Lead.
-  - click: "#outline-menu-set-lead"
+  - click: "#outline-menu-set-role"
     caption: Choose Set Lead.
   - expect:
       visible: "#set-role-dialog"
