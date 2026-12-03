@@ -6,8 +6,9 @@
 //! in one place and tests can stand in for each:
 //!
 //! - [`SpecSource`]: the spec text and the traced plan (planning artifacts).
-//! - [`SpecAuditPort`]: S6. Owned by Lead-Audit (auditor dispatch, verdict,
-//!   independent-family choice). The world only forwards to it.
+//! - [`SpecAuditPort`] (from [`crate::spec_audit`]): S6. Owned by Lead-Audit
+//!   (auditor dispatch, verdict, independent-family choice). The world only
+//!   builds the request ([`audit_request`]) and forwards to it.
 //! - [`ProjectPort`]: what the project's Manager, Leads and merge queue do.
 //!   The driver observes them; it does not launch workers.
 //!
@@ -22,6 +23,8 @@ use mast_proto::{ExecutionScale, LivingDocRow};
 use crate::archivable::WorktreeState;
 use crate::living_docs::LivingDocStore;
 use crate::project_resync::DocTarget;
+use crate::review_dispatch::SpecAuditRequest;
+pub use crate::spec_audit::SpecAuditPort;
 use crate::spec_orchestrator::{AuditResult, Closeout, Executed, Integrated, LeadMerge, SpecWorld};
 
 /// Where the spec and the plan come from.
@@ -34,25 +37,37 @@ pub trait SpecSource: Send + Sync {
     async fn traced_plan(&self, project_id: &str) -> Result<Plan, String>;
 }
 
-/// S6, owned by Lead-Audit.
-#[async_trait]
-pub trait SpecAuditPort: Send + Sync {
-    async fn audit(
-        &self,
-        project_id: &str,
-        spec: &str,
-        req_ids: &[String],
-        integrated: &Integrated,
-    ) -> Result<AuditResult, String>;
-}
-
-/// The audit port used until Lead-Audit's lands: never passes.
+/// The audit port used until the production one is wired (ticket 431c6def):
+/// never passes.
 pub struct UnwiredAudit;
 
 #[async_trait]
 impl SpecAuditPort for UnwiredAudit {
-    async fn audit(&self, _: &str, _: &str, _: &[String], _: &Integrated) -> Result<AuditResult, String> {
+    async fn audit(&self, _: SpecAuditRequest) -> Result<AuditResult, String> {
         Ok(AuditResult::NoIndependentAuditor("the spec audit port is not wired on this engine".into()))
+    }
+}
+
+/// The audit request this world can fill: project, verbatim spec, REQ ids and
+/// integrated commit. The Manager chat, implementer, auditor candidates,
+/// diff range, `pr-review` evidence and packet (matrix, manifest, logs, model
+/// window) are filled by the production wiring (ticket 431c6def). Until then
+/// the request fails closed: no candidates means no independent auditor, and
+/// a zero window refuses the packet.
+pub fn audit_request(project_id: &str, spec: &str, req_ids: &[String], integrated: &Integrated) -> SpecAuditRequest {
+    SpecAuditRequest {
+        project_item_id: project_id.to_owned(),
+        manager_chat_id: String::new(),
+        integrated_sha: integrated.sha.clone(),
+        spec_text: spec.to_owned(),
+        req_ids: req_ids.to_vec(),
+        diff_range: String::new(),
+        updated_docs: Vec::new(),
+        pr_review_evidence: String::new(),
+        implementer_harness: mast_proto::HarnessId::Mock,
+        implementer_model: None,
+        candidates: Vec::new(),
+        packet: Default::default(),
     }
 }
 
@@ -131,7 +146,7 @@ impl SpecWorld for RealSpecWorld {
     }
 
     async fn audit(&self, spec: &str, req_ids: &[String], integrated: &Integrated) -> Result<AuditResult, String> {
-        self.audit.audit(&self.project_id, spec, req_ids, integrated).await
+        self.audit.audit(audit_request(&self.project_id, spec, req_ids, integrated)).await
     }
 
     async fn raise_required_action(&self, key: &str, text: &str) -> Result<String, String> {
