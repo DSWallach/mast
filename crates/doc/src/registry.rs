@@ -1744,11 +1744,17 @@ impl RegistryDoc {
         if from == to || source.archived || destination.archived {
             return Err("hand-off requires two distinct, active chats".into());
         }
-        if source.space_id.is_none() || source.space_id != destination.space_id {
-            return Err("chats must belong to the same Space".into());
-        }
-        if !self.chats_share_project(source.space_id.as_deref().unwrap(), from, to) {
-            return Err("chats must belong to the same project".into());
+        // Two chats with no Space on one device: the engine hands off only
+        // the Mast Manager this way.
+        let spaceless = has_no_space(&source) && has_no_space(&destination)
+            && source.device_id == destination.device_id;
+        if !spaceless {
+            if source.space_id.is_none() || source.space_id != destination.space_id {
+                return Err("chats must belong to the same Space".into());
+            }
+            if !self.chats_share_project(source.space_id.as_deref().unwrap(), from, to) {
+                return Err("chats must belong to the same project".into());
+            }
         }
         let mut ancestor = destination.parent_chat_id.as_deref();
         let chats = self.read_chats().map_err(|e| e.to_string())?;
@@ -2614,6 +2620,11 @@ fn row_to<T: serde::de::DeserializeOwned>(row: &RegistryRow) -> Option<T> {
 // SessionStatus needs to serialize to the same strings the loro doc used
 // ("idle"/"working"/…) — mast_proto's serde derives already use camelCase;
 // the compile-time check lives in the tests below.
+
+/// A chat with no Space: none, or an empty id, as the engine reads it.
+fn has_no_space(chat: &Chat) -> bool {
+    chat.space_id.as_deref().is_none_or(str::is_empty)
+}
 
 #[cfg(test)]
 mod tests;

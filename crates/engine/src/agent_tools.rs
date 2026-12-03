@@ -267,6 +267,7 @@ impl AgentGrant {
             device_id: self.device_id.clone(),
             admin_space_id: None,
             personal_assistant: false,
+            mast_manager_enabled: false,
             manager_scope_item_id: None,
             space_manager_space_id: None,
             catalog_role: None,
@@ -1686,6 +1687,7 @@ impl AgentToolsService {
         let mut origin = context.grant.origin();
         origin.admin_space_id = context.admin_space.clone();
         origin.personal_assistant = context.personal_assistant;
+        origin.mast_manager_enabled = self.tokens.personal_assistant().is_enabled();
         origin.manager_scope_item_id = context.manager_scope.clone();
         origin.space_manager_space_id = context.space_manager_space.clone();
         origin.catalog_role = self.catalog_role(context);
@@ -1762,7 +1764,13 @@ impl AgentToolsService {
             .ok()
             .flatten()
             .ok_or_else(AgentToolError::unauthenticated)?;
-        if chat.space_id.as_deref() != Some(grant.space_id.as_str()) {
+        // A token with no Space belongs to a spaceless Mast Manager chat on
+        // this device; it stays valid only while that chat is the Mast
+        // Manager (checked below, with the designation).
+        let spaceless = grant.space_id.is_empty()
+            && chat.space_id.as_deref().is_none_or(str::is_empty)
+            && chat.device_id == self.workspace.device_id();
+        if !spaceless && chat.space_id.as_deref() != Some(grant.space_id.as_str()) {
             return Err(AgentToolError::unauthenticated());
         }
         // Counted before the check: a call that passes it before a hand-off
@@ -1788,6 +1796,10 @@ impl AgentToolsService {
             .tokens
             .personal_assistant()
             .is_assistant(&chat, || self.workspace.read_chats().unwrap_or_default());
+        if spaceless && !personal_assistant {
+            // Cleared, turned off or handed on: the next call is refused.
+            return Err(AgentToolError::unauthenticated());
+        }
         // A Space Manager administers its own Space, read from the live role
         // row on every call, so turning it off or handing it on ends the
         // rights at the next call. A user's admin grant outranks it.
@@ -4831,9 +4843,21 @@ impl AgentToolsService {
         // own path (`hand_off_space_manager`), which the RPC layer picks from
         // `space_manager`.
         let space_manager = self.workspace.chat_was_space_manager(&context.grant.chat_id);
+        // A Mast Manager with no Space has no item either: it hands only
+        // itself off, down `hand_off_mast_manager`.
+        let mast_manager = !space_manager
+            && context.current_item_id().is_none()
+            && self.workspace.chat(&context.grant.chat_id).ok().flatten().is_some_and(|chat| {
+                chat.space_id.as_deref().is_none_or(str::is_empty)
+                    && (self.tokens.personal_assistant().designates(&chat.id)
+                        || self.tokens.personal_assistant().designates(&mast_proto::work_outline::derive_id(
+                            &operation_id,
+                            mast_proto::work_outline::roles::CHAT,
+                        )))
+            });
         let own_item = match context.current_item_id() {
             Some(item) => item,
-            None if space_manager => String::new(),
+            None if space_manager || mast_manager => String::new(),
             None if self.workspace.peer_lead_item(&context.grant.chat_id).is_some() => self
                 .workspace
                 .ensure_chat_work_item(&context.grant.chat_id)
@@ -4880,6 +4904,9 @@ impl AgentToolsService {
                     "autoApprove refused: a Space Manager runs read-only and on Ask",
                 ));
             }
+        }
+        if mast_manager && selection.source_chat.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+            return Err(AgentToolError::invalid("a Mast Manager with no Space hands off only itself; omit sourceChat"));
         }
         let (source, work_item_id) = match selection.source_chat.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(requested) => self.delegated_hand_off_source(&context, &own_item, requested, &operation_id)?,
@@ -4933,6 +4960,7 @@ impl AgentToolsService {
             },
             delegated: source != caller_id,
             space_manager,
+            mast_manager,
             source,
             harness: selection.harness,
             model: selection.model,
@@ -5078,6 +5106,9 @@ pub struct OrchestratorSuccessor {
     /// The caller is (or was) a Space Manager: it has no item, and its
     /// successor is made by `hand_off_space_manager`.
     pub space_manager: bool,
+    /// The caller is the Mast Manager with no Space: its successor is made
+    /// by `hand_off_mast_manager`.
+    pub mast_manager: bool,
     pub harness: Option<mast_proto::HarnessId>,
     pub model: Option<String>,
     pub reasoning: Option<mast_proto::ReasoningLevel>,

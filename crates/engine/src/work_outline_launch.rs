@@ -59,6 +59,7 @@ use crate::execution_scope::{
 use crate::sessions::SessionsEngine;
 use crate::workspace_host::WorkspaceHost;
 
+mod mast_manager_launch;
 mod space_manager_launch;
 
 /// Shared deterministic launch identities, including standalone scheduled chats.

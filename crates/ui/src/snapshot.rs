@@ -201,7 +201,7 @@ fn chat_fixture_with(
                 state.chats.push(serde_json::from_value(serde_json::json!({"id":id,"deviceId":"local","spaceId":"fixture-space","title":title,"archived":false,"createdAt":"2026-09-08T00:00:00Z","config":{"harness":harness,"model":model,"reasoning":"high","sandbox":"workspace-write"},"scheduledTaskInfo":{"taskId":"fixture-briefing","taskName":"Daily briefing","runId":id,"sessionCreatedAt":created}})).unwrap());
             }
             let designated = mast_proto::PersonalAssistant::for_chat(&state.chats[state.chats.len() - 2], 0);
-            state.personal_assistant.apply(mast_proto::PersonalAssistantReply { assistant: Some(designated) });
+            state.personal_assistant.apply(mast_proto::PersonalAssistantReply { assistant: Some(designated), enabled: None });
         }
         if std::env::var_os("MAST_PREVIEW_ATTENTION_CHIPS").is_some() {
             let now = chrono::Utc::now();

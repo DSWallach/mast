@@ -148,6 +148,85 @@ impl EngineRpc {
 }
 
 impl EngineRpc {
+    /// The Mast Manager's user RPCs and their `*PersonalAssistant` aliases.
+    pub(super) async fn mast_manager_rpc(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<RpcReply, RpcError> {
+        let store = self.agent_tools.tokens().personal_assistant();
+        let failed = |error: std::io::Error| RpcError::Failed(format!("could not save the Mast Manager: {error}"));
+        match method {
+            methods::SET_MAST_MANAGER | methods::SET_PERSONAL_ASSISTANT => {
+                let p: ChatParams = parse_params(params)?;
+                let chat = self
+                    .workspace
+                    .chat(&p.chat_id)
+                    .ok()
+                    .flatten()
+                    .ok_or_else(|| RpcError::Failed("chat not found".into()))?;
+                // A chat in a Space, or a chat with no Space on this device:
+                // the designation is device-local, so a spaceless chat on
+                // another device could never run as this device's Manager.
+                if chat.space_id.as_deref().is_none_or(str::is_empty)
+                    && chat.device_id != self.workspace.device_id()
+                {
+                    return Err(RpcError::Failed(
+                        "only chats in a Space, or chats on this device, can be the Mast Manager".into(),
+                    ));
+                }
+                if chat.is_background_task_run() {
+                    return Err(RpcError::Failed(
+                        "background task runs cannot be the Mast Manager".into(),
+                    ));
+                }
+                store.set(&chat).map_err(failed)?;
+            }
+            methods::CLEAR_MAST_MANAGER | methods::CLEAR_PERSONAL_ASSISTANT => {
+                store.clear().map_err(failed)?;
+            }
+            methods::SET_MAST_MANAGER_ENABLED => {
+                let p: mast_proto::SetMastManagerEnabledParams = parse_params(params)?;
+                store.set_enabled(p.enabled).map_err(failed)?;
+            }
+            methods::START_MAST_MANAGER => {
+                let p: mast_proto::StartMastManagerParams = parse_params(params)?;
+                let key = p.idempotency_key.trim();
+                if key.is_empty() {
+                    return Err(RpcError::BadParams("idempotencyKey is required".into()));
+                }
+                let chats = self.workspace.read_chats().map_err(|e| RpcError::Failed(e.to_string()))?;
+                let refused = |refusal: crate::personal_assistant::StartRefusal| RpcError::Failed(refusal.to_string());
+                let plan = store.begin_start(key, self.workspace.device_id(), &chats);
+                // Archive the chat of any start this one found superseded,
+                // whether or not this one goes ahead.
+                store.archive_superseded_starts(&self.workspace);
+                if let crate::personal_assistant::StartPlan::Create(chat_id) = plan.map_err(refused)? {
+                    store.complete_start(&self.workspace, key, &chat_id).map_err(refused)?;
+                }
+            }
+            _ => return RpcReply::value(&self.mast_manager_reply()),
+        }
+        // A user change or a Start may have overtaken a start whose chat
+        // exists: archive it. Reads (Get) never archive.
+        store.archive_superseded_starts(&self.workspace);
+        RpcReply::value(&self.mast_manager_reply())
+    }
+
+    /// The designation as the sidebar shows it: absent when it resolves to
+    /// no unarchived chat, so the UI offers Start.
+    fn mast_manager_reply(&self) -> mast_proto::PersonalAssistantReply {
+        let store = self.agent_tools.tokens().personal_assistant();
+        let assistant = store.get().filter(|assistant| {
+            let chats = self.workspace.read_chats().unwrap_or_default();
+            assistant.current(&chats).is_some_and(|chat| !chat.archived)
+        });
+        mast_proto::PersonalAssistantReply {
+            assistant,
+            enabled: Some(store.is_enabled()),
+        }
+    }
+
     /// `mast_manage` acts as the user, so it is the one way an agent's call
     /// reaches `setManagerReadOnly`. A chat that is also a project's Manager
     /// (the personal assistant given a Manager role) must not use it to lift

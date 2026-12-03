@@ -2188,7 +2188,7 @@ async fn assistant_context_threshold_hands_off_and_moves_designation() {
     settle(&rig, &source).await;
     let source_chat = rig.core.workspace.chat(&source).unwrap().unwrap();
     let tokens = rig.core.sessions.agent_tokens();
-    tokens.personal_assistant().set(&source_chat);
+    tokens.personal_assistant().set(&source_chat).unwrap();
 
     rig.mock.hold_matching(Some("At threshold"));
     continue_chat(&rig, &source, "assistant-at", "At threshold").await.unwrap();
@@ -2244,7 +2244,7 @@ async fn assistant_handoff_resumes_after_restart_with_one_successor() {
     settle(&rig, &source).await;
     let source_chat = rig.core.workspace.chat(&source).unwrap().unwrap();
     let tokens = rig.core.sessions.agent_tokens();
-    tokens.personal_assistant().set(&source_chat);
+    tokens.personal_assistant().set(&source_chat).unwrap();
     // The intent is saved, but no attempt may start before the restart.
     let block = Arc::new(AtomicBool::new(true));
     let blocking = block.clone();
@@ -11668,7 +11668,7 @@ async fn an_assistant_successor_with_no_status_gets_the_directive_list_once() {
     wait_for_first_role_turn(&rig, &source).await;
     let (old, new) = seed_slot_supersession(&rig).await;
     let source_chat = rig.core.workspace.chat(&source).unwrap().unwrap();
-    rig.core.sessions.agent_tokens().personal_assistant().set(&source_chat);
+    rig.core.sessions.agent_tokens().personal_assistant().set(&source_chat).unwrap();
     continue_role_at_context(&rig, &source, "directive-assistant-at", "At threshold", 80).await;
     wait_for(|| assistant_chat(&rig).is_some_and(|chat| chat != source), "assistant successor").await;
     wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains("personal assistant role") && turn.prompt.contains(&source)), "successor first turn").await;

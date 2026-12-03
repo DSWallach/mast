@@ -3179,37 +3179,20 @@ impl RpcService for EngineRpc {
             methods::LIST_ADMIN_GRANTS => {
                 RpcReply::value(&self.agent_tools.tokens().admin().list())
             }
-            methods::GET_PERSONAL_ASSISTANT => {
-                RpcReply::value(&mast_proto::PersonalAssistantReply {
-                    assistant: self.agent_tools.tokens().personal_assistant().get(),
-                })
+            // User actions only: IPC-only, never forwarded, and not in the
+            // `mast_manage` catalog, so no agent tool reaches them.
+            // One pattern per line: the routing completeness test reads them.
+            methods::GET_MAST_MANAGER | methods::GET_PERSONAL_ASSISTANT => {
+                Box::pin(self.mast_manager_rpc(method, params)).await
             }
-            methods::SET_PERSONAL_ASSISTANT => {
-                // User action only: no agent tool reaches this method.
-                let p: ChatParams = parse_params(params)?;
-                let chat = self
-                    .workspace
-                    .chat(&p.chat_id)
-                    .ok()
-                    .flatten()
-                    .ok_or_else(|| RpcError::Failed("chat not found".into()))?;
-                if chat.space_id.as_deref().is_none_or(str::is_empty) {
-                    return Err(RpcError::Failed(
-                        "only chats in a Space can be the personal assistant".into(),
-                    ));
-                }
-                if chat.is_background_task_run() {
-                    return Err(RpcError::Failed(
-                        "background task runs cannot be the personal assistant".into(),
-                    ));
-                }
-                RpcReply::value(&mast_proto::PersonalAssistantReply {
-                    assistant: Some(self.agent_tools.tokens().personal_assistant().set(&chat)),
-                })
+            methods::SET_MAST_MANAGER | methods::SET_PERSONAL_ASSISTANT => {
+                Box::pin(self.mast_manager_rpc(method, params)).await
             }
-            methods::CLEAR_PERSONAL_ASSISTANT => {
-                self.agent_tools.tokens().personal_assistant().clear();
-                RpcReply::value(&mast_proto::PersonalAssistantReply::default())
+            methods::CLEAR_MAST_MANAGER | methods::CLEAR_PERSONAL_ASSISTANT => {
+                Box::pin(self.mast_manager_rpc(method, params)).await
+            }
+            methods::SET_MAST_MANAGER_ENABLED | methods::START_MAST_MANAGER => {
+                Box::pin(self.mast_manager_rpc(method, params)).await
             }
             methods::ADMIN_AUDIT_LIST => {
                 let p: mast_proto::AdminAuditListParams = parse_params(params)?;
@@ -4411,12 +4394,18 @@ impl RpcService for EngineRpc {
                         })
                         .await
                         {
-                            Ok(Ok(crate::agent_tools::OrchestratorSuccessor { mut launch, source, delegated, space_manager, harness, model, reasoning, model_options })) => {
+                            Ok(Ok(crate::agent_tools::OrchestratorSuccessor { mut launch, source, delegated, space_manager, mast_manager, harness, model, reasoning, model_options })) => {
                                 let config = launch.config.take();
                                 launch.config = boxed_future(|| hand_off_config(&self.registry, self.repos.data_dir(), config, self.doc_host.harness_for(&source), harness, model, reasoning, model_options)).await?;
                                 if space_manager {
                                     let summary = std::mem::take(&mut launch.initial_prompt.text);
                                     boxed_future(|| self.launch.hand_off_space_manager(&self.orchestrator_wakes, &source, summary, launch.config.take(), &launch.operation_id))
+                                        .await
+                                        .map_err(|e| RpcError::Failed(e.to_wire_message()))
+                                        .and_then(|reply| serde_json::to_value(reply).map_err(|e| RpcError::Failed(e.to_string())))
+                                } else if mast_manager {
+                                    let summary = std::mem::take(&mut launch.initial_prompt.text);
+                                    boxed_future(|| self.launch.hand_off_mast_manager(&self.orchestrator_wakes, &source, summary, launch.config.take(), &launch.operation_id, Some(true)))
                                         .await
                                         .map_err(|e| RpcError::Failed(e.to_wire_message()))
                                         .and_then(|reply| serde_json::to_value(reply).map_err(|e| RpcError::Failed(e.to_string())))
@@ -4494,6 +4483,17 @@ impl RpcService for EngineRpc {
                     let config = hand_off_config(&self.registry, self.repos.data_dir(), source.config.clone(), self.doc_host.harness_for(&p.chat_id), p.harness, p.model, p.reasoning, p.model_options).await?;
                     let reply = Box::pin(self.launch.hand_off_space_manager(
                         &self.orchestrator_wakes, &p.chat_id, p.summary, config, &p.operation_id,
+                    ))
+                    .await
+                    .map_err(|e| RpcError::Failed(e.to_wire_message()))?;
+                    return RpcReply::value(&reply);
+                }
+                // A Mast Manager with no Space has no work item either: its
+                // own path keeps the successor spaceless on this device.
+                if self.launch.is_spaceless_mast_manager_hand_off(&source, &p.operation_id) {
+                    let config = hand_off_config(&self.registry, self.repos.data_dir(), source.config.clone(), self.doc_host.harness_for(&p.chat_id), p.harness, p.model, p.reasoning, p.model_options).await?;
+                    let reply = Box::pin(self.launch.hand_off_mast_manager(
+                        &self.orchestrator_wakes, &p.chat_id, p.summary, config, &p.operation_id, p.archive,
                     ))
                     .await
                     .map_err(|e| RpcError::Failed(e.to_wire_message()))?;
