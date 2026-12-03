@@ -1,0 +1,10 @@
+[Unit]
+Description=Prune build output from idle Mast slot targets when /mnt/rust-builds runs low
+RequiresMountsFor=/mnt/rust-builds
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I %h/.local/libexec/mast/desktop-auto-prune.py
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=1h
