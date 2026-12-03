@@ -93,7 +93,7 @@ steps:
       text: "Required actions: 0 open"
       timeout_ms: 10000
     criterion: DET-C-4
-    caption: The request resolves and its section folds to "0 open".
+    caption: The request resolves and the section header reads "0 open".
   # A chat under the role chat says who it reports to.
   - click: "button[name='Retry after failure']"
     caption: Open "Retry after failure", which was started under the role chat.
