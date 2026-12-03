@@ -181,7 +181,7 @@ pub fn render(
         name,
         // The narrow Tracker narrows the window: the docked pane is its settings width, capped by what
         // the sidebar and the chat column leave.
-        size(px(if screen == "tracker-docked-narrow" { 1040. } else if screen == "hand-off-directives-small" { 800. } else { super::preview_width() as f32 }), px(if screen == "space-settings" { 2400. } else if screen == "settings-accounts" { 1250. } else if screen == "hand-off-directives-small" { 400. } else { 900. })),
+        size(px(if screen == "tracker-docked-narrow" { 1040. } else if screen == "hand-off-directives-small" { 800. } else { super::preview_width() as f32 }), px(if screen == "space-settings" { 2400. } else if screen == "settings-accounts" { 1250. } else if screen == "scheduled-task-editor" { 1400. } else if screen == "hand-off-directives-small" { 400. } else { 900. })),
         style,
         layout,
         appearance,
