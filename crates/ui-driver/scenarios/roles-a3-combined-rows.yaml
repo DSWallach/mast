@@ -56,7 +56,7 @@ steps:
   - right_click: "button[name='Keyboard navigation']"
     caption: Open the menu of "Keyboard navigation", an item under the Lead.
   - click: "#outline-menu-set-role"
-    caption: Choose Set Lead.
+    caption: Choose Set Role….
   - expect:
       visible: "#set-role-dialog"
       timeout_ms: 10000

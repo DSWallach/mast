@@ -333,10 +333,13 @@ fn tier_refusal(snapshot: &WorkOutlineSnapshot, chats: Option<&[mast_proto::Chat
     let in_project = snapshot
         .standing_roles
         .iter()
-        .filter(|role| is_item_role(role.role) && role.scope_item_id != item_id && role_live(snapshot, role))
+        .filter(|role| is_item_role(role.role) && role.scope_item_id != item_id)
         // A project's own Coordinator is the project's role, not an item role.
         .filter(|role| Some(&role.scope_item_id) != project.as_ref())
         .filter(|role| snapshot.project_root(&role.scope_item_id).map(|root| &root.id) == project.as_ref())
+        // As the engine counts: a Completed item's role has handed its slot
+        // back; an archived item's role keeps it while its chat is unarchived.
+        .filter(|role| snapshot.item(&role.scope_item_id).is_none_or(|it| it.status != mast_proto::WorkItemStatus::Completed))
         .filter(|role| role.current_chat_id.as_deref().is_some_and(chat_live))
         .count();
     if in_project >= mast_proto::MAX_LEADS_PER_PROJECT {
@@ -628,6 +631,16 @@ mod tests {
         snapshot.standing_roles.push(role(StandingRoleKind::Coordinator, "x2", "r4"));
         let reason = tier(&snapshot, "x3").unwrap();
         assert!(reason.contains("already runs 4 Leads and Coordinators"), "{reason}");
+        // An archived item's role still counts, as in the engine; a Completed
+        // item's role or an archived role chat does not.
+        snapshot.items.iter_mut().find(|i| i.id == "x2").unwrap().archived_at = Some(1);
+        assert!(tier(&snapshot, "x3").is_some());
+        let chats: Vec<mast_proto::Chat> =
+            ["mgr", "r1", "r2", "r3"].map(|id| chat(id, None, false)).into_iter().chain([chat("r4", None, true)]).collect();
+        assert_eq!(tier_with(&snapshot, &chats, "x3"), None);
+        snapshot.items.iter_mut().find(|i| i.id == "x2").unwrap().archived_at = None;
+        snapshot.items.iter_mut().find(|i| i.id == "x2").unwrap().status = mast_proto::WorkItemStatus::Completed;
+        assert_eq!(tier(&snapshot, "x3"), None);
         // A role in another project does not count.
         assert_eq!(tier(&snapshot, HOUSEKEEPING).as_deref(), Some("A running Manager or Lead above this item must exist first"));
     }
