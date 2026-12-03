@@ -1555,8 +1555,12 @@ impl OrchestratorWakes {
         self.inner.doc_host.pull_pending_event_message(from);
         let cancelled = self.inner.event_turns.take_cancelled(from);
         state.core.restore_for_hand_off(from, cancelled, self.now());
+        // The final-status instruction belongs to the holder, even when the
+        // holder is busy: it never moves up with the rest.
+        let final_status = state.core.take_held_with_prefix(from, "role-complete:");
         let held_ids: HashSet<String> = state.core.held_events().remove(from).unwrap_or_default().into_iter().map(|event| event.id).collect();
         state.core.transfer_held(from, to);
+        state.core.put_held(from, final_status, self.now());
         if let Some(persistence) = lock(&self.inner.event_turns.persistence).as_mut() {
             persistence.store.transfer(from, to, &held_ids);
         }
@@ -1575,8 +1579,14 @@ impl OrchestratorWakes {
             let done = snapshot.items.iter().any(|i| {
                 i.id == role.scope_item_id && i.status == mast_proto::WorkItemStatus::Completed
             });
-            if !done {
+            if !done || self.inner.workspace.standing_role_completion_notified(role.role, &role.scope_item_id) {
                 continue;
+            }
+            // A holder the router has not heard of yet waits for the next
+            // pass, so the marker is never set before the move could run.
+            match lock(&self.inner.state).chats.get(holder) {
+                Some(info) if !info.archived => {},
+                _ => continue,
             }
             let coordinators: HashSet<String> = roles.iter()
                 .filter(|r| r.role == mast_proto::StandingRoleKind::Coordinator)
@@ -1608,6 +1618,7 @@ impl OrchestratorWakes {
                     let sub_roles = roles.iter()
                         .filter(|r| crate::coordination_tier::is_item_role(r.role))
                         .filter_map(|r| r.current_chat_id.as_deref())
+                        .filter(|id| !lock(&self.inner.state).chats.get(*id).is_some_and(|c| c.archived))
                         .filter(|id| state_parent_is(self, id, &target, &moved))
                         .count();
                     if sub_roles > mast_proto::MAX_SUB_ROLES_PER_ROLE {
@@ -1633,9 +1644,16 @@ impl OrchestratorWakes {
                 "Your item is complete: send your final status to your parent with report_to_parent, then you can be archived.",
                 now,
             );
-            if state.core.record(holder, event, now) {
+            let held = state.core.record(holder, event, now);
+            drop(state);
+            if held {
                 recorded.insert(holder.to_owned());
             }
+            // Once per holder: the marker is synced, so a restart or an
+            // expired wake dedupe cannot send the final-status wake again.
+            let this = self.clone();
+            let (kind, scope) = (role.role, role.scope_item_id.clone());
+            let _ = tokio::task::spawn_blocking(move || this.inner.workspace.mark_standing_role_completion_notified(kind, &scope)).await;
         }
         if !recorded.is_empty() {
             self.after_ingest(recorded).await;

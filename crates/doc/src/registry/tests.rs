@@ -367,6 +367,13 @@ fn completion_reparent_moves_children_up_without_provenance_and_is_idempotent() 
     assert!(doc.reparent_chat_children("mgr", "mgr").is_empty());
 }
 
+#[test]
+fn completion_reparent_to_a_missing_target_moves_nothing() {
+    let mut doc = chain_doc(&[("role", None, false), ("w1", Some("role"), false)]);
+    assert!(doc.reparent_chat_children("role", "nobody").is_empty());
+    assert_eq!(parent_of(&doc, "w1").as_deref(), Some("role"));
+}
+
 /// Chats `ids` in one Space on `dev-a`, each `(id, parent, archived)`.
 fn chain_doc(chats: &[(&str, Option<&str>, bool)]) -> RegistryDoc {
     let mut doc = RegistryDoc::new("dev-a");
@@ -538,6 +545,17 @@ fn role_doc(ids: &[&str]) -> (RegistryDoc, String) {
         doc.upsert_chat(&row).unwrap();
     }
     (doc, item)
+}
+
+#[test]
+fn the_completion_marker_is_set_once_and_survives_a_holder_rotation() {
+    let (mut doc, item) = role_doc(&["first", "second"]);
+    doc.adopt_standing_role(StandingRoleKind::Manager, &item, "first", &[]).unwrap();
+    assert!(!doc.standing_role_completion_notified(StandingRoleKind::Manager, &item));
+    doc.mark_standing_role_completion_notified(StandingRoleKind::Manager, &item).unwrap();
+    doc.mark_standing_role_completion_notified(StandingRoleKind::Manager, &item).unwrap();
+    assert!(doc.standing_role_completion_notified(StandingRoleKind::Manager, &item));
+    assert!(doc.mark_standing_role_completion_notified(StandingRoleKind::Lead, &item).is_err(), "no such role");
 }
 
 #[test]

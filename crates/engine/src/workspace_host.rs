@@ -942,6 +942,14 @@ impl WorkspaceHost {
         Ok(self.read(|doc| doc.read_chats())?)
     }
 
+    pub fn standing_role_completion_notified(&self, role: mast_proto::StandingRoleKind, scope_item_id: &str) -> bool {
+        self.read(|doc| doc.standing_role_completion_notified(role, scope_item_id))
+    }
+
+    pub fn mark_standing_role_completion_notified(&self, role: mast_proto::StandingRoleKind, scope_item_id: &str) -> Result<(), String> {
+        self.mutate(|doc| doc.mark_standing_role_completion_notified(role, scope_item_id))
+    }
+
     /// Re-parent `from`'s children under `to` without hand-off provenance.
     pub fn reparent_chat_children(&self, from: &str, to: &str) -> Result<Vec<String>, String> {
         self.mutate(|doc| Ok(doc.reparent_chat_children(from, to)))

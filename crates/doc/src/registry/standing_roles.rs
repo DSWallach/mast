@@ -41,6 +41,10 @@ struct RawStandingRole {
     read_only_ops: Vec<String>,
     #[serde(default)]
     pending_hand_off: Option<PendingStandingHandOff>,
+    /// The completion pass already ran for this role's item (final status sent,
+    /// sub-roles re-parented). Additive: older rows read as `false`.
+    #[serde(default)]
+    completion_notified: bool,
 }
 
 impl From<RawStandingRole> for StandingRole {
@@ -895,6 +899,34 @@ impl RegistryDoc {
             id,
             OpKind::Update,
             fields([("workerModel", json!(worker_model))]),
+        )])
+    }
+
+    /// Whether the completion pass already ran for this role.
+    pub fn standing_role_completion_notified(&self, role: StandingRoleKind, scope_item_id: &str) -> bool {
+        let id = standing_role_id(role, scope_item_id);
+        self.overlay_row(KIND_STANDING_ROLES, &id)
+            .and_then(|row| row_to::<RawStandingRole>(&row))
+            .is_some_and(|raw| raw.completion_notified)
+    }
+
+    /// Record that the completion pass ran; synced, so it survives restarts
+    /// and wake TTL expiry. Repeating it writes nothing.
+    pub fn mark_standing_role_completion_notified(
+        &mut self,
+        role: StandingRoleKind,
+        scope_item_id: &str,
+    ) -> Result<(), String> {
+        if self.standing_role_completion_notified(role, scope_item_id) {
+            return Ok(());
+        }
+        let id = standing_role_id(role, scope_item_id);
+        self.standing_role_by_id(&id).ok_or("role does not exist")?;
+        self.commit_rows(vec![(
+            KIND_STANDING_ROLES,
+            id,
+            OpKind::Update,
+            fields([("completionNotified", json!(true))]),
         )])
     }
 

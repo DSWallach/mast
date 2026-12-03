@@ -1691,7 +1691,7 @@ impl RegistryDoc {
     /// provenance (a role holder's item completed: its children go up one
     /// level). Idempotent: a second call finds nothing under `from`.
     pub fn reparent_chat_children(&mut self, from: &str, to: &str) -> Vec<String> {
-        if from == to {
+        if from == to || !matches!(self.chat(to), Ok(Some(_))) {
             return Vec::new();
         }
         let moved: Vec<String> = self.read_chats().unwrap_or_default().into_iter()
