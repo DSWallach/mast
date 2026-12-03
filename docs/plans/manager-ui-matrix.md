@@ -23,6 +23,7 @@ Status: **covered** = the named test or scenario exists on `work/roles-a7-integr
 | A3 role rows | a683ce96f | yes | post-pick fixes in T2 |
 | A4 Details tab | e0b10b356 | yes | post-pick fixes in T2 |
 | A5 role colours | c92eafe81 | yes | post-pick fix in T2 |
+| Quota-reservation agy-cap fix (D-44) | 87d701e30 | no | T1 merges it; required in every release |
 | A7 integration | work/roles-a7-integration 8a28362c0 | base | ui-driver locators + scenarios |
 
 ## Workstreams, owned paths and leases
@@ -61,7 +62,7 @@ Serialised leases (one holder at a time across all workstreams): `crates/proto/*
 
 ## Requirements
 
-97 requirements: 32 covered, 61 MISSING, 4 manual.
+98 requirements: 32 covered, 62 MISSING, 4 manual.
 
 | REQ | Requirement | Tickets (workstream) | Test or ui-flow criterion | Doc | Status | Change |
 |---|---|---|---|---|---|---|
@@ -162,6 +163,7 @@ Serialised leases (one holder at a time across all workstreams): `crates/proto/*
 | REQ-95 | Gallery coverage: the real-app gallery captures, light and dark, the outline (GAL-1), Set Role popover (GAL-2), Details accordion (GAL-3), Role colours (GAL-4), Coordination picker (GAL-5), Lead labels (GAL-6), Space Manager briefing (GAL-7), Mast Manager slot (GAL-8), Space and Mast Manager settings rows (GAL-9) and the Worker colour on (GAL-10). | T16 (Final) | `scripts/ui-flow.sh crates/ui-driver/scenarios/manager-ui-gallery.yaml#GAL-1..10` | `docs/guide/roles.md#surfaces` | MISSING | new 2026-12-03 |
 | REQ-96 | Docs: docs/guide/roles.md documents all six roles, the Lead name, the outline rails, Set Role, Details, colours, the coordination picker, the Space Manager and the Mast Manager; orchestrating.md and docs/mcp.md link it; DECISIONS.md records the picks. | T15 (Final) | `manual:MUI-DOC-1 every docRequirements anchor in this plan resolves in docs/guide/roles.md` | `docs/guide/roles.md#roles`<br>`docs/design/roles/DECISIONS.md` | MISSING | new 2026-12-03 |
 | REQ-97 | Changelog: one release fragment docs/changelog.d/manager-ui.md replaces roles-a1..a5 and describes the release. | T15 (Final) | `manual:MUI-DOC-2 docs/changelog.d/manager-ui.md exists and roles-a1..a5.md are folded into it` | `docs/changelog.d/manager-ui.md` | MISSING | new 2026-12-03 |
+| REQ-98 | Quota fix (D-44): the quota-reservation agy-cap fix on work/v031-quota-reservation-agy-cap (head 87d701e30) is merged into Manager-UI and is an ancestor of every future release branch; Mast does not work without it. | T1 (MUI-0), T17 (Final) | `manual:MUI-QF-1 git merge-base --is-ancestor 87d701e30 Manager-UI, checked at the cut and at the release SHA` | `docs/plans/manager-ui-matrix.md#reused` | MISSING | new 2026-12-03 |
 
 <a id="a2-failure-matrix"></a>
 ## A2 failure matrix (carried by reference)
@@ -183,11 +185,12 @@ Rows 1–22 of [roles-a2-failure-matrix.md](../internal/roles-a2-failure-matrix.
 | 15 ordinary chats | REQ-18, REQ-42 |
 | 19 deepest-role routing | REQ-10 |
 
-## Open question
+## Resolved question
 
 > [!question] Q-1 · Does Manager-UI also carry the quota-reservation fix 87d701e30?
 > blocking: false
 > blocks: T1
-> status: open
+> status: resolved
+> decision: Yes. Manager-UI carries 87d701e30, and every future release must too (D-44). T1 merges it; REQ-98 checks it.
 
-D-44, which would require it, is proposed and not in force, so this plan does not merge it.
+Answered by David on 2026-12-03.

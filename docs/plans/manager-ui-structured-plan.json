@@ -1,7 +1,7 @@
 {
   "kind": "plan",
   "title": "Mast roles · Manager-UI release (Part A + Space Manager + Mast Manager)",
-  "summary": "Revision of 2026-12-03 for David's decisions: one feature branch Manager-UI, pushed after every merge, reaching main once as the next 0.3.x; one real-app light/dark gallery approval instead of the A0 mockup gate and the three-variant gallery; picks Outline C, Set Role C, Details C with a connector tree, Role colours A for all six roles, Coordination picker B, Space Manager C, Mast Manager A; Item Manager renamed Lead. Workstreams: MUI-0 (T1–T3), Lead 1 Part A UI (T4–T8), Lead 2 Space Manager (T9–T11), Lead 3 Mast Manager (T12–T14), Final (T15–T17). REQ-1..71 keep their ids (13 replaced in place); REQ-72+ are new. Matrix: docs/plans/manager-ui-matrix.md.",
+  "summary": "Revision of 2026-12-03 for David's decisions: one feature branch Manager-UI, pushed after every merge, reaching main once as the next 0.3.x; one real-app light/dark gallery approval instead of the A0 mockup gate and the three-variant gallery; picks Outline C, Set Role C, Details C with a connector tree, Role colours A for all six roles, Coordination picker B, Space Manager C, Mast Manager A; Item Manager renamed Lead. Workstreams: MUI-0 (T1–T3), Lead 1 Part A UI (T4–T8), Lead 2 Space Manager (T9–T11), Lead 3 Mast Manager (T12–T14), Final (T15–T17). REQ-1..71 keep their ids (13 replaced in place); REQ-72..98 are new. Manager-UI carries the D-44 quota fix 87d701e30. Matrix: docs/plans/manager-ui-matrix.md.",
   "scope": {
     "constraints": [
       "No builds on the laptop (D-35): nextest, clippy, ui-flow and gallery captures run on desktop slots that pass the D-25 gate, a–d first; wait if none is free.",
@@ -70,7 +70,7 @@
     },
     {
       "id": "F-5",
-      "claim": "The quota-reservation fix 87d701e30 (work/v031-quota-reservation-agy-cap) is not in A7.",
+      "claim": "The quota-reservation fix 87d701e30 (work/v031-quota-reservation-agy-cap) is not in A7; T1 merges it (D-44, Q-1 resolved).",
       "cite": {
         "path": "docs/plans/manager-ui-matrix.md"
       },
@@ -136,22 +136,32 @@
         "REQ-91"
       ],
       "origin": "David 2026-12-03"
+    },
+    {
+      "id": "D-MUI-5",
+      "title": "Carry the quota fix (Q-1 resolved)",
+      "text": "Manager-UI carries the quota-reservation agy-cap fix 87d701e30, and every future release must carry it (directive D-44).",
+      "rows": [
+        "REQ-74",
+        "REQ-98"
+      ],
+      "origin": "David 2026-12-03, answer to Q-1"
     }
   ],
   "tickets": [
     {
       "id": "T1",
       "title": "MUI-0 · Cut Manager-UI from the approved roles heads and push it",
-      "goal": "Manager-UI is cut from work/roles-a7-integration (which already holds A1 1782c673f, A2 0eff6fe2f, A3 a683ce96f, A4 e0b10b356, A5 c92eafe81), merges the A2 nit commit b67e3e18f and the A2 re-parent fix once its review passes, and is pushed to origin after every merge.",
+      "goal": "Manager-UI is cut from work/roles-a7-integration (which already holds A1 1782c673f, A2 0eff6fe2f, A3 a683ce96f, A4 e0b10b356, A5 c92eafe81), merges the quota-reservation fix 87d701e30 (D-44), the A2 nit commit b67e3e18f and the A2 re-parent fix once its review passes, and is pushed to origin after every merge.",
       "behavior": [
         {
-          "text": "Manager-UI is cut from work/roles-a7-integration (which already holds A1 1782c673f, A2 0eff6fe2f, A3 a683ce96f, A4 e0b10b356, A5 c92eafe81), merges the A2 nit commit b67e3e18f and the A2 re-parent fix once its review passes, and is pushed to origin after every merge.",
+          "text": "Manager-UI is cut from work/roles-a7-integration (which already holds A1 1782c673f, A2 0eff6fe2f, A3 a683ce96f, A4 e0b10b356, A5 c92eafe81), merges the quota-reservation fix 87d701e30 (D-44), the A2 nit commit b67e3e18f and the A2 re-parent fix once its review passes, and is pushed to origin after every merge.",
           "row": "David 2026-12-03: one branch, Manager-UI"
         }
       ],
       "acceptance": [
         "Manager-UI exists on origin and its head equals the local head after every merge",
-        "git merge-base --is-ancestor holds for 1782c673f, 0eff6fe2f, b67e3e18f, a683ce96f, e0b10b356, c92eafe81 and the A7 head",
+        "git merge-base --is-ancestor holds for 87d701e30, 1782c673f, 0eff6fe2f, b67e3e18f, a683ce96f, e0b10b356, c92eafe81 and the A7 head",
         "cargo nextest run --workspace green on a desktop slot (D-25 gate) at the cut head"
       ],
       "outOfScope": [],
@@ -1028,15 +1038,7 @@
       }
     }
   ],
-  "questions": [
-    {
-      "id": "Q-1",
-      "text": "Does Manager-UI also carry the quota-reservation fix (87d701e30)? D-44 that would require it is proposed, not in force, so this plan does not merge it.",
-      "row": "F-5",
-      "blocking": false,
-      "blocks": []
-    }
-  ],
+  "questions": [],
   "superseded": [
     {
       "item": "T1 A0 mockup approval gate (old REQ-1)",
@@ -2363,6 +2365,20 @@
       ],
       "docRequirements": [
         "docs/changelog.d/manager-ui.md"
+      ]
+    },
+    {
+      "id": "REQ-98",
+      "text": "Quota fix (D-44): the quota-reservation agy-cap fix on work/v031-quota-reservation-agy-cap (head 87d701e30) is merged into Manager-UI and is an ancestor of every future release branch; Mast does not work without it.",
+      "tickets": [
+        "T1",
+        "T17"
+      ],
+      "acceptanceCommands": [
+        "manual:MUI-QF-1 git merge-base --is-ancestor 87d701e30 Manager-UI, checked at the cut and at the release SHA"
+      ],
+      "docRequirements": [
+        "docs/plans/manager-ui-matrix.md#reused"
       ]
     }
   ]
