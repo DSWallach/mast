@@ -330,6 +330,9 @@ pub(crate) struct WorkItemDetails {
     pub(crate) panel_surface: bool,
     state: Entity<AppState>,
     shell: WeakEntity<Shell>,
+    /// Space settings → Roles → Space Manager: the card, made on first draw
+    /// of the Space root and kept so a call in flight survives a redraw.
+    pub(super) space_manager_card: Option<Entity<crate::settings::space_manager::SpaceManagerSettings>>,
     pub(crate) space_id: String,
     pub(crate) item_id: String,
     snapshot: Option<Arc<WorkOutlineSnapshot>>,
@@ -670,6 +673,7 @@ impl WorkItemDetails {
         Self {
             state,
             shell,
+            space_manager_card: None,
             space_id,
             item_id,
             snapshot: None,

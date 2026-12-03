@@ -20,27 +20,6 @@ impl Shell {
         page.into_any_element()
     }
 
-    /// The Space Manager card that Space settings → Roles (the Space root
-    /// Details) hosts, kept across renders for its Space so a call in flight
-    /// survives a redraw.
-    pub(crate) fn space_manager_card(
-        &mut self,
-        space_id: &str,
-        cx: &mut Context<Self>,
-    ) -> Entity<crate::settings::space_manager::SpaceManagerSettings> {
-        if let Some(card) = &self.space_manager_page
-            && card.read(cx).space_id() == space_id
-        {
-            return card.clone();
-        }
-        let state = self.state.clone();
-        let shell = cx.entity().downgrade();
-        let id = space_id.to_owned();
-        let card = cx.new(|cx| crate::settings::space_manager::SpaceManagerSettings::new(state, shell, id, cx));
-        self.space_manager_page = Some(card.clone());
-        card
-    }
-
     /// Open Settings → Linear (Connect / Reconnect from Linear surfaces).
     pub(crate) fn open_linear_settings(&mut self, cx: &mut Context<Self>) {
         self.open_settings(SettingsSection::Linear, cx);

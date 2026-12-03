@@ -686,9 +686,6 @@ pub struct Shell {
     pub(crate) pr_dash_script: Option<crate::pr_page::PrDashScript>,
     archived_page: Option<Entity<ArchivedPage>>,
     workflow_pack_page: Option<Entity<crate::settings::workflow_pack::WorkflowPackPage>>,
-    /// The Space Manager card in Space settings → Roles, for the Space it
-    /// was made for.
-    space_manager_page: Option<Entity<crate::settings::space_manager::SpaceManagerSettings>>,
     token_usage_page: Option<Entity<crate::settings::token_usage::TokenUsagePage>>,
     token_usage_sub: Option<Subscription>,
     linear_settings_page: Option<Entity<crate::linear::settings_page::LinearSettingsPage>>,
@@ -1310,7 +1307,6 @@ impl Shell {
             pr_dash_script: None,
             archived_page: None,
             workflow_pack_page: None,
-            space_manager_page: None,
             token_usage_page: None,
             token_usage_sub: None,
             linear_settings_page: None,

@@ -1250,8 +1250,8 @@ impl WorkItemDetails {
     }
 
     /// Space settings → Roles → Space Manager: the on/off row, its chat, the
-    /// latest Space status and "Skip bulk confirmation", hosted from the
-    /// Shell so the card keeps its state across redraws.
+    /// latest Space status and "Skip bulk confirmation". The card entity
+    /// lives on the panel so it keeps its state across redraws.
     fn render_space_manager_section(
         &mut self,
         snapshot: &mast_proto::WorkOutlineSnapshot,
@@ -1261,14 +1261,20 @@ impl WorkItemDetails {
         let summary = crate::settings::space_manager::summary(snapshot);
         let chip = crate::components::SummaryChip::neutral(if summary.enabled { "on" } else { "off" }.to_owned());
         self.section("space-manager", "Space Manager", vec![chip], false, theme, cx, |this, cx| {
-            let space_id = this.space_id.clone();
-            let card = this
-                .shell
-                .upgrade()
-                .map(|shell| shell.update(cx, |shell, cx| shell.space_manager_card(&space_id, cx)));
+            let current = this
+                .space_manager_card
+                .as_ref()
+                .filter(|card| card.read(cx).space_id() == this.space_id)
+                .cloned();
+            let card = current.unwrap_or_else(|| {
+                let (state, shell, space_id) = (this.state.clone(), this.shell.clone(), this.space_id.clone());
+                let card = cx.new(|cx| crate::settings::space_manager::SpaceManagerSettings::new(state, shell, space_id, cx));
+                this.space_manager_card = Some(card.clone());
+                card
+            });
             div()
                 .debug_selector(|| "space-root-space-manager".into())
-                .children(card)
+                .child(card)
                 .into_any_element()
         })
     }
