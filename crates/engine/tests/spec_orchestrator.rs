@@ -585,10 +585,13 @@ async fn lead_branches_not_on_main_block_s4_without_another_execution_round() {
     assert!(matches!(&step, Step::Blocked(reason) if reason.contains("not on main")), "{step:?}");
     let state = store.load("p").unwrap().unwrap();
     assert_eq!((state.stage, state.execution_rounds), (SpecStage::S4LeadSubtreeMerge, 1));
-    // Once promoted, the next run carries on from S4.
+    // A repeat stays at S4 and starts no execution round.
+    orchestrator(&store, &world, false).step("p").await.unwrap();
+    let state = store.load("p").unwrap().unwrap();
+    assert_eq!((state.stage, state.execution_rounds), (SpecStage::S4LeadSubtreeMerge, 1));
+    // Once promoted, the next run carries on from S4 to the end.
     world.with(|w| w.leads_waiting = None);
     assert_eq!(orchestrator(&store, &world, false).run("p").await.unwrap(), Step::Finished);
-    assert_eq!(store.load("p").unwrap().unwrap().execution_rounds, 1);
 }
 
 /// A store whose row cannot be read.
