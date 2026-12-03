@@ -158,7 +158,7 @@ When the Manager lands those branches, the merge is already in, so it lands clea
 
 ### T4b · Right-pane fill and panel fills (R3; item b4f5b14c, or a new child item)
 
-**Base:** origin/work/mast-ui-overhaul at 7dfc9b0b7 plus a merge of origin/work/uio-t4-r4. **Branch:** `work/uio-t4b-pane-fill`. **Item:** a new child item, "Right-pane fill and panel fills (R3, D-70)". **Reviewer:** Sonnet high.
+**Base:** origin/work/mast-ui-overhaul at 7dfc9b0b7 plus a merge of origin/work/uio-t4-r4. **Branch:** `work/uio-t4b-pane-fill`. **Item:** 1eef841d, "Right-pane fill and panel fills (R3, D-70)". Worker started 2026-12-03. **Reviewer:** Sonnet high.
 
 > You are a worker on the Mast UI overhaul (project 4faa6e21, REQ R3, directive D-70).
 > 1. Create a worktree from origin/work/mast-ui-overhaul on the new branch work/uio-t4b-pane-fill, then `git merge origin/work/uio-t4-r4`. Call bind_chat_worktree, read docs/plans/ui-overhaul/WORKER-RULES.md and follow it exactly.
