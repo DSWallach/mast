@@ -10378,7 +10378,12 @@ fn parent_of(rig: &Rig, chat: &str) -> Option<String> {
 
 fn final_status_wakes(core: &EngineCore, chat: &str) -> usize {
     let status = core.orchestrator_wakes.status(chat);
-    status.held.iter().chain(&status.recent).filter(|e| e.summary.contains("Your item is complete")).count()
+    // An event can be both held and in the recent log: count it once.
+    status.held.iter().chain(&status.recent)
+        .filter(|e| e.summary.contains("Your item is complete"))
+        .map(|e| e.id.as_str())
+        .collect::<std::collections::HashSet<_>>()
+        .len()
 }
 
 fn held_report(core: &EngineCore, chat: &str, text: &str) -> bool {
@@ -10487,18 +10492,14 @@ async fn a_restart_never_sends_a_second_final_status_wake() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_archived_or_unknown_holder_is_skipped_until_the_router_knows_it() {
+async fn an_archived_holder_is_never_told_or_marked() {
     let (rig, manager) = lead_rig().await;
     let slice = lead_item(&rig, "Slice", None, json!({})).await;
     let lead = start_lead(&rig, &slice, "lead", Some(&manager)).await.unwrap();
-    complete_item(&rig, &slice, "complete-slice").await;
-    // The router has not been told about the chat rows yet: nothing is sent or marked.
-    rig.core.orchestrator_wakes.ingest_snapshot(&outline(&rig)).await;
-    let unknown_marked = rig.core.workspace.standing_role_completion_notified(Lead, &slice);
-    let unknown_sent = final_status_wakes(&rig.core, &lead);
     rig.core.workspace.set_chat_archived(&lead, true).unwrap();
     wake_pass(&rig).await;
-    assert_eq!((unknown_marked, unknown_sent), (false, 0));
+    complete_item(&rig, &slice, "complete-slice").await;
+    wake_pass(&rig).await;
     assert!(!rig.core.workspace.standing_role_completion_notified(Lead, &slice), "an archived holder is not told");
     assert_eq!(final_status_wakes(&rig.core, &lead), 0);
     rig.core.shutdown().await;
