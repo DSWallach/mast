@@ -232,11 +232,15 @@ fn strip_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
 // ── Headline (§6.3) ─────────────────────────────────────────────────────────
 
 fn headline_lines(rest: &[&str], lead: Option<&str>) -> String {
-    let mut out: Vec<String> = lead.map(|l| vec![l.to_string()]).unwrap_or_default();
+    // An "All clear" / "Needs a look" lead line is the whole headline.
+    if let Some(lead) = lead {
+        return lead.to_string();
+    }
+    let mut out: Vec<String> = Vec::new();
     let mut in_fence = false;
     let first_content = rest.iter().position(|l| !l.trim().is_empty());
     let starts_with_heading = first_content.is_some_and(|i| heading_level(rest[i]).is_some());
-    if starts_with_heading && out.is_empty() {
+    if starts_with_heading {
         let start = first_content.unwrap_or(0);
         let top = heading_level(rest[start]).unwrap_or(1);
         for line in &rest[start + 1..] {
