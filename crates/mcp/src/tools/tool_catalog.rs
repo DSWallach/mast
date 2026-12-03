@@ -1113,7 +1113,15 @@ impl ToolCatalogProfile {
                 tool.description = "Arm or disarm auto-landing onto local mast/int/<project>/<lead> (Manager only). Arming needs buildArgv and expectedGeneration.";
             }
             agent_tool_names::LIVING_DOC_REGISTER => {
-                tool.description = "Register or unregister a project Living Doc and link pinned-plan REQ ids (Manager/Lead/admin).";
+                tool.description = "Register or unregister a project Living Doc and link pinned-plan REQ ids (Manager/Lead/admin); op exempt (commit, reason) excuses a land from doc debt.";
+                // The compact catalog is size-bound: the property names say enough.
+                if let Some(properties) = tool.input_schema["properties"].as_object_mut() {
+                    for property in properties.values_mut() {
+                        if let Some(object) = property.as_object_mut() {
+                            object.remove("description");
+                        }
+                    }
+                }
             }
             agent_tool_names::CREATE_CHILD => {
                 tool.description = "Create a work item under parentWorkItemId (defaults to project worker destination or your item). Needs title and idempotencyKey.";
