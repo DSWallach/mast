@@ -812,8 +812,9 @@ pub(crate) struct RawChat {
     scheduled_task: Option<String>,
     #[serde(default)]
     standing_role_successor: Option<String>,
-    /// A role this build does not know reads as `LaunchRole::Unknown`.
-    #[serde(default)]
+    /// A role this build does not know reads as `LaunchRole::Unknown`; a
+    /// value that is not a role at all costs the field, not the row.
+    #[serde(default, deserialize_with = "lenient_launch_role")]
     launch_role: Option<mast_proto::LaunchRole>,
     /// Hand-off provenance the engine records on a successor; only
     /// `fromChatId` is read, leniently.
@@ -845,6 +846,14 @@ where
 fn lenient_chat_link_source<'de, D>(
     deserializer: D,
 ) -> Result<Option<mast_proto::ChatLinkSource>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| serde_json::from_value(value).ok()))
+}
+
+fn lenient_launch_role<'de, D>(deserializer: D) -> Result<Option<mast_proto::LaunchRole>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -1025,6 +1034,24 @@ mod tests {
             linked_pr_source: None,
             linked_ticket_id: None,
             linked_ticket_source: None,
+        }
+    }
+
+    #[test]
+    fn a_bad_launch_role_costs_the_field_not_the_row() {
+        let mut value = serde_json::to_value(chat("c1", "dev-a")).unwrap();
+        for (bad, expected) in [
+            (serde_json::json!(7), None),
+            (serde_json::json!({"role": "lead"}), None),
+            (serde_json::json!("auditor"), Some(mast_proto::LaunchRole::Unknown)),
+            (serde_json::json!("verifier"), Some(mast_proto::LaunchRole::Verifier)),
+        ] {
+            value["launchRole"] = bad.clone();
+            let raw: RawChat = serde_json::from_value(value.clone())
+                .unwrap_or_else(|error| panic!("launchRole {bad} dropped the row: {error}"));
+            let read = Chat::from(raw);
+            assert_eq!(read.id, "c1");
+            assert_eq!(read.launch_role, expected, "launchRole {bad}");
         }
     }
 

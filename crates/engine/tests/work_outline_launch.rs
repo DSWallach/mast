@@ -12047,6 +12047,43 @@ async fn completion_during_a_hand_off_moves_wakes_and_reparents() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_stale_chat_snapshot_never_moves_a_held_report_back_after_a_hand_off() {
+    let (rig, manager) = lead_rig().await;
+    let slice = lead_item(&rig, "Slice", None, json!({})).await;
+    let lead = start_lead(&rig, &slice, "lead", Some(&manager)).await.unwrap();
+    settle(&rig, &lead).await;
+    let leaf = lead_item(&rig, "Leaf", Some(&slice), json!({})).await;
+    let worker = start_worker(&rig, &leaf, "leaf", &lead).await.unwrap();
+    rig.client
+        .call(methods::HAND_OFF_ORCHESTRATOR, json!({ "chatId": lead, "summary": "Continue", "operationId": "lead-handoff" }))
+        .await
+        .unwrap();
+    wait_for(|| rig.core.workspace.standing_role_chat(Lead, &slice).is_some_and(|chat| chat != lead), "Lead successor").await;
+    let successor = rig.core.workspace.standing_role_chat(Lead, &slice).unwrap();
+    // The rows carry their launch roles, so recording one republishes the chats.
+    rig.core.workspace.set_chat_launch_role_if_absent(&worker, mast_proto::LaunchRole::Worker).unwrap();
+    rig.core.workspace.set_chat_launch_role_if_absent(&successor, mast_proto::LaunchRole::Lead).unwrap();
+    let before = rig.core.workspace.read_chats().unwrap();
+    let role_of = |id: &str| before.iter().find(|chat| chat.id == id).and_then(|chat| chat.launch_role);
+    assert!(role_of(&worker).is_some() && role_of(&successor).is_some());
+    rig.core.orchestrator_wakes.ingest_chats(&before).await;
+    rig.core.orchestrator_wakes.report_to_parent(&worker, "REPORT-BEFORE-STALE").await.unwrap();
+    assert!(held_report(&rig.core, &successor, "REPORT-BEFORE-STALE"));
+    complete_item(&rig, &slice, "complete-slice").await;
+    wake_pass(&rig).await;
+    assert_eq!(parent_of(&rig, &worker).as_deref(), Some(manager.as_str()));
+    assert!(held_report(&rig.core, &manager, "REPORT-BEFORE-STALE"));
+    // A watcher's snapshot from before the re-parent arrives late.
+    rig.core.orchestrator_wakes.ingest_chats(&before).await;
+    assert!(held_report(&rig.core, &manager, "REPORT-BEFORE-STALE"), "a stale snapshot moved the report back");
+    assert!(!held_report(&rig.core, &successor, "REPORT-BEFORE-STALE"));
+    // The current rows still apply.
+    rig.core.orchestrator_wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
+    assert!(held_report(&rig.core, &manager, "REPORT-BEFORE-STALE"));
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_restart_never_sends_a_second_final_status_wake() {
     let (rig, manager) = lead_rig().await;
     let slice = lead_item(&rig, "Slice", None, json!({})).await;

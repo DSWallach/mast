@@ -2507,6 +2507,18 @@ impl OrchestratorWakes {
                     archived: chat.archived,
                     last_active: chat.last_message_at.unwrap_or(chat.created_at).timestamp_millis(),
                 };
+                // Several watchers ingest snapshots they read at different
+                // times, so one read before a re-parent can arrive after one
+                // read after it. A parent link that differs from what was
+                // recorded and from the chat's stored row is such a stale
+                // read: applying it would move the parent, and the worker's
+                // held wakes, back. A newer snapshot follows the write.
+                if state.chats.get(&chat.id).is_some_and(|previous| previous.parent != info.parent)
+                    && self.inner.workspace.chat(&chat.id).ok().flatten()
+                        .is_some_and(|stored| stored.parent_chat_id != info.parent)
+                {
+                    continue;
+                }
                 let prev = state.chats.insert(chat.id.clone(), info.clone());
                 // A reparented worker's events still held for its old parent
                 // follow it to the new one; events already delivered stay. A
