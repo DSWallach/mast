@@ -10425,7 +10425,6 @@ async fn completion_reparents_sub_roles_and_workers_moves_wakes_and_tells_the_ho
     assert_eq!(final_status_wakes(&rig.core, &lead), 1, "the holder is told to send its final status");
     assert_eq!(final_status_wakes(&rig.core, &manager), 0, "the final-status wake never moves up");
     assert!(rig.core.workspace.standing_role_completion_notified(Lead, &slice));
-    let events_before = rig.core.orchestrator_wakes.status(&manager).held.len();
 
     // A repeat pass, and one after the wake dedupe window expired, change nothing.
     wake_pass(&rig).await;
@@ -10433,7 +10432,11 @@ async fn completion_reparents_sub_roles_and_workers_moves_wakes_and_tells_the_ho
     wake_pass(&rig).await;
     wake_pass(&rig).await;
     assert_eq!(final_status_wakes(&rig.core, &lead), 1);
-    assert_eq!(rig.core.orchestrator_wakes.status(&manager).held.len(), events_before);
+    // The moved report may since have been delivered; it is never doubled.
+    let status = rig.core.orchestrator_wakes.status(&manager);
+    let copies: std::collections::HashSet<_> = status.held.iter().chain(&status.recent)
+        .filter(|e| e.report.as_deref() == Some("LEAF-DONE-REPORT")).map(|e| e.id.clone()).collect();
+    assert_eq!(copies.len(), 1, "{status:?}");
     assert_eq!(parent_of(&rig, &sub).as_deref(), Some(manager.as_str()));
     rig.core.shutdown().await;
 }
@@ -10487,7 +10490,8 @@ async fn a_restart_never_sends_a_second_final_status_wake() {
     restarted.orchestrator_wakes.ingest_snapshot(&outline).await;
     restarted.orchestrator_wakes.test_advance_clock(86_400_000);
     restarted.orchestrator_wakes.ingest_snapshot(&outline).await;
-    assert_eq!(final_status_wakes(&restarted, &lead), before, "a restart sends no second wake");
+    // A held wake may be delivered meanwhile; no new one is made.
+    assert!(final_status_wakes(&restarted, &lead) <= before.min(1), "a restart sends no second wake");
     restarted.shutdown().await;
 }
 
