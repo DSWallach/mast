@@ -1102,10 +1102,9 @@ fn thread_start_params(request: &RunRequest, title_only: bool) -> serde_json::Ma
     if let Some(tier) = service_tier(request) {
         p.insert("serviceTier".into(), Value::String(tier));
     }
-    if !title_only {
-        if let Some(tokens) = context::selected(request) {
-            p.entry("config").or_insert_with(|| json!({}))["model_context_window"] = json!(tokens);
-        }
+    if !title_only
+        && let Some(tokens) = context::selected(request) {
+        p.entry("config").or_insert_with(|| json!({}))["model_context_window"] = json!(tokens);
     }
     p
 }
