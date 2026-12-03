@@ -80,6 +80,7 @@ impl WorkItemLaunchService {
                 tag: mast_proto::standing_role_provisional_marker(kind, &p.space_id, op),
                 keeps_parent: false,
             }),
+            None,
         )?;
         self.workspace.persist_registry_now().map_err(engine_error)?;
         let text = p
@@ -162,7 +163,7 @@ impl WorkItemLaunchService {
         // The successor's first turn waits until the hand-off commits and the
         // predecessor has stopped (the registry holds it from the commit on).
         let _hold = self.doc_host.hold_first_dispatch(&to);
-        self.ensure_chat(&to, &space_id, &space.path, config, None, None)?;
+        self.ensure_chat(&to, &space_id, &space.path, config, None, None, None)?;
         if let Some(title) = source.title.as_deref()
             && self.workspace.chat(&to).map_err(engine_error)?.is_some_and(|chat| chat.title.is_none())
         {
