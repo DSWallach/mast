@@ -148,3 +148,41 @@ The first T1 and T2 workers ran in-session and stopped at a session restart. The
 - **After D-70 sign-off:** redraw the Appearance Layout card previews (crates/ui/src/components/settings_parts.rs). They still draw a right pane in every layout. T3 only fixed the Compact card text.
 - **T2 review nit:** in crates/ui-driver/scenarios/reparent-chat.yaml step 7 (line 22), add `not_visible` for the row the filter hides.
 - **T1 review nit:** add a test that the bridge's `/appearance` route now returns 404.
+
+## After D-70 is approved
+
+### T4b · Right-pane fill and panel fills (R3; item b4f5b14c, or a new child item)
+
+**Base:** origin/work/mast-ui-overhaul head after T4 (R4) lands. **Branch:** `work/uio-t4b-pane-fill`. **Reviewer:** Sonnet high.
+
+> You are a worker on the Mast UI overhaul (project 4faa6e21, REQ R3, directive D-70).
+> 1. Create a worktree from origin/work/mast-ui-overhaul on the new branch work/uio-t4b-pane-fill, call bind_chat_worktree, read docs/plans/ui-overhaul/WORKER-RULES.md and follow it exactly.
+> 2. Read docs/design/overhaul/README.md §Colour rules and the `D-70` block at the end of `_shared/overhaul.css`.
+> 3. **Panel fills.**
+>    - The sidebar grey (`Theme.surface`/glass) stays only on the Overview rail.
+>    - In Minimal and Guided, the right pane gets its own fill, `--pane`: the accent mixed 8% into the page background (10% in dark). That covers the right pane in shell/right_surfaces.rs, its tab strip in right_tab_strip.rs, the Scheduled definition pane and the Review pane. Add it as a theme colour derived from the accent, so it follows accent changes.
+>    - The main window (transcript, pages), settings navigation, the review file list, the artifact contents rail, popover header and footer strips, and the title bar all sit on the page background behind a 1 px border.
+>    - Inset fills use the hover tint.
+>    - Translucent and frosted windows must keep working: the rail stays glass, everything else is opaque.
+> 4. An earlier attempt is on worker 36b2496a's local branch `uio-t4-r3-panels-parked`, at 35ab476 on origin's history. Reuse what fits, but add the pane fill it lacks.
+> 5. Verify on the desktop: clippy (no new diagnostics in touched files), nextest for mast-ui and mast-theme, and light and dark previews of chat, details, walkthrough, scheduled and artifact in Minimal and Guided. Publish them.
+> 6. Update IMPLEMENTATION.md §Colour rules and add a changelog fragment. Report to de48a21f with the branch, full SHA, base, tests and counts, and the preview links.
+
+### T5 · Compact without a right pane: the pane as main window plus a bottom dock (R7, R8; item a1dd3558)
+
+**Base:** origin/work/mast-ui-overhaul head after T3 lands. **Branch:** `work/uio-t5-compact-dock`. **Reviewer:** Sonnet high.
+
+> You are a worker on the Mast UI overhaul (project 4faa6e21, item a1dd3558, REQs R7 and R8, directive D-70).
+> 1. Create a worktree from origin/work/mast-ui-overhaul on the new branch work/uio-t5-compact-dock, call bind_chat_worktree, read docs/plans/ui-overhaul/WORKER-RULES.md and follow it exactly.
+> 2. Read the D-70 rule in docs/design/overhaul/README.md, the Compact views of pages 01, 03, 07, 08 and 10 (open the HTML with `#light,Compact`), and the D-70 CSS block at the end of `_shared/overhaul.css`.
+> 3. **R7 · Compact has no right pane and no icon rail.**
+>    - Opening any right-pane surface (Item, Team, Changes, a file or artifact tab, the Scheduled definition, the Review pane) makes it the main window, using the existing right-pane tab strip as its header, with a Close (esc) control.
+>    - The page's own content shrinks to a dock along the bottom, 188 px by default. On chat pages that's the chat: dock header, last turn, composer. On Scheduled it's the task table; on Review, the diff. On the work item page, the chat you came from docks if there is one.
+>    - ⌘J expands the dock to full height and collapses it again. esc or Close shuts the pane and returns the full window. With no pane open, the page is as today.
+>    - The dock keeps the composer usable: typing and sending work while docked.
+>    - Minimal and Guided are unchanged, and keep their right pane.
+>    - `StyleBehavior` gets a flag for this behaviour instead of a `layout == Compact` check, per the component_lint ratchet. The existing `walkthrough_rail` and `reveal` flags have no readers; reuse or remove them.
+> 4. **R8 · Compact status bar.** Along the bottom: running, needs you, the active build, branch and quota, as in the mockups. `StyleBehavior.status_bar` exists with no readers; wire it up. Add a unit test for the status-bar model.
+> 5. Tests: unit tests for the pane/dock state machine (open, close, expand, switch tab, navigate away), and a ui-driver scenario `compact-dock` that opens the Item tab in Compact, types in the docked composer, presses ⌘J and esc. Run it on the desktop and publish the storyboard.
+> 6. Verify: clippy (no new diagnostics in touched files), nextest for mast-ui and mast-ui-driver, and light and dark previews of chat with the Item tab open, details, scheduled and walkthrough in Compact. Publish them.
+> 7. Update IMPLEMENTATION.md §Workspace and add a changelog fragment. Report to de48a21f with the branch, full SHA, base, tests and counts, and the evidence links.
