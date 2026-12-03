@@ -1042,12 +1042,14 @@ fn render_move_under(
                         .cursor_default()
                         .child(div().flex_none().text_size(crate::typography::ui_rems(crate::typography::CAPTION_SIZE)).child("current"))
                 } else {
-                    el.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                        if *hovered
-                            && let Some(sub) = this
-                                .work_outline_menu
-                                .open_mut()
-                                .and_then(|state| state.move_under.as_mut())
+                    // `menu_row` already owns the row's `on_hover` (its
+                    // highlight fade), and gpui allows one per element.
+                    el.on_mouse_move(cx.listener(move |this, _: &gpui::MouseMoveEvent, _, cx| {
+                        if let Some(sub) = this
+                            .work_outline_menu
+                            .open_mut()
+                            .and_then(|state| state.move_under.as_mut())
+                            && sub.model.active() != Some(ix)
                         {
                             sub.model.hover(ix);
                             cx.notify();
@@ -1187,11 +1189,10 @@ fn menu_row(
         .child(div().flex_1().min_w_0().truncate().child(row.label))
         .children(keys)
         .when(opens_move_under, |el| {
-            el.relative().on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                // Hovering the line opens the pop-up beside the menu.
-                if *hovered {
-                    this.hover_move_under(ix, cx);
-                }
+            // Hovering the line opens the pop-up beside the menu. A mouse
+            // move, not `on_hover`: `menu_row` already owns that one.
+            el.relative().on_mouse_move(cx.listener(move |this, _: &gpui::MouseMoveEvent, _, cx| {
+                this.hover_move_under(ix, cx);
             }))
         })
         .when(row.opens_page, |el| {
