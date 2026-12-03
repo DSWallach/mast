@@ -250,6 +250,15 @@ impl ReviewDispatcher {
         self
     }
 
+    /// The reviewers signed in now: none without a reviewer source.
+    pub async fn reviewer_candidates(&self) -> Vec<ReviewerCandidate> {
+        match &self.reviewers {
+            ReviewerSource::None => Vec::new(),
+            ReviewerSource::Accounts(accounts) => signed_in_reviewers(accounts).await,
+            ReviewerSource::Fixed(candidates) => candidates.clone(),
+        }
+    }
+
     /// The reviewer of a review of `worker`'s commit on `item` and its launch
     /// config: the Reviewer default, or another signed-in family when the
     /// default shares the implementer's ([`select_reviewer`]). Nothing without a reviewer source, a recorded
@@ -261,11 +270,10 @@ impl ReviewDispatcher {
         item: &str,
         worker: &mast_proto::Chat,
     ) -> (Option<RecordedReviewer>, Option<ChatConfig>) {
-        let signed_in = match &self.reviewers {
-            ReviewerSource::None => return (None, None),
-            ReviewerSource::Accounts(accounts) => signed_in_reviewers(accounts).await,
-            ReviewerSource::Fixed(candidates) => candidates.clone(),
-        };
+        if matches!(self.reviewers, ReviewerSource::None) {
+            return (None, None);
+        }
+        let signed_in = self.reviewer_candidates().await;
         let Some(implementer) = worker.config.as_ref() else { return (None, None) };
         let snapshot = mast_doc::materialize_work_outline(space, &self.workspace.work_outline_inputs(space));
         match reviewer_config(&snapshot, item, implementer, signed_in) {

@@ -3,11 +3,16 @@
 //! through the registry.
 //!
 //! The driver observes; it never lands, merges, pushes or launches anything.
-//! `S4` waits until every armed Lead lane's integration branch is on `main`
-//! (promoting one is the Manager's fast-forward), and `S5` reads the commit on
-//! `main` that holds every landing of the project. Closeout archives only the
-//! chats [`crate::archivable::reconcile`] calls finished and removes only clean,
-//! landed linked worktrees of chats it archived.
+//! `S4` waits until every Lead lane's integration branch, armed or disarmed,
+//! is on `main` (promoting one is the Manager's fast-forward), and `S5` reads
+//! the commit on `main` that holds every landing of the project. A lane
+//! promoted without a fast-forward, or deleted before its work reached `main`,
+//! raises a Required Action that says how to point its branch at `main`.
+//! `S6` fills the audit request from the project's landings
+//! ([`ProjectPort::audit_context`]). Closeout archives only the chats
+//! [`crate::archivable::reconcile`] calls finished, as the archive sweep
+//! judges them, and removes only clean, landed linked worktrees of chats it
+//! archived.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -20,8 +25,9 @@ use mast_proto::{ExecutionScale, WorkOutlineSnapshot};
 
 use crate::archivable::{ArchivableInput, WorktreeState, inspect_worktree_async, reconcile, requests_of};
 use crate::merge_queue::MergeQueue;
+use crate::review_dispatch::ReviewerCandidate;
 use crate::spec_orchestrator::{Closeout, Executed, Integrated, LeadMerge};
-use crate::spec_world::ProjectPort;
+use crate::spec_world::{AuditContext, ProjectPort};
 use crate::work_outline::WorkOutlineService;
 use crate::workspace_host::WorkspaceHost;
 
@@ -313,30 +319,66 @@ fn containing_commit(repo: &Path, candidates: &[String]) -> Result<Option<String
     })
 }
 
+/// Whether `rev` names a commit in `repo`.
+fn commit_exists(repo: &Path, rev: &str) -> Result<bool, String> {
+    Ok(git(repo, &["rev-parse", "--verify", "--quiet", &format!("{rev}^{{commit}}")])?.status.success())
+}
+
+/// A branch name without `refs/heads/`, as a person types it.
+fn short_ref(full: &str) -> &str {
+    full.strip_prefix("refs/heads/").unwrap_or(full)
+}
+
+/// A Lead lane whose integration branch exists and is not on `main` yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaneOffMain {
+    pub lead: String,
+    pub integration_ref: String,
+    /// Every commit of the branch is on `main` as a copy (`git cherry`): it
+    /// was promoted by a rebase or cherry-pick, not a fast-forward, so it
+    /// never reaches `main` by itself.
+    pub copied: bool,
+}
+
 /// The Leads (of `(repo, integration ref, lead)`) whose integration branch
 /// exists and is not on `main` yet. A lane whose branch is gone has nothing left
-/// to merge.
-pub fn lanes_off_main(lanes: &[(PathBuf, String, String)]) -> Result<Vec<String>, String> {
+/// to merge (`S5` still checks its last landing).
+pub fn lanes_off_main(lanes: &[(PathBuf, String, String)]) -> Result<Vec<LaneOffMain>, String> {
     let mut open = Vec::new();
     for (repo, integration_ref, lead) in lanes {
-        let verified = format!("{integration_ref}^{{commit}}");
-        if git(repo, &["rev-parse", "--verify", "--quiet", &verified])?.status.success()
-            && !is_ancestor(repo, integration_ref, MAIN_REF)?
-        {
-            open.push(lead.clone());
+        if commit_exists(repo, integration_ref)? && !is_ancestor(repo, integration_ref, MAIN_REF)? {
+            let cherry = git_ok(repo, &["cherry", MAIN_REF, integration_ref])?;
+            let copied = !cherry.is_empty() && cherry.lines().all(|line| line.starts_with('-'));
+            open.push(LaneOffMain { lead: lead.clone(), integration_ref: integration_ref.clone(), copied });
         }
     }
     Ok(open)
 }
 
-/// The integrated commit: of `landed` (the project's landings on `main`) and
-/// the tips of `lane_refs` that exist, the one that holds all the others. Each
-/// must be on `main`.
-pub fn integrated_on_main(repo: &Path, mut candidates: Vec<String>, lane_refs: &[String]) -> Result<String, String> {
-    for lane in lane_refs {
-        let verified = format!("{lane}^{{commit}}");
-        if let Ok(tip) = git_ok(repo, &["rev-parse", "--verify", "--quiet", &verified]) {
+/// What `S5` found on `main`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Integration {
+    /// The integrated commit.
+    At(String),
+    /// A Lead lane whose branch is gone and whose last landing is not on
+    /// `main` (promoted without a fast-forward, then deleted, or never
+    /// promoted). Only a person can say which commit on `main` holds it.
+    LaneGone { integration_ref: String, last_landing: String },
+}
+
+/// The integrated commit: of `candidates` (the project's landings on `main`)
+/// and each lane of `lanes` (`(integration ref, last landing on it)`), the one
+/// that holds all the others. A lane counts by its branch tip, or by its last
+/// landing once the branch is gone. Each must be on `main`.
+pub fn integrated_on_main(repo: &Path, mut candidates: Vec<String>, lanes: &[(String, Option<String>)]) -> Result<Integration, String> {
+    for (lane, last_landing) in lanes {
+        if let Ok(tip) = git_ok(repo, &["rev-parse", "--verify", "--quiet", &format!("{lane}^{{commit}}")]) {
             candidates.push(tip);
+        } else if let Some(sha) = last_landing {
+            if !commit_exists(repo, sha)? || !is_ancestor(repo, sha, MAIN_REF)? {
+                return Ok(Integration::LaneGone { integration_ref: lane.clone(), last_landing: sha.clone() });
+            }
+            candidates.push(sha.clone());
         }
     }
     candidates.sort();
@@ -350,7 +392,71 @@ pub fn integrated_on_main(repo: &Path, mut candidates: Vec<String>, lane_refs: &
         }
     }
     containing_commit(repo, &candidates)?
+        .map(Integration::At)
         .ok_or_else(|| "no single commit on main holds every landing of the project yet; land or fast-forward the rest".to_owned())
+}
+
+/// One landing of the project and its merge-queue request, as the audit reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LandingReview {
+    pub item: String,
+    pub landed_sha: String,
+    /// The implementer's harness and model (the request's routing).
+    pub implementer: Option<ReviewerCandidate>,
+    /// The target commit the landing's merge sat on.
+    pub base: Option<String>,
+    pub verdict: Option<crate::merge_queue::ReviewVerdict>,
+}
+
+/// The most landings the `pr-review` evidence lists one by one.
+const EVIDENCE_LANDINGS: usize = 50;
+
+fn short_sha(sha: &str) -> &str {
+    &sha[..sha.len().min(12)]
+}
+
+/// The audit context of `reviews` (newest first). The evidence opens with one
+/// `pr-review:` line, `CLEAR` only when there is a landing and every one was
+/// approved; each landing's line starts with its item, so a summary can never
+/// pass for a verdict line.
+pub fn audit_context_of(manager_chat_id: String, reviews: &[LandingReview], integrated_sha: &str) -> AuditContext {
+    let mut implementers: Vec<ReviewerCandidate> = Vec::new();
+    for implementer in reviews.iter().filter_map(|r| r.implementer.clone()) {
+        if !implementers.contains(&implementer) {
+            implementers.push(implementer);
+        }
+    }
+    let unapproved = reviews.iter().filter(|r| !r.verdict.as_ref().is_some_and(|v| v.approved)).count();
+    // The verdict line holds the bare verdict ([`crate::spec_audit::pr_review_is_clear`]).
+    let (verdict, why) = match (reviews.len(), unapproved) {
+        (0, _) => ("NOT CLEAR", "The project has no merge-queue landings.".to_owned()),
+        (n, 0) => ("CLEAR", format!("All {n} landing(s) were approved by the merge gate.")),
+        (n, k) => ("NOT CLEAR", format!("{k} of {n} landing(s) lack an approving review.")),
+    };
+    let mut lines = vec![format!("pr-review: {verdict}"), why];
+    for review in reviews.iter().take(EVIDENCE_LANDINGS) {
+        let judged = match &review.verdict {
+            Some(v) => format!(
+                "{} by {} at {}: {}",
+                if v.approved { "approved" } else { "not approved" },
+                v.reviewer_chat_id,
+                short_sha(&v.reviewed_sha),
+                v.summary.lines().next().unwrap_or_default().trim()
+            ),
+            None => "no recorded review".to_owned(),
+        };
+        lines.push(format!("{} landed {}: {judged}", review.item, short_sha(&review.landed_sha)));
+    }
+    if reviews.len() > EVIDENCE_LANDINGS {
+        lines.push(format!("{} older landing(s) not listed", reviews.len() - EVIDENCE_LANDINGS));
+    }
+    let diff_range = reviews
+        .iter()
+        .rev()
+        .find_map(|r| r.base.as_deref())
+        .map(|base| format!("{base}..{integrated_sha}"))
+        .unwrap_or_default();
+    AuditContext { manager_chat_id, implementers, pr_review_evidence: lines.join("\n"), diff_range }
 }
 
 #[async_trait]
@@ -385,14 +491,31 @@ impl ProjectPort for OutlineProject {
         let lanes: Vec<(PathBuf, String, String)> =
             lanes.into_iter().map(|lane| (PathBuf::from(lane.repo), lane.integration_ref, lane.lead)).collect();
         let open = blocking(move || lanes_off_main(&lanes)).await?;
-        Ok(if open.is_empty() {
-            LeadMerge::Merged
-        } else {
-            LeadMerge::Waiting(format!(
-                "Lead integration branch(es) not on main yet: {}; fast-forward main to each, then start the loop again",
-                open.join(", ")
-            ))
-        })
+        if open.is_empty() {
+            return Ok(LeadMerge::Merged);
+        }
+        // A copied lane never reaches `main` by waiting: tell the user how to
+        // point its branch at the work on `main`.
+        for lane in open.iter().filter(|lane| lane.copied) {
+            let branch = short_ref(&lane.integration_ref);
+            self.request(
+                project_id,
+                &format!("spec-loop-lane-copied:{project_id}:{}", lane.lead),
+                &format!(
+                    "Lead lane {lead} was promoted to main by a rebase or cherry-pick, not a fast-forward, so its branch \
+                     {branch} is not on main and the spec loop cannot tell which commit on main holds it. Point the branch \
+                     at the commit on main that holds the last of its work (`git branch -f {branch} <commit>`), then start \
+                     the loop again.",
+                    lead = lane.lead,
+                ),
+                None,
+            )?;
+        }
+        let leads: Vec<&str> = open.iter().map(|lane| lane.lead.as_str()).collect();
+        Ok(LeadMerge::Waiting(format!(
+            "Lead integration branch(es) not on main yet: {}; fast-forward main to each, then start the loop again",
+            leads.join(", ")
+        )))
     }
 
     /// The commit on `main` that holds every merge-queue landing of the
@@ -403,10 +526,15 @@ impl ProjectPort for OutlineProject {
         let snapshot = self.work_outline.snapshot(&self.space_id);
         snapshot.item(project_id).ok_or("the project is not in the work outline")?;
         let mut by_repo: HashMap<String, Vec<String>> = HashMap::new();
+        // The newest landing on each other ref, so a Lead lane whose branch was
+        // deleted still counts by what landed on it.
+        let mut last_on_ref: HashMap<String, (i64, String)> = HashMap::new();
         for item in Self::descendants(&snapshot, project_id) {
             for landing in queue.landings(&item).map_err(|e| e.to_string())? {
                 if landing.target_ref == MAIN_REF {
                     by_repo.entry(landing.repo).or_default().push(landing.landed_sha);
+                } else if last_on_ref.get(&landing.target_ref).is_none_or(|(at, _)| *at < landing.landed_at) {
+                    last_on_ref.insert(landing.target_ref.clone(), (landing.landed_at, landing.landed_sha));
                 }
             }
         }
@@ -424,13 +552,74 @@ impl ProjectPort for OutlineProject {
         if lanes.iter().any(|lane| lane.repo != repo) {
             return Err("the project's Lead lanes are in another repository than its landings; the loop audits one".into());
         }
-        let lane_refs: Vec<String> = lanes.into_iter().map(|lane| lane.integration_ref).collect();
-        let sha = blocking(move || integrated_on_main(Path::new(&repo), candidates, &lane_refs)).await?;
-        Ok(Integrated { sha, doc_targets: Vec::new() })
+        let lanes: Vec<(String, Option<String>)> = lanes
+            .into_iter()
+            .map(|lane| {
+                let last = last_on_ref.get(&lane.integration_ref).map(|(_, sha)| sha.clone());
+                (lane.integration_ref, last)
+            })
+            .collect();
+        match blocking(move || integrated_on_main(Path::new(&repo), candidates, &lanes)).await? {
+            Integration::At(sha) => Ok(Integrated { sha, doc_targets: Vec::new() }),
+            Integration::LaneGone { integration_ref, last_landing } => {
+                let branch = short_ref(&integration_ref);
+                let short = &last_landing[..last_landing.len().min(12)];
+                self.request(
+                    project_id,
+                    &format!("spec-loop-lane-gone:{project_id}:{integration_ref}"),
+                    &format!(
+                        "Lead lane branch {branch} is gone, and its last landing {short} is not on main. If main holds that \
+                         work (a squash or rebase promotion), recreate the branch at the commit on main that holds it \
+                         (`git branch {branch} <commit>`); if the work was lost, land it again. Then start the loop again."
+                    ),
+                    None,
+                )?;
+                Err(format!("Lead lane branch {branch} is gone and its last landing {short} is not on main"))
+            }
+        }
     }
 
     async fn consolidate_docs(&self, _: &str, _: &Integrated) -> Result<(), String> {
         Ok(())
+    }
+
+    /// From the merge queue's landings of the project's items (on `main` and
+    /// on Lead lanes): who implemented them and how the merge gate judged
+    /// them. The Manager is the chat holding the project's Manager role.
+    async fn audit_context(&self, project_id: &str, integrated: &Integrated) -> Result<AuditContext, String> {
+        let manager_chat_id = self
+            .workspace
+            .standing_roles()
+            .into_iter()
+            .find(|role| role.role == mast_proto::StandingRoleKind::Manager && role.scope_item_id == project_id)
+            .and_then(|role| role.current_chat_id)
+            .unwrap_or_default();
+        let Some(queue) = &self.merge_queue else {
+            return Ok(AuditContext { manager_chat_id, ..Default::default() });
+        };
+        let snapshot = self.work_outline.snapshot(&self.space_id);
+        let mut landings = Vec::new();
+        for item in Self::descendants(&snapshot, project_id) {
+            landings.extend(queue.landings(&item).map_err(|e| e.to_string())?);
+        }
+        landings.sort_by(|a, b| b.landed_at.cmp(&a.landed_at));
+        let reviews: Vec<LandingReview> = landings
+            .into_iter()
+            .map(|landing| {
+                let request = queue.get(&landing.request_id).ok();
+                LandingReview {
+                    item: landing.work_item_id,
+                    landed_sha: landing.landed_sha,
+                    implementer: request
+                        .as_ref()
+                        .and_then(|r| r.routing.as_ref())
+                        .map(|routing| ReviewerCandidate { harness: routing.harness, model: routing.model.clone() }),
+                    base: request.as_ref().and_then(|r| r.expected_target.clone()),
+                    verdict: request.and_then(|r| r.verdict),
+                }
+            })
+            .collect();
+        Ok(audit_context_of(manager_chat_id, &reviews, &integrated.sha))
     }
 
     /// The worktrees the project's open chats work in (bound, else `cwd`),
@@ -471,10 +660,30 @@ impl ProjectPort for OutlineProject {
         let activity = self.activity.clone();
         let now = chrono::Utc::now();
         let mut closed = Closeout::default();
+        // As the archive sweep: the chat's Associated item, and no open
+        // request on that item (raised by any chat or by the system).
+        let item = |snapshot: &WorkOutlineSnapshot, id: &str| {
+            snapshot
+                .assignments
+                .iter()
+                .find(|a| a.chat_id == id && a.state == mast_proto::work_outline::WorkItemChatAssignmentState::Associated)
+                .and_then(|a| a.work_item_id.clone())
+        };
+        let item_has_open_request = |snapshot: &WorkOutlineSnapshot, item: &str| {
+            snapshot.user_action_requests.iter().any(|r| r.work_item_id == item && r.is_open())
+        };
         for chat in &chats {
-            let item = |snapshot: &WorkOutlineSnapshot, id: &str| {
-                snapshot.assignments.iter().find(|a| a.chat_id == id).and_then(|a| a.work_item_id.clone())
-            };
+            match item(&snapshot, &chat.id) {
+                None => {
+                    closed.kept_chats.push((chat.id.clone(), "no longer assigned to an item".into()));
+                    continue;
+                }
+                Some(id) if item_has_open_request(&snapshot, &id) => {
+                    closed.kept_chats.push((chat.id.clone(), "its item has an open request".into()));
+                    continue;
+                }
+                Some(_) => {}
+            }
             // As the archive sweep: hold the dispatch lock, read the live
             // session and the turn queue, so no turn starts or waits mid-archive.
             let Some(_dispatch) = activity.lock_dispatch(&chat.id) else {
@@ -502,7 +711,8 @@ impl ProjectPort for OutlineProject {
                 .workspace
                 .archive_chat_if(&chat.id, &self.space_id, |current, current_snapshot| {
                     let id = item(current_snapshot, &current.id);
-                    reconcile(&ArchivableInput {
+                    id.as_deref().is_some_and(|id| !item_has_open_request(current_snapshot, id))
+                        && reconcile(&ArchivableInput {
                         chat: current,
                         indicator,
                         queued,
@@ -602,9 +812,24 @@ mod tests {
             (repo.clone(), "refs/heads/mast/int/p/lead".to_owned(), "lead".to_owned()),
             (repo.clone(), "refs/heads/mast/int/p/gone".to_owned(), "gone".to_owned()),
         ];
-        assert_eq!(lanes_off_main(&lanes).unwrap(), ["lead"]);
+        let off = lanes_off_main(&lanes).unwrap();
+        assert_eq!(off.len(), 1);
+        assert_eq!((off[0].lead.as_str(), off[0].copied), ("lead", false));
         run(&repo, &["merge", "-q", "--ff-only", "mast/int/p/lead"]);
         assert!(lanes_off_main(&lanes).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_lane_promoted_by_cherry_pick_is_seen_as_copied() {
+        let (_dir, repo) = repo();
+        run(&repo, &["checkout", "-q", "-b", "mast/int/p/lead"]);
+        let work = commit(&repo, "lead-work");
+        run(&repo, &["checkout", "-q", "main"]);
+        commit(&repo, "other");
+        let lanes = vec![(repo.clone(), "refs/heads/mast/int/p/lead".to_owned(), "lead".to_owned())];
+        assert!(!lanes_off_main(&lanes).unwrap()[0].copied, "not on main in any form yet");
+        run(&repo, &["cherry-pick", &work]);
+        assert!(lanes_off_main(&lanes).unwrap()[0].copied);
     }
 
     #[test]
@@ -612,20 +837,47 @@ mod tests {
         let (_dir, repo) = repo();
         let first = commit(&repo, "first");
         let second = commit(&repo, "second");
-        assert_eq!(integrated_on_main(&repo, vec![second.clone(), first.clone()], &[]).unwrap(), second);
+        let at = |sha: &str| Integration::At(sha.to_owned());
+        assert_eq!(integrated_on_main(&repo, vec![second.clone(), first.clone()], &[]).unwrap(), at(&second));
         // A Lead tip promoted to main after the landings is the integrated commit.
         run(&repo, &["branch", "mast/int/p/lead"]);
         run(&repo, &["checkout", "-q", "mast/int/p/lead"]);
         let tip = commit(&repo, "lead");
         run(&repo, &["checkout", "-q", "main"]);
-        let lane = ["refs/heads/mast/int/p/lead".to_owned()];
+        let lane = [("refs/heads/mast/int/p/lead".to_owned(), None)];
         assert!(integrated_on_main(&repo, vec![first.clone()], &lane).unwrap_err().contains("not on main yet"));
         run(&repo, &["merge", "-q", "--ff-only", "mast/int/p/lead"]);
-        assert_eq!(integrated_on_main(&repo, vec![first.clone(), second], &lane).unwrap(), tip);
+        assert_eq!(integrated_on_main(&repo, vec![first.clone(), second], &lane).unwrap(), at(&tip));
         // Main moving on with other work does not move the integrated commit.
         commit(&repo, "someone-else");
-        assert_eq!(integrated_on_main(&repo, vec![first], &lane).unwrap(), tip);
+        assert_eq!(integrated_on_main(&repo, vec![first.clone()], &lane).unwrap(), at(&tip));
         assert!(integrated_on_main(&repo, vec![], &[]).is_err());
+        // Once the branch is deleted, the lane counts by its last landing.
+        run(&repo, &["branch", "-D", "mast/int/p/lead"]);
+        let gone = [("refs/heads/mast/int/p/lead".to_owned(), Some(tip.clone()))];
+        assert_eq!(integrated_on_main(&repo, vec![first], &gone).unwrap(), at(&tip));
+    }
+
+    #[test]
+    fn a_deleted_lane_whose_last_landing_is_off_main_needs_the_user() {
+        let (_dir, repo) = repo();
+        let first = commit(&repo, "first");
+        run(&repo, &["checkout", "-q", "-b", "mast/int/p/lead"]);
+        let landed = commit(&repo, "lead");
+        run(&repo, &["checkout", "-q", "main"]);
+        // Promoted by squash-like copy, then the branch deleted.
+        run(&repo, &["cherry-pick", &landed]);
+        run(&repo, &["branch", "-D", "mast/int/p/lead"]);
+        let lanes = [("refs/heads/mast/int/p/lead".to_owned(), Some(landed.clone()))];
+        let want = Integration::LaneGone { integration_ref: "refs/heads/mast/int/p/lead".into(), last_landing: landed };
+        assert_eq!(integrated_on_main(&repo, vec![first.clone()], &lanes).unwrap(), want);
+        // A landing git no longer has is the same case.
+        let missing = [("refs/heads/mast/int/p/lead".to_owned(), Some("0".repeat(40)))];
+        assert!(matches!(integrated_on_main(&repo, vec![first.clone()], &missing).unwrap(), Integration::LaneGone { .. }));
+        // The fix the request names: recreate the branch at the commit on main.
+        let head = run(&repo, &["rev-parse", "HEAD"]);
+        run(&repo, &["branch", "mast/int/p/lead", &head]);
+        assert_eq!(integrated_on_main(&repo, vec![first], &lanes).unwrap(), Integration::At(head));
     }
 
     #[test]
@@ -1008,5 +1260,110 @@ mod tests {
         );
         item(&workspace, "task", Some(&project), WorkItemStatus::Completed);
         assert_eq!(port.execution(&project, &[], &[], ExecutionScale::default()).await.unwrap(), Executed::Complete);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn closeout_keeps_a_chat_whose_item_has_an_open_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_repo_dir, repo) = repo();
+        let workspace = host(dir.path());
+        let project = item(&workspace, "project", None, WorkItemStatus::Active);
+        let done = item(&workspace, "done", Some(&project), WorkItemStatus::Completed);
+        let path = repo.parent().unwrap().join("asked-wt");
+        run(&repo, &["worktree", "add", "-q", "-b", "asked", path.to_str().unwrap()]);
+        chat(&workspace, "worker", &done, Some(&path));
+        let port = port(&workspace);
+        // A request on the item, raised by the system (not by the chat itself).
+        port.raise_required_action(&done, "question", "Which export format?").await.unwrap();
+        let closed = port.closeout(&project).await.unwrap();
+        assert!(closed.archived_chats.is_empty(), "{closed:?}");
+        assert_eq!(closed.kept_chats, [("worker".to_owned(), "its item has an open request".to_owned())]);
+        assert!(path.exists() && closed.pruned_worktrees.is_empty());
+        assert!(!workspace.chat("worker").unwrap().unwrap().archived);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lane_promoted_by_cherry_pick_raises_one_request_with_the_fix() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_repo_dir, repo) = repo();
+        let workspace = host(dir.path());
+        let project = item(&workspace, "project", None, WorkItemStatus::Active);
+        let lane = format!("mast/int/{project}/lead");
+        run(&repo, &["checkout", "-q", "-b", &lane]);
+        let work = commit(&repo, "lead-work");
+        run(&repo, &["checkout", "-q", "main"]);
+        commit(&repo, "other");
+        run(&repo, &["cherry-pick", &work]);
+        let host_profile = crate::build_jobs::HostProfile::local(dir.path().to_path_buf());
+        let builds = crate::build_jobs::BuildJobs::builder(crate::build_jobs::BuildJobsConfig::new(dir.path().join("builds"), vec![host_profile]))
+            .open()
+            .unwrap();
+        let queue = MergeQueue::open(&dir.path().join("queue"), builds).unwrap();
+        queue
+            .arm(crate::merge_queue::autoland::ArmRequest {
+                project_id: project.clone(),
+                lead: "lead".into(),
+                repo: repo.clone(),
+                build: crate::merge_queue::BuildSpec { argv: vec!["true".into()], timeout_secs: None, awaiting_approval: false },
+                armer_chat_id: "manager".into(),
+                accept_same_family_reviewer: false,
+                expected_generation: 0,
+            })
+            .unwrap();
+        let port = OutlineProject { merge_queue: Some(queue), ..port(&workspace) };
+        for _ in 0..2 {
+            assert!(matches!(port.merge_leads(&project).await.unwrap(), LeadMerge::Waiting(_)));
+        }
+        let snapshot = port.work_outline.snapshot("space");
+        let key = format!("spec-loop-lane-copied:{project}:lead");
+        let open: Vec<_> =
+            snapshot.user_action_requests.iter().filter(|r| r.dedupe_key.as_deref() == Some(key.as_str()) && r.is_open()).collect();
+        assert_eq!(open.len(), 1, "one request, not one per run");
+        assert!(open[0].text.contains(&format!("git branch -f {lane} <commit>")), "{}", open[0].text);
+        // The fix: point the branch at main, which holds the copy.
+        run(&repo, &["branch", "-f", &lane, "main"]);
+        assert_eq!(port.merge_leads(&project).await.unwrap(), LeadMerge::Merged);
+    }
+
+    fn landing(item: &str, sha: &str, implementer: Option<(mast_proto::HarnessId, &str)>, approved: Option<bool>) -> LandingReview {
+        LandingReview {
+            item: item.into(),
+            landed_sha: sha.into(),
+            implementer: implementer.map(|(harness, model)| ReviewerCandidate { harness, model: Some(model.into()) }),
+            base: Some(format!("base-of-{item}")),
+            verdict: approved.map(|approved| crate::merge_queue::ReviewVerdict {
+                approved,
+                reviewed_sha: sha.into(),
+                reviewer_chat_id: "reviewer".into(),
+                summary: "VERDICT: CLEAR\nmore".into(),
+            }),
+        }
+    }
+
+    #[test]
+    fn the_audit_context_is_clear_only_when_every_landing_was_approved() {
+        use mast_proto::HarnessId::{ClaudeCode, Codex};
+        let reviews = [
+            landing("newest", "b".repeat(40).as_str(), Some((Codex, "gpt-6.1-terra")), Some(true)),
+            landing("older", "a".repeat(40).as_str(), Some((ClaudeCode, "claude-sonnet-5-5")), Some(true)),
+            landing("oldest", "c".repeat(40).as_str(), Some((Codex, "gpt-6.1-terra")), Some(true)),
+        ];
+        let context = audit_context_of("manager".into(), &reviews, "head");
+        assert_eq!(context.manager_chat_id, "manager");
+        assert_eq!(context.implementers.len(), 2, "newest first, each once: {:?}", context.implementers);
+        assert_eq!(context.implementers[0].harness, Codex);
+        assert_eq!(context.diff_range, "base-of-oldest..head");
+        assert!(crate::spec_audit::pr_review_is_clear(&context.pr_review_evidence), "{}", context.pr_review_evidence);
+        // A summary's own `VERDICT:` line never reaches the evidence as a verdict.
+        assert!(context.pr_review_evidence.lines().skip(2).all(|l| l.starts_with("newest") || l.starts_with("older") || l.starts_with("oldest")));
+        // One landing without an approving review makes it not clear.
+        for missing in [Some(false), None] {
+            let mut reviews = reviews.clone();
+            reviews[1] = landing("older", "a", None, missing);
+            let context = audit_context_of("manager".into(), &reviews, "head");
+            assert!(!crate::spec_audit::pr_review_is_clear(&context.pr_review_evidence), "{}", context.pr_review_evidence);
+        }
+        let none = audit_context_of(String::new(), &[], "head");
+        assert!(!crate::spec_audit::pr_review_is_clear(&none.pr_review_evidence) && none.diff_range.is_empty());
     }
 }

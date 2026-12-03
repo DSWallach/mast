@@ -5952,7 +5952,13 @@ async fn final_handback_receipt_requires_recipient_transcript() {
         assert!(tokio::time::Instant::now() < deadline, "receipt was not saved: {after}");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    // A newer note, then a retry of the delivered hand-back at the same clock
+    // tick: the retry checks its receipt before keeping anything, so the
+    // newer note stays the chat's latest report.
+    let _ = wakes.report_to_parent(ARCHIVE_CHILD, "newer note").await;
+    assert_eq!(wakes.latest_reports().latest(ARCHIVE_CHILD).unwrap().unwrap().text, "newer note");
     assert_eq!(wakes.report_final_handback(&intent).await.unwrap().delivery, "delivered");
+    assert_eq!(wakes.latest_reports().latest(ARCHIVE_CHILD).unwrap().unwrap().text, "newer note");
 }
 
 async fn await_handback_receipt(core: &EngineCore, data_dir: &Path, operation_id: &str) {

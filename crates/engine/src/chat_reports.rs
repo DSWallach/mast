@@ -85,7 +85,9 @@ impl ChatReportStore {
         Some(self.inner.dir.as_ref()?.join(format!("{}.json", safe_id(chat_id)?)))
     }
 
-    /// Replace `chat_id`'s latest report. Blocking (file I/O).
+    /// Replace `chat_id`'s latest report, unless the stored one is newer
+    /// (`recorded_at_ms`): of two reports saved out of order, the newest
+    /// stays. Blocking (file I/O).
     pub fn record(&self, chat_id: &str, text: &str, done: bool, now_ms: i64) -> Result<(), String> {
         if safe_id(chat_id).is_none() {
             return Err(format!("chat id {chat_id:?} cannot name a report file"));
@@ -94,9 +96,15 @@ impl ChatReportStore {
         let report = StoredReport { chat_id: chat_id.to_owned(), text, done, truncated_bytes, recorded_at_ms: now_ms };
         let mut memory = self.inner.memory.lock().unwrap_or_else(|e| e.into_inner());
         let Some(path) = self.path(chat_id) else {
-            memory.insert(chat_id.to_owned(), report);
+            if memory.get(chat_id).is_none_or(|stored| stored.recorded_at_ms <= now_ms) {
+                memory.insert(chat_id.to_owned(), report);
+            }
             return Ok(());
         };
+        // Under the lock every write holds, so the check and the write are one step.
+        if Self::read_file(chat_id, &path).ok().flatten().is_some_and(|stored| stored.recorded_at_ms > now_ms) {
+            return Ok(());
+        }
         let write = || -> std::io::Result<()> {
             let dir = path.parent().expect("report path has a directory");
             std::fs::create_dir_all(dir)?;
@@ -117,13 +125,43 @@ impl ChatReportStore {
             return Ok(memory.get(chat_id).cloned());
         }
         let Some(path) = self.path(chat_id) else { return Ok(None) };
-        match std::fs::read(&path) {
+        Self::read_file(chat_id, &path)
+    }
+
+    fn read_file(chat_id: &str, path: &Path) -> Result<Option<StoredReport>, String> {
+        match std::fs::read(path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
                 .map(Some)
                 .map_err(|error| format!("the stored report of {chat_id} is unreadable: {error}")),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(format!("could not read the report of {chat_id}: {error}")),
         }
+    }
+
+    /// Drop every stored report `keep` rejects. Returns how many were
+    /// dropped. Blocking (file I/O).
+    pub fn prune(&self, keep: impl Fn(&StoredReport) -> bool) -> usize {
+        let mut memory = self.inner.memory.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(dir) = self.inner.dir.as_ref() else {
+            let before = memory.len();
+            memory.retain(|_, report| keep(report));
+            return before - memory.len();
+        };
+        let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+        let mut dropped = 0;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(chat_id) = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".json")) else { continue };
+            let Some(chat_id) = safe_id(chat_id) else { continue };
+            // An unreadable file is left for a person to look at.
+            if let Ok(Some(report)) = Self::read_file(chat_id, &path)
+                && !keep(&report)
+                && std::fs::remove_file(&path).is_ok()
+            {
+                dropped += 1;
+            }
+        }
+        dropped
     }
 }
 
@@ -163,6 +201,31 @@ mod tests {
         assert_eq!((report.text.as_str(), report.done, report.recorded_at_ms), ("second\nVERDICT: CLEAR", true, 2));
         assert_eq!(reopened.latest("c2").unwrap(), None, "other chats are separate");
         assert!(dir.path().join("chat-reports/c1.json").exists());
+    }
+
+    #[test]
+    fn the_newest_report_wins_when_saves_arrive_out_of_order() {
+        let dir = tempfile::tempdir().unwrap();
+        for store in [ChatReportStore::open(None), ChatReportStore::open(Some(dir.path().to_path_buf()))] {
+            store.record("c1", "newer", true, 5).unwrap();
+            store.record("c1", "older", false, 3).unwrap();
+            assert_eq!(store.latest("c1").unwrap().unwrap().text, "newer");
+            store.record("c1", "newest", false, 6).unwrap();
+            assert_eq!(store.latest("c1").unwrap().unwrap().text, "newest");
+        }
+    }
+
+    #[test]
+    fn prune_drops_only_the_reports_keep_rejects() {
+        let dir = tempfile::tempdir().unwrap();
+        for store in [ChatReportStore::open(None), ChatReportStore::open(Some(dir.path().to_path_buf()))] {
+            store.record("gone", "x", false, 1).unwrap();
+            store.record("live", "y", false, 2).unwrap();
+            assert_eq!(store.prune(|report| report.chat_id != "gone"), 1);
+            assert_eq!(store.latest("gone").unwrap(), None);
+            assert!(store.latest("live").unwrap().is_some());
+        }
+        assert!(!dir.path().join("gone.json").exists() && dir.path().join("live.json").exists());
     }
 
     #[test]

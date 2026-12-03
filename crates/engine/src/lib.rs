@@ -1159,7 +1159,14 @@ impl EngineCore {
         }
         let spec_loop = spec_loop_driver::engine_driver(
             &workspace, &artifacts, sessions.agent_tokens().pending_handoffs.living_docs(),
-            std::sync::Arc::new(spec_world::UnwiredAudit), merge_queue.clone(),
+            // S6: auditors dispatched like reviews; verdicts read from each
+            // auditor's latest `report_to_parent`.
+            std::sync::Arc::new(spec_audit::ReviewerSpecAuditPort {
+                dispatcher: std::sync::Arc::new(review_dispatch.clone()),
+                reports: std::sync::Arc::new(orchestrator_wakes.latest_reports()),
+                living_docs: sessions.agent_tokens().pending_handoffs.living_docs(),
+            }),
+            merge_queue.clone(),
             std::sync::Arc::new(spec_project::EngineChatActivity {
                 workspace: workspace.clone(),
                 sessions: sessions.clone(),

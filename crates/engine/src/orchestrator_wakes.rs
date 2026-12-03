@@ -45,6 +45,10 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// How long the kept report of an archived chat stays: the spec loop reads an
+/// auditor's verdict after the auditor may have been archived.
+pub const REPORT_KEEP_AFTER_ARCHIVE_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
 /// Epoch milliseconds.
 pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
@@ -1159,6 +1163,15 @@ impl OrchestratorWakes {
             }
             Ok(())
         }));
+        let this = self.clone();
+        tokio::spawn(async move {
+            loop {
+                this.prune_latest_reports().await;
+                if this.watch_ended(tokio::time::sleep(std::time::Duration::from_secs(60 * 60)).map(Ok::<(), ()>)).await {
+                    break;
+                }
+            }
+        });
         let this = self.clone();
         tokio::spawn(async move {
             // Registry and wake receipts have been restored, and the engine's
@@ -3053,6 +3066,28 @@ impl OrchestratorWakes {
         self.inner.latest_reports.clone()
     }
 
+    /// Drop kept reports of deleted chats, and of chats archived whose report
+    /// is older than [`REPORT_KEEP_AFTER_ARCHIVE_MS`] (a just-archived
+    /// auditor's verdict is still read by the spec loop).
+    async fn prune_latest_reports(&self) {
+        let (store, workspace, now) = (self.inner.latest_reports.clone(), self.inner.workspace.clone(), self.now());
+        let pruned = tokio::task::spawn_blocking(move || {
+            let Ok(chats) = workspace.read_chats() else { return 0 };
+            let archived: HashMap<String, bool> = chats.into_iter().map(|c| (c.id, c.archived)).collect();
+            store.prune(|report| match archived.get(&report.chat_id) {
+                None => false,
+                Some(true) => now.saturating_sub(report.recorded_at_ms) < REPORT_KEEP_AFTER_ARCHIVE_MS,
+                Some(false) => true,
+            })
+        })
+        .await;
+        if let Ok(n) = pruned
+            && n > 0
+        {
+            tracing::debug!(n, "pruned kept reports of deleted or archived chats");
+        }
+    }
+
     /// Keep `from`'s report as sent (not the parent's capped copy), whether
     /// or not it can be delivered. A failed save is logged, never fatal.
     async fn record_latest_report(&self, from: &str, text: &str, done: bool) {
@@ -3078,6 +3113,19 @@ impl OrchestratorWakes {
         let text = text.trim();
         if text.is_empty() {
             return Err("text is empty".into());
+        }
+        // A retry of a final hand-back that was already delivered changes
+        // nothing, not even the kept report (a newer one may have replaced it).
+        if let Some(intent) = final_intent
+            && self.inner.event_turns.final_handback_receipt(&handback_identity(intent))?
+        {
+            return Ok(mast_proto::ReportToParentResult {
+                parent_chat_id: intent.parent_chat_id.clone(),
+                delivery: "delivered".into(),
+                held_reason: None,
+                next_delivery_at_ms: None,
+                truncated: false,
+            });
         }
         self.record_latest_report(from, text, done).await;
         let (parent_id, truncated) = {

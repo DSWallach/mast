@@ -18,7 +18,7 @@ use async_trait::async_trait;
 
 use crate::living_docs::LivingDocStore;
 use crate::review_dispatch::{
-    AuditVerdict, ReviewDispatcher, SpecAuditError, SpecAuditRequest, parse_audit_verdict,
+    AuditVerdict, ReviewDispatcher, ReviewerCandidate, SpecAuditError, SpecAuditRequest, parse_audit_verdict,
 };
 use crate::spec_orchestrator::AuditResult;
 use crate::spec_orchestrator::blocking_doc_rows;
@@ -263,6 +263,10 @@ pub fn resolve_audit(
 #[async_trait]
 pub trait SpecAuditPort: Send + Sync {
     async fn audit(&self, request: SpecAuditRequest) -> Result<AuditResult, String>;
+    /// The models signed in on this device that could audit; none by default.
+    async fn candidates(&self) -> Vec<ReviewerCandidate> {
+        Vec::new()
+    }
 }
 
 /// Where an auditor chat's `report_to_parent` text is read from.
@@ -298,6 +302,10 @@ impl SpecAuditPort for ReviewerSpecAuditPort {
         }
         let rows = self.living_docs.as_ref().map(|s| s.ledger(&request.project_item_id).rows).unwrap_or_default();
         Ok(AuditResult::Verdict(resolve_audit(&reports, &request.pr_review_evidence, &rows)))
+    }
+
+    async fn candidates(&self) -> Vec<ReviewerCandidate> {
+        self.dispatcher.reviewer_candidates().await
     }
 }
 
