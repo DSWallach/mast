@@ -26,22 +26,24 @@ steps:
     caption: Collapse every section.
   - click: "#detail-section-project-toggle"
     caption: Open the Project section, which holds the Coordination picker.
+  - scroll: { at: "#detail-section-items", dy: -800 }
+    caption: Scroll the details down to the Project section.
   - expect:
       visible: "#project-coordination-off"
     criterion: REQ-8.picker
     caption: The picker shows Off and Manager; a project starts on Off.
   - expect:
-      not_visible: "[id^='outline-row-manager:']"
+      not_visible: "#outline-row-manager:*"
     criterion: REQ-8.no-row
     caption: With Coordination Off the outline has no Manager row under the project.
   - click: "#project-coordination-manager"
     caption: Choose Manager.
   - expect:
-      visible: "[id^='outline-row-manager:']"
+      visible: "#outline-row-manager:*"
       timeout_ms: 10000
     criterion: REQ-8.placeholder
     caption: The Manager placeholder row appears under the project.
-  - click: "[id^='outline-row-manager:']"
+  - click: "#outline-row-manager:*"
     caption: Select the Manager placeholder row.
   - key: "mod-i"
     caption: Open its details.
@@ -52,6 +54,6 @@ steps:
   - click: "#start-manager"
     caption: Start the Manager.
   - expect:
-      visible: "[role='dialog']"
+      visible: "#start-chat-start"
       timeout_ms: 10000
     caption: The start-chat dialog opens for the Manager.

@@ -8,7 +8,7 @@ world: { preset: roles-rows, seed: 1 }
 screenshot: every-step
 steps:
   - expect:
-      visible: "[id^='outline-role-chip-']"
+      visible: "#outline-role-chip-*"
       timeout_ms: 10000
     caption: The outline shows the role rows in their default colours.
   - key: "mod-,"
@@ -37,7 +37,7 @@ steps:
   - key: "escape"
     caption: Close Settings.
   - expect:
-      visible: "[id^='outline-role-chip-']"
+      visible: "#outline-role-chip-*"
     criterion: REQ-38.repaint
     caption: The Coordinator's row and chip repaint in pink.
   - key: "mod-,"

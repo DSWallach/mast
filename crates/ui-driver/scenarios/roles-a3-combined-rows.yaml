@@ -9,12 +9,12 @@ world: { preset: roles-rows, seed: 1 }
 screenshot: every-step
 steps:
   - expect:
-      visible: "[id^='outline-role-chip-']"
+      visible: "#outline-role-chip-*"
       timeout_ms: 10000
     criterion: REQ-23
     caption: The roles show their Manager and Coordinator chips in the outline.
   - expect:
-      not_visible: "[id^='outline-row-manager:']"
+      not_visible: "#outline-row-manager:*"
     criterion: REQ-19
     caption: With Combine role chats on (the default) each live role folds into its item's row.
   - key: "mod-,"
@@ -29,12 +29,12 @@ steps:
   - key: "escape"
     caption: Close Settings.
   - expect:
-      visible: "[id^='outline-row-manager:']"
+      visible: "#outline-row-manager:*"
       timeout_ms: 10000
     criterion: REQ-22
     caption: With the setting off each role is a row of its own again.
   - expect:
-      visible: "[id^='outline-row-coordinator:']"
+      visible: "#outline-row-coordinator:*"
     criterion: REQ-23
     caption: The item Coordinator has its own row too.
   - key: "mod-,"
@@ -49,7 +49,7 @@ steps:
   - key: "escape"
     caption: Close Settings.
   - expect:
-      not_visible: "[id^='outline-row-manager:']"
+      not_visible: "#outline-row-manager:*"
       timeout_ms: 10000
     criterion: REQ-24
     caption: Turning the setting on folds the role rows back into their items.

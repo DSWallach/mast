@@ -3417,6 +3417,15 @@ impl OutlineView {
         .when_some(row.open_chat().filter(|chat| !chat.dangling), |el, chat| {
             el.role(gpui::Role::Button).aria_label(chat.chat.title.clone())
         })
+        // An item row is named by its title, so assistive tech (and the UI
+        // driver) can find it the way it finds a Chat row.
+        .when_some(
+            match &row.kind {
+                OutlineRowKind::Item(item) if row.open_chat().is_none() => Some(item.title.clone()),
+                _ => None,
+            },
+            |el, title| el.role(gpui::Role::Button).aria_label(title),
+        )
         // A Manager keeps its own accent strip; pinning one adds the pinned
         // accent as its outline.
         .when_some(
