@@ -786,6 +786,10 @@ impl Tools {
             "runId": origin.map(|o| o.run_id.clone()),
             "adminSpaceId": origin.and_then(|o| o.admin_space_id.clone()),
             "personalAssistant": origin.is_some_and(|o| o.personal_assistant),
+            "mastManager": origin.map(|o| json!({
+                "enabled": o.mast_manager_enabled,
+                "designated": o.personal_assistant,
+            })),
             "managerScopeItemId": origin.and_then(|o| o.manager_scope_item_id.clone()),
             "managementTools": if origin.is_some_and(|o| o.personal_assistant) {
                 json!([mast_proto::mast_management::TOOL])
@@ -1305,7 +1309,11 @@ impl Tools {
                 let device_id = space.device_id.clone();
                 (Some(space), device_id)
             }
-            (Some(origin), None) if origin.personal_assistant && args.device.is_some() => (
+            // A Mast Manager with no Space of its own defaults to no Space
+            // on its own device.
+            (Some(origin), None)
+                if origin.personal_assistant && (args.device.is_some() || origin.space_id.is_empty()) =>
+            (
                 None,
                 self.mast.resolve_device_id(args.device.as_deref()).await?,
             ),
@@ -1742,6 +1750,7 @@ impl Tools {
                 scheduled_task: None,
                 scheduled_task_info: None,
                 standing_role_successor: None,
+                launch_role: None,
                 hand_off_from: None,
                 parent_chat_id: parent_chat_id.clone(),
                 side_of: None,

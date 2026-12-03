@@ -3242,6 +3242,12 @@ impl WorkspaceHost {
     /// Record how the chat was launched, once. Later calls leave the first
     /// value in place. Returns whether this call wrote it.
     pub fn set_chat_launch_role_if_absent(&self, chat_id: &str, role: mast_proto::LaunchRole) -> Result<bool, EngineError> {
+        // A no-op write would still bump the change counter and wake every
+        // list watcher; only a missing row or a recorded role is skipped.
+        let row = self.registry_row(mast_doc::KIND_CHATS, chat_id);
+        if row.as_ref().is_none_or(|row| row.fields.contains_key("launchRole")) {
+            return Ok(false);
+        }
         Ok(self.mutate(|doc| doc.set_chat_launch_role_if_absent(chat_id, role.as_str()))?)
     }
 
@@ -3468,6 +3474,7 @@ impl WorkspaceHost {
                     .map(|task| task.task_name.clone()),
                 scheduled_task_info,
                 standing_role_successor: provisional.clone(),
+                launch_role: None,
                 hand_off_from: None,
                 space_id: space.as_ref().map(|s| s.id.clone()),
                 last_seen_at: None,
@@ -3533,6 +3540,7 @@ impl WorkspaceHost {
             scheduled_task: None,
             scheduled_task_info: None,
             standing_role_successor: None,
+            launch_role: None,
             hand_off_from: None,
             linked_pr_url: None,
             linked_pr_source: None,
@@ -3604,6 +3612,7 @@ impl WorkspaceHost {
             scheduled_task: None,
             scheduled_task_info: None,
             standing_role_successor: None,
+            launch_role: None,
             hand_off_from: None,
             linked_pr_url: None,
             linked_pr_source: None,

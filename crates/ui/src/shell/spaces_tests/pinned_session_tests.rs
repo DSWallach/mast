@@ -191,6 +191,7 @@ fn current_session_beneath_assistant_follows_selection_and_filters(cx: &mut gpui
                     .personal_assistant
                     .apply(mast_proto::PersonalAssistantReply {
                         assistant: Some(mast_proto::PersonalAssistant::for_chat(&assistant, 1)),
+                        enabled: None,
                     });
                 state.chats = vec![assistant, pin_test_chat("open"), pin_test_chat("next")];
                 state.selected_chat = Some("open".into());

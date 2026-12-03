@@ -711,6 +711,9 @@ struct Inner {
     remote_reports: std::sync::OnceLock<Arc<dyn crate::peer_link::RemoteReportSink>>,
     model_fit: std::sync::OnceLock<crate::model_fit::ModelFitLedger>,
     pending_model_fit_usage: Mutex<HashSet<String>>,
+    /// Orders chat ingests: each one re-reads the stored rows and applies
+    /// them under this lock, so a later ingest never applies older rows.
+    chat_ingest: Mutex<()>,
 }
 
 /// What became of a report a paired device collected (see [`OrchestratorWakes::report_from_peer`]).
@@ -1019,6 +1022,7 @@ impl OrchestratorWakes {
                 remote_reports: std::sync::OnceLock::new(),
                 model_fit: std::sync::OnceLock::new(),
                 pending_model_fit_usage: Mutex::new(HashSet::new()),
+                chat_ingest: Mutex::new(()),
             }),
         }
     }
@@ -2550,7 +2554,30 @@ impl OrchestratorWakes {
     }
 
     /// Chat rows: parent links, titles, and PR links (PR opened).
+    /// Ingest `chats`. The watchers pass snapshots read at different times,
+    /// and one read before a re-parent can arrive after one read after it.
+    /// So each chat's links, parent, title and archived flag come from its
+    /// stored row, re-read here under [`Inner::chat_ingest`]: ingests apply
+    /// in order and the newest rows always win, whatever device or merge
+    /// wrote them. The snapshot's own values are used only for a chat with
+    /// no stored row, and its activity time is taken as given.
     pub async fn ingest_chats(&self, chats: &[Chat]) {
+        let (recorded, archived) = self.apply_chats(chats);
+        self.after_ingest(recorded).await;
+        for chat in archived {
+            self.evaluate(&chat, false).await;
+        }
+    }
+
+    fn apply_chats(&self, chats: &[Chat]) -> (HashSet<String>, Vec<String>) {
+        let _ordered = lock(&self.inner.chat_ingest);
+        let stored: HashMap<String, Chat> = match self.inner.workspace.read_chats() {
+            Ok(rows) => rows.into_iter().map(|chat| (chat.id.clone(), chat)).collect(),
+            Err(error) => {
+                tracing::warn!(%error, "chat ingest could not re-read the stored chats");
+                HashMap::new()
+            }
+        };
         let now = self.now();
         let mut recorded: HashSet<String> = HashSet::new();
         let mut archived = Vec::new();
@@ -2576,7 +2603,8 @@ impl OrchestratorWakes {
         {
             let mut state = lock(&self.inner.state);
             let seeded = state.chats_seeded;
-            for chat in chats {
+            for snapshot in chats {
+                let chat = stored.get(&snapshot.id).unwrap_or(snapshot);
                 let info = ChatInfo {
                     lead: leads.contains(chat.id.as_str()),
                     space_manager: space_managers.contains(chat.id.as_str()),
@@ -2585,7 +2613,7 @@ impl OrchestratorWakes {
                     pr_url: firm_link(chat.linked_pr_url.as_ref(), chat.linked_pr_source),
                     parent: chat.parent_chat_id.clone(),
                     archived: chat.archived,
-                    last_active: chat.last_message_at.unwrap_or(chat.created_at).timestamp_millis(),
+                    last_active: snapshot.last_message_at.unwrap_or(snapshot.created_at).timestamp_millis(),
                 };
                 let prev = state.chats.insert(chat.id.clone(), info.clone());
                 // A reparented worker's events still held for its old parent
@@ -2651,10 +2679,15 @@ impl OrchestratorWakes {
             }
             state.chats_seeded = true;
         }
-        self.after_ingest(recorded).await;
-        for chat in archived {
-            self.evaluate(&chat, false).await;
-        }
+        (recorded, archived)
+    }
+
+    /// What the wakes last ingested for a chat: its title, parent and
+    /// archived flag. For tests of ingest ordering.
+    #[doc(hidden)]
+    pub fn ingested_chat(&self, chat_id: &str) -> Option<(Option<String>, Option<String>, bool)> {
+        let state = lock(&self.inner.state);
+        state.chats.get(chat_id).map(|info| (info.title.clone(), info.parent.clone(), info.archived))
     }
 
     /// Whether any current orchestrator has enabled PR-merged wakes.

@@ -277,6 +277,7 @@ pub(super) fn chat(id: &str, device_id: &str) -> Chat {
         scheduled_task: None,
         scheduled_task_info: None,
         standing_role_successor: None,
+        launch_role: None,
         hand_off_from: None,
         parent_chat_id: Some("parent-chat".into()),
         side_of: None,
@@ -310,6 +311,23 @@ fn scheduled_metadata_preserves_the_legacy_name() {
     doc.upsert_chat(&read).unwrap();
     assert_eq!(doc.chat("scheduled").unwrap().unwrap(), read);
     assert!(!doc.set_chat_scheduled_task_info("missing", &info).unwrap());
+}
+
+#[test]
+fn launch_role_reads_onto_the_chat_and_survives_an_upsert() {
+    let mut doc = RegistryDoc::new("dev-a");
+    doc.upsert_chat(&chat("review", "dev-a")).unwrap();
+    // A row written before roles were stored has none.
+    assert_eq!(doc.chat("review").unwrap().unwrap().launch_role, None);
+    assert!(doc.set_chat_launch_role_if_absent("review", "reviewer").unwrap());
+    let read = doc.chat("review").unwrap().unwrap();
+    assert_eq!(read.launch_role, Some(mast_proto::LaunchRole::Reviewer));
+    // A full-row upsert of a copy without the role leaves the engine's marker.
+    doc.upsert_chat(&chat("review", "dev-a")).unwrap();
+    assert_eq!(
+        doc.chat("review").unwrap().unwrap().launch_role,
+        Some(mast_proto::LaunchRole::Reviewer)
+    );
 }
 
 #[test]
@@ -352,6 +370,22 @@ fn hand_off_chat_children_records_provenance_and_replays() {
     assert_eq!(archived.parent_chat_id.as_deref(), Some("destination"));
     let provenance = doc.overlay_row(KIND_CHATS, "destination").unwrap().fields["orchestratorHandOff"].clone();
     assert_eq!(provenance["at"], 123);
+}
+
+// Two chats with no Space on one device hand off (the Mast Manager); an
+// empty Space id counts as none. Another device, or one chat in a Space,
+// still refuses.
+#[test]
+fn hand_off_chat_children_between_spaceless_chats_on_one_device() {
+    let mut doc = RegistryDoc::new("dev-a");
+    for (id, space, device) in [("mm", None, "dev-a"), ("mm-next", Some(""), "dev-a"), ("away", None, "dev-b"), ("spaced", Some("space"), "dev-a")] {
+        let mut row = chat(id, device);
+        row.space_id = space.map(str::to_owned);
+        doc.upsert_chat(&row).unwrap();
+    }
+    assert_eq!(doc.hand_off_chat_children("mm", "mm-next", "mm", 1).unwrap(), (Vec::new(), false));
+    assert_eq!(doc.hand_off_chat_children("mm-next", "away", "mm-next", 2).unwrap_err(), "chats must belong to the same Space");
+    assert_eq!(doc.hand_off_chat_children("mm-next", "spaced", "mm-next", 3).unwrap_err(), "chats must belong to the same Space");
 }
 
 #[test]

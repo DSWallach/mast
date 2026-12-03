@@ -892,11 +892,17 @@ pub(crate) async fn materialize_engine(
             .adopt_standing_role(mast_proto::StandingRoleKind::Lead, &item.id, &chat.id, &[])
             .map_err(|error| format!("adopting the Lead role: {error}"))?;
     }
-    if world.preset == SmallWorld::ROLES_ROWS || world.preset == SmallWorld::SPACE_MANAGER {
+    if world.preset == SmallWorld::ROLES_ROWS
+        || world.preset == SmallWorld::SPACE_MANAGER
+        || world.preset == SmallWorld::ROLES_OUTLINE_C
+    {
         seed_role_rows(core, &client, world).await?;
     }
     if world.preset == SmallWorld::SPACE_MANAGER {
         seed_space_manager(scratch, core, &client, world).await?;
+    }
+    if world.preset == SmallWorld::ROLES_OUTLINE_C {
+        seed_outline_c(core, &client, world).await?;
     }
     if world.preset == SmallWorld::REPARENT {
         seed_reparent(core, &client, world).await?;
@@ -997,6 +1003,34 @@ async fn seed_space_manager(
             ..Default::default()
         })
         .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// The `roles-outline-c` preset's Chats: each joins its item, then records its launch role.
+async fn seed_outline_c(core: &EngineCore, client: &mast_rpc::RpcClient, world: &SmallWorld) -> Result<(), String> {
+    for (index, (chat, item, role)) in SmallWorld::ROLES_OUTLINE_C_CHATS.into_iter().enumerate() {
+        outline(
+            client,
+            json!({"op": "assignChatToWorkItem", "chatId": world.chats[chat].id,
+                   "workItemId": world.items[item].id,
+                   "operationId": format!("{}-outline-c-assign-{index}", world.items[0].operation_id)}),
+        )
+        .await?;
+        seed_launch_role(core, &world.chats[chat].id, role)?;
+    }
+    Ok(())
+}
+
+/// Record `role` as the launch role of a materialized chat row (its registry `launchRole`), as
+/// the engine does when it starts a chat in a role. Shared by the presets that need role rows.
+pub(crate) fn seed_launch_role(
+    core: &EngineCore,
+    chat_id: &str,
+    role: mast_proto::LaunchRole,
+) -> Result<(), String> {
+    core.workspace
+        .set_chat_launch_role_if_absent(chat_id, role)
+        .map_err(|error| format!("recording the {role:?} launch role on {chat_id}: {error}"))?;
     Ok(())
 }
 

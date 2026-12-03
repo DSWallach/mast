@@ -236,6 +236,7 @@ impl RpcService for World {
                 }
                 if params["token"] == ASSISTANT_TOKEN {
                     origin["personalAssistant"] = json!(true);
+                    origin["mastManagerEnabled"] = json!(true);
                 }
                 RpcReply::Value(origin)
             }
@@ -3180,6 +3181,20 @@ async fn whoami_reports_the_engine_authenticated_origin() {
     let me = anonymous.call("whoami", json!({})).await.unwrap();
     assert_eq!(me["chat"], Value::Null);
     assert_eq!(me["authenticated"], false);
+}
+
+/// F18: whoami keeps `personalAssistant` and adds `mastManager`.
+#[tokio::test]
+async fn whoami_reports_mast_manager() {
+    let world = Arc::new(World::default());
+    let me = tools(world.clone(), Some(ASSISTANT_TOKEN)).call("whoami", json!({})).await.unwrap();
+    assert_eq!(me["personalAssistant"], true);
+    assert_eq!(me["mastManager"], json!({ "enabled": true, "designated": true }));
+    let me = tools(world.clone(), Some(BETA_TOKEN)).call("whoami", json!({})).await.unwrap();
+    assert_eq!(me["personalAssistant"], false);
+    assert_eq!(me["mastManager"], json!({ "enabled": false, "designated": false }));
+    let me = tools(world, None).call("whoami", json!({})).await.unwrap();
+    assert_eq!(me["mastManager"], Value::Null);
 }
 
 #[tokio::test]

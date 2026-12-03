@@ -625,6 +625,7 @@
             })).unwrap());
             state.personal_assistant.apply(mast_proto::PersonalAssistantReply {
                 assistant: Some(mast_proto::PersonalAssistant::for_chat(state.chats.last().unwrap(), 0)),
+                enabled: None,
             });
             cx.notify();
         }));
@@ -932,6 +933,7 @@
                     .personal_assistant
                     .apply(mast_proto::PersonalAssistantReply {
                         assistant: Some(designation),
+                        enabled: None,
                     });
                 cx.notify();
             })
