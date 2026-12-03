@@ -271,12 +271,15 @@ impl<'de> Deserialize<'de> for Color {
 /// The built-in theme variants were called `zeron-dark` / `zeron-light` before
 /// the rename. Settings, saved selections and custom-theme files may still
 /// name them that way; lookups and selections map the old ids to the new ones.
+/// Removed built-in themes map to the Mast theme of the same appearance.
 pub fn canonical_variant_id(id: &str) -> &str {
     match id {
         "zeron-dark" => "mast-dark",
         "zeron-light" => "mast-light",
-        "area-light" => "horizon-light",
-        "area-dark" => "horizon-dark",
+        // The Industrial and Horizon (formerly Area) themes were removed;
+        // saved selections fall back to Mast in the same appearance.
+        "industrial-light" | "horizon-light" | "area-light" => "mast-light",
+        "industrial-dark" | "horizon-dark" | "area-dark" => "mast-dark",
         other => other,
     }
 }
@@ -833,7 +836,7 @@ mod tests {
     #[test]
     fn builtins_have_complete_provenance_and_no_validation_errors() {
         let registry = ThemeRegistry::builtin();
-        assert_eq!(registry.families.len(), 22);
+        assert_eq!(registry.families.len(), 20);
         assert!(registry.variant("mast-light").is_some());
         assert!(registry.variant("mast-dark").is_some());
         // Saved selections from before the rename still resolve.
@@ -847,56 +850,24 @@ mod tests {
         };
         assert_eq!(old.variant_id(Appearance::Dark), "mast-dark");
         assert_eq!(old.variant_id(Appearance::Light), "mast-light");
-        let old_area = ThemeSelection { light: "area-light".into(), dark: "area-dark".into() };
-        assert_eq!(registry.resolve(&old_area, Appearance::Light).id, "horizon-light");
-        assert_eq!(registry.resolve(&old_area, Appearance::Dark).id, "horizon-dark");
-        assert_eq!(registry.variant("horizon-light").unwrap().name, "Horizon Light");
-        assert_eq!(registry.variant("horizon-dark").unwrap().name, "Horizon Dark");
+        for removed in ["industrial", "horizon", "area"] {
+            let old = ThemeSelection {
+                light: format!("{removed}-light"),
+                dark: format!("{removed}-dark"),
+            };
+            assert_eq!(old.variant_id(Appearance::Light), "mast-light");
+            assert_eq!(old.variant_id(Appearance::Dark), "mast-dark");
+            assert_eq!(registry.resolve(&old, Appearance::Light).id, "mast-light");
+            assert_eq!(registry.resolve(&old, Appearance::Dark).id, "mast-dark");
+        }
+        assert_eq!(registry.variant("horizon-light").unwrap().id, "mast-light");
+        assert_eq!(registry.variant("industrial-dark").unwrap().id, "mast-dark");
         let errors: Vec<_> = registry
             .validate()
             .into_iter()
             .filter(|issue| issue.severity == ValidationSeverity::Error)
             .collect();
         assert!(errors.is_empty(), "{errors:#?}");
-    }
-
-    #[test]
-    fn industrial_uses_one_signal_color() {
-        let signal: Color = "#fe4b25".parse().unwrap();
-        for id in ["industrial-light", "industrial-dark"] {
-            let variant = ThemeRegistry::builtin().variant(id).unwrap();
-            assert_eq!(variant.accent.activity, signal);
-            assert_eq!(variant.colors.success, "#38d059".parse().unwrap());
-            assert_ne!(variant.colors.danger, signal);
-            assert!(variant.syntax.values().all(|color| *color != signal));
-        }
-    }
-
-    #[test]
-    fn horizon_identity_palette_is_theme_owned() {
-        let registry = ThemeRegistry::builtin();
-        for id in ["horizon-light", "horizon-dark"] {
-            let variant = registry.variant(id).unwrap();
-            let palette = variant.identity_palette();
-            assert_eq!(palette[0], "#0BA7FF".parse().unwrap());
-            assert_eq!(palette[1], "#FFB800".parse().unwrap());
-            assert_eq!(palette[2], "#B388E4".parse().unwrap());
-            assert_eq!(palette[3], "#1DCB43".parse().unwrap());
-            assert_eq!(palette[4], "#FF7759".parse().unwrap());
-        }
-    }
-
-    #[test]
-    fn horizon_diff_colours_are_distinct_and_readable() {
-        for id in ["horizon-light", "horizon-dark"] {
-            let variant = ThemeRegistry::builtin().variant(id).unwrap();
-            let add = variant.colors.diff_add;
-            let delete = variant.colors.diff_delete;
-            assert!(add.g > add.r && add.g > add.b, "{id}: {add:?}");
-            assert!(delete.r > delete.g && delete.r > delete.b, "{id}: {delete:?}");
-            assert!(add.contrast(variant.colors.background) >= 4.5);
-            assert!(delete.contrast(variant.colors.background) >= 4.5);
-        }
     }
 
     #[test]
@@ -907,8 +878,8 @@ mod tests {
             .iter()
             .map(|family| family.variants.len())
             .sum::<usize>();
-        assert_eq!(variants, 36);
-        assert_eq!(variants * VisualFixture::ALL.len(), 360);
+        assert_eq!(variants, 32);
+        assert_eq!(variants * VisualFixture::ALL.len(), 320);
     }
 }
 
