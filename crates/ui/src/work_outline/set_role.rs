@@ -72,15 +72,9 @@ pub(crate) fn runs_live_workers(
     chats: &[mast_proto::Chat],
     chat_id: &str,
 ) -> bool {
-    let holds_check_role = |id: &str| {
-        snapshot
-            .standing_roles
-            .iter()
-            .any(|role| role.role.is_check_role() && role.current_chat_id.as_deref() == Some(id))
-    };
-    chats
-        .iter()
-        .any(|child| !child.archived && child.parent_chat_id.as_deref() == Some(chat_id) && !holds_check_role(&child.id))
+    chats.iter().any(|child| {
+        !child.archived && child.parent_chat_id.as_deref() == Some(chat_id) && !is_check_role_chat(snapshot, child)
+    })
 }
 
 /// The reason the entries show while [`ITEM_ROLES_SUPPORTED`] is off.
@@ -847,6 +841,11 @@ mod tests {
         assert!(busy(&[chat("host", None, false), chat("w", Some("host"), false)]), "a live Worker");
         assert!(!busy(&[chat("host", None, false), chat("w", Some("host"), true)]), "an archived Worker");
         assert!(!busy(&[chat("host", None, false), chat("rev", Some("host"), false)]), "a check-role child");
+        // A half-started Reviewer (provisional, not yet in the outline's roles)
+        // is a check-role child too, not a Worker.
+        let mut half = chat("half", Some("host"), false);
+        half.standing_role_successor = Some(mast_proto::standing_role_provisional_marker(StandingRoleKind::Reviewer, UI, "op"));
+        assert!(!busy(&[chat("host", None, false), half]), "a provisional check-role child");
     }
 
     #[test]

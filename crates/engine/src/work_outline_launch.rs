@@ -1034,15 +1034,10 @@ impl WorkItemLaunchService {
         // cannot become one, or those Workers would keep their wider configs
         // and their own way to set the item's status.
         if check_role {
-            let check_chats: std::collections::HashSet<String> = self
-                .workspace
-                .standing_roles()
-                .into_iter()
-                .filter(|role| role.role.is_check_role())
-                .filter_map(|role| role.current_chat_id)
-                .collect();
             if chats.iter().any(|child| {
-                !child.archived && child.parent_chat_id.as_deref() == Some(chat_id) && !check_chats.contains(&child.id)
+                !child.archived
+                    && child.parent_chat_id.as_deref() == Some(chat_id)
+                    && !lead_role::is_check_role_chat(&self.workspace, child)
             }) {
                 return Err(conflict(lead_role::LeadRefusal::CheckRoleHasWorkers { kind }.to_string()));
             }

@@ -234,6 +234,20 @@ async fn a_chat_with_live_workers_cannot_become_a_reviewer_or_verifier() {
     let (rig, _manager) = lead_rig().await;
     let item = lead_item(&rig, "Checked", None, json!({})).await;
     let chat = ordinary_chat(&rig, "busy-ordinary").await;
+    // A half-started Reviewer under the chat (provisional, never adopted) is
+    // a check-role child, not a Worker: alone, it blocks nothing.
+    let other = lead_item(&rig, "Other", None, json!({})).await;
+    rig.core
+        .workspace
+        .create_provisional_role_chat_under(
+            "half-reviewer",
+            SPACE,
+            None,
+            rig.repo.to_string_lossy().into_owned(),
+            mast_proto::standing_role_provisional_marker(Reviewer, &other, "half-op"),
+            Some(chat.clone()),
+        )
+        .unwrap();
     let worker = "busy-worker";
     rig.core.workspace.create_chat_with_parent(worker, Some(SPACE), None, None, None, Some(chat.clone())).unwrap();
     for (role, op) in [("reviewer", "busy-reviewer"), ("verifier", "busy-verifier")] {
