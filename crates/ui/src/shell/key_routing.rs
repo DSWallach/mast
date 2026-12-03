@@ -436,12 +436,13 @@ impl Shell {
             cx.stop_propagation();
             return;
         }
-        // Compact (D-70): esc shuts the pane that took the main window before
-        // it can stop the agent; the next esc reaches the agent as before.
+        // esc shuts the Scheduled definition pane (beside the table, or the
+        // main window in Compact, D-70) before it can stop the agent; the
+        // next esc reaches the agent as before.
         if event.keystroke.key == "escape"
             && !modifiers.modified()
             && !self.overlay_owns_keyboard(cx)
-            && let Some(page) = self.scheduled_dock_page(cx)
+            && let Some(page) = self.scheduled_pane_page(cx)
         {
             page.update(cx, |page, cx| page.close_pane(cx));
             cx.stop_propagation();

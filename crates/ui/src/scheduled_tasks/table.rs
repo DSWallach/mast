@@ -503,6 +503,12 @@ impl ScheduledTasksPage {
         )
     }
 
+    /// Whether esc belongs to the definition pane: it is open, in any
+    /// layout (Minimal and Guided show it beside the table, Compact docks).
+    pub(crate) fn esc_closes_pane(&self) -> bool {
+        self.pane_open()
+    }
+
     pub(super) fn run_now(&mut self, id: &str, cx: &mut Context<Self>) {
         self.call(
             ScheduledTasksRequest::RunNow {
