@@ -1991,9 +1991,15 @@ impl WorkspaceHost {
                 }
             }
             let debt_store = lock(&self.inner.doc_debt).clone();
+            // Only a completion is gated: look at the status before building a snapshot.
+            let completed = Some(mast_proto::WorkItemStatus::Completed);
             let gated_item = match &prepared {
-                mast_proto::WorkOutlineMutation::UpdateWorkItem(params) => Some(params.work_item_id.as_str()),
-                mast_proto::WorkOutlineMutation::CreateWorkItem(params) => params.parent_work_item_id.as_deref(),
+                mast_proto::WorkOutlineMutation::UpdateWorkItem(params) if params.changes.status == completed => {
+                    Some(params.work_item_id.as_str())
+                }
+                mast_proto::WorkOutlineMutation::CreateWorkItem(params) if params.status == completed => {
+                    params.parent_work_item_id.as_deref()
+                }
                 _ => None,
             };
             if let (Some(store), Some(item)) = (debt_store, gated_item) {

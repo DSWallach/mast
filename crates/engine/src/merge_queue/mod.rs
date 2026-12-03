@@ -567,15 +567,20 @@ impl MergeQueue {
         self.inner.store.pending_doc_applies()
     }
 
-    /// Clear one land's pending marker once its owed rows are persisted. Holds
-    /// the queue weakly, so a worker holding it does not keep the queue alive.
-    pub fn doc_apply_clearer(&self) -> Arc<dyn Fn(&str) + Send + Sync> {
+    /// Clear one land's durable pending marker once its owed rows are
+    /// persisted; `false` when the clear failed (the caller retries). Holds the
+    /// queue weakly, so a worker holding it does not keep the queue alive; a
+    /// dropped queue reads as a failure.
+    pub fn doc_apply_clearer(&self) -> Arc<dyn Fn(&str) -> bool + Send + Sync> {
         let inner = Arc::downgrade(&self.inner);
         Arc::new(move |request_id| {
-            if let Some(inner) = inner.upgrade()
-                && let Err(error) = inner.store.clear_doc_apply(request_id)
-            {
-                tracing::warn!(request = request_id, %error, "merge queue: could not clear a pending doc apply");
+            let Some(inner) = inner.upgrade() else { return false };
+            match inner.store.clear_doc_apply(request_id) {
+                Ok(()) => true,
+                Err(error) => {
+                    tracing::warn!(request = request_id, %error, "merge queue: could not clear a pending doc apply; retrying");
+                    false
+                }
             }
         })
     }

@@ -237,18 +237,24 @@ impl Store {
         })
     }
 
-    /// Lands whose document debt has not been recorded yet, oldest first.
+    /// Lands whose document debt has not been recorded yet, in landing
+    /// order (the order the markers were saved). A marker that does not parse
+    /// is logged and deleted: it can never be applied.
     pub fn pending_doc_applies(&self) -> Result<Vec<LandedRecord>, MergeQueueError> {
         self.with(|c| {
-            let mut stmt = c.prepare(
-                "SELECT p.data FROM doc_apply_pending p JOIN landings l ON l.request_id = p.request_id
-                 ORDER BY l.landed_at, p.request_id",
-            )?;
-            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            let rows: Vec<(String, String)> = {
+                let mut stmt = c.prepare("SELECT request_id, data FROM doc_apply_pending ORDER BY rowid")?;
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?
+            };
             let mut out = Vec::new();
-            for row in rows {
-                if let Ok(record) = serde_json::from_str::<LandedRecord>(&row?) {
-                    out.push(record);
+            for (request_id, data) in rows {
+                match serde_json::from_str::<LandedRecord>(&data) {
+                    Ok(record) => out.push(record),
+                    Err(error) => {
+                        tracing::error!(request = %request_id, %error, "merge queue: dropping a pending doc apply that does not parse");
+                        c.execute("DELETE FROM doc_apply_pending WHERE request_id=?1", [&request_id])?;
+                    }
                 }
             }
             Ok(out)

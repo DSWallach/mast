@@ -1,10 +1,11 @@
 //! The land step's call into the ledger: read what a landed commit changed
 //! from git, then apply it with [`LivingDocStore::on_landed`].
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::sync::{Arc, Mutex, RwLock, mpsc};
+use std::time::{Duration, Instant};
 
 use super::{DocStatusChange, KnownSymbols, LivingDocStore, REPO_PREFIX, RepoTree};
 use crate::merge_queue::{LandHook, LandMarker, LandedRecord, MergeQueue};
@@ -225,6 +226,7 @@ pub fn process_landed(
     Ok(changes)
 }
 
+#[derive(Clone)]
 struct LandJob {
     request_id: String,
     project: String,
@@ -232,40 +234,150 @@ struct LandJob {
     landed: String,
 }
 
-/// One land on the background worker: apply its row changes (git and the
-/// store), then drop its pending marker, then run the structural drift check.
-///
-/// The in-memory marker clears whether or not the apply worked, so a land
-/// whose apply fails (for example a failed blob lookup) cannot block the
-/// project forever; that land's debt is then not recorded (known loss). The
-/// durable marker clears only after a successful apply, so a restart tries
-/// the failed land again. A drift-check failure only logs: the rows are
-/// current and the next land runs the check again.
-fn run_job(store: &LivingDocStore, clear_durable: &(dyn Fn(&str) + Send + Sync), job: &LandJob) {
-    match apply_landed_commit(store, &job.project, &job.repo, &job.landed) {
-        Ok(_) => {
-            clear_durable(&job.request_id);
-            store.clear_apply_pending(&job.project, &job.landed);
+/// Applies one land's row changes (git and the store). Swappable in tests.
+type ApplyFn = Arc<dyn Fn(&LivingDocStore, &str, &Path, &str) -> Result<(), String> + Send + Sync>;
+/// Clears one land's durable marker; `false` when it failed.
+type ClearFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+fn real_apply() -> ApplyFn {
+    Arc::new(|store, project, repo, landed| apply_landed_commit(store, project, repo, landed).map(|_| ()))
+}
+
+/// Retry delays: `first`, doubling up to `max`.
+#[derive(Clone, Copy)]
+struct Backoff {
+    first: Duration,
+    max: Duration,
+}
+
+impl Backoff {
+    const PRODUCTION: Backoff = Backoff { first: Duration::from_secs(2), max: Duration::from_secs(300) };
+
+    fn after(&self, tries: u32) -> Duration {
+        let factor = 1u32.checked_shl(tries.saturating_sub(1).min(16)).unwrap_or(u32::MAX);
+        self.first.saturating_mul(factor).min(self.max)
+    }
+}
+
+/// How often a lane waiting on a retry looks for a release (an exempt).
+const RELEASE_POLL: Duration = Duration::from_millis(200);
+
+/// One land at the head of (or held in) its project's lane.
+struct Held {
+    job: LandJob,
+    /// The rows are applied (or the land was released); only the clear is left.
+    applied: bool,
+    tries: u32,
+    next_at: Instant,
+}
+
+/// The lands of every project, each lane in landing order. A lane only ever
+/// works on its head: a later land of the same project is held until the
+/// head is applied (or released) and its durable marker cleared, so lands are
+/// applied in the order they landed, even across a failure and a restart.
+#[derive(Default)]
+struct Lanes {
+    lanes: BTreeMap<String, VecDeque<Held>>,
+    /// Request ids queued in this process: the startup replay and a late hook
+    /// delivery of the same land do not apply it twice.
+    seen: HashSet<String>,
+}
+
+impl Lanes {
+    fn push(&mut self, job: LandJob) {
+        if self.seen.insert(job.request_id.clone()) {
+            self.lanes.entry(job.project.clone()).or_default().push_back(Held {
+                job,
+                applied: false,
+                tries: 0,
+                next_at: Instant::now(),
+            });
         }
-        Err(error) => {
-            store.clear_apply_pending(&job.project, &job.landed);
+    }
+
+    /// How long the worker may wait for a new land before it must work again.
+    fn wait(&self) -> Option<Duration> {
+        let now = Instant::now();
+        self.lanes
+            .values()
+            .filter_map(VecDeque::front)
+            .map(|head| {
+                let due = head.next_at.saturating_duration_since(now);
+                if head.tries > 0 { due.min(RELEASE_POLL) } else { due }
+            })
+            .min()
+    }
+
+    fn run(&mut self, store: &LivingDocStore, apply: &ApplyFn, clear: &ClearFn, backoff: Backoff) {
+        for lane in self.lanes.values_mut() {
+            while let Some(head) = lane.front_mut() {
+                if !step(store, apply, clear, backoff, head) {
+                    break;
+                }
+                lane.pop_front();
+            }
+        }
+        self.lanes.retain(|_, lane| !lane.is_empty());
+    }
+}
+
+/// Work on a lane's head; `true` when it is done and the lane moves on.
+///
+/// - A head a Manager or admin released (`living_doc_register` op exempt
+///   naming its commit) is dropped without applying.
+/// - A failed apply keeps both markers (fail closed: the gate names the
+///   commit), holds the lands behind it and is retried with backoff.
+/// - After the apply, the durable marker is cleared; a failed clear is
+///   retried, never skipped, and the in-memory marker stays until it works.
+/// - The structural drift check runs once after a successful apply; its
+///   failure only logs.
+fn step(store: &LivingDocStore, apply: &ApplyFn, clear: &ClearFn, backoff: Backoff, head: &mut Held) -> bool {
+    let job = head.job.clone();
+    if !head.applied && store.take_release(&job.project, &job.landed) {
+        tracing::warn!(project = %job.project, commit = %job.landed, "a failed doc-debt apply was released by an exemption; not applied");
+        store.clear_apply_failed(&job.project, &job.landed);
+        head.applied = true;
+        head.tries = 0;
+        head.next_at = Instant::now();
+    }
+    if Instant::now() < head.next_at {
+        return false;
+    }
+    if !head.applied {
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| apply(store, &job.project, &job.repo, &job.landed)));
+        let error = match run {
+            Ok(Ok(())) => None,
+            Ok(Err(error)) => Some(error),
+            Err(_) => Some("the apply panicked".to_owned()),
+        };
+        if let Some(error) = error {
+            head.tries += 1;
+            head.next_at = Instant::now() + backoff.after(head.tries);
+            store.mark_apply_failed(&job.project, &job.landed, &error);
             tracing::warn!(
                 project = %job.project,
                 commit = %job.landed,
+                tries = head.tries,
                 %error,
-                "living documents were not updated for a landed commit"
+                "living documents were not updated for a landed commit; holding later lands and retrying"
             );
+            return false;
+        }
+        store.clear_apply_failed(&job.project, &job.landed);
+        head.applied = true;
+        head.tries = 0;
+        let known = known_symbols();
+        if let Err(error) = check_drift_at_commit(store, &job.project, &job.repo, &job.landed, &known) {
+            tracing::warn!(project = %job.project, commit = %job.landed, %error, "the drift check did not run for a landed commit");
         }
     }
-    let known = known_symbols();
-    if let Err(error) = check_drift_at_commit(store, &job.project, &job.repo, &job.landed, &known) {
-        tracing::warn!(
-            project = %job.project,
-            commit = %job.landed,
-            %error,
-            "the drift check did not run for a landed commit"
-        );
+    if !clear(&job.request_id) {
+        head.tries += 1;
+        head.next_at = Instant::now() + backoff.after(head.tries);
+        return false;
     }
+    store.clear_apply_pending(&job.project, &job.landed);
+    true
 }
 
 struct DocMarker(Arc<LivingDocStore>);
@@ -279,76 +391,101 @@ impl LandMarker for DocMarker {
     }
 }
 
-/// Wire `queue` to keep `store` current, and return the land hook.
+/// Wire `queue` to keep `store` current, and return the land hook. Install
+/// the returned hook (`MergeQueue::set_land_hook`) before the queue runs.
 ///
-/// - `mark_landed` marks the land pending in `store` (in memory, no git) and
-///   saves a durable marker in the same transaction as the land. While any
-///   marker is pending for a project, the doc debt gate refuses.
+/// - `mark_landed` marks the land pending in `store` (in memory, no git)
+///   before it saves the land, and saves a durable marker in the same
+///   transaction as the land. While any marker is pending for a project, the
+///   doc debt gate refuses.
 /// - The hook, on the delivery thread, only hands the land to one background
-///   worker (`living-docs-land`): no git, no store write runs there. The
-///   worker applies the land's row changes, then clears the marker, then runs
-///   the drift check, in land order.
-/// - Lands whose marker survived a restart are queued again here, and gated
-///   until applied.
-///
-/// The in-memory marker is not durable: it is rebuilt from the durable one
-/// when this runs. A failure is logged, never raised: the land has happened.
+///   worker (`living-docs-land`): no git and no store write run there.
+/// - The worker keeps one lane per project in landing order: it applies the
+///   head, runs the drift check, clears the durable then the in-memory marker
+///   and moves on. A failed apply fails closed: see [`step`].
+/// - Lands whose durable marker survived a restart are queued here, in landing
+///   order, before any newer land, and gated until applied.
 pub fn merge_queue_hook(queue: &MergeQueue, store: Arc<LivingDocStore>) -> LandHook {
-    let worker = Arc::new(LandQueue::start(store.clone(), queue.doc_apply_clearer()));
+    hook_with(queue, store, real_apply(), Backoff::PRODUCTION)
+}
+
+fn hook_with(queue: &MergeQueue, store: Arc<LivingDocStore>, apply: ApplyFn, backoff: Backoff) -> LandHook {
     queue.set_land_marker(Arc::new(DocMarker(store.clone())));
-    match queue.pending_doc_applies() {
-        Ok(pending) => {
-            for landing in pending {
-                store.mark_apply_pending(&landing.project_id, &landing.landed_sha);
-                worker.enqueue(&landing.request_id, &landing.project_id, Path::new(&landing.repo), &landing.landed_sha);
-            }
+    let replay = match queue.pending_doc_applies() {
+        Ok(pending) => pending,
+        Err(error) => {
+            tracing::warn!(%error, "pending living-document applies could not be read");
+            Vec::new()
         }
-        Err(error) => tracing::warn!(%error, "pending living-document applies could not be read"),
-    }
+    };
+    let replay: Vec<LandJob> = replay
+        .into_iter()
+        .map(|landing| {
+            store.mark_apply_pending(&landing.project_id, &landing.landed_sha);
+            LandJob {
+                request_id: landing.request_id,
+                project: landing.project_id,
+                repo: PathBuf::from(landing.repo),
+                landed: landing.landed_sha,
+            }
+        })
+        .collect();
+    let worker = Arc::new(LandQueue::start(store, apply, queue.doc_apply_clearer(), backoff, replay));
     Arc::new(move |request, landed| {
-        worker.enqueue(&landed.request_id, &landed.project_id, Path::new(&request.repo), &landed.landed_sha);
+        worker.enqueue(LandJob {
+            request_id: landed.request_id.clone(),
+            project: landed.project_id.clone(),
+            repo: PathBuf::from(&request.repo),
+            landed: landed.landed_sha.clone(),
+        });
     })
 }
 
-/// Lands waiting for the background worker, which ends when this is dropped.
+/// Lands waiting for the background worker, which ends when this is dropped
+/// (lands still held stay durable and are replayed on the next start).
 struct LandQueue {
-    store: Arc<LivingDocStore>,
     sender: Mutex<mpsc::Sender<LandJob>>,
 }
 
 impl LandQueue {
-    fn start(store: Arc<LivingDocStore>, clear_durable: Arc<dyn Fn(&str) + Send + Sync>) -> Self {
+    fn start(store: Arc<LivingDocStore>, apply: ApplyFn, clear: ClearFn, backoff: Backoff, replay: Vec<LandJob>) -> Self {
         let (sender, receiver) = mpsc::channel::<LandJob>();
         let worker_store = store.clone();
-        let worker = std::thread::Builder::new()
-            .name("living-docs-land".into())
-            .spawn(move || {
-                for job in receiver {
-                    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        run_job(&worker_store, clear_durable.as_ref(), &job)
-                    }));
-                    if run.is_err() {
-                        worker_store.clear_apply_pending(&job.project, &job.landed);
-                        tracing::error!(project = %job.project, commit = %job.landed, "living documents land job panicked");
-                    }
-                }
-            });
-        if let Err(error) = worker {
-            tracing::error!(%error, "living documents land worker did not start; lands will not be recorded");
+        let mut lanes = Lanes::default();
+        for job in replay {
+            lanes.push(job);
         }
-        Self { store, sender: Mutex::new(sender) }
+        let worker = std::thread::Builder::new().name("living-docs-land".into()).spawn(move || {
+            loop {
+                lanes.run(&worker_store, &apply, &clear, backoff);
+                let next = match lanes.wait() {
+                    None => receiver.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+                    Some(wait) => receiver.recv_timeout(wait),
+                };
+                match next {
+                    Ok(job) => {
+                        lanes.push(job);
+                        while let Ok(job) = receiver.try_recv() {
+                            lanes.push(job);
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        });
+        if let Err(error) = worker {
+            tracing::error!(%error, "living documents land worker did not start; lands stay pending (gated) until a restart");
+        }
+        Self { sender: Mutex::new(sender) }
     }
 
-    fn enqueue(&self, request_id: &str, project: &str, repo: &Path, landed: &str) {
-        let job = LandJob {
-            request_id: request_id.to_owned(),
-            project: project.to_owned(),
-            repo: repo.to_owned(),
-            landed: landed.to_owned(),
-        };
+    fn enqueue(&self, job: LandJob) {
+        let (project, landed) = (job.project.clone(), job.landed.clone());
         if self.sender.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_err() {
-            self.store.clear_apply_pending(project, landed);
-            tracing::warn!(project, commit = landed, "living documents were not updated for a landed commit");
+            // The worker is gone: the land stays pending (gated) and durable,
+            // and the next start replays it.
+            tracing::warn!(project, commit = landed, "living documents land worker is gone; the land stays pending until a restart");
         }
     }
 }
@@ -623,11 +760,11 @@ mod tests {
         set_known_symbols(known_for(&["whoami"], &["daemon"]));
         let bad = commit(repo.path(), &[("docs/mcp.md", "# MCP\n\n`mcp__mast-agent__queue_missing`\n")], "bad doc");
         let fixed = commit(repo.path(), &[("docs/mcp.md", "# MCP\n\n`mcp__mast-agent__whoami`\n")], "fixed doc");
-        let queue = LandQueue::start(store.clone(), Arc::new(|_: &str| {}));
+        let queue = LandQueue::start(store.clone(), real_apply(), Arc::new(|_: &str| true), Backoff::PRODUCTION, Vec::new());
         store.mark_apply_pending("p", &bad);
         store.mark_apply_pending("p", &fixed);
-        queue.enqueue("r1", "p", repo.path(), &bad);
-        queue.enqueue("r2", "p", repo.path(), &fixed);
+        queue.enqueue(job("r1", repo.path(), &bad));
+        queue.enqueue(job("r2", repo.path(), &fixed));
         // Order matters: the drift from the first land must not outlive the second.
         let fixed_blob = blob_at(repo.path(), &fixed, "docs/mcp.md").unwrap().unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
@@ -644,5 +781,177 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "the worker did not finish both lands");
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+    }
+
+    fn job(id: &str, repo: &Path, landed: &str) -> LandJob {
+        LandJob { request_id: id.into(), project: "p".into(), repo: repo.to_owned(), landed: landed.into() }
+    }
+
+    const FAST: Backoff = Backoff { first: Duration::from_millis(20), max: Duration::from_millis(80) };
+
+    fn wait_for(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The real apply, failing for `sha` while `fails` lasts (`u32::MAX`:
+    /// for ever), recording each attempt.
+    fn flaky_apply(sha: String, fails: u32, log: Arc<Mutex<Vec<String>>>) -> ApplyFn {
+        let left = Arc::new(std::sync::atomic::AtomicU32::new(fails));
+        Arc::new(move |store, project, repo, landed| {
+            use std::sync::atomic::Ordering;
+            if landed == sha && left.load(Ordering::SeqCst) > 0 {
+                if left.load(Ordering::SeqCst) != u32::MAX {
+                    left.fetch_sub(1, Ordering::SeqCst);
+                }
+                log.lock().unwrap().push(format!("fail {landed}"));
+                return Err("blob lookup failed".into());
+            }
+            log.lock().unwrap().push(format!("apply {landed}"));
+            apply_landed_commit(store, project, repo, landed).map(|_| ())
+        })
+    }
+
+    /// Durable markers as the merge queue keeps them: cleared by request id.
+    fn durable(ids: &[&str]) -> (Arc<Mutex<Vec<String>>>, ClearFn) {
+        let markers = Arc::new(Mutex::new(ids.iter().map(|id| id.to_string()).collect::<Vec<_>>()));
+        let held = markers.clone();
+        (markers, Arc::new(move |id: &str| {
+            held.lock().unwrap().retain(|m| m != id);
+            true
+        }))
+    }
+
+    /// A code land that owes docs/mcp.md, then a land of the doc that pays it.
+    fn code_then_doc(repo: &Path) -> (String, String, String) {
+        let code = commit(repo, &[("crates/mcp/src/tools/echo.rs", "// echo 2\n")], "code");
+        let doc = commit(repo, &[("docs/mcp.md", "# MCP\nUpdated\n")], "doc");
+        let doc_blob = blob_at(repo, &doc, "docs/mcp.md").unwrap().unwrap();
+        (code, doc, doc_blob)
+    }
+
+    fn row(store: &LivingDocStore) -> crate::living_docs::LivingDocRow {
+        store.ledger("p").rows.into_iter().find(|r| r.doc_id == "repo:docs/mcp.md").unwrap()
+    }
+
+    #[test]
+    fn a_failed_apply_holds_later_lands_and_a_restart_keeps_the_order() {
+        let (repo, data, store) = fixture();
+        let store = Arc::new(store);
+        let (code, doc, doc_blob) = code_then_doc(repo.path());
+        let before = row(&store).current_hash;
+        let (markers, clear) = durable(&["r1", "r2"]);
+        store.mark_apply_pending("p", &code);
+        store.mark_apply_pending("p", &doc);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let queue = LandQueue::start(store.clone(), flaky_apply(code.clone(), u32::MAX, log.clone()), clear.clone(), FAST, Vec::new());
+        queue.enqueue(job("r1", repo.path(), &code));
+        queue.enqueue(job("r2", repo.path(), &doc));
+        wait_for("the code land never failed twice", || log.lock().unwrap().len() >= 2);
+        // Fail closed: both lands stay pending, the doc land is held, nothing is cleared.
+        assert!(log.lock().unwrap().iter().all(|entry| entry == &format!("fail {code}")), "{:?}", log.lock().unwrap());
+        assert_eq!(store.apply_failed("p"), vec![code.clone()]);
+        assert_eq!(store.apply_pending("p").len(), 2);
+        assert_eq!(row(&store).current_hash, before, "the later land is held");
+        assert_eq!(markers.lock().unwrap().len(), 2);
+        let text = crate::living_docs::debt_gate::pending_refusal("project closeout", &store, "p").unwrap();
+        assert!(text.contains(&format!("doc-debt check failed for {code}")) && text.contains("Manager can exempt"), "{text}");
+        drop(queue);
+
+        // Restart: a fresh store rebuilt from the durable markers, replayed in
+        // landing order; the apply works now. The doc land comes last, so it
+        // pays the debt the code land records: no false debt.
+        let restarted = Arc::new(LivingDocStore::open(data.path()).unwrap());
+        let replay = vec![job("r1", repo.path(), &code), job("r2", repo.path(), &doc)];
+        for job in &replay {
+            restarted.mark_apply_pending("p", &job.landed);
+        }
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let _queue = LandQueue::start(restarted.clone(), flaky_apply(code.clone(), 0, log.clone()), clear, FAST, replay);
+        wait_for("the replay did not finish", || restarted.apply_pending("p").is_empty());
+        assert_eq!(*log.lock().unwrap(), vec![format!("apply {code}"), format!("apply {doc}")]);
+        let row = row(&restarted);
+        assert_eq!(row.drift_status, DocDriftStatus::Fresh, "no false debt");
+        assert_eq!(row.current_hash, doc_blob);
+        assert!(markers.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn exempting_a_failed_land_releases_it_and_the_lands_held_behind_it() {
+        let (repo, _data, store) = fixture();
+        let store = Arc::new(store);
+        let (code, doc, doc_blob) = code_then_doc(repo.path());
+        let (markers, clear) = durable(&["r1", "r2"]);
+        store.mark_apply_pending("p", &code);
+        store.mark_apply_pending("p", &doc);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let queue = LandQueue::start(store.clone(), flaky_apply(code.clone(), u32::MAX, log.clone()), clear, FAST, Vec::new());
+        queue.enqueue(job("r1", repo.path(), &code));
+        queue.enqueue(job("r2", repo.path(), &doc));
+        wait_for("the code land never failed", || store.apply_failed("p") == vec![code.clone()]);
+        // A short prefix names nothing; the commit (or a 7+ prefix) releases it.
+        assert_eq!(store.release_failed_apply("p", &code[..4]), None);
+        assert_eq!(store.release_failed_apply("p", &code[..10]), Some(code.clone()));
+        wait_for("the released lands did not drain", || store.apply_pending("p").is_empty());
+        assert!(store.apply_failed("p").is_empty());
+        assert!(!log.lock().unwrap().contains(&format!("apply {code}")), "the exempted land is not applied");
+        assert!(log.lock().unwrap().contains(&format!("apply {doc}")), "the held land is released");
+        assert_eq!(row(&store).current_hash, doc_blob);
+        assert_eq!(row(&store).drift_status, DocDriftStatus::Fresh);
+        assert!(markers.lock().unwrap().is_empty());
+        assert!(crate::living_docs::debt_gate::pending_refusal("x", &store, "p").is_none());
+    }
+
+    #[test]
+    fn a_failed_apply_is_retried_and_a_failed_clear_is_never_skipped() {
+        let (repo, _data, store) = fixture();
+        let store = Arc::new(store);
+        let (code, doc, doc_blob) = code_then_doc(repo.path());
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let clears = log.clone();
+        let refusals = Arc::new(std::sync::atomic::AtomicU32::new(2));
+        let clear: ClearFn = Arc::new(move |id: &str| {
+            use std::sync::atomic::Ordering;
+            let ok = id != "r1" || refusals.load(Ordering::SeqCst) == 0;
+            if !ok {
+                refusals.fetch_sub(1, Ordering::SeqCst);
+            }
+            clears.lock().unwrap().push(format!("clear {id} {ok}"));
+            ok
+        });
+        store.mark_apply_pending("p", &code);
+        store.mark_apply_pending("p", &doc);
+        let queue = LandQueue::start(store.clone(), flaky_apply(code.clone(), 2, log.clone()), clear, FAST, Vec::new());
+        queue.enqueue(job("r1", repo.path(), &code));
+        queue.enqueue(job("r2", repo.path(), &doc));
+        wait_for("the retries did not finish", || store.apply_pending("p").is_empty());
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                format!("fail {code}"),
+                format!("fail {code}"),
+                format!("apply {code}"),
+                "clear r1 false".to_owned(),
+                "clear r1 false".to_owned(),
+                "clear r1 true".to_owned(),
+                format!("apply {doc}"),
+                "clear r2 true".to_owned(),
+            ]
+        );
+        assert!(store.apply_failed("p").is_empty());
+        assert_eq!(row(&store).current_hash, doc_blob);
+        assert_eq!(row(&store).drift_status, DocDriftStatus::Fresh);
+    }
+
+    #[test]
+    fn backoff_doubles_up_to_its_cap() {
+        let b = Backoff { first: Duration::from_secs(2), max: Duration::from_secs(300) };
+        assert_eq!(b.after(1), Duration::from_secs(2));
+        assert_eq!(b.after(2), Duration::from_secs(4));
+        assert_eq!(b.after(4), Duration::from_secs(16));
+        assert_eq!(b.after(40), Duration::from_secs(300));
     }
 }

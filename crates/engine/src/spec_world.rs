@@ -126,8 +126,8 @@ impl SpecWorld for RealSpecWorld {
         Ok(self.ledger.ledger(&self.project_id).rows)
     }
 
-    async fn doc_applies_pending(&self) -> Result<bool, String> {
-        Ok(!self.ledger.apply_pending(&self.project_id).is_empty())
+    async fn doc_apply_block(&self, action: &str) -> Result<Option<String>, String> {
+        Ok(crate::living_docs::debt_gate::pending_refusal(action, &self.ledger, &self.project_id))
     }
 
     async fn audit(&self, spec: &str, req_ids: &[String], integrated: &Integrated) -> Result<AuditResult, String> {

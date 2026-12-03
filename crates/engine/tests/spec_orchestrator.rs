@@ -195,8 +195,8 @@ impl SpecWorld for World {
             doc_targets: vec![DocTarget { doc_id: "artifact:arch".into(), class: LivingDocClass::Arch }],
         })
     }
-    async fn doc_applies_pending(&self) -> Result<bool, String> {
-        Ok(self.with(|w| w.apply_pending))
+    async fn doc_apply_block(&self, action: &str) -> Result<Option<String>, String> {
+        Ok(self.with(|w| w.apply_pending).then(|| mast_engine::living_docs::debt_gate::pending_text(action)))
     }
     async fn living_docs(&self) -> Result<Vec<LivingDocRow>, String> {
         let status = if self.with(|w| w.owed) { DocDriftStatus::OwedUpdate } else { DocDriftStatus::Fresh };

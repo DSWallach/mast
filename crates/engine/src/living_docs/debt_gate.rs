@@ -70,17 +70,25 @@ pub fn completion_refusal(
 
 /// The refusal while a land in `project` is still being checked for doc debt:
 /// the debt for it may not be recorded yet, so nothing can be told to be clear.
+/// A land whose apply failed is named, with the way out.
 pub fn pending_refusal(action: &str, store: &LivingDocStore, project: &str) -> Option<String> {
-    let pending = store.apply_pending(project);
-    if pending.is_empty() {
-        return None;
+    if let Some(sha) = store.apply_failed(project).first() {
+        return Some(failed_text(action, sha));
     }
-    Some(pending_text(action))
+    (!store.apply_pending(project).is_empty()).then(|| pending_text(action))
 }
 
-/// The same refusal for a caller that only knows whether a land is pending.
+/// The refusal for a land still being checked.
 pub fn pending_text(action: &str) -> String {
     format!("Refused: {action} is blocked: a land is still being checked for doc debt; retry shortly.")
+}
+
+/// The refusal for a land whose doc-debt check failed and is being retried.
+pub fn failed_text(action: &str, sha: &str) -> String {
+    format!(
+        "Refused: {action} is blocked: the doc-debt check failed for {sha}; retrying (Manager can exempt: \
+         living_doc_register op exempt naming that commit releases it and the lands held behind it)."
+    )
 }
 
 /// Rows that block the audit and closeout: documentation still owed or drifted.

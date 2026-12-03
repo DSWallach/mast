@@ -92,6 +92,11 @@ pub struct LivingDocStore {
     /// yet. In memory only: the merge queue keeps the durable copy and
     /// rebuilds this on startup. The completion gate refuses while any is set.
     pending_applies: Mutex<std::collections::BTreeSet<(String, String)>>,
+    /// Pending lands whose apply failed, with the error; retried with backoff.
+    failed_applies: Mutex<BTreeMap<(String, String), String>>,
+    /// Failed lands a Manager or admin exempted: the worker drops them
+    /// without applying and releases the lands held behind them.
+    released_applies: Mutex<std::collections::BTreeSet<(String, String)>>,
 }
 
 impl LivingDocStore {
@@ -108,6 +113,59 @@ impl LivingDocStore {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&(project.to_owned(), landed.to_owned()));
+    }
+
+    /// Note that applying a pending land failed (it stays pending).
+    pub fn mark_apply_failed(&self, project: &str, landed: &str, error: &str) {
+        self.failed_applies
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert((project.to_owned(), landed.to_owned()), error.to_owned());
+    }
+
+    pub fn clear_apply_failed(&self, project: &str, landed: &str) {
+        self.failed_applies
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&(project.to_owned(), landed.to_owned()));
+    }
+
+    /// The pending lands of `project` whose apply failed, oldest commit id first.
+    pub fn apply_failed(&self, project: &str) -> Vec<String> {
+        self.failed_applies
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .filter(|(p, _)| p == project)
+            .map(|(_, sha)| sha.clone())
+            .collect()
+    }
+
+    /// The way out of a failed apply: release the failed land `commit` names
+    /// (the full id, or a prefix of at least 7 characters), so the worker
+    /// drops it without applying and releases the lands held behind it.
+    /// Returns the released commit, or `None` when no failed land matches.
+    pub fn release_failed_apply(&self, project: &str, commit: &str) -> Option<String> {
+        let commit = commit.trim();
+        let failed = self.failed_applies.lock().unwrap_or_else(PoisonError::into_inner);
+        let sha = failed
+            .keys()
+            .find(|(p, sha)| p == project && (sha == commit || commit.len() >= 7 && sha.starts_with(commit)))
+            .map(|(_, sha)| sha.clone())?;
+        drop(failed);
+        self.released_applies
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert((project.to_owned(), sha.clone()));
+        Some(sha)
+    }
+
+    /// Whether `landed` was released; takes the release.
+    pub fn take_release(&self, project: &str, landed: &str) -> bool {
+        self.released_applies
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&(project.to_owned(), landed.to_owned()))
     }
 
     /// The commits landed in `project` whose document debt is still being worked out.
@@ -135,6 +193,8 @@ impl LivingDocStore {
             path,
             state: Mutex::new(state),
             pending_applies: Mutex::default(),
+            failed_applies: Mutex::default(),
+            released_applies: Mutex::default(),
         })
     }
 
