@@ -1076,7 +1076,10 @@ impl Theme {
             // as a visible border needs on pale themes (industrial-light).
             OutlineColor::ThemeDefault if key == RoleColorKey::SpaceManager => {
                 let strip = self.role_strip(RoleColorKey::SpaceManager);
-                (0..=100)
+                if contrast_ratio(strip, self.bg) >= 1.6 {
+                    return Some(strip);
+                }
+                (1..=100)
                     .map(|step| flatten(strip.opacity(1.0 - step as f32 / 100.0), self.text))
                     .find(|color| contrast_ratio(*color, self.bg) >= 1.6)
                     .or(Some(strip))
