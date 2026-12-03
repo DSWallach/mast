@@ -875,14 +875,26 @@ impl State {
 
     /// `(provider, pool, reading_at)` for every source whose reading is kept
     /// across rate limits within the grace (see [`ProviderState::aged_reading_at`]).
+    /// `reading_at` is the pool's latest reading from any source, so a fresh
+    /// reading by another login on the same account covers the launches the
+    /// aged one cannot.
     fn unobserved_pools(&self, now: DateTime<Utc>) -> Vec<(Provider, Option<[u8; 32]>, DateTime<Utc>)> {
-        let defaults = self.providers.iter().map(|(p, e)| (*p, e));
-        let managed = self.managed.iter().map(|((p, _), e)| (*p, e));
-        defaults
-            .chain(managed)
+        let entries = || {
+            let defaults = self.providers.iter().map(|(p, e)| (*p, e));
+            let managed = self.managed.iter().map(|((p, _), e)| (*p, e));
+            defaults.chain(managed)
+        };
+        let latest = |provider: Provider, pool: Option<[u8; 32]>| {
+            entries()
+                .filter(|(p, e)| *p == provider && e.account.map(|a| a.pool) == pool)
+                .filter_map(|(_, e)| e.reading.as_ref().and(e.reading_at))
+                .max()
+        };
+        entries()
             .filter_map(|(provider, entry)| {
                 let at = entry.aged_reading_at(provider, now)?;
-                Some((provider, entry.account.map(|a| a.pool), at))
+                let pool = entry.account.map(|a| a.pool);
+                Some((provider, pool, latest(provider, pool).map_or(at, |l| l.max(at))))
             })
             .collect()
     }
@@ -2591,6 +2603,12 @@ impl QuotaBroker {
         };
         let (res_scope, window_indices) = resolve_model_scope(reading, model);
         let conservative = res_scope == ReservationScope::All;
+        // An aged reading charges its staleness margin until the next poll can
+        // replace it, as admission does.
+        let margin = match self.freshness_in(state, provider, &Source::Default, now) {
+            Freshness::Aged { margin } => margin,
+            Freshness::Fresh | Freshness::Expired => 0.0,
+        };
 
         // Each applicable source carries its window scope so we only count
         // reservations that apply to that window.
@@ -2610,8 +2628,11 @@ impl QuotaBroker {
             .reservations_for(provider)
             .map(|r| {
                 // The first successful poll at that age, or the TTL if sooner.
+                // One kept past its TTL by an aged reading lasts until a
+                // reading replaces that one, at the next poll at the earliest.
                 let aged_out = (r.taken_at + interval).max(next_poll);
-                (r, aged_out.min(r.taken_at + self.reservation_ttl()))
+                let expires = r.taken_at + self.reservation_ttl();
+                (r, if expires <= now { next_poll } else { aged_out.min(expires) })
             })
             .collect();
         let mut times: Vec<DateTime<Utc>> = usage
@@ -2635,6 +2656,7 @@ impl QuotaBroker {
                     })
                     .map(|(r, _)| scale(r))
                     .sum();
+                let cost = cost + if *t < next_poll { margin } else { 0.0 };
                 let w_cost = label.map_or(cost, |label| window_cost(provider, cost, label, scope));
                 fits(used + inflight, w_cost, cap)
             })
@@ -5621,6 +5643,9 @@ mod tests {
         let note = b.pinned_state_locked(&b.lock_state(), &b.config(), Provider::ClaudeCode, None, 0.02, clock.now());
         assert!(note.starts_with("Claude Code fits"), "{note}");
         assert!(note.contains("read 10 min ago while rate-limited"), "{note}");
+        // Launches kept past their TTL free no room before the next poll.
+        let at = b.room_again_at(&b.lock_state(), Provider::ClaudeCode, None, 0.02, clock.now());
+        assert!(at.is_some_and(|at| at >= clock.now()), "{at:?}");
 
         // An aged reading near the cap holds as stale on the margin alone.
         let near = ProbeReading {
@@ -5637,6 +5662,40 @@ mod tests {
         clock.advance(Duration::from_secs(600));
         b.poll_due();
         assert_eq!(b.dispatch_on_account(Provider::ClaudeCode, Some(acct), 0.0).verdict, AdmissionVerdict::ReadingStale);
+        // The margin holds until a new reading can replace this one.
+        let at = b.room_again_at(&b.lock_state(), Provider::ClaudeCode, None, 0.0, clock.now());
+        assert!(at.is_some_and(|at| at > clock.now()), "{at:?}");
+    }
+
+    /// A launch is kept past its TTL only while no source on its account has
+    /// read usage since: a fresh Default reading covers it even when a managed
+    /// login on the same account is aged.
+    #[test]
+    fn a_fresh_reading_on_the_same_account_ends_an_aged_sources_retention() {
+        let now = Utc::now();
+        let acct = ProbeAccount::new([31; 32], [32; 32]);
+        let reading = ProbeReading {
+            windows: vec![claude_week("Week", 0.2, UsageWindowScope::AccountWide)],
+            credit_budget_fraction: None,
+        };
+        let source = |at: DateTime<Utc>, outcome| ProviderState {
+            reading: Some(reading.clone()),
+            reading_at: Some(at),
+            account: Some(acct),
+            last_polled: Some(now),
+            outcome: Some(outcome),
+            ..Default::default()
+        };
+        let mut state = State::default();
+        let aged_at = now - chrono::Duration::minutes(20);
+        state.managed.insert(
+            (Provider::ClaudeCode, "m".into()),
+            source(aged_at, ProbeOutcome::RateLimited),
+        );
+        assert_eq!(state.unobserved_pools(now), [(Provider::ClaudeCode, Some(acct.pool), aged_at)]);
+        let fresh_at = now - chrono::Duration::minutes(1);
+        state.providers.insert(Provider::ClaudeCode, source(fresh_at, ProbeOutcome::Ok));
+        assert_eq!(state.unobserved_pools(now), [(Provider::ClaudeCode, Some(acct.pool), fresh_at)]);
     }
 
     /// A Fable launch is judged on the Fable weekly window as well as the

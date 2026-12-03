@@ -3292,6 +3292,24 @@ fn claude_usage_windows(body: &serde_json::Value) -> Option<UsageSnapshot> {
 /// `seven_day` was missing. The limit is read whatever its `is_active` says, because
 /// an inactive limit can still fill. A limit with no model scope (a surface-only
 /// one, say) is skipped, because nothing yet says which work it limits.
+/// The family word of a Claude model name or id, capitalized: "Opus 4" and
+/// "claude-fable-5-1" give "Opus" and "Fable", so a limit matches every
+/// version of its family. `None` when the name has no word but "claude".
+fn claude_family_word(name: &str) -> Option<String> {
+    let word = name
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .find(|tok| {
+            !tok.is_empty()
+                && tok.chars().any(|c| c.is_ascii_alphabetic())
+                && !tok.eq_ignore_ascii_case("claude")
+                && !(tok.starts_with(['v', 'V']) && tok[1..].chars().all(|c| c.is_ascii_digit()))
+        })?
+        .to_ascii_lowercase();
+    let mut chars = word.chars();
+    let first = chars.next()?.to_ascii_uppercase();
+    Some(std::iter::once(first).chain(chars).collect())
+}
+
 fn claude_limit_windows(body: &serde_json::Value, windows: &mut Vec<ScopedUsageWindow>) {
     let Some(limits) = body.get("limits").and_then(|v| v.as_array()) else {
         return;
@@ -3316,11 +3334,11 @@ fn claude_limit_windows(body: &serde_json::Value, windows: &mut Vec<ScopedUsageW
                 let Some(family) = model
                     .and_then(|m| m.get("display_name").or_else(|| m.get("id")))
                     .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|name| !name.is_empty())
+                    .and_then(claude_family_word)
                 else {
                     continue;
                 };
+                let family = family.as_str();
                 let known = windows.iter().any(|w| {
                     matches!(&w.scope, UsageWindowScope::ModelFamily(f) if f.eq_ignore_ascii_case(family))
                 });
@@ -4443,6 +4461,22 @@ mod tests {
             snapshot.windows[2].resets_at,
             Some("2026-12-04T06:59:59Z".parse::<chrono::DateTime<Utc>>().unwrap())
         );
+        // A versioned name or the id fallback is cut to its family word.
+        for (model, label) in [
+            (serde_json::json!({ "display_name": "Opus 4" }), "Opus Week"),
+            (serde_json::json!({ "id": "claude-fable-5-1" }), "Fable Week"),
+        ] {
+            let body = serde_json::json!({
+                "limits": [{ "kind": "weekly_scoped", "percent": 7, "scope": { "model": model } }]
+            });
+            let snapshot = claude_usage_windows(&body).expect("windows");
+            assert_eq!(snapshot.windows[0].label, label);
+            assert_eq!(
+                snapshot.windows[0].scope,
+                family(label.trim_end_matches(" Week"))
+            );
+        }
+        assert_eq!(claude_family_word("claude v2"), None);
         // Without `seven_day`, `weekly_all` stands in for the all-model week.
         let body = serde_json::json!({
             "limits": [{ "kind": "weekly_all", "percent": 23, "percent_precise": 22.5, "scope": null }]

@@ -3,3 +3,6 @@
 - Quota: "in flight" in quota status is now the share of the limiting window, to four decimal places. Twenty Claude launches at 2% show as 5.5% of a week, not 40%.
 - Quota: each admitted turn reserves its expected cost by kind (worker, lead, manager, reviewer, your own message, steer, title) and model, instead of a flat 2%. A Fable turn reserves several times a Sonnet turn, and the cost is counted against each window from that window's real capacity, including the Fable weekly window. A steer into a running turn is now reserved too. The numbers are in `docs/design/quota-turn-costs.md`.
 - Quota: a message you send over the cap ("sent anyway") is no longer dropped when the chat's running turn ends just as it is delivered. It now starts a new turn.
+- Quota: "Earliest room" in a held launch's note no longer shows a time in the past. While a rate-limited reading is aged it counts the staleness margin, and launches kept past their reservation time count until the next poll.
+- Quota: a fresh reading from one login ends the extra reservation hold that an aged reading from another login on the same account kept.
+- Quota: a Claude model-scoped weekly limit named with a version ("Opus 4") or only by id ("claude-fable-5-1") is read as its family ("Opus Week", "Fable Week"), so it caps every version of that family.
