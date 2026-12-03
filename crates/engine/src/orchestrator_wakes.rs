@@ -1584,9 +1584,12 @@ impl OrchestratorWakes {
             }
             // A holder the router has not heard of yet waits for the next
             // pass, so the marker is never set before the move could run.
-            match lock(&self.inner.state).chats.get(holder) {
-                Some(info) if !info.archived => {},
-                _ => continue,
+            let known_and_live = {
+                let state = lock(&self.inner.state);
+                state.chats.get(holder).is_some_and(|info| !info.archived)
+            };
+            if !known_and_live {
+                continue;
             }
             let coordinators: HashSet<String> = roles.iter()
                 .filter(|r| r.role == mast_proto::StandingRoleKind::Coordinator)
@@ -1631,21 +1634,24 @@ impl OrchestratorWakes {
                         }
                     }
                 }
-                let mut state = lock(&self.inner.state);
-                self.move_wakes_up(&mut state, holder, &target);
+                {
+                    let mut state = lock(&self.inner.state);
+                    self.move_wakes_up(&mut state, holder, &target);
+                }
                 recorded.insert(target);
             }
-            let mut state = lock(&self.inner.state);
-            let event = make_event(
-                &mut state,
-                holder,
-                WakeEventKind::WorkerReport,
-                format!("role-complete:{}", role.scope_item_id),
-                "Your item is complete: send your final status to your parent with report_to_parent, then you can be archived.",
-                now,
-            );
-            let held = state.core.record(holder, event, now);
-            drop(state);
+            let held = {
+                let mut state = lock(&self.inner.state);
+                let event = make_event(
+                    &mut state,
+                    holder,
+                    WakeEventKind::WorkerReport,
+                    format!("role-complete:{}", role.scope_item_id),
+                    "Your item is complete: send your final status to your parent with report_to_parent, then you can be archived.",
+                    now,
+                );
+                state.core.record(holder, event, now)
+            };
             if held {
                 recorded.insert(holder.to_owned());
             }
