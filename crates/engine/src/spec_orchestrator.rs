@@ -220,9 +220,7 @@ pub trait SpecWorld: Send + Sync {
     async fn living_docs(&self) -> Result<Vec<LivingDocRow>, String>;
     /// Whether a land is still being checked for doc debt, so `living_docs`
     /// may not show everything it owes yet.
-    async fn doc_applies_pending(&self) -> Result<bool, String> {
-        Ok(false)
-    }
+    async fn doc_applies_pending(&self) -> Result<bool, String>;
     /// Run the cross-family auditor on `integrated` against `spec`.
     async fn audit(&self, spec: &str, req_ids: &[String], integrated: &Integrated) -> Result<AuditResult, String>;
     /// Tell the user something blocks the loop and only they can fix it.

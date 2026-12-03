@@ -126,6 +126,10 @@ impl SpecWorld for RealSpecWorld {
         Ok(self.ledger.ledger(&self.project_id).rows)
     }
 
+    async fn doc_applies_pending(&self) -> Result<bool, String> {
+        Ok(!self.ledger.apply_pending(&self.project_id).is_empty())
+    }
+
     async fn audit(&self, spec: &str, req_ids: &[String], integrated: &Integrated) -> Result<AuditResult, String> {
         self.audit.audit(&self.project_id, spec, req_ids, integrated).await
     }

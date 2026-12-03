@@ -93,6 +93,8 @@ pub(crate) struct Inner {
     audits: u32,
     executes: Vec<Vec<String>>,
     owed: bool,
+    /// A land is still being checked for doc debt.
+    apply_pending: bool,
     archived: Vec<String>,
     handoffs: BTreeMap<String, String>,
     /// What `decompose` returns instead of the default plan.
@@ -192,6 +194,9 @@ impl SpecWorld for World {
             sha: format!("abc{:04}", self.with(|w| w.executes.len())),
             doc_targets: vec![DocTarget { doc_id: "artifact:arch".into(), class: LivingDocClass::Arch }],
         })
+    }
+    async fn doc_applies_pending(&self) -> Result<bool, String> {
+        Ok(self.with(|w| w.apply_pending))
     }
     async fn living_docs(&self) -> Result<Vec<LivingDocRow>, String> {
         let status = if self.with(|w| w.owed) { DocDriftStatus::OwedUpdate } else { DocDriftStatus::Fresh };
@@ -393,6 +398,26 @@ async fn owed_documentation_hard_blocks_closeout_with_the_reason() {
     world.with(|w| w.owed = true);
     let blocked = orchestrator(&store, &world, true).step("p").await.unwrap();
     assert!(matches!(&blocked, Step::Blocked(reason) if reason.contains("artifact:arch") && reason.contains("project closeout") && reason.contains("exempt")), "{blocked:?}");
+    assert_eq!(store.load("p").unwrap().unwrap().stage, SpecStage::S7CloseoutArchive);
+}
+
+#[tokio::test]
+async fn a_land_pending_its_doc_apply_blocks_the_audit_and_closeout() {
+    let (store, world) = started();
+    while store.load("p").unwrap().unwrap().stage != SpecStage::S6SpecAudit {
+        orchestrator(&store, &world, false).step("p").await.unwrap();
+    }
+    world.with(|w| w.apply_pending = true);
+    let blocked = orchestrator(&store, &world, true).run("p").await.unwrap();
+    assert!(matches!(&blocked, Step::Blocked(reason) if reason.contains("the spec audit") && reason.contains("still being checked for doc debt")), "{blocked:?}");
+    assert_eq!(world.with(|w| w.audits), 0, "no audit while a land is pending");
+    world.with(|w| w.apply_pending = false);
+    while store.load("p").unwrap().unwrap().stage != SpecStage::S7CloseoutArchive {
+        orchestrator(&store, &world, false).step("p").await.unwrap();
+    }
+    world.with(|w| w.apply_pending = true);
+    let blocked = orchestrator(&store, &world, true).step("p").await.unwrap();
+    assert!(matches!(&blocked, Step::Blocked(reason) if reason.contains("project closeout") && reason.contains("retry shortly")), "{blocked:?}");
     assert_eq!(store.load("p").unwrap().unwrap().stage, SpecStage::S7CloseoutArchive);
 }
 
