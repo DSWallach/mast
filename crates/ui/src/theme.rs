@@ -1104,11 +1104,32 @@ impl Theme {
         self.glass().a < 1.0
     }
 
-    /// Shared background for the editor host and the adjacent Files column.
-    /// Every panel but the Overview rail sits on the opaque page background
-    /// (D-61), so this is [`Self::page_bg`] on glass and opaque windows alike.
+    /// Shared background for the right pane: its frame, the editor host,
+    /// the adjacent Files column and the Item tab. This is [`Self::pane_bg`].
     pub fn panel_bg(&self) -> Hsla {
-        self.page_bg()
+        self.pane_bg()
+    }
+
+    /// The right pane's own fill (`--pane`, D-70): the accent mixed 8% into
+    /// the page background (10% in dark), so the pane reads apart from both
+    /// the main window and the rail. Derived from the current accent, so it
+    /// follows accent changes, and always opaque, so a frosted window keeps
+    /// its glass on the rail only. Layouts without a right pane (Compact,
+    /// [`crate::ui_style::StyleBehavior::pane_fill`] off) paint the page
+    /// background instead.
+    pub fn pane_bg(&self) -> Hsla {
+        if self.ui_style.behavior.pane_fill {
+            self.pane_tint()
+        } else {
+            self.page_bg()
+        }
+    }
+
+    /// The `--pane` tint itself, whatever the layout.
+    pub fn pane_tint(&self) -> Hsla {
+        let amount = if self.appearance.is_dark() { 0.10 } else { 0.08 };
+        let accent = hsla(self.accent.h, self.accent.s, self.accent.l, 1.0);
+        crate::motion::mix(self.page_bg(), accent, amount)
     }
 
     /// The page background (`--bg`) for every panel except the Overview rail:
@@ -2373,6 +2394,47 @@ mod tests {
     }
 
     #[test]
+    fn the_right_pane_wears_an_accent_tint_in_minimal_and_guided_only() {
+        use crate::ui_style::UiStyle;
+        let rgb = |c: Hsla| {
+            let c = gpui::Rgba::from(c);
+            [c.r, c.g, c.b]
+        };
+        for (appearance, id, amount) in [
+            (Appearance::Light, "mast-light", 0.08),
+            (Appearance::Dark, "mast-dark", 0.10),
+        ] {
+            for preference in SurfacePreference::ALL {
+                let theme = Theme::for_selection(appearance, id, AccentSelection::ThemeDefault, preference);
+                for style in [UiStyle::MINIMAL, UiStyle::GUIDED] {
+                    let theme = theme.clone().with_ui_style(style);
+                    let pane = theme.pane_bg();
+                    assert_eq!(pane, theme.pane_tint(), "{id} {:?}", style.layout);
+                    assert_eq!(pane.a, 1.0, "{id}: the pane is opaque under {preference:?}");
+                    assert_ne!(pane, theme.page_bg(), "{id}: pane and main window differ");
+                    assert_ne!(pane, theme.surface, "{id}: pane and rail differ");
+                    assert_eq!(theme.panel_bg(), pane);
+                    // color-mix(in srgb, accent N%, bg)
+                    let (page, accent) = (rgb(theme.page_bg()), rgb(theme.accent));
+                    for ((p, b), a) in rgb(pane).iter().zip(page).zip(accent) {
+                        assert!((p - (b + (a - b) * amount)).abs() < 0.005, "{id}: {amount} mix");
+                    }
+                }
+                // Compact has no right pane: whatever shows there sits on the page.
+                let compact = theme.clone().with_ui_style(UiStyle::DENSE);
+                assert_eq!(compact.pane_bg(), compact.page_bg(), "{id} Compact");
+            }
+        }
+        // The tint follows the accent.
+        let pick = |preset| {
+            Theme::for_selection(Appearance::Light, "mast-light", AccentSelection::Preset(preset), SurfacePreference::Opaque)
+                .with_ui_style(UiStyle::MINIMAL)
+                .pane_bg()
+        };
+        assert_ne!(pick(mast_theme::AccentPreset::Green), pick(mast_theme::AccentPreset::Pink));
+    }
+
+    #[test]
     fn only_the_rail_wears_the_sidebar_grey_and_glass() {
         let registry = ThemeRegistry::builtin();
         for variant in registry.families.iter().flat_map(|family| &family.variants) {
@@ -2381,7 +2443,8 @@ mod tests {
                 let page = theme.page_bg();
                 assert_eq!(page.a, 1.0, "{}: content stays opaque under {preference:?}", variant.id);
                 assert_eq!((page.h, page.s, page.l), (theme.bg.h, theme.bg.s, theme.bg.l));
-                assert_eq!(theme.panel_bg(), page, "{}: the right pane is page background", variant.id);
+                assert_eq!(theme.panel_bg(), theme.pane_bg(), "{}: the right pane wears the pane fill", variant.id);
+                assert_eq!(theme.pane_bg().a, 1.0, "{}: the pane stays opaque under {preference:?}", variant.id);
                 assert_eq!(theme.rail_bg(), theme.glass(), "{}: the rail keeps its glass", variant.id);
                 assert_eq!(theme.inset_bg(), theme.element_hover, "{}: inset fills are the hover tint", variant.id);
             }

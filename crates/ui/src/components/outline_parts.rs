@@ -573,7 +573,8 @@ pub fn outline_details_frame(theme: &Theme) -> Stateful<Div> {
         .flex_col()
         .border_l_1()
         .border_color(theme.border)
-        // A right pane: always the page background (D-61).
+        // The page background; the Item tab in the right pane paints the
+        // pane fill over it (`panel_surface`, D-70).
         .bg(theme.page_bg())
         .when_some(theme.ui_style.design_roles.details_border, |el, visible| {
             el.border_color(if visible {

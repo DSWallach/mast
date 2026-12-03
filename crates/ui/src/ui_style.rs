@@ -135,6 +135,9 @@ pub struct StyleBehavior {
     pub status_bar: bool,
     pub outline_columns: bool,
     pub walkthrough_rail: bool,
+    /// D-70: the right pane wears its own accent-tinted fill (`--pane`).
+    /// Minimal and Guided only; Compact has no right pane.
+    pub pane_fill: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -181,6 +184,7 @@ impl UiStyle {
             status_bar: false,
             outline_columns: false,
             walkthrough_rail: false,
+            pane_fill: true,
         },
     };
     pub const DENSE: Self = Self {
@@ -217,6 +221,7 @@ impl UiStyle {
             status_bar: true,
             outline_columns: true,
             walkthrough_rail: true,
+            pane_fill: false,
         },
     };
     pub const GUIDED: Self = Self {
@@ -253,6 +258,7 @@ impl UiStyle {
             status_bar: false,
             outline_columns: false,
             walkthrough_rail: false,
+            pane_fill: true,
         },
     };
     pub const fn of(id: UiStyleId) -> Self {
@@ -709,6 +715,7 @@ mod tests {
                 status_bar: false,
                 outline_columns: false,
                 walkthrough_rail: false,
+                pane_fill: true,
             }
         );
     }

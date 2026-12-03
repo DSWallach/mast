@@ -38,5 +38,6 @@ pub(crate) fn toolbar(theme: &Theme) -> Div {
         .border_t_1()
         .border_b_1()
         .border_color(theme.border)
-        .bg(theme.page_bg())
+    // No fill of its own: the strip takes its host's background, the pane
+    // fill in the right pane (D-70) and the page background elsewhere.
 }
