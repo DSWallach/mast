@@ -97,6 +97,8 @@ pub(crate) enum MenuAction {
     HandOffChat(String),
     /// Move a chat under another chat (`Some`) or detach it (`None`).
     ReparentChat(String, Option<String>),
+    /// Open the "Move under…" pop-up for this chat.
+    MoveUnder(String),
     /// Open the chat an archived chat was handed off to.
     OpenSuccessor(String),
     /// Open a side chat of this Chat in its right pane.
@@ -163,6 +165,7 @@ impl MenuAction {
             | Self::TogglePersonalAssistant(_)
             | Self::HandOffChat(_)
             | Self::ReparentChat(..)
+            | Self::MoveUnder(_)
             | Self::OpenSuccessor(_)
             | Self::AskOnSide(_)
             | Self::HideSpace(_)
@@ -268,7 +271,7 @@ impl MenuEntry {
 
     /// Opens a page (shows a chevron instead of a key).
     pub(crate) fn opens_page(&self) -> bool {
-        self.action == MenuAction::StatusPage
+        matches!(self.action, MenuAction::StatusPage | MenuAction::MoveUnder(_))
     }
 }
 

@@ -58,8 +58,9 @@ impl Shell {
     }
 
     /// Live Manager and Lead chats of the chat's Space that it could move under:
-    /// not itself, not already its parent, and not one of its own descendants.
-    pub(super) fn reparent_targets(&self, chat_id: &str, cx: &App) -> Vec<(String, String)> {
+    /// not itself and not one of its own descendants. Its present parent is
+    /// listed too, marked `current`, so the pop-up can show it greyed.
+    pub(super) fn reparent_targets(&self, chat_id: &str, cx: &App) -> Vec<crate::work_outline::move_under::MoveTarget> {
         let state = self.state.read(cx);
         let Some(chat) = state.chats.iter().find(|c| c.id == chat_id) else { return Vec::new() };
         let descends_from_chat = |holder: &str| {
@@ -82,14 +83,25 @@ impl Shell {
             let holds_role = snapshot.standing_roles.iter().any(|r| r.current_chat_id.as_deref() == Some(chat_id));
             for role in &snapshot.standing_roles {
                 let Some(holder) = role.current_chat_id.as_deref() else { continue };
-                if chat.parent_chat_id.as_deref() == Some(holder) || descends_from_chat(holder) { continue; }
+                if descends_from_chat(holder) { continue; }
                 // Only a Manager or a Lead takes children here, never the Assistant.
                 if !matches!(role.role, mast_proto::StandingRoleKind::Manager | mast_proto::StandingRoleKind::Lead) { continue; }
                 if holds_role && role.role != mast_proto::StandingRoleKind::Manager { continue; }
                 if let Some(target) = state.chats.iter().find(|c| c.id == holder && !c.archived) {
                     let title = target.title.clone().filter(|t| !t.is_empty()).unwrap_or_else(|| holder.to_owned());
-                    if !targets.iter().any(|(id, _)| id == holder) {
-                        targets.push((holder.to_owned(), title));
+                    if !targets.iter().any(|t: &crate::work_outline::move_under::MoveTarget| t.id == holder) {
+                        let project = snapshot.items.iter().find(|item| item.id == role.scope_item_id).map(|item| item.title.as_str()).filter(|t| !t.is_empty());
+                        let group = match project {
+                            Some(project) => format!("{} \u{203a} {project}", space.display_name()),
+                            None => space.display_name().to_owned(),
+                        };
+                        // The present parent stays listed, greyed and not selectable.
+                        targets.push(crate::work_outline::move_under::MoveTarget {
+                            id: holder.to_owned(),
+                            title,
+                            group,
+                            current: chat.parent_chat_id.as_deref() == Some(holder),
+                        });
                     }
                 }
             }

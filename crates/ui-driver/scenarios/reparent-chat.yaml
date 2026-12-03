@@ -9,9 +9,27 @@ steps:
   - right_click: "button[name='Retry after failure']"
     caption: Open the row menu of the worker that sits under the Manager.
   - expect:
-      visible: "#outline-menu-move-under-chat-chat-f893a2eefb32555e"
+      visible: "#outline-menu-move-under"
+    criterion: reparent-chat.6
+    caption: The menu has one Move under line, however many targets there are.
+  - click: "#outline-menu-move-under"
+    caption: Open the Move under pop-up.
+  - expect:
+      visible: "#move-under-target-chat-f893a2eefb32555e"
     criterion: reparent-chat.1
-    caption: The menu offers Move under the Lead (its row id names the Lead chat), the one Manager or Lead that is not its parent.
+    caption: The pop-up offers the Lead (its row id names the Lead chat), the one Manager or Lead that is not its parent.
+  - type: { into: "#move-under-filter", text: "Design" }
+    caption: Filter the targets by typing.
+  - expect:
+      visible: "#move-under-target-chat-f893a2eefb32555e"
+    criterion: reparent-chat.7
+    caption: The Lead still matches the filter.
+  - key: "escape"
+    caption: Escape closes the pop-up and leaves the menu open.
+  - expect:
+      not_visible: "#move-under-menu"
+    criterion: reparent-chat.8
+    caption: The pop-up is closed.
   - expect:
       visible: "#outline-menu-detach-from-parent"
     criterion: reparent-chat.3
@@ -25,17 +43,19 @@ steps:
   - right_click: "#outline-row-manager:space-910a2dec89025cc1:d927b2df6cedf5cd1de2bec17f695966"
     caption: Open the Manager's row menu.
   - expect:
-      not_visible: "#outline-menu-move-under-chat-chat-f893a2eefb32555e"
-    caption: A Manager chat moves only under another Manager, so it is not offered the Lead.
+      not_visible: "#outline-menu-move-under"
+    caption: A Manager chat moves only under another Manager, so it has no Move under line.
   - key: "escape"
     caption: Close the menu.
   - right_click: "button[name='Design review']"
     caption: Open the Lead's row menu.
   - expect:
-      visible: "#outline-menu-move-under-chat-chat-beeb8da1658eec67"
+      visible: "#outline-menu-move-under"
       not_visible: "#outline-menu-detach-from-parent"
     caption: The Lead has no parent, and a Lead can be moved only under a Manager.
-  - click: "#outline-menu-move-under-chat-chat-beeb8da1658eec67"
+  - click: "#outline-menu-move-under"
+    caption: Open the Move under pop-up.
+  - click: "#move-under-target-chat-beeb8da1658eec67"
     caption: Move the Lead chat under the Manager.
   - right_click: "button[name='Design review']"
     caption: Open the Lead's menu again.
@@ -47,7 +67,9 @@ steps:
     caption: Put the Lead back at the top.
   - right_click: "button[name='Fresh chat']"
     caption: Open the menu of the chat that lives on another device.
-  - click: "#outline-menu-move-under-chat-chat-beeb8da1658eec67"
+  - click: "#outline-menu-move-under"
+    caption: Open the Move under pop-up.
+  - click: "#move-under-target-chat-beeb8da1658eec67"
     caption: Try to move it under the Manager.
   - expect:
       visible: "#shell-notice"

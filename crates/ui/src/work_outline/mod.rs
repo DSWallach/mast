@@ -39,6 +39,7 @@ pub(crate) mod hints;
 pub(crate) mod instructions;
 pub(crate) mod launch;
 pub(crate) mod model;
+pub(crate) mod move_under;
 pub(crate) mod nav;
 pub(crate) mod optimistic;
 pub(crate) mod outline_view;
