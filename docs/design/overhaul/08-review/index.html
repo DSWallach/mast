@@ -3,7 +3,7 @@
 <link rel="stylesheet" href="../../roles/_shared/mast-tokens.css"><link rel="stylesheet" href="../_shared/overhaul.css">
 <style>
 .app.rev{grid-template-columns:44px 280px minmax(0,1fr) auto;--rp-w:380px}
-[data-layout=compact] .app.rev{grid-template-columns:40px 236px minmax(0,1fr) auto;--rp-w:280px}
+[data-layout=compact] .app.rev{grid-template-columns:40px 236px minmax(0,1fr);--rp-w:280px}
 .rail{background:var(--bg);border-right:1px solid var(--border);display:flex;flex-direction:column;align-items:center;gap:6px;padding:8px 0}
 .rail .btn{width:30px;height:30px}
 .chg{background:var(--bg);border-right:1px solid var(--border);display:flex;flex-direction:column;min-height:0}
@@ -37,7 +37,7 @@
 .wrow.on{background:var(--accent-wash);border-radius:4px;padding:0 4px;margin:0 -4px}
 </style></head><body>
 <div class="stage">
-<div class="sec-h"><h2>Review</h2><p>A PR or branch review in one window: file list with viewed state, the diff with inline threads and suggestions, and the walkthrough, checks and submit panel on the right. All panels sit on the page background.</p></div>
+<div class="sec-h"><h2>Review</h2><p>A PR or branch review in one window: file list with viewed state, the diff with inline threads and suggestions, and the walkthrough, checks and submit panel on the right. The review pane has its own tinted fill in Minimal and Guided; in Compact it takes over the main window and the diff docks below it.</p></div>
 
 <div class="frame" data-layouts>
 <div class="win"><div class="win-title"><span class="dots"><i></i><i></i><i></i></span><b>Mast · mast · PR #312 · Role rows, combine setting, Set Manager / Coordinator</b></div>
@@ -65,7 +65,7 @@
   </div>
   <div class="sb-foot mg" style="height:36px;font-size:11.5px"><span class="chip line">Since a1b2c3d · 2d</span><span class="grow"></span><span class="btn xs ghost">Mark all<span class="lbl"> reviewed</span></span></div>
 </div>
-<section class="main"><div class="topbar"><span class="crumb"><svg class="i"><use href="#i-pr"/></svg><b>#312</b><span class="trunc mg">Role rows, combine setting, Set Manager / Coordinator</span></span><span class="chip ok">mergeable</span><span class="chip line g">work/roles-a3-rows → swarm-fix</span><span class="chip line mg">head a683ce9</span><span class="grow"></span><span class="seg"><span class="on">Tour</span><span>Free<span class="lbl"> diff</span></span></span><span class="btn ghost ic sm g" title="Keys: n/p step, ]/[ hunk, v viewed, t tour"><span class="kbd">?</span></span><span class="btn pri sm">Submit<span class="lbl"> review…</span> <span class="cnt" style="background:rgba(255,255,255,.25);color:#fff">4</span></span></div>
+<section class="main"><div class="topbar"><span class="dockctl" title="Docked below the pane; ⌘J expands it">▴ Diff<span class="kbd">⌘J</span></span><span class="crumb"><svg class="i"><use href="#i-pr"/></svg><b>#312</b><span class="trunc mg">Role rows, combine setting, Set Manager / Coordinator</span></span><span class="chip ok">mergeable</span><span class="chip line g">work/roles-a3-rows → swarm-fix</span><span class="chip line mg">head a683ce9</span><span class="grow"></span><span class="seg"><span class="on">Tour</span><span>Free<span class="lbl"> diff</span></span></span><span class="btn ghost ic sm g" title="Keys: n/p step, ]/[ hunk, v viewed, t tour"><span class="kbd">?</span></span><span class="btn pri sm">Submit<span class="lbl"> review…</span> <span class="cnt" style="background:rgba(255,255,255,.25);color:#fff">4</span></span></div>
 <div class="dv">
   <div class="help g"><svg class="i" style="margin-top:2px"><use href="#i-info"/></svg><span><b>The tour walks the change in the order the author chose.</b> <span class="kbd">n</span> / <span class="kbd">p</span> step, <span class="kbd">]</span> / <span class="kbd">[</span> hunk, <span class="kbd">v</span> marks a hunk viewed. Drafts stay local until Submit.</span><span class="x">Dismiss</span></div>
   <div class="exp g tight"><svg class="i"><use href="#i-info"/></svg><span>A <b>walkthrough</b> is the author's (or the reviewing agent's) ordered tour of a change: steps with the hunks that belong to each and the risks it flagged. <b>Free diff</b> shows every file in order instead. A draft comment stays on your machine until you Submit; a <b>suggestion</b> is a comment the author can apply with one click on GitHub.</span></div>
@@ -94,7 +94,7 @@
   <div class="step mg" style="margin-top:12px"><div class="t"><span class="cnt">4</span>Set Manager / Coordinator action and its refusal reasons</div><div class="n g">context_menu.rs · details_manager.rs · 3 hunks · refusal copy must match docs/guide/roles.md.</div></div>
   <div class="step mg"><div class="t"><span class="cnt">5</span>Not in the tour <span class="chip line tiny" style="margin-left:auto">2 hunks</span></div><div class="n g">docs/guide/roles.md · changelog fragment.</div></div>
 </div></section>
-<aside class="rp"><div class="rtabs"><span class="strip"><span class="rtab on"><svg class="i"><use href="#i-eye"/></svg><span class="lbl">Review</span></span><span class="rtab"><svg class="i"><use href="#i-item"/></svg><span class="lbl">Item</span></span><span class="rtab"><svg class="i"><use href="#i-pr"/></svg><span class="lbl">PR </span>#312</span></span></div>
+<aside class="rp"><div class="rtabs"><span class="strip"><span class="rtab on"><svg class="i"><use href="#i-eye"/></svg><span class="lbl">Review</span></span><span class="rtab"><svg class="i"><use href="#i-item"/></svg><span class="lbl">Item</span></span><span class="rtab"><svg class="i"><use href="#i-pr"/></svg><span class="lbl">PR </span>#312</span></span><span class="paneclose" title="Close the pane (esc): the dock returns to full height">Close<span class="kbd">esc</span></span></div>
 <div class="rp-body">
   <div class="sec"><div class="sec-hd"><span class="car">▾</span>Walkthrough<span class="chips"><span class="chip">5<span class="lbl"> steps</span></span><span class="chip warn">2<span class="lbl"> risks</span></span></span></div><div class="sec-bd"><div class="col" style="margin-top:4px">
     <div class="wrow"><span class="cnt" style="background:var(--success);color:#fff">✓</span><span class="grow trunc">Combine-with-item setting<span class="g"> (proto + settings)</span></span><span class="fnt xs mg">3 hunks</span></div>
@@ -118,10 +118,10 @@
 </div></div>
 <div class="lnote one">
   <div class="m"><h4>Minimal</h4>Icon tabs, chips with numbers only (5, 2, 4), step notes and the viewed-time line dropped, no help card. The file list keeps the viewed bars; the diff keeps threads and the draft suggestion.</div>
-  <div class="c"><h4>Compact</h4>236 px file list without the viewed bars, 280 px review pane kept open because the walkthrough is the navigation, 11 px diff type, shorter head banner, and the step list trimmed to the current step. Branch, head and keys move to the status bar.</div>
+  <div class="c"><h4>Compact</h4>236 px file list without the viewed bars. No right pane: the review pane (walkthrough, agent review, checks, submit) is the main window and the diff docks below it at 188 px; esc closes the pane and the diff gets the window back, ⌘J expands the diff. Also 11 px diff type, shorter head banner, and the step list trimmed to the current step. Branch, head and keys move to the status bar.</div>
   <div class="g"><h4>Guided</h4>Help card with the keys, full banner explaining re-anchoring, step notes under every step, hunk counter and viewed timer, "placeable" state on each draft, the GitHub posting note, and labelled chips throughout.</div>
 </div>
 </div>
-<p class="note"><b>Shared.</b> Left to right: what changed and what have I seen, what the change says, what I think. The stale-head banner and the placeable check on each draft stop a review from landing on the wrong commit. No panel here uses the sidebar colour; the file list and review pane are on the page background with borders.</p>
+<p class="note"><b>Shared.</b> Left to right: what changed and what have I seen, what the change says, what I think. The stale-head banner and the placeable check on each draft stop a review from landing on the wrong commit. No panel here uses the sidebar colour; the file list sits on the page background with a border and the review pane on the pane fill.</p>
 </div>
 <script src="../_shared/overhaul.js"></script><script src="../_shared/layouts.js"></script><script src="../../roles/_shared/mockup-shell.js"></script></body></html>

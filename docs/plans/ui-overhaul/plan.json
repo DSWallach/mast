@@ -141,7 +141,7 @@
    "goal": "Implement REQ-3, REQ-4 to the approved mockups in `docs/design/overhaul/`.",
    "behavior": [
     {
-     "text": "Sidebar grey only on the Overview rail; right pane, settings nav, review file list, contents rail, popover headers and title bar on the page background behind a border; inset fills use the hover tint.",
+     "text": "Panel fills (D-70): sidebar grey only on the Overview rail; in Minimal and Guided the right pane has its own fill (--pane) distinct from the main window and the rail; other panels on the page background behind a border; inset fills use the hover tint.",
      "row": "R3"
     },
     {
@@ -151,7 +151,7 @@
    ],
    "acceptance": [
     "cargo nextest run -p mast-ui -p mast-theme (desktop)",
-    "ui-preview --light-only --screens chat,appearance,walkthrough,artifact",
+    "ui-preview --screens chat,appearance,walkthrough,artifact light and dark",
     "cargo nextest run -p mast-ui colour_rules (desktop)",
     "ui-preview --screens overview-column,needs-you light and dark"
    ],
@@ -186,7 +186,7 @@
    "goal": "Implement REQ-7, REQ-8 to the approved mockups in `docs/design/overhaul/`.",
    "behavior": [
     {
-     "text": "Compact right pane is a 40 px icon rail that opens a drawer; editor panes (Scheduled definition, Review walkthrough) stay open at 280-300 px.",
+     "text": "Compact has no right pane (D-70): the pane becomes the main window and the page's own content (chat, task table, diff) docks along the bottom at 188 px; Cmd-J expands the dock, Esc closes the pane.",
      "row": "R7"
     },
     {
@@ -195,7 +195,7 @@
     }
    ],
    "acceptance": [
-    "ui-flow scenario opening and closing the drawer",
+    "ui-flow scenario opening and closing a pane in Compact",
     "ui-preview --light-only --screens chat --layouts compact",
     "cargo nextest run -p mast-ui status_bar (desktop)",
     "ui-preview --light-only --layouts compact"
@@ -689,13 +689,13 @@
   },
   {
    "id": "REQ-3",
-   "text": "Sidebar grey only on the Overview rail; right pane, settings nav, review file list, contents rail, popover headers and title bar on the page background behind a border; inset fills use the hover tint.",
+   "text": "Panel fills (D-70): sidebar grey only on the Overview rail; in Minimal and Guided the right pane has its own fill (--pane) distinct from the main window and the rail; other panels on the page background behind a border; inset fills use the hover tint.",
    "tickets": [
     "T4"
    ],
    "acceptanceCommands": [
     "cargo nextest run -p mast-ui -p mast-theme (desktop)",
-    "ui-preview --light-only --screens chat,appearance,walkthrough,artifact"
+    "ui-preview --screens chat,appearance,walkthrough,artifact light and dark"
    ],
    "docRequirements": [
     "docs/design/overhaul/IMPLEMENTATION.md § Colour rules (R3, R4)"
@@ -744,12 +744,12 @@
   },
   {
    "id": "REQ-7",
-   "text": "Compact right pane is a 40 px icon rail that opens a drawer; editor panes (Scheduled definition, Review walkthrough) stay open at 280-300 px.",
+   "text": "Compact has no right pane (D-70): the pane becomes the main window and the page's own content (chat, task table, diff) docks along the bottom at 188 px; Cmd-J expands the dock, Esc closes the pane.",
    "tickets": [
     "T5"
    ],
    "acceptanceCommands": [
-    "ui-flow scenario opening and closing the drawer",
+    "ui-flow scenario opening and closing a pane in Compact",
     "ui-preview --light-only --screens chat --layouts compact"
    ],
    "docRequirements": [

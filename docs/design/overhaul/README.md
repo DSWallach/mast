@@ -1,6 +1,6 @@
 # Mast UI overhaul · mockups
 
-HTML mockups for every Mast surface, drawn for the Mast-UI-Overhaul project. Revision 2 (2026-12-03) draws each page three times, once per **Layout** setting (Minimal, Compact, Guided), confines the sidebar colour to the Overview rail and the role colours to role rows, and drops the Industrial and Horizon styles.
+HTML mockups for every Mast surface, drawn for the Mast-UI-Overhaul project. Revision 3 (2026-12-03, D-68 role stripe and D-70 right pane) follows revision 2, which draws each page three times, once per **Layout** setting (Minimal, Compact, Guided), confines the sidebar colour to the Overview rail and the role colours to role rows, and drops the Industrial and Horizon styles.
 
 Open `index.html` from disk. On every page: keys `1`–`3` switch layout, `d` toggles dark; the state lives in the URL hash, so `03-item-page/index.html#dark,Compact` opens a specific view.
 
@@ -11,14 +11,15 @@ Tokens come from `../roles/_shared/mast-tokens.css` (owned by Manager-UI). Compo
 | Layout | Window | Rows | What changes |
 |---|---|---|---|
 | Minimal | 1440 × 900 | 30 px | Dots instead of status words, icon-only buttons and tabs with tooltips, no hints or help cards, one summary chip on closed sections. |
-| Compact | 1280 × 800 | 24 px | 12 px type, 232 px rail, right pane as a 40 px icon rail that opens a drawer, a status bar along the bottom (running, needs you, build, branch, quota). Secondary columns and rows are dropped. |
+| Compact | 1280 × 800 | 24 px | 12 px type, 232 px rail, no right pane (its content takes over the main window and the page's own content, the chat on chat pages, docks along the bottom at 188 px), a status bar along the bottom (running, needs you, build, branch, quota). Secondary columns and rows are dropped. |
 | Guided | 1440 × 900 | 32 px | Status words, labels on every control, full breadcrumbs, hints and provenance lines, key hints, a dismissible help card per page. |
 
 The same places hold the same things in all three; what changes is size, labels and explanations.
 
 ## Colour rules
 
-- `--shell` (the Overview sidebar grey) is used only on the chats / work items rail. Right panes, settings navigation, review file lists, table of contents and popover headers sit on `--bg` behind a border; inset fills (bubbles, callouts, code) use the hover tint.
+- `--shell` (the Overview sidebar grey) is used only on the chats / work items rail. Settings navigation, review file lists, table of contents and popover headers sit on `--bg` behind a border; inset fills (bubbles, callouts, code) use the hover tint.
+- **Right pane (D-70).** In Minimal and Guided the right pane (Item, Team, Changes, files; the Scheduled definition; the Review pane) has its own fill `--pane`, the accent mixed 8% into `--bg` (10% in dark), so it reads apart from both the main window and the grey rail. Compact has no right pane: opening one makes it the main window, and the page's own content (the chat on chat pages, the task table on Scheduled, the diff on Review; on the Item page, the chat you came from) shrinks to a 188 px dock along the bottom with its header, last turn and composer. ⌘J expands the dock; esc or Close shuts the pane and returns the window.
 - **Role stripe (D-68, replaces the earlier role-rows-only rule).** Every chat and work-item row in the rail carries a 3 px accent stripe on its left edge, coloured by the row's role: Manager `--manager` (cyan), Space Manager `--space-manager` (pink), Coordinator `--coordinator` (green), Lead `--lead` (blue), and a worker or plain chat or item the app `--accent`. A work item takes the colour of the role that runs it. Project headers, scheduled tasks and placeholders carry no stripe. Beyond the stripe, role hues appear only on the role's badge avatar, chips that name a role chat, and the Manager row's faint wash.
 - Queued / Building is a hollow accent ring; Needs-you card edges are status colours, never role colours.
 - `--lead` is defined in `_shared/overhaul.css` until Manager-UI adds it to `mast-tokens.css`.
@@ -27,7 +28,7 @@ The same places hold the same things in all three; what changes is size, labels 
 
 | # | Page | What it shows |
 |---|------|---------------|
-| 1 | [Workspace](01-workspace/index.html) | Overview rail, chat with folded tool rows and composer, Item pane (drawer in Compact), status bar in Compact |
+| 1 | [Workspace](01-workspace/index.html) | Overview rail, chat with folded tool rows and composer, Item pane (in Compact, the main window with the chat docked below), status bar in Compact |
 | 2 | [Overview sidebar](02-outline/index.html) | The rail at each layout's width, row anatomy, hover actions, row menu with the **Move under…** submenu (item a696f7c1), view options |
 | 3 | [Work item page](03-item-page/index.html) | Header facts, Work group open, Context and Project closed with chips, glance rail |
 | 4 | [Needs you](04-needs-you/index.html) | Cards grouped by consequence, every kind answerable in place, origin chat tail beside |
