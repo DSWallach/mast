@@ -62,6 +62,13 @@ steps:
   - click: "#space-briefing-ask-1-action-0"
     caption: Click Approve on the first ask.
   - expect:
+      text: "did not report its context window"
+      within: "#transcript-region"
+      timeout_ms: 15000
+    caption: The Space Manager chat opens and runs a turn for the ask.
+  - scroll: { at: "#transcript-region", dy: 400 }
+    caption: Scroll up to the message the ask sent.
+  - expect:
       text: "Approve the search release [release-search]"
       within: "#transcript-region"
       timeout_ms: 10000
