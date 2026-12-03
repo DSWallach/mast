@@ -56,15 +56,20 @@ impl AgentToolsService {
                     && request.text == description
                     && request.effective_kind() == UserActionKind::Approve
             });
+        // Only the user's latest message can approve, and a message approves
+        // one change: the applied operation id is derived from it, so the
+        // recorded operation replays instead of applying a second time.
         let in_chat = user_message_id.is_some_and(|id| {
             self.doc_host.as_ref().and_then(|host| host.open(chat_id).ok())
                 .and_then(|handle| handle.doc().read_entries().ok())
-                .is_some_and(|entries| entries.iter().any(|entry| {
+                .and_then(|entries| {
+                    entries.into_iter().rev().find(|entry| entry.role == mast_doc::MessageRole::User)
+                })
+                .is_some_and(|entry| {
                     entry.id == id
-                        && entry.role == mast_doc::MessageRole::User
                         && matches!(entry.parts.as_slice(), [mast_doc::MessagePart::Text { text, .. }]
                             if text.trim() == command)
-                }))
+                })
         });
         let approved = approval
             .as_ref()
@@ -74,6 +79,18 @@ impl AgentToolsService {
                     && res.outcome.as_deref() == Some("approved")
             });
         if in_chat || approved {
+            let mutation = match (mutation, user_message_id.filter(|_| in_chat)) {
+                (WorkOutlineMutation::SetProjectCoordination(change), Some(message_id)) => {
+                    WorkOutlineMutation::SetProjectCoordination(SetProjectCoordinationParams {
+                        operation_id: agent_tools::operation_id(
+                            chat_id,
+                            &format!("project-coordination-message:{message_id}"),
+                        ),
+                        ..change
+                    })
+                }
+                (other, _) => other,
+            };
             let mut actor = self.work_outline.local_user();
             actor.chat_id = Some(chat_id.to_owned());
             actor.message_id = user_message_id.filter(|_| in_chat).map(str::to_owned);

@@ -172,6 +172,29 @@ fn coordination_edits_validate_before_writing_other_fields() {
 }
 
 #[test]
+fn a_plain_demote_works_from_any_device_but_coordination_needs_the_host() {
+    use mast_proto::ProjectCoordination;
+
+    // This document is device `dev-b`; the Space is hosted on `dev-a`.
+    let mut doc = RegistryDoc::new("dev-b");
+    doc.upsert_space(&space(SPACE, "dev-a", "/tmp/one")).unwrap();
+    let id = create(&mut doc, "foreign-project", None, "Project");
+    let update = |op: &str, is_project, coordination| {
+        WorkOutlineMutation::UpdateWorkItem(UpdateWorkItemParams {
+            work_item_id: id.clone(),
+            changes: WorkItemChanges { is_project, coordination, ..Default::default() },
+            operation_id: op.into(),
+        })
+    };
+    apply(&mut doc, update("mark", Some(true), None)).unwrap();
+    let marked = snap(&doc);
+    assert!(apply(&mut doc, update("set-here", None, Some(ProjectCoordination::Off))).is_err());
+    assert_eq!(snap(&doc), marked);
+    apply(&mut doc, update("demote", Some(false), None)).unwrap();
+    assert!(!snap(&doc).item(&id).unwrap().is_project);
+}
+
+#[test]
 fn waiting_fields_are_written_and_cleared() {
     let mut doc = doc_with_spaces("dev-a");
     let id = create(&mut doc, "create-waiting", None, "Observe");

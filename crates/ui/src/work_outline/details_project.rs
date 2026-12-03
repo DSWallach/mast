@@ -167,11 +167,12 @@ impl WorkItemDetails {
 // TODO(roles-variants): remove after David's pick
 /// Dev-only picker styling switch: `MAST_ROLES_VARIANT` = 1, 2 or 3 (default 1).
 fn roles_variant() -> u8 {
-    match std::env::var("MAST_ROLES_VARIANT").ok().as_deref() {
+    static VARIANT: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *VARIANT.get_or_init(|| match std::env::var("MAST_ROLES_VARIANT").ok().as_deref() {
         Some("2") => 2,
         Some("3") => 3,
         _ => 1,
-    }
+    })
 }
 
 impl WorkItemDetails {

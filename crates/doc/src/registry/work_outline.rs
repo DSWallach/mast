@@ -1492,7 +1492,9 @@ impl RegistryDoc {
             ));
         }
         let becomes_project = p.changes.is_project.unwrap_or(item.is_project);
-        if p.changes.coordination.is_some() || (item.is_project && !becomes_project) {
+        if p.changes.coordination.is_some()
+            || (item.is_project && !becomes_project && item.coordination.is_some())
+        {
             self.require_coordination_owner(&item.space_id)?;
         }
         if p.changes.coordination.is_some() && !becomes_project {
