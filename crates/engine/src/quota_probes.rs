@@ -28,8 +28,9 @@ use crate::EngineError;
 use crate::agent_accounts::{AgentAccounts, lock};
 use crate::quota_admission::{AccountRoute, SubmissionAttempt, SubmissionQuota, claim_submission};
 use crate::quota_broker::{
-    AccountAdmission, AdmissionVerdict, BrokerConfig, Clock, Decision, LocalUsageFallback, ProbeAccount, ProbeError,
-    ProbeReading, Provider, QuotaBroker, Source, SystemClock, UsageProbe,
+    AccountAdmission, AdmissionVerdict, BrokerConfig, Clock, Decision, LocalUsageFallback,
+    ProbeAccount, ProbeError, ProbeReading, Provider, QuotaBroker, Source, SystemClock,
+    UsageProbe,
 };
 use crate::quota_settings::{self, QuotaSettings};
 use crate::token_usage::TokenUsage;
@@ -599,7 +600,7 @@ impl QuotaService {
         let Some(pinned) = provider_of(pinned) else {
             return (LaunchQuota::Proceed, None);
         };
-        if !allow_reroute {
+        if overridden || !allow_reroute {
             return (LaunchQuota::Proceed, None);
         }
         let Ok(broker) = self.broker(accounts, usage, &store_root) else {
@@ -616,7 +617,7 @@ impl QuotaService {
                 matched.push(provider);
             }
         }
-        match broker.preview_launch_scoped(pinned, model, LAUNCH_COST, &matched, overridden) {
+        match broker.preview_launch_explained(pinned, model, LAUNCH_COST, &matched) {
             (Decision::Dispatch(provider), Some(why)) if provider != pinned => {
                 (LaunchQuota::Reroute(harness(provider), why), None)
             }
@@ -810,6 +811,11 @@ impl TurnGate {
         let Some(provider) = provider_of(harness_id) else {
             return self.unavailable(&attempt, harness_id, None);
         };
+        if overridden {
+            // "Ignore quota limits" turns quota management off for this scope:
+            // no probe, no reading, no login check, no reservation.
+            return self.record_overridden(&attempt, harness_id, provider);
+        }
         if let Some(readings) = self.service.0.offline.get() {
             // The offline fixture stands in for the broker: a turn is admitted
             // while its harness reads under the cap, and held otherwise.
@@ -844,7 +850,6 @@ impl TurnGate {
             &route,
             model,
             LAUNCH_COST,
-            overridden,
         )? {
             SubmissionQuota::Proceed { reservation } => {
                 let account = route
@@ -989,6 +994,38 @@ impl TurnGate {
         }
     }
 
+    /// A turn under a quota override starts with no quota check at all. The
+    /// claim and its receipt are still written so a replay is free.
+    fn record_overridden(
+        &self,
+        attempt: &SubmissionAttempt<'_>,
+        harness: HarnessId,
+        provider: Provider,
+    ) -> Result<Option<TurnPermit>, EngineError> {
+        let receipt = serde_json::json!({
+            "provider": provider.slug(),
+            "harness": harness,
+            "verdict": "overridden",
+        });
+        let operation = self
+            .store
+            .quota_operation(attempt.chat_id, attempt.operation_id)?;
+        let claimed = self.store.claim_quota_attempt_checked(
+            &mast_sync::QuotaAttemptRecord {
+                attempt_id: attempt.attempt_id,
+                operation_id: operation.as_deref().unwrap_or(attempt.operation_id),
+                chat_id: attempt.chat_id,
+                receipt: &receipt.to_string(),
+            },
+            attempt.command_id,
+        )?;
+        match claimed {
+            mast_sync::QuotaWrite::Written => Ok(None),
+            mast_sync::QuotaWrite::AlreadyClaimed => Err(EngineError::QuotaAlreadyClaimed),
+            mast_sync::QuotaWrite::Mismatch => Err(EngineError::QuotaMismatch),
+        }
+    }
+
     fn hold_unavailable(
         &self,
         attempt: &SubmissionAttempt<'_>,
@@ -1067,10 +1104,6 @@ fn hold_reason(admission: &AccountAdmission) -> String {
         }
         AdmissionVerdict::AccountRemoved => "the chat's login was removed".into(),
         AdmissionVerdict::PinCleared => "the chat's login changed".into(),
-        AdmissionVerdict::Overridden => "the submission could not be admitted".into(),
-        AdmissionVerdict::OverriddenExhausted => {
-            "the provider's own usage limit is exhausted (quota override active)".into()
-        }
     }
 }
 

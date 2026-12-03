@@ -10,19 +10,14 @@ const SCRIPT_ENV: &str = "MAST_CLAUDE_PRECOMPACT_SCRIPT";
 const SCRIPT: &str = include_str!("precompact.sh");
 
 pub(super) struct PreCompact {
-    tokens: u64,
+    pub(super) tokens: u64,
     dir: TempDir,
 }
 
 impl PreCompact {
-    pub(super) fn prepare(
-        root: &Path,
-        window: u64,
-        native_window: u64,
-    ) -> io::Result<Option<Self>> {
-        if window >= native_window {
-            return Ok(None);
-        }
+    /// The hook for an autonomous run at `window`, whatever that window is:
+    /// compaction at 85% applies at the native 200K and at 1M alike.
+    pub(super) fn prepare(root: &Path, window: u64) -> io::Result<Option<Self>> {
         let tokens = crate::compaction::threshold_tokens(window);
         // Claude rejects values under 100K. Keep its existing window handling
         // for older chats with a custom choice too small for the flag.
@@ -76,7 +71,7 @@ mod tests {
     #[test]
     fn script_is_private_for_the_lifetime_of_the_run() {
         let root = tempfile::tempdir().unwrap();
-        let hook = PreCompact::prepare(root.path(), 250_000, 1_000_000)
+        let hook = PreCompact::prepare(root.path(), 250_000)
             .unwrap()
             .unwrap();
         let path = hook.dir.path().join("precompact.sh");

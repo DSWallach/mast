@@ -488,12 +488,6 @@ pub enum AdmissionVerdict {
     AccountRemoved,
     /// The chat's login pin changed after the run resolved it.
     PinCleared,
-    /// A quota override covers this scope: caps and reservations were skipped.
-    /// The provider's own refusal still ends the run.
-    Overridden,
-    /// A quota override covers this scope, but the provider's reading is
-    /// already exhausted (100%), so the work holds or fails over.
-    OverriddenExhausted,
 }
 
 impl AdmissionVerdict {
@@ -541,10 +535,10 @@ pub struct AccountAdmission {
 }
 
 impl AccountAdmission {
-    /// Whether the submission may reach the provider. A reservation is taken
-    /// except under a quota override, which never reserves.
+    /// Whether the submission may reach the provider: a reservation was taken.
+    /// A quota override never reaches the broker (the gate skips every check).
     pub fn admitted(&self) -> bool {
-        self.reservation.is_some() || self.verdict == AdmissionVerdict::Overridden
+        self.reservation.is_some()
     }
 }
 
@@ -1009,6 +1003,16 @@ fn window_hours(label: &str) -> Option<f32> {
         None
     }
 }
+
+/// How long after a launch its usage may still be missing from a provider
+/// reading. A reservation older than this at observation time is dropped.
+///
+/// The lag is deliberate: a launch's usage can appear in a reading up to this
+/// long after it started, so a reservation taken inside the window before an
+/// observation still counts (the reading may not include it yet). One older
+/// than the window is assumed to be in the figure already. A reading that
+/// lags longer than this undercounts briefly until the next poll.
+const RESERVATION_SETTLE: Duration = Duration::from_secs(60);
 
 /// The 5-hour session window is the length `LAUNCH_COST` was sized for.
 const WINDOW_COST_REFERENCE_HOURS: f32 = 5.0;
@@ -1591,11 +1595,14 @@ impl QuotaBroker {
             && authoritative_fraction(reading).is_some()
             && !reset_passed(reading, self.clock.now())
         {
-            let max_age = self.interval(provider);
+            // A reservation taken a settle period before this observation is
+            // already inside the reading's usage; keeping it would count the
+            // launch twice (94% used + 6% reserved read as 100%).
+            let settle = chrono::Duration::from_std(RESERVATION_SETTLE)
+                .map_or_else(|_| self.interval(provider), |s| s.min(self.interval(provider)));
             let pool = account.map(|account| account.pool);
             state.reservations.retain(|_, r| {
-                r.provider != provider || r.pool != pool
-                    || now - r.taken_at < max_age || r.taken_at >= observed_at
+                r.provider != provider || r.pool != pool || r.taken_at + settle >= observed_at
             });
         }
         let outcome = ProbeOutcome::of(&result);
@@ -1883,6 +1890,7 @@ impl QuotaBroker {
     /// [`Self::dispatch_on_source`] scoped to `model`'s applicable windows and
     /// reservations. When `model` is `None` or cannot be mapped to a group,
     /// falls back conservatively in both directions.
+    #[allow(clippy::too_many_arguments)]
     pub fn dispatch_on_source_for_model(
         &self,
         provider: Provider,
@@ -1891,32 +1899,6 @@ impl QuotaBroker {
         unverified_because: Option<AdmissionVerdict>,
         model: Option<&str>,
         cost: f32,
-    ) -> AccountAdmission {
-        self.dispatch_on_source_scoped(
-            provider,
-            source,
-            account,
-            unverified_because,
-            model,
-            cost,
-            false,
-        )
-    }
-
-    /// [`Self::dispatch_on_source_for_model`] under a quota override when
-    /// `overridden`: the soft, hard and freeze caps and in-flight reservations
-    /// do not apply and nothing is reserved. Only an exhausted reading (the
-    /// provider's own limit, 100%) or a login problem still holds the work.
-    #[allow(clippy::too_many_arguments)]
-    pub fn dispatch_on_source_scoped(
-        &self,
-        provider: Provider,
-        source: &Source,
-        account: Option<ProbeAccount>,
-        unverified_because: Option<AdmissionVerdict>,
-        model: Option<&str>,
-        cost: f32,
-        overridden: bool,
     ) -> AccountAdmission {
         let mut state = self.lock_state();
         let now = self.clock.now();
@@ -1933,11 +1915,7 @@ impl QuotaBroker {
             limiting_reset_at: None,
             pending_fraction: None,
             policy: config.policy,
-            cap: if overridden {
-                1.0
-            } else {
-                config.cap_for(config.policy, provider)
-            },
+            cap: config.cap_for(config.policy, provider),
             reservation: None,
             reading_detail: None,
         };
@@ -1954,13 +1932,7 @@ impl QuotaBroker {
             return receipt;
         };
         let Some(entry) = entry else {
-            // No reading yet says nothing about the provider's own limit, and
-            // under a quota override only that limit can refuse.
-            receipt.verdict = if overridden {
-                AdmissionVerdict::Overridden
-            } else {
-                AdmissionVerdict::ReadingMissing
-            };
+            receipt.verdict = AdmissionVerdict::ReadingMissing;
             return receipt;
         };
         receipt.polled_at = entry.last_polled;
@@ -1972,33 +1944,6 @@ impl QuotaBroker {
         }
         if let Some(verdict) = failure {
             receipt.verdict = verdict;
-            return receipt;
-        }
-        if overridden {
-            // Only the provider's own limit can refuse: caps, reservations
-            // and the freshness of the reading do not apply.
-            receipt.account_matched = entry.account == Some(account);
-            if !receipt.account_matched {
-                receipt.verdict = AdmissionVerdict::AccountMismatch;
-                return receipt;
-            }
-            let used = (!self.is_stale_in(&state, provider, source, now))
-                .then(|| {
-                    entry.reading.as_ref().filter(|r| !r.windows.is_empty()).and_then(|reading| {
-                        evaluate_reading_for_model(&state, provider, source, reading, model, 0.0)
-                    })
-                })
-                .flatten();
-            if let Some((_, limiting)) = used {
-                receipt.usage_fraction = Some(limiting.used);
-                receipt.limiting_source = Some(limiting.ordinal);
-                receipt.limiting_reset_at = limiting.resets_at;
-                if limiting.used >= 1.0 {
-                    receipt.verdict = AdmissionVerdict::OverriddenExhausted;
-                    return receipt;
-                }
-            }
-            receipt.verdict = AdmissionVerdict::Overridden;
             return receipt;
         }
         if entry.incomplete {
@@ -2134,25 +2079,6 @@ impl QuotaBroker {
         (decision, Some(RerouteWhy { pinned_fits, detail }))
     }
 
-    /// [`Self::preview_launch_explained`] under a quota override when
-    /// `overridden`: stay on `pinned` until its reading is exhausted, then take
-    /// the eligible provider with the most room. Caps, soft-cap preference and
-    /// in-flight reservations are ignored.
-    pub(crate) fn preview_launch_scoped(
-        &self,
-        pinned: Provider,
-        model: Option<&str>,
-        cost: f32,
-        eligible: &[Provider],
-        overridden: bool,
-    ) -> (Decision, Option<RerouteWhy>) {
-        if !overridden {
-            return self.preview_launch_explained(pinned, model, cost, eligible);
-        }
-        let state = self.lock_state();
-        self.decide_overridden(&state, pinned, model, cost, self.clock.now(), eligible)
-    }
-
     /// What decides whether `provider` can take a launch: no reading, sign-in,
     /// a stale reading, or the limiting window against the hard cap with the
     /// in-flight share and the launch cost spelled out.
@@ -2200,12 +2126,13 @@ impl QuotaBroker {
         // comparison instead, so the figure never contradicts the verdict.
         let (total, versus) = if !fit && u + f + c <= tenths(cap, true) {
             let exact = (f64::from(limiting.used) + f64::from(limiting.pending) + f64::from(limiting.cost)) * 100.0;
-            let digits = format!("{exact:.6}");
+            // A window cannot be more than full, so the sum shows at most 100%.
+            let digits = format!("{:.6}", exact.min(100.0));
             let digits = digits.trim_end_matches('0').trim_end_matches('.');
             let op = if exact > f64::from(cap) * 100.0 + 1e-9 { ">" } else { ">=" };
             (format!("{digits}%"), format!("{op} the {cap_text} hard cap"))
         } else {
-            (from_tenths(u + f + c), format!("vs the {cap_text} hard cap"))
+            (from_tenths((u + f + c).min(1000)), format!("vs the {cap_text} hard cap"))
         };
         let figure = format!(
             "{label} {} + {} in flight + {} launch cost = {total} {versus}",
@@ -2352,80 +2279,6 @@ impl QuotaBroker {
             ),
             ProviderQuotaPolicy::BalancedFailover => {
                 self.decide_balanced(state, pinned, model, cost, now, eligible)
-            }
-        }
-    }
-
-    /// The provider's own used fraction, without in-flight reservations;
-    /// `None` when unknown or stale. Exhausted at 100%.
-    fn used_unreserved(
-        &self,
-        state: &State,
-        provider: Provider,
-        model: Option<&str>,
-        now: DateTime<Utc>,
-    ) -> Option<f32> {
-        let source = Source::Default;
-        let entry = state.entry(provider, &source)?;
-        if entry.needs_sign_in || self.is_stale_in(state, provider, &source, now) {
-            return None;
-        }
-        let reading = entry.reading.as_ref().filter(|r| !r.windows.is_empty())?;
-        let (_, limiting) = evaluate_reading_for_model(state, provider, &source, reading, model, 0.0)?;
-        Some(limiting.used)
-    }
-
-    fn decide_overridden(
-        &self,
-        state: &State,
-        pinned: Provider,
-        model: Option<&str>,
-        cost: f32,
-        now: DateTime<Utc>,
-        eligible: &[Provider],
-    ) -> (Decision, Option<RerouteWhy>) {
-        let model_for = |p: Provider| (p == pinned).then_some(model).flatten();
-        let used = |p: Provider| self.used_unreserved(state, p, model_for(p), now);
-        let exhausted = |p: Provider| used(p).is_some_and(|f| f >= 1.0);
-        if !eligible.contains(&pinned) {
-            // No verified reading for the pinned provider: it is not known to
-            // be exhausted, so the override keeps it.
-            return (Decision::Dispatch(pinned), None);
-        }
-        if !exhausted(pinned) {
-            return (Decision::Dispatch(pinned), None);
-        }
-        let best = eligible
-            .iter()
-            .copied()
-            .filter(|p| *p != pinned && !exhausted(*p))
-            .min_by(|a, b| {
-                used(*a)
-                    .unwrap_or(1.0)
-                    .total_cmp(&used(*b).unwrap_or(1.0))
-                    .then(a.cmp(b))
-            });
-        match best {
-            Some(provider) => (
-                Decision::Dispatch(provider),
-                Some(RerouteWhy {
-                    pinned_fits: false,
-                    detail: format!(
-                        "{} is exhausted (quota limits overridden for this launch), so {} instead; {}; {}.",
-                        pinned.display(),
-                        provider.display(),
-                        Self::figures_locked(state, provider),
-                        Self::figures_locked(state, pinned),
-                    ),
-                }),
-            ),
-            None => {
-                let resume_at = eligible
-                    .iter()
-                    .copied()
-                    .filter_map(|p| self.room_again_at(state, p, model_for(p), cost, now))
-                    .min();
-                (Decision::PauseAll { resume_at }, None)
             }
         }
     }
@@ -3578,11 +3431,16 @@ mod tests {
         assert!(admit(Some(other_pool)).is_some());
         assert!(admit(Some(rotated_login)).is_none());
 
+        // 75s after `first`: a fresh reading has settled it, so it no longer
+        // counts a second time and one more launch fits under the cap.
         clock.advance(Duration::from_secs(30));
         *samples.lock().unwrap() = (sample(90), Some(rotated_login));
         broker.poll_due();
+        let settled = admit(Some(rotated_login)).unwrap();
         assert!(admit(Some(rotated_login)).is_none());
         broker.release(first);
+        assert!(admit(Some(rotated_login)).is_none());
+        broker.release(settled);
         assert!(admit(Some(rotated_login)).is_some());
     }
 
@@ -4827,6 +4685,77 @@ mod tests {
         }
     }
 
+    fn agy_split_reading(gemini_week: f32, claude_gpt: f32) -> Result<ProbeReading, ProbeError> {
+        Ok(ProbeReading {
+            windows: vec![
+                agy_window("Gemini Models · Week", "Gemini Models", gemini_week, None, &["Gemini 4 Neon"]),
+                agy_window(
+                    "Claude and GPT models · 5h",
+                    "Claude and GPT models",
+                    claude_gpt,
+                    None,
+                    &["Claude Sonnet 5.5", "GPT 4o"],
+                ),
+            ],
+            credit_budget_fraction: None,
+        })
+    }
+
+    #[test]
+    fn a_reservation_older_than_the_settle_is_not_counted_again_after_a_fresh_reading() {
+        let (b, clock, readings, _) = rig(None);
+        set(&readings, 0.1, 0.94, 0.1);
+        b.set_orchestration_active(true);
+        b.poll_due();
+        clock.advance(Duration::from_secs(20));
+        for _ in 0..3 {
+            b.reserve(Provider::ClaudeCode, 0.02);
+        }
+        assert!((b.effective_fraction(Provider::ClaudeCode).unwrap() - 1.0).abs() < 1e-5);
+        // The next poll (90s) reads the launches' usage, so 94% stays 94%.
+        clock.advance(Duration::from_secs(70));
+        b.poll_due();
+        let seen = b.effective_fraction(Provider::ClaudeCode).unwrap();
+        assert!((seen - 0.94).abs() < 1e-5, "{seen}");
+    }
+
+    #[test]
+    fn a_reservation_inside_the_settle_still_counts_after_a_fresh_reading() {
+        let (b, clock, readings, _) = rig(None);
+        set(&readings, 0.1, 0.5, 0.1);
+        b.set_orchestration_active(true);
+        b.poll_due();
+        clock.advance(Duration::from_secs(80));
+        b.reserve(Provider::ClaudeCode, 0.02);
+        clock.advance(Duration::from_secs(10));
+        b.poll_due();
+        let seen = b.effective_fraction(Provider::ClaudeCode).unwrap();
+        assert!((seen - 0.52).abs() < 1e-5, "{seen}");
+    }
+
+    #[test]
+    fn the_capped_note_never_shows_a_total_above_a_full_window() {
+        let (b, _c, readings, _) = rig(None);
+        set(&readings, 0.0, 0.1, 0.1);
+        readings
+            .lock()
+            .unwrap()
+            .insert(Provider::Antigravity, agy_split_reading(1.0, 0.2));
+        b.set_orchestration_active(true);
+        b.poll_due();
+        b.reserve(Provider::Antigravity, 0.01);
+        let state = b.lock_state();
+        let note = b.pinned_state_locked(
+            &state,
+            &b.config(),
+            Provider::Antigravity,
+            Some("gemini-4-neon"),
+            0.02,
+            b.clock.now(),
+        );
+        assert!(!note.contains("101%") && note.contains("= 100%"), "{note}");
+    }
+
     #[test]
     fn model_group_matching_handles_normalization_collisions_splits_and_union() {
         let reading = ProbeReading {
@@ -5737,141 +5666,5 @@ mod tests {
         let state = b.lock_state();
         let entry = state.entry(Provider::ClaudeCode, &Source::Default).unwrap();
         assert!(entry.reading.is_none() && entry.reading_at.is_none());
-    }
-
-    fn override_broker(used: f32) -> (QuotaBroker, ProbeAccount) {
-        let clock = Arc::new(MockClock::new(Utc::now()));
-        let login = ProbeAccount::new([1; 32], [2; 32]);
-        let sample = ProbeReading {
-            windows: vec![window(used, Some(clock.now() + chrono::TimeDelta::seconds(3600)))],
-            credit_budget_fraction: None,
-        };
-        let broker = QuotaBroker::new(
-            BrokerConfig::default(),
-            Box::new(SharedClock(clock)),
-            Box::new(BoundClaudeProbe(Arc::new(Mutex::new((sample, Some(login)))))),
-            Box::new(FakeFallback(None)),
-        )
-        .unwrap();
-        broker.set_orchestration_active(true);
-        broker.poll_due();
-        (broker, login)
-    }
-
-    fn submit(broker: &QuotaBroker, login: ProbeAccount, overridden: bool) -> AccountAdmission {
-        broker.dispatch_on_source_scoped(
-            Provider::ClaudeCode,
-            &Source::Default,
-            Some(login),
-            None,
-            None,
-            0.02,
-            overridden,
-        )
-    }
-
-    #[test]
-    fn override_skips_caps_and_reservations_only_for_its_scope() {
-        let (broker, login) = override_broker(0.97);
-        // Past the 85% hard cap: the plain scope is capped, the overridden one runs.
-        let plain = submit(&broker, login, false);
-        assert_eq!(plain.verdict, AdmissionVerdict::Capped);
-        assert!(!plain.admitted());
-        let overridden = submit(&broker, login, true);
-        assert_eq!(overridden.verdict, AdmissionVerdict::Overridden);
-        assert!(overridden.admitted());
-        assert_eq!(overridden.reservation, None, "an override never reserves");
-        assert_eq!(overridden.cap, 1.0);
-        assert_eq!(broker.reservations_issued(), 0);
-        // Another scope is unaffected afterwards.
-        assert_eq!(submit(&broker, login, false).verdict, AdmissionVerdict::Capped);
-    }
-
-    #[test]
-    fn override_ignores_in_flight_reservations_and_leaves_none_behind() {
-        let (broker, login) = override_broker(0.10);
-        let stale = broker.reserve(Provider::ClaudeCode, 0.80);
-        assert_eq!(submit(&broker, login, false).verdict, AdmissionVerdict::Capped);
-        assert_eq!(submit(&broker, login, true).verdict, AdmissionVerdict::Overridden);
-        broker.release(stale);
-        assert_eq!(submit(&broker, login, false).verdict, AdmissionVerdict::Reserved);
-        // The override took nothing from the plain scope's share.
-        assert_eq!(broker.reservations_issued(), 2);
-    }
-
-    #[test]
-    fn override_admits_when_no_reading_exists_yet() {
-        let acct = ProbeAccount::new([12; 32], [13; 32]);
-        let b = QuotaBroker::new(
-            BrokerConfig::default(),
-            Box::new(MockClock::new(Utc::now())),
-            Box::new(FakeProbe(Default::default(), Default::default())),
-            Box::new(FakeFallback(None)),
-        )
-        .unwrap();
-        let plain = b.dispatch_on_source_scoped(
-            Provider::ClaudeCode, &Source::Default, Some(acct), None, None, 0.02, false,
-        );
-        assert_eq!(plain.verdict, AdmissionVerdict::ReadingMissing);
-        let over = b.dispatch_on_source_scoped(
-            Provider::ClaudeCode, &Source::Default, Some(acct), None, None, 0.02, true,
-        );
-        assert_eq!(over.verdict, AdmissionVerdict::Overridden);
-        assert!(over.admitted());
-    }
-
-    #[test]
-    fn override_still_holds_when_the_provider_is_exhausted_or_the_login_is_wrong() {
-        let (broker, login) = override_broker(1.0);
-        let exhausted = submit(&broker, login, true);
-        assert_eq!(exhausted.verdict, AdmissionVerdict::OverriddenExhausted);
-        assert!(!exhausted.admitted());
-        assert_eq!(exhausted.usage_fraction, Some(1.0));
-        let other = ProbeAccount::new([9; 32], [9; 32]);
-        let (broker, _) = override_broker(0.2);
-        assert_eq!(submit(&broker, other, true).verdict, AdmissionVerdict::AccountMismatch);
-        assert_eq!(
-            broker
-                .dispatch_on_source_scoped(Provider::ClaudeCode, &Source::Default, None, None, None, 0.02, true)
-                .verdict,
-            AdmissionVerdict::AccountUnverified
-        );
-    }
-
-    #[test]
-    fn overridden_launch_stays_pinned_until_exhausted_then_fails_over() {
-        let (b, clock, readings, _) = rig(None);
-        b.set_orchestration_active(true);
-        // Codex is past the hard cap and every soft cap; agy has room.
-        set(&readings, 0.20, 0.50, 0.93);
-        b.poll_due();
-        let all = Provider::ALL;
-        assert!(matches!(
-            b.preview_launch_scoped(Provider::Codex, None, 0.02, &all, false).0,
-            Decision::Dispatch(p) if p != Provider::Codex
-        ));
-        assert_eq!(
-            b.preview_launch_scoped(Provider::Codex, None, 0.02, &all, true),
-            (Decision::Dispatch(Provider::Codex), None),
-            "an override runs on the assigned provider past the caps"
-        );
-        // Codex refuses (100%): fail over to the provider with the most room.
-        clock.advance(Duration::from_secs(180));
-        set(&readings, 0.20, 0.50, 1.0);
-        b.poll_due();
-        let (decision, why) = b.preview_launch_scoped(Provider::Codex, None, 0.02, &all, true);
-        assert_eq!(decision, Decision::Dispatch(Provider::Antigravity));
-        let why = why.expect("an exhausted pinned provider explains the move");
-        assert!(!why.pinned_fits);
-        assert!(why.detail.contains("exhausted"), "{}", why.detail);
-        // Every provider exhausted: nothing to fail over to.
-        clock.advance(Duration::from_secs(180));
-        set(&readings, 1.0, 1.0, 1.0);
-        b.poll_due();
-        assert!(matches!(
-            b.preview_launch_scoped(Provider::Codex, None, 0.02, &all, true),
-            (Decision::PauseAll { .. }, None)
-        ));
-        assert_eq!(b.reservations_issued(), 0, "previews reserve nothing");
     }
 }

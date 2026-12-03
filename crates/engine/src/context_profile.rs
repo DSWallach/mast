@@ -934,6 +934,28 @@ mod tests {
         }
     }
 
+    /// The envelope text a worker on `harness` is handed. The compiler takes no
+    /// harness input, so the argument only names who receives the text; the
+    /// golden proves it stays that way.
+    fn envelope_for(_harness: mast_proto::HarnessId, role: ProfileRole, tier: PacketTier) -> String {
+        compiled(role, tier, &["crates/core/lib.rs"], None, true).text
+    }
+
+    #[test]
+    fn compiled_envelope_text_is_harness_independent_and_locks_compiled_text_only() {
+        use mast_proto::HarnessId::*;
+        let golden_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/context_profile/worker_tier2.golden.txt");
+        let first = envelope_for(ClaudeCode, ProfileRole::Worker, PacketTier::Tier2);
+        if std::env::var_os("MAST_UPDATE_GOLDEN").is_some() {
+            std::fs::write(&golden_path, &first).unwrap();
+        }
+        let golden = std::fs::read_to_string(&golden_path).unwrap_or_else(|e| panic!("golden file missing ({e}); text was:\n<<<{first}>>>"));
+        assert!(!golden.is_empty());
+        for harness in [ClaudeCode, Codex, Cursor, Antigravity] {
+            assert_eq!(envelope_for(harness, ProfileRole::Worker, PacketTier::Tier2), golden, "{harness:?}");
+        }
+    }
+
     fn compiled(role: ProfileRole, tier: PacketTier, owned: &[&str], budget: Option<u32>, read_slice: bool) -> CompiledSlice {
         let (sections, _) = parse_agents(AGENTS);
         let (profiles, _) = parse_profiles(PROFILES);

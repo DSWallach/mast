@@ -13,6 +13,9 @@ use mast_proto::{AgentEvent, DoneStatus, HarnessId, Model, ReasoningLevel, RunRe
 use mast_rpc::methods;
 use serde_json::{Value, json};
 
+#[path = "../../../test_support/isolation.rs"]
+mod test_isolation;
+
 const SPACE: &str = "space-1";
 const PARENT: &str = "chat-parent";
 

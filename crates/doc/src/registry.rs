@@ -2028,6 +2028,25 @@ impl RegistryDoc {
         Ok(true)
     }
 
+    /// Engine-owned: record that quota failover moved this chat's launch off
+    /// the requested harness (a JSON object: requested and actual harness and
+    /// model, and the reason). The first value wins, so a replay keeps it.
+    pub fn set_chat_launch_failover_if_absent(&mut self, chat_id: &str, failover: Value) -> Result<bool, DocError> {
+        if !self.row_exists(KIND_CHATS, chat_id) {
+            return Ok(false);
+        }
+        if self.row(KIND_CHATS, chat_id).is_some_and(|row| row.fields.contains_key("launchFailover")) {
+            return Ok(false);
+        }
+        self.write(
+            KIND_CHATS,
+            chat_id,
+            OpKind::Update,
+            fields([("launchFailover", failover)]),
+        );
+        Ok(true)
+    }
+
     /// Engine-owned: the scheduled task an imported chat is a run of.
     pub fn set_chat_scheduled_task(&mut self, chat_id: &str, task: &str) -> Result<bool, DocError> {
         if !self.row_exists(KIND_CHATS, chat_id) {

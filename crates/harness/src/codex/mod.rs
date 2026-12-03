@@ -875,6 +875,7 @@ impl CodexHarness {
             interrupt_grace: self.interrupt_grace,
             kill_grace: self.kill_grace,
             stderr_tail,
+            account_home: self.account_home.clone(),
         }));
 
         Ok(futures::stream::unfold(event_rx, |mut rx| async move {
@@ -905,6 +906,8 @@ struct Session {
     kill_grace: Duration,
     /// Rolling stderr tail for the crash message on an unexpected exit.
     stderr_tail: crate::StderrTail,
+    /// The owning account's home, for its model-info cache.
+    account_home: Option<PathBuf>,
 }
 
 /// Turn-routing state (port of codex.ts's activeTurnId/completedTurnIds): the
@@ -1109,16 +1112,18 @@ fn thread_start_params(request: &RunRequest, title_only: bool) -> serde_json::Ma
 
 /// Compact an autonomous run early through Codex's own
 /// `model_auto_compact_token_limit`, at the share of its selected window that
-/// every harness uses. Without a selected window Codex keeps its default.
+/// every harness uses. With no selected window the model's own default window
+/// applies; Codex keeps its default only when that is unknown too.
 fn with_autocompact(
     params: &mut serde_json::Map<String, Value>,
     request: &RunRequest,
     tools: Option<&crate::AgentToolsInjection>,
+    account_home: Option<&std::path::Path>,
 ) {
     if !tools.is_some_and(|tools| tools.autonomous_leaf) {
         return;
     }
-    let Some(window) = context::selected(request) else {
+    let Some(window) = context::effective_window(request, account_home) else {
         return;
     };
     params
@@ -1184,6 +1189,7 @@ async fn run_session(session: Session) {
         interrupt_grace,
         kill_grace,
         stderr_tail,
+        account_home,
     } = session;
     let RunControls {
         request_input,
@@ -1222,7 +1228,7 @@ async fn run_session(session: Session) {
     let mcp_tools = crate::context_profile::injected_server(profile, agent_tools.as_ref());
     with_agent_tools(&mut start_params, mcp_tools);
     if !title_only {
-        with_autocompact(&mut start_params, &request, agent_tools.as_ref());
+        with_autocompact(&mut start_params, &request, agent_tools.as_ref(), account_home.as_deref());
     }
 
     // ---- handshake + thread + first turn (interruptible) ------------------
@@ -2489,17 +2495,29 @@ mod tests {
             args: vec!["mcp".into()], env: Default::default(),
         };
         let mut start = thread_start_params(&request, false);
-        with_autocompact(&mut start, &request, Some(&tools));
-        assert!(!start.contains_key("config"), "no selected window keeps the default");
+        with_autocompact(&mut start, &request, Some(&tools), None);
+        assert!(!start.contains_key("config"), "no selected window and no model info keeps the default");
         request.model_options.insert("contextWindow".into(), json!("200000"));
         let mut start = thread_start_params(&request, false);
-        with_autocompact(&mut start, &request, Some(&tools));
+        with_autocompact(&mut start, &request, Some(&tools), None);
         assert_eq!(start["config"]["model_auto_compact_token_limit"], json!(170000));
         assert_eq!(start["config"]["model_context_window"], json!(200000));
         assert_eq!(thread_resume_params(&start, "t")["config"]["model_auto_compact_token_limit"], json!(170000));
+        // No selection: the model's own default window from the CLI cache.
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("models_cache.json"),
+            r#"{"models":[{"slug":"m1","context_window":272000,"max_context_window":272000}]}"#,
+        )
+        .unwrap();
+        let mut unselected = instruction_request(None, mast_proto::InstructionTransition::Fresh);
+        unselected.model = Some("m1".into());
+        let mut start = thread_start_params(&unselected, false);
+        with_autocompact(&mut start, &unselected, Some(&tools), Some(home.path()));
+        assert_eq!(start["config"]["model_auto_compact_token_limit"], json!(231200));
         tools.autonomous_leaf = false;
         let mut start = thread_start_params(&request, false);
-        with_autocompact(&mut start, &request, Some(&tools));
+        with_autocompact(&mut start, &request, Some(&tools), None);
         assert!(start["config"].get("model_auto_compact_token_limit").is_none());
     }
 

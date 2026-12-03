@@ -1,6 +1,9 @@
 //! The live antigravity probes identify as Mast, and still scrub both the
 //! current `MAST_*` and legacy `ZERON_*` environment variables.
 
+#[path = "../../../test_support/isolation.rs"]
+mod test_isolation;
+
 fn read(path: &str) -> String {
     std::fs::read_to_string(format!("{}/examples/{path}", env!("CARGO_MANIFEST_DIR"))).unwrap()
 }

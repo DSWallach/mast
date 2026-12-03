@@ -2645,7 +2645,9 @@ fn quota_windows_complete(harness: HarnessId, usage: &UsageSnapshot) -> bool {
                 })
                 && (!codex_plan_has_session(usage.plan_label.as_deref()) || has("Session"))
         }
-        HarnessId::ClaudeCode => has("Session") && has("Week"),
+        // A plan without a 5-hour limit, or an idle one, sends no Session window;
+        // the Week alone is a complete reading and the broker caps what arrives.
+        HarnessId::ClaudeCode => has("Week"),
         HarnessId::Antigravity => {
             !usage.windows.is_empty()
                 && usage.windows.iter().all(|window| {
@@ -4244,8 +4246,9 @@ mod tests {
                 &snapshot(plan, vec![("Session", 0.1), ("Week", 0.0)])
             ));
         }
-        // Claude still needs both of its windows.
-        assert!(!quota_windows_complete(HarnessId::ClaudeCode, &snapshot("", vec![("Week", 0.1)])));
+        // Claude needs its Week; the Session is optional (plans without a 5-hour window).
+        assert!(quota_windows_complete(HarnessId::ClaudeCode, &snapshot("", vec![("Week", 0.1)])));
+        assert!(!quota_windows_complete(HarnessId::ClaudeCode, &snapshot("", vec![("Session", 0.1)])));
         assert!(quota_windows_complete(
             HarnessId::ClaudeCode,
             &snapshot("", vec![("Session", 0.1), ("Week", 0.1)])

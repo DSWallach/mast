@@ -140,6 +140,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_unknown_capability_maps_to_no_tool_and_keeps_the_known_ones() {
+        let mapped = tools_for(&[
+            Capability::Unknown("claude-tools-future".into()),
+            Capability::Edit,
+            Capability::Unknown("claude-tools-future".into()),
+        ]);
+        assert_eq!(mapped.join(","), "Read,Edit,Write");
+    }
+
+    #[test]
     fn profile_sets_native_tools_sources_and_memory() {
         let mut command = Command::new("claude");
         apply(

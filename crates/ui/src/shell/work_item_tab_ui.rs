@@ -136,7 +136,11 @@ impl Shell {
         }
         let state = self.state.clone();
         let shell = cx.weak_entity();
-        let details = cx.new(|cx| WorkItemDetails::new(state, shell, space_id, item_id, cx));
+        let details = cx.new(|cx| {
+            let mut details = WorkItemDetails::new(state, shell, space_id, item_id, cx);
+            details.panel_surface = true;
+            details
+        });
         self.sync_work_item_details(&details, cx);
         let events = cx.subscribe(&details, move |this: &mut Self, _, event, cx| match event {
             // `request_close` already confirmed any discard.
