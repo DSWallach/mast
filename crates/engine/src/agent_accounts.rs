@@ -3246,6 +3246,7 @@ fn claude_usage_windows(body: &serde_json::Value) -> Option<UsageSnapshot> {
             windows.push(w);
         }
     }
+    claude_limit_windows(body, &mut windows);
     // The credit budget rides along with rate windows; alone it is not a
     // snapshot (the UI then says "Usage unavailable").
     if !windows.is_empty()
@@ -3279,6 +3280,66 @@ fn claude_usage_windows(body: &serde_json::Value) -> Option<UsageSnapshot> {
         stale_for: None,
         observed_age: Duration::ZERO,
     })
+}
+
+/// Weekly windows that Claude's usage endpoint reports only in its `limits`
+/// list, appended to `windows`. A model-scoped weekly limit, such as Fable's
+/// (`{"kind": "weekly_scoped", "scope": {"model": {"display_name": "Fable"}},
+/// "percent_precise": 2.9}`, seen 2026-12-03 with no `seven_day_fable` key),
+/// becomes a `"Fable Week"` window scoped to that family, so Fable chats are
+/// capped on it and other models are not. A family that a `seven_day_<x>` bucket
+/// already gave is not added twice. `weekly_all` fills in `"Week"` only when
+/// `seven_day` was missing. The limit is read whatever its `is_active` says, because
+/// an inactive limit can still fill. A limit with no model scope (a surface-only
+/// one, say) is skipped, because nothing yet says which work it limits.
+fn claude_limit_windows(body: &serde_json::Value, windows: &mut Vec<ScopedUsageWindow>) {
+    let Some(limits) = body.get("limits").and_then(|v| v.as_array()) else {
+        return;
+    };
+    for limit in limits {
+        let Some(used) = limit
+            .get("percent_precise")
+            .and_then(|v| v.as_f64())
+            .or_else(|| limit.get("percent").and_then(|v| v.as_f64()))
+        else {
+            continue;
+        };
+        let (label, scope) = match limit.get("kind").and_then(|v| v.as_str()) {
+            Some("weekly_all") => {
+                if windows.iter().any(|w| w.label == "Week") {
+                    continue;
+                }
+                ("Week".to_string(), UsageWindowScope::AccountWide)
+            }
+            Some("weekly_scoped") => {
+                let model = limit.get("scope").and_then(|s| s.get("model"));
+                let Some(family) = model
+                    .and_then(|m| m.get("display_name").or_else(|| m.get("id")))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                else {
+                    continue;
+                };
+                let known = windows.iter().any(|w| {
+                    matches!(&w.scope, UsageWindowScope::ModelFamily(f) if f.eq_ignore_ascii_case(family))
+                });
+                if known {
+                    continue;
+                }
+                (format!("{family} Week"), UsageWindowScope::ModelFamily(family.to_string()))
+            }
+            _ => continue,
+        };
+        windows.push(ScopedUsageWindow {
+            label,
+            used_fraction: (used / 100.0) as f32,
+            resets_at: parse_when(limit.get("resets_at")),
+            scope,
+            credit_budget_fraction: None,
+            models: Vec::new(),
+        });
+    }
 }
 
 /// The billing-cycle window from Cursor's `GetCurrentPeriodUsage`. The blended
@@ -4337,6 +4398,59 @@ mod tests {
             "extra_usage": { "is_enabled": true, "utilization": 50.0 }
         }))
         .is_none());
+    }
+
+    /// The 2026-12-03 live shape: Fable's weekly limit appears only in
+    /// `limits`, not as a `seven_day_fable` bucket.
+    #[test]
+    fn claude_usage_windows_read_a_model_scoped_weekly_limit_from_limits() {
+        let body = serde_json::json!({
+            "five_hour": null,
+            "seven_day": { "utilization": 23.0, "resets_at": "2026-12-04T07:00:00Z" },
+            "seven_day_opus": { "utilization": 40.0, "resets_at": "2026-12-04T07:00:00Z" },
+            "seven_day_sonnet": null,
+            "limits": [
+                { "kind": "weekly_all", "group": "weekly", "percent": 23, "percent_precise": 22.5,
+                  "resets_at": "2026-12-04T07:00:00Z", "scope": null, "is_active": true },
+                { "kind": "weekly_scoped", "group": "weekly", "percent": 3, "percent_precise": 2.9,
+                  "resets_at": "2026-12-04T06:59:59Z", "is_active": false,
+                  "scope": { "model": { "id": null, "display_name": "Fable" }, "surface": null } },
+                // Already given by `seven_day_opus`: not added twice.
+                { "kind": "weekly_scoped", "percent": 41,
+                  "scope": { "model": { "display_name": "opus" } } },
+                // No model scope, unknown kind, or no figure: skipped.
+                { "kind": "weekly_scoped", "percent": 5, "scope": { "model": null, "surface": "x" } },
+                { "kind": "monthly_scoped", "percent": 5, "scope": { "model": { "display_name": "Haiku" } } },
+                { "kind": "weekly_scoped", "scope": { "model": { "display_name": "Haiku" } } },
+            ],
+        });
+        let snapshot = claude_usage_windows(&body).expect("windows");
+        let rows: Vec<_> = snapshot
+            .windows
+            .iter()
+            .map(|w| (w.label.as_str(), (w.used_fraction * 1000.0).round() / 1000.0, &w.scope))
+            .collect();
+        let family = |name: &str| UsageWindowScope::ModelFamily(name.to_string());
+        assert_eq!(
+            rows,
+            [
+                ("Week", 0.23, &UsageWindowScope::AccountWide),
+                ("Opus Week", 0.4, &family("Opus")),
+                ("Fable Week", 0.029, &family("Fable")),
+            ]
+        );
+        assert_eq!(
+            snapshot.windows[2].resets_at,
+            Some("2026-12-04T06:59:59Z".parse::<chrono::DateTime<Utc>>().unwrap())
+        );
+        // Without `seven_day`, `weekly_all` stands in for the all-model week.
+        let body = serde_json::json!({
+            "limits": [{ "kind": "weekly_all", "percent": 23, "percent_precise": 22.5, "scope": null }]
+        });
+        let snapshot = claude_usage_windows(&body).expect("windows");
+        assert_eq!(snapshot.windows.len(), 1);
+        assert_eq!(snapshot.windows[0].label, "Week");
+        assert_eq!(snapshot.windows[0].scope, UsageWindowScope::AccountWide);
     }
 
     #[test]

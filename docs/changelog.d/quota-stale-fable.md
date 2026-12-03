@@ -1,0 +1,3 @@
+- Quota: when Claude's usage endpoint is rate-limited, a reading up to an hour old still admits launches if it fits under the hard cap with a staleness margin (10% of a 5-hour window per hour of age, scaled to the window). It no longer holds every launch once it is 10 minutes old. Launches taken since that reading stay counted until a new reading arrives, and the reroute note gives the reading's age and the margin.
+- Quota: Claude's Fable weekly limit is read from the usage endpoint as a "Fable Week" window. It caps Fable launches only and is shown with the other windows.
+- Quota: "in flight" in quota status is now the share of the limiting window. Twenty launches show as 4% of a week, not 40%.
