@@ -145,6 +145,16 @@ impl SmallWorld {
         (mast_proto::StandingRoleKind::Lead, 3, 1),
         (mast_proto::StandingRoleKind::Coordinator, 7, 2),
     ];
+    /// `roles-rows` plus Chats with launch roles in "Add search to the sidebar" (item 3), so the
+    /// outline draws a Reviewer, a Verifier and a Worker row (Outline C). Chat 5 is the Worker,
+    /// added by the preset.
+    pub const ROLES_OUTLINE_C: &'static str = "roles-outline-c";
+    /// `(chat index, item index, launch role)` for every Chat the preset seeds a role on.
+    pub const ROLES_OUTLINE_C_CHATS: [(usize, usize, mast_proto::LaunchRole); 3] = [
+        (3, 3, mast_proto::LaunchRole::Reviewer),
+        (4, 3, mast_proto::LaunchRole::Verifier),
+        (5, 3, mast_proto::LaunchRole::Worker),
+    ];
     /// Index in `items` of the project the `item-model-defaults` preset marks.
     pub const ITEM_MODEL_DEFAULTS_PROJECT: usize = 3;
     /// The small world with two projects whose directive sets await review (see
@@ -183,6 +193,7 @@ impl SmallWorld {
             Self::MODEL_SUGGESTIONS => Ok(Self::MODEL_SUGGESTIONS),
             Self::ROLES_DETAILS_TAB => Ok(Self::ROLES_DETAILS_TAB),
             Self::ROLES_ROWS => Ok(Self::ROLES_ROWS),
+            Self::ROLES_OUTLINE_C => Ok(Self::ROLES_OUTLINE_C),
             Self::REPARENT => Ok(Self::REPARENT),
             _ => Err(format!("unknown preset {preset:?}")),
         }
@@ -192,6 +203,15 @@ impl SmallWorld {
         let mut world = Self::small(seed);
         world.preset = Self::preset_name(preset)?;
         match world.preset {
+            Self::ROLES_OUTLINE_C => {
+                // The Worker: a sixth chat shaped like "Fresh chat".
+                let worker = ChatFixture {
+                    id: format!("chat-outline-c-{seed:016x}"),
+                    title: "Index the search results".into(),
+                    ..world.chats[4].clone()
+                };
+                world.chats.push(worker);
+            }
             Self::SCHEDULED_PINS => {
                 world.scheduled = [("Weekly report", false), ("Morning briefing", false)]
                     .into_iter()
@@ -743,6 +763,23 @@ mod tests {
         let free = world.items.iter().position(|item| item.title == "Keyboard navigation").unwrap();
         assert_eq!(world.items[free].parent, Some(SmallWorld::ROLES_ROWS_ROLES[1].1));
         assert!(!items.contains(&free));
+    }
+
+    #[test]
+    fn roles_outline_c_preset_extends_roles_rows_with_launch_role_chats() {
+        use mast_proto::LaunchRole::{Reviewer, Verifier, Worker};
+        let world = SmallWorld::from_preset(SmallWorld::ROLES_OUTLINE_C, 1).unwrap();
+        assert_eq!(world, SmallWorld::from_preset(SmallWorld::ROLES_OUTLINE_C, 1).unwrap());
+        let small = SmallWorld::small(1);
+        assert_eq!(world.chats[..small.chats.len()], small.chats[..]);
+        assert_eq!(world.chats.len(), small.chats.len() + 1);
+        let roles: Vec<_> = SmallWorld::ROLES_OUTLINE_C_CHATS.iter().map(|(_, _, role)| *role).collect();
+        assert_eq!(roles, [Reviewer, Verifier, Worker]);
+        // No launch-role chat is one of the roles-rows role chats, and each exists.
+        for (chat, item, _) in SmallWorld::ROLES_OUTLINE_C_CHATS {
+            assert!(chat < world.chats.len() && item < world.items.len());
+            assert!(SmallWorld::ROLES_ROWS_ROLES.iter().all(|(_, _, role_chat)| *role_chat != chat));
+        }
     }
 
     #[test]
