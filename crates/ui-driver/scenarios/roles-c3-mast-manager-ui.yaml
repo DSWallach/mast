@@ -59,6 +59,11 @@ steps:
       timeout_ms: 10000
     criterion: MM-A-4.one-click
     caption: One click opens the Mast Manager chat; the card shows "Mast Manager · Current".
+  - expect:
+      not_visible: "#overview-mast-manager-digest"
+      timeout_ms: 5000
+    criterion: MM-A-4.card-closed
+    caption: Opening the chat closes the digest card, so it never covers the chat.
   - key: "mod-,"
     caption: Open Settings again.
   - click: "#settings-nav-General"

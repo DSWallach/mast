@@ -592,6 +592,11 @@ impl Overview {
     }
 
     fn open_top_session(&mut self, chat_id: String, cx: &mut Context<Self>) {
+        // Opening a chat closes the digest card, so it never covers the chat just opened.
+        let hover = &mut self.mast_manager_hover;
+        hover.info_seq = hover.info_seq.wrapping_add(1);
+        hover.info = false;
+        hover.card = false;
         self.leave_work_item_details(DetailsExit::OpenChat(chat_id), cx);
     }
 

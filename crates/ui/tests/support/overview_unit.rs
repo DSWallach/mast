@@ -873,6 +873,10 @@
                 assert_eq!(shell.route, Route::Chat, "full={full}: one click lands in the chat");
                 assert_eq!(shell.state.read(cx).selected_chat.as_deref(), Some("assistant"));
             });
+            assert!(
+                vcx.debug_bounds("overview-mast-manager-digest").is_none(),
+                "full={full}: opening the chat closes the card"
+            );
         }
     }
 
