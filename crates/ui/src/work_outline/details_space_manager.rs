@@ -320,7 +320,8 @@ mod tests {
     }
 
     /// The Space Manager at the root, each project's Manager or Coordinator
-    /// beneath it and the Leads below; nothing deeper, no Workers.
+    /// beneath it and the Leads below; nothing deeper, no Workers, Reviewers
+    /// or Verifiers.
     #[test]
     fn the_space_manager_tree_has_the_project_roles_beneath_it() {
         let mut snapshot = fixture_snapshot("s");
@@ -335,6 +336,9 @@ mod tests {
             role(StandingRoleKind::Lead, API, "c-lead"),
             role(StandingRoleKind::Coordinator, API_AUTH, "c-deep"),
             role(StandingRoleKind::Coordinator, HOUSEKEEPING, "c-coord"),
+            // Check roles stay in their project's own tree.
+            role(StandingRoleKind::Reviewer, API, "c-review"),
+            role(StandingRoleKind::Verifier, LAUNCH, "c-verify"),
         ];
         let chats = vec![
             chat("c-sm", None, "Space Manager"),
@@ -343,6 +347,8 @@ mod tests {
             chat("c-deep", Some("c-lead"), "Auth coordinator"),
             chat("c-coord", None, "Housekeeping coordinator"),
             chat("c-worker", Some("c-manager"), "Write the parser"),
+            chat("c-review", Some("c-lead"), "Check the API"),
+            chat("c-verify", Some("c-manager"), "Verify the launch"),
         ];
         let launch_roles = HashMap::from([("c-worker".to_owned(), TreeRole::Worker)]);
         let nodes = space_manager_role_nodes(&snapshot, "s", "Acme", &[], &chats, &launch_roles, Some("c-sm"));
