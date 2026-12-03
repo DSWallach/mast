@@ -195,7 +195,7 @@ impl WorkItemLaunchService {
     }
 
     /// The hand-off reply in the shape every hand-off returns.
-    fn space_manager_hand_off_reply(
+    pub(super) fn space_manager_hand_off_reply(
         &self,
         chat_id: String,
         message_id: String,
@@ -286,7 +286,7 @@ impl WorkItemLaunchService {
     }
 
     /// The first turn of a Space Manager chat, from its saved config.
-    fn space_manager_turn(
+    pub(super) fn space_manager_turn(
         &self,
         chat_id: &str,
         message_id: &str,
@@ -314,7 +314,7 @@ impl WorkItemLaunchService {
 
 /// Releases an agent tool call held open for `hand_off_space_manager`, on
 /// every exit.
-struct ReleasePrepared<'a>(&'a WorkItemLaunchService, &'a str);
+pub(super) struct ReleasePrepared<'a>(pub(super) &'a WorkItemLaunchService, pub(super) &'a str);
 
 impl Drop for ReleasePrepared<'_> {
     fn drop(&mut self) {

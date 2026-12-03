@@ -200,9 +200,7 @@ impl EngineRpc {
                 if let crate::personal_assistant::StartPlan::Create(chat_id) =
                     store.begin_start(key, self.workspace.device_id(), &chats).map_err(refused)?
                 {
-                    let chat = crate::personal_assistant::create_start_chat(&self.workspace, &chat_id)
-                        .map_err(|e| RpcError::Failed(e.to_string()))?;
-                    store.finish_start(key, &chat).map_err(refused)?;
+                    store.complete_start(&self.workspace, key, &chat_id).map_err(refused)?;
                 }
             }
             _ => {}

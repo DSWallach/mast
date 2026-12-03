@@ -402,12 +402,26 @@ impl PersonalAssistantStore {
         let Some((key, chat_id)) = self.pending_start() else {
             return;
         };
-        let finished = create_start_chat(workspace, &chat_id)
-            .map_err(|error| error.to_string())
-            .and_then(|chat| self.finish_start(&key, &chat).map_err(|refusal| refusal.to_string()));
-        if let Err(error) = finished {
+        if let Err(error) = self.complete_start(workspace, &key, &chat_id) {
             tracing::warn!(%error, chat_id, "could not finish the interrupted Mast Manager start");
         }
+    }
+
+    /// Create the chat [`Self::begin_start`] named and designate it. When a
+    /// user change superseded the start, the chat it made is archived, so no
+    /// orphan Manager chat is left in the sidebar.
+    pub fn complete_start(&self, workspace: &crate::WorkspaceHost, key: &str, chat_id: &str) -> Result<(), StartRefusal> {
+        let chat = create_start_chat(workspace, chat_id).map_err(|error| StartRefusal::Io(error.to_string()))?;
+        let finished = self.finish_start(key, &chat);
+        if finished == Err(StartRefusal::Superseded) && !self.designates(&chat.id) && !chat.archived {
+            let archived = workspace
+                .set_chat_archived(&chat.id, true)
+                .and_then(|_| workspace.persist_registry_now());
+            if let Err(error) = archived {
+                tracing::warn!(%error, chat_id, "could not archive a superseded Mast Manager chat");
+            }
+        }
+        finished
     }
 
     /// The live designation, or a parked one, that covers `from`.
@@ -464,6 +478,12 @@ impl PersonalAssistantStore {
         state.parked = parked;
         state.generation = generation;
         Ok(())
+    }
+
+    /// `chat_id` is the chat of the live or the parked designation.
+    pub(crate) fn designates(&self, chat_id: &str) -> bool {
+        let state = lock(&self.state);
+        [&state.current, &state.parked].into_iter().flatten().any(|entry| entry.assistant.chat_id == chat_id)
     }
 
     pub fn get(&self) -> Option<PersonalAssistant> {

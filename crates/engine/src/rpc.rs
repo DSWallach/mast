@@ -4394,12 +4394,18 @@ impl RpcService for EngineRpc {
                         })
                         .await
                         {
-                            Ok(Ok(crate::agent_tools::OrchestratorSuccessor { mut launch, source, delegated, space_manager, harness, model, reasoning, model_options })) => {
+                            Ok(Ok(crate::agent_tools::OrchestratorSuccessor { mut launch, source, delegated, space_manager, mast_manager, harness, model, reasoning, model_options })) => {
                                 let config = launch.config.take();
                                 launch.config = boxed_future(|| hand_off_config(&self.registry, self.repos.data_dir(), config, self.doc_host.harness_for(&source), harness, model, reasoning, model_options)).await?;
                                 if space_manager {
                                     let summary = std::mem::take(&mut launch.initial_prompt.text);
                                     boxed_future(|| self.launch.hand_off_space_manager(&self.orchestrator_wakes, &source, summary, launch.config.take(), &launch.operation_id))
+                                        .await
+                                        .map_err(|e| RpcError::Failed(e.to_wire_message()))
+                                        .and_then(|reply| serde_json::to_value(reply).map_err(|e| RpcError::Failed(e.to_string())))
+                                } else if mast_manager {
+                                    let summary = std::mem::take(&mut launch.initial_prompt.text);
+                                    boxed_future(|| self.launch.hand_off_mast_manager(&self.orchestrator_wakes, &source, summary, launch.config.take(), &launch.operation_id, Some(true)))
                                         .await
                                         .map_err(|e| RpcError::Failed(e.to_wire_message()))
                                         .and_then(|reply| serde_json::to_value(reply).map_err(|e| RpcError::Failed(e.to_string())))
@@ -4477,6 +4483,17 @@ impl RpcService for EngineRpc {
                     let config = hand_off_config(&self.registry, self.repos.data_dir(), source.config.clone(), self.doc_host.harness_for(&p.chat_id), p.harness, p.model, p.reasoning, p.model_options).await?;
                     let reply = Box::pin(self.launch.hand_off_space_manager(
                         &self.orchestrator_wakes, &p.chat_id, p.summary, config, &p.operation_id,
+                    ))
+                    .await
+                    .map_err(|e| RpcError::Failed(e.to_wire_message()))?;
+                    return RpcReply::value(&reply);
+                }
+                // A Mast Manager with no Space has no work item either: its
+                // own path keeps the successor spaceless on this device.
+                if self.launch.is_spaceless_mast_manager_hand_off(&source, &p.operation_id) {
+                    let config = hand_off_config(&self.registry, self.repos.data_dir(), source.config.clone(), self.doc_host.harness_for(&p.chat_id), p.harness, p.model, p.reasoning, p.model_options).await?;
+                    let reply = Box::pin(self.launch.hand_off_mast_manager(
+                        &self.orchestrator_wakes, &p.chat_id, p.summary, config, &p.operation_id, p.archive,
                     ))
                     .await
                     .map_err(|e| RpcError::Failed(e.to_wire_message()))?;
