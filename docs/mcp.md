@@ -481,6 +481,8 @@ work unattributed and unscoped. Contract:
 
 `living_doc_register` with `op: exempt` (Manager or admin only) takes `doc`, `commit` (the SHA that lands, recorded before the land) and a non-blank `reason`. It excuses that one landed commit from owing the document an update; it does not clear earlier debt. While a document is owed or drifted, completing a work item in its line (or creating one already completed under it), the spec audit and closeout are refused with no override. The same refusal ("a land is still being checked for doc debt; retry shortly") applies while a landed commit's doc debt is not yet recorded. See "Exemptions" and "Doc debt gate" in `docs/internal/living-docs.md`.
 
+`spec_loop` (the project's current Manager and admin chats only; refused for Workers, Leads, Verifiers, a superseded Manager and other projects' chats; the project must be live) takes `op` (`start`, `stop` or `status`), `specArtifactId` (the first start) and `projectId`. The loop never starts without this call. It advances until it blocks (a wait ends the task); a `start` after a `stop` that has not finished cancels the stop. See `docs/internal/spec-loop.md`.
+
 ### External runs
 
 A run outside a local harness, such as a GitHub Codespace, is recorded on a work item as a synced `externalRuns` row. The row records durable intent. The registry tools below read or write that record and can show cached observations. They never invoke the launcher or contact the provider.

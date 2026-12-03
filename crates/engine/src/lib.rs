@@ -100,7 +100,9 @@ pub mod registry;
 pub mod repos;
 pub mod repository_discovery;
 pub mod review_dispatch;
+pub mod spec_loop_driver;
 pub mod spec_orchestrator;
+pub mod spec_world;
 pub mod review_sidecar;
 pub mod rpc;
 pub mod run_journal;
@@ -299,6 +301,8 @@ pub struct EngineCore {
     /// stored-file watcher, render-check routing). Shared by every RPC
     /// surface so the UI's render registration reaches agent tool calls.
     pub artifacts: artifacts::ArtifactsService,
+    /// The spec loop driver; it only runs after a Manager's explicit `spec_loop` start.
+    pub spec_loop: Option<std::sync::Arc<spec_loop_driver::SpecLoopDriver>>,
     /// The engine's one build queue, or why it has none; every RPC surface shares it.
     build_queue: Result<build_jobs::BuildJobs, build_jobs::startup::Unavailable>,
     build_queue_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -1150,6 +1154,10 @@ impl EngineCore {
             sessions.test_disable_quota();
             work_item_launch.test_disable_quota();
         }
+        let spec_loop = spec_loop_driver::engine_driver(
+            &workspace, &artifacts, sessions.agent_tokens().pending_handoffs.living_docs(),
+            std::sync::Arc::new(spec_world::UnwiredAudit),
+        );
         Ok(Self {
             scheduled_tasks,
             sessions,
@@ -1177,6 +1185,7 @@ impl EngineCore {
             linear,
             pr_review_sync,
             context_usage,
+            spec_loop,
             artifacts,
             orchestrator_wakes,
             work_item_launch,
@@ -1388,6 +1397,9 @@ impl EngineCore {
         .with_review_dispatch(self.review_dispatch.clone())
         .with_orchestrator_wakes(self.orchestrator_wakes.clone());
         rpc = rpc.with_scheduled_tasks(self.scheduled_tasks.clone());
+        if let Some(driver) = &self.spec_loop {
+            rpc = rpc.with_spec_loop(driver.clone());
+        }
         if let Some(queue) = &self.merge_queue {
             rpc = rpc.with_merge_queue(queue.clone());
         }

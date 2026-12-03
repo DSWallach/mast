@@ -914,6 +914,12 @@ impl EngineRpc {
         self
     }
 
+    /// Share the engine's spec loop driver with the `spec_loop` agent tool.
+    pub fn with_spec_loop(self, driver: std::sync::Arc<crate::spec_loop_driver::SpecLoopDriver>) -> Self {
+        self.agent_tools.set_spec_loop(driver);
+        self
+    }
+
     pub fn with_artifacts(mut self, artifacts: crate::artifacts::ArtifactsService) -> Self {
         self.agent_tools.set_artifacts(artifacts.clone());
         self.artifacts = artifacts;

@@ -450,6 +450,8 @@ async fn catalog_is_well_formed() {
             && def.name != agent_tool_names::QUOTA_STATUS
             // Arming is made idempotent by `expectedGeneration`, not a key.
             && def.name != agent_tool_names::MERGE_QUEUE_ARM
+            // Start, stop and status are idempotent by their own state.
+            && def.name != agent_tool_names::SPEC_LOOP
             && !WORKFLOW_PACK_TOOLS.contains(&def.name)
         {
             assert!(

@@ -348,6 +348,15 @@ pub(super) fn work_outline_catalog() -> Vec<ToolDef> {
             }, "required": ["doc", "idempotencyKey"] }),
         },
         ToolDef {
+            name: agent_tool_names::SPEC_LOOP,
+            description: "Manager/admin: start (resume), stop or read the project's spec loop S0-S7. Never starts on its own.",
+            input_schema: json!({ "type": "object", "properties": {
+                "op": { "type": "string", "enum": ["start", "stop", "status"] },
+                "specArtifactId": { "type": "string", "description": "First start: the spec artifact." },
+                "projectId": { "type": "string", "description": "Defaults to your project." }
+            }, "required": ["op"] }),
+        },
+        ToolDef {
             name: agent_tool_names::CREATE_CHILD,
             description: "Create a work item under your chat's item, a descendant, or an item inside your project. The item records your chat as its creator. Required: title and idempotencyKey. Optional: description, parentWorkItemId, status. Without parentWorkItemId, a chat inside a project creates the item in the project's worker destination (e.g. its \"Tasks\" container) when it has one, otherwise under your own item; the reply says which (resolvedToWorkerDestination). Inside a project you may also name any item of that project (e.g. a sibling Tasks container) as parentWorkItemId.",
             input_schema: json!({
