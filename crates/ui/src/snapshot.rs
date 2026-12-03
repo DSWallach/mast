@@ -1995,8 +1995,20 @@ fn item_page_preview_snapshot(mut snapshot: mast_proto::WorkOutlineSnapshot) -> 
     snapshot
 }
 
+/// The long command in the Needs you preview's pending approval.
+pub const NEEDS_YOU_LONG_COMMAND: &str = "set -euo pipefail
+export CARGO_TARGET_DIR=/mnt/build/mast-target-b
+cargo build -p mast-ui --release
+cargo nextest run -p mast-ui --no-fail-fast
+cargo clippy -p mast-ui --all-targets -- -D warnings
+./scripts/ui-preview.sh needs-you --layouts minimal,compact,guided
+./scripts/ui-flow.sh needs-you-answer-ask
+rsync -a target/ui-preview/ ~/Work/mast-updates/previews/
+echo done";
+
 /// The global Needs you list with one request of each answerable kind from
-/// chats with models and branches, wide enough for the origin column.
+/// chats with models and branches, wide enough for the origin column, and a
+/// pending command approval long enough to meet the card height cap.
 pub fn needs_you_fixture(cx: &mut App) -> Entity<impl Render + use<>> {
     use crate::work_outline::required_actions::{RequestScope, SpaceSnapshot};
     use crate::work_outline::required_actions_view::RequiredActionsList;
@@ -2036,6 +2048,30 @@ pub fn needs_you_fixture(cx: &mut App) -> Entity<impl Render + use<>> {
         request("ny-notice", API, CHAT_API, UserActionKind::Notice, None, "Release tests passed on slot b", Vec::new(), 30 * 60_000),
     ];
     let state = directives_state(snapshot.clone(), None, cx);
+    // A pending command approval long enough to meet the card height cap:
+    // nine lines of script, closed at the layout's line count.
+    state.update(cx, |state, _| {
+        state.chats = vec![serde_json::from_value(serde_json::json!({
+            "id": CHAT_UI, "deviceId": "local", "spaceId": "s1", "title": "UI worker",
+            "archived": false, "createdAt": "2026-09-08T00:00:00Z"
+        })).unwrap()];
+        state.sessions = vec![mast_proto::Session {
+            last_completed_turn: None, last_turn_tool_failures: None, todo_progress: None, job_wait: None,
+            chat_id: CHAT_UI.into(), device_id: "local".into(), status: mast_proto::SessionStatus::AwaitingInput,
+            started_at: None, updated_at: chrono::Utc::now(),
+            awaiting_input: Some(mast_proto::AwaitingInput { request_id: "ny-approval".into(), questions: vec![mast_proto::UserInputQuestion {
+                permission: None, id: "question".into(), header: "Approve command".into(),
+                question: "Allow the release check script?".into(), options: vec!["Yes".into(), "No".into()], multi_select: false,
+                approval_scope: Some(mast_proto::ApprovalScope::Visible), allow_custom: false,
+                command_approval: Some(mast_proto::CommandApproval {
+                    command: serde_json::Value::String(NEEDS_YOU_LONG_COMMAND.into()),
+                    cwd: Some("~/Work/mast-ui-v2".into()),
+                    reason: Some("Writes outside the workspace (target dir on /mnt)".into()),
+                    sandbox_permissions: None,
+                }),
+            }] }),
+        }];
+    });
     let list = cx.new(|cx| RequiredActionsList::new(state, RequestScope::Global, true, cx));
     list.update(cx, |list, _| {
         list.set_data(

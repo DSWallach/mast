@@ -26,7 +26,7 @@ pub struct Config {
     pub preset: String,
     pub seed: u64,
     pub render: bool,
-    /// Scripted Mock agent: `approval`, `question` or `error`.
+    /// Scripted Mock agent: `approval`, `command`, `question` or `error`.
     pub mock: Option<String>,
 }
 
@@ -34,10 +34,11 @@ pub struct Config {
 fn mock_knob(name: &str) -> Result<&'static str, String> {
     match name {
         "approval" => Ok("MAST_MOCK_APPROVAL"),
+        "command" => Ok("MAST_MOCK_COMMAND_APPROVAL"),
         "question" => Ok("MAST_MOCK_QUESTION"),
         "error" => Ok("MAST_MOCK_ERROR"),
         other => Err(format!(
-            "unknown mock {other:?}; use approval, question or error"
+            "unknown mock {other:?}; use approval, command, question or error"
         )),
     }
 }

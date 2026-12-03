@@ -31,6 +31,41 @@ fn approval_script() -> Vec<UserInputQuestion> {
     }]
 }
 
+/// The scripted command approval for `MAST_MOCK_COMMAND_APPROVAL=1`: a
+/// Yes/No approval of a nine-line script, long enough to meet the Needs you
+/// card height cap (R13).
+fn command_approval_script() -> Vec<UserInputQuestion> {
+    vec![UserInputQuestion {
+        permission: None,
+        command_approval: Some(mast_proto::CommandApproval {
+            command: serde_json::Value::String(
+                [
+                    "set -euo pipefail",
+                    "export CARGO_TARGET_DIR=/mnt/build/mast-target-b",
+                    "cargo build -p mast-ui --release",
+                    "cargo nextest run -p mast-ui --no-fail-fast",
+                    "cargo clippy -p mast-ui --all-targets -- -D warnings",
+                    "./scripts/ui-preview.sh needs-you",
+                    "./scripts/ui-flow.sh needs-you-answer-ask",
+                    "rsync -a target/ui-preview/ ~/Work/mast-updates/previews/",
+                    "echo done",
+                ]
+                .join("\n"),
+            ),
+            cwd: Some("/workspace".into()),
+            reason: Some("Writes outside the workspace".into()),
+            sandbox_permissions: None,
+        }),
+        approval_scope: Some(mast_proto::ApprovalScope::Visible),
+        allow_custom: false,
+        id: "q-command".into(),
+        header: "Approve command".into(),
+        question: "Run the release check script?".into(),
+        options: vec!["Yes".into(), "No".into()],
+        multi_select: false,
+    }]
+}
+
 /// The scripted question set for the `MAST_MOCK_QUESTION` variant (exercises
 /// the QuestionPanel end-to-end: single-select page, multi-select page).
 fn question_script() -> Vec<UserInputQuestion> {
@@ -153,7 +188,13 @@ impl Harness for MockHarness {
         let approval_mode = mast_proto::env::var("MAST_MOCK_APPROVAL")
             .ok()
             .is_some_and(|v| !v.is_empty() && v != "0");
+        // `MAST_MOCK_COMMAND_APPROVAL=1` asks a Yes/No command approval
+        // with a long command instead.
+        let command_mode = mast_proto::env::var("MAST_MOCK_COMMAND_APPROVAL")
+            .ok()
+            .is_some_and(|v| !v.is_empty() && v != "0");
         let question_mode = approval_mode
+            || command_mode
             || mast_proto::env::var("MAST_MOCK_QUESTION")
                 .ok()
                 .is_some_and(|v| !v.is_empty() && v != "0");
@@ -173,7 +214,13 @@ impl Harness for MockHarness {
                             .into(),
                 });
                 tokio::time::sleep(pause).await;
-                let script = if approval_mode { approval_script() } else { question_script() };
+                let script = if command_mode {
+                    command_approval_script()
+                } else if approval_mode {
+                    approval_script()
+                } else {
+                    question_script()
+                };
                 let answers = request_input(script).await.unwrap_or_default();
                 let picked: Vec<String> = answers
                     .iter()

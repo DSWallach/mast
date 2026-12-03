@@ -83,6 +83,11 @@ pub struct StyleTokens {
     pub body_size: Option<f32>,
     pub title_size: Option<f32>,
     pub display_size: Option<f32>,
+    /// Needs-you cards stop growing at this height (340 / 232 / 340 px);
+    /// the header and action row stay pinned and the body scrolls.
+    pub needs_card_max_h: f32,
+    /// Command blocks inside a card show this many lines before "Show all".
+    pub needs_card_mono_lines: usize,
 }
 
 /// Optional values preserve each existing primitive's Minimal metrics.
@@ -189,6 +194,8 @@ impl UiStyle {
             body_size: None,
             title_size: None,
             display_size: None,
+            needs_card_max_h: 340.0,
+            needs_card_mono_lines: 4,
         },
         design_roles: crate::style_overrides::DesignRoles::NONE,
         behavior: StyleBehavior {
@@ -231,6 +238,8 @@ impl UiStyle {
             body_size: None,
             title_size: None,
             display_size: None,
+            needs_card_max_h: 232.0,
+            needs_card_mono_lines: 3,
         },
         design_roles: crate::style_overrides::DesignRoles::NONE,
         behavior: StyleBehavior {
@@ -272,6 +281,8 @@ impl UiStyle {
             body_size: None,
             title_size: None,
             display_size: None,
+            needs_card_max_h: 340.0,
+            needs_card_mono_lines: 4,
         },
         design_roles: crate::style_overrides::DesignRoles::NONE,
         behavior: StyleBehavior {
@@ -347,6 +358,8 @@ impl UiStyle {
         style.tokens.rail_width = layout_style.tokens.rail_width;
         style.tokens.control_size = layout_style.tokens.control_size;
         style.tokens.control_icon_size = layout_style.tokens.control_icon_size;
+        style.tokens.needs_card_max_h = layout_style.tokens.needs_card_max_h;
+        style.tokens.needs_card_mono_lines = layout_style.tokens.needs_card_mono_lines;
         style.behavior = layout_style.behavior;
         style
     }
@@ -752,6 +765,16 @@ mod tests {
             assert_eq!(style.tokens.rail_width, rail, "{layout:?} rail");
             // List rows (28 px base plus the layout delta) match the sidebar rows.
             assert_eq!(28.0 + style.tokens.outline_row_delta, row, "{layout:?} list row");
+        }
+        // Needs-you card cap: 340 px and 4 command lines; Compact 232 px and 3.
+        for (layout, max_h, lines) in [
+            (UiLayout::Minimal, 340.0, 4),
+            (UiLayout::Compact, 232.0, 3),
+            (UiLayout::Guided, 340.0, 4),
+        ] {
+            let style = UiStyle::resolve(UiStyleId::Default, layout);
+            assert_eq!(style.tokens.needs_card_max_h, max_h, "{layout:?} card cap");
+            assert_eq!(style.tokens.needs_card_mono_lines, lines, "{layout:?} command lines");
         }
         // Compact renders 13 px base text at 12 px.
         assert!((13.0 * UiStyle::COMPACT.tokens.type_scale - 12.0).abs() < 1e-4);
