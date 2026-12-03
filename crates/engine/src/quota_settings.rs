@@ -53,9 +53,9 @@ pub enum OverrideScope {
     },
 }
 
-/// One active "ignore quota limits" switch. With it on, the scope's chats
-/// skip the soft, hard and freeze caps and in-flight reservations, and run
-/// until the provider itself refuses. `until` is an optional expiry.
+/// One active "ignore quota limits" switch. With it on, Mast skips every
+/// quota check for the scope's chats and launches; the provider's own refusal
+/// reaches the chat unchanged. `until` is an optional expiry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QuotaOverride {
