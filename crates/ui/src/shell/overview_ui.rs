@@ -63,7 +63,9 @@ impl Shell {
                             .bottom_0()
                             .left_0()
                             .w(px(self.sidebar_shown_width()))
-                            .bg(theme.surface_raised)
+                            // The floating Overview rail keeps the rail grey,
+                            // opaque because it floats over content (D-61).
+                            .bg(theme.surface)
                             .child(sidebar),
                     )
                     .into_any_element(),

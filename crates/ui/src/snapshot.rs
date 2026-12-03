@@ -1596,7 +1596,7 @@ fn outline_fixture_with(data_dir: PathBuf, preview: DetailsPreview, cx: &mut App
             })),
             Arc::new(chats),
         );
-        // The plain item page shows as a main-window tab, with its glance rail.
+        // The plain item page draws as the Item tab (`panel_surface`), with its glance rail.
         details.panel_surface = preview == DetailsPreview::Plain;
         if matches!(preview, DetailsPreview::ModelsEditor | DetailsPreview::ModelsSpaceEditor) {
             details.set_preview_models_editor(cx);

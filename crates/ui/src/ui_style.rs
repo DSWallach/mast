@@ -152,6 +152,9 @@ pub struct StyleBehavior {
     /// glance rail and the origin-chat column on Needs you. Compact drops it
     /// and folds what it holds into the page header or behind a button.
     pub side_column: bool,
+    /// D-70: the right pane wears its own accent-tinted fill (`--pane`).
+    /// Minimal and Guided only; Compact has no right pane.
+    pub pane_fill: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -202,6 +205,7 @@ impl UiStyle {
             outline_columns: false,
             walkthrough_rail: false,
             side_column: true,
+            pane_fill: true,
         },
     };
     pub const COMPACT: Self = Self {
@@ -243,6 +247,7 @@ impl UiStyle {
             outline_columns: true,
             walkthrough_rail: true,
             side_column: false,
+            pane_fill: false,
         },
     };
     pub const GUIDED: Self = Self {
@@ -283,6 +288,7 @@ impl UiStyle {
             outline_columns: false,
             walkthrough_rail: false,
             side_column: true,
+            pane_fill: true,
         },
     };
     pub const fn of(id: UiStyleId) -> Self {
@@ -872,6 +878,7 @@ mod tests {
                 outline_columns: false,
                 walkthrough_rail: false,
                 side_column: true,
+                pane_fill: true,
             }
         );
     }

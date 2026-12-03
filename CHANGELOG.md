@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.8]
+
+- Desktop builds: the slot policy is D-73 as amended by D-75. Slots `a`, `b` and `c` are the default, with targets on `/mnt/rust-builds`. The overflow slots `d` and `e` keep their targets on `/home` and take builds when the live gate passes and either `a`, `b` and `c` are all busy or `/mnt/rust-builds` is short on disk. Slot `f` is retired, and `remote-cargo.sh` refuses it like `g` and `h`.
+- `remote-cargo.sh --admit` measures the disk floor on the filesystem the slot's target really lives on.
+- The automatic desktop prune also cleans the `d` and `e` targets on `/home`, with its own thresholds. It still runs when `/mnt/rust-builds` is not mounted.
+- New `scripts/desktop-gate.sh` runs the D-25 live gate. CPU is measured in percent of the physical cores: busy means above 190% of the 12 cores, which is 95% of the 24 threads. I/O wait counts as idle. The memory limit stays at 75%. Only exit 0 permits a start.
+
 ## [0.3.7]
 
 - Build: `cargo clippy --workspace --all-targets -- -D warnings` passes again on stable Rust 1.100 without pinning the toolchain. The lints are fixed mechanically, with no behaviour change. Where a fix would reshape a wire type or its callers, or behave differently on macOS, the lint is allowed on that one item with a one-line reason.
