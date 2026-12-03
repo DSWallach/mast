@@ -341,7 +341,7 @@ mod tests {
 
     #[test]
     fn item_role_entries_are_enabled_and_start_the_engine_item_roles() {
-        assert!(ITEM_ROLES_SUPPORTED && COORDINATORS_SUPPORTED);
+        const { assert!(ITEM_ROLES_SUPPORTED && COORDINATORS_SUPPORTED) };
         let snapshot = snapshot();
         for choice in [RoleChoice::Manager, RoleChoice::Coordinator] {
             assert_eq!(refusal(Some(&snapshot), API_AUTH, choice), None);
