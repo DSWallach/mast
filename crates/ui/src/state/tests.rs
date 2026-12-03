@@ -686,6 +686,7 @@ fn chat(id: &str, created_min: i64, last_msg_min: Option<i64>) -> Chat {
         scheduled_task: None,
         scheduled_task_info: None,
         standing_role_successor: None,
+        launch_role: None,
         hand_off_from: None,
         parent_chat_id: None,
         side_of: None,

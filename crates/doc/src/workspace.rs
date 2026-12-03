@@ -812,6 +812,9 @@ pub(crate) struct RawChat {
     scheduled_task: Option<String>,
     #[serde(default)]
     standing_role_successor: Option<String>,
+    /// A role this build does not know reads as `LaunchRole::Unknown`.
+    #[serde(default)]
+    launch_role: Option<mast_proto::LaunchRole>,
     /// Hand-off provenance the engine records on a successor; only
     /// `fromChatId` is read, leniently.
     #[serde(default, rename = "orchestratorHandOff")]
@@ -881,6 +884,7 @@ impl From<RawChat> for Chat {
             scheduled_task: raw.scheduled_task,
             scheduled_task_info: raw.scheduled_task_info,
             standing_role_successor: raw.standing_role_successor,
+            launch_role: raw.launch_role,
             hand_off_from: raw.orchestrator_hand_off
                 .as_ref()
                 .and_then(|provenance| provenance.get("fromChatId"))
@@ -1008,6 +1012,7 @@ mod tests {
             scheduled_task: None,
             scheduled_task_info: None,
             standing_role_successor: None,
+            launch_role: None,
             hand_off_from: None,
             parent_chat_id: Some("parent-chat".into()),
             side_of: None,
