@@ -114,7 +114,7 @@ steps:
   - expect:
       visible: "#set-role-refusal"
       timeout_ms: 10000
-    criterion: SR-C-3.refused
+    criterion: SR-C-3
     caption: The project already runs four item roles; the refusal shows inline and Start is off.
   - key: "escape"
     caption: Dismiss it.

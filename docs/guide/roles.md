@@ -12,6 +12,17 @@ Set coordination on the device hosting the Space. While a Manager holds the role
 
 An authorized admin chat or the Personal Assistant can use `setProjectCoordination` with a project ID, a stable operation ID, and a mode such as `{"kind":"manager","delegate":true}` or `{"kind":"off"}`. The tool opens a Required Action unless it can verify the exact request in that chat. To authorize the change in chat, type `Set project coordination for PROJECT_ID to Manager with delegation.` and cite that message when calling the operation. After approving a Required Action, the chat retries the same operation.
 
+## Set role
+
+Right-click a work item and choose **Set Lead…** or **Set Coordinator…**. A popover opens beside the row and does not dim the rest of the window. It shows a card for each role, the chain the new role would report to, and how much context it starts with. Use the arrow keys or Tab to switch cards and Enter to start. Press Esc or click outside the popover to close it.
+
+Choose **New chat** to continue in Start Chat, or **Existing…** to give the role to one of the Space's ordinary chats. If Mast would refuse the role, the popover shows the reason in place and Start stays off. A role is refused when:
+
+- the item sits under a Coordinator, which cannot start sub-roles;
+- its Workers would be deeper than three levels below the Manager;
+- the Lead above it already has two sub-roles;
+- the project already runs four Leads and Coordinators.
+
 ## Colours
 
 In **Settings → Appearance → Role colours**, choose a highlight (a slim accent strip along the row edge) and border for pinned chats, Project Managers, Leads, and Coordinators. Use the theme defaults, choose a preset, or enter custom hex colours. Custom colours can have separate light and dark values. Turn on **Same for both** to share one value.
