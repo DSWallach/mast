@@ -1,6 +1,5 @@
 import { DispatchDenied } from "./authorization.js";
 import type { ArtifactReader } from "./artifacts.js";
-import { defaultAppearance, type Appearance } from "./appearance.js";
 import { streamEvents } from "./events.js";
 import { Readable } from "node:stream";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
@@ -40,7 +39,7 @@ function reply(response: ServerResponse, status: number, body: unknown): void {
 /** This server exposes fixed operations only; no request can select an RPC method. */
 const denySpaces: SpaceAccess = { spaces: async () => [], chatSpace: async () => null, requestSpace: async () => null, chatAllowed: async () => false, requestAllowed: async () => false };
 const denyAudit: AuditLog = { append: async () => { throw new Error("audit unavailable"); } };
-export function createBridge(backend: BridgeBackend, tokens: TokenStore, challenge: PairingChallenge, replies?: ReplyCoordinator, access: SpaceAccess = denySpaces, auditSink: AuditLog = denyAudit, eventsUrl?: string, appearance: () => Promise<Appearance> = async () => defaultAppearance, artifacts?: ArtifactReader, minuteLimit = 10, tailscaleUser?: string, publicHost?: string, pairingEnabled = true, pairLog: (reason: string) => void = reason => console.log(`Pairing failed: ${reason}`)) {
+export function createBridge(backend: BridgeBackend, tokens: TokenStore, challenge: PairingChallenge, replies?: ReplyCoordinator, access: SpaceAccess = denySpaces, auditSink: AuditLog = denyAudit, eventsUrl?: string, artifacts?: ArtifactReader, minuteLimit = 10, tailscaleUser?: string, publicHost?: string, pairingEnabled = true, pairLog: (reason: string) => void = reason => console.log(`Pairing failed: ${reason}`)) {
   let pairDenials = 0;
   const flushPairDenials = () => {
     const count = pairDenials; pairDenials = 0;
@@ -105,9 +104,8 @@ export function createBridge(backend: BridgeBackend, tokens: TokenStore, challen
         if (totalStreams >= 4 || (streamCounts.get(device.id) ?? 0) >= 2) return reply(response, 429, {error: "too many streams"});
         totalStreams++; streamCounts.set(device.id, (streamCounts.get(device.id) ?? 0) + 1); let released = false;
         const release = () => { if (released) return; released = true; totalStreams--; const count = (streamCounts.get(device.id) ?? 1) - 1; if (count) streamCounts.set(device.id, count); else streamCounts.delete(device.id); };
-        try { await streamEvents(response, eventsUrl, access, events[1], async () => !!(await tokens.authenticate(tokenDigest(match![1]))), appearance, release); } catch (error) { release(); throw error; } return;
+        try { await streamEvents(response, eventsUrl, access, events[1], async () => !!(await tokens.authenticate(tokenDigest(match![1]))), release); } catch (error) { release(); throw error; } return;
       }
-      if (request.method === "GET" && path === "/appearance") return reply(response, 200, await appearance());
       if (request.method === "GET" && path === "/spaces") { const spaces = await access.spaces(); return reply(response, 200, { spaces, noSpacesShared: spaces.length === 0 }); }
       if (request.method === "GET" && (path === "/requests" || path === "/chats")) {
         const spaces = await access.spaces();

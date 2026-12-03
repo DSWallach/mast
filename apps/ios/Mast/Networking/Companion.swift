@@ -161,7 +161,6 @@ final class Companion: ObservableObject {
     @Published var isLoading = false
     @Published var hasLoaded = false
     @Published var lastUpdated: Date?
-    @Published var macAppearance = MacAppearance(style: "default", layout: "minimal", lightTheme: "mast-light", darkTheme: "mast-dark")
     @Published var activeChatId: String?
     @Published var transcriptRevision = 0
     @Published var liveStatus = ""
@@ -214,7 +213,6 @@ final class Companion: ObservableObject {
         guard let spaceId else { return false }
         return !hiddenSpaceIds.contains(spaceId) && sharedSpaces.contains(where: { $0.id == spaceId })
     }
-    func refreshAppearance() async { if !demo, let appearance: MacAppearance = try? await request("/appearance") { macAppearance = appearance } }
     func refreshSharedSpaces() async {
         if demo { return }
         do {
@@ -237,10 +235,9 @@ final class Companion: ObservableObject {
                 defer { session.invalidateAndCancel() }
                 let (bytes, response) = try await session.bytes(for: req)
                 guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { throw BridgeError.response }
-                streamFailureTask?.cancel(); streamFailureTask = nil; liveStatus = "Live"; delay = 1; await refresh(); await refreshAppearance()
+                streamFailureTask?.cancel(); streamFailureTask = nil; liveStatus = "Live"; delay = 1; await refresh()
                 for try await line in bytes.lines {
                     if Task.isCancelled { return }
-                    if line == "event: appearance" { await refreshAppearance() }
                     if line == "event: refresh" { await refresh() }
                     if line == "event: transcript" { transcriptRevision += 1 }
                 }
@@ -325,7 +322,6 @@ final class Companion: ObservableObject {
             connection = "Connected · updated now"; hasLoaded = true; lastUpdated = Date(); isLoading = false
             loadMachine.succeed(empty: requests.isEmpty && chats.isEmpty); loadState = loadMachine.state
             if activeChatId != nil { transcriptRevision += 1 }
-            await refreshAppearance()
         } catch {
             guard generation == refreshGeneration, !demo else { return }
             isLoading = false; reportLoadFailure()

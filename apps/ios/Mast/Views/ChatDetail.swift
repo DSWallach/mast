@@ -47,9 +47,9 @@ struct MarkdownReply: View {
     var body: some View { VStack(alignment: .leading, spacing: 10) {
         ForEach(Array(parseMarkdownBlocks(text).enumerated()), id: \.offset) { _, block in
             switch block {
-            case .paragraph(let text): inline(text).font(style.serif(style.replySize)).lineSpacing(5).textSelection(.enabled)
-            case .heading(let level, let text): inline(text).font(style.serif(level == 1 ? 22 : 19)).textSelection(.enabled)
-            case .item(let marker, let text): HStack(alignment: .top, spacing: 9) { Text(marker).frame(minWidth: 17, alignment: .trailing); inline(text).frame(maxWidth: .infinity, alignment: .leading) }.font(style.serif(style.replySize)).lineSpacing(5)
+            case .paragraph(let text): inline(text).font(style.ui(style.replySize)).lineSpacing(5).textSelection(.enabled)
+            case .heading(let level, let text): inline(text).font(style.ui(level == 1 ? 22 : 19)).textSelection(.enabled)
+            case .item(let marker, let text): HStack(alignment: .top, spacing: 9) { Text(marker).frame(minWidth: 17, alignment: .trailing); inline(text).frame(maxWidth: .infinity, alignment: .leading) }.font(style.ui(style.replySize)).lineSpacing(5)
             case .code(let code): Group { if snapshot { Text(code).font(.system(size: 13, design: .monospaced)).padding(14).frame(maxWidth: .infinity, alignment: .leading) } else { ScrollView(.horizontal) { Text(code).font(.system(size: 13, design: .monospaced)).textSelection(.enabled).padding(14) } } }.background(style.slate.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
             }
         }
@@ -71,7 +71,7 @@ struct TranscriptContent: View {
         } else if message.author == "user" || (message.author == nil && (message.role.lowercased() == "user" || message.role.lowercased() == "you")) {
             HStack { Spacer(minLength: 45); VStack(alignment: .trailing, spacing: 5) { Text(message.text).font(.system(size: 16)).padding(.horizontal, 17).padding(.vertical, 13).background(style.slate.opacity(scheme == .dark ? 0.18 : 0.14), in: RoundedRectangle(cornerRadius: 19)); if let state = sendStates[message.id] { if state.hasSuffix(" · Retry") { Button(state) { retry(message) }.font(.system(size: 11)).foregroundStyle(style.muted(scheme)) } else { Text(state).font(.system(size: 11)).foregroundStyle(style.muted(scheme)) } } } }
         } else {
-            VStack(alignment: .leading, spacing: 9) { Text((chat.model ?? "ASSISTANT").uppercased()).font(.system(size: 10, weight: .bold)).tracking(1.2); MarkdownReply(text: message.text, linkColor: style.replyColor(chat, scheme)) }.foregroundStyle(style.replyColor(chat, scheme)).frame(maxWidth: .infinity, alignment: .leading).padding(style.id == .industrial ? 12 : 0).overlay { if style.id == .industrial { Rectangle().stroke(style.rule(scheme), lineWidth: 1) } }
+            VStack(alignment: .leading, spacing: 9) { Text((chat.model ?? "ASSISTANT").uppercased()).font(.system(size: 10, weight: .bold)).tracking(1.2); MarkdownReply(text: message.text, linkColor: style.ink(scheme)) }.foregroundStyle(style.ink(scheme)).frame(maxWidth: .infinity, alignment: .leading)
         }
     } }.foregroundStyle(style.ink(scheme)) }
 }
@@ -204,7 +204,7 @@ struct ChatDetail: View {
     }
     var body: some View { Group { if !model.canView(spaceId: chat.spaceId) { Text("Space is unavailable or no longer shared.").foregroundStyle(style.muted(scheme)).padding(22).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).background(style.surface(scheme)) } else { VStack(spacing: 0) {
         ScrollViewReader { proxy in
-            HorizonScroll { VStack(alignment: .leading, spacing: 20) {
+            MastScroll { VStack(alignment: .leading, spacing: 20) {
                 if olderRemaining > 0 { Button("Load earlier") { Task { let first = messages.first?.id; do { let page = try await model.transcript(chat, offset: nextOffset); messages = page.messages + messages; olderRemaining = page.olderRemaining; nextOffset = page.nextOffset; model.cacheTranscript(chat, page: TranscriptPage(messages: messages, olderRemaining: olderRemaining, nextOffset: nextOffset)); if let first { proxy.scrollTo(first, anchor: .top) } } catch { notice = "Earlier messages unavailable." } } }.font(.system(size: 13)).foregroundStyle(style.muted(scheme)) }
                 if !hasTranscript && !transcriptFailed { LoadingPlaceholder() }
                 else if transcriptFailed && !hasTranscript { VStack(alignment: .leading, spacing: 12) { Text("Transcript unavailable"); Button("Retry") { Task { transcriptFailed = false; await refreshTranscript() } } }.foregroundStyle(style.muted(scheme)) }
@@ -227,7 +227,7 @@ struct ChatDetail: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Image(systemName: style.providerSymbol(chat)).font(.system(size: 16)).foregroundStyle(.white).padding(8).background(Color(red: 24/255, green: 48/255, blue: 40/255), in: RoundedRectangle(cornerRadius: 8))
                     if snapshot { Text("Do anything…").frame(maxWidth: .infinity, alignment: .leading) } else { TextField("Do anything…", text: $text, axis: .vertical).lineLimit(3...6) }
-                }.font(style.ui(15)).foregroundStyle(style.id == .horizon ? Color.black.opacity(0.8) : style.ink(scheme)).frame(maxWidth: .infinity, minHeight: 88, alignment: .topLeading).padding(16).background(style.composer(chat, scheme), in: RoundedRectangle(cornerRadius: style.panelRadius)).overlay { if style.id == .industrial { Rectangle().stroke(style.rule(scheme), lineWidth: 1) } }.overlay(alignment: .topLeading) { if style.id == .horizon { Image(systemName: style.providerSymbol(chat)).font(.system(size: 10)).foregroundStyle(.black).padding(6).background(style.identity(chat), in: Capsule()).offset(x: 12, y: -10) } }
+                }.font(style.ui(15)).foregroundStyle(style.ink(scheme)).frame(maxWidth: .infinity, minHeight: 88, alignment: .topLeading).padding(16).background(style.composer(scheme), in: RoundedRectangle(cornerRadius: style.panelRadius))
                 HStack(spacing: 8) {
                     Label("Attach", systemImage: "paperclip").accessibilityLabel("Attachments unavailable").opacity(0.6)
                     Spacer()

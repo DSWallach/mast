@@ -1,1 +1,2 @@
 - UI: the Industrial and Horizon styles are removed, so Mast has one style plus the Minimal, Compact and Guided layouts. The Appearance page no longer has a Style row. A saved Industrial, Horizon or Area style loads as the default style and keeps your layout, and a saved Industrial, Horizon or Area theme falls back to the Mast theme.
+- iOS companion: the Industrial and Horizon styles and the Match Mac style choice are removed; the app uses the Default style with System, Light or Dark appearance. The bridge no longer serves `/appearance` or reads `ui-settings.json`.

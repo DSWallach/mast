@@ -29,7 +29,7 @@ test("allowlisted endpoints require a paired token and reject browser origins", 
 });
 
 test('pairing stays closed unless explicitly enabled', async () => {
-  const server=createBridge({},fakeTokens(),new PairingChallenge('fixture',Date.now()),undefined,fixtureAccess,fixtureAudit,undefined,undefined,undefined,10,undefined,undefined,false);
+  const server=createBridge({},fakeTokens(),new PairingChallenge('fixture',Date.now()),undefined,fixtureAccess,fixtureAudit,undefined,undefined,10,undefined,undefined,false);
   await new Promise(r=>server.listen(0,'127.0.0.1',r));
   try { const result=await fetch(`http://127.0.0.1:${server.address().port}/pair`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({code:'fixture',label:'device'})}); assert.equal(result.status,403); }
   finally {server.closeAllConnections();await new Promise(r=>server.close(r));}
@@ -43,7 +43,7 @@ test('pair denials are aggregated rather than individually audited', async () =>
 });
 
 test("pair failures log only static reasons, never credentials or labels", async () => {
- const logs=[], server=createBridge({},fakeTokens(),new PairingChallenge("secret-code",Date.now()),undefined,fixtureAccess,fixtureAudit,undefined,undefined,undefined,10,undefined,undefined,true,reason=>logs.push(reason));
+ const logs=[], server=createBridge({},fakeTokens(),new PairingChallenge("secret-code",Date.now()),undefined,fixtureAccess,fixtureAudit,undefined,undefined,10,undefined,undefined,true,reason=>logs.push(reason));
  await new Promise(r=>server.listen(0,"127.0.0.1",r));
  try { const base=`http://127.0.0.1:${server.address().port}/pair`;
    let result=await fetch(base,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({code:"wrong-secret",label:"private-label"})}); assert.equal(result.status,401); assert.equal((await result.json()).reason,"wrong-code");
