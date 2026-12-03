@@ -3006,7 +3006,13 @@ async fn automatic_handoff_gives_the_scope_to_a_successor_that_started_after_the
     publish_manager_status(&rig.core, &rig.client, &successor, "late-start-successor-status").await;
     rig.mock.hold_matching(None);
     rig.mock.release();
+    // Sent to the busy source just before the commit: forwarded to the
+    // successor, which answers it once; the source neither loses nor runs it.
     wait_for(|| transcript_has(&rig, &successor, queued), "the queued message to reach the successor").await;
+    wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains(queued)), "the successor to run it").await;
+    settle(&rig, &successor).await;
+    assert_eq!(rig.mock.turns().iter().filter(|turn| turn.prompt.contains(queued)).count(), 1);
+    assert!(rig.core.doc_host.open(&source).unwrap().doc().read_queue().unwrap().is_empty());
     wait_for(|| saved_intents(&rig).is_empty(), "the intent to clear").await;
     rig.core.sessions.agent_tokens().manager_status().set_test_hook(None);
     rig.core.shutdown().await;
