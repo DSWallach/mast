@@ -800,9 +800,6 @@ pub(crate) async fn materialize_engine(
     if world.preset == SmallWorld::ITEM_MODEL_DEFAULTS || world.preset == SmallWorld::MODEL_SUGGESTIONS {
         seed_model_defaults(&client, world).await?;
     }
-    if world.preset == SmallWorld::NEEDS_YOU_ASK {
-        seed_needs_you_ask(&core.workspace, world)?;
-    }
     if world.preset == SmallWorld::MODEL_SUGGESTIONS {
         seed_model_fit_ledger(&EngineProfile::local_store_root(scratch.data()), world)?;
     }
@@ -891,6 +888,10 @@ pub(crate) async fn materialize_engine(
             )
             .await?;
         }
+    }
+    // After the assignments: an agent's Ask needs its Chat on the item.
+    if world.preset == SmallWorld::NEEDS_YOU_ASK {
+        seed_needs_you_ask(&core.workspace, world)?;
     }
     if let Some(shape) = &world.shape {
         for index in 0..shape.friction_reports {
