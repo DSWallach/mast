@@ -192,3 +192,75 @@ When the Manager lands those branches, the merge is already in, so it lands clea
 > 6. Verify: clippy (no new diagnostics in touched files), nextest for mast-ui and mast-ui-driver, and light and dark previews of chat with the Item tab open, details, scheduled and walkthrough in Compact. Publish them.
 > 7. Update IMPLEMENTATION.md §Workspace and add a changelog fragment. Report to de48a21f with the branch, full SHA, base, tests and counts, and the evidence links.
 - **T3 review nit:** remove the inline `let compact = true;` at crates/ui/src/work_outline/outline_view.rs:2660 (left over from the removed Compact rows toggle).
+
+## Page tickets T6–T11 and T12b
+
+**Dispatch** after T3 and T4 (R4) land on the feature branch. If either hasn't landed yet, merge its reviewed branch first, as T4b and T5 do. Every page ticket uses the template below, with its own fields filled in from its section. **Reviewer:** Sonnet high (T12b: Sonnet high, plus Opus medium if it changes proto or engine).
+
+### Template prompt
+
+> You are a worker on the Mast UI overhaul (project 4faa6e21, item <ITEM>, REQs <REQS>).
+> 1. Create a worktree from origin/work/mast-ui-overhaul on the new branch <BRANCH>, merging any branch listed under "Merge first". Call bind_chat_worktree, read docs/plans/ui-overhaul/WORKER-RULES.md and follow it exactly: no Cargo on the laptop, the D-73 slots a/b/c, pushes to origin only, no agent attribution.
+> 2. The design is <PAGES> in docs/design/overhaul/. Open each page in a browser, then switch layouts with keys 1–3 and the theme with d, or use the hash `#light,Compact`. Read its `.note`, its Minimal, Compact and Guided notes, and README.md (the layout and colour rules, D-68/D-72 stripe, and D-70 pane). The PLAN.md rows for <REQS> are the acceptance criteria.
+> 3. Build the page in the app to match the mockup's structure, labels, order and per-layout differences. Read layout differences through `StyleBehavior` flags (status_words, labels, hints, help_cards, and the new ones from T3 and T5), never through `layout == X` checks outside components/, per the component_lint ratchet. Use existing components; add a component only when two or more places need it. Data the mockup shows but the engine doesn't have: don't fake it. Leave a clear empty state and list each gap in your report.
+> 4. Guided help cards and explainer text belong to T13. Only put in the help-card slot with a TODO title where the mockup draws one.
+> 5. Tests: unit tests for any new view models; the existing tests pass; add a ui-driver scenario for each interactive change named in your section and publish its storyboard.
+> 6. Verify on the desktop: clippy with no new diagnostics in touched files, nextest for mast-ui (and other touched crates), and light and dark previews of <SCREENS> in Minimal, Compact and Guided. Add a preview screen if one is missing. Publish the sheets, then compare each with its mockup and fix the differences.
+> 7. Update the IMPLEMENTATION.md sections for your REQs and add a changelog fragment. Report to de48a21f with the branch, full SHA, base, tests and counts, evidence links, deviations and data gaps.
+
+### T6 · Workspace, Overview rail, status surfaces (item c796de53; R9, R10, R19)
+- Branch `work/uio-t6-workspace`. Pages: 01-workspace, 02-outline (except Move under, already done in T2), 10-status.
+- Code: shell.rs, shell/main_content.rs, transcript.rs, components/conversation_parts.rs, composer*.rs, overview/*, shell/sidebar_*.rs, work_outline/outline_view.rs, components/outline_parts/rows.rs, shell/command_palette.rs, running_chats.rs, shell/running_ui.rs, build_watch.rs, menu_bar*.rs.
+- In the mockup: folded tool rows (one line each with a count or duration, click to expand), the top bar's crumb, status and branch chip, the composer bar (model, effort, context, Auto/Ask), row anatomy and hover actions per layout, view options, the palette groups (Actions, Chats, Items & artifacts) and footer legend, and the running-chats popover with the Builds block first.
+- Screens: chat, overview-column, builds (add palette and popover screens if missing).
+- Interactive: fold and unfold a tool row; palette search and ⌘↩.
+- Don't touch: right-pane and Compact dock geometry (T5), the pane fill (T4b), the stripe (T4).
+
+### T7 · Work item page and Needs you (item 5da49068; R12, R13)
+- Branch `work/uio-t7-item-needs-you`. Pages: 03-item-page, 04-needs-you.
+- Code: work_outline/details_panel.rs and details_*.rs, shell/work_item_tab_ui.rs, work_outline/required_actions_view.rs, required_actions.rs, shell/required_actions_ui.rs, chat_item_ui.rs.
+- In the mockup: header facts as chips, Work open and Context/Project closed with summary chips, tables in place of card lists, the glance rail, and the Needs-you cards grouped by consequence with every kind answerable in place (the edges are T4's) and the origin chat tail beside them.
+- Screens: details, needs-you.
+- Interactive: answer an ask in place; open a closed section.
+
+### T8 · Dialogs (item 9471d3bf; R14)
+- Branch `work/uio-t8-dialogs`. Page: 05-dialogs.
+- Code: shell/start_chat_ui.rs, start_chat_prefill.rs, shell/create_item_ui.rs, shell/hand_off_ui.rs, hand_off_directives.rs, popover.rs `dialog_card`.
+- In the mockup: Start Chat with the four launch choices on one line each, New item with title, parent and status first, and Hand off with the directive strip (Accept all on by default) and the workers before the summary.
+- Screens: hand-off-directives, plus start-chat and new-item screens (add them).
+- Interactive: keyboard path title → Enter in New item.
+
+### T9 · Settings, Scheduled, Review, Artifacts (item b5fe05f8; R15–R18)
+- Branch `work/uio-t9-tool-pages`. Pages: 06-settings (Token usage and Accounts; Appearance is T3's), 07-scheduled, 08-review, 09-artifacts.
+- Code: settings/token_usage*, settings/accounts.rs, quota_caps.rs, scheduled_tasks.rs, components/scheduled_task_parts.rs, changes/*, shell/review_ui.rs, pr_page/, artifacts/*.
+- In the mockup: the Token usage ledger with a cost column and KPIs (6 Guided / 4 Minimal), Accounts with hard cap, freeze cap and reservations, the Scheduled task table with the 24-hour strip, the Review viewed state, threads and the walkthrough, and the Artifacts plan with questions in place, the contents rail and side-by-side options.
+- Compact pane and dock behaviour is T5's; build only the panes' contents.
+- Screens: token-usage, settings-accounts, walkthrough, artifact, plus a scheduled screen (add it).
+- Splitting: if the diff passes ~2500 lines, split it into T9a (settings and scheduled) and T9b (review and artifacts) and tell me.
+
+### T10 · Directive routes, Hand-off contents card, Open diff (item 876f132b; R20)
+- Branch `work/uio-t10-directives`. Page: 11-directives-swarm-docs, first section.
+- Code: work_outline/directive_card.rs, directive_diff.rs, details_directives.rs, shell/hand_off_directives.rs, the Needs-you bell, menu_bar*.rs.
+- In the mockup: the card (New/Changed/Dropped groups, per-row buttons, inline Edit, Which holds?, footer) and the six routes:
+  - the bell's FYI count separate from blocking;
+  - the header and Manager top-bar chip;
+  - the Compact status bar and menu bar count (the status bar is T5's; expose the count it needs);
+  - the hand-off strip (T8);
+  - the per-project confirm/lapse notice;
+  - the item's Directives entry.
+- Screens: needs-you-directives, hand-off-directives.
+- Interactive: accept one row; open the diff.
+
+### T11 · Swarm and the verification matrix (item d873acfa; R21, R22)
+- Branch `work/uio-t11-swarm-matrix`. Page: 11-directives-swarm-docs, Swarm section.
+- Code: work_outline/details_swarm.rs (`MatrixRow`), plus the engine's spec_orchestrator and spec_world for what data exists.
+- In the mockup: the Active Leads table (digest and burn per hour have no data source yet: show an empty state and report it), quota per provider window with a projection, the Guided S0–S7 strip, and the matrix table with All/Gaps/Blocked/Docs owed filters, a progress bar, and a gap row that expands with its actions.
+- Screens: details-swarm.
+- Interactive: filter to Gaps; expand a gap row.
+
+### T12b · Living-docs ledger UI (item 3cc3c8f3; R23 phase B)
+- Branch `work/uio-t12b-living-docs-ui`. Page: 11-directives-swarm-docs, Living docs section.
+- Data: the RPC surface from T12a, documented in IMPLEMENTATION.md §Living docs. Also fix the T12a docs nit there: drift is checked at the last landed commit, not the Space folder HEAD.
+- In the mockup: the ledger table with filters, the detail pane (owed updates with Update… and Dismiss, drift findings with Go, the Exempt form, watch paths and linked REQs with Add, history, Unregister), Check drift now, and the Guided Register form.
+- Screens: add a living-docs screen.
+- Interactive: dismiss an owed update; exempt a commit.
