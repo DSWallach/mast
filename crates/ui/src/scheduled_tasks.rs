@@ -169,16 +169,15 @@ impl ScheduledTasksPage {
         page
     }
     pub fn show_task(&mut self, id: String, device: Option<String>, cx: &mut Context<Self>) {
-        if let Some(device) = device {
-            if self.target.as_ref() != Some(&device) {
-                self.task = None;
-                self.busy = false;
-                self.target = Some(device);
-                self.snapshot = Default::default();
-                self.models.clear();
-                self.catalogs.clear();
-                self.harnesses.clear();
-            }
+        if let Some(device) = device
+            && self.target.as_ref() != Some(&device) {
+            self.task = None;
+            self.busy = false;
+            self.target = Some(device);
+            self.snapshot = Default::default();
+            self.models.clear();
+            self.catalogs.clear();
+            self.harnesses.clear();
         }
         self.cleanup = None;
         self.requested_task = Some(id);
@@ -418,10 +417,9 @@ impl ScheduledTasksPage {
 
     fn finish_task_load(&mut self, saved_id: Option<&str>, cx: &mut Context<Self>) {
         if let Some(id) = saved_id {
-            if self.editor.as_ref().is_some_and(|e| e.id == id) {
-                if let Some(task) = self.snapshot.tasks.iter().find(|t| t.id == id).cloned() {
-                    self.edit(Some(task), cx);
-                }
+            if self.editor.as_ref().is_some_and(|e| e.id == id)
+                && let Some(task) = self.snapshot.tasks.iter().find(|t| t.id == id).cloned() {
+                self.edit(Some(task), cx);
             }
             self.message = Some("Task saved. Model changes apply to future runs.".into());
         } else {
@@ -493,10 +491,9 @@ impl ScheduledTasksPage {
                         };
                     }
                     let mut ids: Vec<_> = p.harnesses.iter().map(|d| d.id).collect();
-                    if let Some(e) = &p.editor {
-                        if !ids.contains(&e.draft.config.harness) {
-                            ids.push(e.draft.config.harness);
-                        }
+                    if let Some(e) = &p.editor
+                        && !ids.contains(&e.draft.config.harness) {
+                        ids.push(e.draft.config.harness);
                     }
                     if ids.is_empty() {
                         p.catalog_error = Some(
@@ -1023,7 +1020,7 @@ impl ScheduledTasksPage {
                 content = content.child(
                     popover::btn_ghost(theme, &label, format!("history-{id}"))
                         .id(SharedString::from(format!("history-{id}")))
-                        .debug_selector(move || format!("task-run-{selector_id}").into())
+                        .debug_selector(move || format!("task-run-{selector_id}"))
                         .on_click(cx.listener(move |p, _, _, cx| p.open_chat(id.clone(), cx))),
                 );
             } else {
@@ -1421,7 +1418,7 @@ impl Render for ScheduledTasksPage {
                             popover::btn_ghost(&theme, value, format!("task-select-{key}"))
                                 .max_w_full()
                                 .id(SharedString::from(format!("task-select-{key}")))
-                                .debug_selector(move || format!("task-select-{key}").into())
+                                .debug_selector(move || format!("task-select-{key}"))
                                 .on_click(cx.listener(move |p, _, _, cx| {
                                     p.choices = if p.choices == Some(key) {
                                         None
@@ -1877,7 +1874,7 @@ impl Render for ScheduledTasksPage {
                             .id(SharedString::from(format!("edit-{}", task.id)))
                             .debug_selector({
                                 let id = task.id.clone();
-                                move || format!("task-edit-{id}").into()
+                                move || format!("task-edit-{id}")
                             })
                             .on_click(cx.listener(move |p, _, _, cx| {
                                 if !p.busy {
@@ -1972,7 +1969,7 @@ impl Render for ScheduledTasksPage {
                                 format!("retired-{id}"),
                             )
                             .id(SharedString::from(format!("retired-{id}")))
-                            .debug_selector(move || format!("retired-task-{selector}").into())
+                            .debug_selector(move || format!("retired-task-{selector}"))
                             .on_click(cx.listener(move |p, _, _, cx| {
                                 let device = p.target.clone();
                                 p.show_task(open.clone(), device, cx)

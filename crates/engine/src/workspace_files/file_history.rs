@@ -55,10 +55,14 @@ pub struct FileHistoryCache {
     pub(super) common_dirs: std::sync::Mutex<HashMap<String, std::path::PathBuf>>,
     pub(super) blame_flights: std::sync::Mutex<HashMap<BlameKey, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     /// (chat, turn start, turn end, path) → the turn that edited `path` (None cached too).
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     pub(super) turns: std::sync::Mutex<HashMap<(String, Option<String>, Option<String>, String), Option<String>>>,
     histories: tokio::sync::Mutex<HashMap<(String, String, String), Arc<FileHistory>>>,
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     diffs: tokio::sync::Mutex<HashMap<(String, String, String, Option<String>), Arc<String>>>,
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     history_flights: std::sync::Mutex<HashMap<(String, String, String), std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     diff_flights: std::sync::Mutex<HashMap<(String, String, String, Option<String>), std::sync::Weak<tokio::sync::Mutex<()>>>>,
 }
 

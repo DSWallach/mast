@@ -210,10 +210,9 @@ fn project_registry(doc: &RegistryDoc, instance_id: &str) -> Result<Snapshot> {
             }
         }
         for assignment in outline.assignments {
-            if assignment.state == WorkItemChatAssignmentState::Associated {
-                if let Some(item) = assignment.work_item_id {
-                    assignments.insert(assignment.chat_id, item);
-                }
+            if assignment.state == WorkItemChatAssignmentState::Associated
+                && let Some(item) = assignment.work_item_id {
+                assignments.insert(assignment.chat_id, item);
             }
         }
         items.extend(outline.items);

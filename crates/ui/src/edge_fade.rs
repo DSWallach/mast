@@ -78,6 +78,7 @@ pub struct EdgeFaded {
     left: bool,
     right: bool,
     scroll_y: Option<ScrollHandle>,
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     overflow_y: Option<Box<dyn Fn(&App) -> (bool, bool)>>,
     scroll_x: Option<ScrollHandle>,
     smooth_overflow_x: bool,

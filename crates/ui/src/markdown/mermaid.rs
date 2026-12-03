@@ -49,6 +49,7 @@ impl Palette {
     }
 }
 
+#[allow(clippy::field_reassign_with_default)] // field set after default; kept as written
 pub fn render(source: &str, palette: &Palette) -> Result<String, String> {
     if source.len() > MAX_SOURCE_BYTES
         || source.lines().count() > 256

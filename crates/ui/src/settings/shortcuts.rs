@@ -42,6 +42,7 @@ pub fn record_key(key: &str, ctrl: bool, alt: bool, shift: bool, cmd: bool) -> R
 }
 
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)] // short-lived in-process value; boxing reshapes every constructor and match
 pub enum ShortcutsEvent {
     /// The keymap changed — persist + re-apply.
     KeymapChanged(KeymapConfig),
@@ -85,6 +86,7 @@ pub struct ShortcutsPage {
 impl EventEmitter<ShortcutsEvent> for ShortcutsPage {}
 
 impl ShortcutsPage {
+    #[allow(clippy::too_many_arguments)] // flat parameters; a params struct would reshape every caller
     pub fn new(
         state: Entity<AppState>,
         keymap: KeymapConfig,

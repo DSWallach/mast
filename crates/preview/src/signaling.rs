@@ -22,6 +22,7 @@ pub struct Config {
 }
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
+#[allow(clippy::large_enum_variant)] // decoded once per signaling message; boxing would only reshape the match arms
 enum Incoming {
     Catalog {
         device: String,
@@ -74,9 +75,11 @@ async fn connect(
     request
         .headers_mut()
         .insert("authorization", format!("Bearer {token}").parse()?);
-    let mut websocket_config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
-    websocket_config.max_message_size = Some(1024 * 1024);
-    websocket_config.max_frame_size = Some(1024 * 1024);
+    let websocket_config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+        max_message_size: Some(1024 * 1024),
+        max_frame_size: Some(1024 * 1024),
+        ..Default::default()
+    };
     let (socket, _) = tokio::time::timeout(
         Duration::from_secs(10),
         tokio_tungstenite::connect_async_with_config(request, Some(websocket_config), false),

@@ -206,7 +206,8 @@ fn bare_file_names_open_the_one_artifact_stored_under_that_name() {
 #[test]
 fn only_the_mast_root_gives_a_canonical_root_and_document_path() {
     assert_eq!(model::canonical_root("/repo/.zeron/artifacts/item-1/plan.md"), None);
-    for root in [".mast"] {
+    {
+        let root = ".mast";
         let stored = format!("/repo/{root}/artifacts/item-1/plan.md");
         assert_eq!(model::canonical_root(&stored), Some("/repo"));
         assert_eq!(

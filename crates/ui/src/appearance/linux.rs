@@ -223,6 +223,7 @@ fn is_relevant_setting(namespace: &str, key: &str) -> bool {
 /// No portal: fall back to `gsettings monitor`, one refresh per reported line.
 /// Silently does nothing when `gsettings` is not installed.
 fn spawn_gsettings_monitor() {
+    #[allow(clippy::disallowed_methods)] // pre-existing bare spawn; moving it behind mast_harness is a behaviour change
     let child = Command::new("gsettings")
         .args(["monitor", GNOME_INTERFACE_NS])
         .stdin(Stdio::null())
@@ -270,6 +271,7 @@ fn detect(portal_scheme: Option<u32>) -> Appearance {
 }
 
 fn gsettings_get(key: &str) -> Option<String> {
+    #[allow(clippy::disallowed_methods)] // pre-existing bare spawn; moving it behind mast_harness is a behaviour change
     let output = Command::new("gsettings")
         .args(["get", GNOME_INTERFACE_NS, key])
         .stdin(Stdio::null())
@@ -320,7 +322,7 @@ fn appearance_from_gsettings_color_scheme(raw: &str) -> Option<Appearance> {
 fn gtk_theme_is_dark(raw: &str) -> bool {
     let theme = raw.trim().trim_matches('\'').to_ascii_lowercase();
     theme
-        .split(|c: char| c == '-' || c == '_' || c == ':' || c == '.' || c == ' ')
+        .split(['-', '_', ':', '.', ' '])
         .any(|part| part == "dark")
 }
 

@@ -803,7 +803,6 @@ impl WorkQueueDispatcher {
         if let Err(error) = self.records.put_worker(record.clone()) {
             tracing::warn!(%error, "work queue: could not record that an item was given up");
             lock(&self.state).retry_spaces.insert(project.space_id.clone());
-            return;
         }
     }
 
@@ -925,6 +924,7 @@ fn decide(boot_id: &str, record: Option<&DispatchRecord>, manager: Option<&str>)
 }
 
 /// What to do about a ready item given what was recorded for it.
+#[allow(clippy::large_enum_variant)] // short-lived in-process value; boxing only reshapes construction and matches
 enum Decision {
     Skip,
     /// Offer it as a new offer.

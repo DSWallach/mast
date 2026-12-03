@@ -353,6 +353,7 @@ pub(crate) struct Walkthrough {
     files: Arc<Vec<FileDiff>>,
     coverage: Option<TourCoverage>,
     viewed: BTreeSet<String>,
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     file_progress: Option<(Arc<Vec<Vec<String>>>, BTreeSet<String>, usize)>,
     seen: HashSet<String>,
     target_selected: bool,
@@ -1644,8 +1645,10 @@ mod tests {
         cx.update(|cx| {
             gpui_base::init(cx);
             cx.set_global(Theme::dark());
-            let mut keymap = crate::settings::KeymapConfig::default();
-            keymap.review_next_step = "x".into();
+            let keymap = crate::settings::KeymapConfig {
+                review_next_step: "x".into(),
+                ..Default::default()
+            };
             bind_keys(cx, &keymap);
         });
         let (mut review, files) = fixture();

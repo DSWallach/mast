@@ -22,7 +22,7 @@ impl TurnCallCount {
     pub(crate) fn record(&mut self, resolve: impl FnOnce() -> Option<u32>) -> Option<u32> {
         self.calls += 1;
         let every = (*self.every.get_or_insert_with(resolve))?;
-        if every > 0 && self.calls % every == 0 {
+        if every > 0 && self.calls.is_multiple_of(every) {
             self.pending = Some(self.calls);
         }
         self.pending

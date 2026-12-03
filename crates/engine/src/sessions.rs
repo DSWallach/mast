@@ -467,6 +467,7 @@ fn skill_read_paths(call: &mast_proto::ToolCall, home: &std::path::Path) -> Vec<
 #[derive(Clone)]
 pub struct ChatStartNotice {
     pub enabled: Arc<dyn Fn() -> bool + Send + Sync>,
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     pub text: Arc<dyn Fn(&str) -> Option<String> + Send + Sync>,
 }
 
@@ -1650,6 +1651,7 @@ impl SessionsEngine {
         self.dispatch_locked(chat_id, harness_id, request, message_id, startup_retry, retry_error, force_fresh, queued, retrying_run).await
     }
 
+    #[allow(clippy::too_many_arguments)] // flat parameters; a params struct would reshape every caller
     async fn dispatch_locked(
         &self,
         chat_id: &str,
@@ -3543,12 +3545,11 @@ impl Inner {
         // it and a new wait keeps what it recorded (todo progress, last completed turn).
         let persisted = if live { None } else { self.workspace().and_then(|workspace| workspace.session(chat_id)) };
         if !live && wait.is_none() {
-            if let (Some(workspace), Some(mut row)) = (self.workspace(), persisted) {
-                if row.job_wait.is_some() {
-                    row.job_wait = None;
-                    row.updated_at = Utc::now();
-                    workspace.record_session(&row);
-                }
+            if let (Some(workspace), Some(mut row)) = (self.workspace(), persisted)
+                && row.job_wait.is_some() {
+                row.job_wait = None;
+                row.updated_at = Utc::now();
+                workspace.record_session(&row);
             }
             return;
         }
@@ -4329,9 +4330,7 @@ impl Inner {
         let fence = lock(&transition);
         let confirmed = {
             let mut runs = lock(&self.runs);
-            let Some(run) = runs.get_mut(chat_id).filter(|run| run.run_id == run_id) else {
-                return None;
-            };
+            let run = runs.get_mut(chat_id).filter(|run| run.run_id == run_id)?;
             run.routed_steers.pop_front()
         };
         let message_id = confirmed.as_ref().map(|steer| steer.item.id.clone());
@@ -4354,9 +4353,7 @@ impl Inner {
         let fence = lock(&transition);
         let pending = {
             let mut runs = lock(&self.runs);
-            let Some(run) = runs.get_mut(chat_id).filter(|run| run.run_id == run_id) else {
-                return None;
-            };
+            let run = runs.get_mut(chat_id).filter(|run| run.run_id == run_id)?;
             std::mem::take(&mut run.routed_steers)
         };
         let had_pending = !pending.is_empty();
@@ -6122,7 +6119,7 @@ async fn drive_run(
         // and no response or tool activity has begun.
         let rejected_by = |rejects: &dyn Fn(&str) -> bool| match &event {
             AgentEvent::Done { status: DoneStatus::Errored, error, .. } => error.as_deref()
-                .is_some_and(|message| rejects(message))
+                .is_some_and(rejects)
                 || folded.iter().any(|part| matches!(part, MessagePart::Error { message, .. } if rejects(message))),
             _ => false,
         };
@@ -6528,7 +6525,7 @@ async fn drive_run(
     } else if no_pending == Some(false) && final_outcome.is_some() && !finalizing.message_ids.is_empty() {
         // The accepted steer remains in recovery; the prior run is not a
         // success. Commit a distinct Interrupted observation after retirement.
-        let ids: Vec<String> = finalizing.message_ids.iter().cloned().collect();
+        let ids: Vec<String> = finalizing.message_ids.to_vec();
         let event = AgentEvent::Done { status: DoneStatus::Interrupted, result: None, error: None, session_id: None };
         let observation = new_id();
         match inner.journal.append_observation(&chat_id, &event, &ids, &observation, true) {

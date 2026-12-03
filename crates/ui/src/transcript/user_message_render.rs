@@ -1,6 +1,7 @@
 use super::*;
 
 impl Transcript {
+    #[allow(clippy::too_many_arguments)] // flat parameters; a params struct would reshape every caller
     pub(super) fn render_user_body(
         &mut self,
         row_id: &SharedString,
@@ -152,6 +153,7 @@ impl Transcript {
 
     /// A plain text link aligned with the message's left edge, following the
     /// continuation ellipsis when collapsed. No pill, border, or button wash.
+    #[allow(clippy::too_many_arguments)] // flat parameters; a params struct would reshape every caller
     pub(super) fn render_user_expander(
         &mut self,
         row_id: &SharedString,

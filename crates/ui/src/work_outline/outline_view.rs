@@ -2910,6 +2910,7 @@ impl OutlineView {
         })
     }
 
+    #[allow(clippy::some_filter)] // optional child gated by a theme flag; kept as written
     fn render_row(
         &self,
         ix: usize,
@@ -3683,6 +3684,7 @@ type GlyphHandlers = (
     Box<dyn Fn(&gpui::ClickEvent, &mut Window, &mut App)>,
 );
 
+#[allow(clippy::too_many_arguments)] // flat parameters; a params struct would reshape every caller
 fn item_body(
     key: &str,
     item: &ItemRow,

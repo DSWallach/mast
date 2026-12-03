@@ -795,6 +795,7 @@ impl ArtifactTab {
             let left_render = renderer.render_full_height(left_doc, viewport, cx);
             let right_render = renderer.render_full_height(right_doc, viewport, cx);
             let (left, right) = futures::future::join(left_render, right_render).await;
+            #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
             let outcome: Result<(Vec<u8>, Vec<u8>, PixelDiff, Option<(u32, u32)>), String> =
                 match (left, right) {
                     (Err(error), _) | (_, Err(error)) => Err(error),
@@ -825,6 +826,7 @@ impl ArtifactTab {
         cx.notify();
     }
 
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     fn renders_ready(
         &mut self,
         generation: u64,

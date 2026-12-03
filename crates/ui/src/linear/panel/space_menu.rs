@@ -112,6 +112,7 @@ impl LinearPanel {
         };
         let menu = self.space_menu.get().is_some().then(|| {
             let popup = theme.for_popup();
+            #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
             let pick: Rc<dyn Fn(&mut Self, usize, &mut Window, &mut Context<Self>)> =
                 Rc::new(|this, ix, window, cx| this.pick_space(ix, window, cx));
             let body = choice_menu::choice_menu_body(
