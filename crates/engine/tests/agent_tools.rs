@@ -15173,6 +15173,10 @@ mod mast_manager {
         origin.get("personalAssistant").and_then(Value::as_bool).unwrap_or(false)
     }
 
+    fn start_id(rig: &Rig, key: &str) -> String {
+        mast_engine::personal_assistant::start_chat_id(&rig.core.device_id, key)
+    }
+
     fn assistant_chat(reply: &Value) -> Option<&str> {
         reply.get("assistant").and_then(|a| a["chatId"].as_str())
     }
@@ -15235,7 +15239,7 @@ mod mast_manager {
         assert!(err.contains("idempotencyKey"), "{err}");
 
         let started = call(&rig, methods::START_MAST_MANAGER, start("mm-start")).await.unwrap();
-        let chat_id = derive_id("mm-start", roles::CHAT);
+        let chat_id = start_id(&rig, "mm-start");
         assert_eq!(assistant_chat(&started), Some(chat_id.as_str()));
         assert_eq!(started["enabled"], true);
         let chat = rig.core.workspace.chat(&chat_id).unwrap().unwrap();
@@ -15248,7 +15252,7 @@ mod mast_manager {
         assert_eq!(again, started);
         let err = call(&rig, methods::START_MAST_MANAGER, start("mm-other")).await.unwrap_err();
         assert!(err.contains("MastManagerDesignated"), "{err}");
-        assert!(rig.core.workspace.chat(&derive_id("mm-other", roles::CHAT)).unwrap().is_none());
+        assert!(rig.core.workspace.chat(&start_id(&rig, "mm-other")).unwrap().is_none());
     }
 
     /// F12: a designated scheduled run resolves to the task's latest
@@ -15322,7 +15326,7 @@ mod mast_manager {
         let started = call(&rig, methods::START_MAST_MANAGER, json!({ "idempotencyKey": "mm-replace" }))
             .await
             .unwrap();
-        assert_eq!(assistant_chat(&started), Some(derive_id("mm-replace", roles::CHAT).as_str()));
+        assert_eq!(assistant_chat(&started), Some(start_id(&rig, "mm-replace").as_str()));
     }
 
     /// F19: turning it on with a parked chat that was archived meanwhile
@@ -15338,7 +15342,7 @@ mod mast_manager {
         let started = call(&rig, methods::START_MAST_MANAGER, json!({ "idempotencyKey": "mm-after-park" }))
             .await
             .unwrap();
-        assert_eq!(assistant_chat(&started), Some(derive_id("mm-after-park", roles::CHAT).as_str()));
+        assert_eq!(assistant_chat(&started), Some(start_id(&rig, "mm-after-park").as_str()));
     }
 
     /// F16: a spaceless Mast Manager chat's runs get agent tools with a
@@ -15368,7 +15372,7 @@ mod mast_manager {
         let rig = rig().await;
         call(&rig, methods::SET_MAST_MANAGER_ENABLED, json!({ "enabled": true })).await.unwrap();
         call(&rig, methods::START_MAST_MANAGER, json!({ "idempotencyKey": "mm-first" })).await.unwrap();
-        let chat_id = derive_id("mm-first", roles::CHAT);
+        let chat_id = start_id(&rig, "mm-first");
         rig.core.doc_host.queue_command(&chat_id, run_command("first", "~")).unwrap();
         wait_for(|| !rig.harness.spawns.lock().unwrap().is_empty(), "manager run").await;
         let spawn = rig.harness.spawns.lock().unwrap()[0].clone();

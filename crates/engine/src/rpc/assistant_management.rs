@@ -198,7 +198,7 @@ impl EngineRpc {
                 let chats = self.workspace.read_chats().map_err(|e| RpcError::Failed(e.to_string()))?;
                 let refused = |refusal: crate::personal_assistant::StartRefusal| RpcError::Failed(refusal.to_string());
                 if let crate::personal_assistant::StartPlan::Create(chat_id) =
-                    store.begin_start(key, &chats).map_err(refused)?
+                    store.begin_start(key, self.workspace.device_id(), &chats).map_err(refused)?
                 {
                     let chat = crate::personal_assistant::create_start_chat(&self.workspace, &chat_id)
                         .map_err(|e| RpcError::Failed(e.to_string()))?;

@@ -288,9 +288,19 @@ impl PersonalAssistantStore {
     /// Plan a `StartMastManager` with `key`: refuse it, or journal it and
     /// name the chat to create. `chats` is every chat this device knows, on
     /// every device: a designation with an unarchived chat anywhere refuses.
-    pub fn begin_start(&self, key: &str, chats: &[Chat]) -> Result<StartPlan, StartRefusal> {
-        let chat_id = mast_proto::derive_id(key, mast_proto::work_outline::roles::CHAT);
+    pub fn begin_start(&self, key: &str, device_id: &str, chats: &[Chat]) -> Result<StartPlan, StartRefusal> {
+        let chat_id = start_chat_id(device_id, key);
         let mut state = lock(&self.state);
+        // A journal a user change or the switch has moved past (its chat was
+        // never created, or never designated) no longer holds Start back.
+        if state.pending_start.as_ref().is_some_and(|pending| {
+            pending.observed_generation != state.generation || state.is_disabled()
+        }) {
+            state.pending_start = None;
+            if let Err(error) = state.save() {
+                tracing::warn!(%error, "could not drop a stale Mast Manager start");
+            }
+        }
         if let Some(pending) = &state.pending_start {
             return if pending.key == key {
                 Ok(StartPlan::Create(pending.chat_id.clone()))
@@ -454,6 +464,13 @@ impl PersonalAssistantStore {
                 && chat.scheduled_task_info.is_some()
                 && assistant.covers(chat, &chats()))
     }
+}
+
+/// The chat a `StartMastManager` with `key` creates on `device_id`. The
+/// namespace keeps a key that happens to name an existing chat id from
+/// designating that chat.
+pub fn start_chat_id(device_id: &str, key: &str) -> String {
+    mast_proto::derive_id(&format!("mast-manager-start:{device_id}:{key}"), mast_proto::work_outline::roles::CHAT)
 }
 
 /// Create the chat a start named: no Space, on this device. An existing
@@ -697,7 +714,7 @@ mod tests {
         assert!(!store.is_enabled());
         assert_eq!(store.get(), None);
         assert_eq!(store.observe_empty_generation().unwrap(), None);
-        assert_eq!(store.begin_start("k", &[]), Err(StartRefusal::Disabled));
+        assert_eq!(store.begin_start("k", "dev", &[]), Err(StartRefusal::Disabled));
         assert_eq!(std::fs::read(&path).unwrap(), b"{ not json");
         assert!(!dir.path().join("personal-assistant.json.corrupt").exists());
     }
@@ -802,14 +819,14 @@ mod tests {
         let path = dir.path().join("personal-assistant.json");
         let store = opened(&path);
         store.set_enabled(true).unwrap();
-        let StartPlan::Create(chat_id) = store.begin_start("key", &[]).unwrap() else { panic!() };
+        let StartPlan::Create(chat_id) = store.begin_start("key", "dev", &[]).unwrap() else { panic!() };
         store.clear().unwrap();
         assert_eq!(store.finish_start("key", &chat(&chat_id, None)), Err(StartRefusal::Superseded));
         assert_eq!(store.get(), None);
         assert!(file(&path).get("pendingStart").is_none());
 
         // The same after a restart: the stale journal is dropped.
-        store.begin_start("key-2", &[]).unwrap();
+        store.begin_start("key-2", "dev", &[]).unwrap();
         store.set_enabled(false).unwrap();
         let reopened = opened(&path);
         assert_eq!(reopened.pending_start(), None);
@@ -822,19 +839,19 @@ mod tests {
         let path = dir.path().join("personal-assistant.json");
         let store = opened(&path);
         store.set_enabled(true).unwrap();
-        let StartPlan::Create(chat_id) = store.begin_start("key", &[]).unwrap() else { panic!() };
-        assert_eq!(chat_id, mast_proto::derive_id("key", mast_proto::work_outline::roles::CHAT));
+        let StartPlan::Create(chat_id) = store.begin_start("key", "dev", &[]).unwrap() else { panic!() };
+        assert_eq!(chat_id, start_chat_id("dev", "key"));
         drop(store);
         let reopened = opened(&path);
         assert_eq!(reopened.pending_start(), Some(("key".into(), chat_id.clone())));
         // Another key waits; the same key resumes the same chat.
-        assert_eq!(reopened.begin_start("other", &[]), Err(StartRefusal::InProgress));
-        assert_eq!(reopened.begin_start("key", &[]), Ok(StartPlan::Create(chat_id.clone())));
+        assert_eq!(reopened.begin_start("other", "dev", &[]), Err(StartRefusal::InProgress));
+        assert_eq!(reopened.begin_start("key", "dev", &[]), Ok(StartPlan::Create(chat_id.clone())));
         reopened.finish_start("key", &chat(&chat_id, None)).unwrap();
         assert_eq!(reopened.get().map(|a| a.chat_id), Some(chat_id.clone()));
         assert_eq!(reopened.pending_start(), None);
         // A retry after it finished returns the same chat.
-        assert_eq!(reopened.begin_start("key", &[]), Ok(StartPlan::Done(chat_id)));
+        assert_eq!(reopened.begin_start("key", "dev", &[]), Ok(StartPlan::Done(chat_id)));
     }
 
     // F9.
@@ -844,18 +861,50 @@ mod tests {
         let store = opened(&dir.path().join("personal-assistant.json"));
         let live = chat("live", None);
         store.set(&live).unwrap();
-        assert_eq!(store.begin_start("k", std::slice::from_ref(&live)), Err(StartRefusal::AlreadyDesignated));
+        assert_eq!(store.begin_start("k", "dev", std::slice::from_ref(&live)), Err(StartRefusal::AlreadyDesignated));
         store.set_enabled(false).unwrap();
-        assert_eq!(store.begin_start("k", std::slice::from_ref(&live)), Err(StartRefusal::Disabled));
+        assert_eq!(store.begin_start("k", "dev", std::slice::from_ref(&live)), Err(StartRefusal::Disabled));
     }
 
     #[test]
     fn start_refused_until_enabled() {
         let dir = tempfile::tempdir().unwrap();
         let store = opened(&dir.path().join("personal-assistant.json"));
-        assert_eq!(store.begin_start("k", &[]), Err(StartRefusal::NotEnabled));
+        assert_eq!(store.begin_start("k", "dev", &[]), Err(StartRefusal::NotEnabled));
         store.set_enabled(true).unwrap();
-        assert!(matches!(store.begin_start("k", &[]), Ok(StartPlan::Create(_))));
+        assert!(matches!(store.begin_start("k", "dev", &[]), Ok(StartPlan::Create(_))));
+    }
+
+    // A Start whose chat was never created no longer blocks a new key once
+    // a user change or the switch has moved past it.
+    #[test]
+    fn new_key_start_after_failed_create_not_blocked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("personal-assistant.json");
+        let store = opened(&path);
+        store.set_enabled(true).unwrap();
+        // The create fails: no finish_start.
+        assert!(matches!(store.begin_start("k1", "dev", &[]), Ok(StartPlan::Create(_))));
+        assert_eq!(store.begin_start("k2", "dev", &[]), Err(StartRefusal::InProgress));
+        store.clear().unwrap();
+        assert!(matches!(store.begin_start("k2", "dev", &[]), Ok(StartPlan::Create(_))));
+
+        // While off, the journal is dropped; on again, a new key starts.
+        store.set_enabled(false).unwrap();
+        assert_eq!(store.begin_start("k3", "dev", &[]), Err(StartRefusal::Disabled));
+        assert!(file(&path).get("pendingStart").is_none());
+        store.set_enabled(true).unwrap();
+        assert!(matches!(store.begin_start("k3", "dev", &[]), Ok(StartPlan::Create(_))));
+    }
+
+    // The start chat id is namespaced by device, so a key that is some
+    // chat's id never designates that chat.
+    #[test]
+    fn start_chat_id_is_namespaced() {
+        let id = start_chat_id("dev", "key");
+        assert_ne!(id, mast_proto::derive_id("key", mast_proto::work_outline::roles::CHAT));
+        assert_ne!(id, start_chat_id("other-dev", "key"));
+        assert_eq!(id, start_chat_id("dev", "key"));
     }
 
     // F15: an archived or missing designated chat is replaced, by a
@@ -866,13 +915,13 @@ mod tests {
         let store = opened(&dir.path().join("personal-assistant.json"));
         store.set(&chat("gone", None)).unwrap();
         let chats = [archived("gone")];
-        let StartPlan::Create(chat_id) = store.begin_start("k", &chats).unwrap() else { panic!() };
+        let StartPlan::Create(chat_id) = store.begin_start("k", "dev", &chats).unwrap() else { panic!() };
         store.finish_start("k", &chat(&chat_id, None)).unwrap();
         assert_eq!(store.get().map(|a| a.chat_id), Some(chat_id));
 
         // A missing chat too, but a user Set in between wins.
         store.set(&chat("missing", None)).unwrap();
-        let StartPlan::Create(chat_id) = store.begin_start("k2", &[]).unwrap() else { panic!() };
+        let StartPlan::Create(chat_id) = store.begin_start("k2", "dev", &[]).unwrap() else { panic!() };
         store.set(&chat("picked", None)).unwrap();
         assert_eq!(store.finish_start("k2", &chat(&chat_id, None)), Err(StartRefusal::Superseded));
         assert_eq!(store.get().map(|a| a.chat_id), Some("picked".into()));
