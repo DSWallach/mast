@@ -211,6 +211,7 @@ mod tests {
     fn reply(chat_id: Option<&str>) -> PersonalAssistantReply {
         PersonalAssistantReply {
             assistant: chat_id.map(|id| PersonalAssistant::for_chat(&chat(id), 1)),
+            enabled: None,
         }
     }
 

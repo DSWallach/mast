@@ -1583,6 +1583,10 @@ pub mod agent_tools {
         /// Checked at every authenticate.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         pub personal_assistant: bool,
+        /// The device's Mast Manager is turned on (whether or not this chat
+        /// is it). Absent on older engines.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub mast_manager_enabled: bool,
         /// This chat is the current holder of a project manager role: its
         /// chat tools and `work_outline_admin` reach the subtree of this
         /// item and nothing else. Derived from the role record at every

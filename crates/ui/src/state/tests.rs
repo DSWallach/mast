@@ -2544,6 +2544,7 @@ fn the_personal_assistant_leaves_the_sidebar_lists() {
         .personal_assistant
         .apply(mast_proto::PersonalAssistantReply {
             assistant: Some(mast_proto::PersonalAssistant::for_chat(&state.chats[0], 0)),
+            enabled: None,
         });
     let rows: Vec<&str> = state
         .sidebar_chats(now, None)
@@ -2578,6 +2579,7 @@ fn a_scheduled_task_assistant_opens_its_latest_run() {
         .personal_assistant
         .apply(mast_proto::PersonalAssistantReply {
             assistant: Some(mast_proto::PersonalAssistant::for_chat(&state.chats[0], 0)),
+            enabled: None,
         });
     assert_eq!(
         state
@@ -2615,6 +2617,7 @@ fn an_assistant_designated_on_an_imported_run_leaves_the_sidebar_after_the_merge
     state.apply_chats(vec![imported.clone(), chat("b", 2, Some(0))]);
     state.personal_assistant.apply(mast_proto::PersonalAssistantReply {
         assistant: Some(mast_proto::PersonalAssistant::for_chat(&imported, 0)),
+        enabled: None,
     });
     // The engine merges the imported run into its native task, which then runs again.
     state.apply_chats(vec![
