@@ -16088,7 +16088,8 @@ mod mast_manager {
     }
 
     /// R2: templates carry instruction text, so importing one into another
-    /// Space, or setting an item's container template there, is proposed too.
+    /// Space, or setting or applying an item's container template there, is
+    /// proposed too, as is changing whether an item inherits instructions.
     #[tokio::test(flavor = "multi_thread")]
     async fn mast_manager_template_changes_are_proposed() {
         let rig = rig().await;
@@ -16123,10 +16124,27 @@ mod mast_manager {
         .unwrap();
         assert_eq!(container["proposed"], true, "{container}");
         assert_eq!(container["workItemId"], foreign.as_str());
+        let apply = manage(json!({
+            "op": "applyContainerTemplate", "spaceId": OTHER_SPACE, "workItemId": foreign, "operationId": "mm-apply",
+        }))
+        .await
+        .unwrap();
+        assert_eq!(apply["proposed"], true, "{apply}");
+        assert_eq!(apply["workItemId"], foreign.as_str());
+        let inherit = manage(json!({
+            "op": "updateWorkItem", "workItemId": foreign, "operationId": "mm-inherit",
+            "changes": { "inheritParentInstructions": false },
+        }))
+        .await
+        .unwrap();
+        assert_eq!(inherit["proposed"], true, "{inherit}");
+        assert_eq!(inherit["workItemId"], foreign.as_str());
         let snapshot = foreign_snapshot();
         assert!(snapshot.templates.is_empty(), "nothing was imported");
         assert!(snapshot.items.iter().all(|item| item.container_template.is_none()), "nothing was set");
-        for reply in [&import, &container] {
+        let item = snapshot.items.iter().find(|item| item.id == foreign).expect("the foreign item");
+        assert!(item.inherit_parent_instructions, "inheritance was not changed");
+        for reply in [&import, &container, &apply, &inherit] {
             let request = snapshot.user_action_request(reply["requestId"].as_str().unwrap()).expect("the Required Action");
             assert!(request.is_unresolved());
             assert!(request.text.starts_with("Mast Manager proposes: "), "{}", request.text);

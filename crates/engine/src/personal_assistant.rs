@@ -706,6 +706,17 @@ impl PersonalAssistantStore {
             .map(|entry| entry.assistant.clone())
     }
 
+    /// A cheap pre-check, under the lock with no clone: `chat_id` may be the
+    /// Mast Manager only when it is the designated chat, or the designation
+    /// is a scheduled task (whose runs have their own ids). `false` means it
+    /// is certainly not.
+    pub fn may_be_assistant(&self, chat_id: &str) -> bool {
+        lock(&self.state)
+            .current
+            .as_ref()
+            .is_some_and(|entry| entry.assistant.chat_id == chat_id || entry.assistant.scheduled_task.is_some())
+    }
+
     /// `chat` is the Mast Manager. `chats` is read only for a scheduled run
     /// the designation does not match directly (a merged imported task).
     pub fn is_assistant(&self, chat: &Chat, chats: impl FnOnce() -> Vec<Chat>) -> bool {

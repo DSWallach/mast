@@ -307,7 +307,9 @@ pub fn envelope_first_run(
     let (Run { request, .. } | RunWithInstructions { request, .. }) = payload else {
         return;
     };
-    if !store.is_enabled() || store.get().is_none() || store.role_text_seen(chat_id) {
+    // Fast path first: an ordinary chat's Run stops here, before any clone
+    // or chat read.
+    if !store.may_be_assistant(chat_id) || !store.is_enabled() || store.role_text_seen(chat_id) {
         return;
     }
     let Some(chat) = workspace.chat(chat_id).ok().flatten() else { return };
@@ -366,7 +368,7 @@ pub fn foreign_instruction_change(
 }
 
 /// The Space, item (if the change names one) and summary of an instruction,
-/// directive or template write; `None` for any other mutation.
+/// directive, template or inheritance write; `None` for any other mutation.
 fn instruction_target(workspace: &WorkspaceHost, params: &serde_json::Value) -> Option<(String, Option<String>, String)> {
     let op = params.get("op").and_then(serde_json::Value::as_str)?;
     if mast_doc::registry::work_outline::directives::is_directive_op(op) {
@@ -413,6 +415,16 @@ fn instruction_target(workspace: &WorkspaceHost, params: &serde_json::Value) -> 
         WorkOutlineMutation::SetContainerTemplate(p) => {
             let what = if p.template.is_some() { "Set" } else { "Clear" };
             Some((p.space_id, Some(p.work_item_id), format!("{what} the container template of an item")))
+        }
+        WorkOutlineMutation::ApplyContainerTemplate(p) => {
+            Some((p.space_id, Some(p.work_item_id), "Apply the container template to an item".to_owned()))
+        }
+        // Inheriting decides which instructions reach the item's chats.
+        WorkOutlineMutation::UpdateWorkItem(p) => {
+            let inherit = p.changes.inherit_parent_instructions?;
+            let space = workspace.work_item_space(&p.work_item_id)?;
+            let what = if inherit { "Inherit" } else { "Stop inheriting" };
+            Some((space, Some(p.work_item_id), format!("{what} parent instructions on an item")))
         }
         _ => None,
     }
