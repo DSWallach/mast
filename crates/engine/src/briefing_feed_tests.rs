@@ -252,51 +252,72 @@ fn link_extraction() {
     assert_eq!(d.links.len(), limits::MAX_LINKS);
 }
 
+/// Sanitiser table: (input, expected output).
+const SANITISER_CASES: &[(&str, &str)] = &[
+    ("<b onclick=\"x()\">bold</b>", "<b>bold</b>"),
+    ("<STRONG>a</STRONG><em>b</em><kbd>k</kbd><sub>1</sub><sup>2</sup><s>x</s><del>y</del><i>z</i>", "<strong>a</strong><em>b</em><kbd>k</kbd><sub>1</sub><sup>2</sup><s>x</s><del>y</del><i>z</i>"),
+    ("line<br>next<BR/>last<br />", "line<br />next<br />last<br />"),
+    ("<div style=\"color:red\"><span>text</span></div>", "text"),
+    ("a<script type=\"x\">evil()</script>b", "ab"),
+    ("a<STYLE>p{}</STYLE>b<iframe src=\"https://e.test\"></iframe>c", "abc"),
+    ("a<script>never closed", "a"),
+    ("x<!-- hidden -->y", "xy"),
+    ("<img src=\"https://e.test/p.png\" onerror=\"x()\">", ""),
+    ("<a href=\"https://e.test/x\"></a>", "[https://e.test/x](https://e.test/x)"),
+    ("<a href=\"javascript:x()\">t</a>", "t"),
+    ("<a>plain</a>", "plain"),
+    ("<a href=\"https://e.test/x\">open", "[open](https://e.test/x)"),
+    ("<mention url=\"mast-artifact:a1\">Plan</mention>", "[Plan](mast-artifact:a1)"),
+    ("[x](https://e.test/a?b=1&c=(2))", "[x](https://e.test/a?b=1&c=%282%29)"),
+    ("[x](https://e.test/a \"title\")", "[x](https://e.test/a)"),
+    // Review c39154f4: nothing after a vetted destination may form a second link.
+    ("<a href=\"https://x) [b](javascript:alert(1)\">t</a>", "[t](https://x%29%20%5Bb%5D%28javascript:alert%281%29)"),
+    ("[a](https://x [b](javascript:alert(1)))", "[a](https://x)"),
+    ("bare https://x/[b](javascript:alert(1))", "bare https://x/b"),
+    ("<mention url=\"https://x) [b](javascript:alert(1)\">m</mention>", "[m](https://x%29%20%5Bb%5D%28javascript:alert%281%29)"),
+    ("<mention url=https://x)[b](javascript:alert(1)>m</mention>", "[m](https://x%29%5Bb%5D%28javascript:alert%281%29)"),
+    ("<https://x/[b](javascript:alert(1))>", "<https://x/%5Bb%5D%28javascript:alert%281%29%29>"),
+    ("<https://x<script>y", "<https://x%3Cscript>y"),
+    // Link text cannot close its label early or escape the closing bracket.
+    ("<a href=\"https://x\">a](javascript:alert(1))[</a>", "[a\\](javascript:alert(1))\\[](https://x)"),
+    ("<a href=\"https://x\">a\\</a>", "[a\\\\](https://x)"),
+    ("[a\\]b](https://x)", "[a\\]b](https://x)"),
+    ("[ref]:\njavascript:alert(1)\ntext", "javascript:alert(1)\ntext"),
+    ("[<b>x</b>](https://e.test)", "[<b>x</b>](https://e.test)"),
+    ("[x](vbscript:y)", "x"),
+    ("![alt](data:image/png;base64,AAA)", "alt"),
+    ("not [a link] here", "not [a link] here"),
+    ("a < b and c > d", "a < b and c > d"),
+    ("`<script>kept</script>`", "`<script>kept</script>`"),
+    ("``a ` <b>b</b>``", "``a ` <b>b</b>``"),
+    ("```html\n<script>x</script>\n```\n<script>y</script>", "```html\n<script>x</script>\n```\n"),
+    ("[ok]: https://e.test\n[bad]: javascript:x()\ntext", "[ok]: https://e.test\ntext"),
+    ("\\[x](https://e.test)", "\\[x](https://e.test)"),
+    // Review 6752a94f: definitions in containers and labels that span lines.
+    ("> [r]: javascript:alert(1)\n[t][r]", "[t][r]"),
+    ("- [r]: javascript:alert(1)\n[t][r]", "[t][r]"),
+    ("[r\nx]: javascript:alert(1)\n\n[r\nx]", "[r\nx\\]: javascript:alert(1)\n\n[r\nx]"),
+    ("> - [r]:\n>   javascript:alert(1)\n[r]", ">   javascript:alert(1)\n[r]"),
+    ("[ok]: https://e.test\nx]: plain words", "[ok]: https://e.test\nx\\]: plain words"),
+];
+
+/// Hostile inputs: no emitted link may use a disallowed or live destination.
+const HOSTILE: &[&str] = &[
+    "<a href=\"https://x) [b](javascript:alert(1)\">t</a>",
+    "[a](https://x [b](javascript:alert(1)))",
+    "bare https://x/[b](javascript:alert(1))",
+    "<mention url=\"https://x)](javascript:alert(1)\">m</mention>",
+    "<https://x/[b](javascript:alert(1))>",
+    "<a href=\"https://x\">a](javascript:alert(1))[</a>",
+    "[a](<https://x> \"t [b](javascript:alert(1))\")",
+    "> [r]: javascript:alert(1)\n\n[r] and [t][r]",
+    "- [r]: javascript:alert(1)\n\n[r] and [t][r]",
+    "[r\nx]: javascript:alert(1)\n\n[r\nx] and [t][r\nx]",
+];
+
 #[test]
 fn sanitiser_table() {
-    // (input, expected output)
-    let cases: &[(&str, &str)] = &[
-        ("<b onclick=\"x()\">bold</b>", "<b>bold</b>"),
-        ("<STRONG>a</STRONG><em>b</em><kbd>k</kbd><sub>1</sub><sup>2</sup><s>x</s><del>y</del><i>z</i>", "<strong>a</strong><em>b</em><kbd>k</kbd><sub>1</sub><sup>2</sup><s>x</s><del>y</del><i>z</i>"),
-        ("line<br>next<BR/>last<br />", "line<br />next<br />last<br />"),
-        ("<div style=\"color:red\"><span>text</span></div>", "text"),
-        ("a<script type=\"x\">evil()</script>b", "ab"),
-        ("a<STYLE>p{}</STYLE>b<iframe src=\"https://e.test\"></iframe>c", "abc"),
-        ("a<script>never closed", "a"),
-        ("x<!-- hidden -->y", "xy"),
-        ("<img src=\"https://e.test/p.png\" onerror=\"x()\">", ""),
-        ("<a href=\"https://e.test/x\"></a>", "[https://e.test/x](https://e.test/x)"),
-        ("<a href=\"javascript:x()\">t</a>", "t"),
-        ("<a>plain</a>", "plain"),
-        ("<a href=\"https://e.test/x\">open", "[open](https://e.test/x)"),
-        ("<mention url=\"mast-artifact:a1\">Plan</mention>", "[Plan](mast-artifact:a1)"),
-        ("[x](https://e.test/a?b=1&c=(2))", "[x](https://e.test/a?b=1&c=%282%29)"),
-        ("[x](https://e.test/a \"title\")", "[x](https://e.test/a)"),
-        // Review c39154f4: nothing after a vetted destination may form a second link.
-        ("<a href=\"https://x) [b](javascript:alert(1)\">t</a>", "[t](https://x%29%20%5Bb%5D%28javascript:alert%281%29)"),
-        ("[a](https://x [b](javascript:alert(1)))", "[a](https://x)"),
-        ("bare https://x/[b](javascript:alert(1))", "bare https://x/b"),
-        ("<mention url=\"https://x) [b](javascript:alert(1)\">m</mention>", "[m](https://x%29%20%5Bb%5D%28javascript:alert%281%29)"),
-        ("<mention url=https://x)[b](javascript:alert(1)>m</mention>", "[m](https://x%29%5Bb%5D%28javascript:alert%281%29)"),
-        ("<https://x/[b](javascript:alert(1))>", "<https://x/%5Bb%5D%28javascript:alert%281%29%29>"),
-        ("<https://x<script>y", "<https://x%3Cscript>y"),
-        // Link text cannot close its label early or escape the closing bracket.
-        ("<a href=\"https://x\">a](javascript:alert(1))[</a>", "[a\\](javascript:alert(1))\\[](https://x)"),
-        ("<a href=\"https://x\">a\\</a>", "[a\\\\](https://x)"),
-        ("[a\\]b](https://x)", "[a\\]b](https://x)"),
-        ("[ref]:\njavascript:alert(1)\ntext", "javascript:alert(1)\ntext"),
-        ("[<b>x</b>](https://e.test)", "[<b>x</b>](https://e.test)"),
-        ("[x](vbscript:y)", "x"),
-        ("![alt](data:image/png;base64,AAA)", "alt"),
-        ("not [a link] here", "not [a link] here"),
-        ("a < b and c > d", "a < b and c > d"),
-        ("`<script>kept</script>`", "`<script>kept</script>`"),
-        ("``a ` <b>b</b>``", "``a ` <b>b</b>``"),
-        ("```html\n<script>x</script>\n```\n<script>y</script>", "```html\n<script>x</script>\n```\n"),
-        ("[ok]: https://e.test\n[bad]: javascript:x()\ntext", "[ok]: https://e.test\ntext"),
-        ("\\[x](https://e.test)", "\\[x](https://e.test)"),
-    ];
-    for (input, expected) in cases {
+    for (input, expected) in SANITISER_CASES {
         let (out, _) = sanitize(input);
         assert_eq!(out, *expected, "input {input:?}");
     }
@@ -305,16 +326,7 @@ fn sanitiser_table() {
 #[test]
 fn no_disallowed_link_survives() {
     // Every emitted `](dest)` and `<dest>` uses an allowed scheme and an inert dest.
-    let inputs = [
-        "<a href=\"https://x) [b](javascript:alert(1)\">t</a>",
-        "[a](https://x [b](javascript:alert(1)))",
-        "bare https://x/[b](javascript:alert(1))",
-        "<mention url=\"https://x)](javascript:alert(1)\">m</mention>",
-        "<https://x/[b](javascript:alert(1))>",
-        "<a href=\"https://x\">a](javascript:alert(1))[</a>",
-        "[a](<https://x> \"t [b](javascript:alert(1))\")",
-    ];
-    for input in inputs {
+    for input in HOSTILE {
         let (out, links) = sanitize(input);
         for (i, _) in out.match_indices("](") {
             if out[..i].ends_with('\\') {
@@ -342,9 +354,67 @@ fn ask_and_link_caps() {
     let meta = serde_json::to_vec(&d.asks).unwrap().len() + serde_json::to_vec(&d.links).unwrap().len();
     assert!(meta <= limits::MAX_DIGEST_META_BYTES, "{meta}");
     assert!(!d.asks.is_empty(), "asks outrank links");
-    // A URL over the cap is not linked.
+    // A URL over the cap is not linked; the cap applies after encoding.
     let (_, links) = sanitize(&format!("https://example.test/{}", "a".repeat(limits::MAX_URL_CHARS)));
     assert!(links.is_empty());
+    let parens = format!("https://e.test/{}{}", "(".repeat(500), ")".repeat(500));
+    assert!(parens.len() < limits::MAX_URL_CHARS);
+    let (out, links) = sanitize(&format!("[x]({parens})"));
+    assert!(links.is_empty() && out == "x", "{out}");
+    assert!(vetted_dest(&parens).is_none());
+}
+
+#[test]
+fn renderer_backstop_over_every_input() {
+    // The structural check (pulldown-cmark, the renderer's parser) accepts the
+    // sanitiser's output for every table and hostile input.
+    let inputs = SANITISER_CASES.iter().map(|(input, _)| *input).chain(HOSTILE.iter().copied());
+    for input in inputs {
+        let (out, _) = sanitize(input);
+        let bad: Vec<String> = rendered_destinations(&out).into_iter().filter(|d| !allowed_url(d)).collect();
+        assert!(bad.is_empty(), "{input:?} -> {out:?}: {bad:?}");
+    }
+    // Before the line fix these rendered live links: the parser confirms it.
+    assert_eq!(rendered_destinations("> [r]: javascript:alert(1)\n\n[r]"), vec!["javascript:alert(1)"]);
+    assert_eq!(rendered_destinations("[r\nx]: javascript:alert(1)\n\n[t][r x]"), vec!["javascript:alert(1)"]);
+}
+
+#[test]
+fn rebuild_keeps_only_vetted_links() {
+    let md = "# Title\n\n[a](javascript:x) and [b](https://ok.test/p) `c` <b>bold</b>\n\n- item [r]\n\n[r]: javascript:y\n\n```\ncode ``` here\n```\n\n| h | i |\n|---|---|\n| 1 | 2 |\n";
+    assert!(!rendered_links_are_safe(md));
+    let out = rebuild_safe(md);
+    assert!(rendered_links_are_safe(&out), "{out}");
+    assert_eq!(rendered_destinations(&out), vec!["https://ok.test/p"]);
+    assert!(out.starts_with("# Title\n"), "{out}");
+    assert!(out.contains("a and [b](https://ok.test/p)"), "{out}");
+    assert!(out.contains("- item r\n"), "{out}");
+    assert!(!out.contains("javascript"), "{out}");
+}
+
+#[test]
+fn fuzz_link_markup() {
+    // Cheap deterministic fuzz: random nesting of link markup and schemes.
+    const PIECES: &[&str] = &[
+        "[", "]", "(", ")", ":", "<", ">", "!", "\\", "`", "\"", " ", "\n", "\n\n", "> ", "- ", "1. ",
+        "javascript:alert(1)", "JaVaScRiPt:x", "data:text/html,x", "https://x", "mast-artifact:a",
+        "<a href=\"", "<mention url=", "</a>", "r", "t", "]:", "&#106;avascript:", "%6Aavascript:",
+    ];
+    let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for _ in 0..3000 {
+        let len = 1 + next() % 24;
+        let input: String = (0..len).map(|_| PIECES[(next() % PIECES.len() as u64) as usize]).collect();
+        let (out, links) = sanitize(&input);
+        let bad: Vec<String> = rendered_destinations(&out).into_iter().filter(|d| !allowed_url(d)).collect();
+        assert!(bad.is_empty(), "{input:?} -> {out:?}: {bad:?}");
+        assert!(links.iter().all(|l| allowed_url(&l.url)), "{input:?}");
+    }
 }
 
 #[test]

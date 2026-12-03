@@ -466,9 +466,6 @@ pub fn ask_key(task_key: &str, title: &str) -> String {
 /// Whether `url` uses a scheme the briefing may link to.
 pub fn allowed_url(url: &str) -> bool {
     let lower = url.trim().to_ascii_lowercase();
-    if lower.chars().count() > limits::MAX_URL_CHARS {
-        return false;
-    }
     ["https://", "http://", "mast-artifact:"]
         .iter()
         .any(|scheme| lower.len() > scheme.len() && lower.starts_with(scheme))
@@ -478,6 +475,10 @@ pub fn allowed_url(url: &str) -> bool {
 /// characters that could end the destination or open new markup
 /// (`()[]<>"'` backtick, backslash) are percent-encoded, so nothing after the
 /// vetted scheme can be read as a second link. Call only on an allowed URL.
+///
+/// Encoding `[` and `]` deliberately breaks IPv6 literal hosts
+/// (`https://[::1]/`): reports do not link to them, and keeping brackets live
+/// in a destination is what let a second link through.
 pub fn safe_dest(url: &str) -> String {
     let mut out = String::with_capacity(url.len());
     for ch in url.trim().chars() {
@@ -518,6 +519,16 @@ fn safe_label(text: &str) -> String {
     out
 }
 
+/// The inert destination for `url`, or `None` when its scheme is not allowed
+/// or the encoded destination is over [`limits::MAX_URL_CHARS`].
+pub fn vetted_dest(url: &str) -> Option<String> {
+    if !allowed_url(url) {
+        return None;
+    }
+    let dest = safe_dest(url);
+    (dest.chars().count() <= limits::MAX_URL_CHARS).then_some(dest)
+}
+
 pub fn classify_link(url: &str) -> LinkKind {
     let lower = url.trim().to_ascii_lowercase();
     if lower.starts_with("mast-artifact:") {
@@ -548,10 +559,9 @@ struct Links(Vec<Link>);
 
 impl Links {
     fn push(&mut self, text: &str, url: &str) {
-        if !allowed_url(url) {
+        let Some(url) = vetted_dest(url) else {
             return;
-        }
-        let url = safe_dest(url);
+        };
         if self.0.iter().any(|l| l.url == url) {
             return;
         }
@@ -601,25 +611,167 @@ pub fn sanitize(body: &str) -> (String, Vec<Link>) {
         if is_unsafe_reference_definition(line) {
             continue;
         }
-        text.push_str(line);
+        text.push_str(&break_label_continuation(line));
     }
     sanitize_text(&text, &mut out, &mut links);
+    if !rendered_links_are_safe(&out) {
+        out = rebuild_safe(&out);
+    }
     (out, links.0)
 }
 
-/// `[id]: javascript:…` reference definitions are dropped.
+/// The line after any blockquote and list-item markers, so definitions nested
+/// in containers are seen too.
+fn strip_containers(line: &str) -> &str {
+    let mut t = line.trim_start();
+    loop {
+        if let Some(rest) = t.strip_prefix('>') {
+            t = rest.trim_start();
+            continue;
+        }
+        if let Some((_, rest)) = list_item(t)
+            && rest.len() < t.len()
+        {
+            t = rest.trim_start();
+            continue;
+        }
+        return t;
+    }
+}
+
+/// The destination token after `]:`, without angle brackets.
+fn definition_dest(after: &str) -> &str {
+    let dest = after.split_whitespace().next().unwrap_or("");
+    dest.trim_start_matches('<').trim_end_matches('>')
+}
+
+/// `[id]: javascript:…` reference definitions are dropped, including inside
+/// blockquotes and list items. An empty destination continues on the next
+/// line, so it is dropped as well.
 fn is_unsafe_reference_definition(line: &str) -> bool {
-    let t = line.trim_start();
-    if line.len() - t.len() > 3 || !t.starts_with('[') {
+    let t = strip_containers(line);
+    if !t.starts_with('[') {
         return false;
     }
     let Some(close) = t.find("]:") else {
         return false;
     };
-    let dest = t[close + 2..].split_whitespace().next().unwrap_or("");
-    let dest = dest.trim_start_matches('<').trim_end_matches('>');
-    // An empty destination continues on the next line: drop it as well.
+    let dest = definition_dest(&t[close + 2..]);
     dest.is_empty() || !allowed_url(dest)
+}
+
+/// A label opened on an earlier line (`[r` / `x]: javascript:…`) ends here
+/// with no `[` before its `]:`. Escaping that `]` stops the line from closing a
+/// definition label; the text looks the same.
+fn break_label_continuation(line: &str) -> std::borrow::Cow<'_, str> {
+    let t = strip_containers(line);
+    let Some(close) = t.find("]:") else {
+        return line.into();
+    };
+    let dest = definition_dest(&t[close + 2..]);
+    if t[..close].contains('[') || (!dest.is_empty() && allowed_url(dest)) || t[..close].ends_with('\\') {
+        return line.into();
+    }
+    let at = line.len() - t.len() + close;
+    format!("{}\\{}", &line[..at], &line[at..]).into()
+}
+
+fn md_options() -> pulldown_cmark::Options {
+    // The options the UI renderer uses (crates/ui/src/markdown/parser.rs).
+    use pulldown_cmark::Options;
+    Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS
+}
+
+/// Every link and image destination the renderer would produce, reference
+/// definitions resolved and autolinks included.
+pub fn rendered_destinations(markdown: &str) -> Vec<String> {
+    use pulldown_cmark::{Event, Parser, Tag};
+    Parser::new_ext(markdown, md_options())
+        .filter_map(|event| match event {
+            Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => Some(dest_url.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Backstop: whether every destination the renderer would see is allowed.
+pub fn rendered_links_are_safe(markdown: &str) -> bool {
+    rendered_destinations(markdown).iter().all(|d| allowed_url(d))
+}
+
+/// Escape every ASCII punctuation character, so text cannot form markup.
+fn escape_markdown(text: &str, out: &mut String) {
+    for ch in text.chars() {
+        if ch.is_ascii_punctuation() {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+}
+
+/// Safe fallback when the backstop finds a disallowed destination: rebuild
+/// the body from the renderer's own events as escaped text, keeping only links
+/// whose destination is allowed. Inline HTML is dropped; structure is kept as
+/// headings, list items, paragraphs, code and table rows.
+fn rebuild_safe(markdown: &str) -> String {
+    use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
+    let mut out = String::new();
+    // Per open link: the vetted destination, or `None` for text only.
+    let mut open: Vec<Option<String>> = Vec::new();
+    let mut in_code_block = false;
+    for event in Parser::new_ext(markdown, md_options()) {
+        match event {
+            Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => {
+                let dest = vetted_dest(&dest_url);
+                if dest.is_some() {
+                    out.push('[');
+                }
+                open.push(dest);
+            }
+            Event::End(TagEnd::Link | TagEnd::Image) => {
+                if let Some(Some(dest)) = open.pop() {
+                    out.push_str("](");
+                    out.push_str(&dest);
+                    out.push(')');
+                }
+            }
+            Event::Start(Tag::Heading { level, .. }) => {
+                out.push_str(&"#".repeat(level as usize));
+                out.push(' ');
+            }
+            Event::Start(Tag::Item) => out.push_str("- "),
+            Event::Start(Tag::CodeBlock(kind)) => {
+                in_code_block = true;
+                out.push_str("```");
+                if let CodeBlockKind::Fenced(info) = kind {
+                    out.push_str(info.split_whitespace().next().unwrap_or("").trim_matches('`'));
+                }
+                out.push('\n');
+            }
+            Event::End(TagEnd::CodeBlock) => {
+                in_code_block = false;
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str("```\n\n");
+            }
+            Event::End(TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::BlockQuote(_)) => out.push_str("\n\n"),
+            Event::End(TagEnd::Item | TagEnd::TableRow | TagEnd::TableHead) => out.push('\n'),
+            Event::End(TagEnd::TableCell) => out.push_str(" · "),
+            Event::Text(text) if in_code_block => out.push_str(&text.replace("```", "'''")),
+            Event::Text(text) => escape_markdown(&text, &mut out),
+            Event::Code(code) => {
+                out.push_str("``");
+                out.push(' ');
+                out.push_str(&code.replace('`', "'"));
+                out.push_str(" ``");
+            }
+            Event::SoftBreak | Event::HardBreak => out.push('\n'),
+            Event::TaskListMarker(done) => out.push_str(if done { "[x] " } else { "[ ] " }),
+            _ => {}
+        }
+    }
+    out.trim_end().to_string() + "\n"
 }
 
 fn sanitize_text(text: &str, out: &mut String, links: &mut Links) {
@@ -662,7 +814,7 @@ fn sanitize_text(text: &str, out: &mut String, links: &mut Links) {
         {
             let url = &rest[..len];
             links.push(url, url);
-            out.push_str(&safe_dest(url));
+            out.push_str(&vetted_dest(url).unwrap_or_default());
             i += len;
             continue;
         }
@@ -699,7 +851,7 @@ fn bare_url_len(rest: &str) -> Option<usize> {
         }
     }
     let url = &rest[..len];
-    allowed_url(url).then_some(len)
+    vetted_dest(url).is_some().then_some(len)
 }
 
 fn find_backtick_run(text: &str, run: usize) -> Option<usize> {
@@ -731,10 +883,10 @@ fn handle_angle(rest: &str, out: &mut String, links: &mut Links, open_links: &mu
     if !inner.is_empty() && !inner.contains(char::is_whitespace) && inner.contains(':') && !inner.starts_with('/') {
         let scheme_ok = inner.find(':').is_some_and(|p| inner[..p].chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')));
         if scheme_ok {
-            if allowed_url(inner) {
+            if let Some(dest) = vetted_dest(inner) {
                 links.push(inner, inner);
                 out.push('<');
-                out.push_str(&safe_dest(inner));
+                out.push_str(&dest);
                 out.push('>');
             }
             return Some(close + 1);
@@ -786,7 +938,7 @@ fn handle_angle(rest: &str, out: &mut String, links: &mut Links, open_links: &mu
             .or_else(|| attr_value(attrs, "href"))
             .or_else(|| attr_value(attrs, "url"))
             .unwrap_or_default();
-        if allowed_url(&url) {
+        if vetted_dest(&url).is_some() {
             out.push('[');
             open_links.push((url, out.len()));
         } else {
@@ -808,7 +960,9 @@ fn close_html_link(out: &mut String, url: &str, start: usize, links: &mut Links)
         return;
     }
     let text = out[start..].to_string();
-    let dest = safe_dest(url);
+    let Some(dest) = vetted_dest(url) else {
+        return;
+    };
     out.truncate(start);
     out.push_str(&if text.trim().is_empty() { dest.clone() } else { safe_label(&text) });
     out.push_str("](");
@@ -896,9 +1050,8 @@ fn handle_md_link(rest: &str, out: &mut String, links: &mut Links) -> Option<usi
     for link in inner_links.0 {
         links.push(&link.text, &link.url);
     }
-    if allowed_url(dest) {
+    if let Some(safe) = vetted_dest(dest) {
         // Only the vetted destination is emitted; any title is dropped.
-        let safe = safe_dest(dest);
         links.push(&inner, dest);
         out.push('[');
         out.push_str(&if inner.trim().is_empty() { safe.clone() } else { safe_label(&inner) });

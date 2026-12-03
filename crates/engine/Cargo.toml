@@ -52,6 +52,7 @@ libc.workspace = true
 gethostname.workspace = true
 tokio-util = { workspace = true, features = ["rt"] }
 sha2.workspace = true
+pulldown-cmark.workspace = true
 reqwest.workspace = true
 ignore.workspace = true
 grep-matcher = "0.1"
