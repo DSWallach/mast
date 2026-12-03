@@ -148,6 +148,10 @@ pub struct StyleBehavior {
     pub status_bar: bool,
     pub outline_columns: bool,
     pub walkthrough_rail: bool,
+    /// Secondary entries, groups and columns are shown (Minimal and Guided);
+    /// Compact drops them: the palette's Items group, the popover's log tail
+    /// and finished rows, the rail row's hover actions (R9, R10, R19).
+    pub secondary_surfaces: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -197,6 +201,7 @@ impl UiStyle {
             status_bar: false,
             outline_columns: false,
             walkthrough_rail: false,
+            secondary_surfaces: true,
         },
     };
     pub const COMPACT: Self = Self {
@@ -237,6 +242,7 @@ impl UiStyle {
             status_bar: true,
             outline_columns: true,
             walkthrough_rail: true,
+            secondary_surfaces: false,
         },
     };
     pub const GUIDED: Self = Self {
@@ -276,6 +282,7 @@ impl UiStyle {
             status_bar: false,
             outline_columns: false,
             walkthrough_rail: false,
+            secondary_surfaces: true,
         },
     };
     pub const fn of(id: UiStyleId) -> Self {
@@ -864,6 +871,7 @@ mod tests {
                 status_bar: false,
                 outline_columns: false,
                 walkthrough_rail: false,
+                secondary_surfaces: true,
             }
         );
     }

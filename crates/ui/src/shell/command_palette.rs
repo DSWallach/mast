@@ -1,9 +1,12 @@
 //! Global action and conversation search, using the sidebar's conversation rows.
 use super::*;
 use crate::appearance::AppearanceMode;
+use crate::ui_style::HintMode;
 use crate::work_outline::WorkOutlineCommand;
 
 const HISTORY_RESULT_LIMIT: usize = 30;
+/// Matches listed in the Items & artifacts group (R19).
+const ITEM_RESULT_LIMIT: usize = 8;
 const RESULTS_FADE_BAND: f32 = 18.0;
 
 pub(super) struct CommandPalette {
@@ -51,6 +54,31 @@ enum Entry {
     /// A Work Outline command (all ten, Open Required Actions included).
     WorkOutline(WorkOutlineCommand),
     Chat(String),
+    /// A work item: ↩ shows it in the Outline, ⌘↩ opens its details pane.
+    Item {
+        space_id: String,
+        item_id: String,
+    },
+    /// An artifact: ↩ and ⌘↩ both show it in the right pane.
+    Artifact(String),
+}
+
+/// The palette's three groups, in order (R19).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Group {
+    Actions,
+    Chats,
+    ItemsAndArtifacts,
+}
+
+impl Group {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Actions => "Actions",
+            Self::Chats => "Chats",
+            Self::ItemsAndArtifacts => "Items & artifacts",
+        }
+    }
 }
 
 impl Entry {
@@ -76,9 +104,54 @@ impl Entry {
                 mode.icon(),
             )),
             Self::WorkOutline(command) => Some((command.label(), command.icon())),
-            Self::Chat(_) => None,
+            Self::Chat(_) | Self::Item { .. } | Self::Artifact(_) => None,
         }
     }
+
+    fn group(&self) -> Group {
+        match self {
+            Self::Chat(_) => Group::Chats,
+            Self::Item { .. } | Self::Artifact(_) => Group::ItemsAndArtifacts,
+            _ => Group::Actions,
+        }
+    }
+}
+
+/// One work item as the palette sees it.
+#[derive(Debug, Clone, PartialEq)]
+struct ItemCandidate<'a> {
+    space_id: &'a str,
+    item_id: &'a str,
+    title: &'a str,
+    archived: bool,
+}
+
+/// The Items & artifacts group: live work items, then artifacts, whose title
+/// matches `query`. Empty for an empty query, so the palette opens on actions
+/// and recent chats only.
+fn item_and_artifact_entries<'a>(
+    query: &str,
+    items: impl IntoIterator<Item = ItemCandidate<'a>>,
+    artifacts: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Vec<Entry> {
+    if query.trim().is_empty() {
+        return Vec::new();
+    }
+    items
+        .into_iter()
+        .filter(|item| !item.archived && matches_query(query, item.title))
+        .map(|item| Entry::Item {
+            space_id: item.space_id.to_owned(),
+            item_id: item.item_id.to_owned(),
+        })
+        .chain(
+            artifacts
+                .into_iter()
+                .filter(|(_, title)| matches_query(query, title))
+                .map(|(id, _)| Entry::Artifact(id.to_owned())),
+        )
+        .take(ITEM_RESULT_LIMIT)
+        .collect()
 }
 
 fn matches_query(query: &str, text: &str) -> bool {
@@ -220,7 +293,153 @@ impl Shell {
                 .take(HISTORY_RESULT_LIMIT)
                 .map(|chat| Entry::Chat(chat.id.clone())),
         );
+        // Compact keeps the palette to actions and chats.
+        if Theme::of(cx).ui_style.behavior.secondary_surfaces {
+            let outlines: Vec<_> = state
+                .spaces
+                .iter()
+                .filter_map(|space| state.work_outline(&space.id).snapshot().cloned())
+                .collect();
+            let artifact_sets: Vec<_> = state
+                .spaces
+                .iter()
+                .filter_map(|space| state.artifacts().snapshot(&space.id).cloned())
+                .collect();
+            entries.extend(item_and_artifact_entries(
+                &query,
+                outlines.iter().flat_map(|outline| {
+                    outline.items.iter().map(|item| ItemCandidate {
+                        space_id: &item.space_id,
+                        item_id: &item.id,
+                        title: &item.title,
+                        archived: item.archived_at.is_some(),
+                    })
+                }),
+                artifact_sets.iter().flat_map(|set| {
+                    set.artifacts
+                        .iter()
+                        .map(|artifact| (artifact.id.as_str(), artifact.title.as_str()))
+                }),
+            ));
+        }
         entries
+    }
+
+    /// ⌘↩: open the entry in the right pane instead (R19). A chat opens as
+    /// the Overview's chat panel, an item as its details pane, an artifact
+    /// in the right pane as ↩ does; actions run as with ↩.
+    fn activate_command_in_pane(
+        &mut self,
+        entry: Entry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match entry {
+            Entry::Chat(id) => {
+                self.close_command_palette(window, cx);
+                let page = self.ensure_overview_page(cx);
+                self.open_overview(cx);
+                page.update(cx, |overview, cx| overview.open_chat_panel(id, cx));
+            }
+            Entry::Item { space_id, item_id } => {
+                self.close_command_palette(window, cx);
+                self.open_work_item_in_overview(space_id, item_id, cx);
+            }
+            entry => self.activate_command(entry, window, cx),
+        }
+    }
+
+    /// Title, trailing detail (Space · Item, or the artifact kind) and glyph
+    /// of an Items & artifacts row; `None` once the row's target is gone.
+    fn item_or_artifact_row(
+        &self,
+        entry: &Entry,
+        cx: &App,
+    ) -> Option<(String, String, &'static str)> {
+        let state = self.state.read(cx);
+        let space_name = |space_id: &str| {
+            state
+                .spaces
+                .iter()
+                .find(|space| space.id == space_id)
+                .map(|space| space.display_name().to_owned())
+                .unwrap_or_default()
+        };
+        match entry {
+            Entry::Item { space_id, item_id } => {
+                let outline = state.work_outline(space_id).snapshot().cloned()?;
+                let item = outline.items.iter().find(|item| &item.id == item_id)?;
+                Some((
+                    item.title.clone(),
+                    format!("{} · Item", space_name(space_id)),
+                    icons::LIST,
+                ))
+            }
+            Entry::Artifact(id) => state.spaces.iter().find_map(|space| {
+                let set = state.artifacts().snapshot(&space.id)?;
+                let artifact = set.artifacts.iter().find(|a| &a.id == id)?;
+                Some((
+                    artifact.title.clone(),
+                    format!("{} · Artifact", space.display_name()),
+                    icons::DOCUMENT,
+                ))
+            }),
+            _ => None,
+        }
+    }
+
+    /// One Items & artifacts row: ↩ goes to it, ⌘-click opens it in the
+    /// right pane (R19).
+    fn render_item_or_artifact_row(
+        &self,
+        entry: &Entry,
+        ix: usize,
+        selected: bool,
+        query: &str,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let (title, detail, glyph) = self.item_or_artifact_row(entry, cx)?;
+        let entry = entry.clone();
+        Some(
+            popover::menu_row(theme, selected, format!("command-item-{ix}"))
+                .id(("command-item", ix))
+                .rounded(px(popover::PALETTE_ITEM_RADIUS))
+                .role(gpui::Role::Button)
+                .aria_label(SharedString::from(title.clone()))
+                .min_h(px(30.0))
+                .py(px(4.0))
+                .on_click(
+                    cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                        if event.modifiers().platform {
+                            this.activate_command_in_pane(entry.clone(), window, cx)
+                        } else {
+                            this.activate_command(entry.clone(), window, cx)
+                        }
+                    }),
+                )
+                .child(
+                    icon(glyph)
+                        .size(px(16.0))
+                        .flex_none()
+                        .text_color(theme.text_muted),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(popover::search_highlight(title.into(), Some(query), theme)),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(crate::typography::ui_rems(11.0))
+                        .text_color(theme.text_faint)
+                        .child(detail),
+                )
+                .into_any_element(),
+        )
     }
 
     fn activate_command(&mut self, entry: Entry, window: &mut Window, cx: &mut Context<Self>) {
@@ -243,6 +462,10 @@ impl Shell {
             Entry::WorkOutline(command) => self.run_work_outline_command(command, window, cx),
             Entry::Theme(_) => unreachable!(),
             Entry::Chat(id) => self.open_chat(id, cx),
+            Entry::Item { space_id, item_id } => {
+                self.reveal_work_item_in_outline(&space_id, &item_id, window, cx)
+            }
+            Entry::Artifact(id) => self.open_artifact(id, window, cx),
         }
     }
 
@@ -264,7 +487,7 @@ impl Shell {
         let focus = palette.focus.clone();
         let scroll = palette.scroll.clone();
         let theme = Theme::of(cx).for_popup();
-        let action_count = entries.iter().take_while(|e| e.action().is_some()).count();
+        let behavior = theme.ui_style.behavior;
         let mut rows = Vec::new();
         for (ix, entry) in entries.iter().enumerate() {
             // End spacing belongs to the content, so it scrolls out of the
@@ -274,8 +497,10 @@ impl Shell {
                 .flex_none()
                 .when(ix == 0, |row| row.pt(px(8.0)))
                 .when(ix + 1 == entries.len(), |row| row.pb(px(8.0)));
-            if ix == action_count && action_count > 0 {
-                row = row.child(spaces::sidebar_separator(&theme).w_full().my(px(8.0)));
+            // Each group opens on its header (R19): Actions, Chats, Items & artifacts.
+            let group = entry.group();
+            if ix == 0 || entries[ix - 1].group() != group {
+                row = row.child(palette_group_header(&theme, group, ix > 0));
             }
             let content = if let Some((label, glyph)) = entry.action() {
                 let shortcut = match entry {
@@ -388,8 +613,13 @@ impl Shell {
                     &theme,
                     cx,
                 )
+            } else if let Some(row) =
+                self.render_item_or_artifact_row(entry, ix, ix == active, &query, &theme, cx)
+            {
+                row
             } else {
-                unreachable!()
+                // The item or artifact went away since the query ran.
+                continue;
             };
             rows.push(row.child(div().px(px(8.0)).child(content)));
         }
@@ -470,7 +700,12 @@ impl Shell {
                                 .and_then(|p| entries.get(p.active))
                                 .cloned()
                             {
-                                this.activate_command(entry, window, cx);
+                                // ⌘↩ opens the entry in the right pane (R19).
+                                if event.keystroke.modifiers.platform {
+                                    this.activate_command_in_pane(entry, window, cx);
+                                } else {
+                                    this.activate_command(entry, window, cx);
+                                }
                             }
                         }
                         "escape" => this.close_command_palette(window, cx),
@@ -515,21 +750,30 @@ impl Shell {
                     )),
             )
             .child(body)
-            .child(
-                div()
-                    .flex_none()
-                    .px(px(16.0))
-                    .py(px(7.0))
-                    .border_t_1()
-                    .border_color(crate::theme::hairline(0.06))
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(12.0))
-                    .child(command_key_hint(&theme, "↑ ↓", "Navigate"))
-                    .child(command_key_hint(&theme, "↵", "Select"))
-                    .child(command_key_hint(&theme, "Esc", "Close")),
-            );
+            // The key legend is Guided's inline hint; Minimal and Compact rely
+            // on the rows' own shortcut badges (R19).
+            .when(behavior.hints == HintMode::Inline, |card| {
+                card.child(
+                    div()
+                        .flex_none()
+                        .px(px(16.0))
+                        .py(px(7.0))
+                        .border_t_1()
+                        .border_color(crate::theme::hairline(0.06))
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(12.0))
+                        .child(command_key_hint(&theme, "↑ ↓", "navigate"))
+                        .child(command_key_hint(&theme, "↵", "open"))
+                        .child(command_key_hint(
+                            &theme,
+                            &crate::settings::badge_combo("mod-enter"),
+                            "open in right pane",
+                        ))
+                        .child(command_key_hint(&theme, "Esc", "close")),
+                )
+            });
         // Match the composer's 16px backdrop blur, including its opaque fallback.
         let card = crate::frost::frosted(16.0, crate::frost::MENU_BLUR, card);
         Some(
@@ -556,6 +800,19 @@ impl Shell {
     }
 }
 
+/// A group's small caps header; groups after the first get a top gap.
+fn palette_group_header(theme: &Theme, group: Group, gap: bool) -> gpui::Div {
+    div()
+        .debug_selector(move || format!("command-group-{}", group.label()))
+        .px(px(16.0))
+        .when(gap, |el| el.pt(px(10.0)))
+        .pb(px(4.0))
+        .text_size(crate::typography::ui_rems(11.0))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(theme.text_faint)
+        .child(group.label())
+}
+
 fn command_key_hint(theme: &Theme, keys: &str, label: &'static str) -> gpui::Div {
     div()
         .flex()
@@ -574,6 +831,60 @@ fn command_key_hint(theme: &Theme, keys: &str, label: &'static str) -> gpui::Div
 mod tests {
     use super::*;
     use crate::appearance::AppearanceMode;
+
+    fn candidate<'a>(item_id: &'a str, title: &'a str, archived: bool) -> ItemCandidate<'a> {
+        ItemCandidate {
+            space_id: "s1",
+            item_id,
+            title,
+            archived,
+        }
+    }
+
+    #[test]
+    fn items_and_artifacts_match_live_items_then_artifacts() {
+        let items = [
+            candidate("i1", "Roles strip-down", false),
+            candidate("i2", "Old roles plan", true),
+            candidate("i3", "Palette groups", false),
+        ];
+        let artifacts = [("a1", "Roles mockup"), ("a2", "Status sheet")];
+        assert_eq!(
+            item_and_artifact_entries("roles", items.clone(), artifacts),
+            vec![
+                Entry::Item {
+                    space_id: "s1".into(),
+                    item_id: "i1".into()
+                },
+                Entry::Artifact("a1".into()),
+            ],
+            "archived items drop out; items list before artifacts"
+        );
+        assert!(
+            item_and_artifact_entries("  ", items.clone(), artifacts).is_empty(),
+            "an empty query keeps the group closed"
+        );
+        let many: Vec<_> = (0..20).map(|_| candidate("i", "roles", false)).collect();
+        assert_eq!(
+            item_and_artifact_entries("roles", many, artifacts).len(),
+            ITEM_RESULT_LIMIT
+        );
+    }
+
+    #[test]
+    fn palette_groups_follow_entry_kind() {
+        assert_eq!(Entry::NewChat.group(), Group::Actions);
+        assert_eq!(
+            Entry::WorkOutline(WorkOutlineCommand::OpenLinear).group(),
+            Group::Actions
+        );
+        assert_eq!(Entry::Chat("c".into()).group(), Group::Chats);
+        assert_eq!(
+            Entry::Artifact("a".into()).group(),
+            Group::ItemsAndArtifacts
+        );
+        assert_eq!(Group::ItemsAndArtifacts.label(), "Items & artifacts");
+    }
 
     #[test]
     fn x11_unflagged_enter_repeats_activate_once_until_release() {
