@@ -855,6 +855,11 @@ fn item_node<'s>(
         item.effective_coordination(snapshot),
         mast_proto::ProjectCoordination::Manager { .. }
     );
+    // In Coordinator mode the project's top role is a Coordinator instead.
+    let coordinator_mode = matches!(
+        item.effective_coordination(snapshot),
+        mast_proto::ProjectCoordination::Coordinator
+    );
     for role_kind in [StandingRoleKind::Manager, StandingRoleKind::Lead, StandingRoleKind::Coordinator] {
         let Some(kind) = RoleRowKind::for_role(role_kind, is_project) else {
             continue;
@@ -869,11 +874,15 @@ fn item_node<'s>(
         });
         // The placeholder is chrome, not content: it never keeps a hidden
         // project in view, and it stays out of filtered and searched views.
-        // Only a project's Manager has one; a role on another item exists
-        // once something holds it.
+        // Only a project's top role (its Manager, or its Coordinator in
+        // Coordinator mode) has one; a role on another item exists once
+        // something holds it.
+        let mode_matches = match role_kind {
+            StandingRoleKind::Coordinator => coordinator_mode,
+            _ => manager_mode,
+        };
         let placeholder = is_project
-            && !kind.is_coordinator()
-            && (chat_id.is_some() || manager_mode)
+            && (chat_id.is_some() || mode_matches)
             && !hide_placeholder
             && chat_node.is_none();
         if role.is_none() && !placeholder {
@@ -1760,23 +1769,27 @@ pub(crate) mod tests {
     }
 
     /// A1's coordination gate on A3's role rows: a vacant project Manager row
-    /// shows only in Manager mode, and a project in Coordinator mode shows no
-    /// Coordinator placeholder (the engine starts no project Coordinator).
+    /// shows only in Manager mode, and a vacant project Coordinator row only
+    /// in Coordinator mode.
     #[test]
     fn placeholder_follows_the_project_coordination_mode() {
         use mast_proto::ProjectCoordination;
-        for (mode, shows) in [
-            (Some(ProjectCoordination::Manager { delegate: true }), true),
-            (Some(ProjectCoordination::Off), false),
-            (Some(ProjectCoordination::Coordinator), false),
-            (None, false),
+        for (mode, manager, coordinator) in [
+            (Some(ProjectCoordination::Manager { delegate: true }), true, false),
+            (Some(ProjectCoordination::Off), false, false),
+            (Some(ProjectCoordination::Coordinator), false, true),
+            (None, false, false),
         ] {
             let mut snapshot = project_snapshot(None);
             snapshot.items.iter_mut().find(|item| item.id == API).unwrap().coordination = mode;
             let spaces = [ready("s1", "Repo", snapshot)];
             let model = flatten(&spaces, &[], &HashSet::new(), &opts());
-            assert_eq!(model.row(&row_key::manager("s1", API)).is_some(), shows, "{mode:?}");
-            assert!(model.row(&row_key::role(RoleRowKind::ProjectCoordinator, "s1", API)).is_none());
+            assert_eq!(model.row(&row_key::manager("s1", API)).is_some(), manager, "{mode:?}");
+            let row = model.row(&row_key::role(RoleRowKind::ProjectCoordinator, "s1", API));
+            assert_eq!(row.is_some(), coordinator, "{mode:?}");
+            if let Some(row) = row {
+                assert!(row.role().unwrap().is_placeholder());
+            }
         }
     }
 

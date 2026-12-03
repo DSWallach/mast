@@ -253,26 +253,18 @@ impl Shell {
         item_id: &str,
         cx: &mut Context<Self>,
     ) -> Result<(), &'static str> {
-        let held = self
-            .state
-            .read(cx)
-            .work_outline(space_id)
-            .snapshot()
-            .and_then(|snapshot| {
-                snapshot
-                    .standing_role(mast_proto::StandingRoleKind::Manager, item_id)
-                    .and_then(|role| role.current_chat_id.clone())
-            });
+        let snapshot = self.state.read(cx).work_outline(space_id).snapshot().cloned();
+        let kind = snapshot.as_deref().map_or(mast_proto::StandingRoleKind::Manager, |snapshot| {
+            project_top_role(snapshot, item_id)
+        });
+        let held = snapshot.as_deref().and_then(|snapshot| {
+            snapshot.standing_role(kind, item_id).and_then(|role| role.current_chat_id.clone())
+        });
         if let Some(chat_id) = held {
             self.open_chat(chat_id, cx);
             return Ok(());
         }
-        self.open_start_chat_as(
-            space_id,
-            item_id,
-            Some(mast_proto::StandingRoleKind::Manager),
-            cx,
-        )
+        self.open_start_chat_as(space_id, item_id, Some(kind), cx)
     }
 
     pub(super) fn open_start_chat_as(
@@ -2065,6 +2057,18 @@ fn pr_start_chat_card(
 /// role an item role starts under. A project's role is its Manager; an item's
 /// is a Lead (shown as its Manager) or a Coordinator, under the nearest live
 /// Manager or Lead above it.
+/// A project's top role: its Coordinator in Coordinator mode, else its Manager.
+pub(crate) fn project_top_role(snapshot: &WorkOutlineSnapshot, item_id: &str) -> mast_proto::StandingRoleKind {
+    match snapshot.item(item_id) {
+        Some(item) if item.is_project
+            && item.effective_coordination(snapshot) == mast_proto::ProjectCoordination::Coordinator =>
+        {
+            mast_proto::StandingRoleKind::Coordinator
+        }
+        _ => mast_proto::StandingRoleKind::Manager,
+    }
+}
+
 pub(super) fn role_launch_parent(
     snapshot: &WorkOutlineSnapshot,
     item: &mast_proto::WorkItemView,
@@ -2082,9 +2086,16 @@ pub(super) fn role_launch_parent(
             }
             Ok(None)
         }
+        // In Coordinator mode the project's Coordinator is its top role.
+        Some(Kind::Coordinator)
+            if item.is_project
+                && item.effective_coordination(snapshot) == mast_proto::ProjectCoordination::Coordinator =>
+        {
+            Ok(None)
+        }
         Some(Kind::Lead | Kind::Coordinator) => {
             if item.is_project {
-                return Err("A project's role is its Manager; set item roles on items inside it");
+                return Err("A project's role is its Manager or, in Coordinator mode, its Coordinator; set item roles on items inside it");
             }
             crate::work_outline::set_role::nearest_live_role(snapshot, &item.id)
                 .map(|parent| Some(parent.chat_id))
@@ -2606,6 +2617,30 @@ mod tests {
         assert_eq!(creates[0]["standingRole"], "coordinator");
         assert_eq!(creates[0]["parentChatId"], CHAT_API);
         assert_eq!(creates[0]["workItemId"], API);
+    }
+
+    /// A project in Coordinator mode starts its Coordinator as its top role,
+    /// with no parent; in Manager or Off mode a Coordinator on it is refused.
+    #[test]
+    fn a_project_in_coordinator_mode_starts_its_coordinator_without_a_parent() {
+        use mast_proto::{ProjectCoordination, StandingRoleKind as Kind};
+        let mut snapshot = execution_fixture::snapshot("s1");
+        snapshot.items.iter_mut().find(|item| item.id == LAUNCH).unwrap().is_project = true;
+        for (mode, coordinator_ok, top) in [
+            (ProjectCoordination::Coordinator, true, Kind::Coordinator),
+            (ProjectCoordination::Manager { delegate: false }, false, Kind::Manager),
+            (ProjectCoordination::Off, false, Kind::Manager),
+        ] {
+            snapshot.items.iter_mut().find(|item| item.id == LAUNCH).unwrap().coordination = Some(mode);
+            let item = snapshot.item(LAUNCH).unwrap().clone();
+            let started = role_launch_parent(&snapshot, &item, Some(Kind::Coordinator));
+            assert_eq!(started.is_ok(), coordinator_ok, "{mode:?}");
+            if coordinator_ok {
+                assert_eq!(started, Ok(None), "the project's Coordinator reports to no role");
+            }
+            assert!(role_launch_parent(&snapshot, &item, Some(Kind::Lead)).is_err(), "{mode:?}");
+            assert_eq!(project_top_role(&snapshot, LAUNCH), top, "{mode:?}");
+        }
     }
 
     /// "Set Manager…" on an item hands over to Start Chat as the engine's

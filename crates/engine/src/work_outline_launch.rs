@@ -439,6 +439,9 @@ fn same_path(a: &str, b: &str) -> bool {
 
 /// What a start is told when the Manager already exists (started by an earlier
 /// attempt): the message was not sent, so the dialog keeps its text.
+/// A Lead or Coordinator launched on a project whose coordination is not Coordinator.
+pub(crate) const PROJECT_ROLE_REFUSAL: &str =
+    "A Lead or Coordinator takes a work item inside a project; a project takes a Coordinator only when its coordination is Coordinator";
 const MANAGER_ALREADY_STARTED: &str =
     "This project's Manager already started; your message wasn't sent. Open the Manager instead.";
 
@@ -2868,7 +2871,18 @@ No active workers.");
                 return Ok(None);
             }
             if item.is_project {
-                return Err(error(WorkOutlineErrorCode::Invalid, "A Lead or Coordinator takes a work item inside a project, not the project"));
+                // A project whose coordination is Coordinator has a Coordinator
+                // as its own top role, in place of a Manager: no parent role,
+                // and it takes none of the item roles' slots.
+                if p.standing_role == Some(mast_proto::StandingRoleKind::Coordinator)
+                    && item.coordination == Some(mast_proto::ProjectCoordination::Coordinator)
+                {
+                    if p.parent_chat_id.is_some() {
+                        return Err(error(WorkOutlineErrorCode::Invalid, "A project's Coordinator is its top role and reports to no other role"));
+                    }
+                    return Ok(None);
+                }
+                return Err(error(WorkOutlineErrorCode::Invalid, PROJECT_ROLE_REFUSAL));
             }
             lead_role::check_role_parent(p.parent_chat_id.as_deref(), &node).map_err(refuse)?;
             let roles = self.workspace.standing_roles();
@@ -2918,6 +2932,8 @@ No active workers.");
             let other_roles: Vec<&mast_proto::StandingRole> = roles
                 .iter()
                 .filter(|role| lead_role::is_item_role(role.role) && role.scope_item_id != item.id)
+                // A project's own Coordinator is the project's role, not an item role.
+                .filter(|role| Some(&role.scope_item_id) != project.as_ref())
                 .filter(|role| snapshot.project_root(&role.scope_item_id).map(|root| &root.id) == project.as_ref())
                 // A role whose item is Completed has handed its subtree back:
                 // it frees its slot and its lease even if its chat is not archived.

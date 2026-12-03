@@ -7474,13 +7474,39 @@ async fn lead_launch_is_read_only_under_the_manager_and_refused_elsewhere() {
     assert_eq!(follow_up_run(&rig, "Do the leaf work").sandbox, SandboxLevel::WorkspaceWrite, "a Lead's Worker can edit and run commands");
     // A project is not a Lead's slice.
     let project = start_lead(&rig, &rig.item.clone(), "lead-project", Some(&manager)).await.unwrap_err();
-    assert!(project.message.contains("not the project"), "{}", project.message);
+    assert!(project.message.contains("takes a work item inside a project"), "{}", project.message);
     // A Lead may start a sub-role inside its own item, never outside it.
     let nested = lead_item(&rig, "Nested", Some(&item), json!({})).await;
     start_lead(&rig, &nested, "lead-nested", Some(&lead)).await.unwrap();
     let outside = lead_item(&rig, "Outside", None, json!({})).await;
     let refused = start_lead(&rig, &outside, "lead-outside", Some(&lead)).await.unwrap_err();
     assert!(refused.message.contains("must be inside its parent role's item"), "{}", refused.message);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_project_takes_a_coordinator_only_in_coordinator_mode() {
+    let rig = rig().await;
+    mark_project(&rig).await;
+    // Off and Manager both refuse a Coordinator on the project.
+    for (op, mode) in [("off", json!({"kind": "off"})), ("manager", json!({"kind": "manager", "delegate": false}))] {
+        set_coordination(&rig, &format!("coordination-{op}"), mode).await.unwrap();
+        let refused = start_role(&rig, Coordinator, &rig.item, &format!("coordinator-while-{op}"), None).await.unwrap_err();
+        assert!(refused.message.contains("only when its coordination is Coordinator"), "{op}: {}", refused.message);
+        assert!(rig.core.workspace.standing_role_chat(mast_proto::StandingRoleKind::Coordinator, &rig.item).is_none());
+    }
+    set_coordination(&rig, "coordination-coordinator", json!({"kind": "coordinator"})).await.unwrap();
+    // The project's Coordinator is its top role: it reports to no other role.
+    let parented = start_role(&rig, Coordinator, &rig.item, "coordinator-with-parent", Some("someone")).await.unwrap_err();
+    assert!(parented.message.contains("reports to no other role"), "{}", parented.message);
+    let chat = start_role(&rig, Coordinator, &rig.item, "coordinator-start", None).await.unwrap();
+    assert!(rig.core.workspace.chat(&chat).unwrap().unwrap().parent_chat_id.is_none());
+    // A Manager stays refused, and the mode cannot change under the Coordinator.
+    assert!(launch(&rig, &manager_params(&rig, "manager-under-coordinator", "start")).await.is_err());
+    let switch = set_coordination(&rig, "coordination-back-to-off", json!({"kind": "off"})).await.unwrap_err();
+    assert!(switch.to_string().contains("Coordinator must end"), "{switch}");
+    // A second start finds the role already held.
+    assert!(start_role(&rig, Coordinator, &rig.item, "coordinator-second", None).await.is_err());
     rig.core.shutdown().await;
 }
 

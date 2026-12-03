@@ -415,6 +415,10 @@ impl RegistryDoc {
             self.check_project_manager_adoption(scope_item_id)
                 .map_err(|error| error.to_wire_message())?;
         }
+        if role == StandingRoleKind::Coordinator {
+            self.check_project_coordinator_adoption(scope_item_id)
+                .map_err(|error| error.to_wire_message())?;
+        }
         StandingRoleModel::validate_chain(fallback_chain)?;
         let space_id = chat
             .space_id

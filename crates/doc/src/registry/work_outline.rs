@@ -426,8 +426,17 @@ impl RegistryDoc {
         is_project: bool,
         coordination: Option<mast_proto::ProjectCoordination>,
     ) -> Outcome<()> {
-        use mast_proto::{ProjectCoordination, StandingRoleKind, StandingRoleState};
+        use mast_proto::{ProjectCoordination, StandingRoleKind};
 
+        // A project's Coordinator holds it only in Coordinator mode, so any
+        // other setting waits for that Coordinator to end.
+        let wants_coordinator = is_project && coordination == Some(ProjectCoordination::Coordinator);
+        if !wants_coordinator && self.role_is_held(StandingRoleKind::Coordinator, item_id) {
+            return Err(err(
+                WorkOutlineErrorCode::OperationConflict,
+                "The project's Coordinator must end before this change",
+            ));
+        }
         let manager = self.standing_role(StandingRoleKind::Manager, item_id);
         if is_project && matches!(
             coordination.unwrap_or_else(|| ProjectCoordination::infer(manager.as_ref())),
@@ -435,18 +444,24 @@ impl RegistryDoc {
         ) {
             return Ok(());
         }
-        if manager.is_some_and(|role| {
-            role.current_chat_id.is_some() || role.state != StandingRoleState::Idle
-        }) || self.read_kind::<crate::workspace::RawChat>(KIND_CHATS).into_iter().any(|raw| {
-            let chat = mast_proto::Chat::from(raw);
-            !chat.archived && chat.is_provisional_for(StandingRoleKind::Manager, item_id)
-        }) {
+        if self.role_is_held(StandingRoleKind::Manager, item_id) {
             return Err(err(
                 WorkOutlineErrorCode::OperationConflict,
                 "The project's Manager must end before this change",
             ));
         }
         Ok(())
+    }
+
+    /// A role's slot is taken by a holder, a role not yet idle, or a
+    /// first-start chat that reserved it.
+    fn role_is_held(&self, kind: mast_proto::StandingRoleKind, item_id: &str) -> bool {
+        self.standing_role(kind, item_id).is_some_and(|role| {
+            role.current_chat_id.is_some() || role.state != mast_proto::StandingRoleState::Idle
+        }) || self.read_kind::<crate::workspace::RawChat>(KIND_CHATS).into_iter().any(|raw| {
+            let chat = mast_proto::Chat::from(raw);
+            !chat.archived && chat.is_provisional_for(kind, item_id)
+        })
     }
 
     pub fn validate_project_coordination(&self, item_id: &str, mode: mast_proto::ProjectCoordination) -> Result<(), WorkOutlineError> {
@@ -478,6 +493,15 @@ impl RegistryDoc {
             Some(mast_proto::ProjectCoordination::Off | mast_proto::ProjectCoordination::Coordinator)
         ) {
             return Err(invalid("The project is not configured for a Manager"));
+        }
+        Ok(())
+    }
+    /// A Coordinator on a project only when the project's coordination is
+    /// Coordinator; on any other item it is an item role (checked at launch).
+    pub(super) fn check_project_coordinator_adoption(&self, item_id: &str) -> Outcome<()> {
+        let item = self.live_item(item_id)?;
+        if item.is_project && item.coordination != Some(mast_proto::ProjectCoordination::Coordinator) {
+            return Err(invalid("The project is not configured for a Coordinator"));
         }
         Ok(())
     }
