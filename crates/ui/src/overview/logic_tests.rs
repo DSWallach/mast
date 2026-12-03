@@ -2757,6 +2757,7 @@ fn role_stripes_sit_at_the_row_indent_in_every_layout(cx: &mut gpui::TestAppCont
         let (_, inset) = outline_role_stripe_geometry(layout);
         let mut border = None;
         let mut depths = Vec::new();
+        let mut carets = 0;
         for id in [LAUNCH, API, API_AUTH] {
             let key = row_key::item("s1", id);
             let depth = overview.read_with(vcx, |o, cx| {
@@ -2777,10 +2778,12 @@ fn role_stripes_sit_at_the_row_indent_in_every_layout(cx: &mut gpui::TestAppCont
                 "{layout:?} {key} inset"
             );
             // At least 2 px clear between the stripe and the caret (a 10 px
-            // icon centred in the 14 px disclosure box).
-            let caret = row_bounds(vcx, format!("outline-disclosure-{key}")).unwrap();
-            let clear = f32::from(caret.origin.x - stripe.origin.x - stripe.size.width) + 2.0;
-            assert!(clear >= 2.0, "{layout:?} {key}: {clear} px to the caret");
+            // icon centred in the 14 px disclosure box); leaf rows have none.
+            if let Some(caret) = row_bounds(vcx, format!("outline-disclosure-{key}")) {
+                let clear = f32::from(caret.origin.x - stripe.origin.x - stripe.size.width) + 2.0;
+                assert!(clear >= 2.0, "{layout:?} {key}: {clear} px to the caret");
+                carets += 1;
+            }
             depths.push(depth);
         }
         assert_eq!(
@@ -2788,6 +2791,7 @@ fn role_stripes_sit_at_the_row_indent_in_every_layout(cx: &mut gpui::TestAppCont
             [depths[0], depths[0] + 1, depths[0] + 2],
             "{layout:?}"
         );
+        assert!(carets > 0, "{layout:?}: no caret to measure against");
     }
 }
 
