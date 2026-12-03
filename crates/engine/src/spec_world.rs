@@ -197,75 +197,7 @@ impl SpecSource for EngineSpecSource {
     }
 }
 
-/// The part of [`ProjectPort`] the engine can answer from the work outline:
-/// execution is complete when every live descendant of the project is
-/// completed. The other effects (integrate, worktrees, closeout, hand-off) are
-/// the Manager's today; until each has an engine implementation they report
-/// that plainly, so the loop blocks with a reason instead of guessing.
-pub struct OutlineProject {
-    pub work_outline: Arc<crate::work_outline::WorkOutlineService>,
-    pub space_id: String,
-}
-
-fn not_wired(what: &str) -> String {
-    format!("{what} is not wired to the engine yet; the Manager does it and records it, then the loop continues")
-}
-
-#[async_trait]
-impl ProjectPort for OutlineProject {
-    async fn execution(&self, project_id: &str, _: &[String], _: &[String], _: ExecutionScale) -> Result<Executed, String> {
-        let snapshot = self.work_outline.snapshot(&self.space_id);
-        let root = snapshot.item(project_id).ok_or("the project is not in the work outline")?;
-        let mut open = 0usize;
-        let mut stack = vec![root.id.as_str()];
-        let mut seen = 0usize;
-        while let Some(parent) = stack.pop() {
-            for item in snapshot.items.iter().filter(|i| i.parent_work_item_id.as_deref() == Some(parent)) {
-                seen += 1;
-                if item.archived_at.is_some() {
-                    continue;
-                }
-                if item.status != mast_proto::WorkItemStatus::Completed {
-                    open += 1;
-                }
-                stack.push(item.id.as_str());
-            }
-        }
-        Ok(match (seen, open) {
-            (0, _) => Executed::Waiting("the project has no work items yet".into()),
-            (_, 0) => Executed::Complete,
-            (_, n) => Executed::Waiting(format!("{n} work item(s) are not completed")),
-        })
-    }
-
-    async fn merge_leads(&self, _: &str) -> Result<LeadMerge, String> {
-        Err(not_wired("merging the Lead subtrees"))
-    }
-
-    async fn integrate(&self, _: &str) -> Result<Integrated, String> {
-        Err(not_wired("reading the integrated commit"))
-    }
-
-    async fn consolidate_docs(&self, _: &str, _: &Integrated) -> Result<(), String> {
-        Ok(())
-    }
-
-    async fn worktrees(&self, _: &str) -> Result<Vec<WorktreeState>, String> {
-        Err(not_wired("reading the project's worktrees"))
-    }
-
-    async fn closeout(&self, _: &str) -> Result<Closeout, String> {
-        Err(not_wired("closeout"))
-    }
-
-    async fn raise_required_action(&self, _: &str, _: &str, _: &str) -> Result<String, String> {
-        Err(not_wired("raising a Required Action"))
-    }
-
-    async fn raise_ready_to_merge(&self, _: &str, _: &str, _: &str) -> Result<String, String> {
-        Err(not_wired("raising Ready to merge"))
-    }
-}
+pub use crate::spec_project::OutlineProject;
 
 /// Doc targets are named by `Integrated`; re-exported so ports need one import.
 pub type Targets = Vec<DocTarget>;

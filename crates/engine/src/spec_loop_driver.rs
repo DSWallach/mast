@@ -351,17 +351,23 @@ pub fn engine_driver(
     artifacts: &crate::artifacts::ArtifactsService,
     ledger: Option<Arc<crate::living_docs::LivingDocStore>>,
     audit: Arc<dyn crate::spec_world::SpecAuditPort>,
+    merge_queue: Option<crate::merge_queue::MergeQueue>,
 ) -> Option<Arc<SpecLoopDriver>> {
     let ledger = ledger?;
     let store: Arc<dyn StateStore> = Arc::new(workspace.clone());
     let work_outline = Arc::new(crate::work_outline::WorkOutlineService::new(workspace.clone()));
-    let (artifacts, store_for_factory) = (artifacts.clone(), store.clone());
+    let (artifacts, store_for_factory, workspace) = (artifacts.clone(), store.clone(), workspace.clone());
     let factory: OrchestratorFactory = Arc::new(move |space_id: &str, project_id: &str| {
         let world = crate::spec_world::RealSpecWorld {
             project_id: project_id.to_owned(),
             source: Arc::new(crate::spec_world::EngineSpecSource { artifacts: artifacts.clone(), space_id: space_id.to_owned() }),
             audit: audit.clone(),
-            project: Arc::new(crate::spec_world::OutlineProject { work_outline: work_outline.clone(), space_id: space_id.to_owned() }),
+            project: Arc::new(crate::spec_world::OutlineProject {
+                workspace: workspace.clone(),
+                work_outline: work_outline.clone(),
+                space_id: space_id.to_owned(),
+                merge_queue: merge_queue.clone(),
+            }),
             ledger: ledger.clone(),
         };
         Arc::new(SpecOrchestrator::new(store_for_factory.clone(), Arc::new(world), Arc::new(LedgerOnlyResync)))

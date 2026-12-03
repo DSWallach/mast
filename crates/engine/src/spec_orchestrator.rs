@@ -165,6 +165,9 @@ pub enum LeadMerge {
     Merged,
     /// A subtree needs more work; run another execution round.
     MoreWork(String),
+    /// The subtrees are done but not merged yet (a Lead's integration branch is
+    /// not on `main`): the stage waits, with the reason.
+    Waiting(String),
 }
 
 /// What `S5` produced.
@@ -448,6 +451,7 @@ impl SpecOrchestrator {
         match self.world.merge_leads().await? {
             LeadMerge::Merged => Self::advance(state, SpecStage::S5ProjectIntegrate),
             LeadMerge::MoreWork(_) => Self::advance(state, SpecStage::S3ExecuteAndTrack),
+            LeadMerge::Waiting(why) => Ok(Step::Blocked(why)),
         }
     }
 

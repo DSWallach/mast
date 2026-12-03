@@ -103,6 +103,7 @@ pub mod review_dispatch;
 pub mod spec_loop_driver;
 pub mod spec_audit;
 pub mod spec_orchestrator;
+pub mod spec_project;
 pub mod spec_world;
 pub mod review_sidecar;
 pub mod rpc;
@@ -1157,7 +1158,7 @@ impl EngineCore {
         }
         let spec_loop = spec_loop_driver::engine_driver(
             &workspace, &artifacts, sessions.agent_tokens().pending_handoffs.living_docs(),
-            std::sync::Arc::new(spec_world::UnwiredAudit),
+            std::sync::Arc::new(spec_world::UnwiredAudit), merge_queue.clone(),
         );
         Ok(Self {
             scheduled_tasks,

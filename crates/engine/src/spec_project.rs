@@ -1,0 +1,615 @@
+//! The engine's [`ProjectPort`] for the spec loop: `S3`-`S7` read from the work
+//! outline, the merge queue and git, and closeout and the user requests written
+//! through the registry.
+//!
+//! The driver observes; it never lands, merges, pushes or launches anything.
+//! `S4` waits until every armed Lead lane's integration branch is on `main`
+//! (promoting one is the Manager's fast-forward), and `S5` reads the commit on
+//! `main` that holds every landing of the project. Closeout archives only the
+//! chats [`crate::archivable::reconcile`] calls finished and removes only clean,
+//! landed linked worktrees of chats it archived.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use mast_proto::work_outline::{derive_id, roles};
+use mast_proto::work_outline_user_actions::UserActionKind;
+use mast_proto::{ExecutionScale, WorkOutlineSnapshot};
+
+use crate::archivable::{ArchivableInput, WorktreeState, inspect_worktree_async, reconcile, requests_of};
+use crate::merge_queue::MergeQueue;
+use crate::spec_orchestrator::{Closeout, Executed, Integrated, LeadMerge};
+use crate::spec_world::ProjectPort;
+use crate::work_outline::WorkOutlineService;
+use crate::workspace_host::WorkspaceHost;
+
+/// The branch the project lands on.
+pub const MAIN_REF: &str = "refs/heads/main";
+
+/// [`ProjectPort`] over the engine's own state.
+pub struct OutlineProject {
+    pub workspace: WorkspaceHost,
+    pub work_outline: Arc<WorkOutlineService>,
+    pub space_id: String,
+    /// `None` on an engine without a merge queue: no Lead lanes, and no
+    /// integrated commit to read.
+    pub merge_queue: Option<MergeQueue>,
+}
+
+impl OutlineProject {
+    /// The project's live descendants (not the project item itself).
+    fn descendants(snapshot: &WorkOutlineSnapshot, project_id: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut stack = vec![project_id.to_owned()];
+        while let Some(parent) = stack.pop() {
+            for item in snapshot.items.iter().filter(|i| i.parent_work_item_id.as_deref() == Some(parent.as_str())) {
+                if item.archived_at.is_none() {
+                    out.push(item.id.clone());
+                }
+                stack.push(item.id.clone());
+            }
+        }
+        out
+    }
+
+    /// Unarchived chats assigned to an item below the project. The project's
+    /// own chats (its Manager) are never closed out by the loop.
+    fn project_chats(&self, project_id: &str) -> Result<(WorkOutlineSnapshot, Vec<mast_proto::Chat>), String> {
+        let snapshot = self.work_outline.snapshot(&self.space_id);
+        snapshot.item(project_id).ok_or("the project is not in the work outline")?;
+        let below: HashSet<String> = Self::descendants(&snapshot, project_id).into_iter().collect();
+        let assigned: HashSet<&str> = snapshot
+            .assignments
+            .iter()
+            .filter(|a| a.state == mast_proto::work_outline::WorkItemChatAssignmentState::Associated)
+            .filter(|a| a.work_item_id.as_deref().is_some_and(|item| below.contains(item)))
+            .map(|a| a.chat_id.as_str())
+            .collect();
+        let chats = self
+            .workspace
+            .read_chats()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter(|c| !c.archived && c.space_id.as_deref() == Some(self.space_id.as_str()) && assigned.contains(c.id.as_str()))
+            .collect();
+        Ok((snapshot, chats))
+    }
+
+    fn request(&self, project_id: &str, key: &str, text: &str, kind: Option<UserActionKind>) -> Result<String, String> {
+        let actor = mast_proto::WorkOutlineActor {
+            kind: mast_proto::WorkOutlineActorKind::System,
+            device_id: self.workspace.device_id().to_owned(),
+            chat_id: None,
+            message_id: None,
+        };
+        let mutation = mast_proto::WorkOutlineMutation::CreateUserActionRequest(mast_proto::CreateUserActionRequestParams {
+            options: vec![],
+            links: vec![],
+            facts: vec![],
+            kind,
+            priority: None,
+            work_item_id: project_id.to_owned(),
+            origin: mast_proto::UserActionRequestOrigin { kind: mast_proto::UserActionOriginKind::System, ..Default::default() },
+            text: text.to_owned(),
+            info: None,
+            dedupe_key: Some(key.to_owned()),
+            // Derived from the key: a repeat replays the same request.
+            operation_id: derive_id(&format!("spec-loop:{key}"), roles::REQUEST),
+        });
+        self.workspace
+            .work_outline_mutate(&mutation, &actor, &[])
+            .map_err(|e| e.message)?
+            .user_action_request_id
+            .ok_or_else(|| "the request was not created".to_owned())
+    }
+}
+
+/// One git command, read-only unless the caller says otherwise, under the git gate.
+fn git(dir: &Path, args: &[&str]) -> Result<std::process::Output, String> {
+    let _permit = crate::git_gate::acquire_blocking("spec-loop");
+    mast_harness::git_command()
+        .current_dir(dir)
+        .args(["-c", "core.fsmonitor=false"])
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .output()
+        .map_err(|e| format!("git {}: {e}", args.join(" ")))
+}
+
+fn git_ok(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let out = git(dir, args)?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    } else {
+        Err(format!("git {} in {}: {}", args.join(" "), dir.display(), String::from_utf8_lossy(&out.stderr).trim()))
+    }
+}
+
+/// Whether `ancestor` is on `descendant`'s history. Any other git failure is an error.
+fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> Result<bool, String> {
+    let out = git(repo, &["merge-base", "--is-ancestor", ancestor, descendant])?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(format!(
+            "git merge-base --is-ancestor {ancestor} {descendant} in {}: {}",
+            repo.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
+    }
+}
+
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    tokio::task::spawn_blocking(f).await.map_err(|e| format!("git did not finish: {e}"))?
+}
+
+/// The commit, among `candidates` (all on `main`), that holds every other one.
+/// `None` when no single one does (two lines of work met only in a later merge).
+fn containing_commit(repo: &Path, candidates: &[String]) -> Result<Option<String>, String> {
+    'next: for c in candidates {
+        for other in candidates {
+            if other != c && !is_ancestor(repo, other, c)? {
+                continue 'next;
+            }
+        }
+        return Ok(Some(c.clone()));
+    }
+    Ok(None)
+}
+
+/// The Leads (of `(repo, integration ref, lead)`) whose integration branch
+/// exists and is not on `main` yet. A lane whose branch is gone has nothing left
+/// to merge.
+pub fn lanes_off_main(lanes: &[(PathBuf, String, String)]) -> Result<Vec<String>, String> {
+    let mut open = Vec::new();
+    for (repo, integration_ref, lead) in lanes {
+        let verified = format!("{integration_ref}^{{commit}}");
+        if git(repo, &["rev-parse", "--verify", "--quiet", &verified])?.status.success()
+            && !is_ancestor(repo, integration_ref, MAIN_REF)?
+        {
+            open.push(lead.clone());
+        }
+    }
+    Ok(open)
+}
+
+/// The integrated commit: of `landed` (the project's landings on `main`) and
+/// the tips of `lane_refs` that exist, the one that holds all the others. Each
+/// must be on `main`.
+pub fn integrated_on_main(repo: &Path, mut candidates: Vec<String>, lane_refs: &[String]) -> Result<String, String> {
+    for lane in lane_refs {
+        let verified = format!("{lane}^{{commit}}");
+        if let Ok(tip) = git_ok(repo, &["rev-parse", "--verify", "--quiet", &verified]) {
+            candidates.push(tip);
+        }
+    }
+    candidates.sort();
+    candidates.dedup();
+    if candidates.is_empty() {
+        return Err("nothing of the project has landed on main yet".into());
+    }
+    for c in &candidates {
+        if !is_ancestor(repo, c, MAIN_REF)? {
+            return Err(format!("{c} is not on main yet"));
+        }
+    }
+    containing_commit(repo, &candidates)?
+        .ok_or_else(|| "no single commit on main holds every landing of the project yet; land or fast-forward the rest".to_owned())
+}
+
+#[async_trait]
+impl ProjectPort for OutlineProject {
+    async fn execution(&self, project_id: &str, _: &[String], _: &[String], _: ExecutionScale) -> Result<Executed, String> {
+        let snapshot = self.work_outline.snapshot(&self.space_id);
+        snapshot.item(project_id).ok_or("the project is not in the work outline")?;
+        let live = Self::descendants(&snapshot, project_id);
+        let open = live
+            .iter()
+            .filter_map(|id| snapshot.item(id))
+            .filter(|item| item.status != mast_proto::WorkItemStatus::Completed)
+            .count();
+        Ok(match (live.len(), open) {
+            (0, _) => Executed::Waiting("the project has no work items yet".into()),
+            (_, 0) => Executed::Complete,
+            (_, n) => Executed::Waiting(format!("{n} work item(s) are not completed")),
+        })
+    }
+
+    /// Merged once every armed Lead lane's integration branch is on `main`.
+    async fn merge_leads(&self, project_id: &str) -> Result<LeadMerge, String> {
+        let Some(queue) = &self.merge_queue else { return Ok(LeadMerge::Merged) };
+        let lanes: Vec<_> = queue
+            .arm_records()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter(|arm| arm.project_id == project_id)
+            .collect();
+        let lanes: Vec<(PathBuf, String, String)> =
+            lanes.into_iter().map(|lane| (PathBuf::from(lane.repo), lane.integration_ref, lane.lead)).collect();
+        let open = blocking(move || lanes_off_main(&lanes)).await?;
+        Ok(if open.is_empty() {
+            LeadMerge::Merged
+        } else {
+            LeadMerge::Waiting(format!(
+                "Lead integration branch(es) not on main yet: {}; fast-forward main to each, then start the loop again",
+                open.join(", ")
+            ))
+        })
+    }
+
+    /// The commit on `main` that holds every merge-queue landing of the
+    /// project's items on `main` and every Lead integration branch. Stable while
+    /// nothing of the project lands, so an audit in progress keeps its key.
+    async fn integrate(&self, project_id: &str) -> Result<Integrated, String> {
+        let queue = self.merge_queue.as_ref().ok_or("this engine has no merge queue to read the project's landings from")?;
+        let snapshot = self.work_outline.snapshot(&self.space_id);
+        snapshot.item(project_id).ok_or("the project is not in the work outline")?;
+        let mut by_repo: HashMap<String, Vec<String>> = HashMap::new();
+        for item in Self::descendants(&snapshot, project_id) {
+            for landing in queue.landings(&item).map_err(|e| e.to_string())? {
+                if landing.target_ref == MAIN_REF {
+                    by_repo.entry(landing.repo).or_default().push(landing.landed_sha);
+                }
+            }
+        }
+        let lanes: Vec<_> = queue.arm_records().map_err(|e| e.to_string())?.into_iter().filter(|a| a.project_id == project_id).collect();
+        if by_repo.len() > 1 {
+            return Err(format!("the project landed on main in {} repositories; the loop audits one", by_repo.len()));
+        }
+        let (repo, candidates) = match by_repo.into_iter().next() {
+            Some(found) => found,
+            None => match lanes.first() {
+                Some(lane) => (lane.repo.clone(), Vec::new()),
+                None => return Err("nothing of the project has landed on main yet".into()),
+            },
+        };
+        if lanes.iter().any(|lane| lane.repo != repo) {
+            return Err("the project's Lead lanes are in another repository than its landings; the loop audits one".into());
+        }
+        let lane_refs: Vec<String> = lanes.into_iter().map(|lane| lane.integration_ref).collect();
+        let sha = blocking(move || integrated_on_main(Path::new(&repo), candidates, &lane_refs)).await?;
+        Ok(Integrated { sha, doc_targets: Vec::new() })
+    }
+
+    async fn consolidate_docs(&self, _: &str, _: &Integrated) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// The worktrees the project's open chats run in, measured against `main`.
+    async fn worktrees(&self, project_id: &str) -> Result<Vec<WorktreeState>, String> {
+        let (_, chats) = self.project_chats(project_id)?;
+        let paths: HashSet<String> = chats.into_iter().filter_map(|c| c.cwd).filter(|p| Path::new(p).exists()).collect();
+        let mut out = Vec::new();
+        for path in paths {
+            out.push(inspect_worktree_async(PathBuf::from(path), MAIN_REF.to_owned()).await?);
+        }
+        out.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(out)
+    }
+
+    /// Archive each finished chat below the project, then remove the linked
+    /// worktrees only those chats used. A repeat archives nothing new.
+    async fn closeout(&self, project_id: &str) -> Result<Closeout, String> {
+        let (snapshot, chats) = self.project_chats(project_id)?;
+        let sessions: HashMap<String, mast_proto::Session> =
+            self.workspace.read_sessions().map_err(|e| e.to_string())?.into_iter().map(|s| (s.chat_id.clone(), s)).collect();
+        let now = chrono::Utc::now();
+        let mut closed = Closeout::default();
+        for chat in &chats {
+            let item = |snapshot: &WorkOutlineSnapshot, id: &str| {
+                snapshot.assignments.iter().find(|a| a.chat_id == id).and_then(|a| a.work_item_id.clone())
+            };
+            let indicator = mast_proto::chat_indicator(chat, sessions.get(&chat.id));
+            let verdict = reconcile(&ArchivableInput {
+                chat,
+                indicator,
+                queued: false,
+                item: item(&snapshot, &chat.id).as_deref().and_then(|id| snapshot.item(id)),
+                requests: requests_of(&snapshot, &chat.id),
+                pr_states: Vec::new(),
+                now,
+            });
+            if !verdict.archivable {
+                closed.kept_chats.push((chat.id.clone(), verdict.reason));
+                continue;
+            }
+            // Judged again under the archive lock against the current state.
+            let archived = self
+                .workspace
+                .archive_chat_if(&chat.id, &self.space_id, |current, current_snapshot| {
+                    let id = item(current_snapshot, &current.id);
+                    reconcile(&ArchivableInput {
+                        chat: current,
+                        indicator,
+                        queued: false,
+                        item: id.as_deref().and_then(|id| current_snapshot.item(id)),
+                        requests: requests_of(current_snapshot, &current.id),
+                        pr_states: Vec::new(),
+                        now,
+                    })
+                    .archivable
+                })
+                .map_err(|e| e.to_string())?;
+            if archived {
+                closed.archived_chats.push(chat.id.clone());
+            } else {
+                closed.kept_chats.push((chat.id.clone(), "changed while closing out".into()));
+            }
+        }
+        // A worktree another open chat still uses stays.
+        let kept: HashSet<&str> = closed.kept_chats.iter().map(|(id, _)| id.as_str()).collect();
+        let in_use: HashSet<String> = chats.iter().filter(|c| kept.contains(c.id.as_str())).filter_map(|c| c.cwd.clone()).collect();
+        let archived: HashSet<&str> = closed.archived_chats.iter().map(String::as_str).collect();
+        let mut prune: Vec<String> =
+            chats.iter().filter(|c| archived.contains(c.id.as_str())).filter_map(|c| c.cwd.clone()).filter(|p| !in_use.contains(p)).collect();
+        prune.sort();
+        prune.dedup();
+        closed.pruned_worktrees = blocking(move || {
+            let mut pruned = Vec::new();
+            for path in prune {
+                let dir = Path::new(&path);
+                if !dir.exists() {
+                    continue;
+                }
+                // Only a linked worktree, never a repository's main checkout.
+                let git_dir = git_ok(dir, &["rev-parse", "--absolute-git-dir"])?;
+                let common = git_ok(dir, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+                if Path::new(&git_dir) == Path::new(&common) {
+                    continue;
+                }
+                // Clean and landed, checked again now: `git worktree remove`
+                // without --force also refuses a dirty one.
+                let state = crate::archivable::inspect_worktree(dir, MAIN_REF)?;
+                if state.dirty || state.unlanded_commits > 0 {
+                    continue;
+                }
+                git_ok(Path::new(&common), &["worktree", "remove", &path])?;
+                pruned.push(path);
+            }
+            Ok(pruned)
+        })
+        .await?;
+        Ok(closed)
+    }
+
+    async fn raise_required_action(&self, project_id: &str, key: &str, text: &str) -> Result<String, String> {
+        self.request(project_id, key, text, None)
+    }
+
+    async fn raise_ready_to_merge(&self, project_id: &str, key: &str, summary: &str) -> Result<String, String> {
+        self.request(project_id, key, summary, Some(UserActionKind::Handoff))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mast_proto::{WorkItemStatus, WorkOutlineActor, WorkOutlineActorKind, WorkOutlineMutation};
+
+    fn run(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    fn commit(dir: &Path, name: &str) -> String {
+        std::fs::write(dir.join(name), name).unwrap();
+        run(dir, &["add", name]);
+        run(dir, &["commit", "-qm", name]);
+        run(dir, &["rev-parse", "HEAD"])
+    }
+
+    fn repo() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        run(&repo, &["init", "-q", "-b", "main"]);
+        commit(&repo, "base");
+        (dir, repo)
+    }
+
+    #[test]
+    fn a_lead_lane_is_merged_once_its_integration_branch_is_on_main() {
+        let (_dir, repo) = repo();
+        run(&repo, &["branch", "mast/int/p/lead"]);
+        run(&repo, &["checkout", "-q", "mast/int/p/lead"]);
+        commit(&repo, "lead-work");
+        run(&repo, &["checkout", "-q", "main"]);
+        let lanes = vec![
+            (repo.clone(), "refs/heads/mast/int/p/lead".to_owned(), "lead".to_owned()),
+            (repo.clone(), "refs/heads/mast/int/p/gone".to_owned(), "gone".to_owned()),
+        ];
+        assert_eq!(lanes_off_main(&lanes).unwrap(), ["lead"]);
+        run(&repo, &["merge", "-q", "--ff-only", "mast/int/p/lead"]);
+        assert!(lanes_off_main(&lanes).unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_integrated_commit_holds_every_landing_and_lead_tip() {
+        let (_dir, repo) = repo();
+        let first = commit(&repo, "first");
+        let second = commit(&repo, "second");
+        assert_eq!(integrated_on_main(&repo, vec![second.clone(), first.clone()], &[]).unwrap(), second);
+        // A Lead tip promoted to main after the landings is the integrated commit.
+        run(&repo, &["branch", "mast/int/p/lead"]);
+        run(&repo, &["checkout", "-q", "mast/int/p/lead"]);
+        let tip = commit(&repo, "lead");
+        run(&repo, &["checkout", "-q", "main"]);
+        let lane = ["refs/heads/mast/int/p/lead".to_owned()];
+        assert!(integrated_on_main(&repo, vec![first.clone()], &lane).unwrap_err().contains("not on main yet"));
+        run(&repo, &["merge", "-q", "--ff-only", "mast/int/p/lead"]);
+        assert_eq!(integrated_on_main(&repo, vec![first.clone(), second], &lane).unwrap(), tip);
+        // Main moving on with other work does not move the integrated commit.
+        commit(&repo, "someone-else");
+        assert_eq!(integrated_on_main(&repo, vec![first], &lane).unwrap(), tip);
+        assert!(integrated_on_main(&repo, vec![], &[]).is_err());
+    }
+
+    #[test]
+    fn two_lines_of_work_that_met_only_in_a_merge_have_no_integrated_commit() {
+        let (_dir, repo) = repo();
+        run(&repo, &["checkout", "-q", "-b", "a"]);
+        let a = commit(&repo, "a");
+        run(&repo, &["checkout", "-q", "main"]);
+        let b = commit(&repo, "b");
+        run(&repo, &["merge", "-q", "--no-edit", "a"]);
+        assert!(integrated_on_main(&repo, vec![a, b], &[]).unwrap_err().contains("no single commit"));
+    }
+
+    fn host(dir: &Path) -> WorkspaceHost {
+        let store = Arc::new(mast_sync::DocsStore::open(dir).unwrap());
+        let workspace = WorkspaceHost::open(store, crate::workspace_host::WorkspaceHostConfig {
+            device_id: "device".into(),
+            device_name: "test".into(),
+            platform: "test".into(),
+            org_id: "org".into(),
+            user_id: "user".into(),
+            edge: None,
+        })
+        .unwrap();
+        workspace.create_space("space", "device", "/tmp/project", None, false).unwrap();
+        workspace
+    }
+
+    fn mutate(workspace: &WorkspaceHost, m: WorkOutlineMutation) -> mast_proto::WorkOutlineMutateReply {
+        let actor = WorkOutlineActor { kind: WorkOutlineActorKind::System, device_id: "device".into(), chat_id: None, message_id: None };
+        workspace.work_outline_mutate(&m, &actor, &[]).unwrap()
+    }
+
+    fn item(workspace: &WorkspaceHost, name: &str, parent: Option<&str>, status: WorkItemStatus) -> String {
+        mutate(
+            workspace,
+            WorkOutlineMutation::CreateWorkItem(mast_proto::CreateWorkItemParams {
+                space_id: "space".into(),
+                parent_work_item_id: parent.map(str::to_owned),
+                placement: Default::default(),
+                title: name.into(),
+                description: None,
+                status: Some(status),
+                operation_id: format!("item-{name}"),
+            }),
+        )
+        .work_item_id
+        .unwrap()
+    }
+
+    fn chat(workspace: &WorkspaceHost, name: &str, item: &str, cwd: Option<&Path>) {
+        workspace.create_chat(name, Some("space"), Some("device"), None, cwd.map(|p| p.display().to_string())).unwrap();
+        mutate(
+            workspace,
+            WorkOutlineMutation::AssignChatToWorkItem(mast_proto::AssignChatToWorkItemParams {
+                chat_id: name.into(),
+                work_item_id: item.into(),
+                operation_id: format!("assign-{name}"),
+            }),
+        );
+    }
+
+    fn port(workspace: &WorkspaceHost) -> OutlineProject {
+        OutlineProject {
+            workspace: workspace.clone(),
+            work_outline: Arc::new(WorkOutlineService::new(workspace.clone())),
+            space_id: "space".into(),
+            merge_queue: None,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn requests_are_raised_once_per_key_on_the_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = host(dir.path());
+        let project = item(&workspace, "project", None, WorkItemStatus::Active);
+        let port = port(&workspace);
+        let first = port.raise_required_action(&project, "k1", "Sign in an auditor").await.unwrap();
+        assert_eq!(port.raise_required_action(&project, "k1", "Sign in an auditor").await.unwrap(), first);
+        let handoff = port.raise_ready_to_merge(&project, "k2", "CLEAR").await.unwrap();
+        assert_ne!(handoff, first);
+        let snapshot = port.work_outline.snapshot("space");
+        let open: Vec<_> = snapshot.user_action_requests.iter().filter(|r| r.work_item_id == project && !r.deduped).collect();
+        assert_eq!(open.len(), 2);
+        let ready = open.iter().find(|r| r.id == handoff).unwrap();
+        assert_eq!(ready.effective_kind(), UserActionKind::Handoff);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn closeout_archives_finished_chats_and_removes_only_their_clean_worktrees() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_repo_dir, repo) = repo();
+        let workspace = host(dir.path());
+        let project = item(&workspace, "project", None, WorkItemStatus::Active);
+        let done = item(&workspace, "done", Some(&project), WorkItemStatus::Completed);
+        let shared = item(&workspace, "shared", Some(&project), WorkItemStatus::Completed);
+        let open = item(&workspace, "open", Some(&project), WorkItemStatus::Active);
+        let worktree = |name: &str| {
+            let path = repo.parent().unwrap().join(name);
+            run(&repo, &["worktree", "add", "-q", "-b", name, path.to_str().unwrap()]);
+            path
+        };
+        let (done_wt, shared_wt) = (worktree("done-wt"), worktree("shared-wt"));
+        chat(&workspace, "manager", &project, Some(&repo));
+        chat(&workspace, "done-chat", &done, Some(&done_wt));
+        chat(&workspace, "shared-chat", &shared, Some(&shared_wt));
+        chat(&workspace, "open-chat", &open, Some(&shared_wt));
+        let port = port(&workspace);
+        let mut seen = port.worktrees(&project).await.unwrap();
+        seen.sort_by(|a, b| a.path.cmp(&b.path));
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(seen.iter().all(|w| !w.dirty && w.unlanded_commits == 0));
+        let closed = port.closeout(&project).await.unwrap();
+        let mut archived = closed.archived_chats.clone();
+        archived.sort();
+        assert_eq!(archived, ["done-chat", "shared-chat"]);
+        assert_eq!(closed.kept_chats.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["open-chat"]);
+        // The done worktree is removed; the one the open chat still uses stays.
+        assert_eq!(closed.pruned_worktrees, [done_wt.display().to_string()]);
+        assert!(!done_wt.exists() && shared_wt.exists());
+        assert!(!workspace.chat("manager").unwrap().unwrap().archived, "the project's own chat is never closed out");
+        // A repeat archives nothing new.
+        let again = port.closeout(&project).await.unwrap();
+        assert!(again.archived_chats.is_empty() && again.pruned_worktrees.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dirty_worktree_is_reported_and_never_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_repo_dir, repo) = repo();
+        let workspace = host(dir.path());
+        let project = item(&workspace, "project", None, WorkItemStatus::Active);
+        let done = item(&workspace, "done", Some(&project), WorkItemStatus::Completed);
+        let path = repo.parent().unwrap().join("dirty-wt");
+        run(&repo, &["worktree", "add", "-q", "-b", "dirty", path.to_str().unwrap()]);
+        std::fs::write(path.join("scratch"), "x").unwrap();
+        chat(&workspace, "worker", &done, Some(&path));
+        let port = port(&workspace);
+        let seen = port.worktrees(&project).await.unwrap();
+        assert!(seen[0].dirty);
+        assert!(crate::archivable::closeout_guard(&seen).is_err());
+        // Even called directly, closeout keeps the files.
+        let closed = port.closeout(&project).await.unwrap();
+        assert!(closed.pruned_worktrees.is_empty() && path.join("scratch").exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn with_no_merge_queue_leads_count_as_merged_and_there_is_no_integrated_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = host(dir.path());
+        let project = item(&workspace, "project", None, WorkItemStatus::Active);
+        let port = port(&workspace);
+        assert_eq!(port.merge_leads(&project).await.unwrap(), LeadMerge::Merged);
+        assert!(port.integrate(&project).await.unwrap_err().contains("no merge queue"));
+        assert_eq!(
+            port.execution(&project, &[], &[], ExecutionScale::default()).await.unwrap(),
+            Executed::Waiting("the project has no work items yet".into())
+        );
+        item(&workspace, "task", Some(&project), WorkItemStatus::Completed);
+        assert_eq!(port.execution(&project, &[], &[], ExecutionScale::default()).await.unwrap(), Executed::Complete);
+    }
+}
