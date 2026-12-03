@@ -16,7 +16,8 @@ pub(super) struct DetailsTab {
 /// `(space, item)` of the role `chat_id` holds, if any.
 fn role_held_by(state: &AppState, chat_id: &str) -> Option<(String, String)> {
     let space_id = state.chats.iter().find(|chat| chat.id == chat_id)?.space_id.clone()?;
-    let snapshot = state.work_outline(&space_id).snapshot()?;
+    let outline = state.work_outline(&space_id);
+    let snapshot = outline.snapshot()?;
     let role = snapshot.standing_roles.iter().find(|role| role.current_chat_id.as_deref() == Some(chat_id))?;
     Some((space_id, role.scope_item_id.clone()))
 }
@@ -187,7 +188,8 @@ impl Shell {
             return None;
         }
         let space_id = chat.space_id.as_deref()?;
-        let snapshot = state.work_outline(space_id).snapshot()?;
+        let outline = state.work_outline(space_id);
+        let snapshot = outline.snapshot()?;
         let role = snapshot
             .standing_roles
             .iter()

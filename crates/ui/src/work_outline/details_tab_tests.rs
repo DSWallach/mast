@@ -113,7 +113,7 @@ fn cancelling_the_draft_in_one_surface_ends_it_in_both(cx: &mut gpui::TestAppCon
     });
     page.update(cx, |page, cx| page.sync_shared_draft(cx));
     page.update(cx, |page, cx| page.cancel_instruction(cx));
-    assert!(state.read(cx).instruction_draft("space-1", LAUNCH).is_none());
+    assert!(state.read_with(cx, |state, _| state.instruction_draft("space-1", LAUNCH).is_none()));
     tab.update(cx, |tab, cx| {
         tab.sync_shared_draft(cx);
         assert!(tab.instruction_draft.is_none(), "the tab follows the page's cancel");
