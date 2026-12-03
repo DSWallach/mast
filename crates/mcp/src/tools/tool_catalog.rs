@@ -1083,7 +1083,7 @@ impl ToolCatalogProfile {
                 tool.description = "Message a non-parent chat (report_to_parent for your parent). mode auto|run|queue|steer; wait collects the reply; holdUntilWork holds a note.";
             }
             "report_to_parent" => {
-                tool.description = "Report to parent, max 5 lines (STATUS/RESULT/NEXT). completion (testedSha, evidence) starts review. finalHandback uses assignmentGeneration + idempotencyKey.";
+                tool.description = "Report to parent in at most 5 lines (STATUS/RESULT/NEXT). completion (testedSha, evidence) starts review. finalHandback uses assignmentGeneration + idempotencyKey.";
             }
             "wait_for_turn" => {
                 tool.description = "Wait for a turn (max 1500 s, then stillRunning). Returns status, pendingInput and the last message's final 2,000 chars.";
