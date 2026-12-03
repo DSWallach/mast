@@ -542,9 +542,9 @@ impl QuotaCaps {
                     .child(text_column(
                         theme,
                         "Ignore quota limits",
-                        "While on, chats in that Space or project skip the soft, hard and freeze caps \
-                         and in-flight reservations, and run until the provider itself refuses; then \
-                         they fail over to a provider with quota left. Other Spaces keep their caps.",
+                        "While on, Mast skips every quota check for chats in that Space or project: \
+                         no caps, reservations, login check or rerouting. If the provider itself \
+                         refuses, its error reaches the chat. Other Spaces keep their caps.",
                     ))
                     .when(active > 0, |row| {
                         row.child(widgets::badge_active(

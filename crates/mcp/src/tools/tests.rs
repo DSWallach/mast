@@ -55,6 +55,9 @@ struct World {
     relay_message: Option<&'static str>,
     /// When set, `list_harnesses` reports Codex as installed.
     installed_codex: bool,
+    /// The agent (chat-beta-2) is a Lead, and Antigravity is installed.
+    caller_is_lead: bool,
+    with_antigravity: bool,
     /// When set, the work item's launch chats include alpha, so a
     /// `create_chat` may reuse it (alpha is working; see `working`).
     reuse_candidates: bool,
@@ -163,12 +166,20 @@ impl RpcService for World {
                 "lastTurnToolFailures": { "count": 2, "tools": ["bind_chat_worktree"] }
             }])),
             methods::WATCH_SESSIONS => stream(json!([])),
-            methods::LIST_HARNESSES => RpcReply::Value(json!([
-                { "id": "claude-code", "name": "Claude Code", "supportsSteering": true,
-                  "steeringMode": "step-boundary", "reasoningLevels": [], "installed": true, "enabled": true },
-                { "id": "codex", "name": "Codex", "supportsSteering": true,
-                  "steeringMode": "turn-boundary", "reasoningLevels": [], "installed": self.installed_codex, "enabled": true }
-            ])),
+            methods::LIST_HARNESSES => {
+                let mut harnesses = json!([
+                    { "id": "claude-code", "name": "Claude Code", "supportsSteering": true,
+                      "steeringMode": "step-boundary", "reasoningLevels": [], "installed": true, "enabled": true },
+                    { "id": "codex", "name": "Codex", "supportsSteering": true,
+                      "steeringMode": "turn-boundary", "reasoningLevels": [], "installed": self.installed_codex, "enabled": true }
+                ]);
+                if self.with_antigravity {
+                    harnesses.as_array_mut().unwrap().push(json!(
+                        { "id": "antigravity", "name": "Antigravity", "supportsSteering": false,
+                          "steeringMode": "turn-boundary", "reasoningLevels": [], "installed": true, "enabled": true }));
+                }
+                RpcReply::Value(harnesses)
+            }
             methods::LIST_MODELS => RpcReply::Value(json!([
                 { "id": "opus", "label": "Opus" },
                 { "id": "sonnet", "label": "Sonnet", "options": [
@@ -256,10 +267,12 @@ impl RpcService for World {
                     })));
                 }
                 if params["tool"] == agent_tool_names::READ_CURRENT {
-                    return Ok(RpcReply::Value(match self.destination {
+                    let mut current = match self.destination {
                         Some(id) => json!({ "workerDestinationId": id }),
                         None => json!({}),
-                    }));
+                    };
+                    current["callerIsLead"] = json!(self.caller_is_lead);
+                    return Ok(RpcReply::Value(current));
                 }
                 if params["tool"] == agent_tool_names::PROJECT_SCOPE_CHATS {
                     if let Some(chat) = params["arguments"]["sameProjectAsChatId"].as_str() {
@@ -2247,6 +2260,48 @@ async fn read_only_parent_clamps_every_child_to_read_only() {
 }
 
 #[tokio::test]
+async fn a_lead_starts_workspace_write_children_on_every_harness() {
+    for harness in ["claude-code", "codex", "antigravity"] {
+        let world = Arc::new(World {
+            beta_sandbox: Some("read-only"),
+            caller_is_lead: true,
+            installed_codex: true,
+            with_antigravity: true,
+            ..Default::default()
+        });
+        let tools = tools(world.clone(), Some(BETA_TOKEN));
+        // Explicit workspace-write and the default both give a workspace-write child.
+        tools
+            .call("create_chat", json!({ "idempotency_key": "explicit", "harness": harness, "sandbox": "workspace-write" }))
+            .await
+            .unwrap_or_else(|e| panic!("{harness}: {e}"));
+        tools
+            .call("create_chat", json!({ "idempotency_key": "default", "harness": harness }))
+            .await
+            .unwrap_or_else(|e| panic!("{harness}: {e}"));
+        // Never beyond workspace-write.
+        let err = tools
+            .call("create_chat", json!({ "idempotency_key": "full", "harness": harness, "sandbox": "danger-full-access" }))
+            .await
+            .unwrap_err();
+        assert!(err.contains("more permissive"), "{harness}: {err}");
+        let creates: Vec<Value> = world.writes_of(methods::MUTATE).into_iter().filter(|m| m["op"] == "createChat").collect();
+        assert_eq!(creates.len(), 2, "{harness}");
+        for create in &creates {
+            assert_eq!(create["config"]["sandbox"], "workspace-write", "{harness}");
+            assert_eq!(create["config"]["harness"], harness);
+        }
+    }
+    // A read-only parent that is not a Lead is still refused.
+    let world = Arc::new(World { beta_sandbox: Some("read-only"), with_antigravity: true, ..Default::default() });
+    let err = tools(world, Some(BETA_TOKEN))
+        .call("create_chat", json!({ "idempotency_key": "wide", "harness": "antigravity", "sandbox": "workspace-write" }))
+        .await
+        .unwrap_err();
+    assert!(err.contains("more permissive"), "{err}");
+}
+
+#[tokio::test]
 async fn create_chat_writes_the_row_and_validates_model() {
     let world = Arc::new(World::default());
     let tools = tools(world.clone(), None);
@@ -2302,7 +2357,7 @@ async fn create_chat_accepts_the_models_default_context_window_choice() {
 
 #[tokio::test]
 async fn create_chat_context_window_is_checked_against_the_models_choices() {
-    for window in [json!("200000"), json!(200_000)] {
+    for window in [json!("200000"), json!(200_000), json!("200k"), json!("200K"), json!(" 200k ")] {
         let world = Arc::new(World::default());
         let tools = tools(world.clone(), None);
         tools
@@ -2318,7 +2373,7 @@ async fn create_chat_context_window_is_checked_against_the_models_choices() {
 
     let world = Arc::new(World::default());
     let tools = tools(world.clone(), None);
-    for (model, window) in [("sonnet", json!("300000")), ("opus", json!("200000"))] {
+    for (model, window) in [("sonnet", json!("300000")), ("sonnet", json!("1m")), ("sonnet", json!("2k")), ("opus", json!("200000"))] {
         let err = tools
             .call(
                 "create_chat",
@@ -3460,4 +3515,28 @@ async fn create_chat_hands_the_named_account_to_the_engine_and_refuses_a_plain_c
         .await
         .unwrap_err();
     assert!(err.contains("accountId needs a workItemId"), "{err}");
+}
+
+#[test]
+fn context_window_shorthand_means_the_same_on_every_harness() {
+    // Claude Code lists `200k`/`1m`; Codex and Antigravity list token counts.
+    let catalogs: [(&str, [&str; 4], [&str; 2]); 3] = [
+        ("claude-code", ["default", "200k", "250k", "1m"], ["200k", "1m"]),
+        ("codex", ["default", "200000", "250000", "1000000"], ["200000", "1000000"]),
+        ("antigravity", ["default", "200000", "250000", "1000000"], ["200000", "1000000"]),
+    ];
+    for (harness, choices, [window_200k, window_1m]) in catalogs {
+        for asked in ["200k", "200K", "200000"] {
+            assert_eq!(resolve_context_window(asked, &choices).as_deref(), Some(window_200k), "{asked} on {harness}");
+        }
+        for asked in ["1m", "1M", "1000000"] {
+            assert_eq!(resolve_context_window(asked, &choices).as_deref(), Some(window_1m), "{asked} on {harness}");
+        }
+        assert_eq!(resolve_context_window("250k", &choices).map(|id| id.len() > 2), Some(true), "{harness}");
+        assert_eq!(resolve_context_window("default", &choices).as_deref(), Some("default"));
+        // Sizes a model does not list, and junk, stay refused.
+        for asked in ["300k", "2m", "k", "", "abc", "0"] {
+            assert_eq!(resolve_context_window(asked, &choices), None, "{asked} on {harness}");
+        }
+    }
 }

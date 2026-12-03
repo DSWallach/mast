@@ -1066,6 +1066,51 @@ impl Tools {
         Ok(result)
     }
 
+    /// The sandbox a new child gets, never wider than its caller's. A Lead
+    /// always runs read-only but its workers do not, so a Lead caller may start
+    /// children up to workspace-write (the engine re-checks it). Out of
+    /// `create_chat`: its frame sits near the debug worker-stack budget.
+    #[inline(never)]
+    async fn child_sandbox(
+        &self,
+        agent_mode: bool,
+        caller: Option<&Chat>,
+        requested_sandbox: Option<SandboxLevel>,
+    ) -> anyhow::Result<SandboxLevel> {
+        let Some(caller) = caller else {
+            return Ok(requested_sandbox.unwrap_or(SandboxLevel::WorkspaceWrite));
+        };
+        let caller_is_lead = agent_mode
+            && caller.config.as_ref().is_some_and(|c| c.sandbox == SandboxLevel::ReadOnly)
+            && self.caller_is_lead().await;
+        let cap = if caller_is_lead {
+            SandboxLevel::WorkspaceWrite
+        } else {
+            caller.config.as_ref().map(|c| c.sandbox).unwrap_or(SandboxLevel::WorkspaceWrite)
+        };
+        match requested_sandbox {
+            Some(level) if sandbox_rank(level) > sandbox_rank(cap) => anyhow::bail!(
+                "sandbox {} is more permissive than this chat's ({}); a child chat \
+                 can never have a wider sandbox than its parent (only a Lead's \
+                 workers may exceed their read-only parent, up to workspace-write)",
+                sandbox_name(level),
+                sandbox_name(cap)
+            ),
+            Some(level) => Ok(level),
+            None => Ok(std::cmp::min_by_key(SandboxLevel::WorkspaceWrite, cap, |l| sandbox_rank(*l))),
+        }
+    }
+
+    /// Whether the calling agent is a Lead (its engine says so on the item read).
+    async fn caller_is_lead(&self) -> bool {
+        self.mast
+            .agent_tool(agent_tool_names::READ_CURRENT, json!({}))
+            .await
+            .ok()
+            .and_then(|current| current.get("callerIsLead").and_then(Value::as_bool))
+            .unwrap_or(false)
+    }
+
     async fn create_chat(
         &self,
         origin: Option<&AgentOrigin>,
@@ -1138,28 +1183,7 @@ impl Tools {
             ),
             None => None,
         };
-        let sandbox = match &caller {
-            Some(caller) => {
-                let cap = caller
-                    .config
-                    .as_ref()
-                    .map(|c| c.sandbox)
-                    .unwrap_or(SandboxLevel::WorkspaceWrite);
-                match requested_sandbox {
-                    Some(level) if sandbox_rank(level) > sandbox_rank(cap) => anyhow::bail!(
-                        "sandbox {} is more permissive than this chat's ({}); a child chat \
-                         can never have a wider sandbox than its parent",
-                        sandbox_name(level),
-                        sandbox_name(cap)
-                    ),
-                    Some(level) => level,
-                    None => std::cmp::min_by_key(SandboxLevel::WorkspaceWrite, cap, |l| {
-                        sandbox_rank(*l)
-                    }),
-                }
-            }
-            None => requested_sandbox.unwrap_or(SandboxLevel::WorkspaceWrite),
-        };
+        let sandbox = Box::pin(self.child_sandbox(origin.is_some(), caller.as_ref(), requested_sandbox)).await?;
         // Auto (full access, never asks) is never wider than the parent: only
         // a chat that is itself on Auto may start an Auto child.
         let auto_approve = args.auto_approve.unwrap_or(false);
@@ -1206,41 +1230,9 @@ impl Tools {
         if args.model.as_deref().is_none_or(|m| m.trim().is_empty()) {
             tracing::debug!(?harness, model = ?model, "create_chat had no model; filled in the Mast default");
         }
-        let mut model_options = serde_json::Map::new();
-        if let Some(window) = &args.context_window {
-            let window = match window {
-                Value::String(s) => s.trim().to_owned(),
-                Value::Number(n) => n.to_string(),
-                _ => anyhow::bail!("contextWindow must be a token count or \"default\""),
-            };
-            if model.is_none() {
-                anyhow::bail!(
-                    "pass `model` with contextWindow: {harness:?} has no default model, so its \
-                     context choices cannot be checked"
-                );
-            }
-            let models = match &catalog {
-                Some(Ok(models)) => models,
-                Some(Err(e)) => anyhow::bail!("could not check contextWindow: {e}"),
-                None => anyhow::bail!("could not check contextWindow: no model catalog"),
-            };
-            let choices: Vec<&str> = models
-                .iter()
-                .filter(|m| Some(&m.id) == model.as_ref())
-                .flat_map(|m| &m.options)
-                .filter(|o| o.id == "contextWindow")
-                .flat_map(|o| &o.choices)
-                .map(|c| c.id.as_str())
-                .collect();
-            if !choices.contains(&window.as_str()) {
-                anyhow::bail!(
-                    "contextWindow {window:?} is not offered by {harness:?} for this model; \
-                     available: {} (see list_models)",
-                    if choices.is_empty() { "none".to_owned() } else { choices.join(", ") }
-                );
-            }
-            model_options.insert("contextWindow".into(), Value::String(window));
-        }
+        let model_options = context_window_options(
+            args.context_window.as_ref(), harness, model.as_ref(), catalog.as_ref(),
+        )?;
         let config = ChatConfig {
             approval_rules: false,
             harness,
@@ -1626,6 +1618,8 @@ impl Tools {
             }
             _ => None,
         };
+        let requested_harness = harness;
+        let requested_model = args.model.as_deref().map(str::trim).filter(|m| !m.is_empty()).map(str::to_owned);
         // The engine may have resolved a different harness or model than the
         // local defaults above (a Manager's worker default): report and keep
         // what the chat actually runs on.
@@ -1701,6 +1695,7 @@ impl Tools {
             "parentChatId": parent_chat_id,
             "replayed": replayed,
         });
+        add_failover_report(&mut result, requested_harness, requested_model, launched.as_ref());
         if let Some(item) = &work_item_id {
             result["workItemId"] = json!(item);
             result["executionRoot"] = json!(cwd);
@@ -2782,6 +2777,85 @@ fn check_existing_posture(chat: &Chat, args: &CreateChatArgs) -> anyhow::Result<
         );
     }
     Ok(())
+}
+
+/// The `contextWindow` model option for a request, checked against the model's
+/// catalog (see [`resolve_context_window`]). Out of `create_chat` for the same
+/// stack-frame reason as [`add_failover_report`].
+#[inline(never)]
+fn context_window_options(
+    requested: Option<&Value>,
+    harness: HarnessId,
+    model: Option<&String>,
+    catalog: Option<&anyhow::Result<Vec<mast_proto::Model>>>,
+) -> anyhow::Result<serde_json::Map<String, Value>> {
+    let mut model_options = serde_json::Map::new();
+    if let Some(window) = requested {
+        let window = match window {
+            Value::String(s) => s.trim().to_owned(),
+            Value::Number(n) => n.to_string(),
+            _ => anyhow::bail!("contextWindow must be a token count or \"default\""),
+        };
+        if model.is_none() {
+            anyhow::bail!(
+                "pass `model` with contextWindow: {harness:?} has no default model, so its \
+                 context choices cannot be checked"
+            );
+        }
+        let models = match catalog {
+            Some(Ok(models)) => models,
+            Some(Err(e)) => anyhow::bail!("could not check contextWindow: {e}"),
+            None => anyhow::bail!("could not check contextWindow: no model catalog"),
+        };
+        let choices: Vec<&str> = models
+            .iter()
+            .filter(|m| Some(&m.id) == model)
+            .flat_map(|m| &m.options)
+            .filter(|o| o.id == "contextWindow")
+            .flat_map(|o| &o.choices)
+            .map(|c| c.id.as_str())
+            .collect();
+        let window = resolve_context_window(&window, &choices).ok_or_else(|| anyhow::anyhow!(
+            "contextWindow {window:?} is not offered by {harness:?} for this model; \
+             available: {} (see list_models)",
+            if choices.is_empty() { "none".to_owned() } else { choices.join(", ") }
+        ))?;
+        model_options.insert("contextWindow".into(), Value::String(window));
+    }
+    Ok(model_options)
+}
+
+/// Say what was asked for next to what runs and, when the quota broker moved
+/// the launch, why. Out of `create_chat` so its (debug-build) stack frame stays
+/// small: the in-process engine tests run it beside the engine's own frames.
+#[inline(never)]
+fn add_failover_report(
+    result: &mut Value,
+    requested_harness: HarnessId,
+    requested_model: Option<String>,
+    launched: Option<&Value>,
+) {
+    result["requested"] = json!({ "harness": requested_harness, "model": requested_model });
+    let failover = launched.and_then(|r| r.get("failover")).filter(|f| f.is_object());
+    result["failedOver"] = json!(failover.is_some());
+    if let Some(failover) = failover {
+        result["failover"] = failover.clone();
+    }
+}
+
+/// The harness's own spelling of the requested context window. `200k`,
+/// `200000` and `200K` are one size; Claude Code lists `200k` and Codex
+/// `200000`, so the request is matched by tokens and the catalog's choice id
+/// is what is stored. `None` when the model does not offer that size.
+fn resolve_context_window(requested: &str, choices: &[&str]) -> Option<String> {
+    if let Some(exact) = choices.iter().find(|c| **c == requested) {
+        return Some((*exact).to_owned());
+    }
+    let tokens = mast_proto::parse_context_window_tokens(requested)?;
+    choices
+        .iter()
+        .find(|c| mast_proto::parse_context_window_tokens(c) == Some(tokens))
+        .map(|c| (*c).to_owned())
 }
 
 /// Permissiveness order of sandbox levels.

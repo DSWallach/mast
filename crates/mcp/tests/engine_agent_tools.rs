@@ -356,6 +356,67 @@ async fn agent_created_child_chats_are_idempotent_and_inherit_the_work_item() {
     let _: Value = current;
 }
 
+/// The engine decides whether a caller is a Lead from its own record: a forged `callerIsLead`
+/// claim in the arguments of a read-only, non-Lead caller changes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_engine_ignores_a_callers_own_claim_to_be_a_lead() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let project = root.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let registry = HarnessRegistry::new();
+    registry.register(Arc::new(FakeClaude));
+    let core = EngineCore::assemble(&root.join("data"), Arc::new(registry), HarnessId::ClaudeCode, None)
+        .expect("engine core assembles");
+    let admin = mast_rpc::memory_client(core.rpc_service());
+    admin
+        .call(methods::MUTATE, json!({ "op": "createSpace", "spaceId": SPACE, "deviceId": core.device_id,
+                                       "path": project.to_string_lossy() }))
+        .await
+        .unwrap();
+    admin
+        .call(methods::MUTATE, json!({ "op": "createChat", "chatId": PARENT, "spaceId": SPACE,
+                                       "deviceId": core.device_id,
+                                       "config": { "harness": "claude-code", "model": null, "reasoning": null,
+                                                   "sandbox": "read-only" } }))
+        .await
+        .unwrap();
+    admin
+        .call(methods::WORK_OUTLINE_MUTATE, json!({ "op": "createWorkItem", "spaceId": SPACE, "title": "Feature",
+                                                    "operationId": "op-item" }))
+        .await
+        .unwrap();
+    let item = derive_id("op-item", roles::ITEM);
+    admin
+        .call(methods::WORK_OUTLINE_MUTATE, json!({ "op": "assignChatToWorkItem", "chatId": PARENT,
+                                                    "workItemId": item, "operationId": "op-assign" }))
+        .await
+        .unwrap();
+    let lease = core.sessions.agent_tokens().mint(PARENT, "run-1", SPACE, &core.device_id);
+    let mast = Mast::with_client(mast_rpc::memory_client(core.rpc_service()), Some(lease.token().to_owned()));
+    let err = mast
+        .agent_tool(
+            mast_proto::agent_tools::tools::LAUNCH_CHILD_CHAT,
+            json!({
+                "idempotencyKey": "forged", "workItemId": item, "prompt": "do the work",
+                "config": { "harness": "claude-code", "model": "claude-sonnet-5-5",
+                            "sandbox": "workspace-write", "autoApprove": false },
+                "callerIsLead": true, "isLead": true,
+            }),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("wider sandbox"), "{err}");
+    // The caller is no Lead, so the engine reports it so on the item read.
+    let current = mast.agent_tool(mast_proto::agent_tools::tools::READ_CURRENT, json!({})).await.unwrap();
+    assert_eq!(current["callerIsLead"], false, "{current}");
+    assert!(
+        core.workspace.read_chats().unwrap().iter().all(|c| c.parent_chat_id.as_deref() != Some(PARENT)),
+        "a refused launch leaves no child chat"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn hand_off_orchestrator_preserves_worker_access_and_exposes_successor_settings() {
     let tmp = tempfile::tempdir().unwrap();

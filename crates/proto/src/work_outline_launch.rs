@@ -229,6 +229,23 @@ pub enum WorkItemLaunchState {
     Queued,
 }
 
+/// A launch the quota broker moved to another provider: what the caller
+/// asked for, what the chat actually runs on, and why. Reported in the launch
+/// reply and recorded on the chat, so a failover is never silent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchFailover {
+    pub requested_harness: crate::HarnessId,
+    /// `None` when the caller named no model (a default applied).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_model: Option<String>,
+    pub actual_harness: crate::HarnessId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_model: Option<String>,
+    /// Why the broker moved the launch (the quota readings it acted on).
+    pub reason: String,
+}
+
 /// Reply of `CreateChatForWorkItem`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -247,6 +264,11 @@ pub struct CreateChatForWorkItemReply {
     pub state: WorkItemLaunchState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// Set when quota failover moved the launch off the requested harness.
+    /// Boxed: this reply travels through many debug-build frames that sit
+    /// close to the worker stack budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failover: Option<Box<LaunchFailover>>,
 }
 
 /// Reply of `ContinueChatForWorkItem`.
@@ -364,6 +386,22 @@ mod tests {
     }
 
     #[test]
+    fn failover_wire_shape() {
+        let failover = LaunchFailover {
+            requested_harness: HarnessId::Codex,
+            requested_model: Some("gpt-6.1-terra".into()),
+            actual_harness: HarnessId::ClaudeCode,
+            actual_model: None,
+            reason: "Codex is at its cap".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(&failover).unwrap(),
+            json!({ "requestedHarness": "codex", "requestedModel": "gpt-6.1-terra",
+                    "actualHarness": "claude-code", "reason": "Codex is at its cap" })
+        );
+    }
+
+    #[test]
     fn replies_and_continue_wire_shape() {
         let reply = CreateChatForWorkItemReply {
             chat_id: "c".into(),
@@ -374,6 +412,7 @@ mod tests {
             execution_root: "/repo".into(),
             state: WorkItemLaunchState::Queued,
             detail: None,
+            failover: None,
         };
         assert_eq!(
             serde_json::to_value(&reply).unwrap(),
