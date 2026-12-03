@@ -394,6 +394,14 @@ impl AgentToolsService {
                 "agents can only archive chats they created and the workers in their project",
             ));
         }
+        // A Space Manager tidies only what is safe to archive: it never
+        // overrides a running turn or an open question with force.
+        if args.archived && args.force && self.workspace.chat_is_space_manager(caller) {
+            return Err(AgentToolError::refused(
+                AgentToolErrorCode::Forbidden,
+                "a Space Manager cannot force an archive: leave the chat, or ask the user to archive it",
+            ));
+        }
         if args.archived && self.holds_open_role(chat, &snapshot) {
             return Err(AgentToolError::refused(
                 AgentToolErrorCode::Forbidden,

@@ -1155,6 +1155,12 @@ impl WorkspaceHost {
         self.read(|doc| doc.space_manager_space_of_chat(chat_id))
     }
 
+    /// The Space Manager's instruction entries (built-in role text, then the
+    /// Space root's own), for the envelope its first prompt carries.
+    pub fn space_manager_instruction_entries(&self, space_id: &str) -> Vec<mast_proto::InstructionRevisionEntry> {
+        self.read(|doc| doc.space_manager_instruction_entries(space_id))
+    }
+
     /// The Space's Space Manager row, on or off.
     pub fn space_manager(&self, space_id: &str) -> Option<mast_proto::StandingRole> {
         self.read(|doc| doc.space_manager(space_id))

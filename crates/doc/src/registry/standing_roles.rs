@@ -6,15 +6,15 @@ use mast_proto::{
 
 mod space_manager;
 pub use space_manager::{MAX_SPACE_MANAGER_OPERATION_ID_LEN, SpaceManagerDisablePending, SpaceManagerToggle};
+use space_manager::FORMER_SPACE_MANAGER;
 
 pub const KIND_STANDING_ROLES: &str = "standingRoles";
 
 /// Newest chain entries kept on the role row so its op stays far under the
 /// registry op size limit. Superseded chats keep their own
-/// `standingRoleSuccessor` marker, so dropping old ids loses no visibility.
-// Known gap (T10 follow-up): `chat_was_space_manager` reads the chain, so a
-// Space Manager holder trimmed off the front of a chain longer than this
-// loses its read-only rule. It needs a durable marker on the chat instead.
+/// `standingRoleSuccessor` marker, so dropping old ids loses no visibility,
+/// and a Space Manager holder keeps its `formerSpaceManagerOf` mark (see
+/// [`RegistryDoc::chat_was_space_manager`]).
 const MAX_CHAIN: usize = 64;
 
 /// Field on a chat row naming the chat a terminal hand-off made out of it.
@@ -534,17 +534,33 @@ impl RegistryDoc {
         };
         // A Space Manager's chain survives turning it off and on: a new
         // holder continues it. Other roles start a fresh chain on adoption.
+        let mut trimmed = Vec::new();
         let chain = if role == StandingRoleKind::SpaceManager {
             let mut chain = record.chain.clone();
             if chain.last().map(String::as_str) != Some(chat_id) {
                 chain.push(chat_id.to_owned());
             }
             if chain.len() > MAX_CHAIN {
-                chain.drain(..chain.len() - MAX_CHAIN);
+                trimmed.extend(chain.drain(..chain.len() - MAX_CHAIN));
             }
             chain
         } else {
             vec![chat_id.to_owned()]
+        };
+        // A Space Manager's new holder, the holder before it and any chat
+        // trimmed off the chain keep a mark of their own, so each stays
+        // read-only for good. A provisional chat's mark rides on its
+        // activation row below.
+        let space_manager = role == StandingRoleKind::SpaceManager;
+        let marks = if space_manager {
+            let holder = (!activate_provisional).then_some(chat_id);
+            let previous = record.chain.last().map(String::as_str).filter(|previous| *previous != chat_id);
+            self.space_manager_holder_marks(
+                scope_item_id,
+                holder.into_iter().chain(previous).chain(trimmed.iter().map(String::as_str)),
+            )
+        } else {
+            Vec::new()
         };
         let record = StandingRole {
             current_chat_id: Some(chat_id.to_owned()),
@@ -573,13 +589,13 @@ impl RegistryDoc {
             role_set.insert("completionNotified".to_owned(), json!(false));
         }
         let mut rows = vec![(KIND_STANDING_ROLES, id, OpKind::Upsert, role_set)];
+        rows.extend(marks);
         if activate_provisional {
-            rows.push((
-                KIND_CHATS,
-                chat_id.to_owned(),
-                OpKind::Update,
-                fields([("standingRoleSuccessor", Value::Null)]),
-            ));
+            let mut activation = fields([("standingRoleSuccessor", Value::Null)]);
+            if space_manager {
+                activation.insert(FORMER_SPACE_MANAGER.into(), json!(scope_item_id));
+            }
+            rows.push((KIND_CHATS, chat_id.to_owned(), OpKind::Update, activation));
         }
         self.commit_rows(rows)?;
         Ok(record)
@@ -798,7 +814,7 @@ impl RegistryDoc {
             .map_err(|e| e.to_string())?
             .ok_or("destination chat does not exist")?;
         self.check_rotation_destination(&source, to, None)?;
-        let mut rows = Self::standing_role_rotation_rows(&mut record, from, to, true);
+        let mut rows = self.standing_role_rotation_rows(&mut record, from, to, true);
         rows.extend(self.sidebar_pin_transfer_rows(from, to));
         rows.push((
             KIND_CHATS,
@@ -819,7 +835,7 @@ impl RegistryDoc {
         archive: Option<bool>,
     ) -> Result<Vec<RegistryUpdate>, String> {
         if let Some((mut record, false)) = self.plan_standing_role_hand_off(from, to, None)? {
-            return Ok(Self::standing_role_rotation_rows(
+            return Ok(self.standing_role_rotation_rows(
                 &mut record,
                 from,
                 to,
@@ -942,6 +958,7 @@ impl RegistryDoc {
     }
 
     fn standing_role_rotation_rows(
+        &self,
         record: &mut StandingRole,
         from: &str,
         to: &str,
@@ -949,10 +966,22 @@ impl RegistryDoc {
     ) -> Vec<RegistryUpdate> {
         record.current_chat_id = Some(to.to_owned());
         record.chain.push(to.to_owned());
+        let mut trimmed = Vec::new();
         if record.chain.len() > MAX_CHAIN {
             let excess = record.chain.len() - MAX_CHAIN;
-            record.chain.drain(..excess);
+            trimmed.extend(record.chain.drain(..excess));
         }
+        // A Space Manager's holders, leaving or trimmed off the chain, keep
+        // a mark of their own so they stay read-only for good.
+        let space_manager = record.role == StandingRoleKind::SpaceManager;
+        let marks = if space_manager {
+            self.space_manager_holder_marks(
+                &record.scope_item_id,
+                std::iter::once(to).chain(trimmed.iter().map(String::as_str)),
+            )
+        } else {
+            Vec::new()
+        };
         record.state = StandingRoleState::Idle;
         // Only the holder fields: the settings on the row (read-only, worker
         // model, fallback chain, `readOnlyOps`) are never rewritten with the
@@ -964,7 +993,10 @@ impl RegistryDoc {
         if archive {
             source_set.insert("archived".into(), json!(true));
         }
-        vec![
+        if space_manager {
+            source_set.insert(FORMER_SPACE_MANAGER.into(), json!(record.scope_item_id));
+        }
+        let mut rows = vec![
             (
                 KIND_STANDING_ROLES,
                 record.id.clone(),
@@ -972,7 +1004,9 @@ impl RegistryDoc {
                 role_set,
             ),
             (KIND_CHATS, from.to_owned(), OpKind::Update, source_set),
-        ]
+        ];
+        rows.extend(marks);
+        rows
     }
 
     /// Set the model a Manager's workers start on; `None` restores the

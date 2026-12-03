@@ -30,6 +30,12 @@ const DISABLE_HANDLED: &str = "disableHandledAtMs";
 const LAST_DISABLED_AT: &str = "lastDisabledAtMs";
 const LAST_DISABLED_HOLDER: &str = "lastDisabledHolder";
 
+/// Field on a chat row naming the Space whose Space Manager the chat has
+/// been. Written with each change of holder (on the new holder, the one
+/// before it and any chat trimmed off the chain), never cleared, so a former
+/// holder stays read-only however long the chain grows.
+pub(super) const FORMER_SPACE_MANAGER: &str = "formerSpaceManagerOf";
+
 /// Field holding the user's choice to skip the bulk-change confirmation for
 /// this Space Manager. Written only by the user-facing RPC.
 const SKIP_BULK_CONFIRMATION: &str = "skipBulkConfirmation";
@@ -243,15 +249,48 @@ impl RegistryDoc {
             .is_some_and(|chat| chat.standing_role_provisional_scope(StandingRoleKind::SpaceManager).is_some())
     }
 
-    /// Whether `chat_id` ever held a Space Manager role (it is in a chain,
-    /// on or off). Such a chat stays read-only after the role is turned off
-    /// or handed on: it never gains write access by losing the role. Known
-    /// gap, a T10 follow-up: the chain keeps the newest 64 holders, so an
-    /// older one trimmed off it is no longer found here.
+    /// Whether `chat_id` ever held a Space Manager role: it carries the
+    /// `formerSpaceManagerOf` mark, or it is in a chain, on or off (rows
+    /// written before the mark existed, and a holder whose row was not
+    /// synced when it was adopted). Such a chat stays read-only after the
+    /// role is turned off or handed on: it never gains write access by
+    /// losing the role, however far the chain moves past it.
     pub fn chat_was_space_manager(&self, chat_id: &str) -> bool {
-        self.standing_roles().into_iter().any(|role| {
-            role.role == StandingRoleKind::SpaceManager && role.chain.iter().any(|id| id == chat_id)
-        })
+        let marked = self.overlay_row(KIND_CHATS, chat_id).is_some_and(|row| {
+            !row.deleted && row.fields.get(FORMER_SPACE_MANAGER).and_then(Value::as_str).is_some_and(|space| !space.is_empty())
+        });
+        marked
+            || self.standing_roles().into_iter().any(|role| {
+                role.role == StandingRoleKind::SpaceManager && role.chain.iter().any(|id| id == chat_id)
+            })
+    }
+
+    /// The rows marking each of `chats` as a former holder of `space_id`'s
+    /// Space Manager: one per chat whose row exists and is not marked yet.
+    /// A registry update on a missing row is dropped, so a chat not here yet
+    /// is marked when it next leaves the role or the chain.
+    pub(super) fn space_manager_holder_marks<'a>(
+        &self,
+        space_id: &str,
+        chats: impl Iterator<Item = &'a str>,
+    ) -> Vec<RegistryUpdate> {
+        let mut seen = BTreeSet::new();
+        chats
+            .filter(|chat| seen.insert(*chat))
+            .filter(|chat| {
+                self.overlay_row(KIND_CHATS, chat).is_some_and(|row| {
+                    !row.deleted && row.fields.get(FORMER_SPACE_MANAGER).and_then(Value::as_str) != Some(space_id)
+                })
+            })
+            .map(|chat| {
+                (
+                    KIND_CHATS,
+                    chat.to_owned(),
+                    OpKind::Update,
+                    fields([(FORMER_SPACE_MANAGER, json!(space_id))]),
+                )
+            })
+            .collect()
     }
 
     /// The Space whose Space Manager `chat_id` is right now: the current

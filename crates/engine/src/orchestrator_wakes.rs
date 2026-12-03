@@ -625,6 +625,10 @@ struct ChatInfo {
     last_active: i64,
     /// The chat holds the Lead role: its Workers report to it alone.
     lead: bool,
+    /// The chat holds, or once held, a Space Manager role. It hears of
+    /// projects only through their roles' digests, never their Workers'
+    /// events.
+    space_manager: bool,
 }
 
 struct TurnStart {
@@ -673,6 +677,15 @@ struct State {
     /// Stream activity time each stalled worker was last reported at, so one
     /// quiet stretch is reported once.
     stall_reported: HashMap<String, i64>,
+    /// Per Space: when a project digest or an outline change last happened
+    /// (wake clock, ms). Drives the Space status nudge.
+    space_activity_ms: HashMap<String, i64>,
+    /// Per Space: a fingerprint of the last outline seen, so a repeat of the
+    /// same snapshot is not taken for a change.
+    space_outline_print: HashMap<String, u64>,
+    /// Per Space: when its Space Manager was last nudged about a stale Space
+    /// status (wake clock, ms). Kept in memory: a restart may nudge once more.
+    space_nudged_ms: HashMap<String, i64>,
 }
 
 /// What the rails know about an autonomous child worker.
@@ -1252,6 +1265,7 @@ impl OrchestratorWakes {
                 this.flag_long_tool_calls().await;
                 this.flag_stalled_workers().await;
                 this.expire_approval_deadlines().await;
+                this.nudge_stale_space_statuses().await;
                 if this.watch_ended(tokio::time::sleep(std::time::Duration::from_secs(30)).map(Ok::<(), ()>)).await {
                     break;
                 }
@@ -2578,6 +2592,14 @@ impl OrchestratorWakes {
             })
             .map(|chat| chat.id.as_str())
             .collect();
+        let space_managers: HashSet<&str> = chats
+            .iter()
+            .filter(|chat| {
+                self.inner.workspace.chat_is_space_manager(&chat.id)
+                    || self.inner.workspace.chat_was_space_manager(&chat.id)
+            })
+            .map(|chat| chat.id.as_str())
+            .collect();
         {
             let mut state = lock(&self.inner.state);
             let seeded = state.chats_seeded;
@@ -2585,6 +2607,7 @@ impl OrchestratorWakes {
                 let chat = stored.get(&snapshot.id).unwrap_or(snapshot);
                 let info = ChatInfo {
                     lead: leads.contains(chat.id.as_str()),
+                    space_manager: space_managers.contains(chat.id.as_str()),
                     title: chat.title.clone(),
                     ticket: firm_link(chat.linked_ticket_id.as_ref(), chat.linked_ticket_source),
                     pr_url: firm_link(chat.linked_pr_url.as_ref(), chat.linked_pr_source),
@@ -2785,12 +2808,16 @@ impl OrchestratorWakes {
         // A worker a paired peer started, with a parent on the peer's device:
         // queue the report for the peer to collect.
         if let Some(sink) = self.inner.remote_reports.get().cloned() {
+            let route = self.digest_route(from);
             let title = self.inner.workspace.chat(from).ok().flatten().and_then(|chat| chat.title);
-            let (from, text) = (from.to_owned(), text.to_owned());
-            let routed = tokio::task::spawn_blocking(move || sink.report(&from, title.as_deref(), &text))
+            let (worker, report) = (from.to_owned(), text.to_owned());
+            let routed = tokio::task::spawn_blocking(move || sink.report(&worker, title.as_deref(), &report))
                 .await
                 .map_err(|error| format!("remote report worker failed: {error}"))?;
             if let Some(result) = routed {
+                if result.is_ok() && let Some(route) = route {
+                    self.copy_project_digest(from, &route, text.trim(), None, false).await;
+                }
                 return result;
             }
         }
@@ -2813,7 +2840,9 @@ impl OrchestratorWakes {
         let digest = self.worker_digest(from, completion.is_some()).await;
         let normalized_completion = completion.and_then(|completion| completion.normalized().ok());
         if let Some(sink) = self.inner.remote_reports.get().cloned() {
+            let route = self.digest_route(from);
             let title = self.inner.workspace.chat(from).ok().flatten().and_then(|chat| chat.title);
+            let report = text;
             let text = match &digest {
                 Some(digest) => format!("{}\n{digest}", text.trim_end()),
                 None => text.to_owned(),
@@ -2824,6 +2853,11 @@ impl OrchestratorWakes {
                 .await
                 .map_err(|error| format!("remote report worker failed: {error}"))?;
             if let Some(result) = routed {
+                // A project role whose parent is on a peer: the Space
+                // Manager here still gets its digest copy.
+                if result.is_ok() && let Some(route) = route {
+                    self.copy_project_digest(from, &route, report.trim(), digest.as_deref(), done).await;
+                }
                 if result.is_ok() && let Some(completion) = normalized_completion {
                     self.capture_model_fit_attempt(from, crate::model_fit::AttemptEnd::Reported(completion.tested_sha), None).await;
                 }
@@ -3305,7 +3339,54 @@ impl OrchestratorWakes {
         if text.is_empty() {
             return Err("text is empty".into());
         }
-        let (parent_id, truncated) = {
+        // A project role reports to the Space Manager when one is on and
+        // live here; a final hand-back always follows its parent link.
+        let space_manager_route = match final_intent {
+            None => self.digest_route(from),
+            Some(_) => None,
+        };
+        // A live parent here keeps the report and the Space Manager gets a
+        // digest copy, whatever the parent's own report setting; with no
+        // parent, or one that is gone or on another device, it gets the
+        // digest alone. A parent that is the Space Manager gets the report.
+        let live_parent = space_manager_route.as_ref().and_then(|_| self.live_parent(from));
+        let (alone, copy) = match space_manager_route {
+            Some(route) if live_parent.is_some() => (None, Some(route)),
+            route => (route, None),
+        };
+        if let (Some(route), Some(parent)) = (&copy, &live_parent) {
+            let same = {
+                let state = lock(&self.inner.state);
+                hand_off_destination(&state.handed_off_to, parent) == hand_off_destination(&state.handed_off_to, &route.space_manager_chat)
+            };
+            if !same {
+                self.copy_project_digest(from, route, text, digest.as_deref(), done).await;
+            }
+        }
+        let recorded_alone = match alone {
+            Some(route) => {
+                let mut state = lock(&self.inner.state);
+                match self.record_project_digest(&mut state, from, &route, text, digest.as_deref(), done) {
+                    Ok(recorded) => Some(recorded),
+                    Err(DigestRefused::ReportsOff(target, truncated)) => {
+                        return Ok(mast_proto::ReportToParentResult {
+                            parent_chat_id: target,
+                            delivery: "parentReportsOff".into(),
+                            held_reason: None,
+                            next_delivery_at_ms: None,
+                            truncated,
+                        });
+                    }
+                    // The Space Manager went away since the route was read:
+                    // the report takes the usual path.
+                    Err(DigestRefused::Gone) => None,
+                }
+            }
+            None => None,
+        };
+        let (parent_id, truncated) = if let Some(recorded) = recorded_alone {
+            recorded
+        } else {
             let mut state = lock(&self.inner.state);
             if let Some(intent) = final_intent {
                 if self.inner.event_turns.final_handback_receipt(&handback_identity(intent))? {
@@ -3455,6 +3536,160 @@ impl OrchestratorWakes {
         })
     }
 
+    /// `chat`'s parent chat when it exists, is not archived, is in the same
+    /// Space and runs on this device: the parent that gets its report here.
+    fn live_parent(&self, chat: &str) -> Option<String> {
+        let workspace = &self.inner.workspace;
+        let row = workspace.chat(chat).ok().flatten()?;
+        let parent_id = row.parent_chat_id.filter(|parent| parent != chat)?;
+        let parent = workspace.chat(&parent_id).ok().flatten()?;
+        (!parent.archived && parent.space_id == row.space_id && parent.device_id == self.inner.doc_host.device_id()).then_some(parent_id)
+    }
+
+    /// Where `from`'s project digest goes, if `from` holds a project role.
+    fn digest_route(&self, from: &str) -> Option<crate::space_manager::digest::DigestRoute> {
+        crate::space_manager::digest::route(&self.inner.workspace, from, self.inner.doc_host.device_id())
+    }
+
+    /// Hold `from`'s digest copy for the Space Manager and wake it as usual.
+    async fn copy_project_digest(
+        &self,
+        from: &str,
+        route: &crate::space_manager::digest::DigestRoute,
+        text: &str,
+        extra: Option<&str>,
+        done: bool,
+    ) {
+        let target = {
+            let mut state = lock(&self.inner.state);
+            self.record_project_digest(&mut state, from, route, text, extra, done).ok().map(|(target, _)| target)
+        };
+        let Some(target) = target else { return };
+        let this = self.clone();
+        match tokio::task::spawn_blocking(move || this.persist_held()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "could not persist a project digest copy"),
+            Err(error) => tracing::warn!(%error, "wake persistence worker failed"),
+        }
+        self.evaluate(&target, false).await;
+    }
+
+    /// One wake for each live Space Manager here whose Space status is more
+    /// than [`SPACE_STATUS_NUDGE_MS`] old while its Space has had a project
+    /// digest or an outline change since that status and since the last
+    /// nudge. An idle Space is never nudged, and a Space at most once per
+    /// [`SPACE_STATUS_NUDGE_MS`]. Run by the 30 s tick.
+    #[doc(hidden)]
+    pub async fn nudge_stale_space_statuses(&self) {
+        let now = self.now();
+        let active: Vec<(String, i64)> = {
+            let state = lock(&self.inner.state);
+            state
+                .space_activity_ms
+                .iter()
+                .filter(|(space, at)| state.space_nudged_ms.get(*space).is_none_or(|nudged| **at > *nudged && now - nudged >= SPACE_STATUS_NUDGE_MS))
+                .map(|(space, at)| (space.clone(), *at))
+                .collect()
+        };
+        let mut recorded = HashSet::new();
+        for (space, activity) in active {
+            let workspace = self.inner.workspace.clone();
+            let device = self.inner.doc_host.device_id().to_owned();
+            let space_id = space.clone();
+            let Ok((holder, status_at)) = tokio::task::spawn_blocking(move || {
+                use crate::space_manager::digest;
+                (digest::live_space_manager(&workspace, &space_id, &device), digest::space_status_updated_at(&workspace, &space_id))
+            })
+            .await
+            else {
+                continue;
+            };
+            let Some(holder) = holder else { continue };
+            // The status's own time is the user's clock; the wake clock is
+            // real time in production, shifted only in debug tests.
+            if now - status_at <= SPACE_STATUS_NUDGE_MS || activity <= status_at {
+                continue;
+            }
+            let mut state = lock(&self.inner.state);
+            state.space_nudged_ms.insert(space.clone(), now);
+            let event = make_event(
+                &mut state,
+                &holder,
+                WakeEventKind::WorkerReport,
+                format!("space-status-nudge:{space}:{now}"),
+                "The Space status is more than 24 h old and the Space has changed since. Refresh it: artifact_publish with role \"space-status\".",
+                now,
+            );
+            if state.core.record(&holder, event, now) {
+                recorded.insert(holder);
+            }
+        }
+        if !recorded.is_empty() {
+            self.after_ingest(recorded).await;
+        }
+    }
+
+    /// Hold a project role's report for the Space Manager as that project's
+    /// one digest, replacing a digest of the same project still held, so a
+    /// batch wakes it once. Returns the Space Manager chat and whether the
+    /// report was cut; `Err` carries the same when its reports are off.
+    fn record_project_digest(
+        &self,
+        state: &mut State,
+        from: &str,
+        route: &crate::space_manager::digest::DigestRoute,
+        text: &str,
+        extra: Option<&str>,
+        done: bool,
+    ) -> Result<(String, bool), DigestRefused> {
+        use crate::space_manager::digest;
+        // Re-read under the lock: the role may have moved or ended since the
+        // route was read.
+        let device = self.inner.doc_host.device_id();
+        let Some(holder) = digest::live_space_manager(&self.inner.workspace, &route.space_id, device) else {
+            return Err(DigestRefused::Gone);
+        };
+        let target = hand_off_destination(&state.handed_off_to, &holder).to_owned();
+        if target == from {
+            return Err(DigestRefused::Gone);
+        }
+        let (report, truncated) = mast_proto::cap_worker_report(text);
+        let report = match extra {
+            Some(extra) => format!("{report}\n{extra}"),
+            None => report,
+        };
+        let truncated = truncated || report.len() > mast_proto::MAX_LEAD_DIGEST_TOKENS as usize * 4;
+        if !state.core.settings(&target).wakes_for(WakeEventKind::WorkerReport) {
+            return Err(DigestRefused::ReportsOff(target, truncated));
+        }
+        // The newer digest replaces the held one: its text and blockers win,
+        // and Done holds if either said it. The batch window stays where the
+        // replaced digest opened it.
+        let prefix = digest::key_prefix(&route.project_item_id);
+        let window = state.core.window_start(&target);
+        let replaced = state.core.take_held_with_prefix(&target, &prefix);
+        let done = done || replaced.iter().any(|e| e.report.as_deref().is_some_and(digest::is_done));
+        let rendered = digest::project_digest(route, from, &report, done);
+        if let Ok(Some(chat)) = self.inner.workspace.chat(from) {
+            let info = state.chats.entry(from.to_owned()).or_default();
+            info.title = chat.title.clone();
+            info.ticket = firm_link(chat.linked_ticket_id.as_ref(), chat.linked_ticket_source);
+        }
+        let now = self.now();
+        state.space_activity_ms.insert(route.space_id.clone(), now);
+        let first = rendered.lines().nth(1).unwrap_or_default();
+        let line = format!("{} — project digest: {}", label(state, from), truncate(first, 120));
+        let key = format!("{prefix}{}", report_hash(&rendered, now / WAKE_WINDOW_MS));
+        let mut event = make_event(state, from, WakeEventKind::WorkerReport, key, &line, now);
+        event.report = Some(rendered);
+        if !state.core.record(&target, event, now) {
+            // Not held (a duplicate): the replaced digest stays.
+            state.core.put_held(&target, replaced, now);
+        }
+        state.core.keep_window_start(&target, window);
+        Ok((target, truncated))
+    }
+
     /// Required Actions raised/resolved, plus the project-destination
     /// worker relation, from one Space's snapshot.
     pub async fn ingest_snapshot(&self, snapshot: &WorkOutlineSnapshot) {
@@ -3468,6 +3703,10 @@ impl OrchestratorWakes {
             state
                 .destination_parents
                 .insert(snapshot.space_id.clone(), destination_parents(snapshot));
+            let print = outline_print(snapshot);
+            if state.space_outline_print.insert(snapshot.space_id.clone(), print).is_some_and(|old| old != print) {
+                state.space_activity_ms.insert(snapshot.space_id.clone(), now);
+            }
             let seeded = !state.seeded_spaces.insert(snapshot.space_id.clone());
             for request in &snapshot.user_action_requests {
                 let open = request.is_unresolved();
@@ -3801,6 +4040,19 @@ fn kind_tag(kind: WakeEventKind) -> &'static str {
     }
 }
 
+/// How old a Space status may get, with the Space changing, before its Space
+/// Manager is nudged; also the least time between two nudges.
+pub const SPACE_STATUS_NUDGE_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// A fingerprint of a Space's outline: its items and requests.
+fn outline_print(snapshot: &WorkOutlineSnapshot) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    serde_json::to_string(&snapshot.items).unwrap_or_default().hash(&mut h);
+    serde_json::to_string(&snapshot.user_action_requests).unwrap_or_default().hash(&mut h);
+    h.finish()
+}
+
 fn report_hash(text: &str, bucket: i64) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -3908,26 +4160,42 @@ fn hand_off_destination<'a>(routes: &'a HashMap<String, String>, mut chat: &'a s
 
 /// Orchestrators told about `worker`: its parent chat, and the chats whose
 /// project worker destination contains the worker's item.
+/// Why a project digest was not held for the Space Manager.
+enum DigestRefused {
+    /// Its worker reports are off: the chat and whether the report was cut.
+    ReportsOff(String, bool),
+    /// No live Space Manager here any more.
+    Gone,
+}
+
 fn parents_of(state: &State, worker: &str) -> Vec<String> {
     let redirect = |candidate: &str| hand_off_destination(&state.handed_off_to, candidate).to_owned();
     let live = |id: &str| state.chats.get(id).is_some_and(|chat| !chat.archived);
+    let space_manager = |id: &str| state.chats.get(id).is_some_and(|chat| chat.space_manager);
     if let Some(parent) = state.chats.get(worker).and_then(|chat| chat.parent.as_deref()) {
         let parent = redirect(parent);
         if parent != worker && live(&parent) {
+            // A Space Manager hears from its own children only what they
+            // send with report_to_parent: no automatic events.
+            if space_manager(&parent) {
+                return Vec::new();
+            }
             return if state.core.settings(&parent).enabled { vec![parent] } else { Vec::new() };
         }
         // Firewall: a Lead's Worker never falls through to the project's
         // Manager, whether or not its Lead can take the event. The Manager
         // hears of the subtree only through the Lead's digest.
-        if state.chats.get(&parent).is_some_and(|chat| chat.lead) {
+        if state.chats.get(&parent).is_some_and(|chat| chat.lead || chat.space_manager) {
             return Vec::new();
         }
     }
+    // Firewall: no project Worker's event ever reaches a Space Manager; it
+    // reads projects through their roles' digests alone.
     state.destination_parents.values()
         .filter_map(|map| map.get(worker))
         .flatten()
         .map(|candidate| redirect(candidate))
-        .filter(|candidate| candidate != worker && live(candidate) && state.core.settings(candidate).enabled)
+        .filter(|candidate| candidate != worker && live(candidate) && !space_manager(candidate) && state.core.settings(candidate).enabled)
         .max_by_key(|candidate| (state.chats[candidate].last_active, candidate.clone()))
         .into_iter().collect()
 }
@@ -4020,6 +4288,27 @@ mod hand_off_tests {
         state.chats.get_mut("lead").unwrap().archived = false;
         state.destination_parents.entry("space".into()).or_default().insert("lead".into(), vec!["manager".into()]);
         assert_eq!(parents_of(&state, "lead"), vec!["manager"]);
+    }
+
+    #[test]
+    fn a_space_manager_is_never_a_fallback_for_a_workers_events() {
+        let mut state = State::default();
+        state.chats.insert("worker".into(), ChatInfo { parent: Some("sm".into()), ..Default::default() });
+        state.chats.insert("sm".into(), ChatInfo { space_manager: true, archived: true, ..Default::default() });
+        state.chats.insert("manager".into(), ChatInfo::default());
+        state.chats.insert("other-sm".into(), ChatInfo { space_manager: true, last_active: 9, ..Default::default() });
+        state.destination_parents.entry("space".into()).or_default().insert("worker".into(), vec!["manager".into()]);
+        // Its gone parent was a Space Manager: nothing falls through.
+        assert!(parents_of(&state, "worker").is_empty());
+        // No destination ever picks a Space Manager.
+        state.chats.get_mut("worker").unwrap().parent = None;
+        state.destination_parents.entry("space".into()).or_default().insert("worker".into(), vec!["manager".into(), "other-sm".into()]);
+        assert_eq!(parents_of(&state, "worker"), vec!["manager"]);
+        state.chats.get_mut("manager").unwrap().archived = true;
+        assert!(parents_of(&state, "worker").is_empty());
+        // A live Space Manager parent takes no automatic events of its own children.
+        state.chats.insert("helper".into(), ChatInfo { parent: Some("other-sm".into()), ..Default::default() });
+        assert!(parents_of(&state, "helper").is_empty());
     }
 
     #[test]
