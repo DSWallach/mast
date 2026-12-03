@@ -317,6 +317,9 @@ impl Fixture {
         );
         let quota = QuotaService::shared(&store);
         *lock(&quota.0.broker) = Some((settings, broker.clone()));
+        // These tests size caps for a flat 2% a turn; the sized costs have
+        // their own tests, which clear this.
+        *lock(&quota.0.test_flat_cost) = Some(0.02);
         *lock(&quota.0.test_accounts) = Some(std::array::from_fn(fixture_account));
         let client = mast_rpc::memory_client(core.rpc_service());
         for args in [
@@ -667,6 +670,29 @@ async fn create_worker_holds_failed_empty_and_reset_expired_readings() {
     fixture.poll();
     fixture.wait_for_start(prompt).await;
     assert_eq!(fixture.starts(prompt), [HarnessId::ClaudeCode]);
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_worker_launch_reserves_the_sized_cost_of_a_worker_turn() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    *lock(&fixture._quota.0.test_flat_cost) = None;
+    fixture.reading(Provider::ClaudeCode, 0.10);
+    fixture.poll();
+    let prompt = "quota fixture sized worker";
+    let reply = fixture.create(&Fixture::args("sized-worker", prompt)).await.unwrap();
+    fixture.drain(&reply.chat_id).await;
+    fixture.wait_for_start(prompt).await;
+    // One Claude worker turn on an unnamed model, as a share of the 5-hour
+    // window, rounded as status shows it.
+    let cost = crate::quota_costs::turn_cost(
+        Provider::ClaudeCode,
+        crate::quota_costs::TurnKind::Worker,
+        None,
+    ) as f64;
+    let expected = (cost * 10_000.0).round() / 10_000.0;
+    assert!(expected > 0.0 && expected < 0.02, "{expected}");
+    fixture.wait_for_reservation(expected).await;
     fixture.core.shutdown().await;
 }
 
@@ -1627,6 +1653,7 @@ async fn an_overridden_claim_starts_a_capped_provider_without_a_reservation() {
         chat_id: "override-chat",
         command_id: None,
         origin: mast_proto::TurnOrigin::Agent,
+        job: crate::quota_costs::TurnKind::Worker,
     };
     // Without the override the capped provider holds the turn.
     let held = gate.claim(attempt("no-override"), HarnessId::ClaudeCode, None, None, None, None).await;
@@ -1736,6 +1763,7 @@ async fn a_capped_pinned_reviewer_is_held_by_the_gate_and_not_rerouted() {
         chat_id: "pinned-reviewer-chat",
         command_id: None,
         origin: mast_proto::TurnOrigin::Agent,
+        job: crate::quota_costs::TurnKind::Worker,
     };
     // The reviewer is pinned to Claude: the gate holds it, and no reservation
     // is taken on Codex's room instead.
@@ -1761,6 +1789,7 @@ async fn a_warm_steer_after_a_mid_run_token_refresh_admits_on_the_same_pool_only
             chat_id: "warm-chat",
             command_id: None,
             origin: mast_proto::TurnOrigin::Agent,
+            job: crate::quota_costs::TurnKind::Worker,
         }
     }
     let started = gate
@@ -1872,6 +1901,7 @@ async fn a_changed_pin_holds_and_names_the_login() {
                 chat_id: "unpinned-chat",
                 command_id: None,
                 origin: mast_proto::TurnOrigin::Agent,
+                job: crate::quota_costs::TurnKind::Worker,
             },
             HarnessId::ClaudeCode,
             None,
@@ -1899,6 +1929,7 @@ fn plain_attempt(id: &str) -> SubmissionAttempt<'_> {
         chat_id: "untracked-chat",
         command_id: None,
         origin: mast_proto::TurnOrigin::Agent,
+        job: crate::quota_costs::TurnKind::Worker,
     }
 }
 
@@ -2148,6 +2179,7 @@ async fn an_attempt_id_reused_for_another_chat_is_a_mismatch_not_a_replay() {
         chat_id,
         command_id: None,
         origin: mast_proto::TurnOrigin::Agent,
+        job: crate::quota_costs::TurnKind::Worker,
     };
     // No reading yet: the first claim holds, and the hold belongs to chat one.
     let first = gate
@@ -2366,6 +2398,7 @@ async fn retiring_a_held_queue_row_drops_its_hold() {
                 chat_id: &chat,
                 command_id: None,
                 origin: mast_proto::TurnOrigin::Agent,
+                job: crate::quota_costs::TurnKind::Worker,
             },
             HarnessId::ClaudeCode,
             None,
@@ -2433,6 +2466,7 @@ async fn emptying_a_held_queued_message_drops_its_hold() {
                 chat_id: &chat,
                 command_id: None,
                 origin: mast_proto::TurnOrigin::Agent,
+                job: crate::quota_costs::TurnKind::Worker,
             },
             HarnessId::ClaudeCode,
             None,
@@ -2494,6 +2528,7 @@ async fn finishing_a_queue_edit_with_blank_text_or_discard_drops_the_hold() {
                     chat_id: &chat,
                     command_id: None,
                     origin: mast_proto::TurnOrigin::Agent,
+                    job: crate::quota_costs::TurnKind::Worker,
                 },
                 HarnessId::ClaudeCode,
                 None,
@@ -3060,6 +3095,7 @@ async fn a_user_turn_without_quota_authority_goes_out_with_a_note() {
         chat_id: "no-authority-chat",
         command_id: None,
         origin,
+        job: crate::quota_costs::TurnKind::Worker,
     };
     let held = gate
         .claim(attempt("agent-turn", mast_proto::TurnOrigin::Agent), HarnessId::ClaudeCode, None, None, None, None)
@@ -3308,6 +3344,7 @@ fn agent_attempt<'a>(id: &'a str, chat: &'a str) -> SubmissionAttempt<'a> {
         chat_id: chat,
         command_id: None,
         origin: mast_proto::TurnOrigin::Agent,
+        job: crate::quota_costs::TurnKind::Worker,
     }
 }
 

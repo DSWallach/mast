@@ -27,6 +27,7 @@ use serde_json::Value;
 use crate::EngineError;
 use crate::agent_accounts::{AgentAccounts, lock};
 use crate::quota_admission::{AccountRoute, SubmissionAttempt, SubmissionQuota, claim_submission};
+use crate::quota_costs::{LaunchCost, TurnKind};
 use crate::quota_broker::{
     AccountAdmission, AdmissionVerdict, BrokerConfig, Clock, Decision, LocalUsageFallback,
     ProbeAccount, ProbeError, ProbeReading, Provider, QuotaBroker, Source, SystemClock,
@@ -321,6 +322,10 @@ struct Inner {
     managed: Arc<OnceLock<crate::managed_accounts::ManagedAccounts>>,
     #[cfg(test)]
     test_accounts: Mutex<Option<[ProbeAccount; 3]>>,
+    /// A flat share every turn reserves instead of its sized cost, for
+    /// tests whose cap arithmetic was written for the old flat 2%.
+    #[cfg(test)]
+    test_flat_cost: Mutex<Option<f32>>,
     /// Scripted login checks for managed accounts, by account id.
     #[cfg(test)]
     test_managed: Mutex<std::collections::BTreeMap<String, Result<ProbeAccount, ProbeError>>>,
@@ -350,6 +355,21 @@ impl QuotaService {
     /// surface of a profile passes an equivalent one.
     pub(crate) fn set_activity(&self, activity: Activity) {
         let _ = self.0.activity.set(activity);
+    }
+
+    /// What a `kind` turn on `provider` running `model` reserves, as a share of
+    /// the provider's 5-hour window (see [`crate::quota_costs`]).
+    fn turn_cost(&self, provider: Provider, kind: TurnKind, model: Option<&str>) -> f32 {
+        self.launch_cost(kind).on(provider, model)
+    }
+
+    /// [`Self::turn_cost`] for a launch whose provider is not chosen yet.
+    fn launch_cost(&self, kind: TurnKind) -> LaunchCost {
+        #[cfg(test)]
+        if let Some(flat) = *lock(&self.0.test_flat_cost) {
+            return LaunchCost::Share(flat);
+        }
+        LaunchCost::Turn(kind)
     }
 
     /// The one broker, holding the saved caps. Changed caps are applied to it
@@ -494,10 +514,15 @@ impl QuotaService {
                             provider,
                             &source,
                             model.as_deref(),
-                            LAUNCH_COST,
+                            self.turn_cost(provider, TurnKind::Worker, model.as_deref()),
                         )
                     }),
-                None => broker.has_bound_headroom_for_model(provider, &source, None, LAUNCH_COST),
+                None => broker.has_bound_headroom_for_model(
+                    provider,
+                    &source,
+                    None,
+                    self.turn_cost(provider, TurnKind::Worker, None),
+                ),
             };
             if has_room && woken.insert(provider) {
                 wake(Some(provider.slug()));
@@ -617,7 +642,7 @@ impl QuotaService {
                 matched.push(provider);
             }
         }
-        match broker.preview_launch_explained(pinned, model, LAUNCH_COST, &matched) {
+        match broker.preview_launch_explained(pinned, model, self.launch_cost(TurnKind::Worker), &matched) {
             (Decision::Dispatch(provider), Some(why)) if provider != pinned => {
                 (LaunchQuota::Reroute(harness(provider), why), None)
             }
@@ -843,6 +868,10 @@ impl TurnGate {
             .route(provider, Some(attempt.chat_id), account_id, warm_account)
             .await;
         self.repoll_if_changed(&broker, provider, &route).await;
+        let kind = match attempt.origin {
+            mast_proto::TurnOrigin::User => TurnKind::UserMessage,
+            _ => attempt.job,
+        };
         match claim_submission(
             &broker,
             &self.store,
@@ -850,7 +879,7 @@ impl TurnGate {
             provider,
             &route,
             model,
-            LAUNCH_COST,
+            self.service.turn_cost(provider, kind, model),
         )? {
             SubmissionQuota::Proceed { reservation } => {
                 let account = route
@@ -888,6 +917,25 @@ impl TurnGate {
             }
             SubmissionQuota::AlreadyClaimed => Err(EngineError::QuotaAlreadyClaimed),
         }
+    }
+
+    /// Reserve a steer's cost on the chat's route. A steer goes into a turn
+    /// that was already admitted, so it is never held; the reservation keeps
+    /// the next admission from missing its spend until a reading covers it.
+    pub(crate) fn reserve_steer(
+        &self,
+        harness_id: HarnessId,
+        model: Option<&str>,
+        account_id: Option<&str>,
+        usage: Option<TokenUsage>,
+    ) -> Option<u64> {
+        if harness_id == HarnessId::Mock || self.service.0.offline.get().is_some() {
+            return None;
+        }
+        let provider = provider_of(harness_id)?;
+        let broker = self.service.broker(&self.accounts, usage, &self.store_root).ok()?;
+        let source = account_id.map_or(Source::Default, |id| Source::Managed(id.to_owned()));
+        Some(broker.reserve_unchecked(provider, &source, model, self.service.turn_cost(provider, TurnKind::Steer, model)))
     }
 
     /// The warning for a user-typed turn that went out past a cap, once.
@@ -955,7 +1003,7 @@ impl TurnGate {
             route.account,
             route.unverified_because,
             model,
-            LAUNCH_COST,
+            self.service.turn_cost(provider, TurnKind::Optional, model),
         );
         match (checked.reservation, route.account) {
             (Some(reservation), Some(account)) => Ok(Some(TurnPermit {
@@ -1316,8 +1364,8 @@ pub(crate) enum LaunchQuota {
     Refuse(String),
 }
 
-/// Estimated share of a provider's window one worker launch adds. A guess, but
-/// only until the next poll reads the real usage.
+/// A flat launch cost for tests that size windows by hand.
+#[cfg(test)]
 const LAUNCH_COST: f32 = 0.02;
 
 fn provider_of(id: HarnessId) -> Option<Provider> {

@@ -23,6 +23,9 @@ pub struct SubmissionAttempt<'a> {
     pub command_id: Option<&'a str>,
     /// Who started the turn. A `User` turn is never held by a cap.
     pub origin: mast_proto::TurnOrigin,
+    /// The chat's job, which sizes an agent-led turn's reservation. A `User`
+    /// turn is sized as a user message whatever the job.
+    pub job: crate::quota_costs::TurnKind,
 }
 
 #[derive(Debug, PartialEq)]
@@ -197,6 +200,7 @@ mod tests {
             chat_id: "same-chat",
             command_id: Some("command"),
             origin: mast_proto::TurnOrigin::Agent,
+            job: crate::quota_costs::TurnKind::Worker,
         };
         let new_turn = SubmissionAttempt {
             attempt_id: "new-attempt",
@@ -204,6 +208,7 @@ mod tests {
             chat_id: first.chat_id,
             command_id: Some("new-command"),
             origin: mast_proto::TurnOrigin::Agent,
+            job: crate::quota_costs::TurnKind::Worker,
         };
         let submit = |store: &DocsStore, attempt: &SubmissionAttempt<'_>| {
             claim_submission(

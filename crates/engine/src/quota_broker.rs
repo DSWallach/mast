@@ -26,6 +26,7 @@ use chrono::{DateTime, Utc};
 use mast_proto::{ProviderQuotaPolicy, ScopedUsageWindow, UsageWindowScope};
 use serde_json::{Value, json};
 
+use crate::quota_costs::{self, LaunchCost};
 use crate::quota_probes::{ProviderHeadroom, QuotaHeadroom};
 
 /// The freeze setting can tighten the limit for pinned work.
@@ -334,7 +335,7 @@ const STALE_GRACE_MAX_AGE: Duration = Duration::from_secs(60 * 60);
 /// Spend assumed to have gone unobserved per hour of a reading's age, on top
 /// of the launches Mast reserved since it. Sized for the 5-hour session like
 /// the launch cost and scaled to each window by [`window_cost`] (10% of a
-/// session an hour, 1% of a week).
+/// session an hour; on Claude about 1.4% of a week).
 const STALE_DRIFT_PER_HOUR: f32 = 0.10;
 
 /// How far a source's reading can be trusted for admission.
@@ -916,7 +917,7 @@ impl State {
     }
 
     /// Reserved share applicable to one window scope on `(provider, source)`,
-    /// each reservation scaled to the window's length (see [`window_cost`]).
+    /// each reservation scaled to the window (see [`window_cost`]).
     fn inflight_for_window(
         &self,
         provider: Provider,
@@ -926,14 +927,20 @@ impl State {
     ) -> f32 {
         self.reservations_in(provider, source)
             .filter(|r| r.applies_to_window(window_scope))
-            .map(|r| window_cost(r.fraction, label))
+            .map(|r| window_cost(provider, r.fraction, label, window_scope))
             .sum()
     }
 
-    /// Every reservation on `(provider, source)`, scaled to one window's length.
-    fn inflight_all_for_label(&self, provider: Provider, source: &Source, label: &str) -> f32 {
+    /// Every reservation on `(provider, source)`, scaled to one window.
+    fn inflight_all_for_label(
+        &self,
+        provider: Provider,
+        source: &Source,
+        window_scope: &UsageWindowScope,
+        label: &str,
+    ) -> f32 {
         self.reservations_in(provider, source)
-            .map(|r| window_cost(r.fraction, label))
+            .map(|r| window_cost(provider, r.fraction, label, window_scope))
             .sum()
     }
 
@@ -1040,22 +1047,6 @@ fn used_fraction(p: &ProviderState) -> Option<f32> {
     highest_fraction(usage_sources(p))
 }
 
-/// Length of a usage window in hours, read from its label ("Session", "5h",
-/// "Week", "Opus Week", "wk", "Month"). `None` when the label does not say.
-fn window_hours(label: &str) -> Option<f32> {
-    let l = label.to_ascii_lowercase();
-    let has = |needle: &str| l.contains(needle);
-    if has("week") || l.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| t == "wk" || t == "weekly") {
-        Some(168.0)
-    } else if has("month") || l.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| t == "mo") {
-        Some(720.0)
-    } else if has("session") || l.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| t == "5h") {
-        Some(WINDOW_COST_REFERENCE_HOURS)
-    } else {
-        None
-    }
-}
-
 /// How long after a launch its usage may still be missing from a provider
 /// reading. A reservation older than this at observation time is dropped.
 ///
@@ -1066,27 +1057,10 @@ fn window_hours(label: &str) -> Option<f32> {
 /// lags longer than this undercounts briefly until the next poll.
 const RESERVATION_SETTLE: Duration = Duration::from_secs(60);
 
-/// The 5-hour session window is the length `LAUNCH_COST` was sized for.
-const WINDOW_COST_REFERENCE_HOURS: f32 = 5.0;
-
-/// Smallest share of the base cost a long window is charged. A launch spends
-/// the same tokens whichever window counts them, so its share of a window falls
-/// with the window's length: 2% of a 5h session is about 0.06% of a week.
-/// Charging weekly the full 2% let four in-flight claims (0.08) push a week at
-/// 0.76 over the 0.85 cap while real usage was far below it. Strict
-/// proportion (0.02 * 5/168) rounds to nothing, so the charge is floored at a
-/// tenth of the base (0.002 of a week), which still counts a burst of claims.
-const WINDOW_COST_FLOOR_SHARE: f32 = 0.1;
-
-/// `cost` (sized for a 5h window) scaled to the window labelled `label`. An
-/// unknown length keeps the full `cost`.
-fn window_cost(cost: f32, label: &str) -> f32 {
-    match window_hours(label) {
-        Some(hours) if hours > WINDOW_COST_REFERENCE_HOURS => {
-            (cost * WINDOW_COST_REFERENCE_HOURS / hours).max(cost * WINDOW_COST_FLOOR_SHARE)
-        }
-        _ => cost,
-    }
+/// `cost` (a share of `provider`'s 5-hour window) as a share of the window
+/// labelled `label` with `scope` (see [`quota_costs::window_share`]).
+fn window_cost(provider: Provider, cost: f32, label: &str, scope: &UsageWindowScope) -> f32 {
+    quota_costs::window_share(provider, cost, label, scope)
 }
 
 /// A credit reading can tighten a limit, but does not establish plan headroom.
@@ -1104,6 +1078,8 @@ struct EvaluatedSource {
     pending: f32,
     /// The launch cost as charged to this window.
     cost: f32,
+    /// What one unit of 5-hour share is on this window.
+    scale: f32,
     resets_at: Option<DateTime<Utc>>,
 }
 
@@ -1133,6 +1109,7 @@ fn evaluate_reading_for_model(
                         used: f32,
                         pending: f32,
                         cost: f32,
+                        scale: f32,
                         resets_at: Option<DateTime<Utc>>|
      -> bool {
         if !used.is_finite() || used < 0.0 {
@@ -1143,6 +1120,7 @@ fn evaluate_reading_for_model(
             used,
             pending,
             cost,
+            scale,
             resets_at,
         };
         let replace = match limiting {
@@ -1162,24 +1140,25 @@ fn evaluate_reading_for_model(
     for (idx, w) in reading.windows.iter().enumerate() {
         let applicable = window_indices.binary_search(&idx).is_ok();
         let pending = if conservative {
-            state.inflight_all_for_label(provider, source, &w.label)
+            state.inflight_all_for_label(provider, source, &w.scope, &w.label)
         } else {
             state.inflight_for_window(provider, source, &w.scope, &w.label)
         };
-        let w_cost = window_cost(cost, &w.label);
-        if applicable && !consider(ordinal, w.used_fraction, pending, w_cost, w.resets_at) {
+        let scale = window_cost(provider, 1.0, &w.label, &w.scope);
+        let w_cost = cost * scale;
+        if applicable && !consider(ordinal, w.used_fraction, pending, w_cost, scale, w.resets_at) {
             return None;
         }
         ordinal += 1;
         if let Some(credit) = w.credit_budget_fraction {
-            if applicable && !consider(ordinal, credit, pending, w_cost, w.resets_at) {
+            if applicable && !consider(ordinal, credit, pending, w_cost, scale, w.resets_at) {
                 return None;
             }
             ordinal += 1;
         }
     }
     if let Some(credit) = reading.credit_budget_fraction
-        && !consider(ordinal, credit, all_inflight, cost, None)
+        && !consider(ordinal, credit, all_inflight, cost, 1.0, None)
     {
         return None;
     }
@@ -1255,10 +1234,11 @@ fn from_tenths(tenths: i64) -> String {
     }
 }
 
-/// Two decimals, widened to f64 first so `0.85` does not print as
-/// `0.8500000238418579`.
+/// Four decimals (0.01%), widened to f64 first so `0.85` does not print as
+/// `0.8500000238418579`. A sized turn is a small share of a week, so whole
+/// percents would show the in-flight share as 0.
 fn percent(fraction: f32) -> Value {
-    json!((f64::from(fraction) * 100.0).round() / 100.0)
+    json!((f64::from(fraction) * 10_000.0).round() / 10_000.0)
 }
 
 /// What a cap judges: `(used + pending, cost)`. At a cap of 100% or more the
@@ -1836,6 +1816,25 @@ impl QuotaBroker {
         id
     }
 
+    /// Count work that goes out whatever the caps say, such as a message
+    /// steered into a running turn, against `(provider, source)` until a
+    /// reading covers it or it expires.
+    pub(crate) fn reserve_unchecked(
+        &self,
+        provider: Provider,
+        source: &Source,
+        model: Option<&str>,
+        cost: f32,
+    ) -> u64 {
+        let now = self.clock.now();
+        let mut state = self.lock_state();
+        let scope = state
+            .entry(provider, source)
+            .and_then(|entry| entry.reading.as_ref())
+            .map_or(ReservationScope::All, |reading| resolve_model_scope(reading, model).0);
+        Self::reserve_locked(&mut state, provider, source, scope, cost, now)
+    }
+
     /// A no-op for a reservation already released, aged out or expired.
     pub fn release(&self, id: u64) {
         self.lock_state().reservations.remove(&id);
@@ -1923,7 +1922,7 @@ impl QuotaBroker {
     pub fn decide(&self, policy: ProviderQuotaPolicy, pinned: Provider) -> Decision {
         let now = self.clock.now();
         let mut state = self.lock_state();
-        self.decide_locked(&mut state, policy, pinned, None, 0.0, now, &Provider::ALL)
+        self.decide_locked(&mut state, policy, pinned, None, LaunchCost::Share(0.0), now, &Provider::ALL)
     }
 
     /// Decide and, on dispatch, reserve `cost` under one lock, so a burst of
@@ -1933,10 +1932,10 @@ impl QuotaBroker {
         &self,
         policy: ProviderQuotaPolicy,
         pinned: Provider,
-        cost: f32,
+        cost: impl Into<LaunchCost>,
     ) -> (Decision, Option<u64>) {
         let (decision, reservation, _) =
-            self.dispatch_with_policy(Some(policy), pinned, None, cost, &Provider::ALL);
+            self.dispatch_with_policy(Some(policy), pinned, None, cost.into(), &Provider::ALL);
         (decision, reservation)
     }
 
@@ -1945,10 +1944,10 @@ impl QuotaBroker {
     pub(crate) fn dispatch_configured(
         &self,
         pinned: Provider,
-        cost: f32,
+        cost: impl Into<LaunchCost>,
         eligible: &[Provider],
     ) -> (Decision, Option<u64>, BrokerConfig) {
-        self.dispatch_with_policy(None, pinned, None, cost, eligible)
+        self.dispatch_with_policy(None, pinned, None, cost.into(), eligible)
     }
 
     /// Admit a submission on its resolved route. A persisted chat already
@@ -2138,9 +2137,10 @@ impl QuotaBroker {
         &self,
         pinned: Provider,
         model: Option<&str>,
-        cost: f32,
+        cost: impl Into<LaunchCost>,
         eligible: &[Provider],
     ) -> (Decision, Option<RerouteWhy>) {
+        let cost = cost.into();
         let mut state = self.lock_state();
         let now = self.clock.now();
         let cfg = self.config();
@@ -2151,7 +2151,7 @@ impl QuotaBroker {
                 .is_some_and(|fraction| fraction < cfg.soft_cap)
         };
         let can_dispatch = |p| {
-            self.dispatchable_in_for_model(&state, p, &Source::Default, model_for(p), cost, now)
+            self.dispatchable_in_for_model(&state, p, &Source::Default, model_for(p), cost.on(p, model_for(p)), now)
                 .is_some_and(|(fraction, scaled_cost)| fits(fraction, scaled_cost, cfg.hard_cap_for(p)))
         };
         let current_fits = current_before.is_some_and(can_dispatch);
@@ -2198,14 +2198,14 @@ impl QuotaBroker {
                     let current_model = (c == pinned).then_some(model).flatten();
                     format!(
                         "{}, so weighted round-robin over eligible providers that fit, by headroom",
-                        self.pinned_state_locked(&state, &cfg, c, current_model, cost, now)
+                        self.pinned_state_locked(&state, &cfg, c, current_model, cost.on(c, current_model), now)
                     )
                 } else {
                     "weighted round-robin over eligible providers that fit, by headroom".to_owned()
                 }
             }
         };
-        let pinned_state = self.pinned_state_locked(&state, &cfg, pinned, model, cost, now);
+        let pinned_state = self.pinned_state_locked(&state, &cfg, pinned, model, cost.on(pinned, model), now);
         let detail = format!(
             "Balanced failover preferred {} ({why}); {}; {}; {pinned_state}.",
             to.display(),
@@ -2289,7 +2289,7 @@ impl QuotaBroker {
         );
         if let Freshness::Aged { margin } = freshness {
             let minutes = entry.reading_at.map_or(0, |at| (now - at).num_minutes());
-            let margin = window_cost(margin, &label);
+            let margin = margin * limiting.scale;
             figure.push_str(&format!(
                 "; read {minutes} min ago while rate-limited, so it must also fit a {} staleness margin",
                 from_tenths(tenths(margin, stale))
@@ -2371,7 +2371,7 @@ impl QuotaBroker {
         policy: Option<ProviderQuotaPolicy>,
         pinned: Provider,
         model: Option<&str>,
-        cost: f32,
+        cost: LaunchCost,
         eligible: &[Provider],
     ) -> (Decision, Option<u64>, BrokerConfig) {
         let mut state = self.lock_state();
@@ -2400,7 +2400,7 @@ impl QuotaBroker {
                     provider,
                     &Source::Default,
                     scope,
-                    cost,
+                    cost.on(provider, target_model),
                     now,
                 ))
             }
@@ -2416,7 +2416,7 @@ impl QuotaBroker {
         policy: ProviderQuotaPolicy,
         pinned: Provider,
         model: Option<&str>,
-        cost: f32,
+        cost: LaunchCost,
         now: DateTime<Utc>,
         eligible: &[Provider],
     ) -> Decision {
@@ -2429,7 +2429,7 @@ impl QuotaBroker {
                 },
                 pinned,
                 model,
-                cost,
+                cost.on(pinned, model),
                 now,
             ),
             ProviderQuotaPolicy::BalancedFailover => {
@@ -2476,7 +2476,7 @@ impl QuotaBroker {
         state: &mut State,
         pinned: Provider,
         model: Option<&str>,
-        cost: f32,
+        cost: LaunchCost,
         now: DateTime<Utc>,
         eligible: &[Provider],
     ) -> Decision {
@@ -2486,7 +2486,7 @@ impl QuotaBroker {
             .iter()
             .copied()
             .filter_map(|p| {
-                self.dispatchable_in_for_model(state, p, &Source::Default, model_for(p), cost, now)
+                self.dispatchable_in_for_model(state, p, &Source::Default, model_for(p), cost.on(p, model_for(p)), now)
                     .map(|(f, c)| (p, f, c))
             })
             .filter(|(p, f, c)| fits(*f, *c, cfg.hard_cap_for(*p)))
@@ -2496,7 +2496,7 @@ impl QuotaBroker {
             let resume_at = eligible
                 .iter()
                 .copied()
-                .filter_map(|p| self.room_again_at(state, p, model_for(p), cost, now))
+                .filter_map(|p| self.room_again_at(state, p, model_for(p), cost.on(p, model_for(p)), now))
                 .min();
             return Decision::PauseAll { resume_at };
         }
@@ -2625,7 +2625,7 @@ impl QuotaBroker {
             usage.iter().all(|(scope, f, at, label)| {
                 let used = if at > t { *f } else { 0.0 };
                 let scale = |r: &Reservation| match label {
-                    Some(label) => window_cost(r.fraction, label),
+                    Some(label) => window_cost(provider, r.fraction, label, scope),
                     None => r.fraction,
                 };
                 let inflight: f32 = reserved
@@ -2635,7 +2635,7 @@ impl QuotaBroker {
                     })
                     .map(|(r, _)| scale(r))
                     .sum();
-                let w_cost = label.map_or(cost, |label| window_cost(cost, label));
+                let w_cost = label.map_or(cost, |label| window_cost(provider, cost, label, scope));
                 fits(used + inflight, w_cost, cap)
             })
         })
@@ -2714,10 +2714,10 @@ impl QuotaBroker {
             });
             let mut obj = serde_json::Map::new();
             obj.insert("used".into(), used.map_or(Value::Null, percent));
-            // In-flight share of the limiting window, scaled to its length like
-            // admission counts it: 19 launches read as 38% when summed raw,
-            // but they are 3.8% of a week. The raw sum is left only when no window
-            // can be judged.
+            // In-flight share of the limiting window, scaled to that window as
+            // admission counts it (see [`window_cost`]): 19 Fable launches are
+            // 1.5% of Claude's week, not 19 shares of a session summed raw.
+            // The raw sum is left only when no window can be judged.
             let inflight = entry
                 .and_then(|e| e.reading.as_ref())
                 .and_then(|reading| {
@@ -3359,7 +3359,7 @@ mod tests {
         );
 
         // Observed incident: Codex 100%, Antigravity 80%, Claude Session 12% / Week 78%
-        // plus two in-flight launches (0.04 raw, scaled to 0.004 on Week -> 78.4% effective).
+        // plus two in-flight launches (0.04 raw, scaled to 0.0055 of Claude's week -> 78.55% effective).
         put(&readings, Provider::Antigravity, vec![acct_window("Session", 0.80)], None);
         put(&readings, Provider::ClaudeCode, vec![acct_window("Session", 0.12), acct_window("Week", 0.78)], None);
         put(&readings, Provider::Codex, vec![acct_window("Session", 1.00)], None);
@@ -3368,7 +3368,7 @@ mod tests {
         b.reserve(Provider::ClaudeCode, 0.02);
         b.reserve(Provider::ClaudeCode, 0.02);
 
-        // Claude (headroom 0.066) beats Antigravity (headroom 0.050) for both Codex
+        // Claude (headroom 0.0645) beats Antigravity (headroom 0.050) for both Codex
         // and Antigravity launches, with accurate reroute reasons.
         assert_eq!(
             b.preview_launch_explained(Provider::Codex, None, 0.02, &Provider::ALL).0,
@@ -3663,19 +3663,6 @@ mod tests {
     }
 
     #[test]
-    fn window_cost_scales_to_window_length_and_falls_back_when_unknown() {
-        assert_eq!(window_cost(0.02, "Session"), 0.02);
-        assert_eq!(window_cost(0.02, "5h"), 0.02);
-        assert_eq!(window_cost(0.02, "Week"), 0.002);
-        assert_eq!(window_cost(0.02, "Opus Week"), 0.002);
-        assert_eq!(window_cost(0.02, "wk"), 0.002);
-        assert_eq!(window_cost(0.02, "Month"), 0.002);
-        // No length in the label: the old flat cost.
-        assert_eq!(window_cost(0.02, ""), 0.02);
-        assert_eq!(window_cost(0.02, "Gemini group"), 0.02);
-    }
-
-    #[test]
     fn weekly_window_is_not_held_by_a_burst_of_in_flight_claims() {
         let (b, clock, readings, _) = rig(None);
         let source = Provider::ClaudeCode;
@@ -3691,8 +3678,9 @@ mod tests {
         );
         b.set_orchestration_active(true);
         b.poll_due();
-        // Four claims inside one poll window, then a fifth: 0.76 + 4 * 0.002
-        // + 0.002 fits under 0.85. A flat 0.02 each made it 0.86.
+        // Four claims inside one poll window, then a fifth: each 0.02 of a
+        // session is 0.02 * 730 / 5320 of Claude's week, and 0.76 plus five
+        // of them fits under 0.85. A flat 0.02 each made it 0.86.
         for _ in 0..4 {
             assert!(b.dispatch_exact_configured(source, 0.02).1.is_some());
         }
@@ -4243,10 +4231,11 @@ mod tests {
         let (decision, why) = b.preview_launch_explained(Provider::ClaudeCode, None, 0.02, &Provider::ALL);
         assert_eq!(decision, Decision::Dispatch(Provider::Codex));
         let why = why.unwrap();
-        // 84.9% fits an 85% cap, but not with the weekly-scaled 0.2% launch cost on top.
+        // 84.9% fits an 85% cap, but not with the launch cost as a share of
+        // Claude's week (0.02 * 730 / 5320, shown rounded up) on top.
         assert!(!why.pinned_fits, "{why:?}");
         for part in [
-            "Week 84.9% + 0% in flight + 0.2% launch cost = 85.1% vs the 85% hard cap",
+            "Week 84.9% + 0% in flight + 0.3% launch cost = 85.2% vs the 85% hard cap",
             "fits only without the launch cost",
             "no current provider yet",
             "Claude Code Session 20% / Week 85%",
@@ -5590,8 +5579,9 @@ mod tests {
     /// The 2026-12-03 14:22 hold: Week 22%, cap 90%, the usage endpoint
     /// rate-limited for over ten minutes while a swarm kept launching. The
     /// aged reading must keep admitting. In-flight reads as the week's share
-    /// (20 launches are 4% of a week, not 40%) and every launch since the
-    /// reading stays counted past the reservation TTL.
+    /// (20 launches of 2% of a session are 5.5% of Claude's week, not 40%)
+    /// and every launch since the reading stays counted past the reservation
+    /// TTL.
     #[test]
     fn an_aged_reading_far_below_the_cap_keeps_admitting() {
         let acct = ProbeAccount::new([21; 32], [22; 32]);
@@ -5623,7 +5613,8 @@ mod tests {
         let status = b.status_payload();
         let claude = &status["providers"]["claude"];
         assert_eq!(claude["stale"], true, "{status}");
-        assert!((claude["inflight"].as_f64().unwrap() - 0.04).abs() < 1e-6, "{status}");
+        let week_share = 20.0 * 0.02 * 730.0 / 5320.0;
+        assert!((claude["inflight"].as_f64().unwrap() - week_share).abs() < 1e-4, "{status}");
         // The first launch (613 s old) outlived its 600 s TTL: the reading predates it.
         assert_eq!(b.lock_state().reservations.len(), 20);
         // The reroute note says it fits and names the reading's age.
@@ -5657,7 +5648,8 @@ mod tests {
         let reading = ProbeReading {
             windows: vec![
                 claude_week("Week", 0.40, UsageWindowScope::AccountWide),
-                // 0.849 + the 0.002 weekly launch cost passes the 0.85 cap.
+                // 0.849 + 0.02 of a session as a share of Fable's half of the
+                // week (0.0055) passes the 0.85 cap.
                 claude_week("Fable Week", 0.849, UsageWindowScope::ModelFamily("Fable".into())),
             ],
             credit_budget_fraction: None,
@@ -5768,7 +5760,7 @@ mod tests {
         };
         let (b, clock, shared) = bound_broker(BrokerConfig::default(), reading, acct);
 
-        // Claude ModelFamily regression: Opus is capped, Sonnet fits at 0.847+0.002, Haiku fits via AccountWide.
+        // Claude ModelFamily regression: Opus is capped, Sonnet fits at 0.847+0.0027, Haiku fits via AccountWide.
         assert_eq!(
             b.dispatch_on_source_for_model(
                 Provider::ClaudeCode, &Source::Default, Some(acct), None, Some("claude-opus-5-5"), 0.02
@@ -5788,7 +5780,7 @@ mod tests {
             AdmissionVerdict::Reserved
         );
         // Second Sonnet is capped by the in-flight Sonnet reservation, scaled to the
-        // weekly window (0.847 + 0.002 + 0.002 > 0.85).
+        // weekly window (0.847 + 0.0027 + 0.0027 > 0.85).
         assert_eq!(
             b.dispatch_on_source_for_model(
                 Provider::ClaudeCode, &Source::Default, Some(acct), None, Some("claude-sonnet-5-5"), 0.02
