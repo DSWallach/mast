@@ -569,7 +569,7 @@ impl ArtifactTab {
             (_, Some(ArtifactBody::Image { .. })) => Presenter::Image,
             (_, Some(ArtifactBody::Options(_))) => Presenter::Options,
             (_, Some(ArtifactBody::Review(_))) => Presenter::Review,
-            (_, Some(ArtifactBody::SpaceStatus(_))) => Presenter::SpaceStatus,
+            (_, Some(ArtifactBody::SpaceStatus(_) | ArtifactBody::SpaceStatusInvalid(_))) => Presenter::SpaceStatus,
             (_, Some(ArtifactBody::Text(_))) => Presenter::Text,
             (_, Some(ArtifactBody::Invalid(message))) => Presenter::Message(message.clone()),
             _ if self.loading => Presenter::Loading,
@@ -690,6 +690,7 @@ impl ArtifactTab {
             ArtifactBody::Options(_)
             | ArtifactBody::Review(_)
             | ArtifactBody::SpaceStatus(_)
+            | ArtifactBody::SpaceStatusInvalid(_)
             | ArtifactBody::Text(_)
             | ArtifactBody::Invalid(_) => {}
         }
@@ -1581,7 +1582,8 @@ impl ArtifactTab {
                     .into_any_element()
             }
             Presenter::SpaceStatus => match &self.body {
-                Some(ArtifactBody::SpaceStatus(status)) => self.render_space_status(status, theme, cx),
+                Some(ArtifactBody::SpaceStatus(status)) => self.render_space_status(Ok(status), theme, cx),
+                Some(ArtifactBody::SpaceStatusInvalid(error)) => self.render_space_status(Err(error), theme, cx),
                 _ => message("Loading\u{2026}".into()),
             },
             Presenter::Text => match &self.body {
@@ -1604,20 +1606,23 @@ impl ArtifactTab {
     /// The Space Manager's briefing. An ask's button sends the Space
     /// Manager holder chat "<action> · <title> [<dedupeKey>]" (disabled with
     /// no holder); a project chip opens the project item, a role pill its chat.
+    /// With the Space Manager off it shows the off card; an invalid document
+    /// shows the error card with Retry.
     fn render_space_status(
         &self,
-        status: &mast_proto::SpaceStatus,
+        status: Result<&mast_proto::SpaceStatus, &String>,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        use crate::overview::space_briefing::{BriefingAction, briefing_view, render_briefing};
+        use crate::overview::space_briefing::{
+            BriefingAction, BriefingNotice, briefing_view, render_briefing, render_notice,
+        };
         let space_id = self.artifact(cx).map(|artifact| artifact.space_id).unwrap_or_default();
         let state = self.state.read(cx);
         let snapshot = state.work_outline(&space_id).snapshot().cloned();
-        let holder = snapshot
-            .as_deref()
-            .map(crate::settings::space_manager::summary)
-            .and_then(|summary| summary.chat_id);
+        let summary = snapshot.as_deref().map(crate::settings::space_manager::summary);
+        let enabled = summary.as_ref().is_none_or(|summary| summary.enabled);
+        let holder = summary.and_then(|summary| summary.chat_id);
         let title = |chat_id: &str| {
             state
                 .chats
@@ -1626,7 +1631,12 @@ impl ArtifactTab {
                 .and_then(|chat| chat.title.clone())
                 .filter(|title| !title.trim().is_empty())
         };
-        let view = briefing_view(status, model::now_ms(), snapshot.as_deref(), &title);
+        let notice = match status {
+            _ if !enabled => Some(BriefingNotice::Off),
+            Err(error) => Some(BriefingNotice::Error(error.clone())),
+            Ok(_) => None,
+        };
+        let view = status.ok().map(|status| briefing_view(status, model::now_ms(), snapshot.as_deref(), &title));
         let shell = self.shell.clone();
         let app_state = self.state.clone();
         let this = cx.entity().downgrade();
@@ -1668,7 +1678,10 @@ impl ArtifactTab {
                 }
             }
         });
-        render_briefing(&view, can_ask, theme, on_action)
+        match (notice, view) {
+            (None, Some(view)) => render_briefing(&view, can_ask, theme, on_action),
+            (notice, _) => render_notice(&notice.unwrap_or(BriefingNotice::NotYet), theme, on_action),
+        }
     }
 }
 

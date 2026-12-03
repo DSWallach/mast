@@ -377,6 +377,7 @@ impl gpui::Render for SpaceManagerSettings {
                     true,
                 )),
             };
+            let no_status = status.is_none();
             if let Some(artifact_id) = status {
                 actions = actions.child(
                     button("space-manager-status", "Open Space status", ButtonVariant::Secondary, ButtonSize::Sm, &theme)
@@ -417,7 +418,17 @@ impl gpui::Render for SpaceManagerSettings {
                     switch("space-manager-skip-bulk", skip, idle, &theme)
                         .on_click(cx.listener(move |this, _, _, cx| this.set_skip_bulk(!skip, cx))),
                 );
-            card = card.child(actions).child(bulk);
+            card = card
+                .child(actions)
+                .when(no_status, |card| {
+                    card.child(
+                        div()
+                            .debug_selector(|| "space-manager-status-empty".into())
+                            .text_color(theme.text_muted)
+                            .child("No Space status yet. The Space Manager publishes one after its first read of the Space."),
+                    )
+                })
+                .child(bulk);
         }
         if let Some(error) = self.error.clone() {
             card = card.child(

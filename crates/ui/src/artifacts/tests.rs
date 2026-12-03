@@ -1179,3 +1179,31 @@ fn export_menu_matches_the_artifact_kind(cx: &mut TestAppContext) {
         assert_eq!(vcx.debug_bounds("artifact-export-markdown").is_some(), markdown, "{kind:?}");
     }
 }
+
+mod space_status_body {
+    use mast_proto::{ArtifactContentEncoding, ArtifactContentReply, ArtifactKind};
+
+    use super::content_reply;
+    use crate::artifacts::model::{ArtifactBody, body_for_role};
+
+    fn reply(content: &str) -> ArtifactContentReply {
+        serde_json::from_value(content_reply(ArtifactKind::Markdown, 1, content, ArtifactContentEncoding::Utf8)).unwrap()
+    }
+
+    #[test]
+    fn a_space_status_reads_as_the_briefing_or_its_error_card() {
+        let good = reply(r#"{"updatedAtMs": 1765000000000, "summary": "All quiet.", "asks": [], "projects": []}"#);
+        assert!(matches!(
+            body_for_role(ArtifactKind::Markdown, Some("space-status"), &good),
+            ArtifactBody::SpaceStatus(status) if status.summary == "All quiet."
+        ));
+        assert!(matches!(
+            body_for_role(ArtifactKind::Markdown, None, &good),
+            ArtifactBody::Markdown(_)
+        ));
+        assert!(matches!(
+            body_for_role(ArtifactKind::Markdown, Some("space-status"), &reply("# not json")),
+            ArtifactBody::SpaceStatusInvalid(message) if message.starts_with("Couldn\u{2019}t read the Space status")
+        ));
+    }
+}
