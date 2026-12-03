@@ -30,12 +30,6 @@ pub fn outline_section_action_heading(label: &'static str, theme: &Theme) -> Div
         .text_size(crate::typography::ui_rems(
             11.0 + super::layout_type_adjustment(theme),
         ))
-        .when(super::is_horizon(theme), |el| {
-            el.text_size(crate::typography::ui_rems(
-                theme.ui_style.tokens.body_size.unwrap_or(13.0)
-                    + super::layout_type_adjustment(theme),
-            ))
-        })
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(theme.text_muted)
         .flex()
@@ -67,12 +61,6 @@ pub fn outline_detail_heading(label: &'static str, theme: &Theme) -> Div {
         .text_size(crate::typography::ui_rems(
             11.0 + super::layout_type_adjustment(theme),
         ))
-        .when(super::is_horizon(theme), |el| {
-            el.text_size(crate::typography::ui_rems(
-                theme.ui_style.tokens.body_size.unwrap_or(13.0)
-                    + super::layout_type_adjustment(theme),
-            ))
-        })
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(theme.text_muted)
         .child(label)
@@ -364,8 +352,7 @@ pub fn outline_binding_choice(
         ))
         .text_color(if active { theme.text } else { theme.text_muted })
         .hover(|el| el.bg(theme.element_hover));
-    crate::surface_chrome::segmented_key(button, theme, active)
-        .when(super::is_horizon(theme), |el| el.rounded_full())
+    button
         .child(SharedString::from(label))
 }
 
@@ -459,8 +446,7 @@ pub fn outline_conversion_choice(
             theme.text_muted
         })
         .hover(|el| el.bg(theme.element_hover));
-    crate::surface_chrome::segmented_key(button, theme, selected)
-        .when(super::is_horizon(theme), |el| el.rounded_full())
+    button
         .child(SharedString::from(label))
 }
 
@@ -533,7 +519,7 @@ pub fn outline_details_chat_label(
         } else {
             theme.text
         })
-        .when(missing && !super::is_horizon(theme), |el| el.italic())
+        .when(missing, |el| el.italic())
         .when(!missing, |el| el.cursor_pointer())
         .child(SharedString::from(label))
 }
@@ -595,8 +581,7 @@ pub fn outline_destination_choice(
             theme.text_muted
         })
         .hover(|el| el.bg(theme.element_hover));
-    crate::surface_chrome::segmented_key(choice, theme, selected)
-        .when(super::is_horizon(theme), |el| el.rounded_full())
+    choice
         .child(SharedString::from(title))
 }
 

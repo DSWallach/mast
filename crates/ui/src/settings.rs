@@ -1263,8 +1263,6 @@ impl UiSettings {
                             Some("dense") => ("default", "compact"),
                             Some("guided") => ("default", "guided"),
                             Some("minimal") => ("default", "minimal"),
-                            Some("industrial") => ("industrial", "minimal"),
-                            Some("horizon") => ("horizon", "minimal"),
                             _ => ("default", "minimal"),
                         };
                         if matches!(legacy.as_deref(), Some("dense" | "guided" | "minimal")) {

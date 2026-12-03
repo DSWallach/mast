@@ -112,7 +112,6 @@ pub fn outline_picker_place(label: &'static str, active: bool, theme: &Theme) ->
             el.bg(theme.element_active).text_color(theme.text)
         })
         .when(!active, |el| el.hover(|el| el.bg(theme.element_hover)));
-    crate::surface_chrome::segmented_key(button, theme, active)
-        .when(super::is_horizon(theme), |el| el.rounded_full())
+    button
         .child(label)
 }

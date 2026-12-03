@@ -24,7 +24,7 @@ fn resolve_data_dir(mut env: impl FnMut(&str) -> Option<OsString>) -> (PathBuf, 
 mod tests {
     use super::*;
     use mast_ui::settings::UiSettings;
-    use mast_ui::ui_style::UiStyleId;
+    use mast_ui::ui_style::{UiLayout, UiStyleId};
 
     fn resolve(vars: &[(&str, &str)]) -> (PathBuf, &'static str) {
         resolve_data_dir(|name| {
@@ -69,7 +69,7 @@ mod tests {
         std::fs::create_dir(&native_mast).unwrap();
         std::fs::write(
             UiSettings::path(&native_mast),
-            r#"{"uiStyle": "industrial", "openWebLinksInMast": false}"#,
+            r#"{"uiLayout": "guided", "openWebLinksInMast": false}"#,
         )
         .unwrap();
         let resolved = resolve_data_dir(|name| {
@@ -77,7 +77,7 @@ mod tests {
         });
         assert_eq!(resolved, (native_mast.clone(), "default Mast directory"));
         let settings = UiSettings::load(&resolved.0);
-        assert_eq!(settings.ui_style, UiStyleId::Industrial);
+        assert_eq!(settings.ui_layout, UiLayout::Guided);
         assert!(!settings.open_web_links_in_mast);
 
         // 2. Zeron-only home (plus pre-rename .comet-native): resolves to .mast,
@@ -116,14 +116,14 @@ mod tests {
         let both_zeron = both_home.path().join(".zeron");
         std::fs::create_dir(&both_mast).unwrap();
         std::fs::create_dir(&both_zeron).unwrap();
-        std::fs::write(UiSettings::path(&both_mast), r#"{"uiStyle": "industrial"}"#).unwrap();
+        std::fs::write(UiSettings::path(&both_mast), r#"{"uiLayout": "guided"}"#).unwrap();
         std::fs::write(UiSettings::path(&both_zeron), legacy_settings).unwrap();
         let resolved = resolve_data_dir(|name| {
             (name == "HOME").then(|| both_home.path().as_os_str().to_owned())
         });
         assert_eq!(resolved, (both_mast.clone(), "default Mast directory"));
         let settings = UiSettings::load(&resolved.0);
-        assert_eq!(settings.ui_style, UiStyleId::Industrial);
+        assert_eq!(settings.ui_layout, UiLayout::Guided);
         assert_eq!(
             std::fs::read_to_string(UiSettings::path(&both_zeron)).unwrap(),
             legacy_settings

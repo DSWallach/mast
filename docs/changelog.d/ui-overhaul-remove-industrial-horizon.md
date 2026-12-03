@@ -1,0 +1,1 @@
+- UI: the Industrial and Horizon styles are removed, so Mast has one style plus the Minimal, Compact and Guided layouts. The Appearance page no longer has a Style row. A saved Industrial, Horizon or Area style loads as the default style and keeps your layout, and a saved Industrial, Horizon or Area theme falls back to the Mast theme.

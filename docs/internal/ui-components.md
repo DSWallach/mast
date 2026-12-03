@@ -2,6 +2,8 @@
 
 This is a preliminary index of style-specific references, not a complete component or call-site inventory. Line numbers refer to integration commit `99e0cd38d`. References include declarations and comparisons, not just branches.
 
+> The Industrial and Horizon styles have since been removed (UI overhaul R1). Default is the only style; saved `industrial`, `horizon` and `area` values load as Default with the same layout. The style references below are historical.
+
 ## Target appearance model (not implemented yet)
 
 Style, layout, and theme are independent settings. Style selects element design:

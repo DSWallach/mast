@@ -115,7 +115,7 @@ pub fn init(
         appearance,
         effective_variant(&themes, appearance, style),
         effective_accent(accent, style),
-        crate::components::settings_effective_surface(surface, style),
+        surface,
         cx,
     );
 }
@@ -178,7 +178,7 @@ pub(crate) fn effective_selection(
     (
         effective_variant(&themes(cx), appearance, style).to_owned(),
         effective_accent(accent(cx), style),
-        crate::components::settings_effective_surface(surface(cx), style),
+        surface(cx),
     )
 }
 

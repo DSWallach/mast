@@ -203,7 +203,7 @@ mod tests {
             bounds: Default::default(),
             content_size: Default::default(),
         };
-        format_details(&id, &state, "Horizon, Dark")
+        format_details(&id, &state, "Default, Dark")
     }
 
     #[test]

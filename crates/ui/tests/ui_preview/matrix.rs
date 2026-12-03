@@ -74,11 +74,11 @@ mod tests {
     fn matrix_orders_screens_then_style_rows_then_theme_columns() {
         let cells = matrix(
             &["chat", "details"],
-            &["default", "industrial"],
+            &["default"],
             &["minimal", "compact"],
             &["light", "dark"],
         );
-        assert_eq!(cells.len(), 16);
+        assert_eq!(cells.len(), 8);
         assert_eq!(cells[0].label, "default · minimal · light");
         assert_eq!(
             (
@@ -89,7 +89,7 @@ mod tests {
             ),
             ("chat", "default", "compact", "dark")
         );
-        assert_eq!(cells[8].screen, "details");
+        assert_eq!(cells[4].screen, "details");
         assert!(matrix(&["chat"], &[], &["minimal"], &["dark"]).is_empty());
     }
 

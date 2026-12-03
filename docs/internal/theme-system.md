@@ -41,11 +41,9 @@ Windows using their in-app renderers. Windows uses the bounded Direct3D
 `BackdropBlur` implementation; native window Acrylic remains independent.
 The preference remains portable even where a particular surface cannot honor blur.
 
-The built-in registry contains 36 variants across 22 families:
+The built-in registry contains 32 variants across 20 families:
 
 - Mast Light and Dark
-- Horizon Light and Dark
-- Industrial Light and Dark
 - VS Code Light+ and Dark+
 - Catppuccin Latte and Mocha
 - Tokyo Night Light and Tokyo Night
@@ -79,16 +77,12 @@ Glass is an adjacent conventional settings row with a compact
 ## Appearance axes under development
 
 The component foundation is moving to three independent selections: Style
-(Default, Industrial, Horizon) for element design, Layout (Minimal, Compact,
+(Default only; Industrial and Horizon were removed) for element design, Layout (Minimal, Compact,
 Guided) for density and guidance, and Theme for colours. Any combination must
 work. The current implementation still combines style and layout in `uiStyle`;
 this is the target model, not a description of the current settings UI. See
 `docs/internal/ui-components.md` for the migration mapping and component
 contract.
-
-## Industrial color roles
-
-Industrial derives its panel, rule, key fill, key ledge, pressed fill, and signal from the active theme at runtime. The panel composites the shell over the background; the key composites the raised surface over that panel; the rule composites the strong border over the panel. The ledge blends text into the rule, pressed fill composites the active wash over the key, and signal uses the selected accent. Existing and custom themes need no additional fields. Style and theme are independent selections.
 
 ## VS Code import
 

@@ -13,42 +13,13 @@ pub(crate) fn settings_ghost_action(theme: &Theme) -> gpui::Div {
         .items_center()
         .gap(px(6.0 * super::layout_spacing(theme)))
         .rounded(px(theme.ui_style.tokens.control_radius.unwrap_or(8.0)))
-        .when(super::is_horizon(theme), |el| {
-            el.rounded_full()
-                .bg(theme.accent.opacity(0.12))
-                .text_color(theme.accent)
-        })
-        .when(
-            theme.ui_style.controls == crate::ui_style::ControlVariant::Key,
-            |el| {
-                el.bg(theme.surface_raised)
-                    .border_1()
-                    .border_b_2()
-                    .border_color(theme.border)
-            },
-        )
         .px(px(10.0 * super::layout_spacing(theme)))
         .py(px(6.0 * super::layout_spacing(theme)))
         .text_size(crate::typography::ui_rems(
             12.0 + super::layout_type_adjustment(theme),
         ))
-        .text_color(if super::is_horizon(theme) {
-            theme.accent
-        } else {
-            theme.text_muted
-        })
+        .text_color(theme.text_muted)
         .cursor_pointer()
-}
-
-pub(crate) fn settings_effective_surface(
-    surface: mast_theme::SurfacePreference,
-    style: crate::ui_style::UiStyle,
-) -> mast_theme::SurfacePreference {
-    match style.surface {
-        crate::ui_style::SurfaceModel::ThemeDefault => surface,
-        crate::ui_style::SurfaceModel::Opaque => mast_theme::SurfacePreference::Opaque,
-        crate::ui_style::SurfaceModel::Glass => mast_theme::SurfacePreference::Frosted,
-    }
 }
 
 /// Illustrates the spacing and guidance selected by a layout.
@@ -91,7 +62,7 @@ pub(crate) fn settings_layout_preview(
 }
 
 pub(crate) fn settings_page_header(theme: &Theme, title: &str, count: Option<usize>) -> gpui::Div {
-    let title = if theme.ui_style.design_roles.tracked_caps.unwrap_or_else(|| super::is_industrial(theme)) {
+    let title = if theme.ui_style.design_roles.tracked_caps.unwrap_or(false) {
         crate::popover::tracked_upper(title)
     } else {
         title.to_owned()
@@ -130,12 +101,6 @@ pub(crate) fn settings_option_card(
     preview: AnyElement,
 ) -> gpui::Div {
     let label: SharedString = label.into();
-    let label = if super::is_industrial(theme) {
-        SharedString::from(crate::popover::tracked_upper(label.as_ref()))
-    } else {
-        label
-    };
-    let selected_selector = format!("settings-option-selected-{label}");
     div()
         .flex_1()
         .min_w_0()
@@ -146,7 +111,6 @@ pub(crate) fn settings_option_card(
         .cursor_pointer()
         .child(
             div()
-                .when(super::is_horizon(theme), |el| el.relative())
                 .h(px(crate::settings::widgets::OPTION_CARD_HEIGHT))
                 .w_full()
                 .rounded(px(theme
@@ -157,31 +121,13 @@ pub(crate) fn settings_option_card(
                 .overflow_hidden()
                 .border_1()
                 .border_color(if selected { theme.accent } else { theme.border })
-                .when(super::is_industrial(theme), |el| el.border_b_2())
-                .child(preview)
-                .when(selected && super::is_horizon(theme), |card| {
-                    card.child(
-                        div().absolute().inset_0().bg(theme.accent.opacity(0.10))
-                            .child(
-                                div().debug_selector(move || selected_selector.clone()).absolute().top(px(8.0)).right(px(8.0))
-                                    .size(px(20.0)).rounded_full().bg(theme.accent)
-                                    .flex().items_center().justify_center()
-                                    .child(crate::icons::icon(crate::icons::CHECK).size(px(12.0)).text_color(theme.identity_text(theme.accent))),
-                            ),
-                    )
-                }),
+                .child(preview),
         )
         .child(
             div()
                 .flex()
                 .items_center()
                 .gap(px(6.0))
-                .when(super::is_horizon(theme), |el| {
-                    el.rounded_full()
-                        .px(px(10.0))
-                        .py(px(4.0))
-                        .bg(theme.accent.opacity(if selected { 0.16 } else { 0.06 }))
-                })
                 .text_size(crate::typography::ui_rems(13.0))
                 .font_weight(if selected {
                     gpui::FontWeight::MEDIUM
@@ -211,28 +157,16 @@ pub(crate) fn settings_row_tile_tinted(
         .flex_none()
         .size(px(36.0))
         .rounded(px(theme.ui_style.radius_roles().control.unwrap_or(10.0)))
-        .when(super::is_horizon(theme), |el| el.rounded_full())
         .border_1()
         .border_color(theme.border)
-        .bg(if super::is_horizon(theme) {
-            theme.accent.opacity(0.12)
-        } else {
-            ink(0.03)
-        })
-        .when(super::is_industrial(theme), |el| {
-            el.bg(theme.surface_raised).border_b_2()
-        })
+        .bg(ink(0.03))
         .flex()
         .items_center()
         .justify_center()
         .child(
             crate::icons::icon(icon_path)
                 .size(px(16.0))
-                .text_color(tint.unwrap_or(if super::is_horizon(theme) {
-                    theme.accent
-                } else {
-                    theme.text_muted
-                })),
+                .text_color(tint.unwrap_or(theme.text_muted)),
         )
 }
 
@@ -244,30 +178,15 @@ pub(crate) fn settings_choice(
     selected: bool,
     compact: bool,
 ) -> gpui::Stateful<gpui::Div> {
-    let industrial = super::is_industrial(theme);
-    let horizon = super::is_horizon(theme);
-    let label = if industrial {
-        crate::popover::tracked_upper(label)
-    } else {
-        label.to_owned()
-    };
     div()
         .id(id)
         .h(px(if compact { 28.0 } else { 30.0 }))
         .px(px(if compact { 9.0 } else { 10.0 }))
         .rounded(px(theme.ui_style.radius_roles().control.unwrap_or(7.0)))
-        .when(horizon, |el| el.rounded_full())
         .border_1()
-        .when(industrial, |el| el.border_b_2())
         .border_color(if selected { theme.accent } else { theme.border })
-        .bg(if selected && horizon {
-            // Horizon tints every control with the accent, so the selected
-            // segment needs a clearly stronger fill than its neighbours.
-            theme.accent.opacity(0.32)
-        } else if selected {
+        .bg(if selected {
             theme.accent_wash
-        } else if horizon {
-            theme.accent.opacity(0.08)
         } else {
             theme.surface_raised.opacity(0.28)
         })
@@ -281,11 +200,9 @@ pub(crate) fn settings_choice(
         } else {
             gpui::FontWeight::NORMAL
         })
-        .text_color(if selected
-            && (horizon || crate::theme::contrast_ratio(theme.accent, theme.bg) < 4.5)
-        {
-            // A pale accent (Horizon, or a light accent on a light theme)
-            // would read fainter than the unselected labels.
+        .text_color(if selected && crate::theme::contrast_ratio(theme.accent, theme.bg) < 4.5 {
+            // A light accent on a light theme would read fainter than the
+            // unselected labels.
             theme.text
         } else if selected {
             theme.accent
@@ -307,17 +224,13 @@ pub(crate) fn settings_shortcut_key(
     index: usize,
     recording: bool,
 ) -> gpui::Stateful<gpui::Div> {
-    let horizon = super::is_horizon(theme);
-    let industrial = super::is_industrial(theme);
     let key = div()
         .id(("shortcut-combo", index))
         .min_w(px(96.0))
         .px(px(12.0))
         .py(px(6.0))
         .rounded(px(theme.ui_style.radius_roles().control.unwrap_or(8.0)))
-        .when(horizon, |el| el.rounded_full())
         .border_1()
-        .when(industrial, |el| el.border_b_2())
         .flex()
         .justify_center()
         .font_family(theme.font_mono.clone())
@@ -329,11 +242,7 @@ pub(crate) fn settings_shortcut_key(
             .text_color(theme.on_solid)
     } else {
         key.border_color(theme.border)
-            .bg(if horizon {
-                theme.accent.opacity(0.1)
-            } else {
-                theme.bg
-            })
+            .bg(theme.bg)
             .text_color(theme.text)
             .hover(|s| {
                 s.border_color(theme.text.opacity(0.2))
@@ -348,23 +257,18 @@ pub(crate) fn settings_destination(
     index: usize,
     selected: bool,
 ) -> gpui::Stateful<gpui::Div> {
-    let horizon = super::is_horizon(theme);
     div()
         .id(("appshot-destination", index))
         .px(px(10.0))
         .py(px(7.0))
         .rounded(px(theme.ui_style.radius_roles().control.unwrap_or(7.0)))
-        .when(horizon, |el| el.rounded_full())
         .border_1()
-        .when(super::is_industrial(theme), |el| el.border_b_2())
         .border_color(if selected {
             theme.text.opacity(0.24)
         } else {
             theme.border
         })
-        .bg(if horizon {
-            theme.accent.opacity(if selected { 0.2 } else { 0.08 })
-        } else if selected {
+        .bg(if selected {
             ink(0.09)
         } else {
             gpui::transparent_black()
@@ -386,8 +290,6 @@ pub(crate) fn settings_picker(
     open: bool,
     palette: bool,
 ) -> gpui::Stateful<gpui::Div> {
-    let horizon = super::is_horizon(theme);
-    let industrial = super::is_industrial(theme);
     let control = div()
         .id(id)
         .relative()
@@ -400,17 +302,13 @@ pub(crate) fn settings_picker(
             .radius_roles()
             .control
             .unwrap_or(if palette { 8.0 } else { 9.0 })))
-        .when(horizon, |el| el.rounded_full())
         .border_1()
-        .when(industrial, |el| el.border_b_2())
         .border_color(if open {
             theme.border_strong
         } else {
             theme.border
         })
-        .bg(if horizon {
-            theme.accent.opacity(if open { 0.16 } else { 0.08 })
-        } else if palette {
+        .bg(if palette {
             theme.surface_raised.opacity(if open { 0.75 } else { 0.42 })
         } else {
             ink(0.025)
@@ -543,42 +441,6 @@ pub(crate) fn settings_appearance_preview(
     }
 }
 
-/// Illustration of a style choice inside the appearance picker.
-pub(crate) fn settings_style_preview(theme: &Theme, id: crate::ui_style::UiStyleId) -> AnyElement {
-    let variants = id.recommended_themes();
-    let variant = if theme.appearance.is_dark() { variants.1 } else { variants.0 };
-    let mut preview = Theme::for_selection(theme.appearance, variant, Default::default(), theme.surface_preference);
-    preview.ui_style = crate::ui_style::UiStyle::resolve(id, crate::ui_style::UiLayout::Minimal);
-    let theme = &preview;
-    div()
-        .size_full()
-        .rounded(px(theme
-            .ui_style
-            .radius_roles()
-            .panel
-            .unwrap_or(crate::settings::widgets::OPTION_CARD_RADIUS)))
-        .bg(theme.surface)
-        .p(px(16.0))
-        .flex()
-        .flex_col()
-        .gap(px(id.preview_gap()))
-        .children((0..4).map(|index| {
-            div()
-                .h(px(12.0))
-                .w_full()
-                .rounded(px(theme.ui_style.radius_roles().control.unwrap_or(3.0)))
-                .bg(if index == 0 { theme.accent } else { theme.surface_raised })
-        }))
-        .child(
-            div()
-                .mt(px(8.0))
-                .text_size(crate::typography::ui_rems(11.0))
-                .text_color(theme.text_muted)
-                .child(id.description()),
-        )
-        .into_any_element()
-}
-
 /// Theme import sample with its original preview frame.
 pub(crate) fn settings_theme_miniature(theme: &Theme) -> AnyElement {
     miniature(
@@ -607,7 +469,6 @@ pub(crate) fn settings_accent_swatch(
                 .radius_roles()
                 .control
                 .unwrap_or(6.0)))
-            .when(super::is_horizon(page_theme), |el| el.rounded_full())
             .bg(swatch_theme.accent_wash)
             .flex()
             .items_center()
@@ -641,7 +502,6 @@ pub(crate) fn settings_accent_swatch(
                 .radius_roles()
                 .control
                 .unwrap_or(6.0)))
-            .when(super::is_horizon(page_theme), |el| el.rounded_full())
             .bg(swatch_theme.accent),
     };
     div()
@@ -666,9 +526,7 @@ pub(crate) fn settings_accent_swatch(
                     .radius_roles()
                     .control
                     .unwrap_or(8.0)))
-                .when(super::is_horizon(page_theme), |el| el.rounded_full())
                 .border_1()
-                .when(super::is_industrial(page_theme), |el| el.border_b_2())
                 .border_color(if selected {
                     page_theme.border_strong
                 } else {
@@ -691,15 +549,9 @@ pub(crate) fn settings_compact_action(
         .px(px(9.0))
         .py(px(0.0))
         .rounded(px(theme.ui_style.radius_roles().control.unwrap_or(7.0)))
-        .when(super::is_horizon(theme), |el| el.rounded_full())
         .border_1()
-        .when(super::is_industrial(theme), |el| el.border_b_2())
         .border_color(theme.border)
-        .bg(if super::is_horizon(theme) {
-            theme.accent.opacity(0.12)
-        } else {
-            theme.surface_raised.opacity(0.34)
-        })
+        .bg(theme.surface_raised.opacity(0.34))
         .flex()
         .items_center()
         .text_size(crate::typography::ui_rems(11.5))
@@ -713,11 +565,7 @@ pub(crate) fn settings_import_mode(
     description: &'static str,
     active: bool,
 ) -> gpui::Stateful<gpui::Div> {
-    let title = if super::is_industrial(theme) {
-        crate::popover::tracked_upper(label)
-    } else {
-        label.to_owned()
-    };
+    let title = label.to_owned();
     div()
         .id(id)
         .flex_1()
@@ -725,12 +573,9 @@ pub(crate) fn settings_import_mode(
         .p(px(10.0))
         .rounded(px(theme.ui_style.radius_roles().panel.unwrap_or(9.0)))
         .border_1()
-        .when(super::is_industrial(theme), |el| el.border_b_2())
         .border_color(if active { theme.accent } else { theme.border })
         .bg(if active {
             theme.accent_wash
-        } else if super::is_horizon(theme) {
-            theme.accent.opacity(0.08)
         } else {
             theme.surface_raised.opacity(0.28)
         })
@@ -784,31 +629,19 @@ pub(crate) fn settings_device_switcher(
     id: &'static str,
     open: bool,
 ) -> gpui::Stateful<gpui::Div> {
-    let horizon = super::is_horizon(theme);
     div()
         .id(id)
         .flex_none()
         .h(px(28.0))
         .px(px(8.0))
         .rounded(px(theme.ui_style.radius_roles().control.unwrap_or(6.0)))
-        .when(horizon, |el| el.rounded_full())
-        .when(super::is_industrial(theme), |el| {
-            el.border_1()
-                .border_b_2()
-                .border_color(theme.border)
-                .bg(theme.surface_raised)
-        })
         .flex()
         .flex_row()
         .items_center()
         .gap(px(6.0))
         .cursor_pointer()
-        .bg(if horizon {
-            theme.accent.opacity(if open { 0.18 } else { 0.08 })
-        } else if open {
+        .bg(if open {
             ink(0.06)
-        } else if super::is_industrial(theme) {
-            theme.surface_raised
         } else {
             gpui::transparent_black()
         })
@@ -821,15 +654,12 @@ pub(crate) fn settings_autosave_choice(
     id: SharedString,
     active: bool,
 ) -> gpui::Stateful<gpui::Div> {
-    let horizon = super::is_horizon(theme);
     div()
         .id(id)
         .h(px(28.0))
         .px(px(10.0))
         .rounded(px(theme.ui_style.radius_roles().control.unwrap_or(7.0)))
-        .when(horizon, |el| el.rounded_full())
         .border_1()
-        .when(super::is_industrial(theme), |el| el.border_b_2())
         .border_color(if active {
             theme.accent.opacity(0.7)
         } else {
@@ -837,8 +667,6 @@ pub(crate) fn settings_autosave_choice(
         })
         .bg(if active {
             theme.accent.opacity(0.11)
-        } else if horizon {
-            theme.accent.opacity(0.06)
         } else {
             crate::theme::wash(0.025)
         })
@@ -857,13 +685,8 @@ pub(crate) fn settings_send_behavior_group(theme: &Theme) -> gpui::Stateful<gpui
         .flex()
         .flex_row()
         .rounded(px(theme.ui_style.radius_roles().control.unwrap_or(9.0)))
-        .when(super::is_horizon(theme), |el| el.rounded_full())
         .p(px(2.0))
-        .bg(if super::is_horizon(theme) {
-            theme.accent.opacity(0.08)
-        } else {
-            ink(0.04)
-        })
+        .bg(ink(0.04))
 }
 pub(crate) fn settings_send_behavior_option(
     theme: &Theme,
@@ -876,7 +699,6 @@ pub(crate) fn settings_send_behavior_option(
         .px(px(12.0))
         .py(px(6.0))
         .rounded(px(theme.ui_style.radius_roles().control.unwrap_or(7.0)))
-        .when(super::is_horizon(theme), |el| el.rounded_full())
         .flex()
         .items_center()
         .justify_center()
@@ -888,14 +710,9 @@ pub(crate) fn settings_send_behavior_option(
             theme.text_muted
         })
         .when(selected, |el| {
-            el.bg(if super::is_horizon(theme) {
-                theme.accent.opacity(0.18)
-            } else {
-                theme.bg
-            })
+            el.bg(theme.bg)
             .border_1()
             .border_color(theme.border.opacity(0.8))
-            .when(super::is_industrial(theme), |el| el.border_b_2())
         })
 }
 
@@ -917,13 +734,7 @@ pub(crate) fn settings_archive_tile(theme: &Theme) -> gpui::Div {
         .flex_none()
         .size(px(32.0))
         .rounded(px(theme.ui_style.radius_roles().control.unwrap_or(6.0)))
-        .when(super::is_horizon(theme), |el| {
-            el.rounded_full().bg(theme.accent.opacity(0.1))
-        })
         .border_1()
-        .when(super::is_industrial(theme), |el| {
-            el.bg(theme.surface_raised).border_b_2()
-        })
         .border_color(theme.border)
         .flex()
         .items_center()
@@ -950,13 +761,7 @@ pub(crate) fn settings_unarchive_action(
         .px(px(10.0))
         .py(px(4.0))
         .rounded(px(theme.ui_style.radius_roles().control.unwrap_or(6.0)))
-        .when(super::is_horizon(theme), |el| {
-            el.rounded_full().bg(theme.accent.opacity(0.1))
-        })
         .border_1()
-        .when(super::is_industrial(theme), |el| {
-            el.bg(theme.surface_raised).border_b_2()
-        })
         .border_color(theme.border)
         .text_size(crate::typography::ui_rems(12.0))
         .text_color(theme.text_muted)
@@ -975,15 +780,6 @@ pub(crate) fn settings_account_forget(
     div()
         .id(("account-forget", index))
         .rounded(px(theme.ui_style.radius_roles().control.unwrap_or(6.0)))
-        .when(super::is_horizon(theme), |el| {
-            el.rounded_full().bg(theme.accent.opacity(0.1))
-        })
-        .when(super::is_industrial(theme), |el| {
-            el.bg(theme.surface_raised)
-                .border_1()
-                .border_b_2()
-                .border_color(theme.border)
-        })
         .px(px(6.0))
         .py(px(4.0))
         .text_color(theme.text_muted)
@@ -1001,12 +797,6 @@ pub(crate) fn settings_account_switch(
         .px(px(8.0))
         .py(px(4.0))
         .rounded(px(theme.ui_style.radius_roles().control.unwrap_or(6.0)))
-        .when(super::is_horizon(theme), |el| {
-            el.rounded_full()
-                .bg(theme.accent_strong)
-                .text_color(theme.on_accent)
-        })
-        .when(super::is_industrial(theme), |el| el.border_b_2())
         .text_size(crate::typography::ui_rems(11.5))
         .when(busy, |el| el.opacity(0.5))
 }
@@ -1017,24 +807,14 @@ pub(crate) fn settings_team_visibility(
     label: &'static str,
     active: bool,
 ) -> gpui::Stateful<gpui::Div> {
-    let text = if super::is_industrial(theme) {
-        crate::popover::tracked_upper(label)
-    } else {
-        label.to_owned()
-    };
+    let text = label.to_owned();
     div()
         .id(SharedString::from(format!("team-visibility-{label}")))
         .px(px(10.0))
         .py(px(5.0))
         .rounded(px(theme.ui_style.radius_roles().control.unwrap_or(6.0)))
-        .when(super::is_horizon(theme), |el| el.rounded_full())
-        .when(super::is_industrial(theme), |el| {
-            el.border_1().border_b_2().border_color(theme.border)
-        })
         .bg(if active {
             theme.accent.opacity(0.15)
-        } else if super::is_horizon(theme) {
-            theme.accent.opacity(0.06)
         } else {
             crate::theme::wash(0.025)
         })
@@ -1053,7 +833,6 @@ pub(crate) fn settings_theme_import_row(
         .p(px(11.0))
         .rounded(px(theme.ui_style.radius_roles().panel.unwrap_or(10.0)))
         .border_1()
-        .when(super::is_industrial(theme), |el| el.border_b_2())
         .border_color(if selected {
             theme.accent.opacity(0.7)
         } else {
@@ -1061,8 +840,6 @@ pub(crate) fn settings_theme_import_row(
         })
         .bg(if selected {
             theme.accent_wash.opacity(0.42)
-        } else if super::is_horizon(theme) {
-            theme.accent.opacity(0.08)
         } else {
             theme.surface_raised.opacity(0.22)
         })
@@ -1134,9 +911,7 @@ pub(crate) fn settings_theme_import_checkbox(
         .id(id)
         .size(px(18.0))
         .rounded(px(theme.ui_style.radius_roles().control.unwrap_or(5.0)))
-        .when(super::is_horizon(theme), |el| el.rounded_full())
         .border_1()
-        .when(super::is_industrial(theme), |el| el.border_b_2())
         .border_color(if selected {
             theme.accent
         } else {
@@ -1162,7 +937,6 @@ pub(crate) fn settings_background_thumbnail(theme: &Theme, path: std::path::Path
         .flex_none()
         .size(px(36.0))
         .rounded(px(radius.unwrap_or(10.0)))
-        .when(super::is_horizon(theme), |el| el.rounded_full())
         .overflow_hidden()
         .border_1()
         .border_color(crate::theme::hairline(0.10))
@@ -1170,7 +944,6 @@ pub(crate) fn settings_background_thumbnail(theme: &Theme, path: std::path::Path
             gpui::img(path)
                 .size(px(34.0))
                 .rounded(px(radius.unwrap_or(9.0)))
-                .when(super::is_horizon(theme), |el| el.rounded_full())
                 .object_fit(gpui::ObjectFit::Cover),
         )
 }
@@ -1247,15 +1020,9 @@ pub(crate) fn settings_import_close(theme: &Theme) -> gpui::Stateful<gpui::Div> 
         .id("theme-import-close")
         .size(px(28.0))
         .rounded(px(theme.ui_style.radius_roles().control.unwrap_or(7.0)))
-        .when(super::is_horizon(theme), |el| el.rounded_full())
         .border_1()
-        .when(super::is_industrial(theme), |el| el.border_b_2())
         .border_color(theme.border)
-        .bg(if super::is_horizon(theme) {
-            theme.accent.opacity(0.1)
-        } else {
-            theme.surface_raised.opacity(0.28)
-        })
+        .bg(theme.surface_raised.opacity(0.28))
         .flex()
         .items_center()
         .justify_center()
@@ -1319,15 +1086,6 @@ pub(crate) fn settings_send_behavior_reset(theme: &Theme) -> gpui::Stateful<gpui
         .id("composer-send-reset")
         .size(px(26.0))
         .rounded(px(theme.ui_style.radius_roles().control.unwrap_or(7.0)))
-        .when(super::is_horizon(theme), |el| {
-            el.rounded_full().bg(theme.accent.opacity(0.08))
-        })
-        .when(super::is_industrial(theme), |el| {
-            el.bg(theme.surface_raised)
-                .border_1()
-                .border_b_2()
-                .border_color(theme.border)
-        })
         .flex()
         .items_center()
         .justify_center()
