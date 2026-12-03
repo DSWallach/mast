@@ -90,6 +90,8 @@ steps:
       visible: "button[name='Retry after failure']"
     criterion: SR-C-2
     caption: The item is now a Coordinator role row, named by its chat like the other role rows.
+  # The outline row's Coordinator rail has no selector (the row is outside
+  # this flow's files); the storyboard frame above shows it.
 
   # SR-C-3: a Lead under the same Lead works; an over-limit pick is refused inline.
   - right_click: "button[name='Search results grouping']"
@@ -100,9 +102,16 @@ steps:
   - click: "#outline-menu-set-role"
     caption: Choose Set Role….
   - expect:
+      visible: "#set-role-popover"
+      timeout_ms: 10000
+    caption: The popover opens beside the row.
+  - expect:
       not_visible: "#set-role-refusal"
+    caption: No refusal shows.
+  - expect:
+      visible: "#set-role-submit-on"
     criterion: SR-C-3.allowed
-    caption: No refusal; the Lead's second sub-role is allowed and Start is live.
+    caption: The Lead's second sub-role is allowed; the popover is open and Start is live.
   - key: "escape"
     caption: Close it, to start the Lead from the menu again.
   - right_click: "button[name='Search results grouping']"
@@ -134,10 +143,14 @@ steps:
   - click: "#outline-menu-set-role"
     caption: Choose Set Role….
   - expect:
-      visible: "#set-role-refusal"
+      text: "This project already runs 4 Leads and Coordinators, the most it can hold"
+      within: "#set-role-refusal"
       timeout_ms: 10000
     criterion: SR-C-3
-    caption: The project already runs four Leads and Coordinators; in Light the refusal shows inline and Start is off.
+    caption: The project already runs four Leads and Coordinators; the refusal says so inline.
+  - expect:
+      visible: "#set-role-submit-off"
+    caption: Start is off while the refusal stands.
   - key: "escape"
     caption: Dismiss it.
   - expect:

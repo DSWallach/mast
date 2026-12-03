@@ -121,7 +121,9 @@ impl Shell {
             .as_deref()
             .map(|snapshot| set_role::adoptable_role_chats(snapshot, &self.state.read(cx).chats, space_id))
             .unwrap_or_default();
-        let refusals = CHOICES.map(|choice| set_role::refusal(snapshot.as_deref(), item_id, choice));
+        let refusals = CHOICES.map(|choice| {
+            set_role::refusal_with_chats(snapshot.as_deref(), &self.state.read(cx).chats, item_id, choice)
+        });
         let (item_title, packet, chains) = match snapshot.as_deref() {
             Some(snapshot) => (
                 snapshot.item(item_id).map(|item| item.title.clone()).unwrap_or_default(),
@@ -583,6 +585,9 @@ fn set_role_card(dialog: &SetRoleDialog, viewport_height: f32, theme: &Theme, cx
     } else {
         submit.on_click(cx.listener(|this, _, _, cx| this.submit_set_role(cx)))
     };
+    // The ui-driver reads Start's state from its wrapper: `-on` when it starts.
+    let submit_state = if blocked { "set-role-submit-off" } else { "set-role-submit-on" };
+    let submit = div().debug_selector(move || submit_state.into()).child(submit);
     let footer = div()
         .flex()
         .flex_row()

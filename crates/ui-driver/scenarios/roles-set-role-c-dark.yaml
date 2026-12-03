@@ -89,10 +89,14 @@ steps:
   - click: "#outline-menu-set-role"
     caption: Choose Set Role….
   - expect:
-      visible: "#set-role-refusal"
+      text: "This project already runs 4 Leads and Coordinators, the most it can hold"
+      within: "#set-role-refusal"
       timeout_ms: 10000
     criterion: SR-C-3.dark
-    caption: The project already runs four Leads and Coordinators; in Dark the refusal shows inline and Start is off.
+    caption: The project already runs four Leads and Coordinators; in Dark the refusal says so inline.
+  - expect:
+      visible: "#set-role-submit-off"
+    caption: Start is off while the refusal stands.
   - key: "escape"
     caption: Dismiss it.
   - expect:
