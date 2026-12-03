@@ -1604,6 +1604,7 @@ impl WorkItemLaunchService {
             execution_root,
             state,
             detail,
+            failover: None,
         })
     }
 
