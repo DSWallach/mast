@@ -222,6 +222,12 @@ When the Manager lands those branches, the merge is already in, so it lands clea
 - In the mockup: header facts as chips, Work open and Context/Project closed with summary chips, tables in place of card lists, the glance rail, and the Needs-you cards grouped by consequence with every kind answerable in place (the edges are T4's) and the origin chat tail beside them.
 - Screens: details, needs-you.
 - Interactive: answer an ask in place; open a closed section.
+- **Addendum, card height cap (David, 2026-12-03; R13).** Put the cap in the shared card component so every place a Needs-you card renders gets it: the Needs you page (required_actions_view.rs / required_actions_ui.rs), the open asks in the Item pane (chat_item_ui.rs), and any popover or menu-bar version.
+  - Max height 340 px (232 px in Compact), taken from the layout tokens, not hard-coded per call site.
+  - The header (kind, title, origin) and the action row (Approve/Decline/…) never scroll away; only the body between them scrolls, with its own scroll handle.
+  - A command or other long monospace text shows 4 lines (3 in Compact) with a fade and `Show all · N lines`; opened, it shows in full and the body scrolls inside the card; `Show less` collapses it.
+  - Mockup: 04-needs-you, "Card height cap" panel below the window, in all three layouts.
+  - Tests: a unit test for the cap per layout; the needs-you preview carries a long-command approval; a ui-flow step expands it and checks the actions are still on screen.
 
 ### T8 · Dialogs (item 9471d3bf; R14)
 - Branch `work/uio-t8-dialogs`. Page: 05-dialogs.
@@ -284,4 +290,10 @@ When the Manager lands those branches, the merge is already in, so it lands clea
 | T10 | 427df61f | 876f132b | work/uio-t10-directives |
 | T11 | 43a7450b | d873acfa | work/uio-t11-swarm-matrix |
 
-T4 and T4b are merged (4beac82f9, 970d8bb70). Merge order: T4, T4b, T5, T9a, then the rest as they clear.
+T4 and T4b are merged (4beac82f9, 970d8bb70). Merge order: T5, T9a, T8 (T8 carries T9a), then T6, T7, T12b, T10, T11 and T9b as they clear.
+- **Engine data gaps found by the page tickets:**
+  - token usage needs per-model prices (`GetPricingStatus`) and a per-model usage split, so T9a can show a cost column;
+  - tool calls have no recorded durations (T6);
+  - there is no file index for the palette (T6);
+  - Lead digests and burn per hour (T11).
+- **T6b** (work/uio-t6b-workspace-rest, a fresh worker after T6 hands in): rail hover actions (open, pin, archive), flat View options, and the composer's effort, context and Auto/Ask controls on top of T5's dock.
