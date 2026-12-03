@@ -267,15 +267,19 @@ fn roles_above<'a>(snapshot: &'a WorkOutlineSnapshot, item_id: &str) -> Vec<&'a 
 
 /// Why the engine's role launch would refuse a new role on `item_id` because
 /// of where it sits in the role tree: under a Coordinator, too deep, its
-/// parent full, or the project full. Mirrors `coordination_tier` and the
-/// launch's counts with the limits from `mast_proto`.
+/// parent full, or the project full, with the limits from `mast_proto`.
+/// Stricter than the engine on one point: any live Coordinator above the
+/// item refuses here (the nearest role in [`roles_above`]), where the engine
+/// only checks the parent chat's role.
 ///
 /// The parent's sub-roles and Workers are counted as the engine counts them:
 /// the parent role chat's unarchived child chats, a sub-role being one whose
 /// chat holds a Lead or Coordinator on another item, Completed or not. Those
 /// counts need `chats`; without them (the Details buttons) they are left to
 /// the popover, which has them.
-fn tier_refusal(snapshot: &WorkOutlineSnapshot, chats: Option<&[mast_proto::Chat]>, item_id: &str) -> Option<String> {
+fn tier_refusal(snapshot: &WorkOutlineSnapshot, counted: Option<Counted<'_>>, item_id: &str) -> Option<String> {
+    let chats = counted.map(|counted| counted.chats);
+    let adopting = counted.and_then(|counted| counted.adopting);
     let above = roles_above(snapshot, item_id);
     let title = |id: &str| snapshot.item(id).map_or_else(String::new, |item| item.title.trim().to_owned());
     let parent = *above.first()?;
@@ -298,7 +302,14 @@ fn tier_refusal(snapshot: &WorkOutlineSnapshot, chats: Option<&[mast_proto::Chat
         }
         if let (Some(chats), Some(parent_chat)) = (chats, parent.current_chat_id.as_deref()) {
             let children: Vec<&mast_proto::Chat> =
-                chats.iter().filter(|chat| chat.parent_chat_id.as_deref() == Some(parent_chat) && !chat.archived).collect();
+                chats
+                .iter()
+                .filter(|chat| {
+                    chat.parent_chat_id.as_deref() == Some(parent_chat)
+                        && !chat.archived
+                        && Some(chat.id.as_str()) != adopting
+                })
+                .collect();
             let sub_roles = children
                 .iter()
                 .filter(|chat| {
@@ -359,14 +370,23 @@ pub(crate) fn refusal(
 }
 
 /// [`refusal`] with the Space's chats, so the parent's sub-role and Worker
-/// counts match the engine's. The popover uses this.
+/// counts match the engine's. `adopting` is the existing chat that would take
+/// the role; like the engine, the counts leave it out. The popover uses this.
 pub(crate) fn refusal_with_chats(
     snapshot: Option<&WorkOutlineSnapshot>,
     chats: &[mast_proto::Chat],
     item_id: &str,
+    adopting: Option<&str>,
     choice: RoleChoice,
 ) -> Option<String> {
-    refusal_with(snapshot, Some(chats), item_id, choice, ITEM_ROLES_SUPPORTED)
+    refusal_with(snapshot, Some(Counted { chats, adopting }), item_id, choice, ITEM_ROLES_SUPPORTED)
+}
+
+/// The chats the launch counts, and the chat being adopted (left out).
+#[derive(Clone, Copy)]
+struct Counted<'a> {
+    chats: &'a [mast_proto::Chat],
+    adopting: Option<&'a str>,
 }
 
 /// Why the Set Lead / Set Coordinator entries are greyed out, if so: only
@@ -386,7 +406,7 @@ pub(crate) fn entry_refusal(snapshot: Option<&WorkOutlineSnapshot>, item_id: &st
 /// testable while the gate is off.
 fn refusal_with(
     snapshot: Option<&WorkOutlineSnapshot>,
-    chats: Option<&[mast_proto::Chat]>,
+    chats: Option<Counted<'_>>,
     item_id: &str,
     choice: RoleChoice,
     item_roles: bool,
@@ -554,7 +574,7 @@ mod tests {
     }
 
     fn tier_with(snapshot: &WorkOutlineSnapshot, chats: &[mast_proto::Chat], item: &str) -> Option<String> {
-        refusal_with(Some(snapshot), Some(chats), item, RoleChoice::Lead, true)
+        refusal_with(Some(snapshot), Some(Counted { chats, adopting: None }), item, RoleChoice::Lead, true)
     }
 
     #[test]
@@ -617,6 +637,17 @@ mod tests {
         assert!(reason.contains(&format!("already has {} Workers", mast_proto::MAX_WORKERS_PER_LEAD)), "{reason}");
         chats[1].archived = true;
         assert_eq!(tier_with(&snapshot, &chats, API_AUTH), None);
+    }
+
+    #[test]
+    fn adopting_one_of_the_leads_own_chats_leaves_it_out_of_the_count() {
+        let mut snapshot = tier_snapshot(&[]);
+        snapshot.standing_roles.push(role(StandingRoleKind::Lead, API, "lead"));
+        let mut chats = vec![chat("lead", None, false)];
+        chats.extend((0..mast_proto::MAX_WORKERS_PER_LEAD).map(|ix| chat(&format!("w{ix}"), Some("lead"), false)));
+        let adopt = |adopting| refusal_with_chats(Some(&snapshot), &chats, API_AUTH, adopting, RoleChoice::Lead);
+        assert!(adopt(None).is_some(), "a new chat would be one Worker too many");
+        assert_eq!(adopt(Some("w0")), None, "the adopted Worker is already counted");
     }
 
     #[test]

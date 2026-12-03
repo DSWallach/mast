@@ -121,9 +121,7 @@ impl Shell {
             .as_deref()
             .map(|snapshot| set_role::adoptable_role_chats(snapshot, &self.state.read(cx).chats, space_id))
             .unwrap_or_default();
-        let refusals = CHOICES.map(|choice| {
-            set_role::refusal_with_chats(snapshot.as_deref(), &self.state.read(cx).chats, item_id, choice)
-        });
+        let refusals = self.set_role_refusals(space_id, item_id, None, cx);
         let (item_title, packet, chains) = match snapshot.as_deref() {
             Some(snapshot) => (
                 snapshot.item(item_id).map(|item| item.title.clone()).unwrap_or_default(),
@@ -248,6 +246,33 @@ fn with_dialog(shell: &mut Shell, cx: &mut Context<Shell>, edit: impl FnOnce(&mu
         edit(dialog);
         cx.notify();
     }
+}
+
+impl Shell {
+    /// The refusal per role, by `RoleChoice::index`. `adopting` is the chat
+    /// picked under "Use an existing chat": the engine leaves it out of its
+    /// parent's counts.
+    fn set_role_refusals(
+        &self,
+        space_id: &str,
+        item_id: &str,
+        adopting: Option<&str>,
+        cx: &Context<Self>,
+    ) -> [Option<String>; 2] {
+        let state = self.state.read(cx);
+        let snapshot = state.work_outline(space_id).snapshot();
+        CHOICES.map(|choice| set_role::refusal_with_chats(snapshot.map(|s| &**s), &state.chats, item_id, adopting, choice))
+    }
+}
+
+/// Recount the refusals after the chat to adopt (or "new chat") changes.
+fn refresh_set_role_refusals(shell: &mut Shell, cx: &mut Context<Shell>) {
+    let Some(WorkOutlineModal::SetRole(dialog)) = shell.work_outline_modal.as_ref() else {
+        return;
+    };
+    let adopting = dialog.use_existing.then(|| dialog.picked.clone()).flatten();
+    let refusals = shell.set_role_refusals(&dialog.space_id, &dialog.item_id, adopting.as_deref(), cx);
+    with_dialog(shell, cx, |dialog| dialog.refusals = refusals);
 }
 
 fn role_key(kind: mast_proto::StandingRoleKind) -> mast_theme::RoleColorKey {
@@ -435,6 +460,7 @@ fn chat_mode(dialog: &SetRoleDialog, theme: &Theme, cx: &mut Context<Shell>) -> 
             .child(label)
             .on_click(cx.listener(move |this, _, _, cx| {
                 with_dialog(this, cx, |dialog| dialog.use_existing = existing);
+                refresh_set_role_refusals(this, cx);
             }))
     };
     div()
@@ -476,6 +502,7 @@ fn existing_chats(dialog: &SetRoleDialog, theme: &Theme, cx: &mut Context<Shell>
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let id = id.clone();
                     with_dialog(this, cx, |dialog| dialog.picked = Some(id));
+                    refresh_set_role_refusals(this, cx);
                 })),
         );
     }
