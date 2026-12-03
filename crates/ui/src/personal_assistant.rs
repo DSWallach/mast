@@ -25,7 +25,7 @@ pub(crate) const NO_CHAT_LABEL: &str = "No Mast Manager chat yet";
 pub(crate) const START_LABEL: &str = "Start Mast Manager";
 
 /// What the Overview slot shows for the Mast Manager.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum MastManagerSlot<'a> {
     /// The first read has not landed: no Start offer yet.
     Loading,
