@@ -13078,7 +13078,7 @@ async fn only_the_space_manager_publishes_the_space_status() {
         "projects": [{ "itemId": rig.item, "name": "Project A", "coordination": "manager", "state": "active", "done": 1, "total": 3 }],
     })
     .to_string();
-    let args = |content: &str| json!({ "title": "Space status", "role": "space-status", "content": content });
+    let args = |content: &str| json!({ "title": "Space status", "role": "space-status", "content": content, "idempotencyKey": "space-status" });
     let published = role_tool(&rig, &sm, "sm-status", "artifact_publish", args(&status)).await.unwrap();
     assert!(published.to_string().contains("artifactId"), "{published}");
     let refused = role_tool(&rig, &manager, "mgr-status", "artifact_publish", args(&status)).await.unwrap_err();
