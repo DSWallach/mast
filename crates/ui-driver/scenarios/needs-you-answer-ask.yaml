@@ -27,9 +27,9 @@ steps:
       visible: "#required-actions-row-8a3490d2df8d7fda8de8ec2329f7082b"
     criterion: needs-you-answer-ask.2
     caption: The Ask stays listed under the Asks filter.
-  # UNVERIFIED: needs a run on Fedora: the reply box is a ComposerInput named by its placeholder,
-  # as in type-then-backspace.yaml.
-  - type: { into: "multilinetextinput[name='Reply…']", text: "Titles only for now." }
+  # Each card's reply box is named "Reply to: <the request's text>", so it is unique when
+  # several Asks are open.
+  - type: { into: "multilinetextinput[name='Reply to: Should search match chat titles only, or transcripts too?']", text: "Titles only for now." }
     caption: Type the answer into the card's reply box.
   - click: "#required-actions-inline-submit-8a3490d2df8d7fda8de8ec2329f7082b"
     caption: Send the answer from the card.

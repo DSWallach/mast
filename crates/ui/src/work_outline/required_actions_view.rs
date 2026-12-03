@@ -1941,8 +1941,10 @@ impl RequiredActionsList {
             let input = if let Some(input) = self.reply_inputs.get(&id) {
                 input.clone()
             } else {
+                let label = format!("Reply to: {}", row.text);
                 let input = cx.new(|cx| {
                     ComposerInput::new("Reply…", cx)
+                        .with_accessibility_label(label)
                         .with_text_metrics(12.0, 18.0)
                         .with_auto_grow()
                 });
