@@ -462,7 +462,7 @@ mod tests {
     fn the_envelope_carries_the_role_and_no_space_manager_text() {
         let text = with_role_envelope("Carry on".into());
         assert!(text.contains("You are the user's Mast Manager"), "{text}");
-        assert!(text.contains("[Mast Manager]"), "{text}");
+        assert!(text.contains("<mast_work_outline_instructions"), "{text}");
         assert!(text.ends_with("\nCarry on"), "{text}");
         assert!(!text.contains("Space's Space Manager"), "{text}");
     }

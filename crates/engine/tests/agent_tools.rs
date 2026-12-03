@@ -15493,7 +15493,9 @@ mod mast_manager {
         assert!(!prompt.contains(space_manager_role), "{prompt}");
         assert!(!prompt.contains(mast_proto::SPACE_MANAGER_ROLE_INSTRUCTION_ID), "{prompt}");
         assert!(prompt.contains("You are the user's Mast Manager"), "{prompt}");
-        assert!(prompt.contains(mast_engine::mast_manager_authority::MAST_MANAGER_ROLE_INSTRUCTION_ID), "{prompt}");
+        // The envelope renders the role's text, not its instruction id.
+        let own_role = mast_engine::mast_manager_authority::mast_manager_role_instructions();
+        assert!(prompt.contains(own_role.lines().nth(2).unwrap().trim()), "{prompt}");
         rig.core.shutdown().await;
     }
 
@@ -15749,6 +15751,15 @@ mod mast_manager {
         }
         for chat in [FOREIGN_MANAGER, FOREIGN_COORDINATOR, FOREIGN_LEAD, FOREIGN_WORKER, FOREIGN_ORPHAN] {
             rig.core.workspace.create_chat(chat, Some(OTHER_SPACE), Some(&rig.core.device_id), None, None).unwrap();
+        }
+        call(rig, methods::WORK_OUTLINE_MUTATE, json!({
+            "op": "updateWorkItem", "workItemId": project, "changes": {"isProject": true},
+            "operationId": "op-foreign-project",
+        }))
+        .await
+        .unwrap();
+        for (chat, item) in [(FOREIGN_MANAGER, &project), (FOREIGN_COORDINATOR, &items[0]), (FOREIGN_LEAD, &items[1])] {
+            assign_chat(rig, &format!("op-assign-{chat}"), chat, item).await;
         }
         let workspace = &rig.core.workspace;
         workspace.adopt_standing_role(StandingRoleKind::Manager, &project, FOREIGN_MANAGER, &[]).unwrap();

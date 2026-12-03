@@ -1919,13 +1919,15 @@ impl Tools {
             );
         }
         // The Mast Manager messages only role holders in another Space; the
-        // engine decides on the live designation.
+        // engine decides on the live designation. This is an early, clearer
+        // refusal only: delivery is checked again engine-side, so a reply
+        // without a verdict lets the send through to that check.
         if origin.is_some_and(|o| o.personal_assistant) {
             let reply = self
                 .mast
                 .agent_tool(agent_tool_names::PROJECT_SCOPE_CHATS, json!({ "mastManagerMessageTo": chat.id }))
                 .await?;
-            if reply["allowed"] != true {
+            if reply["allowed"] == false {
                 let reason = reply["reason"].as_str().unwrap_or("refused: the Mast Manager may not message this chat");
                 anyhow::bail!("{reason}");
             }
