@@ -28,6 +28,7 @@ pub mod notifications;
 pub mod quota_caps;
 pub mod quota_headroom;
 pub mod shortcuts;
+pub(crate) mod space_manager;
 pub mod token_usage;
 pub mod widgets;
 pub mod workflow_pack;

@@ -267,6 +267,8 @@ pub(crate) enum Presenter {
     Image,
     Options,
     Review,
+    /// The Space Manager's briefing (`space-status`).
+    SpaceStatus,
     Text,
     Source,
     Compare,
@@ -567,6 +569,7 @@ impl ArtifactTab {
             (_, Some(ArtifactBody::Image { .. })) => Presenter::Image,
             (_, Some(ArtifactBody::Options(_))) => Presenter::Options,
             (_, Some(ArtifactBody::Review(_))) => Presenter::Review,
+            (_, Some(ArtifactBody::SpaceStatus(_))) => Presenter::SpaceStatus,
             (_, Some(ArtifactBody::Text(_))) => Presenter::Text,
             (_, Some(ArtifactBody::Invalid(message))) => Presenter::Message(message.clone()),
             _ if self.loading => Presenter::Loading,
@@ -639,14 +642,14 @@ impl ArtifactTab {
         cx: &mut Context<Self>,
     ) {
         self.loading = false;
-        let kind = self
+        let (kind, role) = self
             .artifact(cx)
-            .map(|artifact| artifact.kind)
+            .map(|artifact| (artifact.kind, artifact.role))
             .unwrap_or_default();
         self.body = reply
             .as_ref()
             .ok()
-            .map(|reply| model::body_for(kind, reply));
+            .map(|reply| model::body_for_role(kind, role.as_deref(), reply));
         self.content = Some(reply);
         self.present(window, cx);
         cx.emit(ArtifactTabEvent::Changed);
@@ -686,6 +689,7 @@ impl ArtifactTab {
             }
             ArtifactBody::Options(_)
             | ArtifactBody::Review(_)
+            | ArtifactBody::SpaceStatus(_)
             | ArtifactBody::Text(_)
             | ArtifactBody::Invalid(_) => {}
         }
@@ -1576,6 +1580,10 @@ impl ArtifactTab {
                     .children(highlights)
                     .into_any_element()
             }
+            Presenter::SpaceStatus => match &self.body {
+                Some(ArtifactBody::SpaceStatus(status)) => self.render_space_status(status, theme, cx),
+                _ => message("Loading\u{2026}".into()),
+            },
             Presenter::Text => match &self.body {
                 Some(ArtifactBody::Text(text)) => {
                     Self::render_text(text.clone(), theme, "artifact-text")
@@ -1589,6 +1597,59 @@ impl ArtifactTab {
             Presenter::Compare => self.render_compare(theme, cx),
             Presenter::SideBySide => self.render_side_by_side(theme, cx),
         }
+    }
+}
+
+impl ArtifactTab {
+    /// The Space Manager's briefing. Asks open the chat that raised the
+    /// matching Required Action (the Space Manager's when none matches), where
+    /// the card answers it; role chat pills open that chat.
+    fn render_space_status(
+        &self,
+        status: &mast_proto::SpaceStatus,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use crate::overview::space_briefing::{BriefingAction, briefing_view, render_briefing};
+        let artifact = self.artifact(cx);
+        let space_id = artifact.as_ref().map(|artifact| artifact.space_id.clone()).unwrap_or_default();
+        let host_chat = artifact.and_then(|artifact| artifact.chat_id);
+        let state = self.state.read(cx);
+        let snapshot = state.work_outline(&space_id).snapshot().cloned();
+        let title = |chat_id: &str| {
+            state
+                .chats
+                .iter()
+                .find(|chat| chat.id == chat_id)
+                .and_then(|chat| chat.title.clone())
+                .filter(|title| !title.trim().is_empty())
+        };
+        let view = briefing_view(status, model::now_ms(), snapshot.as_deref(), &title);
+        let shell = self.shell.clone();
+        let this = cx.entity().downgrade();
+        let on_action = Rc::new(move |action: BriefingAction, window: &mut Window, cx: &mut App| {
+            let chat = match action {
+                BriefingAction::OpenChat(chat) => Some(chat),
+                BriefingAction::Ask { dedupe_key, .. } => snapshot
+                    .as_ref()
+                    .and_then(|snapshot| {
+                        snapshot.user_action_requests.iter().find(|request| {
+                            request.state == mast_proto::UserActionRequestState::Open
+                                && request.dedupe_key.as_deref() == Some(dedupe_key.as_str())
+                        })
+                    })
+                    .map(|request| request.chat_id.clone())
+                    .or_else(|| host_chat.clone()),
+                BriefingAction::Retry => {
+                    this.update(cx, |tab, cx| tab.load(None, window, cx)).ok();
+                    None
+                }
+            };
+            if let (Some(chat), Some(shell)) = (chat, shell.as_ref().and_then(|shell| shell.upgrade())) {
+                shell.update(cx, |shell, cx| shell.open_chat(chat, cx));
+            }
+        });
+        render_briefing(&view, theme, on_action)
     }
 }
 

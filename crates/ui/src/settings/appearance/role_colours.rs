@@ -5,9 +5,10 @@ use crate::settings::{self, SavePolicy};
 use crate::theme::{contrast_ratio, hue_distance};
 
 /// Every role in the role list, then Pinned, in the order the section lists them.
-pub(super) const VISIBLE_ROLES: [RoleColorKey; 7] = [
+pub(super) const VISIBLE_ROLES: [RoleColorKey; 8] = [
     RoleColorKey::Coordinator,
     RoleColorKey::ProjectManager,
+    RoleColorKey::SpaceManager,
     RoleColorKey::Lead,
     RoleColorKey::Verifier,
     RoleColorKey::Reviewer,
@@ -565,7 +566,7 @@ mod tests {
         let labels = VISIBLE_ROLES.map(RoleColorKey::label);
         assert_eq!(
             labels,
-            ["Coordinator", "Manager", "Lead", "Verifier", "Reviewer", "Worker", "Pinned"]
+            ["Coordinator", "Manager", "Space Manager", "Lead", "Verifier", "Reviewer", "Worker", "Pinned"]
         );
         // Each entry gets a light and a dark value from every preset.
         for key in VISIBLE_ROLES {

@@ -942,6 +942,30 @@ impl Theme {
             .unwrap_or_else(|| self.role_grey(0.7))
     }
 
+    /// The Space Manager's magenta (the Pink preset in this appearance), kept
+    /// clear in hue of the six item and project roles. When the palette or
+    /// accent already uses that hue, the roomiest hue left, else a neutral.
+    pub fn space_manager_accent(&self) -> Hsla {
+        let taken = [
+            self.manager_accent(),
+            self.lead_paint(),
+            self.pinned_accent(),
+            self.coordinator_accent(),
+            self.verifier_accent(),
+            self.reviewer_accent(),
+            self.worker_accent(),
+        ];
+        let clear = |color: Hsla| {
+            taken
+                .iter()
+                .all(|other| other.s < 0.15 || hue_distance(color, *other) > 0.12)
+        };
+        self.resolve_outline_color(OutlineColor::Preset(AccentPreset::Pink))
+            .filter(|&magenta| clear(magenta))
+            .or_else(|| self.extra_role_accent(&taken))
+            .unwrap_or_else(|| self.role_grey(0.75))
+    }
+
     /// Workers are the plainest role: a hue clear of every other role when the
     /// palette has one left, otherwise a quiet neutral.
     fn worker_accent(&self) -> Hsla {
@@ -1032,7 +1056,8 @@ impl Theme {
         }
         match key {
             RoleColorKey::Pinned => self.pinned_accent(),
-            RoleColorKey::ProjectManager | RoleColorKey::SpaceManager => self.manager_accent(),
+            RoleColorKey::ProjectManager => self.manager_accent(),
+            RoleColorKey::SpaceManager => self.space_manager_accent(),
             RoleColorKey::Lead => self.manager_accent().opacity(0.6),
             RoleColorKey::Coordinator => self.coordinator_accent(),
             RoleColorKey::Verifier => self.verifier_accent(),
@@ -1048,7 +1073,7 @@ impl Theme {
         }
         match self.role_colors(key).border {
             OutlineColor::ThemeDefault if key == RoleColorKey::SpaceManager => {
-                Some(self.manager_accent())
+                Some(self.role_strip(RoleColorKey::SpaceManager))
             }
             border => self.resolve_outline_color(border),
         }
@@ -2313,8 +2338,8 @@ mod tests {
                     assert_eq!(theme.role_strip(Lead).h, manager.h);
                     assert_eq!(theme.role_strip(ProjectManager), manager);
                     assert_eq!(theme.role_strip(Lead), manager.opacity(0.6));
-                    assert_eq!(theme.role_strip(SpaceManager), theme.role_strip(ProjectManager));
-                    assert_eq!(theme.role_border(SpaceManager), Some(manager));
+                    assert_eq!(theme.role_strip(SpaceManager), theme.space_manager_accent());
+                    assert_eq!(theme.role_border(SpaceManager), Some(theme.space_manager_accent()));
                     assert_eq!(theme.role_strip(MastManager).a, 0.0);
                     assert_eq!(theme.assistant_slot_border(), theme.border);
                     assert_eq!(theme.pinned_role_border(), Some(pinned));
@@ -2365,10 +2390,11 @@ mod tests {
         RoleColorKey::Worker,
     ];
 
-    /// The seven entries the Role colours section lists.
-    const SECTION_ROLE_KEYS: [RoleColorKey; 7] = [
+    /// The eight entries the Role colours section lists.
+    const SECTION_ROLE_KEYS: [RoleColorKey; 8] = [
         RoleColorKey::Coordinator,
         RoleColorKey::ProjectManager,
+        RoleColorKey::SpaceManager,
         RoleColorKey::Lead,
         RoleColorKey::Verifier,
         RoleColorKey::Reviewer,

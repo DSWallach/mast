@@ -62,6 +62,7 @@ mod details_width;
 mod github_host;
 mod layout;
 mod sidebar;
+pub(crate) mod space_briefing;
 pub(crate) use sidebar::OverviewNavigation;
 mod top_sessions;
 mod initialization;
