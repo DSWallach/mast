@@ -2895,6 +2895,219 @@ async fn automatic_handoff_parks_when_a_manual_handoff_changes_the_owner() {
     rig.core.shutdown().await;
 }
 
+/// A Manager (with one Worker) whose automatic hand-off failed right after
+/// `fault`: the role is reserved for the successor and the Worker moved to
+/// it. The first attempt runs; later ones wait while `permits` is 0, each
+/// permit letting one more through.
+async fn interrupted_automatic_handoff(
+    rig: &Rig, tag: &str, fault: LaunchStep, parent: Option<&str>,
+) -> (String, String, mast_proto::PendingStandingHandOff, Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+
+    let source = launch(rig, &manager_params(rig, &format!("{tag}-source"), "Start managing")).await.unwrap().chat_id;
+    settle(rig, &source).await;
+    if let Some(parent) = parent {
+        rig.core.workspace.create_chat_with_parent(parent, Some(SPACE), Some(DEVICE), None, None, None).unwrap();
+        assert!(rig.core.workspace.set_chat_parent(&source, Some(parent), "test", 1).unwrap());
+    }
+    let worker = format!("{tag}-worker");
+    rig.core.workspace.create_chat_with_parent(&worker, Some(SPACE), Some(DEVICE), None, None, Some(source.clone())).unwrap();
+    let permits = Arc::new(AtomicUsize::new(0));
+    let first = Arc::new(AtomicBool::new(true));
+    let (gate, owner) = (permits.clone(), source.clone());
+    rig.core.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(move |event, chat| {
+        if event != "automatic_handoff_attempt" || chat != owner || first.swap(false, SeqCst) {
+            return false;
+        }
+        gate.fetch_update(SeqCst, SeqCst, |left| left.checked_sub(1)).is_err()
+    })));
+    rig.core.test_inject_work_item_launch_fault(fault);
+    let threshold = format!("Threshold turn for {tag}");
+    rig.mock.hold_matching(Some(threshold.as_str()));
+    continue_chat(rig, &source, &format!("{tag}-trigger"), &threshold).await.unwrap();
+    wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains(&threshold)), "threshold turn").await;
+    rig.core.doc_host.open(&source).unwrap().doc().update_context_usage(Some(92), Some(100)).unwrap();
+    rig.mock.hold_matching(None);
+    rig.mock.release();
+    wait_for(|| rig.core.workspace.part_done_hand_off_from(&source).is_some(), "the reserved, part-done hand-off").await;
+    let pending = rig.core.workspace.part_done_hand_off_from(&source).unwrap();
+    assert_eq!(manager_chat(rig).as_deref(), Some(source.as_str()));
+    assert_eq!(rig.core.workspace.chat(&worker).unwrap().unwrap().parent_chat_id.as_deref(), Some(pending.to_chat_id.as_str()));
+    (source, worker, pending, permits)
+}
+
+fn saved_intents(rig: &Rig) -> Vec<Value> {
+    std::fs::read(rig.root.join("data/automatic-manager-handoffs.json")).ok()
+        .and_then(|bytes| serde_json::from_slice::<Vec<Value>>(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn has_notice(rig: &Rig, chat: &str, needle: &str) -> bool {
+    rig.core.doc_host.open(chat).unwrap().doc().read_entries().unwrap().iter().any(|entry| entry.parts.iter()
+        .any(|part| matches!(part, mast_doc::MessagePart::Text { text, .. } if text.contains(needle))))
+}
+
+// Regression (07c92b4e): the successor's first turn started after the launch
+// stopped waiting, and the source never fell quiet again, so the commit never
+// ran: the successor worked as Manager without the role's scope.
+#[tokio::test(flavor = "multi_thread")]
+async fn automatic_handoff_commits_a_started_successor_while_the_source_stays_busy() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let (source, worker, pending, permits) =
+        interrupted_automatic_handoff(&rig, "busy-source", LaunchStep::TurnQueued, Some("busy-source-parent")).await;
+    let successor = pending.to_chat_id.clone();
+    wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains("coordinator hand-off")),
+        "the successor's first turn to start").await;
+    settle(&rig, &successor).await;
+    // The user keeps the old Manager busy, as on the real desktop.
+    let busy = "The user keeps talking to the old Manager";
+    rig.mock.hold_matching(Some(busy));
+    continue_chat(&rig, &source, "busy-source-user", busy).await.unwrap();
+    wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains(busy)), "busy source turn").await;
+    assert_eq!(manager_chat(&rig).as_deref(), Some(source.as_str()));
+    permits.store(usize::MAX, SeqCst);
+    wait_for(|| manager_chat(&rig).as_deref() == Some(successor.as_str()), "the started successor to take the role").await;
+    wait_for(|| rig.core.workspace.chat(&source).unwrap().unwrap().archived, "the source to be retired").await;
+    assert!(rig.core.workspace.part_done_hand_off_from(&source).is_none());
+    assert_eq!(rig.core.workspace.chat(&worker).unwrap().unwrap().parent_chat_id.as_deref(), Some(successor.as_str()));
+    publish_manager_status(&rig.core, &rig.client, &successor, "busy-source-successor-status").await;
+    wait_for(|| saved_intents(&rig).is_empty(), "the intent to clear").await;
+    rig.mock.hold_matching(None);
+    rig.mock.release();
+    rig.core.shutdown().await;
+}
+
+// Regression (07c92b4e): a parked intent whose successor was moved under
+// another parent (by its own parent's hand-off) failed forever on the parent
+// check of the launch it froze.
+#[tokio::test(flavor = "multi_thread")]
+async fn parked_automatic_handoff_resumes_after_its_successor_was_reparented() {
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let (source, worker, pending, _permits) =
+        interrupted_automatic_handoff(&rig, "moved-successor", LaunchStep::WorkersTransferred, Some("moved-old-parent")).await;
+    let successor = pending.to_chat_id.clone();
+    rig.core.workspace.create_chat_with_parent("moved-new-parent", Some(SPACE), Some(DEVICE), None, None, None).unwrap();
+    assert!(rig.core.workspace.set_chat_parent(&successor, Some("moved-new-parent"), "test", 2).unwrap());
+
+    // Restart with the intent parked, as a conflicting change left it.
+    let Rig { _tmp, core, mock, client, root, repo, item } = rig;
+    drop(client);
+    core.shutdown().await;
+    drop(core);
+    let path = root.join("data/automatic-manager-handoffs.json");
+    let mut intents: Vec<Value> = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(intents.len(), 1);
+    intents[0]["parked"] = json!(true);
+    std::fs::write(&path, serde_json::to_vec(&intents).unwrap()).unwrap();
+    let registry = HarnessRegistry::new();
+    registry.register(Arc::new(mock.clone()));
+    let core = EngineCore::assemble(&root.join("data"), Arc::new(registry), HarnessId::Mock, None).unwrap();
+    let client = mast_rpc::memory_client(core.rpc_service());
+    let rig = Rig { _tmp, core, mock, client, root, repo, item };
+
+    wait_for(|| manager_chat(&rig).as_deref() == Some(successor.as_str()), "the parked intent to resume").await;
+    wait_for(|| rig.core.workspace.chat(&source).unwrap().unwrap().archived, "the source to be retired").await;
+    assert_eq!(rig.core.workspace.chat(&successor).unwrap().unwrap().parent_chat_id.as_deref(), Some("moved-new-parent"));
+    assert_eq!(rig.core.workspace.chat(&worker).unwrap().unwrap().parent_chat_id.as_deref(), Some(successor.as_str()));
+    publish_manager_status(&rig.core, &rig.client, &successor, "moved-successor-status").await;
+    wait_for(|| saved_intents(&rig).is_empty(), "the intent to clear").await;
+    rig.core.shutdown().await;
+}
+
+// Regression (07c92b4e): a parked intent that cannot finish (its successor was
+// archived) held the role reservation forever and blocked every hand-off.
+#[tokio::test(flavor = "multi_thread")]
+async fn parked_automatic_handoff_that_cannot_finish_is_cancelled_visibly() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let (source, worker, pending, permits) =
+        interrupted_automatic_handoff(&rig, "dead-successor", LaunchStep::WorkersTransferred, None).await;
+    let successor = pending.to_chat_id.clone();
+    rig.core.workspace.set_chat_archived(&successor, true).unwrap();
+    permits.store(usize::MAX, SeqCst);
+    wait_for(|| has_notice(&rig, &source, "was cancelled"), "a visible cancellation notice").await;
+    assert!(has_notice(&rig, &source, "Automatic handoff paused"));
+    wait_for(|| saved_intents(&rig).is_empty(), "the intent to clear").await;
+    // Whole: the source keeps the role with no reservation and its Worker.
+    assert_eq!(manager_chat(&rig).as_deref(), Some(source.as_str()));
+    let role = rig.core.workspace.standing_role_of_chat(&source).unwrap();
+    assert!(rig.core.workspace.pending_standing_hand_off(role.role, &role.scope_item_id).is_none());
+    assert!(rig.core.workspace.part_done_hand_off_from(&source).is_none());
+    assert!(!rig.core.workspace.chat(&source).unwrap().unwrap().archived);
+    assert!(rig.core.workspace.chat(&successor).unwrap().unwrap().archived);
+    assert_eq!(rig.core.workspace.chat(&worker).unwrap().unwrap().parent_chat_id.as_deref(), Some(source.as_str()));
+    publish_manager_status(&rig.core, &rig.client, &source, "dead-successor-source-status").await;
+    rig.core.sessions.agent_tokens().manager_status().set_test_hook(None);
+    // And it can hand off again.
+    let next = hand_off_by_hand(&rig, &source, "dead-successor-next").await;
+    assert_eq!(rig.core.workspace.chat(&worker).unwrap().unwrap().parent_chat_id.as_deref(), Some(next.as_str()));
+    wait_for(|| rig.core.workspace.chat(&source).unwrap().unwrap().archived, "the source to be retired").await;
+    rig.core.shutdown().await;
+}
+
+// Regression (07c92b4e): the user's manual hand-off was refused while a parked
+// automatic intent held the reservation.
+#[tokio::test(flavor = "multi_thread")]
+async fn manual_handoff_replaces_a_parked_automatic_handoff() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let (source, worker, pending, permits) =
+        interrupted_automatic_handoff(&rig, "replaced-intent", LaunchStep::WorkersTransferred, None).await;
+    let automatic = pending.to_chat_id.clone();
+    // One more attempt: it conflicts and parks, and the watcher is held off
+    // the retry so only the manual hand-off can act on the parked intent.
+    rig.core.workspace.set_chat_archived(&automatic, true).unwrap();
+    permits.store(1, SeqCst);
+    wait_for(|| saved_intents(&rig).first().is_some_and(|intent| intent["parked"] == json!(true)), "the intent to park").await;
+    assert_eq!(manager_chat(&rig).as_deref(), Some(source.as_str()));
+
+    let manual = hand_off_by_hand(&rig, &source, "replaced-intent-manual").await;
+    assert_ne!(manual, automatic);
+    assert!(has_notice(&rig, &source, "a manual hand-off replaced it"));
+    assert!(saved_intents(&rig).is_empty());
+    assert_eq!(rig.core.workspace.chat(&worker).unwrap().unwrap().parent_chat_id.as_deref(), Some(manual.as_str()));
+    wait_for(|| rig.core.workspace.chat(&source).unwrap().unwrap().archived, "the source to be retired").await;
+    publish_manager_status(&rig.core, &rig.client, &manual, "replaced-intent-status").await;
+    rig.core.sessions.agent_tokens().manager_status().set_test_hook(None);
+    rig.core.shutdown().await;
+}
+
+// The refusal path: a manual hand-off during an automatic one still in flight
+// is refused and changes nothing; the automatic one then finishes whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn manual_handoff_refused_during_a_live_automatic_handoff_leaves_no_half_state() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let (source, worker, pending, permits) =
+        interrupted_automatic_handoff(&rig, "refused-manual", LaunchStep::WorkersTransferred, None).await;
+    let operation = "refused-manual-op";
+    let refused = rig.client.call(methods::HAND_OFF_ORCHESTRATOR, json!({
+        "chatId": source, "summary": "Continue managing", "archive": true, "operationId": operation,
+    })).await.unwrap_err();
+    assert!(refused.to_string().contains("already in progress"), "{refused}");
+    assert!(rig.core.workspace.chat(&derive_id(operation, roles::CHAT)).unwrap().is_none());
+    assert_eq!(manager_chat(&rig).as_deref(), Some(source.as_str()));
+    assert_eq!(rig.core.workspace.part_done_hand_off_from(&source), Some(pending.clone()));
+    assert!(!rig.core.workspace.chat(&source).unwrap().unwrap().archived);
+    assert_eq!(rig.core.workspace.chat(&worker).unwrap().unwrap().parent_chat_id.as_deref(), Some(pending.to_chat_id.as_str()));
+    assert!(saved_intents(&rig).first().is_some_and(|intent| intent["parked"] != json!(true)));
+    permits.store(usize::MAX, SeqCst);
+    wait_for(|| manager_chat(&rig).as_deref() == Some(pending.to_chat_id.as_str()), "the automatic hand-off to finish").await;
+    wait_for(|| rig.core.workspace.chat(&source).unwrap().unwrap().archived, "the source to be retired").await;
+    rig.core.sessions.agent_tokens().manager_status().set_test_hook(None);
+    rig.core.shutdown().await;
+}
+
 async fn overflow_encoded_handoff_revision(rig: &Rig) {
     use mast_doc::registry::work_outline::KIND_WORK_ITEM_INSTRUCTIONS;
 
