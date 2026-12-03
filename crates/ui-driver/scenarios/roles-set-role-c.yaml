@@ -78,7 +78,7 @@ steps:
       visible: "text='Coordinator':nth(1)"
       timeout_ms: 10000
     criterion: SR-C-2
-    caption: "Keyboard navigation" is now a Coordinator role row, beside "Dark theme polish".
+    caption: Keyboard navigation is now a Coordinator role row, beside Dark theme polish.
 
   # SR-C-3: a Lead under the same Lead works; an over-limit pick is refused inline.
   - right_click: "button[name='Search results grouping']"
@@ -106,7 +106,7 @@ steps:
   - expect:
       visible: "text='Lead':nth(1)"
       timeout_ms: 10000
-    caption: "Search results grouping" is now a Lead role row.
+    caption: Search results grouping is now a Lead role row.
   - right_click: "button[name='Export transcript']"
     caption: Open the menu of "Export transcript", a fifth role in the project.
   - click: "#outline-menu-set-lead"
