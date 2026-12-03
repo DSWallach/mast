@@ -452,6 +452,7 @@ impl ApprovedBuildHost for ApprovedHost<'_> {
             },
             workspace: &self.service.workspace,
             admin_space: None,
+            space_manager_space: None,
             personal_assistant: false,
             manager_scope: None,
             role_scope: None,

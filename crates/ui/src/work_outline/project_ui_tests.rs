@@ -395,6 +395,7 @@ fn manager_slot_flow_adopts_a_chat_shows_its_settings_and_hands_it_off(cx: &mut 
         state: mast_proto::StandingRoleState::Idle,
         worker_model: None,
         read_only: None,
+        disabled_at_ms: None,
     });
     set(vcx, &snapshot);
     assert!(row_bounds(vcx, "project-manager-use-existing".into()).is_none());

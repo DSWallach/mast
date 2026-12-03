@@ -26,8 +26,16 @@ Choose **New chat** to continue in Start Chat, or **Existing…** to give the ro
 
 - the item sits under a Coordinator, which cannot start sub-roles;
 - its Workers would be deeper than three levels below the Manager;
-- the Lead above it already has two sub-roles;
+- the Lead above it already has two sub-roles, or six Workers;
 - the project already runs four Leads and Coordinators.
+
+## Space Manager
+
+Each Space can have one Space Manager, which you turn on and off. A chat holding the role has the same Space-wide powers as an admin chat for that Space only. It can organise the whole outline, archive any chat in the Space, read and message every chat there, start workers in any item outside a coordinated project, and set a project's coordination. An outline change to more than 10 items waits for your **Approve bulk change** unless you turn on **Skip bulk confirmation**. A chat that also has your admin grant uses the grant's settings.
+
+The Space Manager never edits files or lands work. Its own runs and every worker it starts are read-only. It can still message chats that can write, because coordinating them is its job; read-only limits only its own runs and its workers.
+
+Turning the role off takes its rights away at the chat's next call, drops its pending wakes, and tells the chat once. Workers it started keep running. Turning the role on again starts with no chat and continues the same chain. A chat that ever held the role stays read-only. A Space hosted on an older device cannot start a Space Manager. A Space Manager needs a harness with a read-only mode, so Antigravity cannot hold the role.
 
 ## Colours
 

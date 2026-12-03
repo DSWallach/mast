@@ -258,6 +258,10 @@ pub struct ManagerGuard {
     /// The batch's shared budget: the step is refused if it would affect more
     /// than what is left, and its effects are debited once it commits.
     pub budget: Option<std::sync::Arc<crate::admin::BatchBudget>>,
+    /// A Space Manager's step: the whole Space is in reach, so `root` and the
+    /// scope lists are unused (`request_item` must be an item of the Space). The writer re-checks that the chat still holds
+    /// the Space's live Space Manager role, then the plan and the budget.
+    pub space_manager: bool,
 }
 
 /// Digest of what a step will touch. The preview binds the approval to it and
@@ -385,6 +389,18 @@ impl ManagerGuard {
         space_id: &str,
         synced: bool,
     ) -> Result<usize, WorkOutlineError> {
+        if self.space_manager {
+            if doc.space_manager_space_of_chat(&self.chat_id).as_deref() != Some(space_id) {
+                return Err(WorkOutlineError::unauthorized(
+                    "the Space Manager role was turned off or handed off; nothing was changed",
+                ));
+            }
+            let snapshot = doc.work_outline_snapshot(space_id, synced);
+            if self.request_item.as_ref().is_some_and(|item| snapshot.item(item).is_none()) {
+                return Err(WorkOutlineError::unauthorized("approval requests belong on an item of the Space"));
+            }
+            return self.charge(&snapshot);
+        }
         let holds = doc.standing_role_of_chat(&self.chat_id).is_some_and(|role| {
             role.role == mast_proto::StandingRoleKind::Manager && role.scope_item_id == self.root
         });
@@ -425,20 +441,24 @@ impl ManagerGuard {
         {
             return Err(WorkOutlineError::unauthorized("approval requests belong on the managed project item"));
         }
-        // Last, because it reserves: the step may affect no more items than
-        // the batch has left. Reserved before the write (and persisted), so a
-        // crash after it can only over-count; the caller refunds if the write
-        // does not commit.
+        self.charge(&snapshot)
+    }
+
+    /// Last, because it reserves: the step may affect no more items than the
+    /// batch has left. Reserved before the write (and persisted), so a crash
+    /// after it can only over-count; the caller refunds if the write does not
+    /// commit.
+    fn charge(&self, snapshot: &WorkOutlineSnapshot) -> Result<usize, WorkOutlineError> {
         if self
             .effects
             .iter()
-            .any(|(op, item, expected)| !expected.is_empty() && step_plan_digest(&snapshot, op, item) != *expected)
+            .any(|(op, item, expected)| !expected.is_empty() && step_plan_digest(snapshot, op, item) != *expected)
         {
             return Err(WorkOutlineError::unauthorized(
                 "the items this step affects changed since the preview; ask again. Nothing was changed",
             ));
         }
-        let charge: usize = self.effects.iter().map(|(op, item, _)| step_effects(&snapshot, op, item)).sum();
+        let charge: usize = self.effects.iter().map(|(op, item, _)| step_effects(snapshot, op, item)).sum();
         if let Some(budget) = &self.budget
             && !budget.reserve(charge)
         {

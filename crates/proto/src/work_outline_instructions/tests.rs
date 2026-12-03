@@ -1521,6 +1521,7 @@ fn the_manager_role_text_follows_the_projects_worker_model() {
             model: Some("gpt-codex".into()),
         }),
         read_only: None,
+        disabled_at_ms: None,
     };
     let stacked = stack_manager_role_entry(Vec::new(), Some(&role));
     assert!(stacked[0].text.contains("gpt-codex"));
@@ -1586,6 +1587,7 @@ fn the_meter_counts_the_role_of_the_projects_worker_model() {
             model: Some("a-worker-model-with-a-long-name".into()),
         }),
         read_only: None,
+        disabled_at_ms: None,
     };
     let default_chars = role_chars_of(None);
     let model_chars = role_chars_of(Some(&role));

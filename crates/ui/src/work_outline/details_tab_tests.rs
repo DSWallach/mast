@@ -17,6 +17,7 @@ fn role(kind: StandingRoleKind, scope: &str, chat: Option<&str>) -> StandingRole
         state: StandingRoleState::Idle,
         worker_model: None,
         read_only: None,
+        disabled_at_ms: None,
     }
 }
 

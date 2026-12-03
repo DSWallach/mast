@@ -327,6 +327,11 @@ impl AgentToolsService {
             })
         });
         let Some(role) = role else { return false };
+        // A Space Manager's work is the whole Space, which never completes:
+        // its chat stays until the user turns the role off or it hands off.
+        if role.role == Kind::SpaceManager {
+            return role.disabled_at_ms.is_none();
+        }
         if !matches!(role.role, Kind::Manager | Kind::Lead | Kind::Coordinator) {
             return false;
         }

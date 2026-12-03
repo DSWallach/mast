@@ -346,6 +346,17 @@ pub mod methods {
     /// `mast_proto::AdoptManagerChatParams` → `AdoptManagerChatReply`.
     /// Forwardable to the chat's host (`manager-adopt-v1`).
     pub const ADOPT_MANAGER_CHAT: &str = "AdoptManagerChat";
+    /// Turn a Space's Space Manager on or off.
+    /// `mast_proto::SetSpaceManagerEnabledParams` → `SetSpaceManagerEnabledReply`.
+    pub const SET_SPACE_MANAGER_ENABLED: &str = "SetSpaceManagerEnabled";
+    /// Start a new chat as a Space's Space Manager.
+    /// `mast_proto::StartSpaceManagerParams` → `StartSpaceManagerReply`.
+    /// Forwarded to the Space's host (`space-manager-v1`).
+    pub const START_SPACE_MANAGER: &str = "StartSpaceManager";
+    /// The user's "Skip bulk confirmation" choice for a Space Manager.
+    /// `mast_proto::SetSpaceManagerBulkConfirmationParams` → `null`. Never in
+    /// the `mast_manage` catalog.
+    pub const SET_SPACE_MANAGER_BULK_CONFIRMATION: &str = "SetSpaceManagerBulkConfirmation";
     /// Make a chat a child of another chat (or detach it).
     /// `mast_proto::ReparentChatParams` → `ReparentChatReply`.
     /// Forwardable to the chat's host (`chat-reparent-v1`).

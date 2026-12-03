@@ -159,6 +159,7 @@ fn current_setting_reads_the_composed_layer_for_a_project_worker_model_a_space_w
         state: StandingRoleState::Idle,
         worker_model: Some(srm("codex", "gpt-5")),
         read_only: None,
+        disabled_at_ms: None,
     });
     let project = current_setting(&snapshot, fixture_ids::LAUNCH, LaunchRole::Worker).unwrap();
     assert_eq!(project.model, FieldSetting::Value(srm("codex", "gpt-5")), "the Manager's workerModel is the project's Worker model");

@@ -3696,6 +3696,7 @@ mod tests {
             state: crate::StandingRoleState::Idle,
             worker_model: None,
             read_only: None,
+            disabled_at_ms: None,
         };
         let mut a = WorkOutlineSnapshot::unavailable("s", true, 1);
         a.standing_roles = vec![role.clone()];
@@ -3725,6 +3726,7 @@ mod tests {
             state: crate::StandingRoleState::Idle,
             worker_model: None,
             read_only: None,
+            disabled_at_ms: None,
         }
     }
 

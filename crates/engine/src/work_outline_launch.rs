@@ -59,6 +59,8 @@ use crate::execution_scope::{
 use crate::sessions::SessionsEngine;
 use crate::workspace_host::WorkspaceHost;
 
+mod space_manager_launch;
+
 /// Shared deterministic launch identities, including standalone scheduled chats.
 pub(crate) fn scheduled_id(operation: &str, role: &str) -> String {
     derive_id(operation, role)
@@ -2686,6 +2688,14 @@ No active workers.");
             self.check_automatic_handoff(intent, &chat_id)?;
         }
 
+        self.check_space_manager_worker(p, &space_id)?;
+        // Test seam: a Space Manager's worker held between its two
+        // coordination checks, so a test can change coordination meanwhile.
+        while p.parent_chat_id.is_some()
+            && self.sessions.agent_tokens().manager_status().test_hook("space_manager_worker_hold", &p.operation_id)
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         // ── 3. Chat ──
         self.ensure_chat(
             &chat_id,
@@ -2918,6 +2928,7 @@ No active workers.");
         };
 
         // ── 7. first Turn, last ──
+        self.check_space_manager_worker(p, &space_id)?;
         if let Some(kind) = p.standing_role
             && self
                 .workspace

@@ -12,6 +12,10 @@ pub enum StandingRoleKind {
     Lead,
     /// A Coordinator bound to one work item: writes and lands, never has role children.
     Coordinator,
+    /// The Space Manager: one per Space, scoped by the Space id (not an
+    /// item). Read-only, never lands; enabled while its row exists and
+    /// `disabledAtMs` is absent.
+    SpaceManager,
 }
 
 impl StandingRoleKind {
@@ -21,6 +25,7 @@ impl StandingRoleKind {
             Self::Assistant => "assistant",
             Self::Lead => "lead",
             Self::Coordinator => "coordinator",
+            Self::SpaceManager => "spaceManager",
         }
     }
 }
@@ -85,9 +90,19 @@ pub struct StandingRole {
     /// chose) means on; see [`StandingRole::manager_runs_read_only`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_only: Option<bool>,
+    /// When a Space Manager was turned off (ms since the epoch). The row and
+    /// its chain stay so turning it back on continues the chain. Absent on
+    /// every other role and on an enabled Space Manager.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled_at_ms: Option<i64>,
 }
 
 impl StandingRole {
+    /// Whether this role is a Space Manager that is turned on.
+    pub fn is_enabled_space_manager(&self) -> bool {
+        self.role == StandingRoleKind::SpaceManager && self.disabled_at_ms.is_none()
+    }
+
     /// Whether a project's Manager runs read-only: on unless the project
     /// turned it off. A project with no role record yet is on.
     pub fn manager_runs_read_only(role: Option<&Self>) -> bool {
@@ -485,6 +500,7 @@ mod tests {
             state: StandingRoleState::Idle,
             worker_model: None,
             read_only: None,
+            disabled_at_ms: None,
         };
         assert_eq!(role.predecessors(), ["a", "b"]);
     }

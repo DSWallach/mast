@@ -173,6 +173,12 @@ pub mod capabilities {
     /// `DismissDirectiveCopy`, `DismissOwedUpdate` and `ImportDirectives`
     /// RPCs). Peers without it show "peer cannot retire".
     pub const DIRECTIVE_RETIRE_V1: &str = "directive-retire-v1";
+    /// The host knows the Space Manager role (`spaceManager` role rows,
+    /// `SetSpaceManagerEnabled`, `StartSpaceManager`,
+    /// `SetSpaceManagerBulkConfirmation`). A Space Manager launch is never
+    /// forwarded to an owner without it: an older owner skips the role row,
+    /// so the role stays inert there.
+    pub const SPACE_MANAGER_V1: &str = "space-manager-v1";
 
     /// Per-harness token: `work-outline-instruction-envelope-v1/<harness>`,
     /// where `<harness>` is the harness id's wire spelling (`claude-code`,
@@ -232,6 +238,7 @@ pub mod capabilities {
         DIRECTIVE_LEDGER_V1,
         PEER_KEYED_CALL_V1,
         DIRECTIVE_RETIRE_V1,
+        SPACE_MANAGER_V1,
     ];
 
     pub fn current() -> Vec<String> {
@@ -383,7 +390,8 @@ mod tests {
                     "role-model-defaults-v1",
                     "directive-ledger-v1",
                     "peer-keyed-call-v1",
-                    "directive-retire-v1"
+                    "directive-retire-v1",
+                    "space-manager-v1"
                 ],
             })
         );
