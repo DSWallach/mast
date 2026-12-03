@@ -80,17 +80,20 @@ pub fn project_digest(route: &DigestRoute, from: &str, report: &str, done: bool)
     digest.bounded().render()
 }
 
-/// When `space_id`'s current Space status says it was written
-/// (`updatedAtMs`), or 0 when it has none or it cannot be read.
+/// When `space_id`'s current Space status was written: the earlier of what
+/// it says (`updatedAtMs`, agent-supplied) and when Mast recorded it, or 0
+/// when it has none or it cannot be read.
 pub fn space_status_updated_at(workspace: &WorkspaceHost, space_id: &str) -> i64 {
     workspace
         .artifacts_of_space(space_id)
         .into_iter()
         .filter(|artifact| artifact.archived_at.is_none())
         .filter(|artifact| artifact.role.as_deref().is_some_and(mast_proto::is_space_status_role))
-        .filter_map(|artifact| std::fs::read_to_string(&artifact.stored_path).ok())
-        .filter_map(|content| mast_proto::validate_space_status(&content).ok())
-        .map(|status| status.updated_at_ms)
+        .filter_map(|artifact| {
+            let content = std::fs::read_to_string(&artifact.stored_path).ok()?;
+            let status = mast_proto::validate_space_status(&content).ok()?;
+            Some(status.updated_at_ms.min(artifact.updated_at))
+        })
         .max()
         .unwrap_or(0)
 }

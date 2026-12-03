@@ -89,6 +89,8 @@ fn io_error(what: &str, path: &Path, error: impl std::fmt::Display) -> ArtifactE
 pub const WATCH_INTERVAL: Duration = Duration::from_secs(2);
 /// Ledger key prefix of the marker fallback's "imported once" marks.
 const MARKER_LEDGER_PREFIX: &str = "artifact-marker:";
+/// How far ahead of this device's clock a Space status may say it was written.
+const SPACE_STATUS_MAX_AHEAD_MS: i64 = 5 * 60 * 1000;
 
 // ── git helpers (synchronous; callers run on blocking threads) ──────────────
 
@@ -3399,7 +3401,12 @@ impl ArtifactsService {
         if self.workspace().space_manager_space_of_chat(&caller.chat_id).as_deref() != Some(caller.space_id.as_str()) {
             return Err(invalid("only this Space's Space Manager publishes the Space status"));
         }
-        mast_proto::validate_space_status(content).map_err(ArtifactError::invalid)?;
+        let status = mast_proto::validate_space_status(content).map_err(ArtifactError::invalid)?;
+        // The time is the agent's to write: one ahead of the clock would hold
+        // off the stale-status nudge.
+        if status.updated_at_ms > chrono::Utc::now().timestamp_millis() + SPACE_STATUS_MAX_AHEAD_MS {
+            return Err(invalid("`updatedAtMs` is in the future: use the current time in epoch milliseconds"));
+        }
         let dir = tempfile::tempdir().map_err(|e| ArtifactError::io(e.to_string()))?;
         let source = dir.path().join("space-status.md");
         std::fs::write(&source, content)
