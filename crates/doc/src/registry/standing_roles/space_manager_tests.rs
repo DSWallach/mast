@@ -133,7 +133,8 @@ fn space_manager_peer_race_converges_and_keeps_both_operations() {
     let base = a.row(KIND_STANDING_ROLES, &id).unwrap();
     a.take_pushable();
     let mut b = RegistryDoc::new("dev-b");
-    let _ = b.apply_rows(1, vec![base.clone()]);
+    let space_row = a.row(KIND_SPACES, SPACE).unwrap();
+    let _ = b.apply_rows(1, vec![space_row, base.clone()]);
     a.set_space_manager_enabled(SPACE, false, "off-a").unwrap();
     b.set_space_manager_skip_bulk_confirmation(SPACE, true, "skip-b").unwrap();
     b.set_space_manager_enabled(SPACE, true, "on-b").unwrap();

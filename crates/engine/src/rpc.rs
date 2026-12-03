@@ -4536,9 +4536,9 @@ impl RpcService for EngineRpc {
                 let p: mast_proto::AdoptManagerChatParams = parse_params(params)?;
                 self.adopt_manager_chat_rpc(p).await
             }
-            methods::SET_SPACE_MANAGER_ENABLED
-            | methods::SET_SPACE_MANAGER_BULK_CONFIRMATION
-            | methods::START_SPACE_MANAGER => self.space_manager_rpc(method, params).await,
+            methods::SET_SPACE_MANAGER_ENABLED | methods::SET_SPACE_MANAGER_BULK_CONFIRMATION | methods::START_SPACE_MANAGER => {
+                self.space_manager_rpc(method, params).await
+            }
             methods::REPARENT_CHAT => {
                 let p: mast_proto::ReparentChatParams = parse_params(params)?;
                 self.reparent_chat_rpc(p).await
