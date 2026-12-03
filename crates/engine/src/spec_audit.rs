@@ -73,7 +73,8 @@ pub struct AuditShard {
 impl AuditShard {
     /// The key that tells shards of one commit apart; the first is the bare commit.
     pub fn sha_key(&self, sha: &str) -> String {
-        if self.index == 0 { sha.to_owned() } else { format!("{sha}#s{}", self.index) }
+        // The total is part of the key: a re-plan into other shards never replays a stale one.
+        if self.total <= 1 { sha.to_owned() } else { format!("{sha}#s{}of{}", self.index, self.total) }
     }
 }
 
@@ -193,14 +194,16 @@ pub fn plan_shards(
         .collect())
 }
 
-/// Whether the merge-gate `pr-review` evidence ends in a CLEAR verdict. The
-/// last verdict line wins; no verdict line is not clear.
+/// Whether the merge-gate `pr-review` evidence is CLEAR. Only lines prefixed
+/// `pr-review:` or `VERDICT:` count; the last one wins and must say exactly
+/// `CLEAR`. No such line, or any other word, is not clear.
 pub fn pr_review_is_clear(evidence: &str) -> bool {
-    let verdict = evidence.lines().map(str::trim).rev().find_map(|line| {
-        let line = line.strip_prefix("pr-review:").or_else(|| line.strip_prefix("VERDICT:")).map(str::trim).unwrap_or(line);
-        matches!(line, "CLEAR" | "CHANGES REQUESTED" | "NOT CLEAR" | "BLOCKED").then_some(line)
-    });
-    verdict == Some("CLEAR")
+    evidence
+        .lines()
+        .map(str::trim)
+        .rev()
+        .find_map(|line| line.strip_prefix("pr-review:").or_else(|| line.strip_prefix("VERDICT:")))
+        .is_some_and(|verdict| verdict.trim() == "CLEAR")
 }
 
 /// One verdict from every shard's report (`None` when it never reported), the
@@ -324,7 +327,7 @@ mod tests {
         let shards = plan_shards("spec", &reqs, &packet, "").unwrap();
         assert_eq!(shards.len(), 2);
         assert_eq!(shards[0].req_ids, ids(&["REQ-1", "REQ-2"]));
-        assert_eq!(shards[1].sha_key("abc"), "abc#s1");
+        assert_eq!(shards[1].sha_key("abc"), "abc#s1of2");
         // Every requirement is audited exactly once.
         let all: Vec<_> = shards.iter().flat_map(|s| s.req_ids.clone()).collect();
         assert_eq!(all, reqs);
@@ -349,7 +352,10 @@ mod tests {
     #[test]
     fn pr_review_must_end_clear() {
         assert!(pr_review_is_clear("notes\npr-review: CLEAR"));
-        assert!(pr_review_is_clear("CLEAR"));
+        assert!(!pr_review_is_clear("CLEAR"), "a bare CLEAR is ignored");
+        assert!(!pr_review_is_clear("pr-review: CLEAR\nCLEAR"), "a bare CLEAR after a prefixed verdict is ignored too");
+        assert!(!pr_review_is_clear("pr-review: CLEAR\nnotes\npr-review: FAILED"));
+        assert!(!pr_review_is_clear("pr-review: MOSTLY CLEAR"));
         assert!(!pr_review_is_clear("pr-review: CLEAR\nVERDICT: CHANGES REQUESTED"));
         assert!(!pr_review_is_clear("looks fine"));
         assert!(!pr_review_is_clear(""));
@@ -359,16 +365,16 @@ mod tests {
     fn the_audit_is_clear_only_when_every_part_is() {
         let clear = Some("VERDICT: CLEAR".to_owned());
         let owed = LivingDocRow { doc_id: "repo:a.md".into(), drift_status: DocDriftStatus::OwedUpdate, ..Default::default() };
-        assert!(resolve_audit(&[clear.clone(), clear.clone()], "CLEAR", &[]).clear);
-        let missing = resolve_audit(&[clear.clone(), None], "CLEAR", &[]);
+        assert!(resolve_audit(&[clear.clone(), clear.clone()], "pr-review: CLEAR", &[]).clear);
+        let missing = resolve_audit(&[clear.clone(), None], "pr-review: CLEAR", &[]);
         assert!(!missing.clear && missing.gaps[0].contains("shard 2/2"), "{missing:?}");
-        let gap = resolve_audit(&[Some("GAP REQ-2: no export\nVERDICT: GAPS".into())], "CLEAR", &[]);
+        let gap = resolve_audit(&[Some("GAP REQ-2: no export\nVERDICT: GAPS".into())], "pr-review: CLEAR", &[]);
         assert_eq!(gap.gaps, ["REQ-2: no export"]);
         let review = resolve_audit(&[clear.clone()], "pr-review: CHANGES REQUESTED", &[]);
         assert!(review.gaps[0].starts_with("pr-review:"));
-        let drift = resolve_audit(&[clear], "CLEAR", &[owed]);
+        let drift = resolve_audit(&[clear], "pr-review: CLEAR", &[owed]);
         assert!(drift.gaps[0].starts_with("doc drift: repo:a.md"));
-        assert!(!resolve_audit(&[], "CLEAR", &[]).clear);
+        assert!(!resolve_audit(&[], "pr-review: CLEAR", &[]).clear);
     }
 
     /// D-2: an audit starts only from an explicit Manager call, so nothing in the
