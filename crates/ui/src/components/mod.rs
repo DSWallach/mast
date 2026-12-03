@@ -12,7 +12,7 @@ pub(crate) use settings_parts::{
     settings_autosave_choice, settings_background_thumbnail, settings_choice,
     settings_compact_action, settings_destination, settings_device_switcher,
     settings_error_strip, settings_ghost_action, settings_import_close,
-    settings_import_error, settings_import_mode, settings_import_warning, settings_layout_card, settings_layout_description,
+    settings_import_error, settings_import_mode, settings_import_warning, settings_layout_card,
     settings_meta_line, settings_option_card, settings_page_header, settings_page_subtitle,
     settings_picker, settings_report_panel, settings_row_tile, settings_row_tile_tinted,
     settings_row_title, settings_send_behavior_group, settings_send_behavior_option,

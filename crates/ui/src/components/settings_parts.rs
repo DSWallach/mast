@@ -115,6 +115,7 @@ pub(crate) fn settings_layout_card(
             offset: gpui::point(px(0.0), px(0.0)),
             blur_radius: px(0.0),
             spread_radius: px(2.0),
+            inset: false,
         }]))
         .bg(theme.bg)
         .cursor_pointer()
