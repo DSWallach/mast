@@ -1,1 +1,0 @@
-- Fix: a Lead's Workers are no longer read-only. A Lead's own runs are restricted to read-only at dispatch, like a Manager's, while its stored sandbox stays within the Manager's and caps its Workers, so they can edit, run commands and build. This holds for a Lead's first run and for hand-off successors.
