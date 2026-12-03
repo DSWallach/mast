@@ -931,7 +931,7 @@ impl Theme {
     pub fn space_manager_accent(&self) -> Hsla {
         let taken = self.first_role_accents();
         let clear = |color: Hsla| {
-            taken.iter().all(|other| hue_clear(color, *other, ROLE_HUE_GAP))
+            taken.iter().all(|other| hue_clear(color, flatten(*other, self.bg), ROLE_HUE_GAP))
                 && hue_clear(color, self.danger, ALERT_HUE_FLOOR)
                 && hue_clear(color, self.warning, ALERT_HUE_FLOOR)
         };
@@ -998,7 +998,12 @@ impl Theme {
     /// the palette's own saturation and lightness has clearly more room.
     fn roomiest_role_hue(&self, taken: &[Hsla], gap: f32, alert_gap: f32) -> Option<Hsla> {
         const ANSI_BONUS: f32 = 0.04;
-        let saturated: Vec<Hsla> = taken.iter().copied().filter(|color| color.s >= 0.15).collect();
+        // Compare hues as painted: a translucent accent drifts over the page.
+        let saturated: Vec<Hsla> = taken
+            .iter()
+            .map(|&color| flatten(color, self.bg))
+            .filter(|color| color.s >= 0.15)
+            .collect();
         let room = |color: Hsla| {
             saturated
                 .iter()
@@ -2266,12 +2271,15 @@ pub(crate) fn hue_distance(a: Hsla, b: Hsla) -> f32 {
 }
 
 /// The hue gap the Role colours similarity check asks of two role colours.
-const ROLE_HUE_GAP: f32 = 0.12;
+pub(crate) const ROLE_HUE_GAP: f32 = 0.12;
 /// The smallest hue gap a later role default keeps from danger and warning.
 const ALERT_HUE_FLOOR: f32 = 0.05;
 /// (role gap, danger and warning gap) tiers a later role default tries in
 /// order. The last tier is the floor the role-colour test holds every
 /// default to, outside its listed exceptions.
+/// The smallest hue gap two default role colours keep: the last of
+/// [`ROLE_HUE_TIERS`]. Settings warns about a pair of defaults only below it.
+pub(crate) const ROLE_HUE_FLOOR: f32 = ROLE_HUE_TIERS[ROLE_HUE_TIERS.len() - 1].0;
 const ROLE_HUE_TIERS: [(f32, f32); 4] = [
     (ROLE_HUE_GAP, 0.08),
     (ROLE_HUE_GAP, ALERT_HUE_FLOOR),
@@ -2492,7 +2500,7 @@ mod tests {
                             let (fa, fb) = (flatten(fill, theme.bg), flatten(theme.role_strip(*b), theme.bg));
                             if fa.s >= 0.15 && fb.s >= 0.15 {
                                 assert!(
-                                    super::hue_distance(fa, fb) >= 0.12,
+                                    super::hue_distance(fa, fb) >= super::ROLE_HUE_FLOOR,
                                     "{} {selection:?} {a:?} vs {b:?} hues too close",
                                     variant.id
                                 );
@@ -2521,7 +2529,7 @@ mod tests {
     fn role_colours_are_clear_hues_in_every_builtin_theme() {
         use RoleColorKey::*;
         let roles = [Pinned, ProjectManager, Lead, Coordinator, Verifier, Reviewer, SpaceManager, Worker];
-        let floor = super::ROLE_HUE_TIERS[super::ROLE_HUE_TIERS.len() - 1].0;
+        let floor = super::ROLE_HUE_FLOOR;
         let mut misses = Vec::new();
         for appearance in [mast_theme::Appearance::Light, mast_theme::Appearance::Dark] {
             for variant in ThemeRegistry::builtin().variants_for(appearance) {
@@ -2553,9 +2561,6 @@ mod tests {
                             continue;
                         }
                         let distance = super::hue_distance(fa, fb);
-                        if distance < super::ROLE_HUE_GAP {
-                            eprintln!("SOFT {} {a:?}~{b:?} {distance:.3}", variant.id);
-                        }
                         if distance < floor {
                             miss(format!("{a:?}~{b:?}"), format!("{distance:.3}"));
                         }

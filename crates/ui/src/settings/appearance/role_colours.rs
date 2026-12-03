@@ -2,7 +2,7 @@ use super::*;
 use mast_theme::{Color, OutlineColor, RoleColorKey, RoleColors};
 
 use crate::settings::{self, SavePolicy};
-use crate::theme::{contrast_ratio, hue_distance};
+use crate::theme::{ROLE_HUE_FLOOR, ROLE_HUE_GAP, contrast_ratio, hue_distance};
 
 /// Every role in the role list, then Pinned, in the order the section lists them.
 pub(super) const VISIBLE_ROLES: [RoleColorKey; 8] = [
@@ -91,7 +91,12 @@ fn role_colour_warnings(theme: &Theme) -> Vec<SharedString> {
                 continue;
             }
             let other_fill = theme.role_strip(*other);
-            if fill.s >= 0.15 && other_fill.s >= 0.15 && hue_distance(fill, other_fill) < 0.12 {
+            // Eight defaults can't all keep the full gap in a crowded
+            // palette, so two defaults warn only below the floor the theme
+            // guarantees; a colour the user picked keeps the full gap.
+            let chosen = |key: RoleColorKey| theme.role_colors(key).highlight != OutlineColor::ThemeDefault;
+            let gap = if chosen(key) || chosen(*other) { ROLE_HUE_GAP } else { ROLE_HUE_FLOOR };
+            if fill.s >= 0.15 && other_fill.s >= 0.15 && hue_distance(fill, other_fill) < gap {
                 warnings.push(SharedString::from(format!(
                     "{} and {} have similar highlights.",
                     other.label(),
