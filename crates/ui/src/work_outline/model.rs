@@ -1211,10 +1211,16 @@ fn missing_chat(chat_id: &str, space_id: &str) -> OutlineChat {
 }
 
 /// `chat` with the Reviewer or Verifier it holds now as its role: the
-/// standing role comes first, the launch role is the fallback.
+/// standing role comes first, the launch role is the fallback. An archived
+/// chat has left its item, as the registry rules for a vacated Reviewer or
+/// Verifier, so it shows neither: its row is a plain Worker's.
 fn with_check_role(chat: &OutlineChat, check_roles: &HashMap<String, mast_proto::LaunchRole>) -> OutlineChat {
     let mut chat = chat.clone();
-    if let Some(role) = check_roles.get(&chat.id) {
+    if chat.archived {
+        if matches!(chat.launch_role, Some(mast_proto::LaunchRole::Reviewer | mast_proto::LaunchRole::Verifier)) {
+            chat.launch_role = Some(mast_proto::LaunchRole::Worker);
+        }
+    } else if let Some(role) = check_roles.get(&chat.id) {
         chat.launch_role = Some(*role);
     }
     chat
@@ -1854,6 +1860,35 @@ pub(crate) mod tests {
         let row_role = |id: &str| model.rows.iter().find(|r| r.chat().is_some_and(|c| c.chat.id == id)).and_then(OutlineRow::row_role);
         assert_eq!(row_role(CHAT_AUTH), Some(RowRole::Reviewer));
         assert_eq!(row_role(CHAT_UI), Some(RowRole::Verifier), "no standing role: the launch role");
+    }
+
+    #[test]
+    fn an_archived_check_role_holder_shows_no_rail() {
+        let mut snapshot = project_snapshot(Some(manager_role(API, Some(CHAT_API), &[CHAT_API])));
+        let mut reviewer = manager_role(API_AUTH, Some(CHAT_AUTH), &[CHAT_AUTH]);
+        reviewer.role = StandingRoleKind::Reviewer;
+        reviewer.id = mast_proto::standing_role_id(StandingRoleKind::Reviewer, API_AUTH);
+        snapshot.standing_roles.push(reviewer);
+        let mut chats = fixture_chats("s1");
+        for chat in &mut chats {
+            if chat.id == CHAT_AUTH {
+                // Still the registry's holder, but archived: the role is vacated.
+                chat.archived = true;
+                chat.launch_role = Some(mast_proto::LaunchRole::Reviewer);
+            } else if chat.id == CHAT_UI {
+                chat.archived = true;
+                chat.launch_role = Some(mast_proto::LaunchRole::Verifier);
+            }
+        }
+        let spaces = [ready("s1", "Repo", snapshot)];
+        let mut options = opts();
+        options.show_archived = true;
+        let model = flatten(&spaces, &chats, &HashSet::new(), &options);
+        let row_role = |id: &str| model.rows.iter().find(|r| r.chat().is_some_and(|c| c.chat.id == id)).and_then(OutlineRow::row_role);
+        for id in [CHAT_AUTH, CHAT_UI] {
+            assert!(model.rows.iter().any(|r| r.chat().is_some_and(|c| c.chat.id == id)), "{id} is listed");
+            assert_eq!(row_role(id), Some(RowRole::Worker), "{id}: archived, so no Reviewer or Verifier rail");
+        }
     }
 
     #[test]

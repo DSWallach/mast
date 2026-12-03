@@ -199,3 +199,25 @@ steps:
     caption: Start is off while the refusal stands.
   - key: "escape"
     caption: Dismiss it.
+  # SR-C-4 outline: a Verifier joins the Reviewer on the same item; both rows carry their rail and label.
+  - right_click: "button[name='Keyboard navigation']"
+    caption: Open the menu of "Keyboard navigation" once more.
+  - click: "#outline-menu-set-role"
+    caption: Choose Set Role….
+  - click: "#set-role-card-verifier"
+    caption: Pick the Verifier card; one Verifier may sit beside the Reviewer.
+  - click: "#set-role-mode-existing"
+    caption: Use an existing chat.
+  - click: "#set-role-adopt:*"
+    caption: Pick the first chat that can take the role.
+  - click: "#set-role-submit"
+    caption: Use this chat as the item's Verifier.
+  - expect:
+      visible: "#outline-rail-reviewer"
+    caption: The Reviewer row keeps its rail.
+  - expect:
+      visible: "#outline-rail-verifier"
+      not_visible: "#set-role-popover"
+      timeout_ms: 10000
+    criterion: SR-C-4.outline.light
+    caption: The outline shows a Reviewer row and a Verifier row, each with its rail and label.

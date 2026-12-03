@@ -56,7 +56,7 @@ A Space status dated more than 5 minutes ahead is refused. If the Space status i
 
 ## Outline
 
-In the outline, a role's row shows its role with a slim rail along the left edge and a label, such as **MANAGER**, **LEAD** or **REVIEWER**, in the role's colour. The row itself is never tinted. Coordinator, Manager, Lead, Reviewer and Verifier rows always show their rail and label. A Coordinator, Manager or Lead rail follows whoever holds the role now: after a hand-off, or when Set Role gives the role to another chat, the earlier chat's row loses that rail. A Reviewer or Verifier row shows the role its chat holds now; a chat that no longer holds one keeps the Reviewer or Verifier it was launched as.
+In the outline, a role's row shows its role with a slim rail along the left edge and a label, such as **MANAGER**, **LEAD** or **REVIEWER**, in the role's colour. The row itself is never tinted. Coordinator, Manager, Lead, Reviewer and Verifier rows always show their rail and label. A Coordinator, Manager or Lead rail follows whoever holds the role now: after a hand-off, or when Set Role gives the role to another chat, the earlier chat's row loses that rail. A Reviewer or Verifier row shows the role its chat holds now; a chat that no longer holds one keeps the Reviewer or Verifier it was launched as. An archived chat has left its item, so its row shows no Reviewer or Verifier rail.
 
 Worker rows stay plain unless you turn on **Worker colour** (see [Colours](#colours)). A chat outside any project, and the Personal Assistant, have no role and stay plain.
 
