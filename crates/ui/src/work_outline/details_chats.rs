@@ -48,19 +48,24 @@ impl WorkItemDetails {
         let summary = chats_summary(counts.total, counts.working, counts.needs_you);
         Some(self.section("chats", "Chats", summary, false, theme, cx, move |this, cx| {
             let behavior = theme.ui_style.behavior;
-            let show_item = behavior.side_column && rows.iter().any(|row| row.item_title.is_some());
-            let show_open = behavior.labels == crate::ui_style::LabelMode::All;
+            // The docked details pane (320 px at least) keeps status, chat
+            // and actions; the full-page Item tab adds the rest.
+            let wide = this.panel_surface;
+            let show_item = wide && behavior.side_column && rows.iter().any(|row| row.item_title.is_some());
+            let show_open = wide && behavior.labels == crate::ui_style::LabelMode::All;
             let now = chrono::Utc::now();
             let mut columns = vec![TableColumn::fixed("", 14.0), TableColumn::flex("Chat")];
             if show_item {
                 columns.push(TableColumn::fixed("Item", 140.0));
             }
-            columns.extend([
-                TableColumn::fixed("Model", 110.0),
-                TableColumn::fixed("Branch", 150.0),
-                TableColumn::numeric("Updated", 64.0),
-                TableColumn::fixed("", if show_open { 160.0 } else { 96.0 }),
-            ]);
+            if wide {
+                columns.extend([
+                    TableColumn::fixed("Model", 110.0),
+                    TableColumn::fixed("Branch", 150.0),
+                    TableColumn::numeric("Updated", 64.0),
+                ]);
+            }
+            columns.push(TableColumn::fixed("", if show_open { 160.0 } else { 96.0 }));
             let col = |label: &str| columns.iter().find(|column| column.label == label).copied().expect("column");
             let chat_rows = rows.into_iter().enumerate().map(|(ix, row)| {
                 let missing = row.status.is_none();
@@ -86,9 +91,11 @@ impl WorkItemDetails {
                     .when(show_item, |el| {
                         el.child(details_table_cell(&col("Item"), theme).child(details_table_text(row.item_title.unwrap_or_else(|| "This item".into()), true, theme)))
                     })
-                    .child(details_table_cell(&col("Model"), theme).child(details_table_text(row.model.unwrap_or_else(|| "—".into()), true, theme)))
-                    .child(details_table_cell(&col("Branch"), theme).child(details_table_text(row.branch.unwrap_or_else(|| "—".into()), true, theme)))
-                    .child(details_table_cell(&col("Updated"), theme).child(details_table_text(updated, true, theme)))
+                    .when(wide, |el| {
+                        el.child(details_table_cell(&col("Model"), theme).child(details_table_text(row.model.unwrap_or_else(|| "—".into()), true, theme)))
+                            .child(details_table_cell(&col("Branch"), theme).child(details_table_text(row.branch.unwrap_or_else(|| "—".into()), true, theme)))
+                            .child(details_table_cell(&col("Updated"), theme).child(details_table_text(updated, true, theme)))
+                    })
                     .child(
                         details_table_cell(columns.last().expect("actions column"), theme)
                             .justify_end()
@@ -178,17 +185,18 @@ impl WorkItemDetails {
         let needing = rows.iter().filter(|row| row.needs_you > 0).count();
         let summary = items_summary(rows.len(), needing);
         Some(self.section("items", "Items", summary, false, theme, cx, move |this, cx| {
-            let show_lead = theme.ui_style.behavior.labels == crate::ui_style::LabelMode::All;
+            // The docked details pane drops Lead and Updated to fit 320 px.
+            let wide = this.panel_surface;
+            let show_lead = wide && theme.ui_style.behavior.labels == crate::ui_style::LabelMode::All;
             let now = chrono::Utc::now();
             let mut columns = vec![TableColumn::flex("Item"), TableColumn::fixed("Status", 110.0)];
             if show_lead {
                 columns.push(TableColumn::fixed("Lead", 120.0));
             }
-            columns.extend([
-                TableColumn::numeric("Chats", 50.0),
-                TableColumn::numeric("Needs you", 70.0),
-                TableColumn::numeric("Updated", 64.0),
-            ]);
+            columns.extend([TableColumn::numeric("Chats", 50.0), TableColumn::numeric("Needs you", 70.0)]);
+            if wide {
+                columns.push(TableColumn::numeric("Updated", 64.0));
+            }
             let col = |label: &str| columns.iter().find(|column| column.label == label).copied().expect("column");
             let table_rows = rows.into_iter().enumerate().map(|(ix, row)| {
                 let (glyph, label, color) = chips::status_style(row.status, theme);
@@ -212,7 +220,9 @@ impl WorkItemDetails {
                     .child(details_table_cell(&col("Needs you"), theme).when(row.needs_you > 0, |el| {
                         el.child(item_fact_chip("work-item-child-needs-you", None, row.needs_you.to_string(), FactTone::Warning, theme))
                     }))
-                    .child(details_table_cell(&col("Updated"), theme).child(details_table_text(required_actions::age_label(row.updated_at, now), true, theme)))
+                    .when(wide, |el| {
+                        el.child(details_table_cell(&col("Updated"), theme).child(details_table_text(required_actions::age_label(row.updated_at, now), true, theme)))
+                    })
                     .on_click(cx.listener(move |_, _, _, cx| {
                         cx.emit(DetailsEvent::OpenItem {
                             space_id: space_id.clone(),

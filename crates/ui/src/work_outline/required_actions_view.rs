@@ -2707,13 +2707,15 @@ impl RequiredActionsList {
             if self.approval_draft.as_ref().is_some_and(|(_, draft_request, draft_question, _)| draft_request == request_id && draft_question == &question.id) {
                 let cwd = self.approval_draft.as_ref().and_then(|(_, _, _, rule)| rule.cwd_scope.clone()).unwrap_or_else(|| "Any permitted directory".into());
                 card_body = card_body.child(div().text_color(theme.text_muted).child(SharedString::from(format!("Scope: {cwd}"))))
-                    .child(self.approval_label_input.clone()).child(self.approval_prefix_input.clone())
-                    .child(div().flex().gap(px(4.0))
-                        .child(Self::button(SharedString::from(format!("approval-save-{id}")), "Save and enable", true, theme)
-                            .debug_selector(move || save_selector.clone())
-                            .on_click(cx.listener(|this, _, _, cx| this.save_pending_approval(cx))))
-                        .child(Self::button(SharedString::from(format!("approval-cancel-{id}")), "Cancel", true, theme)
-                            .on_click(cx.listener(|this, _, _, cx| { this.approval_draft = None; cx.notify(); }))));
+                    .child(self.approval_label_input.clone()).child(self.approval_prefix_input.clone());
+                // The rule's Save and Cancel join the pinned actions so a
+                // scrolled body never hides them.
+                actions = actions.child(div().flex().gap(px(4.0))
+                    .child(Self::button(SharedString::from(format!("approval-save-{id}")), "Save and enable", true, theme)
+                        .debug_selector(move || save_selector.clone())
+                        .on_click(cx.listener(|this, _, _, cx| this.save_pending_approval(cx))))
+                    .child(Self::button(SharedString::from(format!("approval-cancel-{id}")), "Cancel", true, theme)
+                        .on_click(cx.listener(|this, _, _, cx| { this.approval_draft = None; cx.notify(); }))));
             }
             actions = actions.child(buttons_row);
             let card = crate::components::needs_card_capped(

@@ -49,7 +49,10 @@ pub fn needs_command_toggle_label(text: &str, expanded: bool) -> String {
 /// column whose children are a [`needs_card_head`], a [`needs_card_body`]
 /// and a [`needs_card_actions`].
 pub fn needs_card_capped<E: Styled>(card: E, theme: &Theme) -> E {
-    card.max_h(px(theme.ui_style.tokens.needs_card_max_h))
+    // `flex_none`: clipping drops the card's automatic minimum height, so
+    // without it a long list would squeeze cards below their content.
+    card.flex_none()
+        .max_h(px(theme.ui_style.tokens.needs_card_max_h))
         .overflow_hidden()
 }
 
