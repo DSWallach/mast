@@ -222,6 +222,12 @@ When the Manager lands those branches, the merge is already in, so it lands clea
 - In the mockup: header facts as chips, Work open and Context/Project closed with summary chips, tables in place of card lists, the glance rail, and the Needs-you cards grouped by consequence with every kind answerable in place (the edges are T4's) and the origin chat tail beside them.
 - Screens: details, needs-you.
 - Interactive: answer an ask in place; open a closed section.
+- **Addendum, card height cap (David, 2026-12-03; R13).** Put the cap in the shared card component so every place a Needs-you card renders gets it: the Needs you page (required_actions_view.rs / required_actions_ui.rs), the open asks in the Item pane (chat_item_ui.rs), and any popover or menu-bar version.
+  - Max height 340 px (232 px in Compact), taken from the layout tokens, not hard-coded per call site.
+  - The header (kind, title, origin) and the action row (Approve/Decline/…) never scroll away; only the body between them scrolls, with its own scroll handle.
+  - A command or other long monospace text shows 4 lines (3 in Compact) with a fade and `Show all · N lines`; opened, it shows in full and the body scrolls inside the card; `Show less` collapses it.
+  - Mockup: 04-needs-you, "Card height cap" panel below the window, in all three layouts.
+  - Tests: a unit test for the cap per layout; the needs-you preview carries a long-command approval; a ui-flow step expands it and checks the actions are still on screen.
 
 ### T8 · Dialogs (item 9471d3bf; R14)
 - Branch `work/uio-t8-dialogs`. Page: 05-dialogs.
