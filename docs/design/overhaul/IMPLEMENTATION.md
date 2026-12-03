@@ -20,13 +20,49 @@ Layouts: no layout differs from before. Compact and Guided still resolve through
 Deviations: `UiStyleId` stays as a one-variant enum rather than being deleted, so `UiSettings.ui_style`, the engine and ui-driver call sites and the on-disk `uiStyle` key keep working. The iOS app (`apps/ios`) has its own Horizon and Industrial themes; it is a separate client and was not changed.
 
 ## Layouts (R2, R6)
-Not started. `UiLayout {Minimal, Compact, Guided}` already exists in `crates/ui/src/ui_style.rs`, with presets `MINIMAL`, `DENSE` and `GUIDED`. `StyleBehavior.status_bar`, `outline_columns`, `walkthrough_rail` and `reveal` have no readers yet.
+Built (ticket T3). The three layouts share one design language and put every function in the same place; they differ in row height, type size and how much the app explains.
+
+Tokens (`crates/ui/src/ui_style.rs`, presets `UiStyle::MINIMAL`, `COMPACT` (renamed from `DENSE`) and `GUIDED`; `UiStyle::resolve(UiStyleId::Default, layout)` copies them onto the style):
+
+| Token | Minimal | Compact | Guided |
+|---|---|---|---|
+| Row height (`sidebar_row_compact_h`; list rows are 28 + `outline_row_delta`) | 30 | 24 | 32 |
+| Type scale (`type_scale`) | 1.0 | 12/13 (12 px base) | 1.0 |
+| Control size (`control_size`) | 28 | 24 | 30 |
+| Rail width (`rail_width`) | your width | 232 (`COMPACT_RAIL_WIDTH`) | your width |
+
+There is no separate density control: the layout is the density. Compact keeps its own rail width in `UiSettings.compact_sidebar_width` (default 232), so dragging the rail in Compact does not change the Minimal and Guided width (`UiSettings::rail_width`, `set_rail_width`, `reset_rail_width`; used by `shell.rs`, `shell/pane_geometry.rs` and the two spaces menus).
+
+Behaviour (`StyleBehavior`). These components read the flags:
+- `status_words` (Guided): `components::status_indicator`, outline status cells (`components/outline_parts.rs`).
+- `labels` (`LabelMode::All` in Guided, `IconOnly` otherwise): `components::icon_button`, `changes_parts.rs` review actions, `outline_parts.rs` row actions, `required_instructions.rs`, the shell header and sidebar buttons in `shell_parts.rs`.
+- `hints` (`HintMode::Inline` in Guided): `components::conversation_send_hint` (key hint), `changes_parts.rs` walkthrough hints, the `shell_parts.rs` shortcuts footer, and `components::section_header` help text.
+- `help_cards` (Guided): `components::help_card` (`components/help_card_parts.rs`) and `changes_parts.rs` walkthrough guidance.
+- `full_breadcrumbs` (new, Guided): `components::breadcrumb_depth`, read by the chat header breadcrumb (`shell/chat_item_ui.rs`). Minimal and Compact show the last two path segments.
+- `single_summary_chip` (new, Minimal): `components::visible_summary_chips`, read by `detail_section_keyed` (`components/outline_parts/sections.rs`), so a closed section shows one summary chip.
+
+Help cards: one component, `components::help_card(page, title, body, theme, cx)`. It renders only when the layout has help cards and the page id isn't in `UiSettings.dismissed_help_cards`. "Dismiss" calls `ui_style::dismiss_help_card` (saved immediately); Settings → Appearance → Layout → "Show help cards again" calls `ui_style::show_help_cards_again`. Pages with a card: Appearance (`appearance`), review walkthrough (`review-walkthrough`), Overview sidebar (`sidebar`), item details (`item-details`), work outline (`outline`). Selectors: `help-card-<page>`, `dismiss-help-<page>`.
+
+Not in this ticket: the Compact status bar and right-pane drawer (T5). `StyleBehavior.status_bar`, `outline_columns`, `walkthrough_rail` and `reveal` still have no readers.
+
+Deviations:
+- Guided type is no longer 1/16 larger, and its controls are 30 px rather than 34, matching the mockup's 13 px base and 30 px controls.
+- Compact applies both the 12/13 type scale and the existing −1 px component adjustment.
+- The mockup brings help cards back after a layout switch. Here dismissals persist until "Show help cards again".
+- The default Minimal and Guided rail width stays 360 px (the mockup draws 300).
+- The sidebar "Compact rows" toggle (`sidebar_compact`) is unchanged and still independent of the layout.
 
 ## Colour rules (R3, R4)
 Not started. Today the window root is painted with `theme.surface` (the shell grey) in `shell.rs`, so panes without a fill show it.
 
 ## Settings (R5, R15)
-Not started.
+Appearance page built (ticket T3, R5) in `crates/ui/src/settings/appearance.rs`. Order: help card, Theme (mode cards, theme and library rows), Accent, Fonts, Layout, Overview, Background effect, Status light, Panels. There is no Style row.
+
+- Layout: three cards from `components::settings_layout_card` (`components/settings_parts.rs`, selector `layout-card-<layout>`), each with a small preview (rail, main and right pane) and the mockup's one-line description (`settings_layout_description`). Under the cards, a "Help cards" row reports how many are dismissed and has "Show help cards again" (`show-help-cards-again`).
+- Status light: the Live app icon toggle (`appearance-live-app-icon-toggle`), the same `live_app_icon` setting as on the Notifications page.
+- Settings: `UiSettings.dismissed_help_cards` (list of page ids) and `UiSettings.compact_sidebar_width` (new, default 232) round-trip with the rest of the settings file.
+
+Deviations: the mockup puts Layout first; the ticket order (Theme, Accent, Fonts, Layout, Overview, Status light) is used. The mockup's per-state status light toggles don't exist in the app, so the section holds the single Live app icon toggle. Background effect and Panels hold existing rows the mockup doesn't place.
 
 ## Workspace (R7–R9)
 Not started.

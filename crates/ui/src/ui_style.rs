@@ -53,12 +53,21 @@ impl UiLayout {
     }
 }
 
+/// Compact draws the Overview rail at this width (the mockup's 232 px).
+pub const COMPACT_RAIL_WIDTH: f32 = 232.0;
+/// Compact's type step: the 13 px list and base text renders at 12 px.
+pub const COMPACT_TYPE_SCALE: f32 = 12.0 / 13.0;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StyleTokens {
     pub type_scale: f32,
+    /// One-line Overview and list row height: 30 / 24 / 32 px.
     pub sidebar_row_compact_h: f32,
     pub sidebar_row_extra_h: f32,
     pub outline_row_delta: f32,
+    /// Overview rail width this layout uses in place of the device width.
+    /// `None` keeps the width the user dragged to.
+    pub rail_width: Option<f32>,
     pub control_size: f32,
     pub control_icon_size: f32,
     /// `None` preserves the primitive's existing geometry.
@@ -132,6 +141,10 @@ pub struct StyleBehavior {
     pub motion: Motion,
     pub status_words: bool,
     pub help_cards: bool,
+    /// The chat header shows the whole item path instead of the last two titles.
+    pub full_breadcrumbs: bool,
+    /// Closed item sections show only their first summary chip.
+    pub single_summary_chip: bool,
     pub status_bar: bool,
     pub outline_columns: bool,
     pub walkthrough_rail: bool,
@@ -152,9 +165,10 @@ impl UiStyle {
         layout: UiLayout::Minimal,
         tokens: StyleTokens {
             type_scale: 1.0,
-            sidebar_row_compact_h: 29.0,
+            sidebar_row_compact_h: 30.0,
             sidebar_row_extra_h: 0.0,
-            outline_row_delta: 0.0,
+            outline_row_delta: 2.0,
+            rail_width: None,
             control_size: 28.0,
             control_icon_size: 16.0,
             control_radius: None,
@@ -178,19 +192,23 @@ impl UiStyle {
             motion: Motion::Soft,
             status_words: false,
             help_cards: false,
+            full_breadcrumbs: false,
+            single_summary_chip: true,
             status_bar: false,
             outline_columns: false,
             walkthrough_rail: false,
         },
     };
-    pub const DENSE: Self = Self {
+    pub const COMPACT: Self = Self {
         id: UiStyleId::Default,
         layout: UiLayout::Compact,
         tokens: StyleTokens {
-            type_scale: 0.9375,
-            sidebar_row_compact_h: 22.0,
+            // 13 px list text renders at 12 px.
+            type_scale: COMPACT_TYPE_SCALE,
+            sidebar_row_compact_h: 24.0,
             sidebar_row_extra_h: 0.0,
             outline_row_delta: -4.0,
+            rail_width: Some(COMPACT_RAIL_WIDTH),
             control_size: 24.0,
             control_icon_size: 14.0,
             control_radius: None,
@@ -214,6 +232,8 @@ impl UiStyle {
             motion: Motion::Instant,
             status_words: false,
             help_cards: false,
+            full_breadcrumbs: false,
+            single_summary_chip: false,
             status_bar: true,
             outline_columns: true,
             walkthrough_rail: true,
@@ -223,11 +243,12 @@ impl UiStyle {
         id: UiStyleId::Default,
         layout: UiLayout::Guided,
         tokens: StyleTokens {
-            type_scale: 1.0625,
-            sidebar_row_compact_h: 29.0,
+            type_scale: 1.0,
+            sidebar_row_compact_h: 32.0,
             sidebar_row_extra_h: 4.0,
-            outline_row_delta: 6.0,
-            control_size: 34.0,
+            outline_row_delta: 4.0,
+            rail_width: None,
+            control_size: 30.0,
             control_icon_size: 16.0,
             control_radius: None,
             panel_radius: None,
@@ -250,6 +271,8 @@ impl UiStyle {
             motion: Motion::Soft,
             status_words: true,
             help_cards: true,
+            full_breadcrumbs: true,
+            single_summary_chip: false,
             status_bar: false,
             outline_columns: false,
             walkthrough_rail: false,
@@ -300,7 +323,7 @@ impl UiStyle {
         let mut style = Self::of(id);
         let layout_style = match layout {
             UiLayout::Minimal => Self::MINIMAL,
-            UiLayout::Compact => Self::DENSE,
+            UiLayout::Compact => Self::COMPACT,
             UiLayout::Guided => Self::GUIDED,
         };
         style.layout = layout;
@@ -308,6 +331,7 @@ impl UiStyle {
         style.tokens.sidebar_row_compact_h = layout_style.tokens.sidebar_row_compact_h;
         style.tokens.sidebar_row_extra_h = layout_style.tokens.sidebar_row_extra_h;
         style.tokens.outline_row_delta = layout_style.tokens.outline_row_delta;
+        style.tokens.rail_width = layout_style.tokens.rail_width;
         style.tokens.control_size = layout_style.tokens.control_size;
         style.tokens.control_icon_size = layout_style.tokens.control_icon_size;
         style.behavior = layout_style.behavior;
@@ -412,55 +436,34 @@ pub fn set_style(id: UiStyleId, window: &mut gpui::Window, cx: &mut gpui::App) -
     true
 }
 
-/// A device-local, dismissible explanation shown in the Guided style.
-pub fn help_card(
-    id: &'static str,
-    message: &'static str,
-    theme: &crate::theme::Theme,
-    cx: &gpui::App,
-) -> Option<gpui::AnyElement> {
-    use gpui::{div, prelude::*, px};
-    if !theme.ui_style.behavior.help_cards
-        || crate::settings::current(cx)
+/// Whether the help card for `page` shows: the layout has help cards and the
+/// user hasn't dismissed this page's card on this device.
+pub fn help_card_visible(page: &str, theme: &crate::theme::Theme, cx: &gpui::App) -> bool {
+    theme.ui_style.behavior.help_cards
+        && !crate::settings::current(cx)
             .dismissed_help_cards
             .iter()
-            .any(|card| card == id)
-    {
-        return None;
-    }
-    Some(
-        div()
-            .flex()
-            .items_center()
-            .gap(px(8.0))
-            .p(px(8.0))
-            .rounded(px(6.0))
-            .bg(theme.surface_raised)
-            .text_size(crate::typography::ui_rems(11.0))
-            .text_color(theme.text_muted)
-            .child(div().flex_1().min_w_0().child(message))
-            .child(
-                div()
-                    .id(gpui::SharedString::from(format!("dismiss-help-{id}")))
-                    .debug_selector(move || format!("dismiss-help-{id}"))
-                    .flex_none()
-                    .cursor_pointer()
-                    .child("Dismiss")
-                    .on_click(move |_, _, cx| {
-                        crate::settings::update(
-                            crate::settings::SavePolicy::Immediate,
-                            cx,
-                            |settings| {
-                                if !settings.dismissed_help_cards.iter().any(|card| card == id) {
-                                    settings.dismissed_help_cards.push(id.to_owned());
-                                }
-                            },
-                        );
-                        cx.refresh_windows();
-                    }),
-            )
-            .into_any_element(),
-    )
+            .any(|card| card == page)
+}
+
+/// Remember that the help card for `page` was dismissed on this device.
+pub fn dismiss_help_card(page: &str, cx: &mut gpui::App) {
+    crate::settings::update(crate::settings::SavePolicy::Immediate, cx, |settings| {
+        if !settings.dismissed_help_cards.iter().any(|card| card == page) {
+            settings.dismissed_help_cards.push(page.to_owned());
+        }
+    });
+    cx.refresh_windows();
+}
+
+/// Bring back every dismissed help card (Settings → Appearance). Returns
+/// whether any card was dismissed.
+pub fn show_help_cards_again(cx: &mut gpui::App) -> bool {
+    let changed = crate::settings::update(crate::settings::SavePolicy::Immediate, cx, |settings| {
+        settings.dismissed_help_cards.clear()
+    });
+    cx.refresh_windows();
+    changed
 }
 
 #[cfg(test)]
@@ -646,7 +649,13 @@ mod tests {
         impl Render for Host {
             fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
                 let theme = crate::theme::Theme::default().with_ui_style(UiStyle::GUIDED);
-                div().children(help_card("test-card", "Help", &theme, cx))
+                div().children(crate::components::help_card(
+                    "test-card",
+                    "Title",
+                    "Help",
+                    &theme,
+                    cx,
+                ))
             }
         }
         let directory = tempfile::tempdir().unwrap();
@@ -662,6 +671,138 @@ mod tests {
             crate::settings::UiSettings::load(directory.path()).dismissed_help_cards,
             ["test-card"]
         );
+        // "Show help cards again" brings the card back and clears the saved list.
+        vcx.update(|_, cx| assert!(show_help_cards_again(cx)));
+        vcx.run_until_parked();
+        vcx.update(|window, cx| window.draw(cx).clear());
+        assert!(vcx.debug_bounds("help-card-test-card").is_some());
+        assert!(
+            crate::settings::UiSettings::load(directory.path())
+                .dismissed_help_cards
+                .is_empty()
+        );
+    }
+
+    #[gpui::test]
+    fn help_cards_render_only_in_guided(cx: &mut gpui::TestAppContext) {
+        use gpui::{Context, Render, Window, div, prelude::*};
+        struct Host;
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
+                div().children([UiStyle::MINIMAL, UiStyle::COMPACT, UiStyle::GUIDED].map(|style| {
+                    let theme = crate::theme::Theme::default().with_ui_style(style);
+                    let page = match style.layout {
+                        UiLayout::Minimal => "page-minimal",
+                        UiLayout::Compact => "page-compact",
+                        UiLayout::Guided => "page-guided",
+                    };
+                    div().children(crate::components::help_card(page, "Title", "Body", &theme, cx))
+                }))
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let (_, vcx) = cx.add_window_view(|_, _| Host);
+        vcx.update(|_, cx| crate::settings::init(Default::default(), directory.path(), cx));
+        vcx.update(|window, cx| window.draw(cx).clear());
+        assert!(vcx.debug_bounds("help-card-page-minimal").is_none());
+        assert!(vcx.debug_bounds("help-card-page-compact").is_none());
+        assert!(vcx.debug_bounds("help-card-page-guided").is_some());
+    }
+
+    #[test]
+    fn help_card_dismissals_round_trip_per_page() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut settings = crate::settings::UiSettings::default();
+        settings.dismissed_help_cards = vec!["outline".into(), "appearance".into()];
+        settings.save(directory.path()).unwrap();
+        let loaded = crate::settings::UiSettings::load(directory.path());
+        assert_eq!(loaded.dismissed_help_cards, ["outline", "appearance"]);
+        let mut theme = crate::theme::Theme::default().with_ui_style(UiStyle::GUIDED);
+        assert!(theme.ui_style.behavior.help_cards);
+        theme = theme.with_ui_style(UiStyle::MINIMAL);
+        assert!(!theme.ui_style.behavior.help_cards);
+    }
+
+    #[test]
+    fn each_preset_has_the_mockup_tokens() {
+        // (row, control, type scale, rail width) per layout.
+        let expected = [
+            (UiLayout::Minimal, 30.0, 28.0, 1.0, None),
+            (UiLayout::Compact, 24.0, 24.0, 12.0 / 13.0, Some(232.0)),
+            (UiLayout::Guided, 32.0, 30.0, 1.0, None),
+        ];
+        for (layout, row, control, scale, rail) in expected {
+            let style = UiStyle::resolve(UiStyleId::Default, layout);
+            assert_eq!(style.tokens.sidebar_row_compact_h, row, "{layout:?} row");
+            assert_eq!(style.tokens.control_size, control, "{layout:?} control");
+            assert_eq!(style.tokens.type_scale, scale, "{layout:?} type");
+            assert_eq!(style.tokens.rail_width, rail, "{layout:?} rail");
+            // List rows (28 px base plus the layout delta) match the sidebar rows.
+            assert_eq!(28.0 + style.tokens.outline_row_delta, row, "{layout:?} list row");
+        }
+        // Compact renders 13 px base text at 12 px.
+        assert!((13.0 * UiStyle::COMPACT.tokens.type_scale - 12.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn each_preset_has_the_mockup_behaviour() {
+        let minimal = UiStyle::MINIMAL.behavior;
+        assert_eq!(minimal.labels, LabelMode::IconOnly);
+        assert_eq!(minimal.hints, HintMode::Tooltip);
+        assert!(!minimal.status_words && !minimal.help_cards && !minimal.full_breadcrumbs);
+        assert!(minimal.single_summary_chip);
+
+        let compact = UiStyle::COMPACT.behavior;
+        assert_eq!(compact.labels, LabelMode::IconOnly);
+        assert_eq!(compact.hints, HintMode::Tooltip);
+        assert!(!compact.status_words && !compact.help_cards && !compact.full_breadcrumbs);
+        assert!(!compact.single_summary_chip);
+        assert!(compact.compact_overview_navigation);
+
+        let guided = UiStyle::GUIDED.behavior;
+        assert_eq!(guided.labels, LabelMode::All);
+        assert_eq!(guided.hints, HintMode::Inline);
+        assert!(guided.status_words && guided.help_cards && guided.full_breadcrumbs);
+        assert!(!guided.single_summary_chip);
+    }
+
+    #[test]
+    fn behaviour_readers_follow_the_layout() {
+        for (style, depth, chips) in [
+            (UiStyle::MINIMAL, 2, 1),
+            (UiStyle::COMPACT, 2, 3),
+            (UiStyle::GUIDED, usize::MAX, 3),
+        ] {
+            let theme = crate::theme::Theme::default().with_ui_style(style);
+            assert_eq!(crate::components::breadcrumb_depth(&theme), depth);
+            assert_eq!(crate::components::visible_summary_chips(3, false, &theme), chips);
+            // An open section always shows every chip.
+            assert_eq!(crate::components::visible_summary_chips(3, true, &theme), 3);
+        }
+    }
+
+    #[test]
+    fn compact_keeps_its_own_rail_width() {
+        let mut settings = crate::settings::UiSettings::default();
+        let minimal_width = settings.sidebar_width;
+        settings.ui_layout = UiLayout::Compact;
+        assert_eq!(settings.rail_width(), COMPACT_RAIL_WIDTH);
+        settings.set_rail_width(250.0);
+        assert_eq!((settings.compact_sidebar_width, settings.sidebar_width), (250.0, minimal_width));
+        settings.ui_layout = UiLayout::Guided;
+        assert_eq!(settings.rail_width(), minimal_width);
+        settings.set_rail_width(310.0);
+        assert_eq!((settings.compact_sidebar_width, settings.sidebar_width), (250.0, 310.0));
+        settings.ui_layout = UiLayout::Compact;
+        settings.reset_rail_width();
+        assert_eq!(settings.rail_width(), COMPACT_RAIL_WIDTH);
+        let encoded = serde_json::to_string(&settings).unwrap();
+        assert!(encoded.contains("compactSidebarWidth"));
+        let decoded: crate::settings::UiSettings = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.compact_sidebar_width, COMPACT_RAIL_WIDTH);
+        // Older settings files without the field load the Compact default.
+        let legacy: crate::settings::UiSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.compact_sidebar_width, COMPACT_RAIL_WIDTH);
     }
     #[test]
     fn minimal_preserves_existing_metrics() {
@@ -694,7 +835,7 @@ mod tests {
                 t.control_size,
                 t.control_icon_size
             ),
-            (1.0, 29.0, 0.0, 0.0, 28.0, 16.0)
+            (1.0, 30.0, 0.0, 2.0, 28.0, 16.0)
         );
         assert_eq!(
             UiStyle::MINIMAL.behavior,
@@ -706,6 +847,8 @@ mod tests {
                 motion: Motion::Soft,
                 status_words: false,
                 help_cards: false,
+                full_breadcrumbs: false,
+                single_summary_chip: true,
                 status_bar: false,
                 outline_columns: false,
                 walkthrough_rail: false,
@@ -721,7 +864,7 @@ mod tests {
                 style.tokens.sidebar_row_extra_h,
                 style.tokens.outline_row_delta
             ),
-            (34.0, 4.0, 6.0)
+            (30.0, 4.0, 4.0)
         );
         assert_eq!(style.behavior.labels, LabelMode::All);
         assert!(style.behavior.help_cards);

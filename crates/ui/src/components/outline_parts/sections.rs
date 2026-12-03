@@ -59,6 +59,16 @@ fn summary_chip(chip: &SummaryChip, theme: &Theme) -> Div {
         .child(chip.label.clone())
 }
 
+/// How many summary chips a section header shows: Minimal keeps one on a
+/// closed section; open sections and the other layouts show them all.
+pub fn visible_summary_chips(count: usize, open: bool, theme: &Theme) -> usize {
+    if !open && theme.ui_style.behavior.single_summary_chip {
+        count.min(1)
+    } else {
+        count
+    }
+}
+
 /// A collapsible item-details section: a header row with a chevron, the title
 /// and summary chips (always readable, open or closed), and a body.
 ///
@@ -155,7 +165,12 @@ pub fn detail_section_keyed(
         )
         .child(div().min_w(px(0.0)).child(title))
         .child(div().flex_1())
-        .children(summary.iter().map(|chip| summary_chip(chip, theme)))
+        .children(
+            summary
+                .iter()
+                .take(visible_summary_chips(summary.len(), open, theme))
+                .map(|chip| summary_chip(chip, theme)),
+        )
         .when_some(keyboard, |el, keyboard| {
             let SectionKeyboard { focus, on_key_down } = keyboard;
             el.track_focus(&focus).focus_visible(|style| style.border_1().border_color(theme.accent)).on_key_down(

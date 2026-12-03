@@ -55,6 +55,7 @@ pub enum AppearanceSettingsEvent {
     PinnedAlwaysVisibleChanged(bool),
     ScheduledTasksInOverviewChanged(bool),
     LayoutChanged(crate::ui_style::UiLayout),
+    LiveAppIconChanged(bool),
 }
 
 impl FontKind {
@@ -1281,6 +1282,16 @@ fn background_effect_choice(
         selected,
         true,
     )
+}
+
+/// A section heading on the Appearance page; Guided adds the hint under it.
+fn settings_section(theme: &Theme, label: &'static str, hint: &'static str) -> gpui::Div {
+    div()
+        .mt(px(28.0))
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        .child(crate::components::section_header(theme, label, Some(hint)))
 }
 
 fn model_appearance(appearance: Appearance) -> mast_theme::Appearance {
@@ -2573,16 +2584,11 @@ impl Render for AppearancePage {
             .iter()
             .copied()
             .map(|layout| {
-                let label = layout.label();
-                let preview = crate::components::settings_layout_preview(&theme, layout);
-                widgets::option_card(
+                crate::components::settings_layout_card(
                     &theme,
-                    icons::MONITOR,
-                    label,
+                    layout,
                     ui_settings.ui_layout == layout,
-                    preview,
                 )
-                .id(SharedString::from(format!("layout-{label}")))
                 .on_click(cx.listener(move |_, _, window, cx| {
                     if crate::ui_style::set_layout(layout, window, cx) {
                         cx.emit(AppearanceSettingsEvent::LayoutChanged(layout));
@@ -2591,6 +2597,67 @@ impl Render for AppearancePage {
                 }))
             })
             .collect::<Vec<_>>();
+        let dismissed_help_cards = ui_settings.dismissed_help_cards.len();
+        let help_cards_row = widgets::card_row(&theme, true)
+            .child(widgets::row_tile(&theme, icons::INFO_CIRCLE))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(widgets::row_title(&theme, "Help cards"))
+                    .child(widgets::meta_line(
+                        &theme,
+                        vec![div()
+                            .child(SharedString::from(match dismissed_help_cards {
+                                0 => "Guided shows a help card at the top of each page.".to_owned(),
+                                1 => "1 page's card is dismissed.".to_owned(),
+                                count => format!("{count} pages' cards are dismissed."),
+                            }))
+                            .into_any_element()],
+                    )),
+            )
+            .child(
+                compact_action(&theme, "Show help cards again", "show-help-cards-again")
+                    .when(dismissed_help_cards == 0, |el| el.opacity(0.5).cursor_default())
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        crate::ui_style::show_help_cards_again(cx);
+                        cx.notify();
+                    })),
+            )
+            .into_any_element();
+        let live_app_icon = ui_settings.live_app_icon;
+        let status_light_row = widgets::card_row(&theme, true)
+            .child(widgets::row_tile(&theme, icons::MONITOR))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(widgets::row_title(&theme, "Live app icon"))
+                    .child(widgets::meta_line(
+                        &theme,
+                        vec![div()
+                            .child("The Dock icon, Dock badge and in-app logo follow what the agents are doing.")
+                            .into_any_element()],
+                    )),
+            )
+            .child(
+                widgets::toggle_switch(&theme, live_app_icon)
+                    .id("appearance-live-app-icon-toggle")
+                    .debug_selector(move || {
+                        if live_app_icon {
+                            "appearance-live-app-icon-toggle-on"
+                        } else {
+                            "appearance-live-app-icon-toggle-off"
+                        }
+                        .into()
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(AppearanceSettingsEvent::LiveAppIconChanged(!live_app_icon));
+                        cx.notify();
+                    })),
+            )
+            .into_any_element();
 
         let mut theme_rows = Vec::new();
         for (index, appearance_kind) in [Appearance::Light, Appearance::Dark]
@@ -2668,9 +2735,12 @@ impl Render for AppearancePage {
             )
         })
         .collect::<Vec<_>>();
-        let mut settings_rows = Vec::new();
-        settings_rows.push(
-            widgets::card_row(&theme, false)
+        let mut panel_rows = Vec::new();
+        let mut overview_rows = Vec::new();
+        let mut accent_rows = Vec::new();
+        let mut background_rows = Vec::new();
+        panel_rows.push(
+            widgets::card_row(&theme, true)
                 .child(widgets::row_tile(&theme, icons::LIST))
                 .child(
                     div()
@@ -2688,7 +2758,7 @@ impl Render for AppearancePage {
                 .child(div().flex().gap(px(6.0)).children(team_choices))
                 .into_any_element(),
         );
-        settings_rows.push(widgets::card_row(&theme, false)
+        overview_rows.push(widgets::card_row(&theme, true)
             .child(widgets::row_tile(&theme, icons::LIST))
             .child(div().flex_1().child(widgets::row_title(&theme, "Compact single-chat rows"))
                 .child(widgets::meta_line(&theme, vec![div().child("Combine a work item and its only chat into one outline row.").into_any_element()])))
@@ -2698,7 +2768,7 @@ impl Render for AppearancePage {
                     cx.emit(AppearanceSettingsEvent::CompactSingleChatChanged(!ui_settings.compact_single_chat));
                     cx.notify();
                 }))).into_any_element());
-        settings_rows.push(widgets::card_row(&theme, false)
+        overview_rows.push(widgets::card_row(&theme, false)
             .child(widgets::row_tile(&theme, icons::LIST))
             .child(div().flex_1().child(widgets::row_title(&theme, "Pinned items are always visible"))
                 .child(widgets::meta_line(&theme, vec![div().child("Keep pinned items in the sidebar when their parents are collapsed.").into_any_element()])))
@@ -2714,7 +2784,7 @@ impl Render for AppearancePage {
                     cx.notify();
                 }))).into_any_element());
         let show_scheduled_tasks = ui_settings.show_scheduled_tasks_in_overview;
-        settings_rows.push(
+        overview_rows.push(
             widgets::card_row(&theme, false)
                 .child(widgets::row_tile(&theme, icons::LIST))
                 .child(
@@ -2749,13 +2819,13 @@ impl Render for AppearancePage {
                 )
                 .into_any_element(),
         );
-        settings_rows.push(crate::artifacts::preview_thumb::settings_row(
+        panel_rows.push(crate::artifacts::preview_thumb::settings_row(
             &theme,
             ui_settings.open_diagrams_automatically,
             cx,
         ));
-        settings_rows.push(
-            widgets::card_row(&theme, false)
+        accent_rows.push(
+            widgets::card_row(&theme, true)
                 .child(widgets::row_tile(&theme, icons::TUNING))
                 .child(
                     div()
@@ -2782,8 +2852,8 @@ impl Render for AppearancePage {
                 )
                 .into_any_element(),
         );
-        settings_rows.push(
-            widgets::card_row(&theme, false)
+        background_rows.push(
+            widgets::card_row(&theme, true)
                 .child(widgets::row_tile(&theme, icons::WIDGET))
                 .child(
                     div()
@@ -2848,7 +2918,7 @@ impl Render for AppearancePage {
                     .into_any_element(),
             ],
         };
-        settings_rows.push(
+        background_rows.push(
             widgets::card_row(&theme, false)
                 .child(background_tile)
                 .child(
@@ -2915,7 +2985,7 @@ impl Render for AppearancePage {
                         }))
                 })
                 .collect::<Vec<_>>();
-            settings_rows.push(
+            background_rows.push(
                 widgets::card_row(&theme, false)
                     .child(widgets::row_tile(&theme, icons::TUNING))
                     .child(
@@ -2947,7 +3017,7 @@ impl Render for AppearancePage {
             );
         }
         if let Some(error) = self.background_error.clone() {
-            settings_rows.push(
+            background_rows.push(
                 div()
                     .px(px(20.0))
                     .py(px(10.0))
@@ -2957,7 +3027,7 @@ impl Render for AppearancePage {
                     .into_any_element(),
             );
         }
-        settings_rows.extend(self.render_theme_library_rows(&theme, cx));
+        let library_rows = self.render_theme_library_rows(&theme, cx);
         let library_warning = self
             .library_error
             .clone()
@@ -2977,7 +3047,6 @@ impl Render for AppearancePage {
         let code_size = self.render_size_picker(FontKind::Code, &theme, fixed.clone(), cx);
 
         let mut font_section = div()
-            .mt(px(36.0))
             .flex()
             .flex_col()
             .gap(px(18.0))
@@ -3091,22 +3160,18 @@ impl Render for AppearancePage {
                                 .max_w(px(512.0))
                                 .line_height(px(20.0)),
                             )
+                            .child(div().mt(px(24.0)).children(crate::components::help_card(
+                                "appearance",
+                                "Theme is colour, Layout is density and guidance.",
+                                "Pick a layout for how much the app explains itself and how much fits on screen; the theme and accent apply to all three.",
+                                &theme,
+                                cx,
+                            )))
                             .child(
-                                div()
-                                    .mt(px(32.0))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(12.0))
-                                    .child(widgets::field_label(&theme, "Appearance"))
+                                settings_section(&theme, "Theme", "Light and dark are chosen separately. Follow the system, or pin one.")
                                     .child(widgets::option_card_row().children(cards)),
                             )
-                            .child(div().mt(px(24.0)).flex().flex_col().gap(px(12.0))
-                                .child(widgets::field_label(&theme, "Layout"))
-                                .child(widgets::option_card_row().children(layout_cards)))
-                            .child(div().mt(px(24.0)).child(widgets::field_label(&theme, "Theme")))
-                            .child(widgets::section_card(&theme).children(theme_rows))
-                            .child(widgets::section_card(&theme).children(settings_rows))
-                            .child(font_section)
+                            .child(widgets::section_card(&theme).mt(px(12.0)).children(theme_rows).children(library_rows))
                             .when_some(library_warning, |page, warning| {
                                 page.child(
                                     div()
@@ -3115,7 +3180,26 @@ impl Render for AppearancePage {
                                         .text_color(theme.warning)
                                         .child(warning),
                                 )
-                            }),
+                            })
+                            .child(settings_section(&theme, "Accent", "Role colours (Manager, Coordinator, pinned) are derived from it and checked for contrast."))
+                            .child(widgets::section_card(&theme).mt(px(12.0)).children(accent_rows))
+                            .child(
+                                settings_section(&theme, "Fonts", "Interface and terminal fonts. Monospace is used for counts, times and paths everywhere.")
+                                    .child(font_section),
+                            )
+                            .child(
+                                settings_section(&theme, "Layout", "Density and guidance. The same places hold the same things in all three; what changes is size, labels and explanations.")
+                                    .child(div().flex().gap(px(10.0)).children(layout_cards)),
+                            )
+                            .child(widgets::section_card(&theme).mt(px(12.0)).child(help_cards_row))
+                            .child(settings_section(&theme, "Overview", "What the rail shows. Row height follows the Layout."))
+                            .child(widgets::section_card(&theme).mt(px(12.0)).children(overview_rows))
+                            .child(settings_section(&theme, "Background effect", "Composer and palette frosting."))
+                            .child(widgets::section_card(&theme).mt(px(12.0)).children(background_rows))
+                            .child(settings_section(&theme, "Status light", "Whether the Dock and the in-app logo show what needs you."))
+                            .child(widgets::section_card(&theme).mt(px(12.0)).child(status_light_row))
+                            .child(settings_section(&theme, "Panels", "Which panels and previews open on their own."))
+                            .child(widgets::section_card(&theme).mt(px(12.0)).children(panel_rows)),
                     ),
             )
             .children(scrollbar)

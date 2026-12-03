@@ -935,6 +935,7 @@ fn round_trip() {
         changes_file_list_width: 240.0,
         changes_scope_map: true,
         sidebar_width: 300.0,
+        compact_sidebar_width: crate::ui_style::COMPACT_RAIL_WIDTH,
         sidebar_collapsed: true,
         sidebar_grouped: true,
         sidebar_organization: SidebarOrganization::ByDevice,
