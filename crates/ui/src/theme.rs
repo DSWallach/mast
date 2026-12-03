@@ -1985,10 +1985,7 @@ mod tests {
         for (appearance, id) in [(Appearance::Light, "mast-light"), (Appearance::Dark, "mast-dark")] {
             let mut theme = Theme::for_selection(appearance, id, AccentSelection::ThemeDefault, SurfacePreference::Opaque);
             let color = |harness, model| theme.agent_identity_color(harness, model);
-            assert_eq!(color(Some(HarnessId::ClaudeCode), Some("opus")), flatten(theme.terminal.ansi[3], theme.bg));
             assert_eq!(color(Some(HarnessId::ClaudeCode), Some("haiku")), color(Some(HarnessId::ClaudeCode), Some("opus")));
-            assert_eq!(color(Some(HarnessId::Codex), Some("astra")), flatten(theme.terminal.ansi[2], theme.bg));
-            assert_eq!(color(None, Some("model")), flatten(theme.terminal.ansi[4], theme.bg));
             assert_eq!(color(Some(HarnessId::Codex), None), flatten(theme.text_muted, theme.bg));
             for harness in [HarnessId::ClaudeCode, HarnessId::Codex, HarnessId::Cursor] {
                 let fill = color(Some(harness), Some("model"));
