@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.7]
+
+- Build: `cargo clippy --workspace --all-targets -- -D warnings` passes again on stable Rust 1.100 without pinning the toolchain. The lints are fixed mechanically, with no behaviour change. Where a fix would reshape a wire type or its callers, or behave differently on macOS, the lint is allowed on that one item with a one-line reason.
+
 ## [0.3.6]
 
 - Manager hand-off: an automatic hand-off whose successor starts late now still moves the Manager role. It commits when the original chat's turn ends, or after 30 s, and the original chat's queued messages go to the successor. Moving the role and archiving the original chat happen in one step, so one item can no longer have two live Managers.
