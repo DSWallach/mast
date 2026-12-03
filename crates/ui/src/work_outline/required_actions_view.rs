@@ -2676,6 +2676,8 @@ impl RequiredActionsList {
                     let question_id = question.id.clone();
                     let selector = format!("native-answer-{id}-{label}");
                     Self::button(SharedString::from(selector.clone()), title, !busy, theme)
+                        .role(gpui::Role::Button)
+                        .aria_label(title)
                         .debug_selector(move || selector.clone())
                         .on_click(cx.listener(move |this, _, _, cx| this.submit_native_answer(chat_id.clone(), request_id.clone(),
                             vec![mast_proto::UserInputAnswer { question_id: question_id.clone(), labels: vec![label.into()] }], cx)))

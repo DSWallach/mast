@@ -3,7 +3,7 @@
 # approval of a nine-line script. Needs You shows it as a capped card: the command shows the layout's lines
 # under a fade with "Show all · 9 lines"; opened, the command scrolls inside the card and the answer
 # buttons stay on screen. The request id is minted by the engine, so the steps find the card's controls by
-# their text: only this card has "Allow once", "Deny" and the command toggle.
+# their accessible names: only this card has "Allow once", "Deny" and the command toggle.
 name: needs-you-command-cap
 world: { preset: small, seed: 1, mock: command }
 screenshot: every-step
@@ -25,17 +25,17 @@ steps:
   - click: "#outline-menu-required-actions"
     caption: Open Needs You.
   - expect:
-      visible: "text='Show all · 9 lines'"
+      visible: "button[name='Show all · 9 lines']"
       timeout_ms: 10000
     criterion: needs-you-command-cap.1
     caption: The approval card shows the first lines of the command under a fade, with Show all.
   - expect:
       visible: "button[name='Allow once']"
     caption: The card's answer buttons are on screen.
-  - click: "text='Show all · 9 lines'"
+  - click: "button[name='Show all · 9 lines']"
     caption: Open the whole command.
   - expect:
-      visible: "text='Show less'"
+      visible: "button[name='Show less']"
     criterion: needs-you-command-cap.2
     caption: The command is open; Show less collapses it again.
   - expect:
@@ -45,8 +45,8 @@ steps:
   - expect:
       visible: "button[name='Deny']"
     caption: Deny is visible too.
-  - click: "text='Show less'"
+  - click: "button[name='Show less']"
     caption: Collapse the command.
   - expect:
-      visible: "text='Show all · 9 lines'"
+      visible: "button[name='Show all · 9 lines']"
     caption: The command is closed again.

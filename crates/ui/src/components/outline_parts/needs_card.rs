@@ -167,6 +167,8 @@ pub fn needs_command_toggle(
         .debug_selector(move || selector.clone())
         .flex_none()
         .cursor_pointer()
+        .role(gpui::Role::Button)
+        .aria_label(SharedString::from(label.clone()))
         .text_size(crate::typography::ui_rems(
             11.0 + layout_type_adjustment(theme),
         ))
