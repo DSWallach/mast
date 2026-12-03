@@ -2035,7 +2035,7 @@ pub(crate) mod tests {
         let model = flatten(&spaces, &needs_you, &HashSet::new(), &filtered);
         assert!(model.row(&row_key::space_manager("s1")).is_some(), "its own chat needs you");
         assert!(model.row(&row_key::space_manager("s2")).is_none(), "the placeholder stays out");
-        let title = chats.iter().find(|chat| chat.id == "chat-sm").unwrap().title.clone();
+        let title = chats.iter().find(|chat| chat.id == "chat-sm").unwrap().title.to_lowercase();
         let searched = OutlineOptions { query: title, ..opts() };
         let model = flatten(&spaces, &chats, &HashSet::new(), &searched);
         assert!(model.row(&row_key::space_manager("s1")).is_some(), "its chat's title matches");
