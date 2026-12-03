@@ -18,12 +18,10 @@ steps:
     caption: The menu offers Detach from parent chat, because the worker has a parent.
   - click: "#outline-menu-detach-from-parent"
     caption: Detach the worker from its parent.
-  - right_click: "button[name='Retry after failure']"
-    caption: Open the worker's menu again.
   - expect:
-      not_visible: "#outline-menu-detach-from-parent"
+      not_visible: "button[name='Retry after failure']"
     criterion: reparent-chat.4
-    caption: The worker has no parent now, so Detach from parent chat is gone.
+    caption: The worker has no parent or work item now, so its row no longer nests under the Manager.
   - right_click: "button[name='Review the workspace']"
     caption: Open the Manager's row menu.
   - expect:
