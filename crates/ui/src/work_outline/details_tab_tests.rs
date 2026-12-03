@@ -415,14 +415,47 @@ fn past_attention_episodes_are_pruned(cx: &mut gpui::TestAppContext) {
         assert_eq!(tab.sections.choice(DetailKind::Item, &key(1)), None, "a past episode is pruned");
         assert_eq!(tab.sections.choice(DetailKind::Item, &key(2)), None);
         assert_eq!(tab.sections.choice(DetailKind::Item, &key(3)), Some(false), "the current one stays");
-        // A fresh tab before its first attention pass: nothing is known yet.
+        // Calm, but a child is still loading: the inputs are unknown.
+        tab.prune_tab_episodes(&loading, &snapshot, cx);
+        assert_eq!(tab.sections.choice(DetailKind::Item, &key(3)), Some(false), "never pruned against an unknown list");
+        // Calm with every input loaded: the episode is over.
         tab.prune_tab_episodes(&launch, &snapshot, cx);
-        assert_eq!(tab.sections.choice(DetailKind::Item, &key(3)), Some(false), "never pruned against an empty list");
+        assert_eq!(tab.sections.choice(DetailKind::Item, &key(3)), None, "calm again: its episode goes too");
     });
     let after = surface_on(&state, LAUNCH, cx);
     after.update(cx, |tab, cx| {
         assert!(tab.tab_section_open("description", false, cx));
-        assert_eq!(tab.sections.choice(DetailKind::Item, &key(3)), Some(false), "and the file keeps it");
+        assert_eq!(tab.sections.choice(DetailKind::Item, &key(3)), None, "and the file forgets it");
+    });
+}
+
+/// Blocked, folded, unblocked, then blocked again with the same episode
+/// hash: the second block is a new episode, so the section opens again.
+#[gpui::test]
+fn a_section_blocked_again_with_the_same_hash_opens(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_in(dir.path(), cx);
+    let snapshot = fixture_snapshot("space-1");
+    let launch = snapshot.item(LAUNCH).unwrap().clone();
+    let tab = surface_on(&state, LAUNCH, cx);
+    tab.update(cx, |tab, cx| {
+        let block = |tab: &mut WorkItemDetails| {
+            tab.tab_attention.insert("items");
+            tab.tab_episode.insert("items", 7);
+        };
+        block(tab);
+        assert!(tab.tab_section_open("items", false, cx), "blocked: it opens");
+        tab.toggle_tab_section("items", false, cx);
+        assert!(!tab.tab_section_open("items", false, cx), "folded by hand");
+        tab.prune_tab_episodes(&launch, &snapshot, cx);
+        assert!(!tab.tab_section_open("items", false, cx), "the fold holds while the block lasts");
+
+        tab.tab_attention.remove("items");
+        tab.tab_episode.insert("items", 0);
+        tab.prune_tab_episodes(&launch, &snapshot, cx);
+
+        block(tab);
+        assert!(tab.tab_section_open("items", false, cx), "blocked again with the same hash: it opens");
     });
 }
 

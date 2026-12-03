@@ -96,18 +96,22 @@ impl TreeRole {
     }
 }
 
-/// Width of the keyboard focus ring.
+/// Visible width of the keyboard focus ring.
 const FOCUS_RING_W: f32 = 2.0;
+/// The 1px border the ring is drawn over: an inset shadow starts at the
+/// border's outer edge, so it spreads this much further to show its full width.
+const FOCUS_RING_UNDER_BORDER: f32 = 1.0;
 
 /// The keyboard focus ring of a role node or an accordion header: the theme's
 /// focus border (`border_strong`), drawn as an inset ring so focus moves no
-/// content and reads apart from the thin accent edge that marks "this chat".
+/// content. A full 2px shows inside the 1px border, so it reads apart from
+/// the thin accent edge that marks "this chat" and from the 3px role rail.
 pub(crate) fn focus_ring(theme: &Theme) -> Vec<gpui::BoxShadow> {
     vec![gpui::BoxShadow {
         color: theme.border_strong,
         offset: gpui::point(px(0.0), px(0.0)),
         blur_radius: px(0.0),
-        spread_radius: px(FOCUS_RING_W),
+        spread_radius: px(FOCUS_RING_W + FOCUS_RING_UNDER_BORDER),
         inset: true,
     }]
 }

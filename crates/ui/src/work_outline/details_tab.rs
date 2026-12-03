@@ -454,9 +454,9 @@ impl WorkItemDetails {
         nodes
     }
 
-    /// Whether a section's episode can be trusted for pruning: Required
-    /// Actions has open requests, coordination has chats and a role needing
-    /// attention, items has every child loaded and one waiting on the user.
+    /// Whether a section's episode inputs have loaded, so pruning is safe:
+    /// Required Actions has open requests, coordination has its chats, items
+    /// has every child in the snapshot.
     fn episode_inputs_loaded(
         &self,
         id: &str,
@@ -465,20 +465,18 @@ impl WorkItemDetails {
         cx: &Context<Self>,
     ) -> bool {
         match id {
+            // An empty list is indistinguishable from requests not yet loaded.
             "required-actions" => !self.required_actions.read(cx).rows().open.is_empty(),
-            "coordination" => !self.chats.is_empty() && self.tab_attention.contains("coordination"),
-            "items" => {
-                item.child_ids.iter().all(|child| snapshot.item(child).is_some())
-                    && self.tab_attention.contains("items")
-            }
+            "coordination" => !self.chats.is_empty(),
+            "items" => item.child_ids.iter().all(|child| snapshot.item(child).is_some()),
             _ => false,
         }
     }
 
     /// Forget the stored folds of this item's attention episodes other than
-    /// the current one, so they do not pile up in the section file. A
-    /// section is pruned only once every input to its episode has loaded and
-    /// it has a live episode: never against an empty or unknown list, so a
+    /// the current one, so they do not pile up in the section file; a calm
+    /// section forgets them all. A section is pruned only once every input to
+    /// its episode has loaded, never against an empty or unknown list, so a
     /// first render before the data arrives keeps the fold.
     fn prune_tab_episodes(&mut self, item: &WorkItemView, snapshot: &WorkOutlineSnapshot, cx: &Context<Self>) {
         let dir = self.state.read(cx).data_dir.clone();
@@ -488,7 +486,13 @@ impl WorkItemDetails {
                 continue;
             }
             let prefix = format!("{}/attention/", tab_section_key(&self.item_id, id, None));
-            let keep = tab_section_key(&self.item_id, id, Some(self.attention_episode(id, cx)));
+            // Calm with its inputs loaded: every episode is over, so the next
+            // one opens even when it hashes the same as an earlier one.
+            let keep = if id == "required-actions" || self.tab_attention.contains(id) {
+                tab_section_key(&self.item_id, id, Some(self.attention_episode(id, cx)))
+            } else {
+                String::new()
+            };
             self.sections.prune_prefix(DetailKind::Item, &prefix, &keep, dir.as_deref());
         }
     }
