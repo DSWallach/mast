@@ -1,0 +1,397 @@
+//! Feed parser tests. Every fixture is synthetic placeholder data shaped like
+//! the P0 reports (report-01: one line; report-02: rich, HTML-flavoured).
+use super::*;
+use mast_proto::briefing::{BriefingScope, Outcome, Section};
+
+/// report-01 shape: a run id line, then one sentence.
+const ONE_LINE: &str = "Run: run-0001\n\nNo stalled workers; pending items are open decisions or an intentional capacity wait. Notion writes skipped.\n";
+
+/// report-02 shape: title line, bold coverage preamble, ranked sections with
+/// inline HTML and dense links, a Needs your call section and soft asks.
+const RICH: &str = r#"Placeholder Summary, 2026-12-03
+
+<b>Partial coverage, written about 05:05 ET</b>: no chat row today, session tools unavailable.<br />
+
+## Today
+
+### First, regardless
+
+1. **Review** [example PR 101](https://github.com/example-org/example-repo/pull/101) <code>risk:high</code>, two days past SLA. Beats the rest because it blocks a release.
+2. **Answer** <mention url="https://www.notion.so/example-page-1">Example decision row</mention> before standup.
+
+### Unblocking
+
+- **Triage** [EX-12](https://linear.app/example/issue/EX-12/placeholder) and <a href="https://github.com/example-org/example-repo/issues/7" onclick="steal()">issue 7</a>.
+- Drop <img src="https://tracker.example.test/pixel.png"> the stale branch.<script>alert('x')</script>
+
+## Closed automatically
+
+- Example ticket moved to Done. Tell me if any of these are wrong.
+
+## Needs your call
+
+- **Pick a rollout date.** Option A is Monday; option B waits for the example review.
+  - Sub-point that belongs to the first ask.
+- Should the placeholder dispatcher keep running at 05:15?
+- Approve the example access request
+
+## Still open from you
+
+- Example personal task from last month. Is this still real?
+"#;
+
+fn ctx<'a>(task: &'a TaskRef, open: &'a [String]) -> ReportContext<'a> {
+    ReportContext {
+        task: Some(task),
+        artifact: ArtifactPin { artifact_id: "art-1".into(), revision: 3, device_id: "dev-a".into(), run_at: 1 },
+        executing_device_id: "dev-a".into(),
+        headline_task: false,
+        always_full: false,
+        open_required_action_titles: open,
+    }
+}
+
+fn task() -> TaskRef {
+    TaskRef::new("dev-a", "task-1")
+}
+
+#[test]
+fn one_line_report_is_quiet() {
+    let task = task();
+    let parsed = parse_report(ONE_LINE, &ctx(&task, &[]));
+    assert!(parsed.quiet);
+    assert_eq!(parsed.digest.status, ReportStatus::Unknown);
+    assert!(parsed.digest.headline.starts_with("No stalled workers"));
+    assert!(parsed.digest.asks.is_empty() && parsed.digest.links.is_empty());
+    assert!(!parsed.digest.body_truncated);
+    assert_eq!(parsed.digest.artifact.revision, 3);
+}
+
+#[test]
+fn rich_report() {
+    let task = task();
+    let parsed = parse_report(RICH, &ctx(&task, &[]));
+    let d = &parsed.digest;
+    assert!(!parsed.quiet);
+    assert_eq!(d.status, ReportStatus::Partial);
+    assert!(d.coverage.as_deref().unwrap().starts_with("Partial coverage, written about 05:05 ET"));
+    // Leading heading: the first list items under it.
+    let lines: Vec<&str> = d.headline.lines().collect();
+    assert_eq!(lines.len(), 3, "{}", d.headline);
+    assert!(lines[0].starts_with("Review example PR 101 risk:high"), "{}", lines[0]);
+    assert!(lines[1].starts_with("Answer Example decision row"), "{}", lines[1]);
+    assert!(lines[2].starts_with("Triage EX-12 and issue 7"), "{}", lines[2]);
+
+    let asks: Vec<(&str, Option<&str>)> =
+        d.asks.iter().map(|a| (a.text.as_str(), a.detail.as_deref())).collect();
+    assert_eq!(
+        asks,
+        vec![
+            (
+                "Pick a rollout date.",
+                Some("Option A is Monday; option B waits for the example review. Sub-point that belongs to the first ask.")
+            ),
+            ("Should the placeholder dispatcher keep running at 05:15?", None),
+            ("Approve the example access request", None),
+        ]
+    );
+    // Soft confirmations elsewhere are not asks.
+    assert!(d.asks.iter().all(|a| !a.text.contains("still real")));
+
+    let links: Vec<(&str, LinkKind)> = d.links.iter().map(|l| (l.url.as_str(), l.kind)).collect();
+    assert_eq!(
+        links,
+        vec![
+            ("https://github.com/example-org/example-repo/pull/101", LinkKind::Pr),
+            ("https://www.notion.so/example-page-1", LinkKind::Doc),
+            ("https://linear.app/example/issue/EX-12/placeholder", LinkKind::Ticket),
+            ("https://github.com/example-org/example-repo/issues/7", LinkKind::Issue),
+        ]
+    );
+    assert_eq!(d.links[1].text, "Example decision row");
+
+    let body = d.body.as_deref().unwrap();
+    assert!(body.contains("<b>Partial coverage"));
+    assert!(body.contains("<code>risk:high</code>"));
+    assert!(body.contains("[Example decision row](https://www.notion.so/example-page-1)"));
+    assert!(body.contains("[issue 7](https://github.com/example-org/example-repo/issues/7)"));
+    for banned in ["<script", "alert(", "onclick", "<img", "tracker.example", "<mention", "<a "] {
+        assert!(!body.contains(banned), "{banned} in body");
+    }
+}
+
+#[test]
+fn headers() {
+    // (body, status, coverage, headline)
+    let cases: &[(&str, ReportStatus, Option<&str>, &str)] = &[
+        ("Status: complete\n\nThree PRs open.", ReportStatus::Complete, None, "Three PRs open."),
+        ("**Status: partial — chat search timed out**\nTwo tickets.", ReportStatus::Partial, Some("chat search timed out"), "Two tickets."),
+        ("_Status: Blocked - token expired_\nNothing read.", ReportStatus::Blocked, Some("token expired"), "Nothing read."),
+        ("**Coverage: all channels read.**\nOne mention.", ReportStatus::Complete, Some("Coverage: all channels read."), "One mention."),
+        ("**Coverage: DMs unavailable.**\nOne mention.", ReportStatus::Partial, Some("Coverage: DMs unavailable."), "One mention."),
+        ("Status: complete\n**Coverage: partial for one team**\nRows.", ReportStatus::Partial, Some("Coverage: partial for one team"), "Rows."),
+        ("All clear\n\n| check | verdict |\n|---|---|\n| a | ok |", ReportStatus::Complete, None, "All clear"),
+        ("Needs a look\nError rate doubled.", ReportStatus::Partial, None, "Needs a look"),
+        ("# Placeholder Task, 2026-12-03\nFirst line.\nSecond line.\nThird line.\nFourth line.", ReportStatus::Unknown, None, "First line.\nSecond line.\nThird line."),
+        ("Status: maybe\nBody.", ReportStatus::Unknown, None, "Status: maybe\nBody."),
+        ("Just prose with no header.", ReportStatus::Unknown, None, "Just prose with no header."),
+        ("", ReportStatus::Unknown, None, ""),
+    ];
+    let task = task();
+    for (body, status, coverage, headline) in cases {
+        let d = parse_report(body, &ctx(&task, &[])).digest;
+        assert_eq!(d.status, *status, "{body:?}");
+        assert_eq!(d.coverage.as_deref(), *coverage, "{body:?}");
+        assert_eq!(d.headline, *headline, "{body:?}");
+    }
+}
+
+#[test]
+fn quiet_rule() {
+    let task = task();
+    let open = vec!["Approve the example access request".to_string()];
+    let long = format!("Run: run-1\n{}", "x".repeat(201));
+    // (body, always_full, open required actions, quiet)
+    let cases: &[(&str, bool, bool, bool)] = &[
+        ("no stalls found", false, false, true),
+        ("skipped, busy", false, false, true),
+        ("Run: run-2", false, false, true),
+        ("Status: complete\nnothing new", false, false, true),
+        ("Status: partial\nnothing new", false, false, false),
+        ("Status: blocked\nnothing new", false, false, false),
+        ("no stalls found", true, false, false),
+        ("no stalls found", false, true, false),
+        ("line one\nline two", false, false, false),
+        (&long, false, false, false),
+        ("## Needs you\n- Decide.", false, false, false),
+    ];
+    for (body, always_full, has_open, quiet) in cases {
+        let open: &[String] = if *has_open { &open } else { &[] };
+        let mut c = ctx(&task, open);
+        c.always_full = *always_full;
+        assert_eq!(parse_report(body, &c).quiet, *quiet, "{body:?}");
+    }
+}
+
+#[test]
+fn asks_headings_and_dedupe() {
+    let task = task();
+    let body = "Intro.\n\n### Decisions needed:\n- First call. Detail.\n- Approve the example access request\n\n#### Deeper heading stays inside\n- Third call\n\n### Next section\n- Not an ask\n\n## Questions for David\n1. Numbered ask?\n\n## Needs a look\n- not an ask heading\n\n```\n## Needs you\n- in code, ignored\n```\n";
+    let none: &[String] = &[];
+    let d = parse_report(body, &ctx(&task, none)).digest;
+    let titles: Vec<&str> = d.asks.iter().map(|a| a.text.as_str()).collect();
+    assert_eq!(titles, vec!["First call.", "Approve the example access request", "Third call", "Numbered ask?"]);
+    assert_eq!(d.asks[0].detail.as_deref(), Some("Detail."));
+
+    let open = vec!["approve the example access request.".to_string()];
+    let d = parse_report(body, &ctx(&task, &open)).digest;
+    let titles: Vec<&str> = d.asks.iter().map(|a| a.text.as_str()).collect();
+    assert_eq!(titles, vec!["First call.", "Third call", "Numbered ask?"]);
+
+    // Keys depend on the task and the normalised title only.
+    assert_eq!(ask_key("dev-a/task-1", "Pick a date."), ask_key("dev-a/task-1", "  pick   a DATE "));
+    assert_ne!(ask_key("dev-a/task-1", "Pick a date."), ask_key("dev-b/task-1", "Pick a date."));
+    assert_eq!(ask_key("x", "y").len(), 16);
+
+    let many: String = (0..15).map(|i| format!("- Ask number {i}\n")).collect();
+    let d = parse_report(&format!("## Needs your call\n{many}"), &ctx(&task, none)).digest;
+    assert_eq!(d.asks.len(), limits::MAX_ASKS);
+}
+
+#[test]
+fn link_classification() {
+    let cases: &[(&str, LinkKind)] = &[
+        ("https://github.com/o/r/pull/12", LinkKind::Pr),
+        ("https://github.com/o/r/pull/12/files", LinkKind::Pr),
+        ("https://github.com/o/r/issues/3", LinkKind::Issue),
+        ("https://github.com/o/r", LinkKind::Other),
+        ("https://linear.app/team/issue/EX-1/title", LinkKind::Ticket),
+        ("https://www.notion.so/page-1", LinkKind::Doc),
+        ("https://team.notion.site/page", LinkKind::Doc),
+        ("mast-artifact:abc123", LinkKind::Artifact),
+        ("https://example.test/x", LinkKind::Other),
+    ];
+    for (url, kind) in cases {
+        assert_eq!(classify_link(url), *kind, "{url}");
+    }
+}
+
+#[test]
+fn link_extraction() {
+    let body = "See https://example.test/a, then <https://example.test/b> and [c](https://example.test/c \"t\").\n\
+        Dup [again](https://example.test/a). Artifact mast-artifact:abc1. (https://example.test/paren)\n\
+        `https://example.test/in-code` and <a href='https://example.test/d'>d</a> \
+        <mention url=https://example.test/e>e</mention> ![img](https://example.test/i.png)\n\
+        [bad](javascript:alert(1)) <javascript:alert(2)> [rel](/relative) <a href=\"data:text/html,x\">kept text</a>\n";
+    let (clean, links) = sanitize(body);
+    let urls: Vec<&str> = links.iter().map(|l| l.url.as_str()).collect();
+    assert_eq!(
+        urls,
+        vec![
+            "https://example.test/a",
+            "https://example.test/b",
+            "https://example.test/c",
+            "mast-artifact:abc1",
+            "https://example.test/paren",
+            "https://example.test/d",
+            "https://example.test/e",
+            "https://example.test/i.png",
+        ]
+    );
+    assert!(clean.contains("`https://example.test/in-code`"));
+    assert!(clean.contains("bad "), "{clean}");
+    assert!(!clean.contains("javascript:"), "{clean}");
+    assert!(!clean.contains("data:text"), "{clean}");
+    assert!(clean.contains("kept text"));
+    assert!(clean.contains("rel "), "{clean}");
+    assert!(!clean.contains("/relative"), "{clean}");
+    assert!(clean.contains("[img](https://example.test/i.png)"), "{clean}");
+
+    let many: String = (0..60).map(|i| format!("https://example.test/{i} ")).collect();
+    let d = parse_report(&many, &ctx(&task(), &[])).digest;
+    assert_eq!(d.links.len(), limits::MAX_LINKS);
+}
+
+#[test]
+fn sanitiser_table() {
+    // (input, expected output)
+    let cases: &[(&str, &str)] = &[
+        ("<b onclick=\"x()\">bold</b>", "<b>bold</b>"),
+        ("<STRONG>a</STRONG><em>b</em><kbd>k</kbd><sub>1</sub><sup>2</sup><s>x</s><del>y</del><i>z</i>", "<strong>a</strong><em>b</em><kbd>k</kbd><sub>1</sub><sup>2</sup><s>x</s><del>y</del><i>z</i>"),
+        ("line<br>next<BR/>last<br />", "line<br />next<br />last<br />"),
+        ("<div style=\"color:red\"><span>text</span></div>", "text"),
+        ("a<script type=\"x\">evil()</script>b", "ab"),
+        ("a<STYLE>p{}</STYLE>b<iframe src=\"https://e.test\"></iframe>c", "abc"),
+        ("a<script>never closed", "a"),
+        ("x<!-- hidden -->y", "xy"),
+        ("<img src=\"https://e.test/p.png\" onerror=\"x()\">", ""),
+        ("<a href=\"https://e.test/x\"></a>", "[https://e.test/x](https://e.test/x)"),
+        ("<a href=\"javascript:x()\">t</a>", "t"),
+        ("<a>plain</a>", "plain"),
+        ("<a href=\"https://e.test/x\">open", "[open](https://e.test/x)"),
+        ("<mention url=\"mast-artifact:a1\">Plan</mention>", "[Plan](mast-artifact:a1)"),
+        ("[x](https://e.test/a?b=1&c=(2))", "[x](https://e.test/a?b=1&c=(2))"),
+        ("[<b>x</b>](https://e.test)", "[<b>x</b>](https://e.test)"),
+        ("[x](vbscript:y)", "x"),
+        ("![alt](data:image/png;base64,AAA)", "alt"),
+        ("not [a link] here", "not [a link] here"),
+        ("a < b and c > d", "a < b and c > d"),
+        ("`<script>kept</script>`", "`<script>kept</script>`"),
+        ("``a ` <b>b</b>``", "``a ` <b>b</b>``"),
+        ("```html\n<script>x</script>\n```\n<script>y</script>", "```html\n<script>x</script>\n```\n"),
+        ("[ok]: https://e.test\n[bad]: javascript:x()\ntext", "[ok]: https://e.test\ntext"),
+        ("\\[x](https://e.test)", "\\[x](https://e.test)"),
+    ];
+    for (input, expected) in cases {
+        let (out, _) = sanitize(input);
+        assert_eq!(out, *expected, "input {input:?}");
+    }
+}
+
+#[test]
+fn plain_text_conversion() {
+    let cases: &[(&str, &str)] = &[
+        ("## **Bold** heading", "Bold heading"),
+        ("- [link text](https://e.test) and `code`", "link text and code"),
+        ("<b>Partial</b> coverage<br />next", "Partial coverage next"),
+        ("> quoted &amp; escaped &lt;tag&gt;", "quoted & escaped <tag>"),
+        ("1. __Numbered__ item", "Numbered item"),
+        ("- [x] done task", "done task"),
+        ("see <https://e.test/x>", "see https://e.test/x"),
+    ];
+    for (input, expected) in cases {
+        assert_eq!(plain_text(input), *expected, "{input:?}");
+    }
+}
+
+#[test]
+fn caps() {
+    let task = task();
+    assert_eq!(cap_chars("abcdef", 4), "abc…");
+    assert_eq!(cap_chars("abc", 4), "abc");
+
+    let para = "word ".repeat(150);
+    let body: String = (0..20).map(|i| format!("Paragraph {i}: {para}\n\n")).collect();
+    let d = parse_report(&body, &ctx(&task, &[])).digest;
+    let text = d.body.as_deref().unwrap();
+    assert!(d.body_truncated);
+    assert!(text.len() <= limits::MAX_DIGEST_BODY_BYTES, "{}", text.len());
+    assert!(text.ends_with(TRUNCATION_MARKER));
+    // Cut on a block boundary: the last kept paragraph is whole.
+    let kept = text.trim_end_matches(TRUNCATION_MARKER).trim_end();
+    assert!(kept.ends_with("word"), "{}", &kept[kept.len() - 20..]);
+
+    let mut headline_ctx = ctx(&task, &[]);
+    headline_ctx.headline_task = true;
+    let d = parse_report(&body, &headline_ctx).digest;
+    assert!(!d.body_truncated, "{} bytes fit in 32 KB", body.len());
+    let big: String = body.repeat(4);
+    let d = parse_report(&big, &headline_ctx).digest;
+    assert!(d.body_truncated);
+    assert!(d.body.as_deref().unwrap().len() <= limits::MAX_HEADLINE_BODY_BYTES);
+
+    let long_headline = "y".repeat(2000);
+    let d = parse_report(&long_headline, &ctx(&task, &[])).digest;
+    assert_eq!(d.headline.chars().count(), limits::MAX_HEADLINE_CHARS);
+    let d = parse_report(&format!("Status: partial — {}\nx", "z".repeat(500)), &ctx(&task, &[])).digest;
+    assert_eq!(d.coverage.unwrap().chars().count(), limits::MAX_COVERAGE_CHARS);
+}
+
+#[test]
+fn truncation_edges() {
+    // One oversized block: cut on a line, then characters; a cut fence is closed.
+    let fenced = format!("```\n{}```\n", "line of code\n".repeat(600));
+    let (out, cut) = truncate_blocks(&fenced, 1024);
+    assert!(cut && out.len() <= 1024);
+    assert_eq!(out.matches("```").count(), 2, "{out}");
+    let (out, cut) = truncate_blocks(&"é".repeat(2000), 1001);
+    assert!(cut && out.len() <= 1001);
+    let (out, cut) = truncate_blocks("short", 1024);
+    assert_eq!((out.as_str(), cut), ("short", false));
+}
+
+#[test]
+fn edition_cap_drops_oldest_non_headline_bodies() {
+    let pin = ArtifactPin::default();
+    let section = |n: usize, run_at: i64| Section {
+        task: TaskRef::new("dev-a", format!("t{n}")),
+        task_name: format!("Task {n}"),
+        executing_device_id: "dev-a".into(),
+        run_at: Some(run_at),
+        runs_today: 1,
+        runs_expected: 1,
+        outcome: Outcome::Published,
+        reason: None,
+        digest: Some(FeedDigest {
+            artifact: pin.clone(),
+            headline: format!("headline {n}"),
+            body: Some("b".repeat(if n == 0 { 30_000 } else { 4_000 })),
+            ..FeedDigest::default()
+        }),
+        dependency_note: None,
+    };
+    let mut edition = BriefingEdition {
+        briefing: BriefingScope::Global,
+        edition_date: chrono::NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
+        timezone: "America/New_York".into(),
+        assembled_at: 0,
+        ready: true,
+        // The headline section is the oldest run; it must survive anyway.
+        headline: Some(TaskRef::new("dev-a", "t0")),
+        sections: (0..12).map(|n| section(n, n as i64 * 10)).collect(),
+        quiet: vec![],
+        not_running: vec![],
+        space_status: None,
+        asks: vec![],
+        counts: Default::default(),
+    };
+    let dropped = enforce_edition_cap(&mut edition);
+    assert!(dropped > 0);
+    assert!(serde_json::to_vec(&edition).unwrap().len() <= limits::MAX_EDITION_BYTES);
+    let bodies: Vec<bool> = edition.sections.iter().map(|s| s.digest.as_ref().unwrap().body.is_some()).collect();
+    assert!(bodies[0], "headline body kept");
+    // Dropped bodies are the oldest ones, contiguous from section 1.
+    assert_eq!(bodies[1..].iter().take_while(|b| !**b).count(), dropped);
+    assert!(edition.sections.iter().all(|s| !s.digest.as_ref().unwrap().headline.is_empty()));
+    assert_eq!(enforce_edition_cap(&mut edition), 0);
+}

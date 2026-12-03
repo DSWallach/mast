@@ -165,6 +165,12 @@ pub mod capabilities {
     /// `DismissDirectiveCopy`, `DismissOwedUpdate` and `ImportDirectives`
     /// RPCs). Peers without it show "peer cannot retire".
     pub const DIRECTIVE_RETIRE_V1: &str = "directive-retire-v1";
+    /// The host reads and writes Daily Briefing rows (`briefingSettings`,
+    /// `briefingBinding`, `briefingFeed`, `briefingEdition`; see
+    /// [`crate::briefing`]). Peers without it are listed in a task's Briefing
+    /// field as "needs update". Not in [`CURRENT`] until the writer and
+    /// assembler land: advertising it earlier would promise rows nobody writes.
+    pub const BRIEFING_V1: &str = "briefing-v1";
 
     /// Per-harness token: `work-outline-instruction-envelope-v1/<harness>`,
     /// where `<harness>` is the harness id's wire spelling (`claude-code`,

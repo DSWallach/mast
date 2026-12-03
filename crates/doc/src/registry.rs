@@ -43,6 +43,11 @@ pub const KIND_REVIEW_DRAFTS: &str = "reviewDrafts";
 pub const KIND_DIFF_REVIEW_STATE: &str = "diffReviewState";
 pub const KIND_SESSIONS: &str = "sessions";
 pub const KIND_PREFERENCES: &str = "preferences";
+/// Daily Briefing row kinds (shapes in `mast_proto::briefing`).
+pub use mast_proto::briefing::{
+    BRIEFING_KINDS, KIND_BRIEFING_BINDING, KIND_BRIEFING_EDITION, KIND_BRIEFING_FEED,
+    KIND_BRIEFING_SETTINGS,
+};
 
 /// Readiness only; membership and order live on individual pins.
 pub const SIDEBAR_PINS_STATE_ID: &str = "sidebarPins";
