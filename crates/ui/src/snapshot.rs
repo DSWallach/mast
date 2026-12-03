@@ -165,6 +165,35 @@ fn review_launch_defaults_fixture() -> mast_proto::PrReviewLaunchDefaults {
     }
 }
 
+/// The Mast Manager's slot states for previews: `on` and `hover` hold a
+/// Space-less chat with a recent digest, `off` turns it off, `none` leaves
+/// it on with no chat.
+fn preview_mast_manager(
+    state: &mut crate::state::AppState,
+    variant: &str,
+    harness: &str,
+    model: &str,
+) {
+    let held = matches!(variant, "on" | "hover");
+    if held {
+        let at = chrono::Utc::now() - chrono::Duration::minutes(4);
+        state.chats.push(serde_json::from_value(serde_json::json!({
+            "id": "fixture-mast-manager", "deviceId": "local", "title": "Cross-Space status",
+            "archived": false, "createdAt": "2026-09-08T00:00:00Z",
+            "lastMessageAt": at.to_rfc3339(),
+            "lastMessagePreview": "Release 0.3.2 waits on two reviews, C2 and C3. Harbor is still stuck: the checkout migration needs the staging key, which only you can supply.",
+            "config": {"harness": harness, "model": model, "reasoning": "high", "sandbox": "read-only"}
+        })).expect("Mast Manager chat fixture"));
+    }
+    let assistant = held.then(|| {
+        mast_proto::PersonalAssistant::for_chat(state.chats.last().expect("held chat"), 0)
+    });
+    state.personal_assistant.apply(mast_proto::PersonalAssistantReply {
+        assistant,
+        enabled: Some(variant != "off"),
+    });
+}
+
 /// [`chat_fixture`] with extra state applied before the shell is built.
 fn chat_fixture_with(
     data_dir: PathBuf,
@@ -202,6 +231,9 @@ fn chat_fixture_with(
             }
             let designated = mast_proto::PersonalAssistant::for_chat(&state.chats[state.chats.len() - 2], 0);
             state.personal_assistant.apply(mast_proto::PersonalAssistantReply { assistant: Some(designated), enabled: None });
+        }
+        if let Ok(variant) = std::env::var("MAST_PREVIEW_MAST_MANAGER") {
+            preview_mast_manager(&mut state, &variant, harness, model);
         }
         if std::env::var_os("MAST_PREVIEW_ATTENTION_CHIPS").is_some() {
             let now = chrono::Utc::now();

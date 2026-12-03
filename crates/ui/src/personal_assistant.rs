@@ -15,13 +15,68 @@ use crate::state::AppState;
 /// Until the first read lands, it is retried this often.
 const LOAD_RETRY: Duration = Duration::from_secs(5);
 
-pub(crate) const SET_LABEL: &str = "Make personal assistant";
-pub(crate) const CLEAR_LABEL: &str = "Remove personal assistant";
-pub(crate) const SECTION_LABEL: &str = "Personal assistant";
+pub(crate) const SET_LABEL: &str = "Make Mast Manager";
+pub(crate) const CLEAR_LABEL: &str = "Remove Mast Manager";
+pub(crate) const SECTION_LABEL: &str = "Mast Manager";
+/// The Overview slot's kicker and the role's name in the UI.
+pub(crate) const ROLE_LABEL: &str = "Mast Manager";
+pub(crate) const OFF_LABEL: &str = "Mast Manager is off";
+pub(crate) const NO_CHAT_LABEL: &str = "No Mast Manager chat yet";
+pub(crate) const START_LABEL: &str = "Start Mast Manager";
+
+/// What the Overview slot shows for the Mast Manager.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MastManagerSlot<'a> {
+    /// The first read has not landed: no Start offer yet.
+    Loading,
+    /// Turned off on this device: a quiet placeholder with a route to Settings.
+    Off,
+    /// On, but no unarchived chat holds it: offer Start.
+    NoChat,
+    /// On, held by this chat (a task's latest run).
+    On(&'a Chat),
+}
+
+/// The amber tag on the slot; none when nothing needs the user.
+pub(crate) fn need_you_tag(need_you: usize) -> Option<String> {
+    (need_you > 0).then(|| format!("{need_you} need you"))
+}
+
+/// The Sessions row subtitle: the digest's age, then the need-you count.
+/// The latest digest is the holder chat's newest message.
+pub(crate) fn digest_subtitle(
+    chat: &Chat,
+    need_you: usize,
+    now: chrono::DateTime<chrono::Utc>,
+) -> String {
+    let age = match chat.last_message_at {
+        Some(at) => match mast_proto::view::format_time_ago(at, now).as_str() {
+            "now" => "Digest just now".to_string(),
+            ago => format!("Digest {ago} ago"),
+        },
+        None => "No digest yet".to_string(),
+    };
+    match need_you_tag(need_you) {
+        Some(tag) => format!("{age} · {tag}"),
+        None => age,
+    }
+}
+
+/// The badge on the Mast Manager's row and in session lists.
+pub(crate) fn session_badge_label(mast_manager: bool, current: bool) -> Option<&'static str> {
+    match (mast_manager, current) {
+        (true, true) => Some("Mast Manager · Current"),
+        (true, false) => Some("Mast Manager"),
+        (false, true) => Some("Current"),
+        (false, false) => None,
+    }
+}
 
 #[derive(Debug, Default)]
 pub(crate) struct PersonalAssistantState {
     assistant: Option<PersonalAssistant>,
+    /// `None` from an engine that predates the toggle: on when designated.
+    enabled: Option<bool>,
     loaded: bool,
     read_at: Option<Instant>,
     in_flight: bool,
@@ -44,6 +99,30 @@ impl PersonalAssistantState {
         self.assistant.as_ref()?.current(chats)
     }
 
+    /// Whether the Mast Manager is on for this device.
+    pub(crate) fn enabled(&self) -> bool {
+        self.enabled.unwrap_or(self.assistant.is_some())
+    }
+
+    /// A Start, Set or toggle call is waiting on the engine.
+    pub(crate) fn busy(&self) -> bool {
+        self.in_flight
+    }
+
+    /// The Overview slot's state.
+    pub(crate) fn slot<'a>(&self, chats: &'a [Chat]) -> MastManagerSlot<'a> {
+        if !self.loaded {
+            return MastManagerSlot::Loading;
+        }
+        if !self.enabled() {
+            return MastManagerSlot::Off;
+        }
+        match self.current(chats) {
+            Some(chat) => MastManagerSlot::On(chat),
+            None => MastManagerSlot::NoChat,
+        }
+    }
+
     /// Include designation changes in view invalidation once, independent of chat count.
     pub(crate) fn hash_designation(&self, hasher: &mut impl std::hash::Hasher) {
         use std::hash::Hash;
@@ -64,8 +143,9 @@ impl PersonalAssistantState {
     /// Apply an engine reply; `true` when the designation changed.
     pub(crate) fn apply(&mut self, reply: PersonalAssistantReply) -> bool {
         self.loaded = true;
-        let changed = reply.assistant != self.assistant;
+        let changed = reply.assistant != self.assistant || reply.enabled != self.enabled;
         self.assistant = reply.assistant;
+        self.enabled = reply.enabled;
         changed
     }
 
@@ -116,6 +196,31 @@ impl AppState {
         self.call_personal_assistant(
             methods::SET_PERSONAL_ASSISTANT,
             serde_json::json!({ "chatId": chat_id }),
+            cx,
+        );
+    }
+
+    /// Start a new Mast Manager chat (turning it on), or reopen the one a
+    /// retry of the same Start made.
+    pub(crate) fn start_mast_manager(&mut self, cx: &mut Context<Self>) {
+        if self.personal_assistant.in_flight {
+            return;
+        }
+        self.call_personal_assistant(
+            methods::START_MAST_MANAGER,
+            serde_json::json!({ "idempotencyKey": uuid::Uuid::new_v4().to_string() }),
+            cx,
+        );
+    }
+
+    /// Turn the Mast Manager on or off for this device. The slot follows at
+    /// once; the reply is the truth.
+    pub(crate) fn set_mast_manager_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.personal_assistant.enabled = Some(enabled);
+        cx.notify();
+        self.call_personal_assistant(
+            methods::SET_MAST_MANAGER_ENABLED,
+            serde_json::json!({ "enabled": enabled }),
             cx,
         );
     }
@@ -173,25 +278,12 @@ pub(crate) fn session_badge(
     chat_id: &str,
     theme: &crate::theme::Theme,
 ) -> Option<gpui::AnyElement> {
-    use gpui::{div, prelude::*, px};
-    let assistant = state.is_personal_assistant(chat_id);
+    use gpui::IntoElement;
+    let mast_manager = state.is_personal_assistant(chat_id);
     let current = state.selected_chat.as_deref() == Some(chat_id);
-    let label = match (assistant, current) {
-        (true, true) => "Assistant · Current",
-        (true, false) => "Assistant",
-        (false, true) => "Current",
-        (false, false) => return None,
-    };
+    let label = session_badge_label(mast_manager, current)?;
     Some(
-        div()
-            .flex_none()
-            .px(px(5.0))
-            .py(px(1.0))
-            .rounded(px(3.0))
-            .bg(theme.element_hover)
-            .text_color(theme.text_muted)
-            .text_size(crate::typography::ui_rems(9.5))
-            .child(label)
+        crate::components::mast_manager_parts::mast_manager_badge(label, mast_manager, theme)
             .into_any_element(),
     )
 }
@@ -213,6 +305,52 @@ mod tests {
             assistant: chat_id.map(|id| PersonalAssistant::for_chat(&chat(id), 1)),
             enabled: None,
         }
+    }
+
+    #[test]
+    fn mast_manager_slot_enabled_disabled_and_no_chat() {
+        let chats = [chat("c1")];
+        let mut state = PersonalAssistantState::default();
+        assert_eq!(state.slot(&chats), MastManagerSlot::Loading, "no Start before the first read");
+
+        // Enabled with a chat.
+        state.apply(PersonalAssistantReply { enabled: Some(true), ..reply(Some("c1")) });
+        assert!(matches!(state.slot(&chats), MastManagerSlot::On(c) if c.id == "c1"));
+        // Enabled, but the designated chat is gone: offer Start.
+        assert_eq!(state.slot(&[]), MastManagerSlot::NoChat);
+
+        // Disabled: the engine parks the designation.
+        state.apply(PersonalAssistantReply { assistant: None, enabled: Some(false) });
+        assert_eq!(state.slot(&chats), MastManagerSlot::Off);
+
+        // Enabled with no chat.
+        state.apply(PersonalAssistantReply { assistant: None, enabled: Some(true) });
+        assert_eq!(state.slot(&chats), MastManagerSlot::NoChat);
+
+        // An engine without the toggle: on when designated, off otherwise.
+        state.apply(reply(Some("c1")));
+        assert!(matches!(state.slot(&chats), MastManagerSlot::On(_)));
+        state.apply(reply(None));
+        assert_eq!(state.slot(&chats), MastManagerSlot::Off);
+
+        // The Sessions badge, open and not open.
+        assert_eq!(session_badge_label(true, true), Some("Mast Manager · Current"));
+        assert_eq!(session_badge_label(true, false), Some("Mast Manager"));
+        assert_eq!(session_badge_label(false, true), Some("Current"));
+        assert_eq!(session_badge_label(false, false), None);
+    }
+
+    #[test]
+    fn the_digest_subtitle_reads_age_then_need_you() {
+        let now = chrono::Utc::now();
+        let mut held = chat("c1");
+        assert_eq!(digest_subtitle(&held, 0, now), "No digest yet");
+        held.last_message_at = Some(now - chrono::Duration::minutes(4));
+        assert_eq!(digest_subtitle(&held, 2, now), "Digest 4m ago · 2 need you");
+        held.last_message_at = Some(now);
+        assert_eq!(digest_subtitle(&held, 0, now), "Digest just now");
+        assert_eq!(need_you_tag(0), None);
+        assert_eq!(need_you_tag(1).as_deref(), Some("1 need you"));
     }
 
     #[test]

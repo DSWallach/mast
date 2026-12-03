@@ -1435,12 +1435,20 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let now = Utc::now();
+        // The Mast Manager group shows only while it is on and held.
+        let need_you = self
+            .overview_page
+            .as_ref()
+            .map_or(0, |page| page.read(cx).mast_manager_need_you(cx));
         let (assistant_data, open_row) = {
             let state = self.state.read(cx);
-            let assistant_chat = state.personal_assistant.current(&state.chats).cloned();
+            let assistant_chat = match state.personal_assistant.slot(&state.chats) {
+                crate::personal_assistant::MastManagerSlot::On(chat) => Some(chat.clone()),
+                _ => None,
+            };
             let assistant_id = assistant_chat.as_ref().map(|c| c.id.as_str());
             // Keep the open session reachable even outside the current filter,
-            // whether or not a personal assistant is assigned.
+            // whether or not a Mast Manager is held.
             let open_row = state
                 .selected_chat_row()
                 .filter(|open| !open.is_background_task_run())
@@ -1483,6 +1491,9 @@ impl Shell {
         let has_assistant = assistant_data.is_some();
         let assistant_block = assistant_data.map(|(row, selected)| {
             let chat = row.chat;
+            let subtitle = crate::personal_assistant::digest_subtitle(&chat, need_you, now);
+            let badge = crate::personal_assistant::session_badge_label(true, selected)
+                .unwrap_or(crate::personal_assistant::ROLE_LABEL);
             let harness = self
                 .settings
                 .sidebar_show_harness
@@ -1496,7 +1507,8 @@ impl Shell {
                 )
                 .into(),
                 format_time_ago(chat.last_message_at.unwrap_or(chat.created_at), now).into(),
-                row.folder.into(),
+                // Not tied to a Space: the Space slot carries the digest line.
+                subtitle.into(),
                 row.branch.map(SharedString::from),
                 row.change_request,
                 harness,
@@ -1520,11 +1532,25 @@ impl Shell {
                         .h(px(SIDEBAR_DISCLOSURE_HEADER_HEIGHT))
                         .flex()
                         .items_center()
+                        .justify_between()
+                        .gap(px(Theme::SPACE_SM))
                         .px(px(Theme::SPACE_SM))
-                        .child(crate::components::shell_parts::sidebar_section_label(
-                            theme,
-                            crate::personal_assistant::SECTION_LABEL.into(),
-                        )),
+                        .child(
+                            crate::components::shell_parts::sidebar_section_label(
+                                theme,
+                                crate::personal_assistant::SECTION_LABEL.into(),
+                            )
+                            .text_color(theme.identity_foreground(
+                                crate::components::mast_manager_parts::mast_manager_hue(theme),
+                            )),
+                        )
+                        .child(
+                            crate::components::mast_manager_parts::mast_manager_badge(
+                                badge, true, theme,
+                            )
+                            .id("sidebar-mast-manager-badge")
+                            .debug_selector(move || format!("sidebar-mast-manager-badge-{badge}")),
+                        ),
                 )
                 .child(element)
         });
@@ -1542,8 +1568,7 @@ impl Shell {
                         div()
                             .id("sidebar-current-session")
                             .debug_selector(|| "sidebar-current-session".into())
-                            .when(!has_assistant, |el| {
-                                el.child(
+                            .child(
                                     div()
                                         .h(px(SIDEBAR_DISCLOSURE_HEADER_HEIGHT))
                                         .flex()
@@ -1552,11 +1577,11 @@ impl Shell {
                                         .child(
                                             crate::components::shell_parts::sidebar_section_label(
                                                 theme,
-                                                "Active session".into(),
+                                                if has_assistant { "Current" } else { "Active session" }
+                                                    .into(),
                                             ),
                                         ),
                                 )
-                            })
                             .when(has_assistant, |el| el.pt(px(SIDEBAR_LIST_GAP)))
                             .child(row),
                     )

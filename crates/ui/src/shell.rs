@@ -3447,10 +3447,6 @@ impl Shell {
             || self.add_space.is_some()
             || self.work_outline_modal_open()
             || self.work_outline_menu.is_open()
-            || self
-                .overview_page
-                .as_ref()
-                .is_some_and(|page| page.read(cx).assistant_chooser_open())
             || self.composer.read(cx).pickers().read(cx).is_open()
     }
 
@@ -4899,6 +4895,11 @@ impl Shell {
         // sidebar, including when it is an overlay on a narrow viewport.
         self.viewport_width = f32::from(window.viewport_size().width);
         self.open_overview(cx);
+        if std::env::var("MAST_PREVIEW_MAST_MANAGER").is_ok_and(|value| value == "hover")
+            && let Some(page) = self.overview_page.clone()
+        {
+            page.update(cx, |page, cx| page.pin_mast_manager_digest(true, cx));
+        }
         if std::env::var_os("MAST_PREVIEW_NATIVE_REQUESTS").is_some() {
             self.state.update(cx, |state, _| {
                 let questions = [

@@ -763,78 +763,56 @@
     }
 
     #[gpui::test]
-    fn assistant_chooser_filters_candidates_assigns_and_escape_closes(cx: &mut TestAppContext) {
+    fn mast_manager_slot_shows_off_start_and_holder(cx: &mut TestAppContext) {
         let (_dir, shell, vcx) = setup(cx);
+        let apply = |shell: &Entity<Shell>, vcx: &mut VisualTestContext, held: bool, enabled| {
+            shell.update(vcx, |shell, cx| {
+                shell.state.update(cx, |state, cx| {
+                    let assistant = held.then(|| {
+                        let chat = state.chats.iter().find(|c| c.id == "assistant").unwrap();
+                        mast_proto::PersonalAssistant::for_chat(chat, 0)
+                    });
+                    state.personal_assistant.apply(mast_proto::PersonalAssistantReply {
+                        assistant,
+                        enabled,
+                    });
+                    cx.notify();
+                })
+            });
+            redraw_assistant(vcx);
+        };
         seed_assistant(&shell, vcx);
-        shell.update(vcx, |shell, cx| {
-            shell
-                .state
-                .update(cx, |state, cx| state.clear_personal_assistant(cx))
-        });
-        redraw_assistant(vcx);
+        assert!(vcx.debug_bounds("overview-assistant").is_some());
+        assert!(vcx.debug_bounds("overview-mast-manager-off").is_none());
+
+        apply(&shell, vcx, false, Some(false));
         assert!(vcx.debug_bounds("overview-assistant").is_none());
-        let choose = vcx
-            .debug_bounds("overview-choose-assistant")
-            .unwrap()
-            .center();
-        vcx.simulate_click(choose, gpui::Modifiers::default());
+        assert!(vcx.debug_bounds("overview-mast-manager-off").is_some());
+        assert!(vcx.debug_bounds("overview-mast-manager-settings").is_some());
+        assert!(vcx.debug_bounds("overview-mast-manager-start").is_none());
+
+        apply(&shell, vcx, false, Some(true));
+        assert!(vcx.debug_bounds("overview-mast-manager-none").is_some());
+        assert!(vcx.debug_bounds("overview-mast-manager-start").is_some());
+        assert!(vcx.debug_bounds("overview-mast-manager-settings").is_none());
+
+        apply(&shell, vcx, true, Some(true));
+        assert!(vcx.debug_bounds("overview-assistant").is_some());
+        assert!(vcx.debug_bounds("overview-mast-manager-none").is_none());
+        assert!(vcx.debug_bounds("overview-mast-manager-digest").is_none());
+        let page = shell.read_with(vcx, |shell, _| shell.overview_page.clone().unwrap());
+        page.update(vcx, |page, cx| page.pin_mast_manager_digest(true, cx));
         redraw_assistant(vcx);
-        assert!(
-            vcx.debug_bounds("overview-assistant-choice-assistant")
-                .is_some()
-        );
-        assert!(
-            vcx.debug_bounds("overview-assistant-choice-chat").is_none(),
-            "projectless chat is ineligible"
-        );
-        let choice = vcx
-            .debug_bounds("overview-assistant-choice-assistant")
+        assert!(vcx.debug_bounds("overview-mast-manager-digest").is_some());
+        let open = vcx
+            .debug_bounds("overview-mast-manager-open-chat")
             .unwrap()
             .center();
-        vcx.simulate_click(choice, gpui::Modifiers::default());
+        vcx.simulate_click(open, gpui::Modifiers::default());
         redraw_assistant(vcx);
         shell.read_with(vcx, |shell, cx| {
-            assert!(shell.state.read(cx).is_personal_assistant("assistant"));
-            assert_eq!(
-                shell.state.read(cx).selected_chat.as_deref(),
-                Some("chat"),
-                "assignment does not open the chat"
-            );
+            assert_eq!(shell.state.read(cx).selected_chat.as_deref(), Some("assistant"));
         });
-        assert!(vcx.debug_bounds("overview-assistant").is_some());
-        shell.update(vcx, |shell, cx| {
-            shell
-                .state
-                .update(cx, |state, cx| state.clear_personal_assistant(cx))
-        });
-        redraw_assistant(vcx);
-        let choose = vcx
-            .debug_bounds("overview-choose-assistant")
-            .unwrap()
-            .center();
-        vcx.simulate_click(choose, gpui::Modifiers::default());
-        redraw_assistant(vcx);
-        vcx.simulate_keystrokes("escape");
-        redraw_assistant(vcx);
-        let page = shell.read_with(vcx, |shell, _| shell.overview_page.clone().unwrap());
-        page.read_with(vcx, |page, _| assert!(!page.assistant_chooser_open()));
-    }
-
-    #[gpui::test]
-    fn an_arriving_assistant_closes_an_open_chooser(cx: &mut TestAppContext) {
-        let (_dir, shell, vcx) = setup(cx);
-        let choose = vcx
-            .debug_bounds("overview-choose-assistant")
-            .unwrap()
-            .center();
-        vcx.simulate_click(choose, gpui::Modifiers::default());
-        redraw_assistant(vcx);
-        let page = shell.read_with(vcx, |shell, _| shell.overview_page.clone().unwrap());
-        page.read_with(vcx, |page, _| assert!(page.assistant_chooser_open()));
-        // This applies a reply directly, bypassing the chooser's assign handler.
-        seed_assistant(&shell, vcx);
-        page.read_with(vcx, |page, _| assert!(!page.assistant_chooser_open()));
-        assert!(vcx.debug_bounds("overview-assistant").is_some());
     }
 
     #[gpui::test]

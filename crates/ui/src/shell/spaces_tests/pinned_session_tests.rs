@@ -202,6 +202,10 @@ fn current_session_beneath_assistant_follows_selection_and_filters(cx: &mut gpui
     let (_, cx) = cx.add_window_view(|_, _| SidebarHost(shell.clone()));
     let assistant = cx.debug_bounds("chat-assistant").unwrap();
     let current = cx.debug_bounds("current-session-chat-open").unwrap();
+    assert!(
+        cx.debug_bounds("sidebar-mast-manager-badge-Mast Manager").is_some(),
+        "another chat is open: the group badge names the role only"
+    );
     assert!(current.top() >= assistant.bottom());
     assert!(
         cx.debug_bounds("chat-open").is_some(),
@@ -242,6 +246,10 @@ fn current_session_beneath_assistant_follows_selection_and_filters(cx: &mut gpui
         cx.debug_bounds("sidebar-current-session").is_none(),
         "opening the assistant does not duplicate its own row"
     );
+    assert!(
+        cx.debug_bounds("sidebar-mast-manager-badge-Mast Manager · Current").is_some(),
+        "the open Mast Manager chat reads as Current in its badge"
+    );
     shell.update(cx, |shell, cx| {
         shell.state.update(cx, |state, _| {
             state.selected_chat = Some("open".into());
@@ -254,7 +262,7 @@ fn current_session_beneath_assistant_follows_selection_and_filters(cx: &mut gpui
     assert!(cx.debug_bounds("sidebar-personal-assistant").is_none());
     assert!(
         cx.debug_bounds("current-session-chat-open").is_some(),
-        "the active session still appears at the top without a personal assistant"
+        "the active session still appears at the top without a Mast Manager"
     );
 }
 
