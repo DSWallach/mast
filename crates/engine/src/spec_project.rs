@@ -865,7 +865,8 @@ mod tests {
         run(&repo, &["checkout", "-q", "-b", "mast/int/p/lead"]);
         let landed = commit(&repo, "lead");
         run(&repo, &["checkout", "-q", "main"]);
-        // Promoted by squash-like copy, then the branch deleted.
+        // Main moved on, so the copy gets a new id; then the branch is deleted.
+        commit(&repo, "moved");
         run(&repo, &["cherry-pick", &landed]);
         run(&repo, &["branch", "-D", "mast/int/p/lead"]);
         let lanes = [("refs/heads/mast/int/p/lead".to_owned(), Some(landed.clone()))];
