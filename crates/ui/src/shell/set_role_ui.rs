@@ -260,7 +260,7 @@ fn role_key(kind: mast_proto::StandingRoleKind) -> mast_theme::RoleColorKey {
 
 /// A short coloured edge: how a role shows its type (never a wash).
 fn rail(color: gpui::Hsla, height: f32) -> Div {
-    div().flex_none().w(px(3.0)).h(px(height)).rounded(px(2.0)).bg(color)
+    div().flex_none().w(px(3.0)).h(px(height)).rounded_full().bg(color)
 }
 
 fn small_label(theme: &Theme, text: &'static str) -> Div {
@@ -268,7 +268,7 @@ fn small_label(theme: &Theme, text: &'static str) -> Div {
         .flex_none()
         .w(px(78.0))
         .pt(px(3.0))
-        .text_size(crate::typography::ui_rems(12.0))
+        .text_size(crate::typography::ui_rems(theme.ui_style.type_roles().secondary.unwrap_or(12.0)))
         .text_color(theme.text_muted)
         .child(text)
 }
@@ -327,7 +327,7 @@ fn role_cards(dialog: &SetRoleDialog, theme: &Theme, cx: &mut Context<Shell>) ->
                     .child(name)
                     .child(
                         div()
-                            .text_size(crate::typography::ui_rems(12.0))
+                            .text_size(crate::typography::ui_rems(theme.ui_style.type_roles().secondary.unwrap_or(12.0)))
                             .text_color(theme.text_muted)
                             .child(card_hint(choice)),
                     ),
@@ -367,10 +367,10 @@ fn chain_row(links: &[ChainLink], theme: &Theme) -> Div {
                 .pl(px(6.0))
                 .pr(px(8.0))
                 .py(px(3.0))
-                .rounded(px(6.0))
+                .rounded(px(theme.ui_style.tokens.chip_radius.unwrap_or(6.0)))
                 .border_1()
                 .border_color(if link.new { accent } else { theme.border })
-                .text_size(crate::typography::ui_rems(12.0))
+                .text_size(crate::typography::ui_rems(theme.ui_style.type_roles().secondary.unwrap_or(12.0)))
                 .child(rail(accent, 14.0))
                 .child(
                     div()
@@ -400,20 +400,20 @@ fn packet_meter(packet: RolePacket, theme: &Theme) -> Div {
             div()
                 .flex_1()
                 .h(px(6.0))
-                .rounded(px(3.0))
+                .rounded_full()
                 .bg(theme.border)
                 .child(
                     div()
                         .h_full()
                         .w(gpui::relative(fill))
-                        .rounded(px(3.0))
+                        .rounded_full()
                         .bg(if over { theme.warning } else { theme.text_muted }),
                 ),
         )
         .child(
             div()
                 .flex_none()
-                .text_size(crate::typography::ui_rems(12.0))
+                .text_size(crate::typography::ui_rems(theme.ui_style.type_roles().secondary.unwrap_or(12.0)))
                 .text_color(if over { theme.warning } else { theme.text_muted })
                 .child(SharedString::from(format!("{} / {} chars", k(packet.chars), k(packet.limit)))),
         )
@@ -427,8 +427,8 @@ fn chat_mode(dialog: &SetRoleDialog, theme: &Theme, cx: &mut Context<Shell>) -> 
             .debug_selector(|| selector.into())
             .px(px(10.0))
             .py(px(3.0))
-            .rounded(px(6.0))
-            .text_size(crate::typography::ui_rems(12.5))
+            .rounded(px(theme.ui_style.tokens.chip_radius.unwrap_or(6.0)))
+            .text_size(crate::typography::ui_rems(theme.ui_style.type_roles().body.unwrap_or(12.5)))
             .when(on, |el| el.bg(theme.border).text_color(theme.text))
             .when(!on, |el| el.text_color(theme.text_muted))
             .cursor_pointer()
@@ -442,7 +442,7 @@ fn chat_mode(dialog: &SetRoleDialog, theme: &Theme, cx: &mut Context<Shell>) -> 
         .flex_row()
         .gap(px(2.0))
         .p(px(2.0))
-        .rounded(px(8.0))
+        .rounded(px(theme.ui_style.tokens.control_radius.unwrap_or(8.0)))
         .border_1()
         .border_color(theme.border)
         .child(segment("New chat", false, "set-role-mode-new", cx))
@@ -461,7 +461,7 @@ fn existing_chats(dialog: &SetRoleDialog, theme: &Theme, cx: &mut Context<Shell>
         existing = existing.child(
             div()
                 .debug_selector(|| "set-role-existing-none".into())
-                .text_size(crate::typography::ui_rems(12.5))
+                .text_size(crate::typography::ui_rems(theme.ui_style.type_roles().body.unwrap_or(12.5)))
                 .text_color(theme.text_muted)
                 .child(set_role::ITEM_ROLE_NO_CANDIDATES),
         );
@@ -493,7 +493,7 @@ fn notice(theme: &Theme, selector: &'static str, text: String) -> Div {
         .gap(px(8.0))
         .px(px(10.0))
         .py(px(8.0))
-        .rounded(px(8.0))
+        .rounded(px(theme.ui_style.tokens.control_radius.unwrap_or(8.0)))
         .border_1()
         .border_color(theme.warning.opacity(0.55))
         .child(
@@ -505,7 +505,7 @@ fn notice(theme: &Theme, selector: &'static str, text: String) -> Div {
             div()
                 .flex_1()
                 .min_w_0()
-                .text_size(crate::typography::ui_rems(12.5))
+                .text_size(crate::typography::ui_rems(theme.ui_style.type_roles().body.unwrap_or(12.5)))
                 .line_height(px(17.0))
                 .text_color(theme.text)
                 .child(SharedString::from(text)),
@@ -543,7 +543,7 @@ fn set_role_card(dialog: &SetRoleDialog, viewport_height: f32, theme: &Theme, cx
                 .debug_selector(|| "set-role-close".into())
                 .flex_none()
                 .p(px(4.0))
-                .rounded(px(6.0))
+                .rounded(px(theme.ui_style.tokens.chip_radius.unwrap_or(6.0)))
                 .cursor_pointer()
                 .hover({
                     let wash = theme.border;
@@ -597,7 +597,7 @@ fn set_role_card(dialog: &SetRoleDialog, viewport_height: f32, theme: &Theme, cx
         .child(
             div()
                 .flex_1()
-                .text_size(crate::typography::ui_rems(12.0))
+                .text_size(crate::typography::ui_rems(theme.ui_style.type_roles().secondary.unwrap_or(12.0)))
                 .text_color(theme.text_muted)
                 .child("to cancel"),
         )
@@ -687,7 +687,7 @@ pub(super) fn set_role_popover(
                         .debug_selector(|| "set-role-connector".into())
                         .w(px(ROW_GAP))
                         .h(px(2.0))
-                        .rounded(px(1.0))
+                        .rounded_full()
                         .bg(accent),
                 ),
             )
