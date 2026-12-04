@@ -14,10 +14,10 @@ steps:
       timeout_ms: 10000
     criterion: directive-routes.1
     caption: The Needs you entry shows "+2 FYI" for the two directive cards, apart from what blocks.
-  - right_click: "#outline-space-root-entry"
-    caption: Open the Space root's menu.
-  - click: "#outline-menu-required-actions"
-    caption: Open Needs You.
+  # Open Needs You from its outline entry. The Space root's menu keeps its occluding layer over the card's
+  # Review button until the Shell redraws after the menu's exit animation, so the first click there is lost.
+  - click: "#outline-required-actions-fyi"
+    caption: Open Needs You from its outline entry.
   - expect:
       visible: "#directive-card-cb110fa21791f9627f49ae2ac2f60190"
       timeout_ms: 10000

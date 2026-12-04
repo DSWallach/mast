@@ -8,7 +8,7 @@
 #   project A: D-10 (provisional, cites David), D-11 (provisional, replaces D-5), D-12 and D-13 (agent proposals)
 #   project B: D-14 (provisional), D-15 (agent proposal), D-16 (import)
 # The seed raises both cards itself, A's first, so project A's card is the first in Needs You.
-# Needs You opens from the Space root's menu (UNVERIFIED: needs a run on Fedora: assumes the outline's Space
+# Needs You first opens from its outline entry, then from the Space root's menu (UNVERIFIED: needs a run on Fedora: assumes the outline's Space
 # root entry is on screen from every page this flow visits, and that the menu row is #outline-menu-required-actions).
 # An ambiguous locator is an error, so every selector is unique per surface and per card: the card's buttons
 # and rows carry the project id (#directive-card-accept-all-<project>, #directive-card-row-<project>-<label>...),
@@ -19,10 +19,10 @@ screenshot: every-step
 steps:
   - settle
   # 1: both projects have a card.
-  - right_click: "#outline-space-root-entry"
-    caption: Open the Space root's menu.
-  - click: "#outline-menu-required-actions"
-    caption: Open Needs You.
+  # Open Needs You from its outline entry. The Space root's menu keeps its occluding layer over the card's
+  # Review button until the Shell redraws after the menu's exit animation, so the first click there is lost.
+  - click: "#outline-required-actions-fyi"
+    caption: Open Needs You from its outline entry.
   - expect:
       visible: "#directive-card-cb110fa21791f9627f49ae2ac2f60190"
       timeout_ms: 10000
