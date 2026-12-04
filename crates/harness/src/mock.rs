@@ -684,12 +684,19 @@ struct InstructionMockState {
 /// containing `[fail-before-start]` ends with an errored `Done` and no
 /// `SessionStarted`; `[subagent]` spawns a
 /// harness-native subagent (an `Agent:` tool call whose nested traffic
-/// arrives as tagged `AgentEvent::Subagent` events).
+/// arrives as tagged `AgentEvent::Subagent` events). Directives on quoted
+/// lines (`> ...`) are ignored.
 #[derive(Clone)]
 pub struct InstructionMockHarness {
     support: crate::InstructionSupport,
     state: std::sync::Arc<std::sync::Mutex<InstructionMockState>>,
     release: std::sync::Arc<tokio::sync::Notify>,
+}
+
+/// The prompt without quoted lines (`> ...`). A hand-off packet quotes the
+/// user's earlier messages, and their directives must not act a second time.
+fn unquoted(prompt: &str) -> String {
+    prompt.lines().filter(|line| !line.trim_start().starts_with('>')).collect::<Vec<_>>().join("\n")
 }
 
 impl Default for InstructionMockHarness {
@@ -860,14 +867,15 @@ impl Harness for InstructionMockHarness {
             let mut turn = 0usize;
             loop {
                 let hold_matching = record(&prompt);
-                let acknowledgement = prompt
+                let directives = unquoted(&prompt);
+                let acknowledgement = directives
                     .split_once("[ack:")
                     .and_then(|(_, rest)| rest.split_once(']'))
                     .map_or_else(|| format!("ack {turn}"), |(id, _)| format!("ack {id}"));
                 let _ = tx.send(Ok(AgentEvent::TextDelta {
                     text: acknowledgement,
                 }));
-                if prompt.contains("[subagent]") {
+                if directives.contains("[subagent]") {
                     let spawn_id = format!("{session_id}-agent{turn}");
                     let _ = tx.send(Ok(AgentEvent::ToolCall {
                         id: spawn_id.clone(),
@@ -893,10 +901,10 @@ impl Harness for InstructionMockHarness {
                         diff: None,
                     }));
                 }
-                if prompt.contains("[crash]") {
+                if directives.contains("[crash]") {
                     return; // stream ends without Done: the child died
                 }
-                if prompt.contains("[hold]") || hold_matching {
+                if directives.contains("[hold]") || hold_matching {
                     tokio::select! {
                         _ = release.notified() => {}
                         _ = interrupt.cancelled() => {

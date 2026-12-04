@@ -2799,7 +2799,7 @@ async fn automatic_handoff_resumes_frozen_intent_after_transfer_and_restart() {
     assert!(tokens.admin().live(&pending.to_chat_id).is_none());
     assert!(restarted.workspace.chat(&source).unwrap().unwrap().archived);
     assert_eq!(mock.turns().len(), starts_before + 1);
-    assert!(mock.turns().iter().all(|turn| !turn.prompt.contains(report_text)));
+    assert!(mock.turns().iter().all(|turn| !outside_packet(&turn.prompt).contains(report_text)));
     mock.hold_matching(None);
     mock.release();
     wait_for(|| restarted.sessions.session_status(&pending.to_chat_id).is_some_and(|status|
@@ -3475,8 +3475,6 @@ async fn manager_handoff_recovers_legacy_transferred_workers_without_a_saved_tur
         "first recovered turn",
     )
     .await;
-    // The packet quotes the competing attempt's prompt, `[hold]` marker included.
-    rig.mock.release();
     settle(&rig, &successor).await;
     rig.client
         .call(methods::WAKE_DELIVER_NOW, json!({ "chatId": successor }))
