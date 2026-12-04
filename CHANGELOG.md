@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+- `scripts/desktop-gate.sh` now averages memory over the window as well as CPU: it reads `/proc/meminfo` at the start and the end of the window and uses the mean. Before, it read memory once, after the window. A window of 0 seconds is refused, and the `[seconds]` argument takes precedence over `DESKTOP_GATE_SECS`.
+- Desktop build gate loosened so more jobs fit (D-112); the desktop's large, fast swap absorbs overshoot. `scripts/desktop-gate.sh` now admits a start while memory is at most 85% used (was 75%); CPU stays at most 190% of the 12 cores, averaged over 5 s. `remote-cargo.sh --admit` holds back 1 GiB of `MemAvailable` per running job (was 2 GiB) against the unchanged 4 GiB floor, so four running jobs reserve 4 GiB instead of 8 GiB. Each default is now one named constant: `MEM_PCT` and `CPU_PCT` in the gate, and `JOB_MEM_KIB_DEFAULT` (with `MAX_JOBS_DEFAULT`, `JOB_RESERVE_KIB_DEFAULT` and `MIN_MEM_KIB_DEFAULT`) in `remote-cargo.sh`.
+
 ## [0.3.10]
 
 - `scripts/desktop-gate.sh` averages CPU over 5 seconds instead of 30 (D-110). The window is one variable, `DESKTOP_GATE_SECS` (default 5); the thresholds are unchanged: memory at most 75%, CPU at most 190% of the 12 cores.
