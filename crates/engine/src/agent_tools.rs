@@ -678,6 +678,8 @@ pub(crate) fn narrowed_catalog_role(
 
     if is_review_launch_role(stored) {
         Some(Verifier)
+    } else if stored == Some("coordinator") && assigned_catalog_role(spec) != Some(Verifier) {
+        Some(mast_proto::AgentRoleProfile::Coordinator)
     } else if stored == Some("worker") && spec.is_none() {
         Some(Worker)
     } else {
@@ -2230,20 +2232,23 @@ impl AgentToolsService {
     ) -> Result<String, AgentToolError> {
         let context = self.call_context(params)?;
         let role = self.workspace.standing_role_of_chat(&context.grant.chat_id);
-        let allowed = role.is_some_and(|role| {
-            matches!(
+        let scope = match role {
+            Some(role) if matches!(
                 role.role,
                 mast_proto::StandingRoleKind::Manager | mast_proto::StandingRoleKind::Lead | mast_proto::StandingRoleKind::Coordinator
-            ) && self
-                .work_outline
-                .snapshot(&context.grant.space_id)
-                .item(&role.scope_item_id)
-                .is_some_and(|item| item.archived_at.is_none())
-        });
+            ) => Some(role.scope_item_id),
+            None if self.catalog_role(&context) == Some(mast_proto::AgentRoleProfile::Coordinator) => context.current_item_id(),
+            _ => None,
+        };
+        let allowed = scope.is_some_and(|scope| self
+            .work_outline
+            .snapshot(&context.grant.space_id)
+            .item(&scope)
+            .is_some_and(|item| item.archived_at.is_none()));
         if !allowed {
             return Err(AgentToolError::refused(
                 AgentToolErrorCode::Forbidden,
-                "quota_status requires a current Manager or Lead role",
+                "quota_status requires a current Manager, Lead or Coordinator role on a live work item",
             ));
         }
         if !params

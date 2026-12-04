@@ -1037,7 +1037,7 @@ pub(crate) fn tool_visible(role: Option<AgentRoleProfile>, name: &str) -> bool {
         return mast_proto::context_slice::VERIFIER_TOOL_NAMES.contains(&name);
     }
     match name {
-        // Declared once in `work_outline_catalog`; visible to coordinators only.
+        // Declared once in `work_outline_catalog`; the Coordinator profile also covers Coordinator-stamped successors.
         "quota_status" => matches!(
             role,
             Some(AgentRoleProfile::Manager | AgentRoleProfile::Lead | AgentRoleProfile::Coordinator)

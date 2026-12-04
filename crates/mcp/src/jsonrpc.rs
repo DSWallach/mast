@@ -807,6 +807,7 @@ mod catalog_tests {
             (Some(SpaceManager), false),
             (Some(Lead), true),
             (Some(Manager), true),
+            (Some(Coordinator), true),
         ] {
             assert_eq!(tool_visible(role, "swap_worker"), visible, "{role:?}");
         }

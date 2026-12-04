@@ -896,6 +896,7 @@ async fn quota_status_reads_account_caches_and_only_the_authorized_chat() {
     for (chat, role) in [
         ("manager", Some(StandingRoleKind::Manager)),
         ("lead", Some(StandingRoleKind::Lead)),
+        ("coordinator", Some(StandingRoleKind::Coordinator)),
         ("worker", None),
     ] {
         core.workspace
@@ -907,6 +908,14 @@ async fn quota_status_reads_account_caches_and_only_the_authorized_chat() {
                 .unwrap();
         }
     }
+    core.workspace.create_chat_with_parent(
+        "successor", Some("space"), Some(&core.device_id), None, None, Some("manager".into()),
+    ).unwrap();
+    core.workspace.set_chat_launch_role_if_absent("successor", mast_proto::LaunchRole::Coordinator).unwrap();
+    rpc.work_outline().mutate(&WorkOutlineMutation::AssignChatToWorkItem(mast_proto::AssignChatToWorkItemParams {
+        chat_id: "successor".into(), work_item_id: scope,
+        operation_id: "quota-fixture-successor".into(),
+    })).unwrap();
     let tokens = rpc.agent_tools().tokens();
     let manager = tokens.mint("manager", "manager-run", "space", &core.device_id);
     let lead = tokens.mint("lead", "lead-run", "space", &core.device_id);
@@ -1076,6 +1085,10 @@ async fn quota_status_reads_account_caches_and_only_the_authorized_chat() {
     let (harness, id, windows) = &expected[0];
     core.agent_accounts
         .quota_test_cache(*harness, None, windows.clone(), true);
+    for chat in ["coordinator", "successor"] {
+        let token = tokens.mint(chat, "coordinator-run", "space", &core.device_id);
+        assert!(quota(token.token()).await.is_ok(), "{chat}");
+    }
     let expired = quota(manager.token()).await.unwrap();
     assert_eq!(find_account(&expired, id)["usageWindows"], json!([]));
     assert_eq!(expired["managedAccounts"], result["managedAccounts"]);
