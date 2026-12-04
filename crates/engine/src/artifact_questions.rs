@@ -45,6 +45,9 @@ pub const SAFETY_SWEEP: Duration = Duration::from_secs(300);
 /// tests all call `reconcile`, and two concurrent passes would both create a
 /// request for the same question.
 static PASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Enable pass diagnostics for the ignored load benchmark.
+#[doc(hidden)]
+pub static BENCH_DIAGNOSTICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const KEY_PREFIX: &str = "artq:";
 /// Dedupe key of a Required Action about an options artifact's choice
 /// (`artopt:<artifactId>`); an agent raises it, a pick resolves it.
@@ -159,7 +162,8 @@ impl ArtifactQuestionSync {
         let ws = self.artifacts.workspace().clone();
         let mut changes = ws.watch_changes();
         tokio::spawn(async move {
-            let diagnose = std::env::var_os("MAST_ARTIFACT_SYNC_BENCH").is_some();
+            let diagnose = BENCH_DIAGNOSTICS.load(std::sync::atomic::Ordering::Relaxed)
+                || std::env::var_os("MAST_ARTIFACT_SYNC_BENCH").is_some();
             let mut previous_kinds: Vec<(&'static str, u64)> = Vec::new();
             let mut sweep = tokio::time::interval(SAFETY_SWEEP);
             sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

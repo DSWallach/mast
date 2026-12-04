@@ -1557,6 +1557,7 @@ const PLAN_V1: &str = "# Plan\n\n\
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "artifact reconciliation load measurement"]
 async fn artifact_sync_load_bench() {
+    mast_engine::artifact_questions::BENCH_DIAGNOSTICS.store(true, std::sync::atomic::Ordering::Relaxed);
     let rig = rig().await;
     let id = publish_plan(&rig, PLAN_V1, "bench-seed").await;
     let seed = artifact(&rig, &id);
