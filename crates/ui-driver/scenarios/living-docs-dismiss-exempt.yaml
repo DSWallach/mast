@@ -40,7 +40,6 @@ steps:
       timeout_ms: 10000
     criterion: living-docs-dismiss-exempt.3
     caption: The owed update is gone after the ledger reloads.
-  # UNVERIFIED: needs a run on Fedora: assumes the selector on the Exempt inputs reaches the text input.
   - scroll: { at: "#living-docs-detail", dy: -600 }
     caption: Scroll down to the Exempt a commit form.
   - type: { into: "#living-docs-exempt-commit", text: "a683ce9f00c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5" }
