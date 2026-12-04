@@ -245,8 +245,8 @@ fn the_view_options_menu_is_flat_and_toggles_rail_settings(cx: &mut TestAppConte
         "pinned-always-visible",
         "show-scheduled",
     ] {
-        let selector = format!("sidebar-view-row-{slug}");
-        assert!(vcx.debug_bounds(&selector).is_some(), "{selector}");
+        let selector: &'static str = format!("sidebar-view-row-{slug}").leak();
+        assert!(vcx.debug_bounds(selector).is_some(), "{selector}");
     }
     assert!(vcx.debug_bounds("sidebar-view-group-0").is_none(), "no submenus");
     let (pinned, scheduled) = shell.read_with(vcx, |shell, _| {

@@ -2228,8 +2228,7 @@ fn the_origin_card_shows_the_origin_chats_last_turns(cx: &mut gpui::TestAppConte
     draw(vcx);
     let tail = vcx.debug_bounds("needs-you-origin-tail").expect("the tail renders");
     for ix in 0..3 {
-        let turn = vcx
-            .debug_bounds(&format!("needs-you-origin-turn-{ix}"))
+        let turn = row_bounds(vcx, format!("needs-you-origin-turn-{ix}"))
             .unwrap_or_else(|| panic!("turn {ix} renders"));
         assert!(tail.contains(&turn.origin), "turn {ix} sits in the tail");
     }
