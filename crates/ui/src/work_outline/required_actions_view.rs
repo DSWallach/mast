@@ -2237,7 +2237,6 @@ impl RequiredActionsList {
         });
         let body_selector = format!("required-actions-body-{id}");
         let body_scroll = self.card_scroll.entry(body_selector.clone()).or_default().clone();
-        let capped = crate::components::needs_card_is_capped(&body_scroll);
         let card = crate::components::needs_card_capped(
             crate::components::outline_required_action_row(SharedString::from(selector), theme),
             theme,
@@ -2315,7 +2314,7 @@ impl RequiredActionsList {
                 .when_some(resolve_input, |el, input| el.child(div().pl(px(12.0)).child(input)))
             )
             .child(
-                crate::components::needs_card_actions(capped, theme)
+                crate::components::needs_card_actions_for(&body_scroll, cx.entity_id(), theme)
                 .when_some(inline_reply, |el, reply| el.child(reply))
                 .when_some(actions, |el, actions| el.child(actions))
                 .when_some(resolve_form, |el, form| {
@@ -2683,7 +2682,6 @@ impl RequiredActionsList {
             // the answer buttons at the bottom, and the command scrolls between.
             let body_selector = format!("approval-body-{id}");
             let body_scroll = self.card_scroll.entry(body_selector.clone()).or_default().clone();
-            let capped = crate::components::needs_card_is_capped(&body_scroll);
             let head = crate::components::needs_card_head(theme)
                 .child(div().text_color(theme.text).child(crate::markdown::render::plain_text(worker, theme)))
                 .child(div().text_color(theme.text).child(crate::markdown::render::plain_text(question.header.clone(), theme)));
@@ -2728,7 +2726,7 @@ impl RequiredActionsList {
                     .when(expanded, |card| card.child(
                         crate::components::needs_command_block(raw_id, details.original_command().into_owned(), true, theme)));
             }
-            let mut actions = crate::components::needs_card_actions(capped, theme);
+            let mut actions = crate::components::needs_card_actions_for(&body_scroll, cx.entity_id(), theme);
             let mut buttons_row = div().flex().flex_wrap().gap(px(4.0));
             let supported = native_answer_supported(self.state.read(cx), &row.chat_id);
             let busy = self.in_flight.contains(request_id);

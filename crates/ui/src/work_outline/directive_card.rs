@@ -151,7 +151,6 @@ pub(super) fn render(
 
     // R13: the card stops at the layout's cap. The title and chips stay pinned
     // above, the buttons below, and the facts and row groups scroll between.
-    let capped = crate::components::needs_card_is_capped(&card_scroll);
     let card = crate::components::needs_card_capped(
         div()
             .debug_selector({
@@ -263,7 +262,7 @@ pub(super) fn render(
             let project = project.clone();
             cx.listener(move |this, _: &gpui::ClickEvent, _, cx| this.set_card_collapsed(&project, false, cx))
         };
-        let actions = crate::components::needs_card_actions(capped, theme).child(div().flex().child(footer_button(
+        let actions = crate::components::needs_card_actions_for(&card_scroll, cx.entity_id(), theme).child(div().flex().child(footer_button(
             format!("directive-card-expand-{project}"),
             "Review",
             ButtonVariant::Secondary,
@@ -380,7 +379,7 @@ pub(super) fn render(
                 cx.listener(move |this, _: &gpui::ClickEvent, _, cx| this.set_card_collapsed(&project, true, cx))
             },
         ));
-    let actions = crate::components::needs_card_actions(capped, theme)
+    let actions = crate::components::needs_card_actions_for(&card_scroll, cx.entity_id(), theme)
         .when_some(batch_error, |el, error| {
             el.child(rows::text(error, 11.0, theme.warning).debug_selector({
                 let selector = format!("directive-card-error-{project}");
