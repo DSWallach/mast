@@ -2608,6 +2608,24 @@ mod tests {
     }
 
     #[test]
+    fn zz_print_worker_vs_coordinator() {
+        use RoleColorKey::*;
+        for appearance in [mast_theme::Appearance::Light, mast_theme::Appearance::Dark] {
+            for variant in ThemeRegistry::builtin().variants_for(appearance) {
+                let theme = Theme::from_variant(variant, AccentSelection::ThemeDefault, SurfacePreference::Opaque)
+                    .with_worker_colour(true);
+                let f = |k| flatten(theme.role_strip(k), theme.bg);
+                let row: Vec<String> = SECTION_ROLE_KEYS.iter().map(|&k| {
+                    let c = f(k);
+                    let rgb = gpui::Rgba::from(c);
+                    format!("{k:?}=h{:.3} s{:.2} l{:.2} #{:02x}{:02x}{:02x}", c.h, c.s, c.l, (rgb.r*255.0) as u8, (rgb.g*255.0) as u8, (rgb.b*255.0) as u8)
+                }).collect();
+                eprintln!("ROLEHUE {} {:?} gapWC={:.3} | {}", variant.id, appearance, super::hue_distance(f(Worker), f(Coordinator)), row.join(" "));
+            }
+        }
+    }
+
+    #[test]
     fn role_colour_defaults_are_distinct() {
         use RoleColorKey::*;
         for appearance in [mast_theme::Appearance::Light, mast_theme::Appearance::Dark] {
