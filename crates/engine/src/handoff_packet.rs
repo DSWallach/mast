@@ -899,7 +899,8 @@ mod tests {
         ws.create_chat_with_parent("w-live", Some("space-1"), Some(&device), None, None, Some("mgr".into())).unwrap();
         ws.create_chat_with_parent("w-gone", Some("space-1"), Some(&device), None, None, Some("mgr".into())).unwrap();
         ws.set_chat_archived("w-gone", true).unwrap();
-        ws.create_provisional_role_chat("w-prov", "space-1", None, dir.path().to_string_lossy().into_owned(), "tag".into()).unwrap();
+        let tag = mast_proto::standing_role_provisional_marker(mast_proto::StandingRoleKind::Lead, &open, "op-prov");
+        ws.create_provisional_role_chat("w-prov", "space-1", None, dir.path().to_string_lossy().into_owned(), tag).unwrap();
         assert!(ws.chat("w-prov").unwrap().unwrap().standing_role_provisional().is_some());
         ws.create_chat("outsider", Some("space-1"), Some(&device), None, None).unwrap();
         for (chat, item) in [("mgr", &proj), ("w-live", &open), ("w-prov", &open), ("outsider", &other)] {
