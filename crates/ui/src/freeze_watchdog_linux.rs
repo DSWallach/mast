@@ -117,9 +117,15 @@ fn sample_thread(thread: libc::pthread_t, signal: libc::c_int) -> Result<(Vec<us
     Ok((frames, count == MAX_FRAMES))
 }
 
+/// A resolved symbol: name, and file and line when debug info has them.
+type Symbol = (Option<String>, Option<(PathBuf, u32)>);
+
+/// Finds an external tool by program name.
+type ToolLookup = Box<dyn Fn(&str) -> Option<PathBuf> + Send>;
+
 struct Frame {
     ip: usize,
-    symbols: Vec<(Option<String>, Option<(PathBuf, u32)>)>,
+    symbols: Vec<Symbol>,
 }
 
 /// Resolve on the watchdog thread (allocates; may take a moment the first
@@ -296,7 +302,7 @@ struct Target {
 /// Linux [`Capturer`]: in-process signal sampling, then `eu-stack`, then `gdb`.
 pub struct LinuxCapturer {
     target: Option<Target>,
-    find: Box<dyn Fn(&str) -> Option<PathBuf> + Send>,
+    find: ToolLookup,
     logged_no_method: bool,
 }
 
