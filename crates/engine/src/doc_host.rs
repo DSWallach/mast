@@ -7331,7 +7331,7 @@ impl DocHost {
         if !chat.archived
             || chat.is_side_chat()
             || workspace.superseded_by(chat_id).is_some()
-            || crate::credit_fallback::worker_swap_completed_to(&workspace, chat_id).is_some()
+            || crate::credit_fallback::worker_swap_completed_to(workspace, chat_id).is_some()
             || workspace.chat_archived_by_final_handback(chat_id)
         {
             return None;

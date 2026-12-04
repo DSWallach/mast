@@ -2258,7 +2258,7 @@ async fn archive_held(fixture: &Fixture, operation: &str, prompt: &str) -> Creat
     fixture.core.workspace.set_chat_archived(&held.chat_id, true).unwrap();
     let activity = fixture.core.sessions.quota_activity(fixture.core.doc_host.quota_store());
     wait_for_no_activity(&activity).await;
-    assert!(!held_attempts(&fixture));
+    assert!(!held_attempts(fixture));
     fixture.reading(Provider::ClaudeCode, 0.10);
     fixture.poll();
     held
