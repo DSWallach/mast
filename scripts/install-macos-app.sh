@@ -52,6 +52,8 @@ rm -f "$contents/MacOS/zeron"
 
 "$plist_buddy" -c 'Set :CFBundleExecutable mast' "$plist"
 "$plist_buddy" -c "Set :CFBundleIdentifier $bundle_id" "$plist"
+python3 "$(dirname "$0")/macos-bundle-version.py" "$plist"
+python3 "$(dirname "$0")/macos-bundle-version.py" --check "$plist"
 
 # Preserve existing URL types and schemes, adding missing schemes to the first
 # URL type. Dev bundles may not have any URL types yet.
