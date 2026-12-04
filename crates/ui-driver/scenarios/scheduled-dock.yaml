@@ -62,6 +62,8 @@ steps:
     caption: Open Settings.
   - click: "#settings-nav-Appearance"
     caption: Open Appearance.
+  - scroll: { at: "#appearance-page", dy: 4000 }
+    caption: Back to the top; the page keeps the earlier scroll.
   - scroll: { at: "#appearance-page", dy: -1400 }
     caption: Scroll down past Accent, Role colours and Fonts to the Layout chooser.
   - expect:

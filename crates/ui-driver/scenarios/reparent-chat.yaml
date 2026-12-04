@@ -46,7 +46,7 @@ steps:
       not_visible: "button[name='Retry after failure']"
     criterion: reparent-chat.4
     caption: The worker has no parent or work item now, so its row no longer nests under the Manager.
-  - right_click: "#outline-row-manager:space-910a2dec89025cc1:d927b2df6cedf5cd1de2bec17f695966"
+  - right_click: "#outline-row-manager:*"
     caption: Open the Manager's row menu.
   - expect:
       not_visible: "#outline-menu-move-under"
