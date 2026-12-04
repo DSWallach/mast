@@ -3246,6 +3246,7 @@ mod user_fold_scroll {
 
     #[test]
     fn selecting_live_tail_keeps_anchor_visible_during_a_stream_burst() {
+        let _selection = crate::markdown::selection::test_state_lock();
         with_window(|transcript, window, cx| {
             let text = (0..40)
                 .map(|i| format!("Paragraph {i} has selectable response text.\n\n"))
@@ -4387,6 +4388,7 @@ mod transcript_selection {
 
     #[test]
     fn drag_from_live_tail_gutter_selects_original_text_after_stream_burst() {
+        let _selection = crate::markdown::selection::test_state_lock();
         with_window(|transcript, window, cx| {
             let text = (0..40)
                 .map(|i| format!("Paragraph {i} has selectable response text.\n\n"))
@@ -4442,9 +4444,9 @@ mod transcript_selection {
             })
             .unwrap();
             let selected = crate::markdown::selection::selected_text();
-            if let Some(anchor) = crate::markdown::selection::anchor_key() {
-                crate::markdown::selection::clear_if_owner(&anchor);
-            }
+            // The drag is still held; end it so the next test in this
+            // process (cargo test --test-threads=1) starts clean.
+            clear_transcript_selection();
             assert!(
                 selected.as_deref().is_some_and(|text| text.starts_with("Paragraph 39")),
                 "the drag must select the text beside the press, got {selected:?}"
@@ -4709,6 +4711,7 @@ mod transcript_selection {
     }
 
     fn clear_transcript_selection() {
+        crate::markdown::selection::end_active_drag();
         if let Some(anchor) = crate::markdown::selection::anchor_key() {
             crate::markdown::selection::clear_if_owner(&anchor);
         }
