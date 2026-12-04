@@ -140,3 +140,14 @@ These are the outcomes the acceptance pages agreed. Use them to tell a bug from 
 - A hand-off records one set revision when the mint key changed. A replay or a racing hand-off writes one row.
 - An import is idempotent. A rule you rejected is never imported again; a rule that lapsed unreviewed is proposed again as a new row by the next Scan for directives (the row-id counter rises, up to 8 times per source).
 - A restart mid-retire is finished by the next pass: note, then index, then row.
+
+## Review latency benchmark (release checklist)
+
+`directive_review_latency_budget` (`crates/engine/src/directives/latency_bench.rs`)
+times `ReviewDirectives` at "medium" (400 items, 160 directives) and "large"
+(2000 items, 520 directives). It fails when one review (one row, or a batch of
+up to 64) takes over 50 ms at "large", or when a one-row review costs more than
+twice as much at "large" as at "medium" (D-118). It is `#[ignore]`d because it
+is too noisy for every-commit CI. Run it before a release, on a gated desktop
+slot:
+`cargo nextest run -p mast-engine --cargo-profile installed --run-ignored only --no-capture -E 'test(directive_review_latency_budget)'`.

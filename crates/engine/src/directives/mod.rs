@@ -9,6 +9,8 @@ pub mod card;
 pub mod conflicts;
 pub mod diff;
 pub mod import;
+#[cfg(test)]
+mod latency_bench;
 pub mod ledger;
 pub mod memory;
 pub mod migrate;
