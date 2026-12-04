@@ -136,15 +136,134 @@ pub fn parse_full(source: &str) -> BlockTree {
     parse_at(source, 0)
 }
 
+/// The inline HTML a briefing report may carry: the engine's sanitiser
+/// keeps exactly these tags, without attributes (P1 §6.7, R8).
+const REPORT_TAGS: &[&str] = &["b", "strong", "i", "em", "code", "br", "s", "del", "sub", "sup", "kbd"];
+
+/// Parse an untrusted report body. Like [`parse_full`], except that the
+/// allowlisted inline tags ([`REPORT_TAGS`]) format their text: bold,
+/// italic, strikethrough, code, a line break; `sub`/`sup` keep only their
+/// text. A tag only formats when it opens and closes inside the same inline
+/// container; everything else, and any other HTML, stays literal text.
+pub fn parse_report(source: &str) -> BlockTree {
+    let events: Vec<(Event, Range<usize>)> = Parser::new_ext(source, options()).into_offset_iter().collect();
+    build_tree(&report_html(events), source, 0)
+}
+
+/// The tag an inline HTML event names: `(name, closing)` for an allowlisted tag.
+fn report_tag(html: &str) -> Option<(&'static str, bool)> {
+    let inner = html.trim().strip_prefix('<')?.strip_suffix('>')?.trim();
+    let (closing, inner) = match inner.strip_prefix('/') {
+        Some(rest) => (true, rest.trim_start()),
+        None => (false, inner),
+    };
+    let inner = inner.strip_suffix('/').unwrap_or(inner).trim_end();
+    if inner.is_empty() || !inner.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let name = REPORT_TAGS.iter().find(|tag| tag.eq_ignore_ascii_case(inner))?;
+    Some((name, closing))
+}
+
+/// Rewrite paired allowlisted inline tags into the Markdown events they mean.
+fn report_html<'a>(events: Vec<(Event<'a>, Range<usize>)>) -> Vec<(Event<'a>, Range<usize>)> {
+    use pulldown_cmark::{CowStr, TagEnd};
+    let tag_at = |ix: usize| match &events[ix].0 {
+        Event::InlineHtml(html) => report_tag(html),
+        _ => None,
+    };
+    // The matching closer for an opener at `ix`: the first free one of the
+    // same tag, at the same nesting depth, before the enclosing container ends.
+    let closer = |ix: usize, name: &str, paired: &std::collections::HashMap<usize, Option<Event<'a>>>| {
+        let mut depth = 0i32;
+        for j in ix + 1..events.len() {
+            match &events[j].0 {
+                Event::Start(_) => depth += 1,
+                Event::End(_) => {
+                    depth -= 1;
+                    if depth < 0 {
+                        return None;
+                    }
+                }
+                _ if depth == 0 && tag_at(j) == Some((name, true)) && !paired.contains_key(&j) => return Some(j),
+                _ => {}
+            }
+        }
+        None
+    };
+    let mut out = Vec::with_capacity(events.len());
+    let mut ix = 0;
+    // Closers already paired with an opener, and what each becomes.
+    let mut paired: std::collections::HashMap<usize, Option<Event<'a>>> = std::collections::HashMap::new();
+    while ix < events.len() {
+        if let Some(replacement) = paired.remove(&ix) {
+            out.extend(replacement.map(|event| (event, events[ix].1.clone())));
+            ix += 1;
+            continue;
+        }
+        let range = events[ix].1.clone();
+        match tag_at(ix) {
+            Some(("br", _)) => {
+                out.push((Event::HardBreak, range));
+                ix += 1;
+                continue;
+            }
+            Some((name, false)) => {
+                if let Some(end) = closer(ix, name, &paired) {
+                    match name {
+                        "code" | "kbd" => {
+                            // Code takes its text verbatim; anything richer inside stays as written.
+                            let inner = &events[ix + 1..end];
+                            if inner.iter().all(|(e, _)| matches!(e, Event::Text(_) | Event::SoftBreak)) {
+                                let text: String = inner
+                                    .iter()
+                                    .map(|(e, _)| match e {
+                                        Event::Text(t) => t.as_ref(),
+                                        _ => " ",
+                                    })
+                                    .collect();
+                                out.push((Event::Code(CowStr::from(text)), range.start..events[end].1.end));
+                                ix = end + 1;
+                                continue;
+                            }
+                        }
+                        "sub" | "sup" => {
+                            paired.insert(end, None);
+                            ix += 1;
+                            continue;
+                        }
+                        _ => {
+                            let (start, stop) = match name {
+                                "b" | "strong" => (Tag::Strong, TagEnd::Strong),
+                                "i" | "em" => (Tag::Emphasis, TagEnd::Emphasis),
+                                _ => (Tag::Strikethrough, TagEnd::Strikethrough),
+                            };
+                            out.push((Event::Start(start), range));
+                            paired.insert(end, Some(Event::End(stop)));
+                            ix += 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        out.push(events[ix].clone());
+        ix += 1;
+    }
+    out
+}
+
 fn parse_at(source: &str, offset: usize) -> BlockTree {
     let events: Vec<(Event, Range<usize>)> = Parser::new_ext(source, options())
         .into_offset_iter()
         .map(|(event, range)| (event, range.start + offset..range.end + offset))
         .collect();
-    let mut cur = Cursor {
-        events: &events,
-        ix: 0,
-    };
+    build_tree(&events, source, offset)
+}
+
+fn build_tree(events: &[(Event<'_>, Range<usize>)], source: &str, offset: usize) -> BlockTree {
+    let mut cur = Cursor { events, ix: 0 };
     let mut blocks = Vec::new();
     while let Some((event, range)) = cur.peek() {
         let range = range.clone();
@@ -1339,5 +1458,56 @@ mod image_model_tests {
         assert_eq!(images[1].source, "b.png");
         assert!(images[1].alt.is_empty());
         assert_eq!(runs.first().unwrap().text, "Before ");
+    }
+
+    fn report_runs(source: &str) -> Vec<(String, bool, bool, bool, bool)> {
+        let tree = parse_report(source);
+        let Block::Paragraph { runs } = &tree.blocks[0].block else {
+            panic!("a paragraph: {tree:?}");
+        };
+        runs.iter()
+            .map(|r| (r.text.clone(), r.style.bold, r.style.italic, r.style.code, r.style.strikethrough))
+            .collect()
+    }
+
+    #[test]
+    fn a_report_formats_the_allowlisted_tags_and_keeps_other_html_as_text() {
+        let t = |s: &str| s.to_string();
+        assert_eq!(
+            report_runs("a <b>bold</b> <EM>it</EM> <code>x y</code> <del>gone</del> H<sub>2</sub>O"),
+            [
+                (t("a "), false, false, false, false),
+                (t("bold"), true, false, false, false),
+                (t(" "), false, false, false, false),
+                (t("it"), false, true, false, false),
+                (t(" "), false, false, false, false),
+                (t("x y"), false, false, true, false),
+                (t(" "), false, false, false, false),
+                (t("gone"), false, false, false, true),
+                (t(" H2O"), false, false, false, false),
+            ]
+        );
+        // A line break, and tags that aren't allowlisted stay as written.
+        let runs = report_runs("one<br />two <span>s</span> <b>open");
+        let text: String = runs.iter().map(|r| r.0.as_str()).collect();
+        assert_eq!(text, "one\ntwo <span>s</span> <b>open");
+        assert!(runs.iter().all(|r| !r.1), "an unclosed <b> formats nothing");
+        // A tag inside a code span is code; the plain parser is unchanged.
+        assert_eq!(report_runs("`<b>x</b>`"), [(t("<b>x</b>"), false, false, true, false)]);
+        let plain = parse_full("a <b>x</b>");
+        let Block::Paragraph { runs } = &plain.blocks[0].block else { panic!() };
+        assert!(runs.iter().all(|r| !r.style.bold));
+    }
+
+    #[test]
+    fn a_report_tag_pairs_only_inside_its_container() {
+        // Crossing a link boundary: the tags stay text and the link survives.
+        let tree = parse_report("[a <b>b](https://x.test) c</b> and <b>a <b>b</b> c</b>");
+        let Block::Paragraph { runs } = &tree.blocks[0].block else { panic!() };
+        assert!(runs.iter().any(|r| r.style.link.as_deref() == Some("https://x.test")));
+        let text: String = runs.iter().map(|r| r.text.as_str()).collect();
+        assert!(text.contains("<b>b") && text.contains("c</b>"), "{text}");
+        // Nested repeats stay balanced: the inner pair formats.
+        assert!(runs.iter().any(|r| r.style.bold && r.text.contains('b')));
     }
 }

@@ -608,11 +608,12 @@ impl BriefingPage {
         container.into_any_element()
     }
 
-    /// A digest body is untrusted run output: it renders as Markdown with raw
-    /// HTML shown as text, and every link goes through [`BriefingPage::activate_link`]
-    /// so the look-alike check and the trusted-hosts list apply.
+    /// A digest body is untrusted run output: it renders as Markdown where only
+    /// the engine's allowlisted inline tags format (other HTML shows as text),
+    /// and every link goes through [`BriefingPage::activate_link`] so the
+    /// look-alike check and the trusted-hosts list apply.
     fn render_body(&self, task_id: &str, text: &str, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let tree = crate::markdown::parser::parse_full(text);
+        let tree = crate::markdown::parser::parse_report(text);
         let mut options = crate::markdown::render::RenderOptions::settled(format!("briefing-body-{task_id}").into());
         options.link = Some(self.body_link_ui(cx));
         let selector = format!("briefing-body-{task_id}");

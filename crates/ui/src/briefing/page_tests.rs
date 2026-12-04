@@ -132,13 +132,17 @@ fn a_digest_body_renders_as_markdown_and_its_links_are_checked(cx: &mut TestAppC
     });
     assert!(body.contains("<b>") && body.contains("<code>") && body.contains("](https://"), "the fixture carries markup");
 
-    // Raw HTML stays text (untrusted), Markdown emphasis and code are styled,
-    // and the link is a real link, not literal brackets.
-    let tree = crate::markdown::parser::parse_full(&body);
-    let text = format!("{tree:?}");
-    assert!(text.contains("<b>") && text.contains("<code>"), "raw HTML is kept as text: {text}");
-    assert!(!text.contains("**b**"), "emphasis is parsed: {text}");
-    assert!(text.contains("https://ci.internal.example/queue"), "the link is parsed: {text}");
+    // The allowlisted tags format like their Markdown twins, and the link is
+    // a real link, not literal brackets.
+    let tree = crate::markdown::parser::parse_report(&body);
+    let crate::markdown::parser::Block::Paragraph { runs } = &tree.blocks[0].block else {
+        panic!("one paragraph: {tree:?}");
+    };
+    let styled = |text: &str| runs.iter().find(|r| r.text == text).map(|r| r.style.clone());
+    assert!(styled("b").is_some_and(|s| s.bold) && styled("both").is_some_and(|s| s.bold), "{runs:?}");
+    assert!(styled("d").is_some_and(|s| s.code) && styled("cargo nextest").is_some_and(|s| s.code), "{runs:?}");
+    assert!(runs.iter().all(|r| !r.text.contains('<')), "no tag is left as text: {runs:?}");
+    assert!(runs.iter().any(|r| r.style.link.as_deref() == Some("https://ci.internal.example/queue")));
 
     let selector = format!("briefing-body-{task_id}").leak();
     assert!(cx.debug_bounds(selector).is_none());
