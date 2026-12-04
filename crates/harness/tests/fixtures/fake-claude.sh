@@ -43,18 +43,23 @@ case "$first" in
 *scenario:readonly*)
   denied=""
   mode=""
+  settings=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --disallowedTools) shift; denied="$1" ;;
       --permission-mode) shift; mode="$1" ;;
+      --settings) shift; settings="$1" ;;
       --dangerously-skip-permissions) exit 1 ;;
     esac
     shift
   done
   [ "$mode" = "default" ] || exit 1
-  for tool in Edit Write MultiEdit NotebookEdit Bash; do
+  for tool in Edit Write MultiEdit NotebookEdit; do
     case ",$denied," in *",$tool,"*) ;; *) exit 1 ;; esac
   done
+  # Bash stays available, but every call must reach Mast's read-only check.
+  case ",$denied," in *",Bash,"*) exit 1 ;; esac
+  case "$settings" in *'"ask":["Bash"]'*) ;; *) exit 1 ;; esac
   emit '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"restricted"}}}'
   emit '{"type":"result","subtype":"success","result":"restricted","usage":{"input_tokens":1,"output_tokens":1},"session_id":"sess-ro"}'
   ;;

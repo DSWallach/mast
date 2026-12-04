@@ -897,6 +897,8 @@ pub fn rule_covers(rule: &str, request: &PermissionRequest) -> Result<bool, Stri
             text: rule.to_owned(),
             pattern: parse_rule(rule).expect("checked above"),
         }],
+        // The rule alone must cover the request, not Mast's defaults.
+        defaults_off: true,
         ..RuleSet::default()
     };
     Ok(matches!(set.decide(request), RuleDecision::Allow(_)))

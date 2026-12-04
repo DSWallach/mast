@@ -171,7 +171,10 @@ fn parse_script(
     } else {
         script
     };
-    let stripped = strip_null_redirects(script);
+    // Space approval rules keep their stricter reading: no redirect is
+    // dropped and `$` counts even inside single quotes, so a quoted
+    // `'$PWD/x'` is never read as the working directory.
+    let stripped = if approval { script.to_owned() } else { strip_null_redirects(script) };
     let script = stripped.as_str();
     // Do not attempt shell expansion, comments, redirection, globbing, command
     // substitution or compound commands. Quotes make the remaining operators
@@ -185,7 +188,11 @@ fn parse_script(
         }
         match quote {
             Some(q) if c == q => quote = None,
-            Some('\'') => {}
+            Some('\'') => {
+                if approval && c == '$' {
+                    expansions.push(index);
+                }
+            }
             Some(_) if matches!(c, '`' | '\\') => return None,
             Some(_) => {
                 if c == '$' {
