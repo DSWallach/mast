@@ -17,7 +17,8 @@ A stamp is target/perf-gate/<commit>.json:
 
 `check` passes when a stamp for the commit (default HEAD) has release_tests == "pass" and a passing
 real-data soak, or when the newest such stamp is for an ancestor commit and every change since is
-to docs/**, CHANGELOG.md, crates/*/tests/** or scripts/tests/**, or is a version-only release bump (every changed line
+to docs/**, CHANGELOG.md, crates/*/tests/** or scripts/tests/** (except files a crate compiles in with
+include_str!/include_bytes!, e.g. docs/artifact-kit/*.json), or is a version-only release bump (every changed line
 of Cargo.toml, crates/*/Cargo.toml and Cargo.lock is a `version = "..."` line). With --binary the
 soaked candidate must be byte-identical to the binary being installed. --release-only skips the soak
 (landing on main, Linux installs). --main REF also requires the release run to have covered every
@@ -142,8 +143,15 @@ def version_only(old, new, paths):
 
 
 def unexplained(old, new, paths):
-    """The paths changed from old to new that the ancestor rule does not allow."""
-    return [p for p in paths if not test_only([p]) and not (
+    """The paths changed from old to new that the ancestor rule does not allow.
+
+    A file a crate compiles in (include_str!/include_bytes!, e.g. docs/artifact-kit/*.json) is
+    never test-only, whatever TEST_ONLY says: changing it changes the including crate.
+    """
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from crate_includes import included_files
+    compiled_in = set(included_files(ROOT, old)) | set(included_files(ROOT, new))
+    return [p for p in paths if (p in compiled_in or not test_only([p])) and not (
         any(fnmatch.fnmatchcase(p, pat) for pat in VERSION_FILES) and version_only(old, new, [p]))]
 
 

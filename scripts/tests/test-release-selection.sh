@@ -56,6 +56,21 @@ echo original > crates/core/source.rs
 expect_selection 'client core'
 git add crates/core/source.rs
 
+# A docs file a crate compiles in (include_str!/include_bytes!) selects that crate and its dependents;
+# other docs still select nothing.
+mkdir -p docs/kit
+echo '{}' > docs/kit/example.json
+printf 'const K: &[u8] = include_bytes!(\n    "../../docs/kit/example.json");\n' > crates/core/kit.rs
+git add docs/kit/example.json crates/core/kit.rs
+git -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm kit
+base="$(git rev-parse HEAD)"
+echo '{"a":1}' > docs/kit/example.json
+expect_selection 'client core'
+echo edit >> docs/release.md
+git checkout -q -- docs/kit/example.json
+expect_selection '<none>'
+git checkout -q -- docs/release.md
+
 # Renames across crates must cover the source crate and its dependents too.
 git mv crates/core/source.rs $'crates/other/source\nrenamed.rs'
 git -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm rename

@@ -44,6 +44,16 @@ stamped=$(git rev-parse HEAD)
 echo 2 >> docs/a.md; echo 2 >> crates/a/tests/t.rs; git commit -qam "tests and docs only"
 expect 0 "docs/tests-only commit after stamp passes" G check --binary "$tmp/bin"
 has "docs/tests only"
+# A docs file a crate compiles in (include_str!) is not docs-only: changing it changes the crate.
+mkdir -p docs/kit && echo '{}' > docs/kit/example.json
+printf 'const K: &str =\n    include_str!("../../../docs/kit/example.json");\n' >> crates/a/src/lib.rs
+git add -A && git commit -qm "compile in a docs file"
+G write --section release_tests --json "$tests" >/dev/null
+G write --section soak --json "$(soak true real)" >/dev/null
+expect 0 "stamp at the include commit passes" G check
+echo '{"a":1}' > docs/kit/example.json; git commit -qam "edit the compiled-in docs file"
+expect 1 "a compiled-in docs change after the stamp refuses" G check
+has "docs/kit/example.json"
 echo 2 >> crates/a/src/lib.rs; git commit -qam "source change"
 expect 1 "source change after stamp refuses" G check
 has "stale"; has "crates/a/src/lib.rs"

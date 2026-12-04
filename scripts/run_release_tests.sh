@@ -10,7 +10,8 @@
 #   - mast:         cargo test -p mast --bin mast --test first_run
 #   - mast-ui:       cargo test -p mast-ui --lib -- --test-threads=1
 # Changes to Cargo.toml, Cargo.lock, rust-toolchain.toml or .config/ select everything.
-# Changes that touch no crate (docs, scripts) select no crate suites.
+# Files a crate compiles in with include_str!/include_bytes! (e.g. docs/artifact-kit/*.json) select
+# that crate. Other changes that touch no crate (docs, scripts) select no crate suites.
 # Every non-dry run checks the preview server protocol and the flow wrapper.
 #
 # Options:
@@ -48,6 +49,7 @@ while [ $# -gt 0 ]; do
   shift
 done
 
+script_dir="$(cd "$(dirname "$0")" && pwd)"
 cd "$(git rev-parse --show-toplevel)"
 base_sha="$(git rev-parse --verify --quiet "$base_ref^{commit}")" || { echo "base ref $base_ref is not a commit (git fetch origin?)" >&2; exit 2; }
 
@@ -58,8 +60,10 @@ fi
 
 # Select packages: prints "all" or a space-separated list of package names.
 select_packages() {
-  python3 - "$base_sha" <<'PY'
+  python3 - "$base_sha" "$script_dir" <<'PY'
 import json, os, subprocess, sys
+sys.path.insert(0, sys.argv[2])
+from crate_includes import included_files
 
 # Keep both sides of cross-crate renames and count staged and unstaged changes
 # independently, even if an unstaged edit reverses a staged change.
@@ -84,7 +88,20 @@ for p in members.values():
             dependents[d["name"]].add(p["name"])
 everything = ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".config/")
 hit, wide = set(), False
+includes = None
 for f in changed:
+    if f and not any(f.startswith(d + "/") for d in dirs):
+        # A file a crate compiles in (include_str!/include_bytes!, e.g. docs/artifact-kit/*.json)
+        # selects the including crate like a source change.
+        if includes is None:
+            includes = included_files(os.getcwd())
+        changed_by_include = includes.get(f, ())
+    else:
+        changed_by_include = ()
+    for src in changed_by_include:
+        for d, n in dirs.items():
+            if src.startswith(d + "/"):
+                hit.add(n)
     if f in everything[:3] or f.startswith(everything[3]):
         wide = True
         continue
