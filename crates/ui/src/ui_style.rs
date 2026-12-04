@@ -145,12 +145,23 @@ pub struct StyleBehavior {
     pub full_breadcrumbs: bool,
     /// Closed item sections show only their first summary chip.
     pub single_summary_chip: bool,
+    /// A status bar along the window's bottom edge: running, needs you, the
+    /// active build, branch and quota (R8).
     pub status_bar: bool,
     pub outline_columns: bool,
+    /// No right pane (D-70): an opened right-pane surface becomes the main
+    /// window and the page's own content docks along the bottom (R7).
+    pub pane_dock: bool,
     pub walkthrough_rail: bool,
     /// D-70: the right pane wears its own accent-tinted fill (`--pane`).
     /// Minimal and Guided only; Compact has no right pane.
     pub pane_fill: bool,
+    /// Tables and KPI rows keep their secondary columns (the mockups' `.mg`):
+    /// Minimal and Guided. Compact drops them to fit a 14-inch screen.
+    pub secondary_columns: bool,
+    /// Tables, KPI rows and forms show their detail columns and fields (the
+    /// mockups' `.g`): Guided only.
+    pub detail_columns: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -199,8 +210,11 @@ impl UiStyle {
             single_summary_chip: true,
             status_bar: false,
             outline_columns: false,
+            pane_dock: false,
             walkthrough_rail: false,
             pane_fill: true,
+            secondary_columns: true,
+            detail_columns: false,
         },
     };
     pub const COMPACT: Self = Self {
@@ -240,8 +254,11 @@ impl UiStyle {
             single_summary_chip: false,
             status_bar: true,
             outline_columns: true,
+            pane_dock: true,
             walkthrough_rail: true,
             pane_fill: false,
+            secondary_columns: false,
+            detail_columns: false,
         },
     };
     pub const GUIDED: Self = Self {
@@ -280,8 +297,11 @@ impl UiStyle {
             single_summary_chip: false,
             status_bar: false,
             outline_columns: false,
+            pane_dock: false,
             walkthrough_rail: false,
             pane_fill: true,
+            secondary_columns: true,
+            detail_columns: true,
         },
     };
     pub const fn of(id: UiStyleId) -> Self {
@@ -869,8 +889,11 @@ mod tests {
                 single_summary_chip: true,
                 status_bar: false,
                 outline_columns: false,
+                pane_dock: false,
                 walkthrough_rail: false,
                 pane_fill: true,
+                secondary_columns: true,
+                detail_columns: false,
             }
         );
     }

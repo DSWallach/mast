@@ -6,12 +6,30 @@ use super::*;
 
 struct Footer {
     shell: Entity<Shell>,
+    /// Render the whole sidebar and, where the layout has one, the status
+    /// bar's account controls, as the shell composes them.
+    chrome: bool,
     _dir: tempfile::TempDir,
 }
 
 impl Render for Footer {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::default();
+        if self.chrome {
+            let (sidebar, status) = self.shell.update(cx, |shell, cx| {
+                let status = shell
+                    .status_bar_model(cx)
+                    .map(|_| shell.render_status_bar_account(&theme, cx));
+                (shell.render_chat_sidebar(&theme, cx), status)
+            });
+            return div()
+                .w(px(900.0))
+                .h(px(600.0))
+                .flex()
+                .flex_col()
+                .child(div().w(px(280.0)).flex_1().min_h_0().child(sidebar))
+                .children(status);
+        }
         let (settings, menu) = self.shell.update(cx, |shell, cx| {
             (
                 shell.render_sidebar_settings_entry(&theme, cx),
@@ -37,6 +55,15 @@ impl Render for Footer {
 }
 
 fn mount(cx: &mut TestAppContext) -> (Entity<Shell>, &mut VisualTestContext) {
+    mount_with(cx, None)
+}
+
+/// `layout`: render the sidebar and status bar in that layout instead of the
+/// footer's two parts.
+fn mount_with(
+    cx: &mut TestAppContext,
+    layout: Option<crate::ui_style::UiLayout>,
+) -> (Entity<Shell>, &mut VisualTestContext) {
     let dir = tempfile::tempdir().unwrap();
     cx.update(|cx| {
         gpui_base::init(cx);
@@ -50,6 +77,9 @@ fn mount(cx: &mut TestAppContext) -> (Entity<Shell>, &mut VisualTestContext) {
             cx,
         );
         crate::settings::init(crate::settings::UiSettings::default(), dir.path(), cx);
+        if let Some(layout) = layout {
+            crate::ui_style::set_layout_in_memory(layout, cx);
+        }
     });
     let (footer, vcx) = cx.add_window_view(move |_, cx| {
         let shell = cx.new(|cx| {
@@ -68,7 +98,11 @@ fn mount(cx: &mut TestAppContext) -> (Entity<Shell>, &mut VisualTestContext) {
                 cx,
             )
         });
-        Footer { shell, _dir: dir }
+        Footer {
+            shell,
+            chrome: layout.is_some(),
+            _dir: dir,
+        }
     });
     let shell = footer.read_with(vcx, |footer, _| footer.shell.clone());
     draw(vcx);
@@ -133,4 +167,57 @@ fn the_settings_entry_calls_the_account_menus_handler_and_the_menu_row_stays(
         route(&shell, vcx),
         Route::Settings(SettingsSection::Devices)
     );
+}
+
+/// The layouts whose behaviour has (or lacks) the status bar.
+fn layouts_with_status_bar(on: bool) -> Vec<crate::ui_style::UiLayout> {
+    crate::ui_style::UiLayout::ALL
+        .iter()
+        .copied()
+        .filter(|layout| {
+            crate::ui_style::UiStyle::resolve(crate::ui_style::UiStyleId::Default, *layout)
+                .behavior
+                .status_bar
+                == on
+        })
+        .collect()
+}
+
+#[gpui::test]
+fn the_status_bar_carries_settings_and_the_account_menu(cx: &mut TestAppContext) {
+    let layouts = layouts_with_status_bar(true);
+    assert!(!layouts.is_empty(), "Compact has a status bar");
+    for layout in layouts {
+        let (shell, vcx) = mount_with(cx, Some(layout));
+        assert!(
+            vcx.debug_bounds("sidebar-settings").is_none(),
+            "{layout:?}: the status bar replaces the sidebar footer"
+        );
+        assert!(
+            vcx.debug_bounds("status-bar-settings").is_some(),
+            "{layout:?}"
+        );
+        assert!(vcx.debug_bounds("user-menu").is_some(), "{layout:?}");
+
+        click(vcx, "status-bar-settings");
+        assert_eq!(
+            route(&shell, vcx),
+            Route::Settings(SettingsSection::Devices)
+        );
+    }
+}
+
+#[gpui::test]
+fn layouts_without_a_status_bar_keep_the_sidebar_footer(cx: &mut TestAppContext) {
+    let layouts = layouts_with_status_bar(false);
+    assert_eq!(layouts.len(), 2, "Minimal and Guided");
+    for layout in layouts {
+        let (_shell, vcx) = mount_with(cx, Some(layout));
+        assert!(vcx.debug_bounds("sidebar-settings").is_some(), "{layout:?}");
+        assert!(vcx.debug_bounds("user-menu").is_some(), "{layout:?}");
+        assert!(
+            vcx.debug_bounds("status-bar-settings").is_none(),
+            "{layout:?}"
+        );
+    }
 }

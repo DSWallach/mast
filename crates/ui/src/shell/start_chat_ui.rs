@@ -96,6 +96,10 @@ pub(super) struct StartChatDialog {
     pub(super) worktrees: Option<Result<Vec<ExecutionWorktreeIdentity>, String>>,
     pub(super) pick: WorktreePick,
     pub(super) validation: ValidationState,
+    /// Preview only: the engine's answers were filled in by the scene, so late
+    /// replies (the preview has no engine, they fail) leave them alone.
+    #[cfg(feature = "snapshot")]
+    preview_pinned: bool,
     effective: Vec<EffectiveInstructionEntry>,
     pub(super) instructions_changed: bool,
     pub(super) instructions_open: bool,
@@ -132,6 +136,18 @@ pub(super) struct StartChatDialog {
 }
 
 impl StartChatDialog {
+    /// Whether a preview scene filled in the engine's answers (always false outside previews).
+    fn preview_pinned(&self) -> bool {
+        #[cfg(feature = "snapshot")]
+        {
+            self.preview_pinned
+        }
+        #[cfg(not(feature = "snapshot"))]
+        {
+            false
+        }
+    }
+
     pub(super) fn input_focus(&self, cx: &App) -> FocusHandle {
         self.input.read(cx).focus_handle(cx)
     }
@@ -453,6 +469,8 @@ impl Shell {
             worktrees: None,
             pick: WorktreePick::SpaceWorkspace,
             validation: ValidationState::Idle,
+            #[cfg(feature = "snapshot")]
+            preview_pinned: false,
             effective: effective.entries,
             instructions_changed,
             instructions_open: instructions_changed,
@@ -659,6 +677,8 @@ impl Shell {
             worktrees: None,
             pick: WorktreePick::SpaceWorkspace,
             validation: ValidationState::Idle,
+            #[cfg(feature = "snapshot")]
+            preview_pinned: false,
             effective: Vec::new(),
             instructions_changed: false,
             instructions_open: false,
@@ -859,6 +879,37 @@ impl Shell {
         .detach();
     }
 
+    /// Preview only: the open dialog as it looks once the engine answered, with the
+    /// target's worktrees listed and validation passed. The preview has no engine, so
+    /// the real calls fail; the dialog is pinned so their replies are dropped.
+    #[cfg(feature = "snapshot")]
+    pub(crate) fn preview_start_chat_ready(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = self.start_chat_dialog() else {
+            return;
+        };
+        dialog.preview_pinned = true;
+        let root = dialog.target.describe_path().unwrap_or_default().to_owned();
+        dialog.worktrees = Some(Ok(["dialogs-polish", "outline-rail"]
+            .into_iter()
+            .map(|name| ExecutionWorktreeIdentity {
+                path: format!("{root}/.worktrees/{name}"),
+                checkout_id: Some(format!("checkout:{name}")),
+                branch: Some(format!("work/{name}")),
+                head_sha: None,
+                main: false,
+                prunable: false,
+                locked: false,
+            })
+            .collect()));
+        dialog.validation = ValidationState::Done(mast_proto::ValidateExecutionConfigurationReply {
+            ok: true,
+            validated: None,
+            errors: Vec::new(),
+            resolved: dialog.resolved.clone(),
+        });
+        cx.notify();
+    }
+
     /// Validate the item's configuration on its owning device (the engine
     /// forwards). Start stays disabled until it passes.
     pub(super) fn validate_start_chat(&mut self, cx: &mut Context<Self>) {
@@ -878,7 +929,7 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
-                let Some(dialog) = this.start_chat_dialog().filter(|d| d.item_id == item_id) else {
+                let Some(dialog) = this.start_chat_dialog().filter(|d| d.item_id == item_id && !d.preview_pinned()) else {
                     return;
                 };
                 dialog.validation = match result {
@@ -912,7 +963,7 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
-                let Some(dialog) = this.start_chat_dialog().filter(|d| d.item_id == item_id) else {
+                let Some(dialog) = this.start_chat_dialog().filter(|d| d.item_id == item_id && !d.preview_pinned()) else {
                     return;
                 };
                 match result {
@@ -1419,8 +1470,10 @@ fn start_chat_body_max_height(viewport_height: f32) -> f32 {
 pub(super) fn start_chat_card(
     dialog: &StartChatDialog,
     shell: &Shell,
+    viewport_width: f32,
     viewport_height: f32,
     theme: &Theme,
+    window: &Window,
     cx: &mut Context<Shell>,
 ) -> AnyElement {
     let can_start = dialog.can_start(cx);
@@ -1430,18 +1483,19 @@ pub(super) fn start_chat_card(
     if let Some(branch) = &dialog.branch_review {
         return branch_start_chat_card(dialog, branch, shell, can_start, theme, cx);
     }
+    use crate::components::dialog_parts as parts;
     // Agent: the composer's own model chip (harness/model/traits popover)
     // and Ask/Auto chip, hosted in launcher mode.
     let agents = div()
         .debug_selector(|| "start-chat-agent".into())
-        .mt(px(4.0))
         .flex()
         .flex_row()
         .items_center()
         .child(dialog.pickers.clone());
     let model_source = dialog.prefill.as_ref().map(|prefill| {
         let text = if dialog.prefill_unchanged(cx) { prefill.label.clone() } else { "Chosen here".to_owned() };
-        note("start-chat-model-source", text, theme.text_muted)
+        let text = if parts::shows_detail(theme) { format!("Launch settings: {text}") } else { text };
+        parts::dialog_hint(theme, "start-chat-model-source", text)
     });
     let account_chip = start_chat_account_chip(dialog, shell, theme, cx);
     let sign_in_harness = shell.start_chat_sign_in_selection(cx).map(|selection| selection.0);
@@ -1554,60 +1608,33 @@ pub(super) fn start_chat_card(
             WorktreeTarget::None | WorktreeTarget::Unavailable { .. }
         ))
         .then(|| {
-            let option =
-                |id: SharedString, label: String, pick: WorktreePick, cx: &mut Context<Shell>| {
-                    let selected = dialog.pick == pick;
-                    let selector = id.to_string();
-                    popover::menu_row(theme, selected, id.clone())
-                        .id(id)
-                        .debug_selector(move || selector.clone())
-                        .role(gpui::Role::RadioButton)
-                        .aria_label(label.clone())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.set_start_chat_pick(pick.clone(), cx)
-                        }))
-                        .child(icon(icons::CHECK).size(px(14.0)).flex_none().text_color(
-                            if selected {
-                                theme.text
-                            } else {
-                                gpui::transparent_black()
-                            },
-                        ))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .child(SharedString::from(label)),
-                        )
-                };
+            // One line per launch choice: new worktree first, then the
+            // existing checkouts, then the Space folder. Paths are dropped in Compact.
+            let show_paths = parts::shows_optional(theme);
+            let option = |id: SharedString,
+                          label: String,
+                          detail: Option<String>,
+                          pick: WorktreePick,
+                          cx: &mut Context<Shell>| {
+                let selected = dialog.pick == pick;
+                let selector = id.to_string();
+                parts::dialog_radio(theme, id, selected, label, detail.filter(|_| show_paths).map(SharedString::from))
+                    .debug_selector(move || selector.clone())
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_start_chat_pick(pick.clone(), cx)))
+            };
             let workspace_path = dialog.target.describe_path().unwrap_or_default().to_owned();
             let mut list = div()
                 .debug_selector(|| "start-chat-worktree".into())
                 .flex()
                 .flex_col()
-                .gap(px(2.0))
-                .child(option(
-                    "start-chat-worktree-workspace".into(),
-                    format!("Space workspace \u{b7} {workspace_path}"),
-                    WorktreePick::SpaceWorkspace,
-                    cx,
-                ));
+                .gap(px(4.0))
+                .child(option("start-chat-worktree-new".into(), "New worktree".into(), None, WorktreePick::CreateNew, cx));
             match &dialog.worktrees {
                 None => {
-                    list = list.child(note(
-                        "start-chat-worktree-loading",
-                        "Loading worktrees\u{2026}",
-                        theme.text_muted,
-                    ));
+                    list = list.child(note("start-chat-worktree-loading", "Loading worktrees\u{2026}", theme.text_muted));
                 }
                 Some(Err(message)) => {
-                    list = list.child(error_card(
-                        "start-chat-worktree-error",
-                        theme,
-                        "Couldn't list worktrees",
-                        message.clone(),
-                    ));
+                    list = list.child(error_card("start-chat-worktree-error", theme, "Couldn't list worktrees", message.clone()));
                 }
                 Some(Ok(worktrees)) => {
                     for (ix, checkout) in worktrees.iter().enumerate() {
@@ -1616,36 +1643,21 @@ pub(super) fn start_chat_card(
                         };
                         list = list.child(option(
                             format!("start-chat-worktree-existing-{ix}").into(),
-                            format!(
-                                "{} \u{b7} {}",
-                                exec::path_name(&checkout.path),
-                                exec::ref_label(
-                                    checkout.branch.as_deref(),
-                                    checkout.head_sha.as_deref()
-                                )
-                            ),
-                            WorktreePick::Existing {
-                                worktree_id: id,
-                                worktree_path: checkout.path.clone(),
-                            },
+                            exec::path_name(&checkout.path).to_string(),
+                            Some(exec::ref_label(checkout.branch.as_deref(), checkout.head_sha.as_deref()).to_string()),
+                            WorktreePick::Existing { worktree_id: id, worktree_path: checkout.path.clone() },
                             cx,
                         ));
                     }
                 }
             }
-            list = list.child(option(
-                "start-chat-worktree-new".into(),
-                "New worktree".into(),
-                WorktreePick::CreateNew,
+            list.child(option(
+                "start-chat-worktree-workspace".into(),
+                parts::label_for(theme, "Space folder, no worktree", "Space folder").into(),
+                Some(workspace_path),
+                WorktreePick::SpaceWorkspace,
                 cx,
-            ));
-            if dialog.pick == WorktreePick::CreateNew {
-                list = list.child(
-                    crate::components::shell_parts::start_chat_worktree_input(theme)
-                        .child(dialog.worktree_name.clone()),
-                );
-            }
-            list
+            ))
         });
 
     // Effective Instructions.
@@ -1655,8 +1667,17 @@ pub(super) fn start_chat_card(
         .flex_col()
         .gap(px(2.0))
         .child(
-            crate::components::shell_parts::start_chat_instructions_toggle(theme, dialog.instructions_open, count)
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_start_chat_instructions(cx))),
+            crate::components::shell_parts::start_chat_instructions_toggle(
+                theme,
+                dialog.instructions_open,
+                SharedString::from(if parts::shows_detail(theme) {
+                    format!("Instructions delivered with it: {count}")
+                } else {
+                    format!("Instructions: {count}")
+                }),
+            )
+            .mt(px(2.0))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_start_chat_instructions(cx))),
         )
         .when(dialog.instructions_changed, |el| {
             el.child(note(
@@ -1730,85 +1751,122 @@ pub(super) fn start_chat_card(
     } else {
         "Start Chat"
     };
-    popover::dialog_card(theme)
-        .w(px(520.0))
+    let (item_title, parent_path) = split_item_path(&dialog.item_path);
+    // Without an item path there is nothing to name, so the header drops "in" and the chip.
+    let header_title = match (dialog.standing_role.is_some(), item_title.is_empty()) {
+        (true, false) => "Start Manager in",
+        (true, true) => "Start Manager",
+        (false, false) => "Start chat in",
+        (false, true) => "Start chat",
+    };
+    let header = parts::dialog_header(theme, header_title)
+        .when(!item_title.is_empty(), |header| {
+            header.child(parts::dialog_header_chip(theme, item_title, true).debug_selector(|| "start-chat-item-chip".into()))
+        })
+        .child(div().flex_1())
+        .when(parts::shows_optional(theme), |header| {
+            header.child(parts::dialog_header_path(theme, parent_path).debug_selector(|| "start-chat-item".into()))
+        });
+
+    let prompt = parts::dialog_field_block(theme)
+        .child(parts::dialog_label(theme, "Prompt", None))
+        // Auto-grows with the prompt (the input owns the cap and scrolls
+        // past it); no height cap here, which would clip.
+        .child(
+            crate::components::shell_parts::start_chat_prompt(theme)
+                .mt_0()
+                .child(dialog.input.clone())
+                .child(dialog.skills.clone()),
+        )
+        .child(instructions);
+    let agent = parts::dialog_field_block(theme)
+        .child(parts::dialog_label(theme, "Agent", None))
+        .child(agents)
+        .when_some(model_source, |el, note| el.child(note))
+        .when_some(sign_in_notice, |el, notice| el.child(notice));
+    let runs_in = parts::dialog_field_block(theme)
+        .child(parts::dialog_label(theme, "Runs in", None))
+        .child(execution);
+    let place = match worktree {
+        Some(worktree) => {
+            let name = (dialog.pick == WorktreePick::CreateNew).then(|| {
+                parts::dialog_field_block(theme)
+                    .child(parts::dialog_label(theme, "Worktree name", None))
+                    .child(parts::dialog_input(theme, dialog.worktree_name.clone().into_any_element(), gpui::Focusable::focus_handle(&dialog.worktree_name, cx).is_focused(window)))
+            });
+            parts::dialog_grid(vec![
+                parts::dialog_field_block(theme)
+                    .child(parts::dialog_label(theme, "Where it runs", None))
+                    .child(worktree)
+                    .into_any_element(),
+                div().flex().flex_col().children(name).child(runs_in).into_any_element(),
+            ])
+        }
+        None => div().flex().flex_col().children(worktree_unavailable.map(|unavailable| {
+            parts::dialog_field_block(theme).child(parts::dialog_label(theme, "Where it runs", None)).child(unavailable)
+        })).child(runs_in),
+    };
+
+    let body = parts::dialog_body_band(theme, "start-chat-body")
+        .children(crate::components::help_card(
+            "start-chat",
+            "Start a chat on this item",
+            "The agent and settings come from the item's launch defaults. The item's instructions travel with your prompt, and the chat runs where you choose below.",
+            theme,
+            cx,
+        ))
+        .child(prompt)
+        .child(agent)
+        .child(place)
+        .when_some(dialog.launch_blocker.clone(), |el, blocker| el.child(note("start-chat-blocker", blocker, theme.warning).mt(px(8.0))))
+        .when_some(failure, |el, failure| el.child(failure))
+        .when_some(rejected, |el, rejected| el.child(rejected));
+
+    let footer = parts::dialog_footer(theme)
+        .items_end()
+        .child(div().min_w_0().flex_1().children(account_chip.map(|chip| chip.mt_0())))
+        .child(
+            popover::btn_ghost(theme, "Cancel", "start-chat-cancel")
+                .id("start-chat-cancel")
+                .debug_selector(|| "start-chat-cancel".into())
+                .flex()
+                .items_center()
+                .children(parts::dialog_key(theme, "escape"))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.resolve_work_outline_modal(false, window, cx);
+                })),
+        )
+        .child(
+            popover::btn_primary(theme, start_label)
+                .id("start-chat-start")
+                .debug_selector(|| "start-chat-start".into())
+                .flex()
+                .items_center()
+                .children(parts::dialog_key(theme, "mod-enter"))
+                .when(!can_start, |el| el.opacity(0.5))
+                .on_click(cx.listener(|this, _, _, cx| this.submit_start_chat(cx))),
+        );
+
+    parts::dialog_frame(theme, parts::DialogWidth::Wide, viewport_width)
+        .max_h(px((viewport_height - 32.0).max(240.0)))
+        .flex()
+        .flex_col()
         .debug_selector(|| "start-chat".into())
         .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
             this.start_chat_tab(event, window, cx)
         }))
-        .child(popover::dialog_title(
-            theme,
-            if dialog.standing_role.is_some() {
-                "Start Manager"
-            } else {
-                "Start Chat"
-            },
-        ))
-        .child(note(
-            "start-chat-item",
-            dialog.item_path.clone(),
-            theme.text_muted,
-        ))
-        .child(
-            div()
-                .id("start-chat-body")
-                // Room for the prompt at its auto-grow cap (40% of the
-                // window) plus the sections under it; the rest scrolls.
-                .max_h(px(start_chat_body_max_height(viewport_height)))
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .child(
-                    // Auto-grows with the prompt (the input owns the cap and
-                    // scrolls past it); no height cap here, which would clip.
-                    crate::components::shell_parts::start_chat_prompt(theme)
-                        .child(dialog.input.clone())
-                        .child(dialog.skills.clone()),
-                )
-                .child(section_label("Agent", theme))
-                .child(agents)
-                .when_some(model_source, |el, note| el.child(note))
-                .when_some(account_chip, |el, chip| el.child(chip))
-                .when_some(sign_in_notice, |el, notice| el.child(notice))
-                .child(section_label("Runs in", theme))
-                .child(execution)
-                .when_some(worktree_unavailable, |el, unavailable| {
-                    el.child(section_label("Worktree", theme))
-                        .child(unavailable)
-                })
-                .when_some(worktree, |el, worktree| {
-                    el.child(section_label("Worktree", theme)).child(worktree)
-                })
-                .child(instructions)
-                .when_some(dialog.launch_blocker.clone(), |el, blocker| {
-                    el.child(note("start-chat-blocker", blocker, theme.warning).mt(px(8.0)))
-                })
-                .when_some(failure, |el, failure| el.child(failure))
-                .when_some(rejected, |el, rejected| el.child(rejected)),
-        )
-        .child(
-            div()
-                .mt(px(16.0))
-                .flex()
-                .justify_end()
-                .gap(px(8.0))
-                .child(
-                    popover::btn_ghost(theme, "Cancel", "start-chat-cancel")
-                        .id("start-chat-cancel")
-                        .debug_selector(|| "start-chat-cancel".into())
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.resolve_work_outline_modal(false, window, cx);
-                        })),
-                )
-                .child(
-                    popover::btn_primary(theme, start_label)
-                        .id("start-chat-start")
-                        .debug_selector(|| "start-chat-start".into())
-                        .when(!can_start, |el| el.opacity(0.5))
-                        .on_click(cx.listener(|this, _, _, cx| this.submit_start_chat(cx))),
-                ),
-        )
+        .child(header)
+        .child(body)
+        .child(footer)
         .into_any_element()
+}
+
+/// The item's own title and the path above it, from a " \u{203a} " joined path.
+fn split_item_path(path: &str) -> (String, String) {
+    match path.rsplit_once(" \u{203a} ") {
+        Some((parents, title)) => (title.to_owned(), parents.to_owned()),
+        None => (path.to_owned(), String::new()),
+    }
 }
 
 /// Point a review launcher at the Space's review harness and its model for

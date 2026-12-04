@@ -68,7 +68,7 @@ impl Shell {
             },
             visible,
             self.right_pane_open(cx),
-            self.right_pane_expanded,
+            self.pane_takeover(cx),
         )
     }
 
