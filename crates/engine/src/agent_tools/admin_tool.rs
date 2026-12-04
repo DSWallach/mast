@@ -46,7 +46,8 @@ instruction_edit{instructionId,text} | instruction_remove{instructionId} | \
 proposal_accept{proposalId,text?,allowStale?} | proposal_dismiss{proposalId,reason?} | \
 resolve_request{requestId,note?} | \
 reparent_chat{chatId,parentChatId|null} | adopt_manager{projectId,chatId} (own call) | \
-template_set{itemId,template|null} | template_apply{itemId (a container: all its children; a child: just it)}";
+template_set{itemId,template|null} | template_apply{itemId (a container: all its children; a child: just it)} | \
+setProjectCoordination{workItemId,coordination,operationId,userMessageId?} (single step)";
 
 fn invalid(message: impl Into<String>) -> AgentToolError {
     AgentToolError::invalid(message.into())
@@ -700,7 +701,7 @@ impl AgentToolsService {
             if step.get("op").and_then(Value::as_str) == Some("adopt_manager") {
                 let project = text(step, "projectId").map_err(at)?;
                 lines.push(format!("Make chat {} the Manager of {}", title(&chat_id), project));
-                ops.push(Op::Adopt(mast_proto::AdoptManagerChatParams { project_item_id: project, chat_id, operation_id: op_for(i), target_device_id: None }));
+                ops.push(Op::Adopt(mast_proto::AdoptManagerChatParams { project_item_id: project, chat_id, operation_id: op_for(i), target_device_id: None, role: None }));
             } else {
                 let parent = match step.get("parentChatId") {
                     None | Some(Value::Null) => None,
@@ -733,7 +734,7 @@ impl AgentToolsService {
                 if dry_run {
                     return Ok(json!({ "dryRun": true, "needsApproval": true, "count": ops.len(), "preview": lines }));
                 }
-                return self.open_bulk_approval(context, &exec_key, &preview_hash, ops.len(), &lines, true);
+                return self.open_bulk_approval(context, &exec_key, &preview_hash, ops.len(), &lines, true, None);
             };
             let (request_id, _, _) = admin.peek_approval(&token, caller, &exec_key, &preview_hash).map_err(forbidden)?;
             let snapshot = self.work_outline.snapshot(space);
@@ -756,7 +757,7 @@ impl AgentToolsService {
         for (i, op) in ops.iter().enumerate() {
             let still_allowed = match manager_root {
                 Some(root) => self.manager_scope_now(caller).as_deref() == Some(root),
-                None => admin.live(caller).is_some_and(|g| g.space_id == space),
+                None => self.space_admin_still_live(context, caller, space),
             };
             if !still_allowed {
                 return Err(forbidden(format!("admin or the manager role was revoked or handed off after {i} of {} steps", ops.len())));
@@ -794,6 +795,7 @@ impl AgentToolsService {
         };
         let who = || match manager_root {
             Some(_) => crate::admin::manager_attribution(&context.chat_title),
+            None if context.space_manager_space.is_some() => crate::admin::space_manager_attribution(&context.chat_title),
             None => crate::admin::attribution(&context.chat_title),
         };
         let admin = self.tokens.admin();
@@ -854,6 +856,48 @@ impl AgentToolsService {
         if actions.len() > MAX_STEPS {
             return Err(invalid(format!("at most {MAX_STEPS} steps per call (got {})", actions.len())));
         }
+        if actions.iter().any(|step| step.get("op").and_then(Value::as_str) == Some("setProjectCoordination")) {
+            if actions.len() != 1 {
+                return Err(invalid("Submit setProjectCoordination as the only admin step"));
+            }
+            let step = &actions[0];
+            let ctx = Ctx {
+                snapshot: &snapshot,
+                space_id: &space,
+                refs: HashMap::new(),
+                dry: false,
+                who: who(),
+            };
+            let item = ctx.item(step, "workItemId")?;
+            if manager_root.as_ref().is_some_and(|root| !snapshot.is_within(root, &item)) {
+                return Err(forbidden("Project is outside this Manager's scope"));
+            }
+            let coordination = serde_json::from_value(step.get("coordination").cloned().unwrap_or_default())
+                .map_err(|error| invalid(format!("Invalid coordination: {error}")))?;
+            let operation_id = text(step, "operationId")?;
+            mast_doc::registry::work_outline::check_operation_id(&operation_id)?;
+            if arguments.get("dryRun").and_then(Value::as_bool) == Some(true) {
+                return Ok(json!({"dryRun": true, "workItemId": item, "coordination": coordination}));
+            }
+            let guard = manager_root.as_ref().map(|root| crate::work_outline::ManagerGuard {
+                chat_id: context.grant.chat_id.clone(),
+                root: root.clone(),
+                inside: vec![item.clone()],
+                ..Default::default()
+            });
+            return self.change_project_coordination(
+                &context.grant.chat_id,
+                mast_proto::SetProjectCoordinationParams {
+                    work_item_id: item,
+                    coordination,
+                    operation_id: agent_tools::operation_id(&context.grant.chat_id, &operation_id),
+                },
+                step.get("userMessageId").and_then(Value::as_str),
+                Some(&space),
+                guard.as_ref(),
+            );
+        }
+
         if actions.iter().any(is_chat_op) {
             if !actions.iter().all(is_chat_op) {
                 return Err(invalid("reparent_chat and adopt_manager steps must be in their own call, apart from outline steps"));
@@ -878,16 +922,31 @@ impl AgentToolsService {
         let preview = sequence.lines;
         let dry_run = arguments.get("dryRun").and_then(Value::as_bool).unwrap_or(false);
         let grant = admin.live(&context.grant.chat_id);
-        let skip_bulk = grant.as_ref().is_some_and(|g| g.skip_bulk_confirmation);
+        // A user's admin grant outranks the Space Manager role: its own
+        // choice applies. Otherwise a Space Manager reads the user's choice
+        // from the live role row on every call.
+        let skip_bulk = match grant.as_ref() {
+            Some(g) => g.skip_bulk_confirmation,
+            None => context
+                .space_manager_space
+                .as_deref()
+                .is_some_and(|space| self.workspace.space_manager_skips_bulk_confirmation(space)),
+        };
         let weight: usize = sequence.weights.iter().sum();
         let mut claimed_token: Option<String> = None;
         // A manager batch keeps a durable record: its remaining allowance and the
         // per-step plan the user approved. One that already committed steps but
         // has lost its record cannot prove what it spent, so it is not started
         // over (the admission below enforces this atomically too).
-        let stored = manager_root.as_ref().and_then(|_| admin.batch_state(&exec_key));
+        // A Space Manager's batch keeps the same record: the bulk threshold is
+        // its only guard, so retries and restarts must not reset it. When
+        // the user lets it skip the confirmation there is no threshold to
+        // keep; the writer still re-checks the live role on every step.
+        let space_manager = manager_root.is_none() && context.space_manager_space.as_deref() == Some(space.as_str());
+        let budgeted = manager_root.is_some() || (space_manager && !skip_bulk);
+        let stored = budgeted.then(|| admin.batch_state(&exec_key)).flatten();
         let resumed = sequence.committed > 0 && sequence.committed < actions.len();
-        if manager_root.is_some() && stored.is_none() && resumed {
+        if budgeted && stored.is_none() && resumed {
             return Err(forbidden(
                 "this batch already committed some steps but its budget record is gone, so what it \
                  spent cannot be proven: start it again under a new idempotencyKey",
@@ -914,7 +973,7 @@ impl AgentToolsService {
         }
         if bulk {
             match confirm {
-                None => return self.open_bulk_approval(context, &exec_key, &sequence.hash, weight, &preview, false),
+                None => return self.open_bulk_approval(context, &exec_key, &sequence.hash, weight, &preview, false, first_target_item(&actions).as_deref()),
                 Some(token) => {
                     // Checks only: nothing is claimed until the user has approved
                     // and the batch is about to run (not for a dry run).
@@ -950,13 +1009,14 @@ impl AgentToolsService {
         let mut results = Vec::new();
         // Admit the batch: one durable record shared by its steps, its retries
         // and restarts, created here with the plan that was previewed.
-        let budget = match &manager_root {
-            Some(_) => Some(
+        let budget = if budgeted {
+            Some(
                 admin
                     .admit_batch(&exec_key, ADMIN_BULK_THRESHOLD, &sequence.digests, resumed)
                     .map_err(forbidden)?,
-            ),
-            None => None,
+            )
+        } else {
+            None
         };
         // Claim the approval and install what it allows and the plan it
         // approved (what is left to do, on top of what is already spent) as
@@ -972,7 +1032,7 @@ impl AgentToolsService {
         for (i, step) in actions.iter().enumerate() {
             let still_allowed = match &manager_root {
                 Some(root) => self.manager_scope_now(&context.grant.chat_id).as_ref() == Some(root),
-                None => admin.live(&context.grant.chat_id).is_some_and(|g| g.space_id == space),
+                None => self.space_admin_still_live(context, &context.grant.chat_id, &space),
             };
             if !still_allowed {
                 return Err(forbidden(format!(
@@ -1011,7 +1071,18 @@ impl AgentToolsService {
                     budget: budget.clone(),
                     ..Default::default()
                 }
-            });
+            }).or_else(|| space_manager.then(|| {
+                // The whole Space is in reach: the writer re-checks the live
+                // role, the step's plan and the batch budget.
+                let (op, item) = step_target(&snapshot, &with_refs(step, &refs));
+                crate::work_outline::ManagerGuard {
+                    chat_id: context.grant.chat_id.clone(),
+                    effects: vec![(op, item.unwrap_or_default(), approved_plan.get(i).cloned().unwrap_or_default())],
+                    budget: budget.clone(),
+                    space_manager: true,
+                    ..Default::default()
+                }
+            }));
             let actor = self.work_outline.agent_actor(&context.grant.chat_id, None);
             let (reply, committed) = self.work_outline.mutate_guarded_with_receipt(
                 &built.mutation, &actor, Some(&space), guard.as_ref()
@@ -1058,6 +1129,16 @@ impl AgentToolsService {
         }))
     }
 
+    /// Whether a Space-wide caller (an admin grant, or a live Space Manager
+    /// role, which inherits every admin power in its Space) still holds it,
+    /// re-read before every step.
+    fn space_admin_still_live(&self, context: &CallContext, chat: &str, space: &str) -> bool {
+        self.tokens.admin().live(chat).is_some_and(|g| g.space_id == space)
+            || (context.space_manager_space.as_deref() == Some(space)
+                && self.workspace.space_manager_space_of_chat(chat).as_deref() == Some(space))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn open_bulk_approval(
         &self,
         context: &CallContext,
@@ -1066,12 +1147,32 @@ impl AgentToolsService {
         count: usize,
         preview: &[String],
         ownership: bool,
+        first_target: Option<&str>,
     ) -> Result<Value, AgentToolError> {
         // A manager's approval belongs to the project it manages, wherever
         // the manager chat itself is filed.
         let manager_item = context.manager_scope.clone().filter(|_| context.admin_space.is_none());
-        let item = match manager_item.clone() {
+        // A Space Manager has no item of its own: its approval is filed on
+        // the project of the batch's first target (or that item itself).
+        let space_manager_item = context
+            .space_manager_space
+            .as_deref()
+            .filter(|_| manager_item.is_none() && context.current_item_id().is_none())
+            .and_then(|space| {
+                let target = first_target?;
+                Some(self.workspace.item_ancestry(space, target).1.unwrap_or_else(|| target.to_owned()))
+            });
+        let item = match manager_item.clone().or(space_manager_item) {
             Some(root) => root,
+            // Every target is a `$ref` (or none is named): there is no
+            // existing item to file the approval on.
+            None if context.space_manager_space.is_some() && context.current_item_id().is_none() => {
+                return Err(invalid(
+                    "this bulk change names no existing work item to file its approval on: name an \
+                     existing parent (for example create the new items under an existing item), or \
+                     split it into batches of at most 10 changes",
+                ));
+            }
             None => context.require_item("requesting approval for a bulk change")?,
         };
         let mut detail = preview
@@ -1113,7 +1214,9 @@ impl AgentToolsService {
             } else {
                 format!("Approve bulk change: {count} outline changes")
             },
-            if context.admin_space.is_some() {
+            if context.space_manager_space.is_some() {
+                crate::admin::space_manager_attribution(&context.chat_title)
+            } else if context.admin_space.is_some() {
                 crate::admin::attribution(&context.chat_title)
             } else {
                 crate::admin::manager_attribution(&context.chat_title)
@@ -1139,10 +1242,16 @@ impl AgentToolsService {
             });
         // The project item may sit above the manager chat's own item, so the
         // request is written under the same holder and target re-check.
+        // A Space Manager has no item of its own: its request is raised on
+        // the target's item under the same live-role re-check.
+        let space_manager_guard = (manager_item.is_none() && context.space_manager_space.is_some())
+            .then(|| crate::work_outline::ManagerGuard {
+                chat_id: context.grant.chat_id.clone(), request_item: Some(item.clone()), space_manager: true, ..Default::default()
+            });
         let guard = manager_item.as_ref().map(|root| crate::work_outline::ManagerGuard {
             chat_id: context.grant.chat_id.clone(), root: root.clone(),
             inside: vec![root.clone()], request_item: Some(root.clone()), ..Default::default()
-        });
+        }).or(space_manager_guard);
         let actor = self.work_outline.agent_actor(&context.grant.chat_id, None);
         let admin_space = if manager_item.is_some() { Some(context.grant.space_id.as_str()) } else { context.admin_space.as_deref() };
         let (reply, committed) = self.work_outline.mutate_guarded_with_receipt(&request, &actor, admin_space, guard.as_ref())?;
@@ -1197,6 +1306,18 @@ struct Sequence {
     committed: usize,
     /// Digest of the resolved steps and weights: what the user is shown.
     hash: String,
+}
+
+/// The first existing item a batch names, for filing its approval.
+fn first_target_item(actions: &[Map<String, Value>]) -> Option<String> {
+    actions.iter().find_map(|step| {
+        ["itemId", "workItemId", "parentId", "destinationId"]
+            .iter()
+            .find_map(|key| step.get(*key).and_then(Value::as_str))
+            .or_else(|| step.get("itemIds").and_then(Value::as_array).and_then(|ids| ids.first()).and_then(Value::as_str))
+            .filter(|id| !id.is_empty() && !id.starts_with('$'))
+            .map(str::to_owned)
+    })
 }
 
 /// `step` with every `$ref` that an earlier step created replaced by its id.

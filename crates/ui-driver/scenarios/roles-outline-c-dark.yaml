@@ -1,0 +1,155 @@
+# Outline C on the embedded engine, in Dark. The roles-outline-c world is roles-rows ("Features" a
+# project whose Manager is "Review the workspace", "Add search to the sidebar" with a Lead
+# ("Design review"), "Dark theme polish" with an item Coordinator ("Verify the changes")) plus three
+# Chats in "Add search to the sidebar" launched as Reviewer ("Retry after failure"), Verifier
+# ("Fresh chat") and Worker ("Index the search results"). The world seeds engine data only; every
+# step below is a UI action. A painted rail is #outline-rail-<role>; a role label is
+# #outline-role-label-<row key> (item:* on a combined row, manager:* on a Manager or Lead row).
+# Scenarios start in Light, so the flow switches to Dark first. roles-outline-c.yaml is the light flow.
+name: roles-outline-c-dark
+world: { preset: roles-outline-c, seed: 1 }
+screenshot: every-step
+steps:
+  - expect:
+      visible: "button[name='Keyboard navigation']"
+      timeout_ms: 10000
+    caption: The outline shows the role items, each folding its role into its row.
+  - expect:
+      visible: "#outline-role-label-item:*"
+    caption: A combined row draws its role's rail and label.
+  - key: "mod-,"
+    caption: Open Settings.
+  - click: "#settings-nav-Appearance"
+    caption: Open Appearance.
+  - click: "#appearance-Dark"
+    caption: Switch to the Dark appearance.
+  - scroll: { at: "#appearance-page", dy: -4000 }
+    caption: Scroll to the bottom of Appearance.
+  - scroll: { at: "#appearance-page", dy: 1100 }
+    caption: Scroll back up to the outline settings card.
+  - click: "#combine-role-with-item-toggle-on"
+    caption: Turn Combine role chats with their item off, so each role gets its own row.
+  - expect:
+      visible: "#combine-role-with-item-toggle-off"
+    caption: The setting reads off.
+  - click: "#settings-back"
+    caption: Close Settings.
+  - expect:
+      visible: "#outline-role-label-manager:*"
+      timeout_ms: 10000
+    criterion: OUT-C-1.dark
+    caption: The Manager and Lead rows draw a rail and a label in their role colour, with no row tint.
+  - expect:
+      visible: "#outline-rail-manager"
+    criterion: OUT-C-1.manager-rail.dark
+    caption: The Manager row draws the Manager rail.
+  - expect:
+      visible: "#outline-rail-lead"
+    criterion: OUT-C-1.lead-rail.dark
+    caption: The Lead row draws the Lead rail.
+  - scroll: { at: "button[name='Keyboard navigation']", dy: -200 }
+    caption: Scroll the outline down to the Chats in Add search to the sidebar.
+  - expect:
+      visible: "#outline-rail-reviewer"
+    criterion: OUT-C-2.reviewer.dark
+    caption: The Reviewer Chat's row draws the Reviewer rail and label.
+  - expect:
+      visible: "#outline-rail-verifier"
+    criterion: OUT-C-2.verifier.dark
+    caption: The Verifier Chat's row draws the Verifier rail and label.
+  - expect:
+      visible: "#outline-row-chat:chat-outline-c-0000000000000001"
+      not_visible: "#outline-rail-worker"
+    criterion: OUT-C-3.plain.dark
+    caption: The Worker Chat's row stays plain while the Worker colour is off.
+  - key: "mod-,"
+    caption: Open Settings again.
+  - click: "#settings-nav-Appearance"
+    caption: Open Appearance.
+  - scroll: { at: "#appearance-page", dy: -4000 }
+    caption: Scroll to the bottom of Appearance.
+  - scroll: { at: "#appearance-page", dy: 1100 }
+    caption: Scroll back up to the outline settings card.
+  - scroll: { at: "#appearance-page", dy: -700 }
+    caption: Scroll down to the Worker row of the Role colours card.
+  - expect:
+      visible: "#role-colour-worker-toggle"
+    caption: The Worker colour toggle is in view.
+  - click: "#role-colour-worker-toggle"
+    caption: Turn the Worker colour on.
+  - click: "#settings-back"
+    caption: Close Settings.
+  - expect:
+      visible: "#outline-rail-worker"
+      timeout_ms: 10000
+    criterion: OUT-C-3.dark
+    caption: With the Worker colour on, the Worker row draws its rail and label.
+  - scroll: { at: "#outline-row-chat:chat-outline-c-0000000000000001", dy: -300 }
+    caption: Scroll the outline down to the Dark theme polish item.
+  - expect:
+      visible: "#outline-rail-coordinator"
+    criterion: OUT-C-1.coordinator.dark
+    caption: The item Coordinator's row draws the Coordinator rail and label.
+  - scroll: { at: "#outline-rail-coordinator", dy: 800 }
+    caption: Scroll the outline back up to the Manager.
+  - right_click: "#outline-row-manager:*"
+    caption: Open the Manager row's menu.
+  - click: "#outline-menu-pin"
+    caption: Pin the Manager.
+  - click: "button[name='Features']"
+    caption: Open the Features project, whose Details hold its Manager. This also deselects the Manager row, whose rail hides while selected.
+  - expect:
+      visible: "#outline-pinned-chat-*"
+      timeout_ms: 10000
+    criterion: OUT-C-4.dark
+    caption: The pinned Manager row shows its pin.
+  - expect:
+      visible: "#outline-rail-manager"
+    criterion: OUT-C-4.rail.dark
+    caption: The pinned Manager keeps its Manager rail beside the pinned accent outline.
+  - expect:
+      visible: "#detail-section-queue-toggle"
+      timeout_ms: 10000
+    caption: The project's Details are open.
+  - scroll: { at: "#detail-section-queue-toggle", dy: -2000 }
+    caption: Scroll the Details down to the Manager section.
+  - expect:
+      visible: "#detail-section-manager-toggle"
+    caption: The project's Details show a Manager section.
+  - click: "#detail-section-manager-toggle"
+    caption: Open the Manager section.
+  - scroll: { at: "#detail-section-manager-toggle", dy: -600 }
+    caption: Scroll the Details down to the Manager section's controls.
+  - expect:
+      visible: "#project-manager-hand-off"
+      timeout_ms: 10000
+    caption: The Manager section offers Hand Off.
+  - click: "#project-manager-hand-off"
+    caption: Choose Hand Off for the Manager.
+  - click: "#project-manager-hand-off-confirm"
+    caption: Confirm the hand-off.
+  - expect:
+      visible: "#project-manager-error"
+      timeout_ms: 10000
+    caption: The fixture's chats run on a harness with no instruction channel, so the Details show the refusal in place.
+  - key: "mod-,"
+    caption: Open Settings again.
+  - click: "#settings-nav-Appearance"
+    caption: Open Appearance.
+  - scroll: { at: "#appearance-page", dy: -4000 }
+    caption: Scroll to the bottom of Appearance.
+  - scroll: { at: "#appearance-page", dy: 1100 }
+    caption: Scroll back up to the outline settings card.
+  - click: "#combine-role-with-item-toggle-off"
+    caption: Turn Combine role chats back on.
+  - expect:
+      visible: "#combine-role-with-item-toggle-on"
+    caption: The setting reads on.
+  - click: "#settings-back"
+    caption: Close Settings.
+  - expect:
+      visible: "#outline-role-label-item:*"
+      not_visible: "#outline-row-manager:*"
+      timeout_ms: 10000
+    criterion: OUT-C-1.combined-again.dark
+    caption: With Combine back on (the hand-off above was refused), the combined Features row draws the Manager rail and label again.

@@ -369,6 +369,7 @@ impl Shell {
                 // options that used to live here moved into the pane's own
                 // second row; expand stays in this band (user request).
                 let tabs = self.render_right_tab_strip(cx);
+                let details_chip = self.render_details_tab_chip(cx);
                 let item_chip = self.render_item_tab_chip(cx);
                 let team_chip = self.render_team_tab_chip(cx);
                 // The toggle is the fixed right-edge anchor, like the left
@@ -392,6 +393,7 @@ impl Shell {
                         .pr(px(4.0))
                         // The sticky Item tab leads the strip; it is not
                         // part of the draggable, closable tab list.
+                        .children(details_chip)
                         .child(item_chip)
                         .children(team_chip)
                         .child(

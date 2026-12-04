@@ -137,6 +137,24 @@ pub fn outline_row_selection<T: gpui::Styled>(element: T, theme: &Theme, selecte
     )
 }
 
+/// Partial accent for a role: a slim strip along the leading edge of a
+/// `relative` row or card. Never a wash behind the content. Transparent roles
+/// paint nothing.
+pub fn role_accent_strip(color: gpui::Hsla, theme: &Theme) -> Option<Div> {
+    let radius = px(theme.ui_style.tokens.panel_radius.unwrap_or(4.0));
+    // A flush 4px rail on the leading edge.
+    (color.a > 0.0).then(|| {
+        div()
+            .absolute()
+            .left_0()
+            .top_0()
+            .bottom_0()
+            .w(px(4.0))
+            .bg(color)
+            .rounded(radius)
+    })
+}
+
 /// Overview filter menu trigger.
 pub fn outline_filter_trigger(theme: &Theme) -> Stateful<Div> {
     let scale = super::layout_spacing(theme);

@@ -330,9 +330,7 @@ impl Overview {
                 if event.keystroke.key != "escape" {
                     return;
                 }
-                if this.dismiss_assistant_chooser(cx) {
-                    cx.stop_propagation();
-                } else if let Some(details) = this.work_item_details.clone() {
+                if let Some(details) = this.work_item_details.clone() {
                     details.update(cx, |details, cx| details.request_close(cx));
                     cx.stop_propagation();
                 } else if this.required_actions_panel.is_some() {

@@ -47,14 +47,17 @@ pub fn operations() -> Value {
         "Mutate": mutations,
         "ScheduledTasks": scheduled_tasks,
         "WatchWorkOutline": {"section":"work outline", "params":{"spaceId":"SPACE"}},
-        "WorkOutlineMutate": {"section":"work outline", "notes":"Uses desktop WorkOutlineMutation operations, across all Spaces. Every mutation needs operationId. Supports items, movement, descriptions, instructions, execution settings, templates, references and requests. setManagerReadOnly with readOnly:false is refused for the project this chat is the Manager of; any other project can be changed. Directive operations (proposeDirective, reviewDirectives, recordDirectiveCopy, recordDirectiveSetRevision, expireDirective, setDirectiveAutoAccept) are refused here; propose with directive_propose and the user reviews.", "examples":[
+        "WorkOutlineMutate": {"section":"work outline", "notes":"Uses desktop WorkOutlineMutation operations, across all Spaces. Every mutation needs operationId. Supports items, movement, descriptions, instructions, execution settings, templates, references and requests. setProjectCoordination requires a matching userMessageId in the outer call or opens a Required Action; retry the same operation after user approval. setManagerReadOnly with readOnly:false is refused for the project this chat is the Manager of; any other project can be changed. Directive operations (proposeDirective, reviewDirectives, recordDirectiveCopy, recordDirectiveSetRevision, expireDirective, setDirectiveAutoAccept) are refused here; propose with directive_propose and the user reviews.", "examples":[
             {"op":"createWorkItem", "spaceId":"SPACE", "title":"Title", "operationId":"UNIQUE"},
             {"op":"updateWorkItem", "workItemId":"ITEM", "changes":{"title":"New title", "description":"Details"}, "operationId":"UNIQUE"},
             {"op":"moveWorkItem", "workItemId":"ITEM", "destinationParentWorkItemId":null, "placement":{"type":"last"}, "operationId":"UNIQUE"},
+            {"op":"setProjectCoordination", "workItemId":"PROJECT", "coordination":{"kind":"manager","delegate":true}, "operationId":"UNIQUE"},
             {"op":"setManagerReadOnly", "workItemId":"PROJECT", "readOnly":false, "operationId":"UNIQUE"},
             {"op":"setManagerWorkerModel", "workItemId":"PROJECT", "workerModel":{"harness":"claude-code","model":"claude-opus-5-5"}, "operationId":"UNIQUE"}
         ]},
         "AdoptManagerChat": {"section":"work outline", "notes":"Put an existing, ordinary chat into a project's vacant Manager slot; it keeps its transcript and gets Manager instructions on its next turn. Refused when the slot has a live holder (hand it off instead), the chat holds a role or is a worker, or the project is not a project. A retry with the same chat succeeds without change.", "params":{"projectItemId":"PROJECT", "chatId":"CHAT", "operationId":"UNIQUE"}},
+        "SetSpaceManagerEnabled": {"section":"space manager", "notes":"Turn a Space's Space Manager on or off. On creates the role with no chat; Start runs a chat in it. Off clears the holder and keeps its history; refused while a hand-off is pending. Reuse operationId only to retry the same change.", "params":{"spaceId":"SPACE", "enabled":true, "operationId":"UNIQUE"}},
+        "StartSpaceManager": {"section":"space manager", "notes":"Start a new read-only chat as the Space Manager of a Space whose Space Manager is on and has no chat. A retry with the same operationId finishes the same start.", "params":{"spaceId":"SPACE", "prompt":"Review the Space and report what needs attention.", "operationId":"UNIQUE"}},
         "WorkOutlineQuery": {"section":"work outline", "params":{"query":"resolveEffectiveInstructions", "workItemId":"ITEM"}},
         "ListProjectActions": {"section":"project actions", "params":{"spaceId":"SPACE"}},
         "UpsertProjectAction": {"section":"project actions", "params":{"spaceId":"SPACE", "actionId":null, "action":{"name":"Test", "command":"cargo test", "icon":"test"}}},
@@ -129,6 +132,17 @@ mod tests {
         }
         let notes = guide["WorkOutlineMutate"]["notes"].as_str().unwrap();
         assert!(notes.contains("setDirectiveAutoAccept) are refused here"));
+    }
+
+    /// F11: only the user's own UI or RPC skips the Space Manager's bulk
+    /// confirmation; the assistant bridge cannot reach that setting.
+    #[test]
+    fn the_assistant_cannot_set_space_manager_bulk_confirmation() {
+        let guide = operations();
+        assert!(guide.get("SetSpaceManagerBulkConfirmation").is_none());
+        assert!(!guide.to_string().contains("skipBulkConfirmation"));
+        serde_json::from_value::<crate::SetSpaceManagerEnabledParams>(guide["SetSpaceManagerEnabled"]["params"].clone()).unwrap();
+        serde_json::from_value::<crate::StartSpaceManagerParams>(guide["StartSpaceManager"]["params"].clone()).unwrap();
     }
 
     #[test]

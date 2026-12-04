@@ -142,9 +142,21 @@ pub mod capabilities {
     /// whole report reaches the Manager, so a Lead is only placed on a host
     /// that advertises it.
     pub const LEAD_TIER_V1: &str = "lead-tier-v1";
+    /// The host runs item Coordinators and depth-3 item roles (a Lead under a
+    /// Lead). An older host would run a Coordinator as a plain chat.
+    pub const COORDINATOR_ROLE_V1: &str = "coordinator-role-v1";
+    /// The host runs item Reviewers and Verifiers: leaf roles that check an
+    /// item, report to its nearest live Manager, Lead or Coordinator and
+    /// never set its status. An older host would reject the role kind.
+    pub const REVIEW_ROLES_V1: &str = "review-roles-v1";
     /// The host adopts an existing chat into a project's vacant Manager slot
     /// (`AdoptManagerChat`).
     pub const MANAGER_ADOPT_V1: &str = "manager-adopt-v1";
+    /// `AdoptManagerChat` reads `role` and fills an item's Lead or
+    /// Coordinator slot. An older host ignores `role` and would treat the
+    /// call as a Manager adoption, so callers send `role` only to hosts
+    /// that advertise this.
+    pub const ITEM_ROLE_ADOPT_V1: &str = "item-role-adopt-v1";
     /// The host reparents a chat (`ReparentChat`).
     pub const CHAT_REPARENT_V1: &str = "chat-reparent-v1";
     /// The host stores and applies per-role model defaults
@@ -170,6 +182,12 @@ pub mod capabilities {
     /// `ExemptLivingDocCommit` and `CheckLivingDocDrift`. Clients hide those
     /// actions for a host without it.
     pub const LIVING_DOCS_LEDGER_V1: &str = "living-docs-ledger-v1";
+    /// The host knows the Space Manager role (`spaceManager` role rows,
+    /// `SetSpaceManagerEnabled`, `StartSpaceManager`,
+    /// `SetSpaceManagerBulkConfirmation`). A Space Manager launch is never
+    /// forwarded to an owner without it: an older owner skips the role row,
+    /// so the role stays inert there.
+    pub const SPACE_MANAGER_V1: &str = "space-manager-v1";
 
     /// Per-harness token: `work-outline-instruction-envelope-v1/<harness>`,
     /// where `<harness>` is the harness id's wire spelling (`claude-code`,
@@ -221,13 +239,17 @@ pub mod capabilities {
         MESSAGE_QUEUE_ID_REPLAY_V1,
         RESPOND_SCOPED_LIVE_INPUT_V1,
         LEAD_TIER_V1,
+        COORDINATOR_ROLE_V1,
+        REVIEW_ROLES_V1,
         MANAGER_ADOPT_V1,
+        ITEM_ROLE_ADOPT_V1,
         CHAT_REPARENT_V1,
         ROLE_MODEL_DEFAULTS_V1,
         DIRECTIVE_LEDGER_V1,
         PEER_KEYED_CALL_V1,
         DIRECTIVE_RETIRE_V1,
         LIVING_DOCS_LEDGER_V1,
+        SPACE_MANAGER_V1,
     ];
 
     pub fn current() -> Vec<String> {
@@ -372,13 +394,18 @@ mod tests {
                     "message-queue-id-replay-v1",
                     "respond-scoped-live-input-v1",
                     "lead-tier-v1",
+                    "coordinator-role-v1",
+                    "review-roles-v1",
                     "manager-adopt-v1",
+                    "item-role-adopt-v1",
                     "chat-reparent-v1",
                     "role-model-defaults-v1",
                     "directive-ledger-v1",
                     "peer-keyed-call-v1",
                     "directive-retire-v1",
                     "living-docs-ledger-v1"
+                    "directive-retire-v1",
+                    "space-manager-v1"
                 ],
             })
         );

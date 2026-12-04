@@ -2,6 +2,8 @@
 
 One chat (the coordinator) can start other chats (workers) on items below its own and collect their results. You talk to the coordinator. The workers do the work in their own worktrees.
 
+For the standing roles (Coordinator, Manager, Lead, Reviewer, Verifier and Worker), the Space Manager and the Mast Manager, see [Roles](roles.md).
+
 ## How it works
 
 Every Claude Code and Codex chat in a project gets the `mast-agent` MCP server. The coordinator uses these tools:
@@ -250,6 +252,10 @@ On a big project the workers pile up. A worker is **finished** (`archivable: tru
 - Keep the coordinator thin. A long-lived coordinator with a huge context is the most expensive chat you have. Keep state in a doc in the repo. Mast hands a coordinator off by itself once its context reaches the Space's token limit (250,000 by default), so you do not need to restart it by hand.
 - Put big or noisy work (screenshots, design rounds, long searches) in workers.
 - Long Required Action details come back cut short. Use `read_chat` on the action's origin chat for the full text.
+
+## Role colours
+
+See [Roles → Colours](roles.md#colours).
 
 ## Prompts
 

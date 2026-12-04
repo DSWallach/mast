@@ -1891,6 +1891,11 @@ impl RegistryDoc {
                 {
                     return Some(Err(unauthorized("Only the user can approve a bulk change")));
                 }
+                if str_field(&row, "dedupeKey")
+                    .is_some_and(|key| key.starts_with("project-coordination:"))
+                {
+                    return Some(Err(unauthorized("Only the user can approve project coordination")));
+                }
                 let item_ok = str_field(&row, "workItemId")
                     .is_none_or(|item| self.item_in_space(&item, space));
                 ok_if(item_ok)
@@ -2146,6 +2151,7 @@ impl RegistryDoc {
                     && changes.inherit_parent_instructions.is_none()
                     && changes.external_sync_state.is_none()
                     && changes.is_project.is_none()
+                    && changes.coordination.is_none()
                     && changes.worker_destination.is_unchanged()
                     && changes.template.is_unchanged()
                     && changes.task_spec.is_unchanged();

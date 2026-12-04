@@ -1451,6 +1451,7 @@ fn row(id: &str, cwd: &str, pct: Option<f32>) -> OverviewRow {
         scheduled_task: None,
         scheduled_task_info: None,
         standing_role_successor: None,
+        launch_role: None,
         hand_off_from: None,
         parent_chat_id: None,
         side_of: None,
@@ -2737,7 +2738,8 @@ fn outline_renders_compact_rows_with_stable_selectors(cx: &mut gpui::TestAppCont
 
 /// D-72: the role stripe sits at the row's indent (just left of its content,
 /// after the guide arm), not at the rail edge, at every depth and in every
-/// layout; hover and selection fills stay full width.
+/// layout; hover and selection fills stay full width. The Worker colour is
+/// on, so the fixture's Worker chat rows draw a stripe.
 #[gpui::test]
 fn role_stripes_sit_at_the_row_indent_in_every_layout(cx: &mut gpui::TestAppContext) {
     use crate::components::{
@@ -2751,20 +2753,26 @@ fn role_stripes_sit_at_the_row_indent_in_every_layout(cx: &mut gpui::TestAppCont
         vcx.update(|_, cx| {
             let style =
                 crate::ui_style::UiStyle::resolve(crate::ui_style::UiStyleId::Default, layout);
-            cx.set_global(Theme::default().with_ui_style(style));
+            cx.set_global(Theme::default().with_ui_style(style).with_worker_colour(true));
         });
         draw(vcx);
         let (_, inset) = outline_role_stripe_geometry(layout);
+        let rows: Vec<(String, u16)> = overview.read_with(vcx, |o, cx| {
+            o.outline
+                .read(cx)
+                .model()
+                .rows
+                .iter()
+                .map(|row| (row.key.clone(), row.depth))
+                .collect()
+        });
         let mut border = None;
-        let mut depths = Vec::new();
-        let mut carets = 0;
-        for id in [LAUNCH, API, API_AUTH] {
-            let key = row_key::item("s1", id);
-            let depth = overview.read_with(vcx, |o, cx| {
-                o.outline.read(cx).model().row(&key).unwrap().depth
-            });
+        let mut depths = std::collections::BTreeSet::new();
+        for (key, depth) in rows {
+            let Some(stripe) = row_bounds(vcx, format!("outline-role-stripe-{key}")) else {
+                continue;
+            };
             let row = row_bounds(vcx, format!("outline-row-{key}")).unwrap();
-            let stripe = row_bounds(vcx, format!("outline-role-stripe-{key}")).unwrap();
             let left = outline_role_stripe_x(OutlineView::indent(depth), layout);
             // Measured from the row's outer edge; its 1 px border may offset
             // absolute children, the same for every row.
@@ -2782,16 +2790,10 @@ fn role_stripes_sit_at_the_row_indent_in_every_layout(cx: &mut gpui::TestAppCont
             if let Some(caret) = row_bounds(vcx, format!("outline-disclosure-{key}")) {
                 let clear = f32::from(caret.origin.x - stripe.origin.x - stripe.size.width) + 2.0;
                 assert!(clear >= 2.0, "{layout:?} {key}: {clear} px to the caret");
-                carets += 1;
             }
-            depths.push(depth);
+            depths.insert(depth);
         }
-        assert_eq!(
-            depths,
-            [depths[0], depths[0] + 1, depths[0] + 2],
-            "{layout:?}"
-        );
-        assert!(carets > 0, "{layout:?}: no caret to measure against");
+        assert!(depths.len() >= 2, "{layout:?}: stripes at one depth only: {depths:?}");
     }
 }
 

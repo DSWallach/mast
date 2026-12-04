@@ -1,0 +1,391 @@
+<!doctype html>
+<html lang="en" data-home="../index.html">
+<head>
+<meta charset="utf-8">
+<title>Project Coordination picker</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="../_shared/mast-tokens.css">
+<style>
+body{min-width:1340px}
+.page{padding:28px 24px 80px;display:flex;flex-direction:column;align-items:center;gap:44px}
+[hidden]{display:none!important}
+.opt{display:flex;flex-direction:column;gap:40px;align-items:center}
+.opt-head{width:1280px;background:var(--card);border:1px solid var(--border);border-radius:var(--r-panel);padding:20px 24px;display:flex;gap:20px;align-items:flex-start}
+.opt-badge{flex:none;width:48px;height:48px;border-radius:12px;background:var(--accent);color:var(--on-accent);font:700 24px/48px var(--font-sans);text-align:center}
+.opt-head h1{margin:0 0 4px;font-size:var(--fs-display);line-height:1.2}
+.opt-head p{margin:0;color:var(--muted);font-size:15px;max-width:900px}
+.chips{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+.chip{display:inline-flex;align-items:center;gap:6px;font-size:13px;padding:3px 10px;border-radius:999px;background:var(--raised);color:var(--text)}
+.chip.good{background:var(--success-wash);color:var(--success)}.chip.bad{background:var(--warning-wash);color:var(--warning)}
+.scene{width:1280px}
+.scene h2{margin:0 0 4px;font-size:var(--fs-heading);display:flex;align-items:center;gap:10px}
+.scene h2 i{font-style:normal;width:28px;height:28px;border-radius:50%;background:var(--solid);color:var(--on-solid);font:700 14px/28px var(--font-sans);text-align:center}
+.scene>p{margin:0 0 14px;color:var(--muted);font-size:15px;max-width:900px}
+.scene .tools{display:flex;gap:10px;align-items:center;margin:0 0 12px;font-size:14px;color:var(--muted)}
+.tools button{border:1px solid var(--border-strong);background:var(--card);border-radius:999px;padding:5px 14px;cursor:pointer;font-size:14px}
+.tools button[aria-pressed=true]{background:var(--accent);color:var(--on-accent);border-color:var(--accent);font-weight:600}
+.win{width:1280px;position:relative}
+.win-body{position:relative;min-height:860px}
+.win .pane{overflow:hidden}
+.ol{width:340px}.dp{width:420px;padding:0;background:var(--shell);overflow:visible}
+.main-faux{display:flex;align-items:center;justify-content:center;text-align:center;font-size:14px;line-height:1.6}
+.main-faux b{display:block;font-size:16px;color:var(--muted);margin-bottom:4px}
+
+/* outline */
+.ol-top{display:flex;align-items:center;gap:10px;padding:4px 6px 12px;font-weight:700;font-size:15px}
+.ol-logo{width:26px;height:26px;border-radius:7px;background:var(--accent);color:var(--on-accent);display:grid;place-items:center;font-size:14px}
+.ol-top small{margin-left:auto;font-weight:500;color:var(--faint);font-size:13px}
+.row{display:flex;align-items:center;gap:8px;min-height:32px;padding:3px 8px;border-radius:var(--r-control);font-size:14px;border:1px solid transparent;margin-bottom:2px;white-space:nowrap}
+.row .tx{overflow:hidden;text-overflow:ellipsis;flex:1}
+.row .meta{color:var(--faint);font-size:13px}
+.row.l1{margin-left:22px}.row.l2{margin-left:22px}
+.row.sel{background:var(--active)}
+.row.proj{font-weight:600}
+.row svg{flex:none}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--faint);flex:none}.dot.run{background:var(--success)}.dot.wait{background:var(--warning)}
+.row.ph{border:1.5px dashed var(--role);background:var(--role-wash-i);color:var(--role);font-weight:600;cursor:pointer}
+.row.live{border:1px solid var(--role);background:var(--role-wash)}
+.row.live .tx{font-weight:600}
+.row.mgr{--role:var(--manager);--role-wash:var(--manager-wash);--role-wash-i:var(--manager-wash-item)}
+.row.crd{--role:var(--coordinator);--role-wash:var(--coordinator-wash);--role-wash-i:var(--coordinator-wash)}
+.ol-sep{height:12px}
+.ol-tag{font-size:13px;color:var(--faint);padding:2px 8px 6px;font-weight:600;text-transform:uppercase;letter-spacing:.04em}
+.badge{font-size:13px;padding:0 7px;border-radius:999px;background:var(--raised);color:var(--muted)}
+.badge.pj{background:var(--accent-wash);color:var(--accent);font-weight:600}
+
+/* details panel */
+.dp-head{padding:16px;border-bottom:1px solid var(--border)}
+.crumb{font-size:13px;color:var(--faint);margin-bottom:6px}
+.dp-head h3{margin:0;font-size:20px;display:flex;align-items:center;gap:10px}
+.dp-sec{padding:14px 16px;border-bottom:1px solid var(--border)}
+.dp-sec.closed{display:flex;align-items:center;gap:8px;color:var(--muted);font-size:14px;padding:11px 16px}
+.dp-sec.closed span:last-child{margin-left:auto;color:var(--faint);font-size:13px}
+.dp-h{font-size:13px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.05em;margin:0 0 12px;display:flex;align-items:center;gap:8px}
+.fld{display:flex;align-items:center;gap:10px;margin-bottom:12px;font-size:14px}
+.fld label{color:var(--muted);width:130px;flex:none;font-size:13px}
+.fld .val{flex:1;border:1px solid var(--border-strong);background:var(--card);border-radius:var(--r-control);padding:6px 10px;font-size:14px;display:flex;justify-content:space-between;gap:8px}
+.fld .val span:last-child{color:var(--faint)}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;height:34px;padding:0 14px;border:1px solid var(--border-strong);background:var(--card);border-radius:var(--r-control);font-size:14px;cursor:pointer}
+.btn:hover{background:var(--hover)}
+.btn.pri{background:var(--accent);color:var(--on-accent);border-color:var(--accent);font-weight:600}
+.btn.pri:hover{filter:brightness(1.08)}
+.btn.sm{height:30px;font-size:13px}
+
+/* switch */
+.sw{width:38px;height:22px;border-radius:999px;background:var(--border-strong);position:relative;flex:none;border:0;cursor:pointer;padding:0}
+.sw::after{content:"";position:absolute;top:3px;left:3px;width:16px;height:16px;border-radius:50%;background:#fff;transition:.15s}
+.sw.on{background:var(--role,var(--accent))}.sw.on::after{left:19px}
+
+/* ---------- Option A: faithful ---------- */
+.a-lab{font-size:13px;color:var(--muted);margin:2px 0 6px}
+.a-row{display:flex;gap:4px;flex-wrap:wrap;align-items:center}
+.a-btn{height:30px;padding:0 12px;border:1px solid var(--border);background:var(--card);border-radius:var(--r-control);font-size:13px;cursor:pointer}
+.a-btn.sel{border-color:var(--accent)}
+.a-txt{font-size:13px;color:var(--muted);padding-left:6px}
+.note{margin-top:14px;font-size:13px;line-height:1.5;color:var(--warning);background:var(--warning-wash);padding:8px 10px;border-radius:8px}
+
+/* ---------- Option B: stacked cards ---------- */
+.b-list{display:flex;flex-direction:column;gap:8px}
+.b-card{--c:var(--muted);--cw:var(--hover);display:block;text-align:left;width:100%;background:var(--card);border:1.5px solid var(--border);border-radius:var(--r-panel);padding:12px 14px;cursor:pointer;color:var(--text)}
+.b-card:hover{border-color:var(--border-strong)}
+.b-card.m{--c:var(--manager);--cw:var(--manager-wash-item)}
+.b-card.k{--c:var(--coordinator);--cw:var(--coordinator-wash)}
+.b-card.sel{border-color:var(--c);background:var(--cw);box-shadow:0 0 0 1px var(--c) inset}
+.b-top{display:flex;align-items:center;gap:10px}
+.b-ico{width:32px;height:32px;border-radius:9px;display:grid;place-items:center;background:var(--cw);color:var(--c);flex:none}
+.b-card.sel .b-ico{background:var(--c);color:var(--on-role)}
+.b-card:not(.m):not(.k).sel .b-ico{background:var(--solid);color:var(--on-solid)}
+.b-top b{font-size:16px;flex:1}
+.b-radio{width:20px;height:20px;border-radius:50%;border:2px solid var(--border-strong);display:grid;place-items:center;flex:none}
+.b-card.sel .b-radio{border-color:var(--c);background:var(--c);color:var(--on-role)}
+.b-body{display:flex;gap:12px;align-items:center;margin-top:8px}
+.b-d{font-size:13.5px;line-height:1.45;color:var(--muted);flex:1}
+.b-body svg{flex:none}
+.b-sub{--role:var(--manager);margin:-4px 0 0 18px;padding:12px 14px;border-left:3px solid var(--manager);background:var(--manager-wash-item);border-radius:0 var(--r-panel) var(--r-panel) 0;display:flex;gap:12px;align-items:center}
+.b-sub div{flex:1;font-size:13.5px;line-height:1.4;color:var(--muted)}.b-sub b{display:block;color:var(--text);font-size:14px;margin-bottom:2px}
+
+/* ---------- Option C: segmented + live explainer ---------- */
+.c-seg{display:flex;background:var(--raised);border-radius:12px;padding:4px;gap:4px}
+.c-seg button{flex:1;display:flex;align-items:center;justify-content:center;gap:8px;height:40px;border:0;background:transparent;border-radius:9px;font-size:14px;font-weight:600;color:var(--muted);cursor:pointer}
+.c-seg button:hover{background:var(--hover)}
+.c-seg button.sel{background:var(--solid);color:var(--on-solid);box-shadow:0 1px 3px rgba(0,0,0,.25)}
+.c-seg button.sel.m{background:var(--manager);color:var(--on-role)}
+.c-seg button.sel.k{background:var(--coordinator);color:var(--on-role)}
+.c-panel{--c:var(--muted);margin-top:10px;background:var(--card);border:1px solid var(--border);border-top:3px solid var(--c);border-radius:var(--r-panel);padding:14px 16px}
+.c-panel.m{--c:var(--manager);--role:var(--manager)}.c-panel.k{--c:var(--coordinator);--role:var(--coordinator)}
+.c-panel h4{margin:0 0 4px;font-size:16px}
+.c-panel p{margin:0 0 12px;font-size:14px;line-height:1.5;color:var(--muted)}
+.c-dia{background:var(--shell);border-radius:8px;padding:14px 0 12px;display:flex;justify-content:center;border:1px solid var(--border)}
+.c-facts{list-style:none;margin:12px 0 0;padding:0;display:flex;flex-direction:column;gap:6px;font-size:14px}
+.c-facts li{display:flex;gap:8px;align-items:center}
+.c-facts .ok{color:var(--success)}.c-facts .no{color:var(--faint)}
+.c-del{margin-top:14px;padding-top:12px;border-top:1px solid var(--border);display:flex;gap:12px;align-items:center}
+.c-del div{flex:1;font-size:13.5px;color:var(--muted);line-height:1.4}.c-del b{display:block;color:var(--text);font-size:14px}
+
+/* hierarchy svg */
+.h-e{stroke:var(--border-strong);stroke-width:1.5;fill:none}
+.h-n rect{stroke-width:1.25}
+.h-you rect{fill:var(--solid);stroke:var(--solid)}.h-you text{fill:var(--on-solid)}
+.h-mgr rect{fill:var(--manager);stroke:var(--manager)}.h-mgr text{fill:var(--on-role)}
+.h-crd rect{fill:var(--coordinator);stroke:var(--coordinator)}.h-crd text{fill:var(--on-role)}
+.h-item rect{fill:var(--manager-wash);stroke:var(--manager)}.h-item text{fill:var(--text)}
+.h-wk rect{fill:var(--raised);stroke:var(--border-strong)}.h-wk text{fill:var(--text)}
+.h-n text{font:600 13px var(--font-sans);text-anchor:middle;dominant-baseline:central}
+
+/* dialogs */
+.scrim{position:absolute;inset:0;background:rgba(10,10,20,.45);display:flex;align-items:center;justify-content:center;padding:24px;z-index:5}
+[data-theme=dark] .scrim{background:rgba(0,0,0,.6)}
+.dlg{background:var(--bg);border:1px solid var(--border-strong);border-radius:12px;box-shadow:var(--shadow);width:560px;max-height:100%;overflow:visible}
+.dlg-h{padding:18px 22px 4px;display:flex;gap:14px;align-items:flex-start}
+.dlg-h h4{margin:0;font-size:20px;line-height:1.25}
+.dlg-h p{margin:4px 0 0;color:var(--muted);font-size:14px;line-height:1.5}
+.dlg-ico{width:40px;height:40px;border-radius:50%;display:grid;place-items:center;flex:none;background:var(--warning-wash);color:var(--warning)}
+.dlg-b{padding:12px 22px 6px}
+.dlg-f{display:flex;justify-content:flex-end;gap:10px;padding:16px 22px;border-top:1px solid var(--border);margin-top:12px;background:var(--shell);border-radius:0 0 12px 12px}
+.steps{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:10px}
+.steps li{display:flex;gap:12px;font-size:14px;line-height:1.45}
+.steps li i{flex:none;width:24px;height:24px;border-radius:50%;background:var(--raised);font:700 13px/24px var(--font-sans);text-align:center;font-style:normal;color:var(--muted)}
+.steps b{font-weight:600}
+.shift{display:flex;align-items:center;justify-content:center;gap:16px;background:var(--shell);border:1px solid var(--border);border-radius:var(--r-panel);padding:12px;margin:10px 0 14px}
+.shift .arrow{color:var(--faint);font-size:22px}
+.shift .s{display:flex;flex-direction:column;align-items:center;gap:6px;font-size:13px;font-weight:600}
+.compare{display:flex;gap:16px;width:1280px}
+.compare .pane{flex:1;border:1px solid var(--border);border-radius:var(--r-panel);padding:12px 12px 16px;min-height:420px;background:var(--shell)}
+.compare .cap{display:flex;align-items:center;gap:8px;font-size:15px;font-weight:700;margin-bottom:2px}
+.compare .sub{font-size:13.5px;color:var(--muted);margin:0 0 10px;min-height:38px;line-height:1.4}
+.callout{margin-top:12px;font-size:13.5px;color:var(--muted);line-height:1.5;max-width:900px}
+</style>
+</head>
+<body>
+<div class="page" id="page"></div>
+
+<script>
+/* ---------------- icons ---------------- */
+const IC={
+ off:'<circle cx="12" cy="12" r="8.5"/><path d="M6 6l12 12"/>',
+ manager:'<circle cx="12" cy="5.5" r="2.8"/><path d="M12 8.3V13M12 13H6v3M12 13h6v3"/><circle cx="6" cy="18.5" r="2.5"/><circle cx="18" cy="18.5" r="2.5"/>',
+ coordinator:'<path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/><path d="M8.5 12l2.5 2.5 5-5"/>',
+ check:'<path d="M5 12.5l4.5 4.5L19 7.5"/>',
+ x:'<path d="M6 6l12 12M18 6L6 18"/>',
+ warn:'<path d="M12 3.5l9.5 16.5h-19z"/><path d="M12 10v4.5M12 17.4v.2"/>',
+ proj:'<path d="M3.5 7.5a2 2 0 012-2h4l2 2.5h7a2 2 0 012 2v7.5a2 2 0 01-2 2h-13a2 2 0 01-2-2z"/>',
+ item:'<circle cx="12" cy="12" r="7.5"/>',
+ play:'<path d="M8 5.5v13l10-6.5z"/>',
+ chev:'<path d="M6 9l6 6 6-6"/>',
+ chat:'<path d="M4 5.5h16v10H10l-4.5 4v-4H4z"/>',
+};
+const ic=(n,s=18,x='')=>`<svg width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" ${x}>${IC[n]}</svg>`;
+
+/* ---------------- hierarchy illustration ---------------- */
+function hier(kind,delegate,labels){
+  const W=labels?388:120, nh=labels?30:13, gap=labels?30:13;
+  const you={c:'you',t:'You'}, wk=(n,p)=>Array.from({length:n},(_,i)=>({c:'wk',t:'Worker',p:p?p[i]:0}));
+  let rows;
+  if(kind==='off') rows=[[you],wk(3)];
+  else{
+    const role=kind==='manager'?{c:'mgr',t:'Manager'}:{c:'crd',t:'Coordinator'};
+    rows=(kind==='manager'&&delegate)
+      ?[[you],[role],[{c:'item',t:'Item Manager',p:0},{c:'item',t:'Item Manager',p:0}],wk(4,[0,0,1,1])]
+      :[[you],[role],wk(3)];
+  }
+  const H=rows.length*nh+(rows.length-1)*gap; let edges='',nodes='';
+  const pos=rows.map((r,ri)=>r.map((n,i)=>{
+    const slot=W/r.length, w=labels?Math.min(slot-10,116):Math.min(slot-7,ri===0?24:26);
+    return {x:(i+.5)*slot,y:ri*(nh+gap),w,n};
+  }));
+  pos.forEach((r,ri)=>r.forEach(o=>{
+    if(ri>0){const p=pos[ri-1][o.n.p||0];const my=o.y-gap/2;
+      edges+=`<path class="h-e" d="M${p.x} ${p.y+nh}V${my}H${o.x}V${o.y}"/>`;}
+    nodes+=`<g class="h-n h-${o.n.c}"><rect x="${o.x-o.w/2}" y="${o.y}" width="${o.w}" height="${nh}" rx="${labels?8:4}"/>${labels?`<text x="${o.x}" y="${o.y+nh/2+1}">${o.n.t}</text>`:''}</g>`;
+  }));
+  return `<svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" aria-hidden="true">${edges}${nodes}</svg>`;
+}
+
+/* ---------------- copy ---------------- */
+const MODES=[
+ {id:'off',cls:'',title:'Off',
+  short:'You direct the workers yourself, item by item. No coordinating chat, and nothing is added to the sidebar.',
+  long:'You run this project yourself. Start workers on the items you choose; no standing chat watches over them and the sidebar stays as it is.',
+  facts:[['ok','No extra row in the outline'],['ok','You start and review every worker'],['no','No standing status reports']]},
+ {id:'manager',cls:'m',title:'Manager',
+  short:'A standing chat that dispatches work, one worker per item, and reports status to you. It never writes code.',
+  long:'A standing chat that dispatches work: one item, one worker. It follows progress and reports to you, but never does the work or lands code itself.',
+  facts:[['ok','Dispatches one worker per item'],['ok','Reports project status to you'],['no','Never writes or lands code']]},
+ {id:'coordinator',cls:'k',title:'Coordinator',
+  short:'Like a Manager, but it can also write code and land branches itself. Good for small projects.',
+  long:'Dispatches workers like a Manager, and can also write code and land branches itself. Suits small projects where a separate worker for every change is overkill.',
+  facts:[['ok','Dispatches workers'],['ok','Can write code and land branches'],['ok','Reports project status to you']]},
+];
+const DELEGATE={t:'Delegate to item Managers',d:'Big items get their own Manager under the project Manager (up to 2 per item, 4 roles per project). Turn off to keep one Manager for everything.'};
+
+/* ---------------- state ---------------- */
+const ST={};
+['A','B','C'].forEach(o=>ST[o]={details:{mode:'manager',delegate:true},make:{mode:'off',delegate:true},target:'coordinator'});
+
+/* ---------------- pickers ---------------- */
+function swit(on,act){return `<button class="sw ${on?'on':''}" role="switch" aria-checked="${on}" data-act="${act}"></button>`}
+function pickerA(s,ctx){
+  const sel=m=>s.mode===m||(m==='manager'&&0)?'sel':'';
+  return `<div class="a-lab">Coordination</div><div class="a-row">
+   <button class="a-btn ${s.mode==='off'?'sel':''}" data-act="pick" data-v="off">Off</button>
+   <button class="a-btn ${s.mode==='manager'?'sel':''}" data-act="pick" data-v="manager">Manager</button>
+   ${s.mode==='coordinator'?'<span class="a-txt">Coordinator</span>':''}</div>
+   <div class="note">As built (8d0c5de70): two plain buttons, no explanation. Manager is saved with delegation always on. Coordinator cannot be picked here, it only shows as text if the project already has it.</div>`;
+}
+function pickerB(s,ctx){
+  let h='<div class="b-list" role="radiogroup" aria-label="Coordination">';
+  MODES.forEach(m=>{
+    const sel=s.mode===m.id;
+    h+=`<button class="b-card ${m.cls} ${sel?'sel':''}" role="radio" aria-checked="${sel}" data-act="pick" data-v="${m.id}">
+      <span class="b-top"><span class="b-ico">${ic(m.id,20)}</span><b>${m.title}</b><span class="b-radio">${sel?ic('check',13):''}</span></span>
+      <span class="b-body"><span class="b-d">${m.short}</span>${hier(m.id,s.delegate,false)}</span></button>`;
+    if(m.id==='manager'&&sel)h+=`<div class="b-sub"><div><b>${DELEGATE.t}</b>${DELEGATE.d}</div>${swit(s.delegate,'delegate')}</div>`;
+  });
+  return h+'</div>';
+}
+function pickerC(s,ctx){
+  const m=MODES.find(x=>x.id===s.mode);
+  let h='<div class="c-seg" role="radiogroup" aria-label="Coordination">';
+  MODES.forEach(x=>h+=`<button class="${x.cls} ${x.id===s.mode?'sel':''}" role="radio" aria-checked="${x.id===s.mode}" data-act="pick" data-v="${x.id}">${ic(x.id,18)}${x.title}</button>`);
+  h+=`</div><div class="c-panel ${m.cls}"><h4>${m.title}</h4><p>${m.long}</p><div class="c-dia">${hier(m.id,s.delegate,true)}</div>
+   <ul class="c-facts">${m.facts.map(f=>`<li class="${f[0]}">${ic(f[0]==='ok'?'check':'x',16)}<span style="color:var(--text)">${f[1]}</span></li>`).join('')}</ul>`;
+  if(m.id==='manager')h+=`<div class="c-del"><div><b>${DELEGATE.t}</b>${DELEGATE.d}</div>${swit(s.delegate,'delegate')}</div>`;
+  return h+'</div>';
+}
+const PICKER={A:pickerA,B:pickerB,C:pickerC};
+
+/* ---------------- outline ---------------- */
+function olRow(cls,icon,text,meta,extra=''){return `<div class="row ${cls}">${icon}<span class="tx">${text}</span>${meta?`<span class="meta">${meta}</span>`:''}${extra}</div>`}
+function outline(mode,live,opts={}){
+  const crd=mode==='coordinator', kind=crd?'crd':'mgr', role=crd?'Coordinator':'Manager';
+  const pj=ic('proj',16,'style="color:var(--accent)"');
+  let h=`<div class="ol-top"><span class="ol-logo">A</span>Acme Platform<small>3 projects</small></div><div class="ol-tag">Work outline</div>`;
+  h+=olRow('proj'+(opts.selProject?' sel':''),pj,'Billing v2','<span class="badge pj">Project</span>');
+  const isProject=opts.notProject!==true;
+  if(opts.notProject){h=h.replace(/<div class="row proj.*?<\/div>/s,'')+olRow('sel',ic('item',14,'style="color:var(--faint)"'),'Billing v2','<span class="badge">Item</span>');}
+  const pad=opts.notProject?'':' l1';
+  if(isProject&&mode!=='off'){
+    if(live)h+=olRow(`l1 live ${kind}`,ic(crd?'coordinator':'manager',16,`style="color:var(--${crd?'coordinator':'manager'})"`),`Billing v2 ${role}`,'working','');
+    else h+=olRow(`l1 ph ${kind}`,ic('play',14),`Start ${role}`,'');
+  }
+  const kids=[['run','Invoice PDF export','2 workers'],['wait','Tax rounding on EU invoices','needs you'],['','Stripe webhook retries','']];
+  kids.forEach(k=>h+=olRow(pad.trim(),`<span class="dot ${k[0]}"></span>`,k[1],k[2]));
+  h+='<div class="ol-sep"></div>';
+  h+=olRow('proj',pj,'Docs refresh','<span class="badge pj">Project</span>');
+  ['Rewrite API quickstart','Changelog automation'].forEach(t=>h+=olRow('l1',`<span class="dot"></span>`,t,''));
+  h+='<div class="ol-sep"></div>'+olRow('',ic('item',14,'style="color:var(--faint)"'),'Triage inbound reports','');
+  return h;
+}
+
+/* ---------------- window shells ---------------- */
+function win(title,left,center,right,overlay=''){
+  return `<div class="win"><div class="win-title"><span class="dots"><i></i><i></i><i></i></span><b>${title}</b></div>
+  <div class="win-body"><div class="pane ol">${left}</div><div class="main-faux"><div><b>Billing v2</b>Select a chat, or use the Details panel on the right.</div></div><div class="pane right dp">${right}</div>${overlay}</div></div>`;
+}
+function dpHead(isProject){
+  return `<div class="dp-head"><div class="crumb">Acme Platform › Billing v2</div><h3>Billing v2 <span class="badge ${isProject?'pj':''}">${isProject?'Project':'Item'}</span></h3></div>
+  <div class="dp-sec closed">${ic('chev',16)}<span>Description</span><span>3 lines</span></div>`;
+}
+const dpClosed=`<div class="dp-sec closed">${ic('chev',16)}<span>Chats</span><span>4</span></div><div class="dp-sec closed">${ic('chev',16)}<span>Instructions</span><span>inherited</span></div><div class="dp-sec closed">${ic('chev',16)}<span>Artifacts</span><span>2</span></div>`;
+const destField=`<div class="fld"><label>Worker destination</label><div class="val"><span>Branch · work/billing-v2</span><span>▾</span></div></div>`;
+
+/* ---------------- scenes ---------------- */
+const SCENES={
+ details(o){
+  const s=ST[o].details;
+  const right=`${dpHead(true)}<div class="dp-sec"><div class="dp-h">${ic('proj',16)} Project</div>
+    <div class="fld"><label>Project</label><button class="sw on" aria-checked="true"></button><span style="color:var(--muted);font-size:13px">Groups items under one goal</span></div>
+    ${destField}
+    ${PICKER[o](s,'details')}
+    <div style="margin-top:16px"><button class="btn sm">Save as template…</button></div></div>${dpClosed}`;
+  return win('Mast — Acme Platform',outline(s.mode,false,{selProject:true}),'',right);
+ },
+ make(o){
+  const s=ST[o].make;
+  const lead=s.mode==='off'?'Adds nothing to the sidebar.':`Adds a <b style="color:var(--${s.mode==='coordinator'?'coordinator':'manager'})">Start ${s.mode==='coordinator'?'Coordinator':'Manager'}</b> row. Nothing runs until you click it.`;
+  if(o==='A'){
+    const right=`${dpHead(false)}<div class="dp-sec"><div class="dp-h">${ic('proj',16)} Project</div>
+     <div style="margin-bottom:12px"><button class="btn sm" data-act="noop">Make project</button></div>
+     ${PICKER.A(s,'make')}</div>${dpClosed}`;
+    return win('Mast — Acme Platform',outline('off',false,{notProject:true}),'',right);
+  }
+  const dlg=`<div class="scrim"><div class="dlg" style="width:${o==='B'?580:560}px">
+    <div class="dlg-h"><span class="dlg-ico" style="background:var(--accent-wash);color:var(--accent)">${ic('proj',22)}</span><div><h4>Make “Billing v2” a project</h4><p>Projects group their items under one goal, have a worker destination, and can have a coordinating role.</p></div></div>
+    <div class="dlg-b">${destField.replace('width:130px','')}<div class="dp-h" style="margin:16px 0 10px">Coordination</div>${PICKER[o](s,'make')}
+     <p style="font-size:14px;color:var(--muted);margin:12px 0 0">${lead} You can change this any time in Details › Project.</p></div>
+    <div class="dlg-f"><button class="btn">Cancel</button><button class="btn pri">Make project</button></div></div></div>`;
+  const right=`${dpHead(false)}<div class="dp-sec"><div class="dp-h">${ic('proj',16)} Project</div><button class="btn sm">Make project…</button></div>${dpClosed}`;
+  return win('Mast — Acme Platform',outline('off',false,{notProject:true}),'',right,dlg);
+ },
+ confirm(o){
+  const t=ST[o].target, tm=MODES.find(m=>m.id===t);
+  const toOff=t==='off', name=toOff?'Off':tm.title;
+  const right=`${dpHead(true)}<div class="dp-sec"><div class="dp-h">${ic('proj',16)} Project</div>${destField}${PICKER[o]({mode:'manager',delegate:true},'details')}</div>${dpClosed}`;
+  const after=toOff?'No row is added':`A “Start ${name}” row appears`;
+  const steps=`<ul class="steps">
+    <li><i>1</i><span><b>The Manager wraps up.</b> It gets a last request to publish its status and report to you. Its chat, “Billing v2 Manager”, is then archived and stays readable.</span></li>
+    <li><i>2</i><span><b>Running work carries on.</b> The 2 live workers keep going, and their reports wait for ${toOff?'you':'the new role'}.</span></li>
+    <li><i>3</i><span><b>${after}.</b> ${toOff?'Start a Manager or Coordinator later from Details › Project.':'Nothing starts until you click it.'}</span></li></ul>`;
+  let dlg;
+  if(o==='A'){
+    dlg=`<div class="scrim"><div class="dlg" style="width:460px"><div class="dlg-h"><div><h4>Switch coordination to ${name}?</h4><p>This ends the current Manager's role. Its chat is archived and its workers keep running.</p></div></div>
+     <div class="dlg-f"><button class="btn">Cancel</button><button class="btn pri">Switch to ${name}</button></div></div></div>`;
+  }else{
+    const fromTo=`<div class="shift"><div class="s">${hier('manager',true,false)}<span style="color:var(--manager)">Manager</span></div><span class="arrow">→</span><div class="s">${hier(t,true,false)}<span style="color:var(--${toOff?'muted':t==='coordinator'?'coordinator':'manager'})">${name}</span></div></div>`;
+    dlg=`<div class="scrim"><div class="dlg" style="width:${o==='B'?580:560}px"><div class="dlg-h"><span class="dlg-ico">${ic('warn',22)}</span><div><h4>Switch Billing v2 to ${name}?</h4><p>This ends the current Manager's role. Here is what happens.</p></div></div>
+     <div class="dlg-b">${o==='C'?fromTo:''}${steps}</div>
+     <div class="dlg-f"><button class="btn">Keep Manager</button><button class="btn pri">End Manager and switch to ${name}</button></div></div></div>`;
+  }
+  return win('Mast — Acme Platform',outline('manager',true,{selProject:true}),'',right,dlg);
+ },
+ outline(o){
+  const col=(title,sub,mode,chipCls)=>`<div class="pane"><div class="cap">${title}</div><p class="sub">${sub}</p><div class="ol" style="width:auto">${outline(mode,false)}</div></div>`;
+  return `<div class="compare">${col('Off','Making a project adds no row. Items sit directly under the project.','off')}${col('Manager','A dashed “Start Manager” row sits at the top of the project, in the Manager colour.','manager')}${col('Coordinator','Same placeholder, in the Coordinator colour, reading “Start Coordinator”.','coordinator')}</div>`;
+ }
+};
+const SCENE_META=[
+ ['details','1','Details › Project','Where you change coordination on an existing project. Click the choices to try them: the outline on the left updates.'],
+ ['make','2','Make project','Turning an item into a project. Coordination starts on Off.'],
+ ['confirm','3','Switching while a role chat is live','Billing v2 has a running Manager. Switching to Coordinator or Off ends that role first, so we ask.'],
+ ['outline','4','Outline: before and after','Off adds no row. Manager or Coordinator adds a Start row until a chat takes the role. Same in every option.'],
+];
+const OPTS=[
+ {id:'A',label:'Faithful',title:'Option A · As built on the branch',
+  pitch:'A faithful copy of the Details Project UI at 8d0c5de70: a small “Coordination” label with two outline buttons. It is the cheapest to ship, and it shows why we want something better.',
+  chips:[['good','Matches existing code'],['bad','No explanation of the choices'],['bad','Coordinator can’t be chosen'],['bad','No delegate option'],['bad','No confirmation in the branch yet']]},
+ {id:'B',label:'Role cards',title:'Option B · Role cards',
+  pitch:'Three stacked cards, each with an icon, a plain-language sentence and a small hierarchy picture. The selected card takes its role colour. Delegation appears as an attached switch under Manager.',
+  chips:[['good','Every choice explained at a glance'],['good','Compare all three side by side'],['bad','Tall: about 400px in Details']]},
+ {id:'C',label:'Segmented + explainer',title:'Option C · Segmented control with live explainer',
+  pitch:'A compact three-way segmented control. One explainer card below shows the chosen mode: a labelled hierarchy diagram, what it can and cannot do, and the delegate switch.',
+  chips:[['good','Compact until you need the detail'],['good','Biggest, clearest diagram'],['bad','Only one explanation visible at a time']]},
+];
+
+/* ---------------- build ---------------- */
+function head(o){return `<div class="opt-head"><span class="opt-badge">${o.id}</span><div><h1>${o.title}</h1><p>${o.pitch}</p><div class="chips">${o.chips.map(c=>`<span class="chip ${c[0]}">${c[1]}</span>`).join('')}</div></div></div>`}
+function sceneHTML(oid,m){
+  const tools=m[0]==='confirm'?`<div class="tools">Switching to:${['coordinator','off'].map(t=>`<button data-act="target" data-v="${t}" aria-pressed="${ST[oid].target===t}">${t==='off'?'Off':'Coordinator'}</button>`).join('')}</div>`:'';
+  return `<section class="scene"><h2><i>${m[1]}</i>${m[2]}</h2><p>${m[3]}</p>${tools}<div data-scene="${m[0]}" data-opt="${oid}">${SCENES[m[0]](oid)}</div></section>`;
+}
+const page=document.getElementById('page');
+OPTS.forEach(o=>{
+  const d=document.createElement('div');d.className='opt';d.setAttribute('data-option',o.id);d.setAttribute('data-option-label',o.label);
+  d.innerHTML=head(o)+SCENE_META.map(m=>sceneHTML(o.id,m)).join('');
+  page.appendChild(d);
+});
+document.addEventListener('click',e=>{
+  const b=e.target.closest('[data-act]');if(!b)return;
+  const root=b.closest('[data-scene]'), sec=b.closest('.scene');
+  const kind=sec.querySelector('[data-scene]').getAttribute('data-scene'), oid=sec.querySelector('[data-scene]').getAttribute('data-opt');
+  const act=b.getAttribute('data-act'), st=ST[oid];
+  if(act==='pick'&&root&&st[kind])st[kind].mode=b.getAttribute('data-v');
+  else if(act==='delegate'&&root&&st[kind])st[kind].delegate=!st[kind].delegate;
+  else if(act==='target')st.target=b.getAttribute('data-v');
+  else return;
+  sec.querySelector('[data-scene]').innerHTML=SCENES[kind](oid);
+  sec.querySelectorAll('.tools button').forEach(x=>x.setAttribute('aria-pressed',x.getAttribute('data-v')===st.target));
+});
+</script>
+<script src="../_shared/mockup-shell.js"></script>
+</body>
+</html>

@@ -91,11 +91,15 @@ mod chat_item_ui;
 mod closeout_ui;
 mod command_palette;
 mod create_item_ui;
+#[cfg(test)]
+mod details_tab_tests;
+mod details_tab_ui;
 mod file_navigation;
 mod files_panel;
 mod github_ui;
 mod hand_off_directives;
 mod hand_off_ui;
+mod set_role_ui;
 mod notice;
 mod instructions_ui;
 mod key_routing;
@@ -163,6 +167,7 @@ mod sidebar_sections;
 pub(crate) mod spaces;
 mod start_chat_prefill;
 mod start_chat_ui;
+pub(crate) use start_chat_ui::check_project_role_start;
 mod tabs;
 mod titlebar;
 pub use titlebar::{
@@ -217,6 +222,7 @@ actions!(
         OpenModelPicker,
         NewSession,
         OpenSettings,
+        OpenGeneralSettings,
         NextSession,
         PrevSession,
         ArchiveSession,
@@ -380,6 +386,11 @@ pub enum RightSurface {
     /// A side chat ("Ask on the side") with its own composer — keys
     /// `Shell::side_chats`. Closing it archives the side chat.
     SideChat(u64),
+    /// The sticky "Details" tab (roles A4): the item's full Details beside a
+    /// role chat. Present while the chat holds a role on an item and roles
+    /// combine with items; leads the strip, never stored in `right_tabs`,
+    /// never closed. The Item tab reads "Chat" while it is present.
+    Details,
     /// The sticky "Item" tab: what the chat is for (work item, instructions,
     /// where it runs, model, account, open asks). Always first in the strip,
     /// never stored in `right_tabs`, never closed.
@@ -647,6 +658,8 @@ pub struct Shell {
     /// Route history behind the titlebar back/forward buttons (§ nav history).
     nav: NavHistory,
     devices_page: Option<Entity<DevicesPage>>,
+    general_page: Option<Entity<crate::settings::general::GeneralPage>>,
+    general_sub: Option<Subscription>,
     overview_page: Option<Entity<crate::overview::Overview>>,
     overview_navigation: Option<Entity<crate::overview::OverviewNavigation>>,
     #[cfg(test)]
@@ -857,6 +870,9 @@ pub struct Shell {
     /// the Team tab's focus target (plain `t` acts only while it is focused).
     item_tab_open: std::collections::HashSet<&'static str>,
     item_needs: Option<chat_item_ui::ItemNeeds>,
+    /// The Details tab's item Details, created on first use and dropped when
+    /// the chat (or its role) changes.
+    details_tab: Option<details_tab_ui::DetailsTab>,
     team_panel_focus: Option<FocusHandle>,
     tracker: team_ui::TrackerState,
     /// Orchestrator wakes: per-chat status cache and refresh loops.
@@ -1154,6 +1170,7 @@ impl Shell {
             Some("settings") | Some("settings/devices") => {
                 Route::Settings(SettingsSection::Devices)
             }
+            Some("settings/general") => Route::Settings(SettingsSection::General),
             Some("settings/agents") => Route::Settings(SettingsSection::Agents),
             Some("settings/harnesses") => Route::Settings(SettingsSection::Harnesses),
             Some("settings/appearance") => Route::Settings(SettingsSection::Appearance),
@@ -1278,6 +1295,8 @@ impl Shell {
             route,
             nav,
             devices_page: None,
+            general_page: None,
+            general_sub: None,
             overview_page: None,
             overview_navigation: None,
             #[cfg(test)]
@@ -1425,6 +1444,7 @@ impl Shell {
             chat_item_card_chat: String::new(),
             item_tab_open: Default::default(),
             item_needs: None,
+            details_tab: None,
             team_panel_focus: None,
             tracker: Default::default(),
             wakes: Default::default(),
@@ -1879,7 +1899,11 @@ impl Shell {
         if !selected.is_empty() {
             self.last_appshot_chat = Some(selected.clone());
         }
-        if selected != self.active_chat {
+        // An unsaved Details edit holds back only the switch itself; the
+        // tracker refresh, search prewarm and splash below still run.
+        if selected != self.active_chat && !self.guard_switching_chat(&selected, cx) {
+            // The tab's Details belong to the chat just left.
+            self.details_tab = None;
             self.suspend_file_images(cx);
             self.active_chat = selected;
             // Route history: a chat switch is a navigation. The very first
@@ -2674,6 +2698,30 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match section {
+            SettingsSection::General => {
+                if self.general_page.is_none() {
+                    let state = self.state.clone();
+                    let page =
+                        cx.new(|cx| crate::settings::general::GeneralPage::new(state, cx));
+                    self.general_sub = Some(cx.subscribe(
+                        &page,
+                        |this, _, event: &crate::settings::general::GeneralEvent, cx| match event {
+                            crate::settings::general::GeneralEvent::OpenChat(chat_id) => {
+                                this.state.update(cx, |state, cx| {
+                                    state.select_chat(Some(chat_id.clone()), cx)
+                                });
+                                this.route = Route::Chat;
+                                cx.notify();
+                            }
+                        },
+                    ));
+                    self.general_page = Some(page);
+                }
+                self.general_page
+                    .as_ref()
+                    .map(|p| p.clone().into_any_element())
+                    .unwrap_or_else(|| Empty.into_any_element())
+            }
             SettingsSection::TokenUsage => {
                 if self.token_usage_page.is_none() {
                     let state = self.state.clone();
@@ -2751,6 +2799,16 @@ impl Shell {
                                 if let Some(overview) = &this.overview_page {
                                     overview.update(cx, |overview, cx| {
                                         overview.set_pinned_always_visible(value, cx)
+                                    });
+                                }
+                                this.schedule_save(cx);
+                                cx.notify();
+                            }
+                            AppearanceSettingsEvent::CombineRoleWithItemChanged(value) => {
+                                this.settings.combine_role_with_item = value;
+                                if let Some(overview) = &this.overview_page {
+                                    overview.update(cx, |overview, cx| {
+                                        overview.set_combine_role_with_item(value, cx)
                                     });
                                 }
                                 this.schedule_save(cx);
@@ -3505,10 +3563,6 @@ impl Shell {
             || self.add_space.is_some()
             || self.work_outline_modal_open()
             || self.work_outline_menu.is_open()
-            || self
-                .overview_page
-                .as_ref()
-                .is_some_and(|page| page.read(cx).assistant_chooser_open())
             || self.composer.read(cx).pickers().read(cx).is_open()
     }
 
@@ -3672,6 +3726,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let section_icon = |item: SettingsSection| match item {
+            SettingsSection::General => icons::SETTINGS_MINIMALISTIC,
             SettingsSection::TokenUsage => icons::TOKEN_USAGE,
             SettingsSection::Devices => icons::MONITOR,
             SettingsSection::Harnesses => icons::WIDGET,
@@ -5066,6 +5121,11 @@ impl Shell {
         // sidebar, including when it is an overlay on a narrow viewport.
         self.viewport_width = f32::from(window.viewport_size().width);
         self.open_overview(cx);
+        if std::env::var("MAST_PREVIEW_MAST_MANAGER").is_ok_and(|value| value == "info")
+            && let Some(page) = self.overview_page.clone()
+        {
+            page.update(cx, |page, cx| page.pin_mast_manager_digest(true, cx));
+        }
         if std::env::var_os("MAST_PREVIEW_NATIVE_REQUESTS").is_some() {
             self.state.update(cx, |state, _| {
                 let questions = [

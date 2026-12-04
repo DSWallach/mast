@@ -26,7 +26,7 @@ use super::super::chips::base_status_label;
 use super::super::command::WorkOutlineCommand;
 use super::super::details_panel::SPACE_ROOT_ITEM_ID;
 use super::super::hints::HintKey;
-use super::super::model::{self, ChatRow, ItemRow, ManagerRow, OutlineRowKind, row_key};
+use super::super::model::{self, ChatRow, ItemRow, RoleRow, OutlineRowKind, row_key};
 use super::super::restructure::{self, RestructureOp};
 use super::OutlineView;
 use crate::icons;
@@ -103,6 +103,8 @@ pub(crate) enum MenuAction {
     OpenSuccessor(String),
     /// Open a side chat of this Chat in its right pane.
     AskOnSide(String),
+    /// Open the Set Lead / Set Coordinator dialog for the selected item.
+    SetRole(crate::work_outline::set_role::RoleChoice),
     /// Hide the Space from the Outline (device-local).
     HideSpace(String),
     UnhideSpace(String),
@@ -168,6 +170,7 @@ impl MenuAction {
             | Self::MoveUnder(_)
             | Self::OpenSuccessor(_)
             | Self::AskOnSide(_)
+            | Self::SetRole(_)
             | Self::HideSpace(_)
             | Self::UnhideSpace(_)
             | Self::RenameSpace(_)
@@ -479,13 +482,27 @@ fn open_chat_entries(gone: Option<&'static str>) -> [MenuEntry; 2] {
     ]
 }
 
-fn manager_context_menu(key: &str, row: &ManagerRow) -> OutlineContextMenu {
+/// "Start Manager", "Start Lead" or "Start Coordinator": the placeholder
+/// row's entry follows the role the row stands for.
+fn start_role_label(kind: model::RoleRowKind) -> &'static str {
+    match kind {
+        model::RoleRowKind::ProjectManager => "Start Manager",
+        model::RoleRowKind::Lead => "Start Lead",
+        model::RoleRowKind::ProjectCoordinator | model::RoleRowKind::ItemCoordinator => {
+            "Start Coordinator"
+        }
+    }
+}
+
+fn manager_context_menu(key: &str, row: &RoleRow) -> OutlineContextMenu {
     let entries = if row.chat_id.is_some() {
         Vec::from(open_chat_entries(None))
     } else {
+        // The placeholder names the role it starts: a project in Coordinator
+        // mode starts its Coordinator, not a Manager.
         vec![MenuEntry::new(
             "start-manager",
-            "Start Manager",
+            start_role_label(row.kind),
             icons::ACTION_PLAY,
             MenuAction::Outline(OutlineNavKey::OpenSelected),
         )]
@@ -572,8 +589,8 @@ impl OutlineView {
                 Some(menu)
             }
             OutlineRowKind::Unassociated { .. } => self.unassociated_context_menu(key, cx),
-            OutlineRowKind::Manager(manager) => Some(manager_context_menu(key, manager)),
-            OutlineRowKind::Notice { .. } => None,
+            OutlineRowKind::Role(manager) => Some(manager_context_menu(key, manager)),
+            OutlineRowKind::SpaceManager(_) | OutlineRowKind::Notice { .. } => None,
         }
     }
 
@@ -622,7 +639,7 @@ impl OutlineView {
                 )
             })
             .unwrap_or_else(|| item.title.clone());
-        let compact_chat = item.compact_chat.as_ref();
+        let compact_chat = item.folded_chat();
         let mut entries = vec![
             // ⌘I: a compact row opens its Chat on Enter / click, so the item's
             // details have their own key.
@@ -753,30 +770,28 @@ impl OutlineView {
             )
             .disabled((!archived).then_some("This work item is not archived")),
         ];
+        // A project's Manager has its own row; any other item can be given a
+        // Lead or Coordinator. One "Set Role…" entry near the top opens the
+        // Set Role popover beside the row (on the Lead card), which shows a
+        // refusal inline; only an item with no popover to show (archived,
+        // not loaded) greys it out.
+        if !snapshot.and_then(|s| s.item(&item.item_id)).is_some_and(|i| i.is_project) {
+            let at = entries.iter().position(|e| e.id == "start-chat").map_or(1, |ix| ix + 1);
+            entries.insert(
+                at,
+                MenuEntry::new(
+                    "set-role",
+                    "Set Role\u{2026}",
+                    icons::SHIELD,
+                    MenuAction::SetRole(crate::work_outline::set_role::RoleChoice::Lead),
+                )
+                .disabled(crate::work_outline::set_role::entry_refusal(snapshot, &item.item_id)),
+            );
+        }
         if let Some(chat) = compact_chat {
-            let mut chat_entries = vec![
-                MenuEntry::new(
-                    "open-chat",
-                    "Open Chat",
-                    icons::CHAT_ROUND_LINE,
-                    MenuAction::Outline(OutlineNavKey::OpenSelected),
-                ),
-                MenuEntry::new(
-                    "open-full-chat",
-                    "Open Full Chat",
-                    icons::WINDOW_MAXIMIZE,
-                    MenuAction::Command(WorkOutlineCommand::OpenFullChat),
-                ),
-                MenuEntry::new(
-                    "archive-chat",
-                    "Archive Chat",
-                    icons::ARCHIVE_MINIMALISTIC,
-                    MenuAction::ArchiveChat(chat.chat.id.clone()),
-                ),
-            ];
-            // The Archive shortcut stays the item's; this one is the Chat's.
-            chat_entries[2].hint = HintKey::None;
-            chat_entries[0].separator_before = true;
+            // A folded role Chat is archived through its role's hand-off, not
+            // from here.
+            let chat_entries = folded_chat_entries(&chat.chat.id, item.compact_chat.is_none());
             let at = entries
                 .iter()
                 .position(|e| e.id == "start-chat")
@@ -1013,6 +1028,24 @@ impl OutlineView {
         Some(point(x, y))
     }
 
+    /// Window bounds of row `key`: the list's full width, one row tall. The
+    /// Set Role popover anchors beside it. `None` before the list has been
+    /// laid out or while the row is scrolled out of view.
+    pub(crate) fn row_window_bounds(&self, key: &str) -> Option<gpui::Bounds<Pixels>> {
+        let ix = self.model.position(key)?;
+        let state = self.scroll.0.borrow();
+        let bounds = state.base_handle.bounds();
+        let offset = state.base_handle.offset();
+        let rows = self.model.len().max(1);
+        let height = state
+            .last_item_size
+            .map(|size| size.contents.height / rows as f32)
+            .filter(|height| *height > px(0.0))?;
+        let top = bounds.top() + offset.y + height * ix as f32;
+        (top + height > bounds.top() && top < bounds.bottom())
+            .then(|| gpui::Bounds::new(point(bounds.left(), top), gpui::size(bounds.size.width, height)))
+    }
+
     /// Select row `key` and ask the Shell to show its menu at `position`.
     fn open_row_context_menu(
         &mut self,
@@ -1084,6 +1117,39 @@ pub(crate) fn space_root_listener(
         );
         this.show_context_menu(menu, event.position, cx);
     })
+}
+
+/// The Chat entries of an item row with a Chat folded into it. A combined
+/// role's Chat gets no "Archive Chat": archiving the role's holder from the
+/// item menu would orphan the role.
+fn folded_chat_entries(chat_id: &str, combined_role: bool) -> Vec<MenuEntry> {
+    let mut entries = vec![
+        MenuEntry::new(
+            "open-chat",
+            "Open Chat",
+            icons::CHAT_ROUND_LINE,
+            MenuAction::Outline(OutlineNavKey::OpenSelected),
+        ),
+        MenuEntry::new(
+            "open-full-chat",
+            "Open Full Chat",
+            icons::WINDOW_MAXIMIZE,
+            MenuAction::Command(WorkOutlineCommand::OpenFullChat),
+        ),
+    ];
+    if !combined_role {
+        let mut archive = MenuEntry::new(
+            "archive-chat",
+            "Archive Chat",
+            icons::ARCHIVE_MINIMALISTIC,
+            MenuAction::ArchiveChat(chat_id.to_owned()),
+        );
+        // The Archive shortcut stays the item's; this one is the Chat's.
+        archive.hint = HintKey::None;
+        entries.push(archive);
+    }
+    entries[0].separator_before = true;
+    entries
 }
 
 #[cfg(test)]
@@ -1243,13 +1309,16 @@ mod tests {
     fn manager_context_menu_handles_holder_and_placeholder() {
         use crate::work_outline::store::fixture_ids::{API, CHAT_API};
         let key = row_key::manager("s1", API);
-        let holder = ManagerRow {
+        let holder = RoleRow {
+            kind: model::RoleRowKind::ProjectManager,
             space_id: "s1".into(),
             item_id: API.into(),
+            item_title: "Project".into(),
             chat_id: Some(CHAT_API.into()),
             model: None,
             status: None,
             title: None,
+            handing_off: false,
         };
         let menu = manager_context_menu(&key, &holder);
         assert_eq!(menu.kind, MenuKind::Manager);
@@ -1258,13 +1327,16 @@ mod tests {
         let ids: Vec<_> = menu.entries.iter().map(|entry| entry.id).collect();
         assert_eq!(ids, ["open-chat", "open-full-chat"]);
 
-        let placeholder = ManagerRow {
+        let placeholder = RoleRow {
+            kind: model::RoleRowKind::ProjectManager,
             space_id: "s1".into(),
             item_id: API.into(),
+            item_title: "Project".into(),
             chat_id: None,
             model: None,
             status: None,
             title: None,
+            handing_off: false,
         };
         let menu = manager_context_menu(&key, &placeholder);
         assert_eq!(menu.kind, MenuKind::Manager);
@@ -1273,5 +1345,40 @@ mod tests {
         let ids: Vec<_> = menu.entries.iter().map(|entry| entry.id).collect();
         assert_eq!(ids, ["start-manager"]);
         assert_eq!(menu.entries[0].label, "Start Manager");
+    }
+
+    #[test]
+    fn a_vacant_coordinator_placeholder_says_start_coordinator() {
+        use crate::work_outline::store::fixture_ids::API;
+        let placeholder = |kind| RoleRow {
+            kind,
+            space_id: "s1".into(),
+            item_id: API.into(),
+            item_title: "Project".into(),
+            chat_id: None,
+            model: None,
+            status: None,
+            title: None,
+            handing_off: false,
+        };
+        let label = |kind| {
+            let row = placeholder(kind);
+            let menu = manager_context_menu(&row_key::role(kind, "s1", API), &row);
+            assert_eq!(menu.entries.len(), 1);
+            assert_eq!(menu.entries[0].id, "start-manager");
+            menu.entries[0].label.clone()
+        };
+        assert_eq!(label(model::RoleRowKind::ProjectCoordinator), "Start Coordinator");
+        assert_eq!(label(model::RoleRowKind::ItemCoordinator), "Start Coordinator");
+        assert_eq!(label(model::RoleRowKind::ProjectManager), "Start Manager");
+        assert_eq!(label(model::RoleRowKind::Lead), "Start Lead");
+    }
+
+    #[test]
+    fn a_combined_role_chat_gets_no_archive_chat_entry() {
+        let ids = |combined| folded_chat_entries("c1", combined).iter().map(|e| e.id).collect::<Vec<_>>();
+        assert_eq!(ids(false), ["open-chat", "open-full-chat", "archive-chat"]);
+        assert_eq!(ids(true), ["open-chat", "open-full-chat"]);
+        assert_eq!(folded_chat_entries("c1", false)[2].hint, HintKey::None);
     }
 }

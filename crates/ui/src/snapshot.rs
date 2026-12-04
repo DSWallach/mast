@@ -165,6 +165,39 @@ fn review_launch_defaults_fixture() -> mast_proto::PrReviewLaunchDefaults {
     }
 }
 
+/// The Mast Manager's slot states for previews: `on` and `hover` hold a
+/// Space-less chat with a recent digest, `off` turns it off, `none` leaves
+/// it on with no chat.
+fn preview_mast_manager(
+    state: &mut crate::state::AppState,
+    variant: &str,
+    harness: &str,
+    model: &str,
+) {
+    let held = matches!(variant, "on" | "info" | "current");
+    if held {
+        let at = chrono::Utc::now() - chrono::Duration::minutes(4);
+        state.chats.push(serde_json::from_value(serde_json::json!({
+            "id": "fixture-mast-manager", "deviceId": "local", "title": "Cross-Space status",
+            "archived": false, "createdAt": "2026-09-08T00:00:00Z",
+            "lastMessageAt": at.to_rfc3339(),
+            "lastMessagePreview": "Release 0.3.2 waits on two reviews, C2 and C3. Harbor is still stuck: the checkout migration needs the staging key, which only you can supply.",
+            "config": {"harness": harness, "model": model, "reasoning": "high", "sandbox": "read-only"}
+        })).expect("Mast Manager chat fixture"));
+    }
+    let assistant = held.then(|| {
+        mast_proto::PersonalAssistant::for_chat(state.chats.last().expect("held chat"), 0)
+    });
+    state.personal_assistant.apply(mast_proto::PersonalAssistantReply {
+        assistant,
+        enabled: Some(variant != "off"),
+    });
+    if variant == "current" {
+        // The held chat is the open chat: the slot shows "Mast Manager · Current".
+        state.selected_chat = Some("fixture-mast-manager".into());
+    }
+}
+
 /// [`chat_fixture`] with extra state applied before the shell is built.
 fn chat_fixture_with(
     data_dir: PathBuf,
@@ -201,7 +234,10 @@ fn chat_fixture_with(
                 state.chats.push(serde_json::from_value(serde_json::json!({"id":id,"deviceId":"local","spaceId":"fixture-space","title":title,"archived":false,"createdAt":"2026-09-08T00:00:00Z","config":{"harness":harness,"model":model,"reasoning":"high","sandbox":"workspace-write"},"scheduledTaskInfo":{"taskId":"fixture-briefing","taskName":"Daily briefing","runId":id,"sessionCreatedAt":created}})).unwrap());
             }
             let designated = mast_proto::PersonalAssistant::for_chat(&state.chats[state.chats.len() - 2], 0);
-            state.personal_assistant.apply(mast_proto::PersonalAssistantReply { assistant: Some(designated) });
+            state.personal_assistant.apply(mast_proto::PersonalAssistantReply { assistant: Some(designated), enabled: None });
+        }
+        if let Ok(variant) = std::env::var("MAST_PREVIEW_MAST_MANAGER") {
+            preview_mast_manager(&mut state, &variant, harness, model);
         }
         if std::env::var_os("MAST_PREVIEW_ATTENTION_CHIPS").is_some() {
             let now = chrono::Utc::now();
@@ -911,6 +947,39 @@ pub fn question_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<crate::shell:
     shell
 }
 
+/// Settings → General: the Mast Manager row. `MAST_PREVIEW_MAST_MANAGER`
+/// picks the state: `on` (default, a holder), `off`, `none` (on, no chat) or
+/// `change` (a holder with "Change chat…" open).
+pub fn general_settings_fixture(cx: &mut App) -> Entity<impl Render + use<>> {
+    let variant = std::env::var("MAST_PREVIEW_MAST_MANAGER").unwrap_or_else(|_| "on".into());
+    let state = cx.new(|_| {
+        let mut state = crate::state::AppState::new();
+        state.connection = mast_proto::view::ConnectionStatus::Ready;
+        state.local_device_id = Some("local".into());
+        state.spaces = vec![serde_json::from_value(serde_json::json!({
+            "id": "space-1", "deviceId": "local", "path": "/work/harbor",
+            "name": "Harbor", "createdAt": "2026-01-01T00:00:00Z"
+        }))
+        .expect("space fixture")];
+        for (id, title, minutes) in [("chat-api", "API coordinator", 9), ("chat-docs", "Docs sweep", 30)] {
+            let at = chrono::Utc::now() - chrono::Duration::minutes(minutes);
+            state.chats.push(serde_json::from_value(serde_json::json!({
+                "id": id, "deviceId": "local", "title": title, "spaceId": "space-1",
+                "archived": false, "createdAt": "2026-09-08T00:00:00Z",
+                "lastMessageAt": at.to_rfc3339(),
+            })).expect("chat fixture"));
+        }
+        let held = if variant == "change" { "on" } else { variant.as_str() };
+        preview_mast_manager(&mut state, held, "claude-code", "Claude Opus 5.5");
+        state
+    });
+    let page = cx.new(|cx| crate::settings::general::GeneralPage::new(state, cx));
+    if variant == "change" {
+        page.update(cx, |page, cx| page.open_change_list(cx));
+    }
+    page
+}
+
 /// Workflow pack settings with an import preview and recent imports, no RPC.
 pub fn workflow_pack_fixture(cx: &mut App) -> Entity<impl Render + use<>> {
     use crate::settings::workflow_pack::{
@@ -1088,6 +1157,7 @@ fn outline_with_requests(space: &str) -> mast_proto::WorkOutlineSnapshot {
             state: mast_proto::StandingRoleState::Idle,
             worker_model: None,
             read_only: None,
+            disabled_at_ms: None,
         });
     }
     if std::env::var_os("MAST_PREVIEW_ROLE_STRIPES").is_some() {
@@ -1281,6 +1351,7 @@ enum DetailsPreview {
     Tracker,
     /// A project with the Queue, Manager and Models sections open.
     Project,
+    Coordination,
     /// The Space root with only Models open, all seven roles.
     ModelsSpace,
     /// A project with only Models open and the Worker editor open.
@@ -1296,7 +1367,7 @@ enum DetailsPreview {
 impl DetailsPreview {
     /// The previews that show the project the Manager preview is built on.
     fn on_project(self) -> bool {
-        matches!(self, Self::Tracker | Self::Project | Self::ModelsEditor | Self::Collapsed | Self::Directives)
+        matches!(self, Self::Tracker | Self::Project | Self::Coordination | Self::ModelsEditor | Self::Collapsed | Self::Directives)
     }
 
     /// The previews of the Models section, whose host must accept model defaults.
@@ -1309,6 +1380,7 @@ impl DetailsPreview {
         use crate::work_outline::section_state::DetailKind::{Project, SpaceRoot};
         let open: &'static [&'static str] = match self {
             Self::Project => &["queue", "manager", "models"],
+            Self::Coordination => &["project"],
             Self::ModelsSpace | Self::ModelsEditor | Self::ModelsSpaceEditor => &["models"],
             Self::Collapsed => &[],
             Self::Directives => &["directives"],
@@ -1324,6 +1396,7 @@ impl DetailsPreview {
             Self::LivingDocs => "living-docs",
             Self::Tracker => "tracker",
             Self::Project => "project",
+            Self::Coordination => "coordination",
             Self::ModelsSpace => "models-space",
             Self::ModelsEditor => "models-editor",
             Self::ModelsSpaceEditor => "models-space-editor",
@@ -1337,6 +1410,10 @@ impl DetailsPreview {
 /// project, with Queue, Manager and Models open.
 pub fn project_details_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<impl Render + use<>> {
     outline_fixture_with(data_dir, DetailsPreview::Project, cx)
+}
+
+pub fn project_coordination_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<impl Render + use<>> {
+    outline_fixture_with(data_dir, DetailsPreview::Coordination, cx)
 }
 
 /// The Space root with Models open: all seven roles and where each value comes from.
@@ -1527,7 +1604,7 @@ fn outline_fixture_with(data_dir: PathBuf, preview: DetailsPreview, cx: &mut App
     // The Models previews carry their own snapshot (defaults at the Space and the project) in the
     // state, the outline and the panel, and open the sections they show from a preseeded file.
     let variant = match preview {
-        DetailsPreview::Project | DetailsPreview::ModelsEditor | DetailsPreview::Collapsed => Some(project_details_snapshot("s1")),
+        DetailsPreview::Project | DetailsPreview::Coordination | DetailsPreview::ModelsEditor | DetailsPreview::Collapsed => Some(project_details_snapshot("s1")),
         DetailsPreview::Directives => Some(directives_details_snapshot("s1")),
         DetailsPreview::ModelsSpace => Some(model_defaults_snapshot(outline_with_requests("s1"), None)),
         DetailsPreview::ModelsSpaceEditor => {
@@ -1559,6 +1636,7 @@ fn outline_fixture_with(data_dir: PathBuf, preview: DetailsPreview, cx: &mut App
             pr_number: None,
             visible: true,
             activity: 0,
+            launch_role: None,
             tool_failures: None,
         }]
     } else if preview == DetailsPreview::Plain {

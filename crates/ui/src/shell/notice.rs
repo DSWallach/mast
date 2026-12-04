@@ -19,7 +19,7 @@ pub(super) struct ShellNotice {
 impl Shell {
     /// Show `text`, replacing any notice already up. `action` is a label and
     /// the id of a chat the button opens.
-    pub(super) fn show_notice(&mut self, text: impl Into<SharedString>, action: Option<(String, String)>, cx: &mut Context<Self>) {
+    pub(crate) fn show_notice(&mut self, text: impl Into<SharedString>, action: Option<(String, String)>, cx: &mut Context<Self>) {
         self.notice_serial += 1;
         let id = self.notice_serial;
         self.notice = Some(ShellNotice {

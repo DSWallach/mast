@@ -593,12 +593,8 @@ impl WorkItemDetails {
     /// The Required actions section (summary chip with the open count; forced
     /// open while something is open). On the Space root the merged-handoff
     /// setting stays below it, visible whether the section is open or not.
-    pub(super) fn render_required_actions_section(
-        &mut self,
-        snapshot: &Arc<WorkOutlineSnapshot>,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
+    /// Give the Required Actions list this item's snapshot and chats.
+    pub(super) fn feed_required_actions(&mut self, snapshot: &Arc<WorkOutlineSnapshot>, cx: &mut Context<Self>) {
         let label = self
             .state
             .read(cx)
@@ -613,6 +609,15 @@ impl WorkItemDetails {
         let chats = self.chats.clone();
         self.required_actions
             .update(cx, |list, _| list.set_data(spaces, chats));
+    }
+
+    pub(super) fn render_required_actions_section(
+        &mut self,
+        snapshot: &Arc<WorkOutlineSnapshot>,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        self.feed_required_actions(snapshot, cx);
         let rows = self.required_actions.read(cx).rows();
         let open_count = rows.open.len();
         // A Reply & resolve keeps the section open so its Open chat link
@@ -624,7 +629,9 @@ impl WorkItemDetails {
             crate::components::SummaryChip::neutral("0 open")
         };
         let resolve_merged = snapshot.space_settings.resolve_merged_handoffs;
-        let is_space_root = self.item_id == SPACE_ROOT_ITEM_ID;
+        // The Space Manager's read-only Details (the embedded Space root)
+        // leaves the Space setting out; it lives on the Space root page.
+        let is_space_root = self.item_id == SPACE_ROOT_ITEM_ID && !self.embedded;
         let section = self.section(
             "required-actions",
             "Required actions",

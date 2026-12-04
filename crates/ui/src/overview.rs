@@ -62,6 +62,7 @@ mod details_width;
 mod github_host;
 mod layout;
 mod sidebar;
+pub(crate) mod space_briefing;
 pub(crate) use sidebar::OverviewNavigation;
 mod top_sessions;
 mod initialization;
@@ -1451,6 +1452,7 @@ pub struct Overview {
     list_order: Vec<(String, usize)>,
     view_mode: OverviewMode,
     pub(crate) in_sidebar: bool,
+    /// Compact navigation shows the Mast Manager slot instead of Current.
     compact_show_assistant: bool,
     sidebar_scope: Option<String>,
     /// Rows currently showing their expanded detail (toggled by a click,
@@ -1515,7 +1517,8 @@ pub struct Overview {
     /// close-then-reopening).
     repo_filter: popover::Popup<()>,
     filter_menu: popover::Popup<()>,
-    assistant_chooser: popover::Popup<()>,
+    /// Whether the Mast Manager slot's digest card is showing.
+    mast_manager_hover: top_sessions::MastManagerHover,
     /// Rows before any filter (archived-inclusion aside) — lets the empty
     /// state tell "no chats at all" from "everything filtered out".
     unfiltered_count: usize,
@@ -2146,6 +2149,9 @@ impl Overview {
         if !item.is_project {
             return Err("Only a project has a Manager");
         }
+        // The same gate as Start Chat and the engine; a project in
+        // Coordinator mode starts its Coordinator instead.
+        crate::shell::check_project_role_start(&snapshot, &item_id)?;
         #[cfg(test)]
         if self.shell.upgrade().is_none() {
             self.captured_start_manager = Some((space_id, item_id));
@@ -2228,7 +2234,10 @@ impl Overview {
         snapshot.external_references.clear();
         let project = "w-api";
         for item in &mut snapshot.items {
-            item.is_project |= item.id == project || (unselected && item.id == "w-ui");
+            if item.id == project || (unselected && item.id == "w-ui") {
+                item.is_project = true;
+                item.coordination = Some(mast_proto::ProjectCoordination::Manager { delegate: true });
+            }
         }
         if unselected {
             snapshot.standing_roles.push(StandingRole {
@@ -2241,6 +2250,7 @@ impl Overview {
                 state: StandingRoleState::Idle,
                 worker_model: None,
                 read_only: None,
+                disabled_at_ms: None,
             });
         }
         let chat = with_chat.then(|| "fixture-design".to_owned());
@@ -2267,6 +2277,7 @@ impl Overview {
             state: StandingRoleState::Idle,
             worker_model: None,
             read_only: None,
+            disabled_at_ms: None,
         });
         self.set_outline_loads(
             [(
@@ -2341,6 +2352,8 @@ enum DetailsExit {
     OpenChat(String),
     OpenChatFromClick(String),
     OpenFullChat(String),
+    /// The full Chat with its right pane on the Details tab.
+    OpenRoleDetails(String),
     OpenTracker(String),
     OpenItem { space_id: String, item_id: String },
 }

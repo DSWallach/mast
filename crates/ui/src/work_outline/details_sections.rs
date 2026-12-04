@@ -47,6 +47,10 @@ impl WorkItemDetails {
 
     /// Open a section for this session only (not stored).
     pub(super) fn reveal_section(&mut self, id: &str, cx: &Context<Self>) {
+        // The Details tab keeps its own per-item keys.
+        if self.embedded {
+            return self.reveal_tab_section(id, cx);
+        }
         let dir = self.state.read(cx).data_dir.clone();
         self.sections.ensure_loaded(dir.as_deref());
         let kind = self.detail_kind();
@@ -66,6 +70,9 @@ impl WorkItemDetails {
 
     /// Expand all (`true`) or Collapse all (`false`) for this kind of page.
     pub(super) fn set_all_sections(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.embedded {
+            return self.set_all_tab_sections(open, cx);
+        }
         let dir = self.state.read(cx).data_dir.clone();
         self.sections.ensure_loaded(dir.as_deref());
         let kind = self.detail_kind();
@@ -103,7 +110,7 @@ impl WorkItemDetails {
 
     /// Track a section's forcing rule across renders: when it ends and the
     /// section closes without a toggle, its children fold too.
-    fn note_forced_open(&mut self, id: &'static str, forced_open: bool, open: bool, cx: &mut Context<Self>) {
+    pub(super) fn note_forced_open(&mut self, id: &'static str, forced_open: bool, open: bool, cx: &mut Context<Self>) {
         // A forcing rule recorded on another page says nothing about this one.
         let page = (self.detail_kind(), self.item_id.clone());
         if self.forced_page.as_ref() != Some(&page) {
@@ -130,6 +137,10 @@ impl WorkItemDetails {
         cx: &mut Context<Self>,
         body: impl FnOnce(&mut Self, &mut Context<Self>) -> AnyElement,
     ) -> AnyElement {
+        // The right-pane Details tab draws its sections as an accordion.
+        if self.embedded {
+            return self.accordion_section(id, title, summary, forced_open, theme, cx, body);
+        }
         let open = self.section_open(id, forced_open, cx);
         self.note_forced_open(id, forced_open, open, cx);
         let built = open.then(|| body(self, cx));

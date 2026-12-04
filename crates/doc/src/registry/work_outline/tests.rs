@@ -99,6 +99,181 @@ fn snap(doc: &RegistryDoc) -> WorkOutlineSnapshot {
 }
 
 #[test]
+fn coordination_survives_sync_restart_and_legacy_field_updates() {
+    use mast_proto::ProjectCoordination::{Coordinator, Manager, Off};
+
+    let (mut owner, mut peer, mut server, mut seq) = synced_pair();
+    let id = derive_id("op-p", roles::ITEM);
+    let legacy = serde_json::to_value(snap(&peer)).unwrap();
+    assert!(legacy["items"].as_array().unwrap().iter().all(|item| item.get("coordination").is_none()));
+    let decoded: WorkOutlineSnapshot = serde_json::from_value(legacy).unwrap();
+    assert_eq!(decoded.item(&id).unwrap().coordination, None);
+    for (index, mode) in [Off, Manager { delegate: false }, Manager { delegate: true }, Coordinator]
+        .into_iter().enumerate()
+    {
+        let edit = WorkOutlineMutation::UpdateWorkItem(UpdateWorkItemParams {
+            work_item_id: id.clone(),
+            changes: WorkItemChanges {
+                is_project: Some(true),
+                coordination: Some(mode),
+                ..Default::default()
+            },
+            operation_id: format!("coordination-{index}"),
+        });
+        apply(&mut owner, edit).unwrap();
+        server_round(&mut server, &mut seq, &mut [&mut owner, &mut peer]);
+        owner = RegistryDoc::from_bytes(&owner.to_bytes().unwrap(), "dev-a").unwrap();
+        let legacy_edit = serde_json::from_value(json!({
+            "op": "updateWorkItem", "workItemId": id,
+            "changes": {"title": format!("Legacy edit {index}")},
+            "operationId": format!("legacy-{index}"),
+        })).unwrap();
+        apply(&mut peer, legacy_edit).unwrap();
+        server_round(&mut server, &mut seq, &mut [&mut owner, &mut peer]);
+        assert_eq!(snap(&peer).item(&id).unwrap().coordination, Some(mode));
+        assert_eq!(snap(&owner).item(&id).unwrap().coordination, Some(mode));
+    }
+}
+
+#[test]
+fn coordination_edits_validate_before_writing_other_fields() {
+    use mast_proto::{ProjectCoordination, StandingRoleKind};
+
+    let mut doc = doc_with_spaces("dev-a");
+    let id = create(&mut doc, "coordination-project", None, "Original");
+    let edit = |op: &str, is_project, coordination| {
+        WorkOutlineMutation::UpdateWorkItem(UpdateWorkItemParams {
+            work_item_id: id.clone(),
+            changes: WorkItemChanges {
+                title: Some("Updated".into()),
+                is_project,
+                coordination,
+                ..Default::default()
+            },
+            operation_id: op.into(),
+        })
+    };
+    let original = snap(&doc);
+    assert!(apply(&mut doc, edit("invalid", None, Some(ProjectCoordination::Off))).is_err());
+    assert_eq!(snap(&doc), original);
+    apply(&mut doc, edit("enable", Some(true), Some(ProjectCoordination::Manager { delegate: true }))).unwrap();
+    let mut holder = chat("manager", "dev-a");
+    holder.space_id = Some(SPACE.into());
+    doc.upsert_chat(&holder).unwrap();
+    doc.adopt_standing_role(StandingRoleKind::Manager, &id, "manager", &[]).unwrap();
+    doc.reserve_standing_role_hand_off("manager", "successor", "handoff", Some(SPACE)).unwrap();
+    let reserved = snap(&doc);
+    for (is_project, mode) in [(Some(false), None), (None, Some(ProjectCoordination::Off)), (None, Some(ProjectCoordination::Coordinator))] {
+        let mut change = edit("displace", is_project, mode);
+        if let WorkOutlineMutation::UpdateWorkItem(params) = &mut change {
+            params.changes.title = Some("Rejected title".into());
+        }
+        assert!(apply(&mut doc, change).is_err());
+        assert_eq!(snap(&doc), reserved);
+    }
+}
+
+fn remark(id: &str, op: &str, coordination: Option<mast_proto::ProjectCoordination>) -> WorkOutlineMutation {
+    WorkOutlineMutation::UpdateWorkItem(UpdateWorkItemParams {
+        work_item_id: id.into(),
+        changes: WorkItemChanges { is_project: Some(true), coordination, ..Default::default() },
+        operation_id: op.into(),
+    })
+}
+
+fn live_space_chat(doc: &mut RegistryDoc, id: &str, parent: Option<&str>) {
+    let mut holder = chat(id, "dev-a");
+    holder.space_id = Some(SPACE.into());
+    holder.parent_chat_id = parent.map(str::to_owned);
+    doc.upsert_chat(&holder).unwrap();
+}
+
+/// Re-marking an item whose Manager is still running (an older peer unmarked
+/// it): with no mode chosen, its history makes it a Manager project and the
+/// holder stays; a mode that would displace the holder is refused, and the
+/// message says what keeps it.
+#[test]
+fn re_marking_a_project_with_a_live_manager_keeps_it_or_says_why_not() {
+    use mast_proto::{ProjectCoordination, StandingRoleKind};
+
+    let mut doc = doc_with_spaces("dev-a");
+    let id = create(&mut doc, "remark-project", None, "Project");
+    apply(&mut doc, remark(&id, "mark", None)).unwrap();
+    live_space_chat(&mut doc, "manager", None);
+    doc.adopt_standing_role(StandingRoleKind::Manager, &id, "manager", &[]).unwrap();
+    // An older peer's demotion, written without today's checks.
+    doc.write(KIND_WORK_ITEMS, &id, OpKind::Update, [("isProject".to_owned(), json!(false))].into());
+    assert!(!snap(&doc).item(&id).unwrap().is_project);
+
+    let refused = apply(&mut doc, remark(&id, "remark-off", Some(ProjectCoordination::Off))).unwrap_err();
+    assert!(refused.message.contains("Choose Manager in Coordination to keep it"), "{}", refused.message);
+    assert!(!snap(&doc).item(&id).unwrap().is_project);
+
+    apply(&mut doc, remark(&id, "remark", None)).unwrap();
+    let snapshot = snap(&doc);
+    let item = snapshot.item(&id).unwrap();
+    assert!(item.is_project);
+    assert_eq!(item.effective_coordination(&snapshot), ProjectCoordination::Manager { delegate: false });
+    let role = snapshot.standing_role(StandingRoleKind::Manager, &id).unwrap();
+    assert_eq!(role.current_chat_id.as_deref(), Some("manager"));
+}
+
+/// Marking an item with a running item Coordinator as a project: Coordinator
+/// mode keeps it as the project's Coordinator, any other mode is refused with
+/// a message naming the choice, and one that reports to a role above is
+/// refused, since a project's Coordinator reports to none.
+#[test]
+fn marking_an_item_with_a_running_coordinator_as_a_project() {
+    use mast_proto::{ProjectCoordination, StandingRoleKind};
+
+    let mut doc = doc_with_spaces("dev-a");
+    let kept = create(&mut doc, "coordinator-kept", None, "Kept");
+    live_space_chat(&mut doc, "coordinator", None);
+    doc.adopt_standing_role(StandingRoleKind::Coordinator, &kept, "coordinator", &[]).unwrap();
+    for (op, mode) in [("as-default", None), ("as-manager", Some(ProjectCoordination::Manager { delegate: false }))] {
+        let refused = apply(&mut doc, remark(&kept, op, mode)).unwrap_err();
+        assert!(refused.message.contains("Choose Coordinator in Coordination"), "{op}: {}", refused.message);
+        assert!(!snap(&doc).item(&kept).unwrap().is_project, "{op}");
+    }
+    apply(&mut doc, remark(&kept, "as-coordinator", Some(ProjectCoordination::Coordinator))).unwrap();
+    let snapshot = snap(&doc);
+    assert!(snapshot.item(&kept).unwrap().is_project);
+    let role = snapshot.standing_role(StandingRoleKind::Coordinator, &kept).unwrap();
+    assert_eq!(role.current_chat_id.as_deref(), Some("coordinator"));
+
+    let nested = create(&mut doc, "coordinator-nested", None, "Nested");
+    live_space_chat(&mut doc, "lead", None);
+    live_space_chat(&mut doc, "nested-coordinator", Some("lead"));
+    doc.adopt_standing_role(StandingRoleKind::Coordinator, &nested, "nested-coordinator", &[]).unwrap();
+    let refused = apply(&mut doc, remark(&nested, "nested-as-coordinator", Some(ProjectCoordination::Coordinator))).unwrap_err();
+    assert!(refused.message.contains("reports to a role above"), "{}", refused.message);
+    assert!(!snap(&doc).item(&nested).unwrap().is_project);
+}
+
+#[test]
+fn a_plain_demote_works_from_any_device_but_coordination_needs_the_host() {
+    use mast_proto::ProjectCoordination;
+
+    // This document is device `dev-b`; the Space is hosted on `dev-a`.
+    let mut doc = RegistryDoc::new("dev-b");
+    doc.upsert_space(&space(SPACE, "dev-a", "/tmp/one")).unwrap();
+    let id = create(&mut doc, "foreign-project", None, "Project");
+    let update = |op: &str, is_project, coordination| {
+        WorkOutlineMutation::UpdateWorkItem(UpdateWorkItemParams {
+            work_item_id: id.clone(),
+            changes: WorkItemChanges { is_project, coordination, ..Default::default() },
+            operation_id: op.into(),
+        })
+    };
+    apply(&mut doc, update("mark", Some(true), None)).unwrap();
+    let marked = snap(&doc);
+    assert!(apply(&mut doc, update("set-here", None, Some(ProjectCoordination::Off))).is_err());
+    assert_eq!(snap(&doc), marked);
+    apply(&mut doc, update("demote", Some(false), None)).unwrap();
+    assert!(!snap(&doc).item(&id).unwrap().is_project);
+}
+
+#[test]
 fn waiting_fields_are_written_and_cleared() {
     let mut doc = doc_with_spaces("dev-a");
     let id = create(&mut doc, "create-waiting", None, "Observe");
