@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.3.26]
+
+- Friction: messages (clusters C16 C17 C18 C31 C37 C48 C59 C79 C95 C109). Refusals now say how to get it right.
+- `briefing_read` finds a task from a label with a display time (`Morning briefing 07:30`, `Mon 07:30`), in any case, or by a prefix of its name, when nothing matches exactly. An unknown task still lists the tasks that have results.
+- The Manager status record accepts its six headings in any case and extra sections after them. A refusal carries the whole template with a hint under each heading, and directive substitution replaces lowercase headings too.
+- `mast_manage`: a malformed call is refused with the `{method, params}` shape; a bad `params` names the guide entry and the example for the `op`, `action` or `query` sent. Guide examples use real UUIDs for `operationId`, and the Work Outline entries list their op and query shapes, limits and `approvedText`.
+- `updateWorkItem` and its `changes` refuse unknown fields and name the accepted ones. Approving an instruction proposal without `approvedText` says the field is required, with an example. Tool schemas state the limits on `waitingReason`, `linkedReqIds`, directive text and topic.
+- A request link that does not parse is refused with every accepted target shape and an example (`{"label":"Plan","target":{"type":"artifact","id":"<artifact id>"}}`).
+- `whoami` as a `chat` argument names your own chat in `read_chat` and `get_chat`; a tool that cannot target you says so instead of "no chat matches".
+- An agent completing an item with open requests is told their ids and to resolve them with `work_outline_resolve_user_action_request`; it no longer offers a "confirm" the agent does not have.
+- Workers and Verifiers get MCP instructions and a `whoami` that name only tools in their role's catalog. Verifiers previously saw the shared instructions, which offered `send_message`, `create_chat` and request tools they cannot call.
+- `create_chat` says to pass `newChat: true` for a reviewer or a second, parallel worker on the same item, and that a reused key with different inputs is refused.
+
 ## [0.3.25]
 
 - Chats: a chat Mast starts now runs one Mast MCP server, its own `mast-agent`. Before, a `mast mcp` server registered in your Claude Code config (`~/.claude.json`, a project's `.mcp.json`) or your Codex config (`~/.codex/config.toml`) also started in every Claude Code and Codex chat Mast launched. That was about three `mast mcp` processes per chat (25–47 MB each), and those servers had no per-chat grant: `create_chat` with `workItemId` failed there with "workItemId is only available inside a Mast chat". Mast now leaves out any server whose command is the `mast` (or `zeron`) executable with `mcp` as its first argument, whatever it is named. For Claude Code it does this with `deniedMcpServers` in the run's own `--settings`; for Codex, with `mcp_servers.<name>.enabled = false` on the thread. Your config files are never changed, every other MCP server still loads, and your own sessions outside Mast are unaffected. To keep those servers in chats, turn on **Keep my own Mast MCP servers in chats** in the Space's worker automation settings (off by default; applies to new runs).
