@@ -101,6 +101,9 @@ steps:
       visible: "#work-item-start-chat"
       timeout_ms: 10000
     caption: The project's details are open.
+  # The page runs past the bottom of the window; fold every section so Directives is on screen.
+  - click: "#details-collapse-all"
+    caption: Collapse every section of the page.
   - click: "#detail-section-directives-toggle"
     caption: Open the Directives section.
   - expect:
@@ -113,7 +116,9 @@ steps:
       visible: "#directives-row-D-10"
     criterion: handoff-directives.6
     caption: D-10, accepted a moment ago, is listed.
-  # 7: the project's skip-review rule.
+  # 7: the project's skip-review rule, below the rows.
+  - scroll: { at: "#directives-chips", dy: -600 }
+    caption: Scroll down to the end of the Directives section.
   - click: "#directives-skip-review"
     caption: Turn on Skip review for changes citing David.
   - expect:
