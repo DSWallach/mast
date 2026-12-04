@@ -7356,6 +7356,11 @@ impl DocHost {
                     return;
                 }
             };
+            // Each pass, after the read: a drain already running when a test
+            // holds the chat must not run a command queued after the hold.
+            if self.test_hook("hold_command_drain", &handle.chat_id) {
+                return;
+            }
             if commands.iter().any(Self::pending_worker_command) {
                 self.restore_final_archived_worker(&handle.chat_id);
             }

@@ -397,6 +397,14 @@ fn service(rig: &Rig) -> WorkItemLaunchService {
     )
 }
 
+/// Wait until the harness has a turn whose prompt contains `text`. A chat
+/// shows a turn in flight before the harness has its prompt, so a test that
+/// changes `hold_matching` or calls `release` after only `turn_in_flight`
+/// can do it before the turn is held (and leave the release for a later turn).
+async fn wait_for_prompt(rig: &Rig, text: &str, what: &str) {
+    wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains(text)), what).await;
+}
+
 async fn wait_for(mut predicate: impl FnMut() -> bool, what: &str) {
     // Only a failure bound: every caller waits on a condition, never a duration. It is
     // wide because a loaded run starves background tasks (the hand-off watcher retries on
@@ -2196,7 +2204,7 @@ async fn assistant_context_threshold_hands_off_and_moves_designation() {
 
     rig.mock.hold_matching(Some("At threshold"));
     continue_chat(&rig, &source, "assistant-at", "At threshold").await.unwrap();
-    wait_for(|| rig.core.sessions.turn_in_flight(&source), "threshold turn").await;
+    wait_for_prompt(&rig, "At threshold", "threshold turn").await;
     rig.core.doc_host.open(&source).unwrap().doc().update_context_usage(Some(80), Some(100)).unwrap();
     rig.mock.hold_matching(None);
     rig.mock.release();
@@ -2224,7 +2232,7 @@ async fn assistant_below_context_threshold_keeps_its_role() {
     settle(&rig, &source).await;
     rig.mock.hold_matching(Some("Below threshold"));
     continue_chat(&rig, &source, "assistant-below", "Below threshold").await.unwrap();
-    wait_for(|| rig.core.sessions.turn_in_flight(&source), "below-threshold turn").await;
+    wait_for_prompt(&rig, "Below threshold", "below-threshold turn").await;
     rig.core.doc_host.open(&source).unwrap().doc().update_context_usage(Some(79), Some(100)).unwrap();
     let evaluations = Evaluations::watch(&rig.core, &source);
     rig.mock.hold_matching(None);
@@ -2257,7 +2265,7 @@ async fn assistant_handoff_resumes_after_restart_with_one_successor() {
     })));
     rig.mock.hold_matching(Some("Restart threshold"));
     continue_chat(&rig, &source, "assistant-restart-turn", "Restart threshold").await.unwrap();
-    wait_for(|| rig.core.sessions.turn_in_flight(&source), "threshold turn").await;
+    wait_for_prompt(&rig, "Restart threshold", "threshold turn").await;
     rig.core.doc_host.open(&source).unwrap().doc().update_context_usage(Some(92), Some(100)).unwrap();
     rig.mock.hold_matching(None);
     rig.mock.release();
@@ -2300,7 +2308,7 @@ async fn manager_critical_context_without_status_keeps_predecessor_context() {
     settle(&rig, &source).await;
     rig.mock.hold_matching(Some("Recent decision context"));
     rig.client.call(methods::CONTINUE_CHAT_FOR_WORK_ITEM, json!({ "chatId": source, "prompt": { "text": "Recent decision context" }, "operationId": "no-status-turn" })).await.unwrap();
-    wait_for(|| rig.core.sessions.turn_in_flight(&source), "threshold turn start").await;
+    wait_for_prompt(&rig, "Recent decision context", "threshold turn start").await;
     rig.core.doc_host.open(&source).unwrap().doc().update_context_usage(Some(92), Some(100)).unwrap();
     rig.mock.hold_matching(None);
     rig.mock.release();
@@ -2435,7 +2443,7 @@ async fn manager_asked_for_status(rig: &Rig, op: &str) -> (String, Evaluations) 
     settle(rig, &source).await;
     rig.mock.hold_matching(Some("Threshold work"));
     continue_chat(rig, &source, &format!("{op}-trigger"), "Threshold work").await.unwrap();
-    wait_for(|| rig.core.sessions.turn_in_flight(&source), "threshold turn").await;
+    wait_for_prompt(rig, "Threshold work", "threshold turn").await;
     rig.core.doc_host.open(&source).unwrap().doc().update_context_usage(Some(80), Some(100)).unwrap();
     let evaluations = Evaluations::watch(&rig.core, &source);
     rig.mock.hold_matching(None);
@@ -2663,7 +2671,7 @@ async fn manager_hand_off_waits_for_a_message_steered_into_its_live_turn() {
     let (source, _) = manager_asked_for_status(&rig, "warm-steer-live").await;
     rig.mock.hold_matching(Some("Live work"));
     continue_chat(&rig, &source, "warm-live", "Live work").await.unwrap();
-    wait_for(|| rig.core.sessions.turn_in_flight(&source), "live turn").await;
+    wait_for_prompt(&rig, "Live work", "live turn").await;
     // A newer status is there, so the next completed turn hands off.
     publish_manager_status(&rig.core, &rig.client, &source, "warm-live-status").await;
     rig.client.call(methods::QUEUE_MESSAGE, json!({
@@ -10331,7 +10339,7 @@ async fn coordinator_with_worker(rig: &Rig, op: &str) -> (String, String) {
 async fn finish_turn_at(rig: &Rig, chat: &str, op: &str, tokens: u64, hold_next: Option<&str>) {
     rig.mock.hold_matching(Some(op));
     continue_chat(rig, chat, op, op).await.unwrap();
-    wait_for(|| rig.core.sessions.turn_in_flight(chat), "the turn to start").await;
+    wait_for_prompt(rig, op, "the turn to start").await;
     rig.core.doc_host.open(chat).unwrap().doc().update_context_usage(Some(tokens), Some(1_000_000)).unwrap();
     rig.mock.hold_matching(hold_next);
     rig.mock.release();
@@ -10353,7 +10361,7 @@ async fn a_coordinating_chat_hands_off_at_the_absolute_limit_from_its_status_wit
     // pattern is swapped while a turn is starting.
     rig.mock.hold_matching(Some("for the Coordinator status"));
     continue_chat(&rig, &source, "abs-turn", "abs-turn [hold]").await.unwrap();
-    wait_for(|| rig.core.sessions.turn_in_flight(&source), "the limit turn to start").await;
+    wait_for_prompt(&rig, "abs-turn [hold]", "the limit turn to start").await;
     // 250k of a 1M window is 25%: only the absolute limit has fired.
     rig.core.doc_host.open(&source).unwrap().doc().update_context_usage(Some(250_000), Some(1_000_000)).unwrap();
     rig.mock.release();
@@ -10793,7 +10801,10 @@ async fn manager_handoff_with_held_rows(rig: &Rig) -> (String, String) {
     settle(rig, &source).await;
     rig.mock.hold_matching(Some("Recent decision context"));
     rig.client.call(methods::CONTINUE_CHAT_FOR_WORK_ITEM, json!({ "chatId": source, "prompt": { "text": "Recent decision context" }, "operationId": "held-turn" })).await.unwrap();
-    wait_for(|| rig.core.sessions.turn_in_flight(&source), "threshold turn start").await;
+    // The harness has the turn's prompt: a chat shows a turn in flight before
+    // it takes the message off its queue, and held notes queued in that gap
+    // are delivered with the work instead of staying held.
+    wait_for_prompt(rig, "Recent decision context", "threshold turn start").await;
     for (id, text) in [("held-1", "held one"), ("held-2", "held two")] {
         rig.core.doc_host.hold_message(&source, id, text, "peer-chat").await.unwrap();
     }
@@ -11201,7 +11212,8 @@ async fn after_takeover_only_the_successor_can_act_for_a_delegated_hand_off() {
     rig.mock.hold_matching(Some("deleg-busy"));
     continue_chat(&rig, &worker, "deleg-busy-worker", "deleg-busy-worker").await.unwrap();
     continue_chat(&rig, &coordinator, "deleg-busy-coordinator", "deleg-busy-coordinator").await.unwrap();
-    wait_for(|| rig.core.sessions.turn_in_flight(&worker) && rig.core.sessions.turn_in_flight(&coordinator), "both turns to start").await;
+    wait_for_prompt(&rig, "deleg-busy-worker", "the worker turn to start").await;
+    wait_for_prompt(&rig, "deleg-busy-coordinator", "the coordinator turn to start").await;
     let worker_lease = rig.core.sessions.agent_tokens().mint(&worker, "deleg-worker", SPACE, &rig.core.device_id);
     let lease = rig.core.sessions.agent_tokens().mint(&coordinator, "deleg-key", SPACE, &rig.core.device_id);
     let reply = call_tool(&rig, lease.token(), "hand_off_orchestrator", json!({
@@ -12312,7 +12324,7 @@ async fn a_coordinator_successor_gets_the_directive_list_and_a_substituted_statu
     let (old, new) = seed_slot_supersession(&rig).await;
     rig.mock.hold_matching(Some("for the Coordinator status"));
     continue_chat(&rig, &source, "dir-coord-turn", "dir-coord-turn [hold]").await.unwrap();
-    wait_for(|| rig.core.sessions.turn_in_flight(&source), "the limit turn to start").await;
+    wait_for_prompt(&rig, "dir-coord-turn [hold]", "the limit turn to start").await;
     rig.core.doc_host.open(&source).unwrap().doc().update_context_usage(Some(250_000), Some(1_000_000)).unwrap();
     rig.mock.release();
     wait_for(|| coordinator_nudges(&rig.mock) == 1, "the status request").await;

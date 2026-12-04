@@ -2,6 +2,7 @@
   - Automatic hand-off, missed under load: a fresh harness session cleared the chat's context usage only once its driver started, after the turn already showed as in flight. A usage report written in between was wiped, the turn was judged with no usage, and the hand-off never fired. The clear now happens before the run is published.
   - Automatic hand-off, late usage: a turn judged before its context usage arrived was marked judged for good. Usage that settles after the turn ends is now judged on the next recheck, and the "did not report its context window" notice is written once per turn.
   - Hand-off: rows held behind a successor's pending command now move forward as soon as the successor drains it, via a kick from the drain. A missed kick still lands on a backoff that is now capped at 8 s, where before it doubled up to 60 s.
+  - Quota, pinned policy: under the pinned (freeze) quota policy, the hard-cap drain no longer moves a worker to another provider at a turn boundary. Pinned work now stays on its provider and waits for room, as the policy says. Before, a worker was moved whenever another provider happened to have a reading with room.
   - Archived side chats: an archived side chat no longer re-drains its queue.
   - Wall-clock budget tests:
     - The tests: `mutations_stay_fast_on_a_large_local_registry`, `checkout_index_budget_and_no_changes` and `layout_budget_reuses_revision_and_bucket`.
@@ -10,3 +11,4 @@
   - Test fixes:
     - Rigs: the work_outline_launch, quota_probes and agent_tools rigs now wait for the chat, the turn, the hold or the live feed they then read, instead of assuming the order things happen in.
     - The run_command limit test gates its commands on files instead of `sleep`.
+    - Tests that hold a turn now wait until the harness has its prompt, not only until the chat shows a turn in flight. A chat shows the turn before the harness gets the prompt. In that gap, held notes were delivered with the work, and a hold released early carried over to the next turn.

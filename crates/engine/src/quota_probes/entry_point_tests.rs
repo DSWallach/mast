@@ -2766,6 +2766,24 @@ async fn antigravity_model_group_gating_wakes_reset_group_without_starvation_or_
     fixture.core.shutdown().await;
 }
 
+/// The hard-cap drain moves a worker only under failover. Pinned work freezes
+/// on its own provider, so there the drain has no cap to act on.
+#[tokio::test]
+async fn the_hard_cap_drain_leaves_pinned_work_on_its_provider() {
+    use crate::worker_swap::DrainQuota;
+    for (policy, drains) in [
+        (ProviderQuotaPolicy::BalancedFailover, true),
+        (ProviderQuotaPolicy::PinnedFreeze, false),
+    ] {
+        let fixture = Fixture::new(policy).await;
+        fixture.windows(Provider::ClaudeCode, &[("Session", 0.96, None), ("Week", 0.10, None)]);
+        fixture.poll();
+        let reading = QuotaView::new(fixture._quota.clone()).used_and_cap(HarnessId::ClaudeCode);
+        assert_eq!(reading.is_some_and(|(used, _)| used.is_some()), drains, "{policy:?}: {reading:?}");
+        fixture.core.shutdown().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_queued_message_delivers_across_transient_rate_limit_within_max_age() {
     let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
