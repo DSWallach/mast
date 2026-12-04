@@ -253,10 +253,10 @@ impl From<io::Error> for StartRefusal {
 
 /// The store's file name in the data dir.
 pub const STORE_FILE: &str = "mast-manager.json";
-/// Its name before 0.3.24.
-const LEGACY_STORE_FILE: &str = "mast-manager.json";
+/// Its old name, from when the role was the personal assistant.
+const LEGACY_STORE_FILE: &str = "personal-assistant.json";
 
-/// The store file in `data_dir`. A file from before 0.3.24 (and its
+/// The store file in `data_dir`. A file under the old name (and its
 /// `.corrupt` sidecar) is moved to the new name once, so the designation
 /// survives the upgrade. When both exist, the new file wins and the old one
 /// is removed. There is no way back: an older binary no longer finds it.

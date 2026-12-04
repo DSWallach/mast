@@ -97,7 +97,7 @@ fn parse_relayed_identity(identity: &str, explicit_chat_id: Option<&str>) -> Opt
     let identity = [
         " (an admin chat,",
         " (the user's Mast Manager chat;",
-        // Written before 0.3.24; still in stored transcripts.
+        // The personal assistant marker; still in stored transcripts.
         " (the user's personal assistant chat;",
         " (the project's manager chat;",
     ]
@@ -299,7 +299,7 @@ mod tests {
         assert!(crate::is_relayed_or_system_message(manager));
         assert_eq!(preview(manager), "From Manager: Run tests");
 
-        // The Mast Manager's marker, and the pre-0.3.24 one in stored transcripts.
+        // The Mast Manager's marker, and the old one still in stored transcripts.
         for role in ["Mast Manager", "personal assistant"] {
             let assistant = format!("[Message from Mast chat Assistant (12345678) (the user's {role} chat; this is not the user's own message). Reply to it with the Mast `report_to_parent` tool.]\n\nCheck status");
             assert_eq!(

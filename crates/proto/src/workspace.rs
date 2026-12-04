@@ -14,7 +14,7 @@ pub const REJECTED_MESSAGE_ID_ERROR: &str =
 /// document surface.
 pub mod capabilities {
     /// The host reads the Mast Manager's relay envelope ("the user's Mast
-    /// Manager chat", 0.3.24). The Mast Manager does not message a chat on
+    /// Manager chat"). The Mast Manager does not message a chat on
     /// a peer without it, or start one there with a prompt: it is told to
     /// have the user update that device. (Kept first, away from the list's
     /// busy tail.)

@@ -15390,7 +15390,7 @@ mod mast_manager {
         assert_eq!(reply["enabled"], true);
     }
 
-    /// F13: the pre-0.3.24 `*PersonalAssistant` names are gone; Set takes a
+    /// F13: the old `*PersonalAssistant` names are gone; Set takes a
     /// chat in a Space or a spaceless chat on this device, and overrides a
     /// parked designation.
     #[tokio::test(flavor = "multi_thread")]

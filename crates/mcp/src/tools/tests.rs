@@ -3363,7 +3363,7 @@ async fn whoami_reports_the_engine_authenticated_origin() {
     assert_eq!(me["authenticated"], false);
 }
 
-/// F18: whoami reports `mastManager`; the pre-0.3.24 `personalAssistant`
+/// F18: whoami reports `mastManager`; the old `personalAssistant`
 /// field is gone.
 #[tokio::test]
 async fn whoami_reports_mast_manager() {
