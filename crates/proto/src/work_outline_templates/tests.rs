@@ -229,7 +229,8 @@ fn instantiation_plan_is_ordered_and_flat() {
                 description: None
             },
             MarkProject {
-                path_id: "n0".into()
+                path_id: "n0".into(),
+                coordination: None,
             },
             SetWorkerDestination {
                 project_path_id: "n0".into(),

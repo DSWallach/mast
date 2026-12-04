@@ -78,13 +78,7 @@ pub(crate) fn lead_rows(
                     ChatIndicator::AwaitingInput => (working, waiting + 1),
                     _ => (working, waiting),
                 });
-            let state = match (role.state, digest.map(|d| d.status)) {
-                (StandingRoleState::HandingOff, _) => "handing off",
-                (_, Some(LeadDigestStatus::Blocked)) => "blocked",
-                (_, Some(LeadDigestStatus::Done)) => "done",
-                (_, Some(LeadDigestStatus::Unknown)) => "unknown",
-                _ => "in progress",
-            };
+            let state = role_state_label(role.state, digest);
             let status = match state {
                 "blocked" => Status::Waiting,
                 "done" => Status::Done,
@@ -128,6 +122,119 @@ fn subtree_chats(snapshot: &WorkOutlineSnapshot, item_id: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// A role's state as the Swarm section and the role tree word it.
+pub(crate) fn role_state_label(state: StandingRoleState, digest: Option<&LeadDigest>) -> &'static str {
+    match (state, digest.map(|d| d.status)) {
+        (StandingRoleState::HandingOff, _) => "handing off",
+        (_, Some(LeadDigestStatus::Blocked)) => "blocked",
+        (_, Some(LeadDigestStatus::Done)) => "done",
+        (_, Some(LeadDigestStatus::Unknown)) => "unknown",
+        _ => "in progress",
+    }
+}
+
+/// One row of the role tree: a role, the item it is scoped to, its state and
+/// last digest. `depth` counts the role-bearing levels above it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RoleTreeRow {
+    pub depth: usize,
+    pub kind: StandingRoleKind,
+    pub item_title: String,
+    pub chat_id: Option<String>,
+    pub state: &'static str,
+    pub summary: String,
+    pub blockers: usize,
+}
+
+/// The roles around `item_id`, project role first: the roles of its ancestors
+/// (top-down), then the roles scoped to the item or anything below it. Each
+/// level that holds a role indents its roles' children one step; an item with
+/// no role adds no level, so the tree reads project role > item roles >
+/// sub-roles. A role with no chat yet still shows (as a placeholder).
+pub(crate) fn role_tree_rows(
+    snapshot: &WorkOutlineSnapshot,
+    item_id: &str,
+    digests: &[LeadDigest],
+) -> Vec<RoleTreeRow> {
+    let mut ancestors = Vec::new();
+    let mut current = snapshot.item(item_id).and_then(|item| item.parent_work_item_id.clone());
+    for _ in 0..64 {
+        let Some(id) = current else { break };
+        current = snapshot.item(&id).and_then(|item| item.parent_work_item_id.clone());
+        ancestors.push(id);
+    }
+    ancestors.reverse();
+    let mut rows = Vec::new();
+    let mut depth = 0;
+    for id in &ancestors {
+        if push_roles_of(snapshot, id, depth, digests, &mut rows) {
+            depth += 1;
+        }
+    }
+    walk_roles(snapshot, item_id, depth, digests, &mut rows, 0);
+    rows
+}
+
+fn walk_roles(
+    snapshot: &WorkOutlineSnapshot,
+    item_id: &str,
+    depth: usize,
+    digests: &[LeadDigest],
+    rows: &mut Vec<RoleTreeRow>,
+    guard: usize,
+) {
+    if guard > 64 {
+        return;
+    }
+    let next = depth + usize::from(push_roles_of(snapshot, item_id, depth, digests, rows));
+    if let Some(item) = snapshot.item(item_id) {
+        for child in &item.child_ids {
+            walk_roles(snapshot, child, next, digests, rows, guard + 1);
+        }
+    }
+}
+
+/// Append the roles scoped to `item_id`; whether it holds a role that adds a
+/// level. A Reviewer or Verifier is a leaf under the item's nearest role: one
+/// level below the item's own Manager, Lead or Coordinator, or level with them
+/// (under the role above) when the item has none. It never adds a level.
+fn push_roles_of(
+    snapshot: &WorkOutlineSnapshot,
+    item_id: &str,
+    depth: usize,
+    digests: &[LeadDigest],
+    rows: &mut Vec<RoleTreeRow>,
+) -> bool {
+    let mut roles: Vec<_> = snapshot.standing_roles.iter().filter(|role| role.scope_item_id == item_id).collect();
+    roles.sort_by_key(|role| match role.role {
+        StandingRoleKind::Manager => 0,
+        StandingRoleKind::Assistant => 1,
+        StandingRoleKind::Lead => 2,
+        StandingRoleKind::Coordinator => 3,
+        StandingRoleKind::SpaceManager => 4,
+        StandingRoleKind::Reviewer => 5,
+        StandingRoleKind::Verifier => 6,
+    });
+    let levelled = roles.iter().any(|role| !role.role.is_check_role());
+    for role in &roles {
+        let depth = depth + usize::from(levelled && role.role.is_check_role());
+        // A digest is a Lead's report; Managers and Assistants have none.
+        let digest = (role.role == StandingRoleKind::Lead)
+            .then(|| digests.iter().find(|d| d.lead_item_id == role.scope_item_id))
+            .flatten();
+        rows.push(RoleTreeRow {
+            depth,
+            kind: role.role,
+            item_title: snapshot.item(item_id).map(|item| item.title.clone()).unwrap_or_else(|| item_id.to_owned()),
+            chat_id: role.current_chat_id.clone(),
+            state: role_state_label(role.state, digest),
+            summary: digest.map(|d| d.summary.clone()).unwrap_or_default(),
+            blockers: digest.map_or(0, |d| d.blockers.len()),
+        });
+    }
+    levelled
 }
 
 /// Whether `item_id` is `ancestor_id` or one of its descendants. Bounded so a
@@ -1037,6 +1144,7 @@ pub(crate) fn preview_snapshot(mut snapshot: WorkOutlineSnapshot) -> WorkOutline
         state: StandingRoleState::Idle,
         worker_model: None,
         read_only: None,
+        disabled_at_ms: None,
     };
     snapshot.standing_roles = vec![lead(API, "lead-api"), lead(UI, "lead-ui")];
     snapshot

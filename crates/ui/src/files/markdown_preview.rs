@@ -452,7 +452,25 @@ impl MarkdownPreview {
         }
     }
 
-    pub fn set_source(&mut self, mut source: String, truncated: bool, cx: &mut Context<Self>) {
+    pub fn set_source(&mut self, source: String, truncated: bool, cx: &mut Context<Self>) {
+        self.set_source_after(source, truncated, Duration::from_millis(120), cx);
+    }
+
+    /// Parse without the edit debounce. Snapshot fixtures use this: the
+    /// preview harness runs on gpui's test scheduler, which never fires the
+    /// debounce timer, so a debounced parse would stay on "Loading preview…".
+    #[cfg(feature = "snapshot")]
+    pub(crate) fn set_source_now(&mut self, source: String, truncated: bool, cx: &mut Context<Self>) {
+        self.set_source_after(source, truncated, Duration::ZERO, cx);
+    }
+
+    fn set_source_after(
+        &mut self,
+        mut source: String,
+        truncated: bool,
+        debounce: Duration,
+        cx: &mut Context<Self>,
+    ) {
         let clipped = source.len() > MAX_MARKDOWN_BYTES;
         if clipped {
             let mut end = MAX_MARKDOWN_BYTES;
@@ -475,9 +493,9 @@ impl MarkdownPreview {
         self.truncated = truncated || clipped;
         let parsed_source: Arc<str> = Arc::from(source.as_str());
         self.parse_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(120))
-                .await;
+            if !debounce.is_zero() {
+                cx.background_executor().timer(debounce).await;
+            }
             let (tree, highlights, anchors, block_lines) = cx
                 .background_executor()
                 .spawn(async move {
@@ -1247,6 +1265,14 @@ impl MarkdownPreview {
     /// `h1`-`h3` headings of the applied parse, targeted by block index.
     pub(crate) fn section_headings(&self) -> Vec<crate::artifacts::outline::RawHeading> {
         crate::artifacts::outline::markdown_headings(&self.tree)
+    }
+
+    /// The top-level block of the question card with this id (`Q-n`).
+    pub(crate) fn question_block(&self, id: &str) -> Option<usize> {
+        self.tree.blocks.iter().position(|top| {
+            matches!(&top.block, Block::Question(card)
+                if card.id.as_deref().is_some_and(|card_id| card_id.eq_ignore_ascii_case(id)))
+        })
     }
 
     /// Scroll block `ix` to the top of the preview.

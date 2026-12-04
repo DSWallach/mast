@@ -329,11 +329,6 @@ impl Shell {
             cx.notify();
             return true;
         }
-        if let Some(page) = self.overview_page.clone()
-            && page.update(cx, |page, cx| page.dismiss_assistant_chooser(cx))
-        {
-            return true;
-        }
         if self.spaces_menu.is_open() {
             self.close_spaces_menu(cx);
             return true;
@@ -445,6 +440,15 @@ impl Shell {
             && let Some(page) = self.scheduled_pane_page(cx)
         {
             page.update(cx, |page, cx| page.close_pane(cx));
+            cx.stop_propagation();
+            return;
+        }
+        if event.keystroke.key == "escape"
+            && !modifiers.modified()
+            && !self.overlay_owns_keyboard(cx)
+            && let Some(view) = self.review_pane_page(cx)
+        {
+            view.update(cx, |view, cx| view.close_pane(cx));
             cx.stop_propagation();
             return;
         }

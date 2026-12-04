@@ -114,7 +114,7 @@ fn the_project_toggle_and_worker_destination_send_updates_and_are_not_undoable(
         instruction_fixture::snapshot("s1"),
         reply_ok,
     );
-    let details = open_details(&overview, vcx, HOUSEKEEPING);
+    let details = open_details_expanded(&overview, vcx, HOUSEKEEPING);
     let at = vcx
         .debug_bounds("work-item-project-toggle")
         .expect("project toggle")
@@ -124,6 +124,13 @@ fn the_project_toggle_and_worker_destination_send_updates_and_are_not_undoable(
     let last = calls.lock().unwrap().last().cloned().unwrap();
     assert_eq!(last["op"], "updateWorkItem");
     assert_eq!(last["changes"]["isProject"], true);
+    assert_eq!(last["changes"]["coordination"], serde_json::json!({"kind":"off"}));
+
+    let at = vcx.debug_bounds("project-coordination-manager").expect("Manager choice").center();
+    vcx.simulate_click(at, gpui::Modifiers::default());
+    vcx.run_until_parked();
+    let last = calls.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(last["changes"]["coordination"], serde_json::json!({"kind":"manager", "delegate":true}));
 
     details.update(vcx, |d, cx| {
         d.set_worker_destination(Some("tickets".into()), cx)
@@ -162,7 +169,7 @@ fn project_page_queue_section_shows_who_paused_and_why(cx: &mut gpui::TestAppCon
         chat_id: None,
     });
     let (overview, _, vcx) = instruction_overview(cx, dir.path(), snapshot, reply_ok);
-    let _details = open_details(&overview, vcx, HOUSEKEEPING);
+    let _details = open_details_expanded(&overview, vcx, HOUSEKEEPING);
     assert!(vcx.debug_bounds("work-queue-pause-toggle").is_some());
     assert!(vcx.debug_bounds("work-queue-pause-note").is_some());
 }
@@ -173,7 +180,7 @@ fn project_page_queue_section_has_no_note_for_a_running_queue(cx: &mut gpui::Tes
     let mut snapshot = instruction_fixture::snapshot("s1");
     snapshot.items.iter_mut().find(|item| item.id == HOUSEKEEPING).unwrap().is_project = true;
     let (overview, _, vcx) = instruction_overview(cx, dir.path(), snapshot, reply_ok);
-    let _details = open_details(&overview, vcx, HOUSEKEEPING);
+    let _details = open_details_expanded(&overview, vcx, HOUSEKEEPING);
     assert!(vcx.debug_bounds("work-queue-pause-toggle").is_some());
     assert!(vcx.debug_bounds("work-queue-pause-note").is_none());
 }
@@ -388,6 +395,7 @@ fn manager_slot_flow_adopts_a_chat_shows_its_settings_and_hands_it_off(cx: &mut 
         state: mast_proto::StandingRoleState::Idle,
         worker_model: None,
         read_only: None,
+        disabled_at_ms: None,
     });
     set(vcx, &snapshot);
     assert!(row_bounds(vcx, "project-manager-use-existing".into()).is_none());

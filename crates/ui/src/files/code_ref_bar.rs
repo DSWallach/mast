@@ -475,6 +475,7 @@ mod tests {
             state.local_device_id = Some("local".into());
             state.chats.push(mast_proto::Chat {
                 standing_role_successor: None,
+                launch_role: None,
                 hand_off_from: None,
                 id: "a".into(), device_id: "local".into(), title: None, archived: false,
                 cwd: Some("/file-repo".into()), branch: None, checkout_id: Some("file-checkout".into()),

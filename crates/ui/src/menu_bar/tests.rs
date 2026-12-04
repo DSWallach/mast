@@ -777,6 +777,21 @@ fn empty_requests_do_not_offer_dismiss_all() {
 }
 
 #[test]
+fn directives_line_sits_under_the_title_and_only_when_a_card_is_open() {
+    let mut view = menu(&snapshot(&[]), None, None);
+    let before = view.clone();
+    insert_directives_line(&mut view, None);
+    assert_eq!(view, before);
+    insert_directives_line(&mut view, Some("Directives: 4 to review \u{b7} confirms 5h".into()));
+    assert!(matches!(&view.items[0], Item::Title(_)));
+    assert_eq!(
+        view.items[1],
+        Item::Line { text: Styled::plain("Directives: 4 to review \u{b7} confirms 5h"), indent: 0 }
+    );
+    assert_eq!(view.items.len(), before.items.len() + 1);
+}
+
+#[test]
 fn request_choices_are_limited_to_three_and_require_an_available_chat() {
     use mast_proto::work_outline_user_actions::{RequestOption, UserActionKind};
     let options: Vec<_> = (0..5).map(|id| RequestOption {

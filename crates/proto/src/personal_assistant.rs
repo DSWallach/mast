@@ -1,8 +1,8 @@
-//! The personal assistant chat: one user-designated chat per device whose
-//! agent tools may read every other chat, in every Space. The widening is
-//! read-only (list, get, read); sends, interrupts and archives keep their
-//! normal reach. Only the user sets or clears it (IPC RPCs); no agent tool
-//! does.
+//! The Mast Manager (formerly the personal assistant): one user-designated
+//! chat per device whose agent tools reach every chat, in every Space. Only
+//! the user sets, clears, enables, disables or starts it (IPC RPCs); no agent
+//! tool does. The module and wire names keep "personal assistant" so older
+//! clients and stored files still work.
 //!
 //! A scheduled-task run designates its task: every run of that task is the
 //! assistant, and the sidebar shows (and opens) the latest one.
@@ -21,6 +21,11 @@ pub struct PersonalAssistant {
     /// Set when that chat is a scheduled-task run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduled_task: Option<PersonalAssistantTask>,
+    /// The chats this designation was handed off from, oldest first (at
+    /// most [`PersonalAssistant::CHAIN_CAP`]). History only: a chat in the
+    /// chain is not the Mast Manager.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chain: Vec<String>,
 }
 
 /// The scheduled task behind the designation, keyed like
@@ -35,6 +40,18 @@ pub struct PersonalAssistantTask {
 }
 
 impl PersonalAssistant {
+    /// The most predecessors [`Self::chain`] keeps.
+    pub const CHAIN_CAP: usize = 32;
+
+    /// Record a hand-off from `from`: append it to the chain (once), keeping
+    /// the newest [`Self::CHAIN_CAP`].
+    pub fn push_chain(&mut self, from: &str) {
+        self.chain.retain(|id| id != from);
+        self.chain.push(from.to_owned());
+        let excess = self.chain.len().saturating_sub(Self::CHAIN_CAP);
+        self.chain.drain(..excess);
+    }
+
     pub fn for_chat(chat: &Chat, designated_at_ms: i64) -> Self {
         Self {
             chat_id: chat.id.clone(),
@@ -44,6 +61,7 @@ impl PersonalAssistant {
                 device_id: chat.device_id.clone(),
                 space_id: chat.space_id.clone(),
             }),
+            chain: Vec::new(),
         }
     }
 
@@ -114,13 +132,36 @@ impl PersonalAssistant {
     }
 }
 
-/// Reply of `GetPersonalAssistant`, `SetPersonalAssistant` and
-/// `ClearPersonalAssistant`.
+/// Reply of the Mast Manager RPCs (`GetMastManager`, `SetMastManager`,
+/// `ClearMastManager`, `SetMastManagerEnabled`, `StartMastManager`) and
+/// their `*PersonalAssistant` aliases.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersonalAssistantReply {
+    /// The designation, when it resolves to an unarchived chat. Absent when
+    /// there is none, when it is disabled (parked), or when its chat is
+    /// archived or gone: the UI then offers Start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assistant: Option<PersonalAssistant>,
+    /// Whether the Mast Manager is turned on for this device. An engine that
+    /// predates it omits the field; read that as "on when designated".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+}
+
+/// Params of `SetMastManagerEnabled`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetMastManagerEnabledParams {
+    pub enabled: bool,
+}
+
+/// Params of `StartMastManager`. A retry with the same key returns the same
+/// chat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartMastManagerParams {
+    pub idempotency_key: String,
 }
 
 #[cfg(test)]
@@ -205,5 +246,20 @@ mod tests {
         let saved: PersonalAssistant =
             serde_json::from_str(r#"{"chatId":"c1","designatedAtMs":5}"#).unwrap();
         assert_eq!(saved.scheduled_task, None);
+        assert!(saved.chain.is_empty());
+    }
+
+    #[test]
+    fn the_chain_dedupes_and_keeps_the_newest_32() {
+        let mut assistant: PersonalAssistant =
+            serde_json::from_str(r#"{"chatId":"c1","designatedAtMs":5}"#).unwrap();
+        for n in 0..40 {
+            assistant.push_chain(&format!("c{n}"));
+        }
+        assistant.push_chain("c20");
+        assert_eq!(assistant.chain.len(), PersonalAssistant::CHAIN_CAP);
+        assert_eq!(assistant.chain.last().map(String::as_str), Some("c20"));
+        assert_eq!(assistant.chain.iter().filter(|id| *id == "c20").count(), 1);
+        assert!(!assistant.chain.contains(&"c7".to_owned()));
     }
 }

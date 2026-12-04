@@ -95,6 +95,7 @@ impl Shell {
                         .last_message_at
                         .unwrap_or(chat.created_at)
                         .timestamp_millis(),
+                    launch_role: chat.launch_role,
                     tool_failures: state
                         .session_for(&chat.id)
                         .and_then(|s| s.last_turn_tool_failures.clone()),
@@ -161,6 +162,10 @@ impl Shell {
                 outline.update(cx, |outline, cx| {
                     outline.reassociate_chat(space_id, chat_id, work_item_id.clone(), cx)
                 });
+            }
+            DetailsEvent::SetRole { space_id, item_id, choice } => {
+                let (space_id, item_id, choice) = (space_id.clone(), item_id.clone(), *choice);
+                this.open_set_role(&space_id, &item_id, choice, cx);
             }
             DetailsEvent::StartChat { space_id, item_id } => {
                 let page = this.ensure_overview_page(cx);

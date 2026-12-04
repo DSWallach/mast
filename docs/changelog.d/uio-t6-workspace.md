@@ -1,0 +1,3 @@
+- Folded tool rows now end with a count: output lines, or `+A −D` for an edit.
+- The command palette groups results under Actions, Chats and Items & artifacts, finds work items and artifacts by title, and opens the selection in the right pane with ⌘↩. Guided shows a key legend at the foot of the palette.
+- The running-chats popover lists Builds first. Compact shows only the live build queue.

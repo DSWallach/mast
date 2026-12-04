@@ -237,9 +237,7 @@ impl Shell {
 
     fn open_running_chat_in_pane(&mut self, chat_id: String, cx: &mut Context<Self>) {
         self.running.open = false;
-        let page = self.ensure_overview_page(cx);
-        self.open_overview(cx);
-        page.update(cx, |overview, cx| overview.open_chat_panel(chat_id, cx));
+        self.open_chat_in_overview_pane(chat_id, cx);
     }
 
     fn toggle_running_fold(&mut self, key: &str, cx: &mut Context<Self>) {
@@ -338,7 +336,7 @@ impl Shell {
                     if key == "up" { -1 } else { 1 },
                 );
             }
-            "enter" => self.activate_running(modifiers.platform, window, cx),
+            "enter" => self.activate_running(modifiers.secondary(), window, cx),
             "right" => self.fold_running_selected(true, cx),
             "left" => self.fold_running_selected(false, cx),
             "i" if !modifiers.platform && !modifiers.control && !modifiers.alt => {
@@ -665,6 +663,8 @@ impl Shell {
             list =
                 list.child(self.render_running_section(section, selected.as_deref(), &theme, cx));
         }
+        let builds = self.render_builds_block(&theme, cx);
+        let has_builds = builds.is_some();
         let card = popover::popover_card(&theme)
             .w(px(CARD_WIDTH))
             .flex()
@@ -685,9 +685,12 @@ impl Shell {
                     .text_color(theme.text_muted)
                     .child(SharedString::from(snapshot.headline())),
             )
+            // Builds come first (R10): the queue is the popover's busiest
+            // question, then restarts, interruptions and the chat list.
+            .children(builds)
             .children(self.render_restart_banner(&snapshot, &theme, cx))
             .children(self.render_interrupted_block(&theme, cx))
-            .children(self.render_builds_block(&theme, cx))
+            .when(has_builds, |card| card.child(running_group_header(&theme, "Chats")))
             .child(list)
             .child(running_key_hints(&theme));
         Some(popover::menu_at(
@@ -701,7 +704,12 @@ impl Shell {
     /// The Space Builds panel: the device's build queue, with cancel, log and the owning chat.
     /// Absent while nothing has ever queued a build (no jobs, no quiet window).
     fn render_builds_block(&mut self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let model = self.builds_model(cx)?;
+        let mut model = self.builds_model(cx)?;
+        // Compact keeps the live queue only; finished builds stay in Minimal
+        // and Guided.
+        if !theme.ui_style.behavior.secondary_surfaces {
+            model.recent.clear();
+        }
         Some(build_watch::panel::render(
             &model,
             self.running.builds_log.as_ref(),
@@ -1256,7 +1264,7 @@ impl Shell {
             .pl(px(8.0 + 16.0 * f32::from(row.depth)))
             .on_click(
                 cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
-                    if event.modifiers().platform {
+                    if event.modifiers().secondary() {
                         this.open_running_chat_in_pane(pane_id.clone(), cx);
                     } else {
                         this.open_running_chat(chat_id.clone(), window, cx);
@@ -1422,6 +1430,20 @@ fn running_key_hints(theme: &Theme) -> AnyElement {
         .into_any_element()
 }
 
+/// A group header inside the running popover, matching the Builds block's
+/// title (R10).
+fn running_group_header(theme: &Theme, label: &'static str) -> gpui::Div {
+    div()
+        .debug_selector(move || format!("running-group-{label}"))
+        .px(px(8.0))
+        .pt(px(8.0))
+        .pb(px(2.0))
+        .text_size(crate::typography::ui_rems(crate::typography::CAPTION_SIZE))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(theme.text_faint)
+        .child(label)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1481,6 +1503,7 @@ mod tests {
             scheduled_task: None,
             scheduled_task_info: None,
             standing_role_successor: None,
+            launch_role: None,
             hand_off_from: None,
             parent_chat_id: parent.map(str::to_owned),
             side_of: None,
@@ -1844,6 +1867,34 @@ mod tests {
         press(&shell, cx, "enter");
         shell.read_with(cx, |shell, cx| {
             assert!(!shell.running.open, "opening closes the popover");
+            assert_eq!(shell.state.read(cx).selected_chat.as_deref(), Some("c1"));
+        });
+    }
+
+    #[gpui::test]
+    fn mod_enter_opens_the_highlighted_chat(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (shell, cx) = test_shell(cx, dir.path());
+        seed(&shell, cx, 3);
+        shell.update_in(cx, |shell, window, cx| {
+            shell.toggle_running_chats(window, cx)
+        });
+        redraw(cx);
+        press(&shell, cx, "down");
+        assert_eq!(selected(&shell, cx).as_deref(), Some("c1"));
+        // ⌘↩ on macOS, Ctrl+Enter elsewhere (`Modifiers::secondary`).
+        press(&shell, cx, &crate::settings::platform_combo("mod-enter"));
+        cx.run_until_parked();
+        shell.read_with(cx, |shell, cx| {
+            assert!(!shell.running.open, "opening closes the popover");
+            // The Overview lives in the sidebar, so the chat opens on the
+            // chat route rather than in an Overview chat panel.
+            assert!(matches!(shell.route, Route::Chat));
+            let page = shell
+                .overview_page
+                .as_ref()
+                .expect("the overview page exists");
+            assert!(!page.read(cx).is_chat_panel_open());
             assert_eq!(shell.state.read(cx).selected_chat.as_deref(), Some("c1"));
         });
     }

@@ -147,6 +147,8 @@ pub(crate) enum FrameCommand<'a> {
     Scroll(usize),
     /// Zoom the page to this level, around the middle of the view.
     Zoom(f32),
+    /// Scroll the plan question with this id (`Q-n`) to the top and focus it.
+    Question(&'a str),
 }
 
 /// The script that sends `command` to the frame through the outer document.
@@ -157,6 +159,7 @@ pub(crate) fn command_script(command: &FrameCommand) -> String {
         FrameCommand::Clear => serde_json::json!({ "mastClear": true }),
         FrameCommand::Scroll(n) => serde_json::json!({ "mastScroll": n }),
         FrameCommand::Zoom(level) => serde_json::json!({ "mastZoom": level }),
+        FrameCommand::Question(id) => serde_json::json!({ "mastQuestion": id }),
     };
     // JSON is valid JS except U+2028 / U+2029 in old engines; escape them.
     let json = message
@@ -283,6 +286,11 @@ pub(crate) const FRAME_SCRIPT: &str = r##"(() => {
     else if ("mastGoto" in d) goto(d.mastGoto);
     else if ("mastClear" in d) clear();
     else if ("mastScroll" in d) { const h = heads()[d.mastScroll]; if (h) h.scrollIntoView({ block: "start" }); }
+    else if ("mastQuestion" in d) {
+      const id = String(d.mastQuestion).toUpperCase();
+      const q = Array.from(document.querySelectorAll("[data-mast-question]")).find((el) => (el.getAttribute("data-mast-question") || "").trim().toUpperCase() === id);
+      if (q) { q.scrollIntoView({ block: "start" }); if (!q.hasAttribute("tabindex")) q.setAttribute("tabindex", "-1"); q.focus({ preventScroll: true }); }
+    }
   });
   let t = 0;
   window.addEventListener("scroll", () => { clearTimeout(t); t = setTimeout(report, 80); }, { passive: true, capture: true });
@@ -437,6 +445,10 @@ mod tests {
         assert_eq!(
             command_script(&FrameCommand::Scroll(2)),
             "window.__mastFrameCmd&&window.__mastFrameCmd({\"mastScroll\":2});"
+        );
+        assert_eq!(
+            command_script(&FrameCommand::Question("Q-2")),
+            "window.__mastFrameCmd&&window.__mastFrameCmd({\"mastQuestion\":\"Q-2\"});"
         );
         assert_eq!(
             command_script(&FrameCommand::Clear),

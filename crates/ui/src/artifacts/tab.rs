@@ -28,6 +28,7 @@ use mast_proto::{
 };
 
 pub(crate) mod comments_view;
+mod contents_rail;
 pub(crate) mod compare_view;
 pub(crate) mod find_view;
 mod export_view;
@@ -248,6 +249,8 @@ pub(crate) enum Presenter {
     Image,
     Options,
     Review,
+    /// The Space Manager's briefing (`space-status`).
+    SpaceStatus,
     Text,
     Source,
     Compare,
@@ -286,6 +289,13 @@ pub(crate) struct ArtifactTab {
     _export: Option<Task<()>>,
     notice: Option<String>,
     busy: bool,
+    /// A briefing ask is on its way to the Space Manager: the Ask buttons
+    /// stay disabled until it is delivered or fails, so a double click
+    /// doesn't send it twice.
+    briefing_ask_pending: bool,
+    /// The briefing's id → item index, kept for one outline snapshot
+    /// revision so a render doesn't rescan the outline per project.
+    briefing_index: std::cell::RefCell<Option<Rc<crate::overview::space_briefing::OutlineIndex>>>,
     web: Option<Box<dyn ArtifactWebHost>>,
     web_factory: WebHostFactory,
     markdown: Option<Entity<crate::files::markdown_preview::MarkdownPreview>>,
@@ -448,6 +458,8 @@ impl ArtifactTab {
             _export: None,
             notice: None,
             busy: false,
+            briefing_ask_pending: false,
+            briefing_index: Default::default(),
             web: None,
             web_factory,
             markdown: None,
@@ -529,6 +541,12 @@ impl ArtifactTab {
             || self.side_shows_web()
     }
 
+    /// Tests: whether a briefing ask is on its way (Ask buttons disabled).
+    #[cfg(test)]
+    pub(crate) fn briefing_ask_pending(&self) -> bool {
+        self.briefing_ask_pending
+    }
+
     /// The component the body renders with right now.
     pub(crate) fn presenter(&self) -> Presenter {
         match self.mode {
@@ -548,6 +566,7 @@ impl ArtifactTab {
             (_, Some(ArtifactBody::Image { .. })) => Presenter::Image,
             (_, Some(ArtifactBody::Options(_))) => Presenter::Options,
             (_, Some(ArtifactBody::Review(_))) => Presenter::Review,
+            (_, Some(ArtifactBody::SpaceStatus(_) | ArtifactBody::SpaceStatusInvalid(_))) => Presenter::SpaceStatus,
             (_, Some(ArtifactBody::Text(_))) => Presenter::Text,
             (_, Some(ArtifactBody::Invalid(message))) => Presenter::Message(message.clone()),
             _ if self.loading => Presenter::Loading,
@@ -620,14 +639,14 @@ impl ArtifactTab {
         cx: &mut Context<Self>,
     ) {
         self.loading = false;
-        let kind = self
+        let (kind, role) = self
             .artifact(cx)
-            .map(|artifact| artifact.kind)
+            .map(|artifact| (artifact.kind, artifact.role))
             .unwrap_or_default();
         self.body = reply
             .as_ref()
             .ok()
-            .map(|reply| model::body_for(kind, reply));
+            .map(|reply| model::body_for_role(kind, role.as_deref(), reply));
         self.content = Some(reply);
         self.present(window, cx);
         cx.emit(ArtifactTabEvent::Changed);
@@ -667,6 +686,8 @@ impl ArtifactTab {
             }
             ArtifactBody::Options(_)
             | ArtifactBody::Review(_)
+            | ArtifactBody::SpaceStatus(_)
+            | ArtifactBody::SpaceStatusInvalid(_)
             | ArtifactBody::Text(_)
             | ArtifactBody::Invalid(_) => {}
         }
@@ -1528,6 +1549,11 @@ impl ArtifactTab {
                     .children(highlights)
                     .into_any_element()
             }
+            Presenter::SpaceStatus => match &self.body {
+                Some(ArtifactBody::SpaceStatus(status)) => self.render_space_status(Ok(status), theme, cx),
+                Some(ArtifactBody::SpaceStatusInvalid(error)) => self.render_space_status(Err(error), theme, cx),
+                _ => message("Loading\u{2026}".into()),
+            },
             Presenter::Text => match &self.body {
                 Some(ArtifactBody::Text(text)) => {
                     Self::render_text(text.clone(), theme, "artifact-text")
@@ -1540,6 +1566,156 @@ impl ArtifactTab {
             },
             Presenter::Compare => self.render_compare(theme, cx),
             Presenter::SideBySide => self.render_side_by_side(theme, cx),
+        }
+    }
+}
+
+/// Send a briefing ask to the Space Manager holder as a plain chat message:
+/// the composer's `queueMessage` path, which starts a Turn when the chat is
+/// idle and holds the row while it works. Unlike `deliver_user_message` it
+/// needs no Work Outline assignment, which a Space Manager holder lacks.
+/// The error is user-readable.
+pub(crate) fn send_briefing_ask<T: 'static>(
+    state: gpui::Entity<AppState>,
+    chat_id: String,
+    message: String,
+    cx: &mut Context<T>,
+) -> Task<Result<(), String>> {
+    let (supported, actions) = {
+        let state = state.read(cx);
+        let capability = mast_proto::capabilities::MESSAGE_QUEUE_V1;
+        let supported = state.engine().is_none_or(|engine| {
+            engine.engine_info().supports(capability) && state.chat_host_supports(&chat_id, capability)
+        });
+        (supported, state.work_outline_actions())
+    };
+    if !supported {
+        return Task::ready(Err("Update the chat\u{2019}s engine to receive messages from the briefing.".into()));
+    }
+    let message_id = crate::work_outline::actions::new_operation_id();
+    cx.background_spawn(async move {
+        actions
+            .queue_message(&chat_id, &message, Some(&message_id))
+            .await
+            .map(drop)
+            .map_err(|error| crate::composer::instruction_reset::send_failure_text(&error.message))
+    })
+}
+
+impl ArtifactTab {
+    /// A briefing ask has settled. Delivered, the Space Manager's chat opens
+    /// so the user sees the turn it starts. Not delivered, the user stays on
+    /// the briefing and a toast says why, with a button to the chat; without
+    /// a Shell (tests, a detached tab) the tab's own notice says it.
+    pub(super) fn briefing_ask_settled(&mut self, chat_id: String, result: Result<(), String>, cx: &mut Context<Self>) {
+        let shell = self.shell.as_ref().and_then(|shell| shell.upgrade());
+        match (result, shell) {
+            (Ok(()), Some(shell)) => shell.update(cx, |shell, cx| shell.open_chat(chat_id, cx)),
+            (Ok(()), None) => {}
+            (Err(error), shell) => {
+                let text = format!("The Space Manager wasn\u{2019}t told: {error}");
+                match shell {
+                    Some(shell) => shell.update(cx, |shell, cx| {
+                        shell.show_notice(text, Some(("Open the Space Manager".into(), chat_id)), cx)
+                    }),
+                    None => self.notice = Some(text),
+                }
+            }
+        }
+    }
+
+    /// The Space Manager's briefing. An ask's button sends the Space
+    /// Manager holder chat "<action> · <title> [<dedupeKey>]" (disabled with
+    /// no holder); a project chip opens the project item, a role pill its chat.
+    /// With the Space Manager off it shows the off card; an invalid document
+    /// shows the error card with Retry.
+    fn render_space_status(
+        &self,
+        status: Result<&mast_proto::SpaceStatus, &String>,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use crate::overview::space_briefing::{
+            BriefingAction, BriefingNotice, OutlineIndex, briefing_view, render_briefing, render_notice,
+        };
+        let space_id = self.artifact(cx).map(|artifact| artifact.space_id).unwrap_or_default();
+        let state = self.state.read(cx);
+        let snapshot = state.work_outline(&space_id).snapshot().cloned();
+        let summary = snapshot.as_deref().map(crate::settings::space_manager::summary);
+        let enabled = summary.as_ref().is_none_or(|summary| summary.enabled);
+        let holder = summary.and_then(|summary| summary.chat_id);
+        let title = |chat_id: &str| {
+            state
+                .chats
+                .iter()
+                .find(|chat| chat.id == chat_id)
+                .and_then(|chat| chat.title.clone())
+                .filter(|title| !title.trim().is_empty())
+        };
+        let notice = match status {
+            _ if !enabled => Some(BriefingNotice::Off),
+            Err(error) => Some(BriefingNotice::Error(error.clone())),
+            Ok(_) => None,
+        };
+        let index = snapshot.as_deref().map(|snapshot| {
+            let mut cached = self.briefing_index.borrow_mut();
+            match cached.as_ref() {
+                Some(index) if index.is_for(snapshot) => index.clone(),
+                _ => cached.insert(Rc::new(OutlineIndex::new(snapshot))).clone(),
+            }
+        });
+        let view = status
+            .ok()
+            .map(|status| briefing_view(status, model::now_ms(), snapshot.as_deref(), index.as_deref(), &title));
+        let shell = self.shell.clone();
+        let app_state = self.state.clone();
+        let this = cx.entity().downgrade();
+        let can_ask = holder.is_some() && !self.briefing_ask_pending;
+        let on_action = Rc::new(move |action: BriefingAction, window: &mut Window, cx: &mut App| {
+            let shell = shell.as_ref().and_then(|shell| shell.upgrade());
+            match action {
+                BriefingAction::Ask { message } => {
+                    let Some(chat_id) = holder.clone() else { return };
+                    let state = app_state.clone();
+                    this.update(cx, |tab, cx| {
+                        if tab.briefing_ask_pending {
+                            return;
+                        }
+                        tab.briefing_ask_pending = true;
+                        cx.notify();
+                        let delivery = send_briefing_ask(state, chat_id.clone(), message, cx);
+                        cx.spawn(async move |this, cx| {
+                            let result = delivery.await;
+                            this.update(cx, |tab, cx| {
+                                tab.briefing_ask_pending = false;
+                                tab.briefing_ask_settled(chat_id, result, cx);
+                                cx.notify();
+                            })
+                            .ok();
+                        })
+                        .detach();
+                    })
+                    .ok();
+                }
+                BriefingAction::OpenProject(item_id) => {
+                    if let Some(shell) = shell {
+                        let space_id = space_id.clone();
+                        shell.update(cx, |shell, cx| shell.open_work_item_in_overview(space_id, item_id, cx));
+                    }
+                }
+                BriefingAction::OpenChat(chat_id) => {
+                    if let Some(shell) = shell {
+                        shell.update(cx, |shell, cx| shell.open_chat(chat_id, cx));
+                    }
+                }
+                BriefingAction::Retry => {
+                    this.update(cx, |tab, cx| tab.load(None, window, cx)).ok();
+                }
+            }
+        });
+        match (notice, view) {
+            (None, Some(view)) => render_briefing(&view, can_ask, theme, on_action),
+            (notice, _) => render_notice(&notice.unwrap_or(BriefingNotice::NotYet), theme, on_action),
         }
     }
 }
@@ -1581,6 +1757,19 @@ impl gpui::Render for ArtifactTab {
         self.track_questions(&artifact, window, cx);
         let badges = self.render_badges(&artifact, &theme, cx);
         let plan_linear = self.render_plan_linear(&artifact, &theme, cx);
+        // Help card on a pinned plan (R18). T13 may revise the copy.
+        let plan_help = artifact
+            .pinned_as_plan
+            .then(|| {
+                crate::components::help_card(
+                    "artifact-plan",
+                    "Plan",
+                    "This artifact is the work item's pinned plan: agents working on the item read it. Answer its open questions where they appear; the contents rail jumps to each section and question.",
+                    &theme,
+                    cx,
+                )
+            })
+            .flatten();
         let header = self.render_header(&artifact, &theme, cx);
         let toolbar = self.render_toolbar(&artifact, &theme, cx);
         let picker = self.render_picker(&artifact, &theme, cx);
@@ -1616,7 +1805,7 @@ impl gpui::Render for ArtifactTab {
         });
         let body = self.render_body(&theme, window, cx);
         let find_bar = self.render_find_bar(&theme, cx);
-        let body = self.with_section_index(body, &theme, window, cx);
+        let body = self.with_section_index(body, &artifact, &theme, window, cx);
         let body = self.with_comments_panel(body, &artifact, &theme, cx);
         let question_batch_bar = self.render_question_batch_bar(&artifact, &theme, cx);
         self.with_find_keys(root, cx)
@@ -1638,6 +1827,7 @@ impl gpui::Render for ArtifactTab {
             .child(header)
             .children(badges)
             .children(plan_linear)
+            .children(plan_help)
             .child(toolbar)
             .children(picker)
             .children(notice)
@@ -1652,8 +1842,8 @@ pub(crate) fn snapshot_fixture(window: &mut Window, cx: &mut App) -> Entity<impl
     let id = "00000000000000000000000000000001".to_owned();
     let artifact = ArtifactView {
         id: id.clone(), space_id: "fixture-space".into(), device_id: "fixture-device".into(),
-        title: "Workspace review".into(), kind: ArtifactKind::HtmlPage,
-        stored_path: "/fixture/review.html".into(), current_revision: 2,
+        title: "Mast UI overhaul · plan".into(), kind: ArtifactKind::Markdown,
+        stored_path: ".mast/artifacts/fixture/plan.md".into(), current_revision: 2, pinned_as_plan: true,
         revisions: vec![mast_proto::ArtifactRevision { id: 2, by: mast_proto::WorkOutlineActor { kind: mast_proto::WorkOutlineActorKind::Agent, ..Default::default() }, ..Default::default() }, mast_proto::ArtifactRevision { id: 1, ..Default::default() }],
         ..Default::default()
     };
@@ -1677,8 +1867,31 @@ pub(crate) fn snapshot_fixture(window: &mut Window, cx: &mut App) -> Entity<impl
     cx.new(|cx| {
         let mut tab = ArtifactTab::new(state, None, id, BrowserWebHost::factory(), window, cx);
         tab._load = None;
-        tab.loading = false;
-        tab.body = Some(ArtifactBody::Text("Review the workspace\n\nAll checks passed.".into()));
+        // A pinned plan with sections and questions, so the contents rail
+        // (R18) shows its index, questions and (Guided) revisions.
+        let content = "# Mast UI overhaul\n\n## 1. Goals\n\nOne shell, three columns.\n\n\
+## 2. Pages\n\nWorkspace, Overview sidebar, item page.\n\n\
+> [!question] Q-1 · Which density is the default?\n> blocking: true\n> status: open\n\n\
+## 3. Tickets\n\n| ID | Ticket |\n| --- | --- |\n| T1 | Baseline screenshots |\n\n\
+> [!question] Q-2 · Should Needs you list all Spaces?\n> status: open\n\n\
+## 4. Acceptance\n\nEvery page has a screenshot in light and dark.\n";
+        let reply = mast_proto::ArtifactContentReply {
+            artifact_id: tab.artifact_id.clone(),
+            kind: ArtifactKind::Markdown,
+            revision: 2,
+            hash: "fixture".into(),
+            mime_type: "text/markdown".into(),
+            encoding: mast_proto::ArtifactContentEncoding::Utf8,
+            content: content.into(),
+            size_bytes: content.len() as u64,
+            wrapper_html: None,
+        };
+        tab.loaded(Ok(reply), window, cx);
+        // Re-parse without the debounce: the preview harness's test scheduler
+        // never fires the timer, so the debounced parse would never land.
+        if let (Some(preview), Some(ArtifactBody::Markdown(text))) = (tab.markdown.clone(), tab.body.clone()) {
+            preview.update(cx, |preview, cx| preview.set_source_now(text, false, cx));
+        }
         tab
     })
 }
@@ -1792,5 +2005,57 @@ impl ArtifactWebHost for FakeWebHost {
 
     fn forward_escape(&mut self, on: bool, _: &mut App) {
         self.probe.escape_forwarded.set(on);
+    }
+}
+
+#[cfg(test)]
+mod briefing_ask_tests {
+    use futures::FutureExt as _;
+    use gpui::{AppContext as _, IntoElement, ParentElement as _};
+
+    /// The briefing's Approve/Hold reaches a Space Manager holder through
+    /// the plain chat queue, never `continueChatForWorkItem` (which refuses
+    /// a chat with no work item), and a host error comes back readable.
+    #[gpui::test]
+    fn ask_sends_a_plain_chat_message_without_a_work_item(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui_base::init(cx);
+            cx.set_global(crate::theme::Theme::dark());
+        });
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, serde_json::Value)>::new()));
+        let recorded = calls.clone();
+        let state = cx.new(|_| {
+            let mut state = crate::state::AppState::new();
+            state.work_outline_actions_override = Some(crate::work_outline::WorkOutlineActions::scripted(
+                std::sync::Arc::new(move |method, params| {
+                    recorded.lock().unwrap().push((method.to_owned(), params.clone()));
+                    if params["text"] == "fail" {
+                        return Err(mast_rpc::RpcError::Failed("host down".into()));
+                    }
+                    Ok(serde_json::json!({"id": "queued-id"}))
+                }),
+            ));
+            state
+        });
+        struct TestView;
+        impl gpui::Render for TestView {
+            fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                gpui::div().child("")
+            }
+        }
+        let (view, vcx) = cx.add_window_view(|_, _| TestView);
+        let message = "Approve \u{00b7} Merge T7 [sm-ask-1]".to_string();
+        let task = view.update(vcx, |_, cx| super::send_briefing_ask(state.clone(), "sm-chat".into(), message.clone(), cx));
+        vcx.run_until_parked();
+        assert_eq!(task.now_or_never().unwrap(), Ok(()));
+        let task = view.update(vcx, |_, cx| super::send_briefing_ask(state.clone(), "sm-chat".into(), "fail".into(), cx));
+        vcx.run_until_parked();
+        assert!(task.now_or_never().unwrap().unwrap_err().contains("host down"));
+        let calls = calls.lock().unwrap();
+        assert!(calls.iter().all(|(method, _)| method == mast_rpc::methods::QUEUE_MESSAGE));
+        assert_eq!(calls[0].1["chatId"], "sm-chat");
+        assert_eq!(calls[0].1["text"], message.as_str());
+        assert_eq!(calls[0].1["holdForTurnEnd"], true);
+        assert!(calls[0].1["messageId"].as_str().is_some_and(|id| !id.is_empty()));
     }
 }

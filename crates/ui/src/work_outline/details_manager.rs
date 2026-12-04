@@ -119,6 +119,7 @@ impl WorkItemDetails {
             chat_id,
             operation_id: new_operation_id(),
             target_device_id: None,
+            role: None,
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -334,6 +335,7 @@ pub(crate) fn preview_snapshot(mut snapshot: WorkOutlineSnapshot) -> WorkOutline
         state: StandingRoleState::Idle,
         worker_model: None,
         read_only: Some(false),
+        disabled_at_ms: None,
     }];
     snapshot
 }
@@ -354,6 +356,7 @@ pub(crate) fn preview_chats() -> Vec<OutlineChat> {
         pr_number: None,
         visible: true,
         activity,
+        launch_role: None,
         tool_failures: None,
     };
     vec![chat("preview-manager-1", "Release Manager (earlier)", 1), chat("preview-manager-2", "Release Manager", 3), chat("preview-spare", "Spec cleanup", 2)]

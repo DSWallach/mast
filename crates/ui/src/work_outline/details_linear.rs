@@ -702,6 +702,7 @@ impl WorkItemDetails {
             let tip: SharedString =
                 format!("Pick open issues of {project_name} to add as work items under this one")
                     .into();
+            if !self.embedded {
             section = section.child(
                 div().flex().child(
                     crate::components::outline_small_button(
@@ -720,6 +721,7 @@ impl WorkItemDetails {
                     })),
                 ),
             );
+            }
         }
         if let Some(line) = self.linear.status_line.clone() {
             section = section.child(

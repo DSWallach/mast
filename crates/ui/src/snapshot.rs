@@ -165,6 +165,39 @@ fn review_launch_defaults_fixture() -> mast_proto::PrReviewLaunchDefaults {
     }
 }
 
+/// The Mast Manager's slot states for previews: `on` and `hover` hold a
+/// Space-less chat with a recent digest, `off` turns it off, `none` leaves
+/// it on with no chat.
+fn preview_mast_manager(
+    state: &mut crate::state::AppState,
+    variant: &str,
+    harness: &str,
+    model: &str,
+) {
+    let held = matches!(variant, "on" | "info" | "current");
+    if held {
+        let at = chrono::Utc::now() - chrono::Duration::minutes(4);
+        state.chats.push(serde_json::from_value(serde_json::json!({
+            "id": "fixture-mast-manager", "deviceId": "local", "title": "Cross-Space status",
+            "archived": false, "createdAt": "2026-09-08T00:00:00Z",
+            "lastMessageAt": at.to_rfc3339(),
+            "lastMessagePreview": "Release 0.3.2 waits on two reviews, C2 and C3. Harbor is still stuck: the checkout migration needs the staging key, which only you can supply.",
+            "config": {"harness": harness, "model": model, "reasoning": "high", "sandbox": "read-only"}
+        })).expect("Mast Manager chat fixture"));
+    }
+    let assistant = held.then(|| {
+        mast_proto::PersonalAssistant::for_chat(state.chats.last().expect("held chat"), 0)
+    });
+    state.personal_assistant.apply(mast_proto::PersonalAssistantReply {
+        assistant,
+        enabled: Some(variant != "off"),
+    });
+    if variant == "current" {
+        // The held chat is the open chat: the slot shows "Mast Manager · Current".
+        state.selected_chat = Some("fixture-mast-manager".into());
+    }
+}
+
 /// [`chat_fixture`] with extra state applied before the shell is built.
 fn chat_fixture_with(
     data_dir: PathBuf,
@@ -194,6 +227,12 @@ fn chat_fixture_with(
             ("fixture-design", "Design review"),
             ("fixture-tests", "Verify the changes"),
         ].into_iter().map(|(id, title)| serde_json::from_value(serde_json::json!({"id":id,"deviceId":"local","spaceId":"fixture-space","title":title,"archived":false,"createdAt":"2026-09-08T00:00:00Z","config":{"harness":harness,"model":model,"reasoning":"high","sandbox":"workspace-write"}})).unwrap()).collect();
+        if std::env::var_os("MAST_PREVIEW_ROLE_STRIPES").is_some() {
+            // The Outline fixture's chats, so its Worker and Coordinator rows are live.
+            for (id, title) in [("chat-api", "API worker"), ("chat-auth", "Auth worker"), ("chat-ui", "UI coordinator")] {
+                state.chats.push(serde_json::from_value(serde_json::json!({"id":id,"deviceId":"local","spaceId":"fixture-space","title":title,"archived":false,"createdAt":"2026-09-08T00:00:00Z","config":{"harness":harness,"model":model,"reasoning":"high","sandbox":"workspace-write"}})).unwrap());
+            }
+        }
         if std::env::var_os("MAST_PREVIEW_ASSISTANT").is_some() {
             // Two runs of one scheduled task; the older one is designated and
             // the section shows the newer.
@@ -201,7 +240,10 @@ fn chat_fixture_with(
                 state.chats.push(serde_json::from_value(serde_json::json!({"id":id,"deviceId":"local","spaceId":"fixture-space","title":title,"archived":false,"createdAt":"2026-09-08T00:00:00Z","config":{"harness":harness,"model":model,"reasoning":"high","sandbox":"workspace-write"},"scheduledTaskInfo":{"taskId":"fixture-briefing","taskName":"Daily briefing","runId":id,"sessionCreatedAt":created}})).unwrap());
             }
             let designated = mast_proto::PersonalAssistant::for_chat(&state.chats[state.chats.len() - 2], 0);
-            state.personal_assistant.apply(mast_proto::PersonalAssistantReply { assistant: Some(designated) });
+            state.personal_assistant.apply(mast_proto::PersonalAssistantReply { assistant: Some(designated), enabled: None });
+        }
+        if let Ok(variant) = std::env::var("MAST_PREVIEW_MAST_MANAGER") {
+            preview_mast_manager(&mut state, &variant, harness, model);
         }
         if std::env::var_os("MAST_PREVIEW_ATTENTION_CHIPS").is_some() {
             let now = chrono::Utc::now();
@@ -634,6 +676,18 @@ pub fn builds_fixture(data_dir: PathBuf, window: &mut Window, cx: &mut App) -> E
     shell
 }
 
+/// The command palette searching "review": actions, chats and the Items &
+/// artifacts group (the review-queue artifact), with the Guided key legend.
+pub fn palette_fixture(data_dir: PathBuf, window: &mut Window, cx: &mut App) -> Entity<crate::shell::Shell> {
+    let shell = chat_fixture_with(
+        data_dir,
+        |state, _| state.set_test_artifacts(artifact_list_fixture("fixture-space", "api")),
+        cx,
+    );
+    shell.update(cx, |shell, cx| shell.fixture_snapshot_palette(window, cx));
+    shell
+}
+
 /// Construct an artifact pane with local, in-memory fixture content.
 pub fn artifact_fixture(window: &mut Window, cx: &mut App) -> Entity<impl Render + use<>> {
     crate::artifacts::tab::snapshot_fixture(window, cx)
@@ -899,6 +953,39 @@ pub fn question_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<crate::shell:
     shell
 }
 
+/// Settings → General: the Mast Manager row. `MAST_PREVIEW_MAST_MANAGER`
+/// picks the state: `on` (default, a holder), `off`, `none` (on, no chat) or
+/// `change` (a holder with "Change chat…" open).
+pub fn general_settings_fixture(cx: &mut App) -> Entity<impl Render + use<>> {
+    let variant = std::env::var("MAST_PREVIEW_MAST_MANAGER").unwrap_or_else(|_| "on".into());
+    let state = cx.new(|_| {
+        let mut state = crate::state::AppState::new();
+        state.connection = mast_proto::view::ConnectionStatus::Ready;
+        state.local_device_id = Some("local".into());
+        state.spaces = vec![serde_json::from_value(serde_json::json!({
+            "id": "space-1", "deviceId": "local", "path": "/work/harbor",
+            "name": "Harbor", "createdAt": "2026-01-01T00:00:00Z"
+        }))
+        .expect("space fixture")];
+        for (id, title, minutes) in [("chat-api", "API coordinator", 9), ("chat-docs", "Docs sweep", 30)] {
+            let at = chrono::Utc::now() - chrono::Duration::minutes(minutes);
+            state.chats.push(serde_json::from_value(serde_json::json!({
+                "id": id, "deviceId": "local", "title": title, "spaceId": "space-1",
+                "archived": false, "createdAt": "2026-09-08T00:00:00Z",
+                "lastMessageAt": at.to_rfc3339(),
+            })).expect("chat fixture"));
+        }
+        let held = if variant == "change" { "on" } else { variant.as_str() };
+        preview_mast_manager(&mut state, held, "claude-code", "Claude Opus 5.5");
+        state
+    });
+    let page = cx.new(|cx| crate::settings::general::GeneralPage::new(state, cx));
+    if variant == "change" {
+        page.update(cx, |page, cx| page.open_change_list(cx));
+    }
+    page
+}
+
 /// Workflow pack settings with an import preview and recent imports, no RPC.
 pub fn workflow_pack_fixture(cx: &mut App) -> Entity<impl Render + use<>> {
     use crate::settings::workflow_pack::{
@@ -1076,16 +1163,23 @@ fn outline_with_requests(space: &str) -> mast_proto::WorkOutlineSnapshot {
             state: mast_proto::StandingRoleState::Idle,
             worker_model: None,
             read_only: None,
+            disabled_at_ms: None,
         });
     }
     if std::env::var_os("MAST_PREVIEW_ROLE_STRIPES").is_some() {
-        // D-68 stripes: a Manager on API, a Lead on API › Auth, plain rows elsewhere.
+        // D-68 stripes: a Manager on the API project, a Lead on API › Auth, a
+        // Coordinator on UI, and Worker stripes (the Worker colour is on) on
+        // item chats.
+        if let Some(api) = snapshot.items.iter_mut().find(|item| item.id == fixture_ids::API) {
+            api.is_project = true;
+        }
         if let Some(auth) = snapshot.items.iter_mut().find(|item| item.id == fixture_ids::API_AUTH) {
             auth.chat_ids.push("fixture-design".into());
         }
         for (role, scope, chat) in [
             (mast_proto::StandingRoleKind::Manager, fixture_ids::API, "fixture-chat"),
             (mast_proto::StandingRoleKind::Lead, fixture_ids::API_AUTH, "fixture-design"),
+            (mast_proto::StandingRoleKind::Coordinator, fixture_ids::UI, fixture_ids::CHAT_UI),
         ] {
             snapshot.standing_roles.push(mast_proto::StandingRole {
                 id: mast_proto::standing_role_id(role, scope),
@@ -1097,6 +1191,7 @@ fn outline_with_requests(space: &str) -> mast_proto::WorkOutlineSnapshot {
                 state: mast_proto::StandingRoleState::Idle,
                 worker_model: None,
                 read_only: None,
+                disabled_at_ms: None,
             });
         }
     }
@@ -1263,10 +1358,13 @@ pub fn outline_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<impl Render + 
 enum DetailsPreview {
     Plain,
     Swarm,
+    /// A project with the Living docs ledger open (R23).
+    LivingDocs,
     /// A project's Manager section with Hand Off asking for confirmation.
     Tracker,
     /// A project with the Queue, Manager and Models sections open.
     Project,
+    Coordination,
     /// The Space root with only Models open, all seven roles.
     ModelsSpace,
     /// A project with only Models open and the Worker editor open.
@@ -1282,7 +1380,7 @@ enum DetailsPreview {
 impl DetailsPreview {
     /// The previews that show the project the Manager preview is built on.
     fn on_project(self) -> bool {
-        matches!(self, Self::Tracker | Self::Project | Self::ModelsEditor | Self::Collapsed | Self::Directives)
+        matches!(self, Self::Tracker | Self::Project | Self::Coordination | Self::ModelsEditor | Self::Collapsed | Self::Directives)
     }
 
     /// The previews of the Models section, whose host must accept model defaults.
@@ -1295,11 +1393,12 @@ impl DetailsPreview {
         use crate::work_outline::section_state::DetailKind::{Project, SpaceRoot};
         let open: &'static [&'static str] = match self {
             Self::Project => &["queue", "manager", "models"],
+            Self::Coordination => &["project"],
             Self::ModelsSpace | Self::ModelsEditor | Self::ModelsSpaceEditor => &["models"],
             Self::Collapsed => &[],
             Self::Directives => &["directives"],
             Self::Swarm => &["swarm"],
-            Self::Plain | Self::Tracker => return None,
+            Self::Plain | Self::LivingDocs | Self::Tracker => return None,
         };
         Some((if matches!(self, Self::ModelsSpace | Self::ModelsSpaceEditor) { SpaceRoot } else { Project }, open))
     }
@@ -1308,8 +1407,10 @@ impl DetailsPreview {
         match self {
             Self::Plain => "plain",
             Self::Swarm => "swarm",
+            Self::LivingDocs => "living-docs",
             Self::Tracker => "tracker",
             Self::Project => "project",
+            Self::Coordination => "coordination",
             Self::ModelsSpace => "models-space",
             Self::ModelsEditor => "models-editor",
             Self::ModelsSpaceEditor => "models-space-editor",
@@ -1323,6 +1424,10 @@ impl DetailsPreview {
 /// project, with Queue, Manager and Models open.
 pub fn project_details_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<impl Render + use<>> {
     outline_fixture_with(data_dir, DetailsPreview::Project, cx)
+}
+
+pub fn project_coordination_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<impl Render + use<>> {
+    outline_fixture_with(data_dir, DetailsPreview::Coordination, cx)
 }
 
 /// The Space root with Models open: all seven roles and where each value comes from.
@@ -1493,6 +1598,12 @@ pub fn swarm_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<impl Render + us
     outline_fixture_with(data_dir, DetailsPreview::Swarm, cx)
 }
 
+/// The Work Outline fixture with the project's Living docs ledger open: one
+/// row of each status, the owed row chosen, and the Register form.
+pub fn living_docs_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<impl Render + use<>> {
+    outline_fixture_with(data_dir, DetailsPreview::LivingDocs, cx)
+}
+
 fn outline_fixture_with(data_dir: PathBuf, preview: DetailsPreview, cx: &mut App) -> Entity<impl Render + use<>> {
     use crate::work_outline::{
         model::{OutlineChat, OutlineSpace},
@@ -1502,11 +1613,12 @@ fn outline_fixture_with(data_dir: PathBuf, preview: DetailsPreview, cx: &mut App
     // The shell below would otherwise start the host's tray, which blocks on D-Bus.
     crate::status_light::NATIVE_CHROME_SUPPRESSED.store(true, std::sync::atomic::Ordering::Relaxed);
     let swarm = preview == DetailsPreview::Swarm;
+    let living_docs = preview == DetailsPreview::LivingDocs;
     let tracker = preview == DetailsPreview::Tracker;
     // The Models previews carry their own snapshot (defaults at the Space and the project) in the
     // state, the outline and the panel, and open the sections they show from a preseeded file.
     let variant = match preview {
-        DetailsPreview::Project | DetailsPreview::ModelsEditor | DetailsPreview::Collapsed => Some(project_details_snapshot("s1")),
+        DetailsPreview::Project | DetailsPreview::Coordination | DetailsPreview::ModelsEditor | DetailsPreview::Collapsed => Some(project_details_snapshot("s1")),
         DetailsPreview::Directives => Some(directives_details_snapshot("s1")),
         DetailsPreview::ModelsSpace => Some(model_defaults_snapshot(outline_with_requests("s1"), None)),
         DetailsPreview::ModelsSpaceEditor => {
@@ -1515,7 +1627,7 @@ fn outline_fixture_with(data_dir: PathBuf, preview: DetailsPreview, cx: &mut App
             snapshot.user_action_requests.clear();
             Some(snapshot)
         }
-        DetailsPreview::Plain | DetailsPreview::Swarm | DetailsPreview::Tracker => None,
+        DetailsPreview::Plain | DetailsPreview::Swarm | DetailsPreview::LivingDocs | DetailsPreview::Tracker => None,
     };
     let sections_dir = preview.open_sections().map(|(kind, open)| {
         let dir = data_dir.join(format!("details-sections-{}", preview.scene()));
@@ -1540,8 +1652,11 @@ fn outline_fixture_with(data_dir: PathBuf, preview: DetailsPreview, cx: &mut App
             pr_number: None,
             visible: true,
             activity: 0,
+            launch_role: None,
             tool_failures: None,
         }]
+    } else if preview == DetailsPreview::Plain {
+        item_page_preview_chats()
     } else {
         Vec::new()
     };
@@ -1606,6 +1721,7 @@ fn outline_fixture_with(data_dir: PathBuf, preview: DetailsPreview, cx: &mut App
             {
                 ""
             } else if swarm
+                || living_docs
                 || preview.on_project()
                 || std::env::var("MAST_PREVIEW_QUEUE").as_deref() == Ok("project")
                 || std::env::var_os("MAST_PREVIEW_RESYNC").is_some()
@@ -1622,21 +1738,28 @@ fn outline_fixture_with(data_dir: PathBuf, preview: DetailsPreview, cx: &mut App
         if swarm {
             details.set_preview_swarm(cx);
         }
+        if living_docs {
+            details.set_preview_living_docs(cx);
+        }
         if tracker {
             details.set_preview_manager();
         }
         details.set_data(
             Some(Arc::new(if let Some(snapshot) = variant {
                 snapshot
-            } else if swarm {
+            } else if swarm || living_docs {
                 crate::work_outline::details_panel::swarm_preview_snapshot(outline_with_requests("s1"))
             } else if tracker {
                 crate::work_outline::details_panel::manager_preview_snapshot(outline_with_requests("s1"))
+            } else if preview == DetailsPreview::Plain {
+                item_page_preview_snapshot(outline_with_requests("s1"))
             } else {
                 outline_with_requests("s1")
             })),
             Arc::new(chats),
         );
+        // The plain item page draws as the Item tab (`panel_surface`), with its glance rail.
+        details.panel_surface = preview == DetailsPreview::Plain;
         if matches!(preview, DetailsPreview::ModelsEditor | DetailsPreview::ModelsSpaceEditor) {
             details.set_preview_models_editor(cx);
         }
@@ -1984,14 +2107,156 @@ fn seed_directives_store_with(state: &Entity<crate::state::AppState>, space: &st
     store.update(cx, |store, cx| store.seed_fixture(views, diff, vec![pair], Some(base), set, DIRECTIVES_NOW, cx));
 }
 
+/// Chats for the item page and Needs you previews (R12, R13): API's own chat
+/// working on its branch, UI's chat waiting on the user, the Auth child's
+/// chat idle, and Launch's Manager.
+fn item_page_preview_chats() -> Vec<crate::work_outline::model::OutlineChat> {
+    use crate::work_outline::store::fixture_ids::{CHAT_API, CHAT_AUTH, CHAT_UI};
+    let now = crate::artifacts::model::now_ms();
+    let chat = |id: &str, title: &str, status, branch: Option<&str>, model: &str, ago: i64| crate::work_outline::model::OutlineChat {
+        id: id.into(),
+        space_id: Some("s1".into()),
+        parent_chat_id: None,
+        title: title.into(),
+        status,
+        archived: false,
+        stale: false,
+        branch: branch.map(Into::into),
+        harness: Some(model.into()),
+        pr_number: None,
+        visible: true,
+        activity: now - ago,
+        tool_failures: None,
+        launch_role: None,
+    };
+    vec![
+        chat(CHAT_API, "API worker", mast_proto::ChatIndicator::Working, Some("work/api-v2"), "claude-sonnet-5-5", 2 * 60_000),
+        chat(CHAT_UI, "UI worker", mast_proto::ChatIndicator::AwaitingInput, Some("work/ui-v2"), "gpt-6.1-terra", 9 * 60_000),
+        chat(CHAT_AUTH, "Auth endpoints", mast_proto::ChatIndicator::Idle, Some("work/auth"), "gemini-4-neon", 3 * 3_600_000),
+        chat("preview-manager", "Launch Manager", mast_proto::ChatIndicator::Idle, Some("work/launch-v2"), "claude-opus-5-5", 40 * 60_000),
+    ]
+}
+
+/// Launch as a project with a Manager, for the item page preview.
+fn item_page_preview_snapshot(mut snapshot: mast_proto::WorkOutlineSnapshot) -> mast_proto::WorkOutlineSnapshot {
+    use crate::work_outline::store::fixture_ids::LAUNCH;
+    use mast_proto::StandingRoleKind;
+    if let Some(project) = snapshot.items.iter_mut().find(|item| item.id == LAUNCH) {
+        project.is_project = true;
+    }
+    snapshot.standing_roles.push(mast_proto::StandingRole {
+        id: mast_proto::standing_role_id(StandingRoleKind::Manager, LAUNCH),
+        role: StandingRoleKind::Manager,
+        scope_item_id: LAUNCH.into(),
+        current_chat_id: Some("preview-manager".into()),
+        chain: vec!["preview-manager".into()],
+        fallback_chain: Vec::new(),
+        state: mast_proto::StandingRoleState::Idle,
+        worker_model: None,
+        read_only: None,
+        disabled_at_ms: None,
+    });
+    snapshot
+}
+
+/// The long command in the Needs you preview's pending approval.
+pub const NEEDS_YOU_LONG_COMMAND: &str = "set -euo pipefail
+export CARGO_TARGET_DIR=/mnt/build/mast-target-b
+cargo build -p mast-ui --release
+cargo nextest run -p mast-ui --no-fail-fast
+cargo clippy -p mast-ui --all-targets -- -D warnings
+./scripts/ui-preview.sh needs-you --layouts minimal,compact,guided
+./scripts/ui-flow.sh needs-you-answer-ask
+rsync -a target/ui-preview/ ~/Work/mast-updates/previews/
+echo done";
+
+/// The global Needs you list with one request of each answerable kind from
+/// chats with models and branches, wide enough for the origin column, and a
+/// pending command approval long enough to meet the card height cap.
+pub fn needs_you_fixture(cx: &mut App) -> Entity<impl Render + use<>> {
+    use crate::work_outline::required_actions::{RequestScope, SpaceSnapshot};
+    use crate::work_outline::required_actions_view::RequiredActionsList;
+    use crate::work_outline::store::fixture_ids::{API, API_AUTH, CHAT_API, CHAT_AUTH, CHAT_UI, UI};
+    use mast_proto::work_outline_user_actions::{RequestOption, UserActionKind, UserActionPriority};
+    let mut snapshot = crate::work_outline::store::fixture_snapshot("s1");
+    let now = crate::artifacts::model::now_ms();
+    let request = |id: &str, item: &str, chat: &str, kind, priority, text: &str, options: Vec<RequestOption>, ago: i64| mast_proto::UserActionRequestView {
+        id: id.into(),
+        space_id: "s1".into(),
+        work_item_id: item.into(),
+        chat_id: chat.into(),
+        text: text.into(),
+        state: mast_proto::UserActionRequestState::Open,
+        options,
+        kind: Some(kind),
+        priority,
+        origin_kind: Default::default(),
+        message_id: None,
+        tool_call_id: None,
+        info: None,
+        links: Vec::new(),
+        facts: Vec::new(),
+        dedupe_key: None,
+        created_by: None,
+        created_at: now - ago,
+        resolution: None,
+        deduped: false,
+        origin_chat_available: true,
+    };
+    let option = |id: &str, label: &str, recommended| RequestOption { id: id.into(), label: label.into(), detail: None, recommended };
+    snapshot.user_action_requests = vec![
+        request("ny-choose", UI, CHAT_UI, UserActionKind::Choose, Some(UserActionPriority::Blocking), "Which empty state should the Items table show?",
+            vec![option("short", "One line", true), option("guide", "A line and a Start Chat button", false)], 9 * 60_000),
+        request("ny-ask", API, CHAT_API, UserActionKind::Ask, Some(UserActionPriority::Blocking), "Should the v2 endpoints keep the v1 error codes?", Vec::new(), 4 * 60_000),
+        request("ny-handoff", API_AUTH, CHAT_AUTH, UserActionKind::Handoff, None, "Auth endpoints are ready to merge", Vec::new(), 3 * 3_600_000),
+        request("ny-notice", API, CHAT_API, UserActionKind::Notice, None, "Release tests passed on slot b", Vec::new(), 30 * 60_000),
+    ];
+    let state = directives_state(snapshot.clone(), None, cx);
+    // A pending command approval long enough to meet the card height cap:
+    // nine lines of script, closed at the layout's line count.
+    state.update(cx, |state, _| {
+        state.chats = vec![serde_json::from_value(serde_json::json!({
+            "id": CHAT_UI, "deviceId": "local", "spaceId": "s1", "title": "UI worker",
+            "archived": false, "createdAt": "2026-09-08T00:00:00Z",
+            "lastMessagePreview": "I'll keep the Items table empty state to one line unless you want the Start Chat button."
+        })).unwrap()];
+        state.sessions = vec![mast_proto::Session {
+            last_completed_turn: None, last_turn_tool_failures: None, todo_progress: None, job_wait: None,
+            chat_id: CHAT_UI.into(), device_id: "local".into(), status: mast_proto::SessionStatus::AwaitingInput,
+            started_at: None, updated_at: chrono::Utc::now(),
+            awaiting_input: Some(mast_proto::AwaitingInput { request_id: "ny-approval".into(), questions: vec![mast_proto::UserInputQuestion {
+                permission: None, id: "question".into(), header: "Approve command".into(),
+                question: "Allow the release check script?".into(), options: vec!["Yes".into(), "No".into()], multi_select: false,
+                approval_scope: Some(mast_proto::ApprovalScope::Visible), allow_custom: false,
+                command_approval: Some(mast_proto::CommandApproval {
+                    command: serde_json::Value::String(NEEDS_YOU_LONG_COMMAND.into()),
+                    cwd: Some("~/Work/mast-ui-v2".into()),
+                    reason: Some("Writes outside the workspace (target dir on /mnt)".into()),
+                    sandbox_permissions: None,
+                }),
+            }] }),
+        }];
+    });
+    let list = cx.new(|cx| RequiredActionsList::new(state, RequestScope::Global, true, cx));
+    list.update(cx, |list, _| {
+        list.set_data(
+            vec![SpaceSnapshot { space_id: "s1".into(), label: "Project".into(), snapshot: Arc::new(snapshot) }],
+            Arc::new(item_page_preview_chats()),
+        );
+        list.set_panel_width(1100.0);
+    });
+    cx.new(|_| NeedsYouFixture { list, width: 1100.0 })
+}
+
 struct NeedsYouFixture {
     list: Entity<crate::work_outline::required_actions_view::RequiredActionsList>,
+    width: f32,
 }
 
 impl gpui::Render for NeedsYouFixture {
     fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
         use gpui::{div, prelude::*, px};
-        div().size_full().p(px(20.)).flex().child(div().w(px(740.)).child(self.list.clone()))
+        div().size_full().p(px(20.)).flex().child(div().w(px(self.width)).child(self.list.clone()))
     }
 }
 
@@ -2005,12 +2270,13 @@ pub fn needs_you_directives_fixture(cx: &mut App) -> Entity<impl Render + use<>>
     seed_directives_store(&state, "s1", crate::work_outline::store::fixture_ids::LAUNCH, cx);
     let list = cx.new(|cx| RequiredActionsList::new(state, RequestScope::Global, true, cx));
     list.update(cx, |list, _| {
+        list.directive_cards_open = true;
         list.set_data(
             vec![SpaceSnapshot { space_id: "s1".into(), label: "Project".into(), snapshot: Arc::new(snapshot) }],
             Arc::new(Vec::new()),
         )
     });
-    cx.new(|_| NeedsYouFixture { list })
+    cx.new(|_| NeedsYouFixture { list, width: 740.0 })
 }
 
 struct DiffFixture {

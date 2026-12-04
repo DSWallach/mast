@@ -18,8 +18,15 @@ pub(crate) fn description_preview(text: &str) -> String {
 }
 
 /// Chats: how many are associated.
-pub(crate) fn chats_summary(chat_count: usize) -> Vec<SummaryChip> {
-    vec![SummaryChip::neutral(chat_count.to_string())]
+pub(crate) fn chats_summary(chat_count: usize, working: usize, needs_you: usize) -> Vec<SummaryChip> {
+    let mut summary = vec![SummaryChip::neutral(chat_count.to_string())];
+    if working > 0 {
+        summary.push(SummaryChip::new(format!("{working} working"), SummaryTone::Success));
+    }
+    if needs_you > 0 {
+        summary.push(SummaryChip::attention(format!("{needs_you} need you")));
+    }
+    summary
 }
 
 /// Items: how many children, and how many of them need the user.
@@ -115,8 +122,8 @@ mod tests {
 
     #[test]
     fn summary_chips_show_the_counts_listed_in_section_2() {
-        assert_eq!(labels(&chats_summary(0)), ["0"]);
-        assert_eq!(labels(&chats_summary(3)), ["3"]);
+        assert_eq!(labels(&chats_summary(0, 0, 0)), ["0"]);
+        assert_eq!(labels(&chats_summary(3, 1, 1)), ["3", "1 working", "1 need you"]);
 
         let items = items_summary(4, 0);
         assert_eq!(labels(&items), ["4"]);

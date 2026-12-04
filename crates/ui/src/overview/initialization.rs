@@ -11,12 +11,6 @@ impl Overview {
     ) -> Self {
         let observe = cx.observe(&state, |this, state, cx| {
             this.perf.observer_calls += 1;
-            if this.assistant_chooser.is_open() {
-                let state = state.read(cx);
-                if state.personal_assistant.current(&state.chats).is_some() {
-                    this.close_assistant_chooser(cx);
-                }
-            }
             // Only a change to something the rows or render read marks them
             // dirty and repaints; streaming transcript frames and the like
             // leave the fingerprint alone.
@@ -88,6 +82,10 @@ impl Overview {
             }
             OutlineEvent::OpenDetails { space_id, item_id } => {
                 this.open_work_item_details(space_id.clone(), item_id.clone(), cx);
+            }
+            OutlineEvent::OpenRoleDetails(chat_id) => {
+                this.outline_preview = None;
+                this.leave_work_item_details(DetailsExit::OpenRoleDetails(chat_id.clone()), cx);
             }
             OutlineEvent::OpenSpaceRoot { space_id } => {
                 this.open_work_item_details(
@@ -177,7 +175,7 @@ impl Overview {
             repo_filter_needs_validation: false,
             repo_filter: popover::Popup::default(),
             filter_menu: popover::Popup::default(),
-            assistant_chooser: popover::Popup::default(),
+            mast_manager_hover: top_sessions::MastManagerHover::default(),
             unfiltered_count: 0,
             refresh_ticks: 0,
             _refresh_task: refresh_task,
@@ -224,6 +222,7 @@ impl Overview {
             work_item_details: None,
             pending_effective: None,
             pending_proposals: None,
+            pending_directives: None,
             required_actions_panel: None,
             _required_actions_events: None,
             linear_panel: None,

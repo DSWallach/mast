@@ -389,8 +389,8 @@ impl WorkItemDetails {
             })
             .child(
                 crate::components::outline_detail_row(theme)
-                    .child(review_button)
-                    .child(fix_button)
+                    .children((!self.embedded).then_some(review_button))
+                    .children((!self.embedded).then_some(fix_button))
                     .child(
                         crate::components::outline_small_button("work-item-pr-open", "Open on GitHub", theme)
                             .debug_selector(|| "work-item-pr-open".into())

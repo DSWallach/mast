@@ -56,6 +56,8 @@ pub(crate) enum SectionGroup {
     SpaceAutomation,
     SpaceModels,
     SpaceIntegrations,
+    /// The Space's standing roles (the Space Manager); always last.
+    SpaceRoles,
 }
 
 /// One section of a kind's page: its stable id, its group and its default.
@@ -71,39 +73,46 @@ const fn spec(id: &'static str, group: SectionGroup, default_open: bool) -> Sect
 }
 
 use SectionGroup::{
-    Context, Models, Project, SpaceAttention, SpaceAutomation, SpaceInstructions, SpaceIntegrations, SpaceModels, Work,
+    Context, Models, Project, SpaceAttention, SpaceAutomation, SpaceInstructions, SpaceIntegrations, SpaceModels,
+    SpaceRoles, Work,
 };
 
 /// Sections of a plain item.
+///
+/// R12 (page 03): Chats and Items, the Work that changes hourly, and the
+/// Launch roles table open; Queue and Waiting, Context and Project read
+/// closed, with their summary chips as the summary. Required actions opens
+/// itself while a request is open (`forced_open`).
 const ITEM_SECTIONS: &[SectionSpec] = &[
     spec("required-actions", Work, false),
     spec("chats", Work, true),
     spec("items", Work, true),
-    spec("queue", Work, true),
-    spec("waiting", Work, true),
+    spec("queue", Work, false),
+    spec("waiting", Work, false),
     spec("models", Models, true),
     spec("description", Context, false),
     spec("instructions", Context, false),
     spec("proposals", Context, false),
     spec("effective", Context, false),
-    spec("artifacts", Context, true),
-    spec("documentation", Context, true),
+    spec("artifacts", Context, false),
+    spec("documentation", Context, false),
     spec("references", Context, false),
-    spec("integrations", Context, true),
-    spec("project", Project, true),
+    spec("integrations", Context, false),
+    spec("project", Project, false),
     spec("execution", Project, false),
-    spec("container-template", Project, true),
+    spec("container-template", Project, false),
 ];
 
 /// Sections of a project: a plain item's, plus the project-only ones.
 const PROJECT_SECTIONS: &[SectionSpec] = &[
     spec("required-actions", Work, false),
     spec("chats", Work, true),
-    spec("items", Work, false),
-    spec("queue", Work, true),
+    spec("items", Work, true),
+    spec("queue", Work, false),
     spec("swarm", Work, false),
+    spec("living-docs", Work, false),
     spec("waiting", Work, false),
-    spec("models", Models, false),
+    spec("models", Models, true),
     spec("description", Context, false),
     spec("instructions", Context, false),
     spec("directives", Context, false),
@@ -140,6 +149,7 @@ const SPACE_ROOT_SECTIONS: &[SectionSpec] = &[
     spec("pr-prompts", SpaceModels, false),
     spec("linear", SpaceIntegrations, false),
     spec("pr-sync", SpaceIntegrations, false),
+    spec("space-manager", SpaceRoles, false),
 ];
 
 /// Every section a kind shows.
@@ -154,6 +164,12 @@ pub(crate) fn registry(kind: DetailKind) -> &'static [SectionSpec] {
 /// The default of `id` for `kind`; a section the registry does not list is closed.
 pub(crate) fn default_open(kind: DetailKind, id: &str) -> bool {
     registry(kind).iter().find(|spec| spec.id == id).is_some_and(|spec| spec.default_open)
+}
+
+/// The default for the current layout. A page without a side column
+/// (Compact) reads the Launch roles table closed, as page 03 draws it.
+pub(crate) fn layout_default_open(kind: DetailKind, id: &str, side_column: bool) -> bool {
+    default_open(kind, id) && (side_column || id != "models")
 }
 
 fn in_any_registry(id: &str) -> bool {
@@ -204,6 +220,17 @@ pub(crate) fn cap_entries(set: &mut BTreeSet<String>) {
             None => break,
         }
     }
+}
+
+/// The entries of `kind` whose id starts with `prefix`, except `keep`'s.
+fn stale_entries(set: &BTreeSet<String>, kind: DetailKind, prefix: &str, keep: &str) -> Vec<String> {
+    let mut stale = Vec::new();
+    for open in [true, false] {
+        let start = entry(open, kind, prefix);
+        let kept = entry(open, kind, keep);
+        stale.extend(set.range(start.clone()..).take_while(|e| e.starts_with(&start)).filter(|e| **e != kept).cloned());
+    }
+    stale
 }
 
 /// Read-modify-write the file: the change is applied to what is on disk now,
@@ -266,6 +293,11 @@ impl SectionStore {
         forced_open || self.choice(kind, id).unwrap_or_else(|| default_open(kind, id))
     }
 
+    /// [`Self::is_open`] with the layout's default ([`layout_default_open`]).
+    pub(crate) fn is_open_in_layout(&self, kind: DetailKind, id: &str, forced_open: bool, side_column: bool) -> bool {
+        forced_open || self.choice(kind, id).unwrap_or_else(|| layout_default_open(kind, id, side_column))
+    }
+
     /// Open a section for this session only, for example to show a result.
     /// It is not written to the file.
     pub(crate) fn reveal(&mut self, kind: DetailKind, id: &str) {
@@ -282,6 +314,29 @@ impl SectionStore {
             _ => {
                 self.pending.insert((kind, id.to_owned()), open);
             }
+        }
+    }
+
+    /// Forget every choice whose id starts with `prefix`, except `keep`, and
+    /// rewrite the file only when one was there. The Details tab drops a
+    /// section's past attention episodes this way.
+    pub(crate) fn prune_prefix(&mut self, kind: DetailKind, prefix: &str, keep: &str, data_dir: Option<&Path>) {
+        let stale_id = |id: &str| id.starts_with(prefix) && id != keep;
+        self.pending.retain(|(k, id), _| *k != kind || !stale_id(id));
+        self.revealed.retain(|(k, id)| *k != kind || !stale_id(id));
+        let stale = stale_entries(&self.entries, kind, prefix, keep);
+        if stale.is_empty() {
+            return;
+        }
+        for gone in &stale {
+            self.entries.remove(gone);
+        }
+        if let (true, Some(dir)) = (self.loaded, data_dir) {
+            update_file(dir, |set| {
+                for gone in stale_entries(set, kind, prefix, keep) {
+                    set.remove(&gone);
+                }
+            });
         }
     }
 
@@ -325,8 +380,10 @@ mod tests {
             let unique: BTreeSet<&str> = ids.iter().copied().collect();
             assert_eq!(ids.len(), unique.len(), "{kind:?} lists an id twice");
         }
-        assert_eq!(registry(DetailKind::SpaceRoot).len(), 17);
-        assert_eq!(registry(DetailKind::Project).len(), 21);
+        assert_eq!(registry(DetailKind::SpaceRoot).len(), 18);
+        assert_eq!(registry(DetailKind::Project).len(), 22);
+        assert!(registry(DetailKind::Project).iter().any(|s| s.id == "living-docs"), "the ledger is on the project page");
+        assert!(!registry(DetailKind::Item).iter().any(|s| s.id == "living-docs"));
         assert_eq!(registry(DetailKind::Item).len(), 17);
         assert!(registry(DetailKind::Project).iter().any(|s| s.id == "manager"));
         assert!(!registry(DetailKind::Item).iter().any(|s| matches!(s.id, "manager" | "swarm" | "resync" | "directives")));
@@ -342,17 +399,21 @@ mod tests {
     #[test]
     fn section_defaults_match_first_visit_rules() {
         let open: Vec<&str> = registry(DetailKind::Project).iter().filter(|s| s.default_open).map(|s| s.id).collect();
-        assert_eq!(open, ["chats", "queue"], "a project opens only chats and queue");
+        assert_eq!(open, ["chats", "items", "models"], "a project opens the Work it changes hourly and its roles (R12)");
         assert!(registry(DetailKind::SpaceRoot).iter().all(|s| !s.default_open), "the Space root starts closed");
         assert!(!default_open(DetailKind::Item, "directives"), "a plain item has no such section");
         assert!(!default_open(DetailKind::Item, "instructions"));
         assert!(default_open(DetailKind::Item, "chats"), "a plain item keeps its defaults");
+        assert!(!default_open(DetailKind::Item, "artifacts"), "Context reads closed with its summary");
+        assert!(layout_default_open(DetailKind::Item, "models", true));
+        assert!(!layout_default_open(DetailKind::Item, "models", false), "Compact reads the roles table closed");
+        assert!(layout_default_open(DetailKind::Item, "chats", false));
         assert!(!default_open(DetailKind::Item, "no-such-section"));
     }
 
     #[test]
     fn the_space_root_registry_is_in_group_order() {
-        use SectionGroup::{SpaceAttention, SpaceAutomation, SpaceInstructions, SpaceIntegrations, SpaceModels};
+        use SectionGroup::{SpaceAttention, SpaceAutomation, SpaceInstructions, SpaceIntegrations, SpaceModels, SpaceRoles};
         let order: Vec<SectionGroup> = registry(DetailKind::SpaceRoot).iter().map(|s| s.group).collect();
         let mut seen: Vec<SectionGroup> = Vec::new();
         for group in &order {
@@ -361,7 +422,7 @@ mod tests {
                 seen.push(*group);
             }
         }
-        assert_eq!(seen, [SpaceAttention, SpaceInstructions, SpaceAutomation, SpaceModels, SpaceIntegrations]);
+        assert_eq!(seen, [SpaceAttention, SpaceInstructions, SpaceAutomation, SpaceModels, SpaceIntegrations, SpaceRoles]);
     }
 
     #[test]
@@ -550,5 +611,22 @@ mod tests {
             assert!(fresh.is_open(DetailKind::Project, spec.id, false), "{}", spec.id);
         }
         assert_eq!(fresh.choice(DetailKind::Item, "chats"), None, "another kind is untouched");
+    }
+
+    #[test]
+    fn prune_prefix_drops_stale_entries_under_the_prefix_and_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = loaded(dir.path());
+        for id in ["tab/a/x/attention/1", "tab/a/x/attention/2", "tab/a/x", "tab/b/x/attention/1"] {
+            store.set(DetailKind::Item, id, false, Some(dir.path()));
+        }
+        store.prune_prefix(DetailKind::Item, "tab/a/x/attention/", "tab/a/x/attention/2", Some(dir.path()));
+        let fresh = loaded(dir.path());
+        for s in [&store, &fresh] {
+            assert_eq!(s.choice(DetailKind::Item, "tab/a/x/attention/1"), None, "a past episode is gone");
+            assert_eq!(s.choice(DetailKind::Item, "tab/a/x/attention/2"), Some(false), "the kept one stays");
+            assert_eq!(s.choice(DetailKind::Item, "tab/a/x"), Some(false), "the calm key is not under the prefix");
+            assert_eq!(s.choice(DetailKind::Item, "tab/b/x/attention/1"), Some(false), "another item is untouched");
+        }
     }
 }

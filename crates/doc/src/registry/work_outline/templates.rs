@@ -117,6 +117,9 @@ impl RegistryDoc {
             return Err(invalid(format!("A template named \"{name}\" already exists in this Space")));
         }
         p.body.check_limits().map_err(|message| err(WorkOutlineErrorCode::LimitExceeded, message))?;
+        if !p.body.has_valid_coordination() {
+            return Err(invalid("Coordination needs a project template item"));
+        }
         let body = serde_json::to_value(&p.body).map_err(|error| invalid(error.to_string()))?;
         if body.to_string().encode_utf16().count() > template_limits::MAX_TEMPLATE_BODY_UTF16_UNITS {
             return Err(err(WorkOutlineErrorCode::LimitExceeded, "The template body is too large"));

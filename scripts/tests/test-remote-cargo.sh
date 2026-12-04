@@ -419,6 +419,16 @@ fi
 
 check "a missing MemAvailable warns and skips the memory check" 0 "cannot read MemAvailable" -- env REMOTE_CARGO_MEMINFO=$tmp/no-meminfo sh "$script" start --admit h $W/mast-wt-build-a a $tag-nomem -- cargo ok
 check "that job finishes" 0 "exit 0" -- rc wait h $tag-nomem 20s
+# D-112: the default memory reservation is 1 GiB per running job (was 2 GiB). With one job running
+# and a 4 GiB floor, 5.5 GiB available is admitted (4.5 GiB after the hold); a 2 GiB hold would refuse it.
+printf 'MemTotal: 33554432 kB\nMemAvailable: 5767168 kB\n' > $tmp/meminfo-5.5g
+check "a running job for the reservation check" 0 "started $tag-jm1" -- $A $W/mast-wt-build-b b $tag-jm1 -- cargo sleep
+check "the default 1 GiB per-job hold admits 5.5 GiB with one job running" 0 "started $tag-jm2" -- env -u REMOTE_CARGO_JOB_MEM_KIB REMOTE_CARGO_MIN_MEM_KIB=4194304 REMOTE_CARGO_MEMINFO=$tmp/meminfo-5.5g sh "$script" start --admit h $W/mast-wt-build-c c $tag-jm2 -- cargo ok
+check "that job finishes" 0 "exit 0" -- rc wait h $tag-jm2 20s
+check "a 2 GiB hold (the old default) refuses it" 1 "2048 MiB reserved for 1 running job(s)" -- env REMOTE_CARGO_JOB_MEM_KIB=2097152 REMOTE_CARGO_MIN_MEM_KIB=4194304 REMOTE_CARGO_MEMINFO=$tmp/meminfo-5.5g sh "$script" start --admit h $W/mast-wt-build-c c $tag-jm3 -- cargo ok
+printf 'MemTotal: 33554432 kB\nMemAvailable: 4718592 kB\n' > $tmp/meminfo-4.5g
+check "the default hold still refuses 4.5 GiB with one job running" 1 "1024 MiB reserved for 1 running job(s)" -- env -u REMOTE_CARGO_JOB_MEM_KIB REMOTE_CARGO_MIN_MEM_KIB=4194304 REMOTE_CARGO_MEMINFO=$tmp/meminfo-4.5g sh "$script" start --admit h $W/mast-wt-build-c c $tag-jm4 -- cargo ok
+check "stop jm1" 0 "stopped" -- rc stop h $tag-jm1
 
 # A quiet window excludes every kind of start, and every kind of start excludes a window.
 check "a quiet window starts on an idle host" 0 "started $tag-q1" -- rc start --quiet-window h $W/mast-wt-build-a a $tag-q1 -- cargo sleep

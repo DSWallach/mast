@@ -37,6 +37,38 @@ impl Shell {
         Some(host)
     }
 
+    /// Compact with the review pane open (D-70): ⌘J and esc belong to the
+    /// walkthrough's docked diff.
+    pub(super) fn review_dock_page(
+        &self,
+        cx: &gpui::App,
+    ) -> Option<Entity<crate::changes::walkthrough::Walkthrough>> {
+        if !matches!(self.route, Route::Review) {
+            return None;
+        }
+        let (_, _, host) = self.review_hosts.get(&self.active_chat)?;
+        host.read(cx)
+            .walkthrough()
+            .filter(|view| view.read(cx).dock_owns_keys(cx))
+            .cloned()
+    }
+
+    /// The Review route with the walkthrough pane open, in any layout: esc
+    /// closes the pane before it reaches the agent (⌘J stays Compact-only).
+    pub(super) fn review_pane_page(
+        &self,
+        cx: &gpui::App,
+    ) -> Option<Entity<crate::changes::walkthrough::Walkthrough>> {
+        if !matches!(self.route, Route::Review) {
+            return None;
+        }
+        let (_, _, host) = self.review_hosts.get(&self.active_chat)?;
+        host.read(cx)
+            .walkthrough()
+            .filter(|view| view.read(cx).esc_closes_pane())
+            .cloned()
+    }
+
     pub(super) fn render_review(&mut self, expanded: bool, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::of(cx).clone();
         let host = self.review_host(cx);
@@ -48,6 +80,7 @@ impl Shell {
         let toolbar = crate::surface_chrome::toolbar(&theme).child(
             div()
                 .id("review-placement")
+                .debug_selector(|| "review-placement".into())
                 .cursor_pointer()
                 .child(label)
                 .on_click(cx.listener(move |this, _, _, cx| {

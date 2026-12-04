@@ -17,6 +17,7 @@ fn template_node(title: &str, children: Vec<mast_proto::TemplateNode>) -> mast_p
         title: title.into(),
         description: None,
         is_project: false,
+        coordination: None,
         is_worker_destination: false,
         instructions: Vec::new(),
         children,
@@ -410,8 +411,10 @@ fn the_empty_templates_list_explains_how_to_make_one(cx: &mut gpui::TestAppConte
 #[gpui::test]
 fn new_from_template_sends_the_ordered_sequence_with_derived_ids(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
+    let mut snapshot = template_fixture();
+    snapshot.templates[0].body.coordination = Some(mast_proto::ProjectCoordination::Coordinator);
     let (_overview, outline, calls, vcx) =
-        template_overview(cx, dir.path(), template_fixture(), template_reply);
+        template_overview(cx, dir.path(), snapshot, template_reply);
     new_from_template(&outline, vcx, Some(API), "Q3 launch");
 
     let sent = mutations(&calls);
@@ -447,6 +450,7 @@ fn new_from_template_sends_the_ordered_sequence_with_derived_ids(cx: &mut gpui::
     assert_eq!(sent[3]["text"], "Keep it short.");
     assert_eq!(sent[4]["workItemId"], root);
     assert_eq!(sent[4]["changes"]["isProject"], true);
+    assert_eq!(sent[4]["changes"]["coordination"]["kind"], "coordinator");
     assert_eq!(sent[5]["workItemId"], root);
     assert_eq!(sent[5]["changes"]["workerDestination"], tickets);
     assert_eq!(sent[6]["workItemId"], root);
@@ -661,6 +665,7 @@ fn template_preview_lists_nodes_instructions_and_badges() {
             title: title.into(),
             description: None,
             is_project: project,
+            coordination: None,
             is_worker_destination: dest,
             instructions: instructions.iter().map(|s| s.to_string()).collect(),
             children,

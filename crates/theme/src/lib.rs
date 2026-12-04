@@ -52,40 +52,6 @@ impl Appearance {
     }
 }
 
-/// D-68 role colours: the stripe on chat and work-item rows, the role badge
-/// and chips naming a role chat. The values match the overhaul mockups
-/// (`--manager`, `--space-manager`, `--coordinator`, `--lead`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum RoleColour {
-    Manager,
-    SpaceManager,
-    Coordinator,
-    Lead,
-}
-
-impl RoleColour {
-    pub const ALL: [Self; 4] = [
-        Self::Manager,
-        Self::SpaceManager,
-        Self::Coordinator,
-        Self::Lead,
-    ];
-
-    /// The colour as `0xRRGGBB` for a light or dark appearance.
-    pub fn hex(self, appearance: Appearance) -> u32 {
-        match (self, appearance.is_dark()) {
-            (Self::Manager, false) => 0x0e7490,
-            (Self::Manager, true) => 0x22d3ee,
-            (Self::SpaceManager, false) => 0xbe185d,
-            (Self::SpaceManager, true) => 0xf472b6,
-            (Self::Coordinator, false) => 0x16a34a,
-            (Self::Coordinator, true) => 0x4ade80,
-            (Self::Lead, false) => 0x2563eb,
-            (Self::Lead, true) => 0x60a5fa,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SurfaceTreatment {
@@ -373,6 +339,57 @@ impl AccentPreset {
         if appearance.is_dark() { dark } else { light }
             .parse()
             .expect("built-in accent colors are valid")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum OutlineColor {
+    #[default]
+    ThemeDefault,
+    Off,
+    Preset(AccentPreset),
+    Custom { light: Color, dark: Color },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RoleColors {
+    pub highlight: OutlineColor,
+    pub border: OutlineColor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RoleColorKey {
+    Pinned,
+    ProjectManager,
+    /// An item's Lead role. Settings written before the rename used
+    /// `itemManager`; it still reads as Lead.
+    #[serde(alias = "itemManager")]
+    Lead,
+    Coordinator,
+    SpaceManager,
+    MastManager,
+    Verifier,
+    Reviewer,
+    /// Worker rows stay plain unless the Worker colour is turned on.
+    Worker,
+}
+
+impl RoleColorKey {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Pinned => "Pinned",
+            Self::ProjectManager => "Manager",
+            Self::Lead => "Lead",
+            Self::Coordinator => "Coordinator",
+            Self::SpaceManager => "Space Manager",
+            Self::MastManager => "Mast Manager",
+            Self::Verifier => "Verifier",
+            Self::Reviewer => "Reviewer",
+            Self::Worker => "Worker",
+        }
     }
 }
 
@@ -910,20 +927,6 @@ mod tests {
             .sum::<usize>();
         assert_eq!(variants, 32);
         assert_eq!(variants * VisualFixture::ALL.len(), 320);
-    }
-
-    #[test]
-    fn role_colours_are_four_distinct_colours_in_each_appearance() {
-        for appearance in Appearance::ALL {
-            let colours: std::collections::HashSet<u32> = RoleColour::ALL
-                .into_iter()
-                .map(|role| role.hex(appearance))
-                .collect();
-            assert_eq!(colours.len(), 4, "{appearance:?}");
-        }
-        // Lead is the mockups' new blue: #2563eb light, #60a5fa dark.
-        assert_eq!(RoleColour::Lead.hex(Appearance::Light), 0x2563eb);
-        assert_eq!(RoleColour::Lead.hex(Appearance::Dark), 0x60a5fa);
     }
 }
 

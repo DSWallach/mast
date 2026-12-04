@@ -115,6 +115,10 @@ pub struct BoundsCheck {
     pub right_edge_within: Option<[f32; 2]>,
     pub width_within: Option<[f32; 2]>,
     pub height_within: Option<[f32; 2]>,
+    /// A locator for a region this one must sit wholly inside (a button
+    /// inside its card, say). A clipped child still has a node, so
+    /// `visible` alone cannot tell.
+    pub inside: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -633,7 +637,8 @@ fn check_frame(frame: &Frame, e: &Expect) -> Result<(), CheckError> {
         }
     }
     for (selector, check) in &e.bounds {
-        let locator = if selector.starts_with('#') {
+        // A bare name is a debug selector; anything else is a full locator.
+        let locator = if selector.starts_with('#') || selector.contains(['[', '=']) {
             selector.clone()
         } else {
             format!("#{selector}")
@@ -665,6 +670,29 @@ fn check_frame(frame: &Frame, e: &Expect) -> Result<(), CheckError> {
         }
         if let Some(r) = check.height_within {
             in_range(&at("height"), h, r)?;
+        }
+        if let Some(outer) = &check.inside {
+            let [ox, oy, ow, oh] = match frame.resolve_with_bounds(outer) {
+                Ok((_, rect)) => rect,
+                Err(LocateError::NotFound(_)) => {
+                    return Err(CheckError::Unmet(format!(
+                        "{outer} (inside) is not visible"
+                    )));
+                }
+                Err(e) => return Err(CheckError::Fatal(e.to_string())),
+            };
+            // Half a pixel of slack for rounding at the edges.
+            let slack = 0.5;
+            let outside = x + slack < ox
+                || y + slack < oy
+                || x + w > ox + ow + slack
+                || y + h > oy + oh + slack;
+            if outside {
+                return Err(CheckError::Unmet(format!(
+                    "{locator} [{x:.0},{y:.0} {w:.0}x{h:.0}] is not inside \
+                     {outer} [{ox:.0},{oy:.0} {ow:.0}x{oh:.0}]"
+                )));
+            }
         }
     }
     Ok(())
@@ -1905,6 +1933,35 @@ steps:
 
     fn err(yaml: &str) -> String {
         Scenario::parse(yaml, "t").unwrap_err()
+    }
+
+    #[test]
+    fn bounds_inside_needs_the_region_wholly_within_the_other() {
+        let frame = Frame {
+            loose_bounds: vec![
+                ("card".into(), [10.0, 10.0, 300.0, 200.0]),
+                ("button".into(), [20.0, 170.0, 80.0, 24.0]),
+                ("clipped".into(), [20.0, 200.0, 80.0, 24.0]),
+            ],
+            viewport: (1200.0, 800.0),
+            ..Frame::default()
+        };
+        let expect = |yaml: &str| {
+            let s = Scenario::parse(&format!("steps:\n  - expect:\n      bounds: {yaml}\n"), "t").unwrap();
+            let Action::Expect(e) = &s.steps[0].action else {
+                panic!("expect")
+            };
+            check_frame(&frame, e)
+        };
+        assert!(expect("{ button: { inside: \"#card\" }, card: { height_within: [0, 200] } }").is_ok());
+        assert!(matches!(
+            expect("{ clipped: { inside: \"#card\" } }"),
+            Err(CheckError::Unmet(why)) if why.contains("is not inside #card")
+        ));
+        assert!(matches!(
+            expect("{ button: { inside: \"#gone\" } }"),
+            Err(CheckError::Unmet(why)) if why.contains("not visible")
+        ));
     }
 
     #[test]

@@ -183,6 +183,7 @@ fn fixture(story: Story, state: State, theme: &Theme, id: String) -> AnyElement 
             .p(px(8.))
             .child(c::outline_needs_heading(
                 "Blocking",
+                "Blocking a worker",
                 2,
                 theme.warning,
                 theme,

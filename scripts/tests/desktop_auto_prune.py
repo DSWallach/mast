@@ -227,4 +227,74 @@ with tempfile.TemporaryDirectory(prefix="mast-auto-prune-home-") as directory:
     finally:
         busy_e.close()
 
+
+# The quiet window shrinks as the volume fills: 30 min with >= 50G free, 10 min below 50G, and a
+# 2 min floor below 25G (only the hard checks remain), measured before each delete. Each pass ends
+# with a one-line summary of every slot it skipped and why.
+with tempfile.TemporaryDirectory(prefix="mast-auto-prune-quiet-") as directory:
+    base = Path(directory)
+    home, volume, tmp = base / "home", base / "volume", base / "tmp"
+    for path in (home / "Work", volume, tmp):
+        path.mkdir(parents=True)
+    ages = {"p": 15, "q": 5, "r": 1}  # minutes since the slot's last build output
+    for slot, minutes in ages.items():
+        target = volume / f"mast-target-{slot}"
+        make_target(target)
+        age(target, time.time() - minutes * 60)
+        (home / "Work" / f"mast-target-{slot}").symlink_to(target)
+    os.environ.update(MAST_PRUNE_HOME=str(home), MAST_PRUNE_ROOT=str(volume),
+                      REMOTE_CARGO_SLOT_PREFIX=f"{tmp}/remote-cargo-slot-", MAST_PRUNE_JOB_DIR=str(tmp),
+                      MAST_PRUNE_RUN_LOCK=f"{tmp}/run.lock", MAST_PRUNE_LOG=f"{volume}/prune.log")
+    spec = importlib.util.spec_from_file_location("desktop_auto_prune_quiet", script)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    free = {"gib": 0}
+    module.free_kib = lambda path: free["gib"] * module.GIB_KIB
+    module.settle = lambda root: None
+
+    class Args:
+        quiet_minutes, tight_free_gib, tight_quiet_minutes = 30, 50, 10
+        critical_free_gib, critical_quiet_minutes = 25, 2
+    for gib_free, want in ((300, 30), (50, 30), (49.9, 10), (25, 10), (24.9, 2), (0, 2)):
+        assert module.quiet_minutes(gib_free * module.GIB_KIB, Args) == want, (gib_free, want)
+
+    def pruned(slot):
+        return not (volume / f"mast-target-{slot}" / "debug").exists()
+
+    def prune_at(gib_free):
+        free["gib"] = gib_free
+        log_file = volume / "prune.log"
+        log_file.unlink(missing_ok=True)
+        sys.argv = ["desktop-auto-prune", "--slots", "p q r", "--home-slots", "",
+                    "--min-free-gib", "1000", "--target-free-gib", "1000"]
+        assert module.main() == 0
+        return log_file.read_text()
+
+    # 60G free: the full 30 min window; every slot is too recent.
+    out = prune_at(60)
+    assert not any(pruned(s) for s in "pqr"), out
+    assert "quiet window 30 min at 60.0G free" in out, out
+    summary = [line for line in out.splitlines() if ": skipped 3: " in line]
+    assert len(summary) == 1, out
+    assert "p: build output modified 15 min ago" in summary[0] and "r: build output modified 1 min ago" in summary[0], summary
+    # 40G: 10 min; p (15 min) goes, q (5 min) and r (1 min) stay.
+    out = prune_at(40)
+    assert pruned("p") and not pruned("q") and not pruned("r"), out
+    assert "quiet window 10 min at 40.0G free" in out and ": skipped 2: " in out, out
+    # 20G: only the hard checks and the 2 min floor; q goes, r (1 min) still waits.
+    out = prune_at(20)
+    assert pruned("q") and not pruned("r"), out
+    assert "quiet window 2 min at 20.0G free" in out and ": skipped 2: r: build output modified" in out, out
+    # A held slot lock is a hard check: it still protects the slot below 25G.
+    age(volume / "mast-target-r")
+    lock_r = open(f"{tmp}/remote-cargo-slot-r.lock", "a")
+    fcntl.flock(lock_r, fcntl.LOCK_EX)
+    try:
+        out = prune_at(5)
+        assert not pruned("r") and "r: remote-cargo slot lock" in out, out
+    finally:
+        lock_r.close()
+    out = prune_at(5)
+    assert pruned("r") and "r: " not in out.splitlines()[-1], out
+
 print("desktop-auto-prune: ok")

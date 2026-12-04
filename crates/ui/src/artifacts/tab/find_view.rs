@@ -186,11 +186,9 @@ impl ArtifactTab {
         }
         match self.presenter() {
             Presenter::Markdown => Some(Surface::Markdown),
-            Presenter::Web(WebKind::Fragment | WebKind::DecisionSheet | WebKind::Plan | WebKind::Page)
-                if self.web_scriptable() =>
-            {
-                Some(Surface::Web)
-            }
+            Presenter::Web(
+                WebKind::Fragment | WebKind::DecisionSheet | WebKind::Plan | WebKind::Page,
+            ) if self.web_scriptable() => Some(Surface::Web),
             _ => None,
         }
     }
@@ -590,7 +588,10 @@ impl ArtifactTab {
         if !self.index_shown() {
             return false;
         }
-        self.nav.index_open = true;
+        // Open (unfold) the rail in every layout: the toggle flips the
+        // layout's default, and Compact starts folded.
+        let fold_by_default = Theme::of(cx).ui_style.behavior.pane_dock;
+        self.nav.index_open = !fold_by_default;
         if let Some(web) = &mut self.web {
             web.focus_chrome(cx);
         }
@@ -650,6 +651,28 @@ impl ArtifactTab {
             None => return,
         }
         self.nav.pin = Some(ix);
+        cx.notify();
+    }
+
+    /// A rail question row: scroll its card to the top and focus the
+    /// document there.
+    pub(super) fn goto_question(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match self.index_surface() {
+            Some(Surface::Markdown) => {
+                let Some(preview) = self.markdown.clone() else {
+                    return;
+                };
+                preview.update(cx, |preview, cx| {
+                    if let Some(ix) = preview.question_block(id) {
+                        preview.scroll_to_block(ix, cx);
+                    }
+                });
+            }
+            Some(Surface::Web) => self.web_command(&FrameCommand::Question(id), cx),
+            None => return,
+        }
+        self.nav.pin = None;
+        self.focus_document(window, cx);
         cx.notify();
     }
 
@@ -814,9 +837,13 @@ impl ArtifactTab {
     }
 
     /// `body` with the section rail beside it when the plan has an index.
+    /// The contents rail (R18) on the right of the document: the sections,
+    /// then the questions and comments (and in Guided the revisions and the
+    /// stored path). It is the index, so it shows only with enough headings.
     pub(super) fn with_section_index(
-        &self,
+        &mut self,
         body: AnyElement,
+        artifact: &mast_proto::ArtifactView,
         theme: &Theme,
         window: &Window,
         cx: &mut Context<Self>,
@@ -824,19 +851,28 @@ impl ArtifactTab {
         if !self.index_shown() {
             return body;
         }
-        let rail = self.render_index(theme, window, cx);
+        let extras = self.rail_extras(artifact, theme, cx);
+        let rail = self.render_index(extras, theme, window, cx);
         div()
             .size_full()
             .flex()
             .flex_row()
-            .child(rail)
             .child(div().flex_1().min_w_0().h_full().relative().child(body))
+            .child(rail)
             .into_any_element()
     }
 
-    fn render_index(&self, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_index(
+        &self,
+        extras: Vec<AnyElement>,
+        theme: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let index = self.section_index();
-        if !self.nav.index_open {
+        let open =
+            super::contents_rail::rail_open(self.nav.index_open, theme.ui_style.behavior.pane_dock);
+        if !open {
             return div()
                 .id("artifact-index")
                 .debug_selector(|| "artifact-index".into())
@@ -847,8 +883,9 @@ impl ArtifactTab {
                 .flex()
                 .flex_col()
                 .items_center()
-                .border_r_1()
+                .border_l_1()
                 .border_color(theme.border)
+                .bg(theme.page_bg())
                 .child(
                     crate::components::browser_parts::artifact_index_toggle(
                         icons::LIST,
@@ -912,8 +949,9 @@ impl ArtifactTab {
             .h_full()
             .flex()
             .flex_col()
-            .border_r_1()
+            .border_l_1()
             .border_color(theme.border)
+            .bg(theme.page_bg())
             .child(
                 div()
                     .flex_none()
@@ -924,10 +962,10 @@ impl ArtifactTab {
                     .justify_between()
                     .text_size(crate::typography::ui_rems(10.5))
                     .text_color(theme.text_faint)
-                    .child("Sections")
+                    .child("Contents")
                     .child(
                         crate::components::browser_parts::artifact_index_toggle(
-                            icons::ALT_ARROW_LEFT,
+                            icons::ALT_ARROW_RIGHT,
                             11.0,
                             theme,
                         )
@@ -945,7 +983,8 @@ impl ArtifactTab {
                     .flex()
                     .flex_col()
                     .gap(px(1.0))
-                    .children(rows),
+                    .children(rows)
+                    .children(extras),
             )
             .into_any_element()
     }
