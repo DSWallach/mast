@@ -31,10 +31,19 @@ pub struct StoredReport {
     /// The report carried a `completion` (or was a final hand-back).
     #[serde(default)]
     pub done: bool,
+    /// Most recent completion, retained across later progress reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at_ms: Option<i64>,
     /// Bytes cut from the start because the report was over the bound.
     #[serde(default)]
     pub truncated_bytes: usize,
     pub recorded_at_ms: i64,
+}
+
+impl StoredReport {
+    pub fn completion_time(&self) -> Option<i64> {
+        self.completed_at_ms.or_else(|| self.done.then_some(self.recorded_at_ms))
+    }
 }
 
 /// Durable per-chat latest report. `dir == None` keeps it in memory only
@@ -93,18 +102,28 @@ impl ChatReportStore {
             return Err(format!("chat id {chat_id:?} cannot name a report file"));
         }
         let (text, truncated_bytes) = keep_tail(text.trim(), MAX_STORED_REPORT_BYTES);
-        let report = StoredReport { chat_id: chat_id.to_owned(), text, done, truncated_bytes, recorded_at_ms: now_ms };
         let mut memory = self.inner.memory.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(path) = self.path(chat_id) else {
-            if memory.get(chat_id).is_none_or(|stored| stored.recorded_at_ms <= now_ms) {
-                memory.insert(chat_id.to_owned(), report);
+        let path = self.path(chat_id);
+        let prior = match &path {
+            Some(path) => Self::read_file(chat_id, path).ok().flatten(),
+            None => memory.get(chat_id).cloned(),
+        };
+        let completed_at_ms = prior.as_ref().and_then(StoredReport::completion_time)
+            .max(done.then_some(now_ms));
+        let report = match prior {
+            Some(mut prior) if prior.recorded_at_ms > now_ms => {
+                if completed_at_ms == prior.completion_time() {
+                    return Ok(());
+                }
+                prior.completed_at_ms = completed_at_ms;
+                prior
             }
+            _ => StoredReport { chat_id: chat_id.to_owned(), text, done, completed_at_ms, truncated_bytes, recorded_at_ms: now_ms },
+        };
+        let Some(path) = path else {
+            memory.insert(chat_id.to_owned(), report);
             return Ok(());
         };
-        // Under the lock every write holds, so the check and the write are one step.
-        if Self::read_file(chat_id, &path).ok().flatten().is_some_and(|stored| stored.recorded_at_ms > now_ms) {
-            return Ok(());
-        }
         let write = || -> std::io::Result<()> {
             let dir = path.parent().expect("report path has a directory");
             std::fs::create_dir_all(dir)?;
@@ -211,7 +230,15 @@ mod tests {
             store.record("c1", "older", false, 3).unwrap();
             assert_eq!(store.latest("c1").unwrap().unwrap().text, "newer");
             store.record("c1", "newest", false, 6).unwrap();
-            assert_eq!(store.latest("c1").unwrap().unwrap().text, "newest");
+            let latest = store.latest("c1").unwrap().unwrap();
+            assert_eq!(latest.text, "newest");
+            assert!(!latest.done);
+            assert_eq!(latest.completion_time(), Some(5));
+            store.record("c2", "progress after completion", false, 10).unwrap();
+            store.record("c2", "late completion write", true, 9).unwrap();
+            let latest = store.latest("c2").unwrap().unwrap();
+            assert_eq!(latest.text, "progress after completion");
+            assert_eq!(latest.completion_time(), Some(9));
         }
     }
 

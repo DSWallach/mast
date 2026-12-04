@@ -2563,7 +2563,8 @@ impl OrchestratorWakes {
         let (reporter, assigned_at) = (worker.to_owned(), assignment.assigned_at);
         let work_reported = handoff_resolved || tokio::task::spawn_blocking(move || {
             reports.latest(&reporter).ok().flatten()
-                .is_some_and(|report| report.done && report.recorded_at_ms >= assigned_at)
+                .and_then(|report| report.completion_time())
+                .is_some_and(|completed_at| completed_at >= assigned_at)
         }).await.unwrap_or(false);
         let child_running = chats.iter().any(|child| {
             child.parent_chat_id.as_deref() == Some(worker) && !child.archived
