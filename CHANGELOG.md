@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.20]
+
+- Managers: the Manager of a nested project can now message (`send_message`) and read (`read_chat`) the Manager of every project that encloses its own, the Space's Space Manager when one is on, and its own parent chat. Before, `send_message` to the enclosing Manager was refused with "a project manager reaches only the chats of its own project", so a sub-project Manager could not report READY or answer the Manager above it. The enclosing Managers are read live from the role registry on every call, so after a hand-off the successor is reachable and the superseded holder is not. Only message and read reach widen: archive, interrupt, `respond_to_input`, `wait_for_turn` and `list_chats` stay inside the Manager's own project, and a sibling project's chats stay out of reach. The refusal now names what a Manager can reach: its own project, the Managers of the projects that enclose it, and its parent. A Manager starting the Manager of a project inside its own (`create_chat` `standingRole: "manager"`) was already supported, with the new Manager parented to the caller.
+
 ## [0.3.19]
 
 - Friction: approvals seeding (clusters C02, C03, C06, C08, C20). Rules mode no longer asks for Mast's per-chat MCP tools: every tool on `mast-agent` is allowed by a built-in default, as Codex already did. Only that exact server name counts, so look-alikes such as `mast_agent` or a connector called "Mast Agent" still ask. `mast-local` and `mast-desktop`, the user's own `mast mcp` entries, still ask, because they aren't tied to one chat's permissions. Before, a Claude chat in Rules mode raised a card for each Mast tool it called.
