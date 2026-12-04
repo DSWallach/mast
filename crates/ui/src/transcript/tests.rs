@@ -3443,6 +3443,7 @@ mod user_fold_scroll {
                     }
                 }
                 assert!(!transcript.read(cx).selection_holds_viewport());
+                assert!(!transcript.read(cx).jump_button_shown());
                 let resumed =
                     transcript.read(cx).pinned && transcript.read(cx).distance_from_bottom() <= 0.5;
                 clear_transcript_selection();

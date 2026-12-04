@@ -102,12 +102,13 @@ impl Transcript {
             cx.write_to_primary(ClipboardItem::new_string(_text));
         }
         self.last_scroll_distance = self.distance_from_bottom();
-        self.show_jump_button = jump_visibility(self.show_jump_button, self.last_scroll_distance);
+        self.show_jump_button = !self.pinned
+            && !self.own_turn.as_ref().is_some_and(|turn| turn.held)
+            && jump_visibility(self.show_jump_button, self.last_scroll_distance);
         if self.pinned {
             if motion::reduced_motion(cx) {
                 self.list.scroll_to_end();
                 self.last_scroll_distance = 0.0;
-                self.show_jump_button = false;
             } else {
                 self.wake_spring();
             }
