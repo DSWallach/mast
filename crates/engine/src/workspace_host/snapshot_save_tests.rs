@@ -168,7 +168,7 @@ fn simulate(timing: SaveTiming, save_cost: Duration, changes: &[Duration], span:
                 schedule.changed(at);
                 next += 1;
             }
-            (None, None) => break,
+            (Some(_), None) | (None, None) => break,
         }
     }
     saves

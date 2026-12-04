@@ -125,6 +125,15 @@ const SNAPSHOT_SAVE_TIMING: SaveTiming = SaveTiming {
     max_delay: std::time::Duration::from_secs(30),
 };
 
+/// The pre-coalescing schedule (save 1 s after the first unsaved change), for
+/// ui-driver scenarios that wait on a background save.
+#[cfg(feature = "ui-driver-hooks")]
+const DRIVER_SAVE_TIMING: SaveTiming = SaveTiming {
+    quiet: std::time::Duration::from_secs(1),
+    min_gap: std::time::Duration::ZERO,
+    max_delay: std::time::Duration::from_secs(1),
+};
+
 /// See [`SaveCoalescer`].
 #[derive(Debug, Clone, Copy)]
 struct SaveTiming {
@@ -5477,7 +5486,18 @@ async fn workspace_task(
     presence.tick().await; // consume the immediate first tick
     let mut schedule = SaveCoalescer::default();
     while !cancel.is_cancelled() {
-        let save_due = schedule.due(SNAPSHOT_SAVE_TIMING);
+        #[cfg(not(feature = "ui-driver-hooks"))]
+        let timing = SNAPSHOT_SAVE_TIMING;
+        // The ui-driver's pin-restart scenario holds the background save
+        // and waits for it, so it keeps the old prompt schedule.
+        #[cfg(feature = "ui-driver-hooks")]
+        let timing = match weak.upgrade() {
+            Some(inner) if crate::driver_hooks::pins_restart_hooks(inner.store.root()).is_some() => {
+                DRIVER_SAVE_TIMING
+            }
+            _ => SNAPSHOT_SAVE_TIMING,
+        };
+        let save_due = schedule.due(timing);
         let sleep_until = save_due.unwrap_or_else(tokio::time::Instant::now);
         tokio::select! {
             _ = cancel.cancelled() => break,
