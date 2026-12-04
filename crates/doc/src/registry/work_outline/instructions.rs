@@ -37,7 +37,8 @@ use mast_proto::work_outline_instructions::{
     EffectiveInstructions, ExecutionSessionReport, InstructionApplicationReason,
     InstructionRevisionIntegrity, InstructionRevisionPin, InstructionRevisionView,
     InstructionScope, InstructionSource, InstructionTurnBoundary, SPACE_ROOT_SCOPE_TITLE,
-    WorkItemInstructionView, build_revision_body_with, resolve_effective_instructions,
+    WorkItemInstructionView, resolve_effective_instructions,
+    resolve_effective_instructions_with_global,
 };
 use mast_proto::work_outline_instructions::DirectivesSection;
 use mast_proto::directives_render::{BlockOptions, render_directive_block};
@@ -309,9 +310,69 @@ impl RegistryDoc {
     /// one. The new revision is built from the selected one, so instruction
     /// edits made since stay unapplied drift, like a Manager role upgrade.
     /// A chat with no selected revision needs nothing.
-    pub fn directive_refresh(&self, chat_id: &str, now_ms: i64) -> DirectiveRefresh {
+    ///
+    /// With `mast_global` (the hosting device reads envelope version 3) a
+    /// selected revision whose Mast-global entries differ from what a new
+    /// revision would carry also needs one (`mast_global_changed`): a
+    /// Mast-global edit on any device reaches every running Mast chat this
+    /// way. For that change only, a chat with no work-item assignment uses
+    /// its selected revision's item, and a chat assigned to an item with no
+    /// selected revision gets one built on an empty base (`base_revision_id`
+    /// empty: the Mast-global entries, plus the directive section, and none
+    /// of the item's unapplied text).
+    pub fn directive_refresh(&self, chat_id: &str, now_ms: i64, mast_global: bool) -> DirectiveRefresh {
+        let refresh = self.directive_refresh_unchecked(chat_id, now_ms, mast_global);
+        match refresh {
+            DirectiveRefresh::Needed { mast_global_changed: true, .. }
+                if !self.mast_global_refresh_changes(chat_id, &refresh, now_ms) =>
+            {
+                DirectiveRefresh::NotNeeded
+            }
+            refresh => refresh,
+        }
+    }
+
+    /// Whether the revision a Mast-global refresh would build changes the
+    /// chat's Mast-global entries, or its directive section. The rows can
+    /// differ from what a body carries when the body cap left trailing
+    /// entries out; without this check every send would mint the same
+    /// clamped revision again.
+    fn mast_global_refresh_changes(&self, chat_id: &str, refresh: &DirectiveRefresh, now_ms: i64) -> bool {
+        let DirectiveRefresh::Needed {
+            work_item_id,
+            base_revision_id,
+            role,
+            from_delivery_key,
+            to_delivery_key,
+            ..
+        } = refresh
+        else {
+            return false;
+        };
+        if from_delivery_key != to_delivery_key {
+            return true;
+        }
+        let selected = self
+            .selected_instruction_revision(chat_id)
+            .and_then(|pin| self.instruction_revision(&pin.revision_id))
+            .map(|view| mast_proto::mast_global_content_key(&view.body.entries))
+            .unwrap_or_else(|| mast_proto::mast_global_content_key(&[]));
+        let params = CreateInstructionRevisionParams {
+            work_item_id: work_item_id.clone(),
+            operation_id: String::new(),
+            role: *role,
+            base_revision_id: Some(base_revision_id.clone()),
+            directives: to_delivery_key.is_some(),
+            mast_global: true,
+        };
+        // A build that fails is left to the refresh, which reports it.
+        self.instruction_revision_body(&params, now_ms)
+            .map_or(true, |body| mast_proto::mast_global_content_key(&body.entries) != selected)
+    }
+
+    fn directive_refresh_unchecked(&self, chat_id: &str, now_ms: i64, mast_global: bool) -> DirectiveRefresh {
         let Some(pin) = self.selected_instruction_revision(chat_id) else {
-            return DirectiveRefresh::NotNeeded;
+            return self.unpinned_mast_global_refresh(chat_id, now_ms, mast_global);
         };
         let Some(space_id) = self
             .chat(chat_id)
@@ -329,22 +390,29 @@ impl RegistryDoc {
         };
         // The common case, a Space with no directives and a chat that never
         // had any: answered without resolving the ledger or the outline.
-        if revision.body.directives.is_none() && self.directive_records(&space_id).is_empty() {
+        let quiet_directives =
+            revision.body.directives.is_none() && self.directive_records(&space_id).is_empty();
+        let selected_global = mast_proto::mast_global_content_key(&revision.body.entries);
+        let current_global = mast_global.then(|| {
+            mast_proto::mast_global_content_key(&mast_global_entries_of(&self.user_instructions(false)))
+        });
+        let mast_global_changed = current_global.as_ref().is_some_and(|key| *key != selected_global);
+        if quiet_directives && !mast_global_changed {
             return DirectiveRefresh::NotNeeded;
         }
-        let Some(work_item_id) = self
-            .overlay_row(KIND_WORK_ITEM_CHAT_ASSIGNMENTS, chat_id)
-            .and_then(|row| row.fields.get("workItemId").and_then(Value::as_str).map(str::to_owned))
-            .filter(|id| !id.is_empty())
-        else {
+        // A chat with no assignment cannot apply a revision; it takes the
+        // current list when it is assigned or launched again.
+        let Some(work_item_id) = self.chat_work_item(chat_id) else {
             return DirectiveRefresh::NotNeeded;
         };
         let current = self.directives_section(&space_id, &work_item_id, now_ms).map(|s| s.delivery_key);
         let selected = revision.body.directives.as_ref().map(|s| s.delivery_key.clone());
-        if current == selected {
+        if current == selected && !mast_global_changed {
             return DirectiveRefresh::NotNeeded;
         }
         DirectiveRefresh::Needed {
+            mast_global_changed,
+            mast_global_key: current_global,
             work_item_id,
             base_revision_id: pin.revision_id,
             role: self
@@ -353,6 +421,50 @@ impl RegistryDoc {
                 .filter(|role| *role == mast_proto::StandingRoleKind::Manager),
             from_delivery_key: selected,
             to_delivery_key: current,
+        }
+    }
+
+    /// The chat's work-item assignment, if any.
+    fn chat_work_item(&self, chat_id: &str) -> Option<String> {
+        self.overlay_row(KIND_WORK_ITEM_CHAT_ASSIGNMENTS, chat_id)
+            .and_then(|row| row.fields.get("workItemId").and_then(Value::as_str).map(str::to_owned))
+            .filter(|id| !id.is_empty())
+    }
+
+    /// [`Self::directive_refresh`] for a chat with no selected revision: a
+    /// chat assigned to a live item, on a host that reads envelope version 3,
+    /// gets its first revision once the user has Mast-global instructions.
+    fn unpinned_mast_global_refresh(&self, chat_id: &str, now_ms: i64, mast_global: bool) -> DirectiveRefresh {
+        if !mast_global {
+            return DirectiveRefresh::NotNeeded;
+        }
+        let rows = self.user_instructions(false);
+        if rows.is_empty() {
+            return DirectiveRefresh::NotNeeded;
+        }
+        let Some(space_id) = self
+            .chat(chat_id)
+            .ok()
+            .flatten()
+            .and_then(|chat| chat.space_id)
+            .filter(|s| !s.is_empty())
+        else {
+            return DirectiveRefresh::NotNeeded;
+        };
+        let Some(work_item_id) = self
+            .chat_work_item(chat_id)
+            .filter(|id| self.live_item(id).is_ok_and(|item| item.space_id == space_id && !item.archived()))
+        else {
+            return DirectiveRefresh::NotNeeded;
+        };
+        DirectiveRefresh::Needed {
+            mast_global_changed: true,
+            mast_global_key: Some(mast_proto::mast_global_content_key(&mast_global_entries_of(&rows))),
+            to_delivery_key: self.directives_section(&space_id, &work_item_id, now_ms).map(|s| s.delivery_key),
+            from_delivery_key: None,
+            work_item_id,
+            base_revision_id: String::new(),
+            role: None,
         }
     }
 
@@ -459,10 +571,11 @@ impl RegistryDoc {
         let by_id: HashMap<&str, &WorkItemView> =
             views.iter().map(|view| (view.id.as_str(), view)).collect();
         let instructions = self.instructions_of_space(&item.space_id);
-        Ok(resolve_effective_instructions(
+        Ok(resolve_effective_instructions_with_global(
             work_item_id,
             |id| by_id.get(id).copied(),
             &instructions,
+            &self.user_instructions(false),
         ))
     }
 
@@ -667,6 +780,11 @@ impl RegistryDoc {
         scope: &InstructionScope,
     ) -> Outcome<Option<String>> {
         match scope {
+            InstructionScope::MastGlobal => Err(invalid(
+                "Mast-global instructions are user config, not Space instructions; only the user \
+                 writes them (agents propose them)",
+            )),
+            InstructionScope::Unknown => Err(invalid("Unknown instruction scope")),
             InstructionScope::SpaceRoot => Ok(None),
             InstructionScope::WorkItem { work_item_id } => {
                 check_id("work item", work_item_id)?;
@@ -989,8 +1107,12 @@ impl RegistryDoc {
         let item = self.live_item(&p.work_item_id)?;
         let effective = self.effective_instructions_of(&p.work_item_id)?;
         let mut entries = effective.revision_entries();
+        // Mast-global instructions go only to a host that reads envelope
+        // version 3.
+        let global: Vec<_> = entries.iter().filter(|e| e.is_mast_global()).cloned().collect();
+        entries.retain(|e| !e.is_mast_global());
         if let Some(base_id) = &p.base_revision_id {
-            if p.role != Some(mast_proto::StandingRoleKind::Manager) && !p.directives {
+            if p.role != Some(mast_proto::StandingRoleKind::Manager) && !p.directives && !p.mast_global {
                 return Err(invalid("A base revision needs a role"));
             }
             entries = if base_id.is_empty() {
@@ -1006,9 +1128,15 @@ impl RegistryDoc {
                 base.body
                     .entries
                     .into_iter()
-                    .filter(|entry| entry.instruction_id != mast_proto::MANAGER_ROLE_INSTRUCTION_ID)
+                    .filter(|entry| {
+                        entry.instruction_id != mast_proto::MANAGER_ROLE_INSTRUCTION_ID
+                            && !entry.is_mast_global()
+                    })
                     .collect()
             };
+        }
+        if p.mast_global {
+            entries = global.into_iter().chain(entries).collect();
         }
         if p.role == Some(mast_proto::StandingRoleKind::Manager) {
             let role = self.standing_role(mast_proto::StandingRoleKind::Manager, &p.work_item_id);
@@ -1018,7 +1146,10 @@ impl RegistryDoc {
             .directives
             .then(|| self.directives_section(&item.space_id, &p.work_item_id, now_ms))
             .flatten();
-        build_revision_body_with(entries, directives)
+        // The resolver already clamped the Mast-global list; its warning
+        // rides on the body.
+        let warning = if p.mast_global { effective.mast_global_warning.clone() } else { None };
+        mast_proto::build_revision_body_carrying(entries, directives, warning)
     }
 
     /// `createInstructionRevision`: snapshot the item's current effective
@@ -1410,6 +1541,8 @@ impl RegistryDoc {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod mast_global_tests;
 
 /// See [`RegistryDoc::directive_refresh`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1417,6 +1550,11 @@ pub enum DirectiveRefresh {
     NotNeeded,
     Needed {
         work_item_id: String,
+        /// Whether the selected revision's Mast-global entries are out of
+        /// date (only asked of a host that reads envelope version 3).
+        mast_global_changed: bool,
+        /// Content key of the current Mast-global entries, when asked.
+        mast_global_key: Option<String>,
         /// The chat's selected revision, the base of the new one.
         base_revision_id: String,
         /// `Some(Manager)` when the new revision restacks the Manager role.
@@ -1438,4 +1576,15 @@ pub enum ManagerRoleUpgrade {
         /// The chat's selected revision, or `None` when it has none.
         base_revision_id: Option<String>,
     },
+}
+
+/// Mast-global rows as the revision entries a resolved item would carry
+/// (only their content key is compared, which numbers by position).
+fn mast_global_entries_of(
+    rows: &[mast_proto::user_config::UserInstruction],
+) -> Vec<mast_proto::InstructionRevisionEntry> {
+    mast_proto::mast_global_effective_entries(rows)
+        .iter()
+        .map(mast_proto::EffectiveInstructionEntry::to_revision_entry)
+        .collect()
 }

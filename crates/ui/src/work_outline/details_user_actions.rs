@@ -398,8 +398,7 @@ impl WorkItemDetails {
             .snapshot
             .as_ref()
             .map(|snapshot| {
-                required_actions::proposals_for(snapshot, scope_item)
-                    .filter(|p| required_actions::is_pending(p))
+                required_actions::accept_all_candidates(snapshot, scope_item)
                     .cloned()
                     .collect()
             })
@@ -771,14 +770,8 @@ impl WorkItemDetails {
             .into_iter()
             .map(|group| {
                 let target_item = required_actions::proposal_target_item(&group.proposals[0]);
-                let target_label = match target_item {
-                    Some(id) => model::path_label(
-                        model::item_path(snapshot, id)
-                            .iter()
-                            .map(|item| item.title.as_str()),
-                    ),
-                    None => "Space root".to_owned(),
-                };
+                let target_label =
+                    required_actions::proposal_target_label(snapshot, &group.proposals[0]);
                 let reach = instructions::affected_descendant_count(snapshot, target_item);
                 self.render_proposal_group(group, snapshot, &target_label, reach, now, theme, cx)
             })

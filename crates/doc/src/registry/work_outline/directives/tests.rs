@@ -690,6 +690,7 @@ mod enforcement {
                 role: None,
                 base_revision_id: base.map(str::to_owned),
                 directives,
+                mast_global: false,
             }),
         )
         .unwrap()
@@ -731,7 +732,7 @@ mod enforcement {
         assert_eq!(body.envelope_version, 1);
         assert!(body.directives.is_none());
         select(&mut doc, "s1", "c1", &rev);
-        assert_eq!(doc.directive_refresh("c1", NOW), DirectiveRefresh::NotNeeded);
+        assert_eq!(doc.directive_refresh("c1", NOW, false), DirectiveRefresh::NotNeeded);
     }
 
     #[test]
@@ -763,7 +764,7 @@ mod enforcement {
         directive_id(apply(&mut doc, propose("d1", "Item page uses option A", &[], None)));
         let rev = revision(&mut doc, "r1", &work, None, true);
         select(&mut doc, "s1", "c1", &rev);
-        assert_eq!(doc.directive_refresh("c1", NOW), DirectiveRefresh::NotNeeded);
+        assert_eq!(doc.directive_refresh("c1", NOW, false), DirectiveRefresh::NotNeeded);
     }
 
     #[test]
@@ -775,7 +776,7 @@ mod enforcement {
         select(&mut doc, "s1", "c1", &first);
         directive_id(apply(&mut doc, propose("d2", "Desktop slots a\u{2013}f.", &[], None)));
         let DirectiveRefresh::Needed { work_item_id, base_revision_id, from_delivery_key, to_delivery_key, .. } =
-            doc.directive_refresh("c1", NOW)
+            doc.directive_refresh("c1", NOW, false)
         else {
             panic!("the chat is behind the ledger");
         };
@@ -790,7 +791,7 @@ mod enforcement {
             to_delivery_key
         );
         select(&mut doc, "s2", "c1", &second);
-        assert_eq!(doc.directive_refresh("c1", NOW), DirectiveRefresh::NotNeeded);
+        assert_eq!(doc.directive_refresh("c1", NOW, false), DirectiveRefresh::NotNeeded);
     }
 
     #[test]
@@ -799,9 +800,9 @@ mod enforcement {
         let work = started(&mut doc);
         let plain = revision(&mut doc, "r1", &work, None, false);
         select(&mut doc, "s1", "c1", &plain);
-        assert_eq!(doc.directive_refresh("c1", NOW), DirectiveRefresh::NotNeeded);
+        assert_eq!(doc.directive_refresh("c1", NOW, false), DirectiveRefresh::NotNeeded);
         directive_id(apply(&mut doc, propose("d1", "Item page uses option A", &[], None)));
-        let DirectiveRefresh::Needed { from_delivery_key, to_delivery_key, .. } = doc.directive_refresh("c1", NOW) else {
+        let DirectiveRefresh::Needed { from_delivery_key, to_delivery_key, .. } = doc.directive_refresh("c1", NOW, false) else {
             panic!("a directive now applies");
         };
         assert_eq!((from_delivery_key, to_delivery_key.is_some()), (None, true));
@@ -812,7 +813,7 @@ mod enforcement {
         let mut doc = doc_with_spaces("dev-a");
         started(&mut doc);
         directive_id(apply(&mut doc, propose("d1", "Item page uses option A", &[], None)));
-        assert_eq!(doc.directive_refresh("c1", NOW), DirectiveRefresh::NotNeeded);
+        assert_eq!(doc.directive_refresh("c1", NOW, false), DirectiveRefresh::NotNeeded);
     }
 
     #[test]
@@ -831,10 +832,10 @@ mod enforcement {
         let agent_source = Some(DirectiveSource::Agent { chat_id: "c1".into() });
         let proposal = apply_as(&mut doc, &agent("c1"), propose("p1", "Heavy builds on the laptop only", &[], agent_source));
         assert!(proposal.is_ok(), "{proposal:?}");
-        assert_eq!(doc.directive_refresh("c1", NOW), DirectiveRefresh::NotNeeded);
+        assert_eq!(doc.directive_refresh("c1", NOW, false), DirectiveRefresh::NotNeeded);
         // N1: seven days later it lapses unreviewed. A chat may have acted on
         // it as Unapproved, so it joins the retired set and the chat is told.
-        assert!(matches!(doc.directive_refresh("c1", NOW + 8 * DAY), DirectiveRefresh::Needed { .. }));
+        assert!(matches!(doc.directive_refresh("c1", NOW + 8 * DAY, false), DirectiveRefresh::Needed { .. }));
     }
 
     #[test]
@@ -847,10 +848,10 @@ mod enforcement {
         let rev = revision(&mut doc, "r1", &work, None, true);
         select(&mut doc, "s1", "c1", &rev);
         assert!(body_of(&doc, &rev).directives.unwrap().block.contains("Heavy builds on the laptop only"));
-        assert_eq!(doc.directive_refresh("c1", NOW), DirectiveRefresh::NotNeeded);
+        assert_eq!(doc.directive_refresh("c1", NOW, false), DirectiveRefresh::NotNeeded);
 
         apply(&mut doc, review("no", vec![decide(&id, DirectiveDecisionAction::Reject)], None)).unwrap();
-        let DirectiveRefresh::Needed { .. } = doc.directive_refresh("c1", NOW) else {
+        let DirectiveRefresh::Needed { .. } = doc.directive_refresh("c1", NOW, false) else {
             panic!("a rejected Unapproved directive must reach the chat");
         };
         let next = revision(&mut doc, "r2", &work, Some(&rev), true);
@@ -871,7 +872,7 @@ mod enforcement {
         let rev = revision(&mut doc, "r1", &work, None, true);
         select(&mut doc, "s1", "c1", &rev);
         apply(&mut doc, review("no", vec![decide(&id, DirectiveDecisionAction::Reject)], None)).unwrap();
-        assert_eq!(doc.directive_refresh("c1", NOW), DirectiveRefresh::NotNeeded);
+        assert_eq!(doc.directive_refresh("c1", NOW, false), DirectiveRefresh::NotNeeded);
     }
 
     #[test]
@@ -882,7 +883,7 @@ mod enforcement {
         let rev = revision(&mut doc, "r1", &work, None, true);
         select(&mut doc, "s1", "c1", &rev);
         directive_id(apply(&mut doc, propose("d-new", "Desktop slots a\u{2013}f.", &[old.as_str()], None)));
-        assert!(matches!(doc.directive_refresh("c1", NOW), DirectiveRefresh::Needed { .. }));
+        assert!(matches!(doc.directive_refresh("c1", NOW, false), DirectiveRefresh::Needed { .. }));
     }
 }
 

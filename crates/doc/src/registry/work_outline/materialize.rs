@@ -106,6 +106,8 @@ pub struct WorkOutlineInputs {
     /// Every live standing role (every Space; the reader keeps those scoped
     /// to an item of this Space).
     pub standing_roles: Vec<mast_proto::StandingRole>,
+    /// How many Mast-global instructions apply after the budget clamp.
+    pub mast_global_entry_count: usize,
 }
 
 // ── lenient row decoding ────────────────────────────────────────────────────
@@ -566,6 +568,7 @@ fn empty_revision_body() -> InstructionRevisionBody {
         envelope_sha256: String::new(),
         hash: String::new(),
         directives: None,
+        mast_global_warning: None,
     }
 }
 
@@ -1229,6 +1232,7 @@ pub fn materialize_work_outline(space_id: &str, inputs: &WorkOutlineInputs) -> W
         execution_exceptions: execution.exceptions,
         user_action_requests: user_actions.requests,
         instruction_proposals: user_actions.proposals,
+        mast_global_entry_count: inputs.mast_global_entry_count,
         space_settings: {
             let mut settings = super::linear::decode_space_settings(inputs.space_settings.as_ref());
             settings.approval_rules = super::pr_review_sync::decode_approval_rules(&inputs.approval_rules, space_id);

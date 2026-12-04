@@ -589,7 +589,33 @@ so the model's limit applies.
   Closing Details, switching items, or pressing Escape with an unsaved draft asks
   you to keep editing or discard. Blur never saves.
 - Turning off inheritance on an item starts a new boundary. Ancestor work-item
-  instructions stop there, but Space-root instructions still apply.
+  instructions stop there, but Space-root and Mast-global instructions still
+  apply.
+- **Mast global** instructions sit above every Space. They are part of your
+  Mast config, synced to your paired devices, and every Mast chat receives
+  them. The effective order is Mast global first, then the Space root, then
+  each work item from the root down; Details lists them under "Mast global".
+  Mast-global instructions rank above Space-root and work-item instructions:
+  those add detail only where they do not contradict a Mast-global one. Only
+  runtime safety and your latest message in a chat (for that chat only) rank
+  higher.
+  They have their own budget of 4,000 characters and 16 entries, separate from
+  the Space budget below. Only you can write them. An agent may propose one
+  (target `mastGlobal`), but only you can approve or reject it; an admin grant
+  does not cover it. An approval that would go over the budget is refused and
+  says by how much. If two devices each add some while apart and together go
+  over the budget, chats still launch and update: they get the leading
+  instructions that fit, in list order, and the revision carries a warning
+  until you shorten or archive some. If a chat's Space and item instructions
+  leave too little room in the revision, the last Mast-global instructions are
+  left out of that chat with a warning; the Space and item instructions are
+  never cut for them. A change reaches every running Mast chat on every device
+  at that chat's next Turn, without waiting for you to send there, through the
+  same per-harness Apply behaviour described below and without an
+  **Instructions changed** prompt. A device running a Mast version from before
+  Mast-global instructions keeps giving its chats the Space and item
+  instructions only, and agents cannot propose a Mast-global instruction until
+  every paired device is updated.
 - A Chat launch records an immutable **revision** of its effective instructions.
   A revision allows at most 9,000 characters and 32 entries. For a project
   with a Manager record, the built-in Manager role counts toward both limits,

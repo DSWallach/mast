@@ -186,6 +186,7 @@ fn revise(doc: &mut RegistryDoc, op: &str, work_item: &str) -> Outcome<String> {
             role: None,
             base_revision_id: None,
             directives: false,
+            mast_global: false,
         }),
     )
     .map(|reply| reply.revision_id.unwrap())
@@ -1477,6 +1478,7 @@ fn revise_as(
             role,
             base_revision_id: None,
             directives: false,
+            mast_global: false,
         }),
     )
     .map(|reply| reply.revision_id.unwrap())
@@ -1714,6 +1716,7 @@ fn revise_with_base(
             role: Some(mast_proto::StandingRoleKind::Manager),
             base_revision_id: base.map(str::to_owned),
             directives: false,
+            mast_global: false,
         }),
     )
     .map(|reply| reply.revision_id.unwrap())
@@ -1832,6 +1835,7 @@ fn only_a_kept_session_over_the_role_revision_declines_the_role_and_ordinary_cha
                 role: None,
                 base_revision_id: Some(old),
                 directives: false,
+                mast_global: false,
             }),
         )
         .is_err()

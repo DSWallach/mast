@@ -1125,6 +1125,21 @@ impl RegistryDoc {
             (instruction.space_id.clone(), target)
         } else {
             match p.target.scope {
+                ProposalTargetScope::MastGlobal => {
+                    if p.target.work_item_id.is_some() {
+                        return Err(invalid("A Mast-global proposal cannot name a work item"));
+                    }
+                    // Kept with the proposing Chat's Space so it is reviewed
+                    // where it was made; approval writes user config.
+                    let space = p
+                        .space_id
+                        .clone()
+                        .or_else(|| origin_space.clone())
+                        .ok_or_else(|| {
+                            invalid("A Mast-global proposal needs a spaceId or an origin Chat")
+                        })?;
+                    (space, InstructionProposalTarget::mast_global())
+                }
                 ProposalTargetScope::WorkItem => {
                     let work_item_id = p
                         .target
@@ -1333,6 +1348,9 @@ impl RegistryDoc {
         if proposal.target.scope == ProposalTargetScope::ChildTemplate {
             return self.approve_template_instruction_proposal(p, &proposal, actor, now_ms);
         }
+        if proposal.target.scope == ProposalTargetScope::MastGlobal {
+            return self.approve_mast_global_proposal(p, &proposal, actor, now_ms);
+        }
         if proposal.action != ProposalAction::Add {
             return self.approve_instruction_modification(p, &proposal, actor, now_ms);
         }
@@ -1346,6 +1364,9 @@ impl RegistryDoc {
             RowState::Absent => {}
         }
         let scope = match proposal.target.scope {
+            ProposalTargetScope::MastGlobal => {
+                return Err(invalid("Mast-global proposals are approved as user config"));
+            }
             ProposalTargetScope::SpaceRoot => InstructionScope::SpaceRoot,
             ProposalTargetScope::WorkItem => InstructionScope::WorkItem {
                 work_item_id: proposal
@@ -1406,6 +1427,83 @@ impl RegistryDoc {
             .collect();
         self.commit(plan, &extra)?;
         Ok(instruction_id)
+    }
+
+    /// Approve a Mast-global proposal (T2): only the user, never an agent
+    /// (admin grant or not). ONE user-config commit
+    /// (`approve_user_instruction_proposal`, so T1's placement and size
+    /// gates apply): the `userInstructions` row
+    /// `derive_id(proposalId, "userInstruction")`, appended last, with
+    /// `sourceProposalId` and `provenance`, plus the review and supersede.
+    /// Over the Mast-global budget nothing is written and the error names
+    /// the overflow. Already approved: returns the row id.
+    fn approve_mast_global_proposal(
+        &mut self,
+        p: &ApproveWorkItemInstructionProposalParams,
+        proposal: &WorkItemInstructionProposalView,
+        actor: &WorkOutlineActor,
+        now_ms: i64,
+    ) -> Outcome<String> {
+        if actor.kind != WorkOutlineActorKind::User {
+            return Err(unauthorized("Only the user can approve a Mast-global instruction"));
+        }
+        if proposal.action != ProposalAction::Add {
+            return Err(invalid("Mast-global proposals only add instructions"));
+        }
+        let row_id = derive_id(&p.proposal_id, mast_proto::user_config::roles::USER_INSTRUCTION);
+        match self.row_state(mast_proto::user_config::KIND_USER_INSTRUCTIONS, &row_id) {
+            RowState::Live => return Ok(row_id),
+            RowState::Tombstoned => {
+                return Err(not_found("The approved instruction was deleted"));
+            }
+            RowState::Absent => {}
+        }
+        check_instruction_text(&p.approved_text)?;
+        // Provenance as on an approved Space instruction: the proposal's
+        // source chat and message and an excerpt of the proposal's text.
+        let provenance = checked_source(Some(&InstructionSource {
+            chat_id: proposal.source_ref.chat_id.clone(),
+            message_id: proposal.source_ref.message_id.clone(),
+            excerpt: Some(truncate_chars(
+                &proposal.text,
+                limits::MAX_INSTRUCTION_EXCERPT_CHARS,
+            )),
+            content_hash: None,
+        }))?;
+        let mut joined = vec![Planned::update(
+            KIND_WORK_ITEM_INSTRUCTION_PROPOSALS,
+            &p.proposal_id,
+            BTreeMap::from([(
+                "review".to_owned(),
+                json!({
+                    "state": "approved",
+                    "by": actor_row_value(actor),
+                    "at": now_ms,
+                    "instructionId": row_id,
+                }),
+            )]),
+        )];
+        joined.extend(self.plan_superseded_proposal(proposal, actor, now_ms));
+        let joined = joined
+            .into_iter()
+            .map(|w| {
+                // Plain writes only: no kept clocks, no HLC stamp.
+                if !w.keep_clocks.is_empty() || w.stamp_hlc.is_some() {
+                    return Err(invalid("The proposal review cannot join a user-config write"));
+                }
+                Ok((w.kind, w.id, w.op, w.set))
+            })
+            .collect::<Outcome<Vec<_>>>()?;
+        self.approve_user_instruction_proposal(
+            &row_id,
+            &p.approved_text,
+            &p.proposal_id,
+            serde_json::to_value(&provenance).unwrap_or(Value::Null),
+            actor,
+            now_ms,
+            joined,
+        )?;
+        Ok(row_id)
     }
 
     fn approve_template_instruction_proposal(
@@ -1603,6 +1701,11 @@ impl RegistryDoc {
             .instruction_proposal(&p.proposal_id)
             .ok_or_else(|| not_found("Proposal not found"))?;
         self.require_space(&proposal.space_id)?;
+        if proposal.target.scope == ProposalTargetScope::MastGlobal
+            && actor.kind != WorkOutlineActorKind::User
+        {
+            return Err(unauthorized("Only the user can review a Mast-global proposal"));
+        }
         let instruction_id = derive_id(&p.proposal_id, roles::INSTRUCTION);
         if proposal.status == InstructionProposalStatus::Approved
             || self.row_state(KIND_WORK_ITEM_INSTRUCTIONS, &instruction_id) != RowState::Absent
@@ -1869,6 +1972,8 @@ impl RegistryDoc {
             WorkOutlineMutation::CreateWorkItemInstruction(p) => ok_if(
                 p.space_id == space
                     && match &p.scope {
+                        // User config, never an admin grant's (D-97).
+                        InstructionScope::MastGlobal | InstructionScope::Unknown => false,
                         InstructionScope::SpaceRoot => true,
                         InstructionScope::WorkItem { work_item_id } => {
                             self.item_in_space(work_item_id, space)
@@ -1949,6 +2054,16 @@ impl RegistryDoc {
     }
 
     fn admin_proposal(&self, proposal_id: &str, space: &str) -> Option<Outcome<()>> {
+        // Mast-global instructions are user config (D-97): an admin grant
+        // never covers reviewing them.
+        if self
+            .instruction_proposal(proposal_id)
+            .is_some_and(|p| p.target.scope == ProposalTargetScope::MastGlobal)
+        {
+            return Some(Err(unauthorized(
+                "Only the user can approve or reject a Mast-global instruction",
+            )));
+        }
         let in_space = self
             .overlay_row(KIND_WORK_ITEM_INSTRUCTION_PROPOSALS, proposal_id)
             .and_then(|row| str_field(&row, "spaceId"))
@@ -2241,10 +2356,10 @@ impl RegistryDoc {
                     };
                 }
                 match p.target.scope {
-                    ProposalTargetScope::SpaceRoot => {
+                    ProposalTargetScope::SpaceRoot | ProposalTargetScope::MastGlobal => {
                         if p.space_id.as_ref().is_some_and(|s| *s != space) {
                             return Err(unauthorized(
-                                "Agents may only propose for their own Space root",
+                                "Agents may only propose from their own Space",
                             ));
                         }
                         Ok(())

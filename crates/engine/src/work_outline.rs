@@ -781,8 +781,9 @@ impl WorkOutlineService {
                 if snapshot.item(work_item_id).is_none() {
                     return Err(not_found("Work item"));
                 }
+                let mast_global = self.workspace.mast_global_instructions();
                 Ok(WorkOutlineQueryResponse::ResolveEffectiveInstructions(
-                    snapshot.effective_instructions(work_item_id),
+                    snapshot.effective_instructions_with_global(work_item_id, &mast_global),
                 ))
             }
             WorkOutlineQueryRequest::ResolveExecutionConfiguration { scope } => {

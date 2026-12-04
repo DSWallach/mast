@@ -7923,6 +7923,17 @@ impl DocHost {
     /// device, or a peer that advertises `directive-ledger-v1`. An unknown
     /// peer does not.
     fn host_reads_directive_envelope(&self, chat_id: &str) -> bool {
+        self.host_supports(chat_id, mast_proto::capabilities::DIRECTIVE_LEDGER_V1)
+    }
+
+    /// Whether the device hosting `chat_id` reads envelope version 3 (the
+    /// Mast-global section): this device, or a peer that advertises
+    /// `user-config-v1`. An unknown peer does not.
+    pub(crate) fn host_reads_user_config(&self, chat_id: &str) -> bool {
+        self.host_supports(chat_id, mast_proto::capabilities::USER_CONFIG_V1)
+    }
+
+    fn host_supports(&self, chat_id: &str, capability: &str) -> bool {
         let Some(host_id) = self.remote_host_for(chat_id) else { return true };
         self.workspace()
             .and_then(|workspace| workspace.read_devices().ok())
@@ -7930,7 +7941,7 @@ impl DocHost {
                 devices
                     .iter()
                     .find(|device| device.id == host_id)
-                    .is_some_and(|device| device.supports(mast_proto::capabilities::DIRECTIVE_LEDGER_V1))
+                    .is_some_and(|device| device.supports(capability))
             })
     }
 
@@ -7958,12 +7969,78 @@ impl DocHost {
     /// place (Codex, Cursor) or a host that does not read version 2 gets a
     /// system message instead of a forced context reset; its derived id makes
     /// a repeat a no-op. `Ok(None)` when nothing changed.
+    ///
+    /// A changed Mast-global list (D-85) rides the same path on a host that
+    /// reads envelope version 3: it always makes and applies a new revision,
+    /// whatever the harness, and the ordinary delivery path replaces the
+    /// instructions with the harness's declared strategy.
     // EngineError is large because of its instruction-delivery variant, as for the rest of this file.
     #[allow(clippy::result_large_err)]
     fn refresh_directive_revision(
         &self,
         chat_id: &str,
         message_id: &str,
+    ) -> Result<Option<InstructionRevisionPin>, EngineError> {
+        self.refresh_instruction_revision(chat_id, Some(message_id))
+    }
+
+    /// Push a Mast-global change (D-85) to every chat this device hosts: a
+    /// chat whose revision is behind the user's Mast-global instructions gets
+    /// a new revision now, applied at its next Turn (the ordinary delivery
+    /// path then replaces its instructions with the harness's Replace
+    /// strategy). Each device pushes for the chats it hosts, so an edit on
+    /// any device reaches every running Mast chat once the rows sync, whether
+    /// or not the chat sends. Directive-only changes stay send-driven. Runs
+    /// only when the Mast-global list changed since the last push. Returns
+    /// the chats that got a new revision.
+    pub(crate) fn push_mast_global_revisions(&self, last_key: &mut Option<String>) -> Vec<String> {
+        let Some(workspace) = self.workspace() else { return Vec::new() };
+        let rows = workspace.mast_global_instructions();
+        let key = mast_proto::mast_global_content_key(
+            &mast_proto::mast_global_effective_entries(&rows)
+                .iter()
+                .map(mast_proto::EffectiveInstructionEntry::to_revision_entry)
+                .collect::<Vec<_>>(),
+        );
+        if last_key.as_deref() == Some(key.as_str()) || crate::work_outline::writes_disabled() {
+            return Vec::new();
+        }
+        let Ok(chats) = workspace.read_chats() else { return Vec::new() };
+        let mut pushed = Vec::new();
+        let mut failed = false;
+        for chat in chats.iter().filter(|chat| !chat.archived && chat.device_id == self.inner.config.device_id) {
+            match self.refresh_instruction_revision(&chat.id, None) {
+                Ok(Some(_)) => pushed.push(chat.id.clone()),
+                Ok(None) => {}
+                Err(error) => {
+                    failed = true;
+                    tracing::warn!(chat = %chat.id, %error, "Mast-global instructions not pushed");
+                }
+            }
+        }
+        // A failure retries with the next change or the next send.
+        if !failed {
+            *last_key = Some(key);
+        }
+        pushed
+    }
+
+    /// One Mast-global push pass, as the engine's loop runs it.
+    #[doc(hidden)]
+    pub fn push_mast_global_revisions_for_test(&self) -> Vec<String> {
+        self.push_mast_global_revisions(&mut None)
+    }
+
+    /// [`Self::refresh_directive_revision`] at `message_id`'s Turn, or (a
+    /// Mast-global push, `None`) at the chat's next Turn. A push makes a
+    /// revision only for a Mast-global change and never queues the
+    /// directive message.
+    // EngineError is large because of its instruction-delivery variant, as for the rest of this file.
+    #[allow(clippy::result_large_err)]
+    fn refresh_instruction_revision(
+        &self,
+        chat_id: &str,
+        message_id: Option<&str>,
     ) -> Result<Option<InstructionRevisionPin>, EngineError> {
         use mast_doc::work_outline::instructions::DirectiveRefresh;
         use mast_proto::{
@@ -7975,11 +8052,22 @@ impl DocHost {
         if crate::work_outline::writes_disabled() {
             return Ok(None);
         }
-        let DirectiveRefresh::Needed { work_item_id, base_revision_id, role, to_delivery_key, .. } =
-            workspace.directive_refresh(chat_id, now_ms())
+        let mast_global = self.host_reads_user_config(chat_id);
+        let DirectiveRefresh::Needed {
+            work_item_id,
+            base_revision_id,
+            role,
+            to_delivery_key,
+            mast_global_changed,
+            mast_global_key,
+            ..
+        } = workspace.directive_refresh(chat_id, now_ms(), mast_global)
         else {
             return Ok(None);
         };
+        if message_id.is_none() && !mast_global_changed {
+            return Ok(None);
+        }
         // What the chat was last told is the revision it has now: a message lists
         // the retirements since then.
         let since_ms = workspace.instruction_revision(&base_revision_id).map(|revision| revision.created_at);
@@ -7994,11 +8082,19 @@ impl DocHost {
             harness,
             mast_harness::declared_replace_strategy(harness),
         );
-        if delivery == DirectiveDelivery::Message {
+        if delivery == DirectiveDelivery::Message && !mast_global_changed {
             self.queue_directive_update_message(chat_id, &work_item_id, &key, since_ms)?;
             return Ok(None);
         }
-        self.preflight_instruction_host(chat_id, harness)?;
+        let global_key = mast_global_key.unwrap_or_default();
+        if let Err(error) = self.preflight_instruction_host(chat_id, harness) {
+            // A push, or a chat that never had instructions, has nothing to
+            // replace on a host or harness without the channel.
+            if message_id.is_none() || base_revision_id.is_empty() {
+                return Ok(None);
+            }
+            return Err(error);
+        }
         let actor = WorkOutlineActor {
             kind: WorkOutlineActorKind::User,
             device_id: self.inner.config.device_id.clone(),
@@ -8008,10 +8104,9 @@ impl DocHost {
         // The revision's inputs include its base and role, so the operation id
         // does too: a refresh built on another base is a new revision.
         let revision_op = derive_id(
-            &format!("directive refresh {chat_id} {base_revision_id} {role:?} {key}"),
+            &format!("directive refresh {chat_id} {base_revision_id} {role:?} {key}{}", op_suffix(&global_key)),
             roles::REVISION,
         );
-        let apply_op = derive_id(&format!("directive refresh apply {chat_id} {key} {message_id}"), roles::APPLICATION);
         let revision_id = workspace
             .work_outline_mutate(
                 &WorkOutlineMutation::CreateInstructionRevision(CreateInstructionRevisionParams {
@@ -8019,20 +8114,33 @@ impl DocHost {
                     operation_id: revision_op,
                     role,
                     base_revision_id: Some(base_revision_id),
-                    directives: true,
+                    directives: self.host_reads_directive_envelope(chat_id),
+                    mast_global,
                 }),
                 &actor,
                 &[],
             )
             .and_then(|reply| reply.into_revision_id())
             .map_err(|error| EngineError::Other(format!("Could not update directives: {}", error.message)))?;
+        // A send's apply is keyed by its message. A push has no message, so it
+        // is keyed by the new revision (whose id covers its base): a list
+        // that goes K1, K0, K1 applies a new revision each time instead of
+        // colliding with the first K1 apply.
+        let apply_op = derive_id(
+            &format!(
+                "directive refresh apply {chat_id} {key} {}{}",
+                message_id.map_or_else(|| format!("next turn {revision_id}"), str::to_owned),
+                op_suffix(&global_key)
+            ),
+            roles::APPLICATION,
+        );
         workspace
             .work_outline_mutate(
                 &WorkOutlineMutation::ApplyInstructionRevision(ApplyInstructionRevisionParams {
                     chat_id: chat_id.to_owned(),
                     revision_id: revision_id.clone(),
                     reason: InstructionApplicationReason::Explicit,
-                    turn_boundary: Some(InstructionTurnBoundary { message_id: Some(message_id.to_owned()) }),
+                    turn_boundary: Some(InstructionTurnBoundary { message_id: message_id.map(str::to_owned) }),
                     operation_id: apply_op,
                 }),
                 &actor,
@@ -8170,6 +8278,7 @@ impl DocHost {
                         base_revision_id: Some(base_revision_id.unwrap_or_default()),
                         // Keeps the directive block the chat already has.
                         directives: self.host_reads_directive_envelope(chat_id),
+                        mast_global: self.host_reads_user_config(chat_id),
                     }),
                     &actor,
                     &[],
@@ -10248,4 +10357,10 @@ mod directive_delivery_tests {
         assert_eq!(directive_delivery(false, claude, Some(RespawnResume)), DirectiveDelivery::Message);
         assert_eq!(directive_delivery(false, HarnessId::Codex, Some(FreshSession)), DirectiveDelivery::Message);
     }
+}
+
+/// Operation-id suffix for a Mast-global content key: empty when there is
+/// none, so refreshes on hosts without Mast-global keep their old ids.
+fn op_suffix(global_key: &str) -> String {
+    if global_key.is_empty() { String::new() } else { format!(" global {global_key}") }
 }

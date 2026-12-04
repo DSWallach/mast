@@ -1081,13 +1081,41 @@ impl WorkspaceHost {
     }
 
     /// Whether `chat_id`'s selected instruction revision is behind the
-    /// directive ledger as of `now_ms`.
+    /// directive ledger as of `now_ms`, or (`mast_global`: its host reads
+    /// envelope version 3) behind the user's Mast-global instructions.
     pub fn directive_refresh(
         &self,
         chat_id: &str,
         now_ms: i64,
+        mast_global: bool,
     ) -> mast_doc::work_outline::instructions::DirectiveRefresh {
-        self.read(|doc| doc.directive_refresh(chat_id, now_ms))
+        self.read(|doc| doc.directive_refresh(chat_id, now_ms, mast_global))
+    }
+
+    /// The user's live Mast-global instructions, in order (D-85).
+    pub fn mast_global_instructions(&self) -> Vec<mast_proto::user_config::UserInstruction> {
+        self.read(|doc| doc.user_instructions(false))
+    }
+
+    /// Add a Mast-global instruction (`createUserInstruction`, user only).
+    pub fn create_user_instruction(
+        &self,
+        params: &mast_proto::user_config::CreateUserInstructionParams,
+        actor: &mast_proto::WorkOutlineActor,
+    ) -> Result<String, mast_proto::WorkOutlineError> {
+        let now = Utc::now().timestamp_millis();
+        self.mutate(|doc| doc.create_user_instruction(params, actor, now))
+    }
+
+    /// Edit, reorder, archive or restore a Mast-global instruction
+    /// (`updateUserInstruction`, user only).
+    pub fn update_user_instruction(
+        &self,
+        params: &mast_proto::user_config::UpdateUserInstructionParams,
+        actor: &mast_proto::WorkOutlineActor,
+    ) -> Result<(), mast_proto::WorkOutlineError> {
+        let now = Utc::now().timestamp_millis();
+        self.mutate(|doc| doc.update_user_instruction(params, actor, now))
     }
 
     /// Record the directive set revision a hand-off gave its successor.
@@ -1998,10 +2026,31 @@ impl WorkspaceHost {
         *lock(&self.inner.doc_debt) = store;
     }
 
+    /// Mixed-version gate for Mast-global proposal rows (D-85): they are
+    /// written to a Space's registry, where a device without `user-config-v1`
+    /// would read their target as `unknown` and could not review them
+    /// correctly. A new Mast-global proposal is refused until every paired
+    /// device advertises `user-config-v1`; the error names the ones that do
+    /// not.
+    fn check_mast_global_proposal_peers(
+        &self,
+        mutation: &mast_proto::WorkOutlineMutation,
+    ) -> Result<(), mast_proto::WorkOutlineError> {
+        let mast_proto::WorkOutlineMutation::ProposeWorkItemInstruction(params) = mutation else {
+            return Ok(());
+        };
+        if params.target.scope != mast_proto::ProposalTargetScope::MastGlobal {
+            return Ok(());
+        }
+        let devices = self.read_devices().unwrap_or_default();
+        mast_global_proposal_gate(&devices, &self.inner.config.device_id)
+    }
+
     pub(crate) fn work_outline_mutate_admin_with_receipt(
         &self, mutation: &mast_proto::WorkOutlineMutation, actor: &mast_proto::WorkOutlineActor,
         admin_space: Option<&str>, guard: Option<&crate::work_outline::ManagerGuard>, ledger_keys: &[String],
     ) -> Result<(mast_proto::WorkOutlineMutateReply, bool), mast_proto::WorkOutlineError> {
+        self.check_mast_global_proposal_peers(mutation)?;
         let now = Utc::now().timestamp_millis();
         let synced = self.registry_synced();
         let mut prepared = mutation.clone();
@@ -5346,10 +5395,58 @@ pub enum ManagerClaim {
     None,
 }
 
+/// See [`WorkspaceHost::check_mast_global_proposal_peers`]. This device always
+/// passes (it runs this build).
+fn mast_global_proposal_gate(
+    devices: &[mast_proto::Device],
+    this_device: &str,
+) -> Result<(), mast_proto::WorkOutlineError> {
+    let behind: Vec<&str> = devices
+        .iter()
+        .filter(|device| device.id != this_device)
+        .filter(|device| !device.supports(mast_proto::capabilities::USER_CONFIG_V1))
+        .map(|device| if device.name.is_empty() { device.id.as_str() } else { device.name.as_str() })
+        .collect();
+    if behind.is_empty() {
+        return Ok(());
+    }
+    Err(mast_proto::WorkOutlineError::new(
+        mast_proto::WorkOutlineErrorCode::Capability,
+        format!(
+            "Mast-global proposals need every paired device to run a Mast version that reads \
+             Mast-global instructions; update {} first, or propose for the Space root",
+            behind.join(", ")
+        ),
+    ))
+}
+
 #[cfg(test)]
 #[allow(clippy::items_after_test_module)] // moving the module would conflict with open branches
 mod tests {
     use super::{ChatLinkKind, WorkspaceHost, device_name_on_boot, linked_worktree_root};
+
+    #[test]
+    fn mast_global_proposal_gate_needs_user_config_on_every_peer() {
+        use mast_proto::capabilities::USER_CONFIG_V1;
+        let device = |id: &str, caps: &[&str]| mast_proto::Device {
+            id: id.into(),
+            name: format!("{id} name"),
+            platform: "linux".into(),
+            last_seen_at: None,
+            created_at: None,
+            version: None,
+            cursor_sdk_version: None,
+            capabilities: caps.iter().map(|c| (*c).to_owned()).collect(),
+        };
+        // This device always passes; an up-to-date peer passes.
+        let fine = [device("me", &[]), device("peer", &[USER_CONFIG_V1])];
+        assert!(super::mast_global_proposal_gate(&fine, "me").is_ok());
+        // An older peer (no capability) blocks the proposal and is named.
+        let mixed = [device("me", &[USER_CONFIG_V1]), device("old", &["directive-ledger-v1"])];
+        let error = super::mast_global_proposal_gate(&mixed, "me").unwrap_err();
+        assert_eq!(error.code, mast_proto::WorkOutlineErrorCode::Capability);
+        assert!(error.message.contains("old name"), "{}", error.message);
+    }
 
     fn session_row(chat: &str, device: &str, status: mast_proto::SessionStatus) -> mast_proto::Session {
         mast_proto::Session { chat_id: chat.into(), device_id: device.into(), status,

@@ -1425,6 +1425,16 @@ pub struct WorkOutlineSnapshot {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub standing_roles: Vec<crate::StandingRole>,
+    /// How many of the user's Mast-global instructions (D-85) apply, after
+    /// the budget clamp. They join every launch, so an item with no Space or
+    /// item instructions still has instructions when this is non-zero. Older
+    /// snapshots decode with none.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub mast_global_entry_count: usize,
+}
+
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
 }
 
 impl WorkOutlineSnapshot {
@@ -1549,6 +1559,7 @@ impl WorkOutlineSnapshot {
             && self.space_settings == other.space_settings
             && self.templates == other.templates
             && self.standing_roles == other.standing_roles
+            && self.mast_global_entry_count == other.mast_global_entry_count
     }
 
     /// The Linear issue reference of an item (provider `linear`, type
@@ -1652,6 +1663,29 @@ impl WorkOutlineSnapshot {
     /// repaired tree and instructions.
     pub fn effective_instructions(&self, work_item_id: &str) -> EffectiveInstructions {
         resolve_effective_instructions_in(work_item_id, &self.items, &self.instructions)
+    }
+
+    /// Whether a launch under `work_item_id` gets any instructions: Space or
+    /// item entries, or the user's Mast-global ones.
+    pub fn has_launch_instructions(&self, work_item_id: &str) -> bool {
+        self.mast_global_entry_count > 0 || !self.effective_instructions(work_item_id).entries.is_empty()
+    }
+
+    /// [`Self::effective_instructions`] with the user's Mast-global
+    /// instructions first (D-85).
+    pub fn effective_instructions_with_global(
+        &self,
+        work_item_id: &str,
+        mast_global: &[crate::user_config::UserInstruction],
+    ) -> EffectiveInstructions {
+        let by_id: std::collections::HashMap<&str, &WorkItemView> =
+            self.items.iter().map(|item| (item.id.as_str(), item)).collect();
+        crate::work_outline_instructions::resolve_effective_instructions_with_global(
+            work_item_id,
+            |id| by_id.get(id).copied(),
+            &self.instructions,
+            mast_global,
+        )
     }
 
     /// [`Self::effective_instructions`] as the item's budget is judged: a
@@ -2150,6 +2184,12 @@ pub struct CreateInstructionRevisionParams {
     /// advertises `directive-ledger-v1`; otherwise the revision is version 1.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub directives: bool,
+    /// Put the user's Mast-global instructions first (D-85), which makes an
+    /// envelope version 3 revision when there are any. Set only for a host
+    /// that advertises `user-config-v1`; otherwise they are left out and the
+    /// revision is version 1 or 2 as before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mast_global: bool,
 }
 
 /// `applyInstructionRevision`: select a revision for a Chat (an immutable
@@ -3004,6 +3044,20 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn effective_instructions_mast_global_count_makes_launch_instructions_and_round_trips() {
+        let mut snapshot = WorkOutlineSnapshot::default();
+        assert!(!snapshot.has_launch_instructions("item"));
+        let value = serde_json::to_value(&snapshot).unwrap();
+        assert!(value.get("mastGlobalEntryCount").is_none(), "zero is omitted");
+        snapshot.mast_global_entry_count = 2;
+        assert!(snapshot.has_launch_instructions("item"));
+        let value = serde_json::to_value(&snapshot).unwrap();
+        assert_eq!(value["mastGlobalEntryCount"], 2);
+        let back: WorkOutlineSnapshot = serde_json::from_value(value).unwrap();
+        assert_eq!(back.mast_global_entry_count, 2);
+    }
+
+    #[test]
     fn claude_tool_fields_round_trip_and_default_off() {
         let spec: WorkItemTaskSpec = serde_json::from_value(json!({})).unwrap();
         assert_eq!((spec.claude_restrict_tools, spec.extra_tools.is_empty()), (None, true));
@@ -3477,6 +3531,7 @@ mod tests {
             space_settings: Default::default(),
             templates: Vec::new(),
             standing_roles: Vec::new(),
+            mast_global_entry_count: 0,
         };
         let actor_json =
             json!({"kind":"agent","deviceId":"dev-1","chatId":"chat-1","messageId":"msg-1"});
@@ -3662,6 +3717,10 @@ mod tests {
             edit(&mut b.standing_roles[0]);
             assert!(!a.same_content_as(&b));
         }
+        // A Mast-global row change alone is a new frame.
+        let mut global = a.clone();
+        global.mast_global_entry_count = 1;
+        assert!(!a.same_content_as(&global));
         let mut same = a.clone();
         same.revision = 9;
         assert!(a.same_content_as(&same));
