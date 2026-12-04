@@ -1871,7 +1871,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn mod_enter_opens_the_highlighted_chat_in_the_overview_pane(cx: &mut gpui::TestAppContext) {
+    fn mod_enter_opens_the_highlighted_chat(cx: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let (shell, cx) = test_shell(cx, dir.path());
         seed(&shell, cx, 3);
@@ -1886,15 +1886,14 @@ mod tests {
         cx.run_until_parked();
         shell.read_with(cx, |shell, cx| {
             assert!(!shell.running.open, "opening closes the popover");
-            assert!(matches!(shell.route, Route::Overview));
+            // The Overview lives in the sidebar, so the chat opens on the
+            // chat route rather than in an Overview chat panel.
+            assert!(matches!(shell.route, Route::Chat));
             let page = shell
                 .overview_page
                 .as_ref()
                 .expect("the overview page exists");
-            assert!(
-                page.read(cx).is_chat_panel_open(),
-                "the chat opens in the right pane"
-            );
+            assert!(!page.read(cx).is_chat_panel_open());
             assert_eq!(shell.state.read(cx).selected_chat.as_deref(), Some("c1"));
         });
     }
