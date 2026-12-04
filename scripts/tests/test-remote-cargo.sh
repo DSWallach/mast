@@ -106,6 +106,18 @@ check() {
 check "start refuses a command that is not cargo" 2 "only a cargo command" -- \
     rc start h "$tmp/wt" $tag $tag-nocargo -- sh -c true
 [ ! -e "/tmp/$tag-nocargo.pid" ] && pass "a refused start leaves no files" || fail "a refused start left files"
+check "start refuses another repository script" 2 "only a cargo command" -- \
+    rc start h "$tmp/wt" $tag $tag-noscript -- scripts/perf-gate.py check
+check "start refuses a path that only ends like the release runner" 2 "only a cargo command" -- \
+    rc start h "$tmp/wt" $tag $tag-noscript2 -- /tmp/scripts/run_release_tests.sh
+mkdir -p "$tmp/wt-rel/scripts"
+printf '#!/bin/sh\necho "release run $*"\necho "test result: ok. 1 passed"\n' > "$tmp/wt-rel/scripts/run_release_tests.sh"
+chmod +x "$tmp/wt-rel/scripts/run_release_tests.sh"
+check "start runs the worktree's release-test runner" 0 "started $tag-rel" -- \
+    rc start h "$tmp/wt-rel" $tag $tag-rel -- scripts/run_release_tests.sh 0123abc
+check "the release-test run finishes with its arguments" 0 "exit 0" -- rc wait h $tag-rel 20s
+grep -q "release run 0123abc" "/tmp/$tag-rel.log" && pass "the release runner got its base argument" \
+    || fail "the release runner log lacks its argument: $(cat "/tmp/$tag-rel.log" 2>/dev/null)"
 
 check "start launches a cargo job" 0 "started $tag-ok" -- rc start h "$tmp/wt" $tag $tag-ok -- cargo ok
 check "wait reports the job's success" 0 "exit 0" -- rc wait h $tag-ok 20s

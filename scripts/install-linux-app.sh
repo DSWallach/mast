@@ -2,13 +2,36 @@
 # Install a built Mast binary, its icons, and a desktop entry into the current
 # user's ~/.local hierarchy for Linux desktop launchers.
 #
-# Usage: scripts/install-linux-app.sh [path/to/mast]
+# Usage: scripts/install-linux-app.sh [path/to/mast] [--commit <sha>] [--skip-perf-gate "<reason>"]
+#
+# Release gate: refuses a binary unless scripts/perf-gate.py finds a passing release+budget stamp
+# (scripts/run_release_tests.sh) for the commit it was built from (--commit, default this
+# checkout's HEAD). The real-data soak is macOS-only and not required here. Stamps written on the
+# desktop build slots are copied with `scripts/perf-gate.py fetch desktop`. --skip-perf-gate
+# "<reason>" installs anyway and appends the reason to docs/internal/perf-gate-overrides.md
+# (commit it).
 
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
-BIN="${1:-$TARGET_DIR/installed/mast}"
+skip_reason=""
+commit=""
+positional=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --skip-perf-gate)
+      [[ $# -ge 2 && -n "${2// }" ]] || { echo "--skip-perf-gate needs a reason" >&2; exit 2; }
+      skip_reason=$2; shift 2 ;;
+    --commit)
+      [[ $# -ge 2 && -n "$2" ]] || { echo "--commit needs a commit" >&2; exit 2; }
+      commit=$2; shift 2 ;;
+    -*) echo "unknown option: $1" >&2; exit 2 ;;
+    *) positional+=("$1"); shift ;;
+  esac
+done
+[[ ${#positional[@]} -le 1 ]] || { echo "Usage: $0 [path/to/mast] [--commit <sha>] [--skip-perf-gate \"<reason>\"]" >&2; exit 2; }
+BIN="${positional[0]:-$TARGET_DIR/installed/mast}"
 DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}"
 BIN_DIR="$HOME/.local/bin"
 
@@ -16,6 +39,18 @@ if [[ ! -x "$BIN" ]]; then
   echo "Binary not found or not executable: $BIN" >&2
   echo "Build it first with: MAST_USAGE_BUILD_REVISION=\$(sh scripts/build-revision.sh) cargo build --profile installed -p mast" >&2
   exit 1
+fi
+
+gate="$ROOT/scripts/perf-gate.py"
+if [[ -n "$skip_reason" ]]; then
+  python3 -I "$gate" override ${commit:+--commit "$commit"} --reason "linux install: $skip_reason"
+else
+  python3 -I "$gate" check --release-only ${commit:+--commit "$commit"} || {
+    echo "Install refused by the release gate. Run scripts/run_release_tests.sh (or scripts/perf-gate.py fetch desktop" >&2
+    echo "for a run on a desktop slot), pass --commit <sha> if the binary is from another commit, or:" >&2
+    echo "  $0 ... --skip-perf-gate \"<reason>\"" >&2
+    exit 1
+  }
 fi
 
 mkdir -p "$BIN_DIR"
