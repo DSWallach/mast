@@ -755,3 +755,61 @@ async fn a_space_worker_default_reaches_manager_and_lead_started_workers_through
     }
     rig.core.shutdown().await;
 }
+
+/// A Lead's sub-Lead and its verifier launch on their own role defaults: the
+/// Lead's and the Verifier's, never the Worker's or the Reviewer's. The
+/// project sets all four apart, so any mix-up shows.
+#[tokio::test]
+async fn a_lead_started_sub_lead_and_verifier_take_their_own_role_defaults() {
+    use mast_proto::ReasoningLevel::{High, Low, Max, Medium};
+    let rig = rig().await;
+    let (_lease, token) = lead_in_project(&rig).await;
+    set_default(
+        &rig, "p-worker", Some("proj"), "worker",
+        json!({"model": model_value("claude-haiku-5-5"), "effort": {"value": "medium"}, "contextWindow": {"value": 500_000}}),
+    )
+    .await;
+    set_default(
+        &rig, "p-reviewer", Some("proj"), "reviewer",
+        json!({"model": model_value("claude-haiku-5-5"), "effort": {"value": "low"}, "contextWindow": {"value": 500_000}}),
+    )
+    .await;
+    set_default(
+        &rig, "p-lead", Some("proj"), "lead",
+        json!({"model": model_value("claude-opus-5-5"), "effort": {"value": "high"}, "contextWindow": {"value": 200_000}}),
+    )
+    .await;
+    set_default(
+        &rig, "p-verifier", Some("proj"), "verifier",
+        json!({"model": model_value("claude-sonnet-5-5"), "effort": {"value": "max"}, "contextWindow": {"value": 200_000}}),
+    )
+    .await;
+    let triple = |c: &mast_proto::ChatConfig| (c.harness, c.model.clone(), c.reasoning, window_of(c).map(str::to_owned));
+
+    let mut sub_lead = mcp_launch("sub-lead", None, None, None);
+    sub_lead["standingRole"] = json!("lead");
+    assert_eq!(
+        triple(&lead_launch(&rig, &token, sub_lead).await),
+        (HarnessId::ClaudeCode, Some("claude-opus-5-5".into()), Some(High), Some("200k".into())),
+        "a sub-Lead takes the Lead default"
+    );
+    let mut verifier = mcp_launch("verifier", None, None, None);
+    verifier["launchRole"] = json!("verifier");
+    assert_eq!(
+        triple(&lead_launch(&rig, &token, verifier).await),
+        (HarnessId::ClaudeCode, Some("claude-sonnet-5-5".into()), Some(Max), Some("200k".into())),
+        "a verifier takes the Verifier default"
+    );
+    // The roles it must not take still apply where they belong.
+    let mut reviewer = mcp_launch("reviewer", None, None, None);
+    reviewer["launchRole"] = json!("reviewer");
+    assert_eq!(
+        triple(&lead_launch(&rig, &token, reviewer).await),
+        (HarnessId::ClaudeCode, Some("claude-haiku-5-5".into()), Some(Low), Some("500k".into()))
+    );
+    assert_eq!(
+        triple(&lead_launch(&rig, &token, mcp_launch("worker", None, None, None)).await),
+        (HarnessId::ClaudeCode, Some("claude-haiku-5-5".into()), Some(Medium), Some("500k".into()))
+    );
+    rig.core.shutdown().await;
+}

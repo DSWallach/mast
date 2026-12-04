@@ -824,3 +824,18 @@ fn an_unset_space_worker_reads_as_built_in_and_a_saved_one_as_space() {
     let below = role_row(&snapshot, fixture_ids::API_AUTH, LaunchRole::Worker);
     assert_eq!(below.window.badge, "Space");
 }
+
+/// A Space Worker window saved at the built-in size is stored in the role's
+/// own cell and reads "Space", at the root and below: the label follows what
+/// was saved, not the size.
+#[test]
+fn a_saved_built_in_space_worker_window_reads_as_space() {
+    let mut snapshot = fixture_snapshot(SPACE);
+    snapshot.space_settings.role_model_defaults.set(LaunchRole::Worker, RoleModelSetting {
+        context_window: FieldSetting::Value(200_000),
+        ..Default::default()
+    });
+    let saved = role_row(&snapshot, SPACE_ROOT_ITEM_ID, LaunchRole::Worker);
+    assert_eq!(saved.window, Cell { text: "200K".into(), badge: "Space".into() });
+    assert_eq!(role_row(&snapshot, fixture_ids::API_AUTH, LaunchRole::Worker).window.badge, "Space");
+}
