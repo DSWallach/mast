@@ -2530,7 +2530,7 @@ impl OrchestratorWakes {
                 mast_proto::StandingRoleKind::Lead | mast_proto::StandingRoleKind::Manager | mast_proto::StandingRoleKind::Coordinator
             ),
             None => auto_continue::owns_item(chat.launch_role, item.is_project, chat.parent_chat_id.is_some())
-                && !item.task_spec.as_ref().is_some_and(|spec| matches!(
+                && !self.inner.workspace.chat_task_spec(worker, &snapshot.space_id).is_some_and(|spec| matches!(
                     spec.task_class.role, mast_proto::TaskRole::Reviewer | mast_proto::TaskRole::SpecAuditor
                 )),
         };

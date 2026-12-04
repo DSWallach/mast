@@ -312,7 +312,7 @@ fn template_approval_checks_other_followers_before_writing() {
         )).unwrap();
     }
     let text = "y".repeat(500);
-    let proposal_id = run(&mut d, WorkOutlineActorKind::User, WorkOutlineMutation::ProposeWorkItemInstruction(
+    let proposal_id = d.apply_work_outline_mutation(&WorkOutlineMutation::ProposeWorkItemInstruction(
         ProposeWorkItemInstructionParams {
             space_id: Some(SPACE.into()), target: InstructionProposalTarget {
                 scope: ProposalTargetScope::ChildTemplate, work_item_id: Some(first.clone()),
@@ -321,7 +321,7 @@ fn template_approval_checks_other_followers_before_writing() {
             origin: InstructionProposalOrigin::default(), text: text.clone(), action: ProposalAction::Add,
             instruction_id: None, rationale: None, supersedes_proposal_id: None, operation_id: "budget-proposal".into(),
         },
-    )).unwrap().proposal_id.unwrap();
+    ), &actor(WorkOutlineActorKind::User), NOW).unwrap().proposal_id.unwrap();
     let before = snap(&d);
     let error = run(&mut d, WorkOutlineActorKind::User, WorkOutlineMutation::ApproveWorkItemInstructionProposal(
         ApproveWorkItemInstructionProposalParams {
