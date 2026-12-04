@@ -54,6 +54,8 @@ pub(crate) struct LivingDocsState {
     inputs: Option<LedgerInputs>,
     /// Register opened from its button (Guided shows the form always).
     pub(crate) register_open: bool,
+    /// The table's sideways scroll, read for the edge fades and the width.
+    pub(crate) table_scroll: gpui::ScrollHandle,
     pub(crate) history_open: bool,
     pub(crate) edit: Option<PaneEdit>,
     /// Keys of calls in flight, so a repeat click does not send twice.
@@ -545,7 +547,9 @@ impl WorkItemDetails {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let layout = ledger_layout(theme);
+        // Columns that do not fit the frame's width last frame are dropped.
+        let table_scroll = self.living_docs.table_scroll.clone();
+        let layout = ledger_layout(theme).fit_width(f32::from(table_scroll.bounds().size.width));
         let mut body = outline_detail_section(theme).debug_selector(|| "living-docs".into());
         body = body.children(components::help_card(
             "living-docs",
@@ -606,7 +610,23 @@ impl WorkItemDetails {
                 .flex_wrap()
                 .items_start()
                 .gap(px(10.0))
-                .child(ledger_table_scroll(layout.table_min_width()).child(table))
+                .child(ledger_table_scroll(layout.table_min_width(), &table_scroll, table, theme.page_bg()))
+                // The columns follow last frame's width; once this frame is
+                // laid out, redraw if the fit changed (a resize, a pane).
+                .child({
+                    let (view, theme_layout) = (cx.entity_id(), ledger_layout(theme));
+                    gpui::canvas(
+                        |_, _, _| {},
+                        move |_, _, _, cx| {
+                            let width = f32::from(table_scroll.bounds().size.width);
+                            if theme_layout.fit_width(width) != layout {
+                                cx.notify(view);
+                            }
+                        },
+                    )
+                    .absolute()
+                    .size_0()
+                }),
                 .child(pane_column),
         )
         .into_any_element()
@@ -721,9 +741,11 @@ impl WorkItemDetails {
         let mut header = ledger_header_row(theme)
             .child(ledger_cell(Some(ledger_col::DOT)))
             .child(ledger_cell(None).child("Document"));
+        if layout.class_column {
+            header = header.child(ledger_cell(Some(ledger_col::CLASS)).child("Class"));
+        }
         if layout.detail_columns {
             header = header
-                .child(ledger_cell(Some(ledger_col::CLASS)).child("Class"))
                 .child(
                     ledger_cell(Some(ledger_col::OWNER)).child(if layout.long_labels {
                         "Owner item"
@@ -738,7 +760,7 @@ impl WorkItemDetails {
         if layout.since_column {
             header = header.child(ledger_cell(Some(ledger_col::SINCE)).child("Since"));
         }
-        if layout.detail_columns {
+        if layout.watch_column {
             header = header.child(ledger_cell(Some(ledger_col::WATCH)).child("Watch"));
         }
         header = header.child(ledger_cell(Some(ledger_col::OPEN)));
@@ -793,13 +815,15 @@ impl WorkItemDetails {
             } else {
                 ledger_mono(row.name.clone(), theme)
             }));
+            if layout.class_column {
+                line = line.child(ledger_cell(Some(ledger_col::CLASS)).child(ledger_chip(
+                    row.class,
+                    LedgerTone::Neutral,
+                    theme,
+                )));
+            }
             if layout.detail_columns {
                 line = line
-                    .child(ledger_cell(Some(ledger_col::CLASS)).child(ledger_chip(
-                        row.class,
-                        LedgerTone::Neutral,
-                        theme,
-                    )))
                     .child(
                         ledger_cell(Some(ledger_col::OWNER))
                             .child(ledger_note(row.owner.clone(), theme).truncate()),
@@ -845,7 +869,7 @@ impl WorkItemDetails {
                         .child(ledger_note(row.since.clone(), theme)),
                 );
             }
-            if layout.detail_columns {
+            if layout.watch_column {
                 line = line.child(
                     ledger_cell(Some(ledger_col::WATCH))
                         .child(ledger_note(row.watch.to_string(), theme)),
