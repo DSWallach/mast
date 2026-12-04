@@ -2653,7 +2653,9 @@ impl RequiredActionsList {
         let filter = self.effective_filter(theme);
         let anything_open = !(rows.open.is_empty() && pending.is_empty() && proposal_count == 0);
         if self.global && (rows.open.len() + pending.len()) > 0 {
-            body = body.child(self.render_filter_strip(&rows.open, pending.len(), theme, cx));
+            body = body
+                .child(self.render_filter_strip(&rows.open, pending.len(), theme, cx))
+                .children(crate::components::explainer(&crate::guided_help::NEEDS_CARD_CAP, theme, cx));
         }
         let pending: Vec<NativeInputRow> = if matches!(filter, required_actions::NeedsFilter::All | required_actions::NeedsFilter::Asks) { pending } else { Vec::new() };
         let pending_shown = pending.len();
@@ -2842,6 +2844,15 @@ impl RequiredActionsList {
                     .position(|g| *g == row.group)
                     .unwrap_or(0)];
                 body = body.child(group_heading(ActionGroup::Request(row.group), count, theme));
+                // Guided: what each group means, on the Needs you page.
+                if self.global {
+                    let explainer = match row.group {
+                        NeedsGroup::Blocking => &crate::guided_help::NEEDS_BLOCKING,
+                        NeedsGroup::ReadyToMerge => &crate::guided_help::NEEDS_READY,
+                        NeedsGroup::Fyi => &crate::guided_help::NEEDS_NOTICES,
+                    };
+                    body = body.children(crate::components::explainer(explainer, theme, cx));
+                }
             }
             body = body.child(self.render_row(row, now, theme, window, cx));
         }
@@ -3060,6 +3071,7 @@ impl Render for RequiredActionsList {
                     None => body,
                 })
             })
+            .children(crate::components::learn_strip(&crate::guided_help::NEEDS_YOU, &theme, cx))
     }
 }
 
