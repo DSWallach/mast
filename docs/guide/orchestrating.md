@@ -70,6 +70,15 @@ When a pinned chat hands off, its successor takes its place in **Pinned**. If th
 
 A role chat can only hand off through a host that moves roles. If the chat's host is older, Mast stops before starting anything and asks you to update that device. A hand-off that is interrupted midway keeps the role on the old chat; hand off again with the same summary and settings to finish it, and no second successor is started. Retrying a hand-off that already finished returns the same successor, even if that successor has since handed off again. Asking again from a reopened dialog or after a restart with the same summary and settings resumes the interrupted hand-off instead of starting another.
 
+
+## Retrying a hand-off and moving a role to an existing chat
+
+A hand-off whose successor was archived or deleted before it took the role has failed. Retrying `hand_off_orchestrator` with the same `idempotencyKey` reports that attempt again; a new key releases the old reservation, brings the workers back, and starts a fresh attempt. An automatic hand-off that is parked, or whose successor died, is replaced the same way by a hand-off you ask for. If the chat was already handed off, the call does not conflict: it returns the current successor, says whether it is live, and tells you to continue there.
+
+To give a Manager, Lead or Coordinator role to a chat that already exists, call `move_standing_role` with `targetChat` and an `idempotencyKey` (optionally a `summary`). The target must be a live chat in the same Space, project and device that holds no role; one of your own workers qualifies and leaves your workers first. The target takes your work item, workers and wakes, gets a notice with your summary, and your chat is archived as handed off. Make it your last call.
+
+When a second start of a Manager is refused, the message names the chat that already holds the role, says whether it is live, archived or on another device, and points to these options: message that chat, hand off from it, or move the role.
+
 ## The Manager status record
 
 A project's manager keeps one artifact on the project item, **Manager status**, with a new revision for every update. It is what a replacement manager starts from after a hand-off, and you can open it from the item like any artifact. Its sections are fixed: goals and priorities, active work items and their workers, decisions, open questions, standing preferences, and your last five requests word for word. It begins with an `Updated:` line.

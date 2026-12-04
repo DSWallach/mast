@@ -1,0 +1,283 @@
+//! `move_standing_role`: a Manager, Lead or Coordinator gives its role, item
+//! and workers to a chat that already exists (C42), instead of starting a
+//! successor. The target must be a live chat of the same Space and project.
+
+#![allow(clippy::disallowed_methods)] // spawn sites here are tests
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use futures::StreamExt;
+use futures::stream::BoxStream;
+use mast_engine::agent_tools::AgentTokenLease;
+use mast_engine::{EngineCore, HarnessRegistry};
+use mast_harness::{Harness, HarnessError, RunControls};
+use mast_proto::{AgentEvent, DoneStatus, HarnessId, Model, ReasoningLevel, RunRequest, StandingRoleKind, derive_id, roles};
+use mast_rpc::{RpcClient, methods};
+use serde_json::{Value, json};
+
+const DEVICE: &str = "dev-a";
+const SPACE: &str = "space-1";
+const ITEM_OP: &str = "item-p";
+
+type Runs = Arc<Mutex<Vec<String>>>;
+
+struct Scripted {
+    runs: Runs,
+}
+
+#[async_trait]
+impl Harness for Scripted {
+    fn id(&self) -> HarnessId { HarnessId::ClaudeCode }
+    fn display_name(&self) -> &str { "Scripted" }
+    fn reasoning_levels(&self) -> &[ReasoningLevel] { &[ReasoningLevel::Medium] }
+    fn deterministic_turn_end(&self) -> bool { true }
+    async fn models(&self) -> Result<Vec<Model>, HarnessError> { Ok(Vec::new()) }
+    fn instruction_support(&self) -> mast_harness::InstructionSupport {
+        mast_harness::InstructionSupport::Supported {
+            channel: mast_harness::InstructionChannel::Test,
+            replace_strategy: mast_harness::InstructionReplaceStrategy::RespawnResume,
+            max_bytes: 64 * 1024,
+        }
+    }
+    async fn run(
+        &self, request: RunRequest, _controls: RunControls,
+    ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
+        self.runs.lock().unwrap().push(request.prompt.clone());
+        Ok(futures::stream::iter([
+            Ok(AgentEvent::TextDelta { text: "ok".into() }),
+            Ok(AgentEvent::Done { status: DoneStatus::Completed, result: None, error: None, session_id: None }),
+        ])
+        .boxed())
+    }
+}
+
+fn init_repo(path: &Path) {
+    std::fs::create_dir_all(path).unwrap();
+    let git = |args: &[&str]| {
+        let output = mast_harness::git_command()
+            .args(["-c", "user.name=Zeron Test", "-c", "user.email=test@zeron.invalid",
+                "-c", "commit.gpgsign=false", "-c", "init.defaultBranch=main"])
+            .args(args)
+            .current_dir(path)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("git runs");
+        assert!(output.status.success(), "git {args:?}");
+    };
+    git(&["init", "-q"]);
+    std::fs::write(path.join("README"), "README\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "README"]);
+}
+
+struct Rig {
+    core: EngineCore,
+    client: RpcClient,
+    runs: Runs,
+    root: std::path::PathBuf,
+    item: String,
+    /// The Manager's run lease: a token is only valid while it is held.
+    manager_token: AgentTokenLease,
+}
+
+/// A host with a project `p`, a Manager chat holding its Manager role, and a
+/// worker of the Manager.
+async fn host() -> (Rig, tempfile::TempDir) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let (repo, data) = (root.join("repo"), root.join("data"));
+    let runs: Runs = Arc::default();
+    let registry = HarnessRegistry::new();
+    registry.register(Arc::new(Scripted { runs: runs.clone() }));
+    init_repo(&repo);
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("device-id"), DEVICE).unwrap();
+    let core = EngineCore::assemble(&data, Arc::new(registry), HarnessId::ClaudeCode, None).unwrap();
+    core.test_disable_quota_gate();
+    let client = mast_rpc::memory_client(core.rpc_service());
+    let item = derive_id(ITEM_OP, roles::ITEM);
+    client.call(methods::MUTATE, json!({"op":"createSpace","spaceId":SPACE,"deviceId":DEVICE,"path":repo})).await.unwrap();
+    client.call(methods::WORK_OUTLINE_MUTATE,
+        json!({"op":"createWorkItem","spaceId":SPACE,"title":"p","operationId":ITEM_OP})).await.unwrap();
+    mark_project(&client, &item, "mark-p").await;
+    core.workspace.create_chat("manager", Some(SPACE), Some(&core.device_id), None, None).unwrap();
+    core.workspace.adopt_standing_role(StandingRoleKind::Manager, &item, "manager", &[]).unwrap();
+    core.workspace
+        .create_chat_with_parent("worker-1", Some(SPACE), Some(&core.device_id), None, None, Some("manager".into()))
+        .unwrap();
+    let manager_token = core.sessions.agent_tokens().mint("manager", "run-manager", SPACE, &core.device_id);
+    let origin = client
+        .call(mast_proto::agent_tools::AUTHENTICATE_METHOD, json!({"token": manager_token.token()}))
+        .await
+        .expect("the Manager's run token authenticates");
+    assert_eq!(origin["chatId"], "manager");
+    (Rig { core, client, runs, root, item, manager_token }, tmp)
+}
+
+async fn mark_project(client: &RpcClient, item: &str, op: &str) {
+    client.call(methods::WORK_OUTLINE_MUTATE,
+        json!({"op":"updateWorkItem","workItemId":item,"changes":{"isProject":true},"operationId":op})).await.unwrap();
+}
+
+fn chat(rig: &Rig, id: &str) {
+    rig.core.workspace.create_chat(id, Some(SPACE), Some(&rig.core.device_id), None, None).unwrap();
+}
+
+async fn move_role(rig: &Rig, arguments: Value) -> Result<Value, String> {
+    rig.client
+        .call(mast_proto::agent_tools::TOOL_CALL_METHOD,
+            json!({"token": rig.manager_token.token(), "tool": "move_standing_role", "arguments": arguments}))
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn until(what: &str, mut ready: impl FnMut() -> bool) {
+    for _ in 0..300 {
+        if ready() { return; }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+fn parent_of(rig: &Rig, id: &str) -> Option<String> {
+    rig.core.workspace.chat(id).unwrap().unwrap().parent_chat_id
+}
+
+/// Nothing changed: the Manager still holds the role and keeps its worker.
+fn untouched(rig: &Rig) {
+    let role = rig.core.workspace.standing_role_of_chat("manager").expect("the Manager keeps its role");
+    assert_eq!(role.role, StandingRoleKind::Manager);
+    assert_eq!(rig.core.workspace.superseded_by("manager"), None);
+    assert_eq!(parent_of(rig, "worker-1").as_deref(), Some("manager"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_role_item_and_workers_move_to_an_existing_chat_once() {
+    let (rig, _tmp) = host().await;
+    chat(&rig, "target");
+    let args = json!({"targetChat":"target","summary":"Wave 3 is in review.","idempotencyKey":"move-1"});
+
+    let reply = move_role(&rig, args.clone()).await.expect("the move succeeds");
+    assert_eq!(reply["chatId"], "target");
+    assert_eq!(reply["movedFrom"], "manager");
+    assert_eq!(reply["replayed"], false);
+    assert_eq!(reply["workItemId"], rig.item.as_str());
+    assert_eq!(reply["workers"], json!(["worker-1"]));
+    assert!(reply["detail"].as_str().unwrap().contains("Chat target now holds the role"), "{reply}");
+
+    let role = rig.core.workspace.standing_role_of_chat("target").expect("the target holds the role");
+    assert_eq!(role.role, StandingRoleKind::Manager);
+    assert_eq!(role.scope_item_id, rig.item);
+    assert_eq!(rig.core.workspace.standing_role_of_chat("manager"), None);
+    assert_eq!(rig.core.workspace.superseded_by("manager").as_deref(), Some("target"));
+    assert_eq!(rig.core.workspace.chat_assigned_work_item("target", SPACE).as_deref(), Some(rig.item.as_str()));
+    assert_eq!(parent_of(&rig, "worker-1").as_deref(), Some("target"));
+    let source = rig.core.workspace.chat("manager").unwrap().unwrap();
+    assert!(source.archived && source.is_standing_role_predecessor(), "the source is archived as handed off");
+
+    // The target is told, with the summary, on its next turn.
+    until("the move notice runs on the target", || {
+        rig.runs.lock().unwrap().iter().any(|prompt| prompt.contains("moved its") && prompt.contains("Wave 3 is in review."))
+    }).await;
+
+    // A retry with the same key replays the result and moves nothing again.
+    let again = move_role(&rig, args).await.expect("the retry replays");
+    assert_eq!(again["chatId"], "target");
+    assert_eq!(again["replayed"], true);
+    assert_eq!(parent_of(&rig, "worker-1").as_deref(), Some("target"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_of_the_source_can_take_the_role_over() {
+    let (rig, _tmp) = host().await;
+    let reply = move_role(&rig, json!({"targetChat":"worker-1","idempotencyKey":"move-to-worker"})).await
+        .expect("a worker of the source can take the role");
+    assert_eq!(reply["chatId"], "worker-1");
+    assert_eq!(rig.core.workspace.standing_role_of_chat("worker-1").map(|role| role.role), Some(StandingRoleKind::Manager));
+    assert_eq!(parent_of(&rig, "worker-1"), None, "it is no longer its own parent's worker");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_archived_target_is_refused() {
+    let (rig, _tmp) = host().await;
+    chat(&rig, "old");
+    rig.core.workspace.set_chat_archived("old", true).unwrap();
+    let error = move_role(&rig, json!({"targetChat":"old","idempotencyKey":"move-archived"})).await.unwrap_err();
+    assert!(error.contains("archived"), "{error}");
+    untouched(&rig);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_target_in_another_project_is_refused() {
+    let (rig, _tmp) = host().await;
+    rig.client.call(methods::WORK_OUTLINE_MUTATE,
+        json!({"op":"createWorkItem","spaceId":SPACE,"title":"q","operationId":"item-q"})).await.unwrap();
+    let other = derive_id("item-q", roles::ITEM);
+    mark_project(&rig.client, &other, "mark-q").await;
+    chat(&rig, "elsewhere");
+    rig.client.call(methods::WORK_OUTLINE_MUTATE,
+        json!({"op":"assignChatToWorkItem","chatId":"elsewhere","workItemId":other,"operationId":"assign-elsewhere"}))
+        .await
+        .unwrap();
+    let error = move_role(&rig, json!({"targetChat":"elsewhere","idempotencyKey":"move-project"})).await.unwrap_err();
+    assert!(error.contains("another project"), "{error}");
+    untouched(&rig);
+    assert_eq!(rig.core.workspace.chat_assigned_work_item("elsewhere", SPACE).as_deref(), Some(other.as_str()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_target_in_another_space_is_refused() {
+    let (rig, _tmp) = host().await;
+    let repo = rig.root.join("repo-2");
+    init_repo(&repo);
+    rig.client.call(methods::MUTATE, json!({"op":"createSpace","spaceId":"space-2","deviceId":DEVICE,"path":repo})).await.unwrap();
+    rig.core.workspace.create_chat("foreign", Some("space-2"), Some(&rig.core.device_id), None, None).unwrap();
+    let error = move_role(&rig, json!({"targetChat":"foreign","idempotencyKey":"move-space"})).await.unwrap_err();
+    assert!(error.contains("another Space"), "{error}");
+    untouched(&rig);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_target_that_holds_a_role_is_refused() {
+    let (rig, _tmp) = host().await;
+    rig.client.call(methods::WORK_OUTLINE_MUTATE,
+        json!({"op":"createWorkItem","spaceId":SPACE,"title":"lead item","parentWorkItemId":rig.item,"operationId":"item-l"}))
+        .await
+        .unwrap();
+    let lead_item = derive_id("item-l", roles::ITEM);
+    chat(&rig, "lead");
+    rig.core.workspace.adopt_standing_role(StandingRoleKind::Lead, &lead_item, "lead", &[]).unwrap();
+    let error = move_role(&rig, json!({"targetChat":"lead","idempotencyKey":"move-lead"})).await.unwrap_err();
+    assert!(error.contains("already holds the"), "{error}");
+    untouched(&rig);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_without_a_role_cannot_move_one() {
+    let (rig, _tmp) = host().await;
+    chat(&rig, "target");
+    let token = rig.core.sessions.agent_tokens().mint("worker-1", "run-worker", SPACE, &rig.core.device_id);
+    let error = rig.client
+        .call(mast_proto::agent_tools::TOOL_CALL_METHOD,
+            json!({"token": token.token(), "tool": "move_standing_role",
+                "arguments": {"targetChat":"target","idempotencyKey":"move-none"}}))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("move_standing_role") || error.contains("holds none"), "{error}");
+    untouched(&rig);
+    assert_eq!(rig.core.workspace.standing_role_of_chat("target"), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_key_is_required() {
+    let (rig, _tmp) = host().await;
+    chat(&rig, "target");
+    let error = move_role(&rig, json!({"targetChat":"target"})).await.unwrap_err();
+    assert!(error.contains("idempotencyKey"), "{error}");
+    untouched(&rig);
+}

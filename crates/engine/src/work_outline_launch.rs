@@ -450,13 +450,35 @@ fn same_path(a: &str, b: &str) -> bool {
         && canonical_lenient(Path::new(a)) == canonical_lenient(Path::new(b))
 }
 
-/// What a start is told when the Manager already exists (started by an earlier
-/// attempt): the message was not sent, so the dialog keeps its text.
 /// A Lead or Coordinator launched on a project whose coordination is not Coordinator.
 pub(crate) const PROJECT_ROLE_REFUSAL: &str =
     "A Lead or Coordinator takes a work item inside a project; a project takes a Coordinator only when its coordination is Coordinator";
-const MANAGER_ALREADY_STARTED: &str =
-    "This project's Manager already started; your message wasn't sent. Open the Manager instead.";
+
+/// The role's name as a person reads it, with what it belongs to.
+fn role_phrase(kind: mast_proto::StandingRoleKind) -> &'static str {
+    use mast_proto::StandingRoleKind as K;
+    match kind {
+        K::Manager => "This project's Manager",
+        K::Lead => "This item's Lead",
+        K::Coordinator => "This item's Coordinator",
+        K::Assistant => "This Space's Assistant",
+        K::SpaceManager => "This Space's Space Manager",
+        K::Reviewer => "This item's Reviewer",
+        K::Verifier => "This item's Verifier",
+    }
+}
+
+/// What a start is told when the role already has a chat: which chat holds
+/// it, whether that chat is live, and what the caller can do instead. The
+/// message was not sent, so the dialog keeps its text.
+fn role_already_started(kind: mast_proto::StandingRoleKind, holder: &str, state: &str) -> String {
+    format!(
+        "{} already started in chat {holder} ({state}); your message wasn't sent. Open that chat or message it (send_message); \
+         to give the role to a new chat, hand off from it (hand_off_orchestrator); to give it to a chat that already exists, \
+         move it (move_standing_role).",
+        role_phrase(kind),
+    )
+}
 
 fn check_operation_id(operation_id: &str) -> Result<(), WorkOutlineError> {
     let ok = !operation_id.is_empty()
@@ -1368,14 +1390,20 @@ impl WorkItemLaunchService {
                     .is_some()
             })
         });
-        let reply = {
+        let (reply, replaced) = {
             let _gate = self.gate.lock().await;
-            Box::pin(self.create_orchestrator_successor_locked(p, wakes, source, origin, None, true)).await
+            match self.already_replaced_reply(source, &requested, &p.operation_id) {
+                Some(reply) => (Ok(reply), true),
+                None => (Box::pin(self.create_orchestrator_successor_locked(p, wakes, source, origin, None, true)).await, false),
+            }
         };
         // A recovery can return from the saved command before entering the
         // regular launch. A prepared tool call still needs to leave its source.
         self.sessions.agent_tokens().release_prepared(&p.operation_id);
         let reply = reply?;
+        if replaced {
+            return Ok(reply);
+        }
         // A hand-off that archived nothing (the dialog's archive declined)
         // still ends the running turn, once, when this call made it. The
         // terminal ones end theirs inside the launch.
@@ -1392,6 +1420,218 @@ impl WorkItemLaunchService {
                 Some(RunLink { kind: RunLinkKind::Handoff, successor_chat_id: reply.chat_id.clone() })).await;
         }
         Ok(reply)
+    }
+
+    /// The answer to a hand-off of a chat another hand-off already replaced:
+    /// the chat that holds the work now (followed through later hand-offs),
+    /// with a message saying so, instead of a conflict. Nothing is started.
+    /// `None` for a replay or recovery of the hand-off that made the
+    /// successor (those return its recorded result), a worker swap, and a
+    /// chat nothing replaced.
+    fn already_replaced_reply(&self, source: &str, requested: &str, operation_id: &str) -> Option<CreateChatForWorkItemReply> {
+        if crate::credit_fallback::worker_swap_holds_turn(&self.workspace, source) || self.operation_claimed(operation_id) {
+            return None;
+        }
+        let successor = self.workspace.superseded_by(source)?;
+        if successor == requested || self.workspace.completed_hand_off_retry_operation(source, requested).is_some() {
+            return None;
+        }
+        if let Some(op) = self.workspace.chat_execution_binding(&successor).and_then(|binding| binding.operation_id)
+            && (op == operation_id || self.workspace.ledger_holds(&manager_recovery_key(operation_id, &op)))
+        {
+            return None;
+        }
+        let mut current = successor.clone();
+        let mut seen = std::collections::HashSet::from([source.to_owned()]);
+        while let Some(next) = self.workspace.superseded_by(&current)
+            && seen.insert(current.clone())
+        {
+            current = next;
+        }
+        let chat = self.workspace.chat(&current).ok().flatten()?;
+        let role = self
+            .workspace
+            .standing_role_of_chat(&current)
+            .map(|role| format!(" and holds the {} role", role.role.as_str()))
+            .unwrap_or_default();
+        let via = if current == successor { String::new() } else { format!(" (through chat {successor})") };
+        let detail = format!(
+            "Chat {source} was already handed off: chat {current}{via} took over{role} and is {state}. Nothing new was started. \
+             Continue in chat {current}: message it (send_message), or hand off from it (hand_off_orchestrator) if it needs a successor.",
+            state = self.chat_state_phrase(&current),
+        );
+        Some(CreateChatForWorkItemReply {
+            chat_id: current,
+            message_id: String::new(),
+            command_id: String::new(),
+            revision_id: None,
+            application_id: None,
+            execution_root: chat.cwd.unwrap_or_default(),
+            state: WorkItemLaunchState::Started,
+            detail: Some(detail),
+            failover: None,
+        })
+    }
+
+    /// `move_standing_role`: give `source`'s Manager, Lead or Coordinator
+    /// role to `target`, a chat that already exists, instead of starting a
+    /// successor. The target must be a live chat of the same Space, device and
+    /// project that holds no role. It takes the source's item association, its
+    /// workers and wakes; the role rotates as in a hand-off (the source is
+    /// archived and marked as handed off), and the target is sent a notice
+    /// with `summary`. A retry after the move returns the same result.
+    pub(crate) async fn move_standing_role(
+        &self,
+        wakes: &crate::orchestrator_wakes::OrchestratorWakes,
+        source: &str,
+        target: &str,
+        summary: Option<&str>,
+        operation_id: &str,
+    ) -> Result<serde_json::Value, WorkOutlineError> {
+        use mast_proto::StandingRoleKind as K;
+        check_operation_id(operation_id)?;
+        let invalid = |detail: String| error(WorkOutlineErrorCode::Invalid, detail);
+        let _gate = self.gate.lock().await;
+        let reply = |role: Option<mast_proto::StandingRole>, workers: Vec<String>, replayed: bool| {
+            serde_json::json!({
+                "chatId": target,
+                "movedFrom": source,
+                "role": role.as_ref().map(|role| role.role.as_str()),
+                "workItemId": role.as_ref().map(|role| role.scope_item_id.clone()),
+                "workers": workers,
+                "replayed": replayed,
+                "detail": format!(
+                    "Chat {target} now holds the role and is {}. Your chat is archived as handed off; make no further calls.",
+                    self.chat_state_phrase(target),
+                ),
+            })
+        };
+        if let Some(next) = self.workspace.superseded_by(source) {
+            if next == target {
+                return Ok(reply(self.workspace.standing_role_of_chat(target), Vec::new(), true));
+            }
+            return Err(conflict(format!(
+                "Chat {source} was already handed off to chat {next}, which is {}; nothing was moved. Continue in chat {next}.",
+                self.chat_state_phrase(&next),
+            )));
+        }
+        if source == target {
+            return Err(invalid("targetChat is your own chat; name the chat that should take the role".into()));
+        }
+        let role = self
+            .workspace
+            .standing_role_of_chat(source)
+            .filter(|role| matches!(role.role, K::Manager | K::Lead | K::Coordinator))
+            .ok_or_else(|| invalid("move_standing_role moves a Manager, Lead or Coordinator role, and this chat holds none".into()))?;
+        let chat = |id: &str| {
+            self.workspace
+                .chat(id)
+                .map_err(engine_error)?
+                .ok_or_else(|| error(WorkOutlineErrorCode::NotFound, format!("Chat {id} not found")))
+        };
+        let from = chat(source)?;
+        let to = chat(target)?;
+        let space = from.space_id.clone().filter(|space| !space.is_empty())
+            .ok_or_else(|| invalid("the role's chat has no Space".into()))?;
+        if to.archived || to.is_standing_role_predecessor() {
+            return Err(invalid(format!(
+                "Chat {target} is archived or was handed off; pick a live chat in this project, or start a new one with hand_off_orchestrator"
+            )));
+        }
+        if to.space_id.as_deref() != Some(space.as_str()) {
+            return Err(invalid(format!("Chat {target} belongs to another Space; pick a chat in this project")));
+        }
+        if to.device_id != self.workspace.device_id() || from.device_id != self.workspace.device_id() {
+            return Err(invalid(format!("Chat {target} runs on another device; the role can move only between chats of this device")));
+        }
+        if to.scheduled_task_info.is_some() || to.side_of.is_some() {
+            return Err(invalid(format!("Chat {target} is a scheduled or side chat and cannot hold a role")));
+        }
+        if let Some(held) = self.workspace.standing_role_of_chat(target) {
+            return Err(invalid(format!(
+                "Chat {target} already holds the {} role; a chat holds one role at a time",
+                held.role.as_str(),
+            )));
+        }
+        if let Some(pending) = self.workspace.pending_standing_hand_off(role.role, &role.scope_item_id) {
+            return Err(conflict(format!(
+                "A hand-off of this role to chat {} ({}) is in progress; retry it with its own key, or wait for it, before moving the role",
+                pending.to_chat_id,
+                self.chat_state_phrase(&pending.to_chat_id),
+            )));
+        }
+        // The item association moves with the role: the target takes the
+        // source's item (the role's scope when the source has none). A target
+        // working in another project is refused.
+        let item = self.workspace.chat_assigned_work_item(source, &space).unwrap_or_else(|| role.scope_item_id.clone());
+        let target_item = self.workspace.chat_assigned_work_item(target, &space);
+        if let Some(current) = target_item.as_deref()
+            && self.workspace.project_of_item(&space, current) != self.workspace.project_of_item(&space, &item)
+        {
+            return Err(invalid(format!(
+                "Chat {target} works on item {current}, which is in another project; pick a chat in this project"
+            )));
+        }
+        // A worker of the source leaves the source's workers before it takes
+        // them over (a chat cannot be its own parent).
+        let now = chrono::Utc::now().timestamp_millis();
+        if to.parent_chat_id.as_deref() == Some(source) {
+            self.workspace
+                .set_chat_parent(target, from.parent_chat_id.as_deref(), source, now)
+                .map_err(invalid)?;
+        }
+        if target_item.as_deref() != Some(item.as_str()) {
+            self.mutate(WorkOutlineMutation::AssignChatToWorkItem(AssignChatToWorkItemParams {
+                chat_id: target.to_owned(),
+                work_item_id: item.clone(),
+                operation_id: derive_id(operation_id, "role-move-assignment"),
+            }))
+            .map(drop)?;
+        }
+        let workers = wakes
+            .hand_off_orchestrator_without_delivery(source, target, source)
+            .await
+            .map_err(conflict)?;
+        let rotated = self.workspace.rotate_standing_role_for_chat(source, target).map_err(|detail| {
+            // The registry still names the source: give it its workers back.
+            if let Err(undo) = self.workspace.reparent_chat_children(target, source)
+                .and_then(|back| wakes.undo_orchestrator_hand_off(source, target, &back))
+            {
+                tracing::warn!(%source, %target, error = %undo, "could not return workers after a failed role move");
+            }
+            invalid(detail)
+        })?;
+        self.workspace.persist_registry_now().map_err(engine_error)?;
+        self.record_handoff_notice(source, target, operation_id)?;
+        let mut notice = format!(
+            "[Mast: chat {source} moved its {} role on item {item} to this chat.] You hold that role now",
+            role.role.as_str(),
+        );
+        if !workers.is_empty() {
+            notice.push_str(&format!("; its workers report to you: {}", workers.join(", ")));
+        }
+        notice.push_str(". Request tools/list again for your role's tools.");
+        if let Some(summary) = summary.map(str::trim).filter(|s| !s.is_empty()) {
+            notice.push_str(&format!("\n\nSummary from chat {source}:\n{summary}"));
+        }
+        if let Err(err) = self
+            .doc_host
+            .queue_message_with_id(target, &derive_id(operation_id, "role-move-notice"), &notice, Vec::new(), true)
+            .await
+        {
+            tracing::warn!(%target, error = %err, "role move notice not queued");
+        }
+        let host = self.doc_host.clone();
+        let wakes = wakes.clone();
+        let (from_id, to_id) = (source.to_owned(), target.to_owned());
+        self.doc_host.forward_handed_off_queue_soon(source);
+        self.doc_host.spawn_worker(async move {
+            host.confirm_handed_off_stopped(&from_id).await;
+            wakes.finish_orchestrator_hand_off(&to_id);
+            wakes.evaluate(&to_id, false).await;
+            host.kick_drains();
+        });
+        Ok(reply(rotated.or(Some(role)), workers, false))
     }
 
     async fn create_orchestrator_successor_locked(
@@ -1469,13 +1709,43 @@ impl WorkItemLaunchService {
                 && let Some(parked) = tokens
                     .pending_handoffs
                     .automatic_intent(source, &reserved.operation_id)
-                    .filter(|intent| intent.parked)
+                    .filter(|intent| intent.parked || self.reserved_successor_dead(&reserved.to_chat_id))
             {
+                // A parked one, or one whose successor is archived or gone,
+                // cannot finish: it is replaced, not waited for.
                 self.cancel_automatic_handoff(
                     &parked,
                     wakes,
                     &format!("a manual hand-off to chat {requested_successor} replaced it"),
                 )?;
+            }
+            // A manual hand-off that failed (its reserved successor was
+            // archived or deleted before it took the role) can never finish
+            // either. A new idempotency key starts a fresh attempt: the old
+            // reservation is released and its Workers come back first. The
+            // same key still finds the old attempt and reports its outcome.
+            if manual
+                && let Some(manager) = manager
+                && let Some(reserved) = self
+                    .workspace
+                    .pending_standing_hand_off(manager.role, &manager.scope_item_id)
+                && reserved.from_chat_id == source
+                && reserved.operation_id != successor.operation_id
+                && !tokens.pending_handoffs.automatic_successor(source, &reserved.operation_id)
+                && self.reserved_successor_dead(&reserved.to_chat_id)
+            {
+                let workers = self
+                    .workspace
+                    .abandon_standing_role_hand_off(source, &reserved.to_chat_id, &reserved.operation_id)
+                    .map_err(conflict)?;
+                wakes
+                    .undo_orchestrator_hand_off(source, &reserved.to_chat_id, &workers)
+                    .map_err(|detail| error(WorkOutlineErrorCode::Invalid, detail))?;
+                tokens
+                    .pending_handoffs
+                    .discard(source, &reserved.to_chat_id)
+                    .map_err(|err| engine_error(err.into()))?;
+                self.workspace.persist_registry_now().map_err(engine_error)?;
             }
             let pending = self.workspace.part_done_hand_off_from(source);
             if let Some(manager) = manager
@@ -1489,8 +1759,11 @@ impl WorkItemLaunchService {
                 if pending.is_some() || has_turn {
                     if is_automatic {
                         return Err(conflict(format!(
-                            "Automatic handoff {op} to chat {} is already in progress. See the original Manager chat for its recovery status.",
-                            reserved.to_chat_id
+                            "Automatic handoff {op} to chat {to} ({state}) is already in progress and finishes by itself; nothing new was started. \
+                             Once it finishes, chat {to} holds the Manager role: message it, or hand off from it. A retry of this request \
+                             after that returns chat {to}.",
+                            to = reserved.to_chat_id,
+                            state = self.chat_state_phrase(&reserved.to_chat_id),
                         )));
                     }
                     let same_inputs = self
@@ -2675,7 +2948,7 @@ No active workers.");
                 Some(_) if kind.is_check_role() => {
                     return Err(conflict(lead_role::LeadRefusal::CheckRoleTaken { kind }.to_string()));
                 }
-                Some(_) => return Err(conflict(MANAGER_ALREADY_STARTED)),
+                Some(holder) => return Err(conflict(self.role_already_started(kind, &holder))),
                 None => {
                     for candidate in self.workspace.provisional_role_chats(kind, &p.work_item_id) {
                         if candidate.id == chat_id {
@@ -2697,7 +2970,7 @@ No active workers.");
                             if kind.is_check_role() {
                                 return Err(conflict(lead_role::LeadRefusal::CheckRoleTaken { kind }.to_string()));
                             }
-                            return Err(conflict(MANAGER_ALREADY_STARTED));
+                            return Err(conflict(self.role_already_started(kind, &candidate.id)));
                         }
                     }
                 }
@@ -3226,12 +3499,12 @@ No active workers.");
         // ── 7. first Turn, last ──
         self.check_space_manager_worker(p, &space_id)?;
         if let Some(kind) = p.standing_role
-            && self.launch_role_holder(kind, &p.work_item_id).is_some_and(|current| current != chat_id)
+            && let Some(holder) = self.launch_role_holder(kind, &p.work_item_id).filter(|current| *current != chat_id)
         {
             if kind.is_check_role() {
                 return Err(conflict(lead_role::LeadRefusal::CheckRoleTaken { kind }.to_string()));
             }
-            return Err(conflict(MANAGER_ALREADY_STARTED));
+            return Err(conflict(self.role_already_started(kind, &holder)));
         }
         // A role's first message is queued only once the chat that carries it
         // is saved: the registry row, assignment and binding are what mark the
@@ -3788,6 +4061,29 @@ No active workers.");
     /// Reviewer or Verifier whose chat is archived has left the item: a new
     /// one may take its place, so it does not count. Only a chat read back as
     /// archived is vacated; a read error or a missing row still holds it.
+    /// A chat as a refusal names it: whether it is live, running, idle,
+    /// archived or hosted on another device.
+    pub(crate) fn chat_state_phrase(&self, chat_id: &str) -> &'static str {
+        match self.workspace.chat(chat_id) {
+            Ok(Some(chat)) if chat.archived => "archived",
+            Ok(Some(chat)) if chat.device_id != self.workspace.device_id() => "live on another device",
+            Ok(Some(_)) if self.sessions.has_live_run(chat_id) => "live, running a turn",
+            Ok(Some(_)) => "live, idle",
+            Ok(None) => "no longer exists",
+            Err(_) => "state unknown",
+        }
+    }
+
+    /// Whether a reserved hand-off successor can no longer take its role:
+    /// its chat is archived or gone. An unreadable row is not dead.
+    fn reserved_successor_dead(&self, chat_id: &str) -> bool {
+        matches!(self.workspace.chat(chat_id), Ok(None)) || matches!(self.workspace.chat(chat_id), Ok(Some(chat)) if chat.archived)
+    }
+
+    fn role_already_started(&self, kind: mast_proto::StandingRoleKind, holder: &str) -> String {
+        role_already_started(kind, holder, self.chat_state_phrase(holder))
+    }
+
     fn launch_role_holder(&self, kind: mast_proto::StandingRoleKind, item: &str) -> Option<String> {
         let holder = self.workspace.standing_role_chat(kind, item)?;
         if kind.is_check_role() && matches!(self.workspace.chat(&holder), Ok(Some(chat)) if chat.archived) {

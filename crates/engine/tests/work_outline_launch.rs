@@ -3231,6 +3231,93 @@ async fn manual_handoff_refused_during_a_live_automatic_handoff_leaves_no_half_s
     rig.core.shutdown().await;
 }
 
+// C42: an automatic hand-off whose successor was archived (not yet parked)
+// can never finish; a manual hand-off replaces it instead of conflicting.
+#[tokio::test(flavor = "multi_thread")]
+async fn manual_handoff_replaces_an_automatic_handoff_whose_successor_is_dead() {
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let (source, worker, pending, _permits) =
+        interrupted_automatic_handoff(&rig, "dead-auto", LaunchStep::WorkersTransferred, None).await;
+    let automatic = pending.to_chat_id.clone();
+    rig.core.workspace.set_chat_archived(&automatic, true).unwrap();
+    assert!(saved_intents(&rig).first().is_some_and(|intent| intent["parked"] != json!(true)));
+
+    let manual = hand_off_by_hand(&rig, &source, "dead-auto-manual").await;
+    assert_ne!(manual, automatic);
+    assert!(transcript_has(&rig, &source, &format!("a manual hand-off to chat {manual} replaced it")));
+    assert_eq!(rig.core.workspace.chat(&worker).unwrap().unwrap().parent_chat_id.as_deref(), Some(manual.as_str()));
+    wait_for(|| rig.core.workspace.chat(&source).unwrap().unwrap().archived, "the source to be retired").await;
+    publish_manager_status(&rig.core, &rig.client, &manual, "dead-auto-status").await;
+    rig.core.sessions.agent_tokens().manager_status().set_test_hook(None);
+    rig.core.shutdown().await;
+}
+
+// C42: a manual hand-off that failed, and whose reserved successor was then
+// archived, is retried with a new key: a fresh attempt starts, the old
+// reservation is released and the Workers follow the new successor.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_manual_handoff_is_retried_with_a_new_key() {
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let source = launch(&rig, &manager_params(&rig, "failed-manual-manager", "Start managing")).await.unwrap().chat_id;
+    settle(&rig, &source).await;
+    let worker = "failed-manual-worker";
+    rig.core.workspace.create_chat_with_parent(worker, Some(SPACE), Some(DEVICE), None, None, Some(source.clone())).unwrap();
+    let failed_op = "failed-manual-first";
+    rig.core.test_inject_work_item_launch_fault(LaunchStep::WorkersTransferred);
+    assert!(rig.client.call(methods::HAND_OFF_ORCHESTRATOR, json!({
+        "chatId": source, "summary": "First attempt", "operationId": failed_op, "archive": true,
+    })).await.is_err());
+    let failed = derive_id(failed_op, roles::CHAT);
+    assert_eq!(manager_chat(&rig).as_deref(), Some(source.as_str()));
+    // The reserved successor is gone for good (the user archived it).
+    if rig.core.workspace.chat(&failed).unwrap().is_some() {
+        rig.core.workspace.set_chat_archived(&failed, true).unwrap();
+    }
+
+    let fresh = hand_off_by_hand(&rig, &source, "failed-manual-second").await;
+    assert_ne!(fresh, failed);
+    assert_eq!(fresh, derive_id("failed-manual-second", roles::CHAT));
+    assert_eq!(rig.core.workspace.chat(worker).unwrap().unwrap().parent_chat_id.as_deref(), Some(fresh.as_str()));
+    let role = rig.core.workspace.standing_role_of_chat(&fresh).unwrap();
+    assert!(rig.core.workspace.pending_standing_hand_off(role.role, &role.scope_item_id).is_none());
+    wait_for(|| rig.core.workspace.chat(&source).unwrap().unwrap().archived, "the source to be retired").await;
+    rig.core.shutdown().await;
+}
+
+// C42: a hand-off of a chat another hand-off already replaced returns the
+// chat that holds the work now, with a message, instead of a conflict, and
+// starts nothing. The original key still replays its own result.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_handoff_of_an_already_replaced_chat_returns_its_successor() {
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let source = launch(&rig, &manager_params(&rig, "replaced-source-manager", "Start managing")).await.unwrap().chat_id;
+    settle(&rig, &source).await;
+    let successor = hand_off_by_hand(&rig, &source, "replaced-source-first").await;
+    let count = chat_count(&rig);
+
+    let reply = rig.client.call(methods::HAND_OFF_ORCHESTRATOR, json!({
+        "chatId": source, "summary": "Again", "operationId": "replaced-source-second", "archive": true,
+    })).await.unwrap();
+    assert_eq!(reply["chatId"], successor.as_str());
+    let detail = reply["detail"].as_str().unwrap();
+    assert!(detail.contains(&format!("Chat {source} was already handed off: chat {successor}")), "{detail}");
+    assert!(detail.contains("holds the manager role"), "{detail}");
+    assert!(detail.contains("Nothing new was started"), "{detail}");
+    assert!(rig.core.workspace.chat(&derive_id("replaced-source-second", roles::CHAT)).unwrap().is_none());
+    assert_eq!(chat_count(&rig), count);
+
+    let replay = rig.client.call(methods::HAND_OFF_ORCHESTRATOR, json!({
+        "chatId": source, "summary": "Continue managing", "operationId": "replaced-source-first", "archive": true,
+    })).await.unwrap();
+    assert_eq!(replay["chatId"], successor.as_str());
+    assert_eq!(replay["messageId"], derive_id("replaced-source-first", roles::MESSAGE));
+    assert_eq!(manager_chat(&rig).as_deref(), Some(successor.as_str()));
+    rig.core.shutdown().await;
+}
+
 async fn overflow_encoded_handoff_revision(rig: &Rig) {
     use mast_doc::registry::work_outline::KIND_WORK_ITEM_INSTRUCTIONS;
 
@@ -5102,6 +5189,16 @@ async fn duplicate_manager_starts_and_retries_never_create_a_second_chat() {
     assert_eq!(second.code, WorkOutlineErrorCode::OperationConflict);
     assert!(second.message.contains("already started"), "{}", second.message);
     assert!(second.message.contains("wasn't sent"), "{}", second.message);
+    // C42: it names the chat holding the role, whether it is live, and what
+    // the caller can do instead.
+    assert!(
+        second.message.starts_with(&format!("This project's Manager already started in chat {} (live", reply.chat_id)),
+        "{}",
+        second.message
+    );
+    for hint in ["send_message", "hand_off_orchestrator", "move_standing_role"] {
+        assert!(second.message.contains(hint), "{hint}: {}", second.message);
+    }
 
     assert_eq!(chat_count(&rig), 1);
     assert!(

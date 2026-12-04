@@ -2392,6 +2392,11 @@ impl WorkspaceHost {
         self.read(|doc| doc.chat_assigned_work_item(chat_id, space_id))
     }
 
+    /// The nearest project (an `isProject` item) at or above `work_item_id`.
+    pub fn project_of_item(&self, space_id: &str, work_item_id: &str) -> Option<String> {
+        self.read(|doc| doc.project_of_item(space_id, work_item_id))
+    }
+
     /// Every live edit or remove proposal naming `instruction_id`, oldest
     /// first (the instruction-copy reconcile reads these).
     pub fn instruction_proposals_of(&self, instruction_id: &str) -> Vec<mast_proto::WorkItemInstructionProposalView> {

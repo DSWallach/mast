@@ -4468,6 +4468,14 @@ impl RpcService for EngineRpc {
                         }
                     } else if p.tool == mast_proto::agent_tools::tools::SWAP_WORKER {
                         self.swap_worker(p).await
+                    } else if p.tool == mast_proto::agent_tools::tools::MOVE_STANDING_ROLE {
+                        match tokio::task::spawn_blocking(move || service.prepare_role_move(&p)).await {
+                            Ok(Ok(m)) => boxed_future(|| self.launch.move_standing_role(&self.orchestrator_wakes, &m.source, &m.target, m.summary.as_deref(), &m.operation_id))
+                                .await
+                                .map_err(|e| RpcError::Failed(e.to_wire_message())),
+                            Ok(Err(e)) => Err(RpcError::Failed(e.to_wire_message())),
+                            Err(e) => Err(RpcError::Failed(e.to_string())),
+                        }
                     } else if p.tool == mast_proto::agent_tools::tools::HAND_OFF_ORCHESTRATOR {
                         match tokio::task::spawn_blocking(move || {
                             service.prepare_orchestrator_successor(&p)

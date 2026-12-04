@@ -2064,6 +2064,12 @@ impl AgentToolsService {
     /// Whether `call` repeats the caller's own hand-off whose successor is
     /// `recorded` (the same idempotency key, no `sourceChat`).
     fn replays_hand_off(chat_id: &str, recorded: &str, call: &AgentToolCallParams) -> bool {
+        // A repeated `move_standing_role` to the chat that took the role
+        // returns the recorded move.
+        if call.tool == mast_proto::agent_tools::tools::MOVE_STANDING_ROLE {
+            return call.arguments.get("targetChat").and_then(Value::as_str).map(str::trim)
+                .is_some_and(|target| target.len() >= 6 && recorded.starts_with(target));
+        }
         if call.tool != mast_proto::agent_tools::tools::HAND_OFF_ORCHESTRATOR {
             return false;
         }
@@ -5284,6 +5290,25 @@ impl AgentToolsService {
         })
     }
 
+    /// Authorize a `move_standing_role` call: the caller's own chat, the
+    /// chat `targetChat` names (id or unique prefix) and the operation. The
+    /// role, project and target checks are the engine's, under its launch
+    /// gate (see `WorkOutlineLaunch::move_standing_role`).
+    pub(crate) fn prepare_role_move(&self, params: &AgentToolCallParams) -> Result<RoleMove, AgentToolError> {
+        let context = self.call_context(params)?;
+        let operation_id = context.operation_id(&params.arguments)?;
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Args {
+            target_chat: String,
+            summary: Option<String>,
+        }
+        let args: Args = parse_args(&params.arguments)?;
+        let chats = self.workspace.read_chats().map_err(|e| AgentToolError::invalid(e.to_string()))?;
+        let target = resolve_id(args.target_chat.trim(), chats.iter().map(|chat| chat.id.as_str()), "chat")?;
+        Ok(RoleMove { source: context.grant.chat_id.clone(), target, summary: args.summary, operation_id })
+    }
+
     /// Authorize a `swap_worker` call: a current Manager or Lead moving one of
     /// its workers, a chat it created or one on an item in its item's subtree
     /// or project. The swap itself (checkpoint, successor) is the engine's.
@@ -5431,6 +5456,14 @@ pub struct OrchestratorSuccessor {
     pub model: Option<String>,
     pub reasoning: Option<mast_proto::ReasoningLevel>,
     pub model_options: serde_json::Map<String, Value>,
+}
+
+/// An authorized `move_standing_role` call.
+pub(crate) struct RoleMove {
+    pub source: String,
+    pub target: String,
+    pub summary: Option<String>,
+    pub operation_id: String,
 }
 
 /// An authorized `swap_worker` call.
