@@ -701,6 +701,6 @@ async fn the_pass_has_work_only_with_own_bindings_or_a_home_briefing() {
     assert!(has_briefing_work(&ws), "a home briefing");
 
     let (_dir, ws) = host();
-    set_binding(&ws, &task("t1", "T", "0 6 * * *"), BindingTarget::Global, vec![], false, 0).unwrap();
+    set_binding(&ws, &task("t1", "T", "0 6 * * *", "background"), BindingTarget::Global, vec![], false, 0).unwrap();
     assert!(has_briefing_work(&ws), "an own binding");
 }
