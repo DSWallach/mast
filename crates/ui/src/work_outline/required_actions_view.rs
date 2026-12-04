@@ -68,6 +68,13 @@ pub(crate) struct NativeInputRow {
     input: mast_proto::AwaitingInput,
 }
 
+impl NativeInputRow {
+    /// The Space of the chat awaiting input.
+    pub(crate) fn space_id(&self) -> &str {
+        &self.space_id
+    }
+}
+
 fn handoff_pr_references(
     status: &mast_engine::pr_ticket_cache::ChatLinkStatus,
 ) -> Vec<mast_proto::PullRequestRef> {
@@ -419,6 +426,10 @@ pub(crate) struct RequiredActionsList {
     pub(crate) scope: RequestScope,
     /// The global surface draws its own frame (title, count, close).
     global: bool,
+    /// The Mast Manager's all-Spaces list (`manager_needs`): embedded like a
+    /// subtree list, but with the global list's groups and proposals and a
+    /// source line (kind, Space, item path, chat, host device) on every row.
+    pub(crate) all_spaces: bool,
     spaces: Vec<SpaceSnapshot>,
     chats: Arc<Vec<OutlineChat>>,
     note_input: Entity<ComposerInput>,
@@ -547,6 +558,7 @@ impl RequiredActionsList {
             state,
             scope,
             global,
+            all_spaces: false,
             spaces: Vec::new(),
             chats: Arc::default(),
             note_input,
@@ -1685,42 +1697,46 @@ impl RequiredActionsList {
         };
         let path_space = row.space_id.clone();
         let path_item = row.work_item_id.clone();
-        let mut meta = crate::components::outline_action_metadata(theme)
-            .child(
-                div()
-                    .id(SharedString::from(format!("required-actions-path-{id}")))
-                    .min_w_0()
-                    .max_w(px(150.0))
-                    .truncate()
-                    .cursor_pointer()
-                    .hover(|el| el.text_color(theme.text))
-                    .child(SharedString::from(row.path.clone()))
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        cx.emit(RequiredActionsEvent::OpenItem {
-                            space_id: path_space.clone(),
-                            item_id: path_item.clone(),
+        let mut meta = if self.all_spaces {
+            self.render_source_meta(&row, age, chat_tip, theme, cx)
+        } else {
+            crate::components::outline_action_metadata(theme)
+                .child(
+                    div()
+                        .id(SharedString::from(format!("required-actions-path-{id}")))
+                        .min_w_0()
+                        .max_w(px(150.0))
+                        .truncate()
+                        .cursor_pointer()
+                        .hover(|el| el.text_color(theme.text))
+                        .child(SharedString::from(row.path.clone()))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(RequiredActionsEvent::OpenItem {
+                                space_id: path_space.clone(),
+                                item_id: path_item.clone(),
+                            })
+                        })),
+                )
+                .child(div().flex_none().child("\u{b7}"))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("required-actions-chat-{id}")))
+                        .debug_selector({
+                            let selector = format!("required-actions-chat-{id}");
+                            move || selector.clone()
                         })
-                    })),
-            )
-            .child(div().flex_none().child("\u{b7}"))
-            .child(
-                div()
-                    .id(SharedString::from(format!("required-actions-chat-{id}")))
-                    .debug_selector({
-                        let selector = format!("required-actions-chat-{id}");
-                        move || selector.clone()
-                    })
-                    .min_w_0()
-                    .max_w(px(120.0))
-                    .truncate()
-                    .when(!row.chat_available && !row.system, |el| {
-                        el.italic().text_color(theme.text_faint)
-                    })
-                    .child(SharedString::from(row.chat_label.clone()))
-                    .tooltip(move |_, cx| cx.new(|_| TextTooltip(chat_tip.clone())).into()),
-            )
-            .child(div().flex_none().child("\u{b7}"))
-            .child(div().flex_none().child(SharedString::from(age)));
+                        .min_w_0()
+                        .max_w(px(120.0))
+                        .truncate()
+                        .when(!row.chat_available && !row.system, |el| {
+                            el.italic().text_color(theme.text_faint)
+                        })
+                        .child(SharedString::from(row.chat_label.clone()))
+                        .tooltip(move |_, cx| cx.new(|_| TextTooltip(chat_tip.clone())).into()),
+                )
+                .child(div().flex_none().child("\u{b7}"))
+                .child(div().flex_none().child(SharedString::from(age)))
+        };
         if row.duplicates > 0 {
             meta = meta.child(
                 div()
@@ -2260,6 +2276,121 @@ impl RequiredActionsList {
             .into_any_element()
     }
 
+    /// The Mast Manager's source line: kind, Space › item path (each a link),
+    /// the origin chat (a link when it can open), the host device (amber when
+    /// offline) and the age.
+    fn render_source_meta(
+        &self,
+        row: &RequiredActionRow,
+        age: String,
+        chat_tip: SharedString,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let id = row.request_id.clone();
+        let link = |key: String, label: String, theme: &Theme| {
+            div()
+                .id(SharedString::from(key.clone()))
+                .debug_selector(move || key.clone())
+                .min_w_0()
+                .max_w(px(140.0))
+                .truncate()
+                .cursor_pointer()
+                .text_color(theme.accent)
+                .hover(|el| el.underline())
+                .child(SharedString::from(label))
+        };
+        let sep = |glyph: &'static str| div().flex_none().text_color(theme.text_faint).child(glyph);
+        let kind = crate::work_outline::manager_needs::kind_label(row.kind, row.system, &row.text);
+        let mut meta = crate::components::outline_action_metadata(theme)
+            .flex_wrap()
+            .debug_selector({
+                let selector = format!("required-actions-source-{id}");
+                move || selector.clone()
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .px(px(5.0))
+                    .rounded(px(6.0))
+                    .bg(theme.element_hover)
+                    .text_color(theme.text_muted)
+                    .debug_selector({
+                        let selector = format!("required-actions-kind-label-{id}-{kind}");
+                        move || selector.clone()
+                    })
+                    .child(SharedString::from(kind.to_uppercase())),
+            );
+        let space_id = row.space_id.clone();
+        meta = meta.child(
+            link(format!("required-actions-space-{id}"), row.space_label.clone(), theme).on_click(cx.listener(
+                move |_, _, _, cx| {
+                    cx.emit(RequiredActionsEvent::OpenItem {
+                        space_id: space_id.clone(),
+                        item_id: crate::work_outline::details_panel::SPACE_ROOT_ITEM_ID.into(),
+                    })
+                },
+            )),
+        );
+        if row.path_items.is_empty() {
+            meta = meta.child(sep("\u{203a}")).child(div().italic().child(SharedString::from(row.path.clone())));
+        }
+        for (item_id, title) in &row.path_items {
+            let (space_id, item_id) = (row.space_id.clone(), item_id.clone());
+            let label = if title.trim().is_empty() { "Untitled".to_owned() } else { title.clone() };
+            meta = meta.child(sep("\u{203a}")).child(
+                link(format!("required-actions-item-{id}-{item_id}"), label, theme).on_click(cx.listener(
+                    move |_, _, _, cx| {
+                        cx.emit(RequiredActionsEvent::OpenItem { space_id: space_id.clone(), item_id: item_id.clone() })
+                    },
+                )),
+            );
+        }
+        meta = meta.child(sep("\u{b7}"));
+        meta = if row.chat_available {
+            let chat_id = row.chat_id.clone();
+            meta.child(
+                link(format!("required-actions-chat-{id}"), row.chat_label.clone(), theme)
+                    .tooltip(move |_, cx| cx.new(|_| TextTooltip(chat_tip.clone())).into())
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(RequiredActionsEvent::OpenChat(chat_id.clone())))),
+            )
+        } else {
+            meta.child(
+                div()
+                    .id(SharedString::from(format!("required-actions-chat-{id}")))
+                    .min_w_0()
+                    .max_w(px(140.0))
+                    .truncate()
+                    .when(!row.system, |el| el.italic().text_color(theme.text_faint))
+                    .child(SharedString::from(row.chat_label.clone()))
+                    .tooltip(move |_, cx| cx.new(|_| TextTooltip(chat_tip.clone())).into()),
+            )
+        };
+        let host = {
+            let state = self.state.read(cx);
+            state.space_row(&row.space_id).map(|space| {
+                let name = state.device_name(&space.device_id).unwrap_or("Unknown device").to_owned();
+                (name, state.device_online(&space.device_id, chrono::Utc::now()))
+            })
+        };
+        if let Some((name, online)) = host {
+            let label = if online { name } else { format!("{name} \u{b7} offline") };
+            let selector = format!("required-actions-host-{id}-{}", if online { "online" } else { "offline" });
+            meta = meta.child(
+                div()
+                    .flex_none()
+                    .px(px(4.0))
+                    .rounded(px(5.0))
+                    .border_1()
+                    .border_color(if online { theme.border } else { theme.warning })
+                    .text_color(if online { theme.text_muted } else { theme.warning })
+                    .debug_selector(move || selector.clone())
+                    .child(SharedString::from(label)),
+            );
+        }
+        meta.child(sep("\u{b7}")).child(div().flex_none().child(SharedString::from(age)))
+    }
+
     fn render_request_links(
         &self,
         id: &str,
@@ -2466,7 +2597,7 @@ impl RequiredActionsList {
         let now = chrono::Utc::now();
         let history_count = rows.resolved.len();
         let mut body = div().flex().flex_col().gap(px(2.0));
-        let proposal_count = if self.global {
+        let proposal_count = if self.global || self.all_spaces {
             required_actions::pending_instruction_proposals(&self.spaces).count()
         } else {
             0
@@ -2481,7 +2612,7 @@ impl RequiredActionsList {
                     .child("Nothing needs you right now"),
             );
         }
-        if self.global && !pending.is_empty() {
+        if (self.global || self.all_spaces) && !pending.is_empty() {
             body = body.child(group_heading(ActionGroup::Native, pending.len(), theme));
         }
         for row in pending {
@@ -2597,7 +2728,7 @@ impl RequiredActionsList {
         if let Some(id) = &self.selected_request
             && let Some(index) = open_rows.iter().position(|row| &row.request_id == id) {
                 let selected = open_rows.remove(index);
-                if self.global {
+                if self.global || self.all_spaces {
                     body = body.child(group_heading(ActionGroup::Selected, 1, theme));
                 }
                 body = body.child(self.render_row(selected, now, theme, window, cx));

@@ -869,6 +869,9 @@ pub struct Shell {
     /// the Team tab's focus target (plain `t` acts only while it is focused).
     item_tab_open: std::collections::HashSet<&'static str>,
     item_needs: Option<chat_item_ui::ItemNeeds>,
+    /// The Mast Manager's Space filter on its all-Spaces Needs you list:
+    /// `(chat id, space id)`, so it resets when another chat is shown.
+    mast_manager_needs_filter: Option<(String, String)>,
     /// The Details tab's item Details, created on first use and dropped when
     /// the chat (or its role) changes.
     details_tab: Option<details_tab_ui::DetailsTab>,
@@ -1435,6 +1438,7 @@ impl Shell {
             chat_item_card_chat: String::new(),
             item_tab_open: Default::default(),
             item_needs: None,
+            mast_manager_needs_filter: None,
             details_tab: None,
             team_panel_focus: None,
             tracker: Default::default(),

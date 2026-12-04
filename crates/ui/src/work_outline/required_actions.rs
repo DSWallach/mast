@@ -100,6 +100,11 @@ pub(crate) struct RequiredActionRow {
     /// Breadcrumb of the work item (prefixed with the Space in a multi-Space
     /// global view); "Deleted work item" when the item is gone.
     pub path: String,
+    /// The Space's display name.
+    pub space_label: String,
+    /// The work item and its ancestors, root first, as `(id, title)`; empty
+    /// when the item is gone. The Mast Manager's list links each one.
+    pub path_items: Vec<(String, String)>,
     pub chat_id: String,
     /// The Chat title, or [`CHAT_UNAVAILABLE`].
     pub chat_label: String,
@@ -340,6 +345,10 @@ fn row_for(
     duplicates: usize,
 ) -> RequiredActionRow {
     let snapshot = &space.snapshot;
+    let path_items: Vec<(String, String)> = model::item_path(snapshot, &request.work_item_id)
+        .iter()
+        .map(|item| (item.id.clone(), item.title.clone()))
+        .collect();
     let path = if snapshot.item(&request.work_item_id).is_some() {
         model::path_label(
             model::item_path(snapshot, &request.work_item_id)
@@ -375,6 +384,8 @@ fn row_for(
         facts: request.facts.clone(),
         options: request.options.clone(),
         path,
+        space_label: space.label.clone(),
+        path_items,
         chat_id: request.chat_id.clone(),
         chat_label: match chat {
             _ if system => crate::github::SYSTEM_ORIGIN_LABEL.to_owned(),

@@ -116,6 +116,29 @@ pub(super) fn outline_chats(state: &AppState) -> Vec<OutlineChat> {
         .collect()
 }
 
+/// `ItemNeeds::key.0` of the Mast Manager's list (never a Space id).
+const MAST_MANAGER_NEEDS_KEY: &str = "\u{0}mast-manager";
+
+/// The loaded snapshots of `ids`, in that order.
+fn space_snapshots(state: &AppState, ids: &[&str]) -> Vec<SpaceSnapshot> {
+    ids.iter()
+        .filter_map(|id| {
+            let snapshot = state.work_outline(id).snapshot()?.clone();
+            Some(SpaceSnapshot {
+                space_id: (*id).to_owned(),
+                label: state.space_row(id).map(|space| space.display_name().to_owned()).unwrap_or_default(),
+                snapshot,
+            })
+        })
+        .collect()
+}
+
+/// Every Space this device syncs, in display order (peer-hosted ones too).
+pub(super) fn all_space_snapshots(state: &AppState) -> Vec<SpaceSnapshot> {
+    let ids: Vec<String> = state.spaces_sorted().into_iter().map(|space| space.id.clone()).collect();
+    space_snapshots(state, &ids.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
 /// The Item tab's embedded Needs-you list (the Details panel's Required
 /// Actions component, scoped to the chat's item and everything below it).
 pub(super) struct ItemNeeds {
@@ -852,15 +875,41 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Entity<RequiredActionsList> {
         let key = (space_id.to_owned(), item_id.to_owned());
+        let scope = RequestScope::Subtree { space_id: key.0.clone(), item_id: key.1.clone() };
+        self.needs_list(key, scope, false, cx)
+    }
+
+    /// The Mast Manager's Needs-you list: every Space this device syncs (or
+    /// the one `scope` picks), with the source line on each row.
+    fn mast_manager_needs_list(
+        &mut self,
+        chat_id: &str,
+        scope: RequestScope,
+        cx: &mut Context<Self>,
+    ) -> Entity<RequiredActionsList> {
+        self.needs_list((MAST_MANAGER_NEEDS_KEY.to_owned(), chat_id.to_owned()), scope, true, cx)
+    }
+
+    fn needs_list(
+        &mut self,
+        key: (String, String),
+        scope: RequestScope,
+        all_spaces: bool,
+        cx: &mut Context<Self>,
+    ) -> Entity<RequiredActionsList> {
         let list = match &self.item_needs {
-            Some(needs) if needs.key == key => needs.list.clone(),
+            Some(needs) if needs.key == key => {
+                let list = needs.list.clone();
+                list.update(cx, |list, _| list.scope = scope);
+                list
+            }
             _ => {
-                let scope = RequestScope::Subtree {
-                    space_id: key.0.clone(),
-                    item_id: key.1.clone(),
-                };
                 let state = self.state.clone();
-                let list = cx.new(|cx| RequiredActionsList::new(state, scope, false, cx));
+                let list = cx.new(|cx| {
+                    let mut list = RequiredActionsList::new(state, scope, false, cx);
+                    list.all_spaces = all_spaces;
+                    list
+                });
                 let weak = cx.weak_entity();
                 list.update(cx, |list, _| list.shell = Some(weak));
                 let subscription = cx.subscribe(&list, |this, _, event, cx| match event {
@@ -886,19 +935,7 @@ impl Shell {
         };
         let (spaces, chats) = {
             let state = self.state.read(cx);
-            let spaces: Vec<SpaceSnapshot> = state
-                .work_outline(space_id)
-                .snapshot()
-                .map(|snapshot| SpaceSnapshot {
-                    space_id: space_id.to_owned(),
-                    label: state
-                        .space_row(space_id)
-                        .map(|space| space.display_name().to_owned())
-                        .unwrap_or_default(),
-                    snapshot: snapshot.clone(),
-                })
-                .into_iter()
-                .collect();
+            let spaces = if all_spaces { all_space_snapshots(state) } else { space_snapshots(state, &[key.0.as_str()]) };
             let chats = outline_chats(state);
             (spaces, chats)
         };
@@ -1303,6 +1340,159 @@ impl Shell {
         .detach();
     }
 
+    /// The Mast Manager's Needs you card: the count, the scope note, a filter
+    /// chip per Space with open entries, a banner per offline host device,
+    /// then the list of every Space's entries (or the picked Space's).
+    fn render_mast_manager_needs(&mut self, chat_id: &str, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        use crate::work_outline::manager_needs::{self, HostDevice};
+        let now = chrono::Utc::now();
+        let (counts, banners) = {
+            let state = self.state.read(cx);
+            let spaces = all_space_snapshots(state);
+            let chats = outline_chats(state);
+            let native = crate::work_outline::required_actions_view::pending_native_inputs(
+                state,
+                &spaces,
+                &chats,
+                &RequestScope::Global,
+            );
+            let native_spaces: Vec<&str> = native.iter().map(|row| row.space_id()).collect();
+            let counts = manager_needs::space_counts(&spaces, &native_spaces);
+            let hosts = manager_needs::offline_hosts(
+                &counts,
+                |space| state.space_row(space).map(|space| space.device_id.clone()),
+                |device| {
+                    let row = state.devices.iter().find(|row| row.id == device)?;
+                    (state.local_device_id.as_deref() != Some(device)).then(|| HostDevice {
+                        name: row.name.clone(),
+                        online: state.device_online(device, now),
+                        last_seen: row.last_seen_at,
+                    })
+                },
+            );
+            let banners: Vec<(String, String)> = hosts
+                .iter()
+                .map(|host| (host.device_id.clone(), manager_needs::offline_banner(host, now)))
+                .collect();
+            (counts, banners)
+        };
+        let picked = self
+            .mast_manager_needs_filter
+            .as_ref()
+            .filter(|(chat, _)| chat == chat_id)
+            .map(|(_, space)| space.clone());
+        let filter = manager_needs::effective_filter(picked.as_deref(), &counts).map(str::to_owned);
+        let scope = manager_needs::needs_scope(true, None, filter.as_deref()).unwrap_or(RequestScope::Global);
+        let list = self.mast_manager_needs_list(chat_id, scope, cx);
+        let total: usize = counts.iter().map(|count| count.count).sum();
+        let shown = filter
+            .as_deref()
+            .and_then(|space| counts.iter().find(|count| count.space_id == space))
+            .map_or(total, |count| count.count);
+        let note = manager_needs::scope_note(filter.as_deref(), &counts);
+
+        let chip = |key: &str, label: String, count: usize, on: bool, space: Option<String>, cx: &mut Context<Self>| {
+            let selector = format!("chat-item-needs-filter-{key}-{}", if on { "on" } else { "off" });
+            let chat = chat_id.to_owned();
+            div()
+                .id(SharedString::from(format!("chat-item-needs-filter-{key}")))
+                .debug_selector(move || selector.clone())
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .h(px(20.0))
+                .px(px(8.0))
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(theme.border)
+                .text_size(crate::typography::ui_rems(11.0))
+                .cursor_pointer()
+                .map(|el| {
+                    if on {
+                        el.bg(theme.element_active).text_color(theme.text)
+                    } else {
+                        el.text_color(theme.text_muted).hover(|el| el.bg(theme.element_hover))
+                    }
+                })
+                .child(SharedString::from(label))
+                .child(
+                    div()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(if on { theme.text } else { theme.text_faint })
+                        .child(SharedString::from(count.to_string())),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.mast_manager_needs_filter = space.clone().map(|space| (chat.clone(), space));
+                    cx.notify();
+                }))
+        };
+        let mut chips = div()
+            .debug_selector(|| "chat-item-needs-filters".into())
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .gap(px(4.0));
+        if counts.len() > 1 {
+            chips = chips.child(chip("all", "All".into(), total, filter.is_none(), None, cx));
+            for count in &counts {
+                let on = filter.as_deref() == Some(count.space_id.as_str());
+                chips = chips.child(chip(
+                    &count.space_id,
+                    count.label.clone(),
+                    count.count,
+                    on,
+                    Some(count.space_id.clone()),
+                    cx,
+                ));
+            }
+        }
+        let banners = banners.into_iter().map(|(device_id, text)| {
+            div()
+                .debug_selector(move || format!("chat-item-needs-offline-{device_id}"))
+                .flex()
+                .flex_row()
+                .gap(px(6.0))
+                .px(px(8.0))
+                .py(px(5.0))
+                .rounded(px(5.0))
+                .border_1()
+                .border_color(theme.warning.opacity(0.6))
+                .text_size(crate::typography::ui_rems(11.0))
+                .text_color(theme.text_muted)
+                .child(div().flex_none().text_color(theme.warning).child("\u{26a0}"))
+                .child(div().min_w_0().child(SharedString::from(text)))
+        });
+        crate::components::shell_parts::item_needs_card(theme, shown)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(section_label(
+                        theme,
+                        section_icon("needs-you"),
+                        "Needs you",
+                        "chat-item-needs-you-icon".into(),
+                    ))
+                    .when(shown > 0, |el| el.child(crate::components::shell_parts::item_needs_count(theme, shown)))
+                    .child(
+                        div()
+                            .debug_selector(|| "chat-item-needs-scope".into())
+                            .ml_auto()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(crate::typography::ui_rems(11.0))
+                            .text_color(theme.text_faint)
+                            .child(SharedString::from(note)),
+                    ),
+            )
+            .when(counts.len() > 1, |el| el.child(chips))
+            .children(banners)
+            .child(list)
+            .into_any_element()
+    }
+
     fn render_item_tab_sections(
         &mut self,
         facts: &ChatItemFacts,
@@ -1378,8 +1568,11 @@ impl Shell {
             );
         }
 
-        // Needs you: the grouped cards, inline actions, on top.
-        if let Some(item) = &facts.item {
+        // Needs you: the grouped cards, inline actions, on top. The Mast
+        // Manager lists every Space's, with or without an item of its own.
+        if self.state.read(cx).is_mast_manager(&facts.chat_id) {
+            col = col.child(self.render_mast_manager_needs(&facts.chat_id, theme, cx));
+        } else if let Some(item) = &facts.item {
             let list = self.item_needs_list(&item.space_id, &item.item_id, cx);
             let open = list.read(cx).rows().open.len();
             col = col.child(
