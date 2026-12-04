@@ -6047,6 +6047,45 @@ mod tests {
         assert_eq!(archived(&chats), Some(true));
     }
 
+    /// The archive publishes the chat list before it returns. On a registry
+    /// of laptop size (hundreds of chats) that must stay cheap. Timed under
+    /// the budget profile only; other profiles just print the numbers.
+    #[tokio::test]
+    async fn archive_publish_stays_cheap_on_a_large_registry() {
+        use super::*;
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = WorkspaceHost::open(
+            Arc::new(DocsStore::open(dir.path()).unwrap()),
+            WorkspaceHostConfig {
+                device_id: "test-device".into(),
+                device_name: "Test device".into(),
+                platform: "macos".into(),
+                org_id: "test-org".into(),
+                user_id: "test-user".into(),
+                edge: None,
+            },
+        )
+        .unwrap();
+        for n in 0..500 {
+            host.create_chat(&format!("chat-{n}"), None, Some("test-device"), None, None).unwrap();
+        }
+        host.inner.publish();
+        let mut calls = Vec::new();
+        for n in 0..40 {
+            let started = std::time::Instant::now();
+            assert!(host.set_chat_archived(&format!("chat-{}", n % 20), n < 20).unwrap());
+            calls.push(started.elapsed());
+        }
+        calls.sort();
+        let (median, max) = (calls[calls.len() / 2], calls[calls.len() - 1]);
+        eprintln!("archive with publish, 500 chats: median {median:?}, max {max:?}");
+        if std::env::var("NEXTEST_PROFILE").as_deref() == Ok("budget") {
+            assert!(median < std::time::Duration::from_millis(25), "median {median:?}");
+            assert!(max < std::time::Duration::from_millis(100), "max {max:?}");
+        }
+    }
+
     #[tokio::test]
     async fn presence_publish_keeps_unchanged_lists_quiet_and_late_subscribers_current() {
         use super::*;
