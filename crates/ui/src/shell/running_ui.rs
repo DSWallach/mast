@@ -1411,7 +1411,7 @@ impl Shell {
 }
 
 fn running_key_hints(theme: &Theme) -> AnyElement {
-    let hint = |keys: &'static str, what: &'static str| {
+    let hint = |keys: String, what: &'static str| {
         div()
             .flex()
             .flex_row()
@@ -1428,11 +1428,11 @@ fn running_key_hints(theme: &Theme) -> AnyElement {
         .pb(px(2.0))
         .text_size(crate::typography::ui_rems(11.0))
         .text_color(theme.text_faint)
-        .child(hint("\u{2191}\u{2193}", "move"))
-        .child(hint("\u{21a9}", "open"))
-        .child(hint("\u{2318}\u{21a9}", "in pane"))
-        .child(hint("I", "interrupt"))
-        .child(hint("D", "dismiss"))
+        .child(hint("\u{2191}\u{2193}".into(), "move"))
+        .child(hint(crate::settings::badge_combo("enter"), "open"))
+        .child(hint(crate::settings::badge_combo("mod-enter"), "in pane"))
+        .child(hint("I".into(), "interrupt"))
+        .child(hint("D".into(), "dismiss"))
         .into_any_element()
 }
 

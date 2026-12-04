@@ -6,8 +6,10 @@
 //! the mockup (a key that isn't bound, a control the app doesn't have); those
 //! lines are trimmed or reworded to match the app, and listed in
 //! `docs/design/overhaul/IMPLEMENTATION.md` §Guided help. `**bold**` marks a
-//! term. Render them with `components::explainer` and
-//! `components::learn_strip`; both show in Guided only.
+//! term. A key is written as its combo in braces (`{mod-k}`), so it reads
+//! "⌘K" on macOS and "Ctrl+K" elsewhere; [`fill_keys`] spells it at render.
+//! Render them with `components::explainer` and `components::learn_strip`;
+//! both show in Guided only.
 
 /// One explainer block. `id` names it in selectors (`explainer-<id>`); the
 /// dismissal key is `explainer-<id>`.
@@ -55,7 +57,7 @@ explainer!(
     OVERVIEW_RAIL,
     "overview-rail",
     "**Overview** is the outline of your Spaces: projects, work items and the chats inside them. A dot shows each \
-     chat's state; an amber count on an item means something inside needs you. **⌘K** searches, filters narrow the \
+     chat's state; an amber count on an item means something inside needs you. **{mod-k}** searches, filters narrow the \
      tree, and dragging a chat onto an item moves it there."
 );
 
@@ -81,7 +83,7 @@ learn_strip!(
      the right so you never leave the chat to check where it runs or what it owes.",
     "Tool calls fold to one line each: name, target and a count. Click a row to expand it. The composer carries the \
      model and its settings; changing one applies from the next turn.",
-    "**/** picks a skill, **@** attaches a file. **⌥⌘;** opens this chat's item in the right pane, and **⌥⌘R** lists \
+    "**/** picks a skill, **@** attaches a file. **{mod-alt-;}** opens this chat's item in the right pane, and **{mod-alt-r}** lists \
      every running chat. Drag a tab out of the right pane to pop it into its own window."
 );
 
@@ -360,14 +362,14 @@ explainer!(
     RUNNING,
     "running",
     "The **running chats** popover is the live view of the engine: every chat mid-turn, every build in the queue, \
-     and anything that stopped unread. It opens from the lamp in the top bar or **⌥⌘R**."
+     and anything that stopped unread. It opens from the lamp in the top bar or **{mod-alt-r}**."
 );
 
 explainer!(
     PALETTE,
     "palette",
-    "The **command palette** (**⌘K**) is the fastest route to anything: an action on the selected row, a chat by \
-     title, an item or an artifact. Type a few letters; matches are highlighted. **↩** opens, **⌘↩** opens an item \
+    "The **command palette** (**{mod-k}**) is the fastest route to anything: an action on the selected row, a chat by \
+     title, an item or an artifact. Type a few letters; matches are highlighted. **{enter}** opens, **{mod-enter}** opens an item \
      or artifact in the right pane instead."
 );
 
@@ -481,9 +483,66 @@ pub static CARD_BODIES: &[&str] = &[
     LIVING_DOCS_CARD,
 ];
 
+/// `text` with each `{combo}` placeholder spelt for this platform
+/// ([`crate::settings::badge_combo`]): "⌘K" on macOS, "Ctrl+K" elsewhere.
+pub fn fill_keys(text: &str) -> String {
+    fill_keys_on(cfg!(target_os = "macos"), text)
+}
+
+/// [`fill_keys`] for an explicit platform.
+pub fn fill_keys_on(mac: bool, text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('{') {
+        let Some(len) = rest[start..].find('}') else {
+            break;
+        };
+        out.push_str(&rest[..start]);
+        out.push_str(&crate::settings::badge_combo_on(
+            mac,
+            &rest[start + 1..start + len],
+        ));
+        rest = &rest[start + len + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn all_texts() -> Vec<&'static str> {
+        let mut texts: Vec<&str> = EXPLAINERS.iter().map(|e| e.text).collect();
+        for strip in STRIPS {
+            texts.extend([strip.what, strip.how, strip.usage]);
+        }
+        texts.extend(CARD_BODIES.iter().copied());
+        texts
+    }
+
+    #[test]
+    fn keys_are_spelt_for_the_platform() {
+        for text in all_texts() {
+            let linux = fill_keys_on(false, text);
+            assert!(
+                !linux.contains(['⌘', '⌥', '⇧', '⌃', '↩', '{', '}']),
+                "{linux}"
+            );
+        }
+        assert!(fill_keys_on(false, PALETTE.text).contains("**Ctrl+K**"));
+        assert!(fill_keys_on(false, PALETTE.text).contains("**Ctrl+Enter**"));
+        assert!(fill_keys_on(true, PALETTE.text).contains("**⌘K**"));
+    }
+
+    #[test]
+    fn key_placeholders_match_the_bindings() {
+        let open_item = format!("{{{}}}", crate::shell::OPEN_ITEM_TAB_COMBO);
+        let running = format!("{{{}}}", crate::shell::TOGGLE_RUNNING_CHATS_COMBO);
+        assert!(WORKSPACE.usage.contains(&open_item));
+        assert!(WORKSPACE.usage.contains(&running));
+        assert!(RUNNING.text.contains(&running));
+    }
 
     fn balanced(text: &str) -> bool {
         text.matches("**").count().is_multiple_of(2)

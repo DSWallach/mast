@@ -182,8 +182,10 @@ pub(crate) fn parse_bold(text: &str) -> (String, Vec<Range<usize>>) {
     (plain, ranges)
 }
 
-fn rich_text(text: &'static str, theme: &Theme) -> AnyElement {
-    let (plain, ranges) = parse_bold(text);
+/// `text` with its keys spelt for this platform and its `**bold**` runs
+/// highlighted.
+fn rich_text(text: &str, theme: &Theme) -> AnyElement {
+    let (plain, ranges) = parse_bold(&crate::guided_help::fill_keys(text));
     if ranges.is_empty() {
         return plain.into_any_element();
     }
