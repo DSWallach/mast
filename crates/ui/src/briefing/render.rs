@@ -15,7 +15,6 @@ use super::view::{
 use super::{BriefingPage, BriefingPageEvent, BriefingTarget, links};
 use crate::components::{ButtonSize, ButtonVariant, badge as chip, button};
 use crate::theme::Theme;
-use crate::ui_style::UiLayout;
 
 fn type_size(theme: &Theme, pick: fn(&crate::ui_style::TypeRoles) -> Option<f32>, fallback: f32) -> Rems {
     crate::typography::ui_rems(pick(&theme.ui_style.type_roles()).unwrap_or(fallback))
@@ -23,6 +22,26 @@ fn type_size(theme: &Theme, pick: fn(&crate::ui_style::TypeRoles) -> Option<f32>
 
 fn panel_radius(theme: &Theme) -> gpui::Pixels {
     px(theme.ui_style.tokens.panel_radius.unwrap_or(12.0))
+}
+
+fn control_radius(theme: &Theme) -> gpui::Pixels {
+    px(theme.ui_style.tokens.control_radius.unwrap_or(Theme::CONTROL_RADIUS))
+}
+
+/// The layout's presentation choices, read from its behaviour flags rather
+/// than by naming layouts: dense (Compact), status words and help cards (Guided).
+#[derive(Debug, Clone, Copy)]
+struct Density {
+    dense: bool,
+    words: bool,
+    help: bool,
+}
+
+impl Density {
+    fn of(theme: &Theme) -> Self {
+        let b = theme.ui_style.behavior;
+        Self { dense: b.compact_overview_navigation, words: b.status_words, help: b.help_cards }
+    }
 }
 
 fn card(theme: &Theme) -> Div {
@@ -62,13 +81,13 @@ fn tone_icon(tone: Tone) -> &'static str {
 }
 
 /// The leading status badge: an icon on a washed square (§10).
-fn status_badge(badge: Badge, theme: &Theme, layout: UiLayout) -> Div {
+fn status_badge(badge: Badge, theme: &Theme, layout: Density) -> Div {
     let colour = tone_colour(badge.tone, theme);
-    let size = if layout == UiLayout::Compact { 20.0 } else { 24.0 };
+    let size = if layout.dense { 20.0 } else { 24.0 };
     div()
         .flex_none()
         .size(px(size))
-        .rounded(px(6.0))
+        .rounded(control_radius(theme))
         .bg(colour.opacity(0.14))
         .flex()
         .items_center()
@@ -141,7 +160,7 @@ impl BriefingPage {
                 .role(gpui::Role::Button)
                 .aria_label(label)
                 .size(px(26.0))
-                .rounded(px(6.0))
+                .rounded(control_radius(theme))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -165,7 +184,7 @@ impl BriefingPage {
                     .role(gpui::Role::Button)
                     .px(px(10.0))
                     .py(px(4.0))
-                    .rounded(px(6.0))
+                    .rounded(control_radius(theme))
                     .border_1()
                     .border_color(theme.border)
                     .cursor_pointer()
@@ -185,7 +204,7 @@ impl BriefingPage {
                 .right_0()
                 .w(px(200.0))
                 .p(px(4.0))
-                .rounded(px(8.0))
+                .rounded(panel_radius(theme))
                 .border_1()
                 .border_color(theme.border)
                 .bg(theme.surface_raised)
@@ -205,7 +224,7 @@ impl BriefingPage {
                         .id(("briefing-day", index))
                         .px(px(8.0))
                         .py(px(5.0))
-                        .rounded(px(6.0))
+                        .rounded(control_radius(theme))
                         .flex()
                         .items_center()
                         .gap(px(8.0))
@@ -227,11 +246,11 @@ impl BriefingPage {
             .into_any_element()
     }
 
-    fn render_ask(&self, ask: &AskView, theme: &Theme, layout: UiLayout) -> AnyElement {
+    fn render_ask(&self, ask: &AskView, theme: &Theme, layout: Density) -> AnyElement {
         let colour = theme.accent;
         let number = div()
             .flex_none()
-            .size(px(if layout == UiLayout::Compact { 24.0 } else { 30.0 }))
+            .size(px(if layout.dense { 24.0 } else { 30.0 }))
             .rounded_full()
             .bg(colour)
             .text_color(theme.identity_foreground(colour))
@@ -248,7 +267,7 @@ impl BriefingPage {
         } else if ask.card.is_some() {
             meta.push("Needs you card".into());
         }
-        let buttons = ask.actions.iter().take(if layout == UiLayout::Compact { 1 } else { 3 }).enumerate().map(|(index, label)| {
+        let buttons = ask.actions.iter().take(if layout.dense { 1 } else { 3 }).enumerate().map(|(index, label)| {
             let variant = if index == 0 { ButtonVariant::Primary } else { ButtonVariant::Secondary };
             crate::components::button_disabled(
                 SharedString::from(format!("briefing-ask-{}-{index}", ask.number)),
@@ -265,7 +284,7 @@ impl BriefingPage {
             .flex()
             .gap(px(14.0))
             .px(px(16.0))
-            .py(px(if layout == UiLayout::Compact { 8.0 } else { 14.0 }))
+            .py(px(if layout.dense { 8.0 } else { 14.0 }))
             .child(number)
             .child(
                 div()
@@ -275,7 +294,7 @@ impl BriefingPage {
                     .flex_col()
                     .gap(px(4.0))
                     .child(div().font_weight(gpui::FontWeight::BOLD).text_color(theme.text).child(ask.title.clone()))
-                    .when(layout != UiLayout::Compact, |el| {
+                    .when(!layout.dense, |el| {
                         el.children(ask.detail.clone().map(|d| div().text_color(theme.text_muted).child(d)))
                     })
                     .child(
@@ -333,7 +352,7 @@ impl BriefingPage {
             .into_any_element()
     }
 
-    fn render_space_status(&self, status: &SpaceStatusView, theme: &Theme, layout: UiLayout, cx: &mut Context<Self>) -> AnyElement {
+    fn render_space_status(&self, status: &SpaceStatusView, theme: &Theme, layout: Density, cx: &mut Context<Self>) -> AnyElement {
         let (tone, lines, artifact) = match status {
             SpaceStatusView::Normal { project_lines, artifact, .. } => (Tone::Ok, project_lines.clone(), artifact.clone()),
             SpaceStatusView::NotYet => (Tone::Muted, vec![], None),
@@ -357,7 +376,7 @@ impl BriefingPage {
                     .child(div().font_weight(gpui::FontWeight::BOLD).text_color(theme.text).child(status.title()))
                     .child(div().text_color(theme.text_muted).child(status.body()))
                     .children(lines.into_iter().map(|l| muted(l, theme)))
-                    .when(layout == UiLayout::Guided, |el| {
+                    .when(layout.words, |el| {
                         el.child(muted(
                             "Only revisions written by a chat in the Space Manager role's chain count.",
                             theme,
@@ -426,7 +445,7 @@ impl BriefingPage {
                     .debug_selector(move || selector.clone())
                     .relative()
                     .overflow_hidden()
-                    .rounded(px(6.0))
+                    .rounded(control_radius(theme))
                     .border_1()
                     .border_dashed()
                     .border_color(theme.border_strong)
@@ -438,7 +457,7 @@ impl BriefingPage {
                             .m(px(6.0))
                             .px(px(10.0))
                             .py(px(8.0))
-                            .rounded(px(4.0))
+                            .rounded(control_radius(theme))
                             .bg(theme.surface_raised.opacity(0.92))
                             .flex()
                             .flex_col()
@@ -473,7 +492,7 @@ impl BriefingPage {
                         div()
                             .id(SharedString::from(format!("briefing-quiet-runs-{group}")))
                             .cursor_pointer()
-                            .rounded(px(4.0))
+                            .rounded(control_radius(theme))
                             .hover(|s| s.bg(theme.element_hover))
                             .py(px(3.0))
                             .flex()
@@ -496,7 +515,7 @@ impl BriefingPage {
         list.children(runs.footer.clone().map(|f| muted(f, theme)))
     }
 
-    fn render_section(&self, section: &SectionView, slim: bool, theme: &Theme, layout: UiLayout, cx: &mut Context<Self>) -> AnyElement {
+    fn render_section(&self, section: &SectionView, slim: bool, theme: &Theme, layout: Density, cx: &mut Context<Self>) -> AnyElement {
         let open = self.open_sections.contains(&section.key);
         let key = section.key.clone();
         let selector = format!("briefing-section-{}", section.task.task_id);
@@ -505,9 +524,9 @@ impl BriefingPage {
             .items_center()
             .gap(px(8.0))
             .child(div().font_weight(gpui::FontWeight::BOLD).text_color(theme.text).child(section.name.clone()))
-            .when(layout == UiLayout::Guided, |el| el.child(div().text_color(tone_colour(section.badge.tone, theme)).child(section.badge.word)))
+            .when(layout.words, |el| el.child(div().text_color(tone_colour(section.badge.tone, theme)).child(section.badge.word)))
             .children(section.device.clone().map(|d| chip(theme, d)));
-        let show_headline = open || layout != UiLayout::Compact;
+        let show_headline = open || !layout.dense;
         let header = div()
             .id(SharedString::from(selector.clone()))
             .debug_selector(move || selector.clone())
@@ -566,7 +585,7 @@ impl BriefingPage {
                 ));
             }
             let mut footer = div().flex().items_center().gap(px(10.0));
-            if layout == UiLayout::Guided || !slim {
+            if layout.words || !slim {
                 footer = footer.children(section.provenance.clone().map(|p| muted(p, theme)));
             }
             footer = footer.child(div().flex_1());
@@ -591,9 +610,9 @@ impl BriefingPage {
 
     /// The Quiet line (mockup 3 A): one slim dashed row. The whole row is the
     /// click target; Enter or Space toggles it when focused.
-    fn render_quiet(&self, quiet: &QuietView, theme: &Theme, layout: UiLayout, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_quiet(&self, quiet: &QuietView, theme: &Theme, layout: Density, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let open = self.quiet_open;
-        let line = if layout == UiLayout::Compact { quiet.compact_line.clone() } else { quiet.line.clone() };
+        let line = if layout.dense { quiet.compact_line.clone() } else { quiet.line.clone() };
         let focused = self.quiet_focus.is_focused(window);
         let row = div()
             .id("briefing-quiet")
@@ -649,7 +668,7 @@ impl BriefingPage {
                 .gap(px(8.0))
                 .px(px(10.0))
                 .py(px(6.0))
-                .rounded(px(6.0))
+                .rounded(control_radius(theme))
                 .bg(colour.opacity(0.1))
                 .child(crate::icons::icon(crate::icons::DANGER_TRIANGLE).size(px(14.0)).text_color(colour))
                 .child(div().flex_1().text_color(colour).child(w.message(&confirm.host)))
@@ -671,7 +690,7 @@ impl BriefingPage {
                 div()
                     .px(px(10.0))
                     .py(px(8.0))
-                    .rounded(px(6.0))
+                    .rounded(control_radius(theme))
                     .bg(theme.surface)
                     .text_color(theme.text_muted)
                     .flex()
@@ -724,7 +743,7 @@ impl BriefingPage {
 impl Render for BriefingPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx).clone();
-        let layout = theme.ui_style.layout;
+        let layout = Density::of(&theme);
         let mut page = div().w_full().max_w(px(860.0)).mx_auto().px(px(24.0)).py(px(20.0)).flex().flex_col().gap(px(12.0));
         let Some(view) = self.view_model(cx) else {
             let text = match (&self.error, self.loading) {
@@ -745,7 +764,7 @@ impl Render for BriefingPage {
             .debug_selector(|| "briefing-headline".into())
             .role(gpui::Role::Group)
             .aria_label(format!("{} {}", view.greeting, view.need_line))
-            .text_size(type_size(&theme, |roles| roles.display, if layout == UiLayout::Compact { 22.0 } else { 28.0 }))
+            .text_size(type_size(&theme, |roles| roles.display, if layout.dense { 22.0 } else { 28.0 }))
             .font_weight(gpui::FontWeight::BOLD)
             .text_color(theme.text)
             .flex()
@@ -765,7 +784,7 @@ impl Render for BriefingPage {
             .when(!view.summary.is_empty(), |el| {
                 el.child(div().debug_selector(|| "briefing-summary".into()).text_color(theme.text_muted).child(view.summary.clone()))
             });
-        if view.global && layout == UiLayout::Guided {
+        if view.global && layout.help {
             page = page.child(
                 card(&theme).px(px(14.0)).py(px(10.0)).text_color(theme.text_muted).child(
                     "What this is. One row per Space that has its briefing turned on and \u{201c}Include in global\u{201d} set. Click a row to open that Space's briefing. The asks below are deduplicated across Spaces.",
@@ -816,7 +835,7 @@ impl Render for BriefingPage {
                         .id("briefing-toast")
                         .px(px(14.0))
                         .py(px(8.0))
-                        .rounded(px(8.0))
+                        .rounded(panel_radius(&theme))
                         .bg(theme.surface_raised)
                         .border_1()
                         .border_color(theme.border)

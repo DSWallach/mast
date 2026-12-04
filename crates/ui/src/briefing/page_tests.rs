@@ -86,11 +86,14 @@ fn a_mast_artifact_link_opens_in_mast_and_a_bad_scheme_is_blocked(cx: &mut TestA
 #[gpui::test]
 fn the_feed_cap_gap_row_draws_when_the_section_opens(cx: &mut TestAppContext) {
     let (page, cx) = page(cx, fixtures::space());
-    let key = page.read_with(cx, |p, cx| {
+    let (key, task_id) = page.read_with(cx, |p, cx| {
         let view = p.view_model(cx).unwrap();
-        view.sections.iter().find(|s| s.name == "Overnight watchdog").unwrap().key.clone()
+        let section = view.sections.iter().find(|s| s.name == "Overnight watchdog").unwrap();
+        (section.key.clone(), section.task.task_id.clone())
     });
+    let gap = format!("briefing-gap-{task_id}").leak();
+    assert!(cx.debug_bounds(gap).is_none(), "closed sections hide their runs");
     page.update(cx, |p, cx| p.toggle_section(&key, cx));
     cx.run_until_parked();
-    assert!(cx.debug_bounds(format!("briefing-gap-{key}").leak()).is_some());
+    assert!(cx.debug_bounds(gap).is_some());
 }

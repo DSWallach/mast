@@ -101,7 +101,7 @@ fn the_space_page_lists_tasks_quiet_and_not_running() {
     assert_eq!(cleanup.badge.tone, Tone::Failed);
     assert_eq!(cleanup.headline, "Failed: the run's work item was archived or deleted.");
     assert_eq!(cleanup.device, None, "the home device isn't named");
-    assert_eq!(cleanup.chips, ["1 ask"]);
+    assert_eq!(cleanup.chips, ["1 failed", "1 ask"]);
     assert_eq!(view.sections[1].provenance.as_deref(), Some("rev 7 \u{b7} 06:30 \u{b7} laptop"));
     assert_eq!(view.sections[2].chips, ["144 runs", "2 failed"]);
     let quiet = view.quiet.as_ref().unwrap();
