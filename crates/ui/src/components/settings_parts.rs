@@ -47,10 +47,12 @@ pub(crate) fn settings_layout_card(
     selected: bool,
 ) -> gpui::Stateful<gpui::Div> {
     // Rail and right-pane fractions, rail line count and line gap, per mockup.
+    // Compact has no right pane (D-70): an opened pane takes the main window
+    // and the page's own content docks along the bottom.
     let (rail, right, rail_lines, gap) = match layout {
-        crate::ui_style::UiLayout::Minimal => (0.28, 0.24, 6, 3.0),
-        crate::ui_style::UiLayout::Compact => (0.22, 0.08, 8, 2.0),
-        crate::ui_style::UiLayout::Guided => (0.28, 0.24, 4, 5.0),
+        crate::ui_style::UiLayout::Minimal => (0.28, Some(0.24), 6, 3.0),
+        crate::ui_style::UiLayout::Compact => (0.22, None, 8, 2.0),
+        crate::ui_style::UiLayout::Guided => (0.28, Some(0.24), 4, 5.0),
     };
     let lines = |count: usize, opacity: f32, width: f32| {
         div()
@@ -66,6 +68,51 @@ pub(crate) fn settings_layout_card(
                     .bg(theme.text_faint.opacity(opacity))
             }))
     };
+    let opaque = |c: gpui::Hsla| gpui::hsla(c.h, c.s, c.l, 1.0);
+    let main = match right {
+        // The right pane in its own fill (`--pane`), apart from the window.
+        Some(right) => div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .child(lines(4, 0.35, 0.7).flex_1().min_w_0())
+            .child(
+                lines(3, 0.35, 1.0)
+                    .debug_selector(move || format!("layout-card-{}-pane", layout.label()))
+                    .w(gpui::relative(right / (1.0 - rail)))
+                    .h_full()
+                    .bg(theme.pane_tint())
+                    .border_l_1()
+                    .border_color(theme.border),
+            ),
+        // The pane as the main window over the bottom dock.
+        None => div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .child(lines(3, 0.35, 0.7).flex_1().min_h_0())
+            .child(
+                div()
+                    .debug_selector(move || format!("layout-card-{}-dock", layout.label()))
+                    .h(px(14.0))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .px(px(5.0))
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .child(
+                        div()
+                            .h(px(4.0))
+                            .w(gpui::relative(0.45))
+                            .rounded(px(2.0))
+                            .bg(theme.text_faint.opacity(0.35)),
+                    ),
+            ),
+    };
     let preview = div()
         .h(px(54.0))
         .w_full()
@@ -74,24 +121,17 @@ pub(crate) fn settings_layout_card(
         .rounded(px(6.0))
         .border_1()
         .border_color(theme.border)
-        .bg(theme.bg)
+        .bg(theme.page_bg())
         // The miniature rail is drawn in the rail colour it depicts.
         .child(
             lines(rail_lines, 0.5, 1.0)
                 .w(gpui::relative(rail))
                 .h_full()
-                .bg(theme.surface)
+                .bg(opaque(theme.rail_bg()))
                 .border_r_1()
                 .border_color(theme.border),
         )
-        .child(lines(4, 0.35, 0.7).flex_1().min_w_0())
-        .child(
-            lines(if right > 0.1 { 3 } else { 0 }, 0.35, 1.0)
-                .w(gpui::relative(right))
-                .h_full()
-                .border_l_1()
-                .border_color(theme.border),
-        );
+        .child(main);
     let name = layout.label();
     div()
         .id(SharedString::from(format!("layout-card-{name}")))

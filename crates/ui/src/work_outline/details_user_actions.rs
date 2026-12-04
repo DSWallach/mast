@@ -89,10 +89,11 @@ impl WorkItemDetails {
     }
 
     /// Whether a section is open on this page by the stored choice or its
-    /// default (tests).
+    /// default in the current layout, as drawn (tests).
     #[cfg(test)]
-    pub(crate) fn section_is_open(&self, id: &str) -> bool {
-        self.sections.is_open(self.detail_kind(), id, false)
+    pub(crate) fn section_is_open(&self, id: &str, cx: &gpui::App) -> bool {
+        let side_column = cx.try_global::<crate::theme::Theme>().is_none_or(|theme| theme.ui_style.behavior.side_column);
+        self.sections.is_open_in_layout(self.detail_kind(), id, false, side_column)
     }
 
     /// Store a section's open choice the way a header click does (tests).

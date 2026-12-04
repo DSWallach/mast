@@ -295,6 +295,16 @@ pub fn classify_key(key: &str, cmd: bool, ctrl: bool) -> MenuKey {
     }
 }
 
+/// [`classify_key`] for a keystroke, reading ⌘ on macOS and Ctrl elsewhere
+/// ([`gpui::Modifiers::secondary`]); Super off macOS is not the accelerator.
+pub fn classify_keystroke(keystroke: &gpui::Keystroke) -> MenuKey {
+    classify_key(
+        &keystroke.key,
+        keystroke.modifiers.secondary(),
+        keystroke.modifiers.control,
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Elements
 // ---------------------------------------------------------------------------
@@ -2001,6 +2011,18 @@ impl HorizontalScrollbarState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keystroke_accelerator_is_cmd_on_mac_and_ctrl_elsewhere() {
+        let key = |s: &str| classify_keystroke(&gpui::Keystroke::parse(s).unwrap());
+        assert_eq!(key("enter"), MenuKey::Enter);
+        assert_eq!(key("ctrl-enter"), MenuKey::ModEnter);
+        if cfg!(target_os = "macos") {
+            assert_eq!(key("cmd-enter"), MenuKey::ModEnter);
+        } else {
+            assert_eq!(key("super-enter"), MenuKey::Enter);
+        }
+    }
 
     #[test]
     fn trigger_press_note_distinguishes_dismiss_from_open() {

@@ -151,7 +151,6 @@ pub(super) fn render(
 
     // R13: the card stops at the layout's cap. The title and chips stay pinned
     // above, the buttons below, and the facts and row groups scroll between.
-    let capped = crate::components::needs_card_is_capped(&card_scroll);
     let card = crate::components::needs_card_capped(
         div()
             .debug_selector({
@@ -263,7 +262,7 @@ pub(super) fn render(
             let project = project.clone();
             cx.listener(move |this, _: &gpui::ClickEvent, _, cx| this.set_card_collapsed(&project, false, cx))
         };
-        let actions = crate::components::needs_card_actions(capped, theme).child(div().flex().child(footer_button(
+        let actions = crate::components::needs_card_actions_for(&card_scroll, cx.entity_id(), theme).child(div().flex().child(footer_button(
             format!("directive-card-expand-{project}"),
             "Review",
             ButtonVariant::Secondary,
@@ -380,7 +379,7 @@ pub(super) fn render(
                 cx.listener(move |this, _: &gpui::ClickEvent, _, cx| this.set_card_collapsed(&project, true, cx))
             },
         ));
-    let actions = crate::components::needs_card_actions(capped, theme)
+    let actions = crate::components::needs_card_actions_for(&card_scroll, cx.entity_id(), theme)
         .when_some(batch_error, |el, error| {
             el.child(rows::text(error, 11.0, theme.warning).debug_selector({
                 let selector = format!("directive-card-error-{project}");
@@ -463,6 +462,17 @@ fn compact(
         .into_any_element()
 }
 
+/// Whether a new card starts open: only the previews ask for that.
+#[cfg(feature = "snapshot")]
+fn cards_open_on_first_draw(list: &RequiredActionsList) -> bool {
+    list.directive_cards_open
+}
+
+#[cfg(not(feature = "snapshot"))]
+fn cards_open_on_first_draw(_: &RequiredActionsList) -> bool {
+    false
+}
+
 /// Open this list's lease on the project's shared store, once.
 fn ensure(list: &mut RequiredActionsList, row: &RequiredActionRow, cx: &mut Context<RequiredActionsList>) {
     if list.directive_cards.contains_key(&row.work_item_id) {
@@ -482,7 +492,7 @@ fn ensure(list: &mut RequiredActionsList, row: &RequiredActionRow, cx: &mut Cont
         CardState {
             store,
             lease,
-            collapsed: !list.directive_cards_open,
+            collapsed: !cards_open_on_first_draw(list),
             edit: None,
             scroll: gpui::ScrollHandle::new(),
             _subscriptions: vec![observation, finished],
@@ -584,6 +594,26 @@ fn render_row(
 }
 
 impl RequiredActionsList {
+    /// Drop the card state (and its lease on the store) of every project whose
+    /// directive card is no longer an open request here.
+    pub(super) fn prune_directive_cards(&mut self, open: &[RequiredActionRow]) {
+        self.directive_cards.retain(|project, _| {
+            open.iter().any(|row| {
+                row.directive_review && row.resolution.is_none() && &row.work_item_id == project
+            })
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_directive_card(&self, project: &str) -> bool {
+        self.directive_cards.contains_key(project)
+    }
+
+    #[cfg(test)]
+    pub(super) fn directive_card_scroll_y(&self, project: &str) -> Option<gpui::Pixels> {
+        self.directive_cards.get(project).map(|card| card.scroll.offset().y)
+    }
+
     /// Reload the cards' stores whenever the window is activated again.
     pub(super) fn watch_directive_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         let stores: Vec<Entity<DirectivesStore>> =
@@ -640,6 +670,10 @@ impl RequiredActionsList {
 
     fn set_card_collapsed(&mut self, project: &str, collapsed: bool, cx: &mut Context<Self>) {
         if let Some(card) = self.directive_cards.get_mut(project) {
+            // Reopened after Review later, the body starts at the top again.
+            if card.collapsed && !collapsed {
+                card.scroll = gpui::ScrollHandle::new();
+            }
             card.collapsed = collapsed;
             card.edit = None;
         }
