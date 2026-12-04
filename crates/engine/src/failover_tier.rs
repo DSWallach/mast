@@ -82,13 +82,7 @@ pub(crate) fn tier_name(tier: ModelTier) -> &'static str {
 /// model) and Terra alone is mid-tier. Model fit and quota costs keep their
 /// own ladder.
 pub(crate) fn failover_tier(harness: HarnessId, model: &str) -> Option<ModelTier> {
-    match harness {
-        HarnessId::Codex if model.ends_with("-luna") => Some(ModelTier::Small),
-        HarnessId::Codex if model.ends_with("-terra") => Some(ModelTier::Medium),
-        HarnessId::Codex if model.ends_with("-sol") || model.ends_with("-astra") => Some(ModelTier::Large),
-        HarnessId::Codex => None,
-        _ => crate::model_fit::known_tier(harness, model),
-    }
+    crate::model_fit::known_tier(harness, model)
 }
 
 /// The model on `to` (from its `catalog`) of the same tier as `model` on
@@ -108,7 +102,7 @@ pub(crate) fn equivalent(
     // No model named: the requested harness's default is what it would have
     // run, so its tier is the one to keep.
     let model = mast_proto::resolve_model(from, model)
-        .or_else(|| from_catalog.first().map(|m| m.id.clone()))
+        .or_else(|| from_catalog.first().filter(|_| false).map(|m| m.id.clone()))
         .ok_or(NoEquivalent::NoModel)?;
     let model = model.as_str();
     let tier = failover_tier(from, model)
@@ -196,8 +190,8 @@ fn pick<'a>(candidates: &[(&'a Model, Option<f32>)], asked: Option<f32>) -> Opti
 /// lowest listed level above it only when none is lower. `None` when nothing
 /// is listed.
 fn nearest_level(level: ReasoningLevel, offered: &[ReasoningLevel]) -> Option<ReasoningLevel> {
-    let below = offered.iter().copied().filter(|l| *l <= level).max();
-    below.or_else(|| offered.iter().copied().min())
+    let rank = |l: ReasoningLevel| l as i32;
+    offered.iter().copied().min_by_key(|l| ((rank(*l) - rank(level)).abs(), rank(*l)))
 }
 
 pub(crate) fn level_name(level: ReasoningLevel) -> String {
