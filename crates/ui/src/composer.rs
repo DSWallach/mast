@@ -1315,6 +1315,33 @@ impl Composer {
         )
     }
 
+    /// A hand-off replaced the open chat: move the predecessor's staged
+    /// attachments, window captures, skills and stashed draft to `successor`
+    /// so nothing stays behind on the archived chat. The successor's own
+    /// material, if any, comes first.
+    fn carry_hand_off_material(&mut self, successor: &str) {
+        let from = self.current_key.clone();
+        if let Some(stashed) = self.drafts.remove(&from) {
+            let waiting = self.drafts.remove(successor).unwrap_or_default();
+            let joined = join_drafts(waiting, stashed);
+            if !joined.is_empty() {
+                self.drafts.insert(successor.to_owned(), joined);
+            }
+        }
+        fn carry<T>(map: &mut HashMap<String, Vec<T>>, from: &str, to: &str) {
+            if let Some(items) = map.remove(from).filter(|items| !items.is_empty()) {
+                map.entry(to.to_owned()).or_default().extend(items);
+            }
+        }
+        carry(&mut self.attachments, &from, successor);
+        carry(&mut self.appshots, &from, successor);
+        carry(&mut self.skills, &from, successor);
+        if let Some(skills) = self.skills.get_mut(successor) {
+            let mut seen = std::collections::HashSet::new();
+            skills.retain(|skill| seen.insert(skill.clone()));
+        }
+    }
+
     fn reconcile_with_state(&mut self, cx: &mut Context<Self>) {
         {
             let state = self.state.read(cx);
@@ -1332,14 +1359,17 @@ impl Composer {
             .retain(|chat_id, _| self.interrupting.contains(chat_id));
 
         let editing_id = self.editing_queued.clone();
-        let (key, pending, edited_row_exists) = {
+        let (key, pending, edited_row_exists, handed_off) = {
             let s = self.state.read(cx);
+            let key = s.selected_chat.clone().unwrap_or_default();
+            let handed_off = is_hand_off_successor(&s.chats, &self.current_key, &key);
             (
-                s.selected_chat.clone().unwrap_or_default(),
+                key,
                 pending_input_request(&s.transcript),
                 editing_id
                     .as_ref()
                     .is_none_or(|id| s.queue.iter().any(|item| item.id == *id)),
+                handed_off,
             )
         };
 
@@ -1382,17 +1412,30 @@ impl Composer {
             self.launching_new_chat = false;
             // With the question panel up, the input holds an answer in
             // progress; the chat's real draft is the stashed one.
-            let old_text = if self.wizard.is_some() {
+            let wizard_up = self.wizard.is_some();
+            let old_text = if wizard_up {
                 self.wizard_draft.take().unwrap_or_default()
             } else {
                 self.input.read(cx).text().to_string()
             };
-            if old_text.is_empty() {
-                self.drafts.remove(&self.current_key);
+            // `None` keeps the input as it is: text, cursor, selection and
+            // any keystroke typed while the switch was in flight.
+            let draft = if handed_off {
+                self.carry_hand_off_material(&key);
+                let waiting = self.drafts.remove(&key).unwrap_or_default();
+                if waiting.is_empty() && !wizard_up {
+                    None
+                } else {
+                    Some(join_drafts(waiting, old_text))
+                }
             } else {
-                self.drafts.insert(self.current_key.clone(), old_text);
-            }
-            let draft = self.drafts.get(&key).cloned().unwrap_or_default();
+                if old_text.is_empty() {
+                    self.drafts.remove(&self.current_key);
+                } else {
+                    self.drafts.insert(self.current_key.clone(), old_text);
+                }
+                Some(self.drafts.get(&key).cloned().unwrap_or_default())
+            };
             self.current_key = key;
             // `failure` deliberately survives navigation: chat-scoped
             // failures render only under their own chat (see `failure_key`),
@@ -1430,7 +1473,9 @@ impl Composer {
                 self.last_rendered_height = 0.0;
                 self.route_snap_until = Some(Instant::now() + Duration::from_millis(ROUTE_SNAP_MS));
             }
-            self.input.update(cx, |input, cx| input.set_text(draft, cx));
+            if let Some(draft) = draft {
+                self.input.update(cx, |input, cx| input.set_text(draft, cx));
+            }
             // Landing on a chat is activity there; the restored draft decides
             // the flag.
             self.report_user_activity(cx);
@@ -2695,6 +2740,28 @@ impl Render for Composer {
             ));
         }
         container
+    }
+}
+
+/// True when `to` took over from chat `from` by a hand-off: `to` records
+/// `from` as its hand-off source, or `to` is where `from`'s standing role now
+/// lives. The composer then moves the draft instead of parking it.
+fn is_hand_off_successor(chats: &[mast_proto::Chat], from: &str, to: &str) -> bool {
+    if from.is_empty() || to.is_empty() || from == to {
+        return false;
+    }
+    chats
+        .iter()
+        .any(|chat| chat.id == to && chat.hand_off_from.as_deref() == Some(from))
+        || mast_proto::StandingRole::resolve_current(chats, from) == to
+}
+
+/// Both drafts, the successor's first, separated by a blank line.
+fn join_drafts(first: String, second: String) -> String {
+    match (first.is_empty(), second.is_empty()) {
+        (true, _) => second,
+        (_, true) => first,
+        _ => format!("{first}\n\n{second}"),
     }
 }
 

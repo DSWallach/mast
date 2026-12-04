@@ -3471,3 +3471,16 @@ fn manual_hand_off_successor_receives_the_draft(cx: &mut gpui::TestAppContext) {
         assert!(!composer.drafts.contains_key("old"));
     });
 }
+
+#[test]
+fn hand_off_successor_needs_a_recorded_link() {
+    let chats = hand_off_frame("old", "new");
+    assert!(is_hand_off_successor(&chats, "old", "new"));
+    assert!(!is_hand_off_successor(&chats, "new", "old"));
+    assert!(!is_hand_off_successor(&chats, "old", "other"));
+    assert!(!is_hand_off_successor(&chats, "", "new"));
+    assert!(!is_hand_off_successor(&chats, "old", ""));
+    assert_eq!(join_drafts("a".into(), "b".into()), "a\n\nb");
+    assert_eq!(join_drafts(String::new(), "b".into()), "b");
+    assert_eq!(join_drafts("a".into(), String::new()), "a");
+}
