@@ -1049,6 +1049,7 @@ impl AgentsImport {
     /// archived), every start returns that run, whatever it has proposed
     /// since: a double click, a resent request or a second click mid-run
     /// gets the same item and chat back, and nothing is created twice.
+    #[allow(clippy::too_many_arguments)]
     pub fn start_run(
         &self,
         service: &WorkOutlineService,
