@@ -172,7 +172,7 @@ impl ArtifactQuestionSync {
             loop {
                 // Read before the pass: our own writes move the marker, so one
                 // more pass runs (writing nothing) and the marker then settles.
-                let generation = ws.work_outline_kinds_generation();
+                let generation = ws.artifact_question_generation();
                 if seen != Some(generation) {
                     let started = std::time::Instant::now();
                     let kinds = if diagnose { ws.outline_kind_generations() } else { Vec::new() };
@@ -223,9 +223,8 @@ impl ArtifactQuestionSync {
             return 0;
         }
         let key = format!("{OPTION_KEY_PREFIX}{}", artifact.id);
-        let snapshot = self.outline.snapshot(&artifact.space_id);
-        let open: Vec<UserActionRequestView> = snapshot
-            .user_action_requests
+        let requests_in_space = ws.artifact_question_requests(&artifact.space_id);
+        let open: Vec<UserActionRequestView> = requests_in_space
             .iter()
             .filter(|r| r.work_item_id == item && r.is_open())
             .filter(|r| r.dedupe_key.as_deref() == Some(key.as_str()))
@@ -264,13 +263,12 @@ impl ArtifactQuestionSync {
         }
         let questions = self.artifacts.plan_questions(&artifact);
         let sheet_revision = self.artifacts.plan_sheet_revision(&artifact);
-        let snapshot = self.outline.snapshot(&artifact.space_id);
+        let requests_in_space = ws.artifact_question_requests(&artifact.space_id);
         let origin = self.origin_for(&artifact);
         let approval_key = approval_key(&artifact.id);
         let mut changes = 0;
         let prefix = format!("{KEY_PREFIX}{}:", artifact.id);
-        let requests: Vec<&UserActionRequestView> = snapshot
-            .user_action_requests
+        let requests: Vec<&UserActionRequestView> = requests_in_space
             .iter()
             .filter(|r| r.work_item_id == item)
             .filter(|r| {
@@ -367,11 +365,11 @@ impl ArtifactQuestionSync {
         }).collect();
         open.retain(|question| !covered.contains(&question.id.to_ascii_uppercase()));
 
-        let approvals: Vec<_> = snapshot.user_action_requests.iter()
+        let approvals: Vec<_> = requests_in_space.iter()
             .filter(|r| r.work_item_id == item && !r.deduped && (r.dedupe_key.as_deref() == Some(approval_key.as_str()) || refers_to_plan_approval(r, &artifact)))
             .collect();
         let existing = approvals.iter().find(|r| r.is_open()).copied().or_else(|| {
-            snapshot.user_action_requests.iter().find(|r| r.work_item_id == item && r.is_unresolved() && refers_to_plan_approval(r, &artifact))
+            requests_in_space.iter().find(|r| r.work_item_id == item && r.is_unresolved() && refers_to_plan_approval(r, &artifact))
         });
         let text = if open.is_empty() {
             format!("Approve plan: {}", one_line(&artifact.title))
@@ -441,8 +439,8 @@ impl ArtifactQuestionSync {
         let open: Vec<_> = sheet.decision_rows().into_iter()
             .filter(|row| row.status.state == "open" && !artifact.decisions.iter().any(|decision| decision.row_id == row.id && decision.revision == artifact.current_revision)).collect();
         let key = format!("artsheet:{}", artifact.id);
-        let snapshot = self.outline.snapshot(&artifact.space_id);
-        let requests: Vec<_> = snapshot.user_action_requests.iter()
+        let requests_in_space = self.artifacts.workspace().artifact_question_requests(&artifact.space_id);
+        let requests: Vec<_> = requests_in_space.iter()
             .filter(|request| request.work_item_id == item && request.dedupe_key.as_deref() == Some(key.as_str()))
             .collect();
         let text = truncate(&format!("Decide {} open rows in {}", open.len(), one_line(&artifact.title)), user_action_limits::MAX_REQUEST_TEXT_CHARS);

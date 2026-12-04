@@ -1576,6 +1576,13 @@ async fn artifact_sync_load_bench() {
     eprintln!("artifact-sync-bench PHASE=idle");
     tokio::time::sleep(Duration::from_secs(30)).await;
     eprintln!("artifact-sync-bench PHASE=friction");
+    let cpu_ticks = || {
+        let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+        let fields: Vec<_> = stat.rsplit_once(')').unwrap().1.split_whitespace().collect();
+        fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap()
+    };
+    let cpu_before = cpu_ticks();
+    let friction_started = std::time::Instant::now();
     for n in 0..30 {
         let report: mast_proto::FrictionReport = serde_json::from_value(json!({
             "id": format!("bench-friction-{n}"), "kind": "bug", "summary": "benchmark",
@@ -1590,7 +1597,7 @@ async fn artifact_sync_load_bench() {
         rig.core.workspace.record_friction(report).unwrap();
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
-    eprintln!("artifact-sync-bench PHASE=done");
+    eprintln!("artifact-sync-bench PHASE=done cpu_ticks={} wall_ms={}", cpu_ticks() - cpu_before, friction_started.elapsed().as_millis());
 }
 
 async fn publish_plan(rig: &Rig, body: &str, key: &str) -> String {
@@ -2447,6 +2454,10 @@ async fn publishing_and_resolving_trigger_the_background_sync_without_a_tick() {
         open_texts(&rig, &id),
         ["3 open questions in Receiving plan"]
     );
+    let narrow = rig.core.workspace.artifact_question_requests(SPACE);
+    let full = mast_engine::work_outline::WorkOutlineService::new(rig.core.workspace.clone())
+        .snapshot(SPACE).user_action_requests;
+    assert_eq!(narrow, full, "narrow request read must match full snapshot");
     // Dropping every question resolves the requests on the next event.
     publish_plan(&rig, "# Plan\n\nAll settled.\n", "v2").await;
     let started = std::time::Instant::now();

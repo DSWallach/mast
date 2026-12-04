@@ -2641,6 +2641,22 @@ impl WorkspaceHost {
         self.read(|doc| doc.work_outline_kinds_generation())
     }
 
+    /// Inputs used by artifact question reconciliation: artifact content and
+    /// answers, action requests, live chats, items, and the Space gate.
+    pub fn artifact_question_generation(&self) -> u64 {
+        self.read(|doc| doc.kinds_generation(&[
+            mast_proto::artifacts::KIND_ARTIFACTS,
+            "userActionRequests",
+            "workItems",
+            mast_doc::registry::KIND_CHATS,
+            mast_doc::registry::KIND_SPACES,
+        ]))
+    }
+
+    pub fn artifact_question_requests(&self, space_id: &str) -> Vec<mast_proto::UserActionRequestView> {
+        self.read(|doc| doc.artifact_question_requests(space_id))
+    }
+
     /// Per-kind markers for opt-in reconciliation diagnostics.
     pub fn outline_kind_generations(&self) -> Vec<(&'static str, u64)> {
         self.read(|doc| mast_doc::registry::work_outline::WORK_OUTLINE_KINDS.iter().copied()
