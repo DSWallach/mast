@@ -934,6 +934,12 @@ impl WorkspaceHost {
         f(&lock(&self.inner.reg))
     }
 
+    /// Every user-config skill and hook in the synced store (T8): the input
+    /// to [`crate::user_config_delivery::plan`].
+    pub fn user_config_rows(&self) -> (Vec<mast_proto::user_config::UserSkill>, Vec<mast_proto::user_config::UserHook>) {
+        self.read(|doc| (doc.user_skills(), doc.user_hooks()))
+    }
+
     /// A Space's directive ledger resolved at `now_ms`.
     pub fn directive_views(
         &self,

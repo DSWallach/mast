@@ -127,6 +127,7 @@ pub mod tool_watch;
 mod transcript_history;
 pub mod typesafe;
 pub mod uploads;
+pub mod user_config_delivery;
 mod watch_budget;
 pub mod work_outline;
 pub mod work_outline_health;

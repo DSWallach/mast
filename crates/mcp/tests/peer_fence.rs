@@ -902,6 +902,7 @@ async fn peer_dispatch_works_through_both_injections_and_is_refused_after_hand_o
             command: "mast".into(),
             args: vec!["mcp".into()],
             env: [("MAST_AGENT_TOKEN".to_string(), lease.token().to_owned())].into(),
+            user_config: Default::default(),
         };
         // Both harnesses start the same stdio server with the same token.
         let claude = injection.claude_server_config();

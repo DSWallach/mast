@@ -50,6 +50,81 @@ pub struct AgentToolsInjection {
     /// Environment for the server: the capability token and the IPC port.
     /// Secret: never logged, never placed in argv.
     pub env: BTreeMap<String, String>,
+    /// The user-config skills and hooks this launch delivers (T8, D-102).
+    pub user_config: UserConfigLaunch,
+}
+
+/// The user-config skills and hooks for one launch (D-92, D-102). The engine
+/// fills it from the synced store: enabled, unarchived rows whose `harnesses`
+/// include this harness and, for hooks, whose `devices` include this device.
+/// Each adapter delivers it through the harness's own mechanism; Mast runs no
+/// hook engine of its own. An adapter without one ignores it (see
+/// [`declared_user_config_support`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UserConfigLaunch {
+    pub skills: Vec<LaunchSkill>,
+    pub hooks: Vec<LaunchHook>,
+}
+
+impl UserConfigLaunch {
+    pub fn is_empty(&self) -> bool {
+        self.skills.is_empty() && self.hooks.is_empty()
+    }
+}
+
+/// One skill: its name and the files of its current, complete revision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchSkill {
+    pub name: String,
+    pub files: Vec<LaunchSkillFile>,
+}
+
+/// One skill file: a relative `/`-separated path and its whole content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchSkillFile {
+    pub path: String,
+    pub content: String,
+    pub executable: bool,
+}
+
+/// One hook. `event` is the store's harness-neutral name (`preToolUse`);
+/// each adapter maps it to its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchHook {
+    pub event: String,
+    pub matcher: Option<String>,
+    pub command: String,
+    pub timeout_secs: Option<u32>,
+}
+
+/// Which user-config kinds a harness can take natively.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UserConfigSupport {
+    pub skills: bool,
+    pub hooks: bool,
+}
+
+/// The native user-config mechanisms per harness (D-102). A skill or hook
+/// that names a harness without one is skipped and shown as
+/// "not supported on <harness>".
+///
+/// - Claude Code: both. Hooks go into the Mast `--settings` JSON; skills are
+///   a Mast-owned plugin passed with `--plugin-dir`, the one skill location
+///   that still loads under `--setting-sources ""` (2.1.336, F-13).
+/// - Every other harness: neither, for now. Codex 0.169 reads skills from
+///   `$CODEX_HOME/skills`, which T7's shadow home links to the real home;
+///   delivering into it is follow-up work.
+pub fn declared_user_config_support(harness: mast_proto::HarnessId) -> UserConfigSupport {
+    match harness {
+        mast_proto::HarnessId::ClaudeCode => UserConfigSupport { skills: true, hooks: true },
+        _ => UserConfigSupport::default(),
+    }
+}
+
+/// The note shown for a skill or hook that names a harness without a native
+/// mechanism for it.
+pub fn user_config_unsupported_note(harness_name: &str) -> String {
+    format!("not supported on {harness_name}")
 }
 
 impl AgentToolsInjection {
@@ -262,6 +337,7 @@ mod tests {
                 ("MAST_AGENT_TOKEN".into(), "secret-token".into()),
                 ("MAST_IPC_PORT".into(), "27654".into()),
             ]),
+            user_config: UserConfigLaunch::default(),
         }
     }
 

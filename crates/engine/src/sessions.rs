@@ -669,6 +669,19 @@ impl SessionsEngine {
             chat.parent_chat_id.is_some(),
             spec,
         );
+        // User-config skills and hooks for this device and harness (T8).
+        let (skills, hooks) = workspace.user_config_rows();
+        let delivery = crate::user_config_delivery::plan(
+            &skills,
+            &hooks,
+            &self.inner.device_id,
+            harness.id(),
+            harness.display_name(),
+        );
+        for note in &delivery.notes {
+            tracing::warn!(chat_id, note = %note, "user config not delivered");
+        }
+        injection.user_config = delivery.launch;
         Some((lease, injection))
     }
 
@@ -7549,6 +7562,7 @@ mod worker_scrub_tests {
                 .into_iter()
                 .chain(preset.map(|v| (WORKER_SCRUB_ENV.to_owned(), v.to_owned())))
                 .collect(),
+            user_config: Default::default(),
         }
     }
 

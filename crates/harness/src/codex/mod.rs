@@ -2586,6 +2586,7 @@ mod tests {
             autonomous_leaf: false,
             server_name: "mast-agent".into(), command: "/opt/mast".into(),
             args: vec!["mcp".into()], env: Default::default(),
+            user_config: Default::default(),
         };
         with_agent_tools(&mut start, Some(&tools));
         assert_eq!(start["config"]["model_context_window"], json!(872000));
@@ -2608,6 +2609,7 @@ mod tests {
             autonomous_leaf: true,
             server_name: "mast-agent".into(), command: "/opt/mast".into(),
             args: vec!["mcp".into()], env: Default::default(),
+            user_config: Default::default(),
         };
         let mut start = thread_start_params(&request, false);
         with_autocompact(&mut start, &request, Some(&tools), None);
@@ -2734,6 +2736,7 @@ mod tests {
             command: std::path::PathBuf::from("/opt/mast/bin/mast"),
             args: vec!["mcp".into()],
             env: std::collections::BTreeMap::from([("MAST_AGENT_TOKEN".into(), "tok".into())]),
+            user_config: Default::default(),
         };
         let mut request = instruction_request(None, mast_proto::InstructionTransition::Fresh);
         request.instructions = None;

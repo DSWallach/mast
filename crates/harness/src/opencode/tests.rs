@@ -2026,6 +2026,7 @@ async fn spawned_server_gets_the_mast_mcp_server_in_its_inline_config() {
         command: PathBuf::from("/opt/zeron/bin/zeron"),
         args: vec!["mcp".into()],
         env: std::collections::BTreeMap::from([("MAST_AGENT_TOKEN".into(), "secret-token".into())]),
+        user_config: Default::default(),
     };
     let startup = Duration::from_secs(5);
     assert!(Server::spawn(&exe, None, startup, None, Some(&tools)).await.is_err());

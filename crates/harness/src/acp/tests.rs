@@ -1050,6 +1050,7 @@ fn antigravity_session_params_include_mcp_servers_and_system_prompt_append() {
         env: [("MAST_AGENT_TOKEN".to_owned(), "tok-1".to_owned())]
             .into_iter()
             .collect(),
+        user_config: Default::default(),
     };
     let params = build_session_params(HarnessId::Antigravity, &req, Some(&tools), None);
     assert_eq!(params["cwd"], "/work/space");
@@ -1377,6 +1378,7 @@ fn interactive_antigravity_launch_argv_and_session_params_are_unchanged() {
         env: [("MAST_AGENT_TOKEN".to_owned(), "tok-1".to_owned())]
             .into_iter()
             .collect(),
+        user_config: Default::default(),
     };
     tools.configure_catalog(HarnessId::Antigravity, false);
     let with_tools = build_session_params(HarnessId::Antigravity, &req, Some(&tools), None);
@@ -1411,6 +1413,7 @@ fn launch_tool_policy_leaves_antigravity_session_params_unchanged() {
         command: PathBuf::from("/opt/mast/bin/mast"),
         args: vec!["mcp".into()],
         env: Default::default(),
+        user_config: Default::default(),
     };
     tools.configure_catalog(HarnessId::Antigravity, false);
     let before = build_session_params(HarnessId::Antigravity, &req, Some(&tools), None);

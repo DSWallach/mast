@@ -1964,6 +1964,7 @@ fn agent_tools_injection() -> mast_harness::AgentToolsInjection {
         command: PathBuf::from("/opt/mast/bin/mast"),
         args: vec!["mcp".into()],
         env: std::collections::BTreeMap::from([("MAST_AGENT_TOKEN".into(), "tok-1".into())]),
+        user_config: Default::default(),
     }
 }
 

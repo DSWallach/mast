@@ -200,6 +200,7 @@ fn tools() -> AgentToolsInjection {
             ),
         ]
         .into(),
+        user_config: Default::default(),
     }
 }
 

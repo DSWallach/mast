@@ -125,6 +125,7 @@ fn tools(flagged: bool) -> AgentToolsInjection {
         command: PathBuf::from("/bin/true"),
         args: vec!["mcp".into()],
         env,
+        user_config: Default::default(),
     }
 }
 

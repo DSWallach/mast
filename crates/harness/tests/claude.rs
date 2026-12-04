@@ -189,6 +189,7 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"ok"}'
         command: "/opt/mast/bin/mast".into(),
         args: vec!["mcp".into()],
         env: [("MAST_AGENT_TOKEN".into(), "private".into())].into(),
+        user_config: Default::default(),
     };
     let events: Vec<_> = harness.run_with_agent_tools(req.clone(), profiled, tools.clone())
         .await.unwrap().collect().await;
@@ -369,6 +370,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","result":"ok"}}'
         command: "/opt/mast/bin/mast".into(),
         args: vec!["mcp".into()],
         env: Default::default(),
+        user_config: Default::default(),
     };
     let (mut worker, _steer, _token) = controls("A");
     worker.context_profile = Some(ContextProfile {
