@@ -281,14 +281,12 @@ fn build(ctx: &Ctx, step: &Map<String, Value>, op: &str) -> Result<Built, AgentT
                     placement: ctx.placement(step)?,
                     operation_id: op.to_owned(),
                 }),
-                existed.then(|| {
-                    WorkOutlineMutation::MoveWorkItem(MoveWorkItemParams {
-                        work_item_id: item,
-                        destination_parent_work_item_id: old_parent,
-                        placement: old_place,
-                        operation_id: undo_op,
-                    })
-                }),
+                existed.then_some(WorkOutlineMutation::MoveWorkItem(MoveWorkItemParams {
+                    work_item_id: item,
+                    destination_parent_work_item_id: old_parent,
+                    placement: old_place,
+                    operation_id: undo_op,
+                })),
             ))
         }
         "status" => {

@@ -229,7 +229,6 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"ok"}'
 
     tools.claude_isolated_worker = true;
     let (worker, _steer, _token) = controls("A");
-    let mut req = req;
     req.reasoning = Some(mast_proto::ReasoningLevel::Ultracode);
     let events: Vec<_> = harness.run_with_agent_tools(req.clone(), worker, tools.clone())
         .await.unwrap().collect().await;

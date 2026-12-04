@@ -4515,7 +4515,6 @@ impl AgentToolsService {
         }
         // The project itself stands for its worker destination, except when a
         // Manager starts that project's own Manager.
-        let mut args = args;
         if args.standing_role == Some(mast_proto::StandingRoleKind::Manager) {
             self.check_manager_launch(&context, &snapshot, &args.work_item_id)?;
         }
