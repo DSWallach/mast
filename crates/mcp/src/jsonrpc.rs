@@ -531,6 +531,38 @@ mod catalog_tests {
         assert!(has_peer(&reply["result"]["tools"], "get_chat"));
     }
 
+    /// Item orchestration comes with the Coordinator role, not the Worker
+    /// list: a Coordinator runs its items' chats (and reads and moves branches
+    /// on a paired device) through its own `mast-agent` server, while a Worker
+    /// (whatever its item holds) keeps the lean list.
+    #[tokio::test]
+    async fn only_the_coordinator_catalog_carries_item_orchestration() {
+        let engine = Arc::new(CatalogEngine::default());
+        let tools = agent_tools(engine.clone());
+        let orchestration = ["create_chat", "archive_chat", "list_chats", "interrupt_chat", "wait_for_turn",
+            "work_outline_read_subtree", "list_friction", "peer_fetch_branch", "peer_push_branch"];
+        for (role, granted) in [(AgentRoleProfile::Worker, false), (AgentRoleProfile::Coordinator, true)] {
+            *engine.role.lock().unwrap() = Some(role);
+            let reply = handle_request_with_catalog(&tools, ToolCatalogProfile::Full, json!(1), "tools/list", json!({})).await;
+            let listed = reply["result"]["tools"].as_array().unwrap();
+            let find = |name: &str| listed.iter().find(|tool| tool["name"] == name);
+            for name in orchestration {
+                assert_eq!(find(name).is_some(), granted, "{name} for {role:?}");
+            }
+            // Peer reads go through the `peer` argument for both.
+            assert!(find("read_chat").unwrap()["inputSchema"]["properties"].get("peer").is_some(), "{role:?}");
+            if granted {
+                assert!(find("list_chats").unwrap()["inputSchema"]["properties"].get("peer").is_some());
+            }
+            // Nobody below a Manager gets the Space-wide admin tools.
+            assert!(find("work_outline_admin").is_none() && find("mast_manage").is_none(), "{role:?}");
+            let call = json!({"name": "work_outline_read_subtree", "arguments": {}});
+            let reply = handle_request_with_catalog(&tools, ToolCatalogProfile::Full, json!(1), "tools/call", call).await;
+            let unknown = reply["error"]["message"].as_str().is_some_and(|m| m.contains("unknown tool"));
+            assert_eq!(unknown, !granted, "{role:?}: {reply}");
+        }
+    }
+
     #[tokio::test]
     async fn a_verifier_cannot_route_a_call_to_a_peer() {
         let engine = Arc::new(CatalogEngine::default());
