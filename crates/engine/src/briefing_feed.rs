@@ -675,7 +675,7 @@ fn neutralise_callouts(markdown: &str) -> String {
     use pulldown_cmark::{Event, Parser, Tag};
     let after_markers = |from: usize| {
         let rest = &markdown[from..];
-        from + rest.len() - rest.trim_start_matches(|c: char| c == '>' || c == ' ' || c == '\t').len()
+        from + rest.len() - rest.trim_start_matches(['>', ' ', '\t']).len()
     };
     let mut code: Vec<std::ops::Range<usize>> = Vec::new();
     let mut escape: Vec<usize> = Vec::new();
