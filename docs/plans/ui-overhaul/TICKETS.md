@@ -305,4 +305,8 @@ T4, T4b, T5, T9a and T8 are merged (4beac82f9, 970d8bb70, 7800a849b, 652e03eeb, 
   - tool calls have no recorded durations (T6);
   - there is no file index for the palette (T6);
   - Lead digests and burn per hour (T11).
-- **T6b** (work/uio-t6b-workspace-rest, a fresh worker after T6 hands in): rail hover actions (open, pin, archive), flat View options, and the composer's effort, context and Auto/Ask controls on top of T5's dock.
+- **T6b** (no new chat while new UIO chats are paused; continue in T6's chat 4613bb7d after T6 lands, or join the follow-up batch). Brief from T6 (241b84d21):
+  1. Rail hover open, pin and archive on chat and item rows: work_outline/outline_view.rs render_row and components/outline_parts/rows.rs, gated on secondary_surfaces, with the D-68 stripe only.
+  2. Flat View options menu per mockup 02-outline: shell/spaces/sidebar_view_menu.rs. "Pinned always visible" has no setting yet.
+  3. Composer effort, context and Auto/Ask controls on top of T5's dock.
+  Each needs a ui-flow plus previews in all 3 layouts.
