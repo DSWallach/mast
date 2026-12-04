@@ -781,16 +781,18 @@ mod catalog_tests {
                 assert_eq!(tool_visible(role, name), visible, "{name} for {role:?}");
             }
         }
-        // T15 (D3): the lifetime is read by coordinators and set only by a
-        // Manager or Coordinator; neither tool costs a Worker or Verifier budget.
+        // T15 (D3): the lifetime is read by Leads, Managers and Coordinators
+        // and set only by a Manager or Coordinator; neither tool costs the
+        // plain, Admin, Worker or Verifier catalogs (Antigravity budget).
         let get = mast_proto::agent_tools::tools::DIRECTIVE_LIFETIME_GET;
         let set = mast_proto::agent_tools::tools::DIRECTIVE_LIFETIME_SET;
         for (role, get_visible, set_visible) in [
-            (None, true, true),
+            (None, false, false),
             (Some(Worker), false, false),
             (Some(Lead), true, false),
             (Some(Manager), true, true),
-            (Some(Admin), true, false),
+            (Some(Coordinator), true, true),
+            (Some(Admin), false, false),
             (Some(Verifier), false, false),
         ] {
             assert_eq!(tool_visible(role, get), get_visible, "{get} for {role:?}");

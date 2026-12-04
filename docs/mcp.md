@@ -431,8 +431,8 @@ cannot silence the card for its own proposals.
   records where the directive's text was copied (`instruction`, `claudeMemory`,
   `artifact`, `repoDoc` or `chatPacket`) so the copy can be retired when the
   directive is.
-- `directive_lifetime_get {workItemId?}`: the directive lifetime at every level (global, Space, items on the path up) and the one that applies, with its source. Managers, Coordinators and Leads; not in the Worker or Verifier catalog.
-- `directive_lifetime_set {level: global|space|item, days?|hours?|clear?, workItemId?, sourceMessageId, sourceExcerpt?, idempotencyKey}`: set or clear the lifetime (1 h to 90 d). Only a Manager, or a chat with live workers that holds no Lead or worker role, may call it, and only citing a message the user typed in its own chat (verified like `directive_propose`). It re-dates every default-basis directive in force under that level in the same batch.
+- `directive_lifetime_get {workItemId?}`: the directive lifetime at every level (global, Space, items on the path up) and the one that applies, with its source. Managers, Coordinators and Leads; not in the plain (no-role), Admin, Worker or Verifier catalog, which keeps those within the Antigravity tool budget (`directive_list` shows each row's lifetime there).
+- `directive_lifetime_set {level: global|space|item, days?|hours?|clear?, workItemId?, sourceMessageId, sourceExcerpt?, idempotencyKey}`: set or clear the lifetime (1 h to 90 d). Only a Manager or a Coordinator sees it and may call it (the engine also still accepts a roleless chat with live workers), and only citing a message the user typed in its own chat (verified like `directive_propose`). It re-dates every default-basis directive in force under that level in the same batch.
 - `directive_list` entries in force carry `lapse` (`at`, `itemCompleted` or `commitLanded`), `lapsesAt`, `lapseBasis` (`default` or `explicit`) and, on the lifetime, `lapseSource` (`builtin`, `global`, `space` or `item:<id>`) and `lifetime`.
 
 `work_outline_propose_instruction` also takes `supersedesProposalId`: a pending

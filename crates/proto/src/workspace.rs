@@ -431,7 +431,8 @@ mod tests {
                     "directive-retire-v1",
                     "user-config-v1",
                     "directive-ledger-v2",
-                    "space-manager-v1"
+                    "space-manager-v1",
+                    "directive-lifetime-v1"
                 ],
             })
         );

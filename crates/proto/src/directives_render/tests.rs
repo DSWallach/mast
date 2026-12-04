@@ -526,8 +526,9 @@ fn renewing_an_approved_override_changes_the_delivery_key() {
     let after = directive_keys(&resolve(&renewed, T0 + 2 * HOUR), None);
     assert_ne!(before.delivery_key, after.delivery_key, "a Renew must refresh running chats");
 
-    // A decision's lapse is not shown, so moving it leaves the key alone.
+    // T15: every in-force row shows its lapse, so moving a decision's lapse
+    // refreshes running chats too.
     let mut moved = records;
     moved[3].expires_when = Some(DirectiveExpiry::At { at: lapse });
-    assert_eq!(before.delivery_key, directive_keys(&resolve(&moved, T0 + 2 * HOUR), None).delivery_key);
+    assert_ne!(before.delivery_key, directive_keys(&resolve(&moved, T0 + 2 * HOUR), None).delivery_key);
 }

@@ -1553,9 +1553,9 @@ pub mod agent_tools {
         /// Verifier catalog.
         pub const DIRECTIVES: [&str; 3] = [DIRECTIVE_PROPOSE, DIRECTIVE_LIST, DIRECTIVE_RECORD_COPY];
 
-        /// The directive lifetime tools (T15). Coordinator catalogs only:
-        /// not the Worker's (token budget) nor the Verifier's; the set tool
-        /// is not a Lead's either (D3).
+        /// The directive lifetime tools (T15). Lead, Manager and Coordinator
+        /// catalogs only (the plain, Admin, Worker and Verifier catalogs are
+        /// at their token budget); the set tool is not a Lead's either (D3).
         pub const DIRECTIVE_LIFETIME: [&str; 2] = [DIRECTIVE_LIFETIME_GET, DIRECTIVE_LIFETIME_SET];
 
         /// The Import Agents Files worker's whole catalog.
@@ -1755,12 +1755,15 @@ pub mod agent_tools {
     /// `peer_command_status` look a run up by it), a hand-off replay is
     /// matched on the caller's own key before dispatch, and an admin bulk
     /// change is confirmed by repeating the same key with its `confirmToken`
-    /// in a later turn.
+    /// in a later turn. `directive_lifetime_set` also requires the caller's
+    /// key (its schema lists it as required).
     pub const KEY_NEVER_DERIVED: &[&str] = &[
         tools::COMMAND_STATUS,
         tools::PEER_COMMAND_STATUS,
         tools::HAND_OFF_ORCHESTRATOR,
         tools::ADMIN,
+        // A lifetime change re-dates rows; a retry must name the same change.
+        tools::DIRECTIVE_LIFETIME_SET,
     ];
 
     /// Mutations that, when the caller omits `idempotencyKey`, get one
@@ -1935,7 +1938,7 @@ pub mod agent_tools {
     }
 
     const KEY_DERIVED: ParamUsage = p("idempotencyKey", "derived when omitted");
-    /// Only `work_outline_admin` still requires its key (see [`KEY_NEVER_DERIVED`]).
+    /// The key of a tool in [`KEY_NEVER_DERIVED`] that requires it.
     const KEY_CREATE: ParamUsage = p(
         "idempotencyKey",
         "a stable string; reuse it only to retry the same call",

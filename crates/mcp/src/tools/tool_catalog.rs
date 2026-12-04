@@ -1105,11 +1105,18 @@ pub(crate) fn tool_visible(role: Option<AgentRoleProfile>, name: &str) -> bool {
             )
         ),
         // D3: only a Manager or Coordinator sets the lifetime (the engine
-        // checks the role and the cited message). Leads read it; the Worker
-        // and Verifier catalogs carry neither tool (token budget).
-        agent_tool_names::DIRECTIVE_LIFETIME_SET => {
-            matches!(role, None | Some(AgentRoleProfile::Manager))
-        }
+        // checks the role and the cited message); Leads read it. The plain
+        // (no-role), Admin, Worker and Verifier catalogs carry neither tool:
+        // the plain and Admin catalogs sit at the Antigravity total budget,
+        // and `directive_list` already shows each row's lifetime.
+        agent_tool_names::DIRECTIVE_LIFETIME_GET => matches!(
+            role,
+            Some(AgentRoleProfile::Lead | AgentRoleProfile::Manager | AgentRoleProfile::Coordinator)
+        ),
+        agent_tool_names::DIRECTIVE_LIFETIME_SET => matches!(
+            role,
+            Some(AgentRoleProfile::Manager | AgentRoleProfile::Coordinator)
+        ),
         _ if worker_catalog(role) => WORKER_TOOLS.contains(&name),
         name if matches!(
             role,

@@ -528,7 +528,10 @@ impl AgentToolsService {
         let args: LifetimeSetArgs = parse_args(arguments)?;
         let operation_id = context.operation_id(arguments)?;
         let role = self.catalog_role(context);
-        let coordinator = matches!(role, Some(mast_proto::AgentRoleProfile::Manager))
+        let coordinator = matches!(
+            role,
+            Some(mast_proto::AgentRoleProfile::Manager | mast_proto::AgentRoleProfile::Coordinator)
+        )
             || (role.is_none() && crate::coordinator_handoff::has_live_workers(context.workspace, &context.grant.chat_id));
         if !coordinator {
             return Err(AgentToolError::refused(
