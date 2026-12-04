@@ -232,16 +232,17 @@ below, so the first refusal shows every field.
 
 **What refuses a review.** Only structural problems: a missing or mistyped
 field, a schema other than `mast.review/v1`, commits that do not resolve or a
-head that does not match, a step with no hunks, a step hunk that is not a
-right-side hunk of the diff (the error lists the valid hunks per file), and
-duplicate suggested-comment ids. A review with no steps is accepted.
+head that does not match, a step hunk that is not a right-side hunk of the
+diff (the error lists the valid hunks per file), and duplicate
+suggested-comment ids. A review with no steps is accepted, and so is a step
+with no hunks (binary and mode-only files have no text hunks).
 
 **Anchors outside the diff.** A highlight or suggested-comment anchor never
 refuses the review. One inside a hunk of its file and side is kept. One that
 overlaps a hunk is clamped to it, and one within 3 lines of a hunk (the diff's
 context width) is moved onto that hunk's nearest line. A reversed range is read
 as the lines it names. Any other anchor (another file, no lines on that side,
-or further away) is dropped from the published review. The reply then carries
+such as the right side of a deleted file, or further away) is dropped from the published review. The reply then carries
 `warnings`, one per moved or dropped anchor, such as
 `review.highlights[2]: dropped anchor src/lib.rs:80-82 (right): it is 56 lines
 from the nearest hunk. Valid right hunks in src/lib.rs: 10-24. It was left out

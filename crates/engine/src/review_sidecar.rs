@@ -130,13 +130,14 @@ fn side_name(side: ReviewSide) -> &'static str {
 }
 
 /// The hunk nearest to `start..=end` on `side`, with its distance in lines
-/// (0 when they overlap). Hunks with no lines on that side are skipped.
+/// (0 when they overlap). Hunks with no lines on that side are skipped: a
+/// deleted file's `+0,0` (or an added file's `-0,0`) range starts at line 0.
 fn nearest_hunk(hunks: &[Hunk], side: ReviewSide, start: u32, end: u32) -> Option<(&Hunk, u32)> {
     hunks
         .iter()
         .filter_map(|hunk| {
             let (first, last) = side_range(hunk, side);
-            if last < first {
+            if first == 0 || last < first {
                 return None;
             }
             // Lines before the hunk, or after it; 0 when they overlap.
@@ -195,7 +196,7 @@ fn place_anchor(entries: &DiffEntries, anchor: &mut ReviewAnchor) -> Placement {
         let ranges: Vec<String> = hunks
             .iter()
             .map(|hunk| side_range(hunk, side_value))
-            .filter(|(first, last)| first <= last)
+            .filter(|(first, last)| *first > 0 && first <= last)
             .map(|(first, last)| format!("{first}-{last}"))
             .collect();
         let ranges = if ranges.is_empty() {
@@ -276,8 +277,8 @@ fn place_anchors<T>(
 /// agent.
 ///
 /// Structural problems refuse the review: the schema, the commits, a step
-/// without hunks or with a hunk outside the diff, and duplicate suggestion
-/// ids. Highlight and suggested-comment anchors never refuse it: one outside
+/// hunk outside the diff, and duplicate suggestion ids. A step may list no
+/// hunks (binary and mode-only files have none). Highlight and suggested-comment anchors never refuse it: one outside
 /// the diff is moved onto the nearest hunk of its file and side when it
 /// overlaps one or lies within [`REANCHOR_LINES`] lines of one, and dropped
 /// otherwise. The returned warnings name every moved or dropped anchor with
@@ -338,15 +339,8 @@ pub fn validate_review(
         let hunks = parse_hunks(&file, &String::from_utf8_lossy(&patch));
         entries.push((file, hunks));
     }
-    for (index, step) in review.steps.iter_mut().enumerate() {
-        if step.hunks.is_empty() {
-            return Err(format!(
-                "review.steps[{index}].hunks: step {} ({}) lists no hunks; give at least one {{newStart, newEnd}} range of a diff hunk. {}",
-                step.id,
-                step.file,
-                valid_hunks_text(&entries)
-            ));
-        }
+    // A step may list no hunks: binary and mode-only files have no text hunks.
+    for step in &mut review.steps {
         for hunk in &mut step.hunks {
             let found = entries
                 .iter()
@@ -558,17 +552,57 @@ mod tests {
     }
 
     #[test]
+    fn anchors_on_the_missing_side_of_a_deleted_or_added_file_are_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        git(path, &["init", "-q"]).unwrap();
+        git(path, &["config", "user.email", "test@example.invalid"]).unwrap();
+        git(path, &["config", "user.name", "Test"]).unwrap();
+        std::fs::write(path.join("gone.txt"), "one\ntwo\nthree\n").unwrap();
+        git(path, &["add", "gone.txt"]).unwrap();
+        git(path, &["commit", "-qm", "base"]).unwrap();
+        let rev = |path: &Path| String::from_utf8(git(path, &["rev-parse", "HEAD"]).unwrap()).unwrap().trim().to_owned();
+        let base = rev(path);
+        git(path, &["rm", "-q", "gone.txt"]).unwrap();
+        std::fs::write(path.join("new.txt"), "a\nb\n").unwrap();
+        git(path, &["add", "new.txt"]).unwrap();
+        git(path, &["commit", "-qm", "head"]).unwrap();
+        let head = rev(path);
+        let mut value = review(&base, &head);
+        let template = value.highlights[0].clone();
+        value.highlights.clear();
+        for (file, side, line) in [
+            ("gone.txt", ReviewSide::Right, 1),
+            ("gone.txt", ReviewSide::Left, 2),
+            ("new.txt", ReviewSide::Left, 1),
+            ("new.txt", ReviewSide::Right, 1),
+        ] {
+            let mut highlight = template.clone();
+            highlight.anchor = ReviewAnchor { file: file.into(), side, start_line: line, end_line: line, hunk_hash: None };
+            value.highlights.push(highlight);
+        }
+        let warnings = validate_review(path, &mut value, &head).unwrap();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].starts_with("review.highlights[0]: dropped anchor gone.txt:1-1 (right)"), "{}", warnings[0]);
+        assert!(warnings[0].contains("Valid right hunks in gone.txt: none"), "{}", warnings[0]);
+        assert!(warnings[1].starts_with("review.highlights[2]: dropped anchor new.txt:1-1 (left)"), "{}", warnings[1]);
+        assert!(warnings[1].contains("Valid left hunks in new.txt: none"), "{}", warnings[1]);
+        let kept: Vec<_> = value.highlights.iter().map(|h| (h.anchor.file.as_str(), h.anchor.side)).collect();
+        assert_eq!(kept, [("gone.txt", ReviewSide::Left), ("new.txt", ReviewSide::Right)]);
+    }
+
+    #[test]
     fn structural_errors_still_refuse_the_review() {
         let (dir, base, head) = fixture();
         let mut outside = review(&base, &head);
         outside.steps.push(step("file.txt", 40, 41));
         let error = validate_review(dir.path(), &mut outside, &head).unwrap_err();
         assert!(error.contains("Invalid step hunk file.txt:40-41") && error.contains("right 1-3"), "{error}");
+        // A step without hunks (a binary or mode-only file) is accepted.
         let mut empty = review(&base, &head);
         empty.steps.push(step("file.txt", 1, 3));
         empty.steps[0].hunks.clear();
-        let error = validate_review(dir.path(), &mut empty, &head).unwrap_err();
-        assert!(error.starts_with("review.steps[0].hunks: step s1 (file.txt) lists no hunks"), "{error}");
+        assert!(validate_review(dir.path(), &mut empty, &head).unwrap().is_empty());
         let mut missing = review(&base, &head);
         missing.steps.push(step("missing", 1, 1));
         assert!(validate_review(dir.path(), &mut missing, &head).unwrap_err().contains("Valid hunks per file"));
