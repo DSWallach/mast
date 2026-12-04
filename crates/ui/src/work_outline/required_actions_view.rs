@@ -68,6 +68,25 @@ pub(crate) struct NativeInputRow {
     input: mast_proto::AwaitingInput,
 }
 
+impl NativeInputRow {
+    /// A tool or command approval, as opposed to a question.
+    fn is_approval(&self) -> bool {
+        self.input.questions.iter().any(mast_proto::UserInputQuestion::is_approval)
+    }
+
+    /// Whether the Needs you kind filter shows this input: approvals under
+    /// Approvals, questions under Asks, both under All.
+    fn shows_under(&self, filter: required_actions::NeedsFilter) -> bool {
+        use required_actions::NeedsFilter;
+        match filter {
+            NeedsFilter::All => true,
+            NeedsFilter::Asks => !self.is_approval(),
+            NeedsFilter::Approvals => self.is_approval(),
+            _ => false,
+        }
+    }
+}
+
 fn handoff_pr_references(
     status: &mast_engine::pr_ticket_cache::ChatLinkStatus,
 ) -> Vec<mast_proto::PullRequestRef> {
@@ -2520,15 +2539,16 @@ impl RequiredActionsList {
 
     /// The list body: open rows and proposals, then the collapsed history.
     /// The kind filter chips with their counts (R13). Compact offers the
-    /// kinds that block a worker; native inputs count as Asks.
-    fn render_filter_strip(&self, open: &[RequiredActionRow], native: usize, theme: &Theme, cx: &mut Context<Self>) -> gpui::Div {
+    /// kinds that block a worker; native approvals count as Approvals and
+    /// native questions as Asks.
+    fn render_filter_strip(&self, open: &[RequiredActionRow], native: &[NativeInputRow], theme: &Theme, cx: &mut Context<Self>) -> gpui::Div {
         use required_actions::NeedsFilter;
         let kinds: Vec<_> = open.iter().map(|row| row.kind).collect();
         let filters = Self::offered_filters(theme);
         let current = self.effective_filter(theme);
         let chips = filters.iter().map(|filter| {
             let filter = *filter;
-            let native = if matches!(filter, NeedsFilter::All | NeedsFilter::Asks) { native } else { 0 };
+            let native = native.iter().filter(|input| input.shows_under(filter)).count();
             let selector = format!("needs-you-filter-{}", filter.label().replace(' ', "-").to_lowercase());
             crate::components::needs_filter_chip(selector, filter.label(), filter.count(&kinds) + native, current == filter, theme)
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -2654,9 +2674,9 @@ impl RequiredActionsList {
         let filter = self.effective_filter(theme);
         let anything_open = !(rows.open.is_empty() && pending.is_empty() && proposal_count == 0);
         if self.global && (rows.open.len() + pending.len()) > 0 {
-            body = body.child(self.render_filter_strip(&rows.open, pending.len(), theme, cx));
+            body = body.child(self.render_filter_strip(&rows.open, &pending, theme, cx));
         }
-        let pending: Vec<NativeInputRow> = if matches!(filter, required_actions::NeedsFilter::All | required_actions::NeedsFilter::Asks) { pending } else { Vec::new() };
+        let pending: Vec<NativeInputRow> = pending.into_iter().filter(|input| input.shows_under(filter)).collect();
         let pending_shown = pending.len();
         let proposal_count = if filter == required_actions::NeedsFilter::All { proposal_count } else { 0 };
         if self.global && !pending.is_empty() {
@@ -3096,5 +3116,49 @@ mod proposal_source_tests {
         // A lookalike is refused outright, whatever device shows it.
         let lookalike = proposal_source("rule", true, Some("Desktop"));
         assert!(lookalike.contains("cannot be accepted") && !lookalike.contains("Desktop"), "{lookalike}");
+    }
+}
+
+#[cfg(test)]
+mod native_filter_tests {
+    use super::*;
+    use required_actions::NeedsFilter;
+
+    fn native(approval: bool) -> NativeInputRow {
+        NativeInputRow {
+            space_id: "s1".into(),
+            chat_id: "c1".into(),
+            title: "Chat".into(),
+            item: None,
+            input: mast_proto::AwaitingInput {
+                request_id: "r".into(),
+                questions: vec![mast_proto::UserInputQuestion {
+                    id: "q".into(),
+                    header: "Header".into(),
+                    question: "Question?".into(),
+                    options: vec!["Yes".into(), "No".into()],
+                    multi_select: false,
+                    allow_custom: false,
+                    approval_scope: approval.then_some(mast_proto::ApprovalScope::Visible),
+                    command_approval: None,
+                    permission: None,
+                }],
+            },
+        }
+    }
+
+    #[test]
+    fn native_approvals_count_under_approvals_and_questions_under_asks() {
+        let (approval, question) = (native(true), native(false));
+        for filter in NeedsFilter::ALL {
+            let expect = |approval: bool| match filter {
+                NeedsFilter::All => true,
+                NeedsFilter::Asks => !approval,
+                NeedsFilter::Approvals => approval,
+                _ => false,
+            };
+            assert_eq!(approval.shows_under(filter), expect(true), "approval under {filter:?}");
+            assert_eq!(question.shows_under(filter), expect(false), "question under {filter:?}");
+        }
     }
 }

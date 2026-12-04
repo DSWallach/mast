@@ -2184,3 +2184,37 @@ fn a_filter_compact_does_not_offer_falls_back_to_all(cx: &mut gpui::TestAppConte
     assert!(vcx.debug_bounds("required-actions-filter-empty").is_none());
     assert!(vcx.debug_bounds("needs-you-filter-reviews").is_none(), "Compact offers no Reviews chip");
 }
+
+/// R13: a choice with many options stops at the layout's cap (232 px in
+/// Compact) and its body scrolls instead of the card growing.
+#[gpui::test]
+fn a_many_option_choice_stops_at_the_layout_cap(cx: &mut gpui::TestAppContext) {
+    use crate::ui_style::UiStyle;
+    use mast_proto::work_outline_user_actions::{RequestOption, UserActionKind};
+    let dir = tempfile::tempdir().unwrap();
+    let mut snapshot = m4::snapshot("s1");
+    snapshot.user_action_requests.retain(|request| request.id == m4::R_UI);
+    let request = &mut snapshot.user_action_requests[0];
+    request.kind = Some(UserActionKind::Choose);
+    request.options = (0..14)
+        .map(|ix| RequestOption {
+            id: format!("o{ix}"),
+            label: format!("Palette {ix}"),
+            detail: Some("A longer explanation of what this palette changes".into()),
+            recommended: ix == 0,
+        })
+        .collect();
+    let (overview, _calls, vcx) = m4_overview(cx, dir.path(), snapshot, reply_ok);
+    let list = open_global(&overview, vcx);
+    for style in [UiStyle::COMPACT, UiStyle::MINIMAL, UiStyle::GUIDED] {
+        vcx.update(|_, cx| cx.set_global(Theme::default().with_ui_style(style)));
+        list.update(vcx, |_, cx| cx.notify());
+        draw(vcx);
+        draw(vcx);
+        let card = row_bounds(vcx, format!("required-actions-row-{}", m4::R_UI)).expect("the card is drawn");
+        let cap = style.tokens.needs_card_max_h;
+        let height = f32::from(card.size.height);
+        assert!(height <= cap + 0.5, "{:?}: card {height} px, cap {cap} px", style.layout);
+        assert!(height >= cap - 0.5, "{:?}: fourteen options reach the cap", style.layout);
+    }
+}
