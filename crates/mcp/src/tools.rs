@@ -2152,7 +2152,7 @@ impl Tools {
         // The engine decides: a worker a paired device started has no parent
         // chat here, yet its reports are kept for that device to collect.
         let sent = self.send_report(origin, text, args.completion.as_ref()).await?;
-        let parent = me.parent_chat_id.clone().or_else(|| sent["parentChatId"].as_str().map(str::to_owned));
+        let parent = sent["parentChatId"].as_str().map(str::to_owned).or(me.parent_chat_id);
         Ok(json!({ "parentChatId": parent, "sent": sent }))
     }
 

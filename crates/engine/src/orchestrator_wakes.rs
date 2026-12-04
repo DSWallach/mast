@@ -2497,7 +2497,7 @@ impl OrchestratorWakes {
         };
         // A side chat shares its main chat's item and Space but does no work
         // of its own: it never gets auto-continue, only the assigned worker.
-        if chat.is_side_chat() {
+        if chat.archived || chat.is_side_chat() {
             return;
         }
         let Some(space_id) = chat.space_id.clone() else {
@@ -2975,6 +2975,9 @@ impl OrchestratorWakes {
                 .await
                 .map_err(|error| format!("remote report worker failed: {error}"))?;
             if let Some(result) = routed {
+                if result.is_ok() {
+                    self.record_latest_report(from, report, done).await;
+                }
                 // A project role whose parent is on a peer: the Space
                 // Manager here still gets its digest copy.
                 if result.is_ok() && let Some(route) = route {
@@ -3726,15 +3729,7 @@ impl OrchestratorWakes {
         let workspace = &self.inner.workspace;
         let space = worker.space_id.as_deref()?;
         let item = workspace.chat_assigned_work_item(&worker.id, space)?;
-        let mut chain = Vec::new();
-        let mut scope = Some(item);
-        while let Some(item) = scope {
-            if chain.contains(&item) {
-                break;
-            }
-            scope = workspace.effective_work_item_parent(space, &item);
-            chain.push(item);
-        }
+        let (chain, _) = workspace.item_ancestry(space, &item);
         [Lead, Manager].into_iter().find_map(|role| {
             chain.iter().find_map(|item| {
                 let id = workspace.standing_role_chat(role, item)?;
@@ -4553,6 +4548,9 @@ mod hand_off_tests {
         let error = wakes.report_to_parent("worker", "Progress").await.unwrap_err();
         assert!(error.contains("parent chat is archived"), "{error}");
         assert!(error.contains("tried the Lead on the work item and its ancestors, then the Manager"), "{error}");
+        let error = wakes.report_to_parent("parentless", "Progress").await.unwrap_err();
+        assert!(error.contains("this chat has no parent chat"), "{error}");
+        assert!(error.contains("then the Manager"), "{error}");
         core.shutdown().await;
     }
 

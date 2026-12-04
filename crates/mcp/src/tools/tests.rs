@@ -30,6 +30,7 @@ struct World {
     destination: Option<&'static str>,
     /// When set, chat-beta-2 (the agent) was started by this chat.
     beta_parent: Option<&'static str>,
+    report_recipient: Option<&'static str>,
     /// When set, the agent's catalog role (`worker`, `manager`, ...).
     beta_role: Option<&'static str>,
     alpha_archived: bool,
@@ -370,10 +371,10 @@ impl RpcService for World {
                 RpcReply::Value(json!({ "commandId": "cmd-agent", "queued": true }))
             }
             methods::REPORT_TO_PARENT => {
-                // Like the engine: a chat nobody started has nobody to report to.
-                if self.beta_parent.is_none() {
+                let recipient = self.report_recipient.or(self.beta_parent);
+                if recipient.is_none() {
                     return Err(RpcError::Failed(
-                        "this chat has no parent chat, so there is nobody to report to".into(),
+                        "this chat has no parent chat; tried the Lead on the work item and its ancestors, then the Manager, but found no live recipient on this device".into(),
                     ));
                 }
                 self.writes
@@ -381,7 +382,7 @@ impl RpcService for World {
                     .unwrap()
                     .push((method.to_owned(), params));
                 RpcReply::Value(json!({
-                    "parentChatId": self.beta_parent, "delivery": "queuedForParent",
+                    "parentChatId": recipient, "delivery": "queuedForParent",
                     "heldReason": "window", "truncated": false
                 }))
             }
@@ -1518,6 +1519,21 @@ async fn a_completion_cannot_be_combined_with_a_final_handback() {
     // Rejected before anything is sent: no report, no handback, so no review.
     assert!(world.writes_of(methods::REPORT_TO_PARENT).is_empty());
     assert!(world.writes_of(agent_tools::TOOL_CALL_METHOD).is_empty());
+}
+
+#[tokio::test]
+async fn report_to_parent_returns_the_engine_fallback_recipient() {
+    let world = Arc::new(World {
+        beta_parent: Some("archived-parent"),
+        report_recipient: Some("live-lead"),
+        ..Default::default()
+    });
+    let result = tools(world, Some(BETA_TOKEN))
+        .call("report_to_parent", json!({ "text": "hi" }))
+        .await
+        .unwrap();
+    assert_eq!(result["parentChatId"], "live-lead");
+    assert_eq!(result["sent"]["parentChatId"], "live-lead");
 }
 
 #[tokio::test]
