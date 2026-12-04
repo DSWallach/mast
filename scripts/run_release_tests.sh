@@ -128,6 +128,7 @@ with_time_limit python3 -B scripts/tests/test-ui-preview-server.py || status=1
 with_time_limit python3 -B scripts/tests/test-ui-flow.py || status=1
 echo "== macOS bundle versions"
 with_time_limit python3 -B scripts/tests/test_macos_bundle_version.py || status=1
+with_time_limit python3 -B scripts/tests/test_macos_installer.py || status=1
 if [ ${#non_ui_packages[@]} -gt 0 ]; then
   command -v cargo-nextest >/dev/null || { echo "cargo-nextest missing: cargo install cargo-nextest --locked" >&2; exit 3; }
   echo "== nextest (release profile)"

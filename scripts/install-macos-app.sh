@@ -23,7 +23,7 @@ app=$2
 bundle_id=$3
 contents="$app/Contents"
 plist="$contents/Info.plist"
-plist_buddy=/usr/libexec/PlistBuddy
+plist_buddy=${MAST_PLIST_BUDDY:-/usr/libexec/PlistBuddy}
 lsregister=${MAST_LSREGISTER:-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister}
 codesign_command=${MAST_CODESIGN:-codesign}
 
