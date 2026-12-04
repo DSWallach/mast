@@ -3279,8 +3279,12 @@ mod user_fold_scroll {
             .unwrap();
             assert!(crate::markdown::selection::is_dragging());
             assert!(
-                !transcript.read(cx).pinned,
-                "text mouse-down must release following"
+                transcript.read(cx).pinned,
+                "text mouse-down must keep the tail pin for release"
+            );
+            assert!(
+                transcript.read(cx).selection_holds_viewport(),
+                "text mouse-down must hold the viewport while the button is down"
             );
             assert!(
                 !transcript.read(cx).is_glued(),
