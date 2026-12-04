@@ -37,6 +37,7 @@ pub(crate) mod execution;
 pub(crate) mod filter;
 pub(crate) mod hints;
 pub(crate) mod instructions;
+pub(crate) mod item_page_model;
 pub(crate) mod launch;
 pub(crate) mod living_docs_ledger;
 pub(crate) mod model;

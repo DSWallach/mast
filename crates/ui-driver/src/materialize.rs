@@ -263,6 +263,35 @@ async fn outline(client: &mast_rpc::RpcClient, params: Value) -> Result<Value, S
         .map_err(|e| e.to_string())
 }
 
+/// The `needs-you-ask` preset: chat 0, "Review the workspace", asks a question on item 3, as its agent
+/// would with `work_outline_create_user_action_request`. The request id derives from the fixed
+/// operation id, so it does not depend on the seed (`NEEDS_YOU_ASK_REQUEST_ID` in the scenario).
+fn seed_needs_you_ask(workspace: &mast_engine::WorkspaceHost, world: &SmallWorld) -> Result<(), String> {
+    use mast_proto::work_outline_user_actions::{UserActionKind, UserActionPriority};
+    use mast_proto::{CreateUserActionRequestParams, UserActionRequestOrigin, WorkOutlineActor, WorkOutlineActorKind};
+    let chat = &world.chats[0];
+    let actor = WorkOutlineActor {
+        kind: WorkOutlineActorKind::Agent,
+        device_id: workspace.device_id().to_owned(),
+        chat_id: Some(chat.id.clone()),
+        message_id: None,
+    };
+    let mutation = mast_proto::WorkOutlineMutation::CreateUserActionRequest(CreateUserActionRequestParams {
+        options: Vec::new(),
+        links: Vec::new(),
+        facts: Vec::new(),
+        kind: Some(UserActionKind::Ask),
+        priority: Some(UserActionPriority::Blocking),
+        work_item_id: world.items[3].id.clone(),
+        origin: UserActionRequestOrigin { chat_id: chat.id.clone(), ..Default::default() },
+        text: "Should search match chat titles only, or transcripts too?".into(),
+        info: None,
+        dedupe_key: Some("needs-you-ask-search-scope".into()),
+        operation_id: "needs-you-ask-request".into(),
+    });
+    workspace.work_outline_mutate(&mutation, &actor, &[]).map(|_| ()).map_err(|e| format!("{e:?}"))
+}
+
 /// The `item-model-defaults` preset: one item becomes a project, and the Space gets a Worker model
 /// and effort, so the project's Models section has something to inherit and Start Chat has a
 /// default to prefill from. Both go through the same mutations the UI sends.
@@ -868,6 +897,10 @@ pub(crate) async fn materialize_engine(
             )
             .await?;
         }
+    }
+    // After the assignments: an agent's Ask needs its Chat on the item.
+    if world.preset == SmallWorld::NEEDS_YOU_ASK {
+        seed_needs_you_ask(&core.workspace, world)?;
     }
     if let Some(shape) = &world.shape {
         for index in 0..shape.friction_reports {

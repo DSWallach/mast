@@ -1352,7 +1352,9 @@ impl Render for WorkItemDetails {
         let header = self.render_breadcrumb_header(&item, &snapshot, close, &theme, cx);
         let title = self.render_title(&item, &theme, cx);
         let title_synced = self.linear_sync_marker(&item, &snapshot, mast_proto::linear::SYNC_FIELD_TITLE, &theme);
+        let path_line = self.render_path_line(&item, &snapshot, &theme);
         let status_chips = self.render_header_chips(&item, &snapshot, &theme, cx);
+        let rail = self.render_glance_rail(&item, &snapshot, &theme, cx);
         let action_bar = self.render_action_bar(&item, &snapshot, &theme, cx);
         let work = vec![
             self.render_required_actions_section(&snapshot, &theme, cx),
@@ -1394,16 +1396,27 @@ impl Render for WorkItemDetails {
             )
         };
         let error = self.error.clone();
+        let sections = [
+            section_group("details-group-work", "Work", work, &theme),
+            section_group("details-group-models", "Models", models, &theme),
+            section_group("details-group-context", "Context", context, &theme),
+            section_group("details-group-project", "Project", project, &theme),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+        let sections = match rail {
+            Some(rail) => vec![crate::components::page_with_side_column(sections, rail, &theme).into_any_element()],
+            None => sections,
+        };
         shell_frame.child(header).child(
             crate::components::outline_details_body(&theme)
+                .children(path_line)
                 .child(title)
                 .children(title_synced)
                 .child(status_chips)
                 .child(action_bar)
-                .children(section_group("details-group-work", "Work", work, &theme))
-                .children(section_group("details-group-models", "Models", models, &theme))
-                .children(section_group("details-group-context", "Context", context, &theme))
-                .children(section_group("details-group-project", "Project", project, &theme))
+                .children(sections)
                 .when_some(error, |el, error| {
                     el.child(
                         crate::components::outline_detail_text(error, 11.0, theme.warning, &theme)

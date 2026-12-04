@@ -83,6 +83,11 @@ pub struct StyleTokens {
     pub body_size: Option<f32>,
     pub title_size: Option<f32>,
     pub display_size: Option<f32>,
+    /// Needs-you cards stop growing at this height (340 / 232 / 340 px);
+    /// the header and action row stay pinned and the body scrolls.
+    pub needs_card_max_h: f32,
+    /// Command blocks inside a card show this many lines before "Show all".
+    pub needs_card_mono_lines: usize,
 }
 
 /// Optional values preserve each existing primitive's Minimal metrics.
@@ -153,6 +158,14 @@ pub struct StyleBehavior {
     /// window and the page's own content docks along the bottom (R7).
     pub pane_dock: bool,
     pub walkthrough_rail: bool,
+    /// Secondary entries, groups and columns are shown (Minimal and Guided);
+    /// Compact drops them: the palette's Items group, the popover's log tail
+    /// and finished rows, the rail row's hover actions (R9, R10, R19).
+    pub secondary_surfaces: bool,
+    /// Pages keep a side column beside their main list: the item page's
+    /// glance rail and the origin-chat column on Needs you. Compact drops it
+    /// and folds what it holds into the page header or behind a button.
+    pub side_column: bool,
     /// D-70: the right pane wears its own accent-tinted fill (`--pane`).
     /// Minimal and Guided only; Compact has no right pane.
     pub pane_fill: bool,
@@ -196,6 +209,8 @@ impl UiStyle {
             body_size: None,
             title_size: None,
             display_size: None,
+            needs_card_max_h: 340.0,
+            needs_card_mono_lines: 4,
         },
         design_roles: crate::style_overrides::DesignRoles::NONE,
         behavior: StyleBehavior {
@@ -212,6 +227,8 @@ impl UiStyle {
             outline_columns: false,
             pane_dock: false,
             walkthrough_rail: false,
+            secondary_surfaces: true,
+            side_column: true,
             pane_fill: true,
             secondary_columns: true,
             detail_columns: false,
@@ -240,6 +257,8 @@ impl UiStyle {
             body_size: None,
             title_size: None,
             display_size: None,
+            needs_card_max_h: 232.0,
+            needs_card_mono_lines: 3,
         },
         design_roles: crate::style_overrides::DesignRoles::NONE,
         behavior: StyleBehavior {
@@ -256,6 +275,8 @@ impl UiStyle {
             outline_columns: true,
             pane_dock: true,
             walkthrough_rail: true,
+            secondary_surfaces: false,
+            side_column: false,
             pane_fill: false,
             secondary_columns: false,
             detail_columns: false,
@@ -283,6 +304,8 @@ impl UiStyle {
             body_size: None,
             title_size: None,
             display_size: None,
+            needs_card_max_h: 340.0,
+            needs_card_mono_lines: 4,
         },
         design_roles: crate::style_overrides::DesignRoles::NONE,
         behavior: StyleBehavior {
@@ -299,6 +322,8 @@ impl UiStyle {
             outline_columns: false,
             pane_dock: false,
             walkthrough_rail: false,
+            secondary_surfaces: true,
+            side_column: true,
             pane_fill: true,
             secondary_columns: true,
             detail_columns: true,
@@ -360,6 +385,8 @@ impl UiStyle {
         style.tokens.rail_width = layout_style.tokens.rail_width;
         style.tokens.control_size = layout_style.tokens.control_size;
         style.tokens.control_icon_size = layout_style.tokens.control_icon_size;
+        style.tokens.needs_card_max_h = layout_style.tokens.needs_card_max_h;
+        style.tokens.needs_card_mono_lines = layout_style.tokens.needs_card_mono_lines;
         style.behavior = layout_style.behavior;
         style
     }
@@ -766,6 +793,16 @@ mod tests {
             // List rows (28 px base plus the layout delta) match the sidebar rows.
             assert_eq!(28.0 + style.tokens.outline_row_delta, row, "{layout:?} list row");
         }
+        // Needs-you card cap: 340 px and 4 command lines; Compact 232 px and 3.
+        for (layout, max_h, lines) in [
+            (UiLayout::Minimal, 340.0, 4),
+            (UiLayout::Compact, 232.0, 3),
+            (UiLayout::Guided, 340.0, 4),
+        ] {
+            let style = UiStyle::resolve(UiStyleId::Default, layout);
+            assert_eq!(style.tokens.needs_card_max_h, max_h, "{layout:?} card cap");
+            assert_eq!(style.tokens.needs_card_mono_lines, lines, "{layout:?} command lines");
+        }
         // Compact renders 13 px base text at 12 px.
         assert!((13.0 * UiStyle::COMPACT.tokens.type_scale - 12.0).abs() < 1e-4);
     }
@@ -891,6 +928,8 @@ mod tests {
                 outline_columns: false,
                 pane_dock: false,
                 walkthrough_rail: false,
+                secondary_surfaces: true,
+                side_column: true,
                 pane_fill: true,
                 secondary_columns: true,
                 detail_columns: false,

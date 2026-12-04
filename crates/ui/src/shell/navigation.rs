@@ -281,6 +281,17 @@ impl Shell {
         }
     }
 
+    /// Open the Overview with `chat_id` in its right-hand chat panel. The
+    /// panel opens deferred: `open_chat_panel` updates the Shell, which is
+    /// still being updated while this runs.
+    pub(crate) fn open_chat_in_overview_pane(&mut self, chat_id: String, cx: &mut Context<Self>) {
+        let page = self.ensure_overview_page(cx);
+        self.open_overview(cx);
+        cx.defer(move |cx| {
+            page.update(cx, |overview, cx| overview.open_chat_panel(chat_id, cx));
+        });
+    }
+
     pub(crate) fn open_overview(&mut self, cx: &mut Context<Self>) {
         self.command_palette = None;
         self.reveal_overview_navigation(cx);

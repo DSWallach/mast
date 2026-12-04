@@ -157,6 +157,9 @@ The first T1 and T2 workers ran in-session and stopped at a session restart. The
   - D2: the leave guard can fire when the host normalises fields on a toggle; compare against the normalised values.
   - D3: trimming name and cwd counts trailing spaces as edits; compare trimmed values.
 - Modifier audit (from T6 review 4f63a3ab): "open in new pane" and other ⌘ shortcuts must use `Modifiers::secondary()` (⌘ on Mac, Ctrl elsewhere), not `modifiers.platform` (Super off Mac). T6 fixes its own handlers and running_ui.rs:341. Audit the remaining `modifiers.platform` uses that predate the overhaul: changes/file_list.rs:1083, changes/ref_and_checkout_menus.rs:100/229, changes/ref_picker.rs:104, pickers.rs:3931/3941, popover/choice_menu.rs:88, settings/appearance.rs:837/2239. Some may be correct as is (for example, "no modifier held" guards).
+- Living-docs table scroll cue (T12b review 63d6428c): GPUI draws no horizontal scrollbar, so a narrow pane hides columns with no hint. Add a right-edge (and, once scrolled, left-edge) fade on `#living-docs-table-scroll` from its ScrollHandle, and drop Since, Watch and Class by width below the table's minimum width. Include a narrow preview and a unit test for the fade rule.
+- Needs-you origin chat tail, multi-turn (R13, from T7): T7 now shows the origin chat's last message (Chat.last_message_preview through origin_tail, per review f426a94a). Later, fetch the last few turns of origin.chatId for the side card, cached per request and independent of the selected chat (mast-ui keeps only the selected chat's transcript in state.prepared_transcripts).
+- T7 review nits (f426a94a, 7a9cdcb1): the capped rule lags one frame; section_is_open ignores the layout; the docked Items title is about 70 px; native approvals are counted under Asks; add tests for a many-option wizard and the Compact 232 px cap.
 
 ## After D-70 is approved
 
@@ -300,7 +303,7 @@ When the Manager lands those branches, the merge is already in, so it lands clea
 | T10 | 427df61f | 876f132b | work/uio-t10-directives |
 | T11 | 43a7450b | d873acfa | work/uio-t11-swarm-matrix |
 
-T4, T4b, T5, T9a and T8 are merged (4beac82f9, 970d8bb70, 7800a849b, 652e03eeb, 68159dc66). T11 is reviewed CLEAR at 7e15549df and lands last. Merge order: T5, T9a, T8 (T8 carries T9a), then T6, T7, T12b, T10, T11 and T9b as they clear.
+T4, T4b, T5, T9a, T8, T6 and T7 are merged (4beac82f9, 970d8bb70, 7800a849b, 652e03eeb, 68159dc66, 097b5bd93, 5b95f8e62). T11 is reviewed CLEAR at 7e15549df and lands last. Merge order (from 2026-12-04, one worker and one reviewer at a time): T7, T12b, TM (main v0.3.13 / Manager-UI merge, in chat 43a7450b), T10 (cap rework), T9b (d5c0279e9, unreviewed; chat 0d7d11c8), T11, the follow-up batch, T13, then T14 and the release.
 - **Engine data gaps found by the page tickets:**
   - token usage needs per-model prices (`GetPricingStatus`) and a per-model usage split, so T9a can show a cost column;
   - tool calls have no recorded durations (T6);
@@ -310,4 +313,6 @@ T4, T4b, T5, T9a and T8 are merged (4beac82f9, 970d8bb70, 7800a849b, 652e03eeb, 
   1. Rail hover open, pin and archive on chat and item rows: work_outline/outline_view.rs render_row and components/outline_parts/rows.rs, gated on secondary_surfaces, with the D-68 stripe only.
   2. Flat View options menu per mockup 02-outline: shell/spaces/sidebar_view_menu.rs. "Pinned always visible" has no setting yet.
   3. Composer effort, context and Auto/Ask controls on top of T5's dock.
+  4. A distinct ⌘↩ / ⌘-click on a chat (palette, running popover, rail): open it in the right pane in Minimal and Guided (D-70), and as the main window with the dock in Compact. In T6, ⌘↩ = ↩, because the Shell's Overview is in_sidebar and open_chat_panel opens the chat route.
+  5. Reword the Guided legend "open in right pane" (true only for items and artifacts until item 4 lands).
   Each needs a ui-flow plus previews in all 3 layouts.

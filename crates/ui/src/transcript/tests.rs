@@ -5680,3 +5680,47 @@ fn empty_text_parts_produce_no_rows() {
     );
     assert!(rows_for_entry(&entry, false, &mut parse).is_empty());
 }
+
+#[test]
+fn folded_tool_row_counts_output_lines_and_edit_stats() {
+    let output = (0..40)
+        .map(|i| format!("l{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let detail = tool_detail(Some(&output), None, None);
+    assert_eq!(
+        tool_count_label(detail.as_ref()).as_deref(),
+        Some("40 lines")
+    );
+    let one = tool_detail(Some("only"), None, None);
+    assert_eq!(tool_count_label(one.as_ref()).as_deref(), Some("1 line"));
+    let many = ToolDetail::Output {
+        lines: vec!["x".into()],
+        truncated_by: 4_099,
+    };
+    assert_eq!(tool_count_label(Some(&many)).as_deref(), Some("4.1k lines"));
+    let stats = ToolDetail::Stats {
+        stats: Arc::new(vec![
+            mast_doc::ToolDiffStat {
+                path: "a.rs".into(),
+                additions: 4,
+                deletions: 1,
+            },
+            mast_doc::ToolDiffStat {
+                path: "b.rs".into(),
+                additions: 2,
+                deletions: 1,
+            },
+        ]),
+    };
+    assert_eq!(
+        tool_count_label(Some(&stats)).as_deref(),
+        Some("+6 \u{2212}2")
+    );
+    let thought = ToolDetail::Thought {
+        lines: Vec::new(),
+        truncated_by: 0,
+    };
+    assert_eq!(tool_count_label(Some(&thought)), None);
+    assert_eq!(tool_count_label(None), None);
+}
