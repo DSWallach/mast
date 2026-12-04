@@ -10813,6 +10813,58 @@ async fn a_forwarded_held_row_does_not_wake_the_successor() {
     rig.core.shutdown().await;
 }
 
+/// Held rows reach a successor whose first command was still pending when
+/// the predecessor's queue was forwarded. `kick`: the successor's command
+/// drain wakes the predecessor (the backoff is off). Otherwise the kick is
+/// lost and the capped backoff alone moves the rows.
+async fn held_rows_follow_a_pending_successor(kick: bool) {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let source = launch(&rig, &manager_params(&rig, "pending-successor", "Initial project priority")).await.unwrap().chat_id;
+    wait_for(|| manager_chat(&rig).as_deref() == Some(source.as_str()), "Manager role").await;
+    settle(&rig, &source).await;
+    let (holding, waited) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(false)));
+    let (hold, wait, owner) = (holding.clone(), waited.clone(), source.clone());
+    rig.core.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(move |event, chat| match event {
+        // Every chat but the source dispatches late: the successor's first command stays pending.
+        "hold_command_drain" => chat != owner && hold.load(SeqCst),
+        "queue_forward_waits" => { wait.store(true, SeqCst); false }
+        "drop_forward_kick" => !kick,
+        "no_forward_backoff" => kick,
+        _ => false,
+    })));
+    rig.mock.hold_matching(Some("Recent decision context"));
+    rig.client.call(methods::CONTINUE_CHAT_FOR_WORK_ITEM, json!({ "chatId": source, "prompt": { "text": "Recent decision context" }, "operationId": "pending-held-turn" })).await.unwrap();
+    wait_for(|| rig.core.sessions.turn_in_flight(&source), "threshold turn start").await;
+    for (id, text) in [("held-1", "held one"), ("held-2", "held two")] {
+        rig.core.doc_host.hold_message(&source, id, text, "peer-chat").await.unwrap();
+    }
+    rig.core.doc_host.open(&source).unwrap().doc().update_context_usage(Some(92), Some(100)).unwrap();
+    rig.mock.hold_matching(None);
+    rig.mock.release();
+    wait_for(|| manager_chat(&rig).is_some_and(|chat| chat != source), "automatic successor").await;
+    let successor = manager_chat(&rig).unwrap();
+    wait_for(|| waited.load(SeqCst), "the forward to wait for the successor's first command").await;
+    assert!(held_queue_ids(&rig, &successor).is_empty(), "nothing moves while its first command is pending");
+    holding.store(false, SeqCst);
+    let handle = rig.core.doc_host.open(&successor).unwrap();
+    rig.core.doc_host.drain_commands(&handle).await;
+    wait_for(|| held_queue_ids(&rig, &successor) == ["held-1", "held-2"], "the held rows at the successor").await;
+    assert!(held_queue_ids(&rig, &source).is_empty());
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_successors_first_command_kicks_the_held_rows_forward() {
+    held_rows_follow_a_pending_successor(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_kick_still_moves_the_held_rows_on_the_capped_backoff() {
+    held_rows_follow_a_pending_successor(false).await;
+}
+
 // ---------------------------------------------------------------------------
 // Hand-off termination: after takeover only the successor can act
 // (docs/internal/handoff/handoff-termination-expected-outcomes.md)

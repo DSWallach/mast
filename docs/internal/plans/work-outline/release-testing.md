@@ -60,6 +60,23 @@ against 5 under nextest at v0.3.0; see `docs/internal/testing/baseline-2026-11-2
 fast with that message under plain `cargo test`; `MAST_ALLOW_SHARED_PROCESS_ENV_TESTS=1` runs one alone.
 `provenance_budget` asserts exact git-spawn counts, so nextest runs it exclusively.
 
+**Wall-clock budgets run only in the budget step.** `work_outline_rpc::mutations_stay_fast_on_a_large_local_registry`,
+`workspace_files::symbols::tests::checkout_index_budget_and_no_changes` and the UI's
+`layout_budget_reuses_revision_and_bucket` print their times in parallel suites but enforce their budgets only
+with `MAST_LATENCY_BUDGETS` set, one test at a time: on a loaded host a parallel run cannot tell a slow
+machine from a slow change. `scripts/run_release_tests.sh` runs them in its budget step (after a pass, before
+the perf-gate stamp). Run that step on its own, for example at landing:
+
+```
+MAST_LATENCY_BUDGETS=1 cargo nextest run --profile release -p mast-engine --test-threads 1 --no-capture \
+  -E '(binary(engine) & test(/^work_outline_rpc::mutations_stay_fast_on_a_large_local_registry$/)) | (kind(lib) & test(/^workspace_files::symbols::tests::checkout_index_budget_and_no_changes$/))'
+MAST_LATENCY_BUDGETS=1 cargo test -p mast-ui --lib layout_budget_reuses_revision_and_bucket -- --test-threads=1
+```
+
+On the desktop, run them in a slot with `scripts/remote-cargo.sh start --admit --checkout ...` and
+`env.MAST_LATENCY_BUDGETS` set through cargo: `cargo --config 'env.MAST_LATENCY_BUDGETS="1"' nextest run ...`
+(the runner passes only a cargo command, not an environment).
+
 Run a module with `cargo nextest run -p mast-engine -E 'test(/^agent_tools::/)'`.
 For libtest, use `cargo test -p mast-engine --test engine agent_tools:: -- --test-threads=1`.
 The single thread matters because some integration tests change process-wide state.

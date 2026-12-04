@@ -3604,6 +3604,7 @@ impl DocHost {
             .map_or(true, |commands| commands.iter().any(|command| command.status == SessionCommandStatus::Pending))
         {
             lock(&self.inner.forward_waiters).entry(target.clone()).or_default().insert(source.to_owned());
+            self.test_hook("queue_forward_waits", source);
             return QueueForward::Retry;
         }
         // The queue may have changed (a synced edit, a new gate) while this
@@ -4012,12 +4013,17 @@ impl DocHost {
     /// Try the forward again after a message could not be moved: one pending
     /// retry per chat, waiting 1s, 2s, 4s and so on up to a minute while it
     /// keeps failing (the row stays queued and visible meanwhile).
+    /// The fallback when no kick comes (`forward_waiters`): capped low, so a
+    /// lost kick delays the rows by seconds and never strands them.
     fn retry_queue_forward_later(&self, handle: &Arc<ChatDocHandle>) {
-        if handle.forward_retry_armed.swap(true, Ordering::AcqRel) {
+        const MAX_DELAY_SECS: u64 = 8;
+        if self.test_hook("no_forward_backoff", &handle.chat_id)
+            || handle.forward_retry_armed.swap(true, Ordering::AcqRel)
+        {
             return;
         }
-        let attempt = handle.forward_failures.fetch_add(1, Ordering::AcqRel).min(6);
-        let delay = std::time::Duration::from_secs((1u64 << attempt).min(60));
+        let attempt = handle.forward_failures.fetch_add(1, Ordering::AcqRel).min(3);
+        let delay = std::time::Duration::from_secs((1u64 << attempt).min(MAX_DELAY_SECS));
         let host = self.clone();
         let handle = handle.clone();
         self.spawn_worker(async move {
@@ -7295,6 +7301,9 @@ impl DocHost {
     /// Once `handle`'s chat has no pending command, drain the predecessors whose
     /// queue forward waited for it (see `forward_waiters`).
     fn kick_forward_waiters(&self, handle: &ChatDocHandle) {
+        if self.test_hook("drop_forward_kick", &handle.chat_id) {
+            return;
+        }
         if !lock(&self.inner.forward_waiters).contains_key(&handle.chat_id)
             || handle.doc.read_commands().map_or(true, |commands| {
                 commands.iter().any(|command| command.status == SessionCommandStatus::Pending)
