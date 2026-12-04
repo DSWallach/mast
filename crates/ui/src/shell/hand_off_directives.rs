@@ -141,7 +141,7 @@ pub(super) fn block(
         BlockState::Hidden => None,
         BlockState::Failed => Some(
             div()
-                .mt(px(12.0))
+                .mb(px(10.0))
                 .debug_selector(|| "hand-off-directive-error".into())
                 .text_size(crate::typography::ui_rems(crate::typography::CAPTION_SIZE))
                 .text_color(theme.text_muted)
@@ -173,56 +173,67 @@ pub(super) fn block(
                         .child(body),
                 );
             }
-            let checkbox = div()
-                .id("hand-off-directive-accept")
-                .debug_selector(|| "hand-off-directive-accept".into())
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_hand_off_directive_accept(cx)))
-                .child(SharedString::from(if directives.accept { "\u{2611} Accept all" } else { "\u{2610} Accept all" }));
+            use crate::components::dialog_parts as parts;
+            let checkbox = parts::dialog_check(
+                theme,
+                "hand-off-directive-accept",
+                directives.accept,
+                parts::label_for(theme, "Accept all waiting rows before handing off", "Accept all waiting rows"),
+            )
+            .debug_selector(|| "hand-off-directive-accept".into())
+            .mb(px(10.0))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_hand_off_directive_accept(cx)));
+            let open_diff = crate::components::button_disabled(
+                "hand-off-directive-open-diff",
+                "Open diff",
+                crate::components::ButtonVariant::Ghost,
+                crate::components::ButtonSize::Sm,
+                theme,
+                submitting,
+            )
+            .debug_selector(|| "hand-off-directive-open-diff".into())
+            .when(!submitting, |el| {
+                el.on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_directive_diff(space_id.clone(), project.clone(), cx)
+                }))
+            });
+            // Compact keeps the counts and Open diff; the rows are Minimal and Guided only.
+            let show_rows = parts::shows_optional(theme);
             Some(
                 div()
                     .debug_selector(|| "hand-off-directive-diff".into())
-                    .mt(px(12.0))
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
-                    .child(rows::text("Directive changes", 11.0, theme.text_muted).font_weight(gpui::FontWeight::SEMIBOLD))
-                    .child(rows::chips_row(&block.chips, "", theme))
                     .child(
-                        div()
-                            .id("hand-off-directive-rows")
-                            .debug_selector(|| "hand-off-directive-rows".into())
-                            .min_w_0()
-                            .max_h(px(ROWS_MAX_HEIGHT))
-                            .overflow_y_scroll()
-                            .child(listed.debug_selector(|| "hand-off-directive-rows-content".into())),
+                        parts::dialog_callout(theme).mb(px(10.0)).child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child("Directive changes:"))
+                                .child(rows::chips_row(&block.chips, "", theme))
+                                .child(open_diff),
+                        ),
                     )
-                    .when(block.more > 0, |el| {
-                        el.child(rows::text(format!("and {} more", block.more), 10.5, theme.text_faint))
+                    .when(show_rows, |el| {
+                        el.child(
+                            div()
+                                .id("hand-off-directive-rows")
+                                .debug_selector(|| "hand-off-directive-rows".into())
+                                .min_w_0()
+                                .mb(px(6.0))
+                                .max_h(px(ROWS_MAX_HEIGHT))
+                                .overflow_y_scroll()
+                                .child(listed.debug_selector(|| "hand-off-directive-rows-content".into())),
+                        )
+                        .when(block.more > 0, |el| {
+                            el.child(rows::text(format!("and {} more", block.more), 10.5, theme.text_faint).mb(px(6.0)))
+                        })
                     })
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                crate::components::button_disabled(
-                                    "hand-off-directive-open-diff",
-                                    "Open diff",
-                                    crate::components::ButtonVariant::Secondary,
-                                    crate::components::ButtonSize::Sm,
-                                    theme,
-                                    submitting,
-                                )
-                                .debug_selector(|| "hand-off-directive-open-diff".into())
-                                .when(!submitting, |el| {
-                                    el.on_click(cx.listener(move |this, _, _, cx| {
-                                        this.open_directive_diff(space_id.clone(), project.clone(), cx)
-                                    }))
-                                }),
-                            )
-                            .child(checkbox),
-                    )
+                    .child(checkbox)
                     .into_any_element(),
             )
         }

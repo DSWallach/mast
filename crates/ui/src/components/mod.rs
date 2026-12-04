@@ -21,6 +21,7 @@ pub(crate) use settings_parts::{
     settings_theme_miniature, settings_unarchive_action, settings_warning_strip,
 };
 
+pub(crate) mod dialog_parts;
 mod help_card_parts;
 pub use help_card_parts::help_card;
 mod outline_parts;
@@ -28,9 +29,11 @@ mod changes_parts;
 pub(crate) use changes_parts::*;
 pub use outline_parts::*;
 pub(crate) use outline_parts::{outline_proposal_diff, outline_revision_line};
+pub(crate) mod dock_parts;
 pub(crate) mod shell_parts;
 pub(crate) mod side_chat_parts;
 pub(crate) mod scheduled_task_parts;
+pub(crate) mod table_parts;
 pub(crate) mod quota_parts;
 pub(crate) mod swarm_parts;
 
