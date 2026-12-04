@@ -785,7 +785,9 @@ async fn each_tool_is_allowed_or_denied_per_the_agent_policy() {
     })).await.unwrap();
     assert_eq!(snapshot(&rig).item(&root_a).unwrap().waiting_until, Some(1800000000000));
     assert_eq!(snapshot(&rig).item(&root_a).unwrap().waiting_reason.as_deref(), Some("Observe"));
-    assert!(tool(&rig, &token, "work_outline_set_status", json!({"waitingUntil": null})).await.is_err());
+    // Without a key, clearing a wait derives one for this turn (C04).
+    tool(&rig, &token, "work_outline_set_status", json!({"waitingUntil": null})).await.unwrap();
+    assert_eq!(snapshot(&rig).item(&root_a).unwrap().waiting_until, None);
     tool(&rig, &token, "work_outline_set_status", json!({
         "waitingUntil": null, "waitingReason": null, "idempotencyKey": "wait-clear"
     })).await.unwrap();
@@ -977,19 +979,8 @@ async fn retries_with_one_key_dedupe_across_runs_and_conflict_on_new_inputs() {
     .await
     .unwrap();
 
-    let err = tool(
-        &rig,
-        first.token(),
-        "work_outline_create_child",
-        json!({ "title": "Step" }),
-    )
-    .await
-    .unwrap_err();
-    assert!(
-        err.contains("agent-tools/invalid") && err.contains("idempotencyKey"),
-        "{err}"
-    );
-
+    // A keyless call derives its key (covered elsewhere); this test is about
+    // explicit keys.
     let args = json!({ "title": "Step", "idempotencyKey": "step-1" });
     let a = tool(
         &rig,
