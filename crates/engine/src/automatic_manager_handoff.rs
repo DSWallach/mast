@@ -388,7 +388,9 @@ fn start_inner(
                 // last message may have stated is asked once (IS-T2). Workers
                 // and the assistant are not nagged. The same message goes to the
                 // unrecorded-decision suggestion (T6) when it is on.
-                if coordinator || matches!(role.role, StandingRoleKind::Manager | StandingRoleKind::Lead) {
+                if coordinator
+                    || matches!(role.role, StandingRoleKind::Manager | StandingRoleKind::Lead | StandingRoleKind::Coordinator)
+                {
                     crate::directives::nudge::after_coordinating_turn(
                         &host,
                         &workspace,
