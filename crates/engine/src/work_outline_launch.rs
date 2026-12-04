@@ -37,7 +37,7 @@ use std::sync::{Arc, Mutex};
 use mast_doc::{RowState, SessionCommandPayload, SessionCommandStatus};
 use mast_proto::work_outline::{WorkOutlineErrorCode, derive_id, roles};
 use mast_proto::{
-    ApplyInstructionRevisionParams, AssignChatToWorkItemParams, ChatConfig,
+    ApplyInstructionRevisionParams, AssignChatToWorkItemParams, ChatConfig, RemoveChatFromWorkItemParams,
     ContinueChatForWorkItemParams, ContinueChatForWorkItemReply, CreateChatForWorkItemParams,
     CreateChatForWorkItemReply, CreateInstructionRevisionParams, ExecutionHostCapabilities,
     ExecutionOverride, ExecutionScope, ExecutionValidationError, InstructionApplicationReason,
@@ -1612,19 +1612,26 @@ impl WorkItemLaunchService {
             .inspect_err(|_| restore_target())?;
         }
         let restore_assignment = || {
-            if let Some(previous) = target_item.as_deref().filter(|previous| *previous != item) {
-                let back = self.mutate(WorkOutlineMutation::AssignChatToWorkItem(AssignChatToWorkItemParams {
-                    chat_id: target.to_owned(),
-                    work_item_id: previous.to_owned(),
-                    operation_id: derive_id(operation_id, "role-move-assignment-undo"),
-                }));
+            if target_item.as_deref() != Some(item.as_str()) {
+                let undo_op = derive_id(operation_id, "role-move-assignment-undo");
+                let back = match target_item.as_deref() {
+                    Some(previous) => self.mutate(WorkOutlineMutation::AssignChatToWorkItem(AssignChatToWorkItemParams {
+                        chat_id: target.to_owned(),
+                        work_item_id: previous.to_owned(),
+                        operation_id: undo_op,
+                    })),
+                    None => self.mutate(WorkOutlineMutation::RemoveChatFromWorkItem(RemoveChatFromWorkItemParams {
+                        chat_id: target.to_owned(),
+                        operation_id: undo_op,
+                    })),
+                };
                 if let Err(undo) = back {
                     tracing::warn!(%source, %target, error = ?undo, "could not restore the target's item after a failed role move");
                 }
             }
         };
-        let workers = match wakes.hand_off_orchestrator_without_delivery(source, target, source).await {
-            Ok(workers) => workers,
+        let (workers, lead_moved) = match wakes.hand_off_orchestrator_tracked(source, target, source).await {
+            Ok(moved) => moved,
             Err(detail) => {
                 restore_assignment();
                 restore_target();
@@ -1632,10 +1639,13 @@ impl WorkItemLaunchService {
             }
         };
         let rotated = self.workspace.rotate_standing_role_for_chat(source, target).map_err(|detail| {
-            // The registry still names the source: give it its workers back,
-            // then return the target's item and parent.
-            if let Err(undo) = self.workspace.reparent_chat_children(target, source)
-                .and_then(|back| wakes.undo_orchestrator_hand_off(source, target, &back))
+            // The registry still names the source: give it back exactly the
+            // workers (and any paired peer Lead) this move took, clear the
+            // hand-off recorded on the target, then return the target's item
+            // and parent. Chats the target held before stay with it.
+            if let Err(undo) = self.workspace.undo_chat_hand_off(source, target, &workers)
+                .and_then(|_| wakes.undo_orchestrator_hand_off(source, target, &workers))
+                .and_then(|()| if lead_moved { wakes.give_lead_back(source, target) } else { Ok(()) })
             {
                 tracing::warn!(%source, %target, error = %undo, "could not return workers after a failed role move");
             }

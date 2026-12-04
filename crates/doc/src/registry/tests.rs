@@ -372,6 +372,27 @@ fn hand_off_chat_children_records_provenance_and_replays() {
     assert_eq!(provenance["at"], 123);
 }
 
+#[test]
+fn undo_chat_hand_off_returns_only_the_moved_workers_and_clears_the_record() {
+    let mut doc = RegistryDoc::new("dev-a");
+    for (id, parent) in [("source", None), ("destination", None), ("worker", Some("source")), ("own", Some("destination"))] {
+        let mut row = chat(id, "dev-a");
+        row.space_id = Some("space".into());
+        row.parent_chat_id = parent.map(Into::into);
+        doc.upsert_chat(&row).unwrap();
+    }
+    let (workers, _) = doc.hand_off_chat_children("source", "destination", "source", 1).unwrap();
+    assert_eq!(workers, ["worker"]);
+    assert_eq!(doc.undo_chat_hand_off("source", "destination", &workers).unwrap(), ["worker"]);
+    let parent = |doc: &RegistryDoc, id: &str| doc.chat(id).unwrap().unwrap().parent_chat_id;
+    assert_eq!(parent(&doc, "worker").as_deref(), Some("source"));
+    assert_eq!(parent(&doc, "own").as_deref(), Some("destination"), "a chat the destination held before stays");
+    assert_eq!(doc.hand_off_successor("source"), None);
+    assert!(!doc.hand_off_recorded("source", "destination"));
+    // A fresh hand-off into the same destination is not taken for a replay.
+    assert_eq!(doc.hand_off_chat_children("source", "destination", "source", 2).unwrap(), (workers, false));
+}
+
 // Two chats with no Space on one device hand off (the Mast Manager); an
 // empty Space id counts as none. Another device, or one chat in a Space,
 // still refuses.

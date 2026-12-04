@@ -1839,14 +1839,28 @@ impl OrchestratorWakes {
     }
 
     pub(crate) async fn hand_off_orchestrator_without_delivery(&self, from: &str, to: &str, actor: &str) -> Result<Vec<String>, String> {
+        self.hand_off_orchestrator_tracked(from, to, actor).await.map(|(workers, _)| workers)
+    }
+
+    /// As `hand_off_orchestrator_without_delivery`, also saying whether this
+    /// call moved a paired peer's Lead to `to` (so an undo can give it back).
+    pub(crate) async fn hand_off_orchestrator_tracked(&self, from: &str, to: &str, actor: &str) -> Result<(Vec<String>, bool), String> {
         let this = self.clone();
         let (from, to, actor) = (from.to_owned(), to.to_owned(), actor.to_owned());
         tokio::task::spawn_blocking(move || this.hand_off_orchestrator_blocking(&from, &to, &actor)).await
             .map_err(|error| format!("wake hand-off worker failed: {error}"))?
     }
 
-    fn hand_off_orchestrator_blocking(&self, from: &str, to: &str, actor: &str) -> Result<Vec<String>, String> {
-        let workers = {
+    /// Give a paired peer's Lead that a hand-off moved to `to` back to `from`.
+    pub(crate) fn give_lead_back(&self, from: &str, to: &str) -> Result<(), String> {
+        match self.inner.remote_reports.get() {
+            Some(sink) => sink.transfer_lead(to, from).map(drop),
+            None => Ok(()),
+        }
+    }
+
+    fn hand_off_orchestrator_blocking(&self, from: &str, to: &str, actor: &str) -> Result<(Vec<String>, bool), String> {
+        let (workers, lead_moved) = {
             let mut state = lock(&self.inner.state);
             if lock(&self.inner.event_turns.persistence).as_ref().is_some_and(|persistence| persistence.unavailable.contains(from)) {
                 return Err("wake recovery is blocked for the source chat; restart and retry the hand-off".into());
@@ -1903,9 +1917,9 @@ impl OrchestratorWakes {
                 persistence.write().map_err(|error| format!("could not save transferred wake events: {error}"))?;
             }
             self.persist_checked(&state).map_err(|error| format!("could not save wake settings: {error}"))?;
-            workers
+            (workers, lead_moved)
         };
-        Ok(workers)
+        Ok((workers, lead_moved))
     }
 
     /// A worker report is being delivered to `chat_id`: a wake is queued or

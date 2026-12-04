@@ -217,6 +217,34 @@ async fn a_target_under_another_chat_takes_the_sources_place() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_move_whose_rotation_fails_changes_nothing() {
+    let (rig, _tmp) = host().await;
+    chat(&rig, "lead");
+    rig.core.workspace
+        .create_chat_with_parent("target", Some(SPACE), Some(&rig.core.device_id), None, None, Some("lead".into()))
+        .unwrap();
+    rig.core.workspace
+        .create_chat_with_parent("own-worker", Some(SPACE), Some(&rig.core.device_id), None, None, Some("target".into()))
+        .unwrap();
+    rig.core.workspace.set_fail_role_rotation(true);
+    let error = move_role(&rig, json!({"targetChat":"target","idempotencyKey":"move-fails"})).await.unwrap_err();
+    assert!(error.contains("injected role rotation failure"), "{error}");
+    rig.core.workspace.set_fail_role_rotation(false);
+
+    untouched(&rig);
+    assert_eq!(parent_of(&rig, "target").as_deref(), Some("lead"), "the target keeps its parent");
+    assert_eq!(parent_of(&rig, "own-worker").as_deref(), Some("target"), "the target keeps the chats it held before");
+    assert_eq!(rig.core.workspace.chat_assigned_work_item("target", SPACE), None, "the target gets no item");
+    assert_eq!(rig.core.workspace.handed_off_to("manager"), None, "no hand-off stays recorded");
+
+    // Nothing left behind blocks a later move into the same target.
+    move_role(&rig, json!({"targetChat":"target","idempotencyKey":"move-again"})).await.expect("a new move succeeds");
+    assert_eq!(rig.core.workspace.standing_role_of_chat("target").map(|role| role.role), Some(StandingRoleKind::Manager));
+    assert_eq!(parent_of(&rig, "worker-1").as_deref(), Some("target"));
+    assert_eq!(parent_of(&rig, "own-worker").as_deref(), Some("target"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_archived_target_is_refused() {
     let (rig, _tmp) = host().await;
     chat(&rig, "old");

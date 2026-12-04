@@ -364,6 +364,7 @@ struct WorkspaceHostInner {
     briefing_writes: std::sync::atomic::AtomicBool,
     /// Test hook: `reparent_chat_children` fails while set.
     fail_reparent: std::sync::atomic::AtomicBool,
+    fail_role_rotation: std::sync::atomic::AtomicBool,
 }
 
 /// The refusal for any briefing row write while this build does not
@@ -673,6 +674,7 @@ impl WorkspaceHost {
                 local_authority: std::sync::atomic::AtomicBool::new(local_authority),
                 briefing_writes: std::sync::atomic::AtomicBool::new(mast_proto::capabilities::briefing_enabled()),
                 fail_reparent: std::sync::atomic::AtomicBool::new(false),
+                fail_role_rotation: std::sync::atomic::AtomicBool::new(false),
             }),
         };
         // Persist immediately: after this boot the migration source is never
@@ -1116,10 +1118,22 @@ impl WorkspaceHost {
         self.inner.fail_reparent.store(fail, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Make `rotate_standing_role_for_chat` fail until cleared. For tests of
+    /// that error path.
+    #[doc(hidden)]
+    pub fn set_fail_role_rotation(&self, fail: bool) {
+        self.inner.fail_role_rotation.store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Point `chat_id` at `new_parent` (`None` detaches it); see
     /// `RegistryDoc::set_chat_parent`. `Ok(false)` when nothing changed.
     pub fn set_chat_parent(&self, chat_id: &str, new_parent: Option<&str>, actor: &str, at_ms: i64) -> Result<bool, String> {
         self.mutate(|doc| doc.set_chat_parent(chat_id, new_parent, actor, at_ms))
+    }
+
+    /// See `RegistryDoc::undo_chat_hand_off`.
+    pub fn undo_chat_hand_off(&self, from: &str, to: &str, workers: &[String]) -> Result<Vec<String>, String> {
+        self.mutate(|doc| doc.undo_chat_hand_off(from, to, workers))
     }
 
     pub fn hand_off_chat_children(&self, from: &str, to: &str, actor: &str, at_ms: i64) -> Result<(Vec<String>, bool), String> {
@@ -1579,6 +1593,9 @@ impl WorkspaceHost {
     /// hand-offs are untouched. A replay returns the same role; a source
     /// already replaced by a different chat is an error.
     pub fn rotate_standing_role_for_chat(&self, from: &str, to: &str) -> Result<Option<mast_proto::StandingRole>, String> {
+        if self.inner.fail_role_rotation.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("injected role rotation failure".into());
+        }
         self.mutate(|doc| doc.rotate_standing_role_for_chat(from, to))
     }
 
