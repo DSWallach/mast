@@ -974,7 +974,9 @@ async fn active_worker_keeps_queued_continuation_until_every_window_has_headroom
         "the other limiting window still holds"
     );
 
-    fixture.clock.advance(Duration::from_secs(90));
+    // The reading first, then the clock: a background poll that the advance
+    // makes due must read the new windows, since the fixture's own poll skips
+    // a source that is already being polled.
     fixture.windows(
         Provider::ClaudeCode,
         &[
@@ -982,6 +984,7 @@ async fn active_worker_keeps_queued_continuation_until_every_window_has_headroom
             ("Week", 0.10, Some(week)),
         ],
     );
+    fixture.clock.advance(Duration::from_secs(90));
     fixture.poll();
     fixture.wait_for_start(prompt).await;
     fixture
@@ -2141,6 +2144,19 @@ async fn a_claude_or_codex_probe_error_still_holds_and_a_title_is_deferred() {
     fixture.core.shutdown().await;
 }
 
+/// Polling stays alive while a hold or any run is live: a run of the chat's own
+/// (its title turn) can still be finishing on a loaded host, so wait for it.
+/// A hold that was not dropped keeps this true, which fails the wait.
+async fn wait_for_no_activity(activity: &crate::quota_probes::Activity) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while activity() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("polling activity outlived the hold and every run");
+}
+
 fn held_attempts(fixture: &Fixture) -> bool {
     fixture
         .core
@@ -2169,10 +2185,8 @@ async fn a_cancelled_command_drops_its_hold_and_stops_polling_and_redrain() {
         .unwrap();
     // The polling loop's own activity check is what drops it.
     let activity = fixture.core.sessions.quota_activity(store.clone());
-    assert!(
-        !activity(),
-        "a cancelled hold no longer keeps polling alive"
-    );
+    // A cancelled hold no longer keeps polling alive.
+    wait_for_no_activity(&activity).await;
     assert!(!held_attempts(&fixture));
     assert!(store.quota_held_sources().unwrap().is_empty());
     assert!(store.quota_held_chats(None).unwrap().is_empty());
@@ -2203,7 +2217,7 @@ async fn archiving_a_chat_drops_its_holds() {
         .set_chat_archived(&held.chat_id, true)
         .unwrap();
     let store = fixture.core.doc_host.quota_store();
-    assert!(!fixture.core.sessions.quota_activity(store)());
+    wait_for_no_activity(&fixture.core.sessions.quota_activity(store)).await;
     assert!(!held_attempts(&fixture));
     fixture.core.shutdown().await;
 }
