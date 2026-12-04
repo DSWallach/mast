@@ -188,6 +188,47 @@ fn agents_file_import_reads_command_hooks_with_a_neutral_event() {
     assert!(hook_clauses(Path::new("/x"), "{ not json", None).is_empty());
 }
 
+#[test]
+fn agents_file_import_identical_hook_commands_each_cite_their_own_line() {
+    let text = r#"{
+  "hooks": {
+    "Stop": [
+      { "hooks": [ { "type": "command", "command": "notify" } ] }
+    ],
+    "PreToolUse": [
+      { "matcher": "Bash", "hooks": [ { "type": "command", "command": "notify" } ] },
+      { "matcher": "Bash", "hooks": [ { "type": "command", "command": "notify" } ] }
+    ]
+  }
+}
+"#;
+    let clauses = hook_clauses(Path::new("/h/settings.json"), text, None);
+    let mut cited: Vec<(String, u32)> = clauses
+        .iter()
+        .map(|c| match &c.payload {
+            Payload::Hook(hook) => (hook.event.clone(), c.start_line),
+            _ => panic!("a hook"),
+        })
+        .collect();
+    cited.sort();
+    assert_eq!(
+        cited,
+        [("preToolUse".to_owned(), 7), ("preToolUse".to_owned(), 8), ("stop".to_owned(), 4)]
+    );
+}
+
+#[test]
+fn agents_file_import_flags_a_skill_name_mast_cannot_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let skill = dir.path().join("my skill");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(skill.join("SKILL.md"), "---\ndescription: x\n---\nbody\n").unwrap();
+    let clause = skill_clause(&skill, None).unwrap();
+    let Payload::Skill(payload) = &clause.payload else { panic!("a skill") };
+    assert_eq!(payload.name, "my skill");
+    assert!(payload.problem.as_deref().is_some_and(|p| p.contains("must be 1 to")), "{:?}", payload.problem);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn agents_file_import_fixture_home_gives_one_proposal_per_clause_and_a_second_run_none() {
     let rig = Rig::new();

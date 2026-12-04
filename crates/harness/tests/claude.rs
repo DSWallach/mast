@@ -183,7 +183,7 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"ok"}'
         ..Default::default()
     });
     let mut tools = mast_harness::AgentToolsInjection {
-        claude_worker_setting_sources: None,
+        claude_isolated_worker: false,
         tool_policy: None,
         autonomous_leaf: false,
         server_name: "mast-agent".into(),
@@ -227,7 +227,7 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"ok"}'
     ]));
     assert_eq!(read_argv(), title_argv);
 
-    tools.claude_worker_setting_sources = Some(vec![SettingsSource::Project, SettingsSource::Local]);
+    tools.claude_isolated_worker = true;
     let (worker, _steer, _token) = controls("A");
     let mut req = req;
     req.reasoning = Some(mast_proto::ReasoningLevel::Ultracode);
@@ -363,7 +363,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","result":"ok"}}'
     check("interactive");
 
     let tools = mast_harness::AgentToolsInjection {
-        claude_worker_setting_sources: Some(vec![SettingsSource::User, SettingsSource::Project]),
+        claude_isolated_worker: true,
         tool_policy: None,
         autonomous_leaf: false,
         server_name: "mast-agent".into(),

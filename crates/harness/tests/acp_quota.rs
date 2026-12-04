@@ -184,7 +184,7 @@ async fn an_ordinary_acp_failure_gets_no_limit_code() {
 
 fn tools() -> AgentToolsInjection {
     AgentToolsInjection {
-        claude_worker_setting_sources: None,
+        claude_isolated_worker: false,
         tool_policy: None,
         autonomous_leaf: false,
         server_name: "mast-agent".into(),

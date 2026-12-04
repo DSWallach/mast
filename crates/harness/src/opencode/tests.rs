@@ -2020,7 +2020,7 @@ async fn spawned_server_gets_the_mast_mcp_server_in_its_inline_config() {
     .unwrap();
     std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
     let tools = crate::AgentToolsInjection {
-        claude_worker_setting_sources: None,
+        claude_isolated_worker: false,
         tool_policy: None,
         autonomous_leaf: false,
         server_name: "mast-agent".into(),

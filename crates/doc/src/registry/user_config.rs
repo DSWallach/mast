@@ -873,6 +873,9 @@ impl RegistryDoc {
         check_operation_id(&p.operation_id)?;
         let name = p.name.trim();
         check_chars("The skill name", name, limits::MAX_SKILL_NAME_CHARS, true)?;
+        if !mast_proto::user_config::valid_skill_name(name) {
+            return Err(invalid(mast_proto::user_config::invalid_skill_name_message(name)));
+        }
         check_chars(
             "The skill description",
             &p.description,
@@ -1089,12 +1092,7 @@ impl RegistryDoc {
     pub fn user_hooks_for(&self, device_id: &str, harness: &str) -> Vec<UserHook> {
         self.user_hooks()
             .into_iter()
-            .filter(|h| {
-                h.enabled
-                    && h.meta.archived_at.is_none()
-                    && h.devices.includes(device_id)
-                    && h.harnesses.includes(harness)
-            })
+            .filter(|h| h.runs_on(device_id, harness))
             .collect()
     }
 

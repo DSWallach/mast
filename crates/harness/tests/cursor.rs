@@ -550,7 +550,7 @@ fn instruction_request(
 
 fn tools_injection() -> mast_harness::AgentToolsInjection {
     mast_harness::AgentToolsInjection {
-        claude_worker_setting_sources: None,
+        claude_isolated_worker: false,
         tool_policy: None,
         autonomous_leaf: false,
         server_name: "mast-agent".into(),

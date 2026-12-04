@@ -64,7 +64,7 @@ fn controls(user_config: UserConfigLaunch) -> (RunControls, mpsc::Sender<mast_ha
 
 fn tools() -> AgentToolsInjection {
     AgentToolsInjection {
-        claude_worker_setting_sources: None,
+        claude_isolated_worker: false,
         tool_policy: None,
         autonomous_leaf: false,
         server_name: "mast-agent".into(),

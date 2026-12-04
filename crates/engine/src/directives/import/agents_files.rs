@@ -687,6 +687,10 @@ fn skill_clause(dir: &Path, space_id: Option<&str>) -> Result<Clause, String> {
         .collect();
     let dir_name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let lines = manifest_text.lines().count().max(1) as u32;
+    let name = frontmatter_field(&manifest_text, "name").unwrap_or(dir_name);
+    if !mast_proto::user_config::valid_skill_name(&name) {
+        problem.get_or_insert(mast_proto::user_config::invalid_skill_name_message(&name));
+    }
     Ok(Clause {
         path: skill_md.to_string_lossy().into_owned(),
         start_line: 1,
@@ -697,7 +701,7 @@ fn skill_clause(dir: &Path, space_id: Option<&str>) -> Result<Clause, String> {
         space_id: space_id.map(str::to_owned),
         payload: Payload::Skill(SkillPayload {
             dir: dir.to_path_buf(),
-            name: frontmatter_field(&manifest_text, "name").unwrap_or(dir_name),
+            name,
             description: frontmatter_field(&manifest_text, "description").unwrap_or_default(),
             files,
             problem,
@@ -733,6 +737,7 @@ pub fn hook_clauses(path: &Path, text: &str, space_id: Option<&str>) -> Vec<Clau
     let lines: Vec<&str> = text.lines().collect();
     let mut clauses = Vec::new();
     let mut seen: HashMap<(String, Option<String>, String), usize> = HashMap::new();
+    let mut used_lines = std::collections::HashSet::new();
     for (event, groups) in events {
         for group in groups.as_array().into_iter().flatten() {
             let matcher = group.get("matcher").and_then(|m| m.as_str()).filter(|m| !m.is_empty() && *m != "*");
@@ -758,7 +763,7 @@ pub fn hook_clauses(path: &Path, text: &str, space_id: Option<&str>) -> Vec<Clau
                 };
                 let escaped = serde_json::to_string(command).unwrap_or_default();
                 let needle = escaped.trim_matches('"');
-                let line = lines.iter().position(|l| l.contains(needle)).map_or(1, |n| n + 1) as u32;
+                let line = command_line(&lines, event, needle, &mut used_lines);
                 let canonical = serde_json::to_string(&payload).unwrap_or_default();
                 clauses.push(Clause {
                     path: path.to_string_lossy().into_owned(),
@@ -778,6 +783,23 @@ pub fn hook_clauses(path: &Path, text: &str, space_id: Option<&str>) -> Vec<Clau
         }
     }
     clauses
+}
+
+/// The 1-based line of a hook command: the first line not already cited that
+/// holds it, searching from the line of its event's key so each of several
+/// identical commands cites its own line; else line 1.
+fn command_line(lines: &[&str], event: &str, needle: &str, used: &mut std::collections::HashSet<usize>) -> u32 {
+    let key = format!("{event:?}");
+    let from = lines.iter().position(|l| l.contains(&key)).unwrap_or(0);
+    let unused = |n: &usize| !used.contains(n) && lines[*n].contains(needle);
+    let found = (from..lines.len()).find(unused).or_else(|| (0..lines.len()).find(unused));
+    match found {
+        Some(n) => {
+            used.insert(n);
+            n as u32 + 1
+        }
+        None => lines.iter().position(|l| l.contains(needle)).map_or(1, |n| n as u32 + 1),
+    }
 }
 
 // ── ledger ──────────────────────────────────────────────────────────────────

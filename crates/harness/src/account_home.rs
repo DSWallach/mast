@@ -385,12 +385,15 @@ const USER_SKILLS_KEEP: std::time::Duration = std::time::Duration::from_secs(7 *
 /// Marker touched on every use; its mtime drives pruning.
 const LAST_USED: &str = ".last-used";
 
-/// A skill name Mast will use as a directory name.
-fn valid_skill_name(name: &str) -> bool {
-    (1..=64).contains(&name.len())
-        && !name.starts_with('.')
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-}
+/// How long a set that was written without its failing skills stands in for
+/// the full set before the failing ones are tried again.
+const PARTIAL_SET_RETRY: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Suffix of the marker that maps a full set's hash to the partial set
+/// written for it.
+const PARTIAL_MARKER: &str = ".partial";
+
+use mast_proto::user_config::valid_skill_name;
 
 /// A relative `/`-separated path with no empty, `.` or `..` segment.
 fn valid_skill_path(path: &str) -> bool {
@@ -423,9 +426,11 @@ fn skill_path_clash(files: &[crate::agent_tools::LaunchSkillFile]) -> Option<Str
         .map(|file| format!("{} is both a file and a folder", file.path))
 }
 
-/// The skills that can be written, in name order, first of each name only.
-/// Names are compared case-insensitively, like paths in [`skill_path_clash`].
-fn deliverable_skills(skills: &[crate::agent_tools::LaunchSkill]) -> Vec<&crate::agent_tools::LaunchSkill> {
+/// The skills that can be written, in name order, first of each name only
+/// (the engine lists them oldest first, so the oldest of two names that
+/// differ only by case wins). Names are compared case-insensitively, like
+/// paths in [`skill_path_clash`].
+pub(crate) fn deliverable_skills(skills: &[crate::agent_tools::LaunchSkill]) -> Vec<&crate::agent_tools::LaunchSkill> {
     let mut out: Vec<&crate::agent_tools::LaunchSkill> = Vec::new();
     for skill in skills {
         if !valid_skill_name(&skill.name) {
@@ -444,13 +449,26 @@ fn deliverable_skills(skills: &[crate::agent_tools::LaunchSkill]) -> Vec<&crate:
     out
 }
 
-/// Write one skill's directory. On error the caller removes what it left.
-fn write_skill(skill_dir: &Path, skill: &crate::agent_tools::LaunchSkill) -> std::io::Result<()> {
-    std::fs::create_dir_all(skill_dir)?;
+/// Create `dir` and any missing parents, each owner-only (0700).
+fn create_private_dirs(dir: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
+}
+
+/// Write one skill's directory: folders 0700, files 0600 (0700 when
+/// executable). On error the caller removes what it left.
+pub(crate) fn write_skill(skill_dir: &Path, skill: &crate::agent_tools::LaunchSkill) -> std::io::Result<()> {
+    create_private_dirs(skill_dir)?;
     for file in &skill.files {
         let path = skill_dir.join(&file.path);
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            create_private_dirs(parent)?;
         }
         let mode = if file.executable { 0o700 } else { 0o600 };
         write_new_file(&path, file.content.as_bytes(), mode)?;
@@ -465,7 +483,7 @@ fn hash_field(hash: &mut sha2::Sha256, bytes: &[u8]) {
 }
 
 /// Hex SHA-256 of the skill set: names, sorted paths, modes and contents.
-fn skill_set_hash(skills: &[&crate::agent_tools::LaunchSkill]) -> String {
+pub(crate) fn skill_set_hash(skills: &[&crate::agent_tools::LaunchSkill]) -> String {
     use sha2::Digest;
     let mut hash = sha2::Sha256::new();
     hash_field(&mut hash, USER_SKILLS_PLUGIN.as_bytes());
@@ -525,12 +543,53 @@ fn touch_last_used(dir: &Path) {
     }
 }
 
-/// Remove sibling sets (and stale temp dirs) unused for [`USER_SKILLS_KEEP`].
+/// The modification time's age, if it can be read.
+fn age(meta: &std::fs::Metadata) -> Option<std::time::Duration> {
+    meta.modified().ok().and_then(|at| std::time::SystemTime::now().duration_since(at).ok())
+}
+
+/// The partial set recorded for the full set `full_hash`, if the record is
+/// younger than [`PARTIAL_SET_RETRY`] and the set is still on disk.
+fn recorded_partial_set(base: &Path, full_hash: &str) -> Option<std::path::PathBuf> {
+    let marker = base.join(format!("{full_hash}{PARTIAL_MARKER}"));
+    let meta = std::fs::metadata(&marker).ok()?;
+    if age(&meta).is_none_or(|age| age > PARTIAL_SET_RETRY) {
+        return None;
+    }
+    let name = std::fs::read_to_string(&marker).ok()?;
+    let name = name.trim();
+    if name.is_empty() || name.contains(['/', '\\']) || name.starts_with('.') {
+        return None;
+    }
+    let target = base.join(name);
+    target.join(".claude-plugin").join("plugin.json").is_file().then_some(target)
+}
+
+/// Record that the full set `full_hash` was written as `partial`, so launches
+/// in the next [`PARTIAL_SET_RETRY`] reuse it instead of staging the whole
+/// set again only to fail on the same skill.
+fn record_partial_set(base: &Path, full_hash: &str, partial: &Path) {
+    let Some(name) = partial.file_name() else { return };
+    let marker = base.join(format!("{full_hash}{PARTIAL_MARKER}"));
+    if let Err(error) = std::fs::write(&marker, name.as_encoded_bytes()) {
+        tracing::debug!(%error, path = %marker.display(), "could not record the partial user skill set");
+    }
+}
+
+/// Remove sibling sets (and stale temp dirs) unused for [`USER_SKILLS_KEEP`],
+/// and partial-set records older than [`PARTIAL_SET_RETRY`].
 fn prune_skill_sets(base: &Path, keep: &Path) {
     let Ok(entries) = std::fs::read_dir(base) else { return };
     let now = std::time::SystemTime::now();
     for entry in entries.flatten() {
         let path = entry.path();
+        if entry.file_type().is_ok_and(|t| t.is_file())
+            && entry.file_name().to_string_lossy().ends_with(PARTIAL_MARKER)
+            && entry.metadata().ok().as_ref().and_then(age).is_none_or(|age| age > PARTIAL_SET_RETRY)
+        {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        }
         if path == keep || !entry.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
         }
@@ -564,10 +623,15 @@ pub fn materialize_user_skills(
     }
     let base = root.join(home_key(home));
     crate::agent_tools::ensure_private_dir(&base)?;
-    let target = base.join(skill_set_hash(&skills));
+    let full_hash = skill_set_hash(&skills);
+    let target = base.join(&full_hash);
     if target.join(".claude-plugin").join("plugin.json").is_file() {
         touch_last_used(&target);
         return Ok(Some(target));
+    }
+    if let Some(partial) = recorded_partial_set(&base, &full_hash) {
+        touch_last_used(&partial);
+        return Ok(Some(partial));
     }
     let staging = tempfile::Builder::new().prefix(".staging-").tempdir_in(&base)?;
     let dir = staging.path();
@@ -605,6 +669,7 @@ pub fn materialize_user_skills(
         target
     } else {
         let target = base.join(skill_set_hash(&written));
+        record_partial_set(&base, &full_hash, &target);
         if target.join(".claude-plugin").join("plugin.json").is_file() {
             touch_last_used(&target);
             return Ok(Some(target));
@@ -698,6 +763,12 @@ mod user_skills_tests {
         assert_eq!(skill_names(&dir), ["Review", "nested-ok"]);
         assert_eq!(std::fs::read_to_string(dir.join("skills/Review/SKILL.md")).unwrap(), "first");
         assert!(dir.join("skills/nested-ok/x/z/w.md").is_file());
+        #[cfg(unix)]
+        for folder in ["skills/nested-ok", "skills/nested-ok/x", "skills/nested-ok/x/z"] {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join(folder)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{folder} is owner-only");
+        }
         assert_eq!(skill_path_clash(&files("a", &["a/b", "A"]).files).as_deref(), Some("A is both a file and a folder"));
     }
 
@@ -718,8 +789,21 @@ mod user_skills_tests {
         // alone reuse it.
         let alone = [skill("alpha", "SKILL.md", "a"), skill("zulu", "SKILL.md", "z")];
         assert_eq!(materialize_user_skills(root.path(), None, &alone).unwrap().unwrap(), dir);
-        // A second launch with the failing skill reuses it too.
+        // A second launch with the failing skill reuses it too, through the
+        // partial-set record, without staging the whole set again.
+        let base = dir.parent().unwrap().to_path_buf();
+        let full_hash = skill_set_hash(&deliverable_skills(&skills));
+        let marker = base.join(format!("{full_hash}{PARTIAL_MARKER}"));
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), dir.file_name().unwrap().to_str().unwrap());
+        // With the partial set gone, the record alone would not be trusted.
+        assert_eq!(recorded_partial_set(&base, &full_hash), Some(dir.clone()));
         assert_eq!(materialize_user_skills(root.path(), None, &skills).unwrap().unwrap(), dir);
+        // A record older than the retry window is ignored and pruned.
+        let long_ago = std::time::SystemTime::now() - PARTIAL_SET_RETRY - std::time::Duration::from_secs(60);
+        std::fs::File::options().write(true).open(&marker).unwrap().set_modified(long_ago).unwrap();
+        assert_eq!(recorded_partial_set(&base, &full_hash), None);
+        prune_skill_sets(&base, &dir);
+        assert!(!marker.exists());
         // Only failing skills: nothing to deliver.
         assert_eq!(materialize_user_skills(root.path(), None, &skills[1..2]).unwrap(), None);
         let leftovers: Vec<_> = std::fs::read_dir(dir.parent().unwrap())
@@ -1081,7 +1165,7 @@ mod tests {
     #[test]
     fn the_scrub_applies_only_to_workspace_write_runs_with_an_agent_token() {
         let tools = |flag: Option<&str>| crate::AgentToolsInjection {
-            claude_worker_setting_sources: None,
+            claude_isolated_worker: false,
             tool_policy: None,
             autonomous_leaf: false,
             server_name: "mast-agent".into(),
