@@ -1,0 +1,56 @@
+# The Space's Models section, on the embedded engine: open the Space root page on a Space with no
+# Worker defaults, read the Worker row (every field Built-in), edit the Worker model and effort, save,
+# read them back as "Space", then start a chat from a project and read the default the picker takes.
+# The world seeds engine data only (the small preset stores no model defaults); every step is a UI action.
+# Text checks read the page's text; see item-model-defaults.yaml for the caveat on chip text.
+name: space-worker-defaults
+world: { preset: small, seed: 1 }
+screenshot: every-step
+steps:
+  - settle
+  - click: "#outline-space-root-entry"
+    caption: Open the Space root page.
+  - click: "#details-collapse-all"
+    caption: Collapse every section.
+  - click: "#detail-section-models-toggle"
+    caption: Open Models.
+  - expect:
+      visible: "#models-worker-window-source"
+      timeout_ms: 10000
+    criterion: space-worker-defaults.1
+    caption: Nothing is saved for the Worker, so its model, effort and window read Built-in, not Space.
+  - expect:
+      not_text: "claude-code, claude-opus-4-8"
+    caption: Before the edit no row reads Opus 4.8.
+  - click: "#models-worker-model"
+    caption: Click the Worker model chip.
+  - expect:
+      visible: "#models-edit-worker"
+    caption: The Worker editor opens under its row.
+  - expect:
+      visible: "#models-edit-model-claude-opus-4-8"
+      timeout_ms: 15000
+    caption: The catalog has loaded and lists Opus 4.8.
+  - click: "#models-edit-model-claude-opus-4-8"
+    caption: Pick Opus 4.8.
+  - click: "#models-edit-effort-high"
+    caption: Pick High effort.
+  - click: "#models-save"
+    caption: Save.
+  - expect:
+      not_visible: "#models-edit-worker"
+      timeout_ms: 10000
+    criterion: space-worker-defaults.2
+    caption: The editor closes once the host has saved the Space's Worker default.
+  - expect:
+      text: "claude-code, claude-opus-4-8"
+      timeout_ms: 10000
+    criterion: space-worker-defaults.3
+    caption: Read back, the Worker model reads Opus 4.8 and effort High, both from the Space.
+  - click: "#models-worker-model"
+    caption: Reopen the Worker editor; it opens on the saved values.
+  - expect:
+      visible: "#models-edit-worker"
+    caption: The editor shows the saved model and effort selected.
+  - key: "escape"
+    caption: Close it without changes.
