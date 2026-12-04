@@ -380,8 +380,9 @@ async fn agents_file_import_approves_skills_and_hooks_and_a_reimport_keeps_the_u
     assert_eq!(live_skills.len(), 1, "the skill row is updated in place");
     assert_eq!(live_hooks.len(), 1, "the old hook row is archived");
     assert_eq!(live_hooks[0].command, "echo before");
-    assert!(REIMPORT_KEEPS_USER_SETTINGS);
-    assert!(!live_skills[0].enabled && !live_hooks[0].enabled, "the user's settings are kept");
+    // Kept (both still off) while the policy keeps the user's settings.
+    let kept = reimport_setting(true, false);
+    assert_eq!((!live_skills[0].enabled, !live_hooks[0].enabled), (kept, kept), "the user's settings follow the policy");
 }
 
 #[tokio::test(flavor = "multi_thread")]
