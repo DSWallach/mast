@@ -4798,6 +4798,113 @@ mod credit_successor_tests {
         assert_eq!(again, first);
         core.shutdown().await;
     }
+
+    /// The plain successor of a Lead (a standing role that is not the
+    /// Manager) quotes the latest Coordinator status the Lead wrote itself,
+    /// and a status that trails the Lead's last message by more than an hour
+    /// is marked with its age, from record times only.
+    #[tokio::test]
+    async fn handoff_packet_on_a_plain_lead_successor_quotes_the_coordinator_status() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let (repo, data) = (root.join("repo"), root.join("data"));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("device-id"), "dev-a").unwrap();
+        let registry = HarnessRegistry::new();
+        registry.register(Arc::new(Idle(HarnessId::ClaudeCode)));
+        let core = EngineCore::assemble(&data, Arc::new(registry), HarnessId::ClaudeCode, None).unwrap();
+        let client = mast_rpc::memory_client(core.rpc_service());
+        client.call(mast_rpc::methods::MUTATE,
+            json!({"op":"createSpace","spaceId":"space-1","deviceId":"dev-a","path":repo})).await.unwrap();
+        let project = derive_id("item-p", roles::ITEM);
+        let item = derive_id("item-l", roles::ITEM);
+        for params in [
+            json!({"op":"createWorkItem","spaceId":"space-1","title":"p","operationId":"item-p"}),
+            json!({"op":"updateWorkItem","workItemId":project,"changes":{"isProject":true},"operationId":"mark-project"}),
+            json!({"op":"createWorkItem","spaceId":"space-1","title":"l","parentId":project,"operationId":"item-l"}),
+        ] {
+            client.call(mast_rpc::methods::WORK_OUTLINE_MUTATE, params).await.unwrap();
+        }
+        let launch = &core.work_item_launch;
+        let wakes = &core.orchestrator_wakes;
+        let config = ChatConfig {
+            approval_rules: false, harness: HarnessId::ClaudeCode, model: Some("claude-opus-5-5".into()),
+            reasoning: None, model_options: Default::default(), sandbox: SandboxLevel::WorkspaceWrite,
+            auto_approve: false,
+        };
+        let start = |item: &str, text: &str, operation: &str, parent: Option<String>, role| CreateChatForWorkItemParams {
+            work_item_id: item.to_owned(),
+            initial_prompt: WorkItemPrompt { text: text.into(), attachments: Vec::new() },
+            config: Some(config.clone()),
+            execution_override: None,
+            worktree_choice: None,
+            operation_id: operation.into(),
+            parent_chat_id: parent,
+            target_device_id: None,
+            account_id: None,
+            standing_role: Some(role),
+            launch_role: None,
+        };
+        // A Lead is started by the project's Manager.
+        let manager = launch.create_chat_for_work_item(
+            &start(&project, "manage the project", "launch-manager", None, mast_proto::StandingRoleKind::Manager),
+        ).await.unwrap().chat_id;
+        let lead = launch.create_chat_for_work_item(
+            &start(&item, "lead the item", "launch-lead", Some(manager.clone()), mast_proto::StandingRoleKind::Lead),
+        ).await.unwrap().chat_id;
+        assert!(core.workspace.chat_in_standing_role(&lead), "a standing chat takes the plain path");
+        let status = mast_proto::render_status_brief("now", "LEAD-COORDINATOR-BRIEF", "Review it", "Nothing");
+        let caller = crate::artifacts::AgentCaller {
+            chat_id: lead.clone(), run_id: "run-1".into(), space_id: "space-1".into(),
+            device_id: "dev-a".into(), work_item_id: Some(item.clone()),
+        };
+        core.artifacts.agent_publish(&caller, &json!({
+            "title": "Coordinator status", "role": "coordinator-status", "content": status,
+            "note": "status", "idempotencyKey": "status-1",
+        })).expect("the Lead publishes its Coordinator status");
+        // A Manager status on the project is not the Lead's.
+        let manager_caller = crate::artifacts::AgentCaller {
+            chat_id: manager.clone(), work_item_id: Some(project.clone()), ..caller.clone()
+        };
+        core.artifacts.agent_publish(&manager_caller, &json!({
+            "title": "Manager status", "role": "manager-status",
+            "content": mast_proto::render_status_brief("now", "NOT-THE-LEADS-STATUS", "x", "y"),
+            "note": "status", "idempotencyKey": "manager-status-1",
+        })).expect("the Manager publishes its status");
+
+        let first = launch.create_credit_successor(&lead, "plain-lead-brief", HarnessId::ClaudeCode, "go on".into(), wakes)
+            .await.unwrap().chat_id;
+        let mut seeded = None;
+        for _ in 0..200 {
+            seeded = core.sessions.last_request(&first).map(|request| request.prompt);
+            if seeded.is_some() { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let seeded = seeded.expect("the successor's first turn ran");
+        assert!(!seeded.contains(crate::handoff_packet::NO_BRIEF), "{seeded}");
+        assert_eq!(seeded.matches(crate::handoff_packet::BRIEF_HEADING).count(), 1, "{seeded}");
+        let packet = seeded.find(crate::handoff_packet::PACKET_HEADING).unwrap();
+        let brief = seeded.find(crate::handoff_packet::BRIEF_HEADING).unwrap();
+        assert!(packet < brief, "{seeded}");
+        assert!(seeded[brief..].contains("LEAD-COORDINATOR-BRIEF"), "{seeded}");
+        assert!(!seeded.contains("NOT-THE-LEADS-STATUS"), "{seeded}");
+        // A status published just now is fresh: no age note.
+        assert!(!seeded.contains("before the predecessor's last message"), "{seeded}");
+
+        // The Lead kept working for three hours after its status: the quoted
+        // status says how far it trails, from the record times.
+        let records = crate::handoff_packet::Records { artifacts: Some(core.artifacts.clone()), ..Default::default() };
+        let read = || crate::handoff_packet::predecessor_status(&core.workspace, &records, "space-1", &item, &lead).unwrap();
+        let fresh = read();
+        assert!(fresh.contains("LEAD-COORDINATOR-BRIEF") && !fresh.contains("before the predecessor's last message"), "{fresh}");
+        core.workspace.set_last_message_at_for_test(&lead, chrono::Utc::now() + chrono::Duration::hours(3));
+        let stale = read();
+        assert!(stale.contains("before the predecessor's last message, so it may be out of date"), "{stale}");
+        assert!(stale.contains("LEAD-COORDINATOR-BRIEF"), "{stale}");
+        assert_eq!(read(), stale, "the same records give the same brief");
+        core.shutdown().await;
+    }
 }
 
 #[cfg(test)]

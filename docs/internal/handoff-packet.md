@@ -7,7 +7,7 @@ Directive D-94: the engine renders the hand-off packet from records, and the pre
 | Path | Where |
 |---|---|
 | Dialog, `hand_off_orchestrator`, automatic Manager/Coordinator hand-off, context swap, credit stop of a non-standing chat | `WorkItemLaunchService::launch_chat_for_work_item_attempt`, the seed block for a recorded hand-off (`saved_automatic_command` is `None`) |
-| Credit stop of a standing-role chat (plain successor) | `create_swap_successor` stores the packet and directives per successor; the launch adds them after the inputs hash is claimed, so a retry of the same operation hashes the same inputs |
+| Credit stop or context swap of a standing-role chat, or of a chat that already handed off elsewhere or is archived (plain successor) | `WorkItemLaunchService::create_swap_successor` (called by `create_credit_successor` and the swaps) stores a `PlainSeed` per successor: the packet, the brief (the predecessor's latest status from `handoff_packet::predecessor_status`, only when there is a packet) and the directive list. The launch adds them after the inputs hash is claimed (`with_brief`, then `successor_seed`, then the directives), so a retry of the same operation hashes the same inputs |
 
 The successor's first prompt is, in order, each part under its own heading. Every heading's parenthetical says whether the part is current or history:
 
@@ -48,7 +48,7 @@ Each section ends with `… N more not shown; call <tool> for the rest.` when ro
 | `Swap` | `worker swap: model swap or hard-cap drain` | a worker swap, asked for by its orchestrator or made by the hard-cap drain (successor id from `credit_fallback::worker_swap_successor`) |
 | `ContextSwap` | `context swap: context window full` | a context swap (successor id from `context_usage::swap::swap_successor`) |
 
-`create_swap_successor` derives the trigger from the successor id (`handoff_packet::derived_trigger`), defaulting to `Credit`. When it routes through a real orchestrator hand-off it records the trigger in `continuation_triggers` for the successor, and the seed block reads it there (or derives it from the ids) before falling back to the origin, so a standing chat's context swap is never labelled credit and a coordinator's never dialog.
+`create_swap_successor` (and `create_credit_successor`, which calls it with no model) derives the trigger from the successor id (`handoff_packet::derived_trigger`), defaulting to `Credit`. When it routes through a real orchestrator hand-off it records the trigger in `continuation_triggers` for the successor, and the seed block reads it there (or derives it from the ids) before falling back to the origin, so a standing chat's context swap is never labelled credit and a coordinator's never dialog.
 
 ## Brief
 
@@ -59,6 +59,9 @@ The predecessor's part of the seed is the brief (D-94, `crates/proto/src/manager
 | Publish, Manager | `ArtifactsService::publish_manager_status`, `validate_manager_status_publish` | a brief always; the old six-section layout only while no genuine Manager status revision of the project is a brief (`briefing::manager_status_briefed`, read newest first, stopping at the first brief); a brief with a Goals, Decisions or Standing preferences section never |
 | Publish, Coordinator | `ArtifactsService::publish_coordinator_status`, `validate_coordinator_status_publish` | a brief always; free text without a brief heading only while no agent-written Coordinator status revision on the item is a brief (`coordinator_handoff::status_briefed`) |
 | Seed | `status_migration::migrate_for_handoff`, from the automatic Manager and Coordinator hand-offs and `credit_fallback::manager_intent` | a brief passes through with no write; an old layout is migrated |
+
+
+A plain successor's brief is the predecessor's latest status, read as a recorded hand-off would read it (`predecessor_status`): a Manager's from the project's Manager status, any other standing role's (a Lead) from the Coordinator status that chat wrote itself on the item. An old layout is migrated. If the status revision was published more than `STALE_STATUS_MS` (one hour) before the predecessor's last message (`Chat.last_message_at`), `stale_status_note` puts a line ahead of it giving the gap (`published 3 h before the predecessor's last message, so it may be out of date`) and saying the packet wins where they differ. The status is still quoted: it is the only record of what the predecessor meant to do next. Both times are record timestamps, never the clock at render time, so the same records always give the same brief.
 
 Migration of an old layout at its first hand-off (`status_migration::plan`):
 
