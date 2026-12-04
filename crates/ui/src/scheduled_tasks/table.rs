@@ -1383,6 +1383,39 @@ fn schedule_cell(schedule: &TaskSchedule) -> String {
     }
 }
 
+/// `draft` as the editor reads it back: name, cwd and the schedule's fields
+/// trimmed.
+pub(super) fn trimmed(draft: &ScheduledTaskDraft) -> ScheduledTaskDraft {
+    let mut out = draft.clone();
+    out.name = out.name.trim().into();
+    out.cwd = out.cwd.trim().into();
+    if let TaskSchedule::Cron {
+        expression,
+        timezone,
+    } = &mut out.schedule
+    {
+        *expression = expression.trim().into();
+        *timezone = timezone.trim().into();
+    }
+    out
+}
+
+/// Whether two drafts hold the same settings outside the editor's text
+/// inputs (which the editor reads back itself) and `enabled`.
+pub(super) fn same_settings(a: &ScheduledTaskDraft, b: &ScheduledTaskDraft) -> bool {
+    let settings = |d: &ScheduledTaskDraft| {
+        let mut d = d.clone();
+        d.name.clear();
+        d.prompt.clear();
+        d.cwd.clear();
+        d.grace_minutes = 0;
+        d.schedule = TaskSchedule::Once { at: 0 };
+        d.enabled = false;
+        d
+    };
+    settings(a) == settings(b)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1610,37 +1643,4 @@ mod tests {
         assert_eq!(duration_label(40_000), "40s");
         assert_eq!(duration_label(3_900_000), "1h 05m");
     }
-}
-
-/// `draft` as the editor reads it back: name, cwd and the schedule's fields
-/// trimmed.
-pub(super) fn trimmed(draft: &ScheduledTaskDraft) -> ScheduledTaskDraft {
-    let mut out = draft.clone();
-    out.name = out.name.trim().into();
-    out.cwd = out.cwd.trim().into();
-    if let TaskSchedule::Cron {
-        expression,
-        timezone,
-    } = &mut out.schedule
-    {
-        *expression = expression.trim().into();
-        *timezone = timezone.trim().into();
-    }
-    out
-}
-
-/// Whether two drafts hold the same settings outside the editor's text
-/// inputs (which the editor reads back itself) and `enabled`.
-pub(super) fn same_settings(a: &ScheduledTaskDraft, b: &ScheduledTaskDraft) -> bool {
-    let settings = |d: &ScheduledTaskDraft| {
-        let mut d = d.clone();
-        d.name.clear();
-        d.prompt.clear();
-        d.cwd.clear();
-        d.grace_minutes = 0;
-        d.schedule = TaskSchedule::Once { at: 0 };
-        d.enabled = false;
-        d
-    };
-    settings(a) == settings(b)
 }
