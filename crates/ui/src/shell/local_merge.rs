@@ -88,6 +88,20 @@ impl Shell {
             .filter(|page| page.read(cx).dock_owns_keys(cx))
     }
 
+    /// The Scheduled page while its definition pane is open, in any layout:
+    /// esc closes that pane before it reaches the agent.
+    pub(super) fn scheduled_pane_page(
+        &self,
+        cx: &gpui::App,
+    ) -> Option<Entity<crate::scheduled_tasks::ScheduledTasksPage>> {
+        if !matches!(self.route, Route::ScheduledTasks) {
+            return None;
+        }
+        self.scheduled_tasks_page
+            .clone()
+            .filter(|page| page.read(cx).esc_closes_pane())
+    }
+
     pub(super) fn open_scheduled_tasks(&mut self, history: Option<String>, cx: &mut Context<Self>) {
         self.dismiss_overview_overlay(cx);
         self.route = Route::ScheduledTasks;

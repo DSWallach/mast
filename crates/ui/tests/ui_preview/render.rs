@@ -181,7 +181,7 @@ pub fn render(
         name,
         // The narrow Tracker narrows the window: the docked pane is its settings width, capped by what
         // the sidebar and the chat column leave.
-        size(px(if screen == "tracker-docked-narrow" { 1040. } else if screen == "hand-off-directives-small" { 800. } else { super::preview_width() as f32 }), px(if screen == "space-settings" { 2400. } else if screen == "settings-accounts" { 1250. } else if screen == "scheduled-task-editor" { 1400. } else if screen == "hand-off-directives-small" { 400. } else { 900. })),
+        size(px(if screen == "tracker-docked-narrow" { 1040. } else if screen == "scheduled-beside-sidebar" { 1000. } else if screen == "hand-off-directives-small" { 800. } else { super::preview_width() as f32 }), px(if screen == "space-settings" { 2400. } else if screen == "settings-accounts" { 1250. } else if screen == "scheduled-task-editor" { 1400. } else if screen == "hand-off-directives-small" { 400. } else { 900. })),
         style,
         layout,
         appearance,
@@ -221,6 +221,8 @@ pub fn render(
                 "token-usage-turns" => mast_ui::snapshot::token_usage_fixture(5,cx).into(),
                 "scheduled-task-editor" => mast_ui::snapshot::scheduled_task_editor_fixture(cx).into(),
                 "scheduled" => mast_ui::snapshot::scheduled_fixture(cx).into(),
+                // The page at the width a 1280 px window leaves beside the sidebar.
+                "scheduled-beside-sidebar" => mast_ui::snapshot::scheduled_fixture(cx).into(),
                 "scheduled-tasks-briefing-index" => mast_ui::snapshot::scheduled_tasks_briefing_index_fixture(cx).into(),
                 "space-settings" => mast_ui::snapshot::space_settings_fixture(data_dir.clone(), cx).into(),
                 "settings-accounts" => mast_ui::settings::accounts::preview_fixture(cx).into(),

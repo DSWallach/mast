@@ -128,6 +128,7 @@ fn render_preview(request: Option<&serde_json::Value>) -> anyhow::Result<std::pa
         "token-usage-turns",
         "scheduled-task-editor",
         "scheduled",
+        "scheduled-beside-sidebar",
         "scheduled-tasks-briefing-index",
         "team",
         "side-chat",

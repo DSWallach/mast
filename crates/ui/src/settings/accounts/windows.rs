@@ -1,13 +1,13 @@
 //! The Accounts page's strip of usage windows that gate launches (R15,
 //! mockup 06-settings): one tile per active account's window, with its
 //! reset and the cap it is held to. Guided shows six tiles; Minimal and
-//! Compact four.
+//! Compact four. More windows than fit end in a "+N" tile.
 use super::format_reset;
 use crate::components::table_parts as table;
 use crate::settings::quota_caps::{percent_label, provider_key};
 use crate::theme::Theme;
 use chrono::{DateTime, Utc};
-use gpui::{Div, SharedString, prelude::*};
+use gpui::{Div, SharedString, div, prelude::*};
 use mast_engine::quota_settings::QuotaSettings;
 use mast_proto::{AgentAccount, HarnessId};
 
@@ -59,6 +59,17 @@ pub(crate) fn window_tiles(
         .collect()
 }
 
+/// How many tiles show and how many fold into the closing "+N" tile:
+/// all of them when they fit, else one fewer than `limit` and the rest.
+pub(crate) fn split_tiles(count: usize, limit: usize) -> (usize, usize) {
+    if count <= limit {
+        (count, 0)
+    } else {
+        let shown = limit.saturating_sub(1);
+        (shown, count - shown)
+    }
+}
+
 /// The strip itself; `None` before any active account reports a window.
 pub(crate) fn render_window_strip(
     accounts: &[AgentAccount],
@@ -75,19 +86,33 @@ pub(crate) fn render_window_strip(
     } else {
         4
     };
+    let (shown, hidden) = split_tiles(tiles.len(), limit);
     Some(
         table::kpi_row()
             .id("accounts-windows")
             .debug_selector(|| "accounts-windows".into())
             .mt(gpui::px(12.0))
-            .children(tiles.into_iter().take(limit).map(|tile| {
+            .children(tiles.into_iter().take(shown).map(|tile| {
                 table::kpi_tile(
                     theme,
                     tile.label,
                     tile.used,
                     (!tile.note.is_empty()).then(|| SharedString::from(tile.note)),
                 )
-            })),
+            }))
+            .when(hidden > 0, |row| {
+                row.child(
+                    div()
+                        .id("accounts-windows-more")
+                        .debug_selector(|| "accounts-windows-more".into())
+                        .child(table::kpi_tile(
+                            theme,
+                            "More windows",
+                            format!("+{hidden}"),
+                            Some("listed with each account below".into()),
+                        )),
+                )
+            }),
     )
 }
 
@@ -112,6 +137,14 @@ mod tests {
             })
             .collect();
         account
+    }
+
+    #[test]
+    fn extra_windows_fold_into_a_plus_tile() {
+        assert_eq!(split_tiles(3, 4), (3, 0));
+        assert_eq!(split_tiles(4, 4), (4, 0));
+        assert_eq!(split_tiles(6, 4), (3, 3), "four slots: three tiles and +3");
+        assert_eq!(split_tiles(7, 6), (5, 2));
     }
 
     #[test]
