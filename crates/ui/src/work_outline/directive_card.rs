@@ -167,8 +167,10 @@ pub(super) fn render(
             .border_color(theme.border),
         theme,
     );
-    let mut body =
-        crate::components::needs_card_body(format!("directive-card-body-{project}"), &card_scroll, theme);
+    // The body's contents sit in one block that does not shrink, so the scroll
+    // body scrolls them instead of squeezing the help card and rows.
+    let mut body = div().flex_none().flex().flex_col().gap(px(6.0));
+    let scroller = crate::components::needs_card_body(format!("directive-card-body-{project}"), &card_scroll, theme);
     let head = crate::components::needs_card_head(theme).child(
         div()
             .flex()
@@ -269,7 +271,7 @@ pub(super) fn render(
             theme,
             expand,
         )));
-        return outer(row, theme).child(card.child(head).child(body).child(actions)).into_any_element();
+        return outer(row, theme).child(card.child(head).child(scroller.child(body)).child(actions)).into_any_element();
     }
     if diff_rows.is_empty() && matches!(load, Load::Ready) {
         body = body.child(rows::text("No pending directive changes", 11.0, theme.text_muted));
@@ -386,7 +388,7 @@ pub(super) fn render(
             }))
         })
         .child(footer);
-    outer(row, theme).child(card.child(head).child(body).child(actions)).into_any_element()
+    outer(row, theme).child(card.child(head).child(scroller.child(body)).child(actions)).into_any_element()
 }
 
 /// The list's own row container, so the card sorts and selects like any row.
