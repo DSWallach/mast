@@ -4,7 +4,7 @@
   - new tool `move_standing_role` (Manager, Lead, Coordinator) gives the role, its work item, workers and wakes to a chat that already exists. The target must be live, in the same Space, project and device, and hold no role. The move is recorded like a hand-off;
   - "Manager already started" now names the chat holding the role, says whether it is live, archived or on another device, and lists what to do: message it, hand off from it, or move the role.
 - Automatic review dispatch on `report_to_parent` completion (friction C43):
-  - a new commit of an item goes to the live reviewer of its previous commit, which checks its earlier findings in its own chat. A fresh reviewer starts only when that one is archived;
+  - a new commit of an item goes to the live reviewer of its previous commit, after that reviewer's current turn, which checks its earlier findings in its own chat. A fresh reviewer starts only when that one is archived;
   - the reviewer reports to the orchestrator that owns the item: the deepest live Lead or Coordinator over it, else the Manager. Reviewers no longer count against a Lead's Worker limits;
   - a chat started by hand as a Reviewer on the item cannot change its status or hand it back either.
 

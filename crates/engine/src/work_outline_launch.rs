@@ -1478,7 +1478,9 @@ impl WorkItemLaunchService {
     /// a repeat a no-op.
     pub(crate) async fn queue_review_round(&self, chat_id: &str, message_id: &str, text: &str) -> Result<(), String> {
         self.doc_host
-            .queue_message_with_id(chat_id, message_id, text, Vec::new(), false)
+            // Held to the turn's end: a new commit must not steer into a
+            // review still writing its verdict.
+            .queue_message_with_id(chat_id, message_id, text, Vec::new(), true)
             .await
             .map(drop)
             .map_err(|error| error.to_string())
@@ -1583,33 +1585,62 @@ impl WorkItemLaunchService {
                 "Chat {target} works on item {current}, which is in another project; pick a chat in this project"
             )));
         }
-        // A worker of the source leaves the source's workers before it takes
-        // them over (a chat cannot be its own parent).
+        // Refuse a move the rotation would refuse before anything changes, so
+        // a refusal leaves no half-moved state.
+        self.workspace.check_standing_role_hand_off(source, target, Some(&space)).map_err(invalid)?;
+        // The target takes the source's place in the tree: it reports where
+        // the source reported, whoever its parent was (a worker of the source
+        // also leaves the source's workers, since a chat cannot be its own
+        // parent).
         let now = chrono::Utc::now().timestamp_millis();
-        if to.parent_chat_id.as_deref() == Some(source) {
-            self.workspace
-                .set_chat_parent(target, from.parent_chat_id.as_deref(), source, now)
-                .map_err(invalid)?;
-        }
+        self.workspace
+            .set_chat_parent(target, from.parent_chat_id.as_deref(), source, now)
+            .map_err(invalid)?;
+        // Put the target back where it was if a later step fails.
+        let restore_target = || {
+            if let Err(undo) = self.workspace.set_chat_parent(target, to.parent_chat_id.as_deref(), source, now) {
+                tracing::warn!(%source, %target, error = %undo, "could not restore the target's parent after a failed role move");
+            }
+        };
         if target_item.as_deref() != Some(item.as_str()) {
             self.mutate(WorkOutlineMutation::AssignChatToWorkItem(AssignChatToWorkItemParams {
                 chat_id: target.to_owned(),
                 work_item_id: item.clone(),
                 operation_id: derive_id(operation_id, "role-move-assignment"),
             }))
-            .map(drop)?;
+            .map(drop)
+            .inspect_err(|_| restore_target())?;
         }
-        let workers = wakes
-            .hand_off_orchestrator_without_delivery(source, target, source)
-            .await
-            .map_err(conflict)?;
+        let restore_assignment = || {
+            if let Some(previous) = target_item.as_deref().filter(|previous| *previous != item) {
+                let back = self.mutate(WorkOutlineMutation::AssignChatToWorkItem(AssignChatToWorkItemParams {
+                    chat_id: target.to_owned(),
+                    work_item_id: previous.to_owned(),
+                    operation_id: derive_id(operation_id, "role-move-assignment-undo"),
+                }));
+                if let Err(undo) = back {
+                    tracing::warn!(%source, %target, error = ?undo, "could not restore the target's item after a failed role move");
+                }
+            }
+        };
+        let workers = match wakes.hand_off_orchestrator_without_delivery(source, target, source).await {
+            Ok(workers) => workers,
+            Err(detail) => {
+                restore_assignment();
+                restore_target();
+                return Err(conflict(detail));
+            }
+        };
         let rotated = self.workspace.rotate_standing_role_for_chat(source, target).map_err(|detail| {
-            // The registry still names the source: give it its workers back.
+            // The registry still names the source: give it its workers back,
+            // then return the target's item and parent.
             if let Err(undo) = self.workspace.reparent_chat_children(target, source)
                 .and_then(|back| wakes.undo_orchestrator_hand_off(source, target, &back))
             {
                 tracing::warn!(%source, %target, error = %undo, "could not return workers after a failed role move");
             }
+            restore_assignment();
+            restore_target();
             invalid(detail)
         })?;
         self.workspace.persist_registry_now().map_err(engine_error)?;

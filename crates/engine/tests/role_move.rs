@@ -202,6 +202,21 @@ async fn a_worker_of_the_source_can_take_the_role_over() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_target_under_another_chat_takes_the_sources_place() {
+    let (rig, _tmp) = host().await;
+    chat(&rig, "lead");
+    rig.core.workspace
+        .create_chat_with_parent("lead-worker", Some(SPACE), Some(&rig.core.device_id), None, None, Some("lead".into()))
+        .unwrap();
+    move_role(&rig, json!({"targetChat":"lead-worker","idempotencyKey":"move-to-lead-worker"})).await
+        .expect("another chat's worker can take the role");
+    assert_eq!(parent_of(&rig, "lead-worker"), parent_of(&rig, "manager"),
+        "the new Manager reports where the old one did, not to its former parent");
+    assert_eq!(parent_of(&rig, "lead-worker"), None);
+    assert_eq!(parent_of(&rig, "worker-1").as_deref(), Some("lead-worker"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_archived_target_is_refused() {
     let (rig, _tmp) = host().await;
     chat(&rig, "old");
