@@ -188,7 +188,7 @@ async fn native_agent_files_codex_canary_never_reaches_the_launch() {
     let argv = std::fs::read(worktree.join(".canary-argv")).unwrap();
     let env = std::fs::read_to_string(worktree.join(".canary-env")).unwrap();
     let wire = std::fs::read_to_string(worktree.join(".canary-wire")).unwrap();
-    for (what, text) in [("argv", String::from_utf8_lossy(&argv).into_owned()), ("env", env), ("wire", wire.clone())] {
+    for (what, text) in [("argv", String::from_utf8_lossy(&argv).into_owned()), ("env", env.clone()), ("wire", wire.clone())] {
         assert!(!text.contains(TOKEN), "canary reached the {what}: {text}");
     }
     let thread: serde_json::Value = serde_json::from_str(wire.lines().next().unwrap()).unwrap();
