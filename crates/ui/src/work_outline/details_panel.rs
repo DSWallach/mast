@@ -1480,11 +1480,7 @@ impl Render for WorkItemDetails {
                 })
                 .child(footer),
         )
-        // The full page (not the Overview's docked details) ends with the
-        // Guided What / How / Use strip.
-        .when(self.panel_surface, |el| {
-            el.children(crate::components::learn_strip(&crate::guided_help::ITEM_PAGE, &theme, cx))
-        })
+        .when(self.panel_surface, |el| el.children(crate::components::learn_strip(&crate::guided_help::ITEM_PAGE, &theme, cx)))
     }
 }
 
