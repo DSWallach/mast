@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.3.29]
+
+- Engine: the registry snapshot is no longer rewritten every few seconds. On a long-lived profile the snapshot is tens of MB, and session freshness touches alone changed it about once a second. The engine therefore re-encoded and rewrote it every ~3 s: 7 MB/s of disk writes, up to two cores, and engine calls of 4–20 s.
+  - A save whose registry hasn't changed since the last one is skipped before encoding, so room rejoins, writes that changed nothing and repeated persist-now calls cost nothing.
+  - Background saves are coalesced. A save happens 5 s after changes go quiet, at least 15 s after the previous save, and never more than 30 s after the first unsaved change. A steady stream saves twice a minute (was ~20).
+  - The registry lock is held only while encoding. The disk write runs outside it, and the encoder no longer clones every row first.
+  - Durability: graceful shutdown still flushes. Hand-offs, standing-role starts, scheduled follow-ups and the other `persist_registry_now` paths still write before they return. A crash or power loss can now lose up to 30 s of other registry changes (was about 1–3 s). Those are mostly session freshness stamps and status rows.
+- Engine: final-handback ledger marks stay pending until the snapshot that holds them is written. Before, a same-operation replay that arrived while that save was in flight found the mark in neither place and failed with "final handback has no local authentication receipt".
+
 ## [0.3.28]
 
 - Releases: the release and budget tests are now a required check before main moves, not only at Mac install time. The new `scripts/land-main.sh <candidate>` fast-forwards `main` only when three checks pass:
