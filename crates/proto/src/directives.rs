@@ -787,9 +787,19 @@ impl DirectiveView {
         self.ledger_version >= LEDGER_VERSION_2 && self.status == DirectiveStatus::Active && !self.approved
     }
 
+    /// An agents-file import not approved yet: outside every set, the
+    /// rendered block and the mint key until approved (D-93).
+    pub fn is_pending_agents_file_import(&self) -> bool {
+        self.status == DirectiveStatus::Proposed && self.source.is_agents_file_import()
+    }
+
     /// The `(state, text hash)` this directive contributes to a set
     /// revision, or `None` when it is neither in force nor pending.
+    /// A pending agents-file import (none counts toward a set: D-93).
     pub fn entry_state(&self) -> Option<DirectiveEntryState> {
+        if self.is_pending_agents_file_import() {
+            return None;
+        }
         match self.status {
             DirectiveStatus::Active if self.provisional => Some(DirectiveEntryState::Provisional),
             DirectiveStatus::Active if self.unapproved() => Some(DirectiveEntryState::Unapproved),

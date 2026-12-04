@@ -75,6 +75,56 @@ pub fn reimport_setting<T>(kept: T, fresh: T) -> T {
 /// Space's chats), so until David decides they are skipped with a note.
 pub const IMPORT_PROJECT_SKILLS_AND_HOOKS: bool = false;
 
+/// Why approving one more Space-root directive would overflow a set: the
+/// largest directive set (the Space root plus one project's directives) with
+/// the pending agents-file imports and this one approved, against the
+/// revision limit and the rendered block's limit. Flagged, never refused.
+fn directive_set_limit_error(views: &[mast_proto::directives::DirectiveView]) -> Option<String> {
+    use mast_proto::directives::{current_entries, limits::MAX_REVISION_ENTRIES};
+    use mast_proto::directives_render::BLOCK_MAX_ENTRIES;
+    let projects: BTreeSet<Option<&str>> =
+        std::iter::once(None).chain(views.iter().map(|v| v.project_item_id.as_deref()).filter(Option::is_some)).collect();
+    let largest = projects.into_iter().map(|p| current_entries(views, p).len()).max().unwrap_or(0);
+    let pending = views.iter().filter(|v| v.is_pending_agents_file_import()).count();
+    let total = largest + pending + 1;
+    let limit = MAX_REVISION_ENTRIES.min(BLOCK_MAX_ENTRIES);
+    (total > limit).then(|| {
+        let over = if total > MAX_REVISION_ENTRIES {
+            format!("over the {MAX_REVISION_ENTRIES} a set revision holds")
+        } else {
+            format!("over the {BLOCK_MAX_ENTRIES} the directive block shows in full")
+        };
+        format!("approving it with the pending imports would make a directive set {total} entries, {over}")
+    })
+}
+
+/// How many skipped sources a run's item description lists by name; the
+/// rest are a count, so the description stays inside the item limit.
+pub const DESCRIBED_SKIPPED: usize = 10;
+
+/// Append the skipped sources: their count, then the first
+/// [`DESCRIBED_SKIPPED`] while they fit the description limit.
+fn describe_skipped(description: &mut String, skipped: &[SkippedSource]) {
+    if skipped.is_empty() {
+        return;
+    }
+    // Room kept for the count line and the "and N more" line.
+    let budget = mast_proto::work_outline::limits::MAX_DESCRIPTION_CHARS - 200;
+    description.push_str(&format!("\n\n{} sources skipped:", skipped.len()));
+    let mut shown = 0;
+    for skip in skipped.iter().take(DESCRIBED_SKIPPED) {
+        let line = format!("\n\n{}: {}", skip.note, skip.path);
+        if description.chars().count() + line.chars().count() > budget {
+            break;
+        }
+        description.push_str(&line);
+        shown += 1;
+    }
+    if shown < skipped.len() {
+        description.push_str(&format!("\n\nand {} more (listed in the import result)", skipped.len() - shown));
+    }
+}
+
 /// The note a skipped project-level skill or hook carries.
 pub const PROJECT_LEVEL_SKIPPED_NOTE: &str = "skipped: project-level hook/skill, pending a decision";
 
@@ -1007,6 +1057,7 @@ impl AgentsImport {
         fresh: &[Clause],
         skipped: &[SkippedSource],
         now_ms: i64,
+        chat_ended: impl Fn(&str) -> bool,
     ) -> Result<StartedRun, String> {
         let _guard = self.guard();
         let mut ledger = self.load()?;
@@ -1025,12 +1076,18 @@ impl AgentsImport {
                 .any(|i| i.id == item_id && i.archived_at.is_none() && i.status != WorkItemStatus::Completed)
         };
         let same_run = |w: &&WorkerRecord| w.run_nonce.as_deref().is_some_and(|n| n.starts_with(&format!("{base}.")));
-        if let Some(run) = ledger.workers.iter().find(|w| {
+        let live_run = ledger.workers.iter().find(|w| {
             w.space_id == space_id
                 && w.run_nonce.is_some()
                 && w.completed_at_ms.is_none()
                 && w.work_item_id.as_deref().is_some_and(live)
-        }) {
+        });
+        // A run whose chat finished, failed or was archived with clauses
+        // left is dead: close it and launch afresh instead of returning it.
+        if let Some(run) = live_run.filter(|w| chat_ended(&w.chat_id)) {
+            let (chat_id, work_item_id) = (run.chat_id.clone(), run.work_item_id.clone().unwrap_or_default());
+            self.close_run(service, &mut ledger, &chat_id, &work_item_id, now_ms)?;
+        } else if let Some(run) = live_run {
             return Ok(StartedRun {
                 work_item_id: run.work_item_id.clone().unwrap_or_default(),
                 chat_id: run.chat_id.clone(),
@@ -1045,9 +1102,7 @@ impl AgentsImport {
              Nothing is applied until you approve it.",
             assigned.len()
         );
-        for skip in skipped {
-            description.push_str(&format!("\n\n{}: {}", skip.note, skip.path));
-        }
+        describe_skipped(&mut description, skipped);
         let item_operation = format!("agents-import-item:{nonce}");
         let item = WorkOutlineMutation::CreateWorkItem(mast_proto::CreateWorkItemParams {
             space_id: space_id.to_owned(),
@@ -1088,13 +1143,25 @@ impl AgentsImport {
     pub fn abandon_run(&self, service: &WorkOutlineService, run: &StartedRun, now_ms: i64) -> Result<(), String> {
         let _guard = self.guard();
         let mut ledger = self.load()?;
-        let Some(record) = ledger.workers.iter_mut().find(|w| w.chat_id == run.chat_id) else { return Ok(()) };
+        self.close_run(service, &mut ledger, &run.chat_id, &run.work_item_id, now_ms)
+    }
+
+    /// Finish a run that will not complete (saved), and archive its item.
+    fn close_run(
+        &self,
+        service: &WorkOutlineService,
+        ledger: &mut Ledger,
+        chat_id: &str,
+        work_item_id: &str,
+        now_ms: i64,
+    ) -> Result<(), String> {
+        let Some(record) = ledger.workers.iter_mut().find(|w| w.chat_id == chat_id) else { return Ok(()) };
         record.completed_at_ms = Some(now_ms);
-        self.save(&ledger)?;
+        self.save(ledger)?;
         let archive = WorkOutlineMutation::ArchiveWorkItem(mast_proto::ArchiveWorkItemParams {
-            work_item_id: run.work_item_id.clone(),
+            work_item_id: work_item_id.to_owned(),
             descendant_archive_policy: mast_proto::DescendantArchivePolicy::ArchiveDescendants,
-            operation_id: format!("agents-import-abandon:{}", run.chat_id),
+            operation_id: format!("agents-import-abandon:{chat_id}"),
         });
         service.mutate(&archive).map(|_| ()).map_err(|e| e.to_wire_message())
     }
@@ -1346,7 +1413,7 @@ impl AgentsImport {
             _ => None,
         };
         let operation_id = write_operation_id(&clause.path, &clause.content_hash, target);
-        let (text, over_budget) = self.fit(service, workspace, clause, &worker, text);
+        let (text, over_budget) = self.fit(service, workspace, clause, &worker, text, now_ms);
         let written = match target {
             ImportTargetKind::MastGlobal | ImportTargetKind::SpaceInstruction => {
                 let (space_id, scope) = match target {
@@ -1467,6 +1534,7 @@ impl AgentsImport {
         clause: &Clause,
         worker: &WorkerRecord,
         text: String,
+        now_ms: i64,
     ) -> (String, Option<String>) {
         let mut flags: Vec<String> = Vec::new();
         let target = clause.target();
@@ -1513,6 +1581,12 @@ impl AgentsImport {
                     flags.push(format!(
                         "the Space-root instructions would be {total} characters with the pending proposals, over the {budget}-character budget"
                     ));
+                }
+            }
+            ImportTargetKind::Directive => {
+                let space = clause.space_id.as_deref().unwrap_or(&worker.space_id);
+                if let Some(error) = directive_set_limit_error(&workspace.directive_views(space, now_ms)) {
+                    flags.push(error);
                 }
             }
             _ => {}

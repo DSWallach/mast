@@ -1,7 +1,8 @@
 //! `ImportAgentsFiles` through the RPC: a second import while the first
 //! run is live returns that run's chat and work item, launches no new chat
 //! and does not fail; a launch that fails leaves no run behind, so the next
-//! import launches afresh.
+//! import launches afresh; a run whose chat ended with clauses left is
+//! launched again rather than returned.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -21,8 +22,11 @@ use serde_json::{Value, json};
 const SPACE: &str = "space-1";
 const USER_CLAUDE: &str = "# Rules\n\n- Run every build on the desktop.\n\n- Never push to the fedora remote.\n\n- Commits carry no agent attribution.\n";
 
-/// Stands in for Claude Code and completes every run at once.
-struct FakeClaude;
+/// Stands in for Claude Code: completes every run at once, or (`hold`)
+/// keeps it running until the test ends.
+struct FakeClaude {
+    hold: bool,
+}
 
 #[async_trait]
 impl Harness for FakeClaude {
@@ -49,6 +53,9 @@ impl Harness for FakeClaude {
         _request: RunRequest,
         _controls: RunControls,
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
+        if self.hold {
+            return Ok(futures::stream::pending().boxed());
+        }
         Ok(futures::stream::iter(vec![Ok(AgentEvent::Done {
             status: DoneStatus::Completed,
             result: None,
@@ -100,7 +107,7 @@ impl Drop for Fixture {
     }
 }
 
-async fn fixture(test: &str) -> Fixture {
+async fn fixture(test: &str, hold: bool) -> Fixture {
     crate::require_process_per_test(test);
     let tmp = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(tmp.path()).unwrap();
@@ -116,7 +123,7 @@ async fn fixture(test: &str) -> Fixture {
     unsafe { std::env::set_var("HOME", &home) };
 
     let registry = HarnessRegistry::new();
-    registry.register(Arc::new(FakeClaude));
+    registry.register(Arc::new(FakeClaude { hold }));
     std::fs::create_dir_all(root.join("data")).unwrap();
     let core = EngineCore::assemble(&root.join("data"), Arc::new(registry), HarnessId::ClaudeCode, None)
         .expect("engine core assembles");
@@ -134,7 +141,7 @@ async fn fixture(test: &str) -> Fixture {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn agents_file_import_rpc_a_second_import_mid_run_returns_the_live_run() {
-    let fx = fixture("agents_file_import_rpc_a_second_import_mid_run_returns_the_live_run").await;
+    let fx = fixture("agents_file_import_rpc_a_second_import_mid_run_returns_the_live_run", true).await;
     let (core, client) = (&fx.core, &fx.client);
 
     let first = import(client).await;
@@ -172,7 +179,7 @@ async fn agents_file_import_rpc_a_second_import_mid_run_returns_the_live_run() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn agents_file_import_rpc_a_failed_launch_leaves_no_run_and_the_next_import_launches() {
-    let fx = fixture("agents_file_import_rpc_a_failed_launch_leaves_no_run_and_the_next_import_launches").await;
+    let fx = fixture("agents_file_import_rpc_a_failed_launch_leaves_no_run_and_the_next_import_launches", true).await;
     let (core, client) = (&fx.core, &fx.client);
 
     core.test_inject_work_item_launch_fault(LaunchStep::Validated);
@@ -192,4 +199,36 @@ async fn agents_file_import_rpc_a_failed_launch_leaves_no_run_and_the_next_impor
     // And it is the live run from now on.
     let again = import(client).await;
     assert_eq!(again.chat_id.as_deref(), Some(chat_id.as_str()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_file_import_rpc_a_run_whose_chat_finished_is_relaunched() {
+    let fx = fixture("agents_file_import_rpc_a_run_whose_chat_finished_is_relaunched", false).await;
+    let (core, client) = (&fx.core, &fx.client);
+
+    let first = import(client).await;
+    let chat_id = first.chat_id.clone().expect("the first import launches a worker");
+    let work_item_id = first.work_item_id.clone().expect("the first import makes a work item");
+
+    // The worker's turn ends without proposing anything: its clauses are left.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let session = core.sessions.session_status(&chat_id);
+        let done = session.is_some_and(|s| {
+            s.status == mast_proto::SessionStatus::Idle && s.last_completed_turn.is_some()
+        }) || core.workspace.chat(&chat_id).unwrap().is_some_and(|c| c.harness_session_id.is_some());
+        if done {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "the fake run finishes");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    // A new click launches afresh instead of returning the dead run.
+    let next = import(client).await;
+    let next_chat = next.chat_id.clone().expect("a fresh worker is launched");
+    assert_ne!(next_chat, chat_id);
+    assert_ne!(next.work_item_id.as_deref(), Some(work_item_id.as_str()));
+    assert!(core.workspace.chat(&next_chat).unwrap().is_some(), "the returned chat exists");
+    assert_eq!(import_items(core), 1, "the dead run's item is archived");
 }

@@ -94,7 +94,7 @@ impl Rig {
         let service = WorkOutlineService::new(host.clone());
         let import = AgentsImport::new(dir.path().join("data"), home);
         let fresh = import.prepare(&service, &host, now()).unwrap().fresh;
-        let run = import.start_run(&service, DEVICE, SPACE, &fresh, &[], now()).unwrap();
+        let run = import.start_run(&service, DEVICE, SPACE, &fresh, &[], now(), |_| false).unwrap();
         let worker = run.chat_id.clone();
         // The RPC launches the worker's chat; here it is created directly.
         host.create_chat(&worker, Some(SPACE), Some(DEVICE), None, None).unwrap();
@@ -464,7 +464,7 @@ async fn agents_file_import_a_second_click_mid_run_returns_the_live_run() {
     // Import again: the fresh clauses are now one fewer, but the run is live.
     let after = rig.prepare().fresh;
     assert_eq!(after.len(), fresh.len() - 1);
-    let again = rig.import.start_run(&rig.service, DEVICE, SPACE, &after, &[], now()).unwrap();
+    let again = rig.import.start_run(&rig.service, DEVICE, SPACE, &after, &[], now(), |_| false).unwrap();
     assert!(again.existing);
     assert_eq!(
         (&again.work_item_id, &again.chat_id, &again.chat_operation_id),
@@ -610,7 +610,7 @@ async fn agents_file_import_keeps_and_backs_up_a_ledger_that_does_not_parse() {
     assert!(error.contains("does not parse") && error.contains(".bak"), "{error}");
     assert!(rig.import.list(&rig.service, &rig.host, now()).is_err());
     assert!(rig.propose(&fresh[0]).is_err(), "nothing is written over it");
-    assert!(rig.import.start_run(&rig.service, DEVICE, SPACE, &fresh, &[], now()).is_err());
+    assert!(rig.import.start_run(&rig.service, DEVICE, SPACE, &fresh, &[], now(), |_| false).is_err());
     assert_eq!(std::fs::read(rig.ledger_path()).unwrap(), broken, "the ledger is left as it was");
     let backups: Vec<PathBuf> = std::fs::read_dir(rig.dir.path().join("data"))
         .unwrap()
@@ -646,7 +646,7 @@ async fn agents_file_import_a_retried_start_reuses_the_run() {
     let rig = Rig::new();
     let fresh = rig.prepare().fresh;
     assert!(!rig.run.existing);
-    let again = rig.import.start_run(&rig.service, DEVICE, SPACE, &fresh, &[], now()).unwrap();
+    let again = rig.import.start_run(&rig.service, DEVICE, SPACE, &fresh, &[], now(), |_| false).unwrap();
     assert!(again.existing);
     assert_eq!(
         (&again.work_item_id, &again.chat_id, &again.chat_operation_id),
@@ -670,7 +670,7 @@ async fn agents_file_import_completes_the_runs_item_when_every_clause_is_propose
     assert!(worker.completed_at_ms.is_some());
 
     // A later run of the same clauses is a new run, not the finished one.
-    let next = rig.import.start_run(&rig.service, DEVICE, SPACE, &fresh, &[], now()).unwrap();
+    let next = rig.import.start_run(&rig.service, DEVICE, SPACE, &fresh, &[], now(), |_| false).unwrap();
     assert!(!next.existing);
     assert_ne!(next.chat_id, rig.run.chat_id);
     assert_ne!(next.work_item_id, rig.run.work_item_id);
@@ -700,7 +700,10 @@ async fn agents_file_import_skips_project_level_skills_and_hooks_with_a_note() {
     // The run's item says what was skipped. (The rig's run is completed
     // first: a live run would be returned as it is.)
     rig.complete_item(&rig.run.work_item_id);
-    let run = rig.import.start_run(&rig.service, DEVICE, SPACE, &prepared.fresh, &prepared.skipped, now()).unwrap();
+    let run = rig
+        .import
+        .start_run(&rig.service, DEVICE, SPACE, &prepared.fresh, &prepared.skipped, now(), |_| false)
+        .unwrap();
     assert!(!run.existing);
     let item = rig.items_titled_import().into_iter().find(|i| i.id == run.work_item_id).unwrap();
     assert!(item.description.as_deref().is_some_and(|d| d.contains(PROJECT_LEVEL_SKIPPED_NOTE)));
@@ -760,4 +763,85 @@ async fn agents_file_import_flags_oversize_and_unreadable_files_as_skipped() {
     assert!(note(&big).is_some_and(|n| n.contains("over the 512 KiB file limit")), "{:#?}", prepared.skipped);
     assert!(note(&unreadable).is_some_and(|n| n.starts_with("Not read:")), "{:#?}", prepared.skipped);
     assert!(prepared.fresh.iter().all(|c| c.path != big.to_string_lossy() && c.path != unreadable.to_string_lossy()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_file_import_pending_memory_notes_stay_out_of_every_set() {
+    let rig = Rig::new();
+    let project = rig.dir.path().join("proj");
+    let memory = rig.home().join(".claude/projects").join(memory::project_key(&project)).join("memory");
+    for n in 0..44 {
+        write(&memory.join(format!("feedback_{n}.md")), &format!("---\nname: n{n}\nmetadata:\n  type: feedback\n---\n\nKeep rule {n}.\n"));
+    }
+    let notes: Vec<Clause> =
+        rig.prepare().fresh.into_iter().filter(|c| c.kind == AgentsFileKind::MemoryNote).collect();
+    assert_eq!(notes.len(), 45, "{notes:#?}");
+    let outcomes = rig.propose_all(&notes);
+    let views = rig.host.directive_views(SPACE, now());
+    assert_eq!(views.iter().filter(|v| v.is_pending_agents_file_import()).count(), 45);
+
+    // Approving the last ones would overflow a set: flagged, not refused.
+    let flag = outcomes.last().unwrap().over_budget.clone().unwrap_or_default();
+    assert!(flag.contains("would make a directive set 45 entries"), "{flag}");
+    assert!(outcomes[0].over_budget.is_none(), "{:?}", outcomes[0].over_budget);
+
+    // The pending imports are in no set: the project's hand-off mints its
+    // revision and raises no Consolidate notice.
+    let project_item = rig.run.work_item_id.clone();
+    for project in [None, Some(project_item.as_str())] {
+        assert!(mast_proto::directives::current_entries(&views, project).is_empty());
+    }
+    let handoff = crate::directives::render::handoff_directives(&rig.host, SPACE, &project_item, None, now());
+    if let Some(handoff) = &handoff {
+        assert!(handoff.notice.is_none() && !handoff.overflow.any(), "{:?}", handoff.notice);
+    }
+    let recorded = crate::directives::render::record_generation(&rig.host, SPACE, Some(&project_item), &views);
+    assert!(recorded.is_ok(), "{recorded:?}");
+    let requests = rig.service.snapshot(SPACE).user_action_requests;
+    assert!(
+        !requests.iter().any(|r| r.dedupe_key.as_deref().is_some_and(|k| k.starts_with("directives-overflow"))),
+        "no Consolidate notice: {requests:#?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_file_import_many_skipped_sources_fit_the_item_description() {
+    let rig = Rig::new();
+    let long = "d".repeat(400);
+    let skipped: Vec<SkippedSource> = (0..300)
+        .map(|n| SkippedSource {
+            path: format!("/home/u/{long}/{n:03}/.claude/skills/s/SKILL.md"),
+            note: PROJECT_LEVEL_SKIPPED_NOTE.to_owned(),
+        })
+        .collect();
+    rig.complete_item(&rig.run.work_item_id);
+    let fresh = rig.prepare().fresh;
+    let run = rig.import.start_run(&rig.service, DEVICE, SPACE, &fresh, &skipped, now(), |_| false).unwrap();
+    assert!(!run.existing);
+    let item = rig.items_titled_import().into_iter().find(|i| i.id == run.work_item_id).unwrap();
+    let description = item.description.unwrap_or_default();
+    assert!(description.chars().count() <= mast_proto::work_outline::limits::MAX_DESCRIPTION_CHARS);
+    assert!(description.contains("300 sources skipped"), "{description}");
+    assert!(description.contains(&skipped[0].path), "the first ones are named");
+    assert!(!description.contains(&skipped[DESCRIBED_SKIPPED].path), "the rest are a count");
+    assert!(description.contains("more (listed in the import result)"), "{description}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_file_import_a_run_whose_chat_ended_is_relaunched() {
+    let rig = Rig::new();
+    let fresh = rig.prepare().fresh;
+    // The chat is still running: the click returns it.
+    let same = rig.import.start_run(&rig.service, DEVICE, SPACE, &fresh, &[], now(), |_| false).unwrap();
+    assert!(same.existing);
+    // Its chat ended with clauses left: a new click launches a fresh run.
+    let next = rig.import.start_run(&rig.service, DEVICE, SPACE, &fresh, &[], now(), |c| c == rig.worker).unwrap();
+    assert!(!next.existing);
+    assert_ne!(next.chat_id, rig.run.chat_id);
+    assert_ne!(next.work_item_id, rig.run.work_item_id);
+    let live: Vec<String> =
+        rig.items_titled_import().into_iter().filter(|i| i.archived_at.is_none()).map(|i| i.id).collect();
+    assert_eq!(live, vec![next.work_item_id.clone()], "the dead run's item is archived");
+    let old = rig.import.load().unwrap().workers.into_iter().find(|w| w.chat_id == rig.worker).unwrap();
+    assert!(old.completed_at_ms.is_some());
 }

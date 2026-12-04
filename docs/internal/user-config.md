@@ -278,7 +278,8 @@ Project-level skills (`<space>/.claude/skills/*/`) and hooks
 `userSkills` and `userHooks` have no Space scope, so a repository's hook
 would run in every Space. Each one skipped is listed in the reply's
 `skipped` (`{path, note}`, note `skipped: project-level hook/skill, pending
-a decision`) and in the run's work item description.
+a decision`) and in the run's work item description, which gives the count
+and names the first 10 (as many as fit the 8,000-character limit).
 
 A file is claimed once (user level first, then Spaces by id). Only Spaces
 hosted on this device are read; one scan stops at 2,000 clauses. A file's
@@ -314,7 +315,9 @@ one chat (`create_chat` with the same operation id is one chat), and a live
 run is answered with its chat and item without launching again. Once that
 run's item is completed or archived, the next run gets a new nonce. A
 launch that fails closes its run (`abandon_run`: the record is finished and
-the item archived), so the next click launches afresh. The chat id is derived from the launch operation id and registered
+the item archived), so the next click launches afresh. A live run whose
+chat is no longer running (archived, failed, or idle after its turn) with
+clauses left is closed the same way, and the click launches a new run. The chat id is derived from the launch operation id and registered
 before the launch, so its first tool list is already its catalog: the
 `AgentsImport` role sees only `import_propose`, and no other role sees it.
 `import_propose {path, startLine, endLine, contentHash, target,
@@ -330,7 +333,12 @@ device's system actor, so nothing is in force:
   `agentsFile:<path>#L<a>-L<b>`, reviewed on Directive changes. Unlike a
   directive created in chat (D-88), such a row stays `proposed` until
   approved (D-93): it is not in force and not in the rendered directive
-  block (`DirectiveSource::is_agents_file_import`). `override` is
+  block, and it is in no directive set: not in `current_entries`, the set
+  revision or its mint key (`DirectiveView::is_pending_agents_file_import`),
+  so pending imports never overflow a hand-off. A proposal that, approved
+  with the other pending imports, would take a set past the 40 entries a
+  block shows or the 60 a revision holds is flagged (`overBudget`), not
+  refused. `override` is
   refused: an imported rule names no instruction.
 - `userSkill` / `userHook`: nothing is written to the user config; the
   proposal lives only in the ledger until `ReviewAgentsImport {proposalId,

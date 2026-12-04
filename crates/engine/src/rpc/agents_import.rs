@@ -86,8 +86,10 @@ impl EngineRpc {
         // live run (its nonce is the clauses, not the time).
         let (import, service) = (self.agents_import.clone(), self.work_outline.clone());
         let (space_id, fresh, skipped) = (p.space_id.clone(), prepared.fresh.clone(), prepared.skipped.clone());
+        let (workspace, sessions) = (self.workspace.clone(), self.sessions.clone());
         let run = tokio::task::spawn_blocking(move || {
-            import.start_run(&service, &device, &space_id, &fresh, &skipped, now)
+            let ended = |chat_id: &str| run_chat_ended(&workspace, &sessions, chat_id);
+            import.start_run(&service, &device, &space_id, &fresh, &skipped, now, ended)
         })
         .await
         .map_err(|e| RpcError::Failed(e.to_string()))?
@@ -99,7 +101,7 @@ impl EngineRpc {
             reply.work_item_id = Some(run.work_item_id);
             return RpcReply::value(&reply);
         }
-        let launch =mast_proto::CreateChatForWorkItemParams {
+        let launch = mast_proto::CreateChatForWorkItemParams {
             work_item_id: run.work_item_id.clone(),
             initial_prompt: mast_proto::WorkItemPrompt {
                 text: agents_files::worker_prompt(&prepared.fresh),
@@ -131,5 +133,22 @@ impl EngineRpc {
         reply.chat_id = Some(launched.chat_id);
         reply.work_item_id = Some(run.work_item_id);
         RpcReply::value(&reply)
+    }
+}
+
+/// Whether a run's chat is no longer running: archived, failed, or finished
+/// its turn. A chat not written yet, or idle before its first turn, is a
+/// launch in flight and still counts as running.
+fn run_chat_ended(workspace: &WorkspaceHost, sessions: &SessionsEngine, chat_id: &str) -> bool {
+    let Ok(Some(chat)) = workspace.chat(chat_id) else { return false };
+    if chat.archived {
+        return true;
+    }
+    let session = sessions.session_status(chat_id).or_else(|| workspace.session(chat_id));
+    let ran = chat.harness_session_id.is_some() || session.as_ref().is_some_and(|s| s.last_completed_turn.is_some());
+    match session.map(|s| s.status) {
+        Some(mast_proto::SessionStatus::Errored) => true,
+        Some(mast_proto::SessionStatus::Idle) | None => ran,
+        Some(mast_proto::SessionStatus::Working | mast_proto::SessionStatus::AwaitingInput) => false,
     }
 }
