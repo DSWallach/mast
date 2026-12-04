@@ -1209,7 +1209,7 @@ impl Theme {
         self.worker_colour
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "snapshot"))]
     pub(crate) fn with_worker_colour(mut self, enabled: bool) -> Self {
         self.worker_colour = enabled;
         self
