@@ -402,10 +402,12 @@ impl RegistryDoc {
         // H2: ledger-v2 rows only once every paired device reads them; until
         // then a decision is written as a legacy (v1) row and the new kinds
         // wait.
-        let ledger_v2 = self.ledger_v2_everywhere();
+        let blocking = self.ledger_v2_blocking_devices(now_ms);
+        let ledger_v2 = blocking.is_empty();
         if !ledger_v2 && p.kind != DirectiveKind::Decision {
             return Err(invalid(format!(
-                "Update Mast on every paired device to record a {} directive; a decision works now",
+                "Update Mast on {} to record a {} directive; a decision works now",
+                blocking.join(", "),
                 p.kind.as_str()
             )));
         }
@@ -536,14 +538,26 @@ impl RegistryDoc {
         Ok(id)
     }
 
-    /// Whether every paired device advertises `directive-ledger-v2`, so a
-    /// new row may use the v2 semantics. A device that does not would read a
-    /// v2 row with v1 semantics (an agent's row as a proposal, a user-cited
-    /// one as provisional), so until then rows are written as v1.
-    fn ledger_v2_everywhere(&self) -> bool {
-        self.read_devices().is_ok_and(|devices| {
-            devices.iter().all(|device| device.supports(mast_proto::capabilities::DIRECTIVE_LEDGER_V2))
-        })
+    /// The names of the paired devices that hold back ledger-v2 rows: those
+    /// seen within `LEDGER_GATE_RECENT_DEVICE_MS` (or the writing device
+    /// itself) that do not advertise `directive-ledger-v2`. Such a device
+    /// would read a v2 row with v1 semantics (an agent's row as a proposal, a
+    /// user-cited one as provisional), so while any blocks, rows are written
+    /// as v1. A device never seen (`lastSeenAt` missing) or not seen for 30
+    /// days does not block. Empty when v2 rows may be written.
+    fn ledger_v2_blocking_devices(&self, now_ms: i64) -> Vec<String> {
+        let me = self.device_id().to_owned();
+        let since = now_ms.saturating_sub(dlimits::LEDGER_GATE_RECENT_DEVICE_MS);
+        let Ok(devices) = self.read_devices() else { return vec!["this device".to_owned()] };
+        devices
+            .iter()
+            .filter(|device| {
+                device.id == me
+                    || device.last_seen_at.is_some_and(|seen| seen.timestamp_millis() >= since)
+            })
+            .filter(|device| !device.supports(mast_proto::capabilities::DIRECTIVE_LEDGER_V2))
+            .map(|device| if device.name.trim().is_empty() { device.id.clone() } else { device.name.clone() })
+            .collect()
     }
 
     /// The source a proposal is stored with: the default for the actor, or

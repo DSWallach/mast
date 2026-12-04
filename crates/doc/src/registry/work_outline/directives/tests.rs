@@ -816,7 +816,7 @@ mod enforcement {
     }
 
     #[test]
-    fn a_proposal_appearing_or_expiring_never_refreshes_a_chat() {
+    fn an_agent_directive_appearing_never_refreshes_a_chat_but_its_lapse_does() {
         let mut doc = doc_with_spaces("dev-a");
         let work = started(&mut doc);
         // The user's row outlives the agent's (ledger v2 lapses it too).
@@ -832,8 +832,46 @@ mod enforcement {
         let proposal = apply_as(&mut doc, &agent("c1"), propose("p1", "Heavy builds on the laptop only", &[], agent_source));
         assert!(proposal.is_ok(), "{proposal:?}");
         assert_eq!(doc.directive_refresh("c1", NOW), DirectiveRefresh::NotNeeded);
-        // Seven days later it lapses unreviewed: still nothing.
-        assert_eq!(doc.directive_refresh("c1", NOW + 8 * DAY), DirectiveRefresh::NotNeeded);
+        // N1: seven days later it lapses unreviewed. A chat may have acted on
+        // it as Unapproved, so it joins the retired set and the chat is told.
+        assert!(matches!(doc.directive_refresh("c1", NOW + 8 * DAY), DirectiveRefresh::Needed { .. }));
+    }
+
+    #[test]
+    fn rejecting_an_unapproved_directive_a_chat_saw_refreshes_it() {
+        let mut doc = doc_with_spaces("dev-a");
+        let work = started(&mut doc);
+        let agent_source = Some(DirectiveSource::Agent { chat_id: "c1".into() });
+        let id = directive_id(apply_as(&mut doc, &agent("c1"), propose("p1", "Heavy builds on the laptop only", &[], agent_source)));
+        // The chat's revision shows it as Unapproved.
+        let rev = revision(&mut doc, "r1", &work, None, true);
+        select(&mut doc, "s1", "c1", &rev);
+        assert!(body_of(&doc, &rev).directives.unwrap().block.contains("Heavy builds on the laptop only"));
+        assert_eq!(doc.directive_refresh("c1", NOW), DirectiveRefresh::NotNeeded);
+
+        apply(&mut doc, review("no", vec![decide(&id, DirectiveDecisionAction::Reject)], None)).unwrap();
+        let DirectiveRefresh::Needed { .. } = doc.directive_refresh("c1", NOW) else {
+            panic!("a rejected Unapproved directive must reach the chat");
+        };
+        let next = revision(&mut doc, "r2", &work, Some(&rev), true);
+        let block = body_of(&doc, &next).directives.unwrap().block;
+        let retired = block.find("Retired").expect("a Retired section");
+        assert!(block[retired..].contains("Heavy builds on the laptop only\" → rejected"), "{block}");
+    }
+
+    #[test]
+    fn an_unapproved_override_never_shown_changes_nothing_when_rejected() {
+        let mut doc = doc_with_spaces("dev-a");
+        let work = started(&mut doc);
+        let w = item(&mut doc, "op-w2", None);
+        assign(&mut doc, "as-2", "c2", &w);
+        directive_id(apply(&mut doc, propose("d1", "Item page uses option A", &[], None)));
+        let target = DirectiveOverrides::Text { scope: DirectiveScope::space_root(), quote: "No builds on the laptop".into() };
+        let id = directive_id(apply_as(&mut doc, &agent("c2"), propose_kind("o1", DirectiveKind::Override, DirectiveScope::space_root(), Some(target))));
+        let rev = revision(&mut doc, "r1", &work, None, true);
+        select(&mut doc, "s1", "c1", &rev);
+        apply(&mut doc, review("no", vec![decide(&id, DirectiveDecisionAction::Reject)], None)).unwrap();
+        assert_eq!(doc.directive_refresh("c1", NOW), DirectiveRefresh::NotNeeded);
     }
 
     #[test]
@@ -1100,33 +1138,57 @@ fn directive_seen_and_the_reject_guard_apply_to_user_cited_rows_only() {
     assert!(matches!(status(&doc, &agent_id), DirectiveStatus::Rejected { .. }));
 }
 
+/// A paired device row last seen `ago` ms before `NOW` (`None`: never seen).
+fn peer(id: &str, name: &str, ago: Option<i64>, v2: bool) -> mast_proto::entities::Device {
+    let mut d = device(id, name);
+    d.last_seen_at = ago.map(|ago| chrono::DateTime::from_timestamp_millis(NOW - ago).unwrap());
+    d.capabilities = if v2 { vec![mast_proto::capabilities::DIRECTIVE_LEDGER_V2.into()] } else { Vec::new() };
+    d
+}
+
 #[test]
-fn directive_rows_stay_v1_until_every_paired_device_reads_v2() {
+fn directive_rows_stay_v1_while_a_recently_seen_device_lacks_v2() {
     let mut doc = doc_with_spaces("dev-a");
-    let mut this = device("dev-a", "laptop");
-    this.capabilities = vec![mast_proto::capabilities::DIRECTIVE_LEDGER_V2.into()];
-    doc.upsert_device(&this).unwrap();
-    // A paired device without directive-ledger-v2.
-    doc.upsert_device(&device("dev-b", "desktop")).unwrap();
+    doc.upsert_device(&peer("dev-a", "laptop", Some(0), true)).unwrap();
+    // A recent peer without directive-ledger-v2 blocks.
+    doc.upsert_device(&peer("dev-b", "desktop", Some(2 * DAY), false)).unwrap();
     let w = item(&mut doc, "op-w", None);
     assign(&mut doc, "as-1", "c1", &w);
 
-    // The new kinds wait; a decision is written as a legacy row.
+    // The new kinds wait, and the refusal names the device.
     let error = apply(&mut doc, propose_kind("f1", DirectiveKind::Focus, DirectiveScope::space_root(), None)).unwrap_err();
     assert_eq!(error.code, WorkOutlineErrorCode::Invalid);
+    assert!(error.message.contains("desktop"), "{}", error.message);
+    // A decision is written as a legacy row.
     let id = directive_id(apply_as(&mut doc, &agent("c1"), propose("op-a", "Release notes on Fridays", &[], None)));
     let record = doc.directive_records(SPACE).into_iter().find(|r| r.id == id).unwrap();
     assert_eq!((record.ledger_version, record.expires_when.clone()), (0, None));
     assert_eq!(status(&doc, &id), DirectiveStatus::Proposed, "v1 semantics: an agent's row is a proposal");
 
     // Once the peer advertises v2, rows are v2.
-    let mut peer = device("dev-b", "desktop");
-    peer.capabilities = vec![mast_proto::capabilities::DIRECTIVE_LEDGER_V2.into()];
-    doc.upsert_device(&peer).unwrap();
+    doc.upsert_device(&peer("dev-b", "desktop", Some(2 * DAY), true)).unwrap();
     let id = directive_id(apply_as(&mut doc, &agent("c1"), propose("op-b", "Release notes on Thursdays", &[], None)));
     let record = doc.directive_records(SPACE).into_iter().find(|r| r.id == id).unwrap();
     assert_eq!(record.ledger_version, LEDGER_VERSION_2);
     assert!(view(&doc, &id).unapproved());
+}
+
+#[test]
+fn directive_gate_ignores_stale_and_never_seen_devices_but_not_the_writer() {
+    let window = mast_proto::directives::limits::LEDGER_GATE_RECENT_DEVICE_MS;
+    let mut doc = doc_with_spaces("dev-a");
+    doc.upsert_device(&peer("dev-a", "laptop", Some(0), true)).unwrap();
+    // Not seen for over 30 days, and never seen: neither blocks.
+    doc.upsert_device(&peer("dev-old", "old tower", Some(window + DAY), false)).unwrap();
+    doc.upsert_device(&peer("dev-none", "never seen", None, false)).unwrap();
+    let id = directive_id(apply(&mut doc, propose_kind("f1", DirectiveKind::Focus, DirectiveScope::space_root(), None)));
+    assert_eq!(doc.directive_records(SPACE).into_iter().find(|r| r.id == id).unwrap().ledger_version, LEDGER_VERSION_2);
+
+    // The writing device always counts, even with no recent lastSeenAt.
+    doc.upsert_device(&peer("dev-a", "laptop", None, false)).unwrap();
+    let error = apply(&mut doc, propose_kind("f2", DirectiveKind::Focus, DirectiveScope::space_root(), None)).unwrap_err();
+    assert!(error.message.contains("laptop"), "{}", error.message);
+    assert!(!error.message.contains("old tower") && !error.message.contains("never seen"), "{}", error.message);
 }
 
 #[test]

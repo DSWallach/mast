@@ -43,7 +43,7 @@ Every directive carries the date it lapses, so every device agrees on it:
 - An `override` lapses 24 hours after you approve it, unless you set another time when approving. **Renew** adds 24 hours. An override scoped to one item also lapses when that item completes.
 - An agent can only pick its own item's completion, or a time within 7 days.
 
-While any paired device runs an older Mast, new directives are recorded the older way (decisions only); focus, task and override become available once every device is updated.
+While a paired device seen in the last 30 days runs an older Mast, new directives are recorded the older way (decisions only); the message names that device. Focus, task and override become available once it is updated. A device not seen for 30 days does not hold this back.
 
 Labels count up across the whole Space. If two devices hand out the same number, the older directive keeps `D-21` and the other reads `D-21.` plus four characters of its id. Only you approve, edit, reject or retire a directive. No agent can, and no agent can turn off the review for its own proposals.
 

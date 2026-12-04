@@ -68,6 +68,10 @@ pub mod limits {
     /// Ledger v2: an approved override lapses this long after approval unless
     /// the user sets another time; Renew extends it by the same (D-106).
     pub const OVERRIDE_LAPSE_MS: i64 = 24 * 60 * 60 * 1000;
+    /// Ledger v2 write gate: a paired device counts only if it was seen this
+    /// recently (or is the writing device), so an abandoned device row cannot
+    /// hold the new kinds back for ever.
+    pub const LEDGER_GATE_RECENT_DEVICE_MS: i64 = 30 * 24 * 60 * 60 * 1000;
     /// Quoted instruction text an override names.
     pub const MAX_OVERRIDE_QUOTE_CHARS: usize = 400;
 }

@@ -18,8 +18,11 @@ and `directive-ledger-v2` for the focus/task/override kinds, approval-at-creatio
 and stored lapse dates (below). The registry writes v2 rows only once every
 paired device advertises `directive-ledger-v2`; until then `proposeDirective`
 writes a decision as a legacy row (no `ledgerVersion`, no default lapse) and
-refuses focus, task and override, so an older device never reads a v2 row
-with v1 semantics.
+refuses focus, task and override, naming the devices that block, so an older
+device never reads a v2 row with v1 semantics. Only devices seen within
+`LEDGER_GATE_RECENT_DEVICE_MS` (30 days, by `lastSeenAt`) count, plus the
+writing device itself; a device never seen or not seen for 30 days does not
+block.
 
 ## Rows
 
@@ -447,7 +450,11 @@ state changes with time and no write):
 
 The **retired set** is the superseded or expired directives of the project's
 scope that were *ever in force*: an approval was recorded, or the source is a
-user message. A proposal that was only ever proposed and then expires or is
+user message. A ledger-v2 row also joins it once rejected, lapsed or
+superseded if a chat could have seen it in force (approved, or shown as
+Unapproved; an unapproved override was never shown), so the delivery key
+changes and the chat is told to stop acting on it. Its Retired line reads
+"→ rejected" for a rejection. A proposal that was only ever proposed and then expires or is
 superseded is excluded, so it never changes a key and never respawns a chat.
 The 24-hour provisional confirmation changes neither the delivery key nor the
 mint key. A retired directive purged from the registry drops out of the set

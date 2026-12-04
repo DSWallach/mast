@@ -23,7 +23,8 @@
 use std::collections::BTreeSet;
 
 use crate::directives::{
-    DirectiveExpiry, DirectiveKind, DirectiveRevEntry, DirectiveStatus, DirectiveView, DirectiveWeight, current_entries,
+    DirectiveExpiry, DirectiveKind, DirectiveRevEntry, DirectiveStatus, DirectiveView, DirectiveWeight, LEDGER_VERSION_2,
+    current_entries,
     in_project_set, text_hash,
 };
 
@@ -60,8 +61,19 @@ fn shown_unapproved(view: &DirectiveView) -> bool {
 pub const UNAPPROVED_HEADING: &str = "Unapproved (lower weight; never overrides an instruction):";
 
 /// Whether a retired directive counts for the retired set: it is superseded
-/// or expired and was ever in force.
+/// or expired and was ever in force. A ledger-v2 row also counts once it is
+/// rejected, lapsed or superseded after a chat could have seen it in force
+/// (approved, or shown as Unapproved), so the delivery key changes and a live
+/// chat is told to stop acting on it (D-88). An unapproved override was never
+/// shown, so it never counts until approved.
 pub fn is_retired_in_force(view: &DirectiveView) -> bool {
+    let ended = view.status.is_retired() || matches!(view.status, DirectiveStatus::Rejected { .. });
+    if view.ledger_version >= LEDGER_VERSION_2 {
+        let was_shown = view.review.is_some()
+            || view.source.is_user_message()
+            || view.kind != DirectiveKind::Override;
+        return ended && was_shown;
+    }
     view.status.is_retired() && (view.review.is_some() || view.source.is_user_message())
 }
 
@@ -215,6 +227,7 @@ fn retired_line(view: &DirectiveView, views: &[DirectiveView]) -> String {
             let reason = one_line(reason, 80);
             if reason.is_empty() { "expired".to_owned() } else { format!("expired ({reason})") }
         }
+        DirectiveStatus::Rejected { .. } => "rejected".to_owned(),
         _ => "retired".to_owned(),
     };
     format!("{} \"{wording}\" → {replacement}.", view.label)
