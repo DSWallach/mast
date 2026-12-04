@@ -1546,15 +1546,15 @@ fn the_edit_time_budget_counts_the_manager_role_text() {
     let plain = item(&mut doc, "op-plain", None, "Plain");
     make_project(&mut doc, "op-proj", &a);
     adopt_manager(&mut doc, &a);
-    for i in 0..7 {
+    for i in 0..6 {
         instruct(&mut doc, &format!("fill-{i}"), Some(&a), &"x".repeat(1_000));
         instruct(&mut doc, &format!("plain-{i}"), Some(&plain), &"x".repeat(1_000));
     }
-    // The extra text fits alone (7,000 + extra <= 9,000) but one character
+    // The extra text fits alone (6,000 + extra <= 9,000) but one character
     // too many beside the role text.
     let role = default_role_chars();
-    let extra = limits::MAX_EFFECTIVE_INSTRUCTION_CHARS - 7_000 - role + 1;
-    let small = 9_000 - 7_000 - role;
+    let extra = limits::MAX_EFFECTIVE_INSTRUCTION_CHARS - 6_000 - role + 1;
+    let small = 9_000 - 6_000 - role;
     assert!(small > 0 && extra > 0);
     instruct(&mut doc, "plain-more", Some(&plain), &"y".repeat(extra));
     let error = try_instruct(&mut doc, "mgr-more", Some(&a), &"y".repeat(extra)).unwrap_err();

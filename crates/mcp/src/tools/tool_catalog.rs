@@ -959,7 +959,7 @@ pub(super) fn directive_catalog() -> Vec<ToolDef> {
                 "kind":{"type":"string","enum":["focus","task","override","decision"]},
                 "topic":{"type":"string","maxLength":64,"description":"Lowercase slug (a-z, 0-9, . _ -) such as cargo.slots."},
                 "scope":{"type":"string","enum":["project","item","spaceRoot"]},
-                "target":{"type":"string","description":"Managers: a work item below your project whose set gets it."},
+                "target":{"type":"string"},
                 "keepHere":{"type":"boolean"},
                 "routingReason":{"type":"string"},
                 "overrides":{"type":"object"},
@@ -982,7 +982,7 @@ pub(super) fn directive_catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: agent_tool_names::DIRECTIVE_ROUTE_PROPOSE,
-            description: "Managers: propose moving a directive into a sub-project's set. It stays in force until David answers Move or Keep here.",
+            description: "Managers: propose moving a directive to a sub-project's set; in force until David answers.",
             input_schema: json!({"type":"object","properties":{
                 "directive":{"type":"string"},
                 "target":{"type":"string"},

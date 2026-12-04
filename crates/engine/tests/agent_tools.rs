@@ -16597,7 +16597,8 @@ async fn an_upper_manager_routes_directives_to_sub_projects_and_lists_them() {
         "changes":{"isProject":true}, "operationId":"routing-sub-mark"})).await.unwrap();
     let task = create_item(&rig, "routing-task", "Task", Some(&sub)).await;
     let propose = |text: String, extra: Value, key: &str| {
-        let mut args = json!({ "kind": "decision", "topic": "routing.test", "text": text, "idempotencyKey": key });
+        // One topic per call: a shared topic would raise a conflict instead.
+        let mut args = json!({ "kind": "decision", "topic": format!("routing.{key}"), "text": text, "idempotencyKey": key });
         args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         args
     };
@@ -16610,7 +16611,7 @@ async fn an_upper_manager_routes_directives_to_sub_projects_and_lists_them() {
 
     // R3: with target, it lands in the sub-project's set.
     let routed = tool(&rig, manager.token(), "directive_propose", propose(text, json!({ "target": task }), "rt-target")).await.unwrap();
-    let id = routed["directiveId"].as_str().unwrap().to_owned();
+    let id = routed["directiveId"].as_str().unwrap_or_else(|| panic!("{routed}")).to_owned();
     assert_eq!(directive(&rig, &id).project_item_id.as_deref(), Some(sub.as_str()), "{routed}");
     assert_eq!(directive(&rig, &id).routed_by.len(), 1);
 
@@ -16619,7 +16620,7 @@ async fn an_upper_manager_routes_directives_to_sub_projects_and_lists_them() {
     assert!(bare.contains("routingReason"), "{bare}");
     let kept = tool(&rig, manager.token(), "directive_propose",
         propose("Report every Friday".into(), json!({ "keepHere": true, "routingReason": "how sub-Managers report" }), "rt-keep")).await.unwrap();
-    let kept_id = kept["directiveId"].as_str().unwrap().to_owned();
+    let kept_id = kept["directiveId"].as_str().unwrap_or_else(|| panic!("{kept}")).to_owned();
     let kept_view = directive(&rig, &kept_id);
     assert_eq!(kept_view.project_item_id.as_deref(), Some(project.as_str()));
     assert_eq!(kept_view.routing_reason.as_deref(), Some("how sub-Managers report"));
