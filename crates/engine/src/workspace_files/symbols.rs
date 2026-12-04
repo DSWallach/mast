@@ -577,11 +577,11 @@ mod tests {
         assert_eq!(result.matches[0].symbol.kind, SymbolKind::Function);
     }
 
-    /// A wall-clock budget is enforced only when `MAST_LATENCY_BUDGETS` is set: the budget step of
-    /// `scripts/run_release_tests.sh` runs this test alone with it. In the parallel suite on a
-    /// loaded host the time measures the host, not the code, so there it is only printed.
+    /// A wall-clock budget is enforced only in the budget run (nextest profile `budget`, or
+    /// `MAST_LATENCY_BUDGETS` set), one test at a time. In the parallel suite on a loaded host
+    /// the time measures the host, not the code, so there it is only printed.
     fn within_budget(elapsed: Duration, budget: Duration) -> bool {
-        elapsed < budget || std::env::var_os("MAST_LATENCY_BUDGETS").is_none()
+        elapsed < budget || !(std::env::var_os("MAST_LATENCY_BUDGETS").is_some() || std::env::var("NEXTEST_PROFILE").as_deref() == Ok("budget"))
     }
 
     #[test]

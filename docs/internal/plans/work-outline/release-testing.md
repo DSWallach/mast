@@ -63,19 +63,16 @@ fast with that message under plain `cargo test`; `MAST_ALLOW_SHARED_PROCESS_ENV_
 **Wall-clock budgets run only in the budget step.** `work_outline_rpc::mutations_stay_fast_on_a_large_local_registry`,
 `workspace_files::symbols::tests::checkout_index_budget_and_no_changes` and the UI's
 `layout_budget_reuses_revision_and_bucket` print their times in parallel suites but enforce their budgets only
-with `MAST_LATENCY_BUDGETS` set, one test at a time: on a loaded host a parallel run cannot tell a slow
-machine from a slow change. `scripts/run_release_tests.sh` runs them in its budget step (after a pass, before
-the perf-gate stamp). Run that step on its own, for example at landing:
+under the nextest `budget` profile (one test at a time, no default filter; or with `MAST_LATENCY_BUDGETS` set):
+on a loaded host a parallel run cannot tell a slow machine from a slow change. `scripts/run_release_tests.sh`
+runs them in its budget step (after a pass, before the perf-gate stamp). Run that step on its own, for example
+at landing, locally or as the cargo command of a desktop slot job (`scripts/remote-cargo.sh start --admit --checkout ...`):
 
 ```
-MAST_LATENCY_BUDGETS=1 cargo nextest run --profile release -p mast-engine --test-threads 1 --no-capture \
-  -E '(binary(engine) & test(/^work_outline_rpc::mutations_stay_fast_on_a_large_local_registry$/)) | (kind(lib) & test(/^workspace_files::symbols::tests::checkout_index_budget_and_no_changes$/))'
-MAST_LATENCY_BUDGETS=1 cargo test -p mast-ui --lib layout_budget_reuses_revision_and_bucket -- --test-threads=1
+cargo nextest run --profile budget -p mast-engine -p mast-ui --no-capture -E '(binary(engine) & test(/^work_outline_rpc::mutations_stay_fast_on_a_large_local_registry$/)) | (package(mast-engine) & kind(lib) & test(/^workspace_files::symbols::tests::checkout_index_budget_and_no_changes$/)) | (package(mast-ui) & kind(lib) & test(/::layout_budget_reuses_revision_and_bucket$/))'
 ```
 
-On the desktop, run them in a slot with `scripts/remote-cargo.sh start --admit --checkout ...` and
-`env.MAST_LATENCY_BUDGETS` set through cargo: `cargo --config 'env.MAST_LATENCY_BUDGETS="1"' nextest run ...`
-(the runner passes only a cargo command, not an environment).
+Three tests run and pass. Run it on an idle slot: the budgets are absolute.
 
 Run a module with `cargo nextest run -p mast-engine -E 'test(/^agent_tools::/)'`.
 For libtest, use `cargo test -p mast-engine --test engine agent_tools:: -- --test-threads=1`.
