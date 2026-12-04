@@ -133,8 +133,13 @@ The view's `text` is the approved edit when there is one, else the proposal
 `RegistryDoc::migrate_directive_ledger` (`directives/migrate.rs`) rewrites a
 Space's legacy rows that are in force or pending as v2 rows, once. The device
 that hosts the Space runs it, from the card loop before each reconcile
-(`crates/engine/src/directives/migrate.rs`; a cheap check on the shared resolve
-skips it once no legacy row is in force or proposed). It writes only while the
+(`crates/engine/src/directives/migrate.rs`). The pass decides with a read
+first: it skips a Space whose shared resolve holds no legacy row in force or
+proposed, then asks `ledger_migration_preview` and takes the write path only
+when the gate is open and some row would be rewritten. A row that stays legacy
+for good (its item completed) keeps the first check true, so the preview is
+what keeps the loop quiet: a write would bump the change counter and wake the
+loop again. It writes only while the
 v2 gate is open (no paired device seen in 30 days lacks `directive-ledger-v2`),
 in one batch, with one set revision per touched set: the Space-level set when a
 Space-root row moved, and each live project whose set holds a moved row. A
@@ -146,7 +151,8 @@ system actor, so a second run writes nothing.
 |---|---|
 | approved, confirmed or provisional (`decision`) | `ledgerVersion: 2`; when it has no lapse, `itemCompleted` for an item scope, else `at` = migration + 7 days (D-99) |
 | proposed (agent or import) | `ledgerVersion: 2`; `at` = creation + 7 days (the instant the legacy reading would have rejected it unreviewed), unless an earlier `at` is stored (D-88) |
-| `rule` or `preference` in force | `ledgerVersion: 2`, no lapse; it waits for the user's choice (`migrationChoice`) |
+| `rule` or `preference` in force | `ledgerVersion: 2`, no lapse of its own; it waits for the user's choice (`migrationChoice`). An item-scoped one still lapses when its item completes (D-99) |
+| proposed `rule` or `preference` (agent or import) | as a proposed row: `at` = creation + 7 days; it waits for the user's choice, unapproved |
 | rejected, expired, superseded | nothing |
 
 A user-cited row past its 24 hours, and every legacy rule, gets `seen
@@ -156,8 +162,12 @@ legacy (a v2 row would lapse with the item), and any row that would leave force
 is reverted to legacy before the commit: the migration never takes a row out
 of force.
 
-A v2 `rule` or `preference` that is in force and approved reads
-`migrationChoice: true`: approved weight, no lapse, `awaitsReview`. The card
+A v2 `rule` or `preference` that is in force reads `migrationChoice: true` and
+`awaitsReview`. An approved one keeps approved weight and has no lapse of its
+own: a Space-root one stays in force until the user chooses, an item-scoped one
+lapses when its item completes (D-99). An agent's or an import's proposal stays
+unapproved and keeps its creation-time lapse; approving it is refused, so no
+approval ever starts a 7-day clock on a legacy kind. The card
 counts it under `Legacy rules` (not `New` or `Changed`), and the review takes
 exactly one of:
 
@@ -169,7 +179,9 @@ exactly one of:
   `sourceProposalId` = the directive; the review's writes join that commit.
   Gated like a Mast-global proposal: refused while a paired device lacks
   `user-config-v1`.
-- `keepAsOverride`: a new approved v2 `override` quoting the row's text, id
+- `keepAsOverride`: a new approved v2 `override` with the row's text and no
+  `overrides` target (the rule names no instruction it overrides, so it keeps
+  approved weight and does not outrank instructions), id
   `derive_id("<operationId>/<directive>", "directive")`, lapsing 24 hours later
   or at `expiresAt` (in the future); the row is retired with reason `kept as an
   override`.
@@ -778,6 +790,7 @@ David's only, Undo, Reject) does not wait for the loop: `card::review_and_reconc
 warms the shared resolve, applies the review and reconciles that Space's card
 in the same blocking call (D-118 F6), so the card updates when the RPC
 answers. Every other change keeps the two second debounce.
+
 ### `approvedBase`
 
 `ListDirectivesReply.approvedBase` is `{ revisionId, generation, approvedAt }`

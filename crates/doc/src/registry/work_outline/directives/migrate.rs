@@ -14,7 +14,7 @@
 //! |---|---|
 //! | in force (approved, confirmed or provisional) | `ledgerVersion: 2`; with no lapse, `itemCompleted` for an item-scoped row, else 7 days from now (D-99) |
 //! | proposed (agent or import) | `ledgerVersion: 2`; the lapse its v1 reading had, 7 days from creation (D-88) |
-//! | legacy `rule` / `preference` in force | `ledgerVersion: 2`, no lapse: it waits for the user's choice ([`DirectiveView::migration_choice`]) |
+//! | legacy `rule` / `preference` in force | `ledgerVersion: 2`, no lapse of its own (an item-scoped one still lapses with its item, D-99): it waits for the user's choice ([`DirectiveView::migration_choice`]) |
 //! | rejected, expired, superseded | nothing (they keep their v1 reading) |
 //!
 //! A user-cited row past its 24 hours (or any legacy rule) is marked `seen`,
@@ -150,16 +150,33 @@ impl RegistryDoc {
     /// docs). Writes nothing while the v2 gate is closed, and nothing on a
     /// second run. Run by the device that hosts the Space.
     pub fn migrate_directive_ledger(&mut self, space_id: &str, now_ms: i64) -> Outcome<LedgerMigration> {
+        let (report, plan) = self.plan_ledger_migration(space_id, now_ms)?;
+        if !plan.is_empty() {
+            self.commit(plan, &[])?;
+        }
+        Ok(report)
+    }
+
+    /// What [`Self::migrate_directive_ledger`] would do now, without writing:
+    /// [`LedgerMigration::wrote`] is false when the gate is closed or no row
+    /// would be rewritten (a row tied to a completed item stays v1 for good).
+    /// The host reads this first, so a pass with nothing to write takes no
+    /// write lock and wakes nobody.
+    pub fn ledger_migration_preview(&self, space_id: &str, now_ms: i64) -> Outcome<LedgerMigration> {
+        self.plan_ledger_migration(space_id, now_ms).map(|(report, _)| report)
+    }
+
+    fn plan_ledger_migration(&self, space_id: &str, now_ms: i64) -> Outcome<(LedgerMigration, Vec<Planned>)> {
         self.require_space(space_id)?;
         let mut report = LedgerMigration::default();
         let records = self.directive_records(space_id);
         if records.iter().all(|r| r.is_v2() || r.kind == DirectiveKind::Unknown) {
-            return Ok(report);
+            return Ok((report, Vec::new()));
         }
         let blocking = self.ledger_v2_blocking_devices(now_ms);
         if !blocking.is_empty() {
             report.blocked_by = blocking;
-            return Ok(report);
+            return Ok((report, Vec::new()));
         }
         let copies = self.directive_copies(space_id);
         let completed = self.completed_work_items(space_id);
@@ -194,7 +211,7 @@ impl RegistryDoc {
             }
         }
         if writes.is_empty() {
-            return Ok(report);
+            return Ok((report, Vec::new()));
         }
         // The migration never takes a row out of force: a row that would
         // drop out stays v1 (a safety net; the table above keeps them all).
@@ -276,8 +293,7 @@ impl RegistryDoc {
             plan.push(Planned::upsert(KIND_DIRECTIVE_SET_REVISIONS, &id, set));
             report.revisions.push(id);
         }
-        self.commit(plan, &[])?;
-        Ok(report)
+        Ok((report, plan))
     }
 
     /// The writes of one migration choice on `record` (a legacy rule waiting
@@ -357,16 +373,15 @@ impl RegistryDoc {
                 Ok((vec![retire(MADE_INSTRUCTION_REASON)], Some(global)))
             }
             DirectiveDecisionAction::KeepAsOverride => {
+                // The rule names no instruction it overrides, so the
+                // override names no target: it keeps approved weight and
+                // does not outrank instructions (S-4).
                 check_directive_text(&text)?;
                 // D-106: 24 hours unless the user sets the time.
                 let lapse = match decision.expires_at {
                     Some(at) if at <= now_ms => return Err(invalid("A lapse time must be in the future")),
                     Some(at) => DirectiveExpiry::At { at },
                     None => default_lapse(DirectiveKind::Override, &record.scope, true, now_ms),
-                };
-                let overrides = DirectiveOverrides::Text {
-                    scope: record.scope.clone(),
-                    quote: record.effective_text().chars().take(dlimits::MAX_OVERRIDE_QUOTE_CHARS).collect(),
                 };
                 let id = derive_id(&derived, droles::DIRECTIVE);
                 *next_seq += 1;
@@ -384,7 +399,6 @@ impl RegistryDoc {
                     ("v".to_owned(), json!(WORK_OUTLINE_ROW_VERSION)),
                     ("ledgerVersion".to_owned(), json!(LEDGER_VERSION_2)),
                     ("expiresWhen".to_owned(), serde_json::to_value(&lapse).unwrap_or(Value::Null)),
-                    ("overrides".to_owned(), serde_json::to_value(&overrides).unwrap_or(Value::Null)),
                     ("rationale".to_owned(), json!(format!("Kept {} as an override", view.label))),
                     ("approval".to_owned(), json!({ "by": by, "at": now_ms })),
                     ("seen".to_owned(), json!({ "by": by, "at": now_ms })),

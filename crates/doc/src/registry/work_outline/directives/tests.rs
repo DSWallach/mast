@@ -1690,3 +1690,60 @@ fn a_legacy_rule_is_answered_only_by_a_migration_choice() {
     apply(&mut doc, review("rt-1", vec![choose(&rule, DirectiveDecisionAction::Retire)], None)).unwrap();
     assert!(view(&doc, &rule).status.is_retired());
 }
+
+#[test]
+fn an_agent_proposed_legacy_rule_takes_no_lapse_from_an_approval() {
+    let mut f = legacy_fixture();
+    set_kind(&mut f.doc, &f.proposed, DirectiveKind::Rule);
+    f.doc.upsert_device(&peer("dev-b", "desktop", Some(DAY), true)).unwrap();
+    f.doc.migrate_directive_ledger(SPACE, NOW).unwrap();
+    let mut doc = f.doc;
+    let rule = f.proposed;
+    let lapse = Some(DirectiveExpiry::At {
+        at: record(&doc, &rule).created_at + mast_proto::directives::limits::UNREVIEWED_EXPIRY_MS,
+    });
+    let waiting = view(&doc, &rule);
+    assert!(waiting.migration_choice && !waiting.approved && waiting.awaits_review(), "{waiting:?}");
+    assert_eq!(record(&doc, &rule).expires_when, lapse, "the proposal keeps its creation-time lapse");
+    // Approve is refused and Accept all leaves it: no approval starts a
+    // 7-day clock on a legacy kind.
+    assert_eq!(
+        apply(&mut doc, review("ap-1", vec![choose(&rule, DirectiveDecisionAction::Approve)], None)).unwrap_err().code,
+        WorkOutlineErrorCode::Invalid
+    );
+    apply(&mut doc, review("all-1", Vec::new(), Some(DirectiveAcceptScope::All))).unwrap();
+    let after = view(&doc, &rule);
+    assert!(after.migration_choice && !after.approved, "{after:?}");
+    assert_eq!(record(&doc, &rule).expires_when, lapse);
+    // The user's choice answers it.
+    apply(&mut doc, review("ko-1", vec![choose(&rule, DirectiveDecisionAction::KeepAsOverride)], None)).unwrap();
+    assert!(view(&doc, &rule).status.is_retired());
+}
+
+#[test]
+fn a_kept_override_names_no_target_and_keeps_approved_weight() {
+    let (mut doc, rule) = legacy_rule_doc();
+    apply(&mut doc, review("ko-1", vec![choose(&rule, DirectiveDecisionAction::KeepAsOverride)], None)).unwrap();
+    let kept = view(&doc, &derive_id(&format!("ko-1/{rule}"), droles::DIRECTIVE));
+    assert_eq!(kept.overrides, None, "the rule's own text is not an instruction it overrides");
+    assert_eq!(kept.weight, DirectiveWeight::Approved);
+}
+
+#[test]
+fn the_migration_preview_writes_nothing() {
+    let mut f = legacy_fixture();
+    let generation = f.doc.generation();
+    assert_eq!(f.doc.ledger_migration_preview(SPACE, NOW).unwrap().blocked_by, vec!["desktop".to_owned()]);
+    f.doc.upsert_device(&peer("dev-b", "desktop", Some(DAY), true)).unwrap();
+    let generation_open = f.doc.generation();
+    assert!(generation_open > generation);
+    let preview = f.doc.ledger_migration_preview(SPACE, NOW).unwrap();
+    assert!(preview.wrote());
+    assert_eq!(f.doc.generation(), generation_open, "a preview commits nothing");
+    assert_eq!(preview, f.doc.migrate_directive_ledger(SPACE, NOW).unwrap());
+    // Afterwards only the completed item's row is left on v1, and the
+    // preview says there is nothing to write.
+    let after = f.doc.ledger_migration_preview(SPACE, NOW).unwrap();
+    assert!(!after.wrote());
+    assert_eq!(after.kept_v1, vec![f.done_item]);
+}

@@ -987,6 +987,16 @@ impl WorkspaceHost {
         views
     }
 
+    /// What the ledger-v2 migration of `space_id` would write now, read
+    /// without the write path (no commit, no change notification).
+    pub fn directive_ledger_migration_preview(
+        &self,
+        space_id: &str,
+        now_ms: i64,
+    ) -> Result<mast_doc::LedgerMigration, mast_proto::WorkOutlineError> {
+        self.read(|doc| doc.ledger_migration_preview(space_id, now_ms))
+    }
+
     /// The registry's write generation (one per committed batch): a test
     /// hook for counting commits.
     #[doc(hidden)]

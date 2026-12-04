@@ -29,7 +29,9 @@
 //! ones in force or pending as v2 rows; a legacy `rule` or `preference` in
 //! force then waits for the user's choice ([`DirectiveView::migration_choice`]):
 //! make it an instruction, keep it as an override, or retire it. Until then
-//! it stays in force at approved weight and never lapses.
+//! an approved one stays in force at approved weight with no lapse of its own
+//! (an item-scoped one still lapses with its item, D-99; an unapproved
+//! proposal keeps its creation-time lapse).
 //!
 //! Model and rules: `docs/internal/directives.md`. All enums are lenient.
 
@@ -729,8 +731,11 @@ pub struct DirectiveView {
     pub undoable: bool,
     /// Ledger migration (T5, D-98): a legacy `rule` or `preference` in force
     /// that waits for the user's choice (make instruction, keep as override,
-    /// or retire). It stays in force at approved weight and never lapses
-    /// until then; Accept all does not answer it.
+    /// or retire). An approved one stays in force at approved weight and
+    /// has no lapse of its own until then (an item-scoped one still lapses
+    /// with its item, D-99); an agent's or an import's proposal keeps the
+    /// lapse it was recorded with. Approve and Accept all do not answer it,
+    /// so an approval never starts a 7-day clock on a legacy kind.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub migration_choice: bool,
     /// What an `override` overrides.
@@ -1226,7 +1231,7 @@ pub fn resolve_directives(
                 approved,
                 weight,
                 undoable,
-                migration_choice: record.is_v2() && record.kind.is_legacy() && in_force && approved,
+                migration_choice: record.is_v2() && record.kind.is_legacy() && in_force,
                 overrides: record.overrides.clone(),
                 offered_supersedes: Vec::new(),
                 ledger_version: record.ledger_version,
