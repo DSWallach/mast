@@ -619,7 +619,7 @@ impl AgentToolsLaunch {
     pub fn injection(&self, token: &str) -> Option<AgentToolsInjection> {
         let ipc_port = self.ipc_port.or_else(bound_ipc_port)?;
         Some(AgentToolsInjection {
-            claude_worker_setting_sources: None,
+            claude_isolated_worker: false,
             tool_policy: None,
             autonomous_leaf: false,
             server_name: agent_tools::SERVER_NAME.into(),
@@ -4515,7 +4515,6 @@ impl AgentToolsService {
         }
         // The project itself stands for its worker destination, except when a
         // Manager starts that project's own Manager.
-        let mut args = args;
         if args.standing_role == Some(mast_proto::StandingRoleKind::Manager) {
             self.check_manager_launch(&context, &snapshot, &args.work_item_id)?;
         }

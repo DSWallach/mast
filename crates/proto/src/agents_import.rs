@@ -149,8 +149,14 @@ pub struct ImportAgentsFilesReply {
     pub work_item_id: Option<String>,
     /// Files read.
     pub files: u32,
-    /// Clauses the worker is asked to propose.
+    /// Clauses the worker is asked to propose. While a run is live (one per
+    /// device), this is that run's count, not this scan's.
     pub new_clauses: u32,
+    /// New clauses this scan found that the run does not cover (past the
+    /// per-run cap, or found after the live run started): the next run
+    /// proposes them.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub queued_clauses: u32,
     /// Clauses already proposed (pending, approved, rejected or lapsed).
     pub already_proposed: u32,
     /// Approved proposals whose source was edited since.
@@ -160,6 +166,10 @@ pub struct ImportAgentsFilesReply {
     /// that is pending a decision), each with its note.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped: Vec<SkippedSource>,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 /// An agents source the import found and did not propose.

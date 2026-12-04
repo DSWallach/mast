@@ -74,6 +74,7 @@ impl EngineRpc {
         let mut reply = ImportAgentsFilesReply {
             files: prepared.files,
             new_clauses: prepared.fresh.len().min(MAX_PROMPT_CLAUSES) as u32,
+            queued_clauses: prepared.fresh.len().saturating_sub(MAX_PROMPT_CLAUSES) as u32,
             already_proposed: prepared.already_proposed,
             source_changed: prepared.source_changed,
             skipped: prepared.skipped.clone(),
@@ -88,12 +89,16 @@ impl EngineRpc {
         let (space_id, fresh, skipped) = (p.space_id.clone(), prepared.fresh.clone(), prepared.skipped.clone());
         let (workspace, sessions) = (self.workspace.clone(), self.sessions.clone());
         let run = tokio::task::spawn_blocking(move || {
-            let ended = |chat_id: &str| run_chat_ended(&workspace, &sessions, chat_id);
+            let ended = |chat_id: &str, started_at_ms: i64| {
+                run_chat_ended(&workspace, &sessions, chat_id, started_at_ms, now)
+            };
             import.start_run(&service, &device, &space_id, &fresh, &skipped, now, ended)
         })
         .await
         .map_err(|e| RpcError::Failed(e.to_string()))?
         .map_err(RpcError::Failed)?;
+        reply.new_clauses = run.clauses;
+        reply.queued_clauses = run.queued;
         if run.existing {
             // The live run already has its chat: launching again would reuse its
             // operation id with a different prompt and conflict.
@@ -136,19 +141,70 @@ impl EngineRpc {
     }
 }
 
+/// How long a run's chat may stay unwritten, or idle before its first turn,
+/// and still count as a launch in flight.
+const RUN_LAUNCH_GRACE_MS: i64 = 10 * 60 * 1000;
+
 /// Whether a run's chat is no longer running: archived, failed, or finished
 /// its turn. A chat not written yet, or idle before its first turn, is a
-/// launch in flight and still counts as running.
-fn run_chat_ended(workspace: &WorkspaceHost, sessions: &SessionsEngine, chat_id: &str) -> bool {
-    let Ok(Some(chat)) = workspace.chat(chat_id) else { return false };
+/// launch in flight and still counts as running for
+/// [`RUN_LAUNCH_GRACE_MS`] after the run started; after that it is ended
+/// (a launch that never ran), so the next click starts a new run.
+fn run_chat_ended(
+    workspace: &WorkspaceHost,
+    sessions: &SessionsEngine,
+    chat_id: &str,
+    started_at_ms: i64,
+    now_ms: i64,
+) -> bool {
+    let stalled = past_launch_grace(started_at_ms, now_ms);
+    let chat = match workspace.chat(chat_id) {
+        Ok(Some(chat)) => chat,
+        Ok(None) => return stalled,
+        Err(_) => return false,
+    };
     if chat.archived {
         return true;
     }
     let session = sessions.session_status(chat_id).or_else(|| workspace.session(chat_id));
     let ran = chat.harness_session_id.is_some() || session.as_ref().is_some_and(|s| s.last_completed_turn.is_some());
-    match session.map(|s| s.status) {
+    session_ended(session.map(|s| s.status), ran, stalled)
+}
+
+fn past_launch_grace(started_at_ms: i64, now_ms: i64) -> bool {
+    now_ms.saturating_sub(started_at_ms) > RUN_LAUNCH_GRACE_MS
+}
+
+/// Whether a run's (unarchived) chat ended, from its session status,
+/// whether it ever ran a turn, and whether its launch grace is over.
+fn session_ended(status: Option<mast_proto::SessionStatus>, ran: bool, stalled: bool) -> bool {
+    match status {
         Some(mast_proto::SessionStatus::Errored) => true,
-        Some(mast_proto::SessionStatus::Idle) | None => ran,
+        Some(mast_proto::SessionStatus::Idle) | None => ran || stalled,
         Some(mast_proto::SessionStatus::Working | mast_proto::SessionStatus::AwaitingInput) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mast_proto::SessionStatus;
+
+    #[test]
+    fn agents_import_a_run_idle_before_its_first_turn_ends_after_the_grace() {
+        let started = 1_000_000;
+        assert!(!past_launch_grace(started, started + RUN_LAUNCH_GRACE_MS));
+        assert!(past_launch_grace(started, started + RUN_LAUNCH_GRACE_MS + 1));
+        // In the grace: a launch in flight (idle or no session yet, no turn).
+        assert!(!session_ended(Some(SessionStatus::Idle), false, false));
+        assert!(!session_ended(None, false, false));
+        // After it: a launch that never ran is ended.
+        assert!(session_ended(Some(SessionStatus::Idle), false, true));
+        assert!(session_ended(None, false, true));
+        // A chat that ran and is idle ended; a working one never did.
+        assert!(session_ended(Some(SessionStatus::Idle), true, false));
+        assert!(!session_ended(Some(SessionStatus::Working), false, true));
+        assert!(!session_ended(Some(SessionStatus::AwaitingInput), true, true));
+        assert!(session_ended(Some(SessionStatus::Errored), false, false));
     }
 }

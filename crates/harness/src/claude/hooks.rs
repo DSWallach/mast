@@ -111,7 +111,10 @@ pub(super) fn claude_event(event: &str) -> Option<&'static str> {
 }
 
 /// Write the user-config hooks into the Mast settings JSON (D-102): one
-/// matcher group per hook, after Mast's own hooks. Claude runs them; Mast
+/// matcher group per hook, appended to what `settings.hooks` already holds.
+/// This runs before the command is built, so Mast's own PreCompact group
+/// ([`PreCompact::apply`], autonomous runs only) lands after the user's
+/// `PreCompact` groups; neither replaces the other. Claude runs them; Mast
 /// runs no hook engine. A hook on an event Claude does not have is skipped
 /// with a warning.
 pub(super) fn apply_user_hooks(

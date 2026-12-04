@@ -842,7 +842,7 @@ fn apply_tool_mode(
 /// No settings file is loaded (`--setting-sources ""`), so this is the whole
 /// of the CLI's settings: commit attribution off and auto-memory off whatever
 /// the context profile says. Hooks are added on top: the user-config hooks
-/// (T8) and PreCompact on autonomous runs.
+/// (T8) first, then Mast's PreCompact on autonomous runs.
 /// A title run gets none of this: its argv is unchanged.
 fn worker_settings(title_only: bool) -> serde_json::Map<String, Value> {
     let mut settings = serde_json::Map::new();
@@ -858,8 +858,9 @@ impl ClaudeHarness {
     /// the Mast settings JSON; skills are written as the Mast plugin for this
     /// account home and passed with `--plugin-dir`, the skill location that
     /// still loads under `--setting-sources ""` (2.1.336). A skills directory
-    /// that cannot be written costs the skills, not the run.
-    fn user_config_args(
+    /// that cannot be written costs the skills, not the run. The writing and
+    /// its fsyncs run on the blocking pool, off the async launch path.
+    async fn user_config_args(
         &self,
         user_config: &crate::agent_tools::UserConfigLaunch,
         settings: &mut serde_json::Map<String, Value>,
@@ -869,11 +870,14 @@ impl ClaudeHarness {
             return Vec::new();
         }
         let root = self.agent_tools_dir().join("user-skills");
-        match crate::account_home::materialize_user_skills(
-            &root,
-            self.account_home.as_deref(),
-            &user_config.skills,
-        ) {
+        let home = self.account_home.clone();
+        let skills = user_config.skills.clone();
+        let written = tokio::task::spawn_blocking(move || {
+            crate::account_home::materialize_user_skills(&root, home.as_deref(), &skills)
+        })
+        .await
+        .unwrap_or_else(|join| Err(std::io::Error::other(join.to_string())));
+        match written {
             Ok(Some(dir)) => vec!["--plugin-dir".into(), dir.into_os_string()],
             Ok(None) => Vec::new(),
             Err(error) => {
@@ -900,10 +904,9 @@ impl ClaudeHarness {
         let (tool_args, mut mcp_config_file) =
             self.agent_tools_args(mcp_tools.filter(|_| strict_profile.is_none()))?;
         extra_args.extend(tool_args);
-        // The launch-settings diagnostic rides worker runs only, as before;
+        // The launch-settings diagnostic rides isolated worker runs only;
         // its values are fixed now that nothing widens the sources.
-        let worker_diagnostic = !title_only
-            && agent_tools.is_some_and(|tools| tools.claude_worker_setting_sources.is_some());
+        let worker_diagnostic = !title_only && agent_tools.is_some_and(|tools| tools.claude_isolated_worker);
         let precompact = if !title_only && agent_tools.is_some_and(|tools| tools.autonomous_leaf) {
             hooks::PreCompact::prepare(
                 &self.agent_tools_dir(),
@@ -914,7 +917,7 @@ impl ClaudeHarness {
         };
         let mut settings = worker_settings(title_only);
         if !title_only {
-            extra_args.extend(self.user_config_args(&controls.user_config, &mut settings));
+            extra_args.extend(self.user_config_args(&controls.user_config, &mut settings).await);
         }
         let mut cmd = self.build_command(
             &exe,
@@ -2181,7 +2184,7 @@ mod tests {
 
     fn tools_injection() -> crate::AgentToolsInjection {
         crate::AgentToolsInjection {
-            claude_worker_setting_sources: None,
+            claude_isolated_worker: false,
             tool_policy: None,
             autonomous_leaf: false,
             server_name: "mast-agent".into(),

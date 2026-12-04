@@ -209,15 +209,25 @@ kinds.
 | Harness | Skills | Hooks |
 |---|---|---|
 | Claude Code | `--plugin-dir` | `--settings` JSON `hooks` |
+| Codex | `$CODEX_HOME/skills` in T7's shadow home | no |
 | everything else | no | no |
 
-Codex 0.169 has `$CODEX_HOME/skills`; delivering into T7's shadow home is
-follow-up work.
+**Codex skills.** Codex 0.169 reads `$CODEX_HOME/skills/<name>/SKILL.md`.
+The shadow home (`crates/harness/src/codex/shadow_home.rs`) hides the real
+home's `skills/` and `prompts/`, and the adapter writes the user's skills into
+the shadow's own `skills/`, tracked by name and content hash in
+`.mast-skills.json`, under the shadow's sync lock. Codex's own `skills/.system`
+and any folder Mast did not write are left alone; a Mast skill whose name
+clashes with one is skipped. A home that signs in from the OS keyring is never
+shadowed (keyring entries are keyed by the `CODEX_HOME` path), so its runs get
+no Mast skills, with a warning. `~/.agents/skills` is outside `CODEX_HOME` and
+still loads.
 
 **Claude Code hooks.** Each hook becomes one matcher group,
 `{"matcher"?, "hooks": [{"type": "command", "command", "timeout"?}]}`, under
-its Claude event in the Mast settings JSON, after Mast's own groups
-(PreCompact on autonomous runs; the two merge, neither replaces the other).
+its Claude event in the Mast settings JSON. Mast's own PreCompact group
+(autonomous runs only) is appended after them, so on `PreCompact` the user's
+groups come first and Mast's last; the two merge, neither replaces the other.
 Store event names are camelCase (`preToolUse`); the Claude name is the
 case-insensitive match in Claude's event list (`PreToolUse`, `PostToolUse`,
 `PostToolUseFailure`, `PermissionRequest`, `UserPromptSubmit`,
@@ -244,14 +254,19 @@ set reuses the directory (only its `.last-used` marker is touched); a new set
 is written to a staging directory and renamed into place. Directories are
 `0700`, files `0600` (`0700` when executable). Sets unused for 7 days are
 pruned when a new set is written. Names that are not safe directory names
-(`[A-Za-z0-9._-]`, no leading `.`, at most 64) and paths with empty, `.` or
-`..` segments are skipped with a warning. Names and paths are compared
-without case (a case-insensitive file system would fold them): a second
-skill of one name, a path listed twice, and a path used both as a file and as
-a folder (`x` alongside `x/y`) are skipped with a warning too. Each skill is
-written on its own; one that fails to write is removed and skipped with a
-warning, and the set is addressed by the skills actually written.
-Nothing is written into the account home.
+(`[A-Za-z0-9._-]`, no leading `.`, at most 64; the store refuses them at
+entry with `mast_proto::user_config::valid_skill_name`, and import flags them)
+and paths with empty, `.` or `..` segments are skipped with a warning. Names
+and paths are compared without case (a case-insensitive file system would
+fold them): of two skills whose names differ only by case the older
+(`createdAt`, then id) is kept, and a path listed twice and a path used both as
+a file and as a folder (`x` alongside `x/y`) are skipped with a warning too.
+Each skill is written on its own; one that fails to write is removed and
+skipped with a warning, and the set is addressed by the skills actually
+written. A `<full set hash>.partial` record then names that smaller set, so
+launches in the next hour reuse it rather than staging the whole set again;
+after the hour the failing skill is retried. The writing runs on the blocking
+pool. Nothing is written into the account home.
 
 ## Import
 
@@ -274,7 +289,7 @@ files into proposals. Code: `crates/engine/src/directives/import/agents_files.rs
 
 Project-level skills (`<space>/.claude/skills/*/`) and hooks
 (`<space>/.claude/settings.json`) are not proposed while
-`IMPORT_PROJECT_SKILLS_AND_HOOKS` is `false` (pending David's decision):
+`IMPORT_PROJECT_SKILLS_AND_HOOKS` is `false` (pending a decision):
 `userSkills` and `userHooks` have no Space scope, so a repository's hook
 would run in every Space. Each one skipped is listed in the reply's
 `skipped` (`{path, note}`, note `skipped: project-level hook/skill, pending
@@ -374,7 +389,7 @@ store (pending, approved, rejected, lapsed). An approved record whose
 `(path, hash)` is no longer in the scan is `sourceChanged`: the ledger keeps
 the approved copy, and the edited span is a new clause.
 
-**Re-import policy (pending David's confirmation).** Approving a new version
+**Re-import policy (pending confirmation).** Approving a new version
 of a skill or hook imported before (same locator) replaces the earlier row:
 a skill is updated in place, a hook is created anew and the old one archived
 (an identical hook is a no-op). An edited hook replaces a row of the same

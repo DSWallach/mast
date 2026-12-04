@@ -65,7 +65,7 @@ When both lists are present, a server must appear in `capabilities` as `mcp:<nam
 
 ### Claude settings files and auto memory
 
-Every Mast run of Claude Code and Codex loads no settings files, agents files or auto memory (see [What each harness reads](harnesses.md)). `settings_sources` and `memory_index`, and the Space's `claude.workerSettingSources`, can't turn them back on. Mast logs them and ignores them. The usage ledger still records `user=off,memory=off` for workers under `diagnostics.category = 'claude_launch_settings'`.
+Every Mast run of Claude Code and Codex loads no settings files, agents files or auto memory (see [What each harness reads](harnesses.md)). `settings_sources` and `memory_index` can't turn them back on. Mast logs them and ignores them. The Space's old `claude.workerSettingSources` setting is no longer read. The usage ledger still records `user=off,memory=off` for workers under `diagnostics.category = 'claude_launch_settings'`.
 
 ## What the chat sees
 

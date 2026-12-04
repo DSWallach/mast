@@ -654,10 +654,7 @@ impl SessionsEngine {
                 workspace.chat_launch_role(&chat.id).as_deref(),
             )
         {
-            let space = workspace.space(&space_id).ok().flatten()
-                .filter(|space| space.device_id == self.inner.device_id);
-            let root = space.as_ref().map(|space| std::path::Path::new(&space.path));
-            injection.claude_worker_setting_sources = Some(claude_worker_setting_sources(root));
+            injection.claude_isolated_worker = true;
         }
         let launch_role = workspace.chat_launch_role(&chat.id);
         if workspace.standing_role_of_chat(&chat.id).is_none() {
@@ -7426,38 +7423,6 @@ fn isolates_claude_settings(
     })
 }
 
-fn claude_worker_setting_sources(
-    root: Option<&std::path::Path>,
-) -> Vec<mast_proto::context_profile::SettingsSource> {
-    use mast_proto::context_profile::SettingsSource;
-    use std::io::Read as _;
-
-    let defaults = || vec![SettingsSource::Project, SettingsSource::Local];
-    let Some(root) = root else { return defaults() };
-    let path = root.join(".mast/settings.json");
-    let read = || -> anyhow::Result<Option<Vec<SettingsSource>>> {
-        let mut bytes = Vec::new();
-        std::fs::File::open(&path)?
-            .take(crate::context_profile::MAX_FILE_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        anyhow::ensure!(bytes.len() <= crate::context_profile::MAX_FILE_BYTES, "Space settings exceed size limit");
-        let settings: serde_json::Value = serde_json::from_slice(&bytes)?;
-        settings.pointer("/claude/workerSettingSources")
-            .map(|value| serde_json::from_value(value.clone()).map_err(Into::into))
-            .transpose()
-    };
-    match read() {
-        Ok(Some(sources)) => return sources,
-        Ok(None) => {}
-        Err(error) => {
-            if !error.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
-                tracing::warn!(path = %path.display(), "ignoring invalid Claude Space settings");
-            }
-        }
-    }
-    defaults()
-}
-
 fn autonomous_launch_role(
     has_parent: bool,
     spec: Option<&mast_proto::WorkItemTaskSpec>,
@@ -7480,7 +7445,7 @@ fn autonomous_launch_role(
 
 #[cfg(test)]
 mod launch_tool_policy_tests {
-    use super::{autonomous_launch_role, claude_worker_setting_sources, isolates_claude_settings, launch_tool_policy_for};
+    use super::{autonomous_launch_role, isolates_claude_settings, launch_tool_policy_for};
     use mast_proto::{LaunchRole, TaskRole, WorkItemTaskSpec};
 
     fn spec(role: TaskRole) -> WorkItemTaskSpec {
@@ -7504,21 +7469,6 @@ mod launch_tool_policy_tests {
         assert!(!isolates_claude_settings(true, Some(&spec(TaskRole::Reviewer)), None));
         worker.required_report = false;
         assert!(!isolates_claude_settings(true, Some(&worker), None));
-    }
-
-    #[test]
-    fn claude_space_settings_restore_user_sources() {
-        use mast_proto::context_profile::SettingsSource::{Local, Project, User};
-        let space = tempfile::tempdir().unwrap();
-        let mast = space.path().join(".mast");
-        std::fs::create_dir(&mast).unwrap();
-        let settings = mast.join("settings.json");
-        assert_eq!(claude_worker_setting_sources(None), [Project, Local]);
-        assert_eq!(claude_worker_setting_sources(Some(space.path())), [Project, Local]);
-        std::fs::write(&settings, r#"{"claude":{"workerSettingSources":["user","project","local"]}}"#).unwrap();
-        assert_eq!(claude_worker_setting_sources(Some(space.path())), [User, Project, Local]);
-        std::fs::write(&settings, r#"{"claude":{"workerSettingSources":["invalid"]}}"#).unwrap();
-        assert_eq!(claude_worker_setting_sources(Some(space.path())), [Project, Local]);
     }
 
     #[test]
@@ -7562,7 +7512,7 @@ mod worker_scrub_tests {
 
     fn injection(preset: Option<&str>) -> AgentToolsInjection {
         AgentToolsInjection {
-            claude_worker_setting_sources: None,
+            claude_isolated_worker: false,
             tool_policy: None,
             autonomous_leaf: false,
             server_name: "mast-agent".into(),

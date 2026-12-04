@@ -17,7 +17,11 @@ Title runs (the short run that names a chat) are unchanged.
 
 ## Codex account-home AGENTS.md
 
-Codex has no setting that stops it reading `AGENTS.md` from its home. When the home has one, Mast runs Codex in its own copy of the home under `~/.mast/codex-homes/`. That copy links to every entry of the real home except `AGENTS.md` and `AGENTS.override.md`. Your login, config, sessions and history stay in the real home, and resuming a thread works as before. Mast never changes the real home. If Codex creates a new top-level entry during a Mast run, that entry stays in Mast's copy.
+Codex has no setting that stops it reading `AGENTS.md` from its home. When the home has one, or has skills or prompts of your own, or you have skills in your Mast config, Mast runs Codex in its own copy of the home under `~/.mast/codex-homes/`. That copy links to every entry of the real home except `AGENTS.md`, `AGENTS.override.md`, `skills/` and `prompts/`; its own `skills/` holds the skills from your Mast config. Your login, config, sessions and history stay in the real home, and resuming a thread works as before. Mast never changes the real home.
+
+If Codex creates a new top-level entry during a Mast run, that entry stays in Mast's copy. If Codex replaces a file by writing a new copy (its config, for example), Mast's copy keeps that file until the real home's file has the same content again, and Mast logs a warning meanwhile.
+
+If your Codex sign-in is kept in the system keyring (`cli_auth_credentials_store = "keyring"` in `config.toml`, or `"auto"` with no `auth.json`), Mast runs Codex in the real home instead, because Codex finds keyring sign-ins by the home's path. Codex then still reads the home's `AGENTS.md`, skills and prompts, and your Mast skills do not reach it. Mast logs a warning when this happens. To get Mast's behaviour, sign Codex in with file storage.
 
 ## Existing Claude memory notes
 

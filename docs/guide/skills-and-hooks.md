@@ -16,9 +16,18 @@ Mast runs harnesses without their settings files (see [What each harness reads](
 | Harness | Skills | Hooks |
 | --- | --- | --- |
 | Claude Code | Yes, as the Mast plugin: a skill named `release-notes` shows as `/mast:release-notes`. | Yes, in Mast's own settings for the run. |
-| Codex, Antigravity, OpenCode, Cursor, ACP agents | Not yet | Not yet |
+| Codex | Yes, in the `skills/` folder of Mast's copy of the Codex home (see [What each harness reads](harnesses.md)). | Not yet: Codex has no hooks. |
+| Antigravity, OpenCode, Cursor, ACP agents | Not yet | Not yet |
 
-If a skill or hook names a harness from the **Not yet** rows in its **Harnesses** list, Mast skips it on that harness and logs *not supported on \<harness\>*. With **Harnesses** set to *all*, it applies to Claude Code only and is skipped silently elsewhere.
+If a skill or hook names a harness from a **Not yet** cell in its **Harnesses** list, Mast skips it on that harness and logs *not supported on \<harness\>*. With **Harnesses** set to *all*, it applies only where the table says Yes and is skipped silently elsewhere.
+
+A skill name can use only letters, digits, `-`, `_` and `.`, up to 64 characters, and cannot start with `.`, because Mast writes it as a folder name.
+
+## Codex details
+
+- Mast writes your skills into the `skills/` folder of its own copy of the Codex home, beside the skills Codex installs there itself (`skills/.system`). If Codex already has a skill folder with the same name, Mast skips yours and logs a warning.
+- The skills and prompts in your real Codex home (`~/.codex/skills`, `~/.codex/prompts`) do not reach a Mast chat, as with Claude Code. Import them, or add them in Mast settings. Codex also reads `~/.agents/skills`, which sits outside the Codex home, so Mast cannot hide it.
+- When your Codex sign-in is kept in the system keyring, Mast cannot use its copy of the home, so your Mast skills do not reach Codex chats on that account (see [What each harness reads](harnesses.md)).
 
 ## Claude Code details
 

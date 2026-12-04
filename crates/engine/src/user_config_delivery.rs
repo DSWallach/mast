@@ -49,6 +49,10 @@ pub fn plan(
     let support = declared_user_config_support(harness);
     let harness_id = harness_store_id(harness);
     let mut out = DeliveryPlan::default();
+    // Oldest first, so when two names differ only by case the adapter keeps
+    // the older skill whatever order the store lists them in.
+    let mut skills: Vec<&UserSkill> = skills.iter().collect();
+    skills.sort_by(|a, b| (a.meta.created_at, &a.id).cmp(&(b.meta.created_at, &b.id)));
     for skill in skills {
         if !skill.enabled || skill.meta.archived_at.is_some() || !skill.harnesses.includes(&harness_id) {
             continue;
@@ -86,11 +90,7 @@ pub fn plan(
         }
     }
     for hook in hooks {
-        if !hook.enabled
-            || hook.meta.archived_at.is_some()
-            || !hook.devices.includes(device_id)
-            || !hook.harnesses.includes(&harness_id)
-        {
+        if !hook.runs_on(device_id, &harness_id) {
             continue;
         }
         if !support.hooks {
@@ -191,21 +191,41 @@ mod tests {
     fn user_config_passthrough_unsupported_harness_skips_with_a_note() {
         let skills = vec![
             skill("everywhere", HarnessScope::All),
-            skill("named", HarnessScope::Only(vec!["codex".into(), "claude-code".into()])),
+            skill("named", HarnessScope::Only(vec!["opencode".into(), "claude-code".into()])),
         ];
         let hooks = vec![
             hook("preToolUse", DeviceScope::All, HarnessScope::All),
-            hook("stop", DeviceScope::All, HarnessScope::Only(vec!["codex".into()])),
+            hook("stop", DeviceScope::All, HarnessScope::Only(vec!["opencode".into()])),
         ];
-        let plan = plan(&skills, &hooks, "dev-a", HarnessId::Codex, "Codex");
+        let plan = plan(&skills, &hooks, "dev-a", HarnessId::Opencode, "opencode");
         assert!(plan.launch.is_empty());
         assert_eq!(
             plan.notes,
             [
-                "Skill \"named\": not supported on Codex".to_owned(),
-                "Hook stop Bash: not supported on Codex".to_owned(),
+                "Skill \"named\": not supported on opencode".to_owned(),
+                "Hook stop Bash: not supported on opencode".to_owned(),
             ]
         );
+    }
+
+    #[test]
+    fn user_config_passthrough_codex_gets_skills_but_not_hooks() {
+        let skills = vec![skill("notes", HarnessScope::All)];
+        let hooks = vec![hook("stop", DeviceScope::All, HarnessScope::Only(vec!["codex".into()]))];
+        let plan = plan(&skills, &hooks, "dev-a", HarnessId::Codex, "Codex");
+        assert_eq!(plan.launch.skills.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["notes"]);
+        assert!(plan.launch.hooks.is_empty());
+        assert_eq!(plan.notes, ["Hook stop Bash: not supported on Codex".to_owned()]);
+    }
+
+    #[test]
+    fn user_config_passthrough_lists_skills_oldest_first() {
+        let mut newer = skill("Notes", HarnessScope::All);
+        newer.meta.created_at = 20;
+        let mut older = skill("notes", HarnessScope::All);
+        older.meta.created_at = 10;
+        let plan = plan(&[newer, older], &[], "dev-a", HarnessId::ClaudeCode, "Claude Code");
+        assert_eq!(plan.launch.skills.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["notes", "Notes"]);
     }
 
     #[test]

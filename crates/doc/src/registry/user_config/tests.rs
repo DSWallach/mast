@@ -462,6 +462,22 @@ fn user_config_skill_paths_are_checked() {
     assert_eq!(e.code, WorkOutlineErrorCode::Invalid);
 }
 
+#[test]
+fn user_config_skill_names_are_checked() {
+    let mut doc = RegistryDoc::new("dev-a");
+    for bad in [".hidden", "a/b", "..", "has space", "naïve", "a\\b"] {
+        let mut sk = skill("op", vec![file("SKILL.md", "x".into())]);
+        sk.name = bad.into();
+        let e = doc.put_user_skill(&sk, &user("dev-a"), 1).unwrap_err();
+        assert_eq!(e.code, WorkOutlineErrorCode::Invalid, "{bad}");
+    }
+    for good in ["release-notes", "v1.2_x", "A"] {
+        let mut sk = skill(&format!("op-{good}"), vec![file("SKILL.md", "x".into())]);
+        sk.name = good.into();
+        doc.put_user_skill(&sk, &user("dev-a"), 1).unwrap();
+    }
+}
+
 fn file_rows(doc: &RegistryDoc) -> Vec<RegistryRow> {
     doc.overlay_rows(KIND_USER_SKILL_FILES)
         .into_iter()
@@ -674,7 +690,8 @@ fn user_config_merged_rows_reseed_within_the_op_cap() {
             },
         ],
     );
-    sk.name = ctl(limits::MAX_SKILL_NAME_CHARS);
+    // A skill name is a directory name, so only its length can be at the limit.
+    sk.name = "n".repeat(limits::MAX_SKILL_NAME_CHARS);
     sk.description = ctl(limits::MAX_SKILL_DESCRIPTION_CHARS);
     sk.harnesses = HarnessScope::Only(ids('h'));
     sk.source = Some(import.clone());

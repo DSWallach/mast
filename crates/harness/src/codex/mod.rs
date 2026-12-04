@@ -198,20 +198,31 @@ impl CodexHarness {
     }
 
     /// The `CODEX_HOME` a non-title run uses: a shadow without the home
-    /// agents file when the effective home has one (or already has a shadow),
-    /// else `None` for the unchanged home. Logs when the file would still be
-    /// delivered.
-    fn shadow_codex_home(&self) -> Option<PathBuf> {
+    /// agents file, skills and prompts, holding the user's Mast skills (T8),
+    /// when there is anything to hide or deliver (or already a shadow); else
+    /// `None` for the unchanged home. Logs when the agents file would still
+    /// be delivered or the skills could not be. The file work runs on the
+    /// blocking pool, off the async launch path.
+    async fn shadow_codex_home(&self, skills: &[crate::agent_tools::LaunchSkill]) -> Option<PathBuf> {
         let real = effective_codex_home(self.account_home.as_deref())?;
-        let shadow = self
-            .shadow_home_root
-            .clone()
-            .or_else(shadow_home::default_root)
-            .and_then(|root| shadow_home::prepare(&real, &root));
-        if shadow.is_none() {
-            log_home_agents_file(&real);
-        }
-        shadow
+        let root = self.shadow_home_root.clone().or_else(shadow_home::default_root);
+        let skills = skills.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let shadow = root.and_then(|root| shadow_home::prepare(&real, &root, &skills));
+            if shadow.is_none() {
+                log_home_agents_file(&real);
+                if !skills.is_empty() {
+                    tracing::warn!(
+                        count = skills.len(),
+                        "user skills not delivered: Codex reads them only from a shadow home, and this run has none"
+                    );
+                }
+            }
+            shadow
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     /// Point a spawn at this harness's account home (no-op for Default).
@@ -846,6 +857,8 @@ impl CodexHarness {
         }
         let requested_sandbox = request.sandbox;
         request.sandbox = effective_sandbox(&request, title_only);
+        // D-90 and T8: the shadow home, prepared before the command is built.
+        let shadow = if title_only { None } else { self.shadow_codex_home(&controls.user_config.skills).await };
         let mut cmd = Command::new(&exe);
         cmd.arg("app-server");
         crate::compose_child_path(&mut cmd, &exe);
@@ -860,7 +873,7 @@ impl CodexHarness {
         );
         // D-90: hide the home agents file. Set after the scrub, which
         // re-applies the account home.
-        if let Some(shadow) = (!title_only).then(|| self.shadow_codex_home()).flatten() {
+        if let Some(shadow) = shadow {
             cmd.as_std_mut().env("CODEX_HOME", shadow);
         }
         if !request.cwd.is_empty() {
@@ -2581,7 +2594,7 @@ mod tests {
         let mut start = thread_start_params(&request, false);
         assert_eq!(start["config"]["model_context_window"], json!(872000));
         let tools = crate::AgentToolsInjection {
-            claude_worker_setting_sources: None,
+            claude_isolated_worker: false,
             tool_policy: None,
             autonomous_leaf: false,
             server_name: "mast-agent".into(), command: "/opt/mast".into(),
@@ -2603,7 +2616,7 @@ mod tests {
     fn autonomous_runs_compact_early_inside_the_selected_window() {
         let mut request = instruction_request(None, mast_proto::InstructionTransition::Fresh);
         let mut tools = crate::AgentToolsInjection {
-            claude_worker_setting_sources: None,
+            claude_isolated_worker: false,
             tool_policy: None,
             autonomous_leaf: true,
             server_name: "mast-agent".into(), command: "/opt/mast".into(),
@@ -2727,7 +2740,7 @@ mod tests {
     #[test]
     fn agent_tools_ride_thread_start_and_resume_config() {
         let tools = crate::AgentToolsInjection {
-            claude_worker_setting_sources: None,
+            claude_isolated_worker: false,
             tool_policy: None,
             autonomous_leaf: false,
             server_name: "mast-agent".into(),

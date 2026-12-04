@@ -35,8 +35,10 @@ pub struct LaunchToolPolicy {
 /// One MCP stdio server the engine wants a Run to have.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentToolsInjection {
-    /// Default Claude setting sources for an isolated autonomous run.
-    pub claude_worker_setting_sources: Option<Vec<mast_proto::context_profile::SettingsSource>>,
+    /// An isolated autonomous Claude run (a worker, not a reviewer or an
+    /// interactive chat): it carries the `claude_launch_settings` usage
+    /// diagnostic.
+    pub claude_isolated_worker: bool,
     /// Host-side tool policy, omitted from the MCP server config.
     pub tool_policy: Option<LaunchToolPolicy>,
     /// Autonomous worker or review run, independent of its built-in tool policy.
@@ -109,12 +111,14 @@ pub struct UserConfigSupport {
 /// - Claude Code: both. Hooks go into the Mast `--settings` JSON; skills are
 ///   a Mast-owned plugin passed with `--plugin-dir`, the one skill location
 ///   that still loads under `--setting-sources ""` (2.1.336, F-13).
-/// - Every other harness: neither, for now. Codex 0.169 reads skills from
-///   `$CODEX_HOME/skills`, which T7's shadow home links to the real home;
-///   delivering into it is follow-up work.
+/// - Codex: skills only. Codex 0.169 reads skills from `$CODEX_HOME/skills`,
+///   so they are written into the run's shadow home (T7, D-90), which keeps
+///   the real home's own skills out. Codex has no hook mechanism.
+/// - Every other harness: neither, for now.
 pub fn declared_user_config_support(harness: mast_proto::HarnessId) -> UserConfigSupport {
     match harness {
         mast_proto::HarnessId::ClaudeCode => UserConfigSupport { skills: true, hooks: true },
+        mast_proto::HarnessId::Codex => UserConfigSupport { skills: true, hooks: false },
         _ => UserConfigSupport::default(),
     }
 }
@@ -325,7 +329,7 @@ mod tests {
 
     fn injection() -> AgentToolsInjection {
         AgentToolsInjection {
-            claude_worker_setting_sources: None,
+            claude_isolated_worker: false,
             tool_policy: None,
             autonomous_leaf: false,
             server_name: "mast-agent".into(),

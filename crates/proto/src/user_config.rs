@@ -55,6 +55,36 @@ pub mod roles {
     pub const USER_HOOK: &str = "userHook";
 }
 
+/// Whether `name` can name a skill: 1 to 64 ASCII letters, digits, `-`, `_`
+/// or `.`, not starting with `.`. Delivery writes the name as a directory
+/// name (`skills/<name>/`), so the store refuses any other name at entry and
+/// delivery skips one that is already stored. The settings page (S4 T13)
+/// should check names with this as they are typed.
+pub fn valid_skill_name(name: &str) -> bool {
+    (1..=limits::MAX_SKILL_NAME_CHARS).contains(&name.len())
+        && !name.starts_with('.')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// The message for a name [`valid_skill_name`] refuses.
+pub fn invalid_skill_name_message(name: &str) -> String {
+    format!(
+        "The skill name \"{name}\" must be 1 to {} letters, digits, '-', '_' or '.', and not start with '.'",
+        limits::MAX_SKILL_NAME_CHARS
+    )
+}
+
+impl UserHook {
+    /// Whether the hook runs on `device_id` for the harness with store id
+    /// `harness`: enabled, unarchived, and both scopes include them.
+    pub fn runs_on(&self, device_id: &str, harness: &str) -> bool {
+        self.enabled
+            && self.meta.archived_at.is_none()
+            && self.devices.includes(device_id)
+            && self.harnesses.includes(harness)
+    }
+}
+
 pub mod limits {
     /// Instruction text, in Unicode scalar values.
     pub const MAX_INSTRUCTION_CHARS: usize = 1_000;

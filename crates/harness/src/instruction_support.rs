@@ -94,6 +94,9 @@ pub fn declared_reads_native_agent_files(harness: HarnessId) -> bool {
 /// The D-101 warning for a Work Outline chat on `harness`: shown when the
 /// harness has no Mast instruction channel or still reads native agents
 /// files Mast cannot turn off. A warning only; the chat keeps running.
+///
+/// Nothing calls this yet: the Start Chat warning chip that shows it is
+/// UI work for S4 T13 (D-105), tracked as its own follow-up item.
 pub fn native_context_warning(harness: HarnessId) -> Option<&'static str> {
     (declared_replace_strategy(harness).is_none() || declared_reads_native_agent_files(harness))
         .then_some(NO_INSTRUCTION_CHANNEL_WARNING)
