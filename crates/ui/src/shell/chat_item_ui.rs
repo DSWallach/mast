@@ -1409,27 +1409,10 @@ impl Shell {
         let chip = |key: &str, label: String, count: usize, on: bool, space: Option<String>, cx: &mut Context<Self>| {
             let selector = format!("chat-item-needs-filter-{key}-{}", if on { "on" } else { "off" });
             let chat = chat_id.to_owned();
-            div()
+            crate::components::shell_parts::needs_filter_chip(theme, on)
                 .id(SharedString::from(format!("chat-item-needs-filter-{key}")))
                 .debug_selector(move || selector.clone())
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(4.0))
-                .h(px(20.0))
-                .px(px(8.0))
-                .rounded(px(10.0))
-                .border_1()
-                .border_color(theme.border)
-                .text_size(crate::typography::ui_rems(11.0))
-                .cursor_pointer()
-                .map(|el| {
-                    if on {
-                        el.bg(theme.element_active).text_color(theme.text)
-                    } else {
-                        el.text_color(theme.text_muted).hover(|el| el.bg(theme.element_hover))
-                    }
-                })
+                .when(!on, |el| el.hover(|el| el.bg(theme.element_hover)))
                 .child(SharedString::from(label))
                 .child(
                     div()
@@ -1463,18 +1446,8 @@ impl Shell {
             }
         }
         let banners = banners.into_iter().map(|(device_id, text)| {
-            div()
+            crate::components::shell_parts::needs_offline_banner(theme)
                 .debug_selector(move || format!("chat-item-needs-offline-{device_id}"))
-                .flex()
-                .flex_row()
-                .gap(px(6.0))
-                .px(px(8.0))
-                .py(px(5.0))
-                .rounded(px(5.0))
-                .border_1()
-                .border_color(theme.warning.opacity(0.6))
-                .text_size(crate::typography::ui_rems(11.0))
-                .text_color(theme.text_muted)
                 .child(div().flex_none().text_color(theme.warning).child("\u{26a0}"))
                 .child(div().min_w_0().child(SharedString::from(text)))
         });
@@ -1492,13 +1465,8 @@ impl Shell {
                     ))
                     .when(shown > 0, |el| el.child(crate::components::shell_parts::item_needs_count(theme, shown)))
                     .child(
-                        div()
+                        crate::components::shell_parts::needs_scope_note(theme)
                             .debug_selector(|| "chat-item-needs-scope".into())
-                            .ml_auto()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(crate::typography::ui_rems(11.0))
-                            .text_color(theme.text_faint)
                             .child(SharedString::from(note)),
                     ),
             )

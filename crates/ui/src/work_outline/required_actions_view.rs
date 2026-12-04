@@ -2309,12 +2309,7 @@ impl RequiredActionsList {
                 move || selector.clone()
             })
             .child(
-                div()
-                    .flex_none()
-                    .px(px(5.0))
-                    .rounded(px(6.0))
-                    .bg(theme.element_hover)
-                    .text_color(theme.text_muted)
+                crate::components::shell_parts::needs_source_tag(theme, true, false)
                     .debug_selector({
                         let selector = format!("required-actions-kind-label-{id}-{kind}");
                         move || selector.clone()
@@ -2358,6 +2353,10 @@ impl RequiredActionsList {
             meta.child(
                 div()
                     .id(SharedString::from(format!("required-actions-chat-{id}")))
+                    .debug_selector({
+                        let selector = format!("required-actions-chat-{id}");
+                        move || selector.clone()
+                    })
                     .min_w_0()
                     .max_w(px(140.0))
                     .truncate()
@@ -2377,13 +2376,7 @@ impl RequiredActionsList {
             let label = if online { name } else { format!("{name} \u{b7} offline") };
             let selector = format!("required-actions-host-{id}-{}", if online { "online" } else { "offline" });
             meta = meta.child(
-                div()
-                    .flex_none()
-                    .px(px(4.0))
-                    .rounded(px(5.0))
-                    .border_1()
-                    .border_color(if online { theme.border } else { theme.warning })
-                    .text_color(if online { theme.text_muted } else { theme.warning })
+                crate::components::shell_parts::needs_source_tag(theme, false, !online)
                     .debug_selector(move || selector.clone())
                     .child(SharedString::from(label)),
             );
