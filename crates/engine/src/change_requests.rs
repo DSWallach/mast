@@ -25,6 +25,10 @@ const WITHOUT_CHANGE_REQUEST_TTL: Duration = Duration::from_secs(45);
 const FAILURE_INITIAL_BACKOFF: Duration = Duration::from_secs(20);
 const FAILURE_MAX_BACKOFF: Duration = Duration::from_secs(15 * 60);
 const CONTEXT_POLL_INTERVAL: Duration = Duration::from_secs(15);
+/// Entries due within this window ride along with a refresh on their remote.
+const BATCH_ALIGN_WINDOW: Duration = Duration::from_secs(20);
+/// Most checkouts answered by one refresh.
+const MAX_BATCH: usize = 60;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ChangeRequestCacheKey {
@@ -65,6 +69,8 @@ struct CacheState {
     next_refresh: Instant,
     failures: u32,
     last_error: Option<ChangeRequestError>,
+    /// The latest inspected source, so a peer's refresh can answer this entry.
+    source: Option<CheckoutSourceContext>,
 }
 
 struct Inner {
@@ -72,6 +78,7 @@ struct Inner {
     device_id: String,
     lookup: Arc<dyn CheckoutChangeRequestLookup>,
     entries: Mutex<HashMap<ChangeRequestCacheKey, Arc<CacheEntry>>>,
+    remote_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     timing: Timing,
     shutdown: CancellationToken,
 }
@@ -108,6 +115,7 @@ impl CheckoutChangeRequests {
                 device_id: device_id.to_owned(),
                 lookup,
                 entries: Mutex::new(HashMap::new()),
+                remote_locks: Mutex::new(HashMap::new()),
                 timing,
                 shutdown: CancellationToken::new(),
             }),
@@ -240,6 +248,7 @@ impl CheckoutChangeRequests {
                             next_refresh: Instant::now(),
                             failures: 0,
                             last_error: None,
+                            source: None,
                         }),
                         demand: AtomicUsize::new(0),
                     })
@@ -258,26 +267,119 @@ impl CheckoutChangeRequests {
         }
     }
 
+    /// Refresh `key` if it is due. Every other watched entry on the same
+    /// remote that is due (or nearly due) is refreshed in the same provider
+    /// call, so N chats on one repository cost one GitHub request per
+    /// interval rather than N.
     async fn refresh(
         &self,
         key: &ChangeRequestCacheKey,
         source: &CheckoutSourceContext,
     ) -> (Option<CheckoutChangeRequestStatus>, Instant) {
-        let entry = {
-            let entries = self
-                .inner
-                .entries
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            entries.get(key).cloned().expect("cache entry acquired")
-        };
-        let mut state = entry.state.lock().await;
-        let now = Instant::now();
-        if now < state.next_refresh {
-            return (state.last_success.clone(), state.next_refresh);
+        let entry = self.entry(key);
+        {
+            let mut state = entry.state.lock().await;
+            state.source = Some(source.clone());
+            if Instant::now() < state.next_refresh {
+                return (state.last_success.clone(), state.next_refresh);
+            }
         }
 
-        match self.inner.lookup.resolve_github_source(source).await {
+        // One refresher per remote; a waiter whose entry was refreshed by the
+        // batch it waited on returns the fresh state below.
+        let remote_lock = {
+            let mut locks = self
+                .inner
+                .remote_locks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+            locks.entry(key.remote.clone()).or_default().clone()
+        };
+        let _remote_guard = remote_lock.lock().await;
+        {
+            let state = entry.state.lock().await;
+            if Instant::now() < state.next_refresh {
+                return (state.last_success.clone(), state.next_refresh);
+            }
+        }
+
+        let align = self
+            .inner
+            .timing
+            .without_change_request_ttl
+            .min(BATCH_ALIGN_WINDOW * 2)
+            / 2;
+        let mut batch: Vec<(ChangeRequestCacheKey, Arc<CacheEntry>, CheckoutSourceContext)> =
+            vec![(key.clone(), entry.clone(), source.clone())];
+        if !key.remote.is_empty() {
+            let peers: Vec<(ChangeRequestCacheKey, Arc<CacheEntry>)> = {
+                let entries = self
+                    .inner
+                    .entries
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                entries
+                    .iter()
+                    .filter(|(peer, peer_entry)| {
+                        *peer != key
+                            && peer.remote == key.remote
+                            && peer_entry.demand.load(Ordering::Acquire) > 0
+                    })
+                    .map(|(peer, peer_entry)| (peer.clone(), peer_entry.clone()))
+                    .collect()
+            };
+            let horizon = Instant::now() + align;
+            for (peer, peer_entry) in peers {
+                if batch.len() >= MAX_BATCH {
+                    break;
+                }
+                // A peer mid-update is left to its own watcher.
+                let Ok(state) = peer_entry.state.try_lock() else { continue };
+                if state.next_refresh <= horizon
+                    && let Some(peer_source) = state.source.clone()
+                {
+                    drop(state);
+                    batch.push((peer, peer_entry, peer_source));
+                }
+            }
+        }
+
+        let sources: Vec<CheckoutSourceContext> =
+            batch.iter().map(|(_, _, source)| source.clone()).collect();
+        let mut results = self.inner.lookup.resolve_github_sources(&sources).await;
+        results.resize(batch.len(), Err(ChangeRequestError::CommandFailed));
+
+        let mut own = (None, Instant::now());
+        for (index, ((peer, peer_entry, peer_source), result)) in
+            batch.into_iter().zip(results).enumerate()
+        {
+            let mut state = peer_entry.state.lock().await;
+            let outcome = self.apply(&peer, &peer_source, &mut state, result);
+            if index == 0 {
+                own = outcome;
+            }
+        }
+        own
+    }
+
+    fn entry(&self, key: &ChangeRequestCacheKey) -> Arc<CacheEntry> {
+        let entries = self
+            .inner
+            .entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        entries.get(key).cloned().expect("cache entry acquired")
+    }
+
+    fn apply(
+        &self,
+        key: &ChangeRequestCacheKey,
+        source: &CheckoutSourceContext,
+        state: &mut CacheState,
+        result: Result<Option<mast_proto::ChangeRequestSummary>, ChangeRequestError>,
+    ) -> (Option<CheckoutChangeRequestStatus>, Instant) {
+        match result {
             Ok(change_request) => {
                 let ttl = if change_request.is_some() {
                     self.inner.timing.with_change_request_ttl
@@ -300,11 +402,18 @@ impl CheckoutChangeRequests {
             }
             Err(error) => {
                 state.failures = state.failures.saturating_add(1);
-                let delay = failure_backoff(
+                let mut delay = failure_backoff(
                     self.inner.timing.failure_initial_backoff,
                     self.inner.timing.failure_max_backoff,
                     state.failures,
                 );
+                // Never poll a rate-limited host before GitHub's reset.
+                if error == ChangeRequestError::RateLimited
+                    && let Some(host) = source.branch.host.as_deref()
+                    && let Some(wait) = crate::github_batch::blocked_for(host)
+                {
+                    delay = delay.max(wait);
+                }
                 state.next_refresh = Instant::now() + delay;
                 if state.last_error != Some(error) {
                     tracing::warn!(%error, "change request refresh failed; retaining last success");
@@ -470,6 +579,120 @@ mod tests {
                 .pop_front()
                 .expect("missing fake lookup result")
         }
+    }
+
+    /// A provider that answers any number of sources in one call, like the
+    /// GraphQL batch: counts calls, not sources.
+    struct BatchLookup {
+        calls: AtomicUsize,
+        sizes: Mutex<Vec<usize>>,
+        result: Result<Option<ChangeRequestSummary>, ChangeRequestError>,
+    }
+
+    #[async_trait]
+    impl CheckoutChangeRequestLookup for BatchLookup {
+        async fn inspect_checkout(
+            &self,
+            _cwd: &Path,
+        ) -> Result<CheckoutSourceContext, ChangeRequestError> {
+            Ok(source("feature/status"))
+        }
+
+        async fn resolve_github_source(
+            &self,
+            source: &CheckoutSourceContext,
+        ) -> Result<Option<ChangeRequestSummary>, ChangeRequestError> {
+            self.resolve_github_sources(std::slice::from_ref(source)).await.remove(0)
+        }
+
+        async fn resolve_github_sources(
+            &self,
+            sources: &[CheckoutSourceContext],
+        ) -> Vec<Result<Option<ChangeRequestSummary>, ChangeRequestError>> {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            self.sizes.lock().unwrap().push(sources.len());
+            vec![self.result.clone(); sources.len()]
+        }
+    }
+
+    fn batch_service(
+        result: Result<Option<ChangeRequestSummary>, ChangeRequestError>,
+    ) -> (CheckoutChangeRequests, Arc<BatchLookup>) {
+        let lookup = Arc::new(BatchLookup {
+            calls: AtomicUsize::new(0),
+            sizes: Mutex::new(Vec::new()),
+            result,
+        });
+        let temp = tempfile::tempdir().unwrap();
+        let service = CheckoutChangeRequests::with_timing(
+            Repos::new(temp.path(), "device-1"),
+            "device-1",
+            lookup.clone(),
+            Timing::default(),
+        );
+        (service, lookup)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn due_watchers_on_one_remote_share_one_provider_call() {
+        let (service, lookup) = batch_service(Ok(Some(pull_request(90))));
+        let branches: Vec<String> = (0..12).map(|n| format!("feature/{n}")).collect();
+        let keyed: Vec<(ChangeRequestCacheKey, CheckoutSourceContext, DemandLease)> = branches
+            .iter()
+            .map(|branch| {
+                let source = source(branch);
+                let key = cache_key(&format!("checkout-{branch}"), &source);
+                let lease = service.acquire(key.clone());
+                (key, source, lease)
+            })
+            .collect();
+        // Opening snapshots: every watcher registers its source.
+        for (key, source, _) in &keyed {
+            service.refresh(key, source).await;
+        }
+        let opening = lookup.calls.load(Ordering::Acquire);
+        assert!(opening <= keyed.len());
+
+        // One TTL later every entry is due: the first refresher answers all.
+        tokio::time::advance(WITH_CHANGE_REQUEST_TTL + Duration::from_secs(1)).await;
+        for (key, source, _) in &keyed {
+            let (snapshot, next) = service.refresh(key, source).await;
+            assert_eq!(snapshot.unwrap().change_request.unwrap().number, 90);
+            assert!(next > Instant::now());
+        }
+        assert_eq!(lookup.calls.load(Ordering::Acquire), opening + 1);
+        assert_eq!(*lookup.sizes.lock().unwrap().last().unwrap(), keyed.len());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_visible_pull_request_still_refreshes_within_its_ttl() {
+        let (service, lookup) = batch_service(Ok(Some(pull_request(90))));
+        let source = source("feature/status");
+        let key = cache_key("checkout-1", &source);
+        let _lease = service.acquire(key.clone());
+        let (_, next) = service.refresh(&key, &source).await;
+        assert!(next <= Instant::now() + WITH_CHANGE_REQUEST_TTL);
+        tokio::time::advance(WITH_CHANGE_REQUEST_TTL).await;
+        service.refresh(&key, &source).await;
+        assert_eq!(lookup.calls.load(Ordering::Acquire), 2, "refreshed at the old TTL");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rate_limited_refresh_waits_for_the_host_reset() {
+        let mut limited = source("feature/status");
+        // A host only this test uses, so the process-global gate is ours.
+        limited.branch.host = Some("change-requests-limit.test".into());
+        crate::github_batch::reset_gate_for_test("change-requests-limit.test");
+        crate::github_batch::note_rate_limited(
+            "change-requests-limit.test",
+            Some(Duration::from_secs(600)),
+        );
+        let (service, _lookup) = batch_service(Err(ChangeRequestError::RateLimited));
+        let key = cache_key("checkout-1", &limited);
+        let _lease = service.acquire(key.clone());
+        let (_, next) = service.refresh(&key, &limited).await;
+        // The plain back-off would be 20 s; the host says 10 minutes.
+        assert!(next.saturating_duration_since(Instant::now()) > Duration::from_secs(500));
     }
 
     fn source(branch: &str) -> CheckoutSourceContext {
