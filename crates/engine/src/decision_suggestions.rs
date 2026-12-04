@@ -473,19 +473,21 @@ impl DecisionSuggestions {
         if !matches!(mode, Mode::Shadow | Mode::Suggest) {
             return ClassificationHints::new();
         }
-        let todo: Vec<&ClauseInput> = {
+        // Owned, so the stream's future is `Send + 'static`-friendly when spawned.
+        let todo: Vec<ClauseInput> = {
             let state = self.state();
             clauses
                 .iter()
                 .take(MAX_IMPORT_CLAUSES)
                 .filter(|c| !state.asked.contains(&(Feature::ImportClassification, c.subject.clone())))
+                .cloned()
                 .collect()
         };
         use futures::StreamExt as _;
         let answers: Vec<(String, Option<(Placement, f64)>)> = futures::stream::iter(todo)
-            .map(|clause| async move {
-                let body = self.ask(import_payload(clause)).await;
-                (clause.subject.clone(), body.as_ref().and_then(parse_placement))
+            .map(|clause: ClauseInput| async move {
+                let body = self.ask(import_payload(&clause)).await;
+                (clause.subject, body.as_ref().and_then(parse_placement))
             })
             .buffer_unordered(CONCURRENCY)
             .collect()
@@ -545,8 +547,8 @@ impl DecisionSuggestions {
                     continue;
                 }
                 let key = pair_key(&pair.left.text, &pair.right.text);
-                match state.scores.get(&key) {
-                    Some(&score) => {
+                match state.scores.get(&key).copied() {
+                    Some(score) => {
                         if mode == Mode::Suggest && score >= MAY_REPLACE_PERCENT {
                             pair.may_replace_percent = Some(score);
                         }
