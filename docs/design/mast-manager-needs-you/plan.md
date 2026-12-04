@@ -41,18 +41,22 @@ It rebases onto main once the rename lands.
 3. **Grouping and sorting.** The groups stay as they are (Blocking, Ready to merge, FYI), oldest
    first. A row of Space filter chips with counts sits above them, with All as the default. The
    filter is Shell-local and resets when the chat changes.
-4. **Answering in place.** The controls are the same component, so Reply, Reply & resolve,
+4. **Accent outlines (David, 2026-12-04).** The blue accent outline is reserved for a card's submit
+   button (Reply & resolve, Approve, Send choice, Send answer) and an agent's suggested option.
+   Filter chips, the picked option, the reply box, tabs and secondary buttons (Open diff, Review,
+   Open item) stay neutral.
+5. **Answering in place.** The controls are the same component, so Reply, Reply & resolve,
    Approve / Decline, options, Resolve, native answers and proposal Review all work unchanged.
-5. **Live and no duplicates.** The list is re-fed from the state on every render pass, the same way
+6. **Live and no duplicates.** The list is re-fed from the state on every render pass, the same way
    `item_needs_list` works today. Rows are keyed by `(spaceId, requestId)`, and only canonical
    open rows show, with folded duplicates counted. Because the global scope is a superset of the
    chat's own subtree, nothing shows twice.
-6. **Unreachable peers.** For each paired device that hosts a Space with open rows and is
+7. **Unreachable peers.** For each paired device that hosts a Space with open rows and is
    presence-dark (`device_online` is false), one banner says so: "<Device> is offline (last seen
    N ago). K entries from Spaces it hosts may be out of date. Answers reach it when it reconnects."
    Those rows' device tag turns amber. A Space whose snapshot has not loaded counts as
    "Loading…", not 0.
-7. **Hover card.** On the Mast Manager's hover card the Needs you line reads "N need you across all
+8. **Hover card.** On the Mast Manager's hover card the Needs you line reads "N need you across all
    Spaces" and links to the Item tab.
 
 ## Tests
