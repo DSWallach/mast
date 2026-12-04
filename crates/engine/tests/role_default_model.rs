@@ -718,6 +718,14 @@ async fn a_space_worker_default_reaches_manager_and_lead_started_workers_through
         json!({"model": model_value("claude-haiku-5-5"), "effort": {"value": "high"}, "contextWindow": {"value": 500_000}}),
     )
     .await;
+    // The save reads back as the Space's worker model, effort and window.
+    let saved = mast_doc::materialize_work_outline(SPACE, &rig.core.workspace.work_outline_inputs(SPACE)).space_settings;
+    assert_eq!(saved.worker_default_model.as_deref(), Some("claude-haiku-5-5"));
+    assert_eq!(saved.worker_context_window, Some(500_000));
+    assert_eq!(
+        saved.role_model_defaults.get(mast_proto::LaunchRole::Worker).map(|s| s.effort.clone()),
+        Some(mast_proto::FieldSetting::Value(High))
+    );
     let space = (HarnessId::ClaudeCode, Some("claude-haiku-5-5"), Some(High), Some("500k"));
     let shape = |c: &mast_proto::ChatConfig| (c.harness, c.model.clone(), c.reasoning, window_of(c).map(str::to_owned));
     let expect = (space.0, space.1.map(str::to_owned), space.2, space.3.map(str::to_owned));
