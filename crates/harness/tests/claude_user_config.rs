@@ -67,6 +67,7 @@ fn tools() -> AgentToolsInjection {
         claude_isolated_worker: false,
         tool_policy: None,
         autonomous_leaf: false,
+        keep_user_mast_servers: true,
         server_name: "mast-agent".into(),
         command: "/opt/mast/bin/mast".into(),
         args: vec!["mcp".into()],
