@@ -432,7 +432,10 @@ mod catalog_tests {
             ToolCatalogProfile::Compact.shape(&mut tool);
             let schema = &tool.input_schema;
             let bytes = schema.to_string().len();
-            assert!(bytes < 1400, "{}: {bytes} bytes", tool.name);
+            // review_publish declares every step, highlight and suggested
+            // comment field (C29), so its schema has its own limit.
+            let limit = if tool.name == "review_publish" { 2_000 } else { 1_400 };
+            assert!(bytes < limit, "{}: {bytes} bytes", tool.name);
             assert_eq!(schema["type"], "object", "{}", tool.name);
             assert_portable(schema);
         }
@@ -785,9 +788,12 @@ mod catalog_tests {
         // the total serialized tool-declaration payload approaches ~38-39 KB.
         // Every role's compact catalog must stay comfortably below that ceiling
         // while exposing the exact same tool names as Claude Code and Codex.
-        // 33.5 KB since the compact descriptions name their required fields (C09).
-        const ANTIGRAVITY_TOTAL_BUDGET_BYTES: usize = 33_500;
+        // 33.5 KB since the compact descriptions name their required fields (C09);
+        // 34.6 KB since review_publish types its steps and highlights (C29).
+        const ANTIGRAVITY_TOTAL_BUDGET_BYTES: usize = 34_600;
         const PER_TOOL_BUDGET_BYTES: usize = 1_200;
+        // The typed review schema (C29) alone is larger than the per-tool budget.
+        const REVIEW_PUBLISH_BUDGET_BYTES: usize = 2_200;
 
         let roles: [(Option<AgentRoleProfile>, &[&str]); 6] = [
             (
@@ -913,9 +919,14 @@ mod catalog_tests {
             }
             for tool in compact_tools {
                 let bytes = tool.to_string().len();
+                let budget = if tool["name"] == "review_publish" {
+                    REVIEW_PUBLISH_BUDGET_BYTES
+                } else {
+                    PER_TOOL_BUDGET_BYTES
+                };
                 assert!(
-                    bytes <= PER_TOOL_BUDGET_BYTES,
-                    "{role:?} tool {}: {bytes} bytes exceeds per-tool budget {PER_TOOL_BUDGET_BYTES}",
+                    bytes <= budget,
+                    "{role:?} tool {}: {bytes} bytes exceeds per-tool budget {budget}",
                     tool["name"]
                 );
             }
