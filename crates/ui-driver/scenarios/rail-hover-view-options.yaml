@@ -1,0 +1,42 @@
+# Rail hover actions and the flat View options menu (T6b, 02-outline), on the embedded engine with the
+# `reparent` world (a Manager, a Lead and two workers). Every step is a UI action. The hover actions are
+# a11y buttons named by their tooltip, so they are found by name.
+name: rail-hover-view-options
+world: { preset: reparent, seed: 1 }
+screenshot: every-step
+steps:
+  - settle
+  - hover: "button[name='Retry after failure']"
+    caption: Hover the worker's row in the rail.
+  - expect:
+      visible: "button[name='Open in right pane']"
+      timeout_ms: 5000
+    criterion: rail-hover-view-options.1
+    caption: The hovered chat row offers Open in right pane.
+  - expect:
+      visible: "button[name='Pin']"
+    caption: It offers Pin.
+  - expect:
+      visible: "button[name='Archive']"
+    criterion: rail-hover-view-options.2
+    caption: It offers Archive; the role stripe is unchanged.
+  - click: "#sidebar-view-options"
+    caption: Open View options.
+  - expect:
+      visible: "#sidebar-view-row-pinned-always-visible"
+    criterion: rail-hover-view-options.3
+    caption: View options is one flat menu, with Pinned always visible on it.
+  - expect:
+      not_visible: "#sidebar-view-group-0"
+    caption: There are no submenus.
+  - click: "#sidebar-view-row-created"
+    caption: Sort search results by Created.
+  - expect:
+      visible: "#sidebar-view-row-show-scheduled"
+    criterion: rail-hover-view-options.4
+    caption: The menu stays open after a change, so several options can change at once.
+  - key: "escape"
+    caption: Escape closes the menu.
+  - expect:
+      not_visible: "#sidebar-view-row-created"
+    caption: The menu is closed.

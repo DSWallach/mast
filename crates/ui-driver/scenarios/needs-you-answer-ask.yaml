@@ -19,6 +19,11 @@ steps:
     criterion: needs-you-answer-ask.1
     caption: The Ask from Review the workspace is listed under Blocking a worker.
   - expect:
+      visible: "#needs-you-origin-turn-0"
+      timeout_ms: 10000
+    criterion: needs-you-answer-ask.origin-tail
+    caption: The origin card shows Review the workspace's last turns, read from its own transcript.
+  - expect:
       visible: "#needs-you-filter-asks"
     caption: The filter strip offers Asks.
   - click: "#needs-you-filter-asks"
