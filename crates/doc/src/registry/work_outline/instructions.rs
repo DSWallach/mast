@@ -530,7 +530,7 @@ impl RegistryDoc {
     /// still build a revision with `instructions` (this Space's rows after
     /// the change), so no item can be pushed over the budget. Items sharing
     /// the same contributing scopes are checked once.
-    fn check_instruction_budget(
+    pub(super) fn check_instruction_budget(
         &self,
         space_id: &str,
         scope: Option<&str>,

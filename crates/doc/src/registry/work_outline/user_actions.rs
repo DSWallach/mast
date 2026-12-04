@@ -1491,16 +1491,56 @@ impl RegistryDoc {
                 ProposalAction::Edit => node.instructions.iter_mut().find(|i| Some(i.id.as_str()) == target.rule_instruction_id.as_deref()).unwrap().text = p.approved_text.clone(),
                 ProposalAction::Remove => node.instructions.retain(|i| Some(i.id.as_str()) != target.rule_instruction_id.as_deref()),
             }
-            self.plan_container_template(&SetContainerTemplateParams {
+            let plan = self.plan_container_template(&SetContainerTemplateParams {
                 operation_id: p.operation_id.clone(), space_id: proposal.space_id.clone(),
                 work_item_id: container.to_owned(), template: Some(template),
-            }, actor, now_ms)?
+            }, actor, now_ms)?;
+            self.check_template_proposal_budget(&proposal.space_id, &plan)?;
+            plan
         };
         plan.push(Planned::update(KIND_WORK_ITEM_INSTRUCTION_PROPOSALS, &proposal.id,
             BTreeMap::from([("review".to_owned(), json!({"state": "approved", "by": actor_row_value(actor), "at": now_ms, "instructionId": result_id}))])));
         plan.extend(self.plan_superseded_proposal(proposal, actor, now_ms));
         self.commit(plan, &[(KIND_WORK_ITEMS, container)])?;
         Ok(result_id)
+    }
+
+    /// Project the same instruction rows the template propagation will write.
+    /// A changed follower can contribute instructions to its descendants too.
+    fn check_template_proposal_budget(&self, space_id: &str, plan: &[Planned]) -> Outcome<()> {
+        let mut rows = BTreeMap::new();
+        let mut affected = std::collections::BTreeSet::new();
+        for write in plan.iter().filter(|write| write.kind == KIND_WORK_ITEM_INSTRUCTIONS) {
+            let Some(fields) = &write.set else { continue };
+            if !fields.contains_key("text") && !fields.contains_key("archivedAt") {
+                continue;
+            }
+            let mut row = self.overlay_row(write.kind, &write.id).unwrap_or_else(|| crate::registry::RegistryRow {
+                kind: write.kind.to_owned(),
+                id: write.id.clone(),
+                seq: 0,
+                deleted: false,
+                del_hlc: None,
+                fields: BTreeMap::new(),
+                clocks: BTreeMap::new(),
+            });
+            row.fields.extend(fields.clone());
+            let instruction = decode_instruction(&row).map_err(|_| invalid("Template instruction row is malformed"))?;
+            if fields.contains_key("text") && let Some(item) = &instruction.work_item_id {
+                affected.insert(item.clone());
+            }
+            rows.insert(instruction.id.clone(), instruction);
+        }
+        if affected.is_empty() {
+            return Ok(());
+        }
+        let mut instructions = self.instructions_of_space(space_id);
+        instructions.retain(|instruction| !rows.contains_key(&instruction.id));
+        instructions.extend(rows.into_values());
+        for item in affected {
+            self.check_instruction_budget(space_id, Some(&item), &instructions, "Approving this proposal")?;
+        }
+        Ok(())
     }
 
     /// Approving an `edit` (a new text on the same instruction, so its

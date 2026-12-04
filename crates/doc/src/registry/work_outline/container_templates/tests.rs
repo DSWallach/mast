@@ -295,6 +295,49 @@ fn template_proposals_propagate_or_add_an_own_instruction() {
 }
 
 #[test]
+fn template_approval_checks_other_followers_before_writing() {
+    use mast_proto::work_outline_user_actions::ProposalTargetScope;
+    let mut d = doc();
+    let container = create(&mut d, "budget-container", None, "Projects");
+    set_rules(&mut d, "budget-template", &container, Some(projects_rules()));
+    let first = create(&mut d, "budget-first", Some(&container), "Roomy follower");
+    let second = create(&mut d, "budget-second", Some(&container), "Full follower");
+    for (op, count) in [("budget-large", 5_700), ("budget-rest", 3_000)] {
+        run(&mut d, WorkOutlineActorKind::User, WorkOutlineMutation::CreateWorkItemInstruction(
+            mast_proto::CreateWorkItemInstructionParams {
+                space_id: SPACE.into(), work_item_id: Some(second.clone()),
+                text: "x".repeat(count), placement: Default::default(), source: None,
+                operation_id: op.into(),
+            },
+        )).unwrap();
+    }
+    let text = "y".repeat(500);
+    let proposal_id = run(&mut d, WorkOutlineActorKind::User, WorkOutlineMutation::ProposeWorkItemInstruction(
+        ProposeWorkItemInstructionParams {
+            space_id: Some(SPACE.into()), target: InstructionProposalTarget {
+                scope: ProposalTargetScope::ChildTemplate, work_item_id: Some(first.clone()),
+                container_work_item_id: Some(container.clone()), ..Default::default()
+            },
+            origin: InstructionProposalOrigin::default(), text: text.clone(), action: ProposalAction::Add,
+            instruction_id: None, rationale: None, supersedes_proposal_id: None, operation_id: "budget-proposal".into(),
+        },
+    )).unwrap().proposal_id.unwrap();
+    let before = snap(&d);
+    let error = run(&mut d, WorkOutlineActorKind::User, WorkOutlineMutation::ApproveWorkItemInstructionProposal(
+        ApproveWorkItemInstructionProposalParams {
+            proposal_id, approved_text: text, placement: None, allow_stale: false,
+            project_only: false, operation_id: "budget-approval".into(),
+        },
+    )).unwrap_err();
+    assert_eq!(error.code, mast_proto::WorkOutlineErrorCode::LimitExceeded);
+    assert!(error.message.contains("Full follower"), "{error:?}");
+    assert!(error.message.contains("9000"), "{error:?}");
+    let after = snap(&d);
+    assert_eq!(before.instructions, after.instructions);
+    assert_eq!(before.item(&container).unwrap().container_template, after.item(&container).unwrap().container_template);
+}
+
+#[test]
 fn legacy_proposal_cannot_write_a_followed_instruction() {
     use std::collections::BTreeMap;
     use serde_json::json;
