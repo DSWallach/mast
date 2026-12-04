@@ -434,6 +434,9 @@ cat > "$tmp/fake-prune.py" <<'EOF'
 import os, sys
 with open(os.environ["FAKE_PRUNE_CALLS"], "a") as calls:
     calls.write(" ".join(sys.argv[1:]) + "\n")
+if os.environ.get("FAKE_PRUNE_SLEEP_SLOT") and sys.argv[2] == os.environ["FAKE_PRUNE_SLEEP_SLOT"]:
+    import time
+    time.sleep(4)
 if os.environ.get("FAKE_PRUNE_FREES") and "--admit" in sys.argv:
     try:
         os.unlink(os.environ["FAKE_DF_FREED_MARKER"])
@@ -475,6 +478,29 @@ case $(calls) in (*"--slot a --admit --goal-kib 62914560 --floor-kib 26214400"*)
 (*) fail "admission prune with a reservation: $(calls)" ;; esac
 check "stop ap5" 0 "stopped" -- rc stop h $tag-ap5
 check "ap6 finishes" 0 "exit 0" -- rc wait h $tag-ap6 20s
+# While a start prunes its slot (slot and dir locks held, admission lock let go), a second start for
+# that slot fails fast instead of waiting on the slot lock with the admission lock held, and a start
+# for another slot is not held up.
+prune_case 30 40 1
+( FAKE_PRUNE_SLEEP_SLOT=a $A $W/mast-wt-build-a a $tag-pl1 -- cargo ok > "$tmp/pl1.out" 2>&1 ) &
+pl1=$!
+i=0; while [ ! -e "${REMOTE_CARGO_SLOT_PREFIX}a.pruning" ] && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+[ -e "${REMOTE_CARGO_SLOT_PREFIX}a.pruning" ] && pass "a pruning start marks its slot" || fail "no pruning marker"
+t0=$(date +%s)
+check "a second start for the pruning slot fails fast" 1 "slot a busy: start $tag-pl1 is pruning its build output" -- $A $W/mast-wt-build-a a $tag-pl2 -- cargo ok
+[ $(($(date +%s) - t0)) -lt 3 ] && pass "it did not wait on the slot lock" || fail "the second start waited $(($(date +%s) - t0)) s"
+check "a start for another slot meanwhile is admitted" 0 "started $tag-pl3" -- $A $W/mast-wt-build-b b $tag-pl3 -- cargo ok
+wait "$pl1"
+case $(cat "$tmp/pl1.out") in (*"started $tag-pl1"*) pass "the pruning start then starts" ;; (*) fail "pruning start: $(cat "$tmp/pl1.out")" ;; esac
+[ ! -e "${REMOTE_CARGO_SLOT_PREFIX}a.pruning" ] && pass "the marker is gone once the start measured again" || fail "the pruning marker was left"
+check "pl1 finishes" 0 "exit 0" -- rc wait h $tag-pl1 20s
+check "pl3 finishes" 0 "exit 0" -- rc wait h $tag-pl3 20s
+echo "$tag-gone 999999" > "${REMOTE_CARGO_SLOT_PREFIX}a.pruning"
+prune_case 100 0 ""
+check "a stale pruning marker (dead launcher) does not block" 0 "started" -- $A $W/mast-wt-build-a a $tag-pl4 -- cargo ok
+check "pl4 finishes" 0 "exit 0" -- rc wait h $tag-pl4 20s
+rm -f "${REMOTE_CARGO_SLOT_PREFIX}a.pruning"
+
 # No prune script on the host: the start measures again and decides as before.
 prune_case 10 40 1
 check "without a prune script, below the floor is still refused" 1 "no prune script at" -- env REMOTE_CARGO_PRUNE=$tmp/nope.py sh "$script" start --admit h $W/mast-wt-build-a a $tag-ap7 -- cargo ok

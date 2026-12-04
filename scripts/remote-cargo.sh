@@ -55,7 +55,7 @@ MemAvailable less 1 GiB per running job (D-112; was 2 GiB) is under 4 GiB. Below
 --admit start first prunes its own idle slot under the slot and dir locks (desktop-auto-prune.py --slot --admit:
 incremental caches, stale profiles and surplus build units, debug/ only below the floor; REMOTE_CARGO_PRUNE, default
 ~/.local/libexec/mast/desktop-auto-prune.py), then measures again; it refuses only below the floor and warns below
-the target. When an --admit or --quiet-window job ends, after its exit marker, the runner runs the same script
+the target. Another admitted start for a slot that is being pruned fails at once (slot <s> busy: ... is pruning). When an --admit or --quiet-window job ends, after its exit marker, the runner runs the same script
 with --slot --job-end, which trims the shared sccache dir to its cap and, when the volume is under the prune
 trigger, prunes the slot's incremental caches, stale profiles and build units the job did not use (debug/ only below
 the critical level), under the slot and checkout dir locks. Every job gets SCCACHE_CACHE_SIZE=20G unless its slot
@@ -397,6 +397,12 @@ if [ "$mode" != - ]; then
     exec 7> "$admitlock"
     if ! flock -w 10 7; then fail "admission lock timeout"; fi
     if [ "$mode" = admit ]; then admission 1; else admission 0; fi
+    # A start that is pruning this slot (below) holds its slot lock for minutes with the admission
+    # lock let go. Waiting on that slot lock here would hold the admission lock and time out every
+    # other start, so this one fails fast. The marker names the pruning launcher; a dead one is stale.
+    if read -r pname ppid 2>/dev/null < "${pfx}$slot.pruning" && kill -0 "$ppid" 2>/dev/null; then
+        fail "slot $slot busy: start $pname is pruning its build output"
+    fi
 fi
 exec 9> "${pfx}$slot.lock"
 if ! flock -w 10 9; then echo "slot $slot lock timeout"; rm -f "$f.pid"; exit 1; fi
@@ -413,6 +419,7 @@ if [ "$need_prune" = 1 ]; then
     # surplus build units toward the planning target, debug/ too only below the floor), then measure everything again. The
     # admission lock is let go meanwhile so other starts are not held up; the second look counts
     # whatever they started.
+    echo "$name $$" > "${pfx}$slot.pruning"
     exec 7>&-
     pr=${REMOTE_CARGO_PRUNE:-$HOME/.local/libexec/mast/desktop-auto-prune.py}
     echo "note: $((proj / 1048576)) GiB projected free on $fsmnt (slot $slot target), below the 50 GiB planning target: pruning slot $slot's own build output first"
@@ -425,7 +432,8 @@ if [ "$need_prune" = 1 ]; then
         echo "note: no prune script at $pr; measuring again without pruning"
     fi
     exec 7> "$admitlock"
-    if ! flock -w 30 7; then fail "admission lock timeout"; fi
+    if ! flock -w 30 7; then rm -f "${pfx}$slot.pruning"; fail "admission lock timeout"; fi
+    rm -f "${pfx}$slot.pruning"
     admission 0
 fi
 if [ "$sha" != - ]; then

@@ -455,6 +455,25 @@ with tempfile.TemporaryDirectory(prefix="mast-auto-prune-slot-") as directory:
     assert (target / "debug/deps").stat().st_mtime == deps_times, "the sweep changed deps/ times"
     assert "swept 7 stale build unit entries from debug/" in out and "freed)" in out, out
     assert not list(target.glob(".auto-prune-trash-*")), "trash left behind"
+    # The keep rule is per package and target: a crate's lib, test-lib, integration tests and
+    # examples are different units. Six targets, read but not rewritten by the job (relatime: they
+    # look older than its start), all stay; of seven copies of one target the 4 newest stay. The
+    # same holds on admission (since = now).
+    def multi(n, target_name, hours):
+        unit = build / "multi" / f"{n:016x}"
+        touch(unit / "fingerprint" / f"{target_name}.json", now - hours * 3600)
+        touch(unit / "out/blob", now - hours * 3600)
+        age(unit, now - hours * 3600)
+    targets_six = ["lib-multi", "test-lib-multi", "test-integration-test-a",
+                   "test-integration-test-b", "example-x", "run-build-script-build-script-build"]
+    for n, name in enumerate(targets_six):
+        multi(n, name, 5 + n)
+    for n in range(7):
+        multi(100 + n, "test-integration-test-c", 1 + n)
+    for mode in (("--job-end", "j8"), ("--admit", "--goal-kib", str(10 ** 12), "--floor-kib", "0")):
+        out = slot_run(*mode, *huge)
+        left = sorted(int(p.name, 16) for p in (build / "multi").iterdir())
+        assert left == [0, 1, 2, 3, 4, 5, 100, 101, 102, 103], (mode, left, out)
     # The timer sweeps too, before deleting debug/ (the quiet window is its "since").
     out = subprocess.run([sys.executable, "-I", str(script), "--slots", "s", "--home-slots", "",
                           "--dry-run", "--min-free-gib", "1000000", "--target-free-gib", "1000000",

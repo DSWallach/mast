@@ -34,8 +34,10 @@ Only build output is deleted: incremental/ caches, whole profile dirs (a dir wit
 worktrees, .git, ui-flow/ui-preview output, or anything outside the mast-target-<slot> dirs. A build
 unit is one Cargo compile: build/<package>/<hash>/ in Cargo's build-dir layout, or the <name>-<hash>
 entries in deps/, build/, .fingerprint/ and examples/ in the older one. The sweep (cargo-sweep
-style) takes, per package, every unit beyond the --sweep-keep (4) newest that was not used since the
-job started (job end) or the quiet window began (timer), and any unit unused for --sweep-days (3).
+style) takes, per package and target (lib, test-lib, each integration test, example, bin, build
+script run: the <name>.json files in the unit's fingerprint), every unit beyond the --sweep-keep (4)
+newest that was not used since the job started (job end) or the quiet window began (timer), and any
+unit unused for --sweep-days (3).
 Use is the newest mtime of the unit and its direct children and the mtime and atime of its
 fingerprint files (relatime: a day precise). One step at a time (incremental caches first, then
 stale profiles, then the sweep of a profile, then debug/), with the locks held and the checks
@@ -296,6 +298,22 @@ def unit_activity(paths):
     return newest
 
 
+def unit_targets(paths):
+    """Which Cargo target(s) a unit builds, from its fingerprint file names: lib-mast_ui,
+    test-lib-mast_ui, test-integration-test-engine, example-doc_inspect,
+    run-build-script-build-script-build and the like (each has a <name>.json). Units of one package
+    with different targets are different builds, not old copies of each other."""
+    names = set()
+    for path in paths:
+        fingerprint = path if path.parent.name == ".fingerprint" else path / "fingerprint"
+        try:
+            names.update(entry.name[:-5] for entry in os.scandir(fingerprint)
+                         if entry.name.endswith(".json"))
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+    return " ".join(sorted(names))
+
+
 def build_units(profile):
     """The build units of one profile, {key: (package, [paths])}. Cargo's build-dir layout (1.100)
     keeps each unit in build/<package>/<16-hex hash>/; the older layout spreads one over deps/,
@@ -326,13 +344,15 @@ def build_units(profile):
 
 def sweep_plan(profile, now, since, args):
     """The build units in a profile to sweep, cargo-sweep style: a unit goes when it has not been
-    used for --sweep-days, or when its package has more than --sweep-keep newer units and it was not
-    used since `since` (the finished job's start at job end; the quiet window's start otherwise).
-    Old hashes from earlier commits and feature sets pile up there (206 builds of one crate in a
-    day on the desktop); a swept unit that is needed again is rebuilt."""
+    used for --sweep-days, or when there are more than --sweep-keep newer units of the same package
+    and target (lib, test-lib, each integration test, example, bin, build script run; see
+    unit_targets) and it was not used since `since` (the finished job's start at job end; the quiet
+    window's start otherwise). Old hashes from earlier commits and feature sets pile up there (206
+    builds of one crate in a day on the desktop); a swept unit that is needed again is rebuilt."""
     by_package = {}
     for package, paths in build_units(profile).values():
-        by_package.setdefault(package, []).append((unit_activity(paths), paths))
+        key = (package, unit_targets(paths))
+        by_package.setdefault(key, []).append((unit_activity(paths), paths))
     doomed = []
     for units in by_package.values():
         units.sort(key=lambda unit: unit[0], reverse=True)
@@ -588,8 +608,8 @@ def main():
     parser.add_argument("--sweep-days", type=float, default=3,
                         help="sweep build units not used for this many days")
     parser.add_argument("--sweep-keep", type=int, default=4,
-                        help="per package, keep this many newest build units (and any used since"
-                             " the job or quiet window started)")
+                        help="per package and target, keep this many newest build units (and any"
+                             " used since the job or quiet window started)")
     parser.add_argument("--sccache-dir", help="the shared sccache dir (default: SCCACHE_DIR, then"
                         " dir in ~/.config/sccache/config, then ~/.cache/sccache)")
     parser.add_argument("--sccache-cap", default=os.environ.get("SCCACHE_CACHE_SIZE") or "20G",
