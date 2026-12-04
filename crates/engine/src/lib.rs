@@ -70,6 +70,7 @@ pub mod managed_accounts;
 pub mod merge_queue;
 pub mod manager_controls;
 pub mod manager_status;
+pub(crate) mod status_migration;
 pub mod model_fit;
 pub mod pricing;
 pub(crate) mod model_defaults;

@@ -3037,7 +3037,7 @@ async fn inline_status_publishing_is_only_for_the_manager_and_a_valid_document()
     wrong_role["role"] = json!("doc");
     assert!(tool(&rig, &rig.token, "artifact_publish", wrong_role).await.is_err());
     // Missing sections.
-    let bad = tool(&rig, &rig.token, "artifact_publish", status_args("Updated: now\n## Decisions\n", "e"))
+    let bad = tool(&rig, &rig.token, "artifact_publish", status_args("Updated: now\n## Notes\n", "e"))
         .await
         .unwrap_err();
     assert!(bad.contains("level-two headings"), "{bad}");
@@ -3076,6 +3076,36 @@ async fn inline_status_publishing_is_only_for_the_manager_and_a_valid_document()
             .iter()
             .all(|a| a.role.as_deref() != Some("manager-status"))
     );
+}
+
+/// D-94 migration: the old six-section layout is published until the role's
+/// first brief; after it only a brief is, and a brief with a Decisions
+/// section never is.
+#[tokio::test(flavor = "multi_thread")]
+async fn manager_status_publish_accepts_the_old_layout_until_the_first_brief() {
+    let rig = rig().await;
+    rig.core
+        .workspace
+        .adopt_standing_role(mast_proto::StandingRoleKind::Manager, &rig.item, CHAT, &[])
+        .unwrap();
+    let legacy = |stamp: &str| {
+        let sections: String = mast_proto::LEGACY_MANAGER_STATUS_SECTIONS
+            .iter()
+            .map(|s| format!("## {s}\nNone\n\n"))
+            .collect();
+        format!("Updated: {stamp}\n\n{sections}")
+    };
+    let old = publish(&rig, &rig.token, status_args(&legacy("08:00"), "l1")).await;
+    assert_eq!(old["revision"], 1);
+    let old_again = publish(&rig, &rig.token, status_args(&legacy("08:30"), "l2")).await;
+    assert_eq!(old_again["revision"], 2);
+    let mixed = format!("{}## Decisions\n- Use option A (user, 11-20)\n", status_document("08:45"));
+    let refused = tool(&rig, &rig.token, "artifact_publish", status_args(&mixed, "m1")).await.unwrap_err();
+    assert!(refused.contains("`kind: decision`"), "{refused}");
+    let brief = publish(&rig, &rig.token, status_args(&status_document("09:00"), "b1")).await;
+    assert_eq!(brief["revision"], 3);
+    let late = tool(&rig, &rig.token, "artifact_publish", status_args(&legacy("09:10"), "l3")).await.unwrap_err();
+    assert!(late.contains("`kind: focus`"), "{late}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -338,7 +338,8 @@ pub fn current_block_text(
 /// A status document with the bodies of `## Decisions` and
 /// `## Standing preferences` replaced by `replacement`. Headings, their
 /// order and every other line stay as written, so the stored record and the
-/// status validator are unchanged.
+/// status validator are unchanged. Only for an old-layout seed the hand-off
+/// migration could not move to the brief: a brief has neither section.
 pub fn substitute_status_sections(status: &str, replacement: &str) -> String {
     const REPLACED: [&str; 2] = ["Decisions", "Standing preferences"];
     let mut out = String::with_capacity(status.len());

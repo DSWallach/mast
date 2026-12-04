@@ -27,7 +27,7 @@ Work from the rule back to the chat. Stop at the first step that explains it.
    - a repository or artifact document that still holds the wording (the copy reads **doc owes an update**, and the owed line reaches only the automatic Manager hand-off prompt (`docs/internal/living-docs.md`) and the live-chat message, and the document itself is unchanged until someone edits it);
    - a Work Outline instruction (stays until you approve the proposed edit);
    - a plan, a state document or a worker packet that Mast does not track. These are history: the successor is told to use them for facts and never for rules, and the check passes only if it obeys that.
-8. **Is it a status record?** Decisions and Standing preferences of a Manager or Coordinator status are replaced in the seed only while the project has a directive in force. "Recent user requests" stay verbatim, as facts, and may read as orders.
+8. **Is it a status record?** A Manager or Coordinator status is a three-field brief with no goals or decisions (D-94); the publish refuses a ledger section. An old-layout status is migrated at its first hand-off (`crates/engine/src/status_migration.rs`): goals become focus proposals, decisions and standing preferences import as decision proposals unless the ledger holds the wording, and the seed is the brief. Only when the ledger refuses a row does the seed fall back to the old status with Decisions and Standing preferences replaced by the directive pointer.
 9. **Prompt-following.** If the block was present, listed the wording as Retired, and the successor still acted on it, record it as a failure of the behaviour check (`directives-behaviour-check.md`) with the transcript, and attach the model and effort.
 
 ## 2. Read the ledger

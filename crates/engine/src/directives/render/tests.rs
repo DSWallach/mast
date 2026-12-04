@@ -47,10 +47,10 @@ const STATUS: &str = "Updated: 2026-11-29 09:30\n\n\
 #[test]
 fn the_status_sections_are_replaced_and_the_headings_stay() {
     let out = substitute_status_sections(STATUS, "Replaced by Mast with the current directive set (D-3; see <mast_directives>).");
-    // The status validator still accepts the document.
-    assert_eq!(mast_proto::validate_manager_status(&out), Ok(()), "{out}");
+    // The old-layout validator still accepts the document.
+    assert_eq!(mast_proto::validate_legacy_manager_status(&out), Ok(()), "{out}");
     let headings: Vec<&str> = out.lines().filter_map(|line| line.strip_prefix("## ")).collect();
-    assert_eq!(headings, mast_proto::MANAGER_STATUS_SECTIONS);
+    assert_eq!(headings, mast_proto::LEGACY_MANAGER_STATUS_SECTIONS);
     // The two bodies are gone; the others are untouched.
     assert!(!out.contains("(user, 11-20)"), "{out}");
     assert!(!out.contains("option A"), "{out}");

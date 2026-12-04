@@ -23,7 +23,7 @@ use mast_proto::directives::{
     DirectiveStatus, DirectiveView, ImportDirectivesReply, ProposeDirectiveParams,
     EXPIRY_TIME_REASON, LEDGER_VERSION_2, RecordDirectiveCopyParams, UNREVIEWED_REASON, limits, roles, text_hash,
 };
-use mast_proto::{WorkItemInstructionView, WorkOutlineMutation, derive_id};
+use mast_proto::{WorkItemInstructionView, WorkOutlineError, WorkOutlineMutateReply, WorkOutlineMutation, derive_id};
 
 use super::conflicts::{Candidate, CandidateKind, find_conflicts};
 use super::ledger::conflict_candidates;
@@ -51,7 +51,7 @@ pub struct Source {
     pub copy: Option<(DirectiveCopyKind, String)>,
 }
 
-fn clip(text: &str) -> String {
+pub(crate) fn clip(text: &str) -> String {
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if text.chars().count() <= limits::MAX_TEXT_CHARS {
         return text;
@@ -64,6 +64,12 @@ fn clip(text: &str) -> String {
 /// `Decisions` and `Standing preferences` bullets of a Manager status.
 /// Open questions and Recent user requests are facts, not rules.
 pub fn parse_status(project_id: &str, status: &str) -> Vec<Source> {
+    status_sources("managerStatus", project_id, status)
+}
+
+/// [`parse_status`] for a status of any role: `prefix` names the record in
+/// each locator (`managerStatus`, `coordinatorStatus`), `item_id` its item.
+pub(crate) fn status_sources(prefix: &str, project_id: &str, status: &str) -> Vec<Source> {
     let mut sources = Vec::new();
     let mut section: Option<(&'static str, DirectiveKind)> = None;
     for line in status.lines() {
@@ -82,10 +88,10 @@ pub fn parse_status(project_id: &str, status: &str) -> Vec<Source> {
             continue;
         }
         sources.push(Source {
-            locator: format!("managerStatus:{project_id}/{name}"),
+            locator: format!("{prefix}:{project_id}/{name}"),
             kind,
             text,
-            source: DirectiveSource::Import { locator: format!("managerStatus:{project_id}/{name}") },
+            source: DirectiveSource::Import { locator: format!("{prefix}:{project_id}/{name}") },
             scope: DirectiveScope::work_item(project_id),
             copy: None,
         });
@@ -220,18 +226,27 @@ fn reads_unreviewed(view: &DirectiveView) -> bool {
     matches!(&view.status, DirectiveStatus::Rejected { reason } if reason.as_deref() == Some(UNREVIEWED_REASON))
 }
 
-/// Import `sources` into `space_id` as the system actor of this device.
-pub fn run(
-    service: &WorkOutlineService,
-    workspace: &WorkspaceHost,
+/// What [`write`] did with a batch of sources.
+#[derive(Debug, Default)]
+pub(crate) struct Written {
+    pub created: Vec<String>,
+    /// Sources already imported at their current content.
+    pub unchanged: u32,
+    /// Rows the ledger refused.
+    pub failed: u32,
+}
+
+/// Write the rows `plan` finds missing, through `mutate` (the caller's
+/// system-actor write). Idempotent: a row's id derives from its source.
+pub(crate) fn write(
     space_id: &str,
+    device_id: &str,
     sources: &[Source],
-    now_ms: i64,
-) -> ImportDirectivesReply {
-    let views = workspace.directive_views(space_id, now_ms);
-    let (writes, unchanged) = plan(sources, &views);
-    let actor = service.system_actor();
-    let mut reply = ImportDirectivesReply { unchanged, ..Default::default() };
+    views: &[DirectiveView],
+    mut mutate: impl FnMut(&WorkOutlineMutation) -> Result<WorkOutlineMutateReply, WorkOutlineError>,
+) -> Written {
+    let (writes, unchanged) = plan(sources, views);
+    let mut written = Written { unchanged, ..Default::default() };
     for (index, epoch) in writes {
         let source = &sources[index];
         let operation_id = operation_id(source, epoch);
@@ -248,10 +263,11 @@ pub fn run(
             overrides: None,
             operation_id: operation_id.clone(),
         }));
-        let directive_id = match service.mutate_as(&mutation, &actor) {
+        let directive_id = match mutate(&mutation) {
             Ok(done) => done.directive_id,
             Err(error) => {
                 tracing::debug!(%error, locator = %source.locator, "import row not written");
+                written.failed += 1;
                 continue;
             }
         };
@@ -261,16 +277,31 @@ pub fn run(
                 directive_id: directive_id.clone(),
                 kind: *kind,
                 locator: locator.clone(),
-                device_id: Some(workspace.device_id().to_owned()),
+                device_id: Some(device_id.to_owned()),
                 hash: None,
                 operation_id: format!("{operation_id}:copy"),
             }));
-            if let Err(error) = service.mutate_as(&copy, &actor) {
+            if let Err(error) = mutate(&copy) {
                 tracing::debug!(%error, "import copy link not written");
             }
         }
-        reply.created.push(directive_id);
+        written.created.push(directive_id);
     }
+    written
+}
+
+/// Import `sources` into `space_id` as the system actor of this device.
+pub fn run(
+    service: &WorkOutlineService,
+    workspace: &WorkspaceHost,
+    space_id: &str,
+    sources: &[Source],
+    now_ms: i64,
+) -> ImportDirectivesReply {
+    let views = workspace.directive_views(space_id, now_ms);
+    let actor = service.system_actor();
+    let written = write(space_id, workspace.device_id(), sources, &views, |mutation| service.mutate_as(mutation, &actor));
+    let mut reply = ImportDirectivesReply { unchanged: written.unchanged, created: written.created, ..Default::default() };
     let views = workspace.directive_views(space_id, now_ms);
     let instructions = service.snapshot(space_id).instructions;
     reply.conflict_pairs = conflict_pairs(&views, &instructions);
