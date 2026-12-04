@@ -176,8 +176,8 @@ fn report_html<'a>(events: Vec<(Event<'a>, Range<usize>)>) -> Vec<(Event<'a>, Ra
     // same tag, at the same nesting depth, before the enclosing container ends.
     let closer = |ix: usize, name: &str, paired: &std::collections::HashMap<usize, Option<Event<'a>>>| {
         let mut depth = 0i32;
-        for j in ix + 1..events.len() {
-            match &events[j].0 {
+        for (j, (event, _)) in events.iter().enumerate().skip(ix + 1) {
+            match event {
                 Event::Start(_) => depth += 1,
                 Event::End(_) => {
                     depth -= 1;
