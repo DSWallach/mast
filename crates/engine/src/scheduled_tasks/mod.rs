@@ -287,9 +287,9 @@ impl ScheduledTasks {
         self.0.store.tasks()
     }
 
-    /// Daily Briefing: one task's newest runs created before `before`.
-    pub(crate) fn briefing_runs(&self, task_id: &str, before: i64) -> Result<Vec<ScheduledRun>, EngineError> {
-        self.0.store.runs(Some(task_id), Some(before))
+    /// Daily Briefing: every run of one task that belongs to `[from, to)`.
+    pub(crate) fn briefing_runs(&self, task_id: &str, from: i64, to: i64) -> Result<Vec<ScheduledRun>, EngineError> {
+        self.0.store.runs_belonging(task_id, from, to)
     }
 
     /// Daily Briefing: notified when a task or run changes.

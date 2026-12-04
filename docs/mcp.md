@@ -674,7 +674,10 @@ edition and returns `{briefing, edition}`. `briefing` is `"global"` or
 refused. `date` is `YYYY-MM-DD` in the briefing's time zone, today by default.
 A Space edition is the row its home device assembled, or `null` when there is
 none. The Global edition is never synced: it is assembled on this device from
-the Global feeds it has. `task` and `index` are ignored. An edition is capped
+the Global feeds it has. Until per-Space access to the Global briefing exists,
+an agent sees only the sections, asks and Not running lines of tasks that run
+in its own Space; `counts` still cover the whole Global edition. `task` and
+`index` are ignored. An edition is capped
 at 64 KB (sections, asks and bodies are trimmed in a fixed order), well within
 the single-briefing content limit, so it is never cut further.
 

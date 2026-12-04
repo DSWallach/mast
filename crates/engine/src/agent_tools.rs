@@ -1565,7 +1565,7 @@ impl AgentToolsService {
             .unwrap_or(own.as_str());
         let now = chrono::Utc::now().timestamp_millis();
         let edition = if briefing == mast_proto::briefing::GLOBAL_BRIEFING_KEY {
-            Some(crate::briefing_sync::global_edition(&self.workspace, date, now))
+            Some(crate::briefing_sync::global_edition_for_space(&self.workspace, space_id, date, now))
         } else if briefing == own {
             crate::briefing_sync::space_edition(&self.workspace, space_id, date, now)
                 .map_err(AgentToolError::invalid)?

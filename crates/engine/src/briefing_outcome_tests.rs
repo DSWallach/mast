@@ -25,6 +25,7 @@ fn binding(schedule: Option<TaskSchedule>, grace: u32) -> BriefingBinding {
         task: TaskRef::new("dev-a", "task-1"),
         target: BindingTarget::Global,
         task_name: "Task".into(),
+        task_space_id: None,
         schedule,
         grace_minutes: grace,
         enabled: true,
@@ -243,6 +244,7 @@ fn state_table() {
         let input = OutcomeInput {
             binding: &c.binding,
             runs: &c.runs,
+            runs_omitted: 0,
             latest: c.latest.as_ref(),
             day: day(),
             tz: NY,
@@ -267,6 +269,7 @@ fn entries_count_every_occurrence() {
     let input = OutcomeInput {
         binding: &b,
         runs: &runs,
+        runs_omitted: 0,
         latest: None,
         day: day(),
         tz: NY,
@@ -286,6 +289,29 @@ fn entries_count_every_occurrence() {
     assert!(s.entries.iter().all(|e| e.expected));
     assert_eq!(s.outcome, Outcome::Published);
     assert_eq!(s.run_at, Some(et("11:40") + 5 * MINUTE_MS));
+}
+
+#[test]
+fn omitted_runs_count_and_are_not_reported_missing() {
+    // Every 5 minutes from midnight; the feed kept only 06:00–06:55 and
+    // counted the 72 runs before.
+    let b = binding(cron("*/5 * * * *"), 0);
+    let runs: Vec<FeedRun> = (0..12).map(|i| run(et("06:00") + i * 5 * MINUTE_MS, ScheduledRunState::Completed)).collect();
+    let input = OutcomeInput {
+        binding: &b,
+        runs: &runs,
+        runs_omitted: 72,
+        latest: None,
+        day: day(),
+        tz: NY,
+        now: et("07:01"),
+        ready_by: None,
+        device_last_seen: Some(et("07:01")),
+    };
+    let s = evaluate(&input).unwrap().unwrap();
+    assert_eq!(s.runs_today, 84);
+    assert_eq!(s.entries.iter().filter(|e| e.outcome == Outcome::Missing).count(), 0);
+    assert_eq!(s.entries.first().map(|e| e.at), Some(et("06:00")));
 }
 
 #[test]

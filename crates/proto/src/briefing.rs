@@ -295,6 +295,10 @@ pub struct BriefingBinding {
     pub target: BindingTarget,
     #[serde(default)]
     pub task_name: String,
+    /// The Space the task runs in, `None` for a Space-less task (and on rows
+    /// written before the field existed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_space_id: Option<String>,
     /// `None` when absent or in a shape this build cannot read: the task then
     /// has no expected runs.
     #[serde(default, deserialize_with = "or_default", skip_serializing_if = "Option::is_none")]
@@ -334,6 +338,8 @@ pub struct ArtifactPin {
     pub revision: u32,
     #[serde(default)]
     pub device_id: String,
+    /// The time the run belongs to: its occurrence, or when a manual run
+    /// was started. Never the settle time, so a digest stays on its day.
     #[serde(default)]
     pub run_at: i64,
 }
@@ -911,6 +917,7 @@ mod tests {
             task: task.clone(),
             target: BindingTarget::Space { home_device_id: "dev-home".into(), space_id: "sp-1".into() },
             task_name: "Placeholder feed".into(),
+            task_space_id: Some("sp-1".into()),
             schedule: Some(TaskSchedule::Cron {
                 expression: "45 5 * * 1-5".into(),
                 timezone: "America/New_York".into(),

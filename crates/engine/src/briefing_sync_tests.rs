@@ -57,6 +57,7 @@ fn binding(task_id: &str, name: &str, cron: &str) -> BriefingBinding {
             task: TaskRef::new("dev", task_id),
             target: BindingTarget::None,
             task_name: String::new(),
+            task_space_id: None,
             schedule: None,
             grace_minutes: 0,
             enabled: false,
@@ -81,6 +82,12 @@ fn request(id: &str, task_id: &str, text: &str) -> UserActionRequestView {
     .unwrap()
 }
 
+/// The store's `runs_belonging`: a manual run by when it was started, any
+/// other by its occurrence.
+fn belonging(runs: &[ScheduledRun], task_id: &str, from: i64, to: i64) -> Vec<ScheduledRun> {
+    runs.iter().filter(|r| r.task_id == task_id && (from..to).contains(&run_time(r))).cloned().collect()
+}
+
 struct Fake {
     runs: Vec<ScheduledRun>,
     reports: HashMap<(String, u32), String>,
@@ -89,7 +96,7 @@ struct Fake {
 
 fn make_sources<'a>(
     tasks: Vec<ScheduledTask>,
-    runs: &'a dyn Fn(&str, i64) -> Vec<ScheduledRun>,
+    runs: &'a dyn Fn(&str, i64, i64) -> Vec<ScheduledRun>,
     report: &'a dyn Fn(&str, u32) -> Option<String>,
     last: &'a dyn Fn(&str) -> Option<String>,
 ) -> Sources<'a> {
@@ -97,17 +104,22 @@ fn make_sources<'a>(
 }
 
 fn feed_for(fake: &Fake, binding: &BriefingBinding, previous: Option<&BriefingFeed>, state: &mut PassState) -> Option<BriefingFeed> {
-    let runs = |task_id: &str, _: i64| fake.runs.iter().filter(|r| r.task_id == task_id).cloned().collect();
+    feed_on(fake, binding, date(), previous, state)
+}
+
+fn feed_on(fake: &Fake, binding: &BriefingBinding, date: NaiveDate, previous: Option<&BriefingFeed>, state: &mut PassState) -> Option<BriefingFeed> {
+    let day = briefing_outcome::edition_day(date, NY);
+    let runs = |task_id: &str, from: i64, to: i64| belonging(&fake.runs, task_id, from, to);
     let report = |id: &str, rev: u32| fake.reports.get(&(id.to_owned(), rev)).cloned();
     let last = |chat: &str| fake.messages.get(chat).cloned();
     let sources = make_sources(Vec::new(), &runs, &report, &last);
-    let task_runs = (sources.runs)(&binding.task.task_id, 0);
+    let task_runs = (sources.runs)(&binding.task.task_id, day.0, day.1);
     build_feed(
         &FeedInput {
             binding,
             scope: &space(),
-            date: date(),
-            day: day(),
+            date,
+            day,
             runs: &task_runs,
             headline_task: false,
             open_titles: &[],
@@ -145,6 +157,51 @@ fn a_feed_pins_each_run_and_reads_the_last_message_only_for_interactive_tasks() 
     assert_eq!(feed.runs[2].source, ReportSource::LastMessage);
     assert_eq!(feed.latest.as_ref().unwrap().artifact.artifact_id, "", "unpinned");
     assert!(!feed.runs[1].quiet, "a failed run is never quiet");
+
+    // A settled run's last message is read once per run.
+    let mut state = PassState::default();
+    let first = feed_for(&fake, &interactive, None, &mut state).unwrap();
+    fake.messages.clear();
+    let again = feed_for(&fake, &interactive, None, &mut state).unwrap();
+    assert_eq!(again.latest, first.latest);
+    assert_eq!(again.runs[2].source, ReportSource::LastMessage);
+    assert_eq!(feed_for(&fake, &interactive, None, &mut PassState::default()).unwrap().runs[2].source, ReportSource::Stamped);
+}
+
+/// A run belongs to its occurrence's day even when it publishes after
+/// midnight: its digest stays on that day and never leaks into the next.
+#[test]
+fn a_run_that_publishes_after_midnight_keeps_its_digest_on_its_own_day() {
+    const DAY: i64 = 86_400_000;
+    let next_date = date() + Duration::days(1);
+    let next_day = briefing_outcome::edition_day(next_date, NY);
+    let mut late = run("r-late", "t1", et("23:50"), "completed", Some(1));
+    late.finished_at = Some(et("00:10") + DAY);
+    let mut fake = Fake { runs: vec![late], reports: HashMap::new(), messages: HashMap::new() };
+    fake.reports.insert(("art-t1".into(), 1), "Status: complete\n\nLate night.".into());
+    fake.reports.insert(("art-t1".into(), 2), "Status: complete\n\nMorning.".into());
+    let b = binding("t1", "T", "50 23 * * *");
+    let mut state = PassState::default();
+    let on_d = feed_on(&fake, &b, date(), None, &mut state).unwrap();
+    assert_eq!(on_d.latest.as_ref().unwrap().artifact.run_at, et("23:50"));
+    assert!(feed_on(&fake, &b, next_date, None, &mut state).is_none());
+    let headline = |t: &TaskDay| t.latest.as_ref().map(|d| d.headline.clone());
+
+    // Just after midnight: D keeps the digest, D+1 has none yet.
+    let feeds = [on_d.clone()];
+    assert_eq!(headline(&task_days(vec![b.clone()], &feeds, date(), day())[0]).as_deref(), Some("Late night."));
+    assert_eq!(headline(&task_days(vec![b.clone()], &feeds, next_date, next_day)[0]), None);
+
+    // D+1's own run publishes: each day shows its own digest.
+    fake.runs.push(run("r-next", "t1", et("06:00") + DAY, "completed", Some(2)));
+    let on_next = feed_on(&fake, &b, next_date, None, &mut state).unwrap();
+    let feeds = [on_d, on_next];
+    let d = task_days(vec![b.clone()], &feeds, date(), day());
+    assert_eq!(headline(&d[0]).as_deref(), Some("Late night."));
+    assert_eq!(d[0].runs.iter().map(|r| r.run_id.as_str()).collect::<Vec<_>>(), ["r-late"]);
+    let d1 = task_days(vec![b], &feeds, next_date, next_day);
+    assert_eq!(headline(&d1[0]).as_deref(), Some("Morning."));
+    assert_eq!(d1[0].runs.iter().map(|r| r.run_id.as_str()).collect::<Vec<_>>(), ["r-next"]);
 }
 
 #[test]
@@ -208,6 +265,7 @@ fn assert_ops_fit<T: serde::Serialize>(kind: &str, id: &str, value: &T) {
     assert_eq!(doc.briefing_row::<Value>(kind, id).unwrap(), Some(serde_json::to_value(value).unwrap()));
 }
 
+/// A pin carries the time its run belongs to.
 fn pin(task_id: &str, revision: u32, at: i64) -> ArtifactPin {
     ArtifactPin { artifact_id: format!("art-{task_id}"), revision, device_id: "dev".into(), run_at: at }
 }
@@ -228,7 +286,7 @@ fn feed_run(id: &str, at: i64, state: ScheduledRunState, artifact: Option<Artifa
 
 fn digest(task_id: &str, at: i64, headline: &str, asks: &[(&str, &str)]) -> FeedDigest {
     FeedDigest {
-        artifact: pin(task_id, 1, at + 60_000),
+        artifact: pin(task_id, 1, at),
         status: ReportStatus::Complete,
         headline: headline.into(),
         asks: asks.iter().map(|(key, text)| ParsedAsk { text: (*text).into(), detail: None, key: (*key).into() }).collect(),
@@ -248,7 +306,7 @@ fn settings() -> BriefingSettings {
 }
 
 fn completed(task_id: &str, run_id: &str, at: i64, quiet: bool) -> FeedRun {
-    feed_run(run_id, at, ScheduledRunState::Completed, Some(pin(task_id, 1, at + 60_000)), quiet)
+    feed_run(run_id, at, ScheduledRunState::Completed, Some(pin(task_id, 1, at)), quiet)
 }
 
 fn sample_days() -> Vec<TaskDay> {
@@ -261,15 +319,16 @@ fn sample_days() -> Vec<TaskDay> {
     f_run.detail = Some("work item archived".into());
     let f = BriefingBinding { after: vec![TaskRef::new("dev", "a")], ..f };
     vec![
-        TaskDay { binding: q, runs: vec![completed("q", "q1", et("06:00"), true)], latest: Some(digest("q", et("06:00"), "No stalls found.", &[])) },
+        TaskDay { binding: q, runs: vec![completed("q", "q1", et("06:00"), true)], latest: Some(digest("q", et("06:00"), "No stalls found.", &[])), runs_omitted: 0 },
         TaskDay {
             binding: a,
             runs: vec![completed("a", "a1", et("05:45"), false)],
             latest: Some(digest("a", et("05:45"), "Busy day.", &[("k-vendor", "Pick a vendor"), ("k-deploy", "Approve the deploy.")])),
+            runs_omitted: 0,
         },
-        TaskDay { binding: f, runs: vec![f_run], latest: None },
-        TaskDay { binding: p, runs: vec![], latest: None },
-        TaskDay { binding: d, runs: vec![], latest: None },
+        TaskDay { binding: f, runs: vec![f_run], latest: None, runs_omitted: 0 },
+        TaskDay { binding: p, runs: vec![], latest: None, runs_omitted: 0 },
+        TaskDay { binding: d, runs: vec![], latest: None, runs_omitted: 0 },
     ]
 }
 
@@ -337,7 +396,7 @@ fn a_dependency_that_finished_later_or_failed_is_noted() {
 #[test]
 fn ready_by_defaults_to_the_latest_morning_occurrence_plus_grace() {
     let mut days = sample_days();
-    days.push(TaskDay { binding: binding("h", "Afternoon", "0 14 * * *"), runs: vec![], latest: None });
+    days.push(TaskDay { binding: binding("h", "Afternoon", "0 14 * * *"), runs: vec![], latest: None, runs_omitted: 0 });
     let mut settings = settings();
     assert_eq!(ready_by(&settings, &days, date(), NY), Some(et("06:45")), "06:15 + 30 min; 14:00 is after noon");
     settings.ready_by_minutes = Some(7 * 60);
@@ -472,7 +531,7 @@ async fn a_pass_writes_bound_feeds_and_the_home_edition_once_and_sweeps() {
         reports: [(("art-t1".to_owned(), 1), "Status: complete\n\nTwo PRs merged.".to_owned())].into(),
         messages: HashMap::new(),
     };
-    let runs = |task_id: &str, before: i64| fake.runs.iter().filter(|r| r.task_id == task_id && r.created_at < before).cloned().collect();
+    let runs = |task_id: &str, from: i64, to: i64| belonging(&fake.runs, task_id, from, to);
     let report = |id: &str, rev: u32| fake.reports.get(&(id.to_owned(), rev)).cloned();
     let last = |_: &str| None;
 
@@ -539,7 +598,7 @@ async fn the_global_edition_is_assembled_from_global_feeds_without_storing_it() 
     s.timezone = Some("America/New_York".into());
     ws.put_briefing_row(KIND_BRIEFING_SETTINGS, "global", BTreeMap::new(), &s).unwrap();
     let fake = Fake { runs: vec![run("r1", "g1", et("06:00"), "completed", Some(1))], reports: [(("art-g1".to_owned(), 1), "One meeting.".to_owned())].into(), messages: HashMap::new() };
-    let runs = |task_id: &str, _: i64| fake.runs.iter().filter(|r| r.task_id == task_id).cloned().collect();
+    let runs = |task_id: &str, from: i64, to: i64| belonging(&fake.runs, task_id, from, to);
     let report = |id: &str, rev: u32| fake.reports.get(&(id.to_owned(), rev)).cloned();
     let last = |_: &str| None;
     let sources = make_sources(vec![t], &runs, &report, &last);
@@ -550,4 +609,98 @@ async fn the_global_edition_is_assembled_from_global_feeds_without_storing_it() 
     assert_eq!(edition.sections.len(), 1);
     assert_eq!(edition.sections[0].task_name, "Calendar");
     assert!(ws.briefing_row_ids(KIND_BRIEFING_EDITION, |_| true).is_empty());
+
+    // An agent sees only its own Space's sections, with the whole counts.
+    let mut other = task("g2", "Other Space", "0 7 * * *", "background");
+    other.draft.space_id = Some("sp-other".into());
+    set_binding(&ws, &other, BindingTarget::Global, vec![], false, now).unwrap();
+    let fake = Fake {
+        runs: vec![run("r1", "g1", et("06:00"), "completed", Some(1)), run("r2", "g2", et("07:00"), "completed", Some(1))],
+        reports: [(("art-g1".to_owned(), 1), "One meeting.".to_owned()), (("art-g2".to_owned(), 1), "Elsewhere.".to_owned())].into(),
+        messages: HashMap::new(),
+    };
+    let runs = |task_id: &str, from: i64, to: i64| belonging(&fake.runs, task_id, from, to);
+    let sources = make_sources(vec![task("g1", "Calendar", "0 6 * * *", "background"), other], &runs, &report, &last);
+    run_pass(&ws, &sources, &mut PassState::default(), now);
+    assert_eq!(global_edition(&ws, Some(date()), now).sections.len(), 2);
+    let mine = global_edition_for_space(&ws, "sp", Some(date()), now);
+    assert_eq!(mine.sections.iter().map(|s| s.task_name.as_str()).collect::<Vec<_>>(), ["Calendar"]);
+    assert_eq!(mine.counts.reported, 2);
+    assert!(global_edition_for_space(&ws, "sp-none", Some(date()), now).sections.is_empty());
+}
+
+/// A task that runs every 5 minutes has more runs a day than the paginated
+/// history held. Yesterday's feed is rewritten after this morning's runs and
+/// still counts all of yesterday; the editions count what the feeds dropped.
+#[tokio::test]
+async fn a_busy_task_keeps_yesterday_whole_after_this_mornings_runs() {
+    const DAY: i64 = 86_400_000;
+    const FIVE_MIN: i64 = 300_000;
+    let (_dir, ws) = host();
+    let mut t = task("t1", "Watcher", "*/5 * * * *", "background");
+    t.created_at = et("00:00") - 2 * DAY;
+    ws.put_briefing_row(KIND_BRIEFING_SETTINGS, &space().key(), BTreeMap::new(), &settings()).unwrap();
+    let target = BindingTarget::Space { home_device_id: "dev".into(), space_id: "sp".into() };
+    set_binding(&ws, &t, target, vec![], false, et("00:00")).unwrap();
+    let yesterday = date() - Duration::days(1);
+    let mut fake = Fake { runs: Vec::new(), reports: HashMap::new(), messages: HashMap::new() };
+    for i in 0..288 {
+        let at = day().0 - DAY + i * FIVE_MIN;
+        fake.runs.push(run(&format!("y{i:03}"), "t1", at, "completed", Some(1)));
+    }
+    // Yesterday's last run is still going when the first pass looks.
+    let last = fake.runs.last_mut().unwrap();
+    last.state = ScheduledRunState::Running;
+    last.finished_at = None;
+    let report = |_: &str, _: u32| None;
+    let no_message = |_: &str| None;
+    let mut state = PassState::default();
+    {
+        let runs = |task_id: &str, from: i64, to: i64| belonging(&fake.runs, task_id, from, to);
+        let sources = make_sources(vec![t.clone()], &runs, &report, &no_message);
+        assert_eq!(run_pass(&ws, &sources, &mut state, et("00:01")).failed, 0);
+    }
+    // It settles; by 09:00 there are 109 runs today.
+    let last = fake.runs.last_mut().unwrap();
+    last.state = ScheduledRunState::Completed;
+    last.finished_at = Some(et("00:02"));
+    for i in 0..=108 {
+        fake.runs.push(run(&format!("t{i:03}"), "t1", day().0 + i * FIVE_MIN, "completed", Some(1)));
+    }
+    let runs = |task_id: &str, from: i64, to: i64| belonging(&fake.runs, task_id, from, to);
+    let sources = make_sources(vec![t.clone()], &runs, &report, &no_message);
+    let pass = run_pass(&ws, &sources, &mut state, et("09:01"));
+    assert_eq!((pass.feeds, pass.failed), (2, 0), "yesterday's feed is rewritten");
+
+    let feed = |d: NaiveDate| -> BriefingFeed {
+        ws.briefing_row(KIND_BRIEFING_FEED, &BriefingFeed::row_key(&TaskRef::new("dev", "t1"), d, &space())).unwrap().unwrap()
+    };
+    let y = feed(yesterday);
+    assert_eq!(y.runs.len() + y.runs_omitted as usize, 288);
+    assert_eq!(y.runs.last().unwrap().state, Some(ScheduledRunState::Completed));
+    let today = feed(date());
+    assert_eq!(today.runs.len() + today.runs_omitted as usize, 109);
+
+    for (d, count) in [(yesterday, 288), (date(), 109)] {
+        let edition = space_edition(&ws, "sp", Some(d), et("09:01")).unwrap().unwrap();
+        assert_eq!(edition.sections.len(), 1, "{d}");
+        assert_eq!(edition.sections[0].runs_today, count, "{d}");
+        assert_eq!(edition.sections[0].outcome, Outcome::Published, "{d}");
+        assert_eq!(edition.counts.missing, 0, "{d}: dropped runs are not missing");
+    }
+}
+
+#[tokio::test]
+async fn the_pass_has_work_only_with_own_bindings_or_a_home_briefing() {
+    let (_dir, ws) = host();
+    assert!(!has_briefing_work(&ws));
+    let elsewhere = BriefingSettings { enabled: true, ..BriefingSettings::new(BriefingScope::Space { home_device_id: "other".into(), space_id: "sp2".into() }) };
+    ws.put_briefing_row(KIND_BRIEFING_SETTINGS, "space:sp2", BTreeMap::new(), &elsewhere).unwrap();
+    assert!(!has_briefing_work(&ws), "another device's briefing");
+    ws.put_briefing_row(KIND_BRIEFING_SETTINGS, &space().key(), BTreeMap::new(), &settings()).unwrap();
+    assert!(has_briefing_work(&ws), "a home briefing");
+
+    let (_dir, ws) = host();
+    set_binding(&ws, &task("t1", "T", "0 6 * * *"), BindingTarget::Global, vec![], false, 0).unwrap();
+    assert!(has_briefing_work(&ws), "an own binding");
 }

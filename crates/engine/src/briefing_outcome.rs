@@ -56,6 +56,8 @@ pub struct OutcomeInput<'a> {
     pub binding: &'a BriefingBinding,
     /// The day's runs from the feed row (scheduled and manual).
     pub runs: &'a [FeedRun],
+    /// Older runs on the day the feed only counted (a busy task).
+    pub runs_omitted: u32,
     pub latest: Option<&'a FeedDigest>,
     /// Edition day bounds from [`edition_day`].
     pub day: (i64, i64),
@@ -103,7 +105,8 @@ pub fn evaluate(input: &OutcomeInput<'_>) -> Result<Option<SectionOutcome>, Stri
     if b.deleted && runs.is_empty() {
         return Ok(None);
     }
-    let runs_today = u16::try_from(runs.len()).unwrap_or(u16::MAX);
+    let counted = runs.len().saturating_add(input.runs_omitted as usize);
+    let runs_today = u16::try_from(counted).unwrap_or(u16::MAX);
     if !b.enabled && runs.is_empty() {
         return Ok(Some(SectionOutcome {
             outcome: Outcome::Paused,
@@ -150,8 +153,14 @@ pub fn evaluate(input: &OutcomeInput<'_>) -> Result<Option<SectionOutcome>, Stri
         }
     }
 
+    // A feed that dropped its oldest runs cannot show what happened before
+    // the oldest one it kept; those occurrences are not reported missing.
+    let covered_before = (input.runs_omitted > 0).then(|| runs.iter().map(|r| r.scheduled_for).min()).flatten();
     let mut entries = Vec::new();
     for (oi, at) in occurrences.iter().enumerate() {
+        if claimed[oi].is_none() && covered_before.is_some_and(|first| *at < first) {
+            continue;
+        }
         entries.push(match claimed[oi] {
             Some(ri) => run_entry(*at, true, runs[ri], input),
             None => missing_entry(*at, grace_ms, input),

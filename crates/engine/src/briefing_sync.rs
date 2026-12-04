@@ -59,8 +59,9 @@ const NO_BRIEFING: &str = "none";
 pub struct Sources<'a> {
     /// This device's scheduled tasks, deleted ones included.
     pub tasks: Vec<ScheduledTask>,
-    /// One task's newest runs created before an instant, newest first.
-    pub runs: &'a dyn Fn(&str, i64) -> Vec<ScheduledRun>,
+    /// Every run of one task that belongs to `[from, to)` (a manual run by
+    /// when it was started, any other by its occurrence), unpaginated.
+    pub runs: &'a dyn Fn(&str, i64, i64) -> Vec<ScheduledRun>,
     /// The text of a published revision, `None` when it is not on this
     /// device any more.
     pub report: &'a dyn Fn(&str, u32) -> Option<String>,
@@ -76,6 +77,9 @@ pub struct PassState {
     /// Parsed reports by (artifact, revision, headline, always_full,
     /// open Required Action titles).
     parsed: HashMap<(String, u32, bool, bool, Vec<String>), ParsedReport>,
+    /// Settled Interactive runs' last messages by run id; a settled run's
+    /// chat does not change.
+    messages: HashMap<String, String>,
     last_retention: i64,
 }
 
@@ -90,6 +94,20 @@ impl PassState {
         }
         self.parsed.insert(key, parsed.clone());
         Some(parsed)
+    }
+
+    /// A settled run's last message, read once. A miss is not kept, so a
+    /// chat that could not be opened is tried again next pass.
+    fn last_message(&mut self, run_id: &str, read: impl FnOnce() -> Option<String>) -> Option<String> {
+        if let Some(hit) = self.messages.get(run_id) {
+            return Some(hit.clone());
+        }
+        let text = read()?;
+        if self.messages.len() > 2_000 {
+            self.messages.clear();
+        }
+        self.messages.insert(run_id.to_owned(), text.clone());
+        Some(text)
     }
 }
 
@@ -167,6 +185,7 @@ pub fn binding_for(task: &ScheduledTask, choices: &BriefingBinding) -> BriefingB
         task: TaskRef::new(task.device_id.clone(), task.id.clone()),
         target: choices.target.clone(),
         task_name: task.draft.name.clone(),
+        task_space_id: task.draft.space_id.clone(),
         schedule: Some(task.draft.schedule.clone()),
         grace_minutes: task.draft.grace_minutes,
         enabled: task.draft.enabled && !task.deleted,
@@ -218,6 +237,7 @@ pub fn set_binding(
         task: TaskRef::new(task.device_id.clone(), task.id.clone()),
         target,
         task_name: String::new(),
+        task_space_id: None,
         schedule: None,
         grace_minutes: 0,
         enabled: false,
@@ -388,13 +408,15 @@ pub fn build_feed(input: &FeedInput<'_>, sources: &Sources<'_>, state: &mut Pass
     let mut feed_runs = Vec::with_capacity(runs.len());
     let mut latest: Option<FeedDigest> = None;
     for run in &runs {
-        let settled_at = run.finished_at.unwrap_or_else(|| run_time(run));
+        // The pin carries the time the run belongs to, not when it settled,
+        // so a run that publishes after midnight stays on its own day.
+        let belongs_at = run_time(run);
         let pin = run.results.as_ref().and_then(|results| {
             results.revision.map(|revision| ArtifactPin {
                 artifact_id: results.artifact_id.clone(),
                 revision,
                 device_id: binding.task.device_id.clone(),
-                run_at: settled_at,
+                run_at: belongs_at,
             })
         });
         let completed = run.state == ScheduledRunState::Completed;
@@ -418,11 +440,11 @@ pub fn build_feed(input: &FeedInput<'_>, sources: &Sources<'_>, state: &mut Pass
                 }
             } else if binding.output == ScheduledTaskOutput::Interactive
                 && let Some(chat_id) = run.chat_id.as_deref()
-                && let Some(text) = (sources.last_message)(chat_id)
+                && let Some(text) = state.last_message(&run.id, || (sources.last_message)(chat_id))
             {
                 // D3: an Interactive run's report is its last message.
                 source = ReportSource::LastMessage;
-                let unpinned = ArtifactPin { artifact_id: String::new(), revision: 0, device_id: binding.task.device_id.clone(), run_at: settled_at };
+                let unpinned = ArtifactPin { artifact_id: String::new(), revision: 0, device_id: binding.task.device_id.clone(), run_at: belongs_at };
                 parsed = Some(briefing_feed::parse_report(&text, &ctx_for(unpinned)));
             }
         }
@@ -497,7 +519,7 @@ fn write_feeds(workspace: &WorkspaceHost, sources: &Sources<'_>, state: &mut Pas
         let today = date_in(now, tz);
         for date in [today - Duration::days(1), today] {
             let day = briefing_outcome::edition_day(date, tz);
-            let runs = (sources.runs)(&binding.task.task_id, day.1 + 12 * HOUR_MS);
+            let runs = (sources.runs)(&binding.task.task_id, day.0, day.1);
             let id = BriefingFeed::row_key(&binding.task, date, &scope);
             let previous: Option<BriefingFeed> = match workspace.briefing_row(KIND_BRIEFING_FEED, &id) {
                 Ok(row) => row,
@@ -545,6 +567,8 @@ pub struct TaskDay {
     pub runs: Vec<FeedRun>,
     /// The newest digest published on the day.
     pub latest: Option<FeedDigest>,
+    /// Runs on the day the feed only counted, all older than `runs`.
+    pub runs_omitted: u32,
 }
 
 /// Everything [`assemble`] needs.
@@ -570,6 +594,7 @@ pub struct AssembleInput<'a> {
 pub fn task_days(
     bindings: Vec<BriefingBinding>,
     feeds: &[BriefingFeed],
+    date: NaiveDate,
     day: (i64, i64),
 ) -> Vec<TaskDay> {
     let in_day = |at: i64| (day.0..day.1).contains(&at);
@@ -579,7 +604,13 @@ pub fn task_days(
             let mut runs: Vec<FeedRun> = Vec::new();
             let mut seen = HashSet::new();
             let mut latest: Option<FeedDigest> = None;
+            let mut runs_omitted = 0u32;
             for feed in feeds.iter().filter(|f| f.task == binding.task) {
+                // Only the feed filed under the day itself counts its
+                // dropped runs; a neighbour's are from its own day.
+                if feed.edition_date == date {
+                    runs_omitted = runs_omitted.max(feed.runs_omitted);
+                }
                 for run in feed.runs.iter().filter(|r| in_day(r.scheduled_for)) {
                     if seen.insert(run.run_id.clone()) {
                         runs.push(run.clone());
@@ -592,7 +623,7 @@ pub fn task_days(
                 }
             }
             runs.sort_by(|a, b| (a.scheduled_for, &a.run_id).cmp(&(b.scheduled_for, &b.run_id)));
-            TaskDay { binding, runs, latest }
+            TaskDay { binding, runs, latest, runs_omitted }
         })
         .collect()
 }
@@ -659,6 +690,7 @@ pub fn assemble(input: &AssembleInput<'_>) -> BriefingEdition {
         let outcome = briefing_outcome::evaluate(&OutcomeInput {
             binding,
             runs: &task.runs,
+            runs_omitted: task.runs_omitted,
             latest: task.latest.as_ref(),
             day,
             tz,
@@ -1039,8 +1071,24 @@ pub fn assemble_from_registry(
     required_actions: &[UserActionRequestView],
     now: i64,
 ) -> BriefingEdition {
+    assemble_bindings(workspace, scope, settings, tz, date, required_actions, now, &|_| true)
+}
+
+/// [`assemble_from_registry`] over the bindings `keep` accepts.
+#[allow(clippy::too_many_arguments)]
+fn assemble_bindings(
+    workspace: &WorkspaceHost,
+    scope: &BriefingScope,
+    settings: &BriefingSettings,
+    tz: Tz,
+    date: NaiveDate,
+    required_actions: &[UserActionRequestView],
+    now: i64,
+    keep: &dyn Fn(&BriefingBinding) -> bool,
+) -> BriefingEdition {
     let day = briefing_outcome::edition_day(date, tz);
-    let tasks = task_days(bindings_of(workspace, scope), &feeds_near(workspace, scope, date), day);
+    let bindings = bindings_of(workspace, scope).into_iter().filter(keep).collect();
+    let tasks = task_days(bindings, &feeds_near(workspace, scope, date), date, day);
     let previous: Vec<BriefingEdition> = if matches!(scope, BriefingScope::Space { .. }) {
         [date, date - Duration::days(1)]
             .into_iter()
@@ -1122,6 +1170,22 @@ pub fn global_edition(workspace: &WorkspaceHost, date: Option<NaiveDate>, now: i
     let tz = parse_tz(settings.timezone.as_deref()).unwrap_or_else(local_tz);
     let date = date.unwrap_or_else(|| date_in(now, tz));
     assemble_from_registry(workspace, &scope, &settings, tz, date, &all_required_actions(workspace), now)
+}
+
+/// The Global edition as an agent in `space_id` may read it (until P4):
+/// only the sections, asks and not-running lines of tasks that run in that
+/// Space, with the whole edition's counts.
+pub fn global_edition_for_space(workspace: &WorkspaceHost, space_id: &str, date: Option<NaiveDate>, now: i64) -> BriefingEdition {
+    let scope = BriefingScope::Global;
+    let settings = settings_of(workspace, &scope).unwrap_or_else(|| BriefingSettings::new(scope.clone()));
+    let tz = parse_tz(settings.timezone.as_deref()).unwrap_or_else(local_tz);
+    let date = date.unwrap_or_else(|| date_in(now, tz));
+    let requests = all_required_actions(workspace);
+    let whole = assemble_from_registry(workspace, &scope, &settings, tz, date, &requests, now);
+    let own = |b: &BriefingBinding| b.task_space_id.as_deref() == Some(space_id);
+    let mut edition = assemble_bindings(workspace, &scope, &settings, tz, date, &requests, now, &own);
+    edition.counts = whole.counts;
+    edition
 }
 
 /// A Space's stored edition for `date` (today in its zone when `None`).
@@ -1245,6 +1309,13 @@ fn last_assistant_message(scheduler: &crate::scheduled_tasks::ScheduledTasks, ch
     }).filter(|t| !t.trim().is_empty())
 }
 
+/// Whether this device has anything to write: its own bindings, or a Space
+/// briefing it is home to. When it has neither, the pass skips the scheduler
+/// and Required Action reads entirely.
+fn has_briefing_work(workspace: &WorkspaceHost) -> bool {
+    !own_bindings(workspace).is_empty() || !home_briefings_any(workspace).is_empty()
+}
+
 /// Start the background pass. It runs every [`TICK`], and promptly after
 /// the scheduler records a run or a task changes.
 pub fn spawn(
@@ -1263,6 +1334,9 @@ pub fn spawn(
             let mut pass_state = state.take().unwrap_or_default();
             let handle = tokio::task::spawn_blocking(move || {
                 let now = chrono::Utc::now().timestamp_millis();
+                if !pass_workspace.registry_synced() || !has_briefing_work(&pass_workspace) {
+                    return (PassReport::default(), pass_state);
+                }
                 let tasks = match pass_scheduler.briefing_tasks() {
                     Ok(tasks) => tasks,
                     Err(error) => {
@@ -1271,7 +1345,7 @@ pub fn spawn(
                     }
                 };
                 let me = pass_workspace.device_id().to_owned();
-                let runs = |task_id: &str, before: i64| pass_scheduler.briefing_runs(task_id, before).unwrap_or_default();
+                let runs = |task_id: &str, from: i64, to: i64| pass_scheduler.briefing_runs(task_id, from, to).unwrap_or_default();
                 let report_text = |artifact_id: &str, revision: u32| {
                     let view = pass_workspace.artifact(artifact_id)?;
                     let pinned = crate::briefing::pinned_to(view, revision);
