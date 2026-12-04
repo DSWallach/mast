@@ -360,7 +360,7 @@ pub fn conflict_pairs(views: &[DirectiveView], instructions: &[WorkItemInstructi
                 text: conflict.text.clone(),
                 topic: conflict.topic.clone(),
             };
-            pairs.push(ConflictPair { left: side(&own, views), right: side(&other, views) });
+            pairs.push(ConflictPair { left: side(&own, views), right: side(&other, views), may_replace_percent: None });
             if pairs.len() >= MAX_PAIRS {
                 return pairs;
             }
