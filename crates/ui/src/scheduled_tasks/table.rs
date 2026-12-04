@@ -537,6 +537,7 @@ impl ScheduledTasksPage {
         let mut draft = task.draft.clone();
         draft.enabled = enabled;
         self.toggling = Some(task.id.clone());
+        self.toggled_from = Some(task.draft.clone());
         self.call(
             ScheduledTasksRequest::Save {
                 id: task.id.clone(),
@@ -549,6 +550,7 @@ impl ScheduledTasksPage {
         if !self.busy {
             // The request was refused before it was sent.
             self.toggling = None;
+            self.toggled_from = None;
         }
     }
 
@@ -560,14 +562,22 @@ impl ScheduledTasksPage {
             return false;
         }
         self.toggling = None;
+        let base = self.toggled_from.take();
         let Some(task) = self.snapshot.tasks.iter().find(|t| t.id == id) else {
             return true;
         };
         let enabled = task.draft.enabled;
         let revision = task.revision;
+        let stored = task.draft.clone();
         if let Some(editor) = self.editor.as_mut().filter(|e| e.id == id) {
             editor.revision = revision;
-            editor.draft.enabled = enabled;
+            // Settings the user hasn't touched take the stored values, so a
+            // field the host normalised on the toggle isn't an edit.
+            if base.is_some_and(|base| same_settings(&editor.draft, &base)) {
+                editor.draft = stored;
+            } else {
+                editor.draft.enabled = enabled;
+            }
         }
         self.message = Some(if enabled {
             "Scheduled runs enabled.".into()
@@ -600,7 +610,9 @@ impl ScheduledTasksPage {
             return true;
         };
         match self.snapshot.tasks.iter().find(|t| t.id == editor.id) {
-            Some(saved) => draft != saved.draft,
+            // The editor trims what it reads, so the stored text is trimmed
+            // too: trailing spaces in a stored name are not an edit.
+            Some(saved) => draft != trimmed(&saved.draft),
             None => !draft.name.is_empty() || !draft.prompt.trim().is_empty(),
         }
     }
@@ -1598,4 +1610,37 @@ mod tests {
         assert_eq!(duration_label(40_000), "40s");
         assert_eq!(duration_label(3_900_000), "1h 05m");
     }
+}
+
+/// `draft` as the editor reads it back: name, cwd and the schedule's fields
+/// trimmed.
+pub(super) fn trimmed(draft: &ScheduledTaskDraft) -> ScheduledTaskDraft {
+    let mut out = draft.clone();
+    out.name = out.name.trim().into();
+    out.cwd = out.cwd.trim().into();
+    if let TaskSchedule::Cron {
+        expression,
+        timezone,
+    } = &mut out.schedule
+    {
+        *expression = expression.trim().into();
+        *timezone = timezone.trim().into();
+    }
+    out
+}
+
+/// Whether two drafts hold the same settings outside the editor's text
+/// inputs (which the editor reads back itself) and `enabled`.
+pub(super) fn same_settings(a: &ScheduledTaskDraft, b: &ScheduledTaskDraft) -> bool {
+    let settings = |d: &ScheduledTaskDraft| {
+        let mut d = d.clone();
+        d.name.clear();
+        d.prompt.clear();
+        d.cwd.clear();
+        d.grace_minutes = 0;
+        d.schedule = TaskSchedule::Once { at: 0 };
+        d.enabled = false;
+        d
+    };
+    settings(a) == settings(b)
 }
