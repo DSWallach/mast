@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.30]
+
+- Transcript: drag-selecting text while a reply streams works again. Previously the transcript could scroll before the first mouse move, so the drag did nothing or selected the wrong text. The drag now stays anchored to the text you pressed beside. Following the reply pauses only while the button is down and resumes on release or when the window loses focus. Dragging up past the top edge into history stops following, so the selection stays in view.
+
 ## [0.3.29]
 
 - Engine: the registry snapshot is no longer rewritten every few seconds. On a long-lived profile the snapshot is tens of MB, and session freshness touches alone changed it about once a second. The engine therefore re-encoded and rewrote it every ~3 s: 7 MB/s of disk writes, up to two cores, and engine calls of 4–20 s.
