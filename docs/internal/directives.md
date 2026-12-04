@@ -719,6 +719,18 @@ note. A repeat with other counts is ignored, not an error.
 The pin waiter (`wait_for_set_revision`) exists and is tested, but no
 production code builds the packet yet, so nothing calls it.
 
+## Routing (T16)
+
+Plan `docs/plans/t16-directive-routing.md`. A directive's home set is its `projectItemId` (`in_project_set`); routing changes which set a row is in, never copies it.
+
+- Capture (R3): an agent proposal whose scope item is below a project the chat manages (and not the chat's own item or above it) records `routedBy: [{chatId, fromProjectItemId, at}]`. Authorization admits a WorkItem scope when `routing_manager_scope(chat, space, target)` holds: the chat has the Manager standing role on a strict ancestor. `routingReason` stores the `keepHere` reason.
+- Hint (R4): engine `directives::routing::hint`: item links / 8- or 32-hex ids in the text then the cited message, resolved in the Manager's subtree (a task resolves to its sub-project); else the topic head used by in-force rows of exactly one sub-project. Returns `needsRouting`; the model step is T16b.
+- Route proposals (R5): `proposeDirectiveRoute` writes one LWW `routeProposal {targetWorkItemId, targetProjectItemId, reason, proposedBy, proposedAt, operationId, resolution?}`; replay by `operationId`. The row stays in force. The review actions `move` and `keepHere` resolve it; `acceptAll` (scope All) applies every open Move in the set in the same batch, the Move's item-tied lapse winning over the approval lapse.
+- Move (R6, R7): rewrites `scope`, `projectItemId`, appends to `routedBy`, and for any row except an override, an explicit date or a commit lapse sets `expiresWhen: itemCompleted{target}` with `lapseBasis` cleared.
+- Up-supersession (R8): an agent proposal for project P may not supersede a row whose `projectItemId` is a strict ancestor of P unless that row has an open route proposal to P, or the proposal itself is routed. The engine pre-checks and returns `needsDecision`.
+- Card: rows with an open route proposal are pending; facts `Route to sub-projects` and `Routed from above`. Packet: "Directives routed to sub-projects", 600 characters, counts and links only, omitted when empty. `directive_list` uses `in_project_set`, plus `includeRouted`. The keepHere guard stops at `KEEP_HERE_MAX_IN_FORCE` (20).
+- Old peers ignore the three fields; an unknown resolution action decodes as `unknown` (open stays closed).
+
 ## The review card (IS-T3)
 
 Status is derived at read time, so nothing writes when a change needs review,

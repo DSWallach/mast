@@ -2344,6 +2344,7 @@ impl AgentToolsService {
             tools::DIRECTIVE_RECORD_COPY => self.directive_record_copy(context, arguments),
             tools::DIRECTIVE_LIFETIME_GET => self.directive_lifetime_get(context, arguments),
             tools::DIRECTIVE_LIFETIME_SET => self.directive_lifetime_set(context, arguments),
+            tools::DIRECTIVE_ROUTE_PROPOSE => self.directive_route_propose(context, arguments),
             tools::IMPORT_PROPOSE => self.import_propose(context, arguments),
             tools::APPROVED_BUILD_VERDICT => self.approved_build_verdict(context, arguments),
             tools::APPROVED_BUILD_CONTROL => self.approved_build_control(context, arguments),

@@ -183,6 +183,11 @@ pub mod capabilities {
     /// `reconcileDirectiveLapses` ops, and the `lapseBasis` directive field.
     /// Clients send the setting only to hosts that advertise it.
     pub const DIRECTIVE_LIFETIME_V1: &str = "directive-lifetime-v1";
+    /// The host routes directives into sub-project sets (T16): `routedBy`,
+    /// `routingReason` and `routeProposal` directive fields, the
+    /// `proposeDirectiveRoute` op and the `move` / `keepHere` review actions.
+    /// Clients send them only to hosts that advertise it.
+    pub const DIRECTIVE_ROUTING_V1: &str = "directive-routing-v1";
     /// A paired-device listener answers `PeerKeyedCall`, `PeerCallOutcome` and
     /// `PeerCallAck` and serves only reads to a connection that is not the
     /// engine's own link. Agent writes go only to a peer that advertises it.
@@ -276,6 +281,7 @@ pub mod capabilities {
         DIRECTIVE_LEDGER_V2,
         SPACE_MANAGER_V1,
         DIRECTIVE_LIFETIME_V1,
+        DIRECTIVE_ROUTING_V1,
     ];
 
     pub fn current() -> Vec<String> {

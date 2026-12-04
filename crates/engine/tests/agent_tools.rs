@@ -16584,3 +16584,59 @@ async fn an_orchestrator_with_no_workers_may_not_set_the_directive_lifetime() {
     let got = tool(&a.rig, &a.orchestrator, "directive_lifetime_get", json!({})).await.unwrap();
     assert_eq!((got["lifetime"].as_str(), got["source"].as_str()), (Some("7 d"), Some("builtin")), "{got}");
 }
+
+// ---- directive routing (T16) -------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upper_manager_routes_directives_to_sub_projects_and_lists_them() {
+    let (rig, project) = role_rig("routing").await;
+    let manager = build_token(&rig, CHAT);
+    let worker = build_token(&rig, "routing-worker");
+    let sub = create_item(&rig, "routing-sub", "Sub-project", Some(&project)).await;
+    rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({"op":"updateWorkItem", "workItemId":sub,
+        "changes":{"isProject":true}, "operationId":"routing-sub-mark"})).await.unwrap();
+    let task = create_item(&rig, "routing-task", "Task", Some(&sub)).await;
+    let propose = |text: String, extra: Value, key: &str| {
+        let mut args = json!({ "kind": "decision", "topic": "routing.test", "text": text, "idempotencyKey": key });
+        args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        args
+    };
+
+    // R4: a link to the task, no target and no keepHere: nothing recorded, a hint.
+    let text = format!("Finish mast://work-item/{task} before the review");
+    let hinted = tool(&rig, manager.token(), "directive_propose", propose(text.clone(), json!({}), "rt-hint")).await.unwrap();
+    assert_eq!(hinted["status"], "needsRouting", "{hinted}");
+    assert_eq!(hinted["candidate"]["target"], format!("mast://work-item/{sub}"), "{hinted}");
+
+    // R3: with target, it lands in the sub-project's set.
+    let routed = tool(&rig, manager.token(), "directive_propose", propose(text, json!({ "target": task }), "rt-target")).await.unwrap();
+    let id = routed["directiveId"].as_str().unwrap().to_owned();
+    assert_eq!(directive(&rig, &id).project_item_id.as_deref(), Some(sub.as_str()), "{routed}");
+    assert_eq!(directive(&rig, &id).routed_by.len(), 1);
+
+    // keepHere needs a reason; with one it stays in the Manager's set.
+    let bare = tool(&rig, manager.token(), "directive_propose", propose("Report every Friday".into(), json!({ "keepHere": true }), "rt-keep-bare")).await.unwrap_err();
+    assert!(bare.contains("routingReason"), "{bare}");
+    let kept = tool(&rig, manager.token(), "directive_propose",
+        propose("Report every Friday".into(), json!({ "keepHere": true, "routingReason": "how sub-Managers report" }), "rt-keep")).await.unwrap();
+    let kept_id = kept["directiveId"].as_str().unwrap().to_owned();
+    let kept_view = directive(&rig, &kept_id);
+    assert_eq!(kept_view.project_item_id.as_deref(), Some(project.as_str()));
+    assert_eq!(kept_view.routing_reason.as_deref(), Some("how sub-Managers report"));
+
+    // R5: a route proposal on an existing row; it stays where it is.
+    let proposed = tool(&rig, manager.token(), "directive_route_propose",
+        json!({ "directive": kept_id, "target": sub, "reason": "only the sub-project reports", "idempotencyKey": "rt-route" })).await.unwrap();
+    assert_eq!(proposed["status"], "routeProposed", "{proposed}");
+    let open = directive(&rig, &kept_id);
+    assert_eq!(open.project_item_id.as_deref(), Some(project.as_str()));
+    assert!(open.open_route_proposal().is_some());
+
+    // R10: includeRouted groups the sub-projects' sets; only for the Manager.
+    let list = tool(&rig, manager.token(), "directive_list", json!({ "includeRouted": true })).await.unwrap();
+    assert_eq!(list["routed"][0]["project"], format!("mast://work-item/{sub}"), "{list}");
+    assert!(tool(&rig, worker.token(), "directive_list", json!({ "includeRouted": true })).await.is_err());
+    // A worker may not route.
+    assert!(tool(&rig, worker.token(), "directive_route_propose",
+        json!({ "directive": kept_id, "target": sub, "reason": "x", "idempotencyKey": "rt-w" })).await.is_err());
+}

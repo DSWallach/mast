@@ -114,6 +114,7 @@ fn propose(op: &str, text: &str, supersedes: &[&str], source: Option<DirectiveSo
         expires_when: None,
         rationale: None,
         overrides: None,
+        routing_reason: None,
         operation_id: op.into(),
     }))
 }
@@ -953,6 +954,7 @@ fn propose_kind(op: &str, kind: DirectiveKind, scope: DirectiveScope, overrides:
         expires_when: None,
         rationale: None,
         overrides,
+        routing_reason: None,
         operation_id: op.into(),
     }))
 }

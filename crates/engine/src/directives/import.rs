@@ -261,6 +261,7 @@ pub(crate) fn write(
             expires_when: None,
             rationale: Some(format!("Imported from {}", source.locator)),
             overrides: None,
+            routing_reason: None,
             operation_id: operation_id.clone(),
         }));
         let directive_id = match mutate(&mutation) {

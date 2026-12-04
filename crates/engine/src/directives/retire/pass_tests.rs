@@ -123,6 +123,7 @@ impl Rig {
                 expires_when: None,
                 rationale: None,
                 overrides: None,
+                routing_reason: None,
                 operation_id: op.into(),
             })),
         );
@@ -502,6 +503,7 @@ async fn a_space_with_a_backlog_cannot_use_up_another_spaces_budget() {
                 expires_when: None,
                 rationale: None,
                 overrides: None,
+                routing_reason: None,
                 operation_id: op.into(),
             })),
         )

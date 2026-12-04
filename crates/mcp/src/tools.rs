@@ -108,6 +108,7 @@ fn is_engine_agent_tool(name: &str) -> bool {
         || agent_tool_names::ARTIFACTS.contains(&name)
         || agent_tool_names::DIRECTIVES.contains(&name)
         || agent_tool_names::DIRECTIVE_LIFETIME.contains(&name)
+        || agent_tool_names::DIRECTIVE_ROUTING.contains(&name)
         || agent_tool_names::APPROVED_BUILDS.contains(&name)
         || agent_tool_names::AGENTS_IMPORT.contains(&name)
         || DIFF_TARGET_TOOLS.contains(&name)

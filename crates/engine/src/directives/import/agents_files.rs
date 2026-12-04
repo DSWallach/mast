@@ -1620,6 +1620,7 @@ impl AgentsImport {
                     expires_when: None,
                     rationale: Some(format!("Imported from {}", clause.citation())),
                     overrides: None,
+                    routing_reason: None,
                     operation_id: operation_id.clone(),
                 }));
                 let actor = service.system_actor();

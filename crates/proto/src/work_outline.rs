@@ -2640,6 +2640,8 @@ pub enum WorkOutlineMutation {
     // Directive lifetime (capability `directive-lifetime-v1`), boxed likewise.
     SetDirectiveLifetime(Box<crate::directives::SetDirectiveLifetimeParams>),
     ReconcileDirectiveLapses(Box<crate::directives::ReconcileDirectiveLapsesParams>),
+    // Directive routing (capability `directive-routing-v1`), boxed likewise.
+    ProposeDirectiveRoute(Box<crate::directives::ProposeDirectiveRouteParams>),
 }
 
 impl WorkOutlineMutation {
@@ -2710,6 +2712,7 @@ impl WorkOutlineMutation {
             Self::SetDirectiveAutoAccept(p) => &p.operation_id,
             Self::SetDirectiveLifetime(p) => &p.operation_id,
             Self::ReconcileDirectiveLapses(p) => &p.operation_id,
+            Self::ProposeDirectiveRoute(p) => &p.operation_id,
         }
     }
 
@@ -2780,6 +2783,7 @@ impl WorkOutlineMutation {
             Self::SetDirectiveAutoAccept(_) => "setDirectiveAutoAccept",
             Self::SetDirectiveLifetime(_) => "setDirectiveLifetime",
             Self::ReconcileDirectiveLapses(_) => "reconcileDirectiveLapses",
+            Self::ProposeDirectiveRoute(_) => "proposeDirectiveRoute",
         }
     }
 

@@ -31,7 +31,7 @@ use std::time::Duration;
 
 use mast_proto::directives::{
     CARD_FACT_AGENT_PROPOSALS, CARD_FACT_AUTO_CONFIRMS_AT, CARD_FACT_CHANGED, CARD_FACT_DROPPED, CARD_FACT_LEGACY_RULES,
-    CARD_FACT_NEW,
+    CARD_FACT_NEW, CARD_FACT_ROUTE_PROPOSALS, CARD_FACT_ROUTED_IN,
     DIRECTIVE_AUTOCONFIRM_NOTICE_PREFIX, DIRECTIVE_CARD_KEY_PREFIX, DIRECTIVE_LAPSED_NOTICE_PREFIX, DirectiveExpiry,
     DirectiveSource, DirectiveStatus, DirectiveView, UNREVIEWED_REASON, in_project_set, limits, text_hash,
 };
@@ -190,8 +190,19 @@ fn fact(label: &str, value: impl ToString) -> RequestFact {
 /// in force unapproved, or approved from the user's own words but not yet
 /// seen (still undoable), or a legacy rule waiting for its migration choice
 /// (T5). With the project's skip-review rule on, a row citing the user does
-/// not wait: it stays in force.
+/// not wait: it stays in force. A row with an open route proposal (T16)
+/// waits for Move or Keep here.
 fn is_pending(view: &DirectiveView, auto_accept: bool) -> bool {
+    awaits_review(view, auto_accept) || view.open_route_proposal().is_some()
+}
+
+/// A row that waits only for its route proposal's answer: in force and
+/// otherwise settled.
+fn route_only(view: &DirectiveView) -> bool {
+    view.open_route_proposal().is_some() && !awaits_review(view, true)
+}
+
+fn awaits_review(view: &DirectiveView, auto_accept: bool) -> bool {
     match &view.status {
         DirectiveStatus::Proposed => true,
         DirectiveStatus::Active if view.migration_choice => true,
@@ -215,7 +226,10 @@ fn pending_rows<'a>(views: &'a [DirectiveView], project: &str, auto_accept: bool
 /// does: `New` adds, `Changed` replaces an earlier directive, `Dropped` is
 /// the number of directives the pending rows replace; `Legacy rules` wait
 /// for their migration choice and count in neither.
-fn card_content(project: &ProjectInfo, pending: &[&DirectiveView]) -> (String, Vec<RequestFact>) {
+fn card_content(project: &ProjectInfo, all_pending: &[&DirectiveView]) -> (String, Vec<RequestFact>) {
+    let routes = all_pending.iter().filter(|view| view.open_route_proposal().is_some()).count();
+    let pending: Vec<&DirectiveView> = all_pending.iter().copied().filter(|view| !route_only(view)).collect();
+    let routed_in = pending.iter().filter(|view| !view.routed_by.is_empty()).count();
     let import_only =
         !pending.is_empty() && pending.iter().all(|view| matches!(view.source, DirectiveSource::Import { .. }));
     let text = if import_only {
@@ -255,6 +269,12 @@ fn card_content(project: &ProjectInfo, pending: &[&DirectiveView]) -> (String, V
     }
     if legacy > 0 {
         facts.push(fact(CARD_FACT_LEGACY_RULES, legacy));
+    }
+    if routes > 0 {
+        facts.push(fact(CARD_FACT_ROUTE_PROPOSALS, routes));
+    }
+    if routed_in > 0 {
+        facts.push(fact(CARD_FACT_ROUTED_IN, routed_in));
     }
     if let Some(at) = earliest {
         facts.push(fact(CARD_FACT_AUTO_CONFIRMS_AT, at));

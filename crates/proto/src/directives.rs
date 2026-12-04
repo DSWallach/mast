@@ -87,6 +87,12 @@ pub mod limits {
     pub const LEDGER_GATE_RECENT_DEVICE_MS: i64 = 30 * 24 * 60 * 60 * 1000;
     /// Quoted instruction text an override names.
     pub const MAX_OVERRIDE_QUOTE_CHARS: usize = 400;
+    /// T16 (R9): a Manager may keep a directive in its own project's set
+    /// (`keepHere`) only while the set holds fewer in-force rows than this.
+    pub const KEEP_HERE_MAX_IN_FORCE: usize = 20;
+    /// T16 (R6): the hand-off packet's "Directives routed to sub-projects"
+    /// section, in Unicode scalar values.
+    pub const ROUTED_SECTION_CHARS: usize = 600;
 }
 
 /// The `ledgerVersion` of rows written under the focus/task/override/decision
@@ -131,6 +137,10 @@ pub const CARD_FACT_CHANGED: &str = "Changed";
 pub const CARD_FACT_AGENT_PROPOSALS: &str = "Agent proposals";
 /// Legacy rules waiting for the migration choice (T5).
 pub const CARD_FACT_LEGACY_RULES: &str = "Legacy rules";
+/// Directives of the set with an open route proposal to a sub-project (T16).
+pub const CARD_FACT_ROUTE_PROPOSALS: &str = "Route to sub-projects";
+/// Pending directives of the set that an upper Manager routed here (T16).
+pub const CARD_FACT_ROUTED_IN: &str = "Routed from above";
 
 /// Lenient: an unknown kind reads as `unknown` (mutators reject it).
 /// `rule` and `preference` are legacy: readable, no longer proposable (D-98).
@@ -361,6 +371,80 @@ impl LapseBasis {
             Self::Explicit => "explicit",
             Self::Unknown => "unknown",
         }
+    }
+}
+
+/// One routing step of a directive (T16, R4): an upper Manager wrote it into
+/// a sub-project's set, or the user moved it there. Appended, never edited.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutedBy {
+    /// The routing Manager's chat; absent when the user moved it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_id: Option<String>,
+    /// The project the directive came from (absent: the Space root).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_project_item_id: Option<String>,
+    #[serde(default)]
+    pub at: i64,
+}
+
+/// Lenient: unknown reads as `unknown`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RouteResolutionAction {
+    /// The directive was moved to the proposal's target.
+    Moved,
+    /// The user kept it where it was.
+    KeptHere,
+    #[doc(hidden)]
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// How the user answered a route proposal.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RouteResolution {
+    #[serde(default)]
+    pub action: RouteResolutionAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<WorkOutlineActor>,
+    #[serde(default)]
+    pub at: i64,
+}
+
+/// A Manager's proposal to move an existing directive into a sub-project's
+/// set (T16, R5). One last-writer-wins field on the directive; the user
+/// answers it with Move or Keep here on the directive card.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RouteProposal {
+    /// The work item the directive would be scoped to.
+    #[serde(default)]
+    pub target_work_item_id: String,
+    /// The project whose set the directive would join (absent: the target
+    /// sits outside every project).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_project_item_id: Option<String>,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposed_by: Option<WorkOutlineActor>,
+    #[serde(default)]
+    pub proposed_at: i64,
+    #[serde(default)]
+    pub operation_id: String,
+    /// Set once the user answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<RouteResolution>,
+}
+
+impl RouteProposal {
+    /// Waiting for the user.
+    pub fn is_open(&self) -> bool {
+        self.resolution.is_none()
     }
 }
 
@@ -820,6 +904,15 @@ pub struct DirectiveRecord {
     /// T15 until the upgrade pass, on item-tied rows and on legacy rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lapse_basis: Option<LapseBasis>,
+    /// Routing steps (T16, R4), oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routed_by: Vec<RoutedBy>,
+    /// Why an upper Manager kept the directive in its own set (T16, R3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_reason: Option<String>,
+    /// The latest route proposal (T16, R5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_proposal: Option<RouteProposal>,
 }
 
 fn is_zero(value: &u32) -> bool {
@@ -920,6 +1013,15 @@ pub struct DirectiveView {
     /// How the `at` lapse was chosen (T15); see [`LapseBasis`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lapse_basis: Option<LapseBasis>,
+    /// Routing steps (T16, R4), oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routed_by: Vec<RoutedBy>,
+    /// Why an upper Manager kept the directive in its own set (T16, R3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_reason: Option<String>,
+    /// The latest route proposal (T16, R5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_proposal: Option<RouteProposal>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub copies: Vec<DirectiveCopy>,
     /// The user's approval, if any.
@@ -945,6 +1047,11 @@ pub struct DirectiveView {
 }
 
 impl DirectiveView {
+    /// The route proposal waiting for the user, if any (T16).
+    pub fn open_route_proposal(&self) -> Option<&RouteProposal> {
+        self.route_proposal.as_ref().filter(|p| p.is_open())
+    }
+
     /// The time the row lapses on its own, when it has a dated lapse (T15).
     pub fn lapses_at(&self) -> Option<i64> {
         match &self.expires_when {
@@ -1439,6 +1546,9 @@ pub fn resolve_directives(
                 supersedes: record.effective_supersedes().to_vec(),
                 expires_when,
                 lapse_basis: record.lapse_basis.clone(),
+                routed_by: record.routed_by.clone(),
+                routing_reason: record.routing_reason.clone(),
+                route_proposal: record.route_proposal.clone(),
                 copies: own_copies,
                 review: record.approval.clone(),
                 auto_confirmed_at,
@@ -1827,6 +1937,24 @@ pub struct ProposeDirectiveParams {
     /// Required for (and only for) an `override`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overrides: Option<DirectiveOverrides>,
+    /// T16 (R3): why an upper Manager keeps the directive in its own set
+    /// although its project has sub-projects. Stored and shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_reason: Option<String>,
+    pub operation_id: String,
+}
+
+/// `proposeDirectiveRoute` (T16, R5; capability `directive-routing-v1`). A
+/// Manager proposes moving an existing directive of its project's subtree
+/// into a sub-project's set. Writes the directive's `routeProposal` (last
+/// writer wins); the user answers with `move` or `keepHere`. A replay with
+/// the same `operationId` is a no-op.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProposeDirectiveRouteParams {
+    pub directive_id: String,
+    pub target_work_item_id: String,
+    pub reason: String,
     pub operation_id: String,
 }
 
@@ -1857,6 +1985,12 @@ pub enum DirectiveDecisionAction {
     /// Migration choice (T5): re-record the legacy row as an approved
     /// override (default lapse 24 hours, or `expiresAt`), retiring the row.
     KeepAsOverride,
+    /// T16: answer an open route proposal by re-scoping the directive in
+    /// place to the proposal's target. Its lapse follows the new scope (R7).
+    Move,
+    /// T16: answer an open route proposal by keeping the directive where it
+    /// is.
+    KeepHere,
     #[doc(hidden)]
     #[serde(other)]
     Unknown,

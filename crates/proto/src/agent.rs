@@ -1423,6 +1423,9 @@ pub mod agent_tools {
         /// (Managers and Coordinators, on a cited message from the user).
         pub const DIRECTIVE_LIFETIME_GET: &str = "directive_lifetime_get";
         pub const DIRECTIVE_LIFETIME_SET: &str = "directive_lifetime_set";
+        /// Directive routing (T16): a Manager proposes moving an existing
+        /// directive into a sub-project's set; David answers on the card.
+        pub const DIRECTIVE_ROUTE_PROPOSE: &str = "directive_route_propose";
         /// Import Agents Files (T9): the import worker proposes one cited
         /// clause of an agents file. Only that worker sees or may call it.
         pub const IMPORT_PROPOSE: &str = "import_propose";
@@ -1557,6 +1560,9 @@ pub mod agent_tools {
         /// catalogs only (the plain, Admin, Worker and Verifier catalogs are
         /// at their token budget); the set tool is not a Lead's either (D3).
         pub const DIRECTIVE_LIFETIME: [&str; 2] = [DIRECTIVE_LIFETIME_GET, DIRECTIVE_LIFETIME_SET];
+
+        /// The directive routing tools (T16). Manager catalogs only.
+        pub const DIRECTIVE_ROUTING: [&str; 1] = [DIRECTIVE_ROUTE_PROPOSE];
 
         /// The Import Agents Files worker's whole catalog.
         pub const AGENTS_IMPORT: [&str; 1] = [IMPORT_PROPOSE];
@@ -2240,7 +2246,10 @@ pub mod agent_tools {
             optional: &[
                 p("kind", "decision (default), focus, task, or override"),
                 p("topic", "lowercase slug (a-z, 0-9, dot, dash, underscore), at most 64 characters, such as cargo.slots"),
-                p("scope", "project (default), item, or spaceRoot"),
+                p("scope", "project (default), item, or spaceRoot; with target, relative to the target"),
+                p("target", "Managers: a work item below your project (link, id or 8-hex short id) whose set gets the directive"),
+                p("keepHere", "Managers: true keeps a directive about managing managers in your own set (needs routingReason)"),
+                p("routingReason", "keepHere: one line on why it is about managing managers"),
                 p("overrides", "override only, required: {instructionId} or {quote, scope?} naming the instruction it overrides"),
                 p("sourceMessageId", "the user's own message in this chat that states it"),
                 p("sourceExcerpt", "words quoted from that message; defaults to its start"),
@@ -2294,9 +2303,20 @@ pub mod agent_tools {
             optional: &[
                 p("status", "current (default: in force and proposed), retired, or all"),
                 p("topic", "topic slug"),
-                p("workItemId", "directives that apply to this item; defaults to your chat's item"),
+                p("workItemId", "the set of this item's project (what its block shows); defaults to your chat's item"),
+                p("includeRouted", "Managers: true adds the directives your subtree's sub-projects hold, grouped by project"),
             ],
             example: r#"{}"#,
+        },
+        ToolUsage {
+            tool: tools::DIRECTIVE_ROUTE_PROPOSE,
+            required: &[
+                p("directive", "id or label (D-7) of a directive in your project's subtree"),
+                p("target", "a work item below your project (link, id or 8-hex short id)"),
+                p("reason", "one line: why it is about that sub-project's work"),
+            ],
+            optional: &[KEY_TURN],
+            example: r#"{"directive": "D-140", "target": "mast://work-item/<id>", "reason": "about one project's release"}"#,
         },
         ToolUsage {
             tool: tools::DIRECTIVE_LIFETIME_GET,
@@ -2840,6 +2860,7 @@ pub mod agent_tools {
             names.extend(tools::ARTIFACTS);
             names.extend(tools::DIRECTIVES);
             names.extend(tools::DIRECTIVE_LIFETIME);
+            names.extend(tools::DIRECTIVE_ROUTING);
             names.extend(tools::AGENTS_IMPORT);
             names.extend(tools::APPROVED_BUILDS);
             names.extend([tools::BIND_CHAT_WORKTREE, tools::REPORT_FRICTION, tools::LIST_FRICTION, tools::DISMISS_FRICTION, tools::RUN_COMMAND, tools::COMMAND_STATUS, tools::PEER_COMMAND_STATUS, tools::AWAIT_BACKGROUND, tools::HAND_OFF_ORCHESTRATOR, tools::SWAP_WORKER, "create_chat", "respond_to_input"]);

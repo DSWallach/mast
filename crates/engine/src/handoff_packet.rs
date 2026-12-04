@@ -110,6 +110,20 @@ pub(crate) struct Packet {
     pub queue: Vec<QueueRow>,
     pub reports: Vec<ReportRow>,
     pub david: Vec<DavidMessage>,
+    /// T16 R12: the sub-projects below the scope with directives in force,
+    /// counts only.
+    pub routed: Vec<RoutedRow>,
+    /// Directives of the scope's set with a route proposal open.
+    pub route_proposals: usize,
+}
+
+/// One sub-project's directive counts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RoutedRow {
+    pub project: Named,
+    pub in_force: usize,
+    pub from_david: usize,
+    pub lapsing_24h: usize,
 }
 
 /// An id and the title it is shown with.
@@ -206,6 +220,13 @@ const DAVID: Section = Section {
     more: "call `read_chat` on the predecessor",
     empty: "None.",
 };
+const ROUTED: Section = Section {
+    title: "Directives routed to sub-projects",
+    budget: mast_proto::directives::limits::ROUTED_SECTION_CHARS,
+    more: "call `directive_list` with includeRouted",
+    empty: "None.",
+};
+const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
 /// Rows of one section in order, as many as fit its budget, then a line with
 /// the count left out and the tool that reads them.
@@ -362,6 +383,20 @@ pub(crate) fn render(packet: &Packet) -> String {
         format!("- {}:\n{}", time(message.at_ms), quote(&message.text, DAVID_MESSAGE_CHARS))
     }).collect();
     section_newest(&mut out, &DAVID, david);
+
+    // Only when there is something below: an empty section adds nothing.
+    if !packet.routed.is_empty() || packet.route_proposals > 0 {
+        let mut routed: Vec<String> = packet.routed.iter().map(|row| {
+            format!(
+                "- {}: {} in force ({} from David), {} lapsing in 24 h; `directive_list` workItemId={}",
+                row.project.link("item"), row.in_force, row.from_david, row.lapsing_24h, row.project.id,
+            )
+        }).collect();
+        if packet.route_proposals > 0 {
+            routed.push(format!("Open route proposals: {}", packet.route_proposals));
+        }
+        section(&mut out, &ROUTED, routed);
+    }
 
     if out.chars().count() > PACKET_BUDGET {
         // Section budgets keep a packet within the total; a header with very
@@ -719,6 +754,28 @@ pub(crate) fn gather(
         .collect())
         .unwrap_or_default();
 
+    // Directives routed below: counts per sub-project, read from records.
+    let now = chrono::Utc::now().timestamp_millis();
+    let views = workspace.directive_views(space, now);
+    let below: Vec<mast_doc::SubtreeItem> = workspace.subtree_items(space, scope_item);
+    let routed = below.iter().filter(|item| item.is_project && !item.completed).filter_map(|project| {
+        let rows: Vec<_> = views.iter()
+            .filter(|view| view.in_force() && view.project_item_id.as_deref() == Some(project.id.as_str()))
+            .collect();
+        (!rows.is_empty()).then(|| RoutedRow {
+            project: Named::new(project.id.clone(), Some(project.title.clone())),
+            in_force: rows.len(),
+            from_david: rows.iter().filter(|view| view.source.is_user_message()).count(),
+            lapsing_24h: rows.iter().filter(|view| view.lapses_at().is_some_and(|at| at <= now + DAY_MS)).count(),
+        })
+    }).collect();
+    let route_proposals = views.iter()
+        .filter(|view| view.open_route_proposal().is_some())
+        .filter(|view| view.project_item_id.as_deref().is_some_and(|project| {
+            project == scope_item || below.iter().any(|item| item.id == project)
+        }))
+        .count();
+
     Packet {
         role: role.to_owned(),
         scope: Named::new(scope_item, scope_title),
@@ -730,6 +787,8 @@ pub(crate) fn gather(
         queue,
         reports,
         david: david_messages(src.host, source, source_chat),
+        routed,
+        route_proposals,
     }
 }
 
@@ -854,6 +913,8 @@ mod tests {
                 DavidMessage { at_ms: 1_796_288_400_000, text: "Ship S3 before the UI overhaul lands.".into() },
                 DavidMessage { at_ms: 1_796_290_200_000, text: "Two lines\nverbatim.".into() },
             ],
+            routed: vec![],
+            route_proposals: 0,
         }
     }
 
@@ -882,6 +943,33 @@ mod tests {
             assert!(text.contains(&format!("### {title}\nNone.")), "{title}: {text}");
         }
         assert!(text.contains("Scope: item `item-1`") && text.contains("Trigger: hand_off_orchestrator"));
+    }
+
+    #[test]
+    fn handoff_packet_routed_section_shows_counts_only_and_only_when_non_empty() {
+        let empty = render(&fixture());
+        assert!(!empty.contains(ROUTED.title), "{empty}");
+        let mut packet = fixture();
+        packet.routed = (0..30)
+            .map(|n| RoutedRow {
+                project: Named::new(format!("proj-sub-{n}"), Some(format!("Sub-project {n}"))),
+                in_force: 4,
+                from_david: 1,
+                lapsing_24h: 2,
+            })
+            .collect();
+        packet.route_proposals = 3;
+        let text = render(&packet);
+        let start = text.find(&format!("### {}", ROUTED.title)).expect("section");
+        let body = &text[start..];
+        assert!(
+            body.contains("- Sub-project 0 (item `proj-sub-0`): 4 in force (1 from David), 2 lapsing in 24 h; `directive_list` workItemId=proj-sub-0"),
+            "{body}"
+        );
+        // Within its budget, with the rest named.
+        let rows: usize = body.lines().skip(1).filter(|l| l.starts_with("- ")).map(|l| l.chars().count() + 1).sum();
+        assert!(rows <= ROUTED.budget, "{rows}");
+        assert!(body.contains("more not shown; call `directive_list` with includeRouted"), "{body}");
     }
 
     #[test]

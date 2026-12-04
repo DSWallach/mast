@@ -12,11 +12,18 @@
 //! then), and the reply says why (`sourceRejected`). A proposal that
 //! conflicts with current directives or instructions is not recorded until
 //! the caller names what it `supersedes` or says it `coexists`.
+//!
+//! Routing (T16): a Manager records a directive about one sub-project's work
+//! in that sub-project's set with `target`, keeps one about managing
+//! managers in its own set with `keepHere` + `routingReason`, and proposes
+//! moving an existing one with `directive_route_propose`. An upper Manager's
+//! proposal with neither may come back `needsRouting` with a hint.
 
 use std::collections::BTreeSet;
 
 use chrono::Utc;
 use mast_proto::directives::{
+    DirectiveScopeKind, DirectiveStatus, ProposeDirectiveRouteParams, in_project_set,
     DirectiveCopyKind, DirectiveExpiry, DirectiveKind, DirectiveLifetime, DirectiveLifetimeLevel, DirectiveOverrides,
     DirectiveScope, LapseBasis, SetDirectiveLifetimeParams, check_lifetime_ms, format_duration_ms,
     DirectiveSource, DirectiveView, DirectiveWeight, LEDGER_VERSION_2, ProposeDirectiveParams, RecordDirectiveCopyParams, contains_excerpt,
@@ -30,6 +37,7 @@ use serde_json::{Value, json};
 use super::{AgentToolError, AgentToolsService, CallContext, non_empty, parse_args};
 use crate::directives::conflicts::{find_conflicts, substantiates};
 use crate::directives::ledger::{applies_to, conflict_candidates, matches_status};
+use crate::directives::routing::{self as routing, ITEM_LINK_PREFIX, short};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -57,6 +65,43 @@ struct ProposeArgs {
     /// `override` only: `{instructionId}` or `{quote, scope?}`.
     #[serde(default)]
     overrides: Option<OverridesArg>,
+    /// T16: a work item below the caller's project (Managers only).
+    #[serde(default)]
+    target: Option<TargetArg>,
+    /// T16: keep the directive in the caller's own set.
+    #[serde(default)]
+    keep_here: bool,
+    #[serde(default)]
+    routing_reason: Option<String>,
+}
+
+/// A work item: a link, an id or an 8-hex short id, or `{workItemId}`.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum TargetArg {
+    Text(String),
+    Object {
+        #[serde(rename = "workItemId")]
+        work_item_id: String,
+    },
+}
+
+impl TargetArg {
+    fn reference(&self) -> &str {
+        match self {
+            Self::Text(text) => text,
+            Self::Object { work_item_id } => work_item_id,
+        }
+        .trim()
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RouteArgs {
+    directive: String,
+    target: TargetArg,
+    reason: String,
 }
 
 /// What an override overrides: one instruction by id, or quoted instruction
@@ -82,6 +127,9 @@ struct ListArgs {
     topic: Option<String>,
     #[serde(default)]
     work_item_id: Option<String>,
+    /// T16 (Managers): add the sub-projects' sets, grouped by project.
+    #[serde(default)]
+    include_routed: bool,
 }
 
 #[derive(Deserialize)]
@@ -242,7 +290,75 @@ fn entry(view: &DirectiveView, views: &[DirectiveView]) -> Value {
     if let Some(expiry) = &view.expires_when {
         entry["expiresWhen"] = json!(expiry);
     }
+    if let Some(step) = view.routed_by.last() {
+        entry["routedFrom"] = json!(step.from_project_item_id.as_deref().map_or_else(
+            || "Space root".to_owned(),
+            |p| format!("{ITEM_LINK_PREFIX}{p}")
+        ));
+    }
+    if let Some(reason) = &view.routing_reason {
+        entry["routingReason"] = json!(reason);
+    }
+    if let Some(proposal) = view.open_route_proposal() {
+        entry["routeProposal"] = json!({
+            "target": format!("{ITEM_LINK_PREFIX}{}", proposal.target_work_item_id),
+            "reason": proposal.reason,
+        });
+    }
     entry
+}
+
+/// The upper Manager's project: the project `context`'s chat holds the
+/// Manager role of, when it has sub-projects below it.
+struct UpperManager {
+    project: String,
+    subtree: Vec<mast_doc::SubtreeItem>,
+}
+
+fn upper_manager(context: &CallContext) -> Option<UpperManager> {
+    let role = context
+        .workspace
+        .standing_role_of_chat(&context.grant.chat_id)
+        .filter(|role| role.role == mast_proto::StandingRoleKind::Manager)?;
+    let subtree = context.workspace.subtree_items(&context.grant.space_id, &role.scope_item_id);
+    subtree.iter().any(|item| item.is_project).then_some(UpperManager { project: role.scope_item_id, subtree })
+}
+
+/// Resolve a `target` for the caller: a link, a full id, or an 8-hex short
+/// id of an item below the project it manages. `Err` when it names nothing,
+/// or the caller is not the Manager of a project strictly above it.
+fn resolve_target(context: &CallContext, target: &TargetArg) -> Result<String, AgentToolError> {
+    let space = &context.grant.space_id;
+    let chat = &context.grant.chat_id;
+    let reference = target.reference().strip_prefix(ITEM_LINK_PREFIX).unwrap_or(target.reference()).trim();
+    if reference.is_empty() {
+        return Err(AgentToolError::invalid("target is empty"));
+    }
+    let forbidden = || {
+        AgentToolError::refused(
+            super::AgentToolErrorCode::Forbidden,
+            "Only the Manager of a project above the target routes directives there (down the tree only); a sub-project's Manager asks the upper Manager",
+        )
+    };
+    let id = if context.workspace.item_ancestry(space, reference).0.is_empty() {
+        let role = context
+            .workspace
+            .standing_role_of_chat(chat)
+            .filter(|role| role.role == mast_proto::StandingRoleKind::Manager)
+            .ok_or_else(forbidden)?;
+        let subtree = context.workspace.subtree_items(space, &role.scope_item_id);
+        routing::resolve_in(&subtree, reference)
+            .map(|item| item.id.clone())
+            .ok_or_else(|| {
+                AgentToolError::invalid(format!(
+                    "target {reference:?} is not one item below your project (use its link or full id)"
+                ))
+            })?
+    } else {
+        reference.to_owned()
+    };
+    context.workspace.routing_manager_scope(chat, space, &id).ok_or_else(forbidden)?;
+    Ok(id)
 }
 
 impl AgentToolsService {
@@ -328,7 +444,42 @@ impl AgentToolsService {
                 })
             })?,
         };
-        let scope = scope_named(context, args.scope.as_deref(), "scope")?;
+        let target = match &args.target {
+            Some(target) => Some(resolve_target(context, target)?),
+            None => None,
+        };
+        let routing_reason = non_empty(args.routing_reason.clone()).map(|r| r.trim().to_owned());
+        if args.keep_here && target.is_some() {
+            return Err(AgentToolError::invalid("pass target or keepHere, not both"));
+        }
+        if args.keep_here && routing_reason.is_none() {
+            return Err(AgentToolError::invalid(
+                "keepHere needs routingReason: one line on how the directive is about managing managers",
+            ));
+        }
+        let scope = match &target {
+            None => scope_named(context, args.scope.as_deref(), "scope")?,
+            // R3: the scope reads relative to the target.
+            Some(target) => match args.scope.as_deref().map(str::trim).unwrap_or("project") {
+                "item" => DirectiveScope::work_item(target),
+                "project" | "" => {
+                    let (_, project) = context.workspace.item_ancestry(&context.grant.space_id, target);
+                    let own = context.workspace.manager_scope_item_of_chat(&context.grant.chat_id);
+                    // A plain item right below the Manager's project has no
+                    // project set of its own below it: the item is the target.
+                    match project.filter(|p| Some(p) != own.as_ref()) {
+                        Some(project) => DirectiveScope::work_item(project),
+                        None => DirectiveScope::work_item(target),
+                    }
+                }
+                "spaceRoot" => {
+                    return Err(AgentToolError::invalid("a target cannot take scope spaceRoot; drop target for a Space-root directive"));
+                }
+                other => {
+                    return Err(AgentToolError::invalid(format!("scope must be project, item or spaceRoot, not {other:?}")));
+                }
+            },
+        };
         let overrides = match (kind, args.overrides) {
             (DirectiveKind::Override, None) => {
                 return Err(AgentToolError::invalid(
@@ -364,6 +515,7 @@ impl AgentToolsService {
                 supersedes.push(id);
             }
         }
+        let mut cited_text: Option<String> = None;
         let (source, source_rejected) = match non_empty(args.source_message_id) {
             None => (None, None),
             Some(message_id) => match self.verify_cited_message(
@@ -371,23 +523,130 @@ impl AgentToolsService {
                 message_id.trim(),
                 args.source_excerpt.as_deref(),
             ) {
-                Ok((source, evidence)) => match substantiates(&evidence, &args.text)
-                    .map_err(str::to_owned)
-                    .and_then(|()| widening(context, &views, &scope, &supersedes))
-                {
-                    Ok(()) => (Some(source), None),
-                    Err(reason) => (None, Some(format!("{reason}; the user approves it in the batched review"))),
-                },
+                Ok((source, evidence)) => {
+                    cited_text = Some(evidence.clone());
+                    match substantiates(&evidence, &args.text)
+                        .map_err(str::to_owned)
+                        .and_then(|()| widening(context, &views, &scope, &supersedes))
+                    {
+                        Ok(()) => (Some(source), None),
+                        Err(reason) => (None, Some(format!("{reason}; the user approves it in the batched review"))),
+                    }
+                }
                 Err(reason) => (None, Some(reason)),
             },
         };
 
         let id = derive_id(&operation_id, directive_roles::DIRECTIVE);
         let replay = views.iter().any(|v| v.id == id);
+        let upper = upper_manager(context);
+        // R4: an upper Manager's proposal with neither target nor keepHere
+        // gets a routing hint when there is one; nothing is recorded.
+        if let Some(upper) = &upper
+            && !replay
+            && target.is_none()
+            && !args.keep_here
+            && scope.scope == DirectiveScopeKind::WorkItem
+            && scope.work_item_id.as_deref() == Some(upper.project.as_str())
+        {
+            let mut texts = vec![args.text.as_str()];
+            if let Some(cited) = &cited_text {
+                texts.push(cited);
+            }
+            if let Some(hint) = routing::hint(&upper.subtree, &views, &texts, &topic) {
+                return Ok(json!({
+                    "status": "needsRouting",
+                    "candidate": {
+                        "target": hint.link(),
+                        "title": hint.title,
+                        "reason": hint.reason,
+                        "hintSource": hint.source.as_str(),
+                    },
+                    "note": "Nothing was recorded. This looks like one sub-project's work: call again with target (this candidate or another item below your project), or keepHere: true with a one-line routingReason if it is about managing managers.",
+                }));
+            }
+        }
+        // R9: keepHere only while the Manager's own set is small.
+        if args.keep_here {
+            let own = upper
+                .as_ref()
+                .map(|u| u.project.clone())
+                .or_else(|| context.workspace.manager_scope_item_of_chat(&context.grant.chat_id));
+            if let Some(own) = own.filter(|_| !replay) {
+                let mut in_force: Vec<&DirectiveView> =
+                    views.iter().filter(|v| v.in_force() && v.project_item_id.as_deref() == Some(own.as_str())).collect();
+                if in_force.len() >= limits::KEEP_HERE_MAX_IN_FORCE {
+                    in_force.sort_by_key(|v| v.created_at);
+                    let oldest: Vec<&str> = in_force
+                        .iter()
+                        .filter(|v| v.kind == DirectiveKind::Decision)
+                        .take(3)
+                        .map(|v| v.label.as_str())
+                        .collect();
+                    return Err(AgentToolError::invalid(format!(
+                        "Not recorded: your project's set already holds {} directives in force (keepHere stops at {}). Route this one with target, or propose routes or retirement for older ones first{}",
+                        in_force.len(),
+                        limits::KEEP_HERE_MAX_IN_FORCE,
+                        if oldest.is_empty() { String::new() } else { format!(" (oldest decisions: {})", oldest.join(", ")) },
+                    )));
+                }
+            }
+        }
+        // R8: a directive may not retire an upper project's directive that
+        // is not about its project, unless the call routes it there.
+        let new_project = scope
+            .work_item_id
+            .as_deref()
+            .and_then(|item| context.workspace.item_ancestry(&space_id, item).1);
+        if target.is_none()
+            && !replay
+            && let Some(project) = &new_project
+        {
+            let ancestry = context.workspace.item_ancestry(&space_id, project).0;
+            let upper_rows: Vec<&str> = views
+                .iter()
+                .filter(|v| supersedes.contains(&v.id))
+                .filter(|v| {
+                    let Some(home) = v.project_item_id.as_deref() else { return false };
+                    let above = home != project && ancestry.iter().skip(1).any(|id| id == home);
+                    let about = v
+                        .open_route_proposal()
+                        .is_some_and(|p| p.target_project_item_id.as_deref() == Some(project.as_str()));
+                    above && !about
+                })
+                .map(|v| v.label.as_str())
+                .collect();
+            if !upper_rows.is_empty() {
+                return Ok(json!({
+                    "status": "needsDecision",
+                    "upperDirectives": upper_rows,
+                    "options": [
+                        "coexists (the more specific applies in your project): call again without those in supersedes, with coexists: true",
+                        "ask the upper manager to route or retire them",
+                    ],
+                    "note": "Nothing was recorded. Those directives belong to an upper project's set; retiring them would remove them from every other sub-project too.",
+                }));
+            }
+        }
         let mut exclude: BTreeSet<String> = supersedes.iter().cloned().collect();
         exclude.insert(id.clone());
         let instructions = self.work_outline.snapshot(&space_id).instructions;
-        let conflicts = find_conflicts(&args.text, &topic, &conflict_candidates(&views, &instructions, &exclude));
+        // R8: a routed proposal is compared with the target's project set
+        // and the Space root, plus rows proposed for routing to it.
+        let compared: Vec<DirectiveView> = match &target {
+            None => views.clone(),
+            Some(_) => views
+                .iter()
+                .filter(|v| {
+                    in_project_set(v, new_project.as_deref())
+                        || v.open_route_proposal().is_some_and(|p| {
+                            p.target_project_item_id.is_some() && p.target_project_item_id == new_project
+                        })
+                })
+                .cloned()
+                .collect(),
+        };
+        let conflicts = find_conflicts(&args.text, &topic, &conflict_candidates(&compared, &instructions, &exclude));
         if !replay && !conflicts.is_empty() && supersedes.is_empty() && !args.coexists {
             return Ok(json!({
                 "status": "needsDecision",
@@ -407,6 +666,7 @@ impl AgentToolsService {
             expires_when: args.expires_when,
             rationale: non_empty(args.rationale),
             overrides,
+            routing_reason: routing_reason.filter(|_| args.keep_here),
             operation_id,
         }));
         let reply = self.apply(context, &mutation)?;
@@ -444,7 +704,39 @@ impl AgentToolsService {
         if !conflicts.is_empty() {
             result["conflicts"] = json!(conflicts);
         }
+        if let Some(target) = &target {
+            result["routedTo"] = json!(format!("{ITEM_LINK_PREFIX}{target}"));
+        }
         Ok(result)
+    }
+
+    /// `directive_route_propose` (T16, R5): a Manager proposes moving an
+    /// existing directive of its project's subtree into a sub-project's
+    /// set. The directive stays in force where it is until the user answers.
+    pub(super) fn directive_route_propose(&self, context: &CallContext, arguments: &Value) -> Result<Value, AgentToolError> {
+        let args: RouteArgs = parse_args(arguments)?;
+        let operation_id = context.operation_id(arguments)?;
+        if args.reason.trim().is_empty() {
+            return Err(AgentToolError::invalid("reason is empty: one line on why it is about that sub-project"));
+        }
+        let target = resolve_target(context, &args.target)?;
+        let space_id = &context.grant.space_id;
+        let views = context.workspace.directive_views(space_id, Utc::now().timestamp_millis());
+        let directive = resolve_reference(&views, &args.directive)?;
+        let mutation = WorkOutlineMutation::ProposeDirectiveRoute(Box::new(ProposeDirectiveRouteParams {
+            directive_id: directive.id.clone(),
+            target_work_item_id: target.clone(),
+            reason: args.reason.trim().to_owned(),
+            operation_id,
+        }));
+        self.apply(context, &mutation)?;
+        Ok(json!({
+            "status": "routeProposed",
+            "directiveId": directive.id,
+            "label": directive.label,
+            "target": format!("{ITEM_LINK_PREFIX}{target}"),
+            "note": "Recorded as a route proposal. The directive stays in force where it is until David answers Move or Keep here on the Directive changes card.",
+        }))
     }
 
     pub(super) fn directive_list(&self, context: &CallContext, arguments: &Value) -> Result<Value, AgentToolError> {
@@ -454,22 +746,39 @@ impl AgentToolsService {
             return Err(AgentToolError::invalid(format!("status must be current, retired or all, not {status:?}")));
         }
         let space_id = &context.grant.space_id;
+        // R10: the same set as the block: the item's project set (Space-root
+        // rows and its project's rows), or for an item outside every
+        // project, the rows on its ancestry.
         let item = non_empty(args.work_item_id).or_else(|| context.current_item_id());
-        let ancestry = match &item {
+        let set = match &item {
             Some(item) => {
-                let (ancestry, _) = context.workspace.item_ancestry(space_id, item);
+                let (ancestry, project) = context.workspace.item_ancestry(space_id, item);
                 if ancestry.is_empty() {
                     return Err(AgentToolError::invalid("workItemId is not an item in your Space"));
                 }
-                Some(ancestry)
+                Some((ancestry, project))
             }
             None => None,
+        };
+        let upper = if args.include_routed {
+            Some(upper_manager(context).ok_or_else(|| {
+                AgentToolError::refused(
+                    super::AgentToolErrorCode::Forbidden,
+                    "includeRouted is for the Manager of a project with sub-projects",
+                )
+            })?)
+        } else {
+            None
         };
         let views = context.workspace.directive_views(space_id, Utc::now().timestamp_millis());
         let topic = args.topic.map(|t| t.trim().to_lowercase()).filter(|t| !t.is_empty());
         let relevant: Vec<&DirectiveView> = views
             .iter()
-            .filter(|v| ancestry.as_deref().is_none_or(|a| applies_to(v, a)))
+            .filter(|v| match &set {
+                None => true,
+                Some((_, Some(project))) => in_project_set(v, Some(project)),
+                Some((ancestry, None)) => applies_to(v, ancestry),
+            })
             .filter(|v| topic.as_deref().is_none_or(|t| v.topic == t))
             .collect();
         let lifetimes = std::cell::RefCell::new(std::collections::BTreeMap::<Option<String>, DirectiveLifetime>::new());
@@ -503,6 +812,35 @@ impl AgentToolsService {
         }
         if status == "all" {
             result["rejected"] = json!(pick(&|v: &DirectiveView| matches_status(v, Some("rejected"))));
+        }
+        if let Some(upper) = &upper {
+            let groups: Vec<Value> = upper
+                .subtree
+                .iter()
+                .filter(|item| item.is_project)
+                .filter_map(|project| {
+                    let rows: Vec<Value> = views
+                        .iter()
+                        .filter(|v| v.project_item_id.as_deref() == Some(project.id.as_str()))
+                        .filter(|v| v.in_force() || v.status == DirectiveStatus::Proposed)
+                        .filter(|v| topic.as_deref().is_none_or(|t| v.topic == t))
+                        .map(|v| {
+                            let mut entry = entry(v, &views);
+                            add_lapse(&mut entry, v, &lifetime);
+                            entry
+                        })
+                        .collect();
+                    (!rows.is_empty()).then(|| {
+                        json!({
+                            "project": format!("{ITEM_LINK_PREFIX}{}", project.id),
+                            "title": project.title,
+                            "shortId": short(&project.id),
+                            "directives": rows,
+                        })
+                    })
+                })
+                .collect();
+            result["routed"] = json!(groups);
         }
         // R11: every role reads the lifetime here, including the catalogs
         // without `directive_lifetime_get`.

@@ -1151,6 +1151,17 @@ impl WorkspaceHost {
         self.read(|doc| doc.directive_set_revisions(space_id))
     }
 
+    /// The project `chat_id` manages when it is a strict ancestor of
+    /// `target` (T16: the Manager may route a directive there).
+    pub fn routing_manager_scope(&self, chat_id: &str, space_id: &str, target: &str) -> Option<String> {
+        self.read(|doc| doc.routing_manager_scope(chat_id, space_id, target))
+    }
+
+    /// The live, unarchived items strictly below `root` (T16).
+    pub fn subtree_items(&self, space_id: &str, root: &str) -> Vec<mast_doc::SubtreeItem> {
+        self.read(|doc| doc.subtree_items(space_id, root))
+    }
+
     /// `work_item_id` and its effective ancestors, nearest first, and the
     /// nearest project among them.
     pub fn item_ancestry(&self, space_id: &str, work_item_id: &str) -> (Vec<String>, Option<String>) {

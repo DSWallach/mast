@@ -252,6 +252,7 @@ mod tests {
                     expires_when: None,
                     rationale: None,
                     overrides: None,
+                    routing_reason: None,
                     operation_id: "op-rule".into(),
                 })),
                 &user(),

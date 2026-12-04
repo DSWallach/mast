@@ -799,6 +799,18 @@ mod catalog_tests {
             assert_eq!(tool_visible(role, get), get_visible, "{get} for {role:?}");
             assert_eq!(tool_visible(role, set), set_visible, "{set} for {role:?}");
         }
+        // T16: only a Manager routes directives; the plain catalog is at budget.
+        let route = mast_proto::agent_tools::tools::DIRECTIVE_ROUTE_PROPOSE;
+        for (role, visible) in [
+            (None, false),
+            (Some(Worker), false),
+            (Some(Lead), false),
+            (Some(Manager), true),
+            (Some(Admin), false),
+            (Some(Verifier), false),
+        ] {
+            assert_eq!(tool_visible(role, route), visible, "{route} for {role:?}");
+        }
         // The Verifier catalog is unchanged by the ledger. It gains only the reviewer's verdict tool.
         assert_eq!(mast_proto::context_slice::VERIFIER_TOOL_NAMES.len(), 19);
         assert!(mast_proto::context_slice::VERIFIER_TOOL_NAMES.contains(&mast_proto::agent_tools::tools::APPROVED_BUILD_VERDICT));

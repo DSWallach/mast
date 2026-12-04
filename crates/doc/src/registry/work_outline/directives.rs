@@ -25,6 +25,11 @@
 //! and decision; the lapse is stored in `expiresWhen` (written at creation,
 //! rewritten by an approval, Renew or a user-set time) so older peers agree
 //! on the date. `expiresWhen` is otherwise written once.
+//!
+//! Routing (T16, [`routing`]): a user's `move` re-scopes a row in place:
+//! `scope`, `projectItemId`, `expiresWhen` and `lapseBasis` are rewritten
+//! and `routedBy` grows by one step. `routeProposal` is ONE last-writer-wins
+//! field (a Manager writes it, the user resolves it).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -138,6 +143,9 @@ fn decode_directive(row: &RegistryRow) -> Option<DirectiveRecord> {
         overrides: field(row, "overrides"),
         seen: field(row, "seen"),
         lapse_basis: field(row, "lapseBasis"),
+        routed_by: field(row, "routedBy").unwrap_or_default(),
+        routing_reason: str_field(row, "routingReason"),
+        route_proposal: field(row, "routeProposal"),
     })
 }
 
@@ -484,6 +492,9 @@ impl RegistryDoc {
         if let Some(rationale) = &p.rationale {
             check_text("The rationale", rationale, dlimits::MAX_REASON_CHARS, false)?;
         }
+        if let Some(reason) = &p.routing_reason {
+            check_text("The routing reason", reason, dlimits::MAX_REASON_CHARS, false)?;
+        }
         if p.supersedes.len() > dlimits::MAX_SUPERSEDES {
             return Err(err(
                 WorkOutlineErrorCode::LimitExceeded,
@@ -659,6 +670,25 @@ impl RegistryDoc {
         let project_item_id = work_item_id
             .as_deref()
             .and_then(|item| self.project_of_item(&space_id, item));
+        // T16 (R3, R8): an upper Manager's directive below its own project
+        // records the routing step; an agent's directive may not retire an
+        // upper project's directive that is not about its project.
+        let routed = self.capture_routing(actor, &space_id, work_item_id.as_deref(), now_ms);
+        if actor.kind == WorkOutlineActorKind::Agent {
+            let upper = self.upper_supersession(
+                &records,
+                &space_id,
+                project_item_id.as_deref(),
+                &supersedes,
+                routed.is_some(),
+            );
+            if let Some(first) = upper.first() {
+                return Err(unauthorized(format!(
+                    "{} belongs to an upper project's set: it coexists (the more specific applies in your project), or ask the upper Manager to route or retire it",
+                    label_or_id(&records, first)
+                )));
+            }
+        }
         let seq = records.iter().map(|r| r.seq).max().unwrap_or(0) + 1;
         let mut set = BTreeMap::from([
             ("spaceId".to_owned(), json!(space_id)),
@@ -702,6 +732,12 @@ impl RegistryDoc {
         }
         if let Some(rationale) = p.rationale.as_ref().filter(|r| !r.trim().is_empty()) {
             set.insert("rationale".to_owned(), json!(rationale));
+        }
+        if let Some(reason) = p.routing_reason.as_ref().filter(|r| !r.trim().is_empty()) {
+            set.insert("routingReason".to_owned(), json!(reason.trim()));
+        }
+        if let Some(routed) = &routed {
+            set.insert("routedBy".to_owned(), serde_json::to_value([routed]).unwrap_or(Value::Null));
         }
         if actor.kind == WorkOutlineActorKind::User {
             set.insert(
@@ -1049,6 +1085,14 @@ impl RegistryDoc {
                         BTreeMap::from([("seen".to_owned(), json!({ "by": by, "at": now_ms }))]),
                     ));
                 }
+                DirectiveDecisionAction::Move => {
+                    let fields = self.route_move_fields(record, view, actor, now_ms)?;
+                    plan.push(Planned::update(KIND_DIRECTIVES, &record.id, fields));
+                }
+                DirectiveDecisionAction::KeepHere => {
+                    let fields = self.route_keep_fields(record, view, actor, now_ms)?;
+                    plan.push(Planned::update(KIND_DIRECTIVES, &record.id, fields));
+                }
                 DirectiveDecisionAction::Unknown => {
                     return Err(invalid("Unknown review action"));
                 }
@@ -1074,12 +1118,25 @@ impl RegistryDoc {
                         DirectiveAcceptScope::All => view.awaits_review(),
                         _ => view.provisional || view.undoable,
                     };
-                    // A legacy rule waits for its own choice (T5).
-                    if !in_set || !pending || view.migration_choice || named.contains(&view.id) {
+                    if !in_set || named.contains(&view.id) {
                         continue;
                     }
-                    let mut fields =
-                        BTreeMap::from([("approval".to_owned(), json!({ "by": by, "at": now_ms }))]);
+                    // T16 (R5): Accept all applies every Move in one batch.
+                    let mut fields = BTreeMap::new();
+                    if scope == DirectiveAcceptScope::All
+                        && view.open_route_proposal().is_some()
+                        && let Some(record) = record_of(&view.id)
+                    {
+                        fields.extend(self.route_move_fields(record, view, actor, now_ms)?);
+                    }
+                    // A legacy rule waits for its own choice (T5).
+                    if !pending || view.migration_choice {
+                        if !fields.is_empty() {
+                            plan.push(Planned::update(KIND_DIRECTIVES, &view.id, fields));
+                        }
+                        continue;
+                    }
+                    fields.insert("approval".to_owned(), json!({ "by": by, "at": now_ms }));
                     if let Some(record) = record_of(&view.id)
                         && let Some(lapse) = approval_lapse(
                             record,
@@ -1089,7 +1146,10 @@ impl RegistryDoc {
                             self.directive_lifetime_of(record).ms,
                         )?
                     {
-                        fields.extend(lapse);
+                        // A Move's item-tied lapse stands.
+                        if !fields.contains_key("routedBy") {
+                            fields.extend(lapse);
+                        }
                     }
                     plan.push(Planned::update(KIND_DIRECTIVES, &view.id, fields));
                 }
@@ -1458,11 +1518,13 @@ impl RegistryDoc {
                         let own = self.chat_assigned_work_item(chat_id, space).ok_or_else(|| {
                             unauthorized("The agent's Chat is not associated with a work item")
                         })?;
-                        if self.item_or_ancestor(space, &own, target) {
+                        if self.item_or_ancestor(space, &own, target)
+                            || self.routing_manager_scope(chat_id, space, target).is_some()
+                        {
                             Ok(())
                         } else {
                             Err(unauthorized(
-                                "Agents may only propose directives for their work item, an item above it, or the Space root",
+                                "Agents may only propose directives for their work item, an item above it, or the Space root; a Manager also for items below its project",
                             ))
                         }
                     }
@@ -1481,6 +1543,33 @@ impl RegistryDoc {
                     _ => Err(unauthorized(
                         "Only the user sets the directive lifetime: ask David, then cite the message where he asked",
                     )),
+                }
+            }
+            // T16 (R5): a Manager proposes moving a directive of its own
+            // project's subtree (or the Space root, for a top-level project)
+            // to an item strictly below its project.
+            WorkOutlineMutation::ProposeDirectiveRoute(p) => {
+                let directive = self.live_directive(&p.directive_id)?;
+                if directive.space_id != space {
+                    return Err(unauthorized("Agents may only route their own Space's directives"));
+                }
+                let scope = self
+                    .routing_manager_scope(chat_id, space, &p.target_work_item_id)
+                    .ok_or_else(|| {
+                        unauthorized("Only the Manager of a project above the target may propose a route")
+                    })?;
+                let home = match (&directive.scope.scope, &directive.scope.work_item_id) {
+                    (DirectiveScopeKind::WorkItem, Some(item)) => Some(item.clone()),
+                    _ => directive.project_item_id.clone(),
+                };
+                let within = match home {
+                    Some(home) => self.item_or_ancestor(space, &home, &scope),
+                    None => self.item_ancestry(space, &scope).len() == 1,
+                };
+                if within {
+                    Ok(())
+                } else {
+                    Err(unauthorized("A Manager may only route directives of its own project's subtree"))
                 }
             }
             WorkOutlineMutation::RecordDirectiveCopy(p) => match self.live_directive(&p.directive_id) {
@@ -1519,6 +1608,7 @@ pub fn is_directive_op(op: &str) -> bool {
             | "setDirectiveAutoAccept"
             | "setDirectiveLifetime"
             | "reconcileDirectiveLapses"
+            | "proposeDirectiveRoute"
     )
 }
 
@@ -1539,16 +1629,21 @@ pub fn is_directive_mutation(mutation: &WorkOutlineMutation) -> bool {
             | WorkOutlineMutation::SetDirectiveAutoAccept(_)
             | WorkOutlineMutation::SetDirectiveLifetime(_)
             | WorkOutlineMutation::ReconcileDirectiveLapses(_)
+            | WorkOutlineMutation::ProposeDirectiveRoute(_)
     )
 }
 
 mod lifetime;
 mod migrate;
+mod routing;
+pub use routing::SubtreeItem;
 pub use lifetime::{DirectiveLifetimeLevels, GLOBAL_LIFETIME_ROW, LapseReconcile};
 pub(crate) use lifetime::{LIFETIME_FIELD, lifetime_value};
 pub use migrate::LedgerMigration;
 
 #[cfg(test)]
 mod retire_tests;
+#[cfg(test)]
+mod routing_tests;
 #[cfg(test)]
 mod tests;

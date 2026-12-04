@@ -444,6 +444,7 @@ impl DirectiveSeed<'_> {
                 expires_when: None,
                 rationale: None,
                 overrides: None,
+                routing_reason: None,
                 operation_id: Self::operation_id(row.name),
             })),
         )?;

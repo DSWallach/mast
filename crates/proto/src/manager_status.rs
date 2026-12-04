@@ -13,7 +13,11 @@ pub const MANAGER_STATUS_MAX_BYTES: usize = 64 * 1024;
 /// The checkpoint step added to every status nudge (IS-T2, design §4.4, D-94,
 /// D-98): one `directive_list` call per generation keeps the ledger current,
 /// and nothing that belongs in the ledger is written into the brief.
-pub const DIRECTIVE_CHECKPOINT_SENTENCE: &str = "Before publishing, call `directive_list`. Propose what David stated this session that is missing, citing his message: each goal with `directive_propose` `kind: focus`, each decision with `kind: decision`, and mark any he replaced with `supersedes`. Never put goals, decisions or rules in the brief.";
+pub const DIRECTIVE_CHECKPOINT_SENTENCE: &str = "Before publishing, call `directive_list`. Propose what David stated this session that is missing, citing his message: each goal with `directive_propose` `kind: focus`, each decision with `kind: decision`, and mark any he replaced with `supersedes`. Never put goals, decisions or rules in the brief. With sub-projects, pass `target` for one about a sub-project's work, or `keepHere` with `routingReason` for one about managing their managers.";
+
+/// T16 R11: where an upper Manager records a directive. In the status rule,
+/// the checkpoint and the directive nudge.
+pub const DIRECTIVE_ROUTING_SENTENCE: &str = "With sub-projects, pass `target` for one about a sub-project's work, or `keepHere` with `routingReason` for one about managing their managers.";
 
 /// The sections of the brief, in order (D-94). Each is a level-two heading.
 /// The Manager status and the Coordinator status use the same brief.
@@ -466,6 +470,7 @@ characters and write \"None\" under an empty one. Mast renders the work items, w
 worker reports and David's recent messages for your successor from its records, so leave them out. ",
     "Record each goal David sets with `directive_propose` `kind: focus` and each \
 decision with `kind: decision`; never put goals, decisions or rules in the brief. ",
+    "With sub-projects, pass `target` for one about a sub-project's work, or `keepHere` with `routingReason` for one about managing their managers. ",
     "Rewrite the whole brief each time so it stands alone."
 );
 
@@ -775,6 +780,7 @@ mod tests {
             assert!(text.contains("never put goals, decisions or rules in the brief")
                 || text.contains("Never put goals, decisions or rules in the brief"));
             assert!(!text.contains("(user, <date>)") && !text.contains("Recent user requests"));
+            assert!(text.contains(DIRECTIVE_ROUTING_SENTENCE), "{text}");
         }
     }
 

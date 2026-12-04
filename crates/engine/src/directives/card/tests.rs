@@ -63,6 +63,9 @@ fn row(
         supersedes: Vec::new(),
         expires_when: None,
         lapse_basis: None,
+        routed_by: Vec::new(),
+        routing_reason: None,
+        route_proposal: None,
         copies: Vec::new(),
         review: None,
         auto_confirmed_at: None,
@@ -793,6 +796,7 @@ impl Rig {
                 expires_when: None,
                 rationale: None,
                 overrides: None,
+                routing_reason: None,
                 operation_id: op.into(),
             })),
         );
@@ -1118,6 +1122,7 @@ async fn the_migration_pass_stays_quiet_when_it_has_nothing_to_write() {
                 expires_when: None,
                 rationale: None,
                 overrides: None,
+                routing_reason: None,
                 operation_id: "op-row".into(),
             })),
         )

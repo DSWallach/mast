@@ -56,6 +56,7 @@ fn propose(op: &str, text: &str, supersedes: &[&str], source: Option<DirectiveSo
         expires_when: expires,
         rationale: None,
         overrides: None,
+        routing_reason: None,
         operation_id: op.into(),
     }))
 }

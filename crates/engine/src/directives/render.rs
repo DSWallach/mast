@@ -35,8 +35,9 @@ pub const DIRECTIVE_MARKERS: [&str; 9] = [
 /// One system message per completed turn at most: the marker nudge (§5.1).
 pub fn marker_nudge_text() -> String {
     format!(
-        "{}, not from the user: directive check]\nDavid may have stated a directive. Propose it with `directive_propose` and cite his message, or reply \"none\".",
+        "{}, not from the user: directive check]\nDavid may have stated a directive. Propose it with `directive_propose` and cite his message, or reply \"none\". {}",
         mast_proto::SYSTEM_MESSAGE_PREFIX,
+        mast_proto::DIRECTIVE_ROUTING_SENTENCE,
     )
 }
 

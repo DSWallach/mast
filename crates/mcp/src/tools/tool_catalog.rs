@@ -959,6 +959,9 @@ pub(super) fn directive_catalog() -> Vec<ToolDef> {
                 "kind":{"type":"string","enum":["focus","task","override","decision"]},
                 "topic":{"type":"string","maxLength":64,"description":"Lowercase slug (a-z, 0-9, . _ -) such as cargo.slots."},
                 "scope":{"type":"string","enum":["project","item","spaceRoot"]},
+                "target":{"type":"string","description":"Managers: a work item below your project whose set gets it."},
+                "keepHere":{"type":"boolean"},
+                "routingReason":{"type":"string"},
                 "overrides":{"type":"object"},
                 "sourceMessageId":{"type":"string"},
                 "sourceExcerpt":{"type":"string"},
@@ -973,8 +976,19 @@ pub(super) fn directive_catalog() -> Vec<ToolDef> {
             input_schema: json!({"type":"object","properties":{
                 "status":{"type":"string","enum":["current","retired","all"]},
                 "topic":{"type":"string"},
-                "workItemId":{"type":"string"}
+                "workItemId":{"type":"string"},
+                "includeRouted":{"type":"boolean"}
             }}),
+        },
+        ToolDef {
+            name: agent_tool_names::DIRECTIVE_ROUTE_PROPOSE,
+            description: "Managers: propose moving a directive into a sub-project's set. It stays in force until David answers Move or Keep here.",
+            input_schema: json!({"type":"object","properties":{
+                "directive":{"type":"string"},
+                "target":{"type":"string"},
+                "reason":{"type":"string"},
+                "idempotencyKey":{"type":"string"}
+            },"required":["directive","target","reason"]}),
         },
         ToolDef {
             name: agent_tool_names::DIRECTIVE_LIFETIME_GET,
@@ -1123,6 +1137,10 @@ pub(crate) fn tool_visible(role: Option<AgentRoleProfile>, name: &str) -> bool {
             role,
             Some(AgentRoleProfile::Manager | AgentRoleProfile::Coordinator)
         ),
+        // T16: only a Manager routes directives (the engine checks it holds
+        // the role of a project above the target); kept out of the plain and
+        // Admin catalogs for the Antigravity budget.
+        agent_tool_names::DIRECTIVE_ROUTE_PROPOSE => matches!(role, Some(AgentRoleProfile::Manager)),
         _ if worker_catalog(role) => WORKER_TOOLS.contains(&name),
         name if matches!(
             role,

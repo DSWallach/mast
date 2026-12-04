@@ -72,7 +72,7 @@ pub use templates::KIND_WORK_ITEM_TEMPLATES;
 pub use user_actions::{KIND_USER_ACTION_REQUESTS, KIND_WORK_ITEM_INSTRUCTION_PROPOSALS};
 pub use directives::{
     DirectiveLifetimeLevels, GLOBAL_LIFETIME_ROW, KIND_DIRECTIVES, KIND_DIRECTIVE_COPIES, KIND_DIRECTIVE_SET_REVISIONS,
-    LapseReconcile, LedgerMigration,
+    LapseReconcile, LedgerMigration, SubtreeItem,
 };
 
 /// Every outline kind this build writes: the `delete_space` cascade and the
@@ -1332,6 +1332,13 @@ impl RegistryDoc {
             }
             WorkOutlineMutation::ReconcileDirectiveLapses(p) => {
                 self.reconcile_directive_lapses(&p.space_id, now_ms).map(|_| empty)
+            }
+            WorkOutlineMutation::ProposeDirectiveRoute(p) => {
+                let id = self.propose_directive_route(p, actor, now_ms)?;
+                Ok(WorkOutlineMutateReply {
+                    directive_id: Some(id),
+                    ..Default::default()
+                })
             }
         }
     }
