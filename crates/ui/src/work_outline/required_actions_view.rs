@@ -2404,6 +2404,7 @@ impl RequiredActionsList {
             ProposalReviewTarget::Item(item) => item.title.as_str(),
             ProposalReviewTarget::MissingItem => "Unknown item",
             ProposalReviewTarget::SpaceRoot => "Space instructions",
+            ProposalReviewTarget::MastGlobal => required_actions::MAST_GLOBAL_LABEL,
         };
         let target = format!("{} · {scope_label}", space.label);
         let action = match proposal.action {

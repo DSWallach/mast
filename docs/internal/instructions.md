@@ -186,6 +186,20 @@ Chats without a selected revision or without an assignment:
   work item before applying instructions"), so it is left alone; it takes the
   Mast-global list once it is assigned again or at its next launch.
 
+Launches with only Mast-global rows: the snapshot carries
+`mastGlobalEntryCount` (live rows after the budget clamp, filled from the
+user-config rows; a change to them re-emits the snapshot).
+`WorkOutlineSnapshot::has_launch_instructions` is true when that count or the
+item's effective list is non-empty. A launch with no Space or item
+instructions still builds and delivers a revision when Mast-global rows exist
+(`no_effective` counts them), a scheduled run delivers on the same rule, and
+the UI's "Instructions changed since the last launch" counts them. Such a
+launch therefore needs a harness with an instruction channel.
+
+A retried Manager start detects the Manager from its stored revision by
+looking for the Manager role entry anywhere in the body, since Mast-global
+entries come first.
+
 ### Proposals
 
 `proposeWorkItemInstruction` accepts target `mastGlobal`
@@ -205,5 +219,10 @@ Mixed versions: a Mast-global proposal row is only written when every paired
 device advertises `user-config-v1` (`mast_global_proposal_gate` in the
 engine). Otherwise the proposal is refused with a `capability` error naming the
 devices to update, and the proposer can propose for the Space root instead.
+The UI labels a Mast-global proposal "Mast global" (the details proposal
+list, Needs You and the menu bar), not as the Space root. The Space root's
+"Accept all updates" leaves Mast-global proposals out, because they reach
+every Space; each is approved on its own. Needs You still lists them.
+
 `InstructionScope` decodes leniently: an unknown scope decodes as `unknown`,
 which every writer, approver and admin check refuses.

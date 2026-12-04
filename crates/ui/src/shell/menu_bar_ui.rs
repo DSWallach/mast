@@ -142,6 +142,9 @@ impl Shell {
                                 format!("{} / {}", space.display_name(), item.title)
                             }
                             ProposalReviewTarget::SpaceRoot => space.display_name().to_string(),
+                            ProposalReviewTarget::MastGlobal => {
+                                required_actions::MAST_GLOBAL_LABEL.to_owned()
+                            }
                             ProposalReviewTarget::MissingItem => {
                                 format!("{} / Unknown item", space.display_name())
                             }

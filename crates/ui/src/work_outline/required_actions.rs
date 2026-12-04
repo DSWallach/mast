@@ -621,6 +621,9 @@ pub(crate) fn superseded_proposal_note(
 
 pub(crate) enum ProposalReviewTarget<'a> {
     SpaceRoot,
+    /// A Mast-global instruction: reviewed from the Space root, labelled
+    /// "Mast global".
+    MastGlobal,
     Item(&'a mast_proto::WorkItemView),
     MissingItem,
 }
@@ -629,7 +632,9 @@ impl ProposalReviewTarget<'_> {
     pub(crate) fn item_id(&self) -> &str {
         match self {
             Self::Item(item) => &item.id,
-            Self::SpaceRoot | Self::MissingItem => super::details_panel::SPACE_ROOT_ITEM_ID,
+            Self::SpaceRoot | Self::MastGlobal | Self::MissingItem => {
+                super::details_panel::SPACE_ROOT_ITEM_ID
+            }
         }
     }
 }
@@ -639,6 +644,9 @@ pub(crate) fn proposal_review_target<'a>(
     snapshot: &'a WorkOutlineSnapshot,
     proposal: &WorkItemInstructionProposalView,
 ) -> ProposalReviewTarget<'a> {
+    if proposal.target.scope == ProposalTargetScope::MastGlobal {
+        return ProposalReviewTarget::MastGlobal;
+    }
     let item_id = if proposal.target.scope == ProposalTargetScope::ChildTemplate {
         proposal
             .target
@@ -681,6 +689,40 @@ pub(crate) fn proposals_for<'a>(
             }
             _ => false,
         })
+}
+
+/// Label for a proposal's target in the details proposal list: the item
+/// path, "Mast global", or "Space root".
+pub(crate) fn proposal_target_label(
+    snapshot: &WorkOutlineSnapshot,
+    proposal: &WorkItemInstructionProposalView,
+) -> String {
+    if proposal.target.scope == ProposalTargetScope::MastGlobal {
+        return MAST_GLOBAL_LABEL.to_owned();
+    }
+    match proposal_target_item(proposal) {
+        Some(id) => model::path_label(
+            model::item_path(snapshot, id)
+                .iter()
+                .map(|item| item.title.as_str()),
+        ),
+        None => "Space root".to_owned(),
+    }
+}
+
+/// What a Mast-global proposal's target is called in the UI.
+pub(crate) const MAST_GLOBAL_LABEL: &str = "Mast global";
+
+/// Pending proposals one "Accept all" accepts for `item_id` (`None` = the
+/// Space root). Mast-global proposals reach every Space, so the Space-root
+/// Accept all leaves them for one-by-one review.
+pub(crate) fn accept_all_candidates<'a>(
+    snapshot: &'a WorkOutlineSnapshot,
+    item_id: Option<&'a str>,
+) -> impl Iterator<Item = &'a WorkItemInstructionProposalView> + 'a {
+    proposals_for(snapshot, item_id).filter(|proposal| {
+        is_pending(proposal) && proposal.target.scope != ProposalTargetScope::MastGlobal
+    })
 }
 
 /// Pending instruction proposals from all Spaces in Needs You.
@@ -1658,5 +1700,35 @@ mod decision_tests {
         assert!(
             decision_message("Ship?", "r1", "dismissed", "").contains("Dismissed in Mast by you")
         );
+    }
+
+    #[test]
+    fn mast_global_proposals_are_labelled_and_skip_space_root_accept_all() {
+        let mut snapshot = WorkOutlineSnapshot::default();
+        let root = proposal("p-root", "s1", None, "c1", "Prefer small commits.");
+        let mut global = proposal("p-global", "s1", None, "c1", "Answer in English.");
+        global.target = mast_proto::InstructionProposalTarget::mast_global();
+        snapshot.instruction_proposals = vec![root, global];
+
+        let global = &snapshot.instruction_proposals[1];
+        assert_eq!(proposal_target_label(&snapshot, global), "Mast global");
+        assert_eq!(
+            proposal_target_label(&snapshot, &snapshot.instruction_proposals[0]),
+            "Space root"
+        );
+        assert!(matches!(
+            proposal_review_target(&snapshot, global),
+            ProposalReviewTarget::MastGlobal
+        ));
+
+        // The Space-root Accept all leaves the Mast-global proposal alone.
+        let accepted: Vec<&str> = accept_all_candidates(&snapshot, None)
+            .map(|proposal| proposal.id.as_str())
+            .collect();
+        assert_eq!(accepted, ["p-root"]);
+
+        // Needs You still lists both.
+        let spaces = spaces(snapshot.clone());
+        assert_eq!(pending_instruction_proposals(&spaces).count(), 2);
     }
 }
