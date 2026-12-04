@@ -4828,23 +4828,31 @@ mod credit_successor_tests {
         }
         let launch = &core.work_item_launch;
         let wakes = &core.orchestrator_wakes;
-        let lead = launch.create_chat_for_work_item(&CreateChatForWorkItemParams {
-            work_item_id: item.clone(),
-            initial_prompt: WorkItemPrompt { text: "lead the item".into(), attachments: Vec::new() },
-            config: Some(ChatConfig {
-                approval_rules: false, harness: HarnessId::ClaudeCode, model: Some("claude-opus-5-5".into()),
-                reasoning: None, model_options: Default::default(), sandbox: SandboxLevel::WorkspaceWrite,
-                auto_approve: false,
-            }),
+        let config = ChatConfig {
+            approval_rules: false, harness: HarnessId::ClaudeCode, model: Some("claude-opus-5-5".into()),
+            reasoning: None, model_options: Default::default(), sandbox: SandboxLevel::WorkspaceWrite,
+            auto_approve: false,
+        };
+        let start = |item: &str, text: &str, operation: &str, parent: Option<String>, role| CreateChatForWorkItemParams {
+            work_item_id: item.to_owned(),
+            initial_prompt: WorkItemPrompt { text: text.into(), attachments: Vec::new() },
+            config: Some(config.clone()),
             execution_override: None,
             worktree_choice: None,
-            operation_id: "launch-lead".into(),
-            parent_chat_id: None,
+            operation_id: operation.into(),
+            parent_chat_id: parent,
             target_device_id: None,
             account_id: None,
-            standing_role: Some(mast_proto::StandingRoleKind::Lead),
+            standing_role: Some(role),
             launch_role: None,
-        }).await.unwrap().chat_id;
+        };
+        // A Lead is started by the project's Manager.
+        let manager = launch.create_chat_for_work_item(
+            &start(&project, "manage the project", "launch-manager", None, mast_proto::StandingRoleKind::Manager),
+        ).await.unwrap().chat_id;
+        let lead = launch.create_chat_for_work_item(
+            &start(&item, "lead the item", "launch-lead", Some(manager.clone()), mast_proto::StandingRoleKind::Lead),
+        ).await.unwrap().chat_id;
         assert!(core.workspace.chat_in_standing_role(&lead), "a standing chat takes the plain path");
         let status = mast_proto::render_status_brief("now", "LEAD-COORDINATOR-BRIEF", "Review it", "Nothing");
         let caller = crate::artifacts::AgentCaller {
@@ -4856,12 +4864,14 @@ mod credit_successor_tests {
             "note": "status", "idempotencyKey": "status-1",
         })).expect("the Lead publishes its Coordinator status");
         // A Manager status on the project is not the Lead's.
-        let manager_caller = crate::artifacts::AgentCaller { work_item_id: Some(project.clone()), ..caller.clone() };
-        let _ = core.artifacts.agent_publish(&manager_caller, &json!({
+        let manager_caller = crate::artifacts::AgentCaller {
+            chat_id: manager.clone(), work_item_id: Some(project.clone()), ..caller.clone()
+        };
+        core.artifacts.agent_publish(&manager_caller, &json!({
             "title": "Manager status", "role": "manager-status",
             "content": mast_proto::render_status_brief("now", "NOT-THE-LEADS-STATUS", "x", "y"),
             "note": "status", "idempotencyKey": "manager-status-1",
-        }));
+        })).expect("the Manager publishes its status");
 
         let first = launch.create_credit_successor(&lead, "plain-lead-brief", HarnessId::ClaudeCode, "go on".into(), wakes)
             .await.unwrap().chat_id;
