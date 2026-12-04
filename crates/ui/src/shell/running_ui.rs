@@ -685,6 +685,10 @@ impl Shell {
                     .text_color(theme.text_muted)
                     .child(SharedString::from(snapshot.headline())),
             )
+            .children(
+                crate::components::explainer(&crate::guided_help::RUNNING, &theme, cx)
+                    .map(|explainer| div().px(px(8.0)).child(explainer)),
+            )
             // Builds come first (R10): the queue is the popover's busiest
             // question, then restarts, interruptions and the chat list.
             .children(builds)
@@ -692,7 +696,9 @@ impl Shell {
             .children(self.render_interrupted_block(&theme, cx))
             .when(has_builds, |card| card.child(running_group_header(&theme, "Chats")))
             .child(list)
-            .child(running_key_hints(&theme));
+            .child(running_key_hints(&theme))
+            // The Guided What / How / Use strip for the status surfaces.
+            .children(crate::components::learn_strip(&crate::guided_help::STATUS, &theme, cx));
         Some(popover::menu_at(
             "running-chats",
             self.running.position,
