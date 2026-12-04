@@ -45,6 +45,10 @@ fn approval_subject(q: &UserInputQuestion) -> Option<String> {
         Some(PermissionRequest::Tool { name } | PermissionRequest::McpToolJoined { name }) => {
             name.clone()
         }
+        Some(PermissionRequest::File { access, paths, .. }) => match paths.as_slice() {
+            [path] => format!("{} `{}`", access.verb(), path.chars().take(80).collect::<String>()),
+            _ => format!("{} {} files", access.verb(), paths.len()),
+        },
         None if q.command_approval.is_some() => "shell command".to_owned(),
         None if q.header == "Approve tool" => q
             .question

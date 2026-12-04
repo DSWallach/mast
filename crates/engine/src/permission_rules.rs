@@ -4,7 +4,12 @@
 //! exactly is `Ask`, never `Allow`.
 
 use crate::EngineError;
-use crate::approval_commands::{normalize_segment, parse_command};
+use mast_harness::shell_commands::{
+    changes_directory, compound_forbidden, default_command_rule, hard_stop, normalize_segment, parse_command,
+    runs_other_programs, safe_assignments,
+};
+use mast_proto::FileAccess;
+pub use mast_harness::shell_commands::{git_config_runs_programs, touches_rules_file};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -35,6 +40,36 @@ enum Pattern {
     },
     /// A bare tool name such as `WebSearch`.
     Tool(String),
+    /// `Read(path)`, `Edit(path)` or `Write(path)`: a gitignore-style path
+    /// pattern, absolute (`//x`), home-relative (`~/x`) or relative to the
+    /// working directory.
+    File { kind: FileRuleKind, path: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileRuleKind {
+    Read,
+    Edit,
+    Write,
+}
+
+impl FileRuleKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Read => "Read",
+            Self::Edit => "Edit",
+            Self::Write => "Write",
+        }
+    }
+
+    /// Claude's semantics: `Edit` covers every change, `Write` new content.
+    fn covers(self, access: FileAccess) -> bool {
+        match self {
+            Self::Read => access == FileAccess::Read,
+            Self::Edit => access != FileAccess::Read,
+            Self::Write => access == FileAccess::Write,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,10 +126,45 @@ pub const DEFAULT_ALLOW_RULES: &[&str] = &[
     "Bash(git diff:*)",
     "Bash(git show:*)",
     "Bash(git branch:*)",
+    "Bash(git rev-parse:*)",
+    "Bash(git ls-files:*)",
+    "Bash(git merge-base:*)",
+    "Bash(git rev-list:*)",
+    "Bash(git cat-file:*)",
+    "Bash(git describe:*)",
+    "Bash(git blame:*)",
+    "Bash(git shortlog:*)",
+    "Bash(git grep:*)",
+    "Bash(git worktree list:*)",
+    "Bash(git stash list:*)",
+    "Bash(git remote:*)",
+    "Bash(git tag -l:*)",
     "Bash(gh run view:*)",
     "Bash(gh run list:*)",
     "Bash(aws * describe-*)",
     "Bash(aws * get-*)",
+    "Bash(sort:*)",
+    "Bash(uniq:*)",
+    "Bash(cut:*)",
+    "Bash(tr:*)",
+    "Bash(nl:*)",
+    "Bash(jq:*)",
+    "Bash(date:*)",
+    "Bash(echo:*)",
+    "Bash(printf:*)",
+    "Bash(pwd:*)",
+    "Bash(which:*)",
+    "Bash(basename:*)",
+    "Bash(dirname:*)",
+    "Bash(realpath:*)",
+    "Bash(readlink:*)",
+    "Bash(stat:*)",
+    "Bash(file:*)",
+    "Bash(du:*)",
+    "Bash(df:*)",
+    "Bash(diff:*)",
+    "Bash(cd:*)",
+    "Read(<workspace>/**)",
 ];
 
 /// Whether every rule that allowed a request is a built-in one.
@@ -169,29 +239,62 @@ impl RuleSet {
     /// [`Self::decide_in`] with no working directory: the git defaults,
     /// which need the repository's config checked, ask.
     pub fn decide(&self, request: &PermissionRequest) -> RuleDecision {
-        self.decide_with(request, &|| false)
+        self.decide_full(request, None, &|| false)
     }
 
     /// Decide a request that runs in `cwd`. The git defaults apply only when
-    /// the effective git config there runs no program ([`git_config_runs_programs`]).
+    /// the effective git config there runs no program ([`git_config_runs_programs`]),
+    /// and relative path rules and the workspace read default resolve against it.
     pub fn decide_in(&self, request: &PermissionRequest, cwd: Option<&Path>) -> RuleDecision {
-        self.decide_with(request, &|| cwd.is_some_and(|cwd| !git_config_runs_programs(cwd, &[])))
+        self.decide_full(request, cwd, &|| cwd.is_some_and(|cwd| !git_config_runs_programs(cwd, &[])))
     }
 
+    #[cfg(test)]
     fn decide_with(&self, request: &PermissionRequest, git_safe: &dyn Fn() -> bool) -> RuleDecision {
+        self.decide_full(request, None, git_safe)
+    }
+
+    fn decide_full(
+        &self,
+        request: &PermissionRequest,
+        cwd: Option<&Path>,
+        git_safe: &dyn Fn() -> bool,
+    ) -> RuleDecision {
         if self.error.is_some() {
             return RuleDecision::Ask;
         }
-        let tool = match request {
-            PermissionRequest::Command { .. } => Some("Bash"),
-            PermissionRequest::Tool { name } => Some(name.as_str()),
-            _ => None,
+        let tools: &[&str] = match request {
+            PermissionRequest::Command { .. } => &["Bash"],
+            PermissionRequest::Tool { name } => std::slice::from_ref(&name.as_str()),
+            PermissionRequest::File { access: FileAccess::Read, .. } => &["Read"],
+            PermissionRequest::File { .. } => &["Edit", "Write"],
+            _ => &[],
         };
-        if tool.is_some_and(|t| self.guarded_tools.iter().any(|g| g == t)) {
+        if tools.iter().any(|t| self.guarded_tools.iter().any(|g| g == t)) {
             return RuleDecision::Ask;
+        }
+        // Claude's file tools arrive without their path, so a path rule that
+        // denies or asks can't be checked against them: they ask.
+        if let PermissionRequest::Tool { name } = request {
+            let access = match name.as_str() {
+                "Read" | "Glob" | "Grep" | "LS" => Some(FileAccess::Read),
+                "Edit" | "MultiEdit" | "NotebookEdit" => Some(FileAccess::Edit),
+                "Write" => Some(FileAccess::Write),
+                _ => None,
+            };
+            if access.is_some_and(|access| {
+                self.deny.iter().chain(&self.ask).any(|r| {
+                    matches!(r.pattern, Pattern::File { kind, .. } if kind.covers(access))
+                })
+            }) {
+                return RuleDecision::Ask;
+            }
         }
         match request {
             PermissionRequest::Command { command } => self.decide_command(command, git_safe),
+            PermissionRequest::File { access, paths, inside_workspace } => {
+                self.decide_file(*access, paths, *inside_workspace, cwd)
+            }
             PermissionRequest::McpTool { server, tool } => {
                 let hit = |rules: &[Rule]| {
                     rules
@@ -268,8 +371,14 @@ impl RuleSet {
         // After a `cd`, `git` runs somewhere other than the directory Mast probed,
         // so the git defaults no longer apply (an allow rule of the user's still does).
         let mut moved = false;
+        let compound = words.len() > 1;
         for (assignments, argv) in &words {
-            if !assignments.is_empty() || hard_stop(argv) {
+            if !safe_assignments(assignments) || hard_stop(argv) {
+                return RuleDecision::Ask;
+            }
+            // Interpreters, network clients and history-rewriting git never
+            // run inside a compound, even when a rule allows them alone.
+            if compound && compound_forbidden(argv).is_some() {
                 return RuleDecision::Ask;
             }
             // `git -C x push` must not slip past a `git push` deny rule.
@@ -295,6 +404,66 @@ impl RuleSet {
         }
         if allowed.is_empty() {
             return RuleDecision::Ask;
+        }
+        allowed.dedup();
+        RuleDecision::Allow(allowed)
+    }
+
+    /// Deny beats ask beats allow; every path needs an allow. Reads inside
+    /// the workspace (the harness says so, or the paths sit in the working
+    /// directory or a worktree of its repository) are a built-in allow.
+    fn decide_file(
+        &self,
+        access: FileAccess,
+        paths: &[String],
+        inside_workspace: bool,
+        cwd: Option<&Path>,
+    ) -> RuleDecision {
+        let Some(resolved) = paths
+            .iter()
+            .map(|p| resolve_path(p, cwd))
+            .collect::<Option<Vec<_>>>()
+            .filter(|p| !p.is_empty())
+        else {
+            return RuleDecision::Ask;
+        };
+        if resolved.iter().any(|p| touches_rules_file(&p.to_string_lossy())) {
+            return RuleDecision::Ask;
+        }
+        let hit = |rules: &[Rule], path: &Path, unknown: bool| {
+            rules
+                .iter()
+                .find(|r| file_rule_matches(&r.pattern, access, path, cwd, unknown))
+                .map(|r| r.text.clone())
+        };
+        for path in &resolved {
+            if let Some(rule) = hit(&self.deny, path, true) {
+                return RuleDecision::Deny(rule);
+            }
+        }
+        if resolved.iter().any(|path| hit(&self.ask, path, true).is_some()) {
+            return RuleDecision::Ask;
+        }
+        let mut allowed = Vec::new();
+        let mut uncovered = Vec::new();
+        for path in &resolved {
+            match hit(&self.allow, path, false) {
+                Some(rule) => allowed.push(rule),
+                None => uncovered.push(path),
+            }
+        }
+        if !uncovered.is_empty() {
+            let default_read = access == FileAccess::Read
+                && !self.defaults_off
+                && (inside_workspace
+                    || cwd.is_some_and(|cwd| {
+                        let roots = workspace_roots(cwd);
+                        uncovered.iter().all(|p| roots.iter().any(|root| p.starts_with(root)))
+                    }));
+            if !default_read {
+                return RuleDecision::Ask;
+            }
+            allowed.push(format!("Read(<workspace>/**){DEFAULT_RULE_MARK}"));
         }
         allowed.dedup();
         RuleDecision::Allow(allowed)
@@ -387,14 +556,158 @@ fn parse_rule(text: &str) -> Option<Pattern> {
             tool,
         });
     }
-    // `Edit(src/**)`, `WebFetch(domain:x)` and other argument rules need the
-    // provider's own matcher; only Claude's CLI can apply them.
+    for kind in [FileRuleKind::Read, FileRuleKind::Edit, FileRuleKind::Write] {
+        if let Some(inner) = text
+            .strip_prefix(kind.name())
+            .and_then(|t| t.strip_prefix('('))
+            .and_then(|t| t.strip_suffix(')'))
+        {
+            let path = inner.trim();
+            // A single leading `/` is relative to the settings file in
+            // Claude Code; Mast doesn't guess which file that was.
+            if path.is_empty() || (path.starts_with('/') && !path.starts_with("//")) {
+                return None;
+            }
+            return Some(Pattern::File { kind, path: path.to_owned() });
+        }
+    }
+    // `WebFetch(domain:x)` and other argument rules need the provider's own
+    // matcher; only Claude's CLI can apply them.
     if text.contains('(') || text.is_empty() {
         return None;
     }
     text.chars()
         .all(|c| c.is_ascii_alphanumeric() || c == '_')
         .then(|| Pattern::Tool(text.to_owned()))
+}
+
+/// An absolute, normalized form of a request path: `..` and `.` removed,
+/// symlinks resolved as far as the path exists. `None` for a relative path
+/// with no working directory.
+fn resolve_path(path: &str, cwd: Option<&Path>) -> Option<PathBuf> {
+    let path = Path::new(path);
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd?.join(path)
+    };
+    let mut clean = PathBuf::new();
+    for part in joined.components() {
+        match part {
+            std::path::Component::ParentDir => {
+                clean.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => clean.push(other),
+        }
+    }
+    // Resolve the longest existing ancestor, so a new file under a symlinked
+    // directory still lands where the write would.
+    let mut existing = clean.as_path();
+    let mut rest = Vec::new();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(existing) {
+            let mut out = real;
+            for part in rest.iter().rev() {
+                out.push(part);
+            }
+            return Some(out);
+        }
+        let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else {
+            return Some(clean);
+        };
+        rest.push(name.to_owned());
+        existing = parent;
+    }
+}
+
+/// The working directory, its repository's top level and every worktree of
+/// that repository, canonicalized.
+fn workspace_roots(cwd: &Path) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = std::fs::canonicalize(cwd).ok().into_iter().collect();
+    let output = mast_harness::git_command()
+        .arg("-C")
+        .arg(cwd)
+        .args(["worktree", "list", "--porcelain"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output();
+    if let Ok(output) = output
+        && output.status.success()
+    {
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            if let Some(path) = line.strip_prefix("worktree ")
+                && let Ok(path) = std::fs::canonicalize(path)
+            {
+                roots.push(path);
+            }
+        }
+    }
+    roots
+}
+
+/// Whether a `Read`/`Edit`/`Write` rule (or a bare `Read`/`Edit`/`Write`
+/// tool rule) covers `access` on `path`. A relative pattern with no working
+/// directory matches only when `unknown` (deny and ask rules stay safe).
+fn file_rule_matches(pattern: &Pattern, access: FileAccess, path: &Path, cwd: Option<&Path>, unknown: bool) -> bool {
+    let (kind, glob) = match pattern {
+        Pattern::File { kind, path } => (*kind, path.as_str()),
+        Pattern::Tool(name) => {
+            return [FileRuleKind::Read, FileRuleKind::Edit, FileRuleKind::Write]
+                .iter()
+                .any(|k| k.name() == name && k.covers(access));
+        }
+        _ => return false,
+    };
+    if !kind.covers(access) {
+        return false;
+    }
+    let base = if let Some(rest) = glob.strip_prefix("//") {
+        format!("/{rest}")
+    } else if let Some(rest) = glob.strip_prefix("~/") {
+        format!("{}/{rest}", crate::repos::home_dir().display())
+    } else {
+        let Some(cwd) = cwd.and_then(|c| std::fs::canonicalize(c).ok()) else {
+            return unknown;
+        };
+        let rest = glob.strip_prefix("./").unwrap_or(glob);
+        // gitignore: a pattern with no slash matches at any depth.
+        let rest = if rest.contains('/') { rest.to_owned() } else { format!("**/{rest}") };
+        format!("{}/{rest}", cwd.display())
+    };
+    path_glob_matches(&base, &path.to_string_lossy())
+}
+
+/// `**` crosses directories, `*` and `?` don't. A pattern with no wildcard
+/// also covers everything below it.
+fn path_glob_matches(glob: &str, path: &str) -> bool {
+    let glob = glob.trim_end_matches('/');
+    if !glob.contains(['*', '?']) {
+        return path == glob || path.starts_with(&format!("{glob}/"));
+    }
+    let mut pattern = String::from("^");
+    let mut rest = glob;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("**/") {
+            pattern.push_str("(?:.*/)?");
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("**") {
+            pattern.push_str(".*");
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix('*') {
+            pattern.push_str("[^/]*");
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix('?') {
+            pattern.push_str("[^/]");
+            rest = after;
+        } else {
+            let c = rest.chars().next().expect("non-empty");
+            pattern.push_str(&regex::escape(&c.to_string()));
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    pattern.push('$');
+    regex::Regex::new(&pattern).is_ok_and(|re| re.is_match(path))
 }
 
 fn argv_matches(pattern: &Pattern, argv: &[String]) -> bool {
@@ -453,401 +766,6 @@ fn command_text(command: &Value) -> Option<String> {
     }
 }
 
-/// Never answered by a rule, whatever the settings say: the rules file itself,
-/// and privilege or recursive-delete commands.
-fn hard_stop(argv: &[String]) -> bool {
-    let program = Path::new(&argv[0])
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("");
-    program == "sudo"
-        || (program == "rm"
-            && argv.iter().skip(1).any(|a| {
-                a == "--recursive"
-                    || (a.starts_with('-') && !a.starts_with("--") && a.contains(['r', 'R']))
-            }))
-        || argv.iter().any(|a| touches_rules_file(a))
-}
-
-/// The rules file, however its path is spelled (`~/.mast/./settings.json`).
-pub fn touches_rules_file(text: &str) -> bool {
-    text.contains(".mast") && text.contains("settings")
-}
-
-/// Programs that run other programs: a prefix rule on them allows anything.
-fn runs_other_programs(program: &str) -> bool {
-    matches!(
-        program,
-        "sh" | "bash"
-            | "zsh"
-            | "fish"
-            | "dash"
-            | "ksh"
-            | "env"
-            | "xargs"
-            | "nohup"
-            | "exec"
-            | "eval"
-            | "time"
-            | "nice"
-            | "timeout"
-            | "watch"
-            | "sudo"
-            | "python"
-            | "python3"
-            | "node"
-            | "ruby"
-            | "perl"
-            | "deno"
-            | "bun"
-            | "npx"
-            | "osascript"
-    )
-}
-
-/// The built-in read-only allow that covers one command segment, if any.
-/// Checked only after the user's own deny, ask and allow rules and the hard
-/// stops, so a deny or ask rule in the file always wins. The program must be
-/// named bare (`ls`, never `./ls` or `/tmp/ls`), and options that make a
-/// read-only program write files or run other programs keep it asking.
-fn default_command_rule(argv: &[String]) -> Option<&'static str> {
-    let program = argv.first()?.as_str();
-    let args = &argv[1..];
-    let has = |names: &[&str]| {
-        args.iter().any(|a| {
-            names
-                .iter()
-                .any(|n| a == n || a.strip_prefix(n).is_some_and(|rest| rest.starts_with('=')))
-        })
-    };
-    match program {
-        "ls" => Some("Bash(ls:*)"),
-        "cat" => Some("Bash(cat:*)"),
-        "head" => Some("Bash(head:*)"),
-        "tail" => Some("Bash(tail:*)"),
-        "wc" => Some("Bash(wc:*)"),
-        "ps" => Some("Bash(ps:*)"),
-        "grep" => Some("Bash(grep:*)"),
-        // `--pre` runs a program on every file searched; `--hostname-bin`
-        // runs one to get the host name for hyperlinks.
-        "rg" => (!has(&["--pre", "--hostname-bin"])).then_some("Bash(rg:*)"),
-        "find" => (!has(&[
-            "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls",
-        ]))
-        .then_some("Bash(find:*)"),
-        "sed" => sed_print_only(args).then_some("Bash(sed -n:*)"),
-        "git" => {
-            let sub = args.first()?.as_str();
-            let rest = &args[1..];
-            // `--output` writes a file and `--show-signature` runs
-            // `gpg.program`. The repository's config can also make these
-            // commands run programs (`core.fsmonitor`, `diff.external`, diff
-            // drivers, `log.showSignature`): the caller checks it, see
-            // [`git_config_runs_programs`].
-            // A `%G` placeholder in `--format`/`--pretty` verifies signatures too.
-            let writes = || has(&["--output", "--ext-diff", "--show-signature"]) || rest.iter().any(|a| a.contains("%G"));
-            match sub {
-                "status" => Some("Bash(git status:*)"),
-                "log" if !writes() => Some("Bash(git log:*)"),
-                "diff" if !writes() => Some("Bash(git diff:*)"),
-                "show" if !writes() => Some("Bash(git show:*)"),
-                "branch" if git_branch_lists_only(rest) => Some("Bash(git branch:*)"),
-                _ => None,
-            }
-        }
-        "gh" => {
-            if !gh_stays_on_default_host(args.get(2..).unwrap_or_default()) {
-                return None;
-            }
-            match (args.first()?.as_str(), args.get(1).map(String::as_str)) {
-                // `--web` opens a browser.
-                ("run", Some("view")) if !has(&["--web", "-w"]) => Some("Bash(gh run view:*)"),
-                ("run", Some("list")) => Some("Bash(gh run list:*)"),
-                _ => None,
-            }
-        }
-        "aws" => aws_read_only(args),
-        _ => None,
-    }
-}
-
-/// Config keys that make `git status`, `log`, `diff`, `show` or `branch` run
-/// a program: an fsmonitor hook, an external diff, a diff driver's command
-/// or textconv filter, a clean or process filter driver, a pager (run when
-/// the command has a terminal, as under Codex's PTY), and the signature
-/// program (used by `log.showSignature`). A `submodule.*` key means
-/// submodules, whose own config this probe never reads. In a partial clone
-/// (`extensions.partialClone`, a promisor remote) `git show` or `diff` of a
-/// missing object fetches it, which runs the remote's transport: an `ext::`
-/// URL, `core.sshCommand` or `core.gitProxy`; `protocol.allow` keys are how
-/// an `ext::` URL gets enabled. `format.pretty` and `pretty.<name>` can hold
-/// a `%G` signature placeholder that `git log` and `show` then use.
-/// `core.hooksPath` moves the hooks, one of which `git status` runs.
-const GIT_PROGRAM_KEYS: &str = r"^(core\.fsmonitor|diff\.external|diff\..+\.(command|textconv)|filter\..+\.(clean|process)|core\.pager|pager\..+|gpg\.program|gpg\..+\.program|log\.showsignature|submodule\..+|extensions\.partialclone|remote\..+\.promisor|core\.sshcommand|core\.gitproxy|protocol\.allow|protocol\..+\.allow|format\.pretty|pretty\..+|core\.hookspath)$";
-
-/// The filter settings `git lfs install` writes. They run git-lfs itself, so
-/// they don't count; any other value under `filter.lfs` does.
-const GIT_LFS_FILTERS: &[(&str, &str)] = &[
-    ("filter.lfs.clean", "git-lfs clean -- %f"),
-    ("filter.lfs.process", "git-lfs filter-process"),
-];
-
-/// Whether the effective git config in `cwd` (system, global, repository and
-/// worktree, with includes) sets any key in [`GIT_PROGRAM_KEYS`], so a
-/// read-only git command there could run a program. `core.fsmonitor` and
-/// `log.showSignature` set to `false` don't count, nor do git-lfs's own
-/// filters ([`GIT_LFS_FILTERS`]). A repository with
-/// submodules (a `.gitmodules` file, or `submodule.*` keys) counts as yes:
-/// `git status` recurses into them and reads their own config. A failure to
-/// read the config counts as yes. So does an executable `post-index-change`
-/// hook ([`git_index_hook_present`]). `env` is for tests.
-pub fn git_config_runs_programs(cwd: &Path, env: &[(&str, &str)]) -> bool {
-    // `.gitmodules` sits at the top of the work tree: look up to the first
-    // directory holding `.git`.
-    for dir in cwd.ancestors() {
-        if dir.join(".gitmodules").exists() {
-            return true;
-        }
-        if dir.join(".git").exists() {
-            break;
-        }
-    }
-    let output = mast_harness::git_command()
-        .arg("-C")
-        .arg(cwd)
-        .args(["config", "--get-regexp", GIT_PROGRAM_KEYS])
-        .envs(env.iter().copied())
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output();
-    let Ok(output) = output else {
-        return true;
-    };
-    let config_runs = match output.status.code() {
-        // Exit 1: no key matched.
-        Some(1) => false,
-        Some(0) => String::from_utf8_lossy(&output.stdout).lines().any(|line| {
-            let (key, value) = line.split_once(' ').unwrap_or((line, ""));
-            let off = matches!(key, "core.fsmonitor" | "log.showsignature")
-                && matches!(value.trim().to_ascii_lowercase().as_str(), "false" | "no" | "off" | "0");
-            !off && !GIT_LFS_FILTERS.contains(&(key, value))
-        }),
-        _ => true,
-    };
-    config_runs || git_index_hook_present(cwd, env)
-}
-
-/// Whether the repository has an executable `post-index-change` hook, which
-/// `git status` and `git diff` run when they refresh the index. `git rev-parse
-/// --git-path` follows `core.hooksPath`. A failure to ask git counts as yes.
-fn git_index_hook_present(cwd: &Path, env: &[(&str, &str)]) -> bool {
-    let output = mast_harness::git_command()
-        .arg("-C")
-        .arg(cwd)
-        .args(["rev-parse", "--git-path", "hooks/post-index-change"])
-        .envs(env.iter().copied())
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output();
-    let Ok(output) = output else {
-        return true;
-    };
-    if !output.status.success() {
-        return true;
-    }
-    let printed = String::from_utf8_lossy(&output.stdout);
-    let printed = printed.trim_end_matches(['\n', '\r']);
-    if printed.is_empty() {
-        return true;
-    }
-    // The path is relative to `cwd` unless git printed it absolute.
-    let hook = cwd.join(printed);
-    let Ok(meta) = std::fs::metadata(&hook) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
-
-/// `-R`/`--repo` only in the bare `owner/repo` form: `host/owner/repo` or a
-/// URL would send the request, and the user's token, to another host.
-fn gh_stays_on_default_host(args: &[String]) -> bool {
-    let part = |p: Option<&str>| {
-        p.is_some_and(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)))
-    };
-    let bare = |repo: &str| {
-        let mut parts = repo.split('/');
-        part(parts.next()) && part(parts.next()) && parts.next().is_none()
-    };
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        let value = match arg.as_str() {
-            "-R" | "--repo" => match iter.next() {
-                Some(value) => value.as_str(),
-                None => return false,
-            },
-            other => match other.strip_prefix("--repo=").or_else(|| other.strip_prefix("-R")) {
-                Some(value) => value,
-                None => continue,
-            },
-        };
-        if !bare(value) {
-            return false;
-        }
-    }
-    true
-}
-
-/// `sed -n` with print-only scripts (`5p`, `10,20p`, `1,$p`, joined by `;`)
-/// and file names: no `w`, `e` or in-place edits.
-fn sed_print_only(args: &[String]) -> bool {
-    let Some(("-n", rest)) = args.split_first().map(|(f, r)| (f.as_str(), r)) else {
-        return false;
-    };
-    let Some((script, files)) = rest.split_first() else {
-        return false;
-    };
-    let address = r"(\d+|\$)";
-    let range = format!(r"{address}(,{address})?p");
-    let re = regex::Regex::new(&format!(r"^{range}(;{range})*$")).expect("valid regex");
-    re.is_match(script) && files.iter().all(|f| !f.starts_with('-'))
-}
-
-/// `git branch` that only lists: no names (which create a branch) and only
-/// listing options. A `%(signature…)` atom in `--format` runs `gpg.program`.
-fn git_branch_lists_only(args: &[String]) -> bool {
-    if args.iter().any(|a| a.contains("%(signature")) {
-        return false;
-    }
-    const FLAGS: &[&str] = &[
-        "-a", "-r", "-l", "-v", "-vv", "--all", "--remotes", "--list", "--verbose", "--show-current",
-        "--no-color", "--color",
-    ];
-    const VALUED: &[&str] = &["--sort=", "--format=", "--contains=", "--no-contains=", "--merged=", "--no-merged=", "--points-at="];
-    args.iter()
-        .all(|a| FLAGS.contains(&a.as_str()) || VALUED.iter().any(|p| a.starts_with(p)))
-}
-
-/// Operations that save their result to a positional output file. They are
-/// left out by name, whatever their arguments look like.
-const AWS_OUTFILE_OPERATIONS: &[&str] = &[
-    "get-object",
-    "get-object-torrent",
-    "get-job-output",
-    "get-media",
-    "get-clip",
-    "get-export",
-    "get-sdk",
-    "get-introspection-schema",
-    "get-snapshot-block",
-    "get-package-version-asset",
-    "get-raw-message-content",
-    "get-work-unit-results",
-    "get-read-set",
-    "get-reference",
-    "get-chunk",
-    "get-object-metadata",
-    "get-images",
-    "get-hls-streaming-session-url",
-    "get-dash-streaming-session-url",
-    "get-media-for-fragment-list",
-];
-
-/// `cd`, `pushd` and `popd` (also behind `builtin` or `command`) move the shell.
-fn changes_directory(argv: &[String]) -> bool {
-    let mut words = argv.iter().map(String::as_str);
-    let mut program = words.next();
-    while matches!(program, Some("builtin" | "command")) {
-        program = words.next();
-    }
-    matches!(program, Some("cd" | "pushd" | "popd"))
-}
-
-/// Known operations that return a secret or a credential. Reading them would
-/// put the secret in the chat, so they ask. The list isn't exhaustive.
-const AWS_SECRET_OPERATIONS: &[(&str, &str)] = &[
-    ("secretsmanager", "get-secret-value"),
-    ("ssm", "get-parameter"),
-    ("ssm", "get-parameters"),
-    ("ssm", "get-parameters-by-path"),
-    ("ecr", "get-login-password"),
-    ("ecr-public", "get-login-password"),
-    ("sts", "get-session-token"),
-    ("sts", "get-federation-token"),
-    ("codeartifact", "get-authorization-token"),
-    ("eks", "get-token"),
-    ("ssm", "get-parameter-history"),
-    ("ecr", "get-authorization-token"),
-    ("sso", "get-role-credentials"),
-    ("redshift", "get-cluster-credentials"),
-    ("redshift", "get-cluster-credentials-with-iam"),
-    ("redshift-serverless", "get-credentials"),
-    ("cognito-identity", "get-credentials-for-identity"),
-    ("lightsail", "get-instance-access-details"),
-    ("ec2", "get-password-data"),
-    ("gamelift", "get-instance-access"),
-];
-
-/// Flags that take no value: the word after one is never its value. Any
-/// `--no-…` flag counts too.
-const AWS_VALUELESS_FLAGS: &[&str] = &[
-    "--debug",
-    "--dry-run",
-    "--cli-auto-prompt",
-];
-
-/// `aws <service> describe-*` or `get-*`, with every later word an option or
-/// an option's value. A bare word that isn't a value is an output file, so it
-/// asks; a word after a value-less flag such as `--debug` or `--no-paginate`
-/// is not a value. Operations that save a positional output file are left out
-/// by name.
-fn aws_read_only(args: &[String]) -> Option<&'static str> {
-    let service = args.first()?;
-    let op = args.get(1)?;
-    if service.starts_with('-') {
-        return None;
-    }
-    if AWS_OUTFILE_OPERATIONS.contains(&op.as_str())
-        || AWS_SECRET_OPERATIONS.contains(&(service.as_str(), op.as_str()))
-    {
-        return None;
-    }
-    let mut previous_takes_value = false;
-    for arg in &args[2..] {
-        let option = arg.starts_with("--");
-        if !option && !previous_takes_value {
-            return None;
-        }
-        // `--outfile` writes a file; `--endpoint-url` sends the request (and
-        // anything in it) to any host; `--ca-bundle` trusts any file as a CA.
-        if ["--outfile", "--endpoint-url", "--ca-bundle"]
-            .iter()
-            .any(|flag| arg == flag || arg.strip_prefix(flag).is_some_and(|rest| rest.starts_with('=')))
-        {
-            return None;
-        }
-        let valueless = arg.starts_with("--no-") || AWS_VALUELESS_FLAGS.contains(&arg.as_str());
-        previous_takes_value = option && !arg.contains('=') && !valueless;
-    }
-    if op.starts_with("describe-") {
-        Some("Bash(aws * describe-*)")
-    } else if op.starts_with("get-") {
-        Some("Bash(aws * get-*)")
-    } else {
-        None
-    }
-}
-
 /// Every Always allow option for a request: the narrow suggestion first and,
 /// for an MCP tool, the whole server (`mcp__notion`) as well.
 pub fn suggest_rules(request: &PermissionRequest) -> Vec<String> {
@@ -861,42 +779,104 @@ pub fn suggest_rules(request: &PermissionRequest) -> Vec<String> {
 }
 
 /// Suggest an allow rule for Always allow. Commands get the program plus its
-/// first subcommand word; MCP tools get the exact tool.
+/// first subcommand word; MCP tools get the exact tool; file requests get
+/// their directory. A compound command gets the one rule its segments still
+/// need beyond the read-only defaults, when that is a single rule and no
+/// segment is one a compound never runs.
 pub fn suggest_rule(request: &PermissionRequest) -> Option<String> {
     match request {
         PermissionRequest::McpTool { server, tool } => Some(format!("mcp__{server}__{tool}")),
         PermissionRequest::Tool { name } => Some(name.clone()),
         // The joined name can't be split into server and tool safely.
         PermissionRequest::McpToolJoined { .. } => None,
+        PermissionRequest::File { access, paths, .. } => suggest_file_rule(*access, paths),
         PermissionRequest::Command { command } => {
             let segments = parse_command(command)?;
-            let [segment] = segments.as_slice() else {
-                return None;
-            };
-            let (assignments, argv) = normalize_segment(segment)?;
-            if !assignments.is_empty() || hard_stop(&argv) {
-                return None;
+            let mut words = Vec::new();
+            for segment in &segments {
+                let (assignments, argv) = normalize_segment(segment)?;
+                if !safe_assignments(&assignments) || hard_stop(&argv) {
+                    return None;
+                }
+                if segments.len() > 1 && compound_forbidden(&argv).is_some() {
+                    return None;
+                }
+                words.push(argv);
             }
-            let program = Path::new(&argv[0])
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("");
-            if runs_other_programs(program) {
-                return None;
+            if let [argv] = words.as_slice() {
+                return segment_rule(argv);
             }
-            // `git -C x status` would widen to all of git; offer just this command.
-            if argv.get(1).is_some_and(|w| w.starts_with('-')) {
-                return Some(format!("Bash({})", shell_words::join(&argv)));
+            // `rule_covers` decides with no repository probed, so the git
+            // defaults don't count as covered there either.
+            let mut needed: Vec<String> = Vec::new();
+            for argv in &words {
+                let covered = default_command_rule(argv).is_some_and(|rule| !rule.starts_with("Bash(git "));
+                if covered {
+                    continue;
+                }
+                let rule = segment_rule(argv)?;
+                if !needed.contains(&rule) {
+                    needed.push(rule);
+                }
             }
-            let mut prefix = vec![argv[0].clone()];
-            if let Some(sub) = argv.get(1).filter(|w| {
-                !w.starts_with('-') && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-            }) {
-                prefix.push(sub.clone());
+            match needed.as_slice() {
+                [rule] => Some(rule.clone()),
+                _ => None,
             }
-            Some(format!("Bash({}:*)", shell_words::join(prefix)))
         }
     }
+}
+
+/// The rule for one simple command.
+fn segment_rule(argv: &[String]) -> Option<String> {
+    let program = Path::new(&argv[0])
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    if runs_other_programs(program) {
+        return None;
+    }
+    // `git -C x status` would widen to all of git; offer just this command.
+    if argv.get(1).is_some_and(|w| w.starts_with('-')) {
+        return Some(format!("Bash({})", shell_words::join(argv)));
+    }
+    let mut prefix = vec![argv[0].clone()];
+    if let Some(sub) = argv.get(1).filter(|w| {
+        !w.starts_with('-') && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    }) {
+        prefix.push(sub.clone());
+    }
+    Some(format!("Bash({}:*)", shell_words::join(prefix)))
+}
+
+/// `Read(//dir/**)` or `Edit(//dir/**)` for the deepest directory holding
+/// every path. Never the file system root or the home directory itself.
+fn suggest_file_rule(access: FileAccess, paths: &[String]) -> Option<String> {
+    let mut common: Option<PathBuf> = None;
+    for path in paths {
+        let path = Path::new(path);
+        if !path.is_absolute() || path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+            return None;
+        }
+        let dir = path.parent()?.to_path_buf();
+        common = Some(match common {
+            None => dir,
+            Some(prev) => prev
+                .ancestors()
+                .find(|a| dir.starts_with(a))
+                .map(Path::to_path_buf)?,
+        });
+    }
+    let dir = common?;
+    if dir.parent().is_none() || dir == crate::repos::home_dir() {
+        return None;
+    }
+    let text = dir.to_str()?;
+    if text.contains(['*', '?', '(', ')']) || touches_rules_file(text) {
+        return None;
+    }
+    let kind = if access == FileAccess::Read { "Read" } else { "Edit" };
+    Some(format!("{kind}(/{text}/**)"))
 }
 
 /// Validate a rule typed in the Always allow editor and say whether it covers
@@ -904,7 +884,7 @@ pub fn suggest_rule(request: &PermissionRequest) -> Option<String> {
 pub fn rule_covers(rule: &str, request: &PermissionRequest) -> Result<bool, String> {
     if parse_rule(rule).is_none() {
         return Err(
-            "Mast can't check this kind of rule. Use Bash(...), mcp__server__tool or a tool name."
+            "Mast can't check this kind of rule. Use Bash(...), Read(//path/**), Edit(//path/**), mcp__server__tool or a tool name."
                 .into(),
         );
     }
@@ -1078,12 +1058,19 @@ mod tests {
     }
 
     #[test]
-    fn approval_rule_syntax_does_not_widen_allow_rules() {
-        let rules = set(&["Bash(awk:*)", "Bash(find:*)", "Bash(echo:*)"], &[], &[]);
+    fn quoted_text_is_literal_but_writes_still_ask() {
+        let rules = set(&["Bash(find:*)", "Bash(echo:*)", "Bash(rg:*)"], &[], &[]);
         let allow = |s: &str| matches!(rules.decide(&cmd(s)), RuleDecision::Allow(_));
-        assert!(!allow("awk 'BEGIN{system(\"x\")}'"));
-        assert!(!allow("find . -name '*.rs'"));
+        // Quotes make globs, parentheses and `$` literal.
+        assert!(allow("find . -name '*.rs'"));
+        assert!(allow("rg '(a|b)' crates"));
+        assert!(allow("rg 'x$' crates"));
+        // Writing redirections, unquoted globs and expansions still ask.
         assert!(!allow("echo x > /tmp/a.log 2>&1"));
+        assert!(!allow("echo x >> notes"));
+        assert!(!allow("find . -name *.rs"));
+        assert!(!allow("echo \"$HOME\""));
+        assert!(!allow("rg \"$(whoami)\" ."));
     }
 
     #[test]
@@ -1216,10 +1203,15 @@ mod tests {
             suggest_rule(&cmd("git -C repo status")).unwrap(),
             "Bash(git -C repo status)"
         );
+        // A shell wrapper is unwrapped; the rule names the command inside.
         let request = PermissionRequest::Command {
             command: json!(["/opt/homebrew/bin/zsh", "-lc", "ls"]),
         };
-        assert_eq!(suggest_rule(&request), None);
+        assert_eq!(suggest_rule(&request).as_deref(), Some("Bash(ls:*)"));
+        let nested = PermissionRequest::Command {
+            command: json!(["bash", "-c", "sh -c ls"]),
+        };
+        assert_eq!(suggest_rule(&nested), None);
     }
 
     #[test]
@@ -1258,6 +1250,7 @@ mod tests {
         let rules = set(
             &[
                 "Edit(src/**)",
+                "Read(/settings-relative/**)",
                 "WebFetch(domain:x.com)",
                 "WebSearch",
                 "Bash()",
@@ -1267,7 +1260,7 @@ mod tests {
         );
         assert_eq!(
             rules.unsupported,
-            ["Edit(src/**)", "WebFetch(domain:x.com)", "Bash()"]
+            ["Read(/settings-relative/**)", "WebFetch(domain:x.com)", "Bash()"]
         );
         assert!(matches!(
             rules.decide(&PermissionRequest::Tool {
@@ -1291,9 +1284,9 @@ mod tests {
             suggest_rule(&cmd("git log --oneline")).unwrap(),
             "Bash(git log:*)"
         );
-        assert_eq!(suggest_rule(&cmd("git log | head")), None);
         assert_eq!(suggest_rule(&cmd("sudo ls")), None);
-        assert!(rule_covers("Edit(x)", &cmd("ls")).is_err());
+        assert!(rule_covers("WebFetch(domain:x)", &cmd("ls")).is_err());
+        assert_eq!(rule_covers("Edit(x)", &cmd("ls")), Ok(false));
     }
 
     #[test]
@@ -1374,7 +1367,8 @@ mod tests {
         let rules = with_defaults(&[], &[], &[]);
         for script in [
             "python3 -c 'print(1)'",
-            "bash -c ls",
+            "bash -c 'curl x'",
+            "bash -c 'ls && python3 x.py'",
             "node x.js",
             "sudo ls",
             "rm -rf build",
@@ -1566,7 +1560,7 @@ mod tests {
         ] {
             assert_eq!(rules.decide_with(&cmd(script), &|| true), RuleDecision::Ask, "{script}");
         }
-        // Without a default for `cd` it asks too.
+        // With only the built-in `cd` default it asks too.
         let plain = with_defaults(&[], &[], &[]);
         assert_eq!(plain.decide_with(&cmd("cd x && git status"), &|| true), RuleDecision::Ask);
         // Git before the `cd`, other defaults after it, and the user's own git rule still pass.
@@ -1828,5 +1822,219 @@ mod tests {
         assert_eq!(rule_covers("mcp__claude_ai_Notion", &mcp("notion", "notion-create-pages")), Ok(true));
         assert_eq!(suggest_rules(&cmd("git log --oneline")), ["Bash(git log:*)"]);
         assert!(suggest_rules(&cmd("python3 x.py")).is_empty());
+    }
+
+    #[test]
+    fn compound_commands_allow_only_when_every_segment_does() {
+        let rules = with_defaults(&["Bash(cargo test:*)", "Bash(python3:*)", "Bash(curl:*)", "Bash(git push:*)"], &[], &[]);
+        let allow = |s: &str| matches!(rules.decide_with(&cmd(s), &|| true), RuleDecision::Allow(_));
+        for script in [
+            "git status && git log --oneline | head -5",
+            "cargo test -p mast-engine 2>&1 | tail -20",
+            "ls missing 2>/dev/null || echo none",
+            "ps aux | grep cargo | grep -v grep",
+            "rg -n 'fn (decide|suggest)' crates | sort | uniq -c",
+            "bash -lc 'git log | head'",
+            "/usr/bin/zsh -c 'ls; pwd'",
+            "sh -c 'cat a.txt >/dev/null 2>&1 && wc -l a.txt'",
+            "LANG=C sort names.txt",
+            "NO_COLOR=1 RUST_BACKTRACE=1 cargo test x",
+            "PAGER=cat git log -3",
+            "cd crates && ls",
+            // Alone, an allowed interpreter still runs.
+            "python3 x.py",
+        ] {
+            assert!(allow(script), "{script}");
+        }
+        for script in [
+            // Mixed: one segment has no rule.
+            "ls && make",
+            "cargo test | tee out.txt",
+            // Writing redirections.
+            "ls > out",
+            "cat x >> y",
+            "git log 2> err.txt",
+            // Forbidden inside a compound, whatever the rules say alone.
+            "python3 x.py && ls",
+            "ls; curl https://example.com",
+            "git status && git push",
+            "cargo test && git -C . push",
+            "ls | sudo tee /etc/x",
+            "ls && rm -r build",
+            "echo x | wget -i -",
+            "git log | xargs echo",
+            "bash -c 'ls && node x.js'",
+            // Environment that can change what runs.
+            "GIT_DIR=/tmp/x git status",
+            "PAGER=less git log",
+            "LD_PRELOAD=/tmp/x.so ls",
+            // Shapes the splitter never interprets.
+            "ls &",
+            "ls |& cat",
+            "bash -c 'bash -c ls'",
+            "/tmp/bash -c ls",
+        ] {
+            assert!(!allow(script), "{script}");
+        }
+        assert_eq!(
+            rules.decide_with(&cmd("cargo test 2>&1 | tail -5"), &|| true),
+            RuleDecision::Allow(vec!["Bash(cargo test:*)".into(), format!("Bash(tail:*){DEFAULT_RULE_MARK}")])
+        );
+    }
+
+    #[test]
+    fn compound_suggestions_name_the_one_rule_still_needed() {
+        for (script, rule) in [
+            ("cargo test 2>&1 | tail -20", "Bash(cargo test:*)"),
+            ("git log --oneline | head", "Bash(git log:*)"),
+            ("cd crates/engine && cargo check", "Bash(cargo check:*)"),
+            ("make lint || make lint", "Bash(make lint:*)"),
+            ("bash -lc 'ls && npm test'", "Bash(npm test:*)"),
+            ("LANG=C make docs | grep warning", "Bash(make docs:*)"),
+        ] {
+            let request = cmd(script);
+            assert_eq!(suggest_rule(&request).as_deref(), Some(rule), "{script}");
+            assert_eq!(rule_covers(rule, &request), Ok(true), "{script}");
+        }
+        for script in [
+            // Two different rules would be needed.
+            "make && cargo build",
+            // Forbidden segments never get a rule.
+            "ls && python3 x.py",
+            "cargo test && git push",
+            "make | curl -d @- x",
+            "GIT_DIR=x git log | head",
+        ] {
+            assert_eq!(suggest_rule(&cmd(script)), None, "{script}");
+        }
+    }
+
+    fn file(access: FileAccess, paths: &[&Path]) -> PermissionRequest {
+        PermissionRequest::File {
+            access,
+            paths: paths.iter().map(|p| p.to_string_lossy().into_owned()).collect(),
+            inside_workspace: false,
+        }
+    }
+
+    #[test]
+    fn file_rules_match_like_claude_read_edit_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join("src/deep")).unwrap();
+        std::fs::create_dir_all(root.join("secret")).unwrap();
+        let abs = |rel: &str| format!("/{}", root.join(rel).display());
+        let rules = set(
+            &[&format!("Edit({})", abs("src/**")), &format!("Read({})", abs("**")), "Write(notes/**)"],
+            &[&format!("Read({})", abs("secret/**"))],
+            &[&format!("Edit({})", abs("src/locked.rs"))],
+        );
+        let at = |rel: &str| root.join(rel);
+        let decide = |request: &PermissionRequest| rules.decide_in(request, Some(&root));
+        let allowed = |r: &PermissionRequest| matches!(decide(r), RuleDecision::Allow(_));
+        // Edit covers edit, write and delete.
+        for access in [FileAccess::Edit, FileAccess::Write, FileAccess::Delete] {
+            assert!(allowed(&file(access, &[&at("src/a.rs"), &at("src/deep/b.rs")])), "{access:?}");
+        }
+        assert!(allowed(&file(FileAccess::Read, &[&at("src/a.rs"), &at("README.md")])));
+        // Every path needs a rule.
+        assert_eq!(decide(&file(FileAccess::Edit, &[&at("src/a.rs"), &at("Cargo.toml")])), RuleDecision::Ask);
+        // `..` can't climb out of a rule's directory.
+        assert_eq!(decide(&file(FileAccess::Edit, &[&at("src/../Cargo.toml")])), RuleDecision::Ask);
+        // Deny and ask beat allow.
+        assert_eq!(
+            decide(&file(FileAccess::Read, &[&at("secret/key")])),
+            RuleDecision::Deny(format!("Read({})", abs("secret/**")))
+        );
+        assert_eq!(decide(&file(FileAccess::Edit, &[&at("src/locked.rs")])), RuleDecision::Ask);
+        // Relative rules resolve against the working directory; Write covers
+        // writes only.
+        assert!(allowed(&file(FileAccess::Write, &[&at("notes/today.md")])));
+        assert_eq!(decide(&file(FileAccess::Delete, &[&at("notes/today.md")])), RuleDecision::Ask);
+        assert_eq!(rules.decide(&file(FileAccess::Write, &[&at("notes/today.md")])), RuleDecision::Ask);
+        // With no working directory, a relative deny still applies.
+        let relative_deny = set(&["Edit"], &["Edit(notes/**)"], &[]);
+        assert!(matches!(relative_deny.decide(&file(FileAccess::Edit, &[&at("src/a.rs")])), RuleDecision::Deny(_)));
+        // A bare tool rule covers its whole kind.
+        let bare = set(&["Edit"], &[], &[]);
+        assert!(matches!(bare.decide(&file(FileAccess::Delete, &[&at("x")])), RuleDecision::Allow(_)));
+        assert_eq!(bare.decide(&file(FileAccess::Read, &[&at("x")])), RuleDecision::Ask);
+        // The rules file always asks.
+        let all = set(&["Edit(//**)", "Read(//**)"], &[], &[]);
+        assert_eq!(all.decide(&file(FileAccess::Edit, &[Path::new("/Users/d/.mast/settings.json")])), RuleDecision::Ask);
+        // Claude's file tools carry no path: a path deny keeps them asking.
+        assert_eq!(rules.decide(&PermissionRequest::Tool { name: "Read".into() }), RuleDecision::Ask);
+        assert_eq!(
+            set(&["Edit"], &["Edit(//x/**)"], &[]).decide(&PermissionRequest::Tool { name: "MultiEdit".into() }),
+            RuleDecision::Ask
+        );
+        assert!(rules.unsupported.is_empty());
+    }
+
+    #[test]
+    fn workspace_reads_are_a_default_and_writes_still_ask() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let main = root.join("main");
+        let other = root.join("other-worktree");
+        std::fs::create_dir_all(&main).unwrap();
+        let git = |args: &[&str]| {
+            let status = mast_harness::git_command()
+                .arg("-C")
+                .arg(&main)
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(status.status.success(), "{args:?}: {}", String::from_utf8_lossy(&status.stderr));
+        };
+        git(&["init", "-q"]);
+        git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"]);
+        git(&["worktree", "add", "-q", other.to_str().unwrap()]);
+        std::fs::create_dir_all(root.join("elsewhere")).unwrap();
+        let rules = with_defaults(&[], &[], &[]);
+        let decide = |request: &PermissionRequest| rules.decide_in(request, Some(&main));
+        assert_eq!(
+            decide(&file(FileAccess::Read, &[&main.join("src/lib.rs"), &other.join("Cargo.toml")])),
+            RuleDecision::Allow(vec![format!("Read(<workspace>/**){DEFAULT_RULE_MARK}")])
+        );
+        assert_eq!(decide(&file(FileAccess::Read, &[&root.join("elsewhere/x")])), RuleDecision::Ask);
+        assert_eq!(decide(&file(FileAccess::Read, &[&main.join("../elsewhere/x")])), RuleDecision::Ask);
+        for access in [FileAccess::Edit, FileAccess::Write, FileAccess::Delete] {
+            assert_eq!(decide(&file(access, &[&main.join("src/lib.rs")])), RuleDecision::Ask, "{access:?}");
+            assert_eq!(decide(&file(access, &[&root.join("elsewhere/x")])), RuleDecision::Ask, "{access:?}");
+        }
+        // The harness vouching for its own roots is enough for reads only.
+        let inside = |access| PermissionRequest::File {
+            access,
+            paths: vec![root.join("elsewhere/x").to_string_lossy().into_owned()],
+            inside_workspace: true,
+        };
+        assert!(matches!(decide(&inside(FileAccess::Read)), RuleDecision::Allow(_)));
+        assert_eq!(decide(&inside(FileAccess::Write)), RuleDecision::Ask);
+        // Off with the other defaults, and never without a working directory.
+        let off = set(&[], &[], &[]);
+        assert_eq!(off.decide_in(&file(FileAccess::Read, &[&main.join("a")]), Some(&main)), RuleDecision::Ask);
+        assert_eq!(rules.decide(&file(FileAccess::Read, &[&main.join("a")])), RuleDecision::Ask);
+    }
+
+    #[test]
+    fn file_suggestions_cover_the_directory() {
+        let request = file(FileAccess::Edit, &[Path::new("/w/repo/src/a.rs"), Path::new("/w/repo/src/deep/b.rs")]);
+        assert_eq!(suggest_rule(&request).as_deref(), Some("Edit(//w/repo/src/**)"));
+        assert_eq!(rule_covers("Edit(//w/repo/src/**)", &request), Ok(true));
+        let write = file(FileAccess::Write, &[Path::new("/w/repo/new.md")]);
+        assert_eq!(suggest_rule(&write).as_deref(), Some("Edit(//w/repo/**)"));
+        assert_eq!(rule_covers("Edit(//w/repo/**)", &write), Ok(true));
+        let read = file(FileAccess::Read, &[Path::new("/w/other/x.rs")]);
+        assert_eq!(suggest_rule(&read).as_deref(), Some("Read(//w/other/**)"));
+        assert_eq!(rule_covers("Read(//w/other/**)", &read), Ok(true));
+        assert_eq!(rule_covers("Read(//w/other/**)", &write), Ok(false));
+        // Never the root, never a relative path, never `..`.
+        assert_eq!(suggest_rule(&file(FileAccess::Edit, &[Path::new("/x")])), None);
+        assert_eq!(suggest_rule(&file(FileAccess::Edit, &[Path::new("/a/x"), Path::new("/b/y")])), None);
+        assert_eq!(suggest_rule(&file(FileAccess::Edit, &[Path::new("rel/x")])), None);
+        assert_eq!(suggest_rule(&file(FileAccess::Edit, &[Path::new("/w/../etc/x")])), None);
     }
 }

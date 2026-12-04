@@ -334,6 +334,7 @@ pub mod process;
 mod quota_error;
 pub mod redact;
 mod scratch;
+pub mod shell_commands;
 pub mod shell_env;
 pub mod soak;
 pub mod user_mast_servers;

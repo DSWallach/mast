@@ -10,13 +10,10 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::io::Read as _;
 use std::path::Path;
-use std::sync::LazyLock;
+#[cfg(test)]
+use mast_harness::shell_commands::is_alarm_wrapper;
+pub(crate) use mast_harness::shell_commands::{CommandSegment, normalize_segment, parse_command, parse_command_with};
 
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct CommandSegment {
-    pub argv: Vec<String>,
-    pub pipeline_input: bool,
-}
 
 /// Whether `text` holds a control, bidirectional or invisible character: one that could make
 /// what a person reads differ from what runs.
@@ -149,50 +146,6 @@ pub(crate) fn validate_build_argv(argv: &[String]) -> Result<(), &'static str> {
     }
 }
 
-/// Strip only wrappers whose entire behavior is known. Keep assignments for
-/// safety checks and for rules that require isolated configuration directories.
-pub(crate) fn normalize_segment(segment: &CommandSegment) -> Option<(Vec<String>, Vec<String>)> {
-    let mut argv = segment.argv.as_slice();
-    let mut assignments = Vec::new();
-    while let Some(word) = argv.first() {
-        if !is_assignment(word) {
-            break;
-        }
-        assignments.push(word.clone());
-        argv = &argv[1..];
-    }
-    if argv.starts_with(&["caffeinate".into(), "-i".into()]) {
-        argv = &argv[2..];
-    }
-    if argv.len() >= 4 && argv[0] == "perl" && argv[1] == "-e" && is_alarm_wrapper(&argv[2]) {
-        argv = &argv[3..];
-    }
-    if argv.is_empty() || is_shell(argv) {
-        return None;
-    }
-    Some((assignments, argv.to_vec()))
-}
-
-fn is_assignment(word: &str) -> bool {
-    let Some((name, _)) = word.split_once('=') else {
-        return false;
-    };
-    let mut chars = name.chars();
-    chars
-        .next()
-        .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
-        && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
-}
-
-fn is_alarm_wrapper(script: &str) -> bool {
-    let Some(seconds) = script
-        .strip_prefix("alarm ")
-        .and_then(|s| s.strip_suffix("; exec @ARGV"))
-    else {
-        return false;
-    };
-    !seconds.is_empty() && seconds.bytes().all(|c| c.is_ascii_digit())
-}
 
 /// Return one matching rule per executable segment. Unknown syntax fails closed.
 /// The caller must apply the safety rails before acting on this result.
@@ -1027,227 +980,12 @@ fn cargo_configuration_is_safe(argv: &[String]) -> bool {
     true
 }
 
-/// Parse a provider command into all executable segments, or reject ambiguous syntax.
-pub(crate) fn parse_command(command: &Value) -> Option<Vec<CommandSegment>> {
-    parse_command_with(command, false, &mut Vec::new())
-}
-
 /// Approval rules also accept log redirects and quoted operators, which user
 /// permission rules do not. The caller must check the returned log targets.
 fn parse_approval_command(command: &Value) -> Option<(Vec<CommandSegment>, Vec<String>)> {
     let mut logs = Vec::new();
     let segments = parse_command_with(command, true, &mut logs)?;
     Some((segments, logs))
-}
-
-fn parse_command_with(
-    command: &Value,
-    approval: bool,
-    logs: &mut Vec<String>,
-) -> Option<Vec<CommandSegment>> {
-    match command {
-        Value::String(script) => {
-            if let Some(argv) = parse_shell_invocation(script) {
-                return parse_argv(argv, approval, logs);
-            }
-            let segments = parse_script(script, approval, logs)?;
-            if segments.len() == 1 && is_shell(&segments[0].argv) {
-                parse_argv(segments.into_iter().next()?.argv, approval, logs)
-            } else {
-                Some(segments)
-            }
-        }
-        Value::Array(values) => {
-            let argv: Vec<String> = values
-                .iter()
-                .map(|v| v.as_str().map(str::to_owned))
-                .collect::<Option<_>>()?;
-            parse_argv(argv, approval, logs)
-        }
-        _ => None,
-    }
-}
-
-// A provider may serialize a shell invocation as one string. Decode only a
-// simple invocation: no outer shell expansion, control operators, or redirects.
-fn parse_shell_invocation(script: &str) -> Option<Vec<String>> {
-    let mut quote = None;
-    let mut escaped = false;
-    for c in script.chars() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if quote != Some('\'') && c == '\\' {
-            escaped = true;
-            continue;
-        }
-        match (quote, c) {
-            (None, '\'' | '"') => quote = Some(c),
-            (Some(q), c) if q == c => quote = None,
-            (None, ';' | '|' | '&' | '<' | '>' | '\n' | '\r' | '$' | '`') => return None,
-            (Some('"'), '$' | '`') => return None,
-            _ => {}
-        }
-    }
-    if quote.is_some() || escaped {
-        return None;
-    }
-    let argv = shell_words::split(script).ok()?;
-    is_shell(&argv).then_some(argv)
-}
-
-fn parse_argv(
-    argv: Vec<String>,
-    approval: bool,
-    logs: &mut Vec<String>,
-) -> Option<Vec<CommandSegment>> {
-    if is_shell(&argv) {
-        return parse_script(&argv[2], approval, logs);
-    }
-    if argv.is_empty() {
-        return None;
-    }
-    Some(vec![CommandSegment {
-        argv,
-        pipeline_input: false,
-    }])
-}
-
-fn is_shell(argv: &[String]) -> bool {
-    argv.len() == 3
-        && matches!(argv[0].as_str(), "/bin/zsh" | "/bin/bash" | "/bin/sh")
-        && matches!(argv[1].as_str(), "-c" | "-lc")
-}
-
-fn parse_script(
-    script: &str,
-    approval: bool,
-    logs: &mut Vec<String>,
-) -> Option<Vec<CommandSegment>> {
-    let stripped;
-    let script = if approval {
-        stripped = strip_log_redirects(script, logs);
-        stripped.as_str()
-    } else {
-        script
-    };
-    // Do not attempt shell expansion, escaping, comments, redirection, globbing,
-    // command substitution or compound commands. For approval rules, quotes make
-    // the remaining operators literal. Backquotes and backslashes are always rejected.
-    let mut quote = None;
-    for c in script.chars() {
-        if matches!(c, '`' | '\\' | '\r' | '\0') {
-            return None;
-        }
-        match quote {
-            Some(q) if c == q => quote = None,
-            Some(_) if approval => {}
-            None if c == '\'' || c == '"' => quote = Some(c),
-            _ if matches!(
-                c,
-                '<' | '>' | '*' | '?' | '[' | ']' | '{' | '}' | '(' | ')' | '#'
-            ) =>
-            {
-                return None;
-            }
-            _ => {}
-        }
-    }
-    // Only standalone assignment words can contain this expansion. In
-    // particular, a single-quoted value is literal in the shell, not $PWD.
-    if script.contains('$') {
-        let assignment = regex::Regex::new(r#"(?:^|[\s;])[_a-zA-Z][_a-zA-Z0-9]*=(?:\"\$PWD(?:/[a-zA-Z0-9_.-]+)*\"|\$PWD(?:/[a-zA-Z0-9_.-]+)*)(?:\s|$)"#).ok()?;
-        let covered: Vec<_> = assignment.find_iter(script).collect();
-        if script.match_indices('$').any(|(index, _)| {
-            !covered
-                .iter()
-                .any(|m| m.start() <= index && index < m.end())
-        }) {
-            return None;
-        }
-    }
-    let mut segments = Vec::new();
-    let mut start = 0;
-    let mut quote = None;
-    let mut pipeline_input = false;
-    let mut chars = script.char_indices().peekable();
-    while let Some((index, c)) = chars.next() {
-        if let Some(q) = quote {
-            if c == q {
-                quote = None;
-            }
-            continue;
-        }
-        if c == '\'' || c == '"' {
-            quote = Some(c);
-            continue;
-        }
-        if matches!(c, ';' | '\n' | '|' | '&') {
-            let next_is_same = chars.peek().is_some_and(|(_, next)| *next == c);
-            let length = if c == '&' && next_is_same {
-                chars.next();
-                2
-            } else {
-                1
-            };
-            if (c == '&' && length == 1) || (c == '|' && next_is_same) {
-                return None;
-            }
-            let argv = shell_words::split(script[start..index].trim()).ok()?;
-            if argv.is_empty() {
-                return None;
-            }
-            segments.push(CommandSegment {
-                argv,
-                pipeline_input,
-            });
-            pipeline_input = c == '|';
-            start = index + length;
-        }
-    }
-    if quote.is_some() {
-        return None;
-    }
-    let argv = shell_words::split(script[start..].trim()).ok()?;
-    if argv.is_empty() {
-        return None;
-    }
-    segments.push(CommandSegment {
-        argv,
-        pipeline_input,
-    });
-    Some(segments)
-}
-
-/// Remove `> /tmp/<name> 2>&1` where it ends a segment outside quotes, and
-/// collect the targets. Agents log long runs this way. Only spaces and tabs
-/// count as separators, because the shell splits words on nothing else.
-fn strip_log_redirects(script: &str, logs: &mut Vec<String>) -> String {
-    static REDIRECT: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(
-            r"[ \t]> ?((?:/private)?/tmp/[A-Za-z0-9_][A-Za-z0-9_.-]*) 2>&1([ \t]*(?:;|&&|\n|$))",
-        )
-        .expect("valid log redirect pattern")
-    });
-    let mut stripped = String::with_capacity(script.len());
-    let mut last = 0;
-    for captures in REDIRECT.captures_iter(script) {
-        let (Some(whole), Some(target), Some(end)) =
-            (captures.get(0), captures.get(1), captures.get(2))
-        else {
-            continue;
-        };
-        if !outside_quotes(&script[..whole.start()]) {
-            continue;
-        }
-        logs.push(target.as_str().to_owned());
-        stripped.push_str(&script[last..whole.start()]);
-        stripped.push_str(end.as_str());
-        last = whole.end();
-    }
-    stripped.push_str(&script[last..]);
-    stripped
 }
 
 /// A log target may be missing or a regular file the engine's user owns.
@@ -1263,19 +1001,6 @@ fn owned_by_current_user(meta: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
     // SAFETY: geteuid has no preconditions and cannot fail.
     meta.uid() == unsafe { libc::geteuid() }
-}
-
-fn outside_quotes(prefix: &str) -> bool {
-    let mut quote = None;
-    for c in prefix.chars() {
-        match quote {
-            Some(q) if c == q => quote = None,
-            Some(_) => {}
-            None if c == '\'' || c == '"' => quote = Some(c),
-            None => {}
-        }
-    }
-    quote.is_none()
 }
 
 #[cfg(test)]
@@ -1365,9 +1090,11 @@ mod tests {
     fn rejects_ambiguous_shell_constructs() {
         for script in [
             "cargo test;",
-            "cargo test || echo no",
             "cargo test & echo no",
+            "cargo test |& tee out",
             "cargo test > out",
+            "cargo test 2> err",
+            "cargo test >/dev/nullx",
             "cargo test $(touch x)",
             "cargo test `touch x`",
             "cargo test \\\nrm x",
@@ -2118,15 +1845,32 @@ mod tests {
     }
 
     #[test]
-    fn permission_rules_parse_strictly() {
+    fn permission_rules_parse_writes_strictly_and_quotes_literally() {
         for command in [
             "cargo test > /tmp/a.log 2>&1",
-            "awk 'BEGIN{system(\"x\")}'",
-            "find . -name '*.rs'",
-            "rg '(a|b)'",
+            "find . -name *.rs",
+            "echo \"$HOME\"",
+            "echo 'a' \\; ls",
         ] {
             assert!(parse_command(&json!(command)).is_none(), "{command}");
         }
+        let argv = |command: &str| {
+            parse_command(&json!(command))
+                .unwrap_or_else(|| panic!("{command}"))
+                .into_iter()
+                .map(|s| s.argv)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(argv("find . -name '*.rs'"), [["find", ".", "-name", "*.rs"]]);
+        assert_eq!(argv("rg '(a|b)' x"), [["rg", "(a|b)", "x"]]);
+        assert_eq!(argv("sed -n 's/\\./x/p' f"), [["sed", "-n", "s/\\./x/p", "f"]]);
+        assert_eq!(argv("awk '{print $1}' f"), [["awk", "{print $1}", "f"]]);
+        assert_eq!(argv("cargo test || echo no"), [vec!["cargo", "test"], vec!["echo", "no"]]);
+        assert_eq!(argv("ls 2>/dev/null; ls >/dev/null 2>&1"), [["ls"], ["ls"]]);
+        assert_eq!(argv("/usr/bin/bash -lc 'ls | wc -l'"), [vec!["ls"], vec!["wc", "-l"]]);
+        let segments = parse_command(&json!("a || b | c")).unwrap();
+        assert!(!segments[1].pipeline_input);
+        assert!(segments[2].pipeline_input);
     }
 
     #[test]

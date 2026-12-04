@@ -558,6 +558,40 @@ pub enum PermissionRequest {
     /// An MCP tool named the OpenCode way: server and tool joined by `_`,
     /// which can't be split back apart reliably.
     McpToolJoined { name: String },
+    /// A file operation on absolute paths: Codex's file changes and
+    /// file-system permission requests. Decided by `Read(...)`, `Edit(...)`
+    /// and `Write(...)` rules.
+    File {
+        access: FileAccess,
+        paths: Vec<String>,
+        /// The harness found every path inside the run's workspace roots.
+        /// `false` when unknown; the engine then checks the paths itself.
+        #[serde(default, rename = "insideWorkspace")]
+        inside_workspace: bool,
+    },
+}
+
+/// What a [`PermissionRequest::File`] does to its paths, weakest first (the
+/// derived order is the strength a combined request takes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FileAccess {
+    Read,
+    Edit,
+    Write,
+    Delete,
+}
+
+impl FileAccess {
+    /// The verb for prompts and refusals.
+    pub fn verb(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Edit => "edit",
+            Self::Write => "write",
+            Self::Delete => "delete",
+        }
+    }
 }
 
 /// Preserve the provider's command representation without splitting shell text.
