@@ -1,8 +1,8 @@
+- Quota behaviour change, pinned policy: under the pinned (freeze) quota policy, the hard-cap drain no longer moves a worker to another provider at a turn boundary. Pinned work now stays on its provider and waits for room, as the policy says. Before, a worker was moved whenever another provider happened to have a reading with room. The balanced policy and an explicit worker swap are unchanged.
 - Tests and hand-off: engine tests that failed under desktop load now wait for events instead of wall-clock time.
   - Automatic hand-off, missed under load: a fresh harness session cleared the chat's context usage only once its driver started, after the turn already showed as in flight. A usage report written in between was wiped, the turn was judged with no usage, and the hand-off never fired. The clear now happens before the run is published.
   - Automatic hand-off, late usage: a turn judged before its context usage arrived was marked judged for good. Usage that settles after the turn ends is now judged on the next recheck, and the "did not report its context window" notice is written once per turn.
   - Hand-off: rows held behind a successor's pending command now move forward as soon as the successor drains it, via a kick from the drain. A missed kick still lands on a backoff that is now capped at 8 s, where before it doubled up to 60 s.
-  - Quota, pinned policy: under the pinned (freeze) quota policy, the hard-cap drain no longer moves a worker to another provider at a turn boundary. Pinned work now stays on its provider and waits for room, as the policy says. Before, a worker was moved whenever another provider happened to have a reading with room.
   - Archived side chats: an archived side chat no longer re-drains its queue.
   - Wall-clock budget tests:
     - The tests: `mutations_stay_fast_on_a_large_local_registry`, `checkout_index_budget_and_no_changes` and `layout_budget_reuses_revision_and_bucket`.
