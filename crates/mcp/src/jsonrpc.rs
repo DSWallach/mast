@@ -62,6 +62,19 @@ Admin (user-granted only): `work_outline_admin` batches Space-wide outline \
 changes; bulk ones need the user's approval first.";
 
 const WORKER_INSTRUCTIONS: &str = mast_proto::context_slice::WORKER_ROLE_PROMPT;
+const VERIFIER_INSTRUCTIONS: &str = mast_proto::context_slice::VERIFIER_ROLE_PROMPT;
+
+/// The server instructions for a role: Workers and Verifiers get a text that
+/// names only tools in their catalog.
+fn instructions_for(role: Option<mast_proto::AgentRoleProfile>) -> &'static str {
+    if worker_catalog(role) {
+        WORKER_INSTRUCTIONS
+    } else if role == Some(mast_proto::AgentRoleProfile::Verifier) {
+        VERIFIER_INSTRUCTIONS
+    } else {
+        INSTRUCTIONS
+    }
+}
 
 fn profile_from_env() -> ToolCatalogProfile {
     match std::env::var("MAST_MCP_CATALOG").as_deref() {
@@ -205,7 +218,7 @@ async fn handle_request_with_catalog(
                         "name": "mast",
                         "version": env!("CARGO_PKG_VERSION"),
                     },
-                    "instructions": if worker_catalog(role) { WORKER_INSTRUCTIONS } else { INSTRUCTIONS },
+                    "instructions": instructions_for(role),
                 }),
             )
         }
@@ -314,7 +327,7 @@ fn error_response(id: Value, code: i64, message: &str) -> Value {
 
 #[cfg(test)]
 mod instructions_tests {
-    use super::{INSTRUCTIONS, WORKER_INSTRUCTIONS};
+    use super::{INSTRUCTIONS, VERIFIER_INSTRUCTIONS, WORKER_INSTRUCTIONS, instructions_for};
 
     /// Claude Code cuts MCP instructions at about 2000 characters.
     const BUDGET: usize = 1900;
@@ -322,11 +335,21 @@ mod instructions_tests {
     #[test]
     fn instructions_fit_the_truncation_budget() {
         assert!(WORKER_INSTRUCTIONS.chars().count() <= BUDGET);
+        assert!(VERIFIER_INSTRUCTIONS.chars().count() <= BUDGET);
         let chars = INSTRUCTIONS.chars().count();
         assert!(
             chars <= BUDGET,
             "INSTRUCTIONS is {chars} characters; budget {BUDGET}"
         );
+    }
+
+    #[test]
+    fn verifiers_and_workers_get_their_own_instructions() {
+        use mast_proto::AgentRoleProfile;
+        assert_eq!(instructions_for(Some(AgentRoleProfile::Verifier)), VERIFIER_INSTRUCTIONS);
+        assert_eq!(instructions_for(Some(AgentRoleProfile::Worker)), WORKER_INSTRUCTIONS);
+        assert_eq!(instructions_for(Some(AgentRoleProfile::Manager)), INSTRUCTIONS);
+        assert_eq!(instructions_for(None), INSTRUCTIONS);
     }
 
     #[test]
