@@ -105,6 +105,9 @@ steps:
       visible: "#work-item-start-chat"
       timeout_ms: 10000
     caption: The project's details are open.
+  # The item page holds Required actions, Chats and Items above Directives, so it starts below the window.
+  - scroll: { at: "#work-item-details", dy: -1000 }
+    caption: Scroll the item page down to its Directives section.
   - click: "#detail-section-directives-toggle"
     caption: Open the Directives section.
   - expect:
