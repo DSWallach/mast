@@ -977,6 +977,27 @@ pub(super) fn directive_catalog() -> Vec<ToolDef> {
             }}),
         },
         ToolDef {
+            name: agent_tool_names::DIRECTIVE_LIFETIME_GET,
+            description: "How long new directives last here: the lifetime at item, Space and global level and which one applies.",
+            input_schema: json!({"type":"object","properties":{
+                "workItemId":{"type":"string"}
+            }}),
+        },
+        ToolDef {
+            name: agent_tool_names::DIRECTIVE_LIFETIME_SET,
+            description: "Set or clear the directive lifetime (1 h to 90 d) at global, space or item level. Only when David asked: cite sourceMessageId.",
+            input_schema: json!({"type":"object","properties":{
+                "level":{"type":"string","enum":["global","space","item"]},
+                "workItemId":{"type":"string"},
+                "days":{"type":"integer"},
+                "hours":{"type":"integer"},
+                "clear":{"type":"boolean"},
+                "sourceMessageId":{"type":"string"},
+                "sourceExcerpt":{"type":"string"},
+                "idempotencyKey":{"type":"string"}
+            },"required":["level","sourceMessageId","idempotencyKey"]}),
+        },
+        ToolDef {
             name: agent_tool_names::DIRECTIVE_RECORD_COPY,
             description: "Record where you copied a directive's text so it can be retired later.",
             input_schema: json!({"type":"object","properties":{
@@ -1083,6 +1104,12 @@ pub(crate) fn tool_visible(role: Option<AgentRoleProfile>, name: &str) -> bool {
                     | AgentRoleProfile::SpaceManager
             )
         ),
+        // D3: Leads, workers and reviewers read the lifetime; only a
+        // Manager or Coordinator sets it (the engine checks the role and the
+        // cited message).
+        agent_tool_names::DIRECTIVE_LIFETIME_SET => {
+            matches!(role, None | Some(AgentRoleProfile::Manager))
+        }
         _ if worker_catalog(role) => WORKER_TOOLS.contains(&name),
         name if matches!(
             role,

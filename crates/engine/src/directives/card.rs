@@ -699,6 +699,8 @@ pub fn run_pass(workspace: &WorkspaceHost, now_ms: i64, seen: &mut Seen) -> Repo
         // The host migrates the Space's ledger to v2 first (T5); a no-op
         // once nothing is left on the first model.
         super::migrate::run_space(workspace, &space.id, &space.device_id, now_ms);
+        // Then it keeps every dated lapse on the configured lifetime (T15).
+        super::lapse::run_space(workspace, &space.id, &space.device_id, now_ms);
         let report = reconcile_with(workspace, &space.id, now_ms, seen);
         total.absorb(&report);
     }

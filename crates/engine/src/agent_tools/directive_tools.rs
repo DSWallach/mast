@@ -17,7 +17,8 @@ use std::collections::BTreeSet;
 
 use chrono::Utc;
 use mast_proto::directives::{
-    DirectiveCopyKind, DirectiveExpiry, DirectiveKind, DirectiveOverrides, DirectiveScope,
+    DirectiveCopyKind, DirectiveExpiry, DirectiveKind, DirectiveLifetime, DirectiveLifetimeLevel, DirectiveOverrides,
+    DirectiveScope, LapseBasis, SetDirectiveLifetimeParams, check_lifetime_ms, format_duration_ms,
     DirectiveSource, DirectiveView, DirectiveWeight, LEDGER_VERSION_2, ProposeDirectiveParams, RecordDirectiveCopyParams, contains_excerpt,
     find_directive, limits, roles as directive_roles, text_hash,
 };
@@ -172,6 +173,39 @@ fn widening(
 }
 
 /// The compact form agents read.
+/// The item a directive resolves its lifetime against (T15 R2): its scope
+/// item, else its project item, else none (the Space).
+fn lifetime_item(view: &DirectiveView) -> Option<&str> {
+    match (&view.scope.scope, &view.scope.work_item_id) {
+        (mast_proto::directives::DirectiveScopeKind::WorkItem, Some(item)) => Some(item.as_str()),
+        _ => view.project_item_id.as_deref(),
+    }
+}
+
+/// The lapse fields of a list entry in force (T15): `lapse` (at,
+/// itemCompleted or commitLanded), `lapsesAt`, `lapseBasis` and, for a row
+/// on the lifetime, `lapseSource` (builtin, global, space or item:<id>).
+fn add_lapse(entry: &mut Value, view: &DirectiveView, lifetime: &dyn Fn(&DirectiveView) -> DirectiveLifetime) {
+    if !view.in_force() {
+        return;
+    }
+    let Some(kind) = view.lapse_kind() else { return };
+    entry["lapse"] = json!(kind);
+    if let Some(at) = view.lapses_at() {
+        entry["lapsesAt"] = json!(at);
+    }
+    match &view.lapse_basis {
+        Some(basis @ LapseBasis::Default { .. }) if view.kind != DirectiveKind::Override => {
+            entry["lapseBasis"] = json!(basis.as_str());
+            let lifetime = lifetime(view);
+            entry["lapseSource"] = json!(lifetime.source.label());
+            entry["lifetime"] = json!(format_duration_ms(lifetime.ms));
+        }
+        Some(basis) => entry["lapseBasis"] = json!(basis.as_str()),
+        None => {}
+    }
+}
+
 fn entry(view: &DirectiveView, views: &[DirectiveView]) -> Value {
     let mut entry = json!({
         "id": view.id,
@@ -437,8 +471,25 @@ impl AgentToolsService {
             .filter(|v| ancestry.as_deref().is_none_or(|a| applies_to(v, a)))
             .filter(|v| topic.as_deref().is_none_or(|t| v.topic == t))
             .collect();
+        let lifetimes = std::cell::RefCell::new(std::collections::BTreeMap::<Option<String>, DirectiveLifetime>::new());
+        let lifetime = |view: &DirectiveView| -> DirectiveLifetime {
+            let item = lifetime_item(view).map(str::to_owned);
+            lifetimes
+                .borrow_mut()
+                .entry(item.clone())
+                .or_insert_with(|| context.workspace.directive_lifetime_levels(space_id, item.as_deref()).resolved)
+                .clone()
+        };
         let pick = |filter: &dyn Fn(&DirectiveView) -> bool| -> Vec<Value> {
-            relevant.iter().filter(|v| filter(v)).map(|v| entry(v, &views)).collect()
+            relevant
+                .iter()
+                .filter(|v| filter(v))
+                .map(|v| {
+                    let mut entry = entry(v, &views);
+                    add_lapse(&mut entry, v, &lifetime);
+                    entry
+                })
+                .collect()
         };
         let mut result = json!({
             "inForce": pick(&|v: &DirectiveView| v.in_force()),
@@ -453,6 +504,86 @@ impl AgentToolsService {
             result["rejected"] = json!(pick(&|v: &DirectiveView| matches_status(v, Some("rejected"))));
         }
         Ok(result)
+    }
+
+    /// `directive_lifetime_get`: the directive lifetime at each level for an
+    /// item (default: the caller's) and what a new directive there gets.
+    pub(super) fn directive_lifetime_get(&self, context: &CallContext, arguments: &Value) -> Result<Value, AgentToolError> {
+        let args: LifetimeGetArgs = parse_args(arguments)?;
+        let space_id = &context.grant.space_id;
+        let item = non_empty(args.work_item_id).or_else(|| context.current_item_id());
+        if let Some(item) = &item
+            && context.workspace.item_ancestry(space_id, item).0.is_empty()
+        {
+            return Err(AgentToolError::invalid("workItemId is not an item in your Space"));
+        }
+        Ok(lifetime_reply(&context.workspace.directive_lifetime_levels(space_id, item.as_deref())))
+    }
+
+    /// `directive_lifetime_set` (D3): a Manager or Coordinator sets or
+    /// clears the lifetime at one level, only on a message David typed in
+    /// its own chat asking for it (verified against the transcript). Leads,
+    /// workers and reviewers read it; they cannot set it.
+    pub(super) fn directive_lifetime_set(&self, context: &CallContext, arguments: &Value) -> Result<Value, AgentToolError> {
+        let args: LifetimeSetArgs = parse_args(arguments)?;
+        let operation_id = context.operation_id(arguments)?;
+        let role = self.catalog_role(context);
+        let coordinator = matches!(role, Some(mast_proto::AgentRoleProfile::Manager))
+            || (role.is_none() && crate::coordinator_handoff::has_live_workers(&context.workspace, &context.grant.chat_id));
+        if !coordinator {
+            return Err(AgentToolError::refused(
+                super::AgentToolErrorCode::Forbidden,
+                "Only David, a Manager or a Coordinator sets the directive lifetime; ask your coordinator to relay the request",
+            ));
+        }
+        let level = match args.level.trim() {
+            "global" => DirectiveLifetimeLevel::Global,
+            "space" => DirectiveLifetimeLevel::Space,
+            "item" => DirectiveLifetimeLevel::Item,
+            other => return Err(AgentToolError::invalid(format!("level must be global, space or item, not {other:?}"))),
+        };
+        let work_item_id = match level {
+            DirectiveLifetimeLevel::Item => Some(
+                non_empty(args.work_item_id)
+                    .or_else(|| context.current_item_id())
+                    .ok_or_else(|| AgentToolError::invalid("level item needs workItemId"))?,
+            ),
+            _ if non_empty(args.work_item_id).is_some() => {
+                return Err(AgentToolError::invalid("only level item takes workItemId"));
+            }
+            _ => None,
+        };
+        let lifetime_ms = match (args.days, args.hours, args.clear) {
+            (_, _, true) if args.days.is_some() || args.hours.is_some() => {
+                return Err(AgentToolError::invalid("pass days or hours, or clear: true, not both"));
+            }
+            (_, _, true) => None,
+            (Some(days), None, false) => Some(days.saturating_mul(24 * 60 * 60 * 1000)),
+            (None, Some(hours), false) => Some(hours.saturating_mul(60 * 60 * 1000)),
+            _ => return Err(AgentToolError::invalid("pass exactly one of days or hours (or clear: true)")),
+        };
+        if let Some(ms) = lifetime_ms {
+            check_lifetime_ms(ms).map_err(AgentToolError::invalid)?;
+        }
+        let message_id = non_empty(args.source_message_id).ok_or_else(|| {
+            AgentToolError::invalid("sourceMessageId is required: cite the message where David asked for this lifetime")
+        })?;
+        let (citation, _) = self
+            .verify_cited_message(&context.grant.chat_id, message_id.trim(), args.source_excerpt.as_deref())
+            .map_err(|reason| AgentToolError::invalid(format!("Not set: {reason}")))?;
+        let mutation = WorkOutlineMutation::SetDirectiveLifetime(Box::new(SetDirectiveLifetimeParams {
+            space_id: context.grant.space_id.clone(),
+            level,
+            work_item_id: work_item_id.clone(),
+            lifetime_ms,
+            citation: Some(citation),
+            operation_id,
+        }));
+        self.apply(context, &mutation)?;
+        let levels = context.workspace.directive_lifetime_levels(&context.grant.space_id, work_item_id.as_deref());
+        let mut reply = lifetime_reply(&levels);
+        reply["note"] = json!("Set. Directives on the lifetime were re-dated; dates David chose and overrides were not.");
+        Ok(reply)
     }
 
     pub(super) fn directive_record_copy(&self, context: &CallContext, arguments: &Value) -> Result<Value, AgentToolError> {
@@ -480,4 +611,42 @@ impl AgentToolsService {
             "label": directive.label,
         }))
     }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LifetimeGetArgs {
+    #[serde(default)]
+    work_item_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LifetimeSetArgs {
+    level: String,
+    #[serde(default)]
+    work_item_id: Option<String>,
+    #[serde(default)]
+    days: Option<i64>,
+    #[serde(default)]
+    hours: Option<i64>,
+    #[serde(default)]
+    clear: bool,
+    #[serde(default)]
+    source_message_id: Option<String>,
+    #[serde(default)]
+    source_excerpt: Option<String>,
+}
+
+fn lifetime_reply(levels: &mast_doc::DirectiveLifetimeLevels) -> Value {
+    let ms = |v: Option<i64>| v.map(format_duration_ms);
+    json!({
+        "lifetime": format_duration_ms(levels.resolved.ms),
+        "lifetimeMs": levels.resolved.ms,
+        "source": levels.resolved.source.label(),
+        "global": ms(levels.global),
+        "space": ms(levels.space),
+        "items": levels.items.iter().map(|(id, v)| json!({ "workItemId": id, "lifetime": format_duration_ms(*v) })).collect::<Vec<_>>(),
+        "overrideLapse": "24 h after approval",
+    })
 }

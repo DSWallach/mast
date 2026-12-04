@@ -177,6 +177,12 @@ pub mod capabilities {
     /// `renew` and `seen` review actions, and lapses stored as `expiresWhen`.
     /// Clients offer the new kinds only to hosts that advertise it.
     pub const DIRECTIVE_LEDGER_V2: &str = "directive-ledger-v2";
+    /// The host resolves a configurable directive lifetime (T15): the
+    /// `directiveLifetimeMs` setting on work items, Space settings and the
+    /// global `preferences` row, the `setDirectiveLifetime` and
+    /// `reconcileDirectiveLapses` ops, and the `lapseBasis` directive field.
+    /// Clients send the setting only to hosts that advertise it.
+    pub const DIRECTIVE_LIFETIME_V1: &str = "directive-lifetime-v1";
     /// A paired-device listener answers `PeerKeyedCall`, `PeerCallOutcome` and
     /// `PeerCallAck` and serves only reads to a connection that is not the
     /// engine's own link. Agent writes go only to a peer that advertises it.
@@ -269,6 +275,7 @@ pub mod capabilities {
         USER_CONFIG_V1,
         DIRECTIVE_LEDGER_V2,
         SPACE_MANAGER_V1,
+        DIRECTIVE_LIFETIME_V1,
     ];
 
     pub fn current() -> Vec<String> {

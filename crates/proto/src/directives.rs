@@ -76,6 +76,11 @@ pub mod limits {
     /// Ledger v2: an approved override lapses this long after approval unless
     /// the user sets another time; Renew extends it by the same (D-106).
     pub const OVERRIDE_LAPSE_MS: i64 = 24 * 60 * 60 * 1000;
+    /// The shortest directive lifetime a setting may hold (T15, D5).
+    pub const MIN_LIFETIME_MS: i64 = 60 * 60 * 1000;
+    /// The longest directive lifetime a setting may hold (T15, D5). There is
+    /// no "never": directives are temporary by design (D-87).
+    pub const MAX_LIFETIME_MS: i64 = 90 * 24 * 60 * 60 * 1000;
     /// Ledger v2 write gate: a paired device counts only if it was seen this
     /// recently (or is the writing device), so an abandoned device row cannot
     /// hold the new kinds back for ever.
@@ -244,10 +249,25 @@ impl DirectiveWeight {
 }
 
 /// The lapse a ledger-v2 directive gets when it is created (`approved` false)
-/// or approved at `at` (D-99, D-106): an item-scoped row lapses when the item
-/// completes; an approved override `OVERRIDE_LAPSE_MS` after approval; any
-/// other `LAPSE_MS` after approval or creation.
+/// or approved at `at` (D-99, D-106) under the built-in lifetime: see
+/// [`default_lapse_for`].
 pub fn default_lapse(kind: DirectiveKind, scope: &DirectiveScope, approved: bool, at: i64) -> DirectiveExpiry {
+    default_lapse_for(kind, scope, approved, at, limits::LAPSE_MS)
+}
+
+/// The lapse a ledger-v2 directive gets when it is created (`approved` false)
+/// or approved at `at`: an item-scoped row lapses when the item completes
+/// (D-99); an approved override `OVERRIDE_LAPSE_MS` after approval (D-106,
+/// whatever the lifetime); any other row `lifetime_ms` (the resolved
+/// directive lifetime, T15) after approval or creation. An unapproved
+/// override keeps the built-in 7 days.
+pub fn default_lapse_for(
+    kind: DirectiveKind,
+    scope: &DirectiveScope,
+    approved: bool,
+    at: i64,
+    lifetime_ms: i64,
+) -> DirectiveExpiry {
     if kind == DirectiveKind::Override {
         let window = if approved { limits::OVERRIDE_LAPSE_MS } else { limits::LAPSE_MS };
         return DirectiveExpiry::At { at: at.saturating_add(window) };
@@ -256,18 +276,22 @@ pub fn default_lapse(kind: DirectiveKind, scope: &DirectiveScope, approved: bool
         (DirectiveScopeKind::WorkItem, Some(item)) => {
             DirectiveExpiry::ItemCompleted { work_item_id: item.clone() }
         }
-        _ => DirectiveExpiry::At { at: at.saturating_add(limits::LAPSE_MS) },
+        _ => DirectiveExpiry::At { at: at.saturating_add(lifetime_ms) },
     }
 }
 
-/// The lapse in effect for `record`. A ledger-v2 row approved on a device
-/// that does not write the approval-time lapse (a ledger-v1 device writes only
-/// the approval) still stores its creation default; it reads as the default
-/// from the approval instead, so an approved override still lapses 24 hours
-/// after approval and any other row 7 days after it. Legacy rows are as stored.
+/// The lapse in effect for `record`.
+///
+/// A row whose `lapseBasis` is `default` (T15) reads as stored: the writer
+/// (and the host's reconcile) keep its `at` at anchor plus the resolved
+/// lifetime. Any other ledger-v2 row approved on a device that does not write
+/// the approval-time lapse (a ledger-v1 device writes only the approval)
+/// still stores its creation default; it reads as the default from the
+/// approval instead, so an approved override still lapses 24 hours after
+/// approval and any other row 7 days after it. Legacy rows are as stored.
 pub fn effective_expiry(record: &DirectiveRecord) -> Option<DirectiveExpiry> {
     let stored = record.expires_when.clone();
-    if !record.is_v2() {
+    if !record.is_v2() || matches!(record.lapse_basis, Some(LapseBasis::Default { .. })) {
         return stored;
     }
     let Some(approval) = &record.approval else { return stored };
@@ -277,11 +301,111 @@ pub fn effective_expiry(record: &DirectiveRecord) -> Option<DirectiveExpiry> {
     stored
 }
 
-/// Renew: the `at` lapse moved one window later (D-99; an override by
-/// `OVERRIDE_LAPSE_MS`).
+/// Renew under the built-in lifetime: see [`renewed_lapse_for`].
 pub fn renewed_lapse(kind: DirectiveKind, current_at: i64) -> i64 {
-    let window = if kind == DirectiveKind::Override { limits::OVERRIDE_LAPSE_MS } else { limits::LAPSE_MS };
+    renewed_lapse_for(kind, current_at, limits::LAPSE_MS)
+}
+
+/// Renew: the `at` lapse moved one window later: `lifetime_ms` (the resolved
+/// directive lifetime, T15), or `OVERRIDE_LAPSE_MS` for an override (D-106).
+pub fn renewed_lapse_for(kind: DirectiveKind, current_at: i64, lifetime_ms: i64) -> i64 {
+    let window = if kind == DirectiveKind::Override { limits::OVERRIDE_LAPSE_MS } else { lifetime_ms };
     current_at.saturating_add(window)
+}
+
+/// How a row's `at` lapse was chosen (T15, `lapseBasis`). Lenient: an
+/// unknown basis reads as `unknown` and is treated like no basis.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum LapseBasis {
+    /// On the configured lifetime: `at = anchor + lifetime`, where `anchor`
+    /// is the approval, creation, renewal or migration time. A change of the
+    /// lifetime moves `at`.
+    Default { anchor: i64 },
+    /// The date was set on purpose (by David, an agent's bound date, a renew
+    /// before T15) or the row is an override: a lifetime change leaves it.
+    Explicit,
+    #[doc(hidden)]
+    #[serde(other)]
+    Unknown,
+}
+
+impl LapseBasis {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Default { .. } => "default",
+            Self::Explicit => "explicit",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Which level a resolved directive lifetime comes from (T15).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "level", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum LifetimeSource {
+    /// Nothing set: the built-in 7 days.
+    Builtin,
+    /// The user's global setting.
+    Global,
+    /// The Space setting.
+    Space,
+    /// The nearest work item on the path from the directive's item up.
+    Item { work_item_id: String },
+}
+
+impl LifetimeSource {
+    /// `builtin`, `global`, `space` or `item:<id>`.
+    pub fn label(&self) -> String {
+        match self {
+            Self::Builtin => "builtin".to_owned(),
+            Self::Global => "global".to_owned(),
+            Self::Space => "space".to_owned(),
+            Self::Item { work_item_id } => format!("item:{work_item_id}"),
+        }
+    }
+}
+
+/// A resolved directive lifetime and where it comes from (T15).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectiveLifetime {
+    pub ms: i64,
+    pub source: LifetimeSource,
+}
+
+impl DirectiveLifetime {
+    pub fn builtin() -> Self {
+        Self { ms: limits::LAPSE_MS, source: LifetimeSource::Builtin }
+    }
+}
+
+/// Refuse a lifetime outside 1 hour to 90 days (T15, D5).
+pub fn check_lifetime_ms(ms: i64) -> Result<(), String> {
+    if (limits::MIN_LIFETIME_MS..=limits::MAX_LIFETIME_MS).contains(&ms) {
+        Ok(())
+    } else {
+        Err(format!(
+            "A directive lifetime must be between 1 hour and 90 days (got {})",
+            format_duration_ms(ms)
+        ))
+    }
+}
+
+/// A short duration: `90 d`, `36 h`, `45 min` (whole units, largest first).
+pub fn format_duration_ms(ms: i64) -> String {
+    const MIN: i64 = 60 * 1000;
+    const HOUR: i64 = 60 * MIN;
+    const DAY: i64 = 24 * HOUR;
+    if ms != 0 && ms % DAY == 0 {
+        format!("{} d", ms / DAY)
+    } else if ms != 0 && ms % HOUR == 0 {
+        format!("{} h", ms / HOUR)
+    } else if ms % MIN == 0 {
+        format!("{} min", ms / MIN)
+    } else {
+        format!("{ms} ms")
+    }
 }
 
 /// Lenient: unknown (or missing) reads as `unknown`, which applies nowhere;
@@ -668,6 +792,10 @@ pub struct DirectiveRecord {
     /// longer undoable. ONE last-writer-wins field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seen: Option<DirectiveMark>,
+    /// How the `at` lapse was chosen (T15). Absent on rows written before
+    /// T15 until the upgrade pass, on item-tied rows and on legacy rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lapse_basis: Option<LapseBasis>,
 }
 
 fn is_zero(value: &u32) -> bool {
@@ -765,6 +893,9 @@ pub struct DirectiveView {
     pub supersedes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_when: Option<DirectiveExpiry>,
+    /// How the `at` lapse was chosen (T15); see [`LapseBasis`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lapse_basis: Option<LapseBasis>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub copies: Vec<DirectiveCopy>,
     /// The user's approval, if any.
@@ -790,6 +921,25 @@ pub struct DirectiveView {
 }
 
 impl DirectiveView {
+    /// The time the row lapses on its own, when it has a dated lapse (T15).
+    pub fn lapses_at(&self) -> Option<i64> {
+        match &self.expires_when {
+            Some(DirectiveExpiry::At { at }) => Some(*at),
+            _ => None,
+        }
+    }
+
+    /// The kind of lapse: `at`, `itemCompleted`, `commitLanded`, or `None`
+    /// (a legacy row with no lapse).
+    pub fn lapse_kind(&self) -> Option<&'static str> {
+        match &self.expires_when {
+            Some(DirectiveExpiry::At { .. }) => Some("at"),
+            Some(DirectiveExpiry::ItemCompleted { .. }) => Some("itemCompleted"),
+            Some(DirectiveExpiry::CommitLanded { .. }) => Some("commitLanded"),
+            Some(DirectiveExpiry::Unknown) | None => None,
+        }
+    }
+
     /// In force at any weight (an unapproved override is shown, but see
     /// [`Self::has_effect`]).
     pub fn in_force(&self) -> bool {
@@ -1264,6 +1414,7 @@ pub fn resolve_directives(
                 status,
                 supersedes: record.effective_supersedes().to_vec(),
                 expires_when,
+                lapse_basis: record.lapse_basis.clone(),
                 copies: own_copies,
                 review: record.approval.clone(),
                 auto_confirmed_at,
@@ -1878,6 +2029,56 @@ pub struct RecordDirectiveSetRevisionParams {
 pub struct ExpireDirectiveParams {
     pub directive_id: String,
     pub reason: String,
+    pub operation_id: String,
+}
+
+/// The level a directive lifetime is set at (T15).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DirectiveLifetimeLevel {
+    /// The user's global setting (the per-user `preferences` row): every
+    /// Space without its own value.
+    Global,
+    /// The Space's `workOutlineSpaceSettings` row.
+    Space,
+    /// A work item row: the item and its descendants.
+    Item,
+}
+
+/// `setDirectiveLifetime` (capability `directive-lifetime-v1`, T15): set or
+/// clear (`lifetimeMs: null`, inherit) the directive lifetime at one level,
+/// and in the same batch move every in-force row on the default basis that
+/// resolves through it to `anchor + new lifetime` (R8). The user may call
+/// it; an agent only with a verified `userMessage` citation of its own chat
+/// (D3), which records the user as the author. A retried operation id
+/// applies once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetDirectiveLifetimeParams {
+    /// The Space of a `space` or `item` change; for `global`, the Space the
+    /// change was made from (its rows are re-dated with every other Space's).
+    pub space_id: String,
+    pub level: DirectiveLifetimeLevel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_item_id: Option<String>,
+    /// 1 hour to 90 days; `None` clears the level (inherit).
+    #[serde(default)]
+    pub lifetime_ms: Option<i64>,
+    /// An agent's authority: the user's message asking for the change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub citation: Option<DirectiveSource>,
+    pub operation_id: String,
+}
+
+/// `reconcileDirectiveLapses` (system only, T15 R9): the host re-stamps the
+/// Space's default-basis rows whose `at` is not `anchor + resolved
+/// lifetime` (a row a peer without `directive-lifetime-v1` wrote or
+/// approved, an item moved under another lifetime) and writes `lapseBasis`
+/// on rows that predate T15 (R13). Idempotent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReconcileDirectiveLapsesParams {
+    pub space_id: String,
     pub operation_id: String,
 }
 

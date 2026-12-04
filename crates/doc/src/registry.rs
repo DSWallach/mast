@@ -80,7 +80,8 @@ pub mod work_outline;
 pub use work_outline::{
     KIND_INSTRUCTION_REVISION_APPLICATIONS, KIND_INSTRUCTION_REVISIONS,
     KIND_WORK_ITEM_CHAT_ASSIGNMENTS, KIND_WORK_ITEM_EXTERNAL_REFERENCES,
-    KIND_WORK_ITEM_INSTRUCTIONS, KIND_WORK_ITEMS, LedgerMigration, OutlineChat, WORK_OUTLINE_KINDS,
+    DirectiveLifetimeLevels, GLOBAL_LIFETIME_ROW, KIND_WORK_ITEM_INSTRUCTIONS, KIND_WORK_ITEMS, LapseReconcile,
+    LedgerMigration, OutlineChat, WORK_OUTLINE_KINDS,
     WorkOutlineInputs, materialize_work_outline,
 };
 

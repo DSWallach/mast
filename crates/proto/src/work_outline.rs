@@ -672,6 +672,11 @@ pub struct WorkOutlineSpaceSettings {
     /// External run poller: capacity cap, stale days and probe conventions.
     #[serde(default, skip_serializing_if = "is_default_external_runs")]
     pub external_runs: crate::external_run_state::ExternalRunSettings,
+    /// The Space's directive lifetime in milliseconds (T15,
+    /// `directiveLifetimeMs`); absent inherits the global setting. 1 hour
+    /// to 90 days.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directive_lifetime_ms: Option<i64>,
 }
 
 fn is_default_external_runs(value: &crate::external_run_state::ExternalRunSettings) -> bool {
@@ -1016,6 +1021,7 @@ impl Default for WorkOutlineSpaceSettings {
             pr_review_launch: None,
             approval_rules: Vec::new(),
             external_runs: Default::default(),
+            directive_lifetime_ms: None,
         }
     }
 }
@@ -2631,6 +2637,9 @@ pub enum WorkOutlineMutation {
     DismissDirectiveCopy(Box<crate::directives::DismissDirectiveCopyParams>),
     // Per-project rule for changes citing the user (user only), boxed likewise.
     SetDirectiveAutoAccept(Box<SetDirectiveAutoAcceptParams>),
+    // Directive lifetime (capability `directive-lifetime-v1`), boxed likewise.
+    SetDirectiveLifetime(Box<crate::directives::SetDirectiveLifetimeParams>),
+    ReconcileDirectiveLapses(Box<crate::directives::ReconcileDirectiveLapsesParams>),
 }
 
 impl WorkOutlineMutation {
@@ -2699,6 +2708,8 @@ impl WorkOutlineMutation {
             Self::RetireDirectiveCopy(p) => &p.operation_id,
             Self::DismissDirectiveCopy(p) => &p.operation_id,
             Self::SetDirectiveAutoAccept(p) => &p.operation_id,
+            Self::SetDirectiveLifetime(p) => &p.operation_id,
+            Self::ReconcileDirectiveLapses(p) => &p.operation_id,
         }
     }
 
@@ -2767,6 +2778,8 @@ impl WorkOutlineMutation {
             Self::RetireDirectiveCopy(_) => "retireDirectiveCopy",
             Self::DismissDirectiveCopy(_) => "dismissDirectiveCopy",
             Self::SetDirectiveAutoAccept(_) => "setDirectiveAutoAccept",
+            Self::SetDirectiveLifetime(_) => "setDirectiveLifetime",
+            Self::ReconcileDirectiveLapses(_) => "reconcileDirectiveLapses",
         }
     }
 

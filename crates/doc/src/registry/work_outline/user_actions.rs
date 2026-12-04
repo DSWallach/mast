@@ -2416,7 +2416,9 @@ impl RegistryDoc {
                     }
                 }
             }
-            WorkOutlineMutation::ProposeDirective(_) | WorkOutlineMutation::RecordDirectiveCopy(_) => {
+            WorkOutlineMutation::ProposeDirective(_)
+            | WorkOutlineMutation::RecordDirectiveCopy(_)
+            | WorkOutlineMutation::SetDirectiveLifetime(_) => {
                 self.authorize_agent_directive(chat_id, &space, mutation)
             }
             other => Err(unauthorized(format!(

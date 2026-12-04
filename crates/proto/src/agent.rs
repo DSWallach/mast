@@ -1419,6 +1419,10 @@ pub mod agent_tools {
         pub const DIRECTIVE_PROPOSE: &str = "directive_propose";
         pub const DIRECTIVE_LIST: &str = "directive_list";
         pub const DIRECTIVE_RECORD_COPY: &str = "directive_record_copy";
+        /// The directive lifetime (T15): read it at every level; set it
+        /// (Managers and Coordinators, on a cited message from the user).
+        pub const DIRECTIVE_LIFETIME_GET: &str = "directive_lifetime_get";
+        pub const DIRECTIVE_LIFETIME_SET: &str = "directive_lifetime_set";
         /// Import Agents Files (T9): the import worker proposes one cited
         /// clause of an agents file. Only that worker sees or may call it.
         pub const IMPORT_PROPOSE: &str = "import_propose";
@@ -1548,6 +1552,11 @@ pub mod agent_tools {
         /// The directive ledger tools, in catalog order. Not in the
         /// Verifier catalog.
         pub const DIRECTIVES: [&str; 3] = [DIRECTIVE_PROPOSE, DIRECTIVE_LIST, DIRECTIVE_RECORD_COPY];
+
+        /// The directive lifetime tools (T15). Coordinator catalogs only:
+        /// not the Worker's (token budget) nor the Verifier's; the set tool
+        /// is not a Lead's either (D3).
+        pub const DIRECTIVE_LIFETIME: [&str; 2] = [DIRECTIVE_LIFETIME_GET, DIRECTIVE_LIFETIME_SET];
 
         /// The Import Agents Files worker's whole catalog.
         pub const AGENTS_IMPORT: [&str; 1] = [IMPORT_PROPOSE];
@@ -2287,6 +2296,28 @@ pub mod agent_tools {
             example: r#"{}"#,
         },
         ToolUsage {
+            tool: tools::DIRECTIVE_LIFETIME_GET,
+            required: &[],
+            optional: &[p("workItemId", "the item to resolve for; defaults to your chat's item")],
+            example: r#"{}"#,
+        },
+        ToolUsage {
+            tool: tools::DIRECTIVE_LIFETIME_SET,
+            required: &[
+                p("level", "global, space or item"),
+                p("sourceMessageId", "the message where David asked for this lifetime"),
+                KEY_CREATE,
+            ],
+            optional: &[
+                p("days", "1 to 90"),
+                p("hours", "1 to 2160 (instead of days)"),
+                p("clear", "true: inherit from the next level up"),
+                p("workItemId", "level item: the item; defaults to your chat's item"),
+                p("sourceExcerpt", "David's words in that message"),
+            ],
+            example: r#"{"level": "space", "days": 14, "sourceMessageId": "<message id>", "idempotencyKey": "lifetime-14d"}"#,
+        },
+        ToolUsage {
             tool: tools::DIRECTIVE_RECORD_COPY,
             required: &[
                 p("directiveId", "directive id or label"),
@@ -2805,6 +2836,7 @@ pub mod agent_tools {
             let mut names: Vec<&str> = tools::WORK_OUTLINE.to_vec();
             names.extend(tools::ARTIFACTS);
             names.extend(tools::DIRECTIVES);
+            names.extend(tools::DIRECTIVE_LIFETIME);
             names.extend(tools::AGENTS_IMPORT);
             names.extend(tools::APPROVED_BUILDS);
             names.extend([tools::BIND_CHAT_WORKTREE, tools::REPORT_FRICTION, tools::LIST_FRICTION, tools::DISMISS_FRICTION, tools::RUN_COMMAND, tools::COMMAND_STATUS, tools::PEER_COMMAND_STATUS, tools::AWAIT_BACKGROUND, tools::HAND_OFF_ORCHESTRATOR, tools::SWAP_WORKER, "create_chat", "respond_to_input"]);

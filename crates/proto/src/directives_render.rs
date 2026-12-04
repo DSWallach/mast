@@ -108,12 +108,10 @@ fn project_views<'a>(
 pub fn directive_keys(views: &[DirectiveView], project_item_id: Option<&str>) -> DirectiveKeys {
     let mut active: Vec<String> = project_views(views, project_item_id)
         .filter(|v| takes_full_effect(v))
-        .map(|v| match (&v.weight, &v.expires_when) {
-            // An override's line shows its lapse, so a Renew must change the
-            // key and refresh running chats.
-            (DirectiveWeight::Override, Some(DirectiveExpiry::At { at })) => {
-                format!("{}:{}:{at}\n", v.id, text_hash(&v.text))
-            }
+        .map(|v| match &v.expires_when {
+            // Every line shows its lapse (T15), so a Renew or a lifetime
+            // change must change the key and refresh running chats.
+            Some(DirectiveExpiry::At { at }) => format!("{}:{}:{at}\n", v.id, text_hash(&v.text)),
             _ => format!("{}:{}\n", v.id, text_hash(&v.text)),
         })
         .collect();
@@ -217,7 +215,24 @@ fn one_line(text: &str, max_chars: usize) -> String {
     format!("{cut}…")
 }
 
+/// An entry line plus, for a row in force that is not an override (whose
+/// line says when it stops itself), when it lapses (T15).
 fn entry_line(view: &DirectiveView) -> String {
+    let line = bare_entry_line(view);
+    if !view.in_force() || view.kind == DirectiveKind::Override {
+        return line;
+    }
+    match &view.expires_when {
+        Some(DirectiveExpiry::At { at }) => format!("{line} (lapses {})", utc(*at)),
+        Some(DirectiveExpiry::ItemCompleted { work_item_id }) => {
+            format!("{line} (lapses when work item {} completes)", one_line(work_item_id, 40))
+        }
+        Some(DirectiveExpiry::CommitLanded { sha }) => format!("{line} (lapses when commit {} lands)", one_line(sha, 12)),
+        _ => line,
+    }
+}
+
+fn bare_entry_line(view: &DirectiveView) -> String {
     let topic = one_line(&view.topic, 64);
     let tag = if topic.is_empty() {
         view.kind.as_str().to_owned()
@@ -323,7 +338,7 @@ fn lapse_phrase(view: &DirectiveView) -> String {
 /// instruction; when two of this project's set name the same instruction,
 /// the newest does ([`override_for_instruction`]).
 fn override_line(view: &DirectiveView, project_overrides: &[DirectiveView], options: &BlockOptions<'_>) -> String {
-    let entry = entry_line(view);
+    let entry = bare_entry_line(view);
     let target = match &view.overrides {
         Some(DirectiveOverrides::Instruction { instruction_id }) => {
             match options.instructions.iter().find(|i| i.id == instruction_id) {

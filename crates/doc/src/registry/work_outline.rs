@@ -70,7 +70,10 @@ pub use execution::{KIND_CHAT_EXECUTION_BINDINGS, KIND_EXECUTION_CONFIGURATIONS}
 pub use linear::KIND_WORK_OUTLINE_SPACE_SETTINGS;
 pub use templates::KIND_WORK_ITEM_TEMPLATES;
 pub use user_actions::{KIND_USER_ACTION_REQUESTS, KIND_WORK_ITEM_INSTRUCTION_PROPOSALS};
-pub use directives::{KIND_DIRECTIVES, KIND_DIRECTIVE_COPIES, KIND_DIRECTIVE_SET_REVISIONS, LedgerMigration};
+pub use directives::{
+    DirectiveLifetimeLevels, GLOBAL_LIFETIME_ROW, KIND_DIRECTIVES, KIND_DIRECTIVE_COPIES, KIND_DIRECTIVE_SET_REVISIONS,
+    LapseReconcile, LedgerMigration,
+};
 
 /// Every outline kind this build writes: the `delete_space` cascade and the
 /// orphan sweep cover exactly these. Later milestones append their kinds.
@@ -1004,6 +1007,20 @@ impl RegistryDoc {
                 "Only the user can change a project's directive review rule",
             ));
         }
+        if matches!(mutation, WorkOutlineMutation::ReconcileDirectiveLapses(_))
+            && actor.kind != WorkOutlineActorKind::System
+        {
+            return Err(WorkOutlineError::unauthorized(
+                "Only the engine that hosts a Space can reconcile its directive lapses",
+            ));
+        }
+        if matches!(mutation, WorkOutlineMutation::SetDirectiveLifetime(_))
+            && actor.kind == WorkOutlineActorKind::System
+        {
+            return Err(WorkOutlineError::unauthorized(
+                "Only the user sets the directive lifetime",
+            ));
+        }
         if matches!(mutation, WorkOutlineMutation::RetireDirectiveCopy(_))
             && actor.kind != WorkOutlineActorKind::System
         {
@@ -1309,6 +1326,12 @@ impl RegistryDoc {
             }
             WorkOutlineMutation::SetDirectiveAutoAccept(p) => {
                 self.set_directive_auto_accept(p, now_ms).map(|_| empty)
+            }
+            WorkOutlineMutation::SetDirectiveLifetime(p) => {
+                self.set_directive_lifetime(p, actor, now_ms).map(|_| empty)
+            }
+            WorkOutlineMutation::ReconcileDirectiveLapses(p) => {
+                self.reconcile_directive_lapses(&p.space_id, now_ms).map(|_| empty)
             }
         }
     }

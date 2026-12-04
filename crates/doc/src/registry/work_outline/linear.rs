@@ -128,6 +128,9 @@ pub(crate) fn decode_space_settings(row: Option<&RegistryRow>) -> WorkOutlineSpa
             .and_then(|r| r.fields.get("externalRunSettings"))
             .and_then(|v| serde_json::from_value(v.clone()).ok())
             .unwrap_or_default(),
+        directive_lifetime_ms: super::directives::lifetime_value(
+            row.and_then(|r| r.fields.get(super::directives::LIFETIME_FIELD)),
+        ),
     }
 }
 

@@ -62,6 +62,7 @@ fn row(
         ledger_version: 0,
         supersedes: Vec::new(),
         expires_when: None,
+        lapse_basis: None,
         copies: Vec::new(),
         review: None,
         auto_confirmed_at: None,

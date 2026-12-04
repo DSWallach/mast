@@ -1114,6 +1114,22 @@ impl WorkspaceHost {
         self.read(|doc| doc.ledger_migration_preview(space_id, now_ms))
     }
 
+    /// What the directive lapse reconcile of `space_id` would write now
+    /// (T15), read without the write path.
+    pub fn directive_lapse_reconcile_preview(
+        &self,
+        space_id: &str,
+        now_ms: i64,
+    ) -> Result<mast_doc::LapseReconcile, mast_proto::WorkOutlineError> {
+        self.read(|doc| doc.directive_lapse_reconcile_preview(space_id, now_ms))
+    }
+
+    /// The directive lifetime set at each level for `item` (or the Space
+    /// root) and what it resolves to (T15).
+    pub fn directive_lifetime_levels(&self, space_id: &str, item: Option<&str>) -> mast_doc::DirectiveLifetimeLevels {
+        self.read(|doc| doc.directive_lifetime_levels(space_id, item))
+    }
+
     /// The registry's write generation (one per committed batch): a test
     /// hook for counting commits.
     #[doc(hidden)]

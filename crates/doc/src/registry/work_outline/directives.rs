@@ -37,8 +37,8 @@ use mast_proto::directives::{
     DirectiveSetRevision, DirectiveSource, DirectiveView,
     DismissDirectiveCopyParams, ExpireDirectiveParams, ProposeDirectiveParams,
     RecordDirectiveCopyParams, RecordDirectiveSetRevisionParams, RetireDirectiveCopyParams,
-    LEDGER_VERSION_2, RetirementOutcome, ReviewDirectivesParams, current_entries, default_lapse, effective_expiry,
-    in_project_set, label_for, renewed_lapse,
+    LEDGER_VERSION_2, RetirementOutcome, ReviewDirectivesParams, current_entries, default_lapse_for, effective_expiry,
+    in_project_set, label_for, renewed_lapse_for, LapseBasis,
     limits as dlimits, resolution_window, resolve_directives, retire_target, roles as droles, set_hash,
     supersedes_cycle,
 };
@@ -137,19 +137,23 @@ fn decode_directive(row: &RegistryRow) -> Option<DirectiveRecord> {
         ledger_version: field(row, "ledgerVersion").unwrap_or(0),
         overrides: field(row, "overrides"),
         seen: field(row, "seen"),
+        lapse_basis: field(row, "lapseBasis"),
     })
 }
 
-/// The `expiresWhen` an approval at `now_ms` writes on a ledger-v2 row, or
-/// `None` to leave it: the user's time when given, else the default lapse
-/// from approval when the row was not approved before (an item-scoped row
-/// keeps `itemCompleted`, a `commitLanded` row its commit).
+/// The `expiresWhen` and `lapseBasis` an approval at `now_ms` writes on a
+/// ledger-v2 row, or `None` to leave them: the user's time when given (an
+/// explicit date), else the default lapse from approval when the row was not
+/// approved before: the resolved `lifetime_ms` (T15), 24 hours for an
+/// override. An item-scoped row keeps `itemCompleted`, a `commitLanded` row
+/// its commit.
 fn approval_lapse(
     record: &DirectiveRecord,
     was_approved: bool,
     user_at: Option<i64>,
     now_ms: i64,
-) -> Outcome<Option<DirectiveExpiry>> {
+    lifetime_ms: i64,
+) -> Outcome<Option<BTreeMap<String, Value>>> {
     if !record.is_v2() {
         if user_at.is_some() {
             return Err(invalid("Only a current-model directive takes a lapse time"));
@@ -160,7 +164,7 @@ fn approval_lapse(
         if at <= now_ms {
             return Err(invalid("A lapse time must be in the future"));
         }
-        return Ok(Some(DirectiveExpiry::At { at }));
+        return Ok(Some(lapse_fields(&DirectiveExpiry::At { at }, Some(&LapseBasis::Explicit))));
     }
     if was_approved
         || matches!(
@@ -170,7 +174,19 @@ fn approval_lapse(
     {
         return Ok(None);
     }
-    Ok(Some(default_lapse(record.kind, &record.scope, true, now_ms)))
+    let lapse = default_lapse_for(record.kind, &record.scope, true, now_ms, lifetime_ms);
+    let basis = lifetime::default_basis(record.kind, &lapse, now_ms);
+    Ok(Some(lapse_fields(&lapse, basis.as_ref())))
+}
+
+/// The `expiresWhen` (and `lapseBasis`, when given) fields of a lapse.
+fn lapse_fields(lapse: &DirectiveExpiry, basis: Option<&LapseBasis>) -> BTreeMap<String, Value> {
+    let mut fields =
+        BTreeMap::from([("expiresWhen".to_owned(), serde_json::to_value(lapse).unwrap_or(Value::Null))]);
+    if let Some(basis) = basis {
+        fields.insert("lapseBasis".to_owned(), lifetime::basis_value(basis));
+    }
+    fields
 }
 
 fn decode_copy(row: &RegistryRow) -> Option<DirectiveCopy> {
@@ -542,34 +558,43 @@ impl RegistryDoc {
         let approved_now = actor.kind == WorkOutlineActorKind::User || source.is_user_message();
         // A legacy row has no default lapse (the v1 resolver lapses an
         // unreviewed proposal itself).
-        let default_expiry = ledger_v2.then(|| default_lapse(p.kind, &p.scope, approved_now, now_ms));
+        // T15: a dated default lapse follows the lifetime resolved for the
+        // directive's item (else the Space, the global setting, 7 days).
+        let lifetime = self.directive_lifetime_levels(&space_id, work_item_id.as_deref()).resolved;
+        let default_expiry =
+            ledger_v2.then(|| default_lapse_for(p.kind, &p.scope, approved_now, now_ms, lifetime.ms));
         if let Some(expiry) = &p.expires_when
             && actor.kind != WorkOutlineActorKind::User
         {
             // D-99 / D-106: only the user sets a lapse beyond the default.
             // M3: an agent's lapse is bounded: its own scope item completing,
-            // or a time within 7 days. A commit may never land, and another
-            // item may live for months.
+            // or a time within the resolved lifetime (T15). A commit may never
+            // land, and another item may live for months.
             match expiry {
                 _ if p.kind == DirectiveKind::Override => {
                     return Err(unauthorized("The user sets an override's lapse when approving it"));
                 }
-                DirectiveExpiry::At { at } if *at > now_ms.saturating_add(dlimits::LAPSE_MS) => {
-                    return Err(invalid("An agent's directive lapses within 7 days; the user can Renew it"));
+                DirectiveExpiry::At { at } if *at > now_ms.saturating_add(lifetime.ms) => {
+                    return Err(invalid(format!(
+                        "An agent's directive lapses within {}; the user can Renew it",
+                        lifetime::describe_lifetime(&lifetime)
+                    )));
                 }
                 DirectiveExpiry::At { .. } => {}
                 DirectiveExpiry::ItemCompleted { work_item_id }
                     if p.scope.scope == DirectiveScopeKind::WorkItem
                         && p.scope.work_item_id.as_deref() == Some(work_item_id.as_str()) => {}
                 DirectiveExpiry::ItemCompleted { .. } => {
-                    return Err(invalid(
-                        "An agent's directive lapses when its own scope item completes, or within 7 days",
-                    ));
+                    return Err(invalid(format!(
+                        "An agent's directive lapses when its own scope item completes, or within {}",
+                        lifetime::describe_lifetime(&lifetime)
+                    )));
                 }
                 DirectiveExpiry::CommitLanded { .. } | DirectiveExpiry::Unknown => {
-                    return Err(invalid(
-                        "An agent's directive lapses when its own scope item completes, or within 7 days",
-                    ));
+                    return Err(invalid(format!(
+                        "An agent's directive lapses when its own scope item completes, or within {}",
+                        lifetime::describe_lifetime(&lifetime)
+                    )));
                 }
             }
         }
@@ -651,8 +676,20 @@ impl RegistryDoc {
         if !supersedes.is_empty() {
             set.insert("supersedes".to_owned(), json!(supersedes));
         }
+        let basis = match (&p.expires_when, &default_expiry) {
+            // A caller's date stands; an override's is always its own.
+            (Some(expiry @ DirectiveExpiry::At { .. }), _) if ledger_v2 && !p.kind.is_legacy() => {
+                let _ = expiry;
+                Some(LapseBasis::Explicit)
+            }
+            (None, Some(expiry)) => lifetime::default_basis(p.kind, expiry, now_ms),
+            _ => None,
+        };
         if let Some(expiry) = p.expires_when.clone().or(default_expiry) {
             set.insert("expiresWhen".to_owned(), serde_json::to_value(&expiry).unwrap_or(Value::Null));
+        }
+        if let Some(basis) = &basis {
+            set.insert("lapseBasis".to_owned(), lifetime::basis_value(basis));
         }
         if let Some(overrides) = &p.overrides {
             set.insert("overrides".to_owned(), serde_json::to_value(overrides).unwrap_or(Value::Null));
@@ -880,7 +917,8 @@ impl RegistryDoc {
                     }
                     let previous = record.approval.as_ref();
                     // A v2 user-cited row is approved at creation.
-                    let lapse = approval_lapse(record, view.approved, decision.expires_at, now_ms)?;
+                    let lifetime_ms = self.directive_lifetime_of(record).ms;
+                    let lapse = approval_lapse(record, view.approved, decision.expires_at, now_ms, lifetime_ms)?;
                     if text.is_none() && decision.supersedes.is_none() && previous.is_some() && lapse.is_none() {
                         continue;
                     }
@@ -915,9 +953,7 @@ impl RegistryDoc {
                         approval["supersedes"] = json!(supersedes);
                     }
                     let mut fields = BTreeMap::from([("approval".to_owned(), approval)]);
-                    if let Some(lapse) = lapse {
-                        fields.insert("expiresWhen".to_owned(), serde_json::to_value(&lapse).unwrap_or(Value::Null));
-                    }
+                    fields.extend(lapse.unwrap_or_default());
                     plan.push(Planned::update(KIND_DIRECTIVES, &record.id, fields));
                 }
                 DirectiveDecisionAction::Reject => {
@@ -981,15 +1017,12 @@ impl RegistryDoc {
                             view.label
                         )));
                     };
-                    let renewed = DirectiveExpiry::At { at: renewed_lapse(record.kind, *at) };
-                    plan.push(Planned::update(
-                        KIND_DIRECTIVES,
-                        &record.id,
-                        BTreeMap::from([(
-                            "expiresWhen".to_owned(),
-                            serde_json::to_value(&renewed).unwrap_or(Value::Null),
-                        )]),
-                    ));
+                    // D4: a renewal adds the resolved lifetime (24 hours for
+                    // an override) and puts the row back on the lifetime.
+                    let lifetime_ms = self.directive_lifetime_of(record).ms;
+                    let renewed = DirectiveExpiry::At { at: renewed_lapse_for(record.kind, *at, lifetime_ms) };
+                    let basis = lifetime::default_basis(record.kind, &renewed, *at);
+                    plan.push(Planned::update(KIND_DIRECTIVES, &record.id, lapse_fields(&renewed, basis.as_ref())));
                 }
                 DirectiveDecisionAction::Seen => {
                     // Only a v2 user-cited row has an undo window to close.
@@ -1034,9 +1067,15 @@ impl RegistryDoc {
                     let mut fields =
                         BTreeMap::from([("approval".to_owned(), json!({ "by": by, "at": now_ms }))]);
                     if let Some(record) = record_of(&view.id)
-                        && let Some(lapse) = approval_lapse(record, view.approved, None, now_ms)?
+                        && let Some(lapse) = approval_lapse(
+                            record,
+                            view.approved,
+                            None,
+                            now_ms,
+                            self.directive_lifetime_of(record).ms,
+                        )?
                     {
-                        fields.insert("expiresWhen".to_owned(), serde_json::to_value(&lapse).unwrap_or(Value::Null));
+                        fields.extend(lapse);
                     }
                     plan.push(Planned::update(KIND_DIRECTIVES, &view.id, fields));
                 }
@@ -1416,6 +1455,20 @@ impl RegistryDoc {
                     DirectiveScopeKind::Unknown => Err(invalid("Unknown directive scope")),
                 }
             }
+            // D3: a Manager or a Coordinator sets the lifetime only on the
+            // user's word; `set_directive_lifetime` verifies the citation
+            // names the agent's own Chat. The engine tool gates the role.
+            WorkOutlineMutation::SetDirectiveLifetime(p) => {
+                if p.space_id != space {
+                    return Err(unauthorized("Agents may only set the directive lifetime from their own Space"));
+                }
+                match &p.citation {
+                    Some(DirectiveSource::UserMessage { .. }) => Ok(()),
+                    _ => Err(unauthorized(
+                        "Only the user sets the directive lifetime: ask David, then cite the message where he asked",
+                    )),
+                }
+            }
             WorkOutlineMutation::RecordDirectiveCopy(p) => match self.live_directive(&p.directive_id) {
                 Ok(directive) if directive.space_id != space => {
                     Err(unauthorized("Agents may only record copies of their own Space's directives"))
@@ -1450,6 +1503,8 @@ pub fn is_directive_op(op: &str) -> bool {
             | "retireDirectiveCopy"
             | "dismissDirectiveCopy"
             | "setDirectiveAutoAccept"
+            | "setDirectiveLifetime"
+            | "reconcileDirectiveLapses"
     )
 }
 
@@ -1468,10 +1523,15 @@ pub fn is_directive_mutation(mutation: &WorkOutlineMutation) -> bool {
             | WorkOutlineMutation::RetireDirectiveCopy(_)
             | WorkOutlineMutation::DismissDirectiveCopy(_)
             | WorkOutlineMutation::SetDirectiveAutoAccept(_)
+            | WorkOutlineMutation::SetDirectiveLifetime(_)
+            | WorkOutlineMutation::ReconcileDirectiveLapses(_)
     )
 }
 
+mod lifetime;
 mod migrate;
+pub use lifetime::{DirectiveLifetimeLevels, GLOBAL_LIFETIME_ROW, LapseReconcile};
+pub(crate) use lifetime::{LIFETIME_FIELD, lifetime_value};
 pub use migrate::LedgerMigration;
 
 #[cfg(test)]
