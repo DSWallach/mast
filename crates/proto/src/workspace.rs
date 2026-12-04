@@ -160,6 +160,11 @@ pub mod capabilities {
     /// `directiveCopies`, `directiveSetRevisions`; the directive
     /// `WorkOutlineMutate` ops and the `*Directive*` RPCs).
     pub const DIRECTIVE_LEDGER_V1: &str = "directive-ledger-v1";
+    /// The host writes and resolves ledger-v2 directives: kinds `focus`,
+    /// `task` and `override`, unapproved rows in force at low weight, the
+    /// `renew` and `seen` review actions, and lapses stored as `expiresWhen`.
+    /// Clients offer the new kinds only to hosts that advertise it.
+    pub const DIRECTIVE_LEDGER_V2: &str = "directive-ledger-v2";
     /// A paired-device listener answers `PeerKeyedCall`, `PeerCallOutcome` and
     /// `PeerCallAck` and serves only reads to a connection that is not the
     /// engine's own link. Agent writes go only to a peer that advertises it.
@@ -227,6 +232,7 @@ pub mod capabilities {
         PEER_KEYED_CALL_V1,
         DIRECTIVE_RETIRE_V1,
         USER_CONFIG_V1,
+        DIRECTIVE_LEDGER_V2,
     ];
 
     pub fn current() -> Vec<String> {
@@ -376,7 +382,9 @@ mod tests {
                     "role-model-defaults-v1",
                     "directive-ledger-v1",
                     "peer-keyed-call-v1",
-                    "directive-retire-v1"
+                    "directive-retire-v1",
+                    "user-config-v1",
+                    "directive-ledger-v2"
                 ],
             })
         );

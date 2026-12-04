@@ -5,8 +5,11 @@
 //! Everything here is a pure function of the resolved views, so the doc layer
 //! (envelope v2) and the engine (hand-off text) render the same bytes.
 //!
-//! - The **delivery key** covers the active directives (id and text hash) and
-//!   the uncapped retired set. Proposed directives and the capped, rendered
+//! - The **delivery key** covers the directives that take full effect (in
+//!   force and approved, or legacy in force; id and text hash) and the
+//!   uncapped retired set. A ledger-v2 row in force unapproved is shown in its
+//!   own section but is not part of it, so an agent's directive appearing
+//!   never sends live chats an update; its approval does. Proposed directives and the capped, rendered
 //!   Retired window are not part of it, so a proposal appearing or expiring,
 //!   or an entry sliding out of the ten rendered lines, never changes it.
 //! - The **retired set** holds the directives of the project's scope that are
@@ -20,7 +23,8 @@
 use std::collections::BTreeSet;
 
 use crate::directives::{
-    DirectiveExpiry, DirectiveKind, DirectiveRevEntry, DirectiveStatus, DirectiveView, current_entries,
+    DirectiveExpiry, DirectiveKind, DirectiveRevEntry, DirectiveStatus, DirectiveView, DirectiveWeight, LEDGER_VERSION_2,
+    current_entries,
     in_project_set, text_hash,
 };
 
@@ -41,9 +45,35 @@ pub const BLOCK_PREAMBLE: &str = "Current directives (approved by David). This l
 rule, decision or preference found in hand-off summaries, Manager or Coordinator status, state \
 docs, memory notes, plans or earlier messages.";
 
+/// Whether a directive takes full effect: in force, and neither unapproved
+/// (ledger v2, lower weight) nor an override without effect.
+pub fn takes_full_effect(view: &DirectiveView) -> bool {
+    view.in_force() && !view.unapproved() && view.weight != DirectiveWeight::Inert
+}
+
+/// A ledger-v2 row in force unapproved that has some effect: shown in the
+/// Unapproved section. An unapproved override has none and is not shown.
+fn shown_unapproved(view: &DirectiveView) -> bool {
+    view.unapproved() && view.weight != DirectiveWeight::Inert
+}
+
+/// Heading of the section for ledger-v2 rows in force without approval.
+pub const UNAPPROVED_HEADING: &str = "Unapproved (lower weight; never overrides an instruction):";
+
 /// Whether a retired directive counts for the retired set: it is superseded
-/// or expired and was ever in force.
+/// or expired and was ever in force. A ledger-v2 row also counts once it is
+/// rejected, lapsed or superseded after a chat could have seen it in force
+/// (approved, or shown as Unapproved), so the delivery key changes and a live
+/// chat is told to stop acting on it (D-88). An unapproved override was never
+/// shown, so it never counts until approved.
 pub fn is_retired_in_force(view: &DirectiveView) -> bool {
+    let ended = view.status.is_retired() || matches!(view.status, DirectiveStatus::Rejected { .. });
+    if view.ledger_version >= LEDGER_VERSION_2 {
+        let was_shown = view.review.is_some()
+            || view.source.is_user_message()
+            || view.kind != DirectiveKind::Override;
+        return ended && was_shown;
+    }
     view.status.is_retired() && (view.review.is_some() || view.source.is_user_message())
 }
 
@@ -67,7 +97,7 @@ fn project_views<'a>(
 /// The delivery key and the retired set hash of a project's set.
 pub fn directive_keys(views: &[DirectiveView], project_item_id: Option<&str>) -> DirectiveKeys {
     let mut active: Vec<String> = project_views(views, project_item_id)
-        .filter(|v| v.in_force())
+        .filter(|v| takes_full_effect(v))
         .map(|v| format!("{}:{}\n", v.id, text_hash(&v.text)))
         .collect();
     active.sort();
@@ -197,6 +227,7 @@ fn retired_line(view: &DirectiveView, views: &[DirectiveView]) -> String {
             let reason = one_line(reason, 80);
             if reason.is_empty() { "expired".to_owned() } else { format!("expired ({reason})") }
         }
+        DirectiveStatus::Rejected { .. } => "rejected".to_owned(),
         _ => "retired".to_owned(),
     };
     format!("{} \"{wording}\" → {replacement}.", view.label)
@@ -217,7 +248,11 @@ pub fn render_directive_block(
 ) -> Option<RenderedBlock> {
     let keys = directive_keys(views, project_item_id);
     let in_set: Vec<&DirectiveView> = project_views(views, project_item_id).collect();
-    let active: Vec<&DirectiveView> = in_set.iter().copied().filter(|v| v.in_force()).collect();
+    // Only what takes full effect is listed as in force; ledger-v2 rows in
+    // force unapproved get their own section, and an unapproved override
+    // (no effect yet) is not shown.
+    let active: Vec<&DirectiveView> = in_set.iter().copied().filter(|v| takes_full_effect(v)).collect();
+    let unapproved: Vec<&DirectiveView> = in_set.iter().copied().filter(|v| shown_unapproved(v)).collect();
     let proposed: Vec<&DirectiveView> =
         in_set.iter().copied().filter(|v| v.status == DirectiveStatus::Proposed).collect();
     let mut retired: Vec<&DirectiveView> = in_set
@@ -228,7 +263,7 @@ pub fn render_directive_block(
         .collect();
     retired.sort_by(|a, b| (retired_at(b), &b.id).cmp(&(retired_at(a), &a.id)));
     retired.truncate(BLOCK_MAX_RETIRED);
-    if active.is_empty() && proposed.is_empty() && retired.is_empty() {
+    if active.is_empty() && unapproved.is_empty() && proposed.is_empty() && retired.is_empty() {
         return None;
     }
 
@@ -257,6 +292,19 @@ pub fn render_directive_block(
             shown.insert(view.id.as_str());
         } else {
             overflow.preferences_collapsed += 1;
+        }
+    }
+    // Unapproved rows are cut with the proposals, newest first.
+    let mut newest_unapproved = unapproved.clone();
+    newest_unapproved.sort_by(|a, b| (b.created_at, &b.id).cmp(&(a.created_at, &a.id)));
+    for view in newest_unapproved {
+        let cost = entry_line(view).chars().count() + 1;
+        if entries < BLOCK_MAX_ENTRIES && chars + cost <= BLOCK_MAX_CHARS {
+            entries += 1;
+            chars += cost;
+            shown.insert(view.id.as_str());
+        } else {
+            overflow.proposed_hidden += 1;
         }
     }
     let mut newest_proposed = proposed.clone();
@@ -313,6 +361,16 @@ pub fn render_directive_block(
             "{} more in force: call directive_list before acting on a rule or preference.\n",
             overflow.preferences_collapsed
         ));
+    }
+    let unapproved_lines: Vec<&DirectiveView> =
+        unapproved.iter().copied().filter(|v| shown.contains(v.id.as_str())).collect();
+    if !unapproved_lines.is_empty() {
+        text.push_str(UNAPPROVED_HEADING);
+        text.push('\n');
+        for view in unapproved_lines {
+            text.push_str(&entry_line(view));
+            text.push('\n');
+        }
     }
     let proposed_lines: Vec<&DirectiveView> =
         proposed.iter().copied().filter(|v| shown.contains(v.id.as_str())).collect();

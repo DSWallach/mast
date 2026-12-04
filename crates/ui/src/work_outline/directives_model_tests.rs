@@ -499,3 +499,50 @@ fn the_card_request_is_found_by_its_key_and_signs_its_content() {
     snapshot.user_action_requests[2].text = "Import 3 directives: p".into();
     assert_ne!(card_signature(snapshot.user_action_request("card").unwrap()), signature, "a changed card changes the signature");
 }
+
+fn v2_undoable(id: &str) -> DirectiveView {
+    view(id, &format!("D-{id}"), json!({"review": null, "source": USER_MESSAGE(), "ledgerVersion": 2,
+        "approved": true, "undoable": true, "weight": "approved"}))
+}
+
+fn v2_unapproved(id: &str) -> DirectiveView {
+    view(id, &format!("D-{id}"), json!({"review": null, "source": AGENT(), "ledgerVersion": 2,
+        "approved": false, "weight": "unapproved"}))
+}
+
+#[test]
+fn ledger_v2_rows_are_pending_with_accept_and_undo_and_their_own_slugs() {
+    let mut views = vec![approved("a"), v2_undoable("u"), v2_unapproved("n"), provisional("p", 0), proposed("q", 0)];
+    for view in &mut views {
+        view.scope = mast_proto::directives::DirectiveScope::space_root();
+    }
+    let parts = partition(&views);
+    assert_eq!(ids(&parts.in_force), ["a"]);
+    assert_eq!(ids(&parts.provisional), ["u", "p"]);
+    assert_eq!(ids(&parts.proposed), ["n", "q"]);
+    assert_eq!(parts.pending_count(), 4);
+
+    // Accept all clears both v2 kinds; Accept David's only clears the undoable one.
+    assert_eq!(pending_ids(&views, None), ["u", "n", "p", "q"]);
+    assert_eq!(user_only_ids(&views, None), ["u", "p"]);
+
+    assert_eq!(
+        buttons(&row_actions(&views[1], &views)),
+        [(RowAction::Approve, "Accept"), (RowAction::Edit, "Edit"), (RowAction::Reject, "Undo")]
+    );
+    assert_eq!(
+        buttons(&row_actions(&views[2], &views)),
+        [(RowAction::Approve, "Accept"), (RowAction::Edit, "Edit"), (RowAction::Reject, "Reject")]
+    );
+    assert_eq!(state_slug(&views[1]), "undoable");
+    assert_eq!(state_slug(&views[2]), "unapproved");
+    assert_eq!(state_slug(&views[0]), "active");
+
+    // An accepted v2 row (approval written, no longer undoable) is just in force.
+    let mut accepted = view("x", "D-x", json!({"source": USER_MESSAGE(), "ledgerVersion": 2, "approved": true, "weight": "approved"}));
+    accepted.scope = mast_proto::directives::DirectiveScope::space_root();
+    assert_eq!(state_slug(&accepted), "active");
+    assert!(pending_ids(std::slice::from_ref(&accepted), None).is_empty());
+    // v2 rows never auto-confirm.
+    assert_eq!(earliest_confirm(&[v2_undoable("u")]), None);
+}

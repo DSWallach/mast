@@ -3219,7 +3219,7 @@ async fn overflow_encoded_handoff_revision(rig: &Rig) {
     }
     for n in 0..8 {
         rig.client.call(methods::PROPOSE_DIRECTIVE, json!({
-            "spaceId": SPACE, "scope": {"scope": "spaceRoot"}, "kind": "rule",
+            "spaceId": SPACE, "scope": {"scope": "spaceRoot"}, "kind": "decision",
             "topic": format!("historical.handoff.{n}"), "text": format!("Rule {n} {}", "a".repeat(330)),
             "operationId": format!("historical-handoff-directive-{n}"),
         })).await.unwrap();
@@ -3709,7 +3709,7 @@ async fn automatic_manager_replays_saved_command_after_directives_change_and_res
         rig.client.call(
             methods::PROPOSE_DIRECTIVE,
             json!({
-                "spaceId": SPACE, "scope": {"scope": "spaceRoot"}, "kind": "rule",
+                "spaceId": SPACE, "scope": {"scope": "spaceRoot"}, "kind": "decision",
                 "topic": topic, "text": text, "operationId": operation,
             }),
         )
@@ -11765,7 +11765,7 @@ async fn seed_slot_supersession(
             .client
             .call(
                 methods::PROPOSE_DIRECTIVE,
-                json!({ "spaceId": SPACE, "scope": { "scope": "spaceRoot" }, "kind": "rule",
+                json!({ "spaceId": SPACE, "scope": { "scope": "spaceRoot" }, "kind": "decision",
                         "topic": "cargo.slots", "text": text, "supersedes": supersedes, "operationId": op }),
             )
             .await
@@ -11792,7 +11792,7 @@ fn assert_successor_sees_the_supersession(
     let retired = prompt.find("Retired \u{2014} ignore this wording").expect("a Retired section");
     assert!(in_force < retired, "{prompt}");
     assert!(
-        prompt[in_force..retired].contains(&format!("{} [rule \u{b7} cargo.slots] {SLOT_RULE}", new.label)),
+        prompt[in_force..retired].contains(&format!("{} [decision \u{b7} cargo.slots] {SLOT_RULE}", new.label)),
         "{} is not under In force:\n{prompt}",
         new.label
     );
@@ -11846,7 +11846,7 @@ async fn manager_hand_off_after_supersession(
 
 const PROPOSAL_TEXT: &str = "Release notes are drafted on Fridays.";
 
-/// An agent's own proposal: recorded, and not in force until David approves it.
+/// An agent's own proposal: in force unapproved, at the lowest weight, until David approves it.
 async fn propose_as_agent(rig: &Rig, chat: &str, key: &str) -> String {
     let lease = rig.core.sessions.agent_tokens().mint(chat, key, SPACE, &rig.core.device_id);
     let reply = rig.client.call(mast_proto::agent_tools::TOOL_CALL_METHOD, json!({
@@ -11855,7 +11855,7 @@ async fn propose_as_agent(rig: &Rig, chat: &str, key: &str) -> String {
     })).await.unwrap();
     let id = reply["directiveId"].as_str().expect("a directive id").to_owned();
     let views = rig.core.workspace.directive_views(SPACE, chrono::Utc::now().timestamp_millis());
-    assert!(!views.iter().find(|view| view.id == id).unwrap().in_force(), "an agent proposal is not in force");
+    assert!(views.iter().find(|view| view.id == id).unwrap().unapproved(), "an agent proposal is in force unapproved");
     id
 }
 
@@ -11866,12 +11866,13 @@ async fn a_manager_successor_gets_the_directive_list_and_a_substituted_status() 
     let prompt = rig.mock.turns().iter().find(|turn| turn.prompt.contains("project continuity evidence")).unwrap().prompt.clone();
 
     assert_successor_sees_the_supersession(&prompt, &old, &new);
-    // The pending agent proposal is shown, and marked as not in force.
-    let proposed = prompt.find("Proposed, NOT in force").expect("a Proposed section");
+    // Ledger v2: the agent's directive is in force unapproved, so it is shown
+    // in the Unapproved section, not under In force.
+    let unapproved = prompt.find(mast_proto::directives_render::UNAPPROVED_HEADING).expect("an Unapproved section");
     let retired = prompt.find("Retired \u{2014} ignore this wording").unwrap();
-    assert!(proposed < retired && prompt[proposed..retired].contains(PROPOSAL_TEXT), "{prompt}");
+    assert!(unapproved < retired && prompt[unapproved..retired].contains(PROPOSAL_TEXT), "{prompt}");
     let in_force = prompt.find("In force:").unwrap();
-    assert!(!prompt[in_force..proposed].contains(PROPOSAL_TEXT), "the proposal is not under In force:\n{prompt}");
+    assert!(!prompt[in_force..unapproved].contains(PROPOSAL_TEXT), "the proposal is not under In force:\n{prompt}");
     let _ = proposal;
     assert!(prompt.contains(&format!("Replaced by Mast with the current directive set ({}; see <mast_directives>).", new.label)), "{prompt}");
     assert!(!prompt.contains("(user, 11-20)"), "the stale bullet is not in the seed:\n{prompt}");
@@ -11898,9 +11899,9 @@ async fn a_later_approval_reaches_the_live_successor_as_a_new_revision_without_a
     let section = before_body.directives.as_ref().expect("a directive section");
     let before_key = section.delivery_key.clone();
     assert!(section.block.contains(&new.label));
-    assert!(section.block.contains("Proposed, NOT in force") && section.block.contains(PROPOSAL_TEXT));
+    assert!(section.block.contains(mast_proto::directives_render::UNAPPROVED_HEADING) && section.block.contains(PROPOSAL_TEXT));
 
-    // David approves the pending proposal; nothing about the successor is restarted.
+    // David approves the agent's directive; nothing about the successor is restarted.
     rig.client.call(
         methods::REVIEW_DIRECTIVES,
         json!({ "spaceId": SPACE, "decisions": [{ "directiveId": proposal, "action": "approve" }], "operationId": "approve-proposal" }),
@@ -11917,6 +11918,7 @@ async fn a_later_approval_reaches_the_live_successor_as_a_new_revision_without_a
     let proposed = section.block.find("Proposed, NOT in force");
     assert!(section.block[in_force..proposed.unwrap_or(section.block.len())].contains(PROPOSAL_TEXT), "approved, so under In force:\n{}", section.block);
     assert!(proposed.is_none(), "nothing is pending now:\n{}", section.block);
+    assert!(!section.block.contains(mast_proto::directives_render::UNAPPROVED_HEADING), "{}", section.block);
     // Same chat, same role holder, no second successor.
     assert_eq!(manager_chat(&rig).as_deref(), Some(successor.as_str()));
     // A further message with nothing new changes nothing, and a replay of the
@@ -12165,7 +12167,7 @@ async fn a_set_over_the_revision_limit_records_nothing_and_keeps_the_hand_off_go
     for n in 0..61 {
         rig.client.call(
             methods::PROPOSE_DIRECTIVE,
-            json!({ "spaceId": SPACE, "scope": { "scope": "spaceRoot" }, "kind": "rule",
+            json!({ "spaceId": SPACE, "scope": { "scope": "spaceRoot" }, "kind": "decision",
                     "topic": format!("topic.{n}"), "text": format!("Rule number {n} stands."), "operationId": format!("bulk-{n}") }),
         ).await.unwrap();
     }

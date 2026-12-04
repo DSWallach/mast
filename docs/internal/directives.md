@@ -13,7 +13,21 @@ Code: `crates/proto/src/directives.rs` (wire types and the shared resolver),
 `crates/doc/src/registry/work_outline/directives.rs` (rows and write rules),
 `crates/engine/src/directives/` (reads, conflict matcher, set diff),
 `crates/engine/src/agent_tools/directive_tools.rs` (agent tools) and
-`crates/engine/src/rpc/directives.rs` (RPCs). Capability: `directive-ledger-v1`.
+`crates/engine/src/rpc/directives.rs` (RPCs). Capabilities: `directive-ledger-v1`,
+and `directive-ledger-v2` for the focus/task/override kinds, approval-at-creation
+and stored lapse dates (below). The registry writes v2 rows only once every
+paired device advertises `directive-ledger-v2`; until then `proposeDirective`
+writes a decision as a legacy row (no `ledgerVersion`, no default lapse) and
+refuses focus, task and override, naming the devices that block, so an older
+device never reads a v2 row with v1 semantics. Only devices seen within
+`LEDGER_GATE_RECENT_DEVICE_MS` (30 days, by `lastSeenAt`) count, plus the
+writing device itself; a device never seen or not seen for 30 days does not
+block. Why 30 days: device rows are never deleted, so without a window one
+abandoned or reinstalled device would hold focus, task and override back for
+ever; a device that comes back after a month reads v2 rows with v1 semantics
+until it updates (agent rows as proposals, user-cited rows as provisional),
+which is safe because nothing extra takes effect there. The refusal names the
+blocking devices so David can update or retire them.
 
 ## Rows
 
@@ -22,11 +36,16 @@ cascade and the orphan sweep cover them:
 
 | Kind | Id | Fields |
 |---|---|---|
-| `directives` | `derive_id(operationId, "directive")` | Written once: `spaceId`, `projectItemId`, `seq`, `scope`, `kind`, `topic`, `text`, `source`, `supersedes`, `expiresWhen`, `rationale`, `createdBy`, `createdAt`, `inputsHash`. One last-writer-wins register each: `approval {by, at, text?, supersedes?}`, `rejection {by, at, reason?}`, `expiry {by, at, reason}`. |
+| `directives` | `derive_id(operationId, "directive")` | Written once: `spaceId`, `projectItemId`, `seq`, `scope`, `kind`, `topic`, `text`, `source`, `supersedes`, `overrides?`, `ledgerVersion?`, `rationale`, `createdBy`, `createdAt`, `inputsHash`. One last-writer-wins register each: `approval {by, at, text?, supersedes?}`, `rejection {by, at, reason?}`, `expiry {by, at, reason}`, `seen {by, at}`, and `expiresWhen` (set at creation; v2 approval and Renew rewrite it). |
 | `directiveCopies` | `derive_id(operationId, "directiveCopy")` | `directiveId`, `spaceId`, `kind`, `locator`, `deviceId`, `hash?`, `recordedBy`, `recordedAt`. |
 | `directiveSetRevisions` | `derive_id(operationId, "directiveSetRevision")` | `spaceId`, `projectItemId?`, `generation`, `entries [{id, label, textHash, state}]`, `hash`, `approvedBy?`, `approvedAt?`, `holderChatId?`, `createdBy`, `createdAt`. Immutable. |
 
-`kind` is `rule`, `decision` or `preference`. `scope` is `{scope: "spaceRoot"}`
+`kind` is `focus`, `task`, `override` or `decision` (ledger v2). `rule` and
+`preference` are legacy: still read and resolved, never proposed again (T5
+migrates them). An `override` carries `overrides`, either
+`{kind: "instruction", instructionId}` (a live instruction in the same Space)
+or `{kind: "text", scope, quote}` (up to 400 characters of instruction text);
+every other kind refuses it. `scope` is `{scope: "spaceRoot"}`
 or `{scope: "workItem", workItemId}` (the item and its descendants; a
 `proposeDirective` call without one targets the Space root, while a stored row
 whose scope is missing or unreadable reads as `unknown` and applies nowhere), and
@@ -47,7 +66,48 @@ unknown status reads as `proposed`), and the mutators refuse `unknown`.
 
 `mast_proto::directives::resolve_directives` turns rows into views at a given
 time. Every device runs the same function on the same synced facts, so there is
-no background writer and nothing to race:
+no background writer and nothing to race. Rows carry `ledgerVersion: 2` when
+written by a v2 host; rows without it are legacy and resolve exactly as before.
+
+### Ledger v2 rows
+
+1. **Base.** An `approval` makes it approved, whatever the `rejection` says.
+   Otherwise a `rejection` makes it rejected. Otherwise a verified
+   `userMessage` source (or a `user` write) is approved at creation, with no
+   24-hour window. Anything else (agent, import, instruction, a failed
+   citation) is in force **unapproved**. Nothing lapses unreviewed by a
+   resolver rule; lapse is the stored `expiresWhen`.
+2. **Weight** (`DirectiveView.weight`, lowest first): `none` (not in force),
+   `inert` (an unapproved override: shown, no effect), `unapproved`,
+   `approved` (focus, task, decision; and an approved override without an `at`
+   lapse or target), `instruction` (the rung instructions sit on), `override`
+   (an approved override naming its target with an `at` lapse). So an approved
+   override outranks instructions, instructions outrank approved directives,
+   and those outrank unapproved ones. `effective_overrides` and
+   `override_for_instruction` return the overrides at that rung.
+3. **Supersession.** A `supersedes` link acts only once its source is
+   approved. An approved, in-force row with a topic lists older in-force rows
+   with the same topic and scope that it does not already replace in
+   `offeredSupersedes`; the card offers them, the resolver never applies them.
+4. **Lapse is data.** `proposeDirective` stores `expiresWhen`: `itemCompleted`
+   for a work-item scope, otherwise `at` = creation + 7 days. An override
+   lapses `at` approval + 24 hours (unapproved: creation + 7 days). On
+   approval the registry rewrites `expiresWhen` in the same update as
+   `approval` (`default_lapse`), unless the row was already approved or its
+   lapse is `itemCompleted`/`commitLanded`; the user may pass `expiresAt`
+   instead. **Renew** (`renew`) adds 7 days to an `at` lapse (24 hours for an
+   override). Older peers read the stored `at` and agree. A row approved on a
+   ledger-v1 device carries only the `approval`; when its stored lapse is
+   still the unapproved creation default, the resolver reads it as the
+   default from the approval (`effective_expiry`): an override lapses 24 hours
+   after approval, any other row 7 days after it. A row scoped to a work item
+   also lapses when that item completes, whatever its other lapse (an
+   override's 24 hours).
+5. **Undo.** A user-cited row is `undoable` until the user marks it `seen` (or
+   approves it explicitly). Rejecting it while undoable puts back what it
+   replaced; a seen row must be retired instead.
+
+### Legacy rows
 
 1. **Base.** An `approval` makes it approved, whatever the `rejection` says.
    Otherwise a `rejection` makes it rejected. Otherwise a `userMessage` source
@@ -73,7 +133,7 @@ The view's `text` is the approved edit when there is one, else the proposal
 | Operation | User | Agent | System |
 |---|---|---|---|
 | `proposeDirective` | yes, approved at creation | yes: its Space root, its item, or an item above it; source `agent` or a `userMessage` in its own chat | `import` / `instruction` sources only |
-| `reviewDirectives` (approve, edit, reject, retire, accept all) | yes | **never**, admin grant or not | never |
+| `reviewDirectives` (approve, edit, reject, retire, renew, seen, accept all) | yes | **never**, admin grant or not | never |
 | `recordDirectiveCopy` | yes | its own Space's directives | yes |
 | `recordDirectiveSetRevision` | yes, and only the user may mark a set approved | never | yes |
 | `expireDirective` | yes | never | yes |
@@ -85,7 +145,18 @@ admin-granted agent may approve.
 
 On the same device, rejecting an approved directive is refused ("retire it
 instead"), approving a rejected one is allowed and wins, and approving an
-already approved directive with no new text or links writes nothing.
+already approved directive with no new text or links writes nothing. On a v2
+row, rejecting is refused once the user has marked it `seen` ("already
+reviewed; retire it instead"); `renew` needs a v2 row in force with an `at`
+lapse; `seen` is written once. An override must carry an `at` lapse (an
+`itemCompleted` or `commitLanded` one is refused); one scoped to a work item
+also lapses when the item completes. `proposeDirective` refuses `rule` and
+`preference`, an `override` without `overrides`, and any other kind with
+them; a non-user caller may not set an override's lapse, and may set only
+`itemCompleted` for the row's own scope item or an `at` lapse within 7 days
+(never `commitLanded`, which no hook lapses yet, nor another item, which may
+live for months). `seen`, and the reject-after-seen refusal, apply only to
+user-cited rows.
 
 ## Concurrency and replay
 
@@ -134,8 +205,9 @@ paraphrase with other numbers fails. Nor may a citation widen what the user
 said: a Space-root scope from a chat that has a work item, or replacing a
 directive whose scope is not at or above the new one's, fails too. These are
 ambiguous changes, so they go through the user's batched review instead. A failed
-check is not an error: the directive is stored with source `agent`, is not in
-force, and the reply says why (`sourceRejected`). The registry also refuses an
+check is not an error: the directive is stored with source `agent`, is in force
+unapproved at the lowest weight (a legacy host: proposed, not in force), and
+the reply says why (`sourceRejected`). The registry also refuses an
 agent citing another chat's message.
 
 ## Conflicts
@@ -363,7 +435,12 @@ nudge), `crates/doc/src/registry/work_outline/instructions.rs`
 
 `render_directive_block` writes a `<mast_directives>` block for a project's set
 (the Space root plus the project's items): **In force**, **Provisional** (in
-force, pending confirmation), **Proposed, NOT in force** and **Retired**.
+force, pending confirmation), **Unapproved (lower weight; never overrides an
+instruction)** (ledger-v2 rows in force without approval), **Proposed, NOT in
+force** and **Retired**. Only rows that take full effect
+(`takes_full_effect`: in force, approved or legacy, and not an inert
+override) are listed under In force. An unapproved override has no effect
+and is not shown. T4 replaces this with the by-kind grouping.
 Rules and decisions are never dropped. Over 40 entries or 6,000 characters the
 oldest in-force preferences collapse into a counted line, then proposals are
 cut with a count; Retired is capped at ten lines. A set too long for a
@@ -374,13 +451,17 @@ state changes with time and no write):
 
 | Key | Covers | Used for |
 |---|---|---|
-| Delivery key | active directives (id, text hash) and the retired set | whether a live chat needs an update |
+| Delivery key | directives taking full effect (id, text hash) and the retired set; not unapproved rows | whether a live chat needs an update (an agent's directive appearing sends none; its approval does) |
 | `retiredSetHash` | sorted ids of the retired set, uncapped | stored in the version 2 body, so "since the selected revision" is a set comparison and never a clock comparison |
-| Mint key | active (in force and provisional merged) and proposed directives | whether a hand-off writes a set revision |
+| Mint key | active (in force and provisional merged), unapproved and proposed directives, each with its class | whether a hand-off writes a set revision |
 
 The **retired set** is the superseded or expired directives of the project's
 scope that were *ever in force*: an approval was recorded, or the source is a
-user message. A proposal that was only ever proposed and then expires or is
+user message. A ledger-v2 row also joins it once rejected, lapsed or
+superseded if a chat could have seen it in force (approved, or shown as
+Unapproved; an unapproved override was never shown), so the delivery key
+changes and the chat is told to stop acting on it. Its Retired line reads
+"→ rejected" for a rejection. A proposal that was only ever proposed and then expires or is
 superseded is excluded, so it never changes a key and never respawns a chat.
 The 24-hour provisional confirmation changes neither the delivery key nor the
 mint key. A retired directive purged from the registry drops out of the set

@@ -945,12 +945,13 @@ pub(super) fn directive_catalog() -> Vec<ToolDef> {
     vec![
         ToolDef {
             name: agent_tool_names::DIRECTIVE_PROPOSE,
-            description: "Record a rule, decision or preference the user stated. Cite their message (sourceMessageId); list what it replaces (supersedes).",
+            description: "Record a user's focus, task, override or decision. Cite sourceMessageId; supersedes: ids it replaces; overrides: {instructionId|quote}.",
             input_schema: json!({"type":"object","properties":{
                 "text":{"type":"string"},
-                "kind":{"type":"string","enum":["rule","decision","preference"]},
+                "kind":{"type":"string","enum":["focus","task","override","decision"]},
                 "topic":{"type":"string"},
                 "scope":{"type":"string","enum":["project","item","spaceRoot"]},
+                "overrides":{"type":"object"},
                 "sourceMessageId":{"type":"string"},
                 "sourceExcerpt":{"type":"string"},
                 "supersedes":{"type":"array","items":{"type":"string"}},
@@ -960,7 +961,7 @@ pub(super) fn directive_catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: agent_tool_names::DIRECTIVE_LIST,
-            description: "The directives in force and proposed for your item; status retired or all adds retired ones.",
+            description: "Directives for your item; status retired or all adds retired ones.",
             input_schema: json!({"type":"object","properties":{
                 "status":{"type":"string","enum":["current","retired","all"]},
                 "topic":{"type":"string"},

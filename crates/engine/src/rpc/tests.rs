@@ -1092,7 +1092,7 @@ async fn dismissing_an_owed_update_dismisses_its_copy_first_and_a_repeat_changes
     call(methods::MUTATE, json!({"op": "createSpace", "spaceId": "space-1", "deviceId": device, "path": dir.path()})).await.unwrap();
     let directive = call(
         methods::PROPOSE_DIRECTIVE,
-        json!({"spaceId": "space-1", "scope": {"scope": "spaceRoot"}, "kind": "rule", "text": "Use slot a.", "operationId": "dir-1"}),
+        json!({"spaceId": "space-1", "scope": {"scope": "spaceRoot"}, "kind": "decision", "text": "Use slot a.", "operationId": "dir-1"}),
     )
     .await
     .unwrap();

@@ -5,8 +5,11 @@
 # (their ids do not depend on the seed: SmallWorld::HANDOFF_DIRECTIVES_PROJECT_A_ID and _B_ID). Each project
 # has directives the user approved, then changes awaiting review, written by an agent, a user-cited agent and
 # the system (crates/ui-driver/src/materialize.rs `seed_directives`). Rows are named by their label:
-#   project A: D-10 (provisional, cites David), D-11 (provisional, replaces D-5), D-12 and D-13 (agent proposals)
-#   project B: D-14 (provisional), D-15 (agent proposal), D-16 (import)
+#   project A: D-10 (cites David: in force, undoable), D-11 (cites David, undoable, replaces D-5), D-12 and D-13
+#   (agent rows: in force unapproved, lower weight)
+#   project B: D-14 (undoable), D-15 (agent, unapproved), D-16 (import, unapproved)
+# Ledger v2 (T3): a David-cited row is approved at creation and stays undoable until accepted; an agent's row
+# applies at lower weight until accepted. Both keep the card open.
 # The seed raises both cards itself, A's first, so project A's card is the first in Needs You.
 # Needs You opens from the Space root's menu (UNVERIFIED: needs a run on Fedora: assumes the outline's Space
 # root entry is on screen from every page this flow visits, and that the menu row is #outline-menu-required-actions).
@@ -31,7 +34,12 @@ steps:
       visible: "#directive-card-18e028c64e0d1712f617b405fde1acea"
     criterion: handoff-directives.1
     caption: Project B, Crash when a worktree is deleted, has one too.
-  # 2: the diff view opens on project A's card.
+  # 2: the diff view opens on project A's card. Cards start folded to their header (39c13bbca), so expand it first.
+  - click: "#directive-card-expand-cb110fa21791f9627f49ae2ac2f60190"
+    caption: Expand project A's card.
+  # The expanded card runs past the bottom of the window; bring its footer into view.
+  - scroll: { at: "#required-actions-panel", dy: -250 }
+    caption: Scroll Needs You down to the card's buttons.
   - click: "#directive-card-open-diff-cb110fa21791f9627f49ae2ac2f60190"
     caption: Open the diff of project A's card.
   - expect:
@@ -52,20 +60,24 @@ steps:
       timeout_ms: 10000
     criterion: handoff-directives.3
     caption: D-12 leaves the diff once rejected; D-13, the other agent proposal, stays.
-  # 4: accept what cites David; the agent proposal stays.
+  # 4: accept what cites David; the agent's row stays unapproved.
   - click: "#directive-diff-close"
     caption: Close the diff view.
+  - expect:
+      visible: "#directive-card-row-cb110fa21791f9627f49ae2ac2f60190-D-10-state-undoable"
+      timeout_ms: 10000
+    caption: Before accepting, D-10 reads undoable.
   - click: "#directive-card-accept-user-cb110fa21791f9627f49ae2ac2f60190"
     caption: Accept David's changes only.
   - expect:
-      visible: "#directive-card-row-cb110fa21791f9627f49ae2ac2f60190-D-13-state-proposed"
-      not_visible: "#directive-card-row-cb110fa21791f9627f49ae2ac2f60190-D-10-state-provisional"
+      visible: "#directive-card-row-cb110fa21791f9627f49ae2ac2f60190-D-13-state-unapproved"
+      not_visible: "#directive-card-row-cb110fa21791f9627f49ae2ac2f60190-D-10-state-undoable"
       timeout_ms: 10000
     criterion: handoff-directives.4
-    caption: D-13, an agent proposal, is still proposed; D-10 is no longer provisional.
+    caption: D-13, the agent's row, is still unapproved; D-10 is accepted and no longer undoable.
   - expect:
-      not_visible: "#directive-card-row-cb110fa21791f9627f49ae2ac2f60190-D-11-state-provisional"
-    caption: D-11, the other row that cites David, is no longer provisional either.
+      not_visible: "#directive-card-row-cb110fa21791f9627f49ae2ac2f60190-D-11-state-undoable"
+    caption: D-11, the other row that cites David, is no longer undoable either.
   # 5: accept all closes project A's card and leaves project B's.
   - click: "#directive-card-accept-all-cb110fa21791f9627f49ae2ac2f60190"
     caption: Accept all of project A's changes.
@@ -89,19 +101,27 @@ steps:
       visible: "#work-item-start-chat"
       timeout_ms: 10000
     caption: The project's details are open.
+  # The page runs past the bottom of the window; fold every section so Directives is on screen.
+  - click: "#details-collapse-all"
+    caption: Collapse every section of the page.
   - click: "#detail-section-directives-toggle"
     caption: Open the Directives section.
   - expect:
       visible: "#directives-chips"
     caption: The section's summary chips are shown.
   # The section draws only its first rows until expanded, and D-10 is not among them.
+  # Show all sits below the 800 px window, so scroll it into view first.
+  - scroll: { at: "#directives-chips", dy: -400 }
+    caption: Scroll the Directives section into view.
   - click: "#directives-show-all"
     caption: Show every row of the section.
   - expect:
       visible: "#directives-row-D-10"
     criterion: handoff-directives.6
     caption: D-10, accepted a moment ago, is listed.
-  # 7: the project's skip-review rule.
+  # 7: the project's skip-review rule, below the rows.
+  - scroll: { at: "#directives-chips", dy: -600 }
+    caption: Scroll down to the end of the Directives section.
   - click: "#directives-skip-review"
     caption: Turn on Skip review for changes citing David.
   - expect:
@@ -110,6 +130,12 @@ steps:
     criterion: handoff-directives.7
     caption: The rule reads on.
   # 8: the hand-off dialog of project B's chat shows the diff.
+  # Project B's chat sits below project A in the sidebar, past the bottom of the window.
+  - scroll: { at: "button[name='Review the workspace']", dy: -1800 }
+    caption: Scroll the sidebar down to project B.
+  # The end of the list leaves the chat just above the top edge; come back up a little.
+  - scroll: { at: "button[name='Fresh chat']", dy: 150 }
+    caption: Bring project B's chat into view.
   - click: "button[name='Verify the changes']"
     caption: Open the Verify the changes chat, which belongs to project B.
   - right_click: "button[name='Verify the changes']"

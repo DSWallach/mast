@@ -1143,7 +1143,7 @@ async fn seed_slot_supersession(core: &EngineCore, client: &RpcClient) -> (Strin
         let reply = client
             .call(
                 methods::PROPOSE_DIRECTIVE,
-                json!({ "spaceId": SPACE, "scope": { "scope": "spaceRoot" }, "kind": "rule",
+                json!({ "spaceId": SPACE, "scope": { "scope": "spaceRoot" }, "kind": "decision",
                         "topic": "cargo.slots", "text": text, "supersedes": supersedes, "operationId": op }),
             )
             .await
@@ -1161,7 +1161,7 @@ fn assert_supersession(prompt: &str, old: &str, new: &str) {
     let in_force = prompt.find("In force:").expect("an In force section");
     let retired = prompt.find("Retired \u{2014} ignore this wording").expect("a Retired section");
     assert!(in_force < retired, "{prompt}");
-    assert!(prompt[in_force..retired].contains(&format!("{new} [rule \u{b7} cargo.slots] {SLOT_RULE}")), "{prompt}");
+    assert!(prompt[in_force..retired].contains(&format!("{new} [decision \u{b7} cargo.slots] {SLOT_RULE}")), "{prompt}");
     assert!(prompt[retired..].contains(&format!("{old} \"{PM_007_RULE}\" \u{2192} {new}.")), "{prompt}");
     assert_eq!(prompt.matches("cap 3").count(), 1, "\"cap 3\" only on the Retired line:\n{prompt}");
 }

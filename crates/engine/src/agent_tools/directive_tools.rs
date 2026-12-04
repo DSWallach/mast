@@ -1,21 +1,24 @@
 //! `directive_propose` / `directive_list` / `directive_record_copy`: the
 //! directive ledger's agent tools (IS-T1, `docs/internal/directives.md`).
 //!
-//! Agents propose; only the user approves. A proposal citing the user's own
+//! Agents propose; only the user approves. Kinds are focus, task, override
+//! and decision (`rule` and `preference` are no longer proposed); an
+//! override names what it `overrides`. A proposal citing the user's own
 //! message in the caller's chat (`sourceMessageId`) is verified here against
 //! the transcript: a user-role entry the human typed (not a relay or a Mast
-//! system message) whose text contains the excerpt. Anything else is stored
-//! as the agent's own proposal, never in force until the user approves it,
-//! and the reply says why (`sourceRejected`). A proposal that conflicts with
-//! current directives or instructions is not recorded until the caller names
-//! what it `supersedes` or says it `coexists`.
+//! system message) whose text contains the excerpt, and is approved at once.
+//! Anything else is stored as the agent's own proposal: in force at the
+//! lowest weight until the user approves it (an override has no effect until
+//! then), and the reply says why (`sourceRejected`). A proposal that
+//! conflicts with current directives or instructions is not recorded until
+//! the caller names what it `supersedes` or says it `coexists`.
 
 use std::collections::BTreeSet;
 
 use chrono::Utc;
 use mast_proto::directives::{
-    DirectiveCopyKind, DirectiveExpiry, DirectiveKind, DirectiveScope, DirectiveSource,
-    DirectiveView, ProposeDirectiveParams, RecordDirectiveCopyParams, contains_excerpt,
+    DirectiveCopyKind, DirectiveExpiry, DirectiveKind, DirectiveOverrides, DirectiveScope,
+    DirectiveSource, DirectiveView, DirectiveWeight, LEDGER_VERSION_2, ProposeDirectiveParams, RecordDirectiveCopyParams, contains_excerpt,
     find_directive, limits, roles as directive_roles, text_hash,
 };
 use mast_proto::work_outline::derive_id;
@@ -50,6 +53,23 @@ struct ProposeArgs {
     expires_when: Option<DirectiveExpiry>,
     #[serde(default)]
     rationale: Option<String>,
+    /// `override` only: `{instructionId}` or `{quote, scope?}`.
+    #[serde(default)]
+    overrides: Option<OverridesArg>,
+}
+
+/// What an override overrides: one instruction by id, or quoted instruction
+/// text in a scope (`project`, `item` or `spaceRoot`; default: the
+/// directive's own scope).
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OverridesArg {
+    #[serde(default)]
+    instruction_id: Option<String>,
+    #[serde(default)]
+    quote: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -71,6 +91,28 @@ struct RecordCopyArgs {
     locator: String,
     #[serde(default)]
     hash: Option<String>,
+}
+
+/// Parse a scope name (`project`, `item`, `spaceRoot`) for the caller.
+fn scope_named(context: &CallContext, name: Option<&str>, field: &str) -> Result<DirectiveScope, AgentToolError> {
+    let space_id = &context.grant.space_id;
+    let item = context.current_item_id();
+    match name.map(str::trim).unwrap_or("project") {
+        "spaceRoot" => Ok(DirectiveScope::space_root()),
+        "item" => Ok(DirectiveScope::work_item(item.ok_or_else(|| {
+            AgentToolError::invalid(format!("{field} item needs your chat to have a work item"))
+        })?)),
+        "project" | "" => Ok(match &item {
+            Some(item) => {
+                let (_, project) = context.workspace.item_ancestry(space_id, item);
+                DirectiveScope::work_item(project.unwrap_or_else(|| item.clone()))
+            }
+            None => DirectiveScope::space_root(),
+        }),
+        other => Err(AgentToolError::invalid(format!(
+            "{field} must be project, item or spaceRoot, not {other:?}"
+        ))),
+    }
 }
 
 /// The first `max` characters of `text` with whitespace collapsed.
@@ -143,6 +185,13 @@ fn entry(view: &DirectiveView, views: &[DirectiveView]) -> Value {
     }
     if view.provisional {
         entry["provisional"] = json!(true);
+    }
+    if view.ledger_version >= LEDGER_VERSION_2 && view.in_force() {
+        entry["approved"] = json!(view.approved);
+        entry["weight"] = json!(view.weight.as_str());
+    }
+    if let Some(overrides) = &view.overrides {
+        entry["overrides"] = json!(overrides);
     }
     if !view.supersedes.is_empty() {
         entry["supersedes"] = json!(labels(views, &view.supersedes));
@@ -232,34 +281,45 @@ impl AgentToolsService {
         if args.text.trim().is_empty() {
             return Err(AgentToolError::invalid("text is empty"));
         }
-        let kind = match args.kind.as_deref().map(str::trim).unwrap_or("rule") {
-            "rule" | "" => DirectiveKind::Rule,
-            "decision" => DirectiveKind::Decision,
-            "preference" => DirectiveKind::Preference,
-            other => {
-                return Err(AgentToolError::invalid(format!(
-                    "kind must be rule, decision or preference, not {other:?}"
-                )));
-            }
+        let kind = match args.kind.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+            None => DirectiveKind::Decision,
+            Some(name) => DirectiveKind::parse_proposable(name).ok_or_else(|| {
+                let legacy = matches!(name, "rule" | "preference");
+                AgentToolError::invalid(if legacy {
+                    format!(
+                        "kind {name:?} is no longer proposed: use focus (the immediate focus), task (an ongoing task), override (temporarily overrides one instruction) or decision"
+                    )
+                } else {
+                    format!("kind must be focus, task, override or decision, not {name:?}")
+                })
+            })?,
         };
-        let item = context.current_item_id();
-        let scope = match args.scope.as_deref().map(str::trim).unwrap_or("project") {
-            "spaceRoot" => DirectiveScope::space_root(),
-            "item" => DirectiveScope::work_item(item.clone().ok_or_else(|| {
-                AgentToolError::invalid("scope item needs your chat to have a work item")
-            })?),
-            "project" | "" => match &item {
-                Some(item) => {
-                    let (_, project) = context.workspace.item_ancestry(&space_id, item);
-                    DirectiveScope::work_item(project.unwrap_or_else(|| item.clone()))
-                }
-                None => DirectiveScope::space_root(),
-            },
-            other => {
-                return Err(AgentToolError::invalid(format!(
-                    "scope must be project, item or spaceRoot, not {other:?}"
-                )));
+        let scope = scope_named(context, args.scope.as_deref(), "scope")?;
+        let overrides = match (kind, args.overrides) {
+            (DirectiveKind::Override, None) => {
+                return Err(AgentToolError::invalid(
+                    "an override needs overrides: {instructionId} or {quote, scope?} naming the instruction it overrides",
+                ));
             }
+            (DirectiveKind::Override, Some(target)) => {
+                Some(match (non_empty(target.instruction_id), non_empty(target.quote)) {
+                    (Some(id), None) => DirectiveOverrides::Instruction { instruction_id: id.trim().to_owned() },
+                    (None, Some(quote)) => DirectiveOverrides::Text {
+                        scope: match target.scope.as_deref() {
+                            Some(name) => scope_named(context, Some(name), "overrides.scope")?,
+                            None => scope.clone(),
+                        },
+                        quote: quote.trim().to_owned(),
+                    },
+                    _ => {
+                        return Err(AgentToolError::invalid(
+                            "overrides takes exactly one of instructionId or quote",
+                        ));
+                    }
+                })
+            }
+            (_, Some(_)) => return Err(AgentToolError::invalid("only kind override takes overrides")),
+            (_, None) => None,
         };
         let topic = args.topic.unwrap_or_default().trim().to_lowercase();
         let views = context.workspace.directive_views(&space_id, Utc::now().timestamp_millis());
@@ -312,6 +372,7 @@ impl AgentToolsService {
             supersedes,
             expires_when: args.expires_when,
             rationale: non_empty(args.rationale),
+            overrides,
             operation_id,
         }));
         let reply = self.apply(context, &mutation)?;
@@ -323,15 +384,22 @@ impl AgentToolsService {
             .iter()
             .find(|v| v.id == id)
             .ok_or_else(|| AgentToolError::invalid("The directive could not be read back"))?;
-        let note = if view.in_force() {
-            "In force now (the user's own words); the user confirms the wording later."
-        } else {
-            "Proposed, NOT in force until the user approves it."
+        let note = match (view.in_force(), view.weight) {
+            (true, DirectiveWeight::Override) => "In force now: overrides the instruction it names until it lapses.",
+            (true, DirectiveWeight::Inert) => "Recorded unapproved: an override has NO effect until the user approves it.",
+            (true, DirectiveWeight::Unapproved) => {
+                "In force unapproved, at the lowest weight: it never displaces an instruction. The user approves it in the batched review."
+            }
+            (true, _) if view.provisional => "In force now (the user's own words); the user confirms the wording later.",
+            (true, _) => "In force now and approved (the user's own words); the user can undo it until they look at it.",
+            (false, _) => "Proposed, NOT in force until the user approves it.",
         };
         let mut result = json!({
             "directiveId": id,
             "label": view.label,
             "status": view.status.as_str(),
+            "approved": view.approved,
+            "weight": view.weight.as_str(),
             "provisional": view.provisional,
             "supersedes": labels(&views, &view.supersedes),
             "note": note,

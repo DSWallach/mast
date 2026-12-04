@@ -29,8 +29,8 @@ fn existing(sources: &[Source], epoch: u32) -> Vec<DirectiveView> {
 fn todays_manager_status_gives_nine_decisions_and_preferences() {
     let sources = parse_status("proj", STATUS);
     assert_eq!(sources.len(), 9);
-    assert_eq!(sources.iter().filter(|s| s.kind == DirectiveKind::Decision).count(), 5);
-    assert_eq!(sources.iter().filter(|s| s.kind == DirectiveKind::Preference).count(), 4);
+    // Ledger v2: decisions and standing preferences both import as decisions.
+    assert_eq!(sources.iter().filter(|s| s.kind == DirectiveKind::Decision).count(), 9);
     for text in ["Split W5-T12b", "there are 24 follow up task", "Ship v0.3.0", "W5-T11"] {
         assert!(sources.iter().all(|s| !s.text.contains(text)), "{text} is a fact, not a rule");
     }
@@ -151,7 +151,7 @@ fn memory_notes_import_with_a_copy_link_and_skip_retired_ones() {
     let roots = MemoryRoots::new(home.path(), &[project], &[]).unwrap();
     let sources = memory_sources(&roots, &DirectiveScope::space_root());
     assert_eq!(sources.len(), 2, "{sources:?}");
-    assert_eq!(sources[0].kind, DirectiveKind::Rule);
+    assert_eq!(sources[0].kind, DirectiveKind::Decision);
     assert_eq!(sources[0].text, "Never merge without review");
     assert_eq!(sources[1].kind, DirectiveKind::Decision);
     assert_eq!(sources[1].text, "Slots are a–f now.");
@@ -179,4 +179,29 @@ fn an_instruction_imported_as_a_row_is_not_paired_with_itself() {
     assert!(conflict_pairs(std::slice::from_ref(&row), &[instruction("i-1", text)]).is_empty(), "the cited instruction is excluded");
     // A different live instruction that says the same is still reported.
     assert_eq!(conflict_pairs(&[row], &[instruction("i-2", text)]).len(), 1);
+}
+
+#[test]
+fn a_v2_row_is_imported_again_only_after_lapsing_by_time_unapproved() {
+    let sources = parse_status("proj", STATUS);
+    let one = &sources[..1];
+    let lapsed = |reason: &str| {
+        let mut rows = existing(one, 0);
+        rows[0].ledger_version = LEDGER_VERSION_2;
+        rows[0].status = DirectiveStatus::Expired { reason: reason.to_owned() };
+        rows
+    };
+    assert_eq!(plan(one, &lapsed(EXPIRY_TIME_REASON)), (vec![(0, 1)], 0), "lapsed by time");
+    assert_eq!(plan(one, &lapsed("work item proj completed")), (vec![], 1), "item completion is final");
+
+    // A retire (an explicit expiry mark) is final, whatever its reason says.
+    let mut retired = lapsed(EXPIRY_TIME_REASON);
+    retired[0].expiry =
+        Some(serde_json::from_value(json!({"by": {"kind": "user"}, "at": 1, "reason": EXPIRY_TIME_REASON})).unwrap());
+    assert_eq!(plan(one, &retired), (vec![], 1), "retired by the user");
+
+    // Approved, then lapsed: the user already reviewed it.
+    let mut approved = lapsed(EXPIRY_TIME_REASON);
+    approved[0].approved = true;
+    assert_eq!(plan(one, &approved), (vec![], 1));
 }

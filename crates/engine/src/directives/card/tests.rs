@@ -39,6 +39,7 @@ fn row(
     provisional: bool,
     created_at: i64,
 ) -> DirectiveView {
+    let approved = status == DirectiveStatus::Active && !provisional;
     DirectiveView {
         id: id.into(),
         label: label.into(),
@@ -52,11 +53,18 @@ fn row(
         source,
         status,
         provisional,
+        approved,
+        weight: Default::default(),
+        undoable: false,
+        overrides: None,
+        offered_supersedes: Vec::new(),
+        ledger_version: 0,
         supersedes: Vec::new(),
         expires_when: None,
         copies: Vec::new(),
         review: None,
         auto_confirmed_at: None,
+        expiry: None,
         rejection: None,
         rationale: None,
         created_by: None,
@@ -775,13 +783,14 @@ impl Rig {
             WorkOutlineMutation::ProposeDirective(Box::new(ProposeDirectiveParams {
                 space_id: Some(SPACE.into()),
                 scope: DirectiveScope::space_root(),
-                kind: DirectiveKind::Rule,
+                kind: DirectiveKind::Decision,
                 topic: String::new(),
                 text: text.into(),
                 source,
                 supersedes: Vec::new(),
                 expires_when: None,
                 rationale: None,
+                overrides: None,
                 operation_id: op.into(),
             })),
         );
@@ -797,6 +806,7 @@ impl Rig {
                 text: None,
                 supersedes: None,
                 reason: None,
+                expires_at: None,
             })
             .collect();
         self.mutate(
@@ -942,7 +952,7 @@ async fn skip_review_rule_writes_no_approval() {
     assert_eq!((report.created, report.updated, report.resolved), (0, 0, 0));
     assert!(rig.open_cards().is_empty());
     let view = rig.host.directive_views(SPACE, now()).into_iter().find(|view| view.id == id).unwrap();
-    assert!(view.provisional && view.review.is_none(), "the row stays provisional and in force");
+    assert!(view.approved && view.undoable && view.review.is_none(), "the row stays undoable and in force");
     // Turning the rule off raises the card for the same rows.
     rig.set_skip_review("op-skip-2", false);
     assert_eq!(rig.pass().created, 1);

@@ -221,6 +221,15 @@ impl SmallWorld {
                 let chat_b = [user(crash.0, crash.1, at_b + 2_000), reply("assistant-1", at_b + 3_000)];
                 world.chats[Self::HANDOFF_DIRECTIVES_CHAT_A].entries.extend(chat_a);
                 world.chats[Self::HANDOFF_DIRECTIVES_CHAT_B].entries.extend(chat_b);
+                // The flow hands chat B off, which needs its execution root on disk; the small world
+                // puts chat 2 on the deleted worktree, so move it to the clean one.
+                let clean = world
+                    .worktrees
+                    .iter()
+                    .find(|w| w.state == WorktreeState::Clean && !w.main)
+                    .map(|w| w.path.clone())
+                    .ok_or_else(|| "the small world has no clean worktree".to_string())?;
+                world.chats[Self::HANDOFF_DIRECTIVES_CHAT_B].worktree = clean;
             }
             _ => {}
         }
@@ -719,6 +728,9 @@ mod tests {
         let chat_a = &world.chats[SmallWorld::HANDOFF_DIRECTIVES_CHAT_A];
         let chat_b = &world.chats[SmallWorld::HANDOFF_DIRECTIVES_CHAT_B];
         assert_eq!(chat_b.title, "Verify the changes");
+        // The flow hands chat B off, so its worktree must exist on disk.
+        let chat_b_worktree = world.worktrees.iter().find(|w| w.path == chat_b.worktree).unwrap();
+        assert_eq!(chat_b_worktree.state, WorktreeState::Clean);
         let has_message = |chat: &ChatFixture, (id, body): (&str, &str)| {
             chat.entries.iter().any(|entry| {
                 entry["id"] == id && entry["role"] == "user" && entry["parts"][0]["text"] == body

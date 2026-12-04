@@ -59,7 +59,11 @@ const OVERDUE_RETRY: Duration = Duration::from_secs(30);
 pub(crate) struct Partition<'a> {
     /// In force and not provisional: approved or confirmed by the clock.
     pub in_force: Vec<&'a DirectiveView>,
+    /// David-cited rows awaiting review: legacy provisional, or ledger-v2
+    /// rows still undoable.
     pub provisional: Vec<&'a DirectiveView>,
+    /// Agent rows awaiting review: legacy proposals, or ledger-v2 rows in
+    /// force unapproved.
     pub proposed: Vec<&'a DirectiveView>,
     pub retired: Vec<&'a DirectiveView>,
 }
@@ -75,8 +79,9 @@ pub(crate) fn partition(views: &[DirectiveView]) -> Partition<'_> {
     let mut parts = Partition::default();
     for view in views {
         match (&view.status, view.provisional) {
-            (DirectiveStatus::Active, true) => parts.provisional.push(view),
-            (DirectiveStatus::Active, false) => parts.in_force.push(view),
+            (DirectiveStatus::Active, _) if is_provisional(view) => parts.provisional.push(view),
+            (DirectiveStatus::Active, _) if view.unapproved() => parts.proposed.push(view),
+            (DirectiveStatus::Active, _) => parts.in_force.push(view),
             (DirectiveStatus::Proposed, _) => parts.proposed.push(view),
             _ => parts.retired.push(view),
         }
@@ -84,12 +89,16 @@ pub(crate) fn partition(views: &[DirectiveView]) -> Partition<'_> {
     parts
 }
 
+/// A David-cited row awaiting review: legacy provisional, or a ledger-v2 row
+/// still undoable (approved at creation, not yet accepted or seen).
 fn is_provisional(view: &DirectiveView) -> bool {
-    view.status == DirectiveStatus::Active && view.provisional
+    view.status == DirectiveStatus::Active && (view.provisional || view.undoable)
 }
 
+/// Awaiting review: David-cited (above), a legacy proposal, or a ledger-v2
+/// row in force unapproved.
 fn is_pending(view: &DirectiveView) -> bool {
-    is_provisional(view) || view.status == DirectiveStatus::Proposed
+    is_provisional(view) || view.unapproved() || view.status == DirectiveStatus::Proposed
 }
 
 /// A provisional or proposed row of the project's set: the rows Accept all
@@ -133,6 +142,7 @@ pub(crate) fn decision(id: &str, action: DirectiveDecisionAction) -> DirectiveDe
         text: None,
         supersedes: None,
         reason: None,
+        expires_at: None,
     }
 }
 
@@ -260,6 +270,19 @@ pub(crate) fn row_actions(view: &DirectiveView, views: &[DirectiveView]) -> RowA
             buttons.push(button(RowAction::Edit, own(), "Edit"));
             buttons.push(button(RowAction::Reject, own(), "Undo"));
         }
+        // Ledger v2: David's own words, in force; Accept closes the undo
+        // window, Undo rejects it and restores what it replaced.
+        DirectiveStatus::Active if view.undoable => {
+            buttons.push(button(RowAction::Approve, own(), "Accept"));
+            buttons.push(button(RowAction::Edit, own(), "Edit"));
+            buttons.push(button(RowAction::Reject, own(), "Undo"));
+        }
+        // Ledger v2: an agent's row in force at lower weight until accepted.
+        DirectiveStatus::Active if view.unapproved() => {
+            buttons.push(button(RowAction::Approve, own(), "Accept"));
+            buttons.push(button(RowAction::Edit, own(), "Edit"));
+            buttons.push(button(RowAction::Reject, own(), "Reject"));
+        }
         DirectiveStatus::Active if is_auto_confirmed(view) => {
             buttons.push(button(RowAction::Reject, own(), "Undo"));
         }
@@ -330,6 +353,8 @@ pub(crate) fn decisions_for(
 pub(crate) fn state_slug(view: &DirectiveView) -> &'static str {
     match &view.status {
         DirectiveStatus::Active if view.provisional => "provisional",
+        DirectiveStatus::Active if view.undoable => "undoable",
+        DirectiveStatus::Active if view.unapproved() => "unapproved",
         DirectiveStatus::Active => "active",
         DirectiveStatus::Proposed => "proposed",
         DirectiveStatus::Superseded { .. } => "superseded",
@@ -343,6 +368,8 @@ pub(crate) fn state_slug(view: &DirectiveView) -> &'static str {
 pub(crate) fn state_label(view: &DirectiveView) -> &'static str {
     match state_slug(view) {
         "provisional" => "in force \u{00b7} provisional",
+        "undoable" => "in force \u{00b7} undoable",
+        "unapproved" => "in force \u{00b7} unapproved, lower weight",
         "active" => "in force",
         "proposed" => "proposed \u{00b7} not in force",
         "superseded" => "superseded",
@@ -558,7 +585,8 @@ pub(crate) fn next_refresh(views: &[DirectiveView], now_ms: i64) -> Option<Durat
 /// The earliest confirm instant among provisional rows, for the card's
 /// `David-cited changes auto-confirm in <earliest>` strip.
 pub(crate) fn earliest_confirm(views: &[DirectiveView]) -> Option<i64> {
-    views.iter().filter(|view| is_provisional(view)).map(confirm_at).min()
+    // Only legacy provisional rows confirm themselves; a v2 row never does.
+    views.iter().filter(|view| view.status == DirectiveStatus::Active && view.provisional).map(confirm_at).min()
 }
 
 // ── conflicts ───────────────────────────────────────────────────────────────

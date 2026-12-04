@@ -383,7 +383,7 @@ impl<'a> Proposal<'a> {
         Self {
             name,
             project,
-            kind: DirectiveKind::Rule,
+            kind: DirectiveKind::Decision,
             topic,
             text,
             source: None,
@@ -443,6 +443,7 @@ impl DirectiveSeed<'_> {
                 supersedes: row.supersedes,
                 expires_when: None,
                 rationale: None,
+                overrides: None,
                 operation_id: Self::operation_id(row.name),
             })),
         )?;
@@ -533,7 +534,7 @@ impl DirectiveSeed<'_> {
 ///
 /// Both projects first hold approved directives (written by the user) that the user approves as a
 /// recorded revision, so the diff has a base. Then the changes that await review arrive: agent
-/// proposals (proposed), agent rows citing a real message in the chat's transcript (provisional),
+/// proposals (in force unapproved), agent rows citing a real message in the chat's transcript (approved, undoable),
 /// one of which replaces an approved directive that has copies, an edited directive, an expired
 /// one, and an `import` row from the system. Project A (item 3) holds the card flow and project B
 /// (item 8, with its own chat) the hand-off dialog flow, so accepting A's rows cannot empty B's
@@ -584,7 +585,7 @@ async fn seed_directives(
     seed.propose(
         &user,
         Proposal {
-            kind: DirectiveKind::Preference,
+            kind: DirectiveKind::Decision,
             ..Proposal::rule("a-branches", Some(a), "git.branches", "Name feature branches after the Linear ticket.")
         },
     )?;
@@ -600,6 +601,7 @@ async fn seed_directives(
         text: Some("Use the desktop slots a to f for builds, and slots g and h as overflow.".into()),
         supersedes: None,
         reason: None,
+        expires_at: None,
     };
     seed.write(
         &user,
@@ -625,7 +627,7 @@ async fn seed_directives(
     seed.propose(
         &agent_a,
         Proposal {
-            kind: DirectiveKind::Preference,
+            kind: DirectiveKind::Decision,
             source: Some(slots_message),
             ..Proposal::rule("a-laptop", Some(a), "cargo.slots", "Build on the laptop only when the desktop slots are full.")
         },
