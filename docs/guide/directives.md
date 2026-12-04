@@ -39,8 +39,8 @@ An unapproved `override` is shown but has **no effect** until you approve it.
 Every directive carries the date it lapses, so every device agrees on it:
 
 - A directive scoped to one item lapses when that item completes.
-- Any other directive lapses 7 days after you approve it (or, while unapproved, 7 days after it was recorded). **Renew** adds 7 days.
-- An `override` lapses 24 hours after you approve it, unless you set another time when approving. **Renew** adds 24 hours. An override scoped to one item also lapses when that item completes.
+- Any other directive lapses 7 days after you approve it (or, while unapproved, 7 days after it was recorded). **Renew** adds 7 days (pending: no button sends Renew yet).
+- An `override` lapses 24 hours after you approve it, unless you set another time when approving. **Renew** adds 24 hours (pending). An override scoped to one item also lapses when that item completes.
 - An agent can only pick its own item's completion, or a time within 7 days.
 
 While a paired device seen in the last 30 days runs an older Mast, new directives are recorded the older way (decisions only); the message names that device. Focus, task and override become available once it is updated. A device not seen for 30 days does not hold this back.
@@ -55,7 +55,7 @@ Labels count up across the whole Space. If two devices hand out the same number,
 | **Unapproved** | An agent's proposal or a scanned rule. In force at the lowest weight until you approve it; an unapproved override has no effect. | Follow it where no instruction or approved directive says otherwise. |
 | **Retired** | Replaced by a newer directive, lapsed, or retired by you. | "Ignore this wording wherever you see it." |
 
-A directive that cites your message is approved at once, but you can **Undo** it until you look at it. Undo puts back anything it replaced. A replacement only takes effect once it is approved: an unapproved directive that lists what it replaces leaves the older one in force. When an approved directive has the same topic and scope as an older one, the card offers to replace the older one; Mast never does that silently.
+A directive that cites your message is approved at once, but you can **Undo** it until you accept it. Undo puts back anything it replaced. (Pending: closing the undo window just by looking at the row is not wired up yet, so a row stays undoable until you accept it or it lapses, including with Skip review on.) A replacement only takes effect once it is approved: an unapproved directive that lists what it replaces leaves the older one in force. When an approved directive has the same topic and scope as an older one, Mast never replaces the older one silently; offering that replacement on the card is pending.
 
 Directives recorded before this change keep the older states: **Provisional** (cites your message, confirms itself after 24 hours) and **Proposed** (not in force, lapses unreviewed after 7 days; **Accept anyway** brings it back).
 
