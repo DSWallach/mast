@@ -16,6 +16,8 @@ use crate::running_chats::{self, Entry, Input, Row, RunState, Section, SectionKi
 pub(crate) const TOGGLE_RUNNING_CHATS_COMBO: &str = "mod-alt-r";
 const CARD_WIDTH: f32 = 440.0;
 const LIST_MAX_HEIGHT: f32 = 460.0;
+/// The card never shrinks below this, even in a very short window.
+const CARD_MIN_HEIGHT: f32 = 240.0;
 
 /// Shell-local popover state.
 pub(super) struct RunningUi {
@@ -640,13 +642,21 @@ impl Shell {
         let snapshot = self.running_snapshot(cx);
         self.running.selected =
             running_chats::reconcile(&snapshot, self.running.selected.as_deref());
-        let _ = window;
+        // The card fits the window below its anchor (8 px margin each side);
+        // the chat list is what shrinks, so the key hints and the Guided
+        // strip with its Dismiss stay on screen.
+        let card_max_height = (window.viewport_size().height
+            - self.running.position.y
+            - px(16.0))
+        .max(px(CARD_MIN_HEIGHT));
         let selected = self.running.selected.clone();
 
         let mut list = div()
             .id("running-list")
             .flex()
             .flex_col()
+            .flex_1()
+            .min_h_0()
             .max_h(px(LIST_MAX_HEIGHT))
             .overflow_y_scroll()
             .track_scroll(&self.running.scroll);
@@ -667,6 +677,7 @@ impl Shell {
         let has_builds = builds.is_some();
         let card = popover::popover_card(&theme)
             .w(px(CARD_WIDTH))
+            .max_h(card_max_height)
             .flex()
             .flex_col()
             .track_focus(&self.running.focus)
@@ -698,7 +709,10 @@ impl Shell {
             .child(list)
             .child(running_key_hints(&theme))
             // The Guided What / How / Use strip for the status surfaces.
-            .children(crate::components::learn_strip(&crate::guided_help::STATUS, &theme, cx));
+            .children(
+                crate::components::learn_strip(&crate::guided_help::STATUS, &theme, cx)
+                    .map(|strip| div().flex_none().child(strip)),
+            );
         Some(popover::menu_at(
             "running-chats",
             self.running.position,

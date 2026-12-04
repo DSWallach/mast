@@ -349,6 +349,10 @@ The three pieces:
 
 None of them adds a layout branch outside `ui_style`. Sizes use the help card's tokens. They use no role colour and no rail grey.
 
+**Keys.** The text names a key by its combo in braces, such as `{mod-k}`. `guided_help::fill_keys` spells it at render with `settings::badge_combo`, so it reads ⌘K on macOS and Ctrl+K on Linux, matching the app's own key legends. The running popover's key hints use the same helper.
+
+**Running popover.** With the Running explainer and the Status strip, the popover's card is capped to the window below its anchor. The chat list is what shrinks and scrolls, so the key hints and the strip, with its Dismiss, stay on screen. Preview screen `running-full` shows it with a full list.
+
 **Where they are.**
 
 | Page | Strip | Explainers | Help card |
@@ -410,5 +414,10 @@ None of them adds a layout branch outside `ui_style`. Sizes use the help card's 
   - Explainers and strips render only in Guided.
   - Dismissing one hides only that one and saves its key.
   - Show help cards again restores both.
-- `guided_help.rs` tests: bold markers are balanced; keys are unique and prefixed; there are strips for pages 1, 3, 4, 7, 8, 9 and 10.
+- `guided_help.rs` tests:
+  - Bold markers are balanced.
+  - Keys are unique and prefixed.
+  - There are strips for pages 1, 3, 4, 7, 8, 9 and 10.
+  - No text keeps a Mac key glyph on Linux.
+  - The key placeholders match the bound combos.
 - ui-flow `guided-explainers`: switches to Guided, shows the Layout explainer, dismisses the Scheduled strip, then restores it with Show help cards again.
