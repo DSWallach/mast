@@ -80,7 +80,8 @@ directory) if the job removed it. It shares the device lock, so it excludes
 idle host and takes both locks exclusively. Every start, with or without an option, holds the quiet-window
 lock shared, so no start runs during a window. The options cannot be combined.
 <name> is [A-Za-z0-9._-]+ and is single-use; <slot> is [A-Za-z0-9_-]+ (a-e). The command after
-`--` must be a `cargo` command and runs verbatim. Files on the host:
+`--` must be a `cargo` command, or scripts/run_release_tests.sh (the release gate run, from the
+worktree), and runs verbatim. Files on the host:
 /tmp/<name>.log|.pid|.start|.claim|.exit.
 Exit codes (wait): 0 job ok, 1 job failed, 2 unknown job/usage, 124 timeout, 125 job died
 without an exit marker, 255 ssh failure. start/status: 0 ok, 1 refused/not running.
@@ -1014,8 +1015,12 @@ start)
     shift
     valid "$slot" '' && valid "$name" . || usage
     # The host runs what follows `--`, and an approval rule can only match the text of this call,
-    # so the script itself keeps that to cargo.
-    [ "$1" = cargo ] || { echo "only a cargo command runs on the build host" >&2; exit 2; }
+    # so the script itself keeps that to cargo, plus the release-test runner checked out in the
+    # worktree (it runs only cargo and the repository's own scripts, like `cargo run` would).
+    case $1 in
+    cargo | scripts/run_release_tests.sh) ;;
+    *) echo "only a cargo command (or scripts/run_release_tests.sh) runs on the build host" >&2; exit 2 ;;
+    esac
     run_remote "$host" "$START" "$dir" "$slot" "$name" "$device" "$mode" "$repo" "$sha" "$target" "$incr" "$owner" "$selected" "$@"
     ;;
 wait)

@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.3.28]
+## [0.3.30]
 
 - Daily Briefing (P3): a Briefing page. The top of Overview shows a plain "Briefing" row (no role stripe) with today's date and a badge counting open asks, and each opted-in Space gets its own "Briefing" row first under it with that Space's asks. The rows refresh when an edition or its asks change and when the local date rolls over. The Global page greets by the hour (morning from 05:00, afternoon from 12:00, evening from 17:00, and it changes on its own), counts what needs you, sums the Spaces and global tasks, lists the first three asks with "+N more", one row per Space (an offline home device shows its last edition with a note) and the global tasks. A Space page shows its Space status, its tasks, a Quiet line and the tasks that aren't running. Each task section has a status badge, folds open to its report (rendered as Markdown; only the allowlisted tags such as `<b>`, `<em>`, `<code>` and `<br>` format, other HTML shows as text, and its links go through the same check as the report's links), links, provenance and today's runs, and "Open full report". A day picker moves between the dates the briefing has.
 - Daily Briefing: a task with more than 96 runs in a day lists the newest 96 and starts the list with a hatched gap row, "48 earlier runs (00:00–07:50) aren't listed.", that says the outcomes aren't known and those times are never shown as Missing, with a link to the run history on the executing device and a footer "96 listed + 48 not listed = 144 runs". Stretches of quiet runs fold into one row; failures are always listed.
@@ -8,6 +8,31 @@
 - Daily Briefing: links in a report are checked again at click. `mast-artifact:` links open in Mast; links to github.com, linear.app, notion.so, app.slack.com and hosts you trusted open in the browser; anything else asks first, with the host in bold and a warning for a look-alike (punycode) host, a user name in the URL, plain http, or link text that names another host. "Don't ask again for this host" is offered only when there's no warning and is saved as `briefingTrustedHosts` in the UI settings. Other schemes and overlong links are blocked.
 - Daily Briefing: still off in this release. `briefing-v1` stays unadvertised because the UI to set a briefing up (the task editor's Briefing field, Space settings → Briefing and a trusted-hosts editor) isn't built yet. Until it is, nothing writes briefing rows, so the rail rows stay hidden. The live-edge test no longer gates it: the Cloudflare edge sync is retired in favour of peer pairing.
 - Engine: the `Briefing` RPC has an `edition` read that returns one day's edition with each task's runs (the newest 96, with the count and time range of the rest) and the dates that have an edition, each with an outcome tone.
+
+## [0.3.29]
+
+- Engine: the registry snapshot is no longer rewritten every few seconds. On a long-lived profile the snapshot is tens of MB, and session freshness touches alone changed it about once a second. The engine therefore re-encoded and rewrote it every ~3 s: 7 MB/s of disk writes, up to two cores, and engine calls of 4–20 s.
+  - A save whose registry hasn't changed since the last one is skipped before encoding, so room rejoins, writes that changed nothing and repeated persist-now calls cost nothing.
+  - Background saves are coalesced. A save happens 5 s after changes go quiet, at least 15 s after the previous save, and never more than 30 s after the first unsaved change. A steady stream saves twice a minute (was ~20).
+  - The registry lock is held only while encoding. The disk write runs outside it, and the encoder no longer clones every row first.
+  - Durability: graceful shutdown still flushes. Hand-offs, standing-role starts, scheduled follow-ups and the other `persist_registry_now` paths still write before they return. A crash or power loss can now lose up to 30 s of other registry changes (was about 1–3 s). Those are mostly session freshness stamps and status rows.
+- Engine: final-handback ledger marks stay pending until the snapshot that holds them is written. Before, a same-operation replay that arrived while that save was in flight found the mark in neither place and failed with "final handback has no local authentication receipt".
+
+## [0.3.28]
+
+- Releases: the release and budget tests are now a required check before main moves, not only at Mac install time. The new `scripts/land-main.sh <candidate>` fast-forwards `main` only when three checks pass:
+  - the candidate is a fast-forward of `origin/main`;
+  - its version is greater than main's;
+  - a passing `scripts/run_release_tests.sh` stamp covers the candidate. The stamp's run must have diffed against a commit already in main, and only docs, `CHANGELOG.md`, crate or script tests, or the version bump may have changed since.
+
+  `--skip-perf-gate "<reason>"` lands an extra commit that records the override in `docs/internal/perf-gate-overrides.md`.
+- Desktop build slots can produce stamps:
+  - `scripts/remote-cargo.sh start` also runs `scripts/run_release_tests.sh` (still nothing else that isn't `cargo`);
+  - stamps record their base commit and host;
+  - `scripts/perf-gate.py fetch <host>` copies stamps from the slot worktrees.
+
+  A version-only bump after the run no longer makes a stamp stale. `run_release_tests.sh` now defaults to `origin/main` (was `origin/work-outline-implementation`).
+- `scripts/install-linux-app.sh` now refuses a binary without a passing release+budget stamp. Use `--commit <sha>` for a binary built from another commit, or `--skip-perf-gate "<reason>"` to install anyway. The soak stays macOS-only.
 
 ## [0.3.27]
 
