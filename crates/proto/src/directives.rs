@@ -1098,7 +1098,7 @@ pub fn resolve_directives(
             // completes, whatever its other lapse (an override's 24 hours).
             let scope_item_completed = record
                 .is_v2()
-                .then(|| record.scope.work_item_id.as_ref())
+                .then_some(record.scope.work_item_id.as_ref())
                 .flatten()
                 .filter(|item| record.scope.scope == DirectiveScopeKind::WorkItem && completed.contains(*item));
             let expiry_reason = record
