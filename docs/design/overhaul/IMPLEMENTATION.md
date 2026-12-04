@@ -37,11 +37,11 @@ Behaviour (`StyleBehavior`). These components read the flags:
 - `status_words` (Guided): `components::status_indicator`, outline status cells (`components/outline_parts.rs`).
 - `labels` (`LabelMode::All` in Guided, `IconOnly` otherwise): `components::icon_button`, `changes_parts.rs` review actions, `outline_parts.rs` row actions, `required_instructions.rs`, the shell header and sidebar buttons in `shell_parts.rs`.
 - `hints` (`HintMode::Inline` in Guided): `components::conversation_send_hint` (key hint), `changes_parts.rs` walkthrough hints, the `shell_parts.rs` shortcuts footer, and `components::section_header` help text.
-- `side_column` (Minimal and Guided): the item page side column and the Needs you origin column; Compact also starts the item page Models section closed.
+- `side_column` (Minimal and Guided): the item page side column, the Needs you origin column, the Swarm Quota and Living docs column and the Token usage side cards; Compact also starts the item page Models section closed.
 - `help_cards` (Guided): `components::help_card` (`components/help_card_parts.rs`) and `changes_parts.rs` walkthrough guidance.
 - `full_breadcrumbs` (new, Guided): `components::breadcrumb_depth`, read by the chat header breadcrumb (`shell/chat_item_ui.rs`). Minimal and Compact show the last two path segments.
 - `single_summary_chip` (new, Minimal): `components::visible_summary_chips`, read by `detail_section_keyed` (`components/outline_parts/sections.rs`), so a closed section shows one summary chip.
-- `secondary_columns` (new, T9; Minimal and Guided, the mockups' `.mg`): tables and KPI rows keep their secondary columns. Readers: the Scheduled table's Agent and Run/Open columns, its Paused filter and the next-24-hours strip (`scheduled_tasks/table.rs`); the Token usage Share column and side column beside the ledger (`settings/token_usage/ledger.rs`).
+- `secondary_columns` (new, T9; Minimal and Guided, the mockups' `.mg`): tables and KPI rows keep their secondary columns. Readers: the Scheduled table's Agent and Run/Open columns, its Paused filter and the next-24-hours strip (`scheduled_tasks/table.rs`); the Token usage Share column (`settings/token_usage/ledger.rs`).
 - `detail_columns` (new, T9; Guided only, the mockups' `.g`): detail columns and fields. Readers: the Scheduled Work item column, `interactive` tag and device note; the Token usage trend bar, the fifth and sixth KPIs and the filter row labels; six account windows instead of four (`settings/accounts/windows.rs`).
 
 Help cards: one component, `components::help_card(page, title, body, theme, cx)`. It renders only when the layout has help cards and the page id isn't in `UiSettings.dismissed_help_cards`. "Dismiss" calls `ui_style::dismiss_help_card` (saved immediately); Settings → Appearance → Layout → "Show help cards again" calls `ui_style::show_help_cards_again`. Pages with a card: Appearance (`appearance`), review walkthrough (`review-walkthrough`), Overview sidebar (`sidebar`), item details (`item-details`), work outline (`outline`), project Swarm section (`swarm`). Selectors: `help-card-<page>`, `dismiss-help-<page>`.
@@ -269,7 +269,7 @@ Built on `work/uio-t10-directives` (T10). The engine raises one FYI card per pro
 ## Swarm (R21, R22)
 Built (ticket T11, `work/uio-t11-swarm-matrix`). The project item's Swarm section (`work_outline/details_swarm.rs` models, `details_swarm_view.rs` rendering, parts in `components/swarm_parts.rs`) has a main column (Active Leads, Verification matrix) and a side column (Quota, Living docs and, in Guided, the control loop). Selector `details-swarm`.
 
-Layouts, through three new `StyleBehavior` flags (the same flags and doc text as the T7 and T9 branches, so the merges are identical):
+Layouts, through the shared `StyleBehavior` flags (T7 and T9 use the same ones):
 - `side_column` (Minimal, Guided): Quota and Living docs sit right of the tables; Compact stacks them below.
 - `secondary_columns` (Minimal, Guided): the matrix Commands and Docs columns, and the Leads blockers chip. Compact drops them and their Blocked and Docs owed filter chips, and shows the first 8 matching requirements (`COMPACT_MATRIX_ROWS`, `matrix_page`) with "Show all N" (`swarm-show-all`). A Blocked or Docs owed filter chosen in another layout falls back to All in Compact (`MatrixFilter::effective`) rather than filtering by a chip that isn't shown.
 - `detail_columns` (Guided): the Leads Digest column, the matrix "pinned plan · N requirements" line, quota projections and the control loop.
