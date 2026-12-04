@@ -987,6 +987,23 @@ impl WorkspaceHost {
         views
     }
 
+    /// What the ledger-v2 migration of `space_id` would write now, read
+    /// without the write path (no commit, no change notification).
+    pub fn directive_ledger_migration_preview(
+        &self,
+        space_id: &str,
+        now_ms: i64,
+    ) -> Result<mast_doc::LedgerMigration, mast_proto::WorkOutlineError> {
+        self.read(|doc| doc.ledger_migration_preview(space_id, now_ms))
+    }
+
+    /// The registry's write generation (one per committed batch): a test
+    /// hook for counting commits.
+    #[doc(hidden)]
+    pub fn registry_generation(&self) -> u64 {
+        self.read(|doc| doc.generation())
+    }
+
     /// How many directive ledger resolves the registry cache has stored (a
     /// test hook for the D-118 budget of one resolve per change).
     pub fn directive_resolve_count(&self) -> u64 {
@@ -2103,10 +2120,19 @@ impl WorkspaceHost {
         &self,
         mutation: &mast_proto::WorkOutlineMutation,
     ) -> Result<(), mast_proto::WorkOutlineError> {
-        let mast_proto::WorkOutlineMutation::ProposeWorkItemInstruction(params) = mutation else {
-            return Ok(());
+        let global = match mutation {
+            mast_proto::WorkOutlineMutation::ProposeWorkItemInstruction(params) => {
+                params.target.scope == mast_proto::ProposalTargetScope::MastGlobal
+            }
+            // A legacy rule made a Mast-global instruction (T5) writes user
+            // config: the same gate.
+            mast_proto::WorkOutlineMutation::ReviewDirectives(params) => params
+                .decisions
+                .iter()
+                .any(|d| d.action == mast_proto::directives::DirectiveDecisionAction::MakeGlobalInstruction),
+            _ => false,
         };
-        if params.target.scope != mast_proto::ProposalTargetScope::MastGlobal {
+        if !global {
             return Ok(());
         }
         let devices = self.read_devices().unwrap_or_default();

@@ -70,7 +70,7 @@ pub use execution::{KIND_CHAT_EXECUTION_BINDINGS, KIND_EXECUTION_CONFIGURATIONS}
 pub use linear::KIND_WORK_OUTLINE_SPACE_SETTINGS;
 pub use templates::KIND_WORK_ITEM_TEMPLATES;
 pub use user_actions::{KIND_USER_ACTION_REQUESTS, KIND_WORK_ITEM_INSTRUCTION_PROPOSALS};
-pub use directives::{KIND_DIRECTIVES, KIND_DIRECTIVE_COPIES, KIND_DIRECTIVE_SET_REVISIONS};
+pub use directives::{KIND_DIRECTIVES, KIND_DIRECTIVE_COPIES, KIND_DIRECTIVE_SET_REVISIONS, LedgerMigration};
 
 /// Every outline kind this build writes: the `delete_space` cascade and the
 /// orphan sweep cover exactly these. Later milestones append their kinds.

@@ -546,3 +546,32 @@ fn ledger_v2_rows_are_pending_with_accept_and_undo_and_their_own_slugs() {
     // v2 rows never auto-confirm.
     assert_eq!(earliest_confirm(&[v2_undoable("u")]), None);
 }
+
+#[test]
+fn accept_all_leaves_a_legacy_rule_waiting_for_its_migration_choice() {
+    let choice = |id: &str, extra: serde_json::Value| {
+        let mut value = json!({"kind": "rule", "ledgerVersion": 2, "migrationChoice": true, "review": null, "source": AGENT()});
+        for (key, entry) in extra.as_object().unwrap() {
+            value[key.as_str()] = entry.clone();
+        }
+        view(id, &format!("D-{id}"), value)
+    };
+    let mut views = vec![
+        v2_unapproved("n"),
+        choice("w", json!({"approved": false, "weight": "unapproved"})),
+        choice("k", json!({"approved": true, "weight": "approved", "source": USER_MESSAGE()})),
+        proposed("q", 0),
+    ];
+    for view in &mut views {
+        view.scope = mast_proto::directives::DirectiveScope::space_root();
+    }
+    assert_eq!(pending_ids(&views, None), ["n", "q"], "the waiting legacy rules are not Accept all's to answer");
+    assert_eq!(user_only_ids(&views, None), Vec::<String>::new());
+    // The chunk Accept all sends carries the rest and never an Approve for a
+    // waiting legacy rule, so the engine applies it.
+    let chunks = accept_chunks(&pending_ids(&views, None));
+    assert_eq!(chunks.len(), 1);
+    let sent: Vec<&str> = chunks[0].decisions.iter().map(|d| d.directive_id.as_str()).collect();
+    assert_eq!(sent, ["n", "q"]);
+    assert!(chunks[0].decisions.iter().all(|d| d.action == Action::Approve));
+}

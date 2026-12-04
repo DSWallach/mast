@@ -61,6 +61,16 @@ Directives recorded before this change keep the older states: **Provisional** (c
 
 A replacement can be undone only until you approve it. While it is provisional or has confirmed itself by the clock, **Undo** rejects it and the older rule is back in force. Once you approve it (Confirm, Accept, Edit, Accept all, or choosing it in **Which holds?**) Mast offers no undo: **Retire** ends the replacement but does not bring the older rule back. To restore the older wording, ask the chat to propose it again as a new directive.
 
+### Rules recorded before directive kinds
+
+Directives recorded as `rule` or `preference` before this change wait for you to choose, once. Until you do, approved ones stay in force at approved weight and do not lapse on a timer, so nothing you relied on stops applying; one tied to a work item still ends when that item completes. One an agent proposed and you never approved is in force at unapproved weight and lapses 7 days after it was recorded unless you choose first. The card counts them as **Legacy rules**, and **Accept all** leaves them. For each one, choose:
+
+- **Make instruction**: it becomes an instruction for the Space (or for its item), and the directive is retired. You can make it a Mast-global instruction instead; that needs every paired device on a Mast version that reads Mast-global instructions.
+- **Keep as override**: it becomes an approved override that lapses in 24 hours, or at the time you set.
+- **Retire**.
+
+When Mast moves an older ledger to the new rules, your approved decisions keep their kind and lapse 7 days later (or when their item completes), and agent proposals keep the 7 days from when they were recorded. Nothing moves while a paired device runs an older Mast.
+
 ## Review what changed
 
 While changes wait for you, Mast raises one **Hand-off contents** card per project in Needs you. It is an FYI card: it never banners, and Mast closes it when nothing is left to review. The full description of the card, its groups and its buttons is in [Respond to Needs you](needs-you.md#directive-review-cards). In short:

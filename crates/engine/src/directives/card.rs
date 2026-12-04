@@ -30,7 +30,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
 
 use mast_proto::directives::{
-    CARD_FACT_AGENT_PROPOSALS, CARD_FACT_AUTO_CONFIRMS_AT, CARD_FACT_CHANGED, CARD_FACT_DROPPED, CARD_FACT_NEW,
+    CARD_FACT_AGENT_PROPOSALS, CARD_FACT_AUTO_CONFIRMS_AT, CARD_FACT_CHANGED, CARD_FACT_DROPPED, CARD_FACT_LEGACY_RULES,
+    CARD_FACT_NEW,
     DIRECTIVE_AUTOCONFIRM_NOTICE_PREFIX, DIRECTIVE_CARD_KEY_PREFIX, DIRECTIVE_LAPSED_NOTICE_PREFIX, DirectiveExpiry,
     DirectiveSource, DirectiveStatus, DirectiveView, UNREVIEWED_REASON, in_project_set, limits, text_hash,
 };
@@ -187,11 +188,13 @@ fn fact(label: &str, value: impl ToString) -> RequestFact {
 
 /// A row waits for review when it is provisional or proposed, or (ledger v2)
 /// in force unapproved, or approved from the user's own words but not yet
-/// seen (still undoable). With the project's skip-review rule on, a row
-/// citing the user does not wait: it stays in force.
+/// seen (still undoable), or a legacy rule waiting for its migration choice
+/// (T5). With the project's skip-review rule on, a row citing the user does
+/// not wait: it stays in force.
 fn is_pending(view: &DirectiveView, auto_accept: bool) -> bool {
     match &view.status {
         DirectiveStatus::Proposed => true,
+        DirectiveStatus::Active if view.migration_choice => true,
         DirectiveStatus::Active if view.provisional || view.undoable => !auto_accept,
         DirectiveStatus::Active => view.unapproved(),
         _ => false,
@@ -210,7 +213,8 @@ fn pending_rows<'a>(views: &'a [DirectiveView], project: &str, auto_accept: bool
 
 /// The card's text and facts for the pending rows. Counts are by what a row
 /// does: `New` adds, `Changed` replaces an earlier directive, `Dropped` is
-/// the number of directives the pending rows replace.
+/// the number of directives the pending rows replace; `Legacy rules` wait
+/// for their migration choice and count in neither.
 fn card_content(project: &ProjectInfo, pending: &[&DirectiveView]) -> (String, Vec<RequestFact>) {
     let import_only =
         !pending.is_empty() && pending.iter().all(|view| matches!(view.source, DirectiveSource::Import { .. }));
@@ -219,8 +223,9 @@ fn card_content(project: &ProjectInfo, pending: &[&DirectiveView]) -> (String, V
     } else {
         format!("Hand-off contents: {}", project.title)
     };
-    let new = pending.iter().filter(|view| view.supersedes.is_empty()).count();
-    let changed = pending.len() - new;
+    let legacy = pending.iter().filter(|view| view.migration_choice).count();
+    let new = pending.iter().filter(|view| !view.migration_choice && view.supersedes.is_empty()).count();
+    let changed = pending.len() - legacy - new;
     let replaced: BTreeSet<&str> =
         pending.iter().copied().flat_map(|view| view.supersedes.iter().map(String::as_str)).collect();
     let agent = pending
@@ -247,6 +252,9 @@ fn card_content(project: &ProjectInfo, pending: &[&DirectiveView]) -> (String, V
     }
     if agent > 0 {
         facts.push(fact(CARD_FACT_AGENT_PROPOSALS, agent));
+    }
+    if legacy > 0 {
+        facts.push(fact(CARD_FACT_LEGACY_RULES, legacy));
     }
     if let Some(at) = earliest {
         facts.push(fact(CARD_FACT_AUTO_CONFIRMS_AT, at));
@@ -688,10 +696,35 @@ pub fn run_pass(workspace: &WorkspaceHost, now_ms: i64, seen: &mut Seen) -> Repo
     }
     let Ok(spaces) = workspace.read_spaces() else { return total };
     for space in spaces {
+        // The host migrates the Space's ledger to v2 first (T5); a no-op
+        // once nothing is left on the first model.
+        super::migrate::run_space(workspace, &space.id, &space.device_id, now_ms);
         let report = reconcile_with(workspace, &space.id, now_ms, seen);
         total.absorb(&report);
     }
     total
+}
+
+/// A user review (Accept, Accept all, Accept David's only, Undo, Reject),
+/// then the card of its Space brought up to date in the same call (D-118
+/// F6): the user sees the card change at once, not after the loop's
+/// debounce. The ledger is resolved off the registry lock first (F7); the
+/// card resolves the ledger after the review's commit once, and the loop's
+/// later pass finds that resolve cached. Blocking.
+pub fn review_and_reconcile(
+    service: &crate::work_outline::WorkOutlineService,
+    workspace: &WorkspaceHost,
+    params: &mast_proto::directives::ReviewDirectivesParams,
+    now_ms: i64,
+) -> Result<(mast_proto::WorkOutlineMutateReply, Report), mast_proto::WorkOutlineError> {
+    workspace.directive_views_shared(&params.space_id, now_ms);
+    let reply = service.mutate(&WorkOutlineMutation::ReviewDirectives(Box::new(params.clone())))?;
+    let report = if crate::work_outline::writes_disabled() {
+        Report::default()
+    } else {
+        reconcile_card_space(workspace, &params.space_id, now_ms)
+    };
+    Ok((reply, report))
 }
 
 // ── the loop ────────────────────────────────────────────────────────────────

@@ -96,9 +96,12 @@ fn is_provisional(view: &DirectiveView) -> bool {
 }
 
 /// Awaiting review: David-cited (above), a legacy proposal, or a ledger-v2
-/// row in force unapproved.
+/// row in force unapproved. A migrated legacy rule waiting for its migration
+/// choice is not: Approve does not answer it (the engine refuses it), so
+/// Accept all leaves it for David's own choice.
 fn is_pending(view: &DirectiveView) -> bool {
-    is_provisional(view) || view.unapproved() || view.status == DirectiveStatus::Proposed
+    !view.migration_choice
+        && (is_provisional(view) || view.unapproved() || view.status == DirectiveStatus::Proposed)
 }
 
 /// A provisional or proposed row of the project's set: the rows Accept all
@@ -115,7 +118,7 @@ pub(crate) fn pending_ids(views: &[DirectiveView], project: Option<&str>) -> Vec
 pub(crate) fn user_only_ids(views: &[DirectiveView], project: Option<&str>) -> Vec<String> {
     views
         .iter()
-        .filter(|view| in_project_set(view, project) && is_provisional(view))
+        .filter(|view| in_project_set(view, project) && !view.migration_choice && is_provisional(view))
         .map(|view| view.id.clone())
         .collect()
 }

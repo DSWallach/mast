@@ -128,6 +128,71 @@ written by a v2 host; rows without it are legacy and resolve exactly as before.
 The view's `text` is the approved edit when there is one, else the proposal
 (`proposedText` keeps the original).
 
+### The ledger-v2 migration (T5)
+
+`RegistryDoc::migrate_directive_ledger` (`directives/migrate.rs`) rewrites a
+Space's legacy rows that are in force or pending as v2 rows, once. The device
+that hosts the Space runs it, from the card loop before each reconcile
+(`crates/engine/src/directives/migrate.rs`). The pass decides with a read
+first: it skips a Space whose shared resolve holds no legacy row in force or
+proposed, then asks `ledger_migration_preview` and takes the write path only
+when the gate is open and some row would be rewritten. A row that stays legacy
+for good (its item completed) keeps the first check true, so the preview is
+what keeps the loop quiet: a write would bump the change counter and wake the
+loop again. It writes only while the
+v2 gate is open (no paired device seen in 30 days lacks `directive-ledger-v2`),
+in one batch, with one set revision per touched set: the Space-level set when a
+Space-root row moved, and each live project whose set holds a moved row. A
+revision's id is `derive_id("<space>/<project|space>/ledger-v2",
+"directiveSetRevision")`, its `reason` is `migration` and it is written by the
+system actor, so a second run writes nothing.
+
+| Legacy row | Written |
+|---|---|
+| approved, confirmed or provisional (`decision`) | `ledgerVersion: 2`; when it has no lapse, `itemCompleted` for an item scope, else `at` = migration + 7 days (D-99) |
+| proposed (agent or import) | `ledgerVersion: 2`; `at` = creation + 7 days (the instant the legacy reading would have rejected it unreviewed), unless an earlier `at` is stored (D-88) |
+| `rule` or `preference` in force | `ledgerVersion: 2`, no lapse of its own; it waits for the user's choice (`migrationChoice`). An item-scoped one still lapses when its item completes (D-99) |
+| proposed `rule` or `preference` (agent or import) | `ledgerVersion: 2`; `at` = creation + 7 days; in force at unapproved weight, it waits for the user's choice until then |
+| rejected, expired, superseded | nothing |
+
+A user-cited row past its 24 hours, and every legacy rule, gets `seen
+{by: system, reason: migration}` so it does not return as undoable; a
+provisional row stays undoable. A row whose scope item already completed stays
+legacy (a v2 row would lapse with the item), and any row that would leave force
+is reverted to legacy before the commit: the migration never takes a row out
+of force.
+
+A v2 `rule` or `preference` that is in force reads `migrationChoice: true` and
+`awaitsReview`. An approved one keeps approved weight and has no lapse of its
+own: a Space-root one stays in force until the user chooses, an item-scoped one
+lapses when its item completes (D-99). The migration writes it no
+`expiresWhen`; a lapse the user set (an `at`) is honoured. An agent's or an import's
+proposal is in force at unapproved weight and lapses at creation + 7 days if
+the user has not chosen by then. Approving either is refused, so no approval
+ever starts a 7-day clock on a legacy kind. The card
+counts it under `Legacy rules` (not `New` or `Changed`), and the review takes
+exactly one of:
+
+- `makeInstruction`: a Space instruction (or the item's, for an item-scoped
+  row) with the row's text (or `text`), id `derive_id("<operationId>/<directive>",
+  "instruction")`, the cited message as its source; the row is retired with
+  reason `made an instruction` in the same batch.
+- `makeGlobalInstruction`: a Mast-global instruction (user config) with
+  `sourceProposalId` = the directive; the review's writes join that commit.
+  Gated like a Mast-global proposal: refused while a paired device lacks
+  `user-config-v1`.
+- `keepAsOverride`: a new approved v2 `override` with the row's text and no
+  `overrides` target (the rule names no instruction it overrides, so it keeps
+  approved weight and does not outrank instructions), id
+  `derive_id("<operationId>/<directive>", "directive")`, lapsing 24 hours later
+  or at `expiresAt` (in the future); the row is retired with reason `kept as an
+  override`.
+- `retire`.
+
+`approve` and `edit` on such a row are refused, Accept all skips it, and one
+review makes at most one instruction. Nothing becomes an instruction without
+the user's choice (D-93/D-100).
+
 ## Who may write what
 
 | Operation | User | Agent | System |
@@ -720,6 +785,13 @@ inputs are unchanged since its last clean pass, so a heartbeat costs no read of
 the outline. Between devices whose clocks differ, a row can read provisional on
 one and confirmed on the other for as long as the skew lasts (a few seconds in
 practice); each device converges as soon as its own clock passes the instant.
+
+
+A user review through the `reviewDirectives` RPC (Accept, Accept all, Accept
+David's only, Undo, Reject) does not wait for the loop: `card::review_and_reconcile`
+warms the shared resolve, applies the review and reconciles that Space's card
+in the same blocking call (D-118 F6), so the card updates when the RPC
+answers. Every other change keeps the two second debounce.
 
 ### `approvedBase`
 
