@@ -10,10 +10,10 @@ steps:
   - settle
   - click: "#outline-space-root-entry"
     caption: Open the Space root page.
-  - click: "#detail-section-required-actions-toggle"
-    caption: Collapse Required actions so Models fits on screen.
   - click: "#detail-section-models-toggle"
     caption: Open Models.
+  - scroll: { at: "#detail-section-models", dy: -1200 }
+    caption: Scroll the page down to the Models section.
   - expect:
       visible: "#models-worker-window-source"
       timeout_ms: 10000
