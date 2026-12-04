@@ -22,7 +22,8 @@ fn space() -> BriefingScope {
 
 fn task(id: &str, name: &str, cron: &str, output: &str) -> ScheduledTask {
     serde_json::from_value(json!({
-        "id": id, "revision": 3, "deviceId": "dev", "createdAt": 0, "updatedAt": 0, "nextDue": null,
+        // Created today: yesterday has no expected runs.
+        "id": id, "revision": 3, "deviceId": "dev", "createdAt": et("00:00"), "updatedAt": 0, "nextDue": null,
         "draft": {
             "name": name, "prompt": "p", "cwd": "/tmp", "spaceId": "sp",
             "config": {"harness": "claude-code", "sandbox": "workspace-write"},
