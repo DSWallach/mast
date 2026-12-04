@@ -112,8 +112,75 @@ const PRESENCE_FRESH_MS: i64 = 45_000;
 const RELAY_PROBE_INTERVAL_MS: u64 = 30_000;
 /// Per-request timeout for a relay-status probe.
 const RELAY_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-/// Debounce window for local snapshot saves after a change.
-const SNAPSHOT_DEBOUNCE_MS: u64 = 1_000;
+/// When the background task writes the registry snapshot after changes (see
+/// [`SaveCoalescer`]). The snapshot is the whole registry (tens of MB on a
+/// long-lived profile), and session freshness touches alone change it every
+/// second or so, so saving 1 s after each change rewrote it nonstop. Paths
+/// that must be durable before they return (hand-offs, standing-role starts,
+/// scheduled follow-ups, shutdown) call `persist_registry_now`/`flush` and
+/// don't wait for this schedule.
+const SNAPSHOT_SAVE_TIMING: SaveTiming = SaveTiming {
+    quiet: std::time::Duration::from_secs(5),
+    min_gap: std::time::Duration::from_secs(15),
+    max_delay: std::time::Duration::from_secs(30),
+};
+
+/// See [`SaveCoalescer`].
+#[derive(Debug, Clone, Copy)]
+struct SaveTiming {
+    /// Save once changes have been quiet this long...
+    quiet: std::time::Duration,
+    /// ...but no sooner than this after the previous save ends...
+    min_gap: std::time::Duration,
+    /// ...and never later than this after the first unsaved change. This is
+    /// the crash-loss window for changes that took the background path.
+    max_delay: std::time::Duration,
+}
+
+/// The background save schedule. A change marks the registry dirty; the save
+/// is due at `min(max(last_change + quiet, last_save + min_gap),
+/// first_unsaved_change + max_delay)`. A steady stream of small changes
+/// therefore saves once per `max_delay`, and an isolated change saves after
+/// `quiet` (or `min_gap` after the previous save).
+#[derive(Debug, Default)]
+struct SaveCoalescer {
+    first_dirty: Option<tokio::time::Instant>,
+    last_change: Option<tokio::time::Instant>,
+    last_save: Option<tokio::time::Instant>,
+}
+
+impl SaveCoalescer {
+    fn changed(&mut self, now: tokio::time::Instant) {
+        self.first_dirty.get_or_insert(now);
+        self.last_change = Some(now);
+    }
+
+    fn due(&self, timing: SaveTiming) -> Option<tokio::time::Instant> {
+        let first = self.first_dirty?;
+        let last = self.last_change.unwrap_or(first);
+        let mut at = last + timing.quiet;
+        if let Some(saved) = self.last_save {
+            at = at.max(saved + timing.min_gap);
+        }
+        Some(at.min(first + timing.max_delay))
+    }
+
+    /// A save is starting: changes from now on need another one.
+    fn saving(&mut self) {
+        self.first_dirty = None;
+        self.last_change = None;
+    }
+
+    fn saved(&mut self, now: tokio::time::Instant) {
+        self.last_save = Some(now);
+    }
+}
+
+#[derive(Debug, Default)]
+struct SnapshotStats {
+    written: std::sync::atomic::AtomicU64,
+    skipped: std::sync::atomic::AtomicU64,
+}
 /// Initial-join retry backoff (base, cap). A first registry-room join that
 /// fails must not strand the device offline until an app restart — retry until
 /// it lands. Jittered so N devices restarting together don't resynchronize
@@ -262,6 +329,14 @@ struct WorkspaceHostInner {
     /// durable snapshot; claimed together with the next snapshot save.
     /// Lock order: `reg` before this.
     pending_ledger_marks: Mutex<Vec<String>>,
+    /// Serializes snapshot saves, so an older snapshot never overwrites a
+    /// newer one, while the disk write itself runs outside the `reg` lock.
+    /// Holds the persist mark of the snapshot last written to disk. Lock
+    /// order: this before `reg`.
+    saved: Mutex<Option<mast_doc::PersistMark>>,
+    /// Registry snapshot saves written and skipped as unchanged, for tests
+    /// and diagnostics.
+    snapshot_stats: SnapshotStats,
     /// The doc debt ledger the completion gate reads (set once at engine assembly).
     doc_debt: Mutex<Option<Arc<crate::living_docs::LivingDocStore>>>,
     /// The approval rules `propose_approval_rule` proposed on this device; Accept checks it.
@@ -578,6 +653,8 @@ impl WorkspaceHost {
                 presence_watch: Mutex::new(PresenceWatch::default()),
                 room_joined_at: std::sync::atomic::AtomicI64::new(0),
                 pending_ledger_marks: Mutex::new(Vec::new()),
+                saved: Mutex::new(None),
+                snapshot_stats: SnapshotStats::default(),
                 doc_debt: Mutex::new(None),
                 approval_proposals: Default::default(),
                 local_authority: std::sync::atomic::AtomicBool::new(local_authority),
@@ -5011,27 +5088,48 @@ impl WorkspaceHostInner {
     fn persist_snapshot(&self) -> Result<(), EngineError> {
         // Keep export and disk write serialized: an older background snapshot
         // must not overwrite an acknowledged migration's durable snapshot.
-        let mut doc = lock(&self.reg);
-        // Any write that bypassed `mutate` settles before it is persisted.
-        self.settle_if_local(&mut doc);
-        let bytes = doc.to_bytes()?;
-        // Taken under the registry lock: exactly the marks whose writes are
-        // in `bytes` (see `WorkspaceHost::work_outline_mutate`).
-        let marks = std::mem::take(&mut *lock(&self.pending_ledger_marks));
+        // `saved` does that; `reg` is held only for the encode, so readers
+        // and writers don't wait behind the disk write.
+        let mut saved_mark = lock(&self.saved);
+        let (bytes, marks, mark) = {
+            let mut doc = lock(&self.reg);
+            // Any write that bypassed `mutate` settles before it is persisted.
+            self.settle_if_local(&mut doc);
+            let mark = doc.persist_mark();
+            if *saved_mark == Some(mark) && lock(&self.pending_ledger_marks).is_empty() {
+                // Nothing persisted changed since the last save (a room
+                // rejoin, a mutate whose closure wrote nothing, a second
+                // persist-now): the snapshot on disk is already this one.
+                self.snapshot_stats.skipped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Ok(());
+            }
+            let bytes = doc.to_bytes()?;
+            // Taken under the registry lock: exactly the marks whose writes
+            // are in `bytes` (see `WorkspaceHost::work_outline_mutate`).
+            let marks = std::mem::take(&mut *lock(&self.pending_ledger_marks));
+            (bytes, marks, mark)
+        };
         let saved = if marks.is_empty() {
             self.store.save_snapshot(REGISTRY_DOC_ID, &bytes)
         } else {
             self.store
                 .save_snapshot_marking_processed(REGISTRY_DOC_ID, &bytes, &marks)
         };
-        saved.map_err(|error| {
-            if !marks.is_empty() {
-                let mut pending = lock(&self.pending_ledger_marks);
-                let newer = std::mem::replace(&mut *pending, marks);
-                pending.extend(newer);
+        match saved {
+            Ok(()) => {
+                *saved_mark = Some(mark);
+                self.snapshot_stats.written.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
             }
-            EngineError::Other(format!("registry snapshot save failed: {error}"))
-        })
+            Err(error) => {
+                if !marks.is_empty() {
+                    let mut pending = lock(&self.pending_ledger_marks);
+                    let newer = std::mem::replace(&mut *pending, marks);
+                    pending.extend(newer);
+                }
+                Err(EngineError::Other(format!("registry snapshot save failed: {error}")))
+            }
+        }
     }
 
     /// Presence heartbeat — a memory-only frame on the room, never a row write.
@@ -5377,9 +5475,10 @@ async fn workspace_task(
         tokio::time::interval(std::time::Duration::from_millis(PRESENCE_INTERVAL_MS));
     presence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     presence.tick().await; // consume the immediate first tick
-    let mut save_deadline: Option<tokio::time::Instant> = None;
+    let mut schedule = SaveCoalescer::default();
     while !cancel.is_cancelled() {
-        let sleep_until = save_deadline.unwrap_or_else(tokio::time::Instant::now);
+        let save_due = schedule.due(SNAPSHOT_SAVE_TIMING);
+        let sleep_until = save_due.unwrap_or_else(tokio::time::Instant::now);
         tokio::select! {
             _ = cancel.cancelled() => break,
             changed = changed_rx.changed() => {
@@ -5388,15 +5487,10 @@ async fn workspace_task(
                 }
                 let Some(inner) = weak.upgrade() else { break };
                 inner.publish();
-                if save_deadline.is_none() {
-                    save_deadline = Some(
-                        tokio::time::Instant::now()
-                            + std::time::Duration::from_millis(SNAPSHOT_DEBOUNCE_MS),
-                    );
-                }
+                schedule.changed(tokio::time::Instant::now());
             }
-            _ = tokio::time::sleep_until(sleep_until), if save_deadline.is_some() => {
-                save_deadline = None;
+            _ = tokio::time::sleep_until(sleep_until), if save_due.is_some() => {
+                schedule.saving();
                 let Some(inner) = weak.upgrade() else { break };
                 if let Err(error) = tokio::task::spawn_blocking(move || {
                     #[cfg(feature = "ui-driver-hooks")]
@@ -5416,6 +5510,7 @@ async fn workspace_task(
                 }).await {
                     tracing::warn!(%error, "registry snapshot worker failed");
                 }
+                schedule.saved(tokio::time::Instant::now());
             }
             _ = presence.tick() => {
                 let Some(inner) = weak.upgrade() else { break };
@@ -5595,6 +5690,10 @@ pub enum ManagerClaim {
     /// Neither: the chat will not hold the role.
     None,
 }
+
+#[cfg(test)]
+#[path = "workspace_host/snapshot_save_tests.rs"]
+mod snapshot_save_tests;
 
 #[cfg(test)]
 #[allow(clippy::items_after_test_module)] // moving the module would conflict with open branches
