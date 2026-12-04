@@ -3,6 +3,8 @@
 Replaces the Tests notes under "How we work" in `HANDOFF.md` for non-UI crates
 (the coordinator folds this in). Written 2026-11-03 on branch `faster-releases`.
 
+Landing on main requires a passing run: see [landing-main.md](../../landing-main.md).
+
 ## Quick start
 
 ```
@@ -13,7 +15,7 @@ scripts/run_release_tests.sh --dry-run        # show the selection only
 scripts/run_release_tests.sh --quarantine     # also run the quarantined tests (not fatal)
 ```
 
-The base ref defaults to `origin/work-outline-implementation`; pass another as the
+The base ref defaults to `origin/main`; pass another as the
 positional argument. The script maps changed paths (committed since the base, plus
 uncommitted and untracked) to crates, widens to every crate that depends on them
 (`cargo metadata`), and runs only those. A change to `Cargo.toml`, `Cargo.lock`,

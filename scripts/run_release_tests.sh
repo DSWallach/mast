@@ -3,7 +3,7 @@
 #
 #   scripts/run_release_tests.sh [options] [BASE_REF]
 #
-# BASE_REF defaults to origin/work-outline-implementation. Changed paths
+# BASE_REF defaults to origin/main. Changed paths
 # (BASE_REF...HEAD plus uncommitted changes) are mapped to workspace crates, widened
 # to every crate that depends on them, and only those suites run:
 #   - non-UI crates: cargo nextest, profile `release` (quarantined tests excluded)
@@ -23,12 +23,15 @@
 # selection includes mast-ui-driver. They need the platform sandbox (sandbox-exec on macOS or
 # Bubblewrap on Linux) and run outside nextest. They report results without changing the exit status.
 # On RESULT: pass (clean tree) it also runs the budget tests and writes the perf-gate stamp
-# target/perf-gate/<HEAD>.json (scripts/perf-gate.py); the install script requires it.
+# target/perf-gate/<HEAD>.json (scripts/perf-gate.py), recording BASE_REF's commit. The install
+# scripts and scripts/land-main.sh require it; landing on main also needs BASE_REF to be in main.
+# On a desktop build slot, start it through scripts/remote-cargo.sh (start ... -- scripts/run_release_tests.sh)
+# and copy the stamp back with scripts/perf-gate.py fetch <host>.
 #   --timeout SECONDS   wall-clock limit per suite group (default 5400)
 #   -h, --help
 set -euo pipefail
 
-base_ref="origin/work-outline-implementation"
+base_ref="origin/main"
 run_all=0; run_build=0; run_quarantine=0; dry_run=0; suite_timeout=5400
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -37,7 +40,7 @@ while [ $# -gt 0 ]; do
     --quarantine) run_quarantine=1 ;;
     --dry-run) dry_run=1 ;;
     --timeout) suite_timeout="$2"; shift ;;
-    -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
     -*) echo "unknown option: $1" >&2; exit 2 ;;
     *) base_ref="$1" ;;
   esac
@@ -45,6 +48,7 @@ while [ $# -gt 0 ]; do
 done
 
 cd "$(git rev-parse --show-toplevel)"
+base_sha="$(git rev-parse --verify --quiet "$base_ref^{commit}")" || { echo "base ref $base_ref is not a commit (git fetch origin?)" >&2; exit 2; }
 
 # Permit a checkout-local nextest installation without changing the user's PATH.
 if ! command -v cargo-nextest >/dev/null && [ -x "$PWD/target/test-tools/cargo-nextest" ]; then
@@ -195,7 +199,7 @@ fi
 if [ $status = 0 ]; then
   echo "RESULT: pass"
   python3 -I "$(dirname "$0")/perf-gate.py" write --section release_tests --json \
-    "$(python3 -I -c 'import json,sys; print(json.dumps({"result":"pass","selection":sys.argv[1],"budget_tests":json.loads(sys.argv[2])}))' "${selection:-none} (base $base_ref)" "$budget_json")" || true
+    "$(python3 -I -c 'import json,sys; print(json.dumps({"result":"pass","selection":sys.argv[1],"base":sys.argv[3],"budget_tests":json.loads(sys.argv[2])}))' "${selection:-none} (base $base_ref)" "$budget_json" "$base_sha")" || true
 else
   echo "RESULT: FAIL"
 fi

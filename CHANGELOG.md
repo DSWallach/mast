@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.3.30]
+
+- Transcript: drag-selecting text while a reply streams works again. Previously the transcript could scroll before the first mouse move, so the drag did nothing or selected the wrong text. The drag now stays anchored to the text you pressed beside. Following the reply pauses only while the button is down and resumes on release or when the window loses focus. Dragging up past the top edge into history stops following, so the selection stays in view.
+
+## [0.3.29]
+
+- Engine: the registry snapshot is no longer rewritten every few seconds. On a long-lived profile the snapshot is tens of MB, and session freshness touches alone changed it about once a second. The engine therefore re-encoded and rewrote it every ~3 s: 7 MB/s of disk writes, up to two cores, and engine calls of 4–20 s.
+  - A save whose registry hasn't changed since the last one is skipped before encoding, so room rejoins, writes that changed nothing and repeated persist-now calls cost nothing.
+  - Background saves are coalesced. A save happens 5 s after changes go quiet, at least 15 s after the previous save, and never more than 30 s after the first unsaved change. A steady stream saves twice a minute (was ~20).
+  - The registry lock is held only while encoding. The disk write runs outside it, and the encoder no longer clones every row first.
+  - Durability: graceful shutdown still flushes. Hand-offs, standing-role starts, scheduled follow-ups and the other `persist_registry_now` paths still write before they return. A crash or power loss can now lose up to 30 s of other registry changes (was about 1–3 s). Those are mostly session freshness stamps and status rows.
+- Engine: final-handback ledger marks stay pending until the snapshot that holds them is written. Before, a same-operation replay that arrived while that save was in flight found the mark in neither place and failed with "final handback has no local authentication receipt".
+
+## [0.3.28]
+
+- Releases: the release and budget tests are now a required check before main moves, not only at Mac install time. The new `scripts/land-main.sh <candidate>` fast-forwards `main` only when three checks pass:
+  - the candidate is a fast-forward of `origin/main`;
+  - its version is greater than main's;
+  - a passing `scripts/run_release_tests.sh` stamp covers the candidate. The stamp's run must have diffed against a commit already in main, and only docs, `CHANGELOG.md`, crate or script tests, or the version bump may have changed since.
+
+  `--skip-perf-gate "<reason>"` lands an extra commit that records the override in `docs/internal/perf-gate-overrides.md`.
+- Desktop build slots can produce stamps:
+  - `scripts/remote-cargo.sh start` also runs `scripts/run_release_tests.sh` (still nothing else that isn't `cargo`);
+  - stamps record their base commit and host;
+  - `scripts/perf-gate.py fetch <host>` copies stamps from the slot worktrees.
+
+  A version-only bump after the run no longer makes a stamp stale. `run_release_tests.sh` now defaults to `origin/main` (was `origin/work-outline-implementation`).
+- `scripts/install-linux-app.sh` now refuses a binary without a passing release+budget stamp. Use `--commit <sha>` for a binary built from another commit, or `--skip-perf-gate "<reason>"` to install anyway. The soak stays macOS-only.
+
 ## [0.3.27]
 
 - Friction: build queue setup (clusters C12 C105). When the build queue is off, `build_*` now says which file to create (`~/.mast/build-queue.json`), what it needs (`"enabled": true`, `checkout`, one `host`), points at "Turning the queue on" in `docs/mcp.md`, and names the fallback (`scripts/remote-cargo.sh start --admit --checkout`). An unknown `host` lists the configured build host ids and says that `list_devices` names are not build hosts.
