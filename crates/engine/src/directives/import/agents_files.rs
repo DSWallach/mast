@@ -1662,8 +1662,9 @@ pub fn worker_prompt(fresh: &[Clause]) -> String {
          - Nothing you propose is applied until David approves it. A proposal over its budget is flagged, not \
          refused.\n\
          - `alreadyProposed` means it was proposed before; move on.\n\
-         - Each answer's `remaining` counts your clauses not yet proposed. At 0 Mast completes your work item. \
-         A clause whose file changed since is refused; skip it.\n\
+         - Each answer's `remaining` counts your clauses not yet resolved. A clause is resolved once \
+         proposed, or once its file changed since (that clause is refused; skip it). At 0 Mast completes your \
+         work item.\n\
          \n\
          When `remaining` is 0, reply with one line (how many you proposed and how many were flagged) and stop.\n",
     );

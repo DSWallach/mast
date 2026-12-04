@@ -92,7 +92,14 @@ impl EngineRpc {
         .await
         .map_err(|e| RpcError::Failed(e.to_string()))?
         .map_err(RpcError::Failed)?;
-        let launch = mast_proto::CreateChatForWorkItemParams {
+        if run.existing {
+            // The live run already has its chat: launching again would reuse its
+            // operation id with a different prompt and conflict.
+            reply.chat_id = Some(run.chat_id);
+            reply.work_item_id = Some(run.work_item_id);
+            return RpcReply::value(&reply);
+        }
+        let launch =mast_proto::CreateChatForWorkItemParams {
             work_item_id: run.work_item_id.clone(),
             initial_prompt: mast_proto::WorkItemPrompt {
                 text: agents_files::worker_prompt(&prepared.fresh),
