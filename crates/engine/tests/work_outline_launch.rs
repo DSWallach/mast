@@ -2201,14 +2201,14 @@ async fn assistant_context_threshold_hands_off_and_moves_designation() {
     rig.mock.release();
     wait_for(|| assistant_chat(&rig).is_some_and(|chat| chat != source), "assistant successor").await;
     let successor = assistant_chat(&rig).unwrap();
-    wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains("personal assistant role") && turn.prompt.contains(&source)),
+    wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains("Mast Manager role") && turn.prompt.contains(&source)),
         "successor first turn").await;
     assert!(rig.core.workspace.chat(&source).unwrap().unwrap().archived);
     assert_eq!(rig.core.workspace.chat_assigned_work_item(&successor, SPACE).as_deref(), Some(rig.item.as_str()));
     assert_eq!(tokens.mast_manager().get().map(|assistant| assistant.chat_id), Some(successor.clone()));
     assert!(manager_chat(&rig).is_none_or(|chat| chat != successor));
     // Only one successor was started.
-    assert_eq!(rig.mock.turns().iter().filter(|turn| turn.prompt.contains("personal assistant role")).count(), 1);
+    assert_eq!(rig.mock.turns().iter().filter(|turn| turn.prompt.contains("Mast Manager role")).count(), 1);
     assert!(checkpoint_records(&rig.root).is_empty(), "an Assistant is never asked for a status, so none is recorded");
     assert_eq!(status_nudges(&rig.mock), 0);
     rig.core.shutdown().await;
@@ -2232,7 +2232,7 @@ async fn assistant_below_context_threshold_keeps_its_role() {
     evaluations.wait_for_more_than(0, "the below-threshold turn to be judged").await;
     assert_eq!(assistant_chat(&rig).as_deref(), Some(source.as_str()));
     assert!(!checkpoint_records(&rig.root).contains_key(&source), "an Assistant is never asked for a status");
-    assert_eq!(rig.mock.turns().iter().filter(|turn| turn.prompt.contains("personal assistant role")).count(), 0);
+    assert_eq!(rig.mock.turns().iter().filter(|turn| turn.prompt.contains("Mast Manager role")).count(), 0);
     rig.core.shutdown().await;
 }
 
@@ -2280,13 +2280,13 @@ async fn assistant_handoff_resumes_after_restart_with_one_successor() {
         restarted.doc_host.open(&successor).map(|handle| handle.doc().read_queue()),
         restarted.doc_host.open(&successor).map(|handle| handle.doc().read_commands()), mock.turns());
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    while !mock.turns().iter().any(|turn| turn.prompt.contains("personal assistant role") && turn.prompt.contains(&source)) {
+    while !mock.turns().iter().any(|turn| turn.prompt.contains("Mast Manager role") && turn.prompt.contains(&source)) {
         assert!(tokio::time::Instant::now() < deadline, "successor first turn after restart: {}", queue_state());
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(restarted.workspace.chat(&source).unwrap().unwrap().archived);
     assert_eq!(restarted.sessions.agent_tokens().mast_manager().get().map(|assistant| assistant.chat_id), Some(successor));
-    assert_eq!(mock.turns().iter().filter(|turn| turn.prompt.contains("personal assistant role")).count(), 1);
+    assert_eq!(mock.turns().iter().filter(|turn| turn.prompt.contains("Mast Manager role")).count(), 1);
     restarted.shutdown().await;
 }
 
@@ -12131,8 +12131,8 @@ async fn an_assistant_successor_with_no_status_gets_the_directive_list_once() {
     rig.core.sessions.agent_tokens().mast_manager().set(&source_chat).unwrap();
     continue_role_at_context(&rig, &source, "directive-assistant-at", "At threshold", 80).await;
     wait_for(|| assistant_chat(&rig).is_some_and(|chat| chat != source), "assistant successor").await;
-    wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains("personal assistant role") && turn.prompt.contains(&source)), "successor first turn").await;
-    let prompt = rig.mock.turns().iter().find(|turn| turn.prompt.contains("personal assistant role")).unwrap().prompt.clone();
+    wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains("Mast Manager role") && turn.prompt.contains(&source)), "successor first turn").await;
+    let prompt = rig.mock.turns().iter().find(|turn| turn.prompt.contains("Mast Manager role")).unwrap().prompt.clone();
     assert_successor_sees_the_supersession(&prompt, &old, &new);
     assert_eq!(prompt.matches("<mast_directives").count(), 1, "the block is added once:\n{prompt}");
     // One generation was recorded for the hand-off.

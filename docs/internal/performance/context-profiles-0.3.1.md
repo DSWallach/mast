@@ -341,7 +341,7 @@ Mast is a Rust + GPUI native desktop app (macOS/Linux) managing multi-agent codi
 
 ## EngineRpc::handle Stack Guard
 <!-- mast: roles=worker,verifier,reviewer tiers=1,2,3 priority=high paths=crates/engine/src/rpc.rs,crates/engine/src/rpc/**,crates/engine/src/agent_tools.rs -->
-- Any change to `crates/engine/src/rpc.rs` or `EngineRpc::handle` requires `cargo nextest run --workspace` as its own heavy desktop job. Per-crate test runs miss the 2 MiB stack-overflow guard exercised by `assistant_management_*`.
+- Any change to `crates/engine/src/rpc.rs` or `EngineRpc::handle` requires `cargo nextest run --workspace` as its own heavy desktop job. Per-crate test runs miss the 2 MiB stack-overflow guard exercised by `mast_manage_*`.
 
 ## Durable-State, Proto, and Concurrency Contracts
 <!-- mast: roles=worker,reviewer,lead tiers=1,2,3 priority=high paths=crates/proto/**,crates/engine/src/storage/**,crates/engine/src/sync/**,crates/engine/src/work_queue/**,crates/engine/src/merge_queue/**,crates/harness/** -->

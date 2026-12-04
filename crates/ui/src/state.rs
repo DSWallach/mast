@@ -304,7 +304,7 @@ pub struct AppState {
     work_outline_tasks: HashMap<String, Task<()>>,
     /// Live admin grants and the admin audit cache (`crate::admin`).
     pub(crate) admin: crate::admin::AdminState,
-    /// This device's personal assistant chat (`crate::mast_manager`).
+    /// This device's Mast Manager chat (`crate::mast_manager`).
     pub(crate) mast_manager: crate::mast_manager::MastManagerState,
     /// Spaces the Outline presentation declared visible; the reconciler
     /// watches exactly these (intersected with live Spaces).

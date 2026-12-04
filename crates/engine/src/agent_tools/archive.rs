@@ -284,7 +284,7 @@ impl AgentToolsService {
             context.current_item_id().as_deref(),
         );
         // An admin chat (live user grant on this Space) reaches every chat of
-        // it; the personal assistant every chat of every Space.
+        // it; the Mast Manager every chat of every Space.
         if context.mast_manager
             || context.admin_space.as_deref() == Some(context.grant.space_id.as_str())
         {
@@ -335,7 +335,7 @@ impl AgentToolsService {
         if !matches!(role.role, Kind::Manager | Kind::Lead | Kind::Coordinator) {
             return false;
         }
-        // The Space is another Space's when the personal assistant reaches across.
+        // The Space is another Space's when the Mast Manager reaches across.
         snapshot
             .item(&role.scope_item_id)
             .is_some_and(|item| item.archived_at.is_none() && item.status != WorkItemStatus::Completed)
@@ -349,7 +349,7 @@ impl AgentToolsService {
         let args: InfoArgs = parse_args(arguments)?;
         let snapshot = self.work_outline.snapshot(&context.grant.space_id);
         let (chats, scope) = self.archive_scope(context, &snapshot);
-        // The personal assistant's scope spans Spaces: judge each chat
+        // The Mast Manager's scope spans Spaces: judge each chat
         // against its own Space's outline.
         let mut other_spaces = std::collections::HashMap::new();
         let mut out = serde_json::Map::new();

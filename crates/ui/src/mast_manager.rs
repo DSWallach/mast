@@ -1,4 +1,4 @@
-//! The personal assistant chat, UI side: which chat it is (the engine owns
+//! The Mast Manager chat, UI side: which chat it is (the engine owns
 //! the designation, `mast_proto::mast_manager`) and the RPC calls.
 //! Overview keeps fixed access in its header; Sessions keeps its own section
 //! above the space filter and leaves it out of the session lists. Scheduled-task
@@ -204,7 +204,7 @@ impl AppState {
         );
     }
 
-    /// Make `chat_id` the personal assistant (replacing any other). The row
+    /// Make `chat_id` the Mast Manager (replacing any other). The row
     /// moves at once; the reply is the truth.
     pub(crate) fn set_mast_manager(&mut self, chat_id: &str, cx: &mut Context<Self>) {
         let Some(chat) = self.chats.iter().find(|c| c.id == chat_id) else {

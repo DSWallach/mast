@@ -26,7 +26,7 @@ Press `?` in the outline for the live list, which also shows keys you have rebou
 | `⌥⌘N` | Open the active side-panel tab in its own window |
 
 Jump and cycle follow chat rows in the Work Outline and Scheduled section.
-The fixed Personal assistant and Current session cards at the top of Overview
+The fixed Mast Manager and Current session cards at the top of Overview
 do not take numbered slots.
 
 ## In a pop-out window

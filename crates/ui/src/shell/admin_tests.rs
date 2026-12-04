@@ -274,7 +274,7 @@ fn compact_item_admin_entries(
         // Spliced right after the Chat's Archive; the rest is unchanged.
         if ids.contains(&"grant-admin") {
             let archive = ids.iter().position(|id| *id == "archive-chat").unwrap();
-            let assistant = ids.iter().position(|id| *id == "personal-assistant").unwrap();
+            let assistant = ids.iter().position(|id| *id == "mast-manager").unwrap();
             let admin = ids.iter().position(|id| *id == "grant-admin").unwrap();
             assert_eq!(assistant, archive + 1);
             assert_eq!(admin, assistant + 1);

@@ -7,7 +7,7 @@ use std::sync::Mutex;
 const BETA_TOKEN: &str = "tok-beta";
 /// Chat beta holding a live user grant over space-1.
 const ADMIN_TOKEN: &str = "tok-admin";
-/// Chat beta designated as the personal assistant.
+/// Chat beta designated as the Mast Manager.
 const ASSISTANT_TOKEN: &str = "tok-assistant";
 /// Chat beta holding a project manager role over item-project.
 const MANAGER_TOKEN: &str = "tok-manager";
@@ -1861,7 +1861,7 @@ async fn the_mast_manager_reaches_and_changes_chats_in_every_space() {
     let sent = world.writes_of(methods::QUEUE_COMMAND);
     assert!(
         sent.iter()
-            .any(|w| w.to_string().contains("personal assistant chat")),
+            .any(|w| w.to_string().contains("Mast Manager chat")),
         "{sent:?}"
     );
     // Another Space, on that Space's device; the sandbox cap still holds.

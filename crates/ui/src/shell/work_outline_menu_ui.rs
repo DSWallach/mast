@@ -162,7 +162,7 @@ impl Shell {
             let is_assistant = self.state.read(cx).is_mast_manager(chat_id);
             entries.push(
                 MenuEntry::new(
-                    "personal-assistant",
+                    "mast-manager",
                     if is_assistant {
                         crate::mast_manager::CLEAR_LABEL
                     } else {
@@ -1113,20 +1113,20 @@ mod tests {
             };
             right_click(cx, &key);
             assert_eq!(
-                row(&shell, cx, "personal-assistant").label,
+                row(&shell, cx, "mast-manager").label,
                 crate::mast_manager::SET_LABEL
             );
-            click(cx, "personal-assistant");
+            click(cx, "mast-manager");
             settle(&shell, cx);
             shell.read_with(cx, |shell, cx| {
                 assert!(shell.state.read(cx).is_mast_manager(CHAT_UI))
             });
             right_click(cx, &key);
             assert_eq!(
-                row(&shell, cx, "personal-assistant").label,
+                row(&shell, cx, "mast-manager").label,
                 crate::mast_manager::CLEAR_LABEL
             );
-            click(cx, "personal-assistant");
+            click(cx, "mast-manager");
             settle(&shell, cx);
             shell.read_with(cx, |shell, cx| {
                 assert!(!shell.state.read(cx).is_mast_manager(CHAT_UI))
@@ -1499,7 +1499,7 @@ mod tests {
                 "compare-instructions",
                 "apply-instructions",
                 "hand-off-chat",
-                "personal-assistant",
+                "mast-manager",
                 "grant-admin",
                 "pin",
                 "copy-identity",
@@ -2775,7 +2775,7 @@ mod tests {
             "rename",
             "associate",
             "hand-off-chat",
-            "personal-assistant",
+            "mast-manager",
             "grant-admin",
             "pin",
             "copy-identity",

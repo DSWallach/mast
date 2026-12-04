@@ -133,7 +133,7 @@ pub(super) fn catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: agent_tool_names::MCP_ONLY[8],
-            description: "Read a chat's transcript as plain messages (newest window by default). Tool calls are summarized one per line. The result is capped at about 48 KB of text (24 KB per message, keeping each message's tail): page back with `offset: nextOffset` when `olderRemaining` is positive; `textOmittedBytes` on a message says how much of its start was cut. Reads your own chat, chats you created, and non-archived chats on items in your item subtree or project. Recorded handoff predecessors in that scope remain readable after archiving. The personal assistant chat reads every chat in every Space.",
+            description: "Read a chat's transcript as plain messages (newest window by default). Tool calls are summarized one per line. The result is capped at about 48 KB of text (24 KB per message, keeping each message's tail): page back with `offset: nextOffset` when `olderRemaining` is positive; `textOmittedBytes` on a message says how much of its start was cut. Reads your own chat, chats you created, and non-archived chats on items in your item subtree or project. Recorded handoff predecessors in that scope remain readable after archiving. The Mast Manager chat reads every chat in every Space.",
             input_schema: chat_key_schema(json!({
                 "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": super::DEFAULT_READ_CHAT_LIMIT, "description": "How many messages, counted from the newest." },
                 "offset": { "type": "integer", "minimum": 0, "default": 0, "description": "Skip this many newest messages (paging backwards)." },
@@ -143,7 +143,7 @@ pub(super) fn catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: agent_tool_names::MCP_ONLY[9],
-            description: "Send a message to a chat you created or a non-archived chat on an item in your subtree or project. Messages are attributed to your chat; a chat cannot message itself. Same-project notes can cross Ask and Auto. To reach your parent chat, call `report_to_parent` instead (`send_message` refuses your own parent). Mode 'auto' starts a turn when the chat is idle and, when the chat is running, queues the note for the end of its turn. Use mode 'steer' only to stop or redirect a running turn; 'queue' always holds for the end of the turn; 'run' starts a turn. With wait=true, 'auto' keeps the composer's delivery (it steers a running turn when the harness supports it), so the reply covers your message. A message to a finished scheduled run continues in that run chat; it never opens a follow-up chat (only the composer does). With wait=true, blocks until the turn finishes (at most 1500 s; then turn.status is \"stillRunning\", call `wait_for_turn`) and returns the assistant's reply, cut to its tail when long (turn.truncated); otherwise collect it with `wait_for_turn`. The personal assistant chat can message any chat in any Space.",
+            description: "Send a message to a chat you created or a non-archived chat on an item in your subtree or project. Messages are attributed to your chat; a chat cannot message itself. Same-project notes can cross Ask and Auto. To reach your parent chat, call `report_to_parent` instead (`send_message` refuses your own parent). Mode 'auto' starts a turn when the chat is idle and, when the chat is running, queues the note for the end of its turn. Use mode 'steer' only to stop or redirect a running turn; 'queue' always holds for the end of the turn; 'run' starts a turn. With wait=true, 'auto' keeps the composer's delivery (it steers a running turn when the harness supports it), so the reply covers your message. A message to a finished scheduled run continues in that run chat; it never opens a follow-up chat (only the composer does). With wait=true, blocks until the turn finishes (at most 1500 s; then turn.status is \"stillRunning\", call `wait_for_turn`) and returns the assistant's reply, cut to its tail when long (turn.truncated); otherwise collect it with `wait_for_turn`. The Mast Manager chat can message any chat in any Space.",
             input_schema: chat_key_schema(json!({
                 "text": { "type": "string" },
                 "mode": { "type": "string", "enum": ["auto", "run", "steer", "queue"], "default": "auto" },
@@ -187,19 +187,19 @@ pub(super) fn catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: agent_tool_names::MCP_ONLY[11],
-            description: "Block until a reachable chat is no longer working (chats you created or non-archived chats on items in your subtree or project): returns completed, awaitingInput (answer with respond_to_input), errored, or timedOut, with the newest assistant message. A wait never exceeds 1500 s (the MCP client's idle limit is about 1990 s): if the chat is still working then, turn.status is \"stillRunning\" with turnId and elapsedSecs, and you call wait_for_turn again. A standalone wait returns only the last message, cut to its last 2,000 characters (turn.truncated, turn.chars; the head is dropped); use read_chat for more. The personal assistant chat can wait on any chat.",
+            description: "Block until a reachable chat is no longer working (chats you created or non-archived chats on items in your subtree or project): returns completed, awaitingInput (answer with respond_to_input), errored, or timedOut, with the newest assistant message. A wait never exceeds 1500 s (the MCP client's idle limit is about 1990 s): if the chat is still working then, turn.status is \"stillRunning\" with turnId and elapsedSecs, and you call wait_for_turn again. A standalone wait returns only the last message, cut to its last 2,000 characters (turn.truncated, turn.chars; the head is dropped); use read_chat for more. The Mast Manager chat can wait on any chat.",
             input_schema: chat_key_schema(json!({
                 "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 3600, "default": 600 }
             })),
         },
         ToolDef {
             name: agent_tool_names::MCP_ONLY[12],
-            description: "Stop the running turn of a chat you created (the personal assistant chat: any chat; a project manager chat: any chat in its project).",
+            description: "Stop the running turn of a chat you created (the Mast Manager chat: any chat; a project manager chat: any chat in its project).",
             input_schema: chat_key_schema(json!({})),
         },
         ToolDef {
             name: agent_tool_names::MCP_ONLY[13],
-            description: "Answer a question an agent in a chat you created (or, for a project manager chat, any chat in its project) is blocked on (see get_chat / wait_for_turn pendingInput). Use option labels (case-insensitive), or free text for open questions. question_id may be omitted for a single question; otherwise use the ids from pendingInput. Reaches chats you created (the personal assistant chat: any chat).",
+            description: "Answer a question an agent in a chat you created (or, for a project manager chat, any chat in its project) is blocked on (see get_chat / wait_for_turn pendingInput). Use option labels (case-insensitive), or free text for open questions. question_id may be omitted for a single question; otherwise use the ids from pendingInput. Reaches chats you created (the Mast Manager chat: any chat).",
             input_schema: chat_key_schema(json!({
                 "request_id": { "type": "string", "description": "The pending request id. Defaults to the chat's current pending question." },
                 "answers": {
@@ -217,7 +217,7 @@ pub(super) fn catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: agent_tool_names::MCP_ONLY[14],
-            description: "Archive a chat (hide it from the active sidebar list); archived=false restores. Reaches direct children, project workers, and for an admin chat, other chats in its Space. Direct children and admin targets do not require force. Other project workers that are not archivable require force=true and a short reason (logged). The personal assistant chat reaches any chat in any Space without force. The user can undo.",
+            description: "Archive a chat (hide it from the active sidebar list); archived=false restores. Reaches direct children, project workers, and for an admin chat, other chats in its Space. Direct children and admin targets do not require force. Other project workers that are not archivable require force=true and a short reason (logged). The Mast Manager chat reaches any chat in any Space without force. The user can undo.",
             input_schema: chat_key_schema(json!({
                 "archived": { "type": "boolean", "default": true },
                 "force": { "type": "boolean", "default": false, "description": "For a non-child project worker without admin access, archive although archivable is false; needs reason." },
@@ -1281,7 +1281,7 @@ impl ToolCatalogProfile {
                 });
             }
             mast_proto::mast_management::TOOL => {
-                tool.description = "Personal assistant only: view/manage Mast across all Spaces (schedules, sessions, Spaces, devices, outline, settings). Call with {} for guide.";
+                tool.description = "Mast Manager only: view/manage Mast across all Spaces (schedules, sessions, Spaces, devices, outline, settings). Call with {} for guide.";
                 // The empty-call guide already provides the current method names.
                 tool.input_schema["properties"]["method"] = json!({"type": "string"});
             }

@@ -21,7 +21,7 @@ Click a chat or press Enter to open it in the main workspace; arrows only move
 the navigation selection. Work Item Details, Required Actions and Inbox open in
 the workspace without mounting a second live chat.
 
-The Space selector scopes the outline. The **Personal assistant** and
+The Space selector scopes the outline. The **Mast Manager** and
 **Current session** cards stay available outside that Space and the outline's
 search and filters. Overview highlights pinned chats and shows them first
 among their siblings, above sibling work items. Collapsing the row that directly contains a pinned chat keeps
@@ -120,7 +120,7 @@ A project's Details has a **Manager** section. It shows the current Manager chat
 - **Use Existing Chat** (vacant slot): pick an ordinary chat of the Space, not a worker and not one that holds or held a Manager role. It becomes the Manager, keeps its transcript, and gets the Manager's instructions on its next turn. A second click on the same chat changes nothing, and a project that already has a Manager refuses it: hand that one off instead.
 - **Hand Off** (occupied slot): confirm, and a successor starts at once in the same slot and takes the workers, wakes and Manager status, even when the current Manager is out of credits or context. The previous chat is archived and appears in the holder history.
 
-These controls are for you at the app (**user path only**). A parent Manager's agent cannot adopt a chat or hand off a descendant's Manager yet; a personal assistant can adopt through `mast_manage` (`AdoptManagerChat`), since it acts as you.
+These controls are for you at the app (**user path only**). A parent Manager's agent cannot adopt a chat or hand off a descendant's Manager yet; the Mast Manager can adopt through `mast_manage` (`AdoptManagerChat`), since it acts as you.
 
 Every project has an ordered **work queue**. On an item inside the project, choose **Add to project queue** in its details. On the project, the **Work queue** section lists the queue with each entry's state (ready, running, blocked or done) and has **Up**, **Down** and **Remove**. When a ready item is at the front, the project's Manager is offered it: a project with no Manager has one started with that item as its first message, and a running Manager gets a wake. **Pause auto-start** stops offers for the project. See the [reference](../work-outline.md#project-work-queues).
 

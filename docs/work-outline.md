@@ -546,10 +546,10 @@ the user had queued. A per-model Claude limit steps the Manager down in place
 only when the next entry is Claude Code on a cheaper model. An empty chain
 leaves the Manager errored as before. With no usable entry left, or a hand-off
 that keeps failing, the Manager chat gets a notice and the project gets one
-Required Action. The personal assistant has no chain and is never switched.
+Required Action. The Mast Manager has no chain and is never switched.
 
 **Messages left on a handed-off Manager.** Whichever way a Manager or the
-personal assistant is handed off (automatic, manual, or the credit fallback), a
+Mast Manager is handed off (automatic, manual, or the credit fallback), a
 message that still reaches the old chat afterwards goes to the chat that holds
 the role now. That covers a send that raced a manual hand-off (which takes no
 lock on the old chat), a row another device added to the old chat's queue and

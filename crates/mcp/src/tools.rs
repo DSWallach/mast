@@ -26,7 +26,7 @@
 //! - `list_projects` / `list_devices` list only the token's Space / device;
 //!   `list_harnesses` / `list_models` (this device's capabilities) and
 //!   `whoami` are unscoped.
-//! - the personal assistant chat (`mast_manager`, user-designated)
+//! - the Mast Manager chat (`mast_manager`, user-designated)
 //!   reaches every chat of every Space with all the chat tools above, lists
 //!   every Space and device, and creates chats in any Space or on any device
 //!   (its sandbox and Auto still cap the new chat's).
@@ -645,7 +645,7 @@ impl Tools {
                 .collect();
             defs.push(ToolDef {
                 name: mast_proto::mast_management::TOOL,
-                description: "View and manage Mast across all Spaces as the user-designated personal assistant. Call with {} first for supported methods and parameter examples. Reads return current snapshots. Covers scheduled-task details, editing, enabling/disabling, history and manual re-runs; sessions, sidebar groups and pins; Spaces, devices, Work Outline items/instructions/settings, project actions, harnesses, wake and title settings, friction and session links. Use existing chat tools for transcripts, messages and running work. Ordinary chats cannot use this tool; every call rechecks the designation. Read current details before replacing them; preserve fields you are not changing. Reuse operationId for retries of the same write, and use a new one for each new action.",
+                description: "View and manage Mast across all Spaces as the user-designated Mast Manager. Call with {} first for supported methods and parameter examples. Reads return current snapshots. Covers scheduled-task details, editing, enabling/disabling, history and manual re-runs; sessions, sidebar groups and pins; Spaces, devices, Work Outline items/instructions/settings, project actions, harnesses, wake and title settings, friction and session links. Use existing chat tools for transcripts, messages and running work. Ordinary chats cannot use this tool; every call rechecks the designation. Read current details before replacing them; preserve fields you are not changing. Reuse operationId for retries of the same write, and use a new one for each new action.",
                 input_schema: json!({"type":"object", "properties": {
                     "method":{"type":"string", "enum":methods},
                     "params":{"type":"object", "description":"Parameters from the guide returned by an empty mast_manage call; desktop RPC wire shapes."},
@@ -885,10 +885,10 @@ impl Tools {
                  holding a project's manager role (see managerScopeItemId; no expiry, it \
                  moves with the role on hand-off) reaches every chat and item inside that \
                  project, and no other project. The \
-                 personal assistant chat (user-designated; see personalAssistant) reaches \
+                 Mast Manager chat (user-designated; see mastManager) reaches \
                  every chat in every Space with every chat tool, and create_chat works \
                  in any Space or on any device, still never wider than this chat's sandbox. \
-                 The personal assistant can also use mast_manage to inspect and edit \
+                 The Mast Manager can also use mast_manage to inspect and edit \
                  scheduled tasks, trigger re-runs, organize sessions into sidebar groups \
                  and pins, and manage Mast across Spaces; call it with {} for its guide."
             } else {
@@ -1359,7 +1359,7 @@ impl Tools {
             return Ok(reply);
         }
         let (space, device_id) = match (origin, args.project.as_deref()) {
-            // The personal assistant: any Space (on that Space's device), or
+            // The Mast Manager: any Space (on that Space's device), or
             // no Space on any device.
             (Some(origin), Some(project)) if origin.mast_manager_designated => {
                 let space = self.mast.resolve_space(project).await?;
@@ -2457,7 +2457,7 @@ impl Tools {
         // Admin chats reach their whole Space for everything but interrupt/respond.
         let admin_ok = reach != Reach::Child;
         let all = self.mast.chats().await?;
-        // The personal assistant reaches every chat of every Space (itself
+        // The Mast Manager reaches every chat of every Space (itself
         // only where the reach allows it).
         if origin.mast_manager_designated {
             let chats: Vec<Chat> = all
@@ -2870,7 +2870,7 @@ impl Tools {
     }
 }
 
-/// Which chats an agent-mode call may target. The personal assistant
+/// Which chats an agent-mode call may target. The Mast Manager
 /// reaches every chat for each of these (see `reach_chat`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Reach {

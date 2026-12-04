@@ -419,7 +419,7 @@ impl PendingHandoffs {
             .transfer_for_hand_off(&source, successor, &chats, entry.roles.assistant.as_ref())
             .map_err(|err| {
                 EngineError::Other(format!(
-                    "Could not save the personal assistant hand-off: {err}"
+                    "Could not save the Mast Manager hand-off: {err}"
                 ))
             })?;
         let mut pending = state.pending.clone();

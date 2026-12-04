@@ -628,7 +628,7 @@ fn start_inner(
                 } else if role.role == StandingRoleKind::Lead {
                     format!("Continue the Lead role for your slice of the project. Read the preceding chat {} for facts (branch, worktree, what is committed, what remains); its instructions may be out of date. Then pick up where it left off. Your Workers now report to you.", session.chat_id)
                 } else {
-                    format!("Continue the personal assistant role. Read the preceding chat {} for facts (branch, worktree, what is committed, what remains); its instructions may be out of date. Then pick up where it left off.", session.chat_id)
+                    format!("Continue the Mast Manager role. Read the preceding chat {} for facts (branch, worktree, what is committed, what remains); its instructions may be out of date. Then pick up where it left off.", session.chat_id)
                 };
                 if role.role == StandingRoleKind::SpaceManager {
                     // A Space Manager has no work item: its own launch path

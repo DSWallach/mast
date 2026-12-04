@@ -1,8 +1,6 @@
-//! The Mast Manager (formerly the personal assistant): one user-designated
-//! chat per device whose agent tools reach every chat, in every Space. Only
-//! the user sets, clears, enables, disables or starts it (IPC RPCs); no agent
-//! tool does. The module and wire names keep "personal assistant" so older
-//! clients and stored files still work.
+//! The Mast Manager: one user-designated chat per device whose agent tools
+//! reach every chat, in every Space. Only the user sets, clears, enables,
+//! disables or starts it (IPC RPCs); no agent tool does.
 //!
 //! A scheduled-task run designates its task: every run of that task is the
 //! assistant, and the sidebar shows (and opens) the latest one.
@@ -11,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Chat;
 
-/// The device's personal assistant designation (device-local; never synced).
+/// The device's Mast Manager designation (device-local; never synced).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MastManagerDesignation {

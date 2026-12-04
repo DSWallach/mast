@@ -1601,7 +1601,7 @@ pub mod agent_tools {
         /// checked at every authenticate), else absent.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub admin_space_id: Option<String>,
-        /// This chat is the device's personal assistant: its chat tools reach
+        /// This chat is the device's Mast Manager: its chat tools reach
         /// every chat in every Space, and it may create chats in any Space.
         /// Checked at every authenticate.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]

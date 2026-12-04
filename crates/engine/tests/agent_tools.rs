@@ -1777,7 +1777,7 @@ async fn user_hand_off_retries_a_failed_role_write_after_restart() {
         ),
         (
             "personal-assistant.json",
-            "Could not save the personal assistant hand-off",
+            "Could not save the Mast Manager hand-off",
             true,
         ),
     ] {
@@ -12597,7 +12597,7 @@ async fn the_desktop_and_mast_manager_queue_paths_still_work() {
     // Desktop (user actor).
     rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({ "op": "setQueuePosition", "workItemId": p.ticket, "change": { "type": "place", "placement": { "type": "last" } }, "operationId": "d-1" })).await.unwrap();
     assert_eq!(order(&rig), vec![p.ticket.clone()]);
-    // Personal assistant through mast_manage.
+    // Mast Manager through mast_manage.
     rig.client.call(methods::SET_MAST_MANAGER, json!({ "chatId": OTHER_CHAT })).await.unwrap();
     let (_l, pa) = mint_token(&rig, OTHER_CHAT);
     tool(&rig, &pa, mast_proto::mast_management::TOOL, json!({ "method": "WorkOutlineMutate", "params": { "op": "setQueuePosition", "workItemId": t2, "change": { "type": "place", "placement": { "type": "first" } }, "operationId": "pa-1" } })).await.unwrap();

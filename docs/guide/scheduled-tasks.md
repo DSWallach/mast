@@ -20,7 +20,7 @@ Choose an **Output** mode.
 - **Background** is the default for new tasks. Choose a **Work item** in the
   selected Space. Open the transcript from **Run history** in Scheduled tasks
   or from the work item's hidden runs. Background runs stay out of Overview
-  and cannot act as the personal assistant.
+  and cannot act as the Mast Manager.
 - **Interactive** shows the latest run in Overview. You can optionally attach
   runs to a work item. Existing tasks start in this mode.
 
@@ -39,10 +39,10 @@ count covers only the hidden ones; with it off, collapsing hides every task.
 
 For an Interactive task attached to a work item, **Each run** can continue the
 same standing chat. Its first run starts the chat, or adopts an eligible
-personal assistant already assigned to that item. Later runs use that chat,
+Mast Manager already assigned to that item. Later runs use that chat,
 including after Mast restarts. **Start fresh** can rotate it weekly, when its
 context is heavy, or never. Rotation keeps the previous conversation readable
-and moves the personal-assistant designation to the successor.
+and moves the Mast Manager designation to the successor.
 
 Existing tasks continue to start a new chat until you change this setting. An
 older engine retains the saved settings but uses its separate-chat behavior
@@ -98,7 +98,7 @@ session. **Delete** removes the schedule while retaining its run history.
 
 For Background tasks, **After a successful run** defaults to **Archive**.
 Mast archives the chat after the run completes and any open Required Action,
-input request or queued turn clears. Pinned chats and the personal assistant
+input request or queued turn clears. Pinned chats and the Mast Manager
 stay open. Choose **Keep** to leave successful runs unarchived. The control
 requires an updated execution device.
 
@@ -187,7 +187,7 @@ the latest edition. Task identity includes source provenance; identical display
 names do not merge unrelated tasks. Imported runs join their native task once
 the matching source is imported: the run's task name and prompt file must both
 match that source, so a same-named task from another Claude account stays apart.
-A personal assistant chosen on an imported run follows its task after the join.
+A Mast Manager chosen on an imported run follows its task after the join.
 Deleted tasks and source tasks never imported into Mast appear under **Retired
 tasks** in Scheduled tasks. Their runs stay readable in history and are hidden
 from the sidebar, Overview, and Work Outline.

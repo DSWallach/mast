@@ -726,7 +726,7 @@
             assert!(card.left() >= nav.left() && card.right() <= nav.right());
             assert!(card.top() >= nav.top() && card.bottom() <= nav.bottom());
         }
-        assert!(vcx.debug_bounds("sidebar-personal-assistant").is_none());
+        assert!(vcx.debug_bounds("sidebar-mast-manager").is_none());
         assert!(vcx.debug_bounds("sidebar-current-session").is_none());
         page.update(vcx, |page, cx| page.open_required_actions(cx));
         redraw_assistant(vcx);

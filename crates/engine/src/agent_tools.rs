@@ -304,7 +304,7 @@ pub struct AgentTokens {
     grants: Mutex<HashMap<TokenKey, AgentGrant>>,
     /// User-granted admin chats (device-local; RPC-written only).
     admin: crate::admin::AdminGrants,
-    /// The user-designated personal assistant chat (device-local; RPC-written only).
+    /// The user-designated Mast Manager chat (device-local; RPC-written only).
     mast_manager: crate::mast_manager::MastManagerStore,
     /// Per manager chat: whether the turn in flight owes a status revision.
     manager_status: crate::manager_status::StatusTracker,
@@ -1284,7 +1284,7 @@ struct CallContext<'a> {
     /// workers it starts are read-only, and its bulk changes follow the
     /// role's confirmation setting.
     space_manager_space: Option<String>,
-    /// The chat is the user's personal assistant on this call: its chat
+    /// The chat is the user's Mast Manager on this call: its chat
     /// tools reach every Space.
     mast_manager: bool,
     /// The project item whose subtree this chat manages on this call (it
@@ -1983,7 +1983,7 @@ impl AgentToolsService {
         };
         let admin_space = admin_space.or_else(|| space_manager_space.clone());
         // One precedence rule: a grant the user made on purpose (a Space
-        // admin grant, or the personal-assistant designation) wins everywhere,
+        // admin grant, or the Mast Manager designation) wins everywhere,
         // so the manager's narrower reach never applies on top of it.
         let (manager_scope, role_scope) = if admin_space.is_some() || mast_manager {
             (None, None)

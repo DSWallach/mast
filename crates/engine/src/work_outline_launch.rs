@@ -1283,7 +1283,7 @@ impl WorkItemLaunchService {
             let params = CreateChatForWorkItemParams {
                 work_item_id: item.into(),
                 initial_prompt: WorkItemPrompt {
-                    text: format!("Continue the personal assistant role. Read the preceding chat {source} for facts (branch, worktree, what is committed, what remains); its instructions may be out of date. Then perform this scheduled task:\n\n{}", prompt.text),
+                    text: format!("Continue the Mast Manager role. Read the preceding chat {source} for facts (branch, worktree, what is committed, what remains); its instructions may be out of date. Then perform this scheduled task:\n\n{}", prompt.text),
                     attachments: vec![],
                 },
                 config: Some(run.snapshot.config.clone()),

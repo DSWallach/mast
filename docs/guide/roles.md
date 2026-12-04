@@ -52,7 +52,7 @@ Turning a project back into an ordinary item clears its Coordination setting, so
 
 Set coordination on the device hosting the Space. While a Manager holds the role, starts, or hands off, Mast keeps the project in Manager mode.
 
-An authorized admin chat or the Personal Assistant can use `setProjectCoordination` with a project ID, a stable operation ID, and a mode such as `{"kind":"manager","delegate":true}` or `{"kind":"off"}`. The tool opens a Required Action unless it can verify the exact request in that chat. To authorize the change in chat, type `Set project coordination for PROJECT_ID to Manager with delegation.` and cite that message when calling the operation. After approving a Required Action, the chat retries the same operation.
+An authorized admin chat or the Mast Manager can use `setProjectCoordination` with a project ID, a stable operation ID, and a mode such as `{"kind":"manager","delegate":true}` or `{"kind":"off"}`. The tool opens a Required Action unless it can verify the exact request in that chat. To authorize the change in chat, type `Set project coordination for PROJECT_ID to Manager with delegation.` and cite that message when calling the operation. After approving a Required Action, the chat retries the same operation.
 
 ## Set role
 
@@ -126,7 +126,7 @@ The Mast Manager is one chat per device that oversees every Space. You designate
 
 In the outline, a role's row shows its role with a slim rail along the left edge and a label, such as **MANAGER**, **LEAD** or **REVIEWER**, in the role's colour. The row itself is never tinted. Coordinator, Manager, Lead, Reviewer and Verifier rows always show their rail and label. A Coordinator, Manager or Lead rail follows whoever holds the role now: after a hand-off, or when Set Role gives the role to another chat, the earlier chat's row loses that rail. A Reviewer or Verifier row shows the role its chat holds now; a chat that no longer holds one keeps the Reviewer or Verifier it was launched as. An archived chat has left its item, so its row shows no Reviewer or Verifier rail.
 
-Worker rows stay plain unless you turn on **Worker colour** (see [Colours](#colours)). A chat outside any project, and the Personal Assistant, have no role and stay plain.
+Worker rows stay plain unless you turn on **Worker colour** (see [Colours](#colours)). A chat outside any project, and the Mast Manager, have no role and stay plain.
 
 <a id="combining"></a>
 **Combine role chats with their item** (in the outline's view options, on by default): when it is on, a project's or item's role chat folds into the item's row, and that row draws the role's rail and label. The item's other children keep their order, with the role chat's own children first, and other chats on the item stay as their own rows. A role that has no chat yet shows as a placeholder row of its own and is not combined. The combined row keeps them while the role hands off to a successor, and a pin on the role chat carries to the successor. Reviewer, Verifier and Lead chats combine with their items the same way. With the setting off, each role chat is its own row under its item, as before. A pinned row keeps its pinned outline beside its role rail; a pinned chat with no visible role shows the pinned rail instead.

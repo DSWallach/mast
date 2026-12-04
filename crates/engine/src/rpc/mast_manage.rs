@@ -1,4 +1,4 @@
-//! The personal assistant's desktop management bridge. Never accepts arbitrary
+//! The Mast Manager's desktop management bridge. Never accepts arbitrary
 //! RPC names: the shared, discoverable catalog is the authority for dispatch.
 use super::*;
 use mast_proto::{agent_tools::AgentToolCallParams, mast_management};
@@ -279,7 +279,7 @@ impl EngineRpc {
 
     /// `mast_manage` acts as the user, so it is the one way an agent's call
     /// reaches `setManagerReadOnly`. A chat that is also a project's Manager
-    /// (the personal assistant given a Manager role) must not use it to lift
+    /// (the Mast Manager given a Manager role) must not use it to lift
     /// its own read-only runs: only the user, in the app, does that. Turning
     /// the setting on, and changing another project's, stay allowed.
     fn refuse_manager_loosening_itself(
