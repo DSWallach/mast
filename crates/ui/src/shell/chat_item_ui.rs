@@ -1361,9 +1361,17 @@ impl Shell {
     fn render_mast_manager_needs(&mut self, chat_id: &str, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         use crate::work_outline::manager_needs::{self, HostDevice};
         let now = chrono::Utc::now();
-        let (counts, banners) = {
+        let (counts, banners, loading) = {
             let state = self.state.read(cx);
             let spaces = all_space_snapshots(state);
+            // A Space whose outline has not arrived yet reads "Loading…",
+            // never a silent 0.
+            let loading: Vec<(String, String)> = state
+                .spaces_sorted()
+                .into_iter()
+                .filter(|space| matches!(state.work_outline(&space.id), crate::work_outline::WorkOutlineLoad::Loading))
+                .map(|space| (space.id.clone(), space.display_name().to_owned()))
+                .collect();
             let chats = outline_chats(state);
             let native = crate::work_outline::required_actions_view::pending_native_inputs(
                 state,
@@ -1389,7 +1397,7 @@ impl Shell {
                 .iter()
                 .map(|host| (host.device_id.clone(), manager_needs::offline_banner(host, now)))
                 .collect();
-            (counts, banners)
+            (counts, banners, loading)
         };
         let picked = self
             .mast_manager_needs_filter
@@ -1445,6 +1453,14 @@ impl Shell {
                 ));
             }
         }
+        for (space_id, label) in &loading {
+            let selector = format!("chat-item-needs-loading-{space_id}");
+            chips = chips.child(
+                crate::components::shell_parts::needs_source_tag(theme, false, false)
+                    .debug_selector(move || selector.clone())
+                    .child(SharedString::from(format!("{label} \u{b7} Loading\u{2026}"))),
+            );
+        }
         let banners = banners.into_iter().map(|(device_id, text)| {
             crate::components::shell_parts::needs_offline_banner(theme)
                 .debug_selector(move || format!("chat-item-needs-offline-{device_id}"))
@@ -1470,7 +1486,7 @@ impl Shell {
                             .child(SharedString::from(note)),
                     ),
             )
-            .when(counts.len() > 1, |el| el.child(chips))
+            .when(counts.len() > 1 || !loading.is_empty(), |el| el.child(chips))
             .children(banners)
             .child(list)
             .into_any_element()
@@ -2103,7 +2119,7 @@ impl Shell {
         // Needs you. The Mast Manager's card counts every Space's and links to
         // its Item tab, where they are listed.
         let mast_manager = self.state.read(cx).is_mast_manager(&facts.chat_id);
-        if mast_manager && !tab {
+        if mast_manager {
             let count = self.mast_manager_needs_count(cx);
             if count > 0 {
                 let label = format!("{count} need{} you across all Spaces", if count == 1 { "s" } else { "" });

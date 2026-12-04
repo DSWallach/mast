@@ -2578,6 +2578,27 @@ impl RequiredActionsList {
             )
     }
 
+    /// Pending instruction proposals this list shows: every Space's in the
+    /// global view, and in the Mast Manager's view only the picked Space's
+    /// (`scope`). Item and Space detail lists show none.
+    fn scoped_proposals(
+        &self,
+    ) -> impl Iterator<
+        Item = (
+            &SpaceSnapshot,
+            &mast_proto::WorkItemInstructionProposalView,
+        ),
+    > {
+        required_actions::pending_instruction_proposals(&self.spaces).filter(move |(space, _)| {
+            self.global
+                || (self.all_spaces
+                    && match &self.scope {
+                        RequestScope::Space(id) => *id == space.space_id,
+                        _ => true,
+                    })
+        })
+    }
+
     /// The list body: open rows and proposals, then the collapsed history.
     fn render_body(
         &mut self,
@@ -2590,11 +2611,7 @@ impl RequiredActionsList {
         let now = chrono::Utc::now();
         let history_count = rows.resolved.len();
         let mut body = div().flex().flex_col().gap(px(2.0));
-        let proposal_count = if self.global || self.all_spaces {
-            required_actions::pending_instruction_proposals(&self.spaces).count()
-        } else {
-            0
-        };
+        let proposal_count = self.scoped_proposals().count();
         if rows.open.is_empty() && pending.is_empty() && proposal_count == 0 {
             body = body.child(
                 div()
@@ -2743,7 +2760,7 @@ impl RequiredActionsList {
         }
         if proposal_count > 0 {
             body = body.child(group_heading(ActionGroup::Proposals, proposal_count, theme));
-            for (space, proposal) in required_actions::pending_instruction_proposals(&self.spaces) {
+            for (space, proposal) in self.scoped_proposals() {
                 body = body.child(Self::render_instruction_proposal(
                     space, proposal, theme, cx,
                 ));

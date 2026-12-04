@@ -125,8 +125,14 @@ impl AppState {
             .binary_search_by(|id| id.as_str().cmp(space_id))
             .is_ok()
             || self.selected_chat_space_id() == Some(space_id)
-            || (self.sidebar_outline_sections
+            || ((self.sidebar_outline_sections || self.mast_manager_selected())
                 && self.spaces.iter().any(|space| space.id == space_id))
+    }
+
+    /// Whether the selected Chat is the Mast Manager, whose Item pane lists
+    /// every Space's Needs you and so needs every Space's outline.
+    fn mast_manager_selected(&self) -> bool {
+        self.selected_chat.as_deref().is_some_and(|id| self.is_mast_manager(id))
     }
 
     /// The selected Chat's Space, when it has one.
@@ -134,14 +140,16 @@ impl AppState {
         self.selected_chat_row()?.space_id.as_deref()
     }
 
-    /// Spaces that should have a live watch: the union of the declared
-    /// visible set and the selected Chat's Space, restricted to live Spaces.
     /// Is the Outline presentation on screen (any Space declared visible)?
     pub(crate) fn work_outline_is_visible(&self) -> bool {
         !self.work_outline_visible.is_empty()
     }
 
-    pub(super) fn desired_work_outline_spaces(&self) -> HashSet<String> {
+    /// Spaces that should have a live watch: the union of the declared
+    /// visible set and the selected Chat's Space (every Space while the
+    /// sidebar outline sections are on or the Mast Manager is selected),
+    /// restricted to live Spaces.
+    pub(crate) fn desired_work_outline_spaces(&self) -> HashSet<String> {
         self.work_outline_visible
             .iter()
             .map(String::as_str)
@@ -149,7 +157,7 @@ impl AppState {
             .chain(
                 self.spaces
                     .iter()
-                    .filter(|_| self.sidebar_outline_sections)
+                    .filter(|_| self.sidebar_outline_sections || self.mast_manager_selected())
                     .map(|space| space.id.as_str()),
             )
             .filter(|id| self.spaces.iter().any(|space| space.id == *id))

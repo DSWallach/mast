@@ -5687,3 +5687,59 @@ fn the_mast_managers_hover_card_counts_every_space_and_opens_the_item_tab(cx: &m
         assert_eq!(shell.resolved_right_active(cx), RightSurface::Item);
     });
 }
+
+#[gpui::test]
+fn the_space_filter_hides_another_spaces_instruction_proposal(cx: &mut TestAppContext) {
+    let (shell, vcx) = mount(cx, CHAT_LOOSE_A, true, needs_attention);
+    two_spaces_one_offline(&shell, vcx, CHAT_LOOSE_A);
+    shell.update(vcx, |shell, cx| {
+        shell.state.update(cx, |state, _| {
+            let mut local = state.work_outline("s1").snapshot().unwrap().as_ref().clone();
+            local.instruction_proposals.push(crate::work_outline::required_actions::fixture::proposal(
+                "prop-local",
+                "s1",
+                None,
+                "local-chat",
+                "Keep replies short",
+            ));
+            state.set_work_outline_for_test(local);
+        });
+        cx.notify();
+    });
+    draw(vcx);
+    assert!(has(vcx, "required-actions-proposal-prop-local"), "All shows every Space's proposals");
+
+    click(vcx, "chat-item-needs-filter-s2-off");
+    assert!(has(vcx, "required-actions-row-req-peer"));
+    assert!(!has(vcx, "required-actions-proposal-prop-local"), "the picked Space hides the other's proposal");
+
+    click(vcx, "chat-item-needs-filter-s1-off");
+    assert!(has(vcx, "required-actions-proposal-prop-local"));
+    assert!(!has(vcx, "required-actions-row-req-peer"));
+}
+
+#[gpui::test]
+fn a_space_whose_outline_has_not_loaded_reads_loading(cx: &mut TestAppContext) {
+    let (shell, vcx) = mount(cx, CHAT_LOOSE_A, true, needs_attention);
+    two_spaces_one_offline(&shell, vcx, CHAT_LOOSE_A);
+    assert!(!has(vcx, "chat-item-needs-loading-s1"));
+    assert!(!has(vcx, "chat-item-needs-loading-s2"));
+    shell.update(vcx, |shell, cx| {
+        shell.state.update(cx, |state, _| {
+            let mut late = state.spaces[1].clone();
+            late.id = "s3".into();
+            late.name = Some("Late".into());
+            state.spaces.push(late);
+        });
+        cx.notify();
+    });
+    draw(vcx);
+    assert!(has(vcx, "chat-item-needs-loading-s3"));
+    // Selecting the Mast Manager watches every Space, so the tag resolves.
+    shell.read_with(vcx, |shell, cx| {
+        let wanted = shell.state.read(cx).desired_work_outline_spaces();
+        for space in ["s1", "s2", "s3"] {
+            assert!(wanted.contains(space), "{space} should be watched");
+        }
+    });
+}
