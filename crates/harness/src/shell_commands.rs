@@ -416,13 +416,7 @@ pub fn runs_other_programs(program: &str) -> bool {
 pub fn default_command_rule(argv: &[String]) -> Option<&'static str> {
     let program = argv.first()?.as_str();
     let args = &argv[1..];
-    let has = |names: &[&str]| {
-        args.iter().any(|a| {
-            names
-                .iter()
-                .any(|n| a == n || a.strip_prefix(n).is_some_and(|rest| rest.starts_with('=')))
-        })
-    };
+    let has = |names: &[&str]| has_option(args, names);
     match program {
         "ls" => Some("Bash(ls:*)"),
         "cat" => Some("Bash(cat:*)"),
@@ -474,6 +468,26 @@ pub fn default_command_rule(argv: &[String]) -> Option<&'static str> {
     }
 }
 
+/// Whether `args` holds one of the blocked options `names`, with or without
+/// `=value`. git and the GNU tools accept any unambiguous prefix of a long
+/// option (`--out=FILE` is `--output=FILE`), so a `--` word that is a prefix
+/// of a blocked long option counts as that option. A short name (`-w`)
+/// matches only exactly.
+fn has_option(args: &[String], names: &[&str]) -> bool {
+    args.iter().any(|arg| {
+        let name = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
+        names.iter().any(|blocked| {
+            if name == *blocked {
+                return true;
+            }
+            blocked.starts_with("--")
+                && name.len() > 2
+                && name.starts_with("--")
+                && blocked.starts_with(name)
+        })
+    })
+}
+
 /// Read-only programs that take files or standard input and only print:
 /// text filters, path and system queries. Options that write a file or set
 /// state keep them asking.
@@ -483,13 +497,7 @@ fn plain_read_only_rule(program: &str, args: &[String]) -> Option<&'static str> 
         args.iter()
             .any(|a| a.starts_with('-') && !a.starts_with("--") && a[1..].contains(letter))
     };
-    let has_long = |names: &[&str]| {
-        args.iter().any(|a| {
-            names
-                .iter()
-                .any(|n| a == n || a.strip_prefix(n).is_some_and(|rest| rest.starts_with('=')))
-        })
-    };
+    let has_long = |names: &[&str]| has_option(args, names);
     let positional = || args.iter().filter(|a| !a.starts_with('-')).count();
     match program {
         // `-o`/`--output` writes the result; `--compress-program` runs one.
@@ -527,7 +535,7 @@ fn plain_read_only_rule(program: &str, args: &[String]) -> Option<&'static str> 
 /// Read-only git subcommands beyond `status`, `log`, `diff`, `show` and
 /// `branch`. `writes` is true when an option writes a file or runs a program.
 fn git_read_only_rule(sub: &str, rest: &[String], writes: bool) -> Option<&'static str> {
-    let has = |names: &[&str]| rest.iter().any(|a| names.iter().any(|n| a == n || a.starts_with(&format!("{n}="))));
+    let has = |names: &[&str]| has_option(rest, names);
     match sub {
         "rev-parse" => Some("Bash(git rev-parse:*)"),
         "ls-files" => Some("Bash(git ls-files:*)"),
@@ -539,7 +547,7 @@ fn git_read_only_rule(sub: &str, rest: &[String], writes: bool) -> Option<&'stat
         "blame" if !writes => Some("Bash(git blame:*)"),
         "shortlog" if !writes => Some("Bash(git shortlog:*)"),
         // `-O` opens the matches in a pager program.
-        "grep" if !writes && !rest.iter().any(|a| a.starts_with("-O") || a.starts_with("--open-files-in-pager") || a == "--textconv") => {
+        "grep" if !writes && !rest.iter().any(|a| a.starts_with("-O")) && !has(&["--open-files-in-pager", "--textconv"]) => {
             Some("Bash(git grep:*)")
         }
         "worktree" if rest.first().map(String::as_str) == Some("list") => Some("Bash(git worktree list:*)"),
@@ -635,7 +643,7 @@ fn git_subcommand(args: &[String]) -> Option<&str> {
 }
 
 /// What a read-only sandbox lets a shell command do: every segment must be in
-/// the read-only class ([`default_command_rule`]), `git fetch`, `cargo
+/// the read-only class ([`default_command_rule`]), `cargo
 /// metadata` or a bare `env`/`printenv` listing, with only formatting
 /// variables set in front. Git commands also need `git_safe` (the
 /// repository's config runs no programs, see [`git_config_runs_programs`])
@@ -678,12 +686,13 @@ pub fn read_only_check(command: &Value, git_safe: &mut dyn FnMut() -> bool) -> R
         let args = &argv[1..];
         let allowed = default_command_rule(&argv).is_some()
             || plain_read_only_rule(program, args).is_some()
-            || (program == "git"
-                && args.first().map(String::as_str) == Some("fetch")
-                && !args.iter().any(|a| a.starts_with("--upload-pack") || a == "-u" || a.contains("::")))
+            // `git fetch` is left out: the remote's upload-pack, transport,
+            // credential helper, askpass and the hooks it triggers are all
+            // programs the repository's config chooses.
             || (program == "cargo"
                 && args.first().map(String::as_str) == Some("metadata")
-                && !args.iter().any(|a| a.starts_with("--config") || a.starts_with("-Z")))
+                && !args.iter().any(|a| a.starts_with("-Z"))
+                && !has_option(args, &["--config"]))
             || (matches!(program, "env" | "printenv") && args.is_empty());
         if !allowed {
             return Err(read_only_refusal(&shown, "it is not a read-only command"));
@@ -706,7 +715,7 @@ pub fn read_only_check(command: &Value, git_safe: &mut dyn FnMut() -> bool) -> R
 fn read_only_refusal(command: &str, reason: &str) -> String {
     format!(
         "`{command}` was refused by the read-only sandbox: {reason}. This run may only read files and run \
-         read-only commands (ls, cat, head, tail, grep, rg, find, sed -n, wc, diff, stat, ps, git status/log/diff/show/fetch, …)."
+         read-only commands (ls, cat, head, tail, grep, rg, find, sed -n, wc, diff, stat, ps, git status/log/diff/show, …)."
     )
 }
 
@@ -987,3 +996,68 @@ fn aws_read_only(args: &[String]) -> Option<&'static str> {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn argv(command: &str) -> Vec<String> {
+        shell_words::split(command).unwrap()
+    }
+
+    #[test]
+    fn shortened_long_options_stay_blocked() {
+        for command in [
+            "git grep --op='touch x' -l x",
+            "git grep --open-files-in-pager=vi -l x",
+            "git grep --op vi -l x",
+            "git grep --textc x",
+            "git cat-file --textc HEAD:a",
+            "git cat-file --filt HEAD:a",
+            "git log --out=log.txt",
+            "git diff --ext",
+            "git show --show-sig HEAD",
+            "sort --out=FILE a",
+            "sort --out FILE a",
+            "sort --compress=gzip a",
+            "file --comp a",
+            "date --se=2020-01-01",
+            "rg --pr=cat x",
+        ] {
+            let words = argv(command);
+            assert_eq!(default_command_rule(&words), None, "{command}");
+            assert!(read_only_check(&Value::String(command.into()), &mut || true).is_err(), "{command}");
+        }
+        // Full options that only read, and longer options that merely share
+        // a start with a blocked one, still pass.
+        for command in [
+            "git grep -n x",
+            "git cat-file -p HEAD",
+            "git log --oneline --stat",
+            "sort -n a",
+            "file -b a",
+            "rg --pretty x",
+            "rg --pre-glob '*.gz' x",
+        ] {
+            assert!(default_command_rule(&argv(command)).is_some(), "{command}");
+        }
+    }
+
+    #[test]
+    fn git_fetch_is_not_read_only() {
+        let repo = tempfile::tempdir().unwrap();
+        let dir = repo.path();
+        let git = |args: &[&str]| assert!(crate::git_command().arg("-C").arg(dir).args(args).status().unwrap().success());
+        git(&["init", "-q"]);
+        git(&["remote", "add", "self", "."]);
+        git(&["config", "remote.self.uploadpack", "echo ran; git-upload-pack"]);
+        let mut git_safe = || !git_config_runs_programs(dir, &[]);
+        for command in ["git fetch self", "git fetch --upload-pa='echo x; git-upload-pack' .", "git fetch origin"] {
+            let message = read_only_check(&Value::String(command.into()), &mut git_safe).unwrap_err();
+            assert!(message.contains("not a read-only command"), "{message}");
+            // Even a repository the probe passes may not fetch.
+            assert!(read_only_check(&Value::String(command.into()), &mut || true).is_err(), "{command}");
+        }
+        assert_eq!(read_only_check(&Value::String("git status".into()), &mut || true), Ok(()));
+    }
+}

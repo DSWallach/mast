@@ -229,15 +229,21 @@ A read-only chat (a reviewer, a read-only Manager or Lead) can't edit or
 write files, but it can run read-only shell commands without asking, using
 the same check as above: `ls`, `cat`, `head`, `tail`, `grep`, `rg`, `find`
 (without `-delete` or `-exec`), `sed -n`, `wc`, `diff`, `stat`, `ps`, `env`,
-the read-only git commands including `git fetch`, `cargo metadata`, and the
-other read-only defaults, joined with `|`, `&&`, `||` or `;`. Anything else,
-including a redirect that writes a file, is refused with a message naming the
-command and the read-only sandbox, whatever the approval mode. This applies
-to Claude's Bash, Codex's command approvals and `run_command`. A deny rule
-still wins for Claude and `run_command`, and a Claude chat in Rules mode
-still asks about a read-only command that no rule or default covers, such as
-`git fetch`. Codex file changes and permission requests in a read-only run
-are refused.
+the read-only git commands, `cargo metadata`, and the other read-only
+defaults, joined with `|`, `&&`, `||` or `;`. Anything else, including a
+redirect that writes a file and `git fetch` (the repository's config chooses
+the programs a fetch runs: the remote's upload-pack, credential helper,
+askpass and hooks), is refused with a message naming the command and the
+read-only sandbox, whatever the approval mode. This applies to Claude's Bash,
+Codex's command approvals and `run_command`. A deny rule still wins for
+Claude and `run_command`, and a Claude chat in Rules mode still asks about a
+read-only command that no rule or default covers, such as `env`. Codex file
+changes and permission requests in a read-only run are refused.
+
+An option that makes a read-only program write or run something, such as
+`sort --output` or `git grep --open-files-in-pager`, is blocked in every
+spelling git and the GNU tools accept, including a shortened one such as
+`sort --out=FILE`.
 
 ## Providers
 

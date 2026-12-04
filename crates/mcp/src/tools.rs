@@ -445,7 +445,7 @@ fn run_command_access(config: Option<&mast_proto::ChatConfig>) -> Value {
         return Value::Null;
     };
     let (available, note) = if config.sandbox == mast_proto::SandboxLevel::ReadOnly {
-        (false, "Read-only chat: run_command runs only read-only commands (ls, cat, grep, rg, find, wc, ps, git status/log/diff/show/fetch, …) and refuses anything else.")
+        (false, "Read-only chat: run_command runs only read-only commands (ls, cat, grep, rg, find, wc, ps, git status/log/diff/show, …) and refuses anything else.")
     } else if config.auto_approve || !mast_harness::capabilities(config.harness).approval_prompts {
         (true, "run_command runs commands without asking.")
     } else if config.approval_rules {
