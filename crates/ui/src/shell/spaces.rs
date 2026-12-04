@@ -19,7 +19,7 @@ mod space_overlays;
 mod spaces_menu;
 
 use super::*;
-pub(in crate::shell) use sidebar_briefing_rows::BriefingRail;
+pub(in crate::shell) use sidebar_briefing_rows::{BriefingProbe, BriefingRail};
 use crate::pickers::{breadcrumbs, browser_rows, completion_prefix_len, parent_path};
 use gpui::{FocusHandle, Window};
 use mast_proto::{ChatIndicator, Device, DriveEntry, DriveListing, FolderListing, Space};

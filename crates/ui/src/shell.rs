@@ -676,8 +676,8 @@ pub struct Shell {
     briefing_events: Option<Subscription>,
     /// The Overview rail's Briefing rows; `None` hides them.
     briefing_rail: Option<spaces::BriefingRail>,
-    /// The connection the rail was read on, and the read.
-    briefing_probe: Option<(crate::state::EngineHandle, Task<()>)>,
+    /// The rail's last read and its refresh timer.
+    briefing_probe: Option<spaces::BriefingProbe>,
     pr_review_chats_page: Option<Entity<crate::chat_type_view::ChatTypeView>>,
     /// `StartPrReview` operation ids (one per PR + action + agent).
     pr_review_ops: crate::pr_review_launch::PrReviewOperations,
