@@ -117,8 +117,8 @@ the original tools to the token's Chat, project, and device.
 For a `choose` Required Action, give each option an `id` and a `label`.
 Supply `detail` to describe what choosing it would do. Set the optional
 `recommended` boolean on one option to highlight it with a Recommended
-badge in desktop Mast (the whole option card is the button). Older hosts ignore this flag and
-may discard it when rewriting the options.
+badge in desktop Mast (the whole option card is the button). Older hosts
+ignore this flag and may discard it when rewriting the options.
 
 | Tool | With a token |
 | --- | --- |

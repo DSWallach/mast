@@ -150,6 +150,7 @@ impl AppState {
     /// sidebar outline sections are on or the Mast Manager is selected),
     /// restricted to live Spaces.
     pub(crate) fn desired_work_outline_spaces(&self) -> HashSet<String> {
+        let every_space = self.sidebar_outline_sections || self.mast_manager_selected();
         self.work_outline_visible
             .iter()
             .map(String::as_str)
@@ -157,7 +158,7 @@ impl AppState {
             .chain(
                 self.spaces
                     .iter()
-                    .filter(|_| self.sidebar_outline_sections || self.mast_manager_selected())
+                    .filter(|_| every_space)
                     .map(|space| space.id.as_str()),
             )
             .filter(|id| self.spaces.iter().any(|space| space.id == *id))
@@ -169,7 +170,7 @@ impl AppState {
     /// set, drop tasks and snapshots for Spaces no longer wanted (deleted or
     /// hidden), and spawn a watch for each missing one. Re-run from the
     /// Spaces frame, `attach_engine` and `declare_work_outline_visible`.
-    pub(super) fn reconcile_work_outline_watches(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn reconcile_work_outline_watches(&mut self, cx: &mut Context<Self>) {
         self.reconcile_artifact_watches(cx);
         self.reconcile_build_job_watches(cx);
         let Some(handle) = self.engine.clone() else {

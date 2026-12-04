@@ -217,6 +217,7 @@ impl AppState {
             chat,
             chrono::Utc::now().timestamp_millis(),
         ));
+        self.reconcile_work_outline_watches(cx);
         cx.notify();
         self.call_mast_manager(
             methods::SET_MAST_MANAGER,
@@ -242,6 +243,7 @@ impl AppState {
     /// once; the reply is the truth.
     pub(crate) fn set_mast_manager_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.mast_manager.enabled = Some(enabled);
+        self.reconcile_work_outline_watches(cx);
         cx.notify();
         self.call_mast_manager(
             methods::SET_MAST_MANAGER_ENABLED,
@@ -252,6 +254,7 @@ impl AppState {
 
     pub(crate) fn clear_mast_manager(&mut self, cx: &mut Context<Self>) {
         self.mast_manager.assistant = None;
+        self.reconcile_work_outline_watches(cx);
         cx.notify();
         self.call_mast_manager(
             methods::CLEAR_MAST_MANAGER,
@@ -281,6 +284,8 @@ impl AppState {
                 match reply {
                     Ok(reply) => {
                         if state.mast_manager.apply(reply) {
+                            // The Mast Manager watches every Space's outline.
+                            state.reconcile_work_outline_watches(cx);
                             cx.notify();
                         }
                     }

@@ -5736,11 +5736,25 @@ fn a_space_whose_outline_has_not_loaded_reads_loading(cx: &mut TestAppContext) {
     });
     draw(vcx);
     assert!(has(vcx, "chat-item-needs-loading-s3"));
-    // Selecting the Mast Manager watches every Space, so the tag resolves.
+    // The selected Mast Manager wants every Space, so s3's outline frame is
+    // admitted (a frame for an unwanted Space is dropped) and the tag resolves.
+    shell.update(vcx, |shell, cx| {
+        shell.state.update(cx, |state, _| {
+            let wanted = state.desired_work_outline_spaces();
+            for space in ["s1", "s2", "s3"] {
+                assert!(wanted.contains(space), "{space} should be watched");
+            }
+            assert!(state.apply_work_outline_frame("s3", fixture_snapshot("s3")));
+        });
+        cx.notify();
+    });
+    draw(vcx);
+    assert!(!has(vcx, "chat-item-needs-loading-s3"));
+    // Clearing the designation drops the extra Spaces from the watch set.
+    shell.update(vcx, |shell, cx| {
+        shell.state.update(cx, |state, cx| state.clear_mast_manager(cx));
+    });
     shell.read_with(vcx, |shell, cx| {
-        let wanted = shell.state.read(cx).desired_work_outline_spaces();
-        for space in ["s1", "s2", "s3"] {
-            assert!(wanted.contains(space), "{space} should be watched");
-        }
+        assert!(!shell.state.read(cx).desired_work_outline_spaces().contains("s3"));
     });
 }
