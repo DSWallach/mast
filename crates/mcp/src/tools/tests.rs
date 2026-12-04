@@ -48,6 +48,9 @@ struct World {
     handoff_sources: Vec<&'static str>,
     /// Chats the engine says a manager token's project holds.
     manager_chats: Vec<&'static str>,
+    /// The enclosing Managers and parent the engine says a manager token
+    /// may message and read.
+    enclosing_manager_chats: Vec<&'static str>,
     /// The engine's finished-worker verdicts for the agent's archive scope.
     archive_info: Vec<(&'static str, Value)>,
     pending_questions: Option<Value>,
@@ -284,6 +287,7 @@ impl RpcService for World {
                     return Ok(RpcReply::Value(json!({
                         "chatIds": self.project_chats, "handoffSourceChatIds": self.handoff_sources,
                         "managerChatIds": if params["token"] == MANAGER_TOKEN { json!(self.manager_chats) } else { json!([]) },
+                        "enclosingManagerChatIds": if params["token"] == MANAGER_TOKEN { json!(self.enclosing_manager_chats) } else { json!([]) },
                     })));
                 }
                 if params["tool"] == agent_tool_names::CHAT_ARCHIVE_INFO {
@@ -1674,6 +1678,73 @@ async fn a_project_manager_reaches_its_projects_chats_and_no_others() {
     assert_eq!(waited["turn"]["replies"][0]["text"], "hello back");
     let sent = world.writes_of(methods::QUEUE_COMMAND);
     assert!(sent.iter().any(|w| w.to_string().contains("manager chat")), "{sent:?}");
+}
+
+#[tokio::test]
+async fn a_nested_manager_messages_and_reads_its_enclosing_managers_and_parent_and_nothing_more() {
+    // chat-beta-2 manages a nested project: chat-up-6 manages the enclosing
+    // project, chat-top-8 the grand-enclosing one, chat-parent-9 is its parent.
+    let world = Arc::new(World {
+        manager_chats: vec!["chat-hand-4"],
+        enclosing_manager_chats: vec!["chat-up-6", "chat-top-8", "chat-parent-9", "chat-old-10", "chat-nova-3"],
+        beta_parent: Some("chat-parent-9"),
+        ..World::default()
+    });
+    for (id, space, archived) in [
+        ("chat-hand-4", "space-1", false),
+        ("chat-up-6", "space-1", false),
+        ("chat-sib-7", "space-1", false),
+        ("chat-top-8", "space-1", false),
+        ("chat-parent-9", "space-1", false),
+        // A superseded holder the engine still names is archived: not reached.
+        ("chat-old-10", "space-1", true),
+        // Another Space's chat is never reached, whatever the engine names.
+        ("chat-nova-3", "space-2", false),
+    ] {
+        world.created.lock().unwrap().push(json!({
+            "id": id, "deviceId": "dev-local", "title": id,
+            "archived": archived, "spaceId": space, "createdAt": "2026-09-03T00:00:00Z"
+        }));
+    }
+    let manager = tools(world.clone(), Some(MANAGER_TOKEN));
+    for up in ["chat-up-6", "chat-top-8"] {
+        manager.call("send_message", json!({ "chat": up, "text": "READY" })).await.unwrap();
+        manager.call("read_chat", json!({ "chat": up })).await.unwrap();
+    }
+    let sent = world.writes_of(methods::QUEUE_COMMAND);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(sent.iter().all(|w| w.to_string().contains("Reply to it with the Mast `send_message` tool, chat chat-beta-2")), "{sent:?}");
+    // Its parent is reached: read it, and send_message points to report_to_parent.
+    manager.call("read_chat", json!({ "chat": "chat-parent-9" })).await.unwrap();
+    let err = manager.call("send_message", json!({ "chat": "chat-parent-9", "text": "hi" })).await.unwrap_err().to_string();
+    assert!(err.contains("use `report_to_parent`"), "{err}");
+    let sent = manager.call("report_to_parent", json!({ "text": "READY" })).await.unwrap();
+    assert_eq!(sent["sent"]["delivery"], "queuedForParent", "{sent}");
+    // Never to interrupt, archive, respond or wait on them.
+    for (name, extra) in [
+        ("interrupt_chat", json!({})),
+        ("archive_chat", json!({})),
+        ("wait_for_turn", json!({ "timeout_secs": 1 })),
+        ("respond_to_input", json!({ "answers": [] })),
+    ] {
+        for up in ["chat-up-6", "chat-parent-9"] {
+            let mut args = extra.clone();
+            args["chat"] = json!(up);
+            let err = manager.call(name, args).await.unwrap_err().to_string();
+            assert!(err.contains("reaches only the chats of its own project") && !err.contains("enclose"), "{name} {up}: {err}");
+        }
+    }
+    // A sibling project's chat, an archived old holder and another Space's chat are refused, naming the allowed set.
+    for outside in ["chat-sib-7", "chat-old-10", "chat-nova-3"] {
+        let err = manager.call("send_message", json!({ "chat": outside, "text": "hi" })).await.unwrap_err().to_string();
+        assert!(err.contains("its own project, the Managers of the projects that enclose it, and its parent"), "{outside}: {err}");
+        assert!(manager.call("read_chat", json!({ "chat": outside })).await.is_err(), "{outside}");
+    }
+    assert_eq!(world.writes_of(methods::QUEUE_COMMAND).len(), 2);
+    // The widening stays out of list_chats.
+    let listed = manager.call("list_chats", json!({})).await.unwrap();
+    let ids: Vec<&str> = listed["chats"].as_array().unwrap().iter().filter_map(|c| c["id"].as_str()).collect();
+    assert!(!ids.contains(&"chat-up-6"), "{ids:?}");
 }
 
 #[tokio::test]

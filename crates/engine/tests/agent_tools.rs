@@ -16224,3 +16224,67 @@ mod mast_manager {
 // Reviewer and Verifier item roles (T5b): no status on the checked item.
 #[path = "agent_tools/review_roles.rs"]
 mod review_roles;
+
+/// A nested project's Manager reaches, to message and read, the live Manager
+/// of every enclosing project and its own parent; never a sibling project's
+/// Manager, and after a hand-off the successor, not the superseded holder.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_nested_manager_reaches_the_live_enclosing_managers_and_its_parent() {
+    use mast_proto::StandingRoleKind;
+    let (rig, p) = manager_rig().await;
+    let sub = create_item(&rig, "nm-sub", "Sub project", Some(&p.planning)).await;
+    update_item(&rig, "nm-sub-mark", &sub, json!({ "isProject": true })).await.unwrap();
+    let deep = create_item(&rig, "nm-deep", "Deep project", Some(&sub)).await;
+    update_item(&rig, "nm-deep-mark", &deep, json!({ "isProject": true })).await.unwrap();
+    for (chat, parent) in [("nm-sub-manager", CHAT), ("nm-parent", CHAT), ("nm-deep-manager", "nm-parent"), ("nm-sibling", OUTSIDE_CHAT)] {
+        rig.client
+            .call(methods::MUTATE, json!({ "op": "createChat", "chatId": chat, "spaceId": SPACE,
+                                           "deviceId": rig.core.device_id, "parentChatId": parent }))
+            .await
+            .unwrap();
+    }
+    rig.core.workspace.adopt_standing_role(StandingRoleKind::Manager, &sub, "nm-sub-manager", &[]).unwrap();
+    rig.core.workspace.adopt_standing_role(StandingRoleKind::Manager, &deep, "nm-deep-manager", &[]).unwrap();
+    rig.core.workspace.adopt_standing_role(StandingRoleKind::Manager, &p.other, "nm-sibling", &[]).unwrap();
+    let enclosing = |chat: &'static str| {
+        let rig = &rig;
+        async move {
+            let (_lease, token) = mint_token(rig, chat);
+            let scope = tool(rig, &token, "chat_project_scope_chats", json!({})).await.unwrap();
+            let mut up = ids(&scope["enclosingManagerChatIds"]);
+            up.sort();
+            (up, ids(&scope["managerChatIds"]))
+        }
+    };
+
+    // The nested Manager: its enclosing Manager, the grand-enclosing one, and its parent.
+    let (sub_up, _) = enclosing("nm-sub-manager").await;
+    assert_eq!(sub_up, vec![CHAT.to_owned()], "parent and enclosing Manager are the same chat");
+    let (deep_up, deep_managed) = enclosing("nm-deep-manager").await;
+    let mut want = vec![CHAT.to_owned(), "nm-parent".to_owned(), "nm-sub-manager".to_owned()];
+    want.sort();
+    assert_eq!(deep_up, want);
+    // The widening is not part of the project scope (archive, listing).
+    assert!(!deep_managed.contains(&CHAT.to_owned()), "{deep_managed:?}");
+    assert!(!deep_managed.contains(&"nm-sub-manager".to_owned()), "{deep_managed:?}");
+    // A sibling project's Manager reaches none of them, nor they it.
+    let (sibling_up, _) = enclosing("nm-sibling").await;
+    assert_eq!(sibling_up, vec![OUTSIDE_CHAT.to_owned()], "only its parent");
+    assert!(!deep_up.contains(&"nm-sibling".to_owned()));
+    // The outermost Manager has nothing above it; a plain worker gets nothing.
+    assert!(enclosing(CHAT).await.0.is_empty());
+    assert!(enclosing(HAND_CHAT).await.0.is_empty());
+
+    // After the enclosing Manager hands off, the successor is in and the old holder is out.
+    let reply = rig
+        .client
+        .call(methods::HAND_OFF_ORCHESTRATOR, json!({ "chatId": CHAT, "summary": "Continue", "operationId": "nm-handoff" }))
+        .await
+        .unwrap();
+    let successor = reply["chatId"].as_str().unwrap().to_owned();
+    let (sub_up, _) = enclosing("nm-sub-manager").await;
+    assert!(sub_up.contains(&successor), "{sub_up:?}");
+    let (deep_up, _) = enclosing("nm-deep-manager").await;
+    assert!(deep_up.contains(&successor), "{deep_up:?}");
+    assert!(!deep_up.contains(&CHAT.to_owned()), "the superseded holder is not reachable: {deep_up:?}");
+}
