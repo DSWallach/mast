@@ -11,9 +11,10 @@
 //! its own session-status rows, and rows for chats it hosts; renames/archives are LWW
 //! sets accepted from any device (the Mutate surface).
 //!
-//! Liveness: `lastSeenAt` is a row write on boot/shutdown ONLY — the periodic 15s
-//! heartbeat rides the room's presence frames (memory-only on the DO), so staying
-//! online never grows server state.
+//! Liveness: `lastSeenAt` is a row write on boot, on shutdown and once a day of
+//! uptime (so the directive-ledger-v2 gate's 30-day window still counts a
+//! long-running engine) — the periodic 15s heartbeat rides the room's presence
+//! frames (memory-only on the DO), so staying online never grows server state.
 //!
 //! Migration: first boot after the update finds no `registry1` snapshot, reads
 //! the legacy `workspace2` Loro snapshot, and seeds the registry from it as
@@ -5157,7 +5158,7 @@ impl WorkspaceHostInner {
     }
 
     /// Fold the 15s presence heartbeats into the device rows' `lastSeenAt`
-    /// before publishing. The row is written on boot/shutdown ONLY (server-
+    /// before publishing. The row is written on boot, shutdown and daily (server-
     /// state hygiene), so without this overlay every device looks offline
     /// ~70s after its boot — and a genuinely dead host is indistinguishable
     /// from slow sync. Fresh remote heartbeats also fire the peer-alive hook

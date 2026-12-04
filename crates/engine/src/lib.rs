@@ -176,6 +176,10 @@ pub use repos::{CheckoutIdentity, Repos, worktree_branch_from_title};
 pub use rpc::EngineRpc;
 pub use run_journal::{JournalError, RunJournal};
 pub use sessions::{JournaledEvent, SessionsEngine, SteerOutcome};
+
+/// How often a running engine re-stamps its device row's `lastSeenAt`
+/// (besides boot and shutdown).
+const DEVICE_LAST_SEEN_RESTAMP: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 pub use source_control::{
     BranchHeadContext, ChangeRequestError, ChangeRequestProvider, ChangeRequestResolution,
     ChangeRequestResolver, CheckoutChangeRequestLookup, CheckoutSourceContext, GitHubCli,
@@ -1164,6 +1168,24 @@ impl EngineCore {
         if !soak || cfg!(feature = "ui-driver-hooks") {
             // Raises and closes each project's directive review card and notices.
             directives::card::spawn(workspace.clone(), work_queue_cancel.clone());
+        }
+        if !soak {
+            // Re-stamps this device's `lastSeenAt` once a day of uptime: the
+            // row is otherwise written only at boot and shutdown, and the
+            // directive-ledger-v2 gate counts a device seen in the last 30
+            // days, so a v1 engine running for a month must not drop out.
+            let workspace = workspace.clone();
+            let cancel = work_queue_cancel.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        _ = tokio::time::sleep(DEVICE_LAST_SEEN_RESTAMP) => {}
+                    }
+                    let workspace = workspace.clone();
+                    let _ = tokio::task::spawn_blocking(move || workspace.stamp_device_last_seen()).await;
+                }
+            });
         }
         if !soak {
             // Gives every chat this device hosts a new revision when the

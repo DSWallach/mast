@@ -104,7 +104,7 @@ The notice reads "The directive list is too long to show in full. Consolidate it
 
 A block shows at most 40 entries and 6,000 characters: proposals and then unapproved rows are cut first, each with its own count, then the oldest decisions and preferences collapse into a count, and Retired is capped at ten lines. Overrides, focus, tasks and rules are never dropped.
 
-What it means: successors still see every rule and decision, but not the whole list. A directive set over 60 entries cannot be recorded as a revision at all, so the successor's prompt tells it to call `directive_list`.
+What it means: successors still see every override, focus, task and rule, but not the whole list: proposals and unapproved rows are cut first, then the oldest decisions and preferences collapse into a count. A directive set over 60 entries cannot be recorded as a revision at all, so the successor's prompt tells it to call `directive_list`.
 
 Fix:
 

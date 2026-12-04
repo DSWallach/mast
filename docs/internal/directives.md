@@ -27,7 +27,11 @@ abandoned or reinstalled device would hold focus, task and override back for
 ever; a device that comes back after a month reads v2 rows with v1 semantics
 until it updates (agent rows as proposals, user-cited rows as provisional),
 which is safe because nothing extra takes effect there. The refusal names the
-blocking devices so David can update or retire them.
+blocking devices so David can update or retire them. One exception: a returning v1 device reads
+an override the old way, so an override it approves itself shows there until
+creation + 7 days, not until its 24-hour lapse. A running engine re-stamps its
+own `lastSeenAt` once a day, so a v1 engine left running for a month still
+counts (and still blocks) rather than dropping out of the window.
 
 ## Rows
 

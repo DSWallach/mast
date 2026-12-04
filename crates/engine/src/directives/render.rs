@@ -209,7 +209,12 @@ pub fn note_overflow(workspace: &WorkspaceHost, space_id: &str, scope_item_id: &
     let views = workspace.directive_views(space_id, now_ms);
     let (_, project) = workspace.item_ancestry(space_id, scope_item_id);
     let Some(project) = project else { return };
-    let Some(block) = render_directive_block(&views, Some(&project), &BlockOptions::default()) else { return };
+    // Render as the chat sees it: an override line quotes the instruction it
+    // overrides, which counts toward the character budget.
+    let targets = override_targets(workspace, space_id, scope_item_id, &views, Some(&project));
+    let instructions = named(&targets);
+    let options = BlockOptions { instructions: &instructions, ..BlockOptions::default() };
+    let Some(block) = render_directive_block(&views, Some(&project), &options) else { return };
     if block.overflow.any() {
         overflow_notice(workspace, &project, &block.overflow, None);
     }
