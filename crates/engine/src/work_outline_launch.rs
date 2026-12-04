@@ -1521,7 +1521,17 @@ impl WorkItemLaunchService {
         };
         if let Some(next) = self.workspace.superseded_by(source) {
             if next == target {
-                return Ok(reply(self.workspace.standing_role_of_chat(target), Vec::new(), true));
+                // A retry after the rotation: finish what an earlier attempt
+                // may have left undone (registry save, notices, wake release).
+                // Every step is keyed by the operation, so none repeats.
+                let role = self.workspace.standing_role_of_chat(target);
+                let workers = self.workspace.hand_off_workers(source, target).unwrap_or_default();
+                if let Some(role) = &role {
+                    let space = self.workspace.chat(target).ok().flatten().and_then(|chat| chat.space_id).unwrap_or_default();
+                    let item = self.workspace.chat_assigned_work_item(target, &space).unwrap_or_else(|| role.scope_item_id.clone());
+                    self.finish_role_move(wakes, source, target, role.role.as_str(), &item, &workers, summary, operation_id).await?;
+                }
+                return Ok(reply(role, workers, true));
             }
             return Err(conflict(format!(
                 "Chat {source} was already handed off to chat {next}, which is {}; nothing was moved. Continue in chat {next}.",
@@ -1655,11 +1665,34 @@ impl WorkItemLaunchService {
             invalid(detail)
         })?;
         let workers = done.workers;
-        self.workspace.persist_registry_now().map_err(engine_error)?;
-        self.record_handoff_notice(source, target, operation_id)?;
+        self.finish_role_move(wakes, source, target, role.role.as_str(), &item, &workers, summary, operation_id).await?;
+        Ok(reply(rotated.or(Some(role)), workers, false))
+    }
+
+    /// The steps of a role move after the rotation: save the registry, note
+    /// the hand-off in the source, send the target its notice and release its
+    /// wakes. The notice and the wake release happen even when a save fails,
+    /// so the target is never left without them; the save error is returned
+    /// and a retry (which replays this) saves again. Each step is idempotent.
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_role_move(
+        &self,
+        wakes: &crate::orchestrator_wakes::OrchestratorWakes,
+        source: &str,
+        target: &str,
+        role: &str,
+        item: &str,
+        workers: &[String],
+        summary: Option<&str>,
+        operation_id: &str,
+    ) -> Result<(), WorkOutlineError> {
+        let saved = self
+            .workspace
+            .persist_registry_now()
+            .map_err(engine_error)
+            .and_then(|()| self.record_handoff_notice(source, target, operation_id));
         let mut notice = format!(
-            "[Mast: chat {source} moved its {} role on item {item} to this chat.] You hold that role now",
-            role.role.as_str(),
+            "[Mast: chat {source} moved its {role} role on item {item} to this chat.] You hold that role now",
         );
         if !workers.is_empty() {
             notice.push_str(&format!("; its workers report to you: {}", workers.join(", ")));
@@ -1685,7 +1718,7 @@ impl WorkItemLaunchService {
             wakes.evaluate(&to_id, false).await;
             host.kick_drains();
         });
-        Ok(reply(rotated.or(Some(role)), workers, false))
+        saved
     }
 
     async fn create_orchestrator_successor_locked(
@@ -1753,6 +1786,22 @@ impl WorkItemLaunchService {
             // cancelled (role kept, reservation released, unused successor
             // archived, Workers back on the source) before this one reserves.
             let manual = !matches!(origin, HandOffOrigin::User { automatic: true, .. });
+            // The same key after its successor died runs a fresh attempt; the
+            // dead reservation is then released below like any other.
+            if manual && let Some(manager) = manager {
+                let reserved = self
+                    .workspace
+                    .pending_standing_hand_off(manager.role, &manager.scope_item_id)
+                    .filter(|reserved| reserved.from_chat_id == source)
+                    .map(|reserved| reserved.to_chat_id);
+                let attempt = self.live_hand_off_attempt(source, reserved.as_deref(), &successor.operation_id);
+                if attempt != successor.operation_id {
+                    if self.operation_claimed(&successor.operation_id) {
+                        self.claim_inputs(&successor.operation_id, &submitted_hash)?;
+                    }
+                    successor.operation_id = attempt;
+                }
+            }
             if manual
                 && let Some(manager) = manager
                 && let Some(reserved) = self
@@ -1775,9 +1824,9 @@ impl WorkItemLaunchService {
             }
             // A manual hand-off that failed (its reserved successor was
             // archived or deleted before it took the role) can never finish
-            // either. A new idempotency key starts a fresh attempt: the old
-            // reservation is released and its Workers come back first. The
-            // same key still finds the old attempt and reports its outcome.
+            // either. A new key, or the same key (which runs a fresh attempt
+            // above), starts over: the old reservation is released and its
+            // Workers come back first.
             if manual
                 && let Some(manager) = manager
                 && let Some(reserved) = self
@@ -4132,6 +4181,33 @@ No active workers.");
     /// its chat is archived or gone. An unreadable row is not dead.
     fn reserved_successor_dead(&self, chat_id: &str) -> bool {
         matches!(self.workspace.chat(chat_id), Ok(None)) || matches!(self.workspace.chat(chat_id), Ok(Some(chat)) if chat.archived)
+    }
+
+    /// The operation a manual hand-off from `source` runs under: its own key,
+    /// or a fresh attempt derived from it once the successor that key made
+    /// was archived or deleted before it took the role. Such an attempt can
+    /// never finish, so a retry with the same key (the Hand Off dialog reuses
+    /// its key while the inputs are unchanged) recovers instead of reporting
+    /// the dead attempt. Dead attempts are skipped in order, so the same key
+    /// always finds its newest live attempt.
+    fn live_hand_off_attempt(&self, source: &str, reserved: Option<&str>, operation_id: &str) -> String {
+        const MAX_ATTEMPTS: u32 = 32;
+        let mut attempt = operation_id.to_owned();
+        for n in 1..=MAX_ATTEMPTS {
+            let chat = derive_id(&attempt, roles::CHAT);
+            // Used: claimed, reserved, or made. An unused attempt is fresh.
+            let used = self.operation_claimed(&attempt)
+                || reserved == Some(chat.as_str())
+                || matches!(self.workspace.chat(&chat), Ok(Some(_)));
+            let dead = used
+                && self.workspace.superseded_by(source).as_deref() != Some(chat.as_str())
+                && self.reserved_successor_dead(&chat);
+            if !dead {
+                return attempt;
+            }
+            attempt = derive_id(operation_id, &format!("hand-off-attempt-{n}"));
+        }
+        attempt
     }
 
     fn role_already_started(&self, kind: mast_proto::StandingRoleKind, holder: &str) -> String {

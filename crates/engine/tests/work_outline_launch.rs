@@ -3286,6 +3286,46 @@ async fn a_failed_manual_handoff_is_retried_with_a_new_key() {
     rig.core.shutdown().await;
 }
 
+// C42: the Hand Off dialog retries with the same key while its inputs are
+// unchanged. Once the reserved successor of that key is archived, the same
+// key recovers with a fresh attempt instead of reporting the dead one, and a
+// later retry with that key replays the new successor.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_manual_handoff_is_retried_with_the_same_key() {
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let source = launch(&rig, &manager_params(&rig, "same-key-manager", "Start managing")).await.unwrap().chat_id;
+    settle(&rig, &source).await;
+    let worker = "same-key-worker";
+    rig.core.workspace.create_chat_with_parent(worker, Some(SPACE), Some(DEVICE), None, None, Some(source.clone())).unwrap();
+    let op = "same-key-handoff";
+    rig.core.test_inject_work_item_launch_fault(LaunchStep::WorkersTransferred);
+    assert!(rig.client.call(methods::HAND_OFF_ORCHESTRATOR, json!({
+        "chatId": source, "summary": "Continue managing", "operationId": op, "archive": true,
+    })).await.is_err());
+    let failed = derive_id(op, roles::CHAT);
+    assert_eq!(manager_chat(&rig).as_deref(), Some(source.as_str()));
+    if rig.core.workspace.chat(&failed).unwrap().is_some() {
+        rig.core.workspace.set_chat_archived(&failed, true).unwrap();
+    }
+
+    let fresh = hand_off_by_hand(&rig, &source, op).await;
+    assert_ne!(fresh, failed, "the dead successor is never reported as the result");
+    assert!(!rig.core.workspace.chat(&fresh).unwrap().unwrap().archived);
+    assert_eq!(rig.core.workspace.chat(worker).unwrap().unwrap().parent_chat_id.as_deref(), Some(fresh.as_str()));
+    let role = rig.core.workspace.standing_role_of_chat(&fresh).unwrap();
+    assert!(rig.core.workspace.pending_standing_hand_off(role.role, &role.scope_item_id).is_none());
+
+    // The same key again replays the new successor and starts nothing.
+    let count = chat_count(&rig);
+    let replay = rig.client.call(methods::HAND_OFF_ORCHESTRATOR, json!({
+        "chatId": source, "summary": "Continue managing", "operationId": op, "archive": true,
+    })).await.unwrap();
+    assert_eq!(replay["chatId"], fresh.as_str());
+    assert_eq!(chat_count(&rig), count);
+    rig.core.shutdown().await;
+}
+
 // C42: a hand-off of a chat another hand-off already replaced returns the
 // chat that holds the work now, with a message, instead of a conflict, and
 // starts nothing. The original key still replays its own result.

@@ -365,6 +365,7 @@ struct WorkspaceHostInner {
     /// Test hook: `reparent_chat_children` fails while set.
     fail_reparent: std::sync::atomic::AtomicBool,
     fail_role_rotation: std::sync::atomic::AtomicBool,
+    fail_registry_save: std::sync::atomic::AtomicBool,
 }
 
 /// The refusal for any briefing row write while this build does not
@@ -675,6 +676,7 @@ impl WorkspaceHost {
                 briefing_writes: std::sync::atomic::AtomicBool::new(mast_proto::capabilities::briefing_enabled()),
                 fail_reparent: std::sync::atomic::AtomicBool::new(false),
                 fail_role_rotation: std::sync::atomic::AtomicBool::new(false),
+                fail_registry_save: std::sync::atomic::AtomicBool::new(false),
             }),
         };
         // Persist immediately: after this boot the migration source is never
@@ -1118,6 +1120,13 @@ impl WorkspaceHost {
         self.inner.fail_reparent.store(fail, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Make `persist_registry_now` fail until cleared. For tests of that
+    /// error path.
+    #[doc(hidden)]
+    pub fn set_fail_registry_save(&self, fail: bool) {
+        self.inner.fail_registry_save.store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Make `rotate_standing_role_for_chat` fail until cleared. For tests of
     /// that error path.
     #[doc(hidden)]
@@ -1129,6 +1138,11 @@ impl WorkspaceHost {
     /// `RegistryDoc::set_chat_parent`. `Ok(false)` when nothing changed.
     pub fn set_chat_parent(&self, chat_id: &str, new_parent: Option<&str>, actor: &str, at_ms: i64) -> Result<bool, String> {
         self.mutate(|doc| doc.set_chat_parent(chat_id, new_parent, actor, at_ms))
+    }
+
+    /// See `RegistryDoc::hand_off_workers`.
+    pub fn hand_off_workers(&self, from: &str, to: &str) -> Option<Vec<String>> {
+        self.read(|doc| doc.hand_off_workers(from, to))
     }
 
     /// See `RegistryDoc::undo_chat_hand_off`.
@@ -4566,6 +4580,9 @@ impl WorkspaceHost {
     /// that must not queue work until the rows it depends on survive a restart
     /// (a standing role's first message) calls this first.
     pub fn persist_registry_now(&self) -> Result<(), EngineError> {
+        if self.inner.fail_registry_save.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(EngineError::Other("injected registry save failure".into()));
+        }
         self.inner.persist_snapshot()
     }
 

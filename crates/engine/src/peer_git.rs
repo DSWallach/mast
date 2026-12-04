@@ -551,8 +551,10 @@ fn survey_peer_worktrees(
                 Some("used in the last hour")
             } else if merged.is_none() && age < policy.idle_age {
                 Some("not merged and used recently")
-            } else if !git(path, &["status", "--porcelain"]).is_ok_and(|s| s.is_empty()) {
-                Some("uncommitted changes")
+            } else if !git(path, &["status", "--porcelain", "--ignored"]).is_ok_and(|s| s.is_empty()) {
+                // `worktree remove` deletes ignored files even without
+                // --force, so local-only files such as `.env` keep it too.
+                Some("uncommitted changes or ignored files")
             } else if busy(path) {
                 Some("a live chat, a waiting or running build job, or a process uses it")
             } else {
@@ -615,7 +617,7 @@ fn limit_refusal(policy: &PeerWorktreePolicy, held: usize, survey: &[PeerWorktre
         .collect();
     format!(
         "this peer already has {held} worktrees on this device (limit {limit}) and none could be pruned: a worktree is pruned only \
-         when its branch is merged into main or it has been unused for {days} days, it has no uncommitted changes and nothing runs in it. \
+         when its branch is merged into main or it has been unused for {days} days, it has no uncommitted changes or ignored files and nothing runs in it. \
          Oldest: {list}. Free one by committing or discarding its changes and running `git worktree remove <path>` on this device, \
          or raise MAST_PEER_WORKTREE_LIMIT (or lower MAST_PEER_WORKTREE_IDLE_DAYS) for this device's Mast",
         limit = policy.limit,
@@ -1148,7 +1150,7 @@ mod tests {
         let c_path = PathBuf::from(&c.worktree_path);
         let busy_c = |p: &Path| p == c_path;
         let refused = send(&sender, &root, &repo, "d", &policy, in_a_month, &busy_c).unwrap_err();
-        assert!(refused.contains("uncommitted changes") && refused.contains("a live chat, a waiting or running build job, or a process uses it"), "{refused}");
+        assert!(refused.contains("uncommitted changes or ignored files") && refused.contains("a live chat, a waiting or running build job, or a process uses it"), "{refused}");
         assert!(Path::new(&b.worktree_path).join("scratch.txt").exists() && c_path.exists());
 
         // Once `c` is idle and free, its worktree is pruned but its unmerged branch is kept.
@@ -1162,6 +1164,30 @@ mod tests {
         let again = send(&sender, &root, &repo, "c", &policy, in_a_month + Duration::from_secs(60 * 24 * 60 * 60), &never).unwrap();
         assert!(Path::new(&again.worktree_path).join("c.txt").exists());
         assert!(!Path::new(&d.worktree_path).exists());
+    }
+
+    #[test]
+    fn a_worktree_with_ignored_files_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        repo_with_commit(&repo);
+        std::fs::write(repo.join(".git/info/exclude"), "secret.env\n").unwrap();
+        let (kept, clean) = (dir.path().join("kept"), dir.path().join("clean"));
+        run(&repo, &["worktree", "add", "-q", "-b", "peer/peerone/kept", kept.to_str().unwrap()]);
+        run(&repo, &["worktree", "add", "-q", "-b", "peer/peerone/clean", clean.to_str().unwrap()]);
+        std::fs::write(kept.join("secret.env"), "TOKEN=local\n").unwrap();
+        assert!(git(&kept, &["status", "--porcelain"]).unwrap().is_empty(), "plain status does not see it");
+        let owned = vec![
+            (kept.clone(), "refs/heads/peer/peerone/kept".to_owned()),
+            (clean.clone(), "refs/heads/peer/peerone/clean".to_owned()),
+        ];
+        let policy = PeerWorktreePolicy { limit: 2, idle_age: Duration::from_secs(60) };
+        let later = SystemTime::now() + Duration::from_secs(2 * 60 * 60);
+        let candidates = survey_peer_worktrees(&repo, &owned, &policy, later, &|_: &Path| false);
+        prune_peer_worktrees(&repo, &candidates);
+        assert!(kept.join("secret.env").exists(), "the ignored file survives");
+        assert!(!clean.exists(), "a clean worktree is still pruned");
     }
 
     #[test]

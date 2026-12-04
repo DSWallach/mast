@@ -409,6 +409,15 @@ impl RegistryDoc {
             .is_some_and(|p| p.get("fromChatId").and_then(Value::as_str) == Some(from))
     }
 
+    /// The workers the recorded hand-off `from -> to` moved, if one is recorded.
+    pub fn hand_off_workers(&self, from: &str, to: &str) -> Option<Vec<String>> {
+        let provenance = self.overlay_row(KIND_CHATS, to)?.fields.get("orchestratorHandOff").cloned()?;
+        if provenance.get("fromChatId").and_then(Value::as_str) != Some(from) {
+            return None;
+        }
+        serde_json::from_value(provenance["workerChatIds"].clone()).ok()
+    }
+
     /// Make `chat_id` the role's chat, creating the record on first use.
     /// Replays of the same adoption succeed. Refused: a different live
     /// holder (rotation is the only way to change holders), a chat that

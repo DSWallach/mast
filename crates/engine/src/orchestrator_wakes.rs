@@ -641,7 +641,6 @@ struct TurnStart {
     user_sent_during_turn: bool,
 }
 
-#[derive(Default)]
 /// What one wake transfer changed, so a failed hand-off can put it back.
 #[derive(Debug, Clone)]
 pub(crate) struct WakeTransfer {
@@ -664,6 +663,7 @@ pub(crate) struct OrchestratorHandOff {
     wakes: Option<WakeTransfer>,
 }
 
+#[derive(Default)]
 struct State {
     core: WakeCore,
     auto_continue: auto_continue::AutoContinue,

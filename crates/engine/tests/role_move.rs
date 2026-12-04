@@ -245,6 +245,33 @@ async fn a_move_whose_rotation_fails_changes_nothing() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_move_whose_save_fails_after_rotation_still_tells_the_target_and_a_retry_finishes() {
+    let (rig, _tmp) = host().await;
+    chat(&rig, "target");
+    let args = json!({"targetChat":"target","summary":"Save failed midway.","idempotencyKey":"move-save"});
+    rig.core.workspace.set_fail_registry_save(true);
+    let error = move_role(&rig, args.clone()).await.unwrap_err();
+    rig.core.workspace.set_fail_registry_save(false);
+    assert!(error.contains("injected registry save failure"), "{error}");
+
+    // The rotation stood, and the target still got its notice and its wakes.
+    assert_eq!(rig.core.workspace.standing_role_of_chat("target").map(|role| role.role), Some(StandingRoleKind::Manager));
+    assert_eq!(parent_of(&rig, "worker-1").as_deref(), Some("target"));
+    until("the move notice runs on the target despite the failed save", || {
+        rig.runs.lock().unwrap().iter().any(|prompt| prompt.contains("moved its") && prompt.contains("Save failed midway."))
+    }).await;
+
+    // A retry with the same key saves, replays and sends no second notice.
+    let again = move_role(&rig, args).await.expect("the retry finishes the move");
+    assert_eq!(again["chatId"], "target");
+    assert_eq!(again["replayed"], true);
+    assert_eq!(again["workers"], json!(["worker-1"]));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let notices = rig.runs.lock().unwrap().iter().filter(|prompt| prompt.contains("Save failed midway.")).count();
+    assert_eq!(notices, 1, "the notice is delivered once");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_archived_target_is_refused() {
     let (rig, _tmp) = host().await;
     chat(&rig, "old");
