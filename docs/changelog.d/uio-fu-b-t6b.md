@@ -1,4 +1,4 @@
 - Overview rail rows show Open, Pin and Archive on hover in Minimal and Guided.
 - View options is now one flat menu, with Pinned always visible and Show Scheduled on it. It stays open while you change several options.
-- ⌘↩ or ⌘-click on a chat in the palette, the running popover or the rail opens it beside the current chat: in the right pane, or over the dock in Compact. Closing it leaves the chat as it was.
+- Ctrl+Enter or Ctrl-click (⌘↩ or ⌘-click on macOS) on a chat in the palette, the running popover or the rail opens it beside the current chat: in the right pane, or over the dock in Compact. Closing it leaves the chat as it was.
 - The Needs you origin card shows the origin chat's last few turns.
