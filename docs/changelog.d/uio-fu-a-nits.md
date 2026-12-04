@@ -1,4 +1,5 @@
 - Changed the Appearance Layout cards to preview each layout's panels: Minimal and Guided show a tinted right pane, and Compact shows the page content docked at the bottom.
+- Changed the Mast light Worker colour to blue, so Worker rows no longer look like Coordinator rows when the Worker colour is on.
 - Changed menu shortcuts to read Ctrl instead of the Super key outside macOS.
 - Changed the project Living docs table to fade its edges when columns are scrolled out of view, and to drop the Since, Watch and Class columns, in that order, when the space is narrow.
 - Changed re-review (Changed and Removed since you reviewed, Since <commit>, Mark all reviewed) to work for branch reviews that have no PR yet.
