@@ -108,6 +108,8 @@ class Log:
         print(line, flush=True)
 
     def flush(self):
+        if not self.lines:
+            return
         try:
             if self.path.exists() and self.path.stat().st_size > LOG_MAX_BYTES:
                 os.replace(self.path, self.path.with_name(self.path.name + ".1"))
@@ -241,19 +243,21 @@ def profiles(target):
 
 
 def plan_slot(target, now, stale_seconds):
-    """The build output dirs to delete in this target, cheapest to lose first, each with the profile
-    dir whose Cargo locks must be held while it goes."""
+    """The build output dirs to delete in this target, cheapest to lose first: (path, profile dir
+    whose Cargo locks must be held while it goes, kind), kind being incremental, stale or debug."""
     incremental, stale, debug = [], [], []
     for profile in profiles(target):
         if profile.name == "debug":
-            debug.append((profile, profile))
+            if (profile / "incremental").is_dir():
+                incremental.append((profile / "incremental", profile, "incremental"))
+            debug.append((profile, profile, "debug"))
         elif now - profile_activity(profile) > stale_seconds:
-            stale.append((profile, profile))
+            stale.append((profile, profile, "stale"))
         elif (profile / "incremental").is_dir():
-            incremental.append((profile / "incremental", profile))
+            incremental.append((profile / "incremental", profile, "incremental"))
     if not debug and (target / "debug").is_dir():
         # A debug dir without Cargo markers (a half-deleted one) is still build output.
-        debug.append((target / "debug", None))
+        debug.append((target / "debug", None, "debug"))
     return incremental + stale + debug
 
 
@@ -284,17 +288,51 @@ def quiet_minutes(free, args):
     return args.quiet_minutes
 
 
-def claim_next(slot, target, root, args, log, name):
+class Mode:
+    """How a pass treats one slot. The timer pass (the default) takes the slot lock itself, waits
+    out the quiet window and may delete any build output. A job-end pass (remote-cargo's runner,
+    right after its job's exit marker) also takes the slot lock itself, does not count output its
+    own finished job wrote as recent, and deletes only incremental caches and stale profiles. An
+    admission pass runs while remote-cargo's start holds the slot lock and the checkout dir lock
+    (it measured the slot idle under them), so it neither takes the slot lock nor waits out the
+    quiet window; it deletes incremental caches and stale profiles, and debug/ only while the
+    volume is below the admission floor."""
+
+    def __init__(self, held=False, job=None, kinds=("incremental", "stale", "debug"), floor_kib=None):
+        self.held, self.job, self.kinds, self.floor_kib = held, job, kinds, floor_kib
+
+    def allows(self, kind, free):
+        if kind == "debug" and self.floor_kib is not None:
+            return free < self.floor_kib
+        return kind in self.kinds
+
+
+TIMER = Mode()
+
+
+def job_end_activity_ok(job, activity):
+    """True when the slot's newest output is no newer than its finished job's exit marker (with a
+    few seconds of slack for the runner's own writes), so the output is that job's."""
+    try:
+        finished = (JOB_DIR / f"{job}.exit").stat().st_mtime
+    except FileNotFoundError:
+        return False
+    return activity <= finished + 5
+
+
+def claim_next(slot, target, root, args, log, name, mode=TIMER):
     """With every check passed and the locks held, move the next doomed dir aside. Returns
     (original, trash path) on a move, the whole plan on a dry run, [] when nothing is left, or None
-    when the slot is skipped (the reason is logged). All locks are released before it returns."""
+    when the slot is skipped (the reason is logged). All locks it took are released before it
+    returns; a held mode's caller keeps its own."""
     held = []
     try:
-        lock = try_lock(f"{SLOT_PREFIX}{slot}.lock", create=True)
-        if lock is None:
-            log(f"skip {name}: remote-cargo slot lock {SLOT_PREFIX}{slot}.lock is held")
-            return None
-        held.append(lock)
+        if not mode.held:
+            lock = try_lock(f"{SLOT_PREFIX}{slot}.lock", create=True)
+            if lock is None:
+                log(f"skip {name}: remote-cargo slot lock {SLOT_PREFIX}{slot}.lock is held")
+                return None
+            held.append(lock)
         other = try_lock(str(HOME / "Work" / f"mast-slot-{slot}.lock"), create=False)
         if other is None:
             log(f"skip {name}: ~/Work/mast-slot-{slot}.lock is held")
@@ -305,6 +343,14 @@ def claim_next(slot, target, root, args, log, name):
         if job:
             log(f"skip {name}: remote-cargo job {job} is running")
             return None
+        if mode.job:
+            try:
+                recorded = Path(f"{SLOT_PREFIX}{slot}.job").read_text().strip()
+            except FileNotFoundError:
+                recorded = ""
+            if recorded != mode.job:
+                log(f"skip {name}: the slot moved on from job {mode.job} to {recorded or 'none'}")
+                return None
         users = slot_users(slot, target)
         if users:
             log(f"skip {name}: in use by {'; '.join(users[:3])}")
@@ -314,11 +360,15 @@ def claim_next(slot, target, root, args, log, name):
                        + [profile_activity(p) for p in profiles(target)])
         free = free_kib(root)
         quiet = quiet_minutes(free, args)
-        if now - activity < quiet * 60:
+        recent = now - activity < quiet * 60
+        if recent and mode.job and job_end_activity_ok(mode.job, activity):
+            recent = False
+        if recent and not mode.held:
             log(f"skip {name}: build output modified {int((now - activity) // 60)} min ago"
                 f" (quiet window {quiet:g} min at {gib(free)} free)")
             return None
-        plan = plan_slot(target, now, args.stale_profile_hours * 3600)
+        plan = [(path, profile) for path, profile, kind
+                in plan_slot(target, now, args.stale_profile_hours * 3600) if mode.allows(kind, free)]
         if not plan or args.dry_run:
             return plan
         path, profile = plan[0]
@@ -348,25 +398,26 @@ def settle(root):
     subprocess.run(["sync", "-f", str(root)], capture_output=True)
 
 
-def prune_slot(slot, target, size, goal, root, args, log):
-    name = f"slot {slot} ({gib(size)})"
+def prune_slot(slot, target, size, goal, root, args, log, mode=TIMER):
+    name = f"slot {slot} ({gib(size)})" if size is not None else f"slot {slot}"
     deleted = 0
     while free_kib(root) < goal:
-        claimed = claim_next(slot, target, root, args, log, name)
+        claimed = claim_next(slot, target, root, args, log, name, mode)
         if claimed is None:
-            return
+            return deleted
         if not claimed or args.dry_run:
             if not claimed and deleted == 0:
                 log(f"skip {name}: no build output to delete")
             for path, _ in claimed:
                 log(f"{name}: would delete {path.relative_to(target)}/ ({gib(du_kib(path))})")
-            return
+            return deleted
         path, moved = claimed
         before = free_kib(root)
         remove(moved)
         settle(root)
         deleted += 1
         log(f"{name}: deleted {path.relative_to(target)}/ ({gib(free_kib(root) - before)} freed)")
+    return deleted
 
 
 def main():
@@ -384,7 +435,20 @@ def main():
     parser.add_argument("--home-min-free-gib", type=float, default=100)
     parser.add_argument("--home-target-free-gib", type=float, default=150)
     parser.add_argument("--home-slots", default="d e", help='"" turns the /home pass off')
+    parser.add_argument("--slot", help="prune only this slot (with --job-end or --admit)")
+    parser.add_argument("--job-end", metavar="NAME",
+                        help="remote-cargo job NAME just finished in --slot: prune its incremental"
+                             " caches and stale profiles when the slot's volume is under its trigger")
+    parser.add_argument("--admit", action="store_true",
+                        help="remote-cargo's start holds the --slot lock: prune toward --goal-kib")
+    parser.add_argument("--goal-kib", type=int, help="--admit: stop once this much is free")
+    parser.add_argument("--floor-kib", type=int,
+                        help="--admit: delete debug/ too while less than this is free")
     args = parser.parse_args()
+    if bool(args.slot) != bool(args.job_end or args.admit) or (args.job_end and args.admit):
+        parser.error("--slot needs exactly one of --job-end and --admit")
+    if args.admit and (args.goal_kib is None or args.floor_kib is None):
+        parser.error("--admit needs --goal-kib and --floor-kib")
     if args.target_free_gib < args.min_free_gib:
         parser.error("--target-free-gib must be at least --min-free-gib")
     if args.home_target_free_gib < args.home_min_free_gib:
@@ -393,6 +457,12 @@ def main():
         parser.error("--critical-free-gib must be at most --tight-free-gib")
 
     log = Log(log_path(), args.dry_run)
+    if args.slot:
+        log.tag += f" [job-end {args.job_end}]" if args.job_end else " [admit]"
+        try:
+            return run_slot(args, log)
+        finally:
+            log.flush()
     run_lock = try_lock(RUN_LOCK, create=True)
     if run_lock is None:
         print("another desktop-auto-prune run is active", file=sys.stderr)
@@ -402,6 +472,39 @@ def main():
     finally:
         log.flush()
         run_lock.close()
+
+
+def run_slot(args, log):
+    """One slot, for remote-cargo (no run lock, so it never waits on or blocks the timer; the slot
+    lock and Cargo's locks keep the two apart). Logs only when it deletes or skips."""
+    volumes = [(ROOT, args.min_free_gib, args.target_free_gib),
+               (HOME_ROOT, args.home_min_free_gib, args.home_target_free_gib)]
+    for root, min_gib, target_gib in volumes:
+        try:
+            target, _ = resolve_slot(args.slot, root)
+        except OSError:
+            target = None
+        if target is not None:
+            break
+    else:
+        log(f"skip slot {args.slot}: its target is not a mast-target-{args.slot} on {ROOT} or {HOME_ROOT}")
+        return 0
+    if args.job_end:
+        mode = Mode(job=args.job_end, kinds=("incremental", "stale"))
+        floor, goal = min_gib * GIB_KIB, target_gib * GIB_KIB
+        if free_kib(root) >= floor:
+            log.lines.clear()
+            return 0
+    else:
+        mode = Mode(held=True, kinds=("incremental", "stale"), floor_kib=args.floor_kib)
+        goal = args.goal_kib
+    before = free_kib(root)
+    try:
+        prune_slot(args.slot, target, None, goal, root, args, log, mode)
+    except OSError as error:
+        log(f"slot {args.slot}: error: {error}")
+    log(f"slot {args.slot} on {root}: free {gib(before)} -> {gib(free_kib(root))}")
+    return 0
 
 
 def run(args, log):
@@ -436,6 +539,19 @@ def run_volume(root, slot_names, min_gib, target_gib, args, log):
             log(f"{root}: skipped {len(skips)}: " + "; ".join(f"{slot}: {why}" for slot, why in skips.items()))
 
 
+def other_volume(slot, root):
+    """The other prune volume a slot's target resolves to, or None."""
+    for other in (ROOT, HOME_ROOT):
+        if other == root:
+            continue
+        try:
+            if resolve_slot(slot, other)[0] is not None:
+                return other
+        except OSError:
+            pass
+    return None
+
+
 def _run_volume(root, slot_names, min_gib, target_gib, args, log):
     before = free_kib(root)
     floor, goal = min_gib * GIB_KIB, target_gib * GIB_KIB
@@ -449,7 +565,12 @@ def _run_volume(root, slot_names, min_gib, target_gib, args, log):
         try:
             target, why = resolve_slot(slot, root)
             if target is None:
-                log(f"skip slot {slot}: {why}")
+                elsewhere = other_volume(slot, root)
+                if elsewhere:
+                    # Not a skip: the pass for that volume handles it (d and e live on /home).
+                    log(f"slot {slot}: on {elsewhere}, not {root}")
+                else:
+                    log(f"skip slot {slot}: {why}")
                 continue
             for leftover in target.glob(TRASH + "*"):
                 if args.dry_run:

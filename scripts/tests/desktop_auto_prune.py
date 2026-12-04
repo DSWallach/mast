@@ -164,8 +164,10 @@ with tempfile.TemporaryDirectory(prefix="mast-auto-prune-goal-") as directory:
     sys.argv = ["desktop-auto-prune", "--slots", "m n", "--home-slots", ""]
     assert module.main() == 0
     assert len(state["removed"]) == 1, state
+    # The cheapest output goes first: debug/incremental/, before any whole profile.
+    assert state["removed"][0].endswith("-debug-incremental"), state
     remaining = sum((volume / f"mast-target-{s}" / d).is_dir() for s in "mn" for d in ("debug", "installed"))
-    assert remaining == 3, remaining
+    assert remaining == 4, remaining
     assert "goal reached" in (volume / "prune.log").read_text()
 
 # D-73: overflow slots d and e keep plain targets on /home, pruned under the /home thresholds, while
@@ -209,7 +211,12 @@ with tempfile.TemporaryDirectory(prefix="mast-auto-prune-home-") as directory:
         # Only the build volume is short: d and e on /home are skipped there, a is pruned.
         out = run_home("--min-free-gib", "1000000", "--target-free-gib", "1000000",
                        "--home-min-free-gib", "0", "--home-target-free-gib", "0")
-        assert "skip slot d" in out and f"not a mast-target-d under {volume}" in out, out
+        # They are reported as belonging to the /home pass, not as skips (the 05:50 "skipped 5"
+        # on 2026-12-04 counted d and e although they were never this pass's to prune).
+        assert f"slot d: on {home}, not {volume}" in out and "skip slot d" not in out, out
+        assert f"slot e: on {home}, not {volume}" in out and "skip slot e" not in out, out
+        summary = [line for line in out.splitlines() if f"{volume}: skipped" in line]
+        assert summary and all(" d: " not in l and " e: " not in l for l in summary), out
         assert not (volume / "mast-target-a/debug").exists(), out
         assert (home / "Work/mast-target-e/debug/deps").is_dir()
         # Without the build volume (here: the default /mnt/rust-builds, when it is not mounted) the
@@ -296,5 +303,104 @@ with tempfile.TemporaryDirectory(prefix="mast-auto-prune-quiet-") as directory:
         lock_r.close()
     out = prune_at(5)
     assert pruned("r") and "r: " not in out.splitlines()[-1], out
+
+
+# --slot --job-end: remote-cargo's runner, right after its job's exit marker. Only under the
+# volume's trigger, only the slot's incremental caches and stale profiles (never debug/), and
+# output the finished job itself wrote does not count as recent.
+# --slot --admit: remote-cargo's start holds the slot lock; recent output does not stop it, and
+# debug/ goes only while the volume is below the admission floor.
+with tempfile.TemporaryDirectory(prefix="mast-auto-prune-slot-") as directory:
+    base = Path(directory)
+    home, volume, tmp = base / "home", base / "volume", base / "tmp"
+    for path in (home / "Work", volume, tmp):
+        path.mkdir(parents=True)
+    env = dict(os.environ, MAST_PRUNE_HOME=str(home), MAST_PRUNE_ROOT=str(volume),
+               MAST_PRUNE_HOME_ROOT=str(base / "no-home"), REMOTE_CARGO_SLOT_PREFIX=f"{tmp}/remote-cargo-slot-",
+               MAST_PRUNE_JOB_DIR=str(tmp), MAST_PRUNE_RUN_LOCK=f"{tmp}/run.lock",
+               MAST_PRUNE_LOG=f"{volume}/prune.log")
+    (base / "no-home").mkdir()
+    target = volume / "mast-target-s"
+    (home / "Work" / "mast-target-s").symlink_to(target)
+
+    def fresh(minutes_ago):
+        if target.exists():
+            subprocess.run(["rm", "-rf", str(target)], check=True)
+        make_target(target)
+        age(target, time.time() - minutes_ago * 60)
+
+    def slot_run(*extra):
+        out = subprocess.run([sys.executable, "-I", str(script), "--slot", "s", *extra], env=env,
+                             capture_output=True, text=True)
+        assert out.returncode == 0, out.stderr + out.stdout
+        return out.stdout
+
+    def finished(job, seconds_ago):
+        (tmp / "remote-cargo-slot-s.job").write_text(f"{job}\n")
+        (tmp / f"{job}.exit").write_text("exit 0\n")
+        when = time.time() - seconds_ago
+        os.utime(tmp / f"{job}.exit", (when, when))
+
+    huge = ("--min-free-gib", "1000000", "--target-free-gib", "1000000")
+    # Above the trigger: nothing is touched and nothing is logged.
+    fresh(1)
+    finished("j1", 0)
+    assert slot_run("--job-end", "j1", "--min-free-gib", "0", "--target-free-gib", "0") == ""
+    assert (target / "debug/incremental").is_dir() and not (volume / "prune.log").exists()
+    # Under the trigger, output written by the finished job (1 min ago, before its exit marker):
+    # incremental caches go (debug's and installed's), debug/ and the recent installed/ stay.
+    out = slot_run("--job-end", "j1", *huge)
+    assert not (target / "debug/incremental").exists() and not (target / "installed/incremental").exists(), out
+    assert (target / "debug/deps").is_dir() and (target / "installed/deps").is_dir(), out
+    assert "[job-end j1]" in (volume / "prune.log").read_text()
+    # A stale profile goes too; debug/ never does at job end.
+    fresh(3 * 24 * 60)
+    out = slot_run("--job-end", "j1", *huge)
+    assert not (target / "installed").exists() and (target / "debug/deps").is_dir(), out
+    # Output newer than the job's exit marker is someone else's: the quiet window applies.
+    fresh(0)
+    finished("j2", 600)
+    out = slot_run("--job-end", "j2", *huge)
+    assert (target / "debug/incremental").is_dir() and "build output modified" in out, out
+    # The slot moved on to another job: hands off.
+    finished("j3", 0)
+    (tmp / "remote-cargo-slot-s.job").write_text("j4\n")
+    out = slot_run("--job-end", "j3", *huge)
+    assert (target / "debug/incremental").is_dir() and "moved on from job j3 to j4" in out, out
+    # A held slot lock (a start is admitting the next job) wins over the job-end pass.
+    finished("j5", 0)
+    lock = open(f"{tmp}/remote-cargo-slot-s.lock", "a")
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    try:
+        fresh(1)
+        out = slot_run("--job-end", "j5", *huge)
+        assert (target / "debug/incremental").is_dir() and "slot lock" in out, out
+        # --admit runs while its own start holds that lock: recent output does not stop it, and
+        # above the floor debug/ stays.
+        out = slot_run("--admit", "--goal-kib", str(10 ** 12), "--floor-kib", "0")
+        assert not (target / "debug/incremental").exists() and (target / "debug/deps").is_dir(), out
+        assert "[admit]" in (volume / "prune.log").read_text()
+        # Below the floor, debug/ goes as well; ui-flow output and other dirs never do.
+        out = slot_run("--admit", "--goal-kib", str(10 ** 12), "--floor-kib", str(10 ** 12))
+        assert not (target / "debug").exists(), out
+        assert (target / "ui-flow/run/shot.png").exists() and (target / "tmp/keep").exists(), out
+        # A process using the slot still stops an admission pass.
+        fresh(1)
+        user = subprocess.Popen(["sleep", "60"], cwd=target)
+        try:
+            out = slot_run("--admit", "--goal-kib", str(10 ** 12), "--floor-kib", str(10 ** 12))
+            assert (target / "debug/incremental").is_dir() and f"pid {user.pid}" in out, out
+        finally:
+            user.kill()
+    finally:
+        lock.close()
+    # The goal stops an admission pass: with it already met nothing goes.
+    out = slot_run("--admit", "--goal-kib", "0", "--floor-kib", str(10 ** 12))
+    assert (target / "debug/incremental").is_dir(), out
+    # Usage: --slot needs exactly one mode, --admit needs both limits.
+    for bad in (["--slot", "s"], ["--slot", "s", "--admit"], ["--job-end", "x"],
+                ["--slot", "s", "--admit", "--job-end", "x", "--goal-kib", "1", "--floor-kib", "1"]):
+        out = subprocess.run([sys.executable, "-I", str(script), *bad], env=env, capture_output=True, text=True)
+        assert out.returncode == 2, (bad, out.stderr)
 
 print("desktop-auto-prune: ok")
