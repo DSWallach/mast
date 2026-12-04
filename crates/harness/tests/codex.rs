@@ -164,6 +164,9 @@ async fn native_agent_files_codex_canary_never_reaches_the_launch() {
     let home = dir.path().join("codex-home");
     std::fs::create_dir_all(&worktree).unwrap();
     std::fs::create_dir_all(home.join("memories")).unwrap();
+    // A home that has run Codex before already has `sessions/`; the shadow
+    // links it, so the new rollout lands in the real home.
+    std::fs::create_dir_all(home.join("sessions")).unwrap();
     std::fs::write(worktree.join("AGENTS.md"), format!("project {TOKEN}")).unwrap();
     std::fs::write(worktree.join("AGENTS.override.md"), format!("override {TOKEN}")).unwrap();
     std::fs::write(home.join("AGENTS.md"), format!("home {TOKEN}")).unwrap();
