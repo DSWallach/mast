@@ -35,7 +35,7 @@ use mast_proto::directives::{
     DirectiveSetRevision, DirectiveSource, DirectiveView,
     DismissDirectiveCopyParams, ExpireDirectiveParams, ProposeDirectiveParams,
     RecordDirectiveCopyParams, RecordDirectiveSetRevisionParams, RetireDirectiveCopyParams,
-    LEDGER_VERSION_2, RetirementOutcome, ReviewDirectivesParams, current_entries, default_lapse,
+    LEDGER_VERSION_2, RetirementOutcome, ReviewDirectivesParams, current_entries, default_lapse, effective_expiry,
     in_project_set, label_for, renewed_lapse,
     limits as dlimits, resolve_directives, retire_target, roles as droles, set_hash,
     supersedes_cycle,
@@ -399,16 +399,31 @@ impl RegistryDoc {
             ));
         }
 
+        // H2: ledger-v2 rows only once every paired device reads them; until
+        // then a decision is written as a legacy (v1) row and the new kinds
+        // wait.
+        let ledger_v2 = self.ledger_v2_everywhere();
+        if !ledger_v2 && p.kind != DirectiveKind::Decision {
+            return Err(invalid(format!(
+                "Update Mast on every paired device to record a {} directive; a decision works now",
+                p.kind.as_str()
+            )));
+        }
         let source = self.checked_directive_source(p.source.as_ref(), actor, &space_id)?;
         if let Some(overrides) = &p.overrides {
             self.check_overrides(overrides, &space_id)?;
         }
         let approved_now = actor.kind == WorkOutlineActorKind::User || source.is_user_message();
-        let default_expiry = default_lapse(p.kind, &p.scope, approved_now, now_ms);
+        // A legacy row has no default lapse (the v1 resolver lapses an
+        // unreviewed proposal itself).
+        let default_expiry = ledger_v2.then(|| default_lapse(p.kind, &p.scope, approved_now, now_ms));
         if let Some(expiry) = &p.expires_when
             && actor.kind != WorkOutlineActorKind::User
         {
             // D-99 / D-106: only the user sets a lapse beyond the default.
+            // M3: an agent's lapse is bounded: its own scope item completing,
+            // or a time within 7 days. A commit may never land, and another
+            // item may live for months.
             match expiry {
                 _ if p.kind == DirectiveKind::Override => {
                     return Err(unauthorized("The user sets an override's lapse when approving it"));
@@ -416,7 +431,20 @@ impl RegistryDoc {
                 DirectiveExpiry::At { at } if *at > now_ms.saturating_add(dlimits::LAPSE_MS) => {
                     return Err(invalid("An agent's directive lapses within 7 days; the user can Renew it"));
                 }
-                _ => {}
+                DirectiveExpiry::At { .. } => {}
+                DirectiveExpiry::ItemCompleted { work_item_id }
+                    if p.scope.scope == DirectiveScopeKind::WorkItem
+                        && p.scope.work_item_id.as_deref() == Some(work_item_id.as_str()) => {}
+                DirectiveExpiry::ItemCompleted { .. } => {
+                    return Err(invalid(
+                        "An agent's directive lapses when its own scope item completes, or within 7 days",
+                    ));
+                }
+                DirectiveExpiry::CommitLanded { .. } | DirectiveExpiry::Unknown => {
+                    return Err(invalid(
+                        "An agent's directive lapses when its own scope item completes, or within 7 days",
+                    ));
+                }
             }
         }
         if let Some(expiry) = &p.expires_when {
@@ -477,16 +505,19 @@ impl RegistryDoc {
             ("createdAt".to_owned(), json!(now_ms)),
             ("inputsHash".to_owned(), json!(hash)),
             ("v".to_owned(), json!(WORK_OUTLINE_ROW_VERSION)),
-            ("ledgerVersion".to_owned(), json!(LEDGER_VERSION_2)),
         ]);
+        if ledger_v2 {
+            set.insert("ledgerVersion".to_owned(), json!(LEDGER_VERSION_2));
+        }
         if let Some(project) = &project_item_id {
             set.insert("projectItemId".to_owned(), json!(project));
         }
         if !supersedes.is_empty() {
             set.insert("supersedes".to_owned(), json!(supersedes));
         }
-        let expiry = p.expires_when.clone().unwrap_or(default_expiry);
-        set.insert("expiresWhen".to_owned(), serde_json::to_value(&expiry).unwrap_or(Value::Null));
+        if let Some(expiry) = p.expires_when.clone().or(default_expiry) {
+            set.insert("expiresWhen".to_owned(), serde_json::to_value(&expiry).unwrap_or(Value::Null));
+        }
         if let Some(overrides) = &p.overrides {
             set.insert("overrides".to_owned(), serde_json::to_value(overrides).unwrap_or(Value::Null));
         }
@@ -503,6 +534,16 @@ impl RegistryDoc {
             work_item_id.as_deref().map(|w| (KIND_WORK_ITEMS, w)).into_iter().collect();
         self.commit(vec![Planned::upsert(KIND_DIRECTIVES, &id, set)], &extra)?;
         Ok(id)
+    }
+
+    /// Whether every paired device advertises `directive-ledger-v2`, so a
+    /// new row may use the v2 semantics. A device that does not would read a
+    /// v2 row with v1 semantics (an agent's row as a proposal, a user-cited
+    /// one as provisional), so until then rows are written as v1.
+    fn ledger_v2_everywhere(&self) -> bool {
+        self.read_devices().is_ok_and(|devices| {
+            devices.iter().all(|device| device.supports(mast_proto::capabilities::DIRECTIVE_LEDGER_V2))
+        })
     }
 
     /// The source a proposal is stored with: the default for the actor, or
@@ -761,7 +802,7 @@ impl RegistryDoc {
                     if !record.is_v2() || !view.in_force() {
                         return Err(invalid(format!("{} cannot be renewed: it is not in force", view.label)));
                     }
-                    let Some(DirectiveExpiry::At { at }) = &record.expires_when else {
+                    let Some(DirectiveExpiry::At { at }) = &effective_expiry(record) else {
                         return Err(invalid(format!(
                             "{} lapses when its work item completes; there is no date to renew",
                             view.label

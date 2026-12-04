@@ -236,6 +236,23 @@ pub fn default_lapse(kind: DirectiveKind, scope: &DirectiveScope, approved: bool
     }
 }
 
+/// The lapse in effect for `record`. A ledger-v2 row approved on a device
+/// that does not write the approval-time lapse (a ledger-v1 device writes only
+/// the approval) still stores its creation default; it reads as the default
+/// from the approval instead, so an approved override still lapses 24 hours
+/// after approval and any other row 7 days after it. Legacy rows are as stored.
+pub fn effective_expiry(record: &DirectiveRecord) -> Option<DirectiveExpiry> {
+    let stored = record.expires_when.clone();
+    if !record.is_v2() {
+        return stored;
+    }
+    let Some(approval) = &record.approval else { return stored };
+    if stored.as_ref() == Some(&default_lapse(record.kind, &record.scope, false, record.created_at)) {
+        return Some(default_lapse(record.kind, &record.scope, true, approval.at));
+    }
+    stored
+}
+
 /// Renew: the `at` lapse moved one window later (D-99; an override by
 /// `OVERRIDE_LAPSE_MS`).
 pub fn renewed_lapse(kind: DirectiveKind, current_at: i64) -> i64 {
@@ -1076,11 +1093,20 @@ pub fn resolve_directives(
         .iter()
         .map(|record| {
             let (base, auto_confirmed_at) = bases[record.id.as_str()];
+            let expires_when = effective_expiry(record);
+            // D-99: a ledger-v2 row tied to a work item lapses when the item
+            // completes, whatever its other lapse (an override's 24 hours).
+            let scope_item_completed = record
+                .is_v2()
+                .then(|| record.scope.work_item_id.as_ref())
+                .flatten()
+                .filter(|item| record.scope.scope == DirectiveScopeKind::WorkItem && completed.contains(*item));
             let expiry_reason = record
                 .expiry
                 .as_ref()
                 .map(|mark| mark.reason.clone().unwrap_or_else(|| "expired".to_owned()))
-                .or_else(|| match &record.expires_when {
+                .or_else(|| scope_item_completed.map(|item| format!("work item {item} completed")))
+                .or_else(|| match &expires_when {
                     Some(DirectiveExpiry::ItemCompleted { work_item_id })
                         if completed.contains(work_item_id) =>
                     {
@@ -1122,7 +1148,7 @@ pub fn resolve_directives(
                 let checkable = matches!(
                     record.overrides,
                     Some(DirectiveOverrides::Instruction { .. } | DirectiveOverrides::Text { .. })
-                ) && matches!(record.expires_when, Some(DirectiveExpiry::At { .. }));
+                ) && matches!(expires_when, Some(DirectiveExpiry::At { .. }));
                 match base {
                     Base::Unapproved => DirectiveWeight::Inert,
                     _ if checkable => DirectiveWeight::Override,
@@ -1176,7 +1202,7 @@ pub fn resolve_directives(
                 ledger_version: record.ledger_version,
                 status,
                 supersedes: record.effective_supersedes().to_vec(),
-                expires_when: record.expires_when.clone(),
+                expires_when,
                 copies: own_copies,
                 review: record.approval.clone(),
                 auto_confirmed_at,
@@ -1305,6 +1331,8 @@ pub enum DirectiveEntryState {
 }
 
 impl DirectiveEntryState {
+    /// Listed under "In force" in the block. An `Unapproved` row is in force
+    /// at the lowest weight but is shown in its own section, so it is not.
     pub fn in_force(self) -> bool {
         matches!(self, Self::InForce | Self::Provisional)
     }

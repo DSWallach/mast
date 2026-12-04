@@ -237,7 +237,7 @@ fn wire_shapes_match_the_edge() {
 
 // ── doc lifecycle ───────────────────────────────────────────────────────────
 
-fn device(id: &str, name: &str) -> Device {
+pub(super) fn device(id: &str, name: &str) -> Device {
     Device {
         id: id.into(),
         name: name.into(),

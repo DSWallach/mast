@@ -156,12 +156,17 @@ fn directive_weights_rank_override_over_instructions_over_approved_over_unapprov
 
 #[test]
 fn directive_agent_override_has_no_effect_until_approved_then_lapses_after_24_hours() {
+    let block = |views: &[DirectiveView]| {
+        crate::directives_render::render_directive_block(views, None, &render_options()).map(|b| b.text)
+    };
     let proposed = v2("o", 1, DirectiveKind::Override, agent_source());
     let views = resolve(std::slice::from_ref(&proposed), T0 + HOUR);
     assert_eq!(views[0].weight, DirectiveWeight::Inert);
     assert!(views[0].in_force() && !views[0].has_effect());
     assert!(override_for_instruction(&views, "ins-1").is_none());
     assert!(effective_overrides(&views).is_empty());
+    // Nothing an agent reads: no block at all.
+    assert_eq!(block(&views), None);
 
     let approved_at = T0 + 3 * HOUR;
     let approved = approve(proposed, approved_at);
@@ -169,10 +174,19 @@ fn directive_agent_override_has_no_effect_until_approved_then_lapses_after_24_ho
     let views = resolve(std::slice::from_ref(&approved), approved_at + DAY - 1);
     assert_eq!(override_for_instruction(&views, "ins-1").map(|v| v.id.as_str()), Some("o"));
     assert!(override_for_instruction(&views, "ins-2").is_none());
+    let text = block(&views).unwrap();
+    let in_force = text.find("In force:").unwrap();
+    assert!(text[in_force..].contains("text of o"), "{text}");
 
     let views = resolve(std::slice::from_ref(&approved), approved_at + DAY);
     assert!(matches!(views[0].status, DirectiveStatus::Expired { .. }));
     assert!(override_for_instruction(&views, "ins-1").is_none());
+    let text = block(&views).unwrap();
+    assert!(!text[..text.find("Retired").unwrap_or(text.len())].contains("text of o"), "{text}");
+}
+
+fn render_options() -> crate::directives_render::BlockOptions<'static> {
+    crate::directives_render::BlockOptions { project_title: "p", ..Default::default() }
 }
 
 #[test]
@@ -340,17 +354,141 @@ fn directive_unapproved_override_is_not_rendered_in_force() {
     decision.text = "An approved decision.".into();
     let mut over = v2("o", 2, DirectiveKind::Override, agent_source());
     over.text = "Agent override waiting for approval.".into();
+    let mut low = v2("u", 3, DirectiveKind::Decision, agent_source());
+    low.text = "An agent decision nobody approved.".into();
     let options = BlockOptions { project_title: "p", ..BlockOptions::default() };
 
-    let views = resolve(&[decision.clone(), over.clone()], T0 + HOUR);
+    let views = resolve(&[decision.clone(), over.clone(), low.clone()], T0 + HOUR);
+    let keys_before = crate::directives_render::directive_keys(&views, None);
+    let only_decision = crate::directives_render::directive_keys(&resolve(&[decision.clone()], T0 + HOUR), None);
+    assert_eq!(keys_before.delivery_key, only_decision.delivery_key, "unapproved rows never send an update");
     assert!(!views[1].has_effect());
     let block = render_directive_block(&views, None, &options).unwrap().text;
-    let in_force = &block[block.find("In force:").unwrap()..];
-    assert!(in_force.contains("An approved decision."), "{block}");
+    let in_force = block.find("In force:").unwrap();
+    let unapproved = block.find(crate::directives_render::UNAPPROVED_HEADING).expect("an Unapproved section");
+    assert!(block[in_force..unapproved].contains("An approved decision."), "{block}");
+    assert!(!block[in_force..unapproved].contains("An agent decision nobody approved."), "{block}");
+    assert!(block[unapproved..].contains("An agent decision nobody approved."), "{block}");
     assert!(!block.contains("Agent override waiting for approval."), "{block}");
 
     // Approved, it has effect and is listed.
-    let views = resolve(&[decision, approve(over, T0 + HOUR)], T0 + 2 * HOUR);
+    let views = resolve(&[decision, approve(over, T0 + HOUR), low], T0 + 2 * HOUR);
     let block = render_directive_block(&views, None, &options).unwrap().text;
     assert!(block.contains("Agent override waiting for approval."), "{block}");
+}
+
+/// One row of the extended resolver table: a record built by `make`, resolved
+/// at `T0 + now` with `completed` items, and the expected view.
+struct Case {
+    name: &'static str,
+    make: fn() -> DirectiveRecord,
+    completed: &'static [&'static str],
+    now: i64,
+    status: DirectiveStatus,
+    provisional: bool,
+    approved: bool,
+    weight: DirectiveWeight,
+}
+
+fn legacy(kind: DirectiveKind, source: DirectiveSource) -> DirectiveRecord {
+    let mut record = v2("d", 1, kind, source);
+    record.ledger_version = 0;
+    record.expires_when = None;
+    record
+}
+
+/// An approval written by a ledger-v1 device: the register only, the stored
+/// creation-time lapse left as it was.
+fn approve_on_v1(mut record: DirectiveRecord, at: i64) -> DirectiveRecord {
+    record.approval = Some(DirectiveApproval { by: user(), at, text: None, supersedes: None });
+    record
+}
+
+fn item_scoped(kind: DirectiveKind, source: DirectiveSource) -> DirectiveRecord {
+    let mut record = v2("d", 1, kind, source);
+    record.scope = DirectiveScope::work_item("w1");
+    record.expires_when = Some(default_lapse(kind, &record.scope, record.source.is_user_message(), T0));
+    record
+}
+
+#[test]
+fn directive_v2_resolver_table_extended() {
+    use DirectiveKind::{Decision, Override, Preference, Rule};
+    use DirectiveWeight as W;
+    let active = DirectiveStatus::Active;
+    let expired = || DirectiveStatus::Expired { reason: EXPIRY_TIME_REASON.into() };
+    let item_done = || DirectiveStatus::Expired { reason: "work item w1 completed".into() };
+    let cases = vec![
+        // Legacy rows keep the v1 semantics.
+        Case { name: "legacy agent rule is proposed", make: || legacy(Rule, agent_source()), completed: &[],
+               now: HOUR, status: DirectiveStatus::Proposed, provisional: false, approved: false, weight: W::None },
+        Case { name: "legacy agent rule reads rejected after 7 days", make: || legacy(Rule, agent_source()), completed: &[],
+               now: 8 * DAY, status: DirectiveStatus::Rejected { reason: Some(UNREVIEWED_REASON.into()) },
+               provisional: false, approved: false, weight: W::None },
+        Case { name: "legacy cited preference is provisional", make: || legacy(Preference, cited()), completed: &[],
+               now: HOUR, status: active.clone(), provisional: true, approved: false, weight: W::Approved },
+        Case { name: "legacy approved rule never lapses by time", make: || approve_on_v1(legacy(Rule, agent_source()), T0),
+               completed: &[], now: 60 * DAY, status: active.clone(), provisional: false, approved: true, weight: W::Approved },
+        // Instruction-sourced rows are unapproved until approved.
+        Case { name: "instruction-sourced row is unapproved", make: || v2("d", 1, Decision, DirectiveSource::Instruction { instruction_id: "ins-1".into() }),
+               completed: &[], now: HOUR, status: active.clone(), provisional: false, approved: false, weight: W::Unapproved },
+        Case { name: "approved instruction-sourced row", make: || approve(v2("d", 1, Decision, DirectiveSource::Instruction { instruction_id: "ins-1".into() }), T0 + 3 * DAY),
+               completed: &[], now: 8 * DAY, status: active.clone(), provisional: false, approved: true, weight: W::Approved },
+        // itemCompleted: in force until the item completes, then lapsed.
+        Case { name: "item-scoped row before completion", make: || item_scoped(Decision, agent_source()), completed: &[],
+               now: 30 * DAY, status: active.clone(), provisional: false, approved: false, weight: W::Unapproved },
+        Case { name: "item-scoped row after completion", make: || item_scoped(Decision, agent_source()), completed: &["w1"],
+               now: HOUR, status: item_done(), provisional: false, approved: false, weight: W::None },
+        // L6: an item-scoped override lapses on completion before its 24 hours.
+        Case { name: "item-scoped override after completion", make: || item_scoped(Override, cited()), completed: &["w1"],
+               now: HOUR, status: item_done(), provisional: false, approved: true, weight: W::None },
+        // commitLanded never lapses by time.
+        Case { name: "commitLanded row stays in force", make: || {
+                   let mut r = approve(v2("d", 1, Decision, agent_source()), T0);
+                   r.expires_when = Some(DirectiveExpiry::CommitLanded { sha: "abcdef1".into() });
+                   r
+               },
+               completed: &[], now: 60 * DAY, status: active.clone(), provisional: false, approved: true, weight: W::Approved },
+        // An approved override with no `at` cannot be checked: approved weight only.
+        Case { name: "approved override without an at", make: || {
+                   let mut r = approve(v2("d", 1, Override, agent_source()), T0);
+                   r.expires_when = None;
+                   r
+               },
+               completed: &[], now: 30 * DAY, status: active.clone(), provisional: false, approved: true, weight: W::Approved },
+        // Mixed versions: a v2 row approved on a v1 device (register only)
+        // still lapses from the approval.
+        Case { name: "v1-approved override before approval + 24h", make: || approve_on_v1(v2("d", 1, Override, agent_source()), T0 + 3 * DAY),
+               completed: &[], now: 3 * DAY + 23 * HOUR, status: active.clone(), provisional: false, approved: true, weight: W::Override },
+        Case { name: "v1-approved override at approval + 24h", make: || approve_on_v1(v2("d", 1, Override, agent_source()), T0 + 3 * DAY),
+               completed: &[], now: 4 * DAY, status: expired(), provisional: false, approved: true, weight: W::None },
+        Case { name: "v1-approved decision past its creation lapse", make: || approve_on_v1(v2("d", 1, Decision, agent_source()), T0 + 3 * DAY),
+               completed: &[], now: 9 * DAY, status: active.clone(), provisional: false, approved: true, weight: W::Approved },
+        Case { name: "v1-approved decision at approval + 7 days", make: || approve_on_v1(v2("d", 1, Decision, agent_source()), T0 + 3 * DAY),
+               completed: &[], now: 10 * DAY, status: expired(), provisional: false, approved: true, weight: W::None },
+    ];
+    for case in cases {
+        let record = (case.make)();
+        let completed: BTreeSet<String> = case.completed.iter().map(|s| s.to_string()).collect();
+        let view = resolve_directives(std::slice::from_ref(&record), &[], &completed, T0 + case.now).remove(0);
+        assert_eq!(view.status, case.status, "{}", case.name);
+        assert_eq!(view.provisional, case.provisional, "{}", case.name);
+        assert_eq!(view.approved, case.approved, "{}", case.name);
+        assert_eq!(view.weight, case.weight, "{}", case.name);
+        // The entry state agrees with the block: only rows taking full effect
+        // count as in force.
+        let listed_in_force = crate::directives_render::takes_full_effect(&view);
+        assert_eq!(view.entry_state().is_some_and(|s| s.in_force()), listed_in_force, "{}", case.name);
+    }
+}
+
+#[test]
+fn directive_a_v2_cited_row_supersedes_a_legacy_rule() {
+    let old = approve_on_v1(legacy(DirectiveKind::Rule, agent_source()), T0);
+    let mut new = v2("new", 2, DirectiveKind::Decision, cited());
+    new.created_at = T0 + HOUR;
+    new.supersedes = vec!["d".into()];
+    let views = resolve(&[old, new], T0 + 2 * HOUR);
+    assert!(matches!(views[0].status, DirectiveStatus::Superseded { ref by, .. } if by == &vec!["new".to_owned()]));
+    assert!(views[1].approved && views[1].in_force());
 }

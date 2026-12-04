@@ -295,11 +295,11 @@ pub fn handoff_directives(
 }
 
 /// The line that replaces the status Decisions and Standing preferences
-/// bodies: set when the project has any directive in force.
+/// bodies: set when the project has any directive taking full effect.
 fn replacement_line(views: &[DirectiveView], project: Option<&str>) -> Option<String> {
     let labels: Vec<&str> = views
         .iter()
-        .filter(|v| in_project_set(v, project) && v.in_force())
+        .filter(|v| in_project_set(v, project) && mast_proto::directives_render::takes_full_effect(v))
         .map(|v| v.label.as_str())
         .collect();
     (!labels.is_empty()).then(|| {

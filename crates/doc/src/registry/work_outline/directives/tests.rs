@@ -21,7 +21,7 @@ use mast_proto::work_outline_user_actions::{
 };
 
 use super::*;
-use crate::registry::tests::{chat, server_round, space};
+use crate::registry::tests::{chat, device, server_round, space};
 
 const SPACE: &str = "sp-1";
 const OTHER_SPACE: &str = "sp-2";
@@ -816,18 +816,19 @@ mod enforcement {
     }
 
     #[test]
-    fn an_unapproved_agent_directive_refreshes_a_chat() {
+    fn a_proposal_appearing_or_expiring_never_refreshes_a_chat() {
         let mut doc = doc_with_spaces("dev-a");
         let work = started(&mut doc);
         directive_id(apply(&mut doc, propose("d1", "Item page uses option A", &[], None)));
         let rev = revision(&mut doc, "r1", &work, None, true);
         select(&mut doc, "s1", "c1", &rev);
-        // Ledger v2: an agent's own directive is in force unapproved, at the
-        // lowest weight, so the chat is told.
+        // An agent's own proposal: unapproved, so not part of the key.
         let agent_source = Some(DirectiveSource::Agent { chat_id: "c1".into() });
         let proposal = apply_as(&mut doc, &agent("c1"), propose("p1", "Heavy builds on the laptop only", &[], agent_source));
         assert!(proposal.is_ok(), "{proposal:?}");
-        assert!(matches!(doc.directive_refresh("c1", NOW), DirectiveRefresh::Needed { .. }));
+        assert_eq!(doc.directive_refresh("c1", NOW), DirectiveRefresh::NotNeeded);
+        // Seven days later it lapses unreviewed: still nothing.
+        assert_eq!(doc.directive_refresh("c1", NOW + 8 * DAY), DirectiveRefresh::NotNeeded);
     }
 
     #[test]
@@ -1069,9 +1070,15 @@ fn directive_accept_user_cited_clears_an_undoable_v2_row_and_leaves_agent_rows()
     let agent_view = view(&doc, &agent_id);
     assert!(agent_view.unapproved() && agent_view.awaits_review(), "agent rows stay for review");
 
-    // acceptAll clears the rest.
+    // acceptAll clears the rest, including a new undoable row.
+    let cited_2 = directive_id(apply_as(&mut doc, &agent("c1"), propose("op-c2", "Use slots a–e", &[], Some(cited("c1")))));
+    assert!(view(&doc, &cited_2).undoable);
     apply(&mut doc, review("accept-all", vec![], Some(DirectiveAcceptScope::All))).unwrap();
     assert!(!view(&doc, &agent_id).awaits_review());
+    let cited_2_view = view(&doc, &cited_2);
+    assert!(!cited_2_view.undoable && !cited_2_view.awaits_review(), "{cited_2_view:?}");
+    let record = doc.directive_records(SPACE).into_iter().find(|r| r.id == cited_2).unwrap();
+    assert!(record.approval.is_some(), "acceptAll writes the approval that closes the card");
 }
 
 #[test]
@@ -1086,4 +1093,64 @@ fn directive_seen_and_the_reject_guard_apply_to_user_cited_rows_only() {
     assert!(record.seen.is_none());
     apply(&mut doc, review("reject", vec![decide(&agent_id, DirectiveDecisionAction::Reject)], None)).unwrap();
     assert!(matches!(status(&doc, &agent_id), DirectiveStatus::Rejected { .. }));
+}
+
+#[test]
+fn directive_rows_stay_v1_until_every_paired_device_reads_v2() {
+    let mut doc = doc_with_spaces("dev-a");
+    let mut this = device("dev-a", "laptop");
+    this.capabilities = vec![mast_proto::capabilities::DIRECTIVE_LEDGER_V2.into()];
+    doc.upsert_device(&this).unwrap();
+    // A paired device without directive-ledger-v2.
+    doc.upsert_device(&device("dev-b", "desktop")).unwrap();
+    let w = item(&mut doc, "op-w", None);
+    assign(&mut doc, "as-1", "c1", &w);
+
+    // The new kinds wait; a decision is written as a legacy row.
+    let error = apply(&mut doc, propose_kind("f1", DirectiveKind::Focus, DirectiveScope::space_root(), None)).unwrap_err();
+    assert_eq!(error.code, WorkOutlineErrorCode::Invalid);
+    let id = directive_id(apply_as(&mut doc, &agent("c1"), propose("op-a", "Release notes on Fridays", &[], None)));
+    let record = doc.directive_records(SPACE).into_iter().find(|r| r.id == id).unwrap();
+    assert_eq!((record.ledger_version, record.expires_when.clone()), (0, None));
+    assert_eq!(status(&doc, &id), DirectiveStatus::Proposed, "v1 semantics: an agent's row is a proposal");
+
+    // Once the peer advertises v2, rows are v2.
+    let mut peer = device("dev-b", "desktop");
+    peer.capabilities = vec![mast_proto::capabilities::DIRECTIVE_LEDGER_V2.into()];
+    doc.upsert_device(&peer).unwrap();
+    let id = directive_id(apply_as(&mut doc, &agent("c1"), propose("op-b", "Release notes on Thursdays", &[], None)));
+    let record = doc.directive_records(SPACE).into_iter().find(|r| r.id == id).unwrap();
+    assert_eq!(record.ledger_version, LEDGER_VERSION_2);
+    assert!(view(&doc, &id).unapproved());
+}
+
+#[test]
+fn directive_an_agents_lapse_is_its_scope_item_or_within_7_days() {
+    let mut doc = doc_with_spaces("dev-a");
+    let w = item(&mut doc, "op-w", None);
+    let other = item(&mut doc, "op-other", None);
+    assign(&mut doc, "as-1", "c1", &w);
+    let with = |op: &str, scope: DirectiveScope, expiry: DirectiveExpiry| {
+        let mut mutation = propose_kind(op, DirectiveKind::Decision, scope, None);
+        if let WorkOutlineMutation::ProposeDirective(p) = &mut mutation {
+            p.expires_when = Some(expiry);
+        }
+        mutation
+    };
+    let refused = [
+        ("commit", DirectiveScope::work_item(w.as_str()), DirectiveExpiry::CommitLanded { sha: "abcdef1".into() }),
+        ("other-item", DirectiveScope::work_item(w.as_str()), DirectiveExpiry::ItemCompleted { work_item_id: other.clone() }),
+        ("root-item", DirectiveScope::space_root(), DirectiveExpiry::ItemCompleted { work_item_id: w.clone() }),
+        ("far", DirectiveScope::work_item(w.as_str()), DirectiveExpiry::At { at: NOW + 8 * DAY }),
+    ];
+    for (op, scope, expiry) in refused {
+        assert!(apply_as(&mut doc, &agent("c1"), with(op, scope, expiry)).is_err(), "{op}");
+    }
+    let own = with("own", DirectiveScope::work_item(w.as_str()), DirectiveExpiry::ItemCompleted { work_item_id: w.clone() });
+    assert!(apply_as(&mut doc, &agent("c1"), own).is_ok());
+    let soon = with("soon", DirectiveScope::work_item(w.as_str()), DirectiveExpiry::At { at: NOW + 6 * DAY });
+    assert!(apply_as(&mut doc, &agent("c1"), soon).is_ok());
+    // The user may name any lapse.
+    let commit = with("user-commit", DirectiveScope::work_item(w.as_str()), DirectiveExpiry::CommitLanded { sha: "abcdef1".into() });
+    assert!(apply(&mut doc, commit).is_ok());
 }
