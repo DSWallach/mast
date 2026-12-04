@@ -2641,6 +2641,14 @@ impl WorkspaceHost {
         self.read(|doc| doc.work_outline_kinds_generation())
     }
 
+    /// Per-kind markers for opt-in reconciliation diagnostics.
+    pub fn outline_kind_generations(&self) -> Vec<(&'static str, u64)> {
+        self.read(|doc| mast_doc::registry::work_outline::WORK_OUTLINE_KINDS.iter().copied()
+            .chain(std::iter::once(mast_doc::registry::KIND_STANDING_ROLES))
+            .map(|kind| (kind, doc.kinds_generation(&[kind])))
+            .collect())
+    }
+
     /// Change marker of the rows a role-less coordinator judgement reads:
     /// unchanged ⇒ an earlier "not a coordinator" verdict for the same turn
     /// still holds.

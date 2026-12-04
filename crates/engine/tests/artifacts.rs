@@ -1552,6 +1552,46 @@ const PLAN_V1: &str = "# Plan\n\n\
 > [!question] Q-2 · Which timezone?\n> status: open\n\n\
 > [!question] Q-3 · Reel labels?\n";
 
+/// Run with MAST_ARTIFACT_SYNC_BENCH=1 and --ignored --nocapture. The loop
+/// emits one line per pass including changed row kinds and elapsed time.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "artifact reconciliation load measurement"]
+async fn artifact_sync_load_bench() {
+    let rig = rig().await;
+    let id = publish_plan(&rig, PLAN_V1, "bench-seed").await;
+    let seed = artifact(&rig, &id);
+    for index in 0..300 {
+        let mut row = seed.clone();
+        row.id = format!("bench-artifact-{index}");
+        row.title = format!("Bench plan {index}");
+        row.pinned_as_plan = false;
+        row.comments = (0..10).map(|n| mast_proto::artifacts::ArtifactComment {
+            id: format!("C-{n}"), text: format!("Comment {n}"), ..Default::default()
+        }).collect();
+        rig.core.workspace.put_artifact(&row).unwrap();
+    }
+    eprintln!("artifact-sync-bench PHASE=settle");
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    eprintln!("artifact-sync-bench PHASE=idle");
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    eprintln!("artifact-sync-bench PHASE=friction");
+    for n in 0..30 {
+        let report: mast_proto::FrictionReport = serde_json::from_value(json!({
+            "id": format!("bench-friction-{n}"), "kind": "bug", "summary": "benchmark",
+            "whatHappened": "synthetic friction", "workaround": null, "suggestion": null,
+            "approval": null, "severity": null, "links": [],
+            "provenance": {"chatId": CHAT, "harness": "mock", "model": null,
+                "spaceId": SPACE, "workItemId": null, "branch": null,
+                "createdAt": n, "source": "agent"},
+            "fingerprint": format!("bench-{n}"), "occurrences": 1,
+            "lastSeen": n, "status": "open"
+        })).unwrap();
+        rig.core.workspace.record_friction(report).unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    eprintln!("artifact-sync-bench PHASE=done");
+}
+
 async fn publish_plan(rig: &Rig, body: &str, key: &str) -> String {
     std::fs::write(rig.worktree.join("plan.md"), body).unwrap();
     let reply = publish(
