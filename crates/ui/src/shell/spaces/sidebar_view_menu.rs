@@ -145,6 +145,7 @@ impl Shell {
                     format!("sidebar-view-row-{}", row.slug()),
                 )
                 .id(SharedString::from(format!("sidebar-view-row-{}", row.slug())))
+                .debug_selector(move || format!("sidebar-view-row-{}", row.slug()))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.activate_sidebar_view_row(row, cx);
                     cx.stop_propagation();
