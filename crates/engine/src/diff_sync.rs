@@ -1653,6 +1653,14 @@ fn dispatch_watch_event(routes: &Mutex<HashMap<u64, WatchRoute>>, common: &Path,
     }
 }
 fn build_watchers(identity: &CheckoutIdentity, kick_tx: &Kicker) -> (Vec<WatchSubscription>, bool) {
+    build_watchers_with_limit(identity, kick_tx, crate::watch_budget::inotify_near_limit())
+}
+
+fn build_watchers_with_limit(identity: &CheckoutIdentity, kick_tx: &Kicker, near_limit: bool) -> (Vec<WatchSubscription>, bool) {
+    if near_limit {
+        warn_watch_fallback();
+        return (Vec::new(), false);
+    }
     let common = common_dir_of(&identity.git_dir);
     let Some(shared) = shared_watch(&common) else {
         warn_watch_fallback();
@@ -4448,6 +4456,16 @@ mod shared_watcher_tests {
         dispatch_watch_event(&routes, Path::new("/repo"), &event);
         assert!(one_rx.try_recv().is_ok());
         assert!(two_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn exhausted_limit_uses_polling() {
+        let identity = CheckoutIdentity { id: "test".into(), root: "/missing".into(), git_dir: "/missing/git".into() };
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let kicker = Kicker { tx, sent: Arc::new(AtomicU64::new(0)) };
+        let (subscriptions, fully_watched) = build_watchers_with_limit(&identity, &kicker, true);
+        assert!(subscriptions.is_empty());
+        assert!(!fully_watched);
     }
 
     #[test]
