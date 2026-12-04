@@ -81,6 +81,7 @@ fn write(path: &Path, text: &str) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn agents_file_import_rpc_a_second_import_mid_run_returns_the_live_run() {
+    crate::require_process_per_test("agents_file_import_rpc_a_second_import_mid_run_returns_the_live_run");
     let tmp = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(tmp.path()).unwrap();
     let home = root.join("home");
