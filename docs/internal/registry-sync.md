@@ -184,10 +184,14 @@ the record and may revive a tombstone.
 Four row kinds in the per-user room, beside `preferences`, hold Mast-global
 instructions, skills and hooks (D-97). Every row carries `createdBy`,
 `createdAt`, `updatedAt`, `archivedAt?` and `source` (`user` or
-`import {locator, contentHash}`). Skill file content larger than one op is
-split into continuation rows of `userSkillFiles` keyed by the content hash;
-readers verify the hash and show a file as incomplete until every chunk has
-arrived. Only the user actor writes `userInstructions`. Devices advertise
+`import {locator, contentHash}`). Skill files belong to a revision named by
+the skill row, so concurrent replacements converge on one whole file set;
+file content larger than one op is split into continuation rows of
+`userSkillFiles`; readers verify the hash and show the skill as incomplete
+until every row of its revision has arrived. Writes are size-checked against
+their re-seed encoding (fields plus clocks), so a server reset never produces
+an op over the cap. Only the user actor writes `userInstructions`; the system writes skills and
+hooks only to apply an import the user approved. Devices advertise
 `user-config-v1`; a peer without it ignores the kinds and, since none of its
 write or delete paths name them, keeps and re-seeds them unchanged. The edge
 must accept these unknown kinds (same precondition as `chatPurges`). Row

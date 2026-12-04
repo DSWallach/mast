@@ -11,7 +11,7 @@
 //! - `userInstructions` are written only by the user actor (D-86); agents,
 //!   with or without an admin grant, may only propose. The actor check runs
 //!   first, before any validation or engine policy ([`check_writer`]).
-//! - Skills and hooks are written by the user, or by the system when it
+//! - Skills and hooks are written by the user, or by the system only when it
 //!   applies an import the user approved (D-93). Agents never write them.
 //! - Skill files are UTF-8, at most [`limits::MAX_SKILL_FILE_BYTES`] each and
 //!   [`limits::MAX_SKILL_BYTES`] per skill; a refusal names the size.
@@ -27,7 +27,8 @@ use crate::work_outline::{
 
 /// Mast-global instruction rows.
 pub const KIND_USER_INSTRUCTIONS: &str = "userInstructions";
-/// Skill rows (metadata only; content lives in [`KIND_USER_SKILL_FILES`]).
+/// Skill rows (metadata and the current revision's manifest; content lives
+/// in [`KIND_USER_SKILL_FILES`]).
 pub const KIND_USER_SKILLS: &str = "userSkills";
 /// Skill file rows, plus continuation chunk rows of large files.
 pub const KIND_USER_SKILL_FILES: &str = "userSkillFiles";
@@ -80,9 +81,18 @@ pub mod limits {
     /// Harness or device ids in one scope list.
     pub const MAX_SCOPE_IDS: usize = 32;
     /// Content carried by one file or chunk row, in UTF-16 units after JSON
-    /// escaping: leaves room under the 15,000-unit op cap for the row's
-    /// other fields.
-    pub const MAX_CHUNK_UTF16_UNITS: usize = 12_000;
+    /// escaping. Leaves room under the 15,000-unit op cap for the row's
+    /// other fields, the per-field clocks a server-reset re-seed adds, and
+    /// [`SEED_RESERVE_UNITS_PER_FIELD`].
+    pub const MAX_CHUNK_UTF16_UNITS: usize = 10_000;
+    /// Headroom per field when a write is checked against its re-seed
+    /// encoding: a later writer with a longer device id lengthens that
+    /// field's clock.
+    pub const SEED_RESERVE_UNITS_PER_FIELD: usize = 64;
+    /// An import locator, in Unicode scalar values.
+    pub const MAX_IMPORT_LOCATOR_CHARS: usize = 512;
+    /// Operation ids a skill row remembers for replay detection.
+    pub const MAX_RECENT_OPS: usize = 16;
 }
 
 /// Where a row came from.
@@ -214,6 +224,12 @@ pub struct UserSkillFile {
 #[serde(rename_all = "camelCase")]
 pub struct UserSkill {
     pub id: String,
+    /// The current file-set revision (one per put). Only files of this
+    /// revision are shown.
+    pub revision: String,
+    /// Whether every file of the current revision has synced and matches its
+    /// hash. An incomplete skill must not be installed.
+    pub complete: bool,
     pub name: String,
     pub description: String,
     pub enabled: bool,
@@ -369,8 +385,9 @@ pub enum UserConfigTarget {
 }
 
 /// The actor rule, checked before any other validation and before the
-/// engine's agent policy: only the user writes instructions; the user or the
-/// system (an approved import) writes skills and hooks; agents only propose.
+/// engine's agent policy: only the user writes instructions; the user writes
+/// skills and hooks, and the system does so only to apply an import the
+/// user approved (D-93); agents only propose.
 pub fn check_writer(
     target: UserConfigTarget,
     actor: &WorkOutlineActor,

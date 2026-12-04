@@ -47,36 +47,52 @@ Id: `derive_id(operationId, "userInstruction")`.
 | `description` | at most 1,024 characters |
 | `enabled` | default true |
 | `harnesses` | `"all"` (default: every harness that supports skills) or a list of harness ids |
-| `fileCount` | files in the current set |
+| `revision` | id of the current file set (the manifest) |
+| `fileCount`, `totalSize`, `manifestHash` | files, bytes and hash (sorted path, content hash, mode) of the current revision |
+| `recentOps` | the last 16 operation ids applied, so a retried put writes nothing |
+| `inputsHash` | hash of the creating put, so a retried create writes nothing |
 
-Id: `derive_id(operationId, "userSkill")`. A put replaces the skill's whole file
-set: files not in the new set are deleted, unchanged files (same hash and
-mode) are not rewritten.
+Id: `derive_id(operationId, "userSkill")`.
+
+**Revisions.** A put that changes the file set writes a whole new revision:
+every file (and chunk) row of the revision, the deletes of every other
+revision's rows the writer can see, and last the skill row, whose
+`revision`, `fileCount`, `totalSize` and `manifestHash` are one op with one
+clock. Readers show only the files of the skill row's `revision` and report
+`complete: false` until they all arrived and match `fileCount` and
+`manifestHash`. So two devices replacing one skill at once converge on one
+whole revision (the newer manifest), never a union of both file sets, and
+what readers see never exceeds the caps. The losing revision's rows are
+invisible and are deleted by the next put. A revision id derives from the
+put's operation id, so a revision is never rewritten after it was deleted.
+A put with an unchanged manifest writes only the skill row.
 
 ### `userSkillFiles`
 
 | field | rule |
 |---|---|
-| `skillId`, `path` | relative `/`-separated path, no empty, `.` or `..` segments, at most 256 bytes |
+| `skillId`, `revision` | owning skill and revision |
+| `path` | relative `/`-separated path, no empty, `.` or `..` segments, at most 256 bytes |
 | `content` | UTF-8; the first chunk of the file |
 | `chunkCount`, `size`, `contentHash` | chunks, bytes, hex SHA-256 of the whole file |
 | `mode` | `0o755` (executable) or `0o644` |
 
-Id: `derive_id("{skillId}/{path}", "userSkillFile")`.
+Id: `derive_id("{skillId}/{revision}/{path}", "userSkillFile")`.
 
 Limits: **128 KiB per file, 1 MiB per skill, 64 files per skill.** A refusal
 names the size, for example `Skill "release-notes" is 1.1 MiB (1153434 bytes),
 over the 1.0 MiB (1048576 bytes) limit per skill`.
 
 A registry op is capped at 15,000 UTF-16 units, so a file's content is split
-into chunks of at most 12,000 escaped units. The file row holds chunk 0;
-continuation rows of the same kind hold the rest, keyed
-`{fileId}.{first 16 hex of contentHash}.{n}` with `chunkOf`, `skillId`,
-`chunkIndex`, `contentHash` and `content`. Because chunk ids include the hash,
-two devices rewriting one file at once never mix chunks. Readers join the
-chunks and check the hash; until every chunk has synced the file reads as
-incomplete (`content: None`). A rewrite deletes the chunks of the old content.
-A 1 MiB skill is about 90 ops, so it can span more than one pushed batch.
+into chunks of at most 10,000 escaped units, which leaves room for the other
+fields and their clocks (see *Size gate*). The file row holds chunk 0;
+continuation rows of the same kind hold the rest, keyed `{fileId}.{n}` with
+`chunkOf`, `skillId`, `revision`, `chunkIndex`, `content` and the same
+provenance fields as every other row. File ids are per revision, so chunks of
+two revisions never mix. Readers join the chunks and check the hash; until
+every chunk has synced the file reads as incomplete (`content: None`) and the
+skill as `complete: false`. A 1 MiB skill is about 110 ops, so it can span
+more than one pushed batch.
 
 ### `userHooks`
 
@@ -104,12 +120,30 @@ narrows to its creating device.
   them. The actor check (`check_writer`) is the first statement of every
   mutation, so a non-user write is refused (`unauthorized`) before any
   validation or engine policy runs.
-- **Creation** is one `upsert` whose id derives from the operation id. A
-  replay with the same inputs returns the id; different inputs are an
-  `operationConflict`; a tombstoned id is never revived.
+- **System writes** to skills and hooks are only for applying an import the
+  user approved (D-93). No other system path writes them.
+- **Creation** is one `upsert` whose id derives from the operation id and
+  stores `inputsHash`. A replay with the same inputs returns the id and
+  writes nothing, so it never undoes a later edit; different inputs are an
+  `operationConflict`; a tombstoned id is never revived. A skill put on an
+  existing skill whose operation id is in `recentOps` writes nothing.
+- **Order keys.** Concurrent appends on two devices can share an order key.
+  Placing next to tied keys re-keys the whole list in display order
+  (`(orderKey, id)`) in the same mutation, then places.
 - **Edits** are `update` ops and stamp `updatedAt`.
 - Every touched row is observed into the local clock first, every op passes
   the size gate before anything is queued, and one mutation is one enqueue.
+
+## Size gate
+
+After a server reset a device re-seeds every row as one upsert carrying all
+its fields *and* their per-field clocks (`registry-sync.md`), which is larger
+than the op that wrote it. A re-seed op over the 15,000-unit cap would be
+rejected by the edge and wedge the queue. So every write is checked twice:
+the op itself, and the row it produces in its re-seed encoding plus a reserve
+of 64 units per field. A write that fails either check is refused
+(`limitExceeded`) and nothing is queued. Import locators are capped at 512
+characters.
 
 ## Edge precondition
 
