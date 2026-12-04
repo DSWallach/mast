@@ -2,7 +2,8 @@
 # Worker defaults, read the Worker row (every field Built-in), edit the Worker model and effort, save,
 # read them back as "Space", then start a chat from a project and read the default the picker takes.
 # The world seeds engine data only (the small preset stores no model defaults); every step is a UI action.
-# Text checks read the page's text; see item-model-defaults.yaml for the caveat on chip text.
+# The details page exposes no a11y text (see item-model-defaults.yaml), so the values are read from the
+# frames: before the edit every Worker field reads Built-in; after it, Opus 4.8 / High read Space.
 name: space-worker-defaults
 world: { preset: small, seed: 1 }
 screenshot: every-step
@@ -22,9 +23,6 @@ steps:
       timeout_ms: 10000
     criterion: space-worker-defaults.1
     caption: Nothing is saved for the Worker, so its model, effort and window read Built-in, not Space.
-  - expect:
-      not_text: "claude-code, claude-opus-4-8"
-    caption: Before the edit no row reads Opus 4.8.
   - click: "#models-worker-model"
     caption: Click the Worker model chip.
   - expect:
@@ -46,10 +44,9 @@ steps:
     criterion: space-worker-defaults.2
     caption: The editor closes once the host has saved the Space's Worker default.
   - expect:
-      text: "claude-code, claude-opus-4-8"
-      timeout_ms: 10000
+      visible: "#models-worker-model-source"
     criterion: space-worker-defaults.3
-    caption: Read back, the Worker model reads Opus 4.8 and effort High, both from the Space.
+    caption: Read back, the Worker model reads Opus 4.8 and effort High, both "Space"; the window stays Built-in.
   - click: "#models-worker-model"
     caption: Reopen the Worker editor; it opens on the saved values.
   - expect:
