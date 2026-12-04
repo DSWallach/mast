@@ -181,7 +181,7 @@ pub fn render(
         name,
         // The narrow Tracker narrows the window: the docked pane is its settings width, capped by what
         // the sidebar and the chat column leave.
-        size(px(if screen == "tracker-docked-narrow" { 1040. } else if screen == "hand-off-directives-small" { 800. } else { super::preview_width() as f32 }), px(if screen == "space-settings" { 2400. } else if screen == "settings-accounts" { 1250. } else if screen == "hand-off-directives-small" { 400. } else { 900. })),
+        size(px(if screen == "tracker-docked-narrow" { 1040. } else if screen == "scheduled-beside-sidebar" { 1000. } else if screen == "hand-off-directives-small" { 800. } else { super::preview_width() as f32 }), px(if screen == "space-settings" { 2400. } else if screen == "settings-accounts" { 1250. } else if screen == "scheduled-task-editor" { 1400. } else if screen == "hand-off-directives-small" { 400. } else { 900. })),
         style,
         layout,
         appearance,
@@ -220,6 +220,9 @@ pub fn render(
                 "token-usage-efficiency" => mast_ui::snapshot::token_usage_fixture(4,cx).into(),
                 "token-usage-turns" => mast_ui::snapshot::token_usage_fixture(5,cx).into(),
                 "scheduled-task-editor" => mast_ui::snapshot::scheduled_task_editor_fixture(cx).into(),
+                "scheduled" => mast_ui::snapshot::scheduled_fixture(cx).into(),
+                // The page at the width a 1280 px window leaves beside the sidebar.
+                "scheduled-beside-sidebar" => mast_ui::snapshot::scheduled_fixture(cx).into(),
                 "scheduled-tasks-briefing-index" => mast_ui::snapshot::scheduled_tasks_briefing_index_fixture(cx).into(),
                 "space-settings" => mast_ui::snapshot::space_settings_fixture(data_dir.clone(), cx).into(),
                 "settings-accounts" => mast_ui::settings::accounts::preview_fixture(cx).into(),
@@ -256,6 +259,7 @@ pub fn render(
                 "details-collapsed" => mast_ui::snapshot::collapsed_details_fixture(data_dir, cx).into(),
                 "tracker-docked-narrow" => mast_ui::snapshot::tracker_docked_narrow_fixture(data_dir, cx).into(),
                 "start-chat-prefill" => mast_ui::snapshot::start_chat_prefill_fixture(data_dir, cx).into(),
+                "start-chat-worktrees" => mast_ui::snapshot::start_chat_worktrees_fixture(data_dir, cx).into(),
                 "needs-you-directives" => mast_ui::snapshot::needs_you_directives_fixture(cx).into(),
                 "directive-diff" => mast_ui::snapshot::directive_diff_fixture(cx).into(),
                 "details-directives" => mast_ui::snapshot::directives_details_fixture(data_dir, cx).into(),
