@@ -24,6 +24,7 @@ Trigger: automatic hand-off: context limit
 
 ### Pending reports
 - T11 worker (chat `chat-w2`) workerReport at 2026-12-03 10:00 UTC: T11 done at abc1234; nextest 41 passed
+These are still held and will arrive as wakes; do not act on them twice.
 
 ### Recent messages from David (history, verbatim; relays excluded)
 - 2026-12-03 09:00 UTC:

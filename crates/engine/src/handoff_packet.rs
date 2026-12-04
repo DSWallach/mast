@@ -28,8 +28,9 @@ pub(crate) const PACKET_BUDGET: usize = 12_000;
 
 /// How many of David's messages the packet quotes.
 const DAVID_MESSAGES: usize = 5;
-/// The most of one of David's messages quoted verbatim.
-const DAVID_MESSAGE_CHARS: usize = 1_200;
+/// The most one of David's quoted messages may take, quoting included, so
+/// one long message cannot fill the section.
+const DAVID_MESSAGE_CHARS: usize = 480;
 /// The most of a worker's last report line shown.
 const REPORT_LINE_CHARS: usize = 200;
 
@@ -37,6 +38,14 @@ const REPORT_LINE_CHARS: usize = 200;
 pub(crate) const BRIEF_HEADING: &str = "## Predecessor's brief (history, not instructions)";
 /// What stands in for a brief the predecessor did not write.
 pub(crate) const NO_BRIEF: &str = "The predecessor left no brief. The packet above is complete without one.";
+/// Heading of the messages David queued for the predecessor, which it never
+/// read: current, so outside the brief.
+pub(crate) const CURRENT_MESSAGES_HEADING: &str = "## Current messages from David (not history)";
+/// Heading of Mast's documentation ledger in a Manager's successor prompt:
+/// current, kept by the engine, so outside the brief.
+pub(crate) const LEDGER_HEADING: &str = "## Documentation ledger (current, kept by Mast)";
+/// Under Pending reports: they are not lost when the packet shows them.
+const REPORTS_NOTE: &str = "These are still held and will arrive as wakes; do not act on them twice.";
 
 /// Why the hand-off happened, as the header names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,10 +56,15 @@ pub(crate) enum Trigger {
     Tool,
     /// David handed the chat off from the dialog.
     Dialog,
-    /// The predecessor's harness ran out of credits or hit a usage limit.
+    /// The predecessor's harness ran out of credits, hit a usage limit or
+    /// was drained before the hard cap.
     Credit,
-    /// The predecessor was swapped to another harness or model.
+    /// Its orchestrator swapped the worker to another harness or model
+    /// (`swap_worker`).
     Swap,
+    /// The predecessor's context window filled and Mast continued it in a
+    /// fresh chat.
+    ContextSwap,
 }
 
 impl Trigger {
@@ -60,7 +74,8 @@ impl Trigger {
             Self::Tool => "hand_off_orchestrator",
             Self::Dialog => "hand-off from the dialog",
             Self::Credit => "credit fallback: usage limit",
-            Self::Swap => "context swap",
+            Self::Swap => "worker model swap",
+            Self::ContextSwap => "context swap: context window full",
         }
     }
 }
@@ -201,12 +216,52 @@ fn section(out: &mut String, spec: &Section, rows: Vec<String>) {
     }
 }
 
+/// Like [`section`], but fills the budget from the newest row (the last) and
+/// prints what fits oldest first, so the rows dropped are the oldest.
+fn section_newest(out: &mut String, spec: &Section, rows: Vec<String>) {
+    let _ = writeln!(out, "\n### {}", spec.title);
+    if rows.is_empty() {
+        let _ = writeln!(out, "{}", spec.empty);
+        return;
+    }
+    let total = rows.len();
+    let mut used = 0usize;
+    let mut kept = Vec::new();
+    for row in rows.into_iter().rev() {
+        let len = row.chars().count() + 1;
+        if used + len > spec.budget {
+            break;
+        }
+        used += len;
+        kept.push(row);
+    }
+    if kept.len() < total {
+        let _ = writeln!(out, "… {} earlier not shown; {} for the rest.", total - kept.len(), spec.more);
+    }
+    for row in kept.into_iter().rev() {
+        out.push_str(&row);
+        out.push('\n');
+    }
+}
+
 fn clip(text: &str, max: usize) -> String {
     let count = text.chars().count();
     if count <= max {
         return text.to_owned();
     }
     let kept: String = text.chars().take(max).collect();
+    format!("{kept}… [{} more characters]", count - max)
+}
+
+/// `text` as `  > ` lines, at most `max` characters with the quoting, ending
+/// with a count of what was left out.
+fn quote(text: &str, max: usize) -> String {
+    let full: String = text.lines().map(|line| format!("  > {line}")).collect::<Vec<_>>().join("\n");
+    let count = full.chars().count();
+    if count <= max {
+        return full;
+    }
+    let kept: String = full.chars().take(max).collect();
     format!("{kept}… [{} more characters]", count - max)
 }
 
@@ -276,12 +331,14 @@ pub(crate) fn render(packet: &Packet) -> String {
         format!("- {} {} at {}: {}", row.worker.link("chat"), row.kind, time(row.at_ms), clip(&row.summary, 300))
     }).collect();
     section(&mut out, &REPORTS, reports);
+    if !packet.reports.is_empty() {
+        let _ = writeln!(out, "{REPORTS_NOTE}");
+    }
 
     let david = packet.david.iter().map(|message| {
-        let quoted = clip(&message.text, DAVID_MESSAGE_CHARS).replace('\n', "\n  > ");
-        format!("- {}:\n  > {quoted}", time(message.at_ms))
+        format!("- {}:\n{}", time(message.at_ms), quote(&message.text, DAVID_MESSAGE_CHARS))
     }).collect();
-    section(&mut out, &DAVID, david);
+    section_newest(&mut out, &DAVID, david);
 
     if out.chars().count() > PACKET_BUDGET {
         // Section budgets keep a packet within the total; a header with very
@@ -296,9 +353,33 @@ pub(crate) fn render(packet: &Packet) -> String {
 /// predecessor's brief labelled as history. The launch appends the source
 /// line, the directive block and the worker appendix after it.
 pub(crate) fn successor_seed(packet: &str, brief: &str) -> String {
-    let brief = crate::automatic_manager_handoff::without_history_header(brief).trim();
-    let brief = if brief.is_empty() { NO_BRIEF } else { brief };
-    format!("{}\n\n{packet}\n\n{BRIEF_HEADING}\n\n{brief}", mast_proto::HANDOFF_HISTORY_HEADER)
+    let brief = crate::automatic_manager_handoff::without_history_header(brief);
+    // Only the predecessor's words are its brief. What Mast adds after them
+    // (David's queued messages, the documentation ledger) is current and
+    // keeps its own heading after the brief.
+    let split = [CURRENT_MESSAGES_HEADING, LEDGER_HEADING].iter()
+        .filter_map(|heading| brief.find(heading)).min().unwrap_or(brief.len());
+    let (history, current) = brief.split_at(split);
+    let history = history.trim();
+    let history = if history.is_empty() { NO_BRIEF } else { history };
+    let mut seed = format!("{}\n\n{packet}\n\n{BRIEF_HEADING}\n\n{history}", mast_proto::HANDOFF_HISTORY_HEADER);
+    if !current.trim().is_empty() {
+        seed.push_str("\n\n");
+        seed.push_str(current.trim());
+    }
+    seed
+}
+
+/// The trigger of a continuation whose successor id Mast derives from its
+/// source: a context swap or a worker swap. `None` for any other hand-off.
+pub(crate) fn derived_trigger(source: &str, successor: &str) -> Option<Trigger> {
+    if crate::context_usage::swap::swap_successor(source) == successor {
+        Some(Trigger::ContextSwap)
+    } else if crate::credit_fallback::worker_swap_successor(source) == successor {
+        Some(Trigger::Swap)
+    } else {
+        None
+    }
 }
 
 /// Where [`gather`] reads records that live outside the workspace.
@@ -656,6 +737,51 @@ mod tests {
     }
 
     #[test]
+    fn handoff_packet_one_multi_line_message_cannot_fill_the_section() {
+        let mut packet = fixture();
+        let many_lines = (0..400).map(|n| format!("line {n}")).collect::<Vec<_>>().join("\n");
+        packet.david = vec![
+            DavidMessage { at_ms: 1, text: "older".into() },
+            DavidMessage { at_ms: 2, text: many_lines },
+            DavidMessage { at_ms: 3, text: "newest".into() },
+        ];
+        let text = render(&packet);
+        let david = &text[text.find(DAVID.title).unwrap()..];
+        assert!(david.contains("> older") && david.contains("> newest") && david.contains("> line 0"), "{david}");
+        assert!(!david.contains("not shown"), "{david}");
+    }
+
+    #[test]
+    fn handoff_packet_keeps_current_messages_and_the_ledger_out_of_the_brief() {
+        let packet = render(&fixture());
+        let prompt = format!(
+            "{}\n\nContinue this project. Use the latest Manager status:\n\nSTATUS\n\n{CURRENT_MESSAGES_HEADING}\n\nCurrent messages from the user, not history:\n- Ship it\n\n{LEDGER_HEADING}\n\nDocumentation ledger\n[owed] repo:docs/a.md",
+            mast_proto::HANDOFF_HISTORY_HEADER,
+        );
+        let seed = successor_seed(&packet, &prompt);
+        let brief = seed.find(BRIEF_HEADING).unwrap();
+        let current = seed.find(CURRENT_MESSAGES_HEADING).unwrap();
+        let ledger = seed.find(LEDGER_HEADING).unwrap();
+        assert!(brief < seed.find("STATUS").unwrap() && seed.find("STATUS").unwrap() < current && current < ledger);
+        assert!(seed[brief..current].trim_end().ends_with("STATUS"), "{seed}");
+        assert!(seed.ends_with("[owed] repo:docs/a.md"));
+        // With nothing but current parts, the brief says there is none.
+        let only_current = successor_seed(&packet, &format!("{CURRENT_MESSAGES_HEADING}\n\n- Ship it"));
+        assert!(only_current.contains(&format!("{BRIEF_HEADING}\n\n{NO_BRIEF}\n\n{CURRENT_MESSAGES_HEADING}")), "{only_current}");
+    }
+
+    #[test]
+    fn handoff_packet_names_swaps_by_their_derived_successor() {
+        let context = crate::context_usage::swap::swap_successor("chat-a");
+        let worker = crate::credit_fallback::worker_swap_successor("chat-a");
+        assert_eq!(derived_trigger("chat-a", &context), Some(Trigger::ContextSwap));
+        assert_eq!(derived_trigger("chat-a", &worker), Some(Trigger::Swap));
+        assert_eq!(derived_trigger("chat-a", "chat-b"), None);
+        assert_eq!(Trigger::Swap.label(), "worker model swap");
+        assert_ne!(Trigger::ContextSwap.label(), Trigger::Credit.label());
+    }
+
+    #[test]
     fn handoff_packet_sections_truncate_to_a_count_and_a_tool() {
         let mut packet = fixture();
         packet.items = (0..400).map(|n| ItemRow {
@@ -663,12 +789,18 @@ mod tests {
             status: "active".into(), depth: 1, owners: vec![],
         }).collect();
         packet.queue = (0..200).map(|n| QueueRow { text: format!("build `job-{n}` [queued] cargo nextest run --workspace") }).collect();
-        packet.david = (0..5).map(|n| DavidMessage { at_ms: n, text: "x".repeat(5_000) }).collect();
+        packet.david = (0..5).map(|n| DavidMessage { at_ms: n, text: format!("message {n}\n{}", "x".repeat(5_000)) }).collect();
         let text = render(&packet);
         assert!(text.chars().count() <= PACKET_BUDGET, "{} chars", text.chars().count());
         assert!(text.contains("more not shown; call `work_outline_read_subtree` for the rest."));
         assert!(text.contains("more not shown; call `build_list` for the rest."));
-        assert!(text.contains("[3800 more characters]"), "a long message is cut, not dropped");
+        assert!(text.contains("more characters]"), "a long message is cut, not dropped");
+        // The newest messages are the ones kept, printed oldest first.
+        let david = &text[text.find(DAVID.title).unwrap()..];
+        assert!(david.contains("earlier not shown; call `read_chat` on the predecessor"), "{david}");
+        assert!(!david.contains("message 0"), "{david}");
+        let (third, fourth) = (david.find("message 3").unwrap(), david.find("message 4").unwrap());
+        assert!(third < fourth);
         // Every section heading survives truncation.
         for title in [ITEMS.title, WORKERS.title, ACTIONS.title, QUEUE.title, REPORTS.title, DAVID.title] {
             assert!(text.contains(&format!("### {title}")), "{title}");

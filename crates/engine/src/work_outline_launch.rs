@@ -574,6 +574,9 @@ pub struct WorkItemLaunchService {
     /// The build queue and scheduled tasks a hand-off packet reads (set by
     /// the engine once they are open; empty on bare services).
     packet_records: Arc<Mutex<crate::handoff_packet::Records>>,
+    /// The packet trigger of each continuation `create_swap_successor` is
+    /// starting, by successor chat, read by the launch's seed block.
+    continuation_triggers: Arc<Mutex<std::collections::HashMap<String, crate::handoff_packet::Trigger>>>,
 }
 
 /// Asks the quota broker whether a worker may start on a harness.
@@ -678,6 +681,7 @@ impl WorkItemLaunchService {
             quota: Arc::new(Mutex::new(None)),
             quota_off: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             packet_records: Arc::default(),
+            continuation_triggers: Arc::default(),
         }
     }
 
@@ -1807,6 +1811,10 @@ impl WorkItemLaunchService {
             && source_chat.as_ref().is_some_and(|chat| !chat.archived);
         let stalled_space = source_chat.as_ref().and_then(|chat| chat.space_id.clone());
         let stalled_started = source_chat.as_ref().map(|chat| chat.created_at.timestamp_millis());
+        // Credit fallback and the context swap both start their successor
+        // here; the swaps derive the successor id from the source.
+        let trigger = crate::handoff_packet::derived_trigger(stalled, &successor)
+            .unwrap_or(crate::handoff_packet::Trigger::Credit);
         let Some(source_chat) = source_chat.filter(|_| real_hand_off) else {
             if swap_item.is_some() { return Err(conflict("the worker became ineligible for the swap")); }
             let mut request = self.handoff_successor_request(&request, stalled)?;
@@ -1816,7 +1824,7 @@ impl WorkItemLaunchService {
             if let Some(space) = &stalled_space
                 && let Some(packet) = self.handoff_packet(
                     Some(wakes), space, &request.work_item_id, stalled, Some(&successor),
-                    crate::handoff_packet::Trigger::Credit, false,
+                    trigger, false,
                 )
             {
                 request.initial_prompt.text = crate::handoff_packet::successor_seed(&packet, &request.initial_prompt.text);
@@ -1839,11 +1847,14 @@ impl WorkItemLaunchService {
         let observed = crate::handoff_roles::RoleObservations::capture(
             &self.workspace, &self.sessions.agent_tokens(), &source_chat,
         );
+        self.continuation_triggers.lock().unwrap_or_else(|e| e.into_inner()).insert(successor.clone(), trigger);
         let reply = Box::pin(self.create_orchestrator_successor_locked(
             &request, wakes, stalled,
             HandOffOrigin::User { archive: Some(false), observed_roles: &observed, automatic: false },
             None, false,
-        )).await?;
+        )).await;
+        self.continuation_triggers.lock().unwrap_or_else(|e| e.into_inner()).remove(&successor);
+        let reply = reply?;
         self.mark_continued(&reply.chat_id, stalled);
         Ok(reply)
     }
@@ -2906,15 +2917,16 @@ No active workers.");
             // A coordinator's successor gets the engine's packet first, then
             // the brief, both under one history header (D-94). Rendered
             // before any worker moves, so it lists them under the source.
-            let trigger = match (automatic, origin, swap_source) {
+            // A continuation (credit stop, context swap, worker swap) hands
+            // off as the user would; its starter names the trigger, and the
+            // swaps' successor ids name it after a restart too.
+            let continuation = self.continuation_triggers.lock().unwrap_or_else(|e| e.into_inner()).get(&chat_id).copied()
+                .or_else(|| crate::handoff_packet::derived_trigger(source, &chat_id));
+            let trigger = match (automatic, origin, continuation) {
                 (Some(intent), _, _) if intent.credit_entry.is_some() => crate::handoff_packet::Trigger::Credit,
                 (Some(_), _, _) => crate::handoff_packet::Trigger::Context,
-                (None, _, Some(_)) => crate::handoff_packet::Trigger::Swap,
+                (None, _, Some(trigger)) => trigger,
                 (None, HandOffOrigin::Agent, None) => crate::handoff_packet::Trigger::Tool,
-                // A credit stop hands off as the user would, with a record of its own.
-                (None, HandOffOrigin::User { .. }, None) if crate::credit_fallback::has_record(&self.workspace, source) => {
-                    crate::handoff_packet::Trigger::Credit
-                }
                 (None, HandOffOrigin::User { .. }, None) => crate::handoff_packet::Trigger::Dialog,
             };
             let coordinator = automatic.is_some_and(|intent| intent.coordinator);

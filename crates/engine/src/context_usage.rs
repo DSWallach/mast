@@ -993,7 +993,7 @@ Keep using that checkout as it is. Only if it is gone or damaged, restore the co
     }
 
     /// The successor chat this swap makes for `chat_id`.
-    fn swap_successor(chat_id: &str) -> String {
+    pub(crate) fn swap_successor(chat_id: &str) -> String {
         use mast_proto::work_outline::{derive_id, roles};
         derive_id(&swap_operation(chat_id), roles::CHAT)
     }

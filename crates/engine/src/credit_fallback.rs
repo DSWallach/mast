@@ -1461,6 +1461,8 @@ fn manager_successor_text(chat_id: &str, status: &str, queued: &[(String, usize)
 Use the latest Manager status:\n\n{status}",
         mast_proto::HANDOFF_HISTORY_HEADER);
     if !queued.is_empty() {
+        text.push_str("\n\n");
+        text.push_str(crate::handoff_packet::CURRENT_MESSAGES_HEADING);
         text.push_str("\n\nCurrent messages from the user, not history: the user had queued these for the previous Manager. It never read them, so answer them now:");
         for (message, attachments) in queued {
             text.push_str(&format!("\n- {}", message.chars().take(2000).collect::<String>()));
