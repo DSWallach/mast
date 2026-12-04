@@ -595,7 +595,7 @@ impl Transcript {
         if self.own_turn.is_some() {
             self.own_turn_kick = true;
         }
-        if self.pinned && self.selection_press.is_none() {
+        if self.pinned && !self.selection_holds_viewport() {
             if live_following || baseline_changed {
                 self.list.scroll_to_end();
                 self.spring.reset();

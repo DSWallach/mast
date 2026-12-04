@@ -2117,7 +2117,7 @@ impl Transcript {
             return;
         }
         self.spring_kick = false;
-        if !self.pinned || self.selection_press.is_some() {
+        if !self.pinned || self.selection_holds_viewport() {
             self.spring_last_tick = None;
             return;
         }
@@ -4383,6 +4383,7 @@ impl Render for Transcript {
         // only notifies on change, so a settled hold schedules no next frame.
         if !self.route_exit_pending(cx)
             && (self.own_turn.is_some() || self.own_turn_kick)
+            && !self.selection_holds_viewport()
             && !self.own_turn_scheduled
         {
             self.own_turn_scheduled = true;
@@ -4401,6 +4402,7 @@ impl Render for Transcript {
         // the spring parks. Reduced motion never schedules (sync snaps).
         if !self.route_exit_pending(cx)
             && self.pinned
+            && !self.selection_holds_viewport()
             && !motion::reduced_motion(cx)
             && !self.spring_scheduled
             && self.spring_should_run()
@@ -4514,11 +4516,13 @@ impl Render for Transcript {
             .on_mouse_move(cx.listener(Self::on_selection_mouse_move))
             .capture_any_mouse_up(cx.listener(|this, event: &MouseUpEvent, _, cx| {
                 if event.button == MouseButton::Left {
-                    this.cancel_selection_press(cx);
+                    this.finish_selection_gesture(cx);
                 }
             }))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_selection_mouse_up))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_selection_mouse_up))
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.finish_selection_gesture(cx)),
+            )
             // FIRST child ⇒ paints first: clears the frame's markdown text-
             // selection registry before any row's text elements re-register
             // (document paint order = selection order; see markdown/render.rs).

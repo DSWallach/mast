@@ -2,24 +2,41 @@ use super::*;
 
 pub(super) struct PendingSelectionPress {
     position: Point<Pixels>,
+    /// Stable message-qualified text key, shared by live and settled rows.
     key: Arc<str>,
     offset: usize,
 }
 
 impl Transcript {
+    pub(super) fn selection_holds_viewport(&self) -> bool {
+        self.selection_press.is_some() || self.selection_drag_position.is_some()
+    }
+
     pub(super) fn on_selection_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(press) = self.selection_press.take()
-            && !self.promote_selection_press(press, event, cx)
-        {
+        if event.pressed_button != Some(MouseButton::Left) || cx.has_active_drag() {
+            self.finish_selection_gesture(cx);
             return;
         }
-        if !event.dragging() || !crate::markdown::selection::is_dragging() {
-            self.stop_selection_scroll();
+        if let Some(press) = self.selection_press.take() {
+            let travel = event.position - press.position;
+            if f32::from(travel.x).hypot(f32::from(travel.y)) < SELECTION_PRESS_SLOP_PX {
+                self.selection_press = Some(press);
+                return;
+            }
+            crate::markdown::selection::begin(&press.key, press.offset);
+            self.cancel_user_hold();
+            self.hold_viewport_for_selection(event.position);
+        }
+        if self.selection_drag_position.is_none() {
+            return;
+        }
+        if !crate::markdown::selection::is_dragging() {
+            self.finish_selection_gesture(cx);
             return;
         }
         self.selection_drag_position = Some(event.position);
@@ -49,81 +66,53 @@ impl Transcript {
             if self.selection_press.is_some() {
                 // Keep the pressed row in view while waiting for pointer travel.
                 // Keep the follow intent so a click can resume it on release.
-                self.materialize_scroll_anchor();
+                self.pause_selection_follow();
             }
             return;
         }
         self.selection_press = None;
-        self.selection_drag_position = Some(event.position);
-        self.release_viewport_for_selection();
+        self.hold_viewport_for_selection(event.position);
         cx.notify();
     }
 
-    /// Handle a move while a text-less press is pending. True once it has
-    /// become a selection drag, false while it is still a click or was
-    /// abandoned (button released, or another control started its own drag).
-    fn promote_selection_press(
-        &mut self,
-        press: PendingSelectionPress,
-        event: &MouseMoveEvent,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if !event.dragging() || cx.has_active_drag() {
-            self.resume_following_after_selection_press(cx);
-            return false;
-        }
-        let travel = event.position - press.position;
-        if f32::from(travel.x).hypot(f32::from(travel.y)) < SELECTION_PRESS_SLOP_PX {
-            self.selection_press = Some(press);
-            return false;
-        }
-        crate::markdown::selection::begin(&press.key, press.offset);
-        self.cancel_user_hold();
-        self.release_viewport_for_selection();
-        true
-    }
-
-    pub(super) fn cancel_selection_press(&mut self, cx: &mut Context<Self>) {
-        if self.selection_press.take().is_some() {
-            self.resume_following_after_selection_press(cx);
-        }
-    }
-
-    fn resume_following_after_selection_press(&mut self, cx: &mut Context<Self>) {
-        if self.pinned && motion::reduced_motion(cx) {
-            self.list.scroll_to_end();
-        }
-        cx.notify();
-    }
-
-    fn release_viewport_for_selection(&mut self) {
+    fn hold_viewport_for_selection(&mut self, position: Point<Pixels>) {
+        self.selection_drag_position = Some(position);
         self.discard_pending_viewport();
         self.user_collapse_scroll = None;
-        self.stop_automatic_scrolling();
+        self.pause_selection_follow();
+    }
+
+    fn pause_selection_follow(&mut self) {
+        self.scroll_anim = None;
+        self.spring_last_tick = None;
+        self.own_turn_last_tick = None;
         self.materialize_scroll_anchor();
     }
 
-    pub(super) fn on_selection_mouse_up(
-        &mut self,
-        _event: &MouseUpEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn finish_selection_gesture(&mut self, cx: &mut Context<Self>) {
         let was_selecting = self.selection_drag_position.is_some();
-        self.cancel_selection_press(cx);
+        if self.selection_press.take().is_none() && !was_selecting {
+            return;
+        }
         self.stop_selection_scroll();
-        if let Some(_text) = crate::markdown::selection::end_active_drag() {
+        if was_selecting && let Some(_text) = crate::markdown::selection::end_active_drag() {
             // X11 middle-click paste parity, including the case where the
             // anchor row has virtualized away and cannot receive mouse-up.
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             cx.write_to_primary(ClipboardItem::new_string(_text));
         }
-        if was_selecting {
-            self.last_scroll_distance = self.distance_from_bottom();
-            self.show_jump_button =
-                jump_visibility(self.show_jump_button, self.last_scroll_distance);
-            cx.notify();
+        self.last_scroll_distance = self.distance_from_bottom();
+        self.show_jump_button = jump_visibility(self.show_jump_button, self.last_scroll_distance);
+        if self.pinned {
+            if motion::reduced_motion(cx) {
+                self.list.scroll_to_end();
+                self.last_scroll_distance = 0.0;
+                self.show_jump_button = false;
+            } else {
+                self.wake_spring();
+            }
         }
+        cx.notify();
     }
 
     pub(super) fn stop_selection_scroll(&mut self) {
@@ -154,7 +143,7 @@ impl Transcript {
 
     pub(super) fn step_selection_scroll(&mut self, cx: &mut Context<Self>) {
         if !crate::markdown::selection::is_dragging() {
-            self.stop_selection_scroll();
+            self.finish_selection_gesture(cx);
             return;
         }
         let Some(position) = self.selection_drag_position else {
@@ -169,12 +158,10 @@ impl Transcript {
         // moving it again. This is what lets a stationary edge pointer consume
         // successive virtualized rows.
         render::update_drag_at(position);
-        self.begin_scroll_navigation();
         self.list.scroll_by(px(step));
         self.last_scroll_distance = self.distance_from_bottom();
         self.show_jump_button = jump_visibility(self.show_jump_button, self.last_scroll_distance);
         cx.notify();
         self.schedule_selection_scroll(cx);
     }
-
 }

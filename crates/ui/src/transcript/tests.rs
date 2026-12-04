@@ -3389,7 +3389,6 @@ mod user_fold_scroll {
     fn selection_holds_live_follow_only_until_left_mouse_up() {
         let _selection = crate::markdown::selection::test_state_lock();
         with_window(|transcript, window, cx| {
-            motion::set_reduced_motion(cx, true);
             let original = "Original reply text.\n\n".repeat(40);
             let appended = original.clone() + &"More reply text.\n\n".repeat(40);
             let entries = |text| {
@@ -3399,7 +3398,14 @@ mod user_fold_scroll {
                     vec![text_part("text", text)],
                 )]
             };
-            for (from_gap, drag) in [(true, false), (false, false), (true, true), (false, true)] {
+            for (from_gap, drag, reduced_motion) in [
+                (true, false, true),
+                (false, false, true),
+                (true, true, true),
+                (false, true, true),
+                (true, true, false),
+            ] {
+                motion::set_reduced_motion(cx, reduced_motion);
                 transcript.update(cx, |this, cx| {
                     this.rail_enabled = false;
                     this.pinned = true;
@@ -3411,26 +3417,9 @@ mod user_fold_scroll {
                 let start =
                     bounds.origin + gpui::point(px(if from_gap { -8.0 } else { 1.0 }), px(8.0));
                 let end = start + gpui::point(px(90.0), px(0.0));
-                selection_mouse(
-                    window,
-                    gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
-                        button: MouseButton::Left,
-                        position: start,
-                        click_count: 1,
-                        ..Default::default()
-                    }),
-                    cx,
-                );
+                press_selection(window, start, cx);
                 if drag {
-                    selection_mouse(
-                        window,
-                        gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
-                            position: end,
-                            pressed_button: Some(MouseButton::Left),
-                            ..Default::default()
-                        }),
-                        cx,
-                    );
+                    move_selection(window, end, cx);
                     assert!(crate::markdown::selection::selected_text().is_some());
                 }
                 transcript.update(cx, |this, cx| feed(this, entries(&appended), cx));
@@ -3439,16 +3428,21 @@ mod user_fold_scroll {
                     transcript.read(cx).distance_from_bottom() > 70.0,
                     "the live tail advanced while the left button was held (gap={from_gap}, drag={drag})"
                 );
-                selection_mouse(
-                    window,
-                    gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
-                        button: MouseButton::Left,
-                        position: if drag { end } else { start },
-                        ..Default::default()
-                    }),
-                    cx,
-                );
+                let release = if !drag {
+                    start
+                } else if from_gap {
+                    gpui::point(px(-1.0), end.y)
+                } else {
+                    end
+                };
+                release_selection(window, release, cx);
                 draw(window, cx);
+                if !reduced_motion {
+                    for _ in 0..80 {
+                        tick(&transcript, window, cx);
+                    }
+                }
+                assert!(!transcript.read(cx).selection_holds_viewport());
                 let resumed =
                     transcript.read(cx).pinned && transcript.read(cx).distance_from_bottom() <= 0.5;
                 clear_transcript_selection();
@@ -3458,6 +3452,55 @@ mod user_fold_scroll {
                 );
             }
         });
+    }
+
+    fn press_selection(
+        window: gpui::WindowHandle<CachedTranscript>,
+        position: Point<Pixels>,
+        cx: &mut gpui::App,
+    ) {
+        selection_mouse(
+            window,
+            gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                click_count: 1,
+                ..Default::default()
+            }),
+            cx,
+        );
+    }
+
+    fn move_selection(
+        window: gpui::WindowHandle<CachedTranscript>,
+        position: Point<Pixels>,
+        cx: &mut gpui::App,
+    ) {
+        selection_mouse(
+            window,
+            gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                position,
+                pressed_button: Some(MouseButton::Left),
+                ..Default::default()
+            }),
+            cx,
+        );
+    }
+
+    fn release_selection(
+        window: gpui::WindowHandle<CachedTranscript>,
+        position: Point<Pixels>,
+        cx: &mut gpui::App,
+    ) {
+        selection_mouse(
+            window,
+            gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                button: MouseButton::Left,
+                position,
+                ..Default::default()
+            }),
+            cx,
+        );
     }
 
     fn selection_mouse(
@@ -3507,34 +3550,9 @@ mod user_fold_scroll {
                 let start =
                     first.origin + gpui::point(px(if from_gap { -8.0 } else { 1.0 }), px(8.0));
                 let end = gpui::point(second.right() - px(1.0), second.top() + px(8.0));
-                selection_mouse(
-                    window,
-                    gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
-                        button: MouseButton::Left,
-                        position: start,
-                        click_count: 1,
-                        ..Default::default()
-                    }),
-                    cx,
-                );
-                selection_mouse(
-                    window,
-                    gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
-                        position: end,
-                        pressed_button: Some(MouseButton::Left),
-                        ..Default::default()
-                    }),
-                    cx,
-                );
-                selection_mouse(
-                    window,
-                    gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
-                        button: MouseButton::Left,
-                        position: end,
-                        ..Default::default()
-                    }),
-                    cx,
-                );
+                press_selection(window, start, cx);
+                move_selection(window, end, cx);
+                release_selection(window, end, cx);
                 let selected = crate::markdown::selection::selected_text();
                 clear_transcript_selection();
                 assert_eq!(selected.as_deref(), Some("First message.\nSecond message."));
@@ -3546,6 +3564,8 @@ mod user_fold_scroll {
     fn pending_gutter_drag_keeps_message_offset_across_markdown_completion() {
         let _selection = crate::markdown::selection::test_state_lock();
         with_window(|transcript, window, cx| {
+            let settings_dir = tempfile::tempdir().unwrap();
+            crate::settings::init(Default::default(), settings_dir.path(), cx);
             let text = "**Original** response text.";
             let entries = |status| vec![assistant("reply", status, vec![text_part("text", text)])];
             transcript.update(cx, |this, cx| {
@@ -3555,41 +3575,18 @@ mod user_fold_scroll {
             draw(window, cx);
             let before = render::selection_test_bounds("reply#text.0:0");
             let start = before.origin + gpui::point(px(-8.0), px(8.0));
-            selection_mouse(
-                window,
-                gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
-                    button: MouseButton::Left,
-                    position: start,
-                    click_count: 1,
-                    ..Default::default()
-                }),
-                cx,
-            );
+            press_selection(window, start, cx);
             transcript.update(cx, |this, cx| {
                 feed(this, entries(MessageStatus::Complete), cx);
                 assert!(matches!(this.rows[0].kind, RowKind::Markdown { .. }));
             });
+            crate::settings::set_transcript_width(560.0, cx);
             draw(window, cx);
             let after = render::selection_test_bounds("reply#text.0:0");
+            assert_ne!(before.origin.x, after.origin.x);
             let end = after.origin + gpui::point(px(110.0), px(8.0));
-            selection_mouse(
-                window,
-                gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
-                    position: end,
-                    pressed_button: Some(MouseButton::Left),
-                    ..Default::default()
-                }),
-                cx,
-            );
-            selection_mouse(
-                window,
-                gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
-                    button: MouseButton::Left,
-                    position: end,
-                    ..Default::default()
-                }),
-                cx,
-            );
+            move_selection(window, end, cx);
+            release_selection(window, end, cx);
             let selected = crate::markdown::selection::selected_text();
             clear_transcript_selection();
             assert!(
