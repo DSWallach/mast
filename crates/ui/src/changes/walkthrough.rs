@@ -1284,7 +1284,7 @@ pub(crate) fn snapshot_fixture(cx: &mut App) -> Entity<impl Render + use<>> {
 }
 
 #[cfg(feature = "snapshot")]
-pub(crate) fn snapshot_fixture_with_changes(populated: bool, cx: &mut App) -> Entity<impl Render + use<>> {
+pub(crate) fn snapshot_fixture_with_changes(populated: bool, cx: &mut App) -> Entity<Walkthrough> {
     // The populated fixture walks every file of its diff, so Compact's
     // current-step list and the risk chip have several steps to show; the
     // bare one keeps its single step for the macOS baselines.
@@ -1567,6 +1567,35 @@ mod tests {
                 "{id:?}"
             );
         }
+    }
+
+    /// The review pane in a narrow page (the right sidebar) stacks above
+    /// the diff at full width; a wide page keeps it beside the diff.
+    #[cfg(feature = "snapshot")]
+    #[gpui::test]
+    fn a_narrow_page_stacks_the_review_pane_over_the_diff(cx: &mut gpui::TestAppContext) {
+        struct Host(Entity<Walkthrough>);
+        impl Render for Host {
+            fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(self.0.clone())
+            }
+        }
+        cx.update(|cx| {
+            gpui_base::init(cx);
+            cx.set_global(Theme::light());
+        });
+        let (_, vcx) = cx.add_window_view(|_, cx| Host(snapshot_fixture_with_changes(true, cx)));
+        let pane_width = |vcx: &mut gpui::VisualTestContext, width: f32| {
+            vcx.simulate_resize(gpui::size(px(width), px(800.0)));
+            for _ in 0..3 {
+                vcx.update(|window, cx| window.draw(cx).clear());
+                vcx.run_until_parked();
+            }
+            f32::from(vcx.debug_bounds("review-pane").expect("review pane").size.width)
+        };
+        assert!(pane_width(vcx, 600.0) > 560.0, "the narrow page stacks the pane at full width");
+        assert!((pane_width(vcx, 1200.0) - pane::PANE_WIDTH).abs() < 2.0, "a wide page keeps it beside the diff");
+        assert!(pane_width(vcx, 600.0) > 560.0, "narrowing again stacks it again");
     }
 
     #[gpui::test]
