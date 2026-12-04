@@ -1302,17 +1302,26 @@ async fn agents_are_scoped_to_their_chat_and_folders() {
     .await
     .unwrap_err();
     assert!(err.contains("artifact/denied"), "{err}");
-    // A key is required.
-    std::fs::write(rig.worktree.join("p.md"), "x").unwrap();
-    let err = tool(
-        &rig,
-        &rig.token,
-        "artifact_publish",
-        json!({ "path": "p.md", "title": "P", "note": "n" }),
-    )
-    .await
-    .unwrap_err();
+    // An omitted key is derived from the call, the turn and the file's
+    // bytes: a retry replays the same revision, an edited file is a new one.
+    std::fs::write(rig.worktree.join("keyless.md"), "one").unwrap();
+    let keyless = json!({ "path": "keyless.md", "title": "Keyless", "note": "n" });
+    let first = publish(&rig, &rig.token, keyless.clone()).await;
+    let retry = publish(&rig, &rig.token, keyless.clone()).await;
+    assert_eq!(first["artifactId"], retry["artifactId"]);
+    assert_eq!(first["revision"], retry["revision"]);
+    std::fs::write(rig.worktree.join("keyless.md"), "two").unwrap();
+    let edited = publish(&rig, &rig.token, keyless).await;
+    assert_eq!(first["artifactId"], edited["artifactId"]);
+    assert_ne!(first["revision"], edited["revision"]);
+    // An argument error names the required fields and an example.
+    let err = tool(&rig, &rig.token, "artifact_publish", json!({ "title": "P" }))
+        .await
+        .unwrap_err();
     assert!(err.contains("artifact/invalid"), "{err}");
+    assert!(err.contains("Usage of artifact_publish"), "{err}");
+    assert!(err.contains("example:"), "{err}");
+    std::fs::write(rig.worktree.join("p.md"), "x").unwrap();
     // Each chat publishes into its own item: the same title from the other
     // item's chat is a different artifact in another folder.
     let mine = publish(

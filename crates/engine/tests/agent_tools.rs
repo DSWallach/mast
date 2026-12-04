@@ -4082,20 +4082,44 @@ async fn first_guess_calls_succeed_or_say_exactly_what_to_pass() {
         reasked["userActionRequestId"].as_str().unwrap()
     ));
 
-    // Create-style tools keep their key but say exactly what is missing.
-    let err = call(
+    // Create-style tools derive an omitted key from the call and the turn:
+    // the same call in the same turn replays, a later turn is a new change.
+    let asked = call(
         "work_outline_create_user_action_request",
         json!({ "request": "No key, no dedupeKey" }),
     )
     .await
-    .unwrap_err();
-    assert!(err.contains("idempotencyKey is required"), "{err}");
-    assert!(err.contains("dedupeKey"), "{err}");
-    assert!(
-        err.contains("Usage of work_outline_create_user_action_request"),
-        "{err}"
-    );
-    assert!(err.contains("example:"), "{err}");
+    .unwrap();
+    let asked_again = call(
+        "work_outline_create_user_action_request",
+        json!({ "request": "No key, no dedupeKey" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(asked["userActionRequestId"], asked_again["userActionRequestId"]);
+    let later_lease = rig
+        .core
+        .sessions
+        .agent_tokens()
+        .mint(CHAT, "run-2", SPACE, &rig.core.device_id);
+    let asked_later = tool(
+        &rig,
+        later_lease.token(),
+        "work_outline_create_user_action_request",
+        json!({ "request": "No key, no dedupeKey" }),
+    )
+    .await
+    .unwrap();
+    assert_ne!(asked["userActionRequestId"], asked_later["userActionRequestId"]);
+    drop(later_lease);
+    for id in [&asked["userActionRequestId"], &asked_later["userActionRequestId"]] {
+        call(
+            "work_outline_resolve_user_action_request",
+            json!({ "requestId": id }),
+        )
+        .await
+        .unwrap();
+    }
     let err = call("work_outline_create_user_action_request", json!({}))
         .await
         .unwrap_err();
@@ -4104,11 +4128,20 @@ async fn first_guess_calls_succeed_or_say_exactly_what_to_pass() {
     assert!(err.contains("optional: kind"), "{err}");
     assert!(err.contains("detail (context for the user)"), "{err}");
     assert!(err.contains("example: {\"request\""), "{err}");
-    let err = call("work_outline_create_child", json!({ "title": "x" }))
+    let keyless = call("work_outline_create_child", json!({ "title": "Keyless", "parentWorkItemId": root }))
+        .await
+        .unwrap();
+    let keyless_retry = call("work_outline_create_child", json!({ "parentWorkItemId": root, "title": "Keyless" }))
+        .await
+        .unwrap();
+    assert_eq!(keyless["workItemId"], keyless_retry["workItemId"]);
+    // A work-outline argument error carries the usage too.
+    let err = call("work_outline_create_child", json!({ "title": " " }))
         .await
         .unwrap_err();
-    assert!(err.contains("idempotencyKey is required"), "{err}");
     assert!(err.contains("Usage of work_outline_create_child"), "{err}");
+    assert!(err.contains("required: title"), "{err}");
+    assert!(err.contains("example: {\"title\""), "{err}");
     let err = call(
         "work_outline_propose_instruction",
         json!({ "idempotencyKey": "k" }),
@@ -11464,13 +11497,7 @@ async fn command_and_background_errors_name_the_missing_field_and_show_a_full_ca
             "run_command",
             json!({"idempotencyKey":"status-1"}),
             "missing field `command`",
-            r#"{"command":"git status --short","idempotencyKey":"status-1"}"#,
-        ),
-        (
-            "run_command",
-            json!({"command":"git status --short"}),
-            "idempotencyKey is required",
-            r#"{"command":"git status --short","idempotencyKey":"status-1"}"#,
+            r#"{"command":"git status --short"}"#,
         ),
     ] {
         let err = tool(&rig, lease.token(), name, arguments)

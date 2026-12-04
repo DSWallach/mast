@@ -51,8 +51,8 @@ Chats: reference by id, unique prefix, or exact title; `whoami` is yours. `send_
 the reply once that turn finishes; answer an `awaitingInput` chat with \
 `respond_to_input`.\n\
 \n\
-Work Outline tools (`work_outline_*`) manage your item and descendants. Mutations and `create_chat` need an idempotency key: reuse it for retries, \
-use a new key for a new change.\n\
+Work Outline tools (`work_outline_*`) manage your item and descendants. Mutations and `create_chat` take an optional idempotency key: omitted, Mast \
+derives one per turn; pass your own to retry in a later turn.\n\
 \n\
 Coordinating: `create_chat` with `workItemId` (your item or a descendant) \
 and a `prompt` runs work. Workers can use `report_to_parent`; use \
@@ -436,6 +436,43 @@ mod catalog_tests {
             assert_eq!(schema["type"], "object", "{}", tool.name);
             assert_portable(schema);
         }
+    }
+
+    /// C09: the compact schema drops field descriptions and `anyOf`, so the
+    /// description itself must name every required field and alternative.
+    #[tokio::test]
+    async fn compact_descriptions_name_every_required_field() {
+        let tools = agent_tools(Arc::new(CatalogEngine::default()));
+        let mut definitions = tools.list();
+        definitions.extend(crate::tools::tool_catalog::peer_catalog());
+        for mut tool in definitions {
+            let alternatives: Vec<String> = tool.input_schema["anyOf"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|alternative| alternative["required"].as_array().cloned().unwrap_or_default())
+                .filter_map(|name| name.as_str().map(str::to_owned))
+                .collect();
+            ToolCatalogProfile::Compact.shape(&mut tool);
+            let required = tool.input_schema["required"].as_array().cloned().unwrap_or_default();
+            for name in required.iter().filter_map(Value::as_str).map(str::to_owned).chain(alternatives) {
+                assert!(
+                    tool.description.contains(&name),
+                    "{}: compact description does not name required {name}: {}",
+                    tool.name,
+                    tool.description
+                );
+            }
+        }
+        // The Full profile keeps descriptions as written.
+        let mut publish = tools
+            .list()
+            .into_iter()
+            .find(|tool| tool.name == "artifact_publish")
+            .expect("artifact_publish is listed");
+        publish.description = "Publish a file.";
+        ToolCatalogProfile::Full.shape(&mut publish);
+        assert_eq!(publish.description, "Publish a file.");
     }
 
     #[tokio::test]

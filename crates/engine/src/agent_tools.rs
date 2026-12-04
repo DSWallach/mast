@@ -2087,18 +2087,49 @@ impl AgentToolsService {
             _ => {}
         }
         let context = self.call_context(params)?;
-        let arguments = agent_tools::normalize_arguments(&params.tool, &params.arguments);
+        let mut arguments = agent_tools::normalize_arguments(&params.tool, &params.arguments);
+        // A mutation that omits its key gets one derived from the call, the
+        // chat and the turn: a same-turn retry replays, a later turn is new.
+        agent_tools::fill_turn_idempotency_key(
+            &params.tool,
+            &context.grant.chat_id,
+            &context.grant.run_id,
+            &mut arguments,
+        );
+        // A command run without a key gets a fresh one, returned in its
+        // state: the same command twice in one turn runs twice.
+        if params.tool == tools::RUN_COMMAND
+            && !agent_tools::has_explicit_key(&arguments)
+            && let Some(object) = arguments.as_object_mut()
+        {
+            object.remove("idempotencyKey");
+            object.insert(
+                "idempotencyKey".into(),
+                Value::String(format!("run-{}", uuid::Uuid::new_v4().simple())),
+            );
+        }
         // Reminder tracking is disabled along with the watcher. In particular,
         // ordinary tool calls must not retain per-chat state indefinitely.
         let result = self.dispatch(&context, &params.tool, &arguments);
-        result
-            .map_err(|error| match error {
-                AgentToolError::Refused {
-                    code: AgentToolErrorCode::Invalid,
-                    message,
-                } => AgentToolError::invalid(agent_tools::with_usage(&params.tool, &message)),
-                other => other,
-            })
+        result.map_err(|error| match error {
+            AgentToolError::Refused {
+                code: AgentToolErrorCode::Invalid,
+                message,
+            } => AgentToolError::invalid(agent_tools::with_usage(&params.tool, &message)),
+            AgentToolError::WorkOutline(mut error)
+                if error.code == mast_proto::WorkOutlineErrorCode::Invalid =>
+            {
+                error.message = agent_tools::with_usage(&params.tool, &error.message);
+                AgentToolError::WorkOutline(error)
+            }
+            AgentToolError::Artifact(mut error)
+                if error.code == mast_proto::ArtifactErrorCode::Invalid =>
+            {
+                error.message = agent_tools::with_usage(&params.tool, &error.message);
+                AgentToolError::Artifact(error)
+            }
+            other => other,
+        })
     }
 
     /// Admit a mutation the MCP server runs for an agent through the engine
@@ -3304,7 +3335,17 @@ impl AgentToolsService {
         if status.is_none() && !waiting_changed {
             return Err(AgentToolError::invalid("Provide status or waitingUntil"));
         }
-        let operation_id = if waiting_changed { context.operation_id(arguments)? } else { context.operation_id_or_derived(arguments, || {
+        // A waiting change derives per turn: the same call in one turn replays,
+        // a later turn sets it again.
+        let operation_id = if waiting_changed { context.operation_id_or_derived(arguments, || {
+            Ok(agent_tools::turn_idempotency_key(
+                tools::SET_STATUS,
+                &context.grant.chat_id,
+                &context.grant.run_id,
+                arguments,
+                &[],
+            ))
+        })? } else { context.operation_id_or_derived(arguments, || {
             let updated = context.row_stamp(
                 mast_doc::work_outline::KIND_WORK_ITEMS,
                 &target,
