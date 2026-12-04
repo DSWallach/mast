@@ -626,7 +626,7 @@ impl WorkItemDetails {
                     )
                     .absolute()
                     .size_0()
-                }),
+                })
                 .child(pane_column),
         )
         .into_any_element()
