@@ -11498,8 +11498,11 @@ fn wake_count(rig: &Rig, chat: &str, id: &str) -> usize {
 /// queue before the dispatch writes it as an entry, so for a moment after
 /// `wake_count` saw it the wake is in neither place.
 async fn wake_text(rig: &Rig, chat: &str, id: &str) -> String {
-    wait_for(|| wake_text_of(rig, chat, id).is_some(), "the wake to be readable").await;
-    wake_text_of(rig, chat, id).unwrap()
+    // Keep the text from the read that saw it: a later read can fall in the
+    // gap again.
+    let mut text = None;
+    wait_for(|| { text = wake_text_of(rig, chat, id); text.is_some() }, "the wake to be readable").await;
+    text.unwrap()
 }
 
 fn wake_text_of(rig: &Rig, chat: &str, id: &str) -> Option<String> {
@@ -11900,7 +11903,8 @@ async fn a_remote_job_wait_that_times_out_wakes_the_chat_with_what_the_exit_code
     let key = unique_key("remote-wait");
     let command = "scripts/remote-cargo.sh wait david@100.76.3.65 mast-job 1";
     let started = tool(&rig, lease.token(), "run_command", json!({ "idempotencyKey": key, "command": command })).await.unwrap();
-    assert_eq!(started["state"], "running");
+    // The stand-in exits at once, so under load it can be done before the call returns.
+    assert!(matches!(started["state"].as_str(), Some("running" | "exited")), "{started}");
     let id = wake_message_id(CHAT, &key);
     wait_for(|| wake_count(&rig, CHAT, &id) == 1, "the exit wake").await;
     let text = wake_text(&rig, CHAT, &id).await;
