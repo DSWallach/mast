@@ -849,7 +849,8 @@ impl RegistryDoc {
         let unchanged = existing.as_ref().is_some_and(|row| {
             field::<String>(row, "manifestHash").as_deref() == Some(manifest.as_str())
         }) && current.is_some();
-        let nonce = format!("{}/{}", self.device_id, self.next_hlc());
+        let clock = self.next_hlc();
+        let nonce = format!("{}/{clock}", self.device_id);
         let revision = if unchanged {
             current.clone().unwrap_or_default()
         } else {
