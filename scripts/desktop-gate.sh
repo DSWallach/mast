@@ -4,7 +4,8 @@
 # Usage: scripts/desktop-gate.sh <host> [seconds]   (runs itself on <host> over ssh -o BatchMode=yes)
 #        scripts/desktop-gate.sh --local [seconds]  (measures this machine)
 #
-# Busy when memory use is above DESKTOP_GATE_MEM_PCT (75) or CPU use is above DESKTOP_GATE_CPU_PCT (190),
+# Busy when memory use is above DESKTOP_GATE_MEM_PCT (85; was 75 until 2026-12-03, D-112) or CPU use
+# is above DESKTOP_GATE_CPU_PCT (190),
 # both averaged over [seconds] (a whole number, at least 1; default DESKTOP_GATE_SECS, else 5; was 30
 # until 2026-12-03, D-110). CPU is the /proc/stat delta across the window; memory is the mean of
 # /proc/meminfo read at its start and at its end. The [seconds] argument wins over DESKTOP_GATE_SECS.
@@ -26,14 +27,21 @@ set -eu
 
 # The averaging window in seconds (D-110: 5 s). The only place the default is set.
 WINDOW=${DESKTOP_GATE_SECS:-5}
+# Memory admission threshold, percent used (D-112: 85, was 75; the desktop's fast swap absorbs
+# overshoot). The only place the default is set.
+MEM_PCT=${DESKTOP_GATE_MEM_PCT:-85}
+# CPU admission threshold, percent of the physical cores (190 = 95% of 24 threads on the desktop).
+# The only place the default is set.
+CPU_PCT=${DESKTOP_GATE_CPU_PCT:-190}
 
 GATE=$(cat <<'EOF'
 secs=$1
 stat=${DESKTOP_GATE_STAT:-/proc/stat}
 meminfo=${DESKTOP_GATE_MEMINFO:-/proc/meminfo}
 cpuinfo=${DESKTOP_GATE_CPUINFO:-/proc/cpuinfo}
-cpu_max=${DESKTOP_GATE_CPU_PCT:-190}
-mem_max=${DESKTOP_GATE_MEM_PCT:-75}
+# Set by the caller below from CPU_PCT and MEM_PCT.
+cpu_max=${DESKTOP_GATE_CPU_PCT:-}
+mem_max=${DESKTOP_GATE_MEM_PCT:-}
 for v in "$secs" "$cpu_max" "$mem_max"; do
     case $v in ('' | *[!0-9]*) echo "error: not a whole number: '$v'"; exit 2 ;; esac
 done
@@ -82,11 +90,11 @@ EOF
 
 if [ "${1:-}" = --local ]; then
     shift
-    exec sh -c "$GATE" sh "${1:-$WINDOW}"
+    DESKTOP_GATE_CPU_PCT=$CPU_PCT DESKTOP_GATE_MEM_PCT=$MEM_PCT exec sh -c "$GATE" sh "${1:-$WINDOW}"
 fi
 [ $# -ge 1 ] || { sed -n '4,5p' "$0" >&2; exit 2; }
 host=$1 secs=${2:-$WINDOW}
 case $secs in ('' | *[!0-9]*) echo "error: not a whole number: '$secs'" >&2; exit 2 ;; esac
 [ "$secs" -ge 1 ] || { echo "error: the window must be at least 1 second, got '$secs'" >&2; exit 2; }
 printf '%s\n' "$GATE" | ssh -o BatchMode=yes -o ConnectTimeout=10 "$host" \
-    "DESKTOP_GATE_CPU_PCT=${DESKTOP_GATE_CPU_PCT:-190} DESKTOP_GATE_MEM_PCT=${DESKTOP_GATE_MEM_PCT:-75} sh -s $secs"
+    "DESKTOP_GATE_CPU_PCT=$CPU_PCT DESKTOP_GATE_MEM_PCT=$MEM_PCT sh -s $secs"
