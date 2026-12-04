@@ -3587,26 +3587,8 @@ impl OrchestratorWakes {
             if final_intent.is_some() && worker.device_id != self.inner.doc_host.device_id() {
                 return Err("worker is hosted on another device; final handback remains pending".into());
             }
-            let parent_id = worker
-                .parent_chat_id
-                .clone()
-                .filter(|p| p != from)
-                .ok_or("this chat has no parent chat, so there is nobody to report to")?;
-            if let Some(intent) = final_intent
-                && (intent.parent_chat_id != parent_id || worker.space_id.as_deref() != Some(intent.space_id.as_str()))
-            {
-                return Err("worker parent or Space changed since final handback".into());
-            }
-            let parent = self
-                .inner
-                .workspace
-                .chat(&parent_id)
-                .ok()
-                .flatten()
-                .ok_or("the parent chat no longer exists")?;
-            if parent.archived {
-                return Err("the parent chat is archived; hand off or unarchive it before reporting".into());
-            }
+            let parent = self.report_recipient(&worker, final_intent)?;
+            let parent_id = parent.id;
             if parent.space_id != worker.space_id {
                 return Err("the parent chat is in another Space; reports never cross Spaces".into());
             }
@@ -3657,7 +3639,7 @@ impl OrchestratorWakes {
                 let info = state.chats.entry(from.to_owned()).or_default();
                 info.title = worker.title.clone();
                 info.ticket = worker.linked_ticket_id.clone();
-                info.parent = Some(parent_id.clone());
+                info.parent = worker.parent_chat_id.clone();
                 let first = report.lines().next().unwrap_or_default();
                 let line = format!(
                     "{} — worker report: {}",
@@ -3706,6 +3688,60 @@ impl OrchestratorWakes {
             held_reason: status.hold_reason,
             next_delivery_at_ms: status.next_delivery_at_ms,
             truncated,
+        })
+    }
+
+    fn report_recipient(
+        &self,
+        worker: &mast_proto::Chat,
+        final_intent: Option<&FinalHandbackIntent>,
+    ) -> Result<mast_proto::Chat, String> {
+        let workspace = &self.inner.workspace;
+        let parent = worker.parent_chat_id.as_deref().filter(|id| *id != worker.id);
+        if let Some(intent) = final_intent
+            && (parent != Some(intent.parent_chat_id.as_str())
+                || worker.space_id.as_deref() != Some(intent.space_id.as_str()))
+        {
+            return Err("worker parent or Space changed since final handback".into());
+        }
+        let reason = match parent {
+            Some(id) => match workspace.chat(id).map_err(|error| format!("could not read the parent chat: {error}"))? {
+                Some(parent) if !parent.archived => return Ok(parent),
+                Some(_) => "the parent chat is archived",
+                None => "the parent chat no longer exists",
+            },
+            None => "this chat has no parent chat",
+        };
+        if final_intent.is_some() {
+            return Err(format!("{reason}; final handback remains pending"));
+        }
+        self.report_role_fallback(worker).ok_or_else(|| format!(
+            "{reason}; tried the Lead on the work item and its ancestors, then the Manager, but found no live recipient on this device"
+        ))
+    }
+
+    fn report_role_fallback(&self, worker: &mast_proto::Chat) -> Option<mast_proto::Chat> {
+        use mast_proto::StandingRoleKind::{Lead, Manager};
+
+        let workspace = &self.inner.workspace;
+        let space = worker.space_id.as_deref()?;
+        let item = workspace.chat_assigned_work_item(&worker.id, space)?;
+        let mut chain = Vec::new();
+        let mut scope = Some(item);
+        while let Some(item) = scope {
+            if chain.contains(&item) {
+                break;
+            }
+            scope = workspace.effective_work_item_parent(space, &item);
+            chain.push(item);
+        }
+        [Lead, Manager].into_iter().find_map(|role| {
+            chain.iter().find_map(|item| {
+                let id = workspace.standing_role_chat(role, item)?;
+                let chat = workspace.chat(&id).ok().flatten()?;
+                (chat.id != worker.id && !chat.archived && chat.space_id == worker.space_id
+                    && chat.device_id == self.inner.doc_host.device_id()).then_some(chat)
+            })
         })
     }
 
@@ -4471,6 +4507,54 @@ fn destination_parents(snapshot: &WorkOutlineSnapshot) -> HashMap<String, Vec<St
 #[cfg(test)]
 mod hand_off_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn worker_reports_fall_back_to_the_nearest_lead_then_manager() {
+        use mast_proto::{
+            AssignChatToWorkItemParams, CreateWorkItemParams, HarnessId, StandingRoleKind,
+            WorkOutlineMutation,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let core = crate::EngineCore::assemble(
+            root.path(), Arc::new(mast_harness::HarnessRegistry::new()), HarnessId::Mock, None,
+        ).unwrap();
+        let workspace = &core.workspace;
+        workspace.create_space("space", &core.device_id, root.path().to_str().unwrap(), None, false).unwrap();
+        let rpc = core.rpc_service();
+        let create = |id: &str, parent| rpc.work_outline().mutate(
+            &WorkOutlineMutation::CreateWorkItem(CreateWorkItemParams {
+                space_id: "space".into(), parent_work_item_id: parent, placement: Default::default(),
+                title: id.into(), description: None, status: None, operation_id: id.into(),
+            }),
+        ).unwrap().work_item_id.unwrap();
+        let project = create("project", None);
+        let cluster = create("cluster", Some(project.clone()));
+        let item = create("task", Some(cluster.clone()));
+        for chat in ["parent", "lead", "manager", "parentless"] {
+            workspace.create_chat(chat, Some("space"), None, None, None).unwrap();
+        }
+        workspace.create_chat_with_parent("worker", Some("space"), Some(&core.device_id), None, None, Some("parent".into())).unwrap();
+        for chat in ["worker", "parentless"] {
+            rpc.work_outline().mutate(&WorkOutlineMutation::AssignChatToWorkItem(AssignChatToWorkItemParams {
+                chat_id: chat.into(), work_item_id: item.clone(), operation_id: format!("assign-{chat}"),
+            })).unwrap();
+        }
+        workspace.adopt_standing_role(StandingRoleKind::Lead, &cluster, "lead", &[]).unwrap();
+        workspace.adopt_standing_role(StandingRoleKind::Manager, &project, "manager", &[]).unwrap();
+        let wakes = &core.orchestrator_wakes;
+        assert_eq!(wakes.report_to_parent("worker", "Progress").await.unwrap().parent_chat_id, "parent");
+        workspace.set_chat_archived("parent", true).unwrap();
+        assert_eq!(wakes.report_to_parent("worker", "Progress").await.unwrap().parent_chat_id, "lead");
+        assert_eq!(wakes.report_to_parent("parentless", "Progress").await.unwrap().parent_chat_id, "lead");
+        workspace.set_chat_archived("lead", true).unwrap();
+        assert_eq!(wakes.report_to_parent("worker", "Progress").await.unwrap().parent_chat_id, "manager");
+        workspace.set_chat_archived("manager", true).unwrap();
+        let error = wakes.report_to_parent("worker", "Progress").await.unwrap_err();
+        assert!(error.contains("parent chat is archived"), "{error}");
+        assert!(error.contains("tried the Lead on the work item and its ancestors, then the Manager"), "{error}");
+        core.shutdown().await;
+    }
 
     #[test]
     fn destination_selects_most_recent_enabled_live_coordinator() {
