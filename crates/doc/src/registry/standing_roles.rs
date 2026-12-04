@@ -4,11 +4,20 @@ use mast_proto::{
     standing_role_id,
 };
 
+mod space_manager;
+#[cfg(test)]
+#[path = "standing_roles/check_role_tests.rs"]
+mod check_role_tests;
+pub use space_manager::{MAX_SPACE_MANAGER_OPERATION_ID_LEN, SpaceManagerDisablePending, SpaceManagerToggle};
+use space_manager::FORMER_SPACE_MANAGER;
+
 pub const KIND_STANDING_ROLES: &str = "standingRoles";
 
 /// Newest chain entries kept on the role row so its op stays far under the
 /// registry op size limit. Superseded chats keep their own
-/// `standingRoleSuccessor` marker, so dropping old ids loses no visibility.
+/// `standingRoleSuccessor` marker, so dropping old ids loses no visibility,
+/// and a Space Manager holder keeps its `formerSpaceManagerOf` mark (see
+/// [`RegistryDoc::chat_was_space_manager`]).
 const MAX_CHAIN: usize = 64;
 
 /// Field on a chat row naming the chat a terminal hand-off made out of it.
@@ -41,20 +50,45 @@ struct RawStandingRole {
     read_only_ops: Vec<String>,
     #[serde(default)]
     pending_hand_off: Option<PendingStandingHandOff>,
+    /// The completion pass already ran for this role's item (final status sent,
+    /// sub-roles re-parented). Additive: older rows read as `false`.
+    #[serde(default)]
+    completion_notified: bool,
+    /// Set on a Space Manager that is turned off.
+    #[serde(default)]
+    disabled_at_ms: Option<i64>,
+    /// Space Manager: skip the bulk-change confirmation. Older rows: off.
+    #[serde(default)]
+    skip_bulk_confirmation: bool,
+}
+
+impl RawStandingRole {
+    /// The chat holding the role. A Space Manager that is turned off has
+    /// none, even when a concurrent adoption on another device wrote its
+    /// holder after the turn-off: fields merge last-writer-wins, and the
+    /// adoption must not bring a holder back over the turn-off.
+    fn holder(&self) -> Option<&str> {
+        if self.role == StandingRoleKind::SpaceManager && self.disabled_at_ms.is_some() {
+            return None;
+        }
+        self.current_chat_id.as_deref()
+    }
 }
 
 impl From<RawStandingRole> for StandingRole {
     fn from(raw: RawStandingRole) -> Self {
+        let current_chat_id = raw.holder().map(str::to_owned);
         Self {
             id: raw.id,
             role: raw.role,
             scope_item_id: raw.scope_item_id,
-            current_chat_id: raw.current_chat_id,
+            current_chat_id,
             chain: raw.chain,
             fallback_chain: raw.fallback_chain,
             state: raw.state,
             worker_model: raw.worker_model,
             read_only: raw.read_only,
+            disabled_at_ms: raw.disabled_at_ms,
         }
     }
 }
@@ -72,6 +106,16 @@ impl RegistryDoc {
         self.overlay_row(KIND_STANDING_ROLES, id)
             .and_then(|row| row_to::<RawStandingRole>(&row))
             .map(StandingRole::from)
+    }
+
+    /// Role id → `true` for each role that skips the bulk-change
+    /// confirmation (the Work Outline snapshot's map).
+    pub fn standing_role_bulk_skips(&self) -> std::collections::BTreeMap<String, bool> {
+        self.read_kind::<RawStandingRole>(KIND_STANDING_ROLES)
+            .into_iter()
+            .filter(|raw| raw.skip_bulk_confirmation)
+            .map(|raw| (raw.id, true))
+            .collect()
     }
 
     pub fn standing_roles(&self) -> Vec<StandingRole> {
@@ -100,7 +144,7 @@ impl RegistryDoc {
         // Decode and convert only the match: this runs on every agent call.
         self.read_kind::<RawStandingRole>(KIND_STANDING_ROLES)
             .into_iter()
-            .find(|raw| raw.current_chat_id.as_deref() == Some(chat_id))
+            .find(|raw| raw.holder() == Some(chat_id))
             .map(StandingRole::from)
     }
 
@@ -190,7 +234,13 @@ impl RegistryDoc {
     /// the role it holds, will hold (a reserved hand-off successor) or is
     /// first starting, read now. A Manager of a project that never chose is
     /// read-only; a chat that is no Manager is not.
+    ///
+    /// A Space Manager (holder, reserved successor or first start) always
+    /// runs read-only, so the hand-off and credit-fallback successors are too.
     pub fn manager_runs_read_only(&self, chat_id: &str) -> bool {
+        if self.chat_is_space_manager(chat_id) || self.chat_was_space_manager(chat_id) {
+            return true;
+        }
         if !self.chat_is_manager(chat_id) {
             return false;
         }
@@ -238,6 +288,7 @@ impl RegistryDoc {
                 state: StandingRoleState::Idle,
                 worker_model: None,
                 read_only: None,
+                disabled_at_ms: None,
             });
             role.worker_model = worker_model.cloned();
             self.check_manager_role_budget(scope_item_id, &role, "Changing the worker model")?;
@@ -374,6 +425,37 @@ impl RegistryDoc {
         self.adopt_standing_role_inner(role, scope_item_id, chat_id, fallback_chain, false)
     }
 
+    /// Put an existing chat into an item role (a Lead or Coordinator), with
+    /// the same checks as [`Self::adopt_standing_role`], and move it under
+    /// `parent_chat_id` (its parent role's chat) in the same batch, so it
+    /// reports where a started role would. The engine checks the launch
+    /// rules (depth, cap, scope, budget) first, under its launch gate.
+    pub fn adopt_item_role(
+        &mut self,
+        role: StandingRoleKind,
+        scope_item_id: &str,
+        chat_id: &str,
+        parent_chat_id: Option<&str>,
+    ) -> Result<StandingRole, String> {
+        let replay = self
+            .standing_role_by_id(&standing_role_id(role, scope_item_id))
+            .is_some_and(|existing| existing.current_chat_id.as_deref() == Some(chat_id));
+        // The caller checked the chat before taking the launch gate; check
+        // again in this batch, so a chat that gained a parent or became a
+        // side chat since is refused rather than re-parented.
+        if !replay {
+            let chat = self.chat(chat_id).map_err(|error| error.to_string())?.ok_or("the chat does not exist")?;
+            if chat.parent_chat_id.is_some() || chat.side_of.is_some() {
+                return Err("the chat now reports to another chat or is a side chat; choose a top-level chat".into());
+            }
+        }
+        let adopted = self.adopt_standing_role_inner(role, scope_item_id, chat_id, &[], false)?;
+        if !replay && let Some(parent) = parent_chat_id {
+            self.write(KIND_CHATS, chat_id, OpKind::Update, fields([("parentChatId", json!(parent))]));
+        }
+        Ok(adopted)
+    }
+
     /// Adopt the role's provisional first-start chat: the same checks as
     /// [`Self::adopt_standing_role`], plus the chat must carry this role's
     /// provisional marker, which the same batch clears so the chat appears
@@ -407,15 +489,28 @@ impl RegistryDoc {
         {
             return Ok(existing.clone());
         }
+        if role == StandingRoleKind::Manager {
+            self.check_project_manager_adoption(scope_item_id)
+                .map_err(|error| error.to_wire_message())?;
+        }
+        if role == StandingRoleKind::Coordinator {
+            self.check_project_coordinator_adoption(scope_item_id)
+                .map_err(|error| error.to_wire_message())?;
+        }
         StandingRoleModel::validate_chain(fallback_chain)?;
         let space_id = chat
             .space_id
             .clone()
             .ok_or("a role chat belongs to a Space")?;
-        match self.work_item_space(scope_item_id) {
-            Some(scope_space) if scope_space == space_id => {}
-            Some(_) => return Err("the scope item belongs to another Space".into()),
-            None => return Err("the scope item does not exist".into()),
+        if role == StandingRoleKind::SpaceManager {
+            // Scoped by the Space itself, not by a work item.
+            self.check_space_manager_adoption(scope_item_id, &chat)?;
+        } else {
+            match self.work_item_space(scope_item_id) {
+                Some(scope_space) if scope_space == space_id => {}
+                Some(_) => return Err("the scope item belongs to another Space".into()),
+                None => return Err("the scope item does not exist".into()),
+            }
         }
         let owner = self
             .space(&space_id)
@@ -435,8 +530,19 @@ impl RegistryDoc {
             return Err("an archived or superseded chat cannot hold a role".into());
         }
         let existed = existing.is_some();
+        // A Reviewer or Verifier whose chat is archived has left its item: a
+        // new check of the same kind takes the vacant row over. Only a chat
+        // read back as archived counts; a read error or a missing row keeps
+        // the holder, so the item never gets a second one by mistake.
+        let vacated_check = existing.as_ref().is_some_and(|existing| {
+            role.is_check_role()
+                && existing
+                    .current_chat_id
+                    .as_deref()
+                    .is_some_and(|holder| matches!(self.chat(holder), Ok(Some(chat)) if chat.archived))
+        });
         let record = match existing {
-            Some(existing) if existing.current_chat_id.is_some() => {
+            Some(existing) if existing.current_chat_id.is_some() && !vacated_check => {
                 return Err("role already has a different chat; rotate it instead".into());
             }
             Some(existing) => existing,
@@ -450,11 +556,42 @@ impl RegistryDoc {
                 state: StandingRoleState::Idle,
                 worker_model: None,
                 read_only: None,
+                disabled_at_ms: None,
             },
+        };
+        // A Space Manager's chain survives turning it off and on: a new
+        // holder continues it. Other roles start a fresh chain on adoption.
+        let mut trimmed = Vec::new();
+        let chain = if role == StandingRoleKind::SpaceManager {
+            let mut chain = record.chain.clone();
+            if chain.last().map(String::as_str) != Some(chat_id) {
+                chain.push(chat_id.to_owned());
+            }
+            if chain.len() > MAX_CHAIN {
+                trimmed.extend(chain.drain(..chain.len() - MAX_CHAIN));
+            }
+            chain
+        } else {
+            vec![chat_id.to_owned()]
+        };
+        // A Space Manager's new holder, the holder before it and any chat
+        // trimmed off the chain keep a mark of their own, so each stays
+        // read-only for good. A provisional chat's mark rides on its
+        // activation row below.
+        let space_manager = role == StandingRoleKind::SpaceManager;
+        let marks = if space_manager {
+            let holder = (!activate_provisional).then_some(chat_id);
+            let previous = record.chain.last().map(String::as_str).filter(|previous| *previous != chat_id);
+            self.space_manager_holder_marks(
+                scope_item_id,
+                holder.into_iter().chain(previous).chain(trimmed.iter().map(String::as_str)),
+            )
+        } else {
+            Vec::new()
         };
         let record = StandingRole {
             current_chat_id: Some(chat_id.to_owned()),
-            chain: vec![chat_id.to_owned()],
+            chain,
             ..record
         };
         // Adoption writes only what it changes: who holds the role, plus a
@@ -473,14 +610,19 @@ impl RegistryDoc {
         if !existed && !record.fallback_chain.is_empty() {
             role_set.insert("fallbackChain".to_owned(), json!(record.fallback_chain));
         }
+        // A new holder of a vacated role has not been told its item is
+        // complete: a reopened item completes again and tells it once more.
+        if existed && self.standing_role_completion_notified(role, scope_item_id) {
+            role_set.insert("completionNotified".to_owned(), json!(false));
+        }
         let mut rows = vec![(KIND_STANDING_ROLES, id, OpKind::Upsert, role_set)];
+        rows.extend(marks);
         if activate_provisional {
-            rows.push((
-                KIND_CHATS,
-                chat_id.to_owned(),
-                OpKind::Update,
-                fields([("standingRoleSuccessor", Value::Null)]),
-            ));
+            let mut activation = fields([("standingRoleSuccessor", Value::Null)]);
+            if space_manager {
+                activation.insert(FORMER_SPACE_MANAGER.into(), json!(scope_item_id));
+            }
+            rows.push((KIND_CHATS, chat_id.to_owned(), OpKind::Update, activation));
         }
         self.commit_rows(rows)?;
         Ok(record)
@@ -555,6 +697,9 @@ impl RegistryDoc {
             };
         }
         let Some(role) = self.standing_role_of_chat(from) else {
+            if self.disabled_space_manager_of_last_holder(from).is_some() {
+                return Err("the Space Manager is turned off; turn it on before handing it off".into());
+            }
             return Ok(None);
         };
         if from == to {
@@ -761,7 +906,7 @@ impl RegistryDoc {
             .map_err(|e| e.to_string())?
             .ok_or("destination chat does not exist")?;
         self.check_rotation_destination(&source, to, None)?;
-        let mut rows = Self::standing_role_rotation_rows(&mut record, from, to, true);
+        let mut rows = self.standing_role_rotation_rows(&mut record, from, to, true);
         rows.extend(self.sidebar_pin_transfer_rows(from, to));
         rows.push((
             KIND_CHATS,
@@ -782,7 +927,7 @@ impl RegistryDoc {
         archive: Option<bool>,
     ) -> Result<Vec<RegistryUpdate>, String> {
         if let Some((mut record, false)) = self.plan_standing_role_hand_off(from, to, None)? {
-            return Ok(Self::standing_role_rotation_rows(
+            return Ok(self.standing_role_rotation_rows(
                 &mut record,
                 from,
                 to,
@@ -905,6 +1050,7 @@ impl RegistryDoc {
     }
 
     fn standing_role_rotation_rows(
+        &self,
         record: &mut StandingRole,
         from: &str,
         to: &str,
@@ -912,10 +1058,22 @@ impl RegistryDoc {
     ) -> Vec<RegistryUpdate> {
         record.current_chat_id = Some(to.to_owned());
         record.chain.push(to.to_owned());
+        let mut trimmed = Vec::new();
         if record.chain.len() > MAX_CHAIN {
             let excess = record.chain.len() - MAX_CHAIN;
-            record.chain.drain(..excess);
+            trimmed.extend(record.chain.drain(..excess));
         }
+        // A Space Manager's holders, leaving or trimmed off the chain, keep
+        // a mark of their own so they stay read-only for good.
+        let space_manager = record.role == StandingRoleKind::SpaceManager;
+        let marks = if space_manager {
+            self.space_manager_holder_marks(
+                &record.scope_item_id,
+                std::iter::once(to).chain(trimmed.iter().map(String::as_str)),
+            )
+        } else {
+            Vec::new()
+        };
         record.state = StandingRoleState::Idle;
         // Only the holder fields: the settings on the row (read-only, worker
         // model, fallback chain, `readOnlyOps`) are never rewritten with the
@@ -927,7 +1085,10 @@ impl RegistryDoc {
         if archive {
             source_set.insert("archived".into(), json!(true));
         }
-        vec![
+        if space_manager {
+            source_set.insert(FORMER_SPACE_MANAGER.into(), json!(record.scope_item_id));
+        }
+        let mut rows = vec![
             (
                 KIND_STANDING_ROLES,
                 record.id.clone(),
@@ -935,7 +1096,9 @@ impl RegistryDoc {
                 role_set,
             ),
             (KIND_CHATS, from.to_owned(), OpKind::Update, source_set),
-        ]
+        ];
+        rows.extend(marks);
+        rows
     }
 
     /// Set the model a Manager's workers start on; `None` restores the
@@ -960,6 +1123,36 @@ impl RegistryDoc {
             id,
             OpKind::Update,
             fields([("workerModel", json!(worker_model))]),
+        )])
+    }
+
+    /// Whether the completion pass already ran for this role.
+    pub fn standing_role_completion_notified(&self, role: StandingRoleKind, scope_item_id: &str) -> bool {
+        let id = standing_role_id(role, scope_item_id);
+        self.overlay_row(KIND_STANDING_ROLES, &id)
+            .and_then(|row| row_to::<RawStandingRole>(&row))
+            .is_some_and(|raw| raw.completion_notified)
+    }
+
+    /// Record that the completion pass ran (`true`), or that the item
+    /// reopened so its next completion is told again (`false`); synced, so
+    /// it survives restarts and wake TTL expiry. Repeating it writes nothing.
+    pub fn set_standing_role_completion_notified(
+        &mut self,
+        role: StandingRoleKind,
+        scope_item_id: &str,
+        notified: bool,
+    ) -> Result<(), String> {
+        if self.standing_role_completion_notified(role, scope_item_id) == notified {
+            return Ok(());
+        }
+        let id = standing_role_id(role, scope_item_id);
+        self.standing_role_by_id(&id).ok_or("role does not exist")?;
+        self.commit_rows(vec![(
+            KIND_STANDING_ROLES,
+            id,
+            OpKind::Update,
+            fields([("completionNotified", json!(notified))]),
         )])
     }
 

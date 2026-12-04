@@ -3,6 +3,7 @@
 - [Getting started](getting-started.md)
 - [Work Outline](work-outline.md)
 - [Orchestrating and hand-off](orchestrating.md)
+- [Roles and role colours](roles.md)
 - [Review a change](review.md)
 - [Navigate code](code-navigation.md)
 - [Pop-out windows](popout-windows.md)

@@ -42,6 +42,9 @@ use mast_proto::work_outline_user_actions::{
 use serde_json::{Value, json};
 
 use super::instructions::{NewInstruction, check_instruction_text, checked_source};
+
+/// The refusal for an approval that left out `approvedText`.
+pub const APPROVED_TEXT_REQUIRED: &str = "approvedText is required: pass the instruction text to approve (the proposal's text, or your edit of it), e.g. {\"op\":\"approveWorkItemInstructionProposal\",\"proposalId\":\"<id>\",\"approvedText\":\"<text>\",\"operationId\":\"<uuid>\"}";
 use super::materialize::{actor_field, decode_instruction, i64_field, space_of, str_field};
 use super::*;
 
@@ -656,6 +659,14 @@ impl RegistryDoc {
                 .collect::<Vec<_>>();
             if blocking.is_empty() {
                 return Ok(Vec::new());
+            }
+            if actor.kind == WorkOutlineActorKind::Agent {
+                let mut ids: Vec<String> =
+                    blocking.iter().filter(|r| r.is_unresolved()).map(|r| r.id.clone()).collect();
+                if ids.is_empty() {
+                    ids = blocking.iter().map(|r| r.id.clone()).collect();
+                }
+                return Err(WorkOutlineError::open_user_action_requests_for_agent(&ids));
             }
             let count = blocking.iter().filter(|r| r.is_unresolved()).count().max(1);
             return Err(WorkOutlineError::open_user_action_requests(count));
@@ -1345,6 +1356,14 @@ impl RegistryDoc {
             .instruction_proposal(&p.proposal_id)
             .ok_or_else(|| not_found("Proposal not found"))?;
         self.require_space(&proposal.space_id)?;
+        // `approvedText` defaults to empty on the wire: name the missing
+        // field rather than reporting an instruction without text.
+        if proposal.action != ProposalAction::Remove
+            && proposal.status != InstructionProposalStatus::Approved
+            && p.approved_text.trim().is_empty()
+        {
+            return Err(invalid(APPROVED_TEXT_REQUIRED));
+        }
         if proposal.target.scope == ProposalTargetScope::ChildTemplate {
             return self.approve_template_instruction_proposal(p, &proposal, actor, now_ms);
         }
@@ -1996,6 +2015,11 @@ impl RegistryDoc {
                 {
                     return Some(Err(unauthorized("Only the user can approve a bulk change")));
                 }
+                if str_field(&row, "dedupeKey")
+                    .is_some_and(|key| key.starts_with("project-coordination:"))
+                {
+                    return Some(Err(unauthorized("Only the user can approve project coordination")));
+                }
                 let item_ok = str_field(&row, "workItemId")
                     .is_none_or(|item| self.item_in_space(&item, space));
                 ok_if(item_ok)
@@ -2261,6 +2285,7 @@ impl RegistryDoc {
                     && changes.inherit_parent_instructions.is_none()
                     && changes.external_sync_state.is_none()
                     && changes.is_project.is_none()
+                    && changes.coordination.is_none()
                     && changes.worker_destination.is_unchanged()
                     && changes.template.is_unchanged()
                     && changes.task_spec.is_unchanged();

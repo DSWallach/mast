@@ -505,7 +505,7 @@ async fn handoff_routes_to_the_source_host_and_requires_its_capability() {
     let tokens_a = core_a.sessions.agent_tokens();
     let tokens_b = core_b.sessions.agent_tokens();
     for (tokens, skip_bulk) in [(&tokens_a, true), (&tokens_b, false)] {
-        tokens.personal_assistant().set(&on_b);
+        tokens.personal_assistant().set(&on_b).unwrap();
         tokens
             .admin()
             .grant(&on_b.id, "handoff-space", None, skip_bulk);
@@ -537,7 +537,7 @@ async fn handoff_routes_to_the_source_host_and_requires_its_capability() {
         assert_eq!(grant.space_id, "handoff-space");
         assert_eq!(grant.skip_bulk_confirmation, skip_bulk);
     }
-    tokens_a.personal_assistant().set(&on_b);
+    tokens_a.personal_assistant().set(&on_b).unwrap();
     assert_eq!(
         client
             .call(methods::HAND_OFF_ORCHESTRATOR, params)
@@ -556,7 +556,7 @@ async fn handoff_routes_to_the_source_host_and_requires_its_capability() {
     core_b.workspace.import_chat_row(&on_b).unwrap();
     core_a.workspace.import_chat_row(&on_b).unwrap();
     for (tokens, skip_bulk) in [(&tokens_a, true), (&tokens_b, false)] {
-        tokens.personal_assistant().set(&on_b);
+        tokens.personal_assistant().set(&on_b).unwrap();
         tokens
             .admin()
             .grant(&on_b.id, "handoff-space", None, skip_bulk);
@@ -641,7 +641,7 @@ async fn verify_lost_forwarded_handoff(edited: bool, initially_absent: bool) {
     origin.workspace.upsert_device_row(&device);
     let tokens = origin.sessions.agent_tokens();
     let grant = (!initially_absent).then(|| tokens.admin().grant("source", "space", None, true));
-    let assistant = tokens.personal_assistant().set(&source);
+    let assistant = tokens.personal_assistant().set(&source).unwrap();
     drop(tokens);
 
     let host = Arc::new(LoseHandoffReply {
@@ -694,7 +694,7 @@ async fn verify_lost_forwarded_handoff(edited: bool, initially_absent: bool) {
     assert_eq!(tokens.personal_assistant().get(), Some(assistant.clone()));
     let edits = edited.then(|| {
         let grant = tokens.admin().grant("source", "space", None, false);
-        let assistant = tokens.personal_assistant().set(&source);
+        let assistant = tokens.personal_assistant().set(&source).unwrap();
         (grant, assistant)
     });
     assert!(
@@ -727,6 +727,7 @@ async fn verify_lost_forwarded_handoff(edited: bool, initially_absent: bool) {
             tokens.personal_assistant().get(),
             Some(mast_proto::PersonalAssistant {
                 chat_id: successor,
+                chain: vec!["source".into()],
                 ..assistant
             })
         );
@@ -780,7 +781,7 @@ async fn forwarded_handoff_resume_uses_the_original_role_observations_before_syn
     origin.workspace.upsert_device_row(&device);
     let tokens = origin.sessions.agent_tokens();
     tokens.admin().grant("source", "space", None, false);
-    tokens.personal_assistant().set(&source);
+    tokens.personal_assistant().set(&source).unwrap();
 
     let host = owner.rpc_service();
     host.inject_launch_fault(Some(LaunchStep::TurnQueued));
@@ -814,7 +815,7 @@ async fn forwarded_handoff_resume_uses_the_original_role_observations_before_syn
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let renewed = tokens.admin().grant("source", "space", None, true);
-    let reassigned = tokens.personal_assistant().set(&source);
+    let reassigned = tokens.personal_assistant().set(&source).unwrap();
 
     params["operationId"] = "fresh-forwarded-handoff".into();
     let reply = client
@@ -951,6 +952,12 @@ async fn adopt_manager_chat_routes_to_the_chats_host_and_requires_its_capability
     assert!(core_b.workspace.standing_role(mast_proto::StandingRoleKind::Manager, &project).is_none_or(|role| role.current_chat_id.is_none()));
     device.capabilities.push(mast_proto::capabilities::MANAGER_ADOPT_V1.into());
     core_a.workspace.upsert_device_row(&device);
+    // An item role goes only to a host that reads `role`: this one would
+    // ignore it and fill the Manager slot instead.
+    let mut item_role = params.clone();
+    item_role["role"] = serde_json::json!("lead");
+    let error = client.call(methods::ADOPT_MANAGER_CHAT, item_role).await.unwrap_err();
+    assert!(error.to_string().contains("to use this chat in this role"), "{error}");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     let reply = loop {
         match client.call(methods::ADOPT_MANAGER_CHAT, params.clone()).await {
@@ -2464,4 +2471,43 @@ async fn non_owner_forwards_recommendations_to_the_owner() {
 
     core_a.shutdown().await;
     core_b.shutdown().await;
+}
+
+/// F14: the Mast Manager is device-local. Another device that has the same
+/// chat row sees no designation; it lives only in this device's data dir.
+#[tokio::test]
+async fn mast_manager_designation_not_synced() {
+    let dirs = tempfile::tempdir().unwrap();
+    let cwd = dirs.path().join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let a_dir = dirs.path().join("a");
+    let a = assemble(&a_dir, "device-a");
+    let b = assemble(&dirs.path().join("b"), "device-b");
+    a.workspace
+        .create_space("space", "device-a", cwd.to_str().unwrap(), None, false)
+        .unwrap();
+    a.workspace
+        .create_chat("manager", Some("space"), None, None, None)
+        .unwrap();
+    let client_a = mast_rpc::memory_client(a.rpc_service());
+    let set = client_a
+        .call(methods::SET_MAST_MANAGER, serde_json::json!({ "chatId": "manager" }))
+        .await
+        .unwrap();
+    assert_eq!(set["assistant"]["chatId"], "manager");
+
+    for chat in a.workspace.read_chats().unwrap() {
+        b.workspace.import_chat_row(&chat).unwrap();
+    }
+    let client_b = mast_rpc::memory_client(b.rpc_service());
+    let seen = client_b
+        .call(methods::GET_MAST_MANAGER, serde_json::json!({}))
+        .await
+        .unwrap();
+    assert!(seen.get("assistant").is_none(), "{seen}");
+    assert_eq!(seen["enabled"], false);
+    let stored = std::fs::read_to_string(a_dir.join("personal-assistant.json")).unwrap();
+    assert!(stored.contains("\"manager\""), "{stored}");
+    a.shutdown().await;
+    b.shutdown().await;
 }

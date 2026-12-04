@@ -1,0 +1,71 @@
+/* Mast design tokens for the roles mockups.
+   Source: origin/v0.3.1, crates/theme/src/builtins.rs (Mast Light / Mast Dark seeds, ANSI_LIGHT / ANSI_DARK),
+   crates/theme/src/lib.rs (AccentRoles::derive, AccentPreset) and crates/ui/src/theme.rs (manager_accent,
+   manager_wash, pinned_accent, PANEL_RADIUS, CONTROL_RADIUS, SPACE_*). No network: fonts fall back to system.
+   Light is the default; set data-theme="dark" on <html> for dark. */
+:root{
+  --font-sans:"Geist","Inter",system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans",sans-serif;
+  --font-mono:"Geist Mono",ui-monospace,"SF Mono","JetBrains Mono",Menlo,Consolas,monospace;
+  --fs-caption:11px; --fs-small:13px; --fs-body:14px; --fs-title:16px; --fs-heading:20px; --fs-display:26px;
+  --r-control:6px; --r-panel:10px; --r-bubble:16px; --r-pill:999px;
+  --sp-xs:4px; --sp-sm:8px; --sp-md:12px; --sp-lg:16px; --sp-xl:24px;
+  --panel-sidebar:340px; --panel-right:420px; --panel-settings:900px;
+
+  /* Mast Light */
+  --bg:#ffffff; --shell:#f3f3f5; --raised:#ededf0; --card:#ffffff;
+  --text:#303035; --muted:#62626a; --faint:#797981;
+  --accent:#5b43e8; --on-accent:#ffffff; --accent-wash:rgba(91,67,232,.12); --accent-selection:rgba(91,67,232,.24);
+  --danger:#dc2626; --warning:#a16207; --success:#15803d;
+  --warning-wash:rgba(161,98,7,.12); --danger-wash:rgba(220,38,38,.10); --success-wash:rgba(21,128,61,.12);
+  --border:rgba(0,0,0,.12); --border-strong:rgba(0,0,0,.22);
+  --hover:rgba(0,0,0,.06); --active:rgba(91,67,232,.10);
+  --solid:#232328; --on-solid:#ffffff;
+  --shadow:0 12px 32px rgba(20,20,40,.16),0 2px 6px rgba(20,20,40,.08);
+  --desk:#d9d9e0;
+  /* Role hues: manager_accent = first ANSI hue (magenta, cyan, blue, green, yellow) clear of accent/danger/warning.
+     Pinned = accent. Coordinator = next ANSI hue clear of manager, pinned, danger, warning (green). */
+  --manager:#0e7490; --manager-wash:rgba(14,116,144,.12); --manager-wash-item:rgba(14,116,144,.07);
+  --space-manager:#be185d; --space-manager-wash:rgba(190,24,93,.11);
+  --coordinator:#16a34a; --coordinator-wash:rgba(22,163,74,.12);
+  /* Lead = the Manager hue at 60% (theme.rs role_strip Lead, compute_lead_strip); #6eacbc on --bg. */
+  --lead:rgba(14,116,144,.6); --lead-wash:rgba(14,116,144,.07);
+  --pinned:var(--accent); --pinned-wash:var(--accent-wash);
+  --on-role:#ffffff;
+}
+[data-theme="dark"]{
+  /* Mast Dark */
+  --bg:#060606; --shell:#0d0d0d; --raised:#343438; --card:#0e0e0e;
+  --text:#e8e8ea; --muted:#a9a9ae; --faint:#85858a;
+  --accent:#8b7cf6; --on-accent:#0b0b10; --accent-wash:rgba(139,124,246,.22); --accent-selection:rgba(139,124,246,.35);
+  --danger:#f87171; --warning:#facc15; --success:#34d399;
+  --warning-wash:rgba(250,204,21,.16); --danger-wash:rgba(248,113,113,.16); --success-wash:rgba(52,211,153,.16);
+  --border:rgba(255,255,255,.10); --border-strong:rgba(255,255,255,.18);
+  --hover:rgba(255,255,255,.11); --active:rgba(139,124,246,.18);
+  --solid:#ebebef; --on-solid:#0b0b10;
+  --shadow:0 14px 36px rgba(0,0,0,.6),0 2px 6px rgba(0,0,0,.4);
+  --desk:#17171b;
+  --manager:#22d3ee; --manager-wash:rgba(34,211,238,.22); --manager-wash-item:rgba(34,211,238,.13);
+  --space-manager:#f472b6; --space-manager-wash:rgba(244,114,182,.20);
+  --coordinator:#4ade80; --coordinator-wash:rgba(74,222,128,.22);
+  /* Lead = the Manager hue at 60%; #178191 on --bg. */
+  --lead:rgba(34,211,238,.6); --lead-wash:rgba(34,211,238,.13);
+  --on-role:#06121a;
+}
+*{box-sizing:border-box}
+html,body{margin:0}
+body{font-family:var(--font-sans);font-size:var(--fs-body);line-height:1.45;color:var(--text);background:var(--desk);-webkit-font-smoothing:antialiased}
+button{font:inherit;color:inherit}
+
+/* Realistic Mast window frame. Put the real panel inside .win-body.
+   <div class="win" style="width:..."><div class="win-title">..</div><div class="win-body">..</div></div> */
+.stage{padding:28px 24px 60px;display:flex;flex-direction:column;align-items:center;gap:28px}
+.win{background:var(--bg);border:1px solid var(--border-strong);border-radius:12px;box-shadow:var(--shadow);overflow:hidden}
+.win-title{display:flex;align-items:center;gap:8px;height:38px;padding:0 14px;background:var(--shell);border-bottom:1px solid var(--border);color:var(--muted);font-size:var(--fs-small)}
+.win-title .dots{display:flex;gap:7px}.win-title .dots i{width:12px;height:12px;border-radius:50%;background:var(--border-strong)}
+.win-title b{margin:0 auto;font-weight:600;color:var(--text)}
+.win-body{display:flex;min-height:200px}
+.pane{background:var(--shell);border-right:1px solid var(--border);padding:10px;flex:none}
+.pane.right{border-right:0;border-left:1px solid var(--border)}
+.main-faux{flex:1;background:var(--bg);padding:20px;color:var(--faint);font-size:var(--fs-small)}
+.caption{max-width:760px;color:var(--muted);font-size:var(--fs-body)}
+.caption h2{margin:0 0 6px;font-size:var(--fs-heading);color:var(--text)}

@@ -1,0 +1,163 @@
+# Set Role C: the quick popover beside the item's row. The roles-rows world seeds engine data
+# only: "Features" is a project whose Manager is "Review the workspace", "Add search to the sidebar"
+# has a Lead and "Dark theme polish" a Coordinator. "Keyboard navigation" and "Search results
+# grouping" (under the Lead) hold no role. Every step below is a UI action. The test window is 800 px
+# tall; the item menu's Set Role… entry is clicked directly, without scrolling.
+name: roles-set-role-c
+world: { preset: roles-rows, seed: 1 }
+screenshot: every-step
+steps:
+  - expect:
+      visible: "button[name='Keyboard navigation']"
+      timeout_ms: 10000
+    caption: The outline shows the items under the Features project.
+  - key: "mod-,"
+    caption: Open Settings.
+  - click: "#settings-nav-Appearance"
+    caption: Open Appearance.
+  - click: "#appearance-Light"
+    caption: Use the Light appearance.
+  - click: "#settings-back"
+    caption: Leave Settings.
+
+  # SR-C-1: the popover anchors to the row; Esc and an outside click dismiss it.
+  - right_click: "button[name='Keyboard navigation']"
+    caption: Open the menu of "Keyboard navigation".
+  - expect:
+      visible: "#outline-menu-set-role"
+    criterion: SR-C-menu-800
+    caption: Set Role… is near the top of the menu, in view in the 800 px window without scrolling.
+  - click: "#outline-menu-set-role"
+    caption: Choose Set Role….
+  - expect:
+      visible: "#set-role-popover"
+      timeout_ms: 10000
+    criterion: SR-C-1
+    caption: The Set role popover opens beside the row, with no scrim.
+  - expect:
+      visible: "#set-role-chain"
+    criterion: REQ-86
+    caption: It shows the role cards and the chain the role would report to.
+  - key: "escape"
+    caption: Press Esc.
+  - expect:
+      not_visible: "#set-role-popover"
+    criterion: SR-C-1.esc
+    caption: Esc dismisses the popover.
+  - right_click: "button[name='Keyboard navigation']"
+    caption: Open the menu of "Keyboard navigation".
+  - expect:
+      visible: "#outline-menu-set-role"
+    caption: Set Role… is near the top of the menu, in view in the 800 px window without scrolling.
+  - click: "#outline-menu-set-role"
+    caption: Choose Set Role….
+  - expect:
+      visible: "#set-role-popover"
+      timeout_ms: 10000
+    caption: The popover opens again.
+  - click: "button[name='Bugs']"
+    caption: Click outside the popover, on another row.
+  - expect:
+      not_visible: "#set-role-popover"
+    criterion: SR-C-1.outside
+    caption: An outside click dismisses the popover.
+
+  # SR-C-2: picking Coordinator turns the row into a Coordinator role row.
+  - right_click: "button[name='Keyboard navigation']"
+    caption: Open the menu of "Keyboard navigation".
+  - expect:
+      visible: "#outline-menu-set-role"
+    caption: Set Role… is near the top of the menu, in view in the 800 px window without scrolling.
+  - click: "#outline-menu-set-role"
+    caption: Choose Set Role….
+  - click: "#set-role-card-coordinator"
+    caption: Pick the Coordinator card.
+  - click: "#set-role-mode-existing"
+    caption: Use an existing chat.
+  - click: "#set-role-adopt:*"
+    caption: Pick the first chat that can take the role.
+  - click: "#set-role-submit"
+    caption: Use this chat as the item's Coordinator.
+  - expect:
+      not_visible: "#set-role-popover"
+      timeout_ms: 10000
+    caption: The popover closes once the engine accepts the role.
+  - expect:
+      not_visible: "button[name='Keyboard navigation']"
+      timeout_ms: 10000
+    caption: The plain item row is gone; it is now a Coordinator role row, named by its chat.
+  # The outline row of "Keyboard navigation" (item 4) at seed 1. The role is
+  # combined with its item, so the row keeps the item's key; scoping to it means
+  # the opened chat's header can't match.
+  - expect:
+      text: "Retry after failure"
+      within: "#outline-row-item:space-910a2dec89025cc1:495afbc3700b56ba237eb520ec762944"
+      timeout_ms: 10000
+    criterion: SR-C-2
+    caption: The item is now a Coordinator role row, named by its chat like the other role rows.
+  # The outline row's Coordinator rail has no selector (the row is outside
+  # this flow's files); the storyboard frame above shows it.
+
+  # SR-C-3: a Lead under the same Lead works; an over-limit pick is refused inline.
+  - right_click: "button[name='Search results grouping']"
+    caption: Open the menu of "Search results grouping".
+  - expect:
+      visible: "#outline-menu-set-role"
+    caption: Set Role… is near the top of the menu, in view in the 800 px window without scrolling.
+  - click: "#outline-menu-set-role"
+    caption: Choose Set Role….
+  - expect:
+      visible: "#set-role-popover"
+      timeout_ms: 10000
+    caption: The popover opens beside the row.
+  - expect:
+      not_visible: "#set-role-refusal"
+    caption: No refusal shows.
+  - expect:
+      visible: "#set-role-submit-on"
+    criterion: SR-C-3.allowed
+    caption: The Lead's second sub-role is allowed; the popover is open and Start is live.
+  - key: "escape"
+    caption: Close it, to start the Lead from the menu again.
+  - right_click: "button[name='Search results grouping']"
+    caption: Open the menu of "Search results grouping".
+  - expect:
+      visible: "#outline-menu-set-role"
+    caption: Set Role… is near the top of the menu, in view in the 800 px window without scrolling.
+  - click: "#outline-menu-set-role"
+    caption: Choose Set Role….
+  - click: "#set-role-mode-existing"
+    caption: Use an existing chat.
+  - click: "#set-role-adopt:*"
+    caption: Pick the first chat that can take the role.
+  - click: "#set-role-submit"
+    caption: Use this chat as the item's Lead.
+  - expect:
+      not_visible: "#set-role-popover"
+      timeout_ms: 10000
+    caption: The popover closes once the engine accepts the role.
+  - expect:
+      not_visible: "button[name='Search results grouping']"
+      timeout_ms: 10000
+    caption: The plain item row is gone; it is now a Lead role row, named by its chat.
+  - right_click: "button[name='Export transcript']"
+    caption: Open the menu of "Export transcript".
+  - expect:
+      visible: "#outline-menu-set-role"
+    caption: Set Role… is near the top of the menu, in view in the 800 px window without scrolling.
+  - click: "#outline-menu-set-role"
+    caption: Choose Set Role….
+  - expect:
+      text: "This project already runs 4 Leads and Coordinators, the most it can hold"
+      within: "#set-role-refusal"
+      timeout_ms: 10000
+    criterion: SR-C-3
+    caption: The project already runs four Leads and Coordinators; the refusal says so inline.
+  - expect:
+      visible: "#set-role-submit-off"
+    caption: Start is off while the refusal stands.
+  - key: "escape"
+    caption: Dismiss it.
+  - expect:
+      not_visible: "#set-role-popover"
+    caption: Esc dismisses it.

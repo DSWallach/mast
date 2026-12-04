@@ -37,7 +37,10 @@ real=$(readlink -f "$last" 2>/dev/null || echo "$last")
 case "${FAKE_DF_ALT_DIR:-}" in ('') ;; (*)
     case $real in ("$FAKE_DF_ALT_DIR"*) echo "/dev/alt 1 1 ${FAKE_DF_ALT_AVAIL_KIB:-104857600} 1% /alt"; exit 0 ;; esac ;;
 esac
-echo "/dev/fake 1 1 ${FAKE_DF_AVAIL_KIB:-104857600} 1% /"
+# FAKE_DF_FREED_MARKER: once that file is gone (a fake prune deleted it), FAKE_DF_FREED_KIB more is free.
+avail=${FAKE_DF_AVAIL_KIB:-104857600}
+if [ -n "${FAKE_DF_FREED_MARKER:-}" ] && [ ! -e "$FAKE_DF_FREED_MARKER" ]; then avail=$((avail + ${FAKE_DF_FREED_KIB:-0})); fi
+echo "/dev/fake 1 1 $avail 1% /"
 EOF
 cat > "$tmp/bin/stat" <<'EOF'
 #!/bin/sh
@@ -70,11 +73,39 @@ list) echo a; echo b; echo c ;;
 list0) ;;
 listfail) echo a; exit 1 ;;
 mixed) echo "test result: FAILED. 4 passed; 2 failed; 1 ignored; 0 measured" ;;
+nextest)
+    # A nextest run: FAIL lines repeat in the final summary, captured output holds a "test result"
+    # line and an earlier "Summary" line; only the last Summary line counts.
+    echo "     Summary [   0.1s] 1 test run: 1 passed, 0 skipped"
+    echo "        FAIL [   1.0s] crate::a"
+    echo "--- STDOUT: crate::a ---"
+    echo "test result: FAILED. 9 passed; 7 failed; 5 ignored"
+    echo "     Summary [   2.0s] 6 tests run: 3 passed (1 slow), 2 failed, 1 timed out, 4 skipped"
+    echo "        FAIL [   1.0s] crate::a"
+    echo "        FAIL [   1.0s] crate::b" ;;
+tmpdir) echo "TMP=$TMPDIR"; echo x > "$TMPDIR/fixture" && echo "test result: ok. 1 passed" ;;
+movelist) git update-ref -m "by hand" --no-deref HEAD "$2"; echo a; echo b ;;
+clean)
+    # FAKE_CLEAN_TARGET: behave like cargo clean (remove the target dir; through a link, the link).
+    if [ -n "${FAKE_CLEAN_TARGET:-}" ]; then echo "CLEANED=$CARGO_TARGET_DIR"; rm -rf "$CARGO_TARGET_DIR"; exit 0; fi
+    git clean -fdq; echo "test result: ok. 1 passed" ;;
++nightly) [ "$2 $3" = "--locked clean" ] && echo "CLEANED=$CARGO_TARGET_DIR" && rm -rf "$CARGO_TARGET_DIR" ;;
+rmlink) rm -f "$CARGO_TARGET_DIR"; echo "test result: ok. 1 passed" ;;
+pause) sleep "$2"; echo "test result: ok. 1 passed" ;;
+sccache) echo "SCCACHE_CACHE_SIZE=${SCCACHE_CACHE_SIZE-unset}" ;;
+untracked) echo new > made-by-the-job; echo "test result: ok. 1 passed" ;;
+movehead) git update-ref -m "by hand" --no-deref HEAD "$2"; git update-ref -m "by hand" --no-deref HEAD "$3"; echo "test result: ok. 1 passed" ;;
 esac
 EOF
-chmod +x "$tmp"/bin/* "$tmp/home/.cargo/bin/cargo"
+# A fake sccache: --start-server records the TMPDIR the server would keep.
+cat > "$tmp/home/.cargo/bin/sccache" <<'EOF'
+#!/bin/sh
+[ "${1:-}" = --start-server ] && echo "SERVER_TMPDIR=${TMPDIR:-unset}" >> "$HOME/sccache-start.log"
+exit 0
+EOF
+chmod +x "$tmp"/bin/* "$tmp/home/.cargo/bin/cargo" "$tmp/home/.cargo/bin/sccache"
 [ -n "${RC_SH:-}" ] && ln -s "$(command -v "$RC_SH")" "$tmp/bin/sh"
-export PATH="$tmp/bin:$PATH" HOME="$tmp/home" FAKE_CARGO_DIR="$tmp" \
+export PATH="$tmp/bin:$PATH" HOME="$tmp/home" FAKE_CARGO_DIR="$tmp" REMOTE_CARGO_DIR_LOCK_PREFIX="$tmp/dir-" \
     REMOTE_CARGO_QUIET_LOCK="$tmp/initial-quiet.lock"
 
 rc() { ${RC_SH:-sh} "$script" "$@"; }
@@ -92,6 +123,18 @@ check() {
 check "start refuses a command that is not cargo" 2 "only a cargo command" -- \
     rc start h "$tmp/wt" $tag $tag-nocargo -- sh -c true
 [ ! -e "/tmp/$tag-nocargo.pid" ] && pass "a refused start leaves no files" || fail "a refused start left files"
+check "start refuses another repository script" 2 "only a cargo command" -- \
+    rc start h "$tmp/wt" $tag $tag-noscript -- scripts/perf-gate.py check
+check "start refuses a path that only ends like the release runner" 2 "only a cargo command" -- \
+    rc start h "$tmp/wt" $tag $tag-noscript2 -- /tmp/scripts/run_release_tests.sh
+mkdir -p "$tmp/wt-rel/scripts"
+printf '#!/bin/sh\necho "release run $*"\necho "test result: ok. 1 passed"\n' > "$tmp/wt-rel/scripts/run_release_tests.sh"
+chmod +x "$tmp/wt-rel/scripts/run_release_tests.sh"
+check "start runs the worktree's release-test runner" 0 "started $tag-rel" -- \
+    rc start h "$tmp/wt-rel" $tag $tag-rel -- scripts/run_release_tests.sh 0123abc
+check "the release-test run finishes with its arguments" 0 "exit 0" -- rc wait h $tag-rel 20s
+grep -q "release run 0123abc" "/tmp/$tag-rel.log" && pass "the release runner got its base argument" \
+    || fail "the release runner log lacks its argument: $(cat "/tmp/$tag-rel.log" 2>/dev/null)"
 
 check "start launches a cargo job" 0 "started $tag-ok" -- rc start h "$tmp/wt" $tag $tag-ok -- cargo ok
 check "wait reports the job's success" 0 "exit 0" -- rc wait h $tag-ok 20s
@@ -413,12 +456,182 @@ check "a df failure is refused" 1 "cannot resolve or measure" -- env FAKE_DF_FAI
 rm -f $W/mast-target-c $W/mast-target-d
 unset FAKE_DF_ALT_DIR FAKE_DF_ALT_AVAIL_KIB
 export FAKE_DF_AVAIL_KIB=$((100 * 1048576))
+# Admission below the planning target prunes the incoming slot's own build output first (a fake
+# desktop-auto-prune.py records its arguments and deletes the marker, which frees FAKE_DF_FREED_KIB),
+# then measures again: it admits when that is enough, and refuses only below the floor.
+cat > "$tmp/fake-prune.py" <<'EOF'
+import os, sys
+with open(os.environ["FAKE_PRUNE_CALLS"], "a") as calls:
+    calls.write(" ".join(sys.argv[1:]) + "\n")
+if os.environ.get("FAKE_PRUNE_SLEEP_SLOT") and sys.argv[2] == os.environ["FAKE_PRUNE_SLEEP_SLOT"]:
+    import time
+    time.sleep(4)
+if os.environ.get("FAKE_PRUNE_FREES") and "--admit" in sys.argv:
+    try:
+        os.unlink(os.environ["FAKE_DF_FREED_MARKER"])
+    except FileNotFoundError:
+        pass
+EOF
+export REMOTE_CARGO_PRUNE="$tmp/fake-prune.py" FAKE_PRUNE_CALLS="$tmp/prune.calls" FAKE_DF_FREED_MARKER="$tmp/freed-marker"
+prune_case() { # prune_case <free GiB> <freed by the prune, GiB> <the prune frees: 1 or empty>
+    rm -f "$FAKE_PRUNE_CALLS"; touch "$FAKE_DF_FREED_MARKER"
+    FAKE_DF_AVAIL_KIB=$(($1 * 1048576)) FAKE_DF_FREED_KIB=$(($2 * 1048576)) FAKE_PRUNE_FREES=$3
+    export FAKE_DF_AVAIL_KIB FAKE_DF_FREED_KIB FAKE_PRUNE_FREES
+}
+calls() { cat "$FAKE_PRUNE_CALLS" 2>/dev/null; }
+prune_case 30 40 1
+out=$($A $W/mast-wt-build-a a $tag-ap1 -- cargo ok 2>&1) && got=0 || got=$?
+case $got:$out in (0:*"pruning slot a's own build output first"*"started $tag-ap1"*) pass "below the planning target, admission prunes the slot first, then starts" ;;
+(*) fail "pruned admission: exit $got: $out" ;; esac
+case $out in (*"warning: "*) fail "warned after a prune that freed enough: $out" ;;
+(*) pass "no warning once the prune freed enough" ;; esac
+case $(calls) in (*"--slot a --admit --goal-kib 52428800 --floor-kib 15728640"*) pass "the admission prune is for slot a, toward the planning target" ;;
+(*) fail "admission prune arguments: $(calls)" ;; esac
+check "the pruned start runs" 0 "exit 0" -- rc wait h $tag-ap1 20s
+prune_case 10 25 1
+check "below the floor, a prune that frees enough admits with the warning" 0 "35 GiB projected free" -- $A $W/mast-wt-build-a a $tag-ap2 -- cargo ok
+check "that job runs" 0 "exit 0" -- rc wait h $tag-ap2 20s
+prune_case 10 40 ""
+check "below the floor, a prune that frees nothing refuses" 1 "below the 15 GiB floor (after pruning slot a's own build output)" -- $A $W/mast-wt-build-a a $tag-ap3 -- cargo ok
+[ ! -e "/tmp/$tag-ap3.pid" ] && [ "$(cat "${REMOTE_CARGO_SLOT_PREFIX}a.job")" = "$tag-ap2" ] && pass "a refused pruned start leaves the slot as it was" || fail "a refused pruned start changed the slot"
+prune_case 100 0 1
+check "above the planning target, nothing is pruned" 0 "started" -- $A $W/mast-wt-build-a a $tag-ap4 -- cargo ok
+check "that job runs too" 0 "exit 0" -- rc wait h $tag-ap4 20s
+case $(calls) in (*--admit*) fail "pruned above the planning target: $(calls)" ;; (*) pass "no admission prune above the planning target" ;; esac
+# The reservation counts in the goal and floor: with one job running on the same filesystem both grow by 10 GiB.
+prune_case 100 0 ""
+check "a running job for the reservation" 0 "started" -- $A $W/mast-wt-build-b b $tag-ap5 -- cargo sleep
+prune_case 30 40 1
+check "a pruned start beside it" 0 "started" -- $A $W/mast-wt-build-a a $tag-ap6 -- cargo ok
+case $(calls) in (*"--slot a --admit --goal-kib 62914560 --floor-kib 26214400"*) pass "goal and floor include the running job's reservation" ;;
+(*) fail "admission prune with a reservation: $(calls)" ;; esac
+check "stop ap5" 0 "stopped" -- rc stop h $tag-ap5
+check "ap6 finishes" 0 "exit 0" -- rc wait h $tag-ap6 20s
+# While a start prunes its slot (slot and dir locks held, admission lock let go), a second start for
+# that slot fails fast instead of waiting on the slot lock with the admission lock held, and a start
+# for another slot is not held up.
+prune_case 30 40 1
+( FAKE_PRUNE_SLEEP_SLOT=a $A $W/mast-wt-build-a a $tag-pl1 -- cargo ok > "$tmp/pl1.out" 2>&1 ) &
+pl1=$!
+i=0; while [ ! -e "${REMOTE_CARGO_SLOT_PREFIX}a.pruning" ] && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+[ -e "${REMOTE_CARGO_SLOT_PREFIX}a.pruning" ] && pass "a pruning start marks its slot" || fail "no pruning marker"
+t0=$(date +%s)
+check "a second start for the pruning slot fails fast" 1 "slot a busy: start $tag-pl1 is pruning its build output" -- $A $W/mast-wt-build-a a $tag-pl2 -- cargo ok
+[ $(($(date +%s) - t0)) -lt 3 ] && pass "it did not wait on the slot lock" || fail "the second start waited $(($(date +%s) - t0)) s"
+check "a start for another slot meanwhile is admitted" 0 "started $tag-pl3" -- $A $W/mast-wt-build-b b $tag-pl3 -- cargo ok
+wait "$pl1"
+case $(cat "$tmp/pl1.out") in (*"started $tag-pl1"*) pass "the pruning start then starts" ;; (*) fail "pruning start: $(cat "$tmp/pl1.out")" ;; esac
+[ ! -e "${REMOTE_CARGO_SLOT_PREFIX}a.pruning" ] && pass "the marker is gone once the start measured again" || fail "the pruning marker was left"
+check "pl1 finishes" 0 "exit 0" -- rc wait h $tag-pl1 20s
+check "pl3 finishes" 0 "exit 0" -- rc wait h $tag-pl3 20s
+echo "$tag-gone 999999" > "${REMOTE_CARGO_SLOT_PREFIX}a.pruning"
+prune_case 100 0 ""
+check "a stale pruning marker (dead launcher) does not block" 0 "started" -- $A $W/mast-wt-build-a a $tag-pl4 -- cargo ok
+check "pl4 finishes" 0 "exit 0" -- rc wait h $tag-pl4 20s
+rm -f "${REMOTE_CARGO_SLOT_PREFIX}a.pruning"
+
+# No prune script on the host: the start measures again and decides as before.
+prune_case 10 40 1
+check "without a prune script, below the floor is still refused" 1 "no prune script at" -- env REMOTE_CARGO_PRUNE=$tmp/nope.py sh "$script" start --admit h $W/mast-wt-build-a a $tag-ap7 -- cargo ok
+
+# The end of an admitted job runs the job-end prune for its slot, after its exit marker; a plain
+# start does not.
+prune_case 100 0 ""
+check "an admitted job for the job-end prune" 0 "started" -- $A $W/mast-wt-build-c c $tag-je1 -- cargo ok
+check "it finishes" 0 "exit 0" -- rc wait h $tag-je1 20s
+i=0; while ! grep -q -- "--job-end $tag-je1" "$FAKE_PRUNE_CALLS" 2>/dev/null && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+case $(calls) in (*"--slot c --job-end $tag-je1 --dir-lock $REMOTE_CARGO_DIR_LOCK_PREFIX"*) pass "the job-end prune runs for slot c and that job, with its checkout dir lock" ;;
+(*) fail "job-end prune arguments: $(calls)" ;; esac
+rm -f "$FAKE_PRUNE_CALLS"
+check "a plain job" 0 "started" -- rc start h "$tmp/wt" $tag $tag-je2 -- cargo ok
+check "the plain job finishes" 0 "exit 0" -- rc wait h $tag-je2 20s
+sleep 1
+case $(calls) in (*"$tag-je2"*) fail "a plain job ran the job-end prune" ;; (*) pass "a plain job runs no job-end prune" ;; esac
+unset REMOTE_CARGO_PRUNE FAKE_PRUNE_FREES FAKE_DF_FREED_MARKER FAKE_DF_FREED_KIB
+export FAKE_DF_AVAIL_KIB=$((100 * 1048576))
+
+# sccache: every job gets SCCACHE_CACHE_SIZE 20G unless its slot env sets one.
+check "a job for the sccache cap" 0 "started" -- $A $W/mast-wt-build-c c $tag-sc1 -- cargo sccache
+check "the cap defaults to 20G" 0 "SCCACHE_CACHE_SIZE=20G" -- rc wait h $tag-sc1 20s
+echo 'export SCCACHE_CACHE_SIZE=30G CARGO_TARGET_DIR=$HOME/Work/mast-target-c' > $W/mast-slot-c.env
+check "a slot env with its own cap" 0 "started" -- $A $W/mast-wt-build-c c $tag-sc2 -- cargo sccache
+check "the slot env's cap is kept" 0 "SCCACHE_CACHE_SIZE=30G" -- rc wait h $tag-sc2 20s
+rm -f $W/mast-slot-c.env
+
+# cargo clean in a slot whose target is a link: the build output goes, the link stays.
+mkdir -p "$tmp/vol/mast-target-c/debug/deps"; echo x > "$tmp/vol/mast-target-c/debug/deps/libx.rlib"
+ln -s "$tmp/vol/mast-target-c" $W/mast-target-c
+check "cargo clean in a linked slot" 0 "started" -- env FAKE_CLEAN_TARGET=1 sh "$script" start --admit h $W/mast-wt-build-c c $tag-cl1 -- cargo clean
+check "cargo clean ran against the resolved directory" 0 "CLEANED=$tmp/vol/mast-target-c" -- rc wait h $tag-cl1 20s
+[ -L $W/mast-target-c ] && [ "$(readlink $W/mast-target-c)" = "$tmp/vol/mast-target-c" ] && pass "the slot target link survives cargo clean" || fail "cargo clean removed the slot target link"
+[ -d "$tmp/vol/mast-target-c" ] && [ ! -e "$tmp/vol/mast-target-c/debug" ] && pass "the target is emptied and made again" || fail "the target was not emptied: $(ls -A "$tmp/vol/mast-target-c" 2>&1)"
+echo x > "$tmp/vol/mast-target-c/keep"
+check "cargo +toolchain --option clean in a linked slot" 0 "started" -- $A $W/mast-wt-build-c c $tag-cl2 -- cargo +nightly --locked clean
+check "that clean ran against the resolved directory too" 0 "CLEANED=$tmp/vol/mast-target-c" -- rc wait h $tag-cl2 20s
+[ -L $W/mast-target-c ] && [ -d "$tmp/vol/mast-target-c" ] && [ ! -e "$tmp/vol/mast-target-c/keep" ] && pass "the link survives that clean too" || fail "the +toolchain clean lost the link or kept the output"
+check "a job that removes the link some other way" 0 "started" -- $A $W/mast-wt-build-c c $tag-cl3 -- cargo rmlink
+check "that job finishes" 0 "exit 0" -- rc wait h $tag-cl3 20s
+[ -L $W/mast-target-c ] && [ "$(readlink $W/mast-target-c)" = "$tmp/vol/mast-target-c" ] && pass "the runner restores a removed slot target link" || fail "the removed link was not restored"
+grep -q "restored the slot target link" /tmp/$tag-cl3.log && pass "the restore is in the job log" || fail "no restore note in the job log"
+check "a non-clean job in a linked slot" 0 "started" -- $A $W/mast-wt-build-c c $tag-cl4 -- cargo env
+check "keeps the link path as its target" 0 "TGT=$W/mast-target-c" -- rc wait h $tag-cl4 20s
+rm -f $W/mast-target-c
+
+# The same two prunes with the real desktop-auto-prune.py, on a throwaway volume dir (its real free
+# space, a few GiB on the test machine, is under every trigger and floor; the fake df still decides
+# admission). Only build output in that slot's target goes.
+export REMOTE_CARGO_PRUNE="$here/../desktop-auto-prune.py" MAST_PRUNE_HOME="$tmp/home" MAST_PRUNE_ROOT="$tmp/pvol" \
+    MAST_PRUNE_HOME_ROOT="$tmp/no-home" MAST_PRUNE_LOG="$tmp/pvol/prune.log" MAST_PRUNE_RUN_LOCK="$tmp/prune-run.lock"
+mkdir -p "$tmp/no-home"
+real_target() { # real_target <slot>: a target with debug/ (and its incremental/) plus ui-flow output
+    rm -rf "$tmp/pvol/mast-target-$1"; rm -f "$W/mast-target-$1"
+    mkdir -p "$tmp/pvol/mast-target-$1/debug/incremental/x" "$tmp/pvol/mast-target-$1/debug/deps" "$tmp/pvol/mast-target-$1/ui-flow"
+    touch "$tmp/pvol/mast-target-$1/debug/.cargo-lock" "$tmp/pvol/mast-target-$1/debug/deps/liba-0123456789abcdef.rlib" \
+        "$tmp/pvol/mast-target-$1/ui-flow/shot.png" "$tmp/pvol/mast-target-$1/debug/incremental/x/y"
+    ln -s "$tmp/pvol/mast-target-$1" "$W/mast-target-$1"
+}
+real_target c
+# (A job of a second: the launcher keeps the checkout dir lock until it sees the runner start, and a
+# job-end prune that finds it held skips.)
+check "an admitted job with the real job-end prune" 0 "started" -- $A $W/mast-wt-build-c c $tag-rp1 -- cargo pause 1
+check "it finishes" 0 "exit 0" -- rc wait h $tag-rp1 20s
+# The log is written last, after the deletion outside the lock: wait for it.
+i=0; while ! grep -q "job-end $tag-rp1.*: free" "$tmp/pvol/prune.log" 2>/dev/null && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+# (debug/ itself goes too when the test volume is below the 25 GiB critical level.)
+[ ! -e "$tmp/pvol/mast-target-c/debug/incremental" ] \
+    && [ -e "$tmp/pvol/mast-target-c/ui-flow/shot.png" ] && [ -L "$W/mast-target-c" ] \
+    && pass "the job-end prune deleted the slot's incremental cache and kept ui-flow and the link" \
+    || fail "job-end prune: $(ls -R "$tmp/pvol/mast-target-c" 2>&1 | head -20); log: $(cat "$tmp/pvol/prune.log" 2>&1)"
+grep -q "\[job-end $tag-rp1\] slot c: deleted debug/incremental/" "$tmp/pvol/prune.log" && pass "the job-end prune is in the prune log" || fail "no job-end line in the prune log: $(cat "$tmp/pvol/prune.log")"
+real_target a
+export FAKE_DF_AVAIL_KIB=$((30 * 1048576))
+check "a start below the planning target with the real prune" 0 "pruning slot a's own build output first" -- $A $W/mast-wt-build-a a $tag-rp2 -- cargo ok
+check "that start runs" 0 "exit 0" -- rc wait h $tag-rp2 20s
+# The real volume is below the (raw) floor too, so debug/ goes; ui-flow output and the link stay.
+[ ! -e "$tmp/pvol/mast-target-a/debug" ] && [ -e "$tmp/pvol/mast-target-a/ui-flow/shot.png" ] && [ -L "$W/mast-target-a" ] \
+    && pass "the admission prune deleted slot a's build output and nothing else" \
+    || fail "admission prune: $(ls -R "$tmp/pvol/mast-target-a" 2>&1 | head -20); log: $(cat "$tmp/pvol/prune.log" 2>&1)"
+grep -q "\[admit\] slot a: deleted debug/" "$tmp/pvol/prune.log" && pass "the admission prune is in the prune log" || fail "no admission line in the prune log"
+rm -f "$W/mast-target-a" "$W/mast-target-c"
+unset REMOTE_CARGO_PRUNE MAST_PRUNE_HOME MAST_PRUNE_ROOT MAST_PRUNE_HOME_ROOT MAST_PRUNE_LOG MAST_PRUNE_RUN_LOCK
+export FAKE_DF_AVAIL_KIB=$((100 * 1048576))
+
 if [ -r /proc/meminfo ]; then
     check "low memory is refused" 1 "MemAvailable" -- env REMOTE_CARGO_MIN_MEM_KIB=999999999999 sh "$script" start --admit h $W/mast-wt-build-a a $tag-mem -- cargo ok
 fi
 
 check "a missing MemAvailable warns and skips the memory check" 0 "cannot read MemAvailable" -- env REMOTE_CARGO_MEMINFO=$tmp/no-meminfo sh "$script" start --admit h $W/mast-wt-build-a a $tag-nomem -- cargo ok
 check "that job finishes" 0 "exit 0" -- rc wait h $tag-nomem 20s
+# D-112: the default memory reservation is 1 GiB per running job (was 2 GiB). With one job running
+# and a 4 GiB floor, 5.5 GiB available is admitted (4.5 GiB after the hold); a 2 GiB hold would refuse it.
+printf 'MemTotal: 33554432 kB\nMemAvailable: 5767168 kB\n' > $tmp/meminfo-5.5g
+check "a running job for the reservation check" 0 "started $tag-jm1" -- $A $W/mast-wt-build-b b $tag-jm1 -- cargo sleep
+check "the default 1 GiB per-job hold admits 5.5 GiB with one job running" 0 "started $tag-jm2" -- env -u REMOTE_CARGO_JOB_MEM_KIB REMOTE_CARGO_MIN_MEM_KIB=4194304 REMOTE_CARGO_MEMINFO=$tmp/meminfo-5.5g sh "$script" start --admit h $W/mast-wt-build-c c $tag-jm2 -- cargo ok
+check "that job finishes" 0 "exit 0" -- rc wait h $tag-jm2 20s
+check "a 2 GiB hold (the old default) refuses it" 1 "2048 MiB reserved for 1 running job(s)" -- env REMOTE_CARGO_JOB_MEM_KIB=2097152 REMOTE_CARGO_MIN_MEM_KIB=4194304 REMOTE_CARGO_MEMINFO=$tmp/meminfo-5.5g sh "$script" start --admit h $W/mast-wt-build-c c $tag-jm3 -- cargo ok
+printf 'MemTotal: 33554432 kB\nMemAvailable: 4718592 kB\n' > $tmp/meminfo-4.5g
+check "the default hold still refuses 4.5 GiB with one job running" 1 "1024 MiB reserved for 1 running job(s)" -- env -u REMOTE_CARGO_JOB_MEM_KIB REMOTE_CARGO_MIN_MEM_KIB=4194304 REMOTE_CARGO_MEMINFO=$tmp/meminfo-4.5g sh "$script" start --admit h $W/mast-wt-build-c c $tag-jm4 -- cargo ok
+check "stop jm1" 0 "stopped" -- rc stop h $tag-jm1
 
 # A quiet window excludes every kind of start, and every kind of start excludes a window.
 check "a quiet window starts on an idle host" 0 "started $tag-q1" -- rc start --quiet-window h $W/mast-wt-build-a a $tag-q1 -- cargo sleep
@@ -447,8 +660,10 @@ mkdir -p "$HOME/Work/repo"
 G init -q; G commit -q --allow-empty -m one; one=$(G rev-parse HEAD); G commit -q --allow-empty -m two; two=$(G rev-parse HEAD)
 rm -rf "$HOME/Work/mast-wt-build-a" "$HOME/Work/mast-slot-a.env"
 head_of() { git -C "$HOME/Work/mast-wt-build-a" rev-parse HEAD; }
-co() { # co <sha> <name> <cargo word>
-    rc start --admit --checkout Work/repo "$1" Work/mast-target-a 1 h Work/mast-wt-build-a a "$2" -- cargo "$3"
+co() { # co <sha> <name> <cargo args...>
+    cosha=$1 coname=$2
+    shift 2
+    rc start --admit --checkout Work/repo "$cosha" Work/mast-target-a 1 h Work/mast-wt-build-a a "$coname" -- cargo "$@"
 }
 check "an admitted start creates the missing slot checkout" 0 "started" -- co "$one" $tag-co1 sleep
 [ "$(head_of)" = "$one" ] && pass "the checkout is at the job's commit" || fail "the checkout is not at the job's commit"
@@ -518,6 +733,168 @@ check "select refuses to move a busy slot" 1 "slot a busy" -- sel "$one"
 check "stop the busy job" 0 "stopped" -- rc stop h $tag-sel1
 check "select refuses a commit the host lacks" 1 "is not on this host" -- sel 0123456789012345678901234567890123456789
 
+# Checkout guard: while a job runs, its slot checkout cannot be moved by hand or under another slot
+# name, a move that gets through anyway stops the job with a clear result, and every move is named.
+WT=$HOME/Work/mast-wt-build-a
+gfile=$(git -C "$WT" rev-parse --absolute-git-dir)/index.lock
+check "start a guarded job" 0 "started" -- co "$one" $tag-g1 sleep
+grep -q "^remote-cargo $tag-g1 slot=a owner=macbook since=" "$gfile" && pass "the running job holds the checkout guard" \
+    || fail "no guard for the running job: $(cat "$gfile" 2>&1)"
+check "the start receipt names the guard" 0 "start.guard=$gfile" -- rc receipt h $tag-g1
+out=$(git -C "$WT" checkout -q --detach "$two" 2>&1) && fail "a raw checkout moved a running job's checkout" \
+    || case $out in (*index.lock*) pass "a raw checkout is refused while the job runs" ;; (*) fail "a raw checkout failed oddly: $out" ;; esac
+git -C "$WT" reset -q --hard "$two" > /dev/null 2>&1 && fail "a raw reset --hard moved a running job's checkout" \
+    || pass "a raw reset --hard is refused while the job runs"
+git -C "$WT" switch -q --detach "$two" > /dev/null 2>&1 && fail "a raw switch moved a running job's checkout" \
+    || pass "a raw switch is refused while the job runs"
+[ "$(head_of)" = "$one" ] && pass "the running job's checkout did not move" || fail "the running job's checkout moved"
+git -C "$WT" status --porcelain > /dev/null 2>&1 && pass "git status still works in a guarded checkout" || fail "the guard broke git status"
+for ro in "rev-parse HEAD" "rev-parse --short=12 HEAD" "describe --always --dirty" "diff --quiet HEAD" "diff --stat" "ls-files" "log -1 --format=%H" "symbolic-ref --quiet HEAD" "show --stat HEAD"; do
+    out=$(git -C "$WT" $ro 2>&1); rc_ro=$?
+    case $out in *index.lock*) fail "read-only git $ro hit the guard: $out" ;; *) [ $rc_ro -le 1 ] && pass "read-only git $ro works under the guard" || fail "read-only git $ro failed ($rc_ro): $out" ;; esac
+done
+check "a select under another slot name cannot move it" 1 "held by running job $tag-g1" -- \
+    rc select --checkout Work/repo "$two" Work/mast-target-a 1 h Work/mast-wt-build-a z - -- cargo list
+check "a plain start under another slot name cannot move it" 1 "held by running job $tag-g1" -- \
+    rc start --checkout Work/repo "$two" Work/mast-target-a 1 h Work/mast-wt-build-a z $tag-g2 -- cargo ok
+check "a plain start without a checkout cannot share it" 1 "held by running job $tag-g1" -- \
+    rc start h "$WT" z $tag-g3 -- cargo ok
+[ "$(head_of)" = "$one" ] && pass "the aliased starts did not move the checkout" || fail "an aliased start moved the checkout"
+check "the guarded job still runs" 0 running -- rc status h $tag-g1
+check "stop the guarded job" 0 "stopped" -- rc stop h $tag-g1
+[ ! -e "$gfile" ] && pass "a stopped job releases its guard" || fail "a stopped job left its guard: $(cat "$gfile")"
+check "an untouched job's receipt says so" 0 "done.checkout=unchanged" -- rc receipt h $tag-g1
+git -C "$WT" reflog -1 --format=%gs | grep -q "^remote-cargo start $tag-g1 slot=a: moving from " \
+    && pass "the reflog names the job that moved the checkout" || fail "unnamed reflog entry: $(git -C "$WT" reflog -1 --format=%gs)"
+grep -q "slot=a dir=$WT from=.* to=$one job=$tag-g1 via=start" "$HOME/Work/mast-slot-checkouts.log" \
+    && pass "the checkout log attributes the move" || fail "no checkout log line for $tag-g1"
+
+# A move that gets through (reset --soft, update-ref: no index lock) is caught by the watcher.
+export REMOTE_CARGO_WATCH_SECS=1
+check "start a job to move under" 0 "started" -- co "$one" $tag-mv1 sleep
+git -C "$WT" reset -q --soft "$two"
+check "the watcher stops a job whose checkout moved" 1 "infrastructure slot-moved" -- rc wait h $tag-mv1 20s
+check "wait shows the move" 1 "slot checkout changed mid-job (was $one, now $two)" -- rc wait h $tag-mv1 5s
+check "the receipt records the move" 0 "done.checkout=moved" -- rc receipt h $tag-mv1
+check "the receipt keeps the cargo exit" 0 "done.cargo_exit=143" -- rc receipt h $tag-mv1
+check "the receipt names the move" 0 "done.moved_by=reset: moving to $two" -- rc receipt h $tag-mv1
+grep -q "reset: moving to $two" "/tmp/$tag-mv1.moved" && pass "the move report lists the reflog entry" \
+    || fail "the move report misses the reflog entry: $(cat "/tmp/$tag-mv1.moved")"
+[ ! -e "$gfile" ] && pass "a moved job releases its guard" || fail "a moved job left its guard"
+kill -KILL "$(cat "$tmp/sleep.pid")" 2>/dev/null
+# A move back to the same commit during the job is still a move; the end check catches it too.
+export REMOTE_CARGO_WATCH_SECS=1000
+check "start a job that rewrites HEAD to the same commit" 0 "started" -- co "$two" $tag-mv2 movehead "$one" "$two"
+check "the end check fails it" 1 "infrastructure slot-moved" -- rc wait h $tag-mv2 20s
+check "it reports was and now" 0 "slot checkout changed mid-job (was $two, now $two)" -- cat /tmp/$tag-mv2.log
+check "the receipt keeps cargo's own exit" 0 "done.cargo_exit=0" -- rc receipt h $tag-mv2
+check "the receipt names the last move" 0 "done.moved_by=by hand" -- rc receipt h $tag-mv2
+unset REMOTE_CARGO_WATCH_SECS
+check "audit marks the move remote-cargo did not make" 0 "! HEAD@" -- rc audit h Work/mast-wt-build-a a 5
+check "audit shows remote-cargo moves" 0 "  HEAD@" -- rc audit h Work/mast-wt-build-a a 10
+check "audit shows the checkout log" 0 "job=$tag-mv2 via=start" -- rc audit h Work/mast-wt-build-a a 10
+check "audit shows an idle slot unguarded" 0 "guard: none" -- rc audit h Work/mast-wt-build-a a 5
+
+# A guard left by a job that died is cleared by the next start; a lock git holds is not touched.
+check "start a job to lose with its guard" 0 "started" -- co "$two" $tag-gl sleep
+sleep 1
+kill -KILL "$(cat "/tmp/$tag-gl.pid")"; kill -KILL "$(cat "$tmp/sleep.pid")" 2>/dev/null
+sleep 1
+[ -e "$gfile" ] && pass "a killed runner leaves its guard" || fail "the killed runner's guard vanished"
+check "the next start clears a dead job's guard" 0 "started" -- co "$three" $tag-gl2 ok
+check "wait gl2" 0 "exit 0" -- rc wait h $tag-gl2 20s
+grep -q "stale-guard-cleared dir=$WT job=$tag-gl" "$HOME/Work/mast-slot-checkouts.log" \
+    && pass "the cleared guard is logged" || fail "the cleared guard is not logged"
+: > "$gfile"
+check "a lock git holds refuses the start" 1 "a git operation holds $gfile" -- co "$one" $tag-gl3 ok
+[ -e "$gfile" ] && pass "git's own lock is left alone" || fail "a foreign index.lock was removed"
+[ ! -e "/tmp/$tag-gl3.pid" ] && pass "a guard refusal leaves no pid file" || fail "a guard refusal left a pid file"
+rm -f "$gfile"
+check "a job outside a linked worktree is unwatched" 0 "done.checkout=unwatched" -- rc receipt h $tag-ok
+
+# Two slot names on one directory. The directory lock keeps a second name out while a start is between
+# its checkout and its guard; a start whose checkout was moved there anyway fails, never building the
+# wrong commit; and real concurrent starts under both names only ever run their own commit.
+dl="$REMOTE_CARGO_DIR_LOCK_PREFIX$(printf %s "$(cd "$WT" && pwd -P)" | cksum | cut -d" " -f1).lock"
+( exec 4> "$dl"; "$REAL_FLOCK" 4; sleep 3 ) &
+dlp=$!
+sleep 0.5
+before=$(head_of)
+export REMOTE_CARGO_DIR_LOCK_WAIT=1
+check "a start under another slot name waits out the directory lock" 1 "slot z lock timeout: another slot name is starting in $WT" -- \
+    rc start --checkout Work/repo "$one" Work/mast-target-a 1 h Work/mast-wt-build-a z $tag-al1 -- cargo ok
+check "so does a select under another slot name" 1 "lock timeout: another slot name is starting in $WT" -- \
+    rc select --checkout Work/repo "$one" Work/mast-target-a 1 h Work/mast-wt-build-a z - -- cargo list
+unset REMOTE_CARGO_DIR_LOCK_WAIT
+[ "$(head_of)" = "$before" ] && pass "neither moved the checkout" || fail "a start under another name moved a locked checkout"
+wait "$dlp"
+mkdir -p "$tmp/gitmove"
+realgit=$(command -v git)
+cat > "$tmp/gitmove/git" <<EOF
+#!/bin/sh
+# git, then (once the slot checkout is done) the move a racing start under another slot name would make.
+"$realgit" "\$@"; r=\$?
+case " \$* " in (*" checkout --detach --force "*) [ -z "\${RC_TEST_MOVE_TO:-}" ] || "$realgit" -C "\$RC_TEST_MOVE_DIR" update-ref -m "alias z" --no-deref HEAD "\$RC_TEST_MOVE_TO" ;; esac
+exit \$r
+EOF
+chmod +x "$tmp/gitmove/git"
+savepath=$PATH
+PATH="$tmp/gitmove:$PATH" RC_TEST_MOVE_TO=$one RC_TEST_MOVE_DIR=$WT
+export PATH RC_TEST_MOVE_TO RC_TEST_MOVE_DIR
+check "a start whose checkout moved before its guard fails" 1 "infrastructure slot-checkout-mismatch: slot checkout $WT not at requested sha (want $two, have $one)" -- co "$two" $tag-al2 ok
+PATH=$savepath; export PATH; unset RC_TEST_MOVE_TO RC_TEST_MOVE_DIR
+[ ! -e "/tmp/$tag-al2.pid" ] && [ ! -e "/tmp/$tag-al2.log" ] && pass "the wrong-commit job never ran" || fail "the wrong-commit job ran"
+[ ! -e "$gfile" ] && pass "the failed start released its guard" || fail "the failed start kept its guard"
+check "select refuses a listing whose checkout moved under it" 1 "the checkout moved during the listing: slot checkout $WT not at requested sha (want $two, have $one)" -- \
+    rc select --checkout Work/repo "$two" Work/mast-target-a 1 h Work/mast-wt-build-a a - -- cargo movelist "$one"
+raced=0
+for i in 1 2 3 4 5 6; do
+    if [ $((i % 2)) = 1 ]; then sa=$one sz=$two; else sa=$two sz=$one; fi
+    co "$sa" $tag-r$i-a ok > "$tmp/race-a" 2>&1 &
+    rc start --checkout Work/repo "$sz" Work/mast-target-a 1 h Work/mast-wt-build-a z $tag-r$i-z -- cargo ok > "$tmp/race-z" 2>&1 &
+    wait
+    for j in a z; do
+        if [ $j = a ]; then want=$sa; else want=$sz; fi
+        case $(cat "$tmp/race-$j") in
+        (started*)
+            raced=$((raced + 1))
+            rc wait h $tag-r$i-$j 20s > /dev/null 2>&1
+            r=$(rc receipt h $tag-r$i-$j 2>&1)
+            case $r in (*"start.sha=$want"*"done.head_start=$want"*"done.checkout=unchanged"*) pass "race $i: $j ran its own commit" ;;
+            (*) fail "race $i: $j ran with the wrong commit: $r" ;; esac ;;
+        (*"busy"* | *"lock timeout"* | *"held by running job"*) pass "race $i: $j was refused cleanly" ;;
+        (*) fail "race $i: $j failed oddly: $(cat "$tmp/race-$j")" ;;
+        esac
+    done
+done
+[ "$raced" -ge 6 ] && pass "the races ran $raced jobs" || fail "only $raced race jobs ran"
+
+# A runner killed with SIGKILL cannot stop its watcher; the watcher sees the runner gone and leaves.
+export REMOTE_CARGO_WATCH_SECS=1
+check "start a job whose runner will be killed" 0 "started" -- co "$one" $tag-ow sleep
+sleep 1
+rp=$(cat "/tmp/$tag-ow.pid")
+kids=$(ps -o pid= --ppid "$rp")
+[ -n "$kids" ] && pass "the runner has a watcher" || fail "the runner has no children"
+kill -KILL "$rp"; kill -KILL "$(cat "$tmp/sleep.pid")" 2>/dev/null
+sleep 4
+left=
+for k in $kids; do if kill -0 "$k" 2>/dev/null; then left="$left $k"; fi; done
+[ -z "$left" ] && pass "the watcher exits once its runner is gone" || { fail "an orphan watcher still runs:$left"; kill $left 2>/dev/null; }
+unset REMOTE_CARGO_WATCH_SECS
+
+# git clean takes no index lock, so the guard cannot stop it: the end check reports removed untracked files.
+echo stray > "$WT/stray-at-start"
+check "start a job that runs git clean in its checkout" 0 "started" -- co "$one" $tag-cl clean
+check "the end check fails a cleaned checkout" 1 "infrastructure slot-moved" -- rc wait h $tag-cl 20s
+check "the log names the removed file" 0 "stray-at-start" -- cat "/tmp/$tag-cl.log"
+check "the receipt says what moved" 0 "done.moved_by=untracked files removed (git clean or another tool)" -- rc receipt h $tag-cl
+check "and keeps cargo's exit" 0 "done.cargo_exit=0" -- rc receipt h $tag-cl
+check "a job that only adds untracked files is fine" 0 "started" -- co "$one" $tag-ut untracked
+check "wait ut" 0 "exit 0" -- rc wait h $tag-ut 20s
+check "its receipt says unchanged" 0 "done.checkout=unchanged" -- rc receipt h $tag-ut
+rm -f "$WT/made-by-the-job"
+
 check "--checkout refuses a path outside HOME" 2 "Usage" -- rc start --checkout ../repo "$one" t 0 h wt a $tag-co6 -- cargo ok
 check "--checkout refuses an option-like commit" 2 "Usage" -- rc start --checkout Work/repo --force t 0 h wt a $tag-co7 -- cargo ok
 unset FAKE_FLOCK_REAL REMOTE_CARGO_SLOT_PREFIX REMOTE_CARGO_QUIET_LOCK REMOTE_CARGO_ADMIT_LOCK REMOTE_CARGO_DEVICE_LOCK REMOTE_CARGO_MIN_MEM_KIB
@@ -542,6 +919,34 @@ check "the start receipt records the selected count" 0 "start.selected=7" -- rc 
 check "the start receipt records the slot" 0 "start.slot=$tag" -- rc receipt h $tag-rc1
 check "the start receipt records the command" 0 "start.command=cargo mixed" -- rc receipt h $tag-rc1
 check "a start without --selected records none" 0 "start.selected=-" -- rc receipt h $tag-ok
+check "start a nextest-style job" 0 "started" -- rc start h "$tmp/wt" $tag $tag-nx -- cargo nextest
+rc wait h $tag-nx 20s > /dev/null 2>&1
+check "a nextest receipt counts only the final summary: passed" 0 "done.passed=3" -- rc receipt h $tag-nx
+check "a nextest receipt counts only the final summary: failed" 0 "done.failed=2" -- rc receipt h $tag-nx
+check "a nextest receipt counts only the final summary: skipped" 0 "done.skipped=4" -- rc receipt h $tag-nx
+check "a nextest receipt counts timed-out tests apart" 0 "done.timed_out=1" -- rc receipt h $tag-nx
+# Each job's TMPDIR is the slot's <target>/rc-tmp, kept between jobs (an sccache server started by a
+# job keeps it); entries older than a day go at the next start; a missing target is never created.
+check "start a job in a slot with no target" 0 "started" -- rc start h "$tmp/wt" $tag $tag-tmp0 -- cargo tmpdir
+rc wait h $tag-tmp0 20s > /dev/null 2>&1
+[ ! -e "$W/mast-target-$tag" ] && pass "a missing slot target is not created for a TMPDIR" || fail "the job created $W/mast-target-$tag"
+grep -q "/rc-tmp" "/tmp/$tag-tmp0.log" && fail "a job with no target got a TMPDIR under it" || pass "a job with no target keeps its TMPDIR"
+mkdir -p "$W/mast-target-$tag/rc-tmp/old-fixture" "$W/mast-target-$tag/rc-tmp/new-fixture"
+touch -d "3 days ago" "$W/mast-target-$tag/rc-tmp/old-fixture"
+check "start a job that writes a fixture" 0 "started" -- rc start h "$tmp/wt" $tag $tag-tmp -- cargo tmpdir
+check "the job's TMPDIR is the slot's rc-tmp" 0 "TMP=$W/mast-target-$tag/rc-tmp" -- rc wait h $tag-tmp 20s
+[ -d "$W/mast-target-$tag/rc-tmp" ] && pass "the slot's TMPDIR outlives the job (a running sccache server keeps it)" || fail "the slot's TMPDIR was removed"
+[ ! -e "$W/mast-target-$tag/rc-tmp/old-fixture" ] && [ -d "$W/mast-target-$tag/rc-tmp/new-fixture" ] && pass "only leftovers older than a day are cleared" || fail "the age cleanup removed the wrong entries: $(ls -A "$W/mast-target-$tag/rc-tmp")"
+# With sccache as the wrapper, the job starts the server with a fixed TMPDIR first: a server
+# outlives its job and serves other slots, so it must never keep a job's TMPDIR.
+printf 'CARGO_TARGET_DIR=$HOME/Work/mast-target-%s; RUSTC_WRAPPER=sccache; export CARGO_TARGET_DIR RUSTC_WRAPPER\n' "$tag" > "$W/mast-slot-$tag.env"
+rm -f "$tmp/home/sccache-start.log"
+check "start an sccache job" 0 "started" -- rc start h "$tmp/wt" $tag $tag-tmp2 -- cargo tmpdir
+check "the sccache job's own TMPDIR is still the slot's rc-tmp" 0 "TMP=$W/mast-target-$tag/rc-tmp" -- rc wait h $tag-tmp2 20s
+grep -qx "SERVER_TMPDIR=$tmp/home/.cache/sccache-tmp" "$tmp/home/sccache-start.log" 2>/dev/null && pass "the sccache server is started with the fixed TMPDIR" || fail "the sccache server start saw: $(cat "$tmp/home/sccache-start.log" 2>&1)"
+[ -d "$tmp/home/.cache/sccache-tmp" ] && pass "the fixed sccache TMPDIR exists" || fail "no fixed sccache TMPDIR"
+rm -f "$W/mast-slot-$tag.env"
+rm -rf "$W/mast-target-$tag"
 rm -f /tmp/$tag-w.done.tmp
 printf 'name=x\n' > /tmp/$tag-w.done.tmp
 check "a half-written receipt is not a receipt" 2 "unknown job" -- rc receipt h $tag-w

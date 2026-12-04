@@ -7,7 +7,7 @@
 //! defaults, and loaded values are clamped so a hand-edited file can't wedge the
 //! layout.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -23,11 +23,13 @@ pub mod composer;
 pub mod design_panel;
 pub mod devices;
 pub mod files;
+pub mod general;
 pub mod harnesses;
 pub mod notifications;
 pub mod quota_caps;
 pub mod quota_headroom;
 pub mod shortcuts;
+pub(crate) mod space_manager;
 pub mod token_usage;
 pub mod widgets;
 pub mod workflow_pack;
@@ -324,6 +326,57 @@ pub fn current_ref(cx: &App) -> Option<&UiSettings> {
     cx.try_global::<SettingsStore>().map(|store| &store.current)
 }
 
+fn deserialize_role_colors<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<mast_theme::RoleColorKey, mast_theme::RoleColors>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use mast_theme::{OutlineColor, RoleColors};
+
+    // Read loosely: an unknown key or a malformed entry is skipped with a
+    // warning and never fails the whole settings file.
+    let raw = match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::Object(map) => map,
+        serde_json::Value::Null => return Ok(BTreeMap::new()),
+        other => {
+            tracing::warn!(value = %other, "roleColors is not an object, using theme defaults");
+            return Ok(BTreeMap::new());
+        }
+    };
+    Ok(raw
+        .into_iter()
+        .filter_map(|(name, value)| {
+            let Ok(key) = serde_json::from_value::<mast_theme::RoleColorKey>(
+                serde_json::Value::String(name.clone()),
+            ) else {
+                tracing::warn!(key = %name, "Unknown role colour key, ignoring it");
+                return None;
+            };
+            if !value.is_object() {
+                tracing::warn!(?key, "Role colour entry is not an object, using theme default");
+                return None;
+            }
+            let read = |field| match value.get(field).cloned().map(serde_json::from_value) {
+                Some(Ok(color)) => color,
+                Some(Err(error)) => {
+                    tracing::warn!(?key, field, %error, "Invalid role colour, using theme default");
+                    OutlineColor::ThemeDefault
+                }
+                None => OutlineColor::ThemeDefault,
+            };
+            let colors = RoleColors {
+                highlight: match read("highlight") {
+                    OutlineColor::Off => OutlineColor::ThemeDefault,
+                    color => color,
+                },
+                border: read("border"),
+            };
+            (colors != RoleColors::default()).then_some((key, colors))
+        })
+        .collect())
+}
+
 /// Active default model preference at `now`: an unexpired temporary quota
 /// override wins; an expired override falls back to its `previous` selection.
 pub fn effective_default_model(
@@ -487,6 +540,7 @@ pub fn update(policy: SavePolicy, cx: &mut App, mutate: impl FnOnce(&mut UiSetti
     if !cx.global_mut::<SettingsStore>().update_current(mutate) {
         return false;
     }
+    crate::theme::Theme::refresh_role_colors(cx);
     schedule(policy, cx);
     true
 }
@@ -727,6 +781,8 @@ pub struct UiSettings {
     /// Keep pinned sessions visible in the Overview sidebar when every
     /// ancestor row is collapsed.
     pub pinned_always_visible: bool,
+    /// Fold a Manager or Coordinator chat into its work item's outline row.
+    pub combine_role_with_item: bool,
     pub show_scheduled_tasks_in_overview: bool,
     pub sidebar_show_project_icon: bool,
     pub sidebar_show_harness: bool,
@@ -874,6 +930,16 @@ pub struct UiSettings {
     pub files_show_all: bool,
     /// Interactive identity overlay; imported themes default to their own accent.
     pub accent: mast_theme::AccentSelection,
+    /// Device-local overrides for outline highlights and borders.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_role_colors",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub role_colors: BTreeMap<mast_theme::RoleColorKey, mast_theme::RoleColors>,
+    /// Whether Worker rows wear the Worker role colour. Off by default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub worker_role_colour: bool,
     /// Glass policy, independent from the selected appearance, theme, and accent.
     pub surface: mast_theme::SurfacePreference,
     /// Optional device-local artwork behind the blank new-thread composer.
@@ -987,6 +1053,7 @@ impl Default for UiSettings {
             team_tab_visibility: TeamTabVisibility::Auto,
             compact_single_chat: true,
             pinned_always_visible: false,
+            combine_role_with_item: true,
             show_scheduled_tasks_in_overview: true,
             sidebar_show_project_icon: true,
             sidebar_show_harness: true,
@@ -1058,6 +1125,8 @@ impl Default for UiSettings {
             files_word_wrap: false,
             files_show_all: false,
             accent: mast_theme::AccentSelection::default(),
+            role_colors: BTreeMap::new(),
+            worker_role_colour: false,
             surface: mast_theme::SurfacePreference::default(),
             new_thread_composer_background: None,
             new_thread_background_effect: NewThreadBackgroundEffect::None,

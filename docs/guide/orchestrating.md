@@ -2,6 +2,8 @@
 
 One chat (the coordinator) can start other chats (workers) on items below its own and collect their results. You talk to the coordinator. The workers do the work in their own worktrees.
 
+For the standing roles (Coordinator, Manager, Lead, Reviewer, Verifier and Worker), the Space Manager and the Mast Manager, see [Roles](roles.md).
+
 ## How it works
 
 Every Claude Code and Codex chat in a project gets the `mast-agent` MCP server. The coordinator uses these tools:
@@ -9,7 +11,7 @@ Every Claude Code and Codex chat in a project gets the `mast-agent` MCP server. 
 - `work_outline_create_child` makes a child item. Pass `linearIssue` with an issue identifier or URL to link it.
 - `work_outline_link` attaches a Linear issue or GitHub PR to the caller’s item or a descendant.
 - `work_item_external_run_upsert` records a run that executes outside a local harness, such as a codespace, on the caller's item or a descendant, and `work_item_external_run_list` reads them back. Record a run when you start it and end it (`expectedAlive: false` or an `outcome`) when it finishes. The Tracker lists the runs on the coordinator's items, with what the hosting device last observed about each (see Watching external runs).
-- `create_chat { workItemId, prompt, model, idempotency_key }` starts a worker on its item, a descendant, or another item in its project. It reuses a live chat on that item and sends the prompt with the composer's auto delivery (a running worker is steered, unlike an agent's plain `send_message` note); set `newChat: true` to force a new chat. It uses the same launch path as **Start Chat**, so the target item's instructions and execution setup apply. A worker is never given a wider sandbox than its parent. A Lead's own runs are read-only, but its stored sandbox (never wider than the Manager's) caps its workers, and they get workspace-write by default on any harness (Antigravity included), even under a Lead stored read-only. A Manager's worker started without an explicit config uses the Manager's approval mode, so a Manager on Auto starts workers on Auto. Pass `contextWindow` (a choice from `list_models`: for Claude default, 200k, 250k, 500k, 750k or 1m; for Codex a token count the model lists) to cap its context; a worker, reviewer or role chat started without it gets the Space's window on any harness (200K unless set; on any harness whose model lists a window option (Claude Code, Codex, Antigravity) a window above the model's largest launches at that largest with a note, and any other size the model does not offer is rounded up to the next size it does, with a note), which keeps long worker sessions from resending hundreds of thousands of tokens on every call.
+- `create_chat { workItemId, prompt, model, idempotency_key }` starts a worker on its item, a descendant, or another item in its project. It reuses a live chat on that item and sends the prompt with the composer's auto delivery (a running worker is steered, unlike an agent's plain `send_message` note); set `newChat: true` to force a new chat, and always set it for a reviewer or a second worker on the same item. It uses the same launch path as **Start Chat**, so the target item's instructions and execution setup apply. A worker is never given a wider sandbox than its parent. A Lead's own runs are read-only, but its stored sandbox (never wider than the Manager's) caps its workers, and they get workspace-write by default on any harness (Antigravity included), even under a Lead stored read-only. A Manager's worker started without an explicit config uses the Manager's approval mode, so a Manager on Auto starts workers on Auto. Pass `contextWindow` (a choice from `list_models`: for Claude default, 200k, 250k, 500k, 750k or 1m; for Codex a token count the model lists) to cap its context; a worker, reviewer or role chat started without it gets the Space's window on any harness (200K unless set; on any harness whose model lists a window option (Claude Code, Codex, Antigravity) a window above the model's largest launches at that largest with a note, and any other size the model does not offer is rounded up to the next size it does, with a note), which keeps long worker sessions from resending hundreds of thousands of tokens on every call.
 - `work_outline_read_subtree` lists the items, chats and open Required Actions below the coordinator.
 - `wait_for_turn`, `read_chat` and `list_chats` read a worker's progress and reply.
 - `send_message` sends a worker a follow-up.
@@ -217,7 +219,7 @@ A worker started by a Manager or Lead on an item whose task spec sets `requiredR
 
 ## Swap a worker to another provider
 
-A Manager or Lead can move one of its workers with `swap_worker`: `chat` (the ID or a unique prefix of at least six characters for a worker it created or one on an item in its own item's subtree or project) and a stable `idempotencyKey`, plus any of `harness`, `model` and `accountId` (a managed account of the target harness). Leave `harness` and `model` out to keep the worker's own. Mast starts a successor on the same item and keeps the old chat. It first tries to save the checkout as a task checkpoint under `refs/mast/wip/<itemId>`, including uncommitted and untracked files. If the checkpoint is saved, the reply and the successor's prompt include its commit. The worker's own workers and wakes transfer after the successor starts. Mast records an optional `reason` with the request.
+A Manager or Lead can move one of its workers with `swap_worker`: `chat` (the ID or a unique prefix of at least six characters for a worker it created or one on an item in its own item's subtree or project) and optionally a stable `idempotencyKey` (derived per turn when omitted), plus any of `harness`, `model` and `accountId` (a managed account of the target harness). Leave `harness` and `model` out to keep the worker's own. Mast starts a successor on the same item and keeps the old chat. It first tries to save the checkout as a task checkpoint under `refs/mast/wip/<itemId>`, including uncommitted and untracked files. If the checkpoint is saved, the reply and the successor's prompt include its commit. The worker's own workers and wakes transfer after the successor starts. Mast records an optional `reason` with the request.
 
 - `when` is `after_turn` by default: the swap waits for the worker's running turn to end and the reply says `scheduled`. `when: "now"` interrupts the running turn first. That can cut off a tool call or an edit half way; the checkpoint only covers the files on disk, so use it when the worker is stuck or its provider is out.
 - A chat is swapped once. A repeat, or a second request with other settings, returns the successor the first one started (`replayed: true`); to move the successor again, swap the successor.
@@ -254,6 +256,10 @@ On a big project the workers pile up. A worker is **finished** (`archivable: tru
 - Keep the coordinator thin. A long-lived coordinator with a huge context is the most expensive chat you have. Keep state in a doc in the repo. Mast hands a coordinator off by itself once its context reaches the Space's token limit (250,000 by default), so you do not need to restart it by hand.
 - Put big or noisy work (screenshots, design rounds, long searches) in workers.
 - Long Required Action details come back cut short. Use `read_chat` on the action's origin chat for the full text.
+
+## Role colours
+
+See [Roles → Colours](roles.md#colours).
 
 ## Prompts
 

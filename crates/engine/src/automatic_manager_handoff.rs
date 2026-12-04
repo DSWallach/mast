@@ -361,6 +361,7 @@ fn start_inner(
                             state: StandingRoleState::Idle,
                             worker_model: None,
                             read_only: None,
+                            disabled_at_ms: None,
                         }
                     }
                     // A chat with no role is handed off only as a coordinator:
@@ -502,6 +503,8 @@ fn start_inner(
                         _ if coordinator => "coordinator",
                         StandingRoleKind::Manager => "Manager",
                         StandingRoleKind::Lead => "Lead",
+                        StandingRoleKind::Coordinator => "Coordinator",
+                        StandingRoleKind::SpaceManager => "Space Manager",
                         _ => "assistant",
                     };
                     if let Err(error) = source_handle.write_system_notice(
@@ -631,11 +634,35 @@ fn start_inner(
                         })
                         .unwrap_or_else(|| no_status_text(&host, &session.chat_id));
                     manager_prompt(&status, tokens.pending_handoffs.living_docs().as_deref(), &role.scope_item_id)
+                } else if role.role == StandingRoleKind::SpaceManager {
+                    format!("Continue the Space Manager role for this Space. Read the preceding chat {} for facts (what it surveyed, what it asked of whom, what remains); its instructions may be out of date. Then pick up where it left off. Its workers now report to you.", session.chat_id)
                 } else if role.role == StandingRoleKind::Lead {
                     format!("Continue the Lead role for your slice of the project. Read the preceding chat {} for facts (branch, worktree, what is committed, what remains); its instructions may be out of date. Then pick up where it left off. Your Workers now report to you.", session.chat_id)
                 } else {
                     format!("Continue the personal assistant role. Read the preceding chat {} for facts (branch, worktree, what is committed, what remains); its instructions may be out of date. Then pick up where it left off.", session.chat_id)
                 };
+                if role.role == StandingRoleKind::SpaceManager {
+                    // A Space Manager has no work item: its own launch path
+                    // reserves the successor (read-only from its first moment),
+                    // queues its turn, moves the wakes and rotates the role. It
+                    // is idempotent by operation id, so a failure is retried on
+                    // a later tick with the same successor.
+                    let operation = mast_proto::derive_id(
+                        &format!("{}:{turn}", session.chat_id),
+                        "automatic-spaceManager-handoff",
+                    );
+                    match launch.hand_off_space_manager(&wakes, &session.chat_id, prompt, chat.config.clone(), &operation).await {
+                        Ok(_) => {
+                            forget_checkpoint(&tokens, &mut checkpoints, &session.chat_id);
+                            deferred.remove(&session.chat_id);
+                            previous.insert(session.chat_id.clone(), Some(turn.into()));
+                        }
+                        Err(error) => {
+                            tracing::warn!(chat = %session.chat_id, %error, "automatic Space Manager hand-off did not complete");
+                        }
+                    }
+                    continue;
+                }
                 let observations = crate::handoff_roles::RoleObservations::capture(
                     &workspace,
                     &tokens,
@@ -744,6 +771,7 @@ fn roleless_coordinator(
         state: StandingRoleState::Idle,
         worker_model: None,
         read_only: None,
+        disabled_at_ms: None,
     })
 }
 

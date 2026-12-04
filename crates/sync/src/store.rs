@@ -105,6 +105,15 @@ pub enum QuotaAttemptState {
     Claimed,
 }
 
+/// Version stamp of one snapshot row; see [`DocsStore::snapshot_stamp`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotStamp {
+    pub saved_at: i64,
+    pub len: i64,
+    pub cursor: i64,
+    pub epoch: i64,
+}
+
 /// SQLite-backed store under a data directory (`{data_dir}/docs.sqlite3`).
 ///
 /// Holds warm-open doc snapshots (the DO room is authoritative; these make
@@ -493,6 +502,31 @@ impl DocsStore {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// A cheap version stamp of `doc_id`'s snapshot row (save time, byte
+    /// length, cursor, epoch) without reading the blob. Any save rewrites
+    /// `saved_at`, and a Loro snapshot that carries a change grows, so a
+    /// caller can cache something decoded from the snapshot against it.
+    pub fn snapshot_stamp(&self, doc_id: &str) -> Result<Option<SnapshotStamp>, StoreError> {
+        store_blocking(|| {
+            Ok(self
+                .conn()
+                .query_row(
+                    "SELECT saved_at, length(bytes), COALESCE(cursor, 0), COALESCE(epoch, 0)
+                     FROM snapshots WHERE doc_id = ?1",
+                    params![doc_id],
+                    |row| {
+                        Ok(SnapshotStamp {
+                            saved_at: row.get(0)?,
+                            len: row.get(1)?,
+                            cursor: row.get(2)?,
+                            epoch: row.get(3)?,
+                        })
+                    },
+                )
+                .optional()?)
+        })
     }
 
     /// Whether a snapshot row exists for `doc_id` — presence only, no blob read.

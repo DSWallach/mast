@@ -89,6 +89,8 @@ fn io_error(what: &str, path: &Path, error: impl std::fmt::Display) -> ArtifactE
 pub const WATCH_INTERVAL: Duration = Duration::from_secs(2);
 /// Ledger key prefix of the marker fallback's "imported once" marks.
 const MARKER_LEDGER_PREFIX: &str = "artifact-marker:";
+/// How far ahead of this device's clock a Space status may say it was written.
+const SPACE_STATUS_MAX_AHEAD_MS: i64 = 5 * 60 * 1000;
 
 // ── git helpers (synchronous; callers run on blocking threads) ──────────────
 
@@ -1921,8 +1923,10 @@ impl ArtifactsService {
         if let Some(checkout) = checkout {
             let head = review.pr.head_sha.clone();
             let mut normalized = review.clone();
+            // Only restamp hashes: a stored review whose anchors would now be
+            // moved or dropped is shown as stored.
             if crate::review_sidecar::validate_review(Path::new(&checkout), &mut normalized, &head)
-                .is_ok()
+                .is_ok_and(|warnings| warnings.is_empty())
             {
                 *review = normalized;
             }
@@ -3031,7 +3035,9 @@ impl ArtifactsService {
                 return Err(ArtifactError::invalid("review.pr does not match target"));
             }
         review.target = target;
-        crate::review_sidecar::validate_review(Path::new(&cwd), &mut review, &head)
+        // Anchors outside the diff are moved or dropped rather than refusing
+        // the review (C10); the reply names each one so it can be fixed.
+        let warnings = crate::review_sidecar::validate_review(Path::new(&cwd), &mut review, &head)
             .map_err(ArtifactError::invalid)?;
         let dir = tempfile::tempdir().map_err(|e| ArtifactError::io(e.to_string()))?;
         let source = dir.path().join("pull-request.review.json");
@@ -3070,10 +3076,12 @@ impl ArtifactsService {
         if let Some(hook) = hook {
             hook(&caller.chat_id, &review);
         }
-        Ok(
-            json!({"artifactId": reply.artifact_id, "revision": reply.revision,
-            "url": reply.url, "storedPath": reply.stored_path, "changed": reply.changed}),
-        )
+        let mut result = json!({"artifactId": reply.artifact_id, "revision": reply.revision,
+            "url": reply.url, "storedPath": reply.stored_path, "changed": reply.changed});
+        if !warnings.is_empty() {
+            result["warnings"] = json!(warnings);
+        }
+        Ok(result)
     }
 
     /// Read the latest review published by this chat, optionally for one PR.
@@ -3203,9 +3211,35 @@ impl ArtifactsService {
         arguments: &Value,
     ) -> Outcome<(Value, Option<u32>)> {
         let args: PublishArgs = parse_args(arguments)?;
-        let key =
-            mast_proto::agent_tools::validate_idempotency_key(args.idempotency_key.as_deref())
-                .map_err(ArtifactError::invalid)?;
+        // An omitted key is derived from the call, the chat, the turn and the
+        // file's current bytes: a same-turn retry replays, but republishing an
+        // edited file (or the same call in a later turn) is a new revision.
+        let derived;
+        let key = match args.idempotency_key.as_deref().map(str::trim) {
+            Some(key) if !key.is_empty() => key,
+            _ => {
+                use sha2::Digest as _;
+                let digest = match &args.content {
+                    Some(_) => String::new(),
+                    None => self
+                        .agent_path(caller, &args.path)
+                        .ok()
+                        .and_then(|path| std::fs::read(path).ok())
+                        .map(|bytes| format!("{:x}", sha2::Sha256::digest(&bytes)))
+                        .unwrap_or_default(),
+                };
+                derived = mast_proto::agent_tools::turn_idempotency_key(
+                    mast_proto::agent_tools::tools::ARTIFACT_PUBLISH,
+                    &caller.chat_id,
+                    &caller.run_id,
+                    arguments,
+                    &[&digest],
+                );
+                derived.as_str()
+            }
+        };
+        let key = mast_proto::agent_tools::validate_idempotency_key(Some(key))
+            .map_err(ArtifactError::invalid)?;
         let kind = match args
             .kind
             .as_deref()
@@ -3228,6 +3262,10 @@ impl ArtifactsService {
         {
             let _serial = lock(&self.inner.agent_publish_serial);
             return self.publish_coordinator_status(caller, &args, operation_id);
+        }
+        if args.role.as_deref().is_some_and(mast_proto::is_space_status_role) {
+            let _serial = lock(&self.inner.agent_publish_serial);
+            return self.publish_space_status(caller, &args, operation_id);
         }
         if args.content.is_some()
             || args.role.as_deref().is_some_and(mast_proto::is_manager_status_role)
@@ -3373,6 +3411,70 @@ impl ArtifactsService {
             "url": reply.url,
             "storedPath": reply.stored_path,
             "note": "Manager status recorded. An unchanged document records no new revision.",
+        }), inserted))
+    }
+
+    /// The Space status, published by the Space's Space Manager as inline
+    /// JSON (a [`mast_proto::SpaceStatus`]): fixed title and role, on the
+    /// Space root (no work item). Only the chat holding the Space Manager role
+    /// right now may publish it.
+    fn publish_space_status(
+        &self,
+        caller: &AgentCaller,
+        args: &PublishArgs,
+        operation_id: String,
+    ) -> Outcome<(Value, Option<u32>)> {
+        let invalid = |message: &str| ArtifactError::invalid(message.to_owned());
+        let Some(content) = args.content.as_deref() else {
+            return Err(invalid("the Space status is published as inline `content`, not a file path"));
+        };
+        if !args.path.trim().is_empty() {
+            return Err(invalid("send either `path` or `content`, not both"));
+        }
+        if mast_proto::artifacts::normalize_title(&args.title)
+            != mast_proto::artifacts::normalize_title(mast_proto::SPACE_STATUS_TITLE)
+        {
+            return Err(invalid("the Space status has the title \"Space status\" with role \"space-status\""));
+        }
+        if args.pin_as_plan {
+            return Err(invalid("the Space status is not a plan; publish it without pinAsPlan"));
+        }
+        if self.workspace().space_manager_space_of_chat(&caller.chat_id).as_deref() != Some(caller.space_id.as_str()) {
+            return Err(invalid("only this Space's Space Manager publishes the Space status"));
+        }
+        let status = mast_proto::validate_space_status(content).map_err(ArtifactError::invalid)?;
+        // The time is the agent's to write: one ahead of the clock would hold
+        // off the stale-status nudge.
+        if status.updated_at_ms > chrono::Utc::now().timestamp_millis() + SPACE_STATUS_MAX_AHEAD_MS {
+            return Err(invalid("`updatedAtMs` is in the future: use the current time in epoch milliseconds"));
+        }
+        let dir = tempfile::tempdir().map_err(|e| ArtifactError::io(e.to_string()))?;
+        let source = dir.path().join("space-status.md");
+        std::fs::write(&source, content)
+            .map_err(|e| ArtifactError::invalid(format!("could not stage the status document: {e}")))?;
+        let recorded = self.record_with_receipt(PublishRequest {
+            space_id: caller.space_id.clone(),
+            work_item_id: None,
+            chat_id: Some(caller.chat_id.clone()),
+            source,
+            title: mast_proto::SPACE_STATUS_TITLE.to_owned(),
+            kind: Some(ArtifactKind::Markdown),
+            role: Some(mast_proto::SPACE_STATUS_ROLE.to_owned()),
+            note: args.note.clone().unwrap_or_default(),
+            pin_as_plan: false,
+            operation_id: Some(operation_id),
+            expected_base: None,
+            by: caller.actor(),
+        });
+        drop(dir);
+        let (reply, inserted) = recorded?;
+        Ok((json!({
+            "artifactId": reply.artifact_id,
+            "revision": reply.revision,
+            "changed": reply.changed,
+            "url": reply.url,
+            "storedPath": reply.stored_path,
+            "note": "Space status recorded. An unchanged document records no new revision.",
         }), inserted))
     }
 

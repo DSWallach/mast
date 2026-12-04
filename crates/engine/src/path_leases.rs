@@ -194,7 +194,8 @@ pub fn provisions_worktree(
     spec: Option<&WorkItemTaskSpec>,
 ) -> bool {
     sandbox == SandboxLevel::WorkspaceWrite
-        && standing_role.is_none()
+        // A Coordinator writes and lands from its own worktree, like a Worker.
+        && matches!(standing_role, None | Some(StandingRoleKind::Coordinator))
         && spec.is_none_or(|spec| {
             matches!(spec.task_class.role, TaskRole::Implementer | TaskRole::TestAuthor | TaskRole::DocWriter)
         })
@@ -521,6 +522,7 @@ mod tests {
         for kind in [StandingRoleKind::Manager, StandingRoleKind::Lead] {
             assert!(!provisions_worktree(SandboxLevel::WorkspaceWrite, Some(kind), None), "{kind:?}");
         }
+        assert!(provisions_worktree(SandboxLevel::WorkspaceWrite, Some(StandingRoleKind::Coordinator), None));
     }
 
     #[test]

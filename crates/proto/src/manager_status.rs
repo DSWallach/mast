@@ -100,14 +100,28 @@ fn validate_frame(content: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_sections(content: &str, expected: &[&str]) -> Result<(), String> {
+/// `relaxed` (the six-section layout): the expected headings come first, in
+/// order, in any case, and sections after them are kept as written. Otherwise
+/// (the brief) the headings are exactly `expected`.
+fn validate_sections(content: &str, expected: &[&str], relaxed: bool) -> Result<(), String> {
     let found = headings(content);
-    if found != expected {
+    let matches = if relaxed {
+        found.len() >= expected.len()
+            && found.iter().zip(expected).all(|(found, wanted)| found.eq_ignore_ascii_case(wanted))
+    } else {
+        found == expected
+    };
+    if !matches {
         let sections: Vec<String> =
             expected.iter().map(|heading| format!("## {heading}\n{STATUS_SECTION_PLACEHOLDER}")).collect();
         let example = format!("Updated: {STATUS_DATE_PLACEHOLDER}\n\n{}", sections.join("\n\n"));
+        let rule = if relaxed {
+            "these level-two headings first, in this order (any case; extra sections may follow them)"
+        } else {
+            "exactly these level-two headings, in order"
+        };
         return Err(format!(
-            "the status document needs exactly these level-two headings, in order: {}. Found: {}. Fill each section from the current record and update what changed. Write `None` only where a section is genuinely empty. Replace all placeholders before publishing.\nExample status document:\n{example}",
+            "the status document needs {rule}: {}. Found: {}. Fill each section from the current record and update what changed. Write `None` only where a section is genuinely empty. Replace all placeholders before publishing.\nExample status document:\n{example}",
             expected.join(" | "),
             if found.is_empty() { "none".to_owned() } else { found.join(" | ") }
         ));
@@ -151,7 +165,7 @@ pub fn validate_manager_status(content: &str) -> Result<(), String> {
             MANAGER_STATUS_SECTIONS.join(" | ")
         ));
     }
-    validate_sections(content, &MANAGER_STATUS_SECTIONS)?;
+    validate_sections(content, &MANAGER_STATUS_SECTIONS, false)?;
     for (heading, body) in status_sections(content) {
         let chars = body.chars().count();
         if chars > STATUS_BRIEF_SECTION_MAX_CHARS {
@@ -163,10 +177,11 @@ pub fn validate_manager_status(content: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Check a status in the six-section layout used before the brief.
+/// Check a status in the six-section layout used before the brief: its
+/// headings in any case, extra sections after them allowed.
 pub fn validate_legacy_manager_status(content: &str) -> Result<(), String> {
     validate_frame(content)?;
-    validate_sections(content, &LEGACY_MANAGER_STATUS_SECTIONS)
+    validate_sections(content, &LEGACY_MANAGER_STATUS_SECTIONS, true)
 }
 
 /// The publish check for the Manager status. The old six-section layout is
@@ -472,6 +487,122 @@ Publish the brief now with `artifact_publish`: `role: \"manager-status\"`, `titl
     )
 }
 
+// ── Space status (the Space Manager's record) ────────────────────────────
+
+/// Role of the Space Manager's status artifact, found by this, never by title.
+pub const SPACE_STATUS_ROLE: &str = "space-status";
+pub const SPACE_STATUS_TITLE: &str = "Space status";
+
+/// Whether `role` names the Space status, in any case.
+pub fn is_space_status_role(role: &str) -> bool {
+    role.trim().eq_ignore_ascii_case(SPACE_STATUS_ROLE)
+}
+
+/// The Space Manager's status: a typed JSON body published inline. Every
+/// field defaults and unknown fields are ignored, so a newer peer's record
+/// still reads here and an older one's reads on a newer build. The Mast
+/// Manager's cross-Space view reads this same struct.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SpaceStatus {
+    pub updated_at_ms: i64,
+    /// A few lines on the Space as a whole.
+    pub summary: String,
+    /// What needs the user, most urgent first. Shown at the top.
+    pub asks: Vec<SpaceStatusAsk>,
+    /// One entry per project.
+    pub projects: Vec<SpaceProjectStatus>,
+}
+
+/// One thing that needs the user. `dedupe_key` is the Required Action's key, so
+/// one topic is asked once.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SpaceStatusAsk {
+    pub topic: String,
+    pub title: String,
+    pub detail: String,
+    /// The project item it concerns, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// The choices offered.
+    pub actions: Vec<String>,
+    pub dedupe_key: String,
+}
+
+/// One project as the Space Manager last saw it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SpaceProjectStatus {
+    pub item_id: String,
+    pub name: String,
+    /// The project's coordination setting, as its wire name (`off`, `manager`, …).
+    pub coordination: String,
+    /// The chat holding the project's role, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role_chat: Option<String>,
+    /// Free text: `active`, `blocked`, `waiting on the user`, `done`, …
+    pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_digest: Option<SpaceDigestRef>,
+    pub blockers: Vec<String>,
+    pub open_actions: u32,
+    /// Set once the project has had no activity for the stale period.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stale_since_ms: Option<i64>,
+    /// Items done and in total.
+    pub done: u32,
+    pub total: u32,
+}
+
+/// The newest digest a project's role sent.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SpaceDigestRef {
+    pub at_ms: i64,
+    pub text: String,
+}
+
+/// Parse and check a Space status body: JSON of [`SpaceStatus`] within the
+/// size cap, with an update time, unique non-empty ask keys, unique project
+/// ids and done counts within their totals.
+pub fn validate_space_status(content: &str) -> Result<SpaceStatus, String> {
+    if content.len() > MANAGER_STATUS_MAX_BYTES {
+        return Err(format!(
+            "the Space status is over {} KB; keep summaries and digests short",
+            MANAGER_STATUS_MAX_BYTES / 1024
+        ));
+    }
+    let status: SpaceStatus = serde_json::from_str(content).map_err(|e| {
+        format!("the Space status is JSON: {{\"updatedAtMs\", \"summary\", \"asks\": [...], \"projects\": [...]}} ({e})")
+    })?;
+    if status.updated_at_ms <= 0 {
+        return Err("set `updatedAtMs` to the current time in milliseconds since the epoch".into());
+    }
+    let mut keys = std::collections::HashSet::new();
+    for ask in &status.asks {
+        if ask.dedupe_key.trim().is_empty() {
+            return Err(format!("the ask \"{}\" needs a `dedupeKey`", ask.title));
+        }
+        if !keys.insert(ask.dedupe_key.as_str()) {
+            return Err(format!("two asks share the dedupeKey \"{}\"; merge them", ask.dedupe_key));
+        }
+    }
+    let mut items = std::collections::HashSet::new();
+    for project in &status.projects {
+        if project.item_id.trim().is_empty() {
+            return Err(format!("the project \"{}\" needs an `itemId`", project.name));
+        }
+        if !items.insert(project.item_id.as_str()) {
+            return Err(format!("the project {} is listed twice", project.item_id));
+        }
+        if project.done > project.total {
+            return Err(format!("the project {} has done > total", project.item_id));
+        }
+    }
+    Ok(status)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -505,8 +636,8 @@ mod tests {
     fn manager_status_missing_reordered_or_extra_sections_are_refused() {
         let missing = document().replace("## What is next\nNone\n", "");
         assert!(validate_manager_status(&missing).unwrap_err().contains("Found:"));
-        let extra = format!("{}\n## Notes\nx\n", document());
-        assert!(validate_manager_status(&extra).is_err());
+        let inserted = document().replace("## Decisions\n", "## Notes\nx\n## Decisions\n");
+        assert!(validate_manager_status(&inserted).is_err());
         let mut swapped = MANAGER_STATUS_SECTIONS;
         swapped.swap(0, 1);
         let text: String = std::iter::once("Updated: now\n".to_owned())
@@ -534,6 +665,19 @@ mod tests {
         let over = document().replacen("None", &"é".repeat(STATUS_BRIEF_SECTION_MAX_CHARS + 1), 1);
         let error = validate_manager_status(&over).unwrap_err();
         assert!(error.contains("What I was doing") && error.contains("1500"), "{error}");
+    }
+
+    #[test]
+    fn legacy_headings_in_any_case_and_extra_sections_after_them_are_accepted() {
+        let lower = legacy_document().replace("## Goals and priorities", "## goals and PRIORITIES");
+        assert_eq!(validate_legacy_manager_status(&lower), Ok(()));
+        let extra = format!("{}\n## Notes\nx\n## Risks\ny\n", legacy_document());
+        assert_eq!(validate_legacy_manager_status(&extra), Ok(()));
+        // The brief stays exact.
+        let brief_lower = document().replace("## What is next", "## what is NEXT");
+        assert!(validate_manager_status(&brief_lower).is_err());
+        let brief_extra = format!("{}\n## Notes\nx\n", document());
+        assert!(validate_manager_status(&brief_extra).is_err());
     }
 
     #[test]
@@ -725,5 +869,46 @@ mod tests {
         assert!(text.contains("Updated:") && text.contains("inline `content`"));
         assert!(text.contains(STATUS_BRIEF_LEDGER) && text.contains("1,500"));
         assert!(!text.contains("(user, <date>)") && !text.contains("Decisions"));
+    }
+
+    #[test]
+    fn a_space_status_validates_and_tolerates_unknown_fields() {
+        let body = serde_json::json!({
+            "updatedAtMs": 1_765_000_000_000_i64,
+            "summary": "Two projects active.",
+            "asks": [{"topic": "release", "title": "Approve 0.3.2", "detail": "d", "project": "p1",
+                      "actions": ["Approve", "Hold"], "dedupeKey": "release-0.3.2", "futureField": 1}],
+            "projects": [{"itemId": "p1", "name": "One", "coordination": "manager", "roleChat": "c1",
+                          "state": "active", "lastDigest": {"atMs": 5, "text": "green"}, "blockers": [],
+                          "openActions": 1, "done": 2, "total": 5, "newThing": {"x": 1}}],
+            "fromTheFuture": true
+        });
+        let status = validate_space_status(&body.to_string()).unwrap();
+        assert_eq!(status.asks[0].project.as_deref(), Some("p1"));
+        assert_eq!(status.projects[0].last_digest.as_ref().map(|d| d.at_ms), Some(5));
+        assert_eq!(status.projects[0].stale_since_ms, None);
+        // A minimal body from an older writer still reads.
+        let minimal: SpaceStatus = serde_json::from_str(r#"{"updatedAtMs": 1}"#).unwrap();
+        assert!(minimal.projects.is_empty());
+        let wire = serde_json::to_value(&status).unwrap();
+        assert!(wire.get("projects").unwrap()[0].get("staleSinceMs").is_none());
+        assert!(is_space_status_role(" Space-Status "));
+        assert!(!is_space_status_role(MANAGER_STATUS_ROLE));
+    }
+
+    #[test]
+    fn a_bad_space_status_is_refused_with_a_reason() {
+        assert!(validate_space_status("not json").unwrap_err().contains("JSON"));
+        assert!(validate_space_status(r#"{"summary":"x"}"#).unwrap_err().contains("updatedAtMs"));
+        let dup = r#"{"updatedAtMs":1,"asks":[{"title":"a","dedupeKey":"k"},{"title":"b","dedupeKey":"k"}]}"#;
+        assert!(validate_space_status(dup).unwrap_err().contains("share"));
+        let blank = r#"{"updatedAtMs":1,"asks":[{"title":"a","dedupeKey":" "}]}"#;
+        assert!(validate_space_status(blank).unwrap_err().contains("dedupeKey"));
+        let twice = r#"{"updatedAtMs":1,"projects":[{"itemId":"p"},{"itemId":"p"}]}"#;
+        assert!(validate_space_status(twice).unwrap_err().contains("twice"));
+        let over = r#"{"updatedAtMs":1,"projects":[{"itemId":"p","done":3,"total":2}]}"#;
+        assert!(validate_space_status(over).unwrap_err().contains("done > total"));
+        let big = format!(r#"{{"updatedAtMs":1,"summary":"{}"}}"#, "x".repeat(MANAGER_STATUS_MAX_BYTES));
+        assert!(validate_space_status(&big).unwrap_err().contains("KB"));
     }
 }

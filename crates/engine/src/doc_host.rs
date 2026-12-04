@@ -319,6 +319,13 @@ struct DocHostInner {
     /// Tracks every spawned worker so `shutdown_workers` can await them.
     tasks: TaskTracker,
     handles: Mutex<HashMap<String, Arc<ChatDocHandle>>>,
+    /// Handles the LRU took out of `handles` whose final snapshot save is
+    /// still running: queue peeks read them, not the older snapshot.
+    evicting: Mutex<HashMap<String, Arc<ChatDocHandle>>>,
+    /// Whether each closed doc's send queue holds anything, against the
+    /// stamp of the snapshot it was read from (bug daf1a2fd): wake checks
+    /// read this instead of decoding the whole snapshot every time.
+    queue_hints: Mutex<HashMap<String, (mast_sync::SnapshotStamp, bool)>>,
     /// Absorbed side-chat rows still in a main chat's queue, by side chat.
     side_absorbs: Mutex<HashMap<String, crate::side_chat::PendingAbsorb>>,
     /// Serialize cold opens without blocking access to already-live handles.
@@ -1371,6 +1378,8 @@ impl DocHost {
                 edge_disconnected: AtomicBool::new(false),
                 tasks: TaskTracker::new(),
                 handles: Mutex::new(HashMap::new()),
+                evicting: Mutex::new(HashMap::new()),
+                queue_hints: Mutex::new(HashMap::new()),
                 side_absorbs: Mutex::new(HashMap::new()),
                 opening: Mutex::new(()),
                 seeding: Mutex::new(HashSet::new()),
@@ -1445,6 +1454,11 @@ impl DocHost {
         lock(&self.inner.handles).get(chat_id).cloned()
     }
 
+    /// Whether this host holds an open handle for the chat's doc.
+    pub fn is_open(&self, chat_id: &str) -> bool {
+        lock(&self.inner.handles).contains_key(chat_id)
+    }
+
     pub(crate) fn sessions(&self) -> Option<SessionsEngine> {
         lock(&self.inner.sessions).clone()
     }
@@ -1480,6 +1494,27 @@ impl DocHost {
             loop {
                 retry.tick().await;
                 host.retry_queued_steer_recoveries();
+            }
+        });
+        self.spawn_lru_sweep();
+    }
+
+    /// Eviction otherwise runs only inside `open`, and skips docs touched in
+    /// the last [`EVICT_MIN_IDLE_MS`]: a burst of opens followed by quiet
+    /// left every doc of the burst resident until the next open (bug
+    /// daf1a2fd). Sweep on the idle window so the LRU caps hold without one.
+    fn spawn_lru_sweep(&self) {
+        let host = self.clone();
+        self.spawn_worker(async move {
+            let period = std::time::Duration::from_millis(EVICT_MIN_IDLE_MS as u64);
+            let mut sweep = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+            sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                sweep.tick().await;
+                let sweeper = host.clone();
+                if let Err(error) = tokio::task::spawn_blocking(move || sweeper.evict_over_budget()).await {
+                    tracing::warn!(%error, "doc LRU sweep failed");
+                }
             }
         });
     }
@@ -1896,6 +1931,69 @@ impl DocHost {
         let raw = loro::LoroDoc::new();
         raw.import(&bytes).ok()?;
         SessionDoc::from_doc(raw).read_entries().ok()
+    }
+
+    /// Whether the chat's send queue holds anything, without caching a
+    /// handle: from the open (or evicting) handle when there is one, else
+    /// from the cached bit for the current snapshot, else by decoding the
+    /// snapshot once and caching the bit against its stamp. A missing or
+    /// unreadable doc reads as empty, as a failed open did before. May
+    /// decode, so call it off the async executor and outside other locks.
+    pub fn peek_queue_nonempty(&self, chat_id: &str) -> bool {
+        if let Some(cached) = self.cached_queue_nonempty(chat_id) {
+            return cached;
+        }
+        let Ok(Some(stamp)) = self.inner.store.snapshot_stamp(chat_id) else {
+            lock(&self.inner.queue_hints).remove(chat_id);
+            return false;
+        };
+        let nonempty = self.decode_queue_nonempty(chat_id);
+        lock(&self.inner.queue_hints).insert(chat_id.to_owned(), (stamp, nonempty));
+        nonempty
+    }
+
+    /// [`Self::peek_queue_nonempty`] without the decode: `None` when the
+    /// doc is closed and its snapshot changed since the bit was cached. Costs
+    /// a map lookup and, for a closed doc, one small row read.
+    pub fn cached_queue_nonempty(&self, chat_id: &str) -> Option<bool> {
+        let open = self.loaded(chat_id).or_else(|| lock(&self.inner.evicting).get(chat_id).cloned());
+        if let Some(handle) = open {
+            return Some(handle.doc().read_queue().is_ok_and(|queue| !queue.is_empty()));
+        }
+        let stamp = match self.inner.store.snapshot_stamp(chat_id) {
+            Ok(Some(stamp)) => stamp,
+            Ok(None) => return Some(false),
+            Err(_) => return None,
+        };
+        match lock(&self.inner.queue_hints).get(chat_id) {
+            Some((cached, nonempty)) if *cached == stamp => Some(*nonempty),
+            _ => None,
+        }
+    }
+
+    fn decode_queue_nonempty(&self, chat_id: &str) -> bool {
+        let Ok(Some((bytes, _cursor, _epoch))) = self.inner.store.load_snapshot_with_cursor(chat_id) else {
+            return false;
+        };
+        let raw = loro::LoroDoc::new();
+        if raw.import(&bytes).is_err() {
+            return false;
+        }
+        SessionDoc::from_doc(raw).read_queue().is_ok_and(|queue| !queue.is_empty())
+    }
+
+    /// Cache the queue bit of a handle just saved and closed, so the next
+    /// peek of its snapshot needs no decode.
+    fn remember_queue_hint(&self, handle: &ChatDocHandle) {
+        let nonempty = handle.doc().read_queue().is_ok_and(|queue| !queue.is_empty());
+        match self.inner.store.snapshot_stamp(&handle.chat_id) {
+            Ok(Some(stamp)) => {
+                lock(&self.inner.queue_hints).insert(handle.chat_id.clone(), (stamp, nonempty));
+            }
+            _ => {
+                lock(&self.inner.queue_hints).remove(&handle.chat_id);
+            }
+        }
     }
 
     /// Open (or return) the chat's doc handle: load the local snapshot (or init fresh),
@@ -2974,7 +3072,15 @@ impl DocHost {
             let evicted = {
                 let mut handles = lock(&self.inner.handles);
                 match handles.get(&chat_id) {
-                    Some(handle) if !self.pinned(handle) => handles.remove(&chat_id),
+                    Some(handle) if !self.pinned(handle) => {
+                        let handle = handles.remove(&chat_id);
+                        // Until the final save lands, queue peeks read this
+                        // handle rather than the older snapshot on disk.
+                        if let Some(handle) = &handle {
+                            lock(&self.inner.evicting).insert(chat_id.clone(), handle.clone());
+                        }
+                        handle
+                    }
                     _ => None,
                 }
             };
@@ -2982,6 +3088,12 @@ impl DocHost {
                 // Final flush outside the map lock; ≤1s of changes could be
                 // pending in the snapshot debounce.
                 self.save_snapshot(&handle);
+                self.remember_queue_hint(&handle);
+                let mut evicting = lock(&self.inner.evicting);
+                if evicting.get(&chat_id).is_some_and(|held| Arc::ptr_eq(held, &handle)) {
+                    evicting.remove(&chat_id);
+                }
+                drop(evicting);
                 tracing::debug!(chat = %handle.chat_id, "doc evicted (LRU)");
             }
         }
@@ -5730,6 +5842,13 @@ impl DocHost {
                 return;
             }
         };
+        // An archived side chat's queue is dropped by the side-chat reaper,
+        // never delivered. Archiving interrupts the turn first, and that
+        // turn's end kicks a drain which, without this, could start the
+        // follow-up as a fresh turn before the reaper takes the row (C46).
+        if self.is_archived_side_chat(&handle.chat_id) {
+            return;
+        }
         loop {
             let head = match handle.doc.read_queue() {
                 Ok(rows) => {
@@ -6071,6 +6190,11 @@ impl DocHost {
         self.sessions().is_some_and(|sessions| {
             sessions.agent_tokens().manager_status().test_hook("queued_delivery_crash_after_take", chat_id)
         })
+    }
+
+    fn is_archived_side_chat(&self, chat_id: &str) -> bool {
+        self.inner.workspace.get().and_then(|workspace| workspace.chat(chat_id).ok().flatten())
+            .is_some_and(|chat| chat.archived && chat.is_side_chat())
     }
 
     async fn dispatch_queued_unsettled(
@@ -8349,8 +8473,15 @@ impl DocHost {
         // What the sender asked for, before a Manager's setting restricts it:
         // a chat with no stored config is stamped with this, never with the
         // restriction, so turning the setting off can loosen it later.
-        let requested_sandbox = request.sandbox;
+        let mut requested_sandbox = request.sandbox;
         self.restrict_manager_request(chat_id, &mut request);
+        // A Reviewer's or Verifier's narrowing is its role, not a setting
+        // that can be turned off, so its backfilled config keeps it.
+        if self.workspace().is_some_and(|ws| {
+            ws.standing_role_of_chat(chat_id).is_some_and(|role| role.role.is_check_role())
+        }) {
+            requested_sandbox = request.sandbox;
+        }
         // Queued-attachment refs (`pending://`) resolve to this
         // host's absolute paths before anything persists or
         // dispatches — the drain already gated on the bytes being
@@ -8510,8 +8641,20 @@ impl DocHost {
         if let Some(ws) = self.workspace() {
             ws.claim_chat(chat_id, Some(&request.cwd))?;
             // Do not reattach a chat the user explicitly removed from its item.
+            // The spaceless Mast Manager is not tied to a Space: it gets no
+            // Personal Space and no work item, like a Space Manager.
+            let spaceless_mast_manager = || {
+                ws.chat(chat_id).ok().flatten().is_some_and(|chat| {
+                    chat.space_id.as_deref().is_none_or(str::is_empty)
+                        && sessions
+                            .agent_tokens()
+                            .personal_assistant()
+                            .is_assistant(&chat, || ws.read_chats().unwrap_or_default())
+                })
+            };
             if ws.registry_row_state(mast_doc::KIND_WORK_ITEM_CHAT_ASSIGNMENTS, chat_id) == mast_doc::RowState::Absent
                 && !crate::work_outline::writes_disabled()
+                && !spaceless_mast_manager()
             {
                 ws.ensure_chat_work_item_best_effort(chat_id);
             }
@@ -9177,13 +9320,32 @@ impl DocHost {
     /// read-only sandbox. A harness with no read-only mode refuses the run
     /// (`mast_harness::require_read_only_support`); it never runs wider.
     fn restrict_manager_request(&self, chat_id: &str, request: &mut mast_proto::RunRequest) {
-        let import_worker = self.inner.agents_import.get().is_some_and(|import| import.is_worker(chat_id));
-        if import_worker
-            || self
-                .workspace()
-                .is_some_and(|workspace| workspace.manager_runs_read_only(chat_id) || workspace.chat_is_lead(chat_id))
-        {
+        if self.inner.agents_import.get().is_some_and(|import| import.is_worker(chat_id)) {
             request.restrict_to_read_only();
+            return;
+        }
+        let Some(workspace) = self.workspace() else { return };
+        if workspace.manager_runs_read_only(chat_id) || workspace.chat_is_lead(chat_id) {
+            request.restrict_to_read_only();
+        } else if let Some(kind) =
+            workspace.standing_role_of_chat(chat_id).map(|role| role.role).filter(|kind| kind.is_check_role())
+        {
+            // A Reviewer or Verifier never runs wider than its parent lets a
+            // child run (a Reviewer at most workspace-write and never on
+            // Auto), whatever the send asked: this also caps the first send of
+            // an adopted chat that had no stored config to narrow.
+            let parent = workspace
+                .live_parent(chat_id)
+                .or_else(|| workspace.chat(chat_id).ok().flatten().and_then(|chat| chat.parent_chat_id));
+            let parent_config = parent.as_deref().and_then(|id| workspace.chat_config(id));
+            let parent_is_lead = parent.as_deref().is_some_and(|id| workspace.chat_is_lead(id));
+            (request.sandbox, request.auto_approve) = crate::agent_tools::narrow_check_role_run(
+                kind,
+                request.sandbox,
+                request.auto_approve,
+                parent_config.as_ref(),
+                parent_is_lead,
+            );
         }
     }
 
@@ -10218,6 +10380,181 @@ mod publication_eviction_tests {
         );
         assert_eq!(store.pending_chat_updates("evicted").unwrap(), before);
         drop(reopened);
+        host.shutdown_workers().await;
+    }
+}
+
+/// Bug daf1a2fd: the engine held every transcript it had looked at.
+#[cfg(test)]
+mod resident_doc_tests {
+    use super::*;
+
+    fn host(dir: &std::path::Path) -> DocHost {
+        DocHost::new(
+            Arc::new(DocsStore::open(dir).unwrap()),
+            DocHostConfig { device_id: "writer".into(), default_harness: HarnessId::Codex, edge: None },
+        )
+    }
+
+    /// The wake evaluator asks whether a coordinator's queue holds anything for every
+    /// coordinator it looks at. Answering reads the snapshot and leaves no doc open.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn queue_peek_reads_the_snapshot_without_opening_the_doc() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = host(dir.path());
+        let queued = first.open("queued").unwrap();
+        let empty = first.open("empty").unwrap();
+        queued.doc.push_queued(&QueuedMessage::new("row", "hello", "writer")).unwrap();
+        assert!(first.peek_queue_nonempty("queued"), "an open handle answers directly");
+        assert!(!first.peek_queue_nonempty("empty"));
+        first.save_snapshot(&queued);
+        first.save_snapshot(&empty);
+        first.shutdown_workers().await;
+        drop((queued, empty, first));
+
+        let second = host(dir.path());
+        assert!(second.peek_queue_nonempty("queued"));
+        assert!(!second.peek_queue_nonempty("empty"));
+        assert!(!second.peek_queue_nonempty("missing"));
+        assert!(lock(&second.inner.handles).is_empty(), "a peek must not cache a doc");
+        second.shutdown_workers().await;
+    }
+
+    /// The first peek of a closed doc decodes its snapshot and caches the bit; later peeks
+    /// read the bit until the snapshot changes, then decode again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_queue_bit_is_cached_until_the_snapshot_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = host(dir.path());
+        let queued = first.open("chat").unwrap();
+        queued.doc.push_queued(&QueuedMessage::new("row", "hello", "writer")).unwrap();
+        first.save_snapshot(&queued);
+        first.shutdown_workers().await;
+        drop((queued, first));
+
+        let host = host(dir.path());
+        assert_eq!(host.cached_queue_nonempty("chat"), None, "nothing cached before the first peek");
+        assert!(host.peek_queue_nonempty("chat"));
+        assert_eq!(host.cached_queue_nonempty("chat"), Some(true), "the bit is cached");
+
+        // Another writer replaces the snapshot with one whose queue is empty.
+        let replacement = SessionDoc::init("chat").unwrap();
+        replacement.push_queued(&QueuedMessage::new("other", "hi", "writer")).unwrap();
+        replacement.remove_queued("other").unwrap();
+        host.inner.store.save_snapshot("chat", &replacement.export_snapshot().unwrap()).unwrap();
+        assert_eq!(host.cached_queue_nonempty("chat"), None, "a changed snapshot drops the bit");
+        assert!(!host.peek_queue_nonempty("chat"));
+        assert_eq!(host.cached_queue_nonempty("chat"), Some(false));
+        assert!(lock(&host.inner.handles).is_empty(), "peeks never open the doc");
+        host.shutdown_workers().await;
+    }
+
+    /// Eviction takes the handle out of the map before its final save. A peek in that gap
+    /// reads the evicting handle, not the older snapshot, and the save leaves the bit cached.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_peek_during_eviction_reads_the_evicting_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = host(dir.path());
+        let handle = host.open("chat").unwrap();
+        host.save_snapshot(&handle);
+        handle.doc.push_queued(&QueuedMessage::new("row", "hello", "writer")).unwrap();
+
+        // The state between `evict_over_budget` removing the handle and saving it.
+        let taken = lock(&host.inner.handles).remove("chat").unwrap();
+        lock(&host.inner.evicting).insert("chat".into(), taken.clone());
+        assert!(host.peek_queue_nonempty("chat"), "the unsaved queued row is seen");
+        lock(&host.inner.evicting).remove("chat");
+        assert!(!host.peek_queue_nonempty("chat"), "without it the old snapshot reads empty");
+        lock(&host.inner.handles).insert("chat".into(), taken);
+        drop(handle);
+
+        // A real eviction saves, caches the bit and clears its in-flight entry.
+        for i in 0..WARM_DOC_CAP {
+            host.open(&format!("other-{i}")).unwrap();
+        }
+        for handle in lock(&host.inner.handles).values() {
+            handle.last_access.store(now_ms() - 2 * EVICT_MIN_IDLE_MS, Ordering::Relaxed);
+        }
+        lock(&host.inner.handles)["chat"].last_access.store(now_ms() - 3 * EVICT_MIN_IDLE_MS, Ordering::Relaxed);
+        host.evict_over_budget();
+        assert!(!host.is_open("chat"), "the oldest doc is evicted");
+        assert!(lock(&host.inner.evicting).is_empty());
+        assert_eq!(host.cached_queue_nonempty("chat"), Some(true), "eviction caches the saved bit");
+        host.shutdown_workers().await;
+    }
+
+    /// Cost of one wake check per chat on a copy of a real profile (bug daf1a2fd review):
+    /// `MAST_QUEUE_PEEK_BENCH_DIR` names a data dir holding a copied `docs.sqlite3`.
+    /// Times a full snapshot decode (the first fix, on every check; v0.3.7's `open` paid it
+    /// once per doc and then kept the doc) and the cached bit (this fix, after the first
+    /// check). Ignored: it needs the copy.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore]
+    async fn queue_check_cost_on_a_profile_copy() {
+        let Some(dir) = std::env::var_os("MAST_QUEUE_PEEK_BENCH_DIR") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        let ids: Vec<String> = {
+            let conn = rusqlite::Connection::open(dir.join("docs.sqlite3")).unwrap();
+            let mut stmt = conn
+                .prepare("SELECT doc_id FROM snapshots WHERE length(doc_id) = 32 AND doc_id NOT GLOB '*[^0-9a-f]*'")
+                .unwrap();
+            stmt.query_map([], |row| row.get(0)).unwrap().map(Result::unwrap).collect()
+        };
+        let host = host(&dir);
+        let time = |label: &str, ids: &[String], f: &dyn Fn(&str)| {
+            let mut each: Vec<u128> = ids
+                .iter()
+                .map(|id| {
+                    let start = std::time::Instant::now();
+                    f(id);
+                    start.elapsed().as_micros()
+                })
+                .collect();
+            each.sort_unstable();
+            let pick = |q: f64| each[((each.len() - 1) as f64 * q) as usize];
+            eprintln!(
+                "{label}: {} chats, total {} ms, p50 {} us, p99 {} us, max {} us",
+                each.len(),
+                each.iter().sum::<u128>() / 1000,
+                pick(0.5),
+                pick(0.99),
+                each.last().unwrap()
+            );
+        };
+        time("decode every check (8544855eb)", &ids, &|id| {
+            host.decode_queue_nonempty(id);
+        });
+        time("first check, decode and cache", &ids, &|id| {
+            host.peek_queue_nonempty(id);
+        });
+        time("later checks, cached bit", &ids, &|id| {
+            assert!(host.cached_queue_nonempty(id).is_some());
+        });
+        host.shutdown_workers().await;
+    }
+
+    /// Docs opened in a burst and then left alone are evicted by the idle sweep, without
+    /// waiting for another open to run the LRU.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn idle_sweep_evicts_docs_left_over_from_a_burst() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = host(dir.path());
+        let burst = WARM_DOC_CAP + 4;
+        for i in 0..burst {
+            host.open(&format!("chat-{i}")).unwrap();
+        }
+        assert_eq!(lock(&host.inner.handles).len(), burst, "fresh docs are never evicted");
+        for handle in lock(&host.inner.handles).values() {
+            handle.last_access.store(now_ms() - 2 * EVICT_MIN_IDLE_MS, Ordering::Relaxed);
+        }
+        host.spawn_lru_sweep();
+        tokio::time::timeout(std::time::Duration::from_millis(10 * EVICT_MIN_IDLE_MS as u64), async {
+            while lock(&host.inner.handles).len() > WARM_DOC_CAP {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        })
+        .await
+        .expect("the sweep trims the warm set to the cap");
         host.shutdown_workers().await;
     }
 }

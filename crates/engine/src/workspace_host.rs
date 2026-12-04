@@ -112,8 +112,88 @@ const PRESENCE_FRESH_MS: i64 = 45_000;
 const RELAY_PROBE_INTERVAL_MS: u64 = 30_000;
 /// Per-request timeout for a relay-status probe.
 const RELAY_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-/// Debounce window for local snapshot saves after a change.
-const SNAPSHOT_DEBOUNCE_MS: u64 = 1_000;
+/// When the background task writes the registry snapshot after changes (see
+/// [`SaveCoalescer`]). The snapshot is the whole registry (tens of MB on a
+/// long-lived profile), and session freshness touches alone change it every
+/// second or so, so saving 1 s after each change rewrote it nonstop. Paths
+/// that must be durable before they return (hand-offs, standing-role starts,
+/// scheduled follow-ups, shutdown) call `persist_registry_now`/`flush` and
+/// don't wait for this schedule.
+const SNAPSHOT_SAVE_TIMING: SaveTiming = SaveTiming {
+    quiet: std::time::Duration::from_secs(5),
+    min_gap: std::time::Duration::from_secs(15),
+    max_delay: std::time::Duration::from_secs(30),
+};
+
+/// The pre-coalescing schedule (save 1 s after the first unsaved change), for
+/// ui-driver scenarios that wait on a background save.
+#[cfg(feature = "ui-driver-hooks")]
+const DRIVER_SAVE_TIMING: SaveTiming = SaveTiming {
+    quiet: std::time::Duration::from_secs(1),
+    min_gap: std::time::Duration::ZERO,
+    max_delay: std::time::Duration::from_secs(1),
+};
+
+/// See [`SaveCoalescer`].
+#[derive(Debug, Clone, Copy)]
+struct SaveTiming {
+    /// Save once changes have been quiet this long...
+    quiet: std::time::Duration,
+    /// ...but no sooner than this after the previous save ends...
+    min_gap: std::time::Duration,
+    /// ...and never later than this after the first unsaved change. This is
+    /// the crash-loss window for changes that took the background path.
+    max_delay: std::time::Duration,
+}
+
+/// The background save schedule. A change marks the registry dirty; the save
+/// is due at `min(max(last_change + quiet, last_save + min_gap),
+/// first_unsaved_change + max_delay)`. A steady stream of small changes
+/// therefore saves once per `max_delay`, and an isolated change saves after
+/// `quiet` (or `min_gap` after the previous save).
+#[derive(Debug, Default)]
+struct SaveCoalescer {
+    first_dirty: Option<tokio::time::Instant>,
+    last_change: Option<tokio::time::Instant>,
+    last_save: Option<tokio::time::Instant>,
+}
+
+impl SaveCoalescer {
+    fn changed(&mut self, now: tokio::time::Instant) {
+        self.first_dirty.get_or_insert(now);
+        self.last_change = Some(now);
+    }
+
+    fn due(&self, timing: SaveTiming) -> Option<tokio::time::Instant> {
+        let first = self.first_dirty?;
+        let last = self.last_change.unwrap_or(first);
+        let mut at = last + timing.quiet;
+        if let Some(saved) = self.last_save {
+            at = at.max(saved + timing.min_gap);
+        }
+        Some(at.min(first + timing.max_delay))
+    }
+
+    /// A save is starting: changes from now on need another one.
+    fn saving(&mut self) {
+        self.first_dirty = None;
+        self.last_change = None;
+    }
+
+    fn saved(&mut self, now: tokio::time::Instant) {
+        self.last_save = Some(now);
+    }
+}
+
+#[derive(Debug, Default)]
+struct SnapshotStats {
+    written: std::sync::atomic::AtomicU64,
+    skipped: std::sync::atomic::AtomicU64,
+    /// Test hook: the next save signals the first channel after encoding and
+    /// waits on the second before writing.
+    #[cfg(test)]
+    write_gate: Mutex<Option<(std::sync::mpsc::SyncSender<()>, std::sync::mpsc::Receiver<()>)>>,
+}
 /// Initial-join retry backoff (base, cap). A first registry-room join that
 /// fails must not strand the device offline until an app restart — retry until
 /// it lands. Jittered so N devices restarting together don't resynchronize
@@ -266,6 +346,14 @@ struct WorkspaceHostInner {
     /// durable snapshot; claimed together with the next snapshot save.
     /// Lock order: `reg` before this.
     pending_ledger_marks: Mutex<Vec<String>>,
+    /// Serializes snapshot saves, so an older snapshot never overwrites a
+    /// newer one, while the disk write itself runs outside the `reg` lock.
+    /// Holds the persist mark of the snapshot last written to disk. Lock
+    /// order: this before `reg`.
+    saved: Mutex<Option<mast_doc::PersistMark>>,
+    /// Registry snapshot saves written and skipped as unchanged, for tests
+    /// and diagnostics.
+    snapshot_stats: SnapshotStats,
     /// The doc debt ledger the completion gate reads (set once at engine assembly).
     doc_debt: Mutex<Option<Arc<crate::living_docs::LivingDocStore>>>,
     /// The approval rules `propose_approval_rule` proposed on this device; Accept checks it.
@@ -275,7 +363,17 @@ struct WorkspaceHostInner {
     /// whole truth, so local writes settle into it instead of queueing
     /// forever (see `RegistryDoc::settle_pending_locally`).
     local_authority: std::sync::atomic::AtomicBool,
+    /// Whether briefing rows may be written (`briefing-v1` advertised; see
+    /// [`BRIEFING_NOT_ENABLED`]).
+    briefing_writes: std::sync::atomic::AtomicBool,
+    /// Test hook: `reparent_chat_children` fails while set.
+    fail_reparent: std::sync::atomic::AtomicBool,
 }
+
+/// The refusal for any briefing row write while this build does not
+/// advertise `briefing-v1`: until the edge is verified, nothing writes
+/// briefing rows, so nothing of them syncs.
+pub const BRIEFING_NOT_ENABLED: &str = "The Daily Briefing is not enabled yet.";
 
 /// "This peer is alive" callback (device id) — see `WorkspaceHost::set_peer_alive_hook`.
 pub type PeerAliveHook = Arc<dyn Fn(&str) + Send + Sync>;
@@ -292,7 +390,19 @@ fn check_manager_handoff_reservation(
     scope: Option<&str>,
 ) -> Result<(), String> {
     let Some(scope) = scope else { return Ok(()) };
-    let kind = mast_proto::StandingRoleKind::Manager;
+    check_standing_handoff_reservation(doc, mast_proto::StandingRoleKind::Manager, from, to, operation, scope)
+}
+
+/// `from` still holds the `kind` role on `scope`, the reservation for `to`
+/// under `operation` is the saved one, and `from` is not archived.
+fn check_standing_handoff_reservation(
+    doc: &RegistryDoc,
+    kind: mast_proto::StandingRoleKind,
+    from: &str,
+    to: &str,
+    operation: &str,
+    scope: &str,
+) -> Result<(), String> {
     let owns_role = doc.standing_role_chat(kind, scope).as_deref() == Some(from);
     let owns_reservation = doc
         .pending_standing_hand_off(kind, scope)
@@ -307,7 +417,10 @@ fn check_manager_handoff_reservation(
         .is_some_and(|chat| !chat.archived);
     if !owns_role || !owns_reservation || !active {
         return Err(
-            "The Manager role or its saved reservation changed before handoff could commit".into(),
+            format!(
+                "The {} role or its saved reservation changed before handoff could commit",
+                if kind == mast_proto::StandingRoleKind::SpaceManager { "Space Manager" } else { "Manager" },
+            ),
         );
     }
     Ok(())
@@ -558,9 +671,13 @@ impl WorkspaceHost {
                 presence_watch: Mutex::new(PresenceWatch::default()),
                 room_joined_at: std::sync::atomic::AtomicI64::new(0),
                 pending_ledger_marks: Mutex::new(Vec::new()),
+                saved: Mutex::new(None),
+                snapshot_stats: SnapshotStats::default(),
                 doc_debt: Mutex::new(None),
                 approval_proposals: Default::default(),
                 local_authority: std::sync::atomic::AtomicBool::new(local_authority),
+                briefing_writes: std::sync::atomic::AtomicBool::new(mast_proto::capabilities::briefing_enabled()),
+                fail_reparent: std::sync::atomic::AtomicBool::new(false),
             }),
         };
         // Persist immediately: after this boot the migration source is never
@@ -1043,6 +1160,29 @@ impl WorkspaceHost {
         Ok(self.read(|doc| doc.read_chats())?)
     }
 
+    pub fn standing_role_completion_notified(&self, role: mast_proto::StandingRoleKind, scope_item_id: &str) -> bool {
+        self.read(|doc| doc.standing_role_completion_notified(role, scope_item_id))
+    }
+
+    pub fn set_standing_role_completion_notified(&self, role: mast_proto::StandingRoleKind, scope_item_id: &str, notified: bool) -> Result<(), String> {
+        self.mutate(|doc| doc.set_standing_role_completion_notified(role, scope_item_id, notified))
+    }
+
+    /// Re-parent `from`'s children under `to` without hand-off provenance.
+    pub fn reparent_chat_children(&self, from: &str, to: &str) -> Result<Vec<String>, String> {
+        if self.inner.fail_reparent.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("injected re-parent failure".into());
+        }
+        self.mutate(|doc| Ok(doc.reparent_chat_children(from, to)))
+    }
+
+    /// Make `reparent_chat_children` fail until cleared. For tests of that
+    /// error path.
+    #[doc(hidden)]
+    pub fn set_fail_reparent_chat_children(&self, fail: bool) {
+        self.inner.fail_reparent.store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Point `chat_id` at `new_parent` (`None` detaches it); see
     /// `RegistryDoc::set_chat_parent`. `Ok(false)` when nothing changed.
     pub fn set_chat_parent(&self, chat_id: &str, new_parent: Option<&str>, actor: &str, at_ms: i64) -> Result<bool, String> {
@@ -1226,7 +1366,75 @@ impl WorkspaceHost {
         self.read(|doc| doc.chat_is_lead(chat_id)) || self.peer_lead_item(chat_id).is_some()
     }
 
-    /// Whether `chat_id` is a Manager whose runs are read-only right now.
+    /// Whether `chat_id` is, or is about to become, a Space Manager.
+    pub fn chat_is_space_manager(&self, chat_id: &str) -> bool {
+        self.read(|doc| doc.chat_is_space_manager(chat_id))
+    }
+
+    /// Whether `chat_id` ever held a Space Manager role (on or off).
+    pub fn chat_was_space_manager(&self, chat_id: &str) -> bool {
+        self.read(|doc| doc.chat_was_space_manager(chat_id))
+    }
+
+    /// The Space `chat_id` administers as its Space Manager right now.
+    pub fn space_manager_space_of_chat(&self, chat_id: &str) -> Option<String> {
+        self.read(|doc| doc.space_manager_space_of_chat(chat_id))
+    }
+
+    /// The Space Manager's instruction entries (built-in role text, then the
+    /// Space root's own), for the envelope its first prompt carries.
+    pub fn space_manager_instruction_entries(&self, space_id: &str) -> Vec<mast_proto::InstructionRevisionEntry> {
+        self.read(|doc| doc.space_manager_instruction_entries(space_id))
+    }
+
+    /// The Space's Space Manager row, on or off.
+    pub fn space_manager(&self, space_id: &str) -> Option<mast_proto::StandingRole> {
+        self.read(|doc| doc.space_manager(space_id))
+    }
+
+    /// Whether the user lets this Space's Space Manager skip the bulk-change
+    /// confirmation.
+    pub fn space_manager_skips_bulk_confirmation(&self, space_id: &str) -> bool {
+        self.read(|doc| doc.space_manager_skips_bulk_confirmation(space_id))
+    }
+
+    /// Turn the Space's Space Manager on or off (see
+    /// `RegistryDoc::set_space_manager_enabled`), saved before it returns.
+    pub fn set_space_manager_enabled(
+        &self,
+        space_id: &str,
+        enabled: bool,
+        operation_id: &str,
+    ) -> Result<mast_doc::registry::SpaceManagerToggle, String> {
+        let toggle = self.mutate(|doc| doc.set_space_manager_enabled(space_id, enabled, operation_id))?;
+        self.persist_registry_now().map_err(|e| e.to_string())?;
+        Ok(toggle)
+    }
+
+    /// Record the user's bulk-confirmation choice for the Space Manager.
+    pub fn set_space_manager_skip_bulk_confirmation(
+        &self,
+        space_id: &str,
+        skip: bool,
+        operation_id: &str,
+    ) -> Result<(), String> {
+        self.mutate(|doc| doc.set_space_manager_skip_bulk_confirmation(space_id, skip, operation_id))?;
+        self.persist_registry_now().map_err(|e| e.to_string())
+    }
+
+    /// Turn-offs of Space Managers in Spaces this device owns, not acted on yet.
+    pub fn space_manager_disables_pending(&self) -> Vec<mast_doc::registry::SpaceManagerDisablePending> {
+        let device = self.device_id().to_owned();
+        self.read(|doc| doc.space_manager_disables_pending(&device))
+    }
+
+    /// Record that this owner acted on the Space Manager turn-off.
+    pub fn mark_space_manager_disable_handled(&self, space_id: &str, disabled_at_ms: i64) -> Result<(), String> {
+        self.mutate(|doc| doc.mark_space_manager_disable_handled(space_id, disabled_at_ms))
+    }
+
+    /// Whether `chat_id` is a Manager whose runs are read-only right now (a
+    /// Space Manager always is).
     pub fn manager_runs_read_only(&self, chat_id: &str) -> bool {
         self.read(|doc| doc.manager_runs_read_only(chat_id))
     }
@@ -1277,6 +1485,37 @@ impl WorkspaceHost {
             return Err("a role can only be adopted on the chat's own host".into());
         }
         self.mutate(|doc| doc.adopt_standing_role(role, scope_item_id, chat_id, fallback_chain))
+    }
+
+    pub(crate) fn adopt_project_manager(
+        &self,
+        item_id: &str,
+        chat_id: &str,
+    ) -> Result<mast_proto::StandingRole, String> {
+        self.mutate(|doc| {
+            if !doc.chat(chat_id).ok().flatten().is_some_and(|chat| chat.device_id == self.device_id()) {
+                return Err("a role can only be adopted on the chat's own host".into());
+            }
+            doc.check_project_manager_start(item_id).map_err(|error| error.to_wire_message())?;
+            doc.adopt_standing_role(mast_proto::StandingRoleKind::Manager, item_id, chat_id, &[])
+        })
+    }
+
+    /// Put an existing chat into an item role and move it under its parent
+    /// role's chat, in one registry batch (see `RegistryDoc::adopt_item_role`).
+    pub(crate) fn adopt_item_role(
+        &self,
+        role: mast_proto::StandingRoleKind,
+        item_id: &str,
+        chat_id: &str,
+        parent_chat_id: Option<&str>,
+    ) -> Result<mast_proto::StandingRole, String> {
+        self.mutate(|doc| {
+            if !doc.chat(chat_id).ok().flatten().is_some_and(|chat| chat.device_id == self.device_id()) {
+                return Err("a role can only be adopted on the chat's own host".into());
+            }
+            doc.adopt_item_role(role, item_id, chat_id, parent_chat_id)
+        })
     }
 
     /// Adopt the role's provisional first-start chat and clear its marker in
@@ -1477,6 +1716,22 @@ impl WorkspaceHost {
     ) -> Result<Option<mast_proto::StandingRole>, String> {
         self.mutate(|doc| {
             check_manager_handoff_reservation(doc, from, to, operation, manager_scope)?;
+            doc.rotate_standing_role_for_chat(from, to)
+        })
+    }
+
+    /// [`Self::rotate_standing_role_for_handoff`] for a Space Manager: the
+    /// rotation commits only while `from` still holds the Space's role and
+    /// the reservation `operation` made for `to`.
+    pub(crate) fn rotate_space_manager_for_handoff(
+        &self,
+        from: &str,
+        to: &str,
+        operation: &str,
+        space_id: &str,
+    ) -> Result<Option<mast_proto::StandingRole>, String> {
+        self.mutate(|doc| {
+            check_standing_handoff_reservation(doc, mast_proto::StandingRoleKind::SpaceManager, from, to, operation, space_id)?;
             doc.rotate_standing_role_for_chat(from, to)
         })
     }
@@ -2468,6 +2723,68 @@ impl WorkspaceHost {
         self.mutate(|doc| doc.put_orchestration_state(value).map_err(|error| error.to_string()))
     }
 
+    // ── Daily Briefing rows (chunked; see `mast_doc::registry::briefing_rows`) ──
+
+    /// One briefing row; an error for a torn or unreadable row.
+    pub fn briefing_row<T: serde::de::DeserializeOwned>(&self, kind: &str, id: &str) -> Result<Option<T>, String> {
+        self.read(|doc| doc.briefing_row(kind, id))
+    }
+
+    /// Every live briefing row of `kind` whose index fields pass `filter`.
+    pub fn briefing_rows<T: serde::de::DeserializeOwned>(
+        &self,
+        kind: &str,
+        filter: impl Fn(&std::collections::BTreeMap<String, serde_json::Value>) -> bool,
+    ) -> Vec<(String, Result<T, String>)> {
+        self.read(|doc| doc.briefing_rows(kind, filter))
+    }
+
+    /// Ids of the live briefing rows of `kind` whose index fields pass `filter`.
+    pub fn briefing_row_ids(
+        &self,
+        kind: &str,
+        filter: impl Fn(&std::collections::BTreeMap<String, serde_json::Value>) -> bool,
+    ) -> Vec<String> {
+        self.read(|doc| doc.briefing_row_ids(kind, filter))
+    }
+
+    /// Write a briefing row. `false` when unchanged.
+    pub(crate) fn put_briefing_row<T: serde::Serialize>(
+        &self,
+        kind: &str,
+        id: &str,
+        index: std::collections::BTreeMap<String, serde_json::Value>,
+        value: &T,
+    ) -> Result<bool, String> {
+        if !self.briefing_writes_enabled() {
+            return Err(BRIEFING_NOT_ENABLED.into());
+        }
+        self.mutate(|doc| doc.put_briefing_row(kind, id, index, value).map_err(|error| error.to_string()))
+    }
+
+    /// Delete a briefing row and its parts. `false` when it was not live,
+    /// or while briefing writes are off.
+    pub(crate) fn delete_briefing_row(&self, kind: &str, id: &str) -> bool {
+        self.briefing_writes_enabled() && self.mutate(|doc| doc.delete_briefing_row(kind, id))
+    }
+
+    /// Whether this host writes briefing rows ([`BRIEFING_NOT_ENABLED`]).
+    pub fn briefing_writes_enabled(&self) -> bool {
+        self.inner.briefing_writes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Turn briefing writes on or off for this host (tests run the writer
+    /// before `briefing-v1` is advertised).
+    #[cfg(test)]
+    pub(crate) fn set_briefing_writes(&self, on: bool) {
+        self.inner.briefing_writes.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Change marker of the briefing rows.
+    pub fn briefing_generation(&self) -> u64 {
+        self.read(|doc| doc.kinds_generation(mast_proto::briefing::BRIEFING_KINDS))
+    }
+
     /// Change marker of the artifact rows.
     pub fn artifacts_generation(&self) -> u64 {
         self.read(|doc| doc.artifacts_generation())
@@ -2656,6 +2973,19 @@ impl WorkspaceHost {
     /// The Space of a live work item (overlay view).
     pub fn work_item_space(&self, work_item_id: &str) -> Option<String> {
         self.read(|doc| doc.work_item_space(work_item_id))
+    }
+
+    pub(crate) fn work_item_has_explicit_coordination(&self, id: &str) -> bool {
+        self.registry_row(mast_doc::work_outline::KIND_WORK_ITEMS, id)
+            .is_some_and(|row| row.fields.get("coordination").is_some_and(|mode| !mode.is_null()))
+    }
+
+    pub(crate) fn validate_project_coordination(&self, item_id: &str, mode: mast_proto::ProjectCoordination) -> Result<(), mast_proto::WorkOutlineError> {
+        self.read(|doc| doc.validate_project_coordination(item_id, mode))
+    }
+
+    pub(crate) fn coordination_approval(&self, id: &str) -> Option<mast_proto::UserActionRequestView> {
+        self.read(|doc| doc.user_action_request(id))
     }
 
     pub(crate) fn prepare_launch_instruction_revision(
@@ -3074,6 +3404,13 @@ impl WorkspaceHost {
                     "An archived chat cannot start new work".into(),
                 ));
             }
+            // A Space Manager works across its Space and is never filed
+            // under one item, before, during or after holding the role.
+            if doc.chat_is_space_manager(chat_id) || doc.chat_was_space_manager(chat_id) {
+                return Err(EngineError::Other(
+                    "A Space Manager chat has no work item".into(),
+                ));
+            }
             let space_id = match chat.space_id.as_deref() {
                 Some(id) => id.to_owned(),
                 None => {
@@ -3233,6 +3570,12 @@ impl WorkspaceHost {
     /// Record how the chat was launched, once. Later calls leave the first
     /// value in place. Returns whether this call wrote it.
     pub fn set_chat_launch_role_if_absent(&self, chat_id: &str, role: mast_proto::LaunchRole) -> Result<bool, EngineError> {
+        // A no-op write would still bump the change counter and wake every
+        // list watcher; only a missing row or a recorded role is skipped.
+        let row = self.registry_row(mast_doc::KIND_CHATS, chat_id);
+        if row.as_ref().is_none_or(|row| row.fields.contains_key("launchRole")) {
+            return Ok(false);
+        }
         Ok(self.mutate(|doc| doc.set_chat_launch_role_if_absent(chat_id, role.as_str()))?)
     }
 
@@ -3421,6 +3764,13 @@ impl WorkspaceHost {
             _ => (None, None),
         };
         self.mutate(|doc| {
+            if let Some(scope) = provisional.as_deref().and_then(|tag| {
+                let prefix = mast_proto::standing_role_provisional_tag(mast_proto::StandingRoleKind::Manager, "");
+                tag.strip_prefix(&prefix).and_then(|rest| rest.split('|').next())
+            }) {
+                doc.check_project_manager_start(scope)
+                    .map_err(|error| mast_doc::DocError::Schema(error.to_wire_message()))?;
+            }
             doc.upsert_chat(&Chat {
                 id: chat_id.to_string(),
                 device_id: host_device.clone(),
@@ -3452,6 +3802,7 @@ impl WorkspaceHost {
                     .map(|task| task.task_name.clone()),
                 scheduled_task_info,
                 standing_role_successor: provisional.clone(),
+                launch_role: None,
                 hand_off_from: None,
                 space_id: space.as_ref().map(|s| s.id.clone()),
                 last_seen_at: None,
@@ -3517,6 +3868,7 @@ impl WorkspaceHost {
             scheduled_task: None,
             scheduled_task_info: None,
             standing_role_successor: None,
+            launch_role: None,
             hand_off_from: None,
             linked_pr_url: None,
             linked_pr_source: None,
@@ -3588,6 +3940,7 @@ impl WorkspaceHost {
             scheduled_task: None,
             scheduled_task_info: None,
             standing_role_successor: None,
+            launch_role: None,
             hand_off_from: None,
             linked_pr_url: None,
             linked_pr_source: None,
@@ -4367,7 +4720,25 @@ impl WorkspaceHost {
         report: &str,
         keep_chat: bool,
     ) -> Result<mast_doc::registry::final_handback::FinalHandbackIntent, String> {
-        let intent = self.mutate(|doc| {
+        let intent = self.record_final_handback_intent(
+            operation_id, worker_chat_id, expected_space, expected_generation, report, keep_chat,
+        )?;
+        self.persist_registry_now().map_err(|error| error.to_string())?;
+        Ok(intent)
+    }
+
+    /// The registry half of [`Self::prepare_final_handback`]: record the
+    /// intent, or check a replay's local authentication, without saving.
+    fn record_final_handback_intent(
+        &self,
+        operation_id: &str,
+        worker_chat_id: &str,
+        expected_space: &str,
+        expected_generation: &str,
+        report: &str,
+        keep_chat: bool,
+    ) -> Result<mast_doc::registry::final_handback::FinalHandbackIntent, String> {
+        self.mutate(|doc| {
             let existing = doc.final_handback_intent(operation_id)?.is_some();
             if !existing && !doc.chat(worker_chat_id)?.is_some_and(|chat| {
                 chat.device_id == self.device_id() && !chat.archived
@@ -4386,9 +4757,7 @@ impl WorkspaceHost {
                 return Err(mast_doc::DocError::Schema("final handback has no local authentication receipt".into()));
             }
             Ok(intent)
-        }).map_err(|error| error.to_string())?;
-        self.persist_registry_now().map_err(|error| error.to_string())?;
-        Ok(intent)
+        }).map_err(|error| error.to_string())
     }
 
     fn final_handback_ledger_key(intent: &mast_doc::registry::final_handback::FinalHandbackIntent) -> String {
@@ -4910,27 +5279,54 @@ impl WorkspaceHostInner {
     fn persist_snapshot(&self) -> Result<(), EngineError> {
         // Keep export and disk write serialized: an older background snapshot
         // must not overwrite an acknowledged migration's durable snapshot.
-        let mut doc = lock(&self.reg);
-        // Any write that bypassed `mutate` settles before it is persisted.
-        self.settle_if_local(&mut doc);
-        let bytes = doc.to_bytes()?;
-        // Taken under the registry lock: exactly the marks whose writes are
-        // in `bytes` (see `WorkspaceHost::work_outline_mutate`).
-        let marks = std::mem::take(&mut *lock(&self.pending_ledger_marks));
+        // `saved` does that; `reg` is held only for the encode, so readers
+        // and writers don't wait behind the disk write.
+        let mut saved_mark = lock(&self.saved);
+        let (bytes, marks, mark) = {
+            let mut doc = lock(&self.reg);
+            // Any write that bypassed `mutate` settles before it is persisted.
+            self.settle_if_local(&mut doc);
+            let mark = doc.persist_mark();
+            if *saved_mark == Some(mark) && lock(&self.pending_ledger_marks).is_empty() {
+                // Nothing persisted changed since the last save (a room
+                // rejoin, a mutate whose closure wrote nothing, a second
+                // persist-now): the snapshot on disk is already this one.
+                self.snapshot_stats.skipped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Ok(());
+            }
+            let bytes = doc.to_bytes()?;
+            // Copied under the registry lock: exactly the marks whose writes
+            // are in `bytes` (see `WorkspaceHost::work_outline_mutate`). They
+            // stay pending until the write lands, so a replay that checks
+            // them while this save is in flight still finds them.
+            let marks = lock(&self.pending_ledger_marks).clone();
+            (bytes, marks, mark)
+        };
+        #[cfg(test)]
+        if let Some((reached, release)) = lock(&self.snapshot_stats.write_gate).take() {
+            let _ = reached.send(());
+            let _ = release.recv();
+        }
         let saved = if marks.is_empty() {
             self.store.save_snapshot(REGISTRY_DOC_ID, &bytes)
         } else {
             self.store
                 .save_snapshot_marking_processed(REGISTRY_DOC_ID, &bytes, &marks)
         };
-        saved.map_err(|error| {
-            if !marks.is_empty() {
-                let mut pending = lock(&self.pending_ledger_marks);
-                let newer = std::mem::replace(&mut *pending, marks);
-                pending.extend(newer);
+        match saved {
+            Ok(()) => {
+                if !marks.is_empty() {
+                    // Now in the ledger. Marks pushed during the write stay
+                    // pending for the next save.
+                    lock(&self.pending_ledger_marks).retain(|key| !marks.contains(key));
+                }
+                *saved_mark = Some(mark);
+                self.snapshot_stats.written.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
             }
-            EngineError::Other(format!("registry snapshot save failed: {error}"))
-        })
+            // The marks were never removed, so the next save retries them.
+            Err(error) => Err(EngineError::Other(format!("registry snapshot save failed: {error}"))),
+        }
     }
 
     /// Presence heartbeat — a memory-only frame on the room, never a row write.
@@ -5276,9 +5672,21 @@ async fn workspace_task(
         tokio::time::interval(std::time::Duration::from_millis(PRESENCE_INTERVAL_MS));
     presence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     presence.tick().await; // consume the immediate first tick
-    let mut save_deadline: Option<tokio::time::Instant> = None;
+    let mut schedule = SaveCoalescer::default();
     while !cancel.is_cancelled() {
-        let sleep_until = save_deadline.unwrap_or_else(tokio::time::Instant::now);
+        #[cfg(not(feature = "ui-driver-hooks"))]
+        let timing = SNAPSHOT_SAVE_TIMING;
+        // The ui-driver's pin-restart scenario holds the background save
+        // and waits for it, so it keeps the old prompt schedule.
+        #[cfg(feature = "ui-driver-hooks")]
+        let timing = match weak.upgrade() {
+            Some(inner) if crate::driver_hooks::pins_restart_hooks(inner.store.root()).is_some() => {
+                DRIVER_SAVE_TIMING
+            }
+            _ => SNAPSHOT_SAVE_TIMING,
+        };
+        let save_due = schedule.due(timing);
+        let sleep_until = save_due.unwrap_or_else(tokio::time::Instant::now);
         tokio::select! {
             _ = cancel.cancelled() => break,
             changed = changed_rx.changed() => {
@@ -5287,15 +5695,10 @@ async fn workspace_task(
                 }
                 let Some(inner) = weak.upgrade() else { break };
                 inner.publish();
-                if save_deadline.is_none() {
-                    save_deadline = Some(
-                        tokio::time::Instant::now()
-                            + std::time::Duration::from_millis(SNAPSHOT_DEBOUNCE_MS),
-                    );
-                }
+                schedule.changed(tokio::time::Instant::now());
             }
-            _ = tokio::time::sleep_until(sleep_until), if save_deadline.is_some() => {
-                save_deadline = None;
+            _ = tokio::time::sleep_until(sleep_until), if save_due.is_some() => {
+                schedule.saving();
                 let Some(inner) = weak.upgrade() else { break };
                 if let Err(error) = tokio::task::spawn_blocking(move || {
                     #[cfg(feature = "ui-driver-hooks")]
@@ -5315,6 +5718,7 @@ async fn workspace_task(
                 }).await {
                     tracing::warn!(%error, "registry snapshot worker failed");
                 }
+                schedule.saved(tokio::time::Instant::now());
             }
             _ = presence.tick() => {
                 let Some(inner) = weak.upgrade() else { break };
@@ -5519,6 +5923,14 @@ fn mast_global_proposal_gate(
         ),
     ))
 }
+
+#[cfg(test)]
+#[path = "workspace_host/snapshot_save_tests.rs"]
+mod snapshot_save_tests;
+
+#[cfg(test)]
+#[path = "workspace_host/snapshot_bench.rs"]
+mod snapshot_bench;
 
 #[cfg(test)]
 #[allow(clippy::items_after_test_module)] // moving the module would conflict with open branches

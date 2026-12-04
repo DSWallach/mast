@@ -49,6 +49,32 @@ pub use store::{
 };
 
 pub use mast_proto::{ComplexityTier, ModelTier, TaskClass, TaskDomain, TaskRole};
+use mast_proto::HarnessId;
+
+/// The tier of `model` on an established provider ladder, or `None` for an
+/// id off the ladder. Statistics never teach a floor from an unknown id, and
+/// quota failover maps a model to the same tier on another provider by it.
+pub(crate) fn known_tier(harness: HarnessId, model: &str) -> Option<ModelTier> {
+    match harness {
+        HarnessId::ClaudeCode => {
+            if model.starts_with("claude-haiku-") {
+                Some(ModelTier::Small)
+            } else if model.starts_with("claude-sonnet-") {
+                Some(ModelTier::Medium)
+            } else if model.starts_with("claude-opus-") || model.starts_with("claude-fable-") {
+                Some(ModelTier::Large)
+            } else {
+                None
+            }
+        }
+        HarnessId::Codex if model.ends_with("-luna") => Some(ModelTier::Small),
+        HarnessId::Codex if model.ends_with("-sol") || model.ends_with("-terra") => {
+            Some(ModelTier::Medium)
+        }
+        HarnessId::Codex if model.ends_with("-astra") => Some(ModelTier::Large),
+        _ => None,
+    }
+}
 
 /// The tier above `tier`; [`ModelTier::Large`] is the highest.
 pub fn tier_above(tier: ModelTier) -> ModelTier {

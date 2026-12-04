@@ -898,6 +898,7 @@ async fn peer_dispatch_works_through_both_injections_and_is_refused_after_hand_o
             claude_isolated_worker: false,
             tool_policy: None,
             autonomous_leaf: false,
+            keep_user_mast_servers: true,
             server_name: "mast-agent".into(),
             command: "mast".into(),
             args: vec!["mcp".into()],

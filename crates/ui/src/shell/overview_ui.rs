@@ -108,7 +108,7 @@ impl Shell {
                 row.open_chat()
                     .filter(|row| !row.dangling)
                     .map(|row| row.chat.id.clone())
-                    .or_else(|| row.manager().and_then(|row| row.chat_id.clone()))
+                    .or_else(|| row.role().and_then(|row| row.chat_id.clone()))
             })
             .chain(scheduled)
             .filter(|id| seen.insert(id.clone()))

@@ -11,6 +11,47 @@ Crate: `crates/mcp` (`mast-mcp`). The protocol layer is hand-rolled
 2.0) — the repo already owns JSON-RPC framing for the Codex and ACP drivers and
 the stdio tool-server subset is tiny, so no SDK dependency was taken.
 
+Which tools a chat gets, and what it may do with them, depends on its role. See
+[Roles](guide/roles.md) for the six project roles, the Space Manager and the
+Mast Manager.
+
+## Idempotency keys and argument errors
+
+Every mutation takes an `idempotencyKey` (`idempotency_key` also works). It is
+optional except for `work_outline_admin` (its key is bound to a bulk-change
+confirmation), `hand_off_orchestrator` (a retry is matched on the caller's own
+key) and the lookups `command_status` and `peer_command_status`. When a
+mutation omits the key, Mast derives one: a hash of the tool name, the
+canonicalised arguments (key order does not matter), the calling chat and the
+turn (the Run). A retry of the same call in the same turn replays the first
+result, while the same call in a later turn is a new change. An explicit key
+always wins, and retrying with it stays idempotent across turns. Exceptions:
+
+- `artifact_publish` also hashes the file's bytes, so publishing an edited file
+  in the same turn adds a revision.
+- `run_command` gets a fresh key for each call. The key is returned, so you can
+  attach to the run with `command_status` or by repeating it.
+- `work_queue_set`, `work_queue_pause` and `approved_build_control` also hash
+  the current state of their target (the queued item, the project, the
+  commit's approved build rows), and a waiting change in
+  `work_outline_set_status` hashes the item's `updatedAt`. A retry against
+  unchanged state replays, but place, remove, place in one turn places the
+  item again.
+- `build_enqueue` also hashes `cwd` and the commit checked out there, so a
+  re-enqueue after a new commit is a new job.
+- Tools that already derived a key from the state they change keep doing so:
+  `work_outline_set_status` (a status change),
+  `associate_current_chat`, `resolve_user_action_request`, external runs,
+  `bind_chat_worktree`, and a Required Action with a `dedupeKey`.
+
+An argument error (`agent-tools/invalid`, `artifact/invalid`,
+`work-outline/invalid`, or a parse error such as `missing field`) ends with
+the tool's usage: `Usage of <tool>:`, the `required:` and `optional:`
+parameters, and a one-line `example:` call. Tools without a hand-written usage
+entry get one built from their input schema. In the Compact catalog (forced
+for Workers and Verifiers), which drops field descriptions and `anyOf`, each
+tool description names its required fields (`Required: …`, `One of: a | b`).
+
 ## Identity
 
 The engine injects this server into Claude Code, Codex and Cursor Runs of Chats that
@@ -81,7 +122,7 @@ may discard it when rewriting the options.
 
 | Tool | With a token |
 | --- | --- |
-| `create_chat` | Requires `idempotency_key` (or `idempotencyKey`) in a Mast chat. With `workItemId`, reuses a live chat on that item and sends the prompt with the composer's auto delivery (a running worker is steered, unlike an agent's plain `send_message` note); `newChat: true` forces a new chat. The item must be the caller's, a descendant, or inside its project. A new item chat requires `prompt` and rejects `cwd` and `branch`; it uses the item's instructions and execution setup. If a project has a worker destination, it is used. Without `workItemId`, a prompt in such a project starts a worker on a new item there. A child has a sandbox no wider than the caller's. A Lead's own runs are always read-only, while its stored sandbox (never wider than the Manager's) caps the Workers it starts; a Lead whose stored sandbox is itself read-only may still start workers with workspace-write on any harness, Antigravity included. Auto still needs an Auto caller, and any other read-only caller is refused a wider child. A child uses Ask unless `autoApprove: true` is requested by a caller on Auto. If the requested sandbox cannot be enforced or an existing worker has a different explicitly requested sandbox or approval mode, the launch is refused. A fresh Auto worker that would inherit read-only must request that sandbox explicitly. Reuse and continuation keep the stored configuration. A Manager's worker started without an explicit config inherits the Manager's Auto and Rules modes. Optional `contextWindow` (`default`, or a size written `200k`, `250K`, `1m` or as a token count such as `200000`; every harness takes every spelling and stores the model's own choice id) must be one of the sizes `list_models` shows for the model; it is ignored when an existing chat is reused. A Codex worker started for a work item without it gets the Space's worker context window (200K; the Space's **Worker context window** setting overrides it, and **No cap** (stored as 0) removes it; see Space settings in `docs/work-outline.md`), dropped when the model's cached limit is lower. A Codex chat with no `model` is not clamped. A Claude worker, reviewer or role chat started for a work item without it starts at a 200k window; chats that are not work-item launches keep the model's window. Without `model`, a Claude Code worker started for a work item gets the Space's worker default model (`claude-sonnet-5-5` unless the Space chose another; passing `contextWindow` without `model` keeps Mast's `claude-opus-5-5`); an explicit `model` always wins. An explicit `accountId` (with `workItemId`) runs the chat on that managed account only when it is the caller's own pinned account for that harness; the engine refuses any other account and never falls back to the default login. A reusable chat is kept only when its own pin is that account; otherwise a fresh chat starts on it. Omitting `accountId` leaves reuse unchanged, and `accountId` without `workItemId` is refused. Pi, Grok, Devin, Hermes and opencode carry Work Outline instructions on the first prompt of a new session (instruction channel `FirstTurnPrompt`); a `/command` first turn that needs instructions is refused. A revision change on those harnesses needs the user's confirmed context reset (`FreshSession`): the transcript stays, and nothing is discarded automatically. The result names what was asked for (`requested`: harness and model) next to what runs (`harness`, `model`); when quota failover moved the launch to another provider it also has `failedOver: true` and a `failover` object (requested and actual harness and model, and the reason), and the chat row keeps the record. Reusing a key with different inputs is an error. Keys recorded before reuse began checking explicit posture still replay under their earlier fingerprint, and a reused worker is still checked against any explicit sandbox or approval mode the retry names. |
+| `create_chat` | Takes `idempotency_key` (or `idempotencyKey`); in a Mast chat it is derived from the call, the chat and the turn when omitted. With `workItemId`, reuses a live chat on that item and sends the prompt with the composer's auto delivery (a running worker is steered, unlike an agent's plain `send_message` note); `newChat: true` forces a new chat; pass it for a reviewer or a second, parallel worker on the same item. The item must be the caller's, a descendant, or inside its project. A new item chat requires `prompt` and rejects `cwd` and `branch`; it uses the item's instructions and execution setup. If a project has a worker destination, it is used. Without `workItemId`, a prompt in such a project starts a worker on a new item there. A child has a sandbox no wider than the caller's. A Lead's own runs are always read-only, while its stored sandbox (never wider than the Manager's) caps the Workers it starts; a Lead whose stored sandbox is itself read-only may still start workers with workspace-write on any harness, Antigravity included. Auto still needs an Auto caller, and any other read-only caller is refused a wider child. A child uses Ask unless `autoApprove: true` is requested by a caller on Auto. If the requested sandbox cannot be enforced or an existing worker has a different explicitly requested sandbox or approval mode, the launch is refused. A fresh Auto worker that would inherit read-only must request that sandbox explicitly. Reuse and continuation keep the stored configuration. A Manager's worker started without an explicit config inherits the Manager's Auto and Rules modes. Optional `contextWindow` (`default`, or a size written `200k`, `250K`, `1m` or as a token count such as `200000`; every harness takes every spelling and stores the model's own choice id) must be one of the sizes `list_models` shows for the model; it is ignored when an existing chat is reused. A Codex worker started for a work item without it gets the Space's worker context window (200K; the Space's **Worker context window** setting overrides it, and **No cap** (stored as 0) removes it; see Space settings in `docs/work-outline.md`), dropped when the model's cached limit is lower. A Codex chat with no `model` is not clamped. A Claude worker, reviewer or role chat started for a work item without it starts at a 200k window; chats that are not work-item launches keep the model's window. Without `model`, a Claude Code worker started for a work item gets the Space's worker default model (`claude-sonnet-5-5` unless the Space chose another; passing `contextWindow` without `model` keeps Mast's `claude-opus-5-5`); an explicit `model` always wins. An explicit `accountId` (with `workItemId`) runs the chat on that managed account only when it is the caller's own pinned account for that harness; the engine refuses any other account and never falls back to the default login. A reusable chat is kept only when its own pin is that account; otherwise a fresh chat starts on it. Omitting `accountId` leaves reuse unchanged, and `accountId` without `workItemId` is refused. Pi, Grok, Devin, Hermes and opencode carry Work Outline instructions on the first prompt of a new session (instruction channel `FirstTurnPrompt`); a `/command` first turn that needs instructions is refused. A revision change on those harnesses needs the user's confirmed context reset (`FreshSession`): the transcript stays, and nothing is discarded automatically. The result names what was asked for (`requested`: harness and model) next to what runs (`harness`, `model`); when quota failover moved the launch to another provider it also has `failedOver: true` and a `failover` object (requested and actual harness and model, and the reason), and the chat row keeps the record. Reusing a key with different inputs is an error. Keys recorded before reuse began checking explicit posture still replay under their earlier fingerprint, and a reused worker is still checked against any explicit sandbox or approval mode the retry names. |
 | `interrupt_chat`, `respond_to_input` | Only chats the caller created. On approval prompts, an agent caller may always answer `"No"`, while `"Yes"` requires caller `Auto` (`autoApprove` with a writable sandbox, never `read-only`) or caller `Rules` matching an enabled Space approval rule on the command; `"Always allow"` is always refused for agents. |
 | `wait_for_turn`, `read_chat` | Chats the caller created, plus non-archived chats on items in its subtree or project; `read_chat` also reads the caller and recorded handoff predecessors in scope even after archiving. |
 | `archive_chat` | Chats the caller created; eligible project workers can also be archived. Archiving also cancels the build jobs the chat waits on (a job another chat still waits on only drops this chat), unless a hand-off successor took over. |
@@ -91,12 +132,12 @@ may discard it when rewriting the options.
 | `list_chats` | Lists reachable chats in the caller’s Space by default, excluding archived chats. Use `project` to select a Space, `all_projects: true` to list across reachable Spaces, or `include_archived: true` to include reachable archived chats. `workers: true` also lists workers in project scope. Each summary includes `autoApprove` and the configured `contextWindow` option, or `null` when no window is configured. |
 | `get_chat` | Reads a reachable chat’s metadata and status, including the same `autoApprove` and `contextWindow` fields. |
 | `list_projects`, `list_devices` | Only the token's project / device. |
-| `whoami`, `list_harnesses`, `list_models` | Unscoped (this device's capabilities). |
+| `whoami`, `list_harnesses`, `list_models` | Unscoped (this device's capabilities). `whoami` accepts no target; the literal `whoami` as a `chat` argument of `read_chat` or `get_chat` names the caller's own chat, and a tool that cannot target the caller says so. `whoami`'s `workOutlineTools` and `artifactTools` list only the tools in the caller's role catalog, and a Worker's or Verifier's note does not mention `create_chat` or `mast_manage`. |
 | `model_stats`, `refetch_pricing` | Unscoped, this profile's model-fit ledger and price cache; not offered to Workers or Verifiers. |
 
 ### Long commands: `run_command` / `command_status`
 
-`run_command {idempotencyKey, command, cwd?}` starts a long command (a test
+`run_command {command, cwd?, idempotencyKey?}` starts a long command (a test
 suite, build or preview) on the engine and returns at once with the run's log
 path (`<temp dir>/mast-command-runs-<device id>/<run>.log`). The calling chat ends its turn
 instead of polling; when the command exits, the engine queues one message to
@@ -104,7 +145,8 @@ that chat with the exit code, the log path and, on failure, a short summary
 (failure lines, then the last lines). The message id derives from the run, so a
 retry, a repeated start call or a restart never wakes the chat twice. A repeat
 call with the same key attaches to the run (a different command under the same
-key is an error). `command_status {idempotencyKey}` returns `running`, `exited`
+key is an error). Without a key, each call gets a fresh one, returned with the
+run. `command_status {idempotencyKey}` returns `running`, `exited`
 (with `exitCode`) or `interrupted`.
 
 The command runs outside the agent's sandbox, so it is allowed only where the
@@ -156,13 +198,67 @@ A worker whose single tool call stays open (a hung wait loop, an ssh that never 
 
 A project Manager can reach chats in its managed project, including archived chats where the action supports them; the grant does not extend to unrelated projects.
 
+### Publishing a review: `review_publish`
+
+`review_publish {target | prUrl + headSha, review}` validates a
+`mast.review/v1` review against the merge-base diff and publishes it as the
+chat's review artifact. Every argument error ends with the complete example
+below, so the first refusal shows every field.
+
+| Field | Shape |
+| --- | --- |
+| `target` | `{kind: "branch", checkoutPath or repo, baseSha or baseRef, headSha}` or `{kind: "pr", repo, number, baseSha, headSha}`. Instead of `target`, pass `prUrl` with `headSha` and `review.pr {repo, number, baseSha, headSha}`. |
+| `review.schema` | `"mast.review/v1"` |
+| `review.summary` | One string of 3 to 8 lines separated by `\n`. An array is refused (`invalid type: sequence, expected a string`). |
+| `review.steps[]` | `{id, title, file, hunks: [{newStart, newEnd}], what, why, risk, riskNote, tags}`, all required; `risk` is `none`, `low`, `med` or `high`; `group` is optional. |
+| `review.highlights[]` | `{kind, severity, text, anchor: {file, side: "left" or "right", startLine, endLine}}`; `kind` is `risk`, `missing-tests`, `behaviour-change`, `security`, `migration`, `perf` or `style`. |
+| `review.questions[]` | Strings, or objects with `question` or `text`. |
+| `review.suggestedComments[]` | `{anchor, body, severity}`, optional `id` and `suggestion`. Never posted by Mast. |
+| `review.verdictHint` | Optional; never posted. |
+
+```json
+{"target": {"kind": "branch", "checkoutPath": "/abs/path/to/worktree", "baseSha": "<full base sha>", "headSha": "<full head sha>"},
+ "review": {"schema": "mast.review/v1",
+  "summary": "Adds range checks to the parser\nTests cover reversed and empty ranges\nOne risk: empty input",
+  "steps": [{"id": "s1", "title": "Validate ranges", "file": "src/lib.rs", "hunks": [{"newStart": 10, "newEnd": 24}],
+             "what": "Rejects reversed ranges", "why": "Reversed ranges panicked", "risk": "low",
+             "riskNote": "Covered by new tests", "tags": ["validation"]}],
+  "highlights": [{"kind": "risk", "severity": "med", "text": "Empty input still overflows",
+                  "anchor": {"file": "src/lib.rs", "side": "right", "startLine": 12, "endLine": 14}}],
+  "questions": ["Is the 4096 limit intended?"],
+  "suggestedComments": [{"anchor": {"file": "src/lib.rs", "side": "right", "startLine": 13, "endLine": 13},
+                         "body": "Use checked_add here", "severity": "low"}]}}
+```
+
+**What refuses a review.** Only structural problems: a missing or mistyped
+field, a schema other than `mast.review/v1`, commits that do not resolve or a
+head that does not match, a step hunk that is not a right-side hunk of the
+diff (the error lists the valid hunks per file), and duplicate
+suggested-comment ids. A review with no steps is accepted, and so is a step
+with no hunks (binary and mode-only files have no text hunks).
+
+**Anchors outside the diff.** A highlight or suggested-comment anchor never
+refuses the review. One inside a hunk of its file and side is kept. One that
+overlaps a hunk is clamped to it, and one within 3 lines of a hunk (the diff's
+context width) is moved onto that hunk's nearest line. A reversed range is read
+as the lines it names. Any other anchor (another file, no lines on that side,
+such as the right side of a deleted file, or further away) is dropped from the published review. The reply then carries
+`warnings`, one per moved or dropped anchor, such as
+`review.highlights[2]: dropped anchor src/lib.rs:80-82 (right): it is 56 lines
+from the nearest hunk. Valid right hunks in src/lib.rs: 10-24. It was left out
+of the published review; republish with a corrected anchor to restore it.`
+Republish to fix them. `warnings` is absent when every anchor was kept.
+
+Steps do not depend on highlights: a step whose highlights were all dropped is
+published without them, with its own hunks unchanged.
+
 ### Build queue: `build_*`
 
 Six compact tools queue and follow builds on the shared build queue (`build_jobs`), so a chat does not run Cargo itself. Each schema is under 600 bytes. Workers and coordinator chats see all six. A Verifier sees only `build_list`, `build_status` and `build_log`, and cannot start, wait for or cancel a build; what it can read is [limited by how roles are assigned](#role-scoped-catalog-and-quota_status). The queue must be configured on the engine, otherwise every call fails with "build queue is unavailable: <reason>" (not configured, disabled, or what is wrong with the profile).
 
 | Tool | Purpose | Scoping |
 |---|---|---|
-| `build_enqueue {idempotencyKey, argv, cwd?, headSha?, host?, label?, wake?, integration?}` | Queue a job. Returns the job, its queue `position`, `replay`/`coalesced`, `approvalRequestId` and `matchedRule`. | Refused in a read-only chat, like `run_command`. `cwd` (relative paths start at the chat's directory) stays inside it. A retry with the same key returns the first job, even after a new commit; the same key with a different command fails with `operationConflict`. |
+| `build_enqueue {argv, idempotencyKey?, cwd?, headSha?, host?, label?, wake?, integration?}` | Queue a job. Returns the job, its queue `position`, `replay`/`coalesced`, `approvalRequestId` and `matchedRule`. | Refused in a read-only chat, like `run_command`. `cwd` (relative paths start at the chat's directory) stays inside it. A retry with the same key returns the first job, even after a new commit (an omitted key is derived with the checked-out commit, so a keyless re-enqueue after a new commit is a new job); the same key with a different command fails with `operationConflict`. |
 | `build_status {jobId}` | State, slot, exit code, summary and queue position. | A chat attached to the job (its owner or a coalesced waiter) in the same Space, or a Verifier on the owner's work item. |
 | `build_list {activeOnly?, limit?}` | Jobs, newest first (default 50, at most 100). | The chat's own jobs in its Space. A Verifier also sees those of chats on its own work item. |
 | `build_wait {jobId}` | Register the completion wake and return at once; end the turn and the engine wakes the chat. | Attached chats only. |
@@ -179,7 +275,7 @@ Identical queued builds coalesce into one job only within a Space.
 
 #### Turning the queue on
 
-The queue is off until `<engine data dir>/build-queue.json` enables it and describes one build host. Every `host` field is required and no host is ever assumed. The engine reads the file at startup.
+The queue is off until `<engine data dir>/build-queue.json` (`~/.mast/build-queue.json` for a normal install) enables it and describes one build host. Until then every `build_*` tool answers "build queue is unavailable: not configured" with the path to create; build with `scripts/remote-cargo.sh start --admit --checkout` meanwhile. The `host` argument of `build_enqueue` is that file's `host.id` (an unknown id is refused with the configured ids listed), not a device name from `list_devices`. Every `host` field is required and no host is ever assumed. The engine reads the file at startup.
 
 ```json
 {
@@ -219,6 +315,11 @@ sees a read-and-review list: chat and plan reads, `report_to_parent`,
 its verdict too). Deliberately, it cannot start commands (`run_command`) or builds,
 start or message chats, publish artifacts, raise user action requests or change
 the Work Outline.
+
+Workers and Verifiers each get their own MCP server instructions, naming only
+tools in their catalog (`WORKER_ROLE_PROMPT` and `VERIFIER_ROLE_PROMPT` in
+`crates/proto/src/context_slice.rs`; a test checks every tool they name). Other
+roles get the shared instructions.
 
 A child chat's role is the narrower of the `launchRole` stored on the chat and
 the `taskSpec` of the work item it is assigned to. Reviewers, spec audits and
@@ -503,13 +604,13 @@ work unattributed and unscoped. Contract:
 
 ### Work item links
 
-`work_outline_create_child` requires `title` and `idempotencyKey`. It accepts `linearIssue` as a Linear issue identifier or URL, as well as `description`, `parentWorkItemId` and `status` (`pending` or `active`). The parent can be the caller's item, a descendant, or an item in its project. Without a parent, the project's worker destination is used when configured; otherwise the caller's item is used.
+`work_outline_create_child` requires `title`; `idempotencyKey` is derived per turn when omitted. It accepts `linearIssue` as a Linear issue identifier or URL, as well as `description`, `parentWorkItemId` and `status` (`pending` or `active`). The parent can be the caller's item, a descendant, or an item in its project. Without a parent, the project's worker destination is used when configured; otherwise the caller's item is used.
 
-`work_outline_link` requires `workItemId` and `idempotencyKey`, and exactly one of `linearIssue` or `pullRequest`. It attaches that reference to the caller's item or a descendant. It makes no network request.
+`work_outline_link` requires `workItemId` (and takes an optional `idempotencyKey`), and exactly one of `linearIssue` or `pullRequest`. It attaches that reference to the caller's item or a descendant. It makes no network request.
 
 ### Living docs
 
-`living_doc_register` (Manager, Lead of the project and admin) requires `doc` and `idempotencyKey`. It accepts `op` (`register` or `unregister`), `owner`, `linkedReqIds`, `projectId` and `watchGlobs`. `watchGlobs` is a list of repo-relative globs: a landed commit that touches a matching path owes the document an update. The globs are merged into the row, deduplicated and never removed. An absolute glob, a glob with an empty, `.` or `..` segment or a backslash, an empty glob, more than 64 globs, or globs on `unregister` is refused. Omitting the field keeps the row's globs. See `docs/internal/living-docs.md`, "Registering".
+`living_doc_register` (Manager, Lead of the project and admin) requires `doc`; `idempotencyKey` is optional. It accepts `op` (`register` or `unregister`), `owner`, `linkedReqIds`, `projectId` and `watchGlobs`. `watchGlobs` is a list of repo-relative globs: a landed commit that touches a matching path owes the document an update. The globs are merged into the row, deduplicated and never removed. An absolute glob, a glob with an empty, `.` or `..` segment or a backslash, an empty glob, more than 64 globs, or globs on `unregister` is refused. Omitting the field keeps the row's globs. See `docs/internal/living-docs.md`, "Registering".
 
 `living_doc_register` with `op: exempt` (Manager or admin only) takes `doc`, `commit` (the SHA that lands, recorded before the land) and a non-blank `reason`. It excuses that one landed commit from owing the document an update; it does not clear earlier debt. While a document is owed or drifted, completing a work item in its line (or creating one already completed under it), the spec audit and closeout are refused with no override. The same refusal ("a land is still being checked for doc debt; retry shortly") applies while a landed commit's doc debt is not yet recorded. See "Exemptions" and "Doc debt gate" in `docs/internal/living-docs.md`.
 
@@ -643,6 +744,10 @@ contentAvailable}], needYou}`.
   has synced, and when the publishing chat is deleted on that device, while the
   chat still proves them. Until then they are verified through their chat; one
   whose chat is already gone unstamped cannot be verified and is not returned.
+- `task` matches exactly first. With no exact match, a label ending in a
+  display time (`Morning briefing 07:30`, `Mon 07:30`, `(07:30)`) is matched
+  without the time, case-insensitively, and as a prefix of a task name or
+  results title.
 - An unknown task is an error that lists the tasks that do have results. Hosts
   that predate the tool answer `unknown agent tool`.
 
@@ -668,6 +773,19 @@ never receives another project's. A chat outside any project, or with no work
 item, gets an empty list. The reply has the same shape, with one entry and `needYou: 0`. An unknown
 `kind` is an error.
 
+`briefing_read {kind: "edition", briefing?, date?}` reads one Daily Briefing
+edition and returns `{briefing, edition}`. `briefing` is `"global"` or
+`"space:<id>"` for the caller's own Space (the default); another Space is
+refused. `date` is `YYYY-MM-DD` in the briefing's time zone, today by default.
+A Space edition is the row its home device assembled, or `null` when there is
+none. The Global edition is never synced: it is assembled on this device from
+the Global feeds it has. Until per-Space access to the Global briefing exists,
+an agent sees only the sections, asks and Not running lines of tasks that run
+in its own Space; `counts` still cover the whole Global edition. `task` and
+`index` are ignored. An edition is capped
+at 64 KB (sections, asks and bodies are trimmed in a fixed order), well within
+the single-briefing content limit, so it is never cut further.
+
 The Manager status is published with `artifact_publish` and inline `content`
 instead of `path`, because a manager cannot write files. `title` must be
 `Manager status` and `role` `manager-status`; Mast puts it on the project item, so
@@ -678,8 +796,9 @@ The document is a brief: it starts with `Updated: <date and time>` and has
 exactly the level-two sections What I was doing, What is next and What I am
 waiting on, in that order, each at most 1,500 characters. A Goals, Decisions or
 Standing preferences section is refused: goals go to `directive_propose`
-`kind: focus` and decisions to `kind: decision`. The old six-section layout is
-accepted only until the role publishes its first brief. The Coordinator status
+`kind: focus` and decisions to `kind: decision`. The old six-section layout
+(headings in any case, extra sections after them) is accepted only until the
+role publishes its first brief. The Coordinator status
 (`role: coordinator-status`, title `Coordinator status`) follows the same rules,
 with old free text accepted until the item's first brief. `content` and `kind` are optional fields: a host that predates them
 rejects the call or reads the default kind, and nothing else changes.
@@ -719,7 +838,7 @@ the composer opens a follow-up chat for a reply (see the scheduled tasks guide).
 A per-task default for this is deferred (work item 9f302516).
 
 `send_message` with `holdUntilWork: true` sends a held note: instructions for
-the recipient that must not start a turn. It needs an `idempotencyKey` and a
+the recipient that must not start a turn. Its `idempotencyKey` is derived per turn when omitted. It needs a
 caller that Mast started in a chat, and it is refused with `wait`, `mode: "run"`
 or `mode: "steer"` and for a message to your parent. The call returns
 `delivery: "held"`, and no turn starts and no provider quota is requested, even
@@ -747,6 +866,12 @@ done (this was the one bug the first live run found).
 Some results are large and every later call resends them, so three tools return
 less by default. Each has an opt-in to get everything.
 
+- `mast_manage` is called as `{"method": <entry>, "params": {…}}`. A malformed
+  call is refused with that shape, and a bad `params` names the guide entry and
+  its example for the `op`, `action` or `query` you sent. Guide examples use
+  real UUIDs for `operationId`. `updateWorkItem` and its `changes` refuse unknown
+  fields and name the accepted ones; approving an instruction proposal needs
+  `approvedText`.
 - `mast_manage` takes an optional `view` next to `method` and `params`:
   `path` (dot path into the reply; an array segment is an index or an element
   `id`), `match` (equality on array element fields), `fields` (keys to keep),

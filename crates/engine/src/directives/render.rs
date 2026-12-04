@@ -393,7 +393,8 @@ pub fn substitute_status_sections(status: &str, replacement: &str) -> String {
     for line in status.split_inclusive('\n') {
         let heading = line.strip_prefix("## ").map(str::trim);
         if let Some(heading) = heading {
-            skipping = REPLACED.contains(&heading);
+            // The validator accepts headings in any case; so does this.
+            skipping = REPLACED.iter().any(|wanted| wanted.eq_ignore_ascii_case(heading));
             out.push_str(line);
             if !line.ends_with('\n') {
                 out.push('\n');

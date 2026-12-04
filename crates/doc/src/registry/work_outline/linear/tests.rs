@@ -170,7 +170,7 @@ fn worker_automation_defaults_off_and_persists_per_space() {
     apply(&mut doc, WorkOutlineMutation::SetWorkerAutomation(SetWorkerAutomationParams {
         space_id: SPACE.into(), field: None, worker_worktrees: true,
         merged_pr_completion: Some(MergedPrCompletion::Ask),
-        archive_workers_after_days: Some(3), operation_id: "worker-settings".into(),
+        archive_workers_after_days: Some(3), user_mast_mcp_in_chats: None, operation_id: "worker-settings".into(),
     })).unwrap();
     let settings = snap(&doc).space_settings;
     assert!(settings.worker_worktrees);
@@ -180,12 +180,35 @@ fn worker_automation_defaults_off_and_persists_per_space() {
     apply(&mut doc, WorkOutlineMutation::SetWorkerAutomation(SetWorkerAutomationParams {
         space_id: SPACE.into(), field: Some(mast_proto::work_outline::WorkerAutomationField::Worktrees),
         worker_worktrees: false, merged_pr_completion: None, archive_workers_after_days: None,
-        operation_id: "worker-worktrees-off".into(),
+        user_mast_mcp_in_chats: None, operation_id: "worker-worktrees-off".into(),
     })).unwrap();
     let settings = snap(&doc).space_settings;
     assert!(!settings.worker_worktrees);
     assert_eq!(settings.merged_pr_completion, Some(MergedPrCompletion::Ask));
     assert_eq!(settings.archive_workers_after_days, Some(3));
+}
+
+#[test]
+fn user_mast_mcp_setting_defaults_off_and_only_its_field_writes_it() {
+    use mast_proto::work_outline::{SetWorkerAutomationParams, WorkerAutomationField};
+    let mut doc = doc();
+    assert!(!snap(&doc).space_settings.user_mast_mcp_in_chats);
+    let params = |field, keep, op: &str| SetWorkerAutomationParams {
+        space_id: SPACE.into(), field, worker_worktrees: true, merged_pr_completion: None,
+        archive_workers_after_days: None, user_mast_mcp_in_chats: keep, operation_id: op.into(),
+    };
+    apply(&mut doc, WorkOutlineMutation::SetWorkerAutomation(params(Some(WorkerAutomationField::UserMastMcp), Some(true), "keep-mast-mcp"))).unwrap();
+    let settings = snap(&doc).space_settings;
+    assert!(settings.user_mast_mcp_in_chats);
+    assert!(!settings.worker_worktrees, "only the named field is written");
+    // A whole-row write from a client that predates the field keeps it.
+    apply(&mut doc, WorkOutlineMutation::SetWorkerAutomation(params(None, None, "older-client"))).unwrap();
+    let settings = snap(&doc).space_settings;
+    assert!(settings.user_mast_mcp_in_chats);
+    assert!(settings.worker_worktrees);
+    assert!(apply(&mut doc, WorkOutlineMutation::SetWorkerAutomation(params(Some(WorkerAutomationField::UserMastMcp), None, "missing"))).is_err());
+    apply(&mut doc, WorkOutlineMutation::SetWorkerAutomation(params(Some(WorkerAutomationField::UserMastMcp), Some(false), "drop-mast-mcp"))).unwrap();
+    assert!(!snap(&doc).space_settings.user_mast_mcp_in_chats);
 }
 
 #[test]
@@ -197,7 +220,7 @@ fn worker_context_window_defaults_to_200k_for_existing_spaces_and_zero_turns_it_
     apply(&mut doc, WorkOutlineMutation::SetWorkerAutomation(SetWorkerAutomationParams {
         space_id: SPACE.into(), field: None, worker_worktrees: true,
         merged_pr_completion: None, archive_workers_after_days: None,
-        operation_id: "older-row".into(),
+        user_mast_mcp_in_chats: None, operation_id: "older-row".into(),
     })).unwrap();
     assert_eq!(snap(&doc).space_settings.worker_context_window, Some(200_000));
     let row = |value: serde_json::Value| -> RegistryRow {
@@ -494,6 +517,26 @@ fn space_role_defaults_mirror_the_legacy_fields_both_ways() {
     let after = settings(&doc);
     assert_eq!(after.role_model_defaults.get(LaunchRole::Reviewer).unwrap().effort, FieldSetting::Value(ReasoningLevel::High));
     assert!(after.role_model_defaults.get(LaunchRole::Worker).is_none_or(|s| s.effort.is_inherit()));
+}
+
+/// The legacy window cell reads the built-in size whether or not anyone saved
+/// it, so a saved built-in size lives in the role's own cell, where the panel
+/// can tell it from a Space where nobody set one. The legacy cell still reads
+/// that size, as older builds see it.
+#[test]
+fn a_saved_built_in_worker_window_is_kept_apart_from_an_unset_one() {
+    use mast_proto::{FieldSetting, LaunchRole};
+    let mut doc = doc();
+    let user = WorkOutlineActorKind::User;
+    let settings = |doc: &RegistryDoc| snap(doc).space_settings;
+    assert!(settings(&doc).role_model_defaults.get(LaunchRole::Worker).is_none(), "nothing saved yet");
+    role_default(&mut doc, user, None, LaunchRole::Worker, |p| p.context_window = Some(FieldSetting::Value(200_000)), "win-200k").unwrap();
+    assert_eq!(settings(&doc).worker_context_window, Some(200_000));
+    assert_eq!(settings(&doc).role_model_defaults.get(LaunchRole::Worker).unwrap().context_window, FieldSetting::Value(200_000));
+    // Another size moves back to the legacy cell and releases the role's.
+    role_default(&mut doc, user, None, LaunchRole::Worker, |p| p.context_window = Some(FieldSetting::Value(500_000)), "win-500k").unwrap();
+    assert_eq!(settings(&doc).worker_context_window, Some(500_000));
+    assert!(settings(&doc).role_model_defaults.get(LaunchRole::Worker).is_none_or(|s| s.context_window.is_inherit()));
 }
 
 #[test]

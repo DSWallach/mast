@@ -1,0 +1,376 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Mast · Details tab in the right sidebar — design options</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<!-- Shared tokens from the A0 worker (loaded when present; this page carries its own fallback tokens below). -->
+<link rel="stylesheet" href="../_shared/mast-tokens.css">
+<style>
+/* ---- map this page's names onto the shared kit tokens (_shared/mast-tokens.css) ---- */
+.app{--surface:var(--shell);--raised:var(--card);--raised2:color-mix(in srgb,var(--text) 6%,var(--bg));
+ --line:var(--border);--line2:var(--border-strong);--fg:var(--text);--fg2:var(--muted);--fg3:var(--faint);--accent-fg:var(--on-accent);
+ --ok:var(--success);--warn:var(--warning);--bad:var(--danger);--info:#2563eb;--mgr:var(--manager);--coord:var(--coordinator);--pin:var(--pinned)}
+[data-theme=dark] .app{--info:#60a5fa}
+*{box-sizing:border-box}
+html,body{margin:0}
+.page{padding:20px 24px 60px}
+.top{display:flex;gap:18px;align-items:center;flex-wrap:wrap;margin-bottom:12px}
+.top h1{font-size:20px;margin:0 14px 0 0}
+.seg.hide{display:none}
+.seg{display:inline-flex;background:#00000033;border-radius:10px;padding:3px;gap:2px}
+body.light .seg{background:#00000014}
+.seg button{all:unset;cursor:pointer;padding:6px 14px;border-radius:8px;font-size:13px;font-weight:600;opacity:.75}
+.seg button.on{background:#8b7cf6;color:#fff;opacity:1}
+.blurb{max-width:1100px;font-size:13.5px;opacity:.85;margin:0 0 16px}
+.blurb b{color:inherit}
+.stage{overflow:auto;padding-bottom:10px}
+/* ---- window frame ---- */
+.app{position:relative;height:900px;border-radius:12px;border:1px solid var(--line2);background:var(--bg);color:var(--fg);box-shadow:var(--shadow);display:flex;flex-direction:column;overflow:hidden;flex:none}
+.titlebar{height:38px;background:var(--surface);border-bottom:1px solid var(--line);display:flex;align-items:center;padding:0 14px;gap:8px;flex:none;font-size:12.5px;color:var(--fg3)}
+.dot{width:12px;height:12px;border-radius:50%;background:var(--line2)}
+.titlebar .t{margin:0 auto;font-weight:600;color:var(--fg2)}
+.cols{flex:1;display:flex;min-height:0}
+.side{width:236px;background:var(--surface);border-right:1px solid var(--line);padding:12px 10px;overflow:hidden;flex:none;font-size:13px}
+.side h6{margin:14px 8px 6px;font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--fg3)}
+.srow{display:flex;gap:8px;align-items:center;padding:7px 8px;border-radius:8px;color:var(--fg2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.srow.sel{background:color-mix(in srgb,var(--coord) 14%,transparent);color:var(--fg)}
+.srow .ic{width:16px;height:16px;flex:none}
+.centre{flex:1;min-width:380px;display:flex;flex-direction:column;background:var(--bg)}
+.chathead{padding:12px 20px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:10px}
+.chathead .nm{font-weight:650;font-size:15px}
+.msgs{flex:1;overflow:hidden;padding:18px 24px;display:flex;flex-direction:column;gap:14px}
+.msg{max-width:640px;font-size:14px;line-height:1.5}
+.msg .who{font-size:12px;color:var(--fg3);margin-bottom:3px;font-weight:600}
+.msg.me{align-self:flex-end;background:var(--raised2);padding:10px 14px;border-radius:14px}
+.msg.ai .bubble{background:var(--raised);border:1px solid var(--line);padding:10px 14px;border-radius:14px}
+.toolrow{font:12px ui-monospace,monospace;color:var(--fg3);background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:6px 10px}
+.composer{margin:0 20px 18px;border:1px solid var(--line2);border-radius:14px;background:var(--raised);padding:12px 14px;color:var(--fg3);font-size:14px}
+/* ---- right sidebar ---- */
+.right{background:var(--surface);border-left:1px solid var(--line);display:flex;flex-direction:column;flex:none;position:relative}
+.grip{position:absolute;left:-3px;top:0;bottom:0;width:6px;cursor:col-resize}
+.grip:after{content:"";position:absolute;left:2px;top:50%;height:44px;width:3px;margin-top:-22px;border-radius:2px;background:var(--line2)}
+.tabs{display:flex;gap:2px;padding:8px 10px 0;border-bottom:1px solid var(--line);flex:none}
+.tab{all:unset;cursor:pointer;padding:9px 14px;font-size:13.5px;font-weight:600;color:var(--fg3);border-bottom:2px solid transparent;display:flex;gap:7px;align-items:center}
+.tab:hover{color:var(--fg)}
+.tab.on{color:var(--fg);border-color:var(--accent)}
+.tab .n{font-size:11px;background:var(--bad);color:#fff;border-radius:9px;padding:0 6px;font-weight:700}
+.tab.sticky:after{content:"";}
+.body{flex:1;overflow:auto;min-height:0;position:relative}
+.body::-webkit-scrollbar{width:10px}.body::-webkit-scrollbar-thumb{background:var(--line2);border-radius:6px;border:2px solid var(--surface)}
+.pad{padding:14px}
+/* ---- generic ---- */
+svg.i{width:16px;height:16px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex:none}
+svg.i.l{width:20px;height:20px}
+.chip{display:inline-flex;gap:5px;align-items:center;font-size:12px;font-weight:650;padding:2px 9px;border-radius:99px;background:color-mix(in srgb,var(--c,var(--fg3)) 17%,transparent);color:var(--c,var(--fg3));white-space:nowrap}
+.chip:before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor}
+.chip.nodot:before{display:none}
+.ok{--c:var(--ok)}.warn{--c:var(--warn)}.bad{--c:var(--bad)}.info{--c:var(--info)}.acc{--c:var(--accent)}.mgr{--c:var(--mgr)}.coord{--c:var(--coord)}.mute{--c:var(--fg3)}
+.btn{all:unset;cursor:pointer;display:inline-flex;gap:6px;align-items:center;font-size:13px;font-weight:650;padding:6px 12px;border-radius:8px;border:1px solid var(--line2);color:var(--fg);background:var(--raised)}
+.btn:hover{background:var(--raised2)}
+.btn.pri{background:var(--accent);border-color:var(--accent);color:var(--accent-fg)}
+.btn.pri:hover{filter:brightness(1.1)}
+.btn.sm{padding:4px 10px;font-size:12.5px}
+.btn.ghost{border-color:transparent;background:transparent;color:var(--fg2)}
+.btn.danger{color:var(--bad)}
+.muted{color:var(--fg3)}.sub{color:var(--fg2)}
+.h-title{font-size:20px;font-weight:700;line-height:1.25;letter-spacing:-.01em}
+.small{font-size:12.5px}
+.row{display:flex;gap:8px;align-items:center}
+.sp{flex:1}
+.field{display:flex;flex-direction:column;gap:5px}
+.lbl{font-size:12px;font-weight:650;color:var(--fg3);letter-spacing:.04em;text-transform:uppercase}
+.sel,.input,textarea{font:inherit;font-size:13.5px;color:var(--fg);background:var(--bg);border:1px solid var(--line2);border-radius:8px;padding:7px 10px;width:100%}
+textarea{resize:vertical;min-height:92px;line-height:1.5;outline:none}
+textarea:focus{border-color:var(--accent);box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 25%,transparent)}
+.sel{display:flex;align-items:center;gap:8px;cursor:pointer}
+.sel .sp{flex:1}
+.pick{display:flex;background:var(--bg);border:1px solid var(--line2);border-radius:10px;padding:3px;gap:3px}
+.pick button{all:unset;flex:1;text-align:center;cursor:pointer;padding:7px 4px;font-size:13px;font-weight:650;border-radius:7px;color:var(--fg2)}
+.pick button.on{background:var(--c,var(--accent));color:#fff}
+.tog{display:flex;gap:10px;align-items:flex-start;cursor:pointer}
+.sw{width:34px;height:20px;border-radius:12px;background:var(--line2);position:relative;flex:none;margin-top:1px;transition:.15s}
+.sw:after{content:"";position:absolute;left:3px;top:3px;width:14px;height:14px;border-radius:50%;background:#fff;transition:.15s}
+.tog.on .sw{background:var(--accent)}.tog.on .sw:after{left:17px}
+.tog b{font-size:13.5px;display:block}.tog span{font-size:12.5px;color:var(--fg3)}
+.chain{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.link{display:inline-flex;gap:6px;align-items:center;padding:4px 10px;background:var(--bg);border:1px solid var(--line2);border-radius:8px;font-size:13px;font-weight:600}
+.link .k{font-size:11px;color:var(--fg3);font-weight:700}
+.sectitle{display:flex;align-items:center;gap:9px;font-weight:700;font-size:15px}
+.sechead{display:flex;align-items:center;gap:9px;cursor:pointer;user-select:none}
+.chev{transition:.15s;color:var(--fg3)}
+.closed .chev{transform:rotate(-90deg)}
+.closed .secbody{display:none}
+.stack{display:flex;flex-direction:column;gap:12px}
+.stack.s8{gap:8px}
+.card{border:1px solid var(--line);background:var(--raised);border-radius:12px}
+.card.pad{padding:14px}
+/* role nodes */
+.dotg{width:9px;height:9px;border-radius:50%;background:var(--c);flex:none;box-shadow:0 0 0 3px color-mix(in srgb,var(--c) 22%,transparent)}
+.dotg.pulse{animation:pl 1.8s infinite}@keyframes pl{50%{box-shadow:0 0 0 6px color-mix(in srgb,var(--c) 5%,transparent)}}
+.rolebadge{font-size:11px;font-weight:750;letter-spacing:.05em;text-transform:uppercase;color:var(--c);}
+.digest{font-size:13px;color:var(--fg2);line-height:1.4}
+.blocker{display:flex;gap:6px;align-items:flex-start;font-size:12.5px;color:var(--bad);background:color-mix(in srgb,var(--bad) 11%,transparent);padding:5px 9px;border-radius:7px;margin-top:6px}
+.blocker svg{margin-top:2px;width:14px;height:14px}
+.node{border:1px solid var(--line);background:var(--raised);border-radius:10px;padding:9px 11px;border-left:3px solid var(--c)}
+.node.me{box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 55%,transparent)}
+/* A: connector tree */
+.ctree,.ctree ul{list-style:none;margin:0;padding:0}
+.ctree ul{margin-left:14px;padding-left:16px;border-left:2px solid var(--line2)}
+.ctree li{position:relative;padding:5px 0}
+.ctree ul>li:before{content:"";position:absolute;left:-16px;top:24px;width:14px;border-top:2px solid var(--line2)}
+/* B: metro */
+.metro{position:relative;padding-left:6px}
+.mline{position:relative;padding:0 0 14px 30px}
+.mline:before{content:"";position:absolute;left:9px;top:20px;bottom:-2px;width:3px;background:var(--line2);border-radius:2px}
+.mline:last-child:before{display:none}
+.mline .st{position:absolute;left:0;top:3px;width:21px;height:21px;border-radius:50%;background:var(--bg);border:3px solid var(--c);display:grid;place-items:center}
+.mline.sub{margin-left:22px}.mline.sub .st{width:17px;height:17px;left:2px;top:4px;border-width:3px}
+.mline.sub:before{left:10px}
+.mline.done .st{background:var(--c)}
+.bubble2{background:var(--raised);border:1px solid var(--line);border-radius:10px;padding:8px 11px;margin-top:5px;position:relative}
+.bubble2:before{content:"";position:absolute;left:-6px;top:10px;width:10px;height:10px;background:inherit;border-left:1px solid var(--line);border-bottom:1px solid var(--line);transform:rotate(45deg)}
+/* C: nested */
+.nest{border:1.5px solid color-mix(in srgb,var(--c) 55%,var(--line));background:color-mix(in srgb,var(--c) 6%,var(--raised));border-radius:12px;padding:10px}
+.nest .nest{margin-top:9px;border-radius:10px;background:color-mix(in srgb,var(--c) 7%,var(--bg))}
+.nest-h{display:flex;gap:8px;align-items:center;margin-bottom:5px}
+.pill-sub{display:flex;gap:8px;align-items:flex-start;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:7px 9px;margin-top:6px}
+.pill-sub .dotg{margin-top:5px}
+/* RAs */
+.ra{border:1px solid var(--line);border-left:3px solid var(--c);background:var(--raised);border-radius:10px;padding:10px 12px}
+.ra b{font-size:14px}
+.ra .acts{display:flex;gap:6px;margin-top:9px;flex-wrap:wrap}
+.ra.done{opacity:.55}
+.ra .src{font-size:12px;color:var(--fg3);display:flex;gap:6px;align-items:center;margin-top:2px}
+/* artifacts */
+.art{display:flex;gap:11px;align-items:center;padding:9px 11px;border:1px solid var(--line);background:var(--raised);border-radius:10px}
+.art .ico{width:36px;height:36px;border-radius:9px;background:color-mix(in srgb,var(--c) 18%,transparent);color:var(--c);display:grid;place-items:center;flex:none}
+.art.pinned{border-color:color-mix(in srgb,var(--pin) 60%,var(--line));background:color-mix(in srgb,var(--pin) 6%,var(--raised))}
+.art b{font-size:13.5px;display:block}
+.eff{border-left:3px solid var(--line2);padding:2px 0 2px 11px;margin-bottom:9px}
+.eff .src{font-size:11.5px;font-weight:700;color:var(--c,var(--fg3));text-transform:uppercase;letter-spacing:.05em}
+.eff p{margin:2px 0 0;font-size:13px;color:var(--fg2)}
+.draftbar{display:flex;gap:8px;align-items:center;font-size:12.5px;color:var(--warn);background:color-mix(in srgb,var(--warn) 12%,transparent);border-radius:8px;padding:6px 10px;margin-top:8px}
+.refrow{display:flex;gap:10px;align-items:center;padding:7px 10px;border-radius:9px;border:1px solid var(--line);background:var(--raised);font-size:13.5px}
+.refrow .k{font-size:11px;font-weight:750;color:var(--c);width:58px;text-transform:uppercase;letter-spacing:.04em}
+.kid{display:flex;gap:10px;align-items:center;padding:9px 11px;border:1px solid var(--line);background:var(--raised);border-radius:10px}
+.kid b{font-size:13.5px;flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.prog{height:6px;border-radius:4px;background:var(--line);overflow:hidden}.prog i{display:block;height:100%;background:var(--accent)}
+/* B specifics */
+.hero{padding:16px 16px 12px;border-bottom:1px solid var(--line);background:linear-gradient(180deg,color-mix(in srgb,var(--accent) 9%,transparent),transparent)}
+.rail{position:sticky;top:0;z-index:5;background:color-mix(in srgb,var(--surface) 92%,transparent);backdrop-filter:blur(8px);border-bottom:1px solid var(--line);display:flex;gap:2px;padding:6px 8px;overflow:auto}
+.rail a{cursor:pointer;display:flex;gap:6px;align-items:center;padding:6px 10px;border-radius:8px;color:var(--fg3);font-size:13px;font-weight:650;white-space:nowrap}
+.rail a:hover{color:var(--fg)}.rail a.on{background:color-mix(in srgb,var(--accent) 18%,transparent);color:var(--accent)}
+.rail .c{font-size:11px;background:var(--bad);color:#fff;border-radius:8px;padding:0 5px}
+.flat{padding:18px 16px 4px;border-bottom:1px solid var(--line)}
+.flat .sechead{margin-bottom:12px}
+.flat .secbody{padding-bottom:14px}
+.flat .sectitle{font-size:17px}
+/* C specifics */
+.acc-item{border:1px solid var(--line);background:var(--raised);border-radius:12px;overflow:hidden}
+.acc-item.open{border-color:color-mix(in srgb,var(--accent) 50%,var(--line))}
+.acc-head{display:flex;gap:11px;align-items:center;padding:11px 13px;cursor:pointer}
+.acc-head .bi{width:32px;height:32px;border-radius:9px;display:grid;place-items:center;background:color-mix(in srgb,var(--c,var(--accent)) 16%,transparent);color:var(--c,var(--accent));flex:none}
+.acc-head .tt{font-weight:700;font-size:14.5px}
+.acc-head .sm{font-size:12.5px;color:var(--fg3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.acc-head .mid{flex:1;min-width:0}
+.acc-body{padding:4px 14px 14px;border-top:1px solid var(--line)}
+.acc-body.p{padding-top:14px}
+/* chat tab */
+.reports{display:flex;gap:9px;align-items:center;padding:9px 12px;background:color-mix(in srgb,var(--mgr) 10%,var(--surface));border-bottom:1px solid var(--line);font-size:13.5px}
+.reports b{color:var(--mgr)}
+.reports a{color:var(--accent);cursor:pointer;font-weight:650}
+.mini-chat .m{padding:10px 14px;font-size:13.5px;border-bottom:1px solid var(--line)}
+.mini-chat .m i{font-style:normal;display:block;font-size:12px;color:var(--fg3);font-weight:650;margin-bottom:2px}
+/* modal */
+.scrim{position:absolute;inset:0;background:#0009;display:grid;place-items:center;z-index:50}
+.modal{width:min(380px,90%);background:var(--raised);border:1px solid var(--line2);border-radius:14px;padding:18px;box-shadow:var(--shadow)}
+.modal h3{margin:0 0 6px;font-size:16px}
+.note{font-size:12.5px;opacity:.7;margin-top:8px}
+</style></head><body>
+<div class="page">
+ <div class="top">
+  <h1>Details tab · right sidebar</h1>
+  <div class="seg hide" id="optSeg"></div>
+  <div class="seg hide" id="themeSeg"></div>
+  <div class="seg" id="wideSeg"></div>
+ </div>
+ <p class="blurb" id="blurb"></p>
+ <div class="stage"><div id="root"></div></div>
+ <p class="note">Interactive: collapse sections, change status, resolve Required Actions, edit instructions then switch tab (unsaved-draft guard), click Chat to see “Reports to”. The sidebar is 420px (default) or 640px (wide). Fallback tokens from origin/v0.3.1 theme.rs; swaps to the A0 shared tokens when present.</p>
+</div>
+<script>
+const I={
+status:'<circle cx="12" cy="12" r="9"/><path d="M8 12.5l3 3 5-6"/>',
+users:'<circle cx="9" cy="8" r="3.2"/><path d="M3 20c0-3.3 2.7-6 6-6s6 2.7 6 6"/><path d="M16 5.5a3 3 0 010 5.6M21 19c0-2.4-1.5-4.4-3.6-5.3"/>',
+bell:'<path d="M6 16V11a6 6 0 1112 0v5l1.5 2h-15z"/><path d="M10 21h4"/>',
+pin:'<path d="M9 3h6l-1 6 3 3H7l3-3z"/><path d="M12 12v9"/>',
+text:'<path d="M4 6h16M4 11h16M4 16h10"/>',
+list:'<path d="M9 6h11M9 12h11M9 18h11"/><circle cx="4.5" cy="6" r="1"/><circle cx="4.5" cy="12" r="1"/><circle cx="4.5" cy="18" r="1"/>',
+book:'<path d="M5 4h10a4 4 0 014 4v12H9a4 4 0 01-4-4z"/><path d="M5 16a4 4 0 014-4h10"/>',
+branch:'<circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="12" r="2"/><path d="M6 7v10M6 12h6a4 4 0 004-4"/>',
+link:'<path d="M10 14a4 4 0 005.7 0l3-3a4 4 0 00-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 00-5.7 0l-3 3A4 4 0 0011 18.7l1-1"/>',
+chev:'<path d="M6 9l6 6 6-6"/>',
+plus:'<path d="M12 5v14M5 12h14"/>',
+check:'<path d="M5 12.5l4.5 4.5L19 7.5"/>',
+lock:'<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 118 0v3"/>',
+bolt:'<path d="M13 3L5 14h6l-1 7 8-11h-6z"/>',
+cpu:'<rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/>',
+chat:'<path d="M4 5h16v11H9l-5 4z"/>',
+file:'<path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4"/>',
+img:'<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="1.6"/><path d="M4 18l5-5 4 4 3-3 4 4"/>',
+alert:'<path d="M12 3l10 18H2z"/><path d="M12 10v5M12 18v.5"/>',
+edit:'<path d="M4 20l4-1 11-11-3-3L5 16z"/>',
+eye:'<path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
+arrow:'<path d="M5 12h14M13 6l6 6-6 6"/>',
+clock:'<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+tree:'<rect x="9" y="3" width="6" height="5" rx="1"/><rect x="3" y="16" width="6" height="5" rx="1"/><rect x="15" y="16" width="6" height="5" rx="1"/><path d="M12 8v4M6 16v-4h12v4"/>',
+folder:'<path d="M3 6h7l2 2h9v11H3z"/>',
+};
+const ic=(n,c='')=>`<svg class="i ${c}" viewBox="0 0 24 24">${I[n]}</svg>`;
+const OPTS={
+A:{name:'A · Stacked cards',blurb:'<b>A — Stacked cards.</b> Eight collapsible cards in a single scroll, exactly in plan order. The role tree is a <b>connector tree</b> (branch lines into node cards). Familiar, calm, lowest implementation risk.'},
+B:{name:'B · Index rail',blurb:'<b>B — Index rail.</b> A hero header with progress and a sticky icon rail (scroll-spy, with a red count on Actions) over flat, divided sections. The role tree is a <b>metro line</b>: stations with digest bubbles, blockers in red. Best for long items.'},
+C:{name:'C · Smart accordion',blurb:'<b>C — Smart accordion.</b> One-line summaries for every section when collapsed, so the whole item reads at a glance; open one or many. The role tree is <b>nested boxes</b> (project ⊃ item ⊃ sub-roles), showing containment and delegation depth.'}};
+const S={opt:'A',theme:'dark',wide:false,tab:'details',closed:{},status:'In progress',statusMenu:false,
+ role:'Coordinator',ro:false,delegate:true,model:'Sonnet 5.5 · high',chain:['Sonnet 5.5','Opus 5.5','Codex Terra'],
+ ras:[{id:1,t:'Pick an option for the Details tab',s:'Design worker · A4',k:'info',b:['Option A','Option B','Option C'],pri:0},
+      {id:2,t:'Approve landing A2 on main as v0.3.14',s:'Reviewer · A2 combine-row',k:'warn',b:['Approve','Hold'],pri:0},
+      {id:3,t:'No desktop slot passes the D-25 gate',s:'Worker · A3 · own subtree',k:'bad',b:['Keep waiting','Retry now'],pri:0}],
+ draft:null,saved:'Report to the Project Manager with STATUS / RESULT / NEXT, max 5 lines.\nBatch nits into one follow-up branch per item.\nNever build on the laptop (D-35).',guard:null,spy:'coord'};
+const SECT=[['title','status','Title & status'],['coord','tree','Coordination'],['ra','bell','Required Actions'],['art','pin','Plan & artifacts'],['desc','text','Description'],['inst','book','Instructions'],['kids','branch','Children'],['refs','link','References']];
+const stateChip=(s)=>({Working:'<span class="chip info">Working</span>',Active:'<span class="chip ok">Active</span>',Idle:'<span class="chip mute">Idle</span>',Done:'<span class="chip ok nodot">✓ Done</span>',Review:'<span class="chip warn">In review</span>',Blocked:'<span class="chip bad">Blocked</span>'}[s]);
+const stC=s=>({Working:'info',Active:'ok',Idle:'mute',Done:'ok',Review:'warn',Blocked:'bad'}[s]);
+const TREE={r:'Project Manager',n:'v0.3.1 release',st:'Active',d:'A0–A2 landed on the release branch; A3 in review; A5 waiting for a colour decision.',bl:0,role:'mgr',kids:[
+ {r:'Coordinator',n:'Manager chat UX',me:1,st:'Working',d:'A3 reviewer found 2 nits — batching them with A4 into one follow-up.',bl:1,bt:'No desktop slot passes the D-25 gate',role:'coord',kids:[
+  {r:'Worker',n:'A4 · Details tab',st:'Working',d:'Waiting on this mockup choice before any UI code.',bl:0},
+  {r:'Reviewer',n:'A3 · combine row',st:'Review',d:'Sonnet high · 2 nits, no blockers.',bl:0},
+  {r:'Worker',n:'A0 · shared tokens',st:'Done',d:'Landed; tokens and mockup shell published.',bl:0}]},
+ {r:'Manager',n:'Role colours (A5)',st:'Blocked',d:'Palette defaults drafted; needs a pick for Coordinator hue.',bl:1,bt:'Needs David: Coordinator hue',role:'mgr',kids:[]}]};
+(function f(n){n.kids=n.kids||[];n.kids.forEach(f)})(TREE);
+const rc=r=>r==='Project Manager'||r==='Manager'?'mgr':r==='Coordinator'?'coord':'acc';
+
+/* ---------- section bodies ---------- */
+function pickerHTML(){return `<div class="field"><div class="lbl">Role on this item</div><div class="pick">${['None','Manager','Coordinator'].map(r=>`<button data-act="role" data-v="${r}" class="${S.role===r?'on':''}" style="${S.role===r?'--c:'+(r==='Manager'?'var(--mgr)':r==='Coordinator'?'var(--coord)':'var(--fg3)'):''}">${r}</button>`).join('')}</div></div>`}
+function settingsHTML(){return `<div class="stack">
+<div class="field"><div class="lbl">Worker model</div><div class="sel" data-act="noop">${ic('cpu')}<span>${S.model}</span><span class="sp"></span><span class="chip nodot mute">from Space</span>${ic('chev')}</div></div>
+<div class="field"><div class="lbl">Fallback chain</div><div class="chain">${S.chain.map((c,i)=>`<span class="link"><span class="k">${i+1}</span>${c}</span>${i<S.chain.length-1?ic('arrow'):''}`).join('')}<button class="btn sm ghost" data-act="noop">${ic('plus')}Add</button></div></div>
+<div class="tog ${S.ro?'on':''}" data-act="ro"><div class="sw"></div><div><b>Read-only workers</b><span>Workers may inspect but not edit or commit.</span></div></div>
+<div class="tog ${S.delegate?'on':''}" data-act="delegate"><div class="sw"></div><div><b>Delegate to sub-managers</b><span>Allow this role to start item Managers and Coordinators below it.</span></div></div></div>`}
+function nodeA(n,top){const c=rc(n.r);return `<li><div class="node ${n.me?'me':''}" style="--c:var(--${c==='acc'?'accent':c})">
+<div class="row"><span class="rolebadge" style="--c:var(--${c==='acc'?'accent':c})">${n.r}</span>${n.me?'<span class="chip nodot acc">this chat</span>':''}<span class="sp"></span>${stateChip(n.st)}</div>
+<div style="font-weight:650;font-size:14px;margin:2px 0">${n.n}</div><div class="digest">${n.d}</div>
+${n.bl?`<div class="blocker">${ic('alert')}<span>${n.bt}</span></div>`:''}</div>${n.kids.length?`<ul>${n.kids.map(k=>nodeA(k)).join('')}</ul>`:''}</li>`}
+const treeA=()=>`<ul class="ctree">${nodeA(TREE)}</ul>`;
+function nodeB(n,sub){const c=stC(n.st);return `<div class="mline ${sub?'sub':''} ${n.st==='Done'?'done':''}" style="--c:var(--${c==='mute'?'fg3':c==='ok'?'ok':c})">
+<div class="st">${n.st==='Done'?`<svg class="i" style="width:11px;height:11px;stroke:var(--bg);stroke-width:3" viewBox="0 0 24 24">${I.check}</svg>`:''}</div>
+<div class="row"><span class="rolebadge" style="--c:var(--${rc(n.r)==='acc'?'accent':rc(n.r)})">${n.r}</span><b style="font-size:14px">${n.n}</b>${n.me?'<span class="chip nodot acc">you</span>':''}<span class="sp"></span>${stateChip(n.st)}</div>
+<div class="bubble2"><div class="digest">${n.d}</div>${n.bl?`<div class="blocker">${ic('alert')}<span>${n.bt}</span></div>`:''}</div></div>${n.kids.map(k=>nodeB(k,true)).join('')}`}
+const treeB=()=>`<div class="metro">${nodeB(TREE)}</div>`;
+function nodeC(n,d){const c=rc(n.r);const cv=`var(--${c==='acc'?'accent':c})`;
+if(d>=2)return `<div class="pill-sub" style="--c:var(--${stC(n.st)==='mute'?'fg3':stC(n.st)})"><span class="dotg ${n.st==='Working'?'pulse':''}"></span><div style="flex:1;min-width:0"><div class="row"><b style="font-size:13.5px">${n.n}</b><span class="sp"></span>${stateChip(n.st)}</div><div class="digest small">${n.r} · ${n.d}</div></div></div>`;
+return `<div class="nest" style="--c:${cv}"><div class="nest-h"><span class="rolebadge" style="--c:${cv}">${n.r}</span><b style="font-size:14px">${n.n}</b>${n.me?'<span class="chip nodot acc">this chat</span>':''}<span class="sp"></span>${stateChip(n.st)}</div><div class="digest">${n.d}</div>${n.bl?`<div class="blocker">${ic('alert')}<span>${n.bt}</span></div>`:''}${n.kids.map(k=>nodeC(k,d+1)).join('')}</div>`}
+const treeC=()=>nodeC(TREE,0);
+function coordHTML(){const t={A:treeA,B:treeB,C:treeC}[S.opt]();return `<div class="stack">${pickerHTML()}<div><div class="lbl" style="margin-bottom:8px">Role settings</div>${settingsHTML()}</div><div><div class="row" style="margin-bottom:10px"><div class="lbl">Role tree</div><span class="sp"></span><span class="small muted">project › item › sub-roles</span></div>${t}</div></div>`}
+function raHTML(){const open=S.ras.filter(r=>!r.done);if(!S.ras.length)return '';return `<div class="stack s8">${S.ras.map(r=>`<div class="ra ${r.done?'done':''}" style="--c:var(--${r.k})"><b>${r.t}</b><div class="src">${ic('users')}${r.s}</div>${r.done?`<div class="acts"><span class="chip ok nodot">✓ Resolved: ${r.done}</span></div>`:`<div class="acts">${r.b.map((b,i)=>`<button class="btn sm ${i===r.pri?'pri':''}" data-act="ra" data-id="${r.id}" data-v="${b}">${b}</button>`).join('')}<button class="btn sm ghost" data-act="noop">Open chat</button></div>`}</div>`).join('')}</div>`}
+const artHTML=()=>`<div class="stack s8">
+<div class="art pinned" style="--c:var(--pin)"><div class="ico">${ic('pin','l')}</div><div style="flex:1;min-width:0"><b>manager-ux-plan.md</b><span class="small muted">Pinned plan · v7 · updated 2 h ago</span></div><button class="btn sm pri" data-act="noop">Open plan</button></div>
+<div class="art" style="--c:var(--accent)"><div class="ico">${ic('img','l')}</div><div style="flex:1;min-width:0"><b>details-tab mockups</b><span class="small muted">3 options · light & dark</span></div><button class="btn sm ghost" data-act="noop">Open</button></div>
+<div class="art" style="--c:var(--ok)"><div class="ico">${ic('file','l')}</div><div style="flex:1;min-width:0"><b>A3 review notes</b><span class="small muted">Sonnet high · 2 nits</span></div><button class="btn sm ghost" data-act="noop">Open</button></div></div>`;
+const descHTML=()=>`<div class="sub" style="font-size:14px;line-height:1.55">Merge the Manager or Coordinator chat with its work item so a single row carries status, role and the live chat. The item’s Details move into the chat’s right sidebar and stay one click away.<ul style="margin:8px 0 0;padding-left:20px"><li>Combined row opens the role chat, glyph opens Details</li><li>Shared instruction draft with the Overview page</li><li>No change when combining is off</li></ul></div>`;
+function instHTML(){const d=S.draft!==null;return `<div class="stack"><div class="field"><div class="row"><div class="lbl">Own instructions</div><span class="sp"></span>${d?'<span class="chip warn">Unsaved</span>':'<span class="chip ok nodot">Saved</span>'}</div>
+<textarea id="instTa" data-act="draft">${(d?S.draft:S.saved).replace(/</g,'&lt;')}</textarea>
+${d?`<div class="draftbar">${ic('alert')}<span>Draft shared with the Overview page. Leaving asks Keep editing / Discard.</span></div>`:''}
+<div class="row" style="margin-top:8px"><button class="btn pri sm" data-act="save" ${d?'':'style="opacity:.45"'}>Save instructions</button><button class="btn sm ghost" data-act="discard">Revert</button></div></div>
+<div><div class="lbl" style="margin-bottom:8px">Effective · what the role actually reads</div>
+<div class="eff" style="--c:var(--fg3)"><div class="src">Space root</div><p>All merges to main are releases: bump 0.3.x.</p></div>
+<div class="eff" style="--c:var(--mgr)"><div class="src">Project · v0.3.1</div><p>Workers on Terra; reviewers tiered by risk; no laptop builds.</p></div>
+<div class="eff" style="--c:var(--coord)"><div class="src">This item (own)</div><p>${(S.draft!==null?S.draft:S.saved).split('\n')[0].replace(/</g,'&lt;')} <span class="muted">+${(S.draft!==null?S.draft:S.saved).split('\n').length-1} more</span></p></div></div></div>`}
+const KIDS=[['A0 · Shared tokens & shell','Worker','Done',100,'acc'],['A3 · Combine row with item','Worker','Review',85,'acc'],['A4 · Details tab','Coordinator','Working',30,'coord'],['A5 · Role & pinned colours','Manager','Blocked',10,'mgr']];
+const kidsHTML=()=>`<div class="stack s8">${KIDS.map(k=>`<div class="kid"><span class="dotg" style="--c:var(--${stC(k[2])==='mute'?'fg3':stC(k[2])})"></span><div style="flex:1;min-width:0"><div class="row"><b>${k[0]}</b></div><div class="prog" style="margin-top:6px"><i style="width:${k[3]}%"></i></div></div><span class="chip nodot" style="--c:var(--${rc(k[1])==='acc'?'accent':rc(k[1])})">${k[1]}</span></div>`).join('')}</div>`;
+const refsHTML=()=>`<div class="stack s8">
+<div class="refrow" style="--c:var(--info)"><span class="k">PR</span>#482 Combine role with item<span class="sp"></span>${ic('arrow')}</div>
+<div class="refrow" style="--c:var(--warn)"><span class="k">Rule</span>D-35 · No builds on the laptop<span class="sp"></span>${ic('arrow')}</div>
+<div class="refrow" style="--c:var(--accent)"><span class="k">Chat</span>Design · Details tab<span class="sp"></span>${ic('arrow')}</div>
+<button class="btn sm ghost" style="align-self:flex-start" data-act="noop">${ic('plus')}Add reference</button></div>`;
+function titleHTML(big){const sc=S.status==='Done'?'ok':S.status==='In progress'?'info':S.status==='Blocked'?'bad':'warn';
+return `<div class="muted small" style="margin-bottom:6px">Mast › v0.3.1 › Manager chat UX</div><div class="h-title">Ship manager chat UX: combine a role chat with its item</div>
+<div class="row" style="margin-top:12px;position:relative;flex-wrap:wrap"><span class="chip ${sc}" style="font-size:13px;padding:4px 11px">${S.status}</span><span class="chip nodot coord">${ic('tree')}Coordinator</span><span class="sp"></span>
+<button class="btn sm" data-act="stmenu" style="white-space:nowrap">${S.status}${ic('chev')}</button><button class="btn sm pri" style="white-space:nowrap" data-act="status" data-v="Ready for review">${ic('check')}Ready for review</button>
+${S.statusMenu?`<div style="position:absolute;right:0;top:36px;background:var(--raised2);border:1px solid var(--line2);border-radius:10px;padding:5px;z-index:9;min-width:170px;box-shadow:var(--shadow)">${['Not started','In progress','Blocked','Ready for review','Done'].map(s=>`<div class="srow" style="cursor:pointer;color:var(--fg)" data-act="status" data-v="${s}">${s===S.status?ic('check'):'<span style="width:16px"></span>'}${s}</div>`).join('')}</div>`:''}</div>`}
+const BODY={title:titleHTML,coord:coordHTML,ra:raHTML,art:artHTML,desc:descHTML,inst:instHTML,kids:kidsHTML,refs:refsHTML};
+const COUNT={ra:()=>S.ras.filter(r=>!r.done).length,kids:()=>KIDS.length,art:()=>3,refs:()=>3};
+const SUMMARY={title:()=>S.status+' · Coordinator',coord:()=>`${S.role} · 4 roles · 2 blockers`,ra:()=>`${COUNT.ra()} open · 1 blocking`,art:()=>'Plan v7 pinned · 2 more',desc:()=>'Merge a role chat with its item…',inst:()=>S.draft!==null?'Unsaved draft':'Own + 2 inherited',kids:()=>'1 done · 1 review · 1 working · 1 blocked',refs:()=>'PR #482 · D-35 · chat'};
+const CLR={title:'info',coord:'coord',ra:'bad',art:'warn',desc:'mute',inst:'acc',kids:'ok',refs:'info'};
+const PRI={title:'',coord:'Apply settings',ra:'',art:'Open plan',desc:'Edit',inst:'',kids:'Add child',refs:''};
+
+/* ---------- layouts ---------- */
+function layoutA(){return `<div class="pad stack">${SECT.map(([k,i,t])=>{
+ if(k==='title')return `<div class="card pad">${titleHTML()}</div>`;
+ const cl=S.closed[k];const cnt=COUNT[k]?`<span class="chip nodot ${k==='ra'?'bad':'mute'}">${COUNT[k]()}</span>`:'';
+ if(k==='ra'&&!S.ras.length)return '';
+ return `<div class="card ${cl?'closed':''}" id="sec-${k}"><div class="pad sechead" data-act="toggle" data-k="${k}" style="padding:12px 14px"><span class="sectitle" style="color:var(--fg)"><span style="color:var(--${CLR[k]==='mute'?'fg3':CLR[k]==='acc'?'accent':CLR[k]})">${ic(i,'l')}</span>${t}</span>${cnt}<span class="sp"></span>${PRI[k]?`<button class="btn sm ${k==='coord'?'pri':''}" data-act="noop" data-stop>${PRI[k]}</button>`:''}<span class="chev">${ic('chev')}</span></div>
+ <div class="secbody" style="padding:2px 14px 14px">${BODY[k]()}</div></div>`}).join('')}</div>`}
+function layoutB(){const done=KIDS.filter(k=>k[2]==='Done').length;
+ return `<div class="hero">${titleHTML()}<div style="margin-top:14px"><div class="row small muted" style="margin-bottom:5px"><span>Item progress</span><span class="sp"></span><b style="color:var(--fg)">${done}/${KIDS.length} children done · 54%</b></div><div class="prog" style="height:8px"><i style="width:54%"></i></div></div></div>
+ <div class="rail" id="rail">${SECT.slice(1).map(([k,i,t])=>`<a data-act="jump" data-k="${k}" class="${S.spy===k?'on':''}">${ic(i)}${t.replace('Required Actions','Actions').replace('Plan & artifacts','Plan')}${k==='ra'&&COUNT.ra()?`<span class="c">${COUNT.ra()}</span>`:''}</a>`).join('')}</div>
+ ${SECT.slice(1).map(([k,i,t])=>{if(k==='ra'&&!S.ras.length)return '';const cl=S.closed[k];return `<div class="flat ${cl?'closed':''}" id="sec-${k}"><div class="sechead" data-act="toggle" data-k="${k}"><span class="sectitle"><span style="color:var(--${CLR[k]==='mute'?'fg3':CLR[k]==='acc'?'accent':CLR[k]})">${ic(i,'l')}</span>${t}</span><span class="sp"></span>${PRI[k]?`<button class="btn sm ${k==='coord'?'pri':''}" data-act="noop" data-stop>${PRI[k]}</button>`:''}<span class="chev">${ic('chev')}</span></div><div class="secbody">${BODY[k]()}</div></div>`}).join('')}<div style="height:200px"></div>`}
+function layoutC(){return `<div class="pad stack s8">${SECT.map(([k,i,t])=>{
+ if(k==='ra'&&!S.ras.length)return '';
+ const open=S.closed[k]===false||(S.closed[k]===undefined&&(k==='title'||k==='coord'));
+ const cnt=COUNT[k]&&k==='ra'?`<span class="chip nodot bad">${COUNT.ra()}</span>`:'';
+ return `<div class="acc-item ${open?'open':''}" id="sec-${k}"><div class="acc-head" data-act="acc" data-k="${k}"><div class="bi" style="--c:var(--${CLR[k]==='mute'?'fg3':CLR[k]==='acc'?'accent':CLR[k]})">${ic(i,'l')}</div><div class="mid"><div class="tt">${t}</div>${open?'':`<div class="sm">${SUMMARY[k]()}</div>`}</div>${cnt}<span class="chev" style="${open?'':'transform:rotate(-90deg)'}">${ic('chev')}</span></div>
+ ${open?`<div class="acc-body p">${BODY[k]()}${PRI[k]?`<div class="row" style="margin-top:12px"><span class="sp"></span><button class="btn sm pri" data-act="noop">${PRI[k]}</button></div>`:''}</div>`:''}</div>`}).join('')}</div>`}
+function chatTab(){return `<div class="reports">${ic('users')}<span>Reports to <b>Project Manager · v0.3.1</b></span><span class="sp"></span><a data-act="noop">Open ${ic('arrow')}</a></div>
+<div class="mini-chat"><div class="m"><i>Project Manager</i>Proceed with A4 once David picks a mockup option.</div><div class="m"><i>You (Coordinator)</i>Design worker is producing three options; A3 nits are batched into the A4 branch.</div><div class="m"><i>Worker · A4</i>Standing by. No UI code until a choice is made.</div></div>`}
+function teamTab(){return `<div class="pad stack s8"><div class="lbl">Team under this role</div>${[['Worker · A4','Working'],['Reviewer · A3','Review'],['Worker · A0','Done']].map(x=>`<div class="kid"><b>${x[0]}</b>${stateChip(x[1])}</div>`).join('')}</div>`}
+
+/* ---------- frame ---------- */
+const sbw=()=>S.wide?640:420;
+function sidebarSessions(){return `<div class="side"><div class="row" style="padding:2px 8px 6px;font-weight:700;font-size:14px"><span style="width:22px;height:22px;border-radius:6px;background:var(--accent);display:grid;place-items:center;color:var(--accent-fg);font-size:12px">M</span>Mast</div>
+<h6>Pinned</h6><div class="srow"><span style="color:var(--pin)">${ic('pin')}</span>Project Manager · v0.3.1</div>
+<h6>Manager chat UX</h6><div class="srow sel"><span style="color:var(--coord)">${ic('tree')}</span>Coordinator · Manager UX</div><div class="srow" style="padding-left:28px"><span class="dotg" style="--c:var(--info);width:7px;height:7px"></span>Worker · A4 Details</div><div class="srow" style="padding-left:28px"><span class="dotg" style="--c:var(--warn);width:7px;height:7px"></span>Reviewer · A3</div>
+<h6>Role colours</h6><div class="srow"><span style="color:var(--mgr)">${ic('tree')}</span>Manager · A5 colours</div><div class="srow" style="padding-left:28px"><span class="dotg" style="--c:var(--bad);width:7px;height:7px"></span>Blocked · palette</div>
+<h6>Other</h6><div class="srow">${ic('chat')}Quota cap review</div><div class="srow">${ic('chat')}Flake triage</div></div>`}
+function centre(){return `<div class="centre"><div class="chathead"><span style="color:var(--coord)">${ic('tree','l')}</span><span class="nm">Coordinator · Manager chat UX</span><span class="chip info">In progress</span><span class="sp"></span><span class="muted small">Opus 5.5 · 148k ctx</span></div>
+<div class="msgs"><div class="msg me">Where are we on A4? I want to see the Details tab before any code.</div>
+<div class="msg ai"><div class="who">Coordinator</div><div class="bubble">A3 is in review with two nits, batched into the A4 branch. The design worker is preparing three Details-tab mockups; I’ve raised a Required Action so you can pick one.</div></div>
+<div class="toolrow">work_outline_read_subtree · 4 roles · 2 blockers</div>
+<div class="msg ai"><div class="who">Coordinator</div><div class="bubble">Heads-up: no desktop slot currently passes the D-25 gate, so A3’s test run is queued rather than falling back to the laptop.</div></div></div>
+<div class="composer">Message the Coordinator…</div></div>`}
+function render(){const root=document.getElementById('root');const w=sbw();
+ const tabs=[['details','Details'],['chat','Chat'],['team','Team']];
+ const body=S.tab==='details'?{A:layoutA,B:layoutB,C:layoutC}[S.opt]():S.tab==='chat'?chatTab():teamTab();
+ const prev=document.querySelector('.body');const sc=prev?prev.scrollTop:0;
+ root.innerHTML=`<div class="app" data-theme="${S.theme}" style="width:${236+620+w}px"><div class="titlebar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="t">Mast — Space · Mast</span></div>
+ <div class="cols">${sidebarSessions()}${centre()}<div class="right" style="width:${w}px"><div class="grip"></div><div class="tabs">${tabs.map(([k,t])=>`<button class="tab ${S.tab===k?'on':''}" data-act="tab" data-v="${k}">${t}${k==='details'&&COUNT.ra()?`<span class="n">${COUNT.ra()}</span>`:''}</button>`).join('')}<span class="sp"></span><button class="tab" data-act="noop" style="padding:9px 8px">${ic('plus')}</button></div><div class="body" id="bodyscroll">${body}</div>${S.guard?`<div class="scrim"><div class="modal"><h3>Unsaved instructions</h3><div class="sub small">You have an unsaved draft of this item’s instructions. Leaving will lose it unless you keep editing.</div><div class="row" style="margin-top:16px"><span class="sp"></span><button class="btn" data-act="gdiscard">Discard</button><button class="btn pri" data-act="gkeep">Keep editing</button></div></div></div>`:''}</div></div></div>`;
+ const b=document.getElementById('bodyscroll');if(b){b.scrollTop=sc;if(S.opt==='B'&&S.tab==='details')b.onscroll=spy}
+ document.getElementById('blurb').innerHTML=OPTS[S.opt].blurb;
+ mk('optSeg',Object.keys(OPTS).map(k=>[k,OPTS[k].name]),S.opt,'opt');mk('themeSeg',[['dark','Dark'],['light','Light']],S.theme,'theme');mk('wideSeg',[['n','420px'],['w','640px wide']],S.wide?'w':'n','wide');
+ document.body.classList.toggle('light',S.theme==='light')}
+function mk(id,items,cur,act){const e=document.getElementById(id);e.innerHTML=items.map(([k,t])=>`<button class="${k===cur?'on':''}" data-top="${act}" data-v="${k}">${t}</button>`).join('')}
+function spy(e){const b=e.target;let cur='coord';for(const [k] of SECT.slice(1)){const el=document.getElementById('sec-'+k);if(el&&el.offsetTop-b.scrollTop<110)cur=k}
+ if(cur!==S.spy){S.spy=cur;document.querySelectorAll('.rail a').forEach(a=>a.classList.toggle('on',a.dataset.k===cur))}}
+document.addEventListener('input',e=>{if(e.target.id==='instTa'){const first=S.draft===null;S.draft=e.target.value;if(first){const p=e.target.selectionStart;render();const t=document.getElementById('instTa');t.focus();t.setSelectionRange(p,p)}}});
+document.addEventListener('click',e=>{
+ const tp=e.target.closest('[data-top]');if(tp){const a=tp.dataset.top,v=tp.dataset.v;if(a==='opt')S.opt=v;if(a==='theme')S.theme=v;if(a==='wide')S.wide=v==='w';render();return}
+ const el=e.target.closest('[data-act]');if(!el){if(S.statusMenu){S.statusMenu=false;render()}return}
+ if(e.target.closest('[data-stop]')&&el.dataset.act==='toggle'){return}
+ const a=el.dataset.act,v=el.dataset.v,k=el.dataset.k;
+ if(a==='toggle'){if(e.target.closest('button'))return;S.closed[k]=!S.closed[k]}
+ else if(a==='acc'){const open=S.closed[k]===false||(S.closed[k]===undefined&&(k==='title'||k==='coord'));S.closed[k]=open?true:false}
+ else if(a==='tab'){if(S.draft!==null&&S.tab==='details'&&v!=='details'){S.guard=v}else S.tab=v}
+ else if(a==='gkeep'){S.guard=null}else if(a==='gdiscard'){S.tab=S.guard;S.guard=null;S.draft=null}
+ else if(a==='stmenu')S.statusMenu=!S.statusMenu;
+ else if(a==='status'){S.status=v;S.statusMenu=false}
+ else if(a==='role')S.role=v;else if(a==='ro')S.ro=!S.ro;else if(a==='delegate')S.delegate=!S.delegate;
+ else if(a==='ra'){const r=S.ras.find(x=>x.id==el.dataset.id);r.done=v}
+ else if(a==='save'){if(S.draft!==null){S.saved=S.draft;S.draft=null}}else if(a==='discard')S.draft=null;
+ else if(a==='jump'){const t=document.getElementById('sec-'+k),b=document.getElementById('bodyscroll');if(t){b.scrollTo({top:t.offsetTop-52,behavior:'smooth'})}return}
+ else if(a==='draft')return;else if(a==='noop')return;
+ render()});
+new URLSearchParams(location.hash.slice(1)).forEach((v,k)=>{if(k==='opt')S.opt=v;if(k==='theme')S.theme=v;if(k==='wide')S.wide=v==='1';if(k==='tab')S.tab=v});
+render();
+</script>
+<span data-option="A" data-option-label="Stacked cards" style="display:none"></span><span data-option="B" data-option-label="Index rail" style="display:none"></span><span data-option="C" data-option-label="Smart accordion" style="display:none"></span>
+<script>document.addEventListener('mast-mockup-change',function(e){S.opt=e.detail.option||S.opt;S.theme=e.detail.theme;render()});</script>
+<script src="../_shared/mockup-shell.js"></script>
+</body></html>

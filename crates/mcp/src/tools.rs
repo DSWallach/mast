@@ -10,7 +10,8 @@
 //! re-authenticates the token with the engine, and the Work Outline agent
 //! tools are listed and forwarded to `AgentToolCall`. Agent mode is scoped to
 //! the token's Chat, Space, and device:
-//! - `create_chat` takes a mandatory idempotency key (the Chat, message, and
+//! - `create_chat` takes an idempotency key, derived from the call, the
+//!   token's Chat and its Run (turn) when omitted (the Chat, message, and
 //!   command ids derive from the token's Chat and that key, so a retry never
 //!   creates a second Chat or Turn; a retry with other inputs is
 //!   `operationConflict`), creates only children of the caller, in the
@@ -374,6 +375,22 @@ struct AnswerArg {
     labels: Vec<String>,
 }
 
+/// Whether a tool error is about its arguments (a parse failure or an
+/// `invalid` refusal), so it should carry the tool's usage.
+fn is_argument_error(error: &str) -> bool {
+    [
+        "invalid arguments",
+        "missing field",
+        "unknown field",
+        "invalid type",
+        "agent-tools/invalid",
+        "artifact/invalid",
+        "work-outline/invalid",
+    ]
+    .iter()
+    .any(|marker| error.contains(marker))
+}
+
 fn parse<T: serde::de::DeserializeOwned>(args: Value) -> Result<T, String> {
     serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))
 }
@@ -418,6 +435,32 @@ fn status_of(session: Option<&Session>) -> (String, Option<i64>) {
         SessionStatus::Idle => "idle",
     };
     (label.into(), Some(age.num_seconds().max(0)))
+}
+
+/// Whether `run_command` will run for this chat, mirroring the engine's
+/// check: read-only chats never run it, and an Ask chat refuses it because
+/// it would have to ask. Managers and Leads have their own refusals, which
+/// the engine reports when called.
+fn run_command_access(config: Option<&mast_proto::ChatConfig>) -> Value {
+    let Some(config) = config else {
+        return Value::Null;
+    };
+    let (available, note) = if config.sandbox == mast_proto::SandboxLevel::ReadOnly {
+        (false, "run_command refuses in a read-only chat.")
+    } else if config.auto_approve || !mast_harness::capabilities(config.harness).approval_prompts {
+        (true, "run_command runs commands without asking.")
+    } else if config.approval_rules {
+        (
+            true,
+            "Rules mode: run_command runs only commands your Mast permission rules or Mast's default read-only rules allow; anything else is refused, so use your harness shell for it.",
+        )
+    } else {
+        (
+            false,
+            "Ask mode: run_command refuses every command here because it would have to ask. Run commands in your harness shell instead.",
+        )
+    };
+    json!({ "available": available, "note": note })
 }
 
 fn summarize_chat(chat: &Chat, spaces: &[Space], sessions: &[Session]) -> Value {
@@ -490,7 +533,7 @@ fn take_peer_argument(name: &str, args: &mut Value) -> Result<Option<String>, St
     let Some(object) = args.as_object_mut() else {
         return Ok(None);
     };
-    if name == "create_chat" && object.get("standingRole").and_then(Value::as_str) == Some("lead") {
+    if name == "create_chat" && matches!(object.get("standingRole").and_then(Value::as_str), Some("lead" | "coordinator")) {
         return Ok(None);
     }
     match object.get("peer") {
@@ -657,20 +700,34 @@ impl Tools {
     }
 
     /// Run one tool. Guessed argument names are normalised first (one place:
-    /// `agent_tools::normalize_arguments`), and an argument error from
-    /// `create_chat` lists its parameters and an example (engine tools add
-    /// theirs engine-side).
+    /// `agent_tools::normalize_arguments`), and every argument error lists
+    /// the tool's required parameters and an example call: from the shared
+    /// usage table when the tool has an entry (engine tools add theirs
+    /// engine-side), else from the tool's input schema.
     async fn call_value(&self, name: &str, args: Value) -> Result<Value, String> {
         let args = agent_tools::normalize_arguments(name, &args);
-        Box::pin(self.call_normalized(name, args)).await.map_err(|error| {
-            let argument_error = error.starts_with("invalid arguments")
-                || error.contains("idempotencyKey is required");
-            if matches!(name, "create_chat" | "respond_to_input") && argument_error {
-                agent_tools::with_usage(name, &error)
-            } else {
-                error
-            }
-        })
+        Box::pin(self.call_normalized(name, args))
+            .await
+            .map_err(|error| self.with_argument_usage(name, error))
+    }
+
+    fn with_argument_usage(&self, name: &str, error: String) -> String {
+        if !is_argument_error(&error) || error.contains("\nUsage of ") {
+            return error;
+        }
+        if agent_tools::usage_of(name).is_some() {
+            return agent_tools::with_usage(name, &error);
+        }
+        let schema = self
+            .list()
+            .into_iter()
+            .chain(peer_catalog())
+            .find(|tool| tool.name == name)
+            .map(|tool| tool.input_schema);
+        match schema {
+            Some(schema) => format!("{error}\n{}", tool_catalog::schema_usage(name, &schema)),
+            None => error,
+        }
     }
 
     async fn call_normalized(&self, name: &str, mut args: Value) -> Result<Value, String> {
@@ -699,6 +756,11 @@ impl Tools {
         let origin = origin.as_ref();
         if !tool_catalog::tool_visible(origin.and_then(|origin| origin.catalog_role), name) {
             return Err("tool is not available to this role".into());
+        }
+        // `create_chat` and `send_message` without a key get one derived from
+        // the call, the chat and the turn (engine tools derive engine-side).
+        if let Some(origin) = origin {
+            agent_tools::fill_turn_idempotency_key(name, &origin.chat_id, &origin.run_id, &mut args);
         }
         let result = match name {
             "whoami" => self.whoami(origin).await,
@@ -769,11 +831,13 @@ impl Tools {
     async fn whoami(&self, origin: Option<&AgentOrigin>) -> anyhow::Result<Value> {
         let local_device = self.mast.local_device_id().await?;
         let engine = self.mast.engine_info().await.unwrap_or(Value::Null);
+        let mut run_command = Value::Null;
         let chat = match origin {
             Some(origin) => match self.mast.resolve_chat(&origin.chat_id).await {
                 Ok(chat) => {
                     let (spaces, sessions) =
                         tokio::try_join!(self.mast.spaces(), self.mast.sessions())?;
+                    run_command = run_command_access(chat.config.as_ref());
                     let summary = summarize_chat(&chat, &spaces, &sessions);
                     self.with_remote_parent(summary, &chat).await
                 }
@@ -783,11 +847,16 @@ impl Tools {
         };
         Ok(json!({
             "chat": chat,
+            "runCommand": run_command,
             "authenticated": origin.is_some(),
             "originDeviceId": origin.map(|o| o.device_id.clone()),
             "runId": origin.map(|o| o.run_id.clone()),
             "adminSpaceId": origin.and_then(|o| o.admin_space_id.clone()),
             "personalAssistant": origin.is_some_and(|o| o.personal_assistant),
+            "mastManager": origin.map(|o| json!({
+                "enabled": o.mast_manager_enabled,
+                "designated": o.personal_assistant,
+            })),
             "managerScopeItemId": origin.and_then(|o| o.manager_scope_item_id.clone()),
             "managementTools": if origin.is_some_and(|o| o.personal_assistant) {
                 json!([mast_proto::mast_management::TOOL])
@@ -796,17 +865,15 @@ impl Tools {
             },
             "localDeviceId": local_device,
             "workspaceScope": engine.get("workspaceScope").cloned().unwrap_or(Value::Null),
-            "workOutlineTools": if origin.is_some() {
-                json!(agent_tool_names::WORK_OUTLINE)
-            } else {
-                json!([])
-            },
-            "artifactTools": if origin.is_some() {
-                json!(agent_tool_names::ARTIFACTS)
-            } else {
-                json!([])
-            },
-            "note": if origin.is_some() {
+            "workOutlineTools": visible_tools(origin, &agent_tool_names::WORK_OUTLINE),
+            "artifactTools": visible_tools(origin, &agent_tool_names::ARTIFACTS),
+            "note": if origin.is_some_and(|o| leaf_role(o.catalog_role)) {
+                "Messages you send are attributed to this chat. Your role's catalog \
+                 (tools/list) is the full set of Mast tools you can call; report to your \
+                 parent with report_to_parent. A chat a paired device created here shows \
+                 parentChatId null and a remoteParent instead: report_to_parent still \
+                 reaches that chat on the device."
+            } else if origin.is_some() {
                 "Messages you send are attributed to this chat; it cannot message itself. \
                  A chat a paired device created here shows parentChatId null and a \
                  remoteParent instead: report_to_parent still works and reaches that \
@@ -814,7 +881,7 @@ impl Tools {
                  You can reach only the chats you created (plus read this one), and \
                  create_chat works only in this chat's Space, never with a wider \
                  sandbox than this chat's. Mutating Work Outline tools and create_chat \
-                 need an idempotency key. Admin chats (user-granted, per Space, expiring) \
+                 take an optional idempotency key (derived per turn when omitted). Admin chats (user-granted, per Space, expiring) \
                  also reach every chat and item of their Space; see adminSpaceId. The chat \
                  holding a project's manager role (see managerScopeItemId; no expiry, it \
                  moves with the role on hand-off) reaches every chat and item inside that \
@@ -1186,6 +1253,22 @@ impl Tools {
             None => None,
         };
         let sandbox = Box::pin(self.child_sandbox(origin.is_some(), caller.as_ref(), requested_sandbox)).await?;
+        // A Space Manager reads and organises; it never changes files. Its
+        // workers inherit that: read-only, never Auto, never a role chat, and
+        // never reused (a reused chat would keep its own, wider sandbox).
+        let space_manager = origin.is_some_and(|origin| origin.space_manager_space_id.is_some());
+        if space_manager {
+            if args.auto_approve == Some(true) {
+                anyhow::bail!("autoApprove refused: a Space Manager's workers run read-only and on Ask");
+            }
+            if requested_sandbox.is_some_and(|level| level != SandboxLevel::ReadOnly) {
+                anyhow::bail!("sandbox refused: a Space Manager's workers run read-only; omit sandbox or request read-only");
+            }
+            if args.standing_role.as_deref().map(str::trim).is_some_and(|role| !role.is_empty()) {
+                anyhow::bail!("standingRole refused: a Space Manager does not start Leads, Managers or Coordinators; the user sets a project's coordination");
+            }
+        }
+        let sandbox = if space_manager { SandboxLevel::ReadOnly } else { sandbox };
         // Auto (full access, never asks) is never wider than the parent: only
         // a chat that is itself on Auto may start an Auto child.
         let auto_approve = args.auto_approve.unwrap_or(false);
@@ -1199,8 +1282,8 @@ impl Tools {
                  omit autoApprove to start the child on Ask"
             );
         }
-        let lead_requested = matches!(args.standing_role.as_deref().map(str::trim), Some("lead" | "manager"));
-        let may_reuse = !args.new_chat && !lead_requested
+        let lead_requested = matches!(args.standing_role.as_deref().map(str::trim), Some("lead" | "coordinator" | "manager"));
+        let may_reuse = !args.new_chat && !lead_requested && !space_manager
             && args.work_item_id.as_deref().is_some_and(|item| !item.trim().is_empty());
         // An item worker can reuse a live chat or continue a stopped one with
         // its stored configuration. The engine checks the sandbox on a fresh
@@ -1291,7 +1374,11 @@ impl Tools {
                 let device_id = space.device_id.clone();
                 (Some(space), device_id)
             }
-            (Some(origin), None) if origin.personal_assistant && args.device.is_some() => (
+            // A Mast Manager with no Space of its own defaults to no Space
+            // on its own device.
+            (Some(origin), None)
+                if origin.personal_assistant && (args.device.is_some() || origin.space_id.is_empty()) =>
+            (
                 None,
                 self.mast.resolve_device_id(args.device.as_deref()).await?,
             ),
@@ -1456,9 +1543,10 @@ impl Tools {
         let standing_name: Option<&'static str> = match args.standing_role.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
             None => None,
             Some("lead") if work_item_id.is_some() => Some("lead"),
+            Some("coordinator") if work_item_id.is_some() => Some("coordinator"),
             Some("manager") if work_item_id.is_some() => Some("manager"),
-            Some(role @ ("lead" | "manager")) => anyhow::bail!("standingRole {role} needs a workItemId"),
-            Some(other) => anyhow::bail!("standingRole must be \"lead\" or \"manager\", not {other:?}"),
+            Some(role @ ("lead" | "coordinator" | "manager")) => anyhow::bail!("standingRole {role} needs a workItemId"),
+            Some(other) => anyhow::bail!("standingRole must be \"lead\", \"coordinator\" or \"manager\", not {other:?}"),
         };
         let lead = standing_name.is_some();
         let review_role: Option<&'static str> = match args.role.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
@@ -1544,7 +1632,11 @@ impl Tools {
                             "harness": harness, "accountId": pins.account_id,
                             "requestedSandbox": requested_sandbox,
                             "requestedAutoApprove": args.auto_approve,
-                            "legacyInputsHash": legacy_inputs_hash }),
+                            "legacyInputsHash": legacy_inputs_hash,
+                            // The engine refuses a Mast Manager's first turn in
+                            // another Space before any chat is created.
+                            "spaceId": space.as_ref().map(|s| &s.id),
+                            "firstTurn": args.prompt.as_deref().is_some_and(|p| !p.trim().is_empty()) }),
                     )
                     .await?;
                 let operation_id = agent_tools::operation_id(&origin.chat_id, key);
@@ -1580,8 +1672,9 @@ impl Tools {
         // (caller, key) operation, so retries replay.
         let launched = match (&work_item_id, agent_key.as_deref(), &args.prompt) {
             (Some(item), Some(key), Some(prompt)) => {
-                // The engine fills an unnamed model from the Space's worker
-                // default; an explicit model or a validated window pins it.
+                // The engine fills an unnamed model from the role default
+                // (`modelOmitted` below), even when a window was checked
+                // against the local default model here.
                 let mut launch_config = config.clone();
                 if args.model.as_deref().is_none_or(|m| m.trim().is_empty())
                     && launch_config.model_options.is_empty()
@@ -1625,6 +1718,7 @@ impl Tools {
         };
         let requested_harness = harness;
         let requested_model = args.model.as_deref().map(str::trim).filter(|m| !m.is_empty()).map(str::to_owned);
+        let requested_reasoning = args.reasoning.as_deref().is_some_and(|r| !r.trim().is_empty()).then_some(reasoning).flatten();
         // The engine may have resolved a different harness or model than the
         // local defaults above (a Manager's worker default): report and keep
         // what the chat actually runs on.
@@ -1700,7 +1794,7 @@ impl Tools {
             "parentChatId": parent_chat_id,
             "replayed": replayed,
         });
-        add_failover_report(&mut result, requested_harness, requested_model, launched.as_ref());
+        add_failover_report(&mut result, requested_harness, requested_model, requested_reasoning, launched.as_ref());
         if let Some(item) = &work_item_id {
             result["workItemId"] = json!(item);
             result["executionRoot"] = json!(cwd);
@@ -1727,6 +1821,7 @@ impl Tools {
                 scheduled_task: None,
                 scheduled_task_info: None,
                 standing_role_successor: None,
+                launch_role: None,
                 hand_off_from: None,
                 parent_chat_id: parent_chat_id.clone(),
                 side_of: None,
@@ -1893,6 +1988,20 @@ impl Tools {
                 "refusing to send a message to your own chat ({})",
                 short(&chat.id)
             );
+        }
+        // The Mast Manager messages only role holders in another Space; the
+        // engine decides on the live designation. This is an early, clearer
+        // refusal only: delivery is checked again engine-side, so a reply
+        // without a verdict lets the send through to that check.
+        if origin.is_some_and(|o| o.personal_assistant) {
+            let reply = self
+                .mast
+                .agent_tool(agent_tool_names::PROJECT_SCOPE_CHATS, json!({ "mastManagerMessageTo": chat.id }))
+                .await?;
+            if reply["allowed"] == false {
+                let reason = reply["reason"].as_str().unwrap_or("refused: the Mast Manager may not message this chat");
+                anyhow::bail!("{reason}");
+            }
         }
         let caller = match origin {
             Some(origin) => Some(
@@ -2119,9 +2228,11 @@ impl Tools {
         args: ChatArgs,
     ) -> anyhow::Result<Value> {
         let chat = self.reach_chat(origin, &args.chat, Reach::Child).await?;
+        // The source lets the engine apply the Mast Manager's rule; a
+        // non-Run command is queued the same either way.
         let command_id = self
             .mast
-            .queue_command(&chat.id, &SessionCommandPayload::Interrupt {})
+            .queue_command_from(&chat.id, &SessionCommandPayload::Interrupt {}, origin.map(|o| o.chat_id.as_str()))
             .await?;
         Ok(json!({ "chatId": chat.id, "commandId": command_id }))
     }
@@ -2173,13 +2284,14 @@ impl Tools {
         }
         let command_id = self
             .mast
-            .queue_command(
+            .queue_command_from(
                 &chat.id,
                 &SessionCommandPayload::RespondInput {
                     request_id: request_id.clone(),
                     answers,
                     origin: mast_proto::TurnOrigin::Agent,
                 },
+                origin.map(|o| o.chat_id.as_str()),
             )
             .await?;
         Ok(json!({ "chatId": chat.id, "requestId": request_id, "commandId": command_id }))
@@ -2343,6 +2455,15 @@ impl Tools {
             reach,
             Reach::Child | Reach::ArchiveScope | Reach::CommunicationScope
         );
+        // `whoami` names the caller's own chat, as the server instructions say.
+        let key = if is_whoami(key) {
+            if !allow_self || reach == Reach::MessageScope {
+                anyhow::bail!("\"whoami\" is your own chat ({}); this tool cannot target it", origin.chat_id);
+            }
+            origin.chat_id.as_str()
+        } else {
+            key
+        };
         // Admin chats reach their whole Space for everything but interrupt/respond.
         let admin_ok = reach != Reach::Child;
         let all = self.mast.chats().await?;
@@ -2355,22 +2476,38 @@ impl Tools {
                 .collect();
             return resolve_chat_in(&chats, key);
         }
-        // A project manager reaches only the chats of its own project (and
-        // itself where the reach allows it), never a child, parent or
-        // project route that points elsewhere. Archived ones only where that
-        // is the point (reading, listing, archiving and un-archiving).
+        // A project manager reaches the chats of its own project (and itself
+        // where the reach allows it), never a child or project route that
+        // points elsewhere. Archived ones only where that is the point
+        // (reading, listing, archiving and un-archiving). To message and read
+        // only, it also reaches the live Managers of the projects enclosing
+        // its own and its parent chat (never to archive, interrupt or
+        // respond), so manager-to-manager contact goes up the outline.
         if origin.manager_scope_item_id.is_some() {
-            let managed = self.manager_chat_ids(origin).await;
+            let up = matches!(reach, Reach::MessageScope | Reach::ReadScope);
+            let (managed, enclosing) = self.manager_reach(origin, up).await;
             let archived_ok = matches!(reach, Reach::ReadScope | Reach::SelfOrChild | Reach::ArchiveScope);
             let chats: Vec<Chat> = all
                 .into_iter()
                 .filter(|c| {
                     (allow_self && c.id == origin.chat_id)
                         || (managed.contains(&c.id) && (archived_ok || !c.archived))
+                        || (up
+                            && !c.archived
+                            && c.id != origin.chat_id
+                            && c.space_id.as_deref() == Some(origin.space_id.as_str())
+                            && enclosing.contains(&c.id))
                 })
                 .collect();
             return resolve_chat_in(&chats, key).map_err(|_| {
-                anyhow::anyhow!("no chat matches {key:?}: a project manager reaches only the chats of its own project")
+                if up {
+                    anyhow::anyhow!(
+                        "no chat matches {key:?}: a project manager reaches only the chats of its own project, \
+                         the Managers of the projects that enclose it, and its parent"
+                    )
+                } else {
+                    anyhow::anyhow!("no chat matches {key:?}: a project manager reaches only the chats of its own project")
+                }
             });
         }
         let parent = (reach == Reach::MessageScope)
@@ -2453,6 +2590,21 @@ impl Tools {
             .unwrap_or_default()
     }
 
+    /// [`Self::manager_chat_ids`] and, when `up`, the enclosing Managers and
+    /// parent a manager may message and read (`enclosingManagerChatIds`), from
+    /// one engine call.
+    async fn manager_reach(&self, origin: &AgentOrigin, up: bool) -> (Vec<String>, Vec<String>) {
+        if origin.manager_scope_item_id.is_none() {
+            return (Vec::new(), Vec::new());
+        }
+        let Some(scope) = self.project_scope().await else {
+            return (Vec::new(), Vec::new());
+        };
+        let ids = |field: &str| -> Vec<String> { serde_json::from_value(scope[field].clone()).unwrap_or_default() };
+        let enclosing = if up { ids("enclosingManagerChatIds") } else { Vec::new() };
+        (ids("managerChatIds"), enclosing)
+    }
+
     /// The engine's project-scope reply, one call (`chatIds`,
     /// `handoffSourceChatIds`, and `managerChatIds` for a manager token).
     async fn project_scope(&self) -> Option<Value> {
@@ -2484,6 +2636,8 @@ impl Tools {
         };
         let admin = if origin.is_some_and(|o| o.personal_assistant) {
             " (the user's personal assistant chat; this is not the user's own message)"
+        } else if origin.is_some_and(|o| o.space_manager_space_id.is_some()) {
+            " (the Space's Space Manager chat; this is not the user's own message)"
         } else if origin.is_some_and(|o| o.admin_space_id.is_some()) {
             " (an admin chat, granted by Mikey; this is not Mikey's own message)"
         } else if origin.is_some_and(|o| o.manager_scope_item_id.is_some()) {
@@ -2748,6 +2902,24 @@ enum Reach {
 
 /// Whether the token's Chat may reach `chat`: one it created (Mast-created
 /// children carry the creating Chat as `parentChatId`), or itself.
+/// Whether a chat key is the `whoami` alias for the caller's own chat.
+fn leaf_role(role: Option<mast_proto::AgentRoleProfile>) -> bool {
+    matches!(role, Some(mast_proto::AgentRoleProfile::Worker | mast_proto::AgentRoleProfile::Verifier))
+}
+
+/// The tools of `names` the caller's role catalog lists; none outside a chat.
+fn visible_tools(origin: Option<&AgentOrigin>, names: &[&'static str]) -> Value {
+    let Some(origin) = origin else { return json!([]) };
+    json!(names
+        .iter()
+        .filter(|name| tool_catalog::tool_visible(origin.catalog_role, name))
+        .collect::<Vec<_>>())
+}
+
+fn is_whoami(key: &str) -> bool {
+    key.trim().eq_ignore_ascii_case("whoami")
+}
+
 fn reachable(origin: &AgentOrigin, chat: &Chat, allow_self: bool, admin_ok: bool) -> bool {
     chat.parent_chat_id.as_deref() == Some(origin.chat_id.as_str())
         || (allow_self && chat.id == origin.chat_id)
@@ -2840,9 +3012,10 @@ fn add_failover_report(
     result: &mut Value,
     requested_harness: HarnessId,
     requested_model: Option<String>,
+    requested_reasoning: Option<ReasoningLevel>,
     launched: Option<&Value>,
 ) {
-    result["requested"] = json!({ "harness": requested_harness, "model": requested_model });
+    result["requested"] = json!({ "harness": requested_harness, "model": requested_model, "reasoning": requested_reasoning });
     let failover = launched.and_then(|r| r.get("failover")).filter(|f| f.is_object());
     result["failedOver"] = json!(failover.is_some());
     if let Some(failover) = failover {

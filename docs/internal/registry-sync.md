@@ -199,3 +199,46 @@ hooks only to apply an import the user approved. Devices advertise
 write or delete paths name them, keeps and re-seeds them unchanged. The edge
 must accept these unknown kinds (same precondition as `chatPurges`). Row
 schemas, limits and write rules: `user-config.md`.
+
+## Daily Briefing rows (`briefingSettings`, `briefingBinding`, `briefingFeed`, `briefingEdition`)
+
+Four row kinds carry the Daily Briefing. Each row holds its JSON payload in one
+`payload` field, plus a few short index fields (`device`, `briefing`, `date`)
+so readers can filter without decoding. A payload that would push an op past
+`MAX_OP_UTF16_UNITS` (15,000 UTF-16 units, under the edge's 16,384) is split
+into part rows `{id}#{i}` of the same kind (`partOf`, `index`, `hash`, `chunk`,
+at most 10,000 escaped units each, at most 30 parts). The head row then holds
+`parts` and `hash` instead of `payload`. A reader assembles the parts and checks
+the hash; a row whose parts do not match its head reads as torn (an error, never a shorter value) until the rest arrive. Rewriting
+with fewer parts tombstones the extra ones. Every write is gated by const
+assertions on the per-op and per-batch bounds, and the writers cap payloads
+first (D6: digest 4 KB, headline 32 KB, edition 64 KB; a feed keeps at most 96
+runs and drops the oldest first).
+
+Feeds are written by the device that runs the task; a Space edition only by
+the Space's home device. The Global edition is assembled locally on each device
+and never stored. Feeds and editions past the briefing's retention (7, 30 or 90
+days, or forever) are deleted at most hourly by the device that wrote them.
+
+Deleting a Space tombstones its settings row and every edition head and part
+indexed `briefing == "space:<id>"` in the same transaction, and each device
+resets its own bindings to that Space to no briefing on its next pass. Rows a
+device misses (written by a peer after the delete arrived) are swept by any
+device once the Space row is tombstoned. An edition whose settings row is gone
+is swept after the default retention by the device that wrote it, or by any
+device once that writer is no longer registered. A moved home keeps the
+settings row, so the new home's retention sweep covers the old editions.
+
+**Edge precondition.** As with `chatPurges`, the deployed edge must accept and
+converge these unknown row kinds before `briefing-v1` is advertised. Until then
+the capability stays off and nothing writes these rows: `WorkspaceHost::put_briefing_row`
+and `delete_briefing_row` refuse while `capabilities::briefing_enabled()` is
+false, so the RPC, the feed writer, the assembler and the sweeps are all inert.
+
+Protocol-level acceptance is covered by `briefing_rows_cross_the_room_and_reassemble`
+(`crates/sync/tests/registry_client.rs`): all four kinds, a chunked edition
+with its parts, through the mock room that shares `apply_op` with the edge
+mirror, every op under the 16,384-unit cap. The deployed TS edge is checked by
+the ignored `briefing_rows_converge_through_a_real_registry_do`
+(`crates/sync/tests/registry_edge.rs`, needs `MAST_EDGE_WS`); run it against
+the edge build before `briefing-v1` goes into `CURRENT`.

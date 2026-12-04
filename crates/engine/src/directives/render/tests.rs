@@ -61,6 +61,14 @@ fn the_status_sections_are_replaced_and_the_headings_stay() {
 }
 
 #[test]
+fn lowercase_status_headings_are_replaced_too() {
+    let lower = STATUS.replace("## Decisions", "## decisions");
+    let out = substitute_status_sections(&lower, "Replaced.");
+    assert!(!out.contains("option A"), "{out}");
+    assert!(out.contains("## decisions\nReplaced."), "{out}");
+}
+
+#[test]
 fn substituting_twice_changes_nothing_more() {
     let line = "Replaced by Mast with the current directive set (D-3; see <mast_directives>).";
     let once = substitute_status_sections(STATUS, line);

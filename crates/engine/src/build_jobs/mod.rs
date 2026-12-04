@@ -491,6 +491,24 @@ impl BuildJobsConfig {
     pub fn host(&self, id: &str) -> Option<&HostProfile> {
         self.hosts.iter().find(|host| host.id == id)
     }
+
+    /// The error for a host id that is not configured: it names the ids that are.
+    pub(crate) fn unknown_host(&self, id: &str) -> String {
+        unknown_host_message(id, self.hosts.iter().map(|host| host.id.as_str()))
+    }
+}
+
+/// "unknown build host <id>" plus the configured host ids, so a caller who passed a device name
+/// or an ssh alias can retry with the right one.
+fn unknown_host_message<'a>(id: &str, configured: impl Iterator<Item = &'a str>) -> String {
+    let ids: Vec<String> = configured.map(|id| format!("`{id}`")).collect();
+    if ids.is_empty() {
+        return format!("unknown build host {id}: no build host is configured");
+    }
+    format!(
+        "unknown build host {id}: the configured build hosts are {} (the host \"id\" in build-queue.json; device names and ids from list_devices are not build hosts). Omit host to use the first one",
+        ids.join(", ")
+    )
 }
 
 /// Delivers a completion wake to a chat. The engine implements it with
@@ -678,7 +696,7 @@ impl BuildJobs {
             .clone()
             .unwrap_or_else(|| self.inner.cfg.default_host.clone());
         let Some(profile) = self.inner.cfg.host(&host) else {
-            return Err(BuildJobError::Invalid(format!("unknown build host {host}")));
+            return Err(BuildJobError::Invalid(self.inner.cfg.unknown_host(&host)));
         };
         if new.argv.is_empty() {
             return Err(BuildJobError::Invalid("a build job needs a command".into()));
@@ -917,7 +935,7 @@ impl BuildJobs {
     /// `Err(Invalid)` while another owner holds it.
     pub fn acquire_quiet_window(&self, host: &str, owner: &str) -> Result<Lease, BuildJobError> {
         if self.inner.cfg.host(host).is_none() {
-            return Err(BuildJobError::Invalid(format!("unknown build host {host}")));
+            return Err(BuildJobError::Invalid(self.inner.cfg.unknown_host(host)));
         }
         let now = self.now();
         let lease = self.inner.store.acquire_lease(

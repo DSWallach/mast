@@ -2023,6 +2023,7 @@ async fn spawned_server_gets_the_mast_mcp_server_in_its_inline_config() {
         claude_isolated_worker: false,
         tool_policy: None,
         autonomous_leaf: false,
+        keep_user_mast_servers: true,
         server_name: "mast-agent".into(),
         command: PathBuf::from("/opt/zeron/bin/zeron"),
         args: vec!["mcp".into()],

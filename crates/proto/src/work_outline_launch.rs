@@ -244,9 +244,14 @@ pub struct LaunchFailover {
     /// `None` when the caller named no model (a default applied).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_model: Option<String>,
+    /// `None` when the caller named no level (the model's default applied).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_reasoning: Option<crate::ReasoningLevel>,
     pub actual_harness: crate::HarnessId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actual_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_reasoning: Option<crate::ReasoningLevel>,
     /// Why the broker moved the launch (the quota readings it acted on).
     pub reason: String,
 }
@@ -395,14 +400,28 @@ mod tests {
         let failover = LaunchFailover {
             requested_harness: HarnessId::Codex,
             requested_model: Some("gpt-6.1-terra".into()),
+            requested_reasoning: None,
             actual_harness: HarnessId::ClaudeCode,
             actual_model: None,
+            actual_reasoning: None,
             reason: "Codex is at its cap".into(),
         };
         assert_eq!(
             serde_json::to_value(&failover).unwrap(),
             json!({ "requestedHarness": "codex", "requestedModel": "gpt-6.1-terra",
                     "actualHarness": "claude-code", "reason": "Codex is at its cap" })
+        );
+        let mapped = LaunchFailover {
+            requested_reasoning: Some(crate::ReasoningLevel::Low),
+            actual_model: Some("claude-haiku-5-5".into()),
+            actual_reasoning: Some(crate::ReasoningLevel::Low),
+            ..failover
+        };
+        assert_eq!(
+            serde_json::to_value(&mapped).unwrap(),
+            json!({ "requestedHarness": "codex", "requestedModel": "gpt-6.1-terra", "requestedReasoning": "low",
+                    "actualHarness": "claude-code", "actualModel": "claude-haiku-5-5", "actualReasoning": "low",
+                    "reason": "Codex is at its cap" })
         );
     }
 

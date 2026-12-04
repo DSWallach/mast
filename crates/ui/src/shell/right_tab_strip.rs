@@ -182,7 +182,7 @@ impl Shell {
                 RightSurface::Browser(_) => icons::GLOBE,
                 RightSurface::Settings => icons::SETTINGS_MINIMALISTIC,
                 RightSurface::WorkItem(_) => icons::CHECKLIST,
-                RightSurface::Picker | RightSurface::Item | RightSurface::Team => icons::PLUS,
+                RightSurface::Picker | RightSurface::Details | RightSurface::Item | RightSurface::Team => icons::PLUS,
             };
             // A live subagent tab swaps its icon for the mini working
             // spinner (the history fetch button's in-flight recipe) — the

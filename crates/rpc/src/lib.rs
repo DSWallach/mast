@@ -108,15 +108,32 @@ pub mod methods {
     pub const GET_PERMISSION_RULES: &str = "GetPermissionRules";
     /// Remove one `permissions.allow` rule by `{rule}`; replies the new view.
     pub const REMOVE_PERMISSION_RULE: &str = "RemovePermissionRule";
-    /// This device's personal assistant chat. No params; replies
+    /// This device's Mast Manager chat and whether it is turned on. No
+    /// params; replies `PersonalAssistantReply`. IPC-only, never forwarded,
+    /// and not in the `mast_manage` catalog.
+    pub const GET_MAST_MANAGER: &str = "GetMastManager";
+    /// Make a chat this device's Mast Manager (replacing any other, and
+    /// turning it on): a chat in a Space, or a chat with no Space on this
+    /// device. Params `{chatId}`; replies `PersonalAssistantReply`. IPC-only,
+    /// user action: no agent tool reaches it.
+    pub const SET_MAST_MANAGER: &str = "SetMastManager";
+    /// Clear the Mast Manager designation (a parked one, when it is turned
+    /// off). No params; replies `PersonalAssistantReply`. IPC-only.
+    pub const CLEAR_MAST_MANAGER: &str = "ClearMastManager";
+    /// Turn the Mast Manager on or off. Off parks the designation; on
+    /// restores it. Params `SetMastManagerEnabledParams`; replies
     /// `PersonalAssistantReply`. IPC-only.
+    pub const SET_MAST_MANAGER_ENABLED: &str = "SetMastManagerEnabled";
+    /// Create a new chat with no Space on this device and designate it.
+    /// Params `StartMastManagerParams`; replies `PersonalAssistantReply`.
+    /// Refused while turned off, or while the designation has an unarchived
+    /// chat. IPC-only.
+    pub const START_MAST_MANAGER: &str = "StartMastManager";
+    /// Alias of [`GET_MAST_MANAGER`] for older clients.
     pub const GET_PERSONAL_ASSISTANT: &str = "GetPersonalAssistant";
-    /// Make a chat this device's personal assistant (replacing any other).
-    /// Params `{chatId}`; replies `PersonalAssistantReply`. IPC-only, user
-    /// action: no agent tool reaches it.
+    /// Alias of [`SET_MAST_MANAGER`] for older clients.
     pub const SET_PERSONAL_ASSISTANT: &str = "SetPersonalAssistant";
-    /// Clear the personal assistant. No params; replies
-    /// `PersonalAssistantReply`. IPC-only.
+    /// Alias of [`CLEAR_MAST_MANAGER`] for older clients.
     pub const CLEAR_PERSONAL_ASSISTANT: &str = "ClearPersonalAssistant";
     /// Admin audit turns, newest last. Params `AdminAuditListParams`; replies
     /// `AdminAuditTurn[]`. IPC-only.
@@ -356,6 +373,17 @@ pub mod methods {
     /// `mast_proto::AdoptManagerChatParams` → `AdoptManagerChatReply`.
     /// Forwardable to the chat's host (`manager-adopt-v1`).
     pub const ADOPT_MANAGER_CHAT: &str = "AdoptManagerChat";
+    /// Turn a Space's Space Manager on or off.
+    /// `mast_proto::SetSpaceManagerEnabledParams` → `SetSpaceManagerEnabledReply`.
+    pub const SET_SPACE_MANAGER_ENABLED: &str = "SetSpaceManagerEnabled";
+    /// Start a new chat as a Space's Space Manager.
+    /// `mast_proto::StartSpaceManagerParams` → `StartSpaceManagerReply`.
+    /// Forwarded to the Space's host (`space-manager-v1`).
+    pub const START_SPACE_MANAGER: &str = "StartSpaceManager";
+    /// The user's "Skip bulk confirmation" choice for a Space Manager.
+    /// `mast_proto::SetSpaceManagerBulkConfirmationParams` → `{"ok":true}` (a unary `null` reads as no reply). Never in
+    /// the `mast_manage` catalog.
+    pub const SET_SPACE_MANAGER_BULK_CONFIRMATION: &str = "SetSpaceManagerBulkConfirmation";
     /// Make a chat a child of another chat (or detach it).
     /// `mast_proto::ReparentChatParams` → `ReparentChatReply`.
     /// Forwardable to the chat's host (`chat-reparent-v1`).
@@ -725,6 +753,10 @@ pub mod methods {
     pub const CLOSE_CHAT_WORKTREE: &str = "CloseChatWorktree";
     // Project Actions are private state on the device that owns the project.
     pub const SCHEDULED_TASKS: &str = "ScheduledTasks";
+    /// Daily Briefing settings and task bindings (`BriefingRequest`).
+    /// `setBinding` must reach the task's execution device; nothing is
+    /// bound implicitly (D-82).
+    pub const BRIEFING: &str = "Briefing";
     pub const LIST_PROJECT_ACTIONS: &str = "ListProjectActions";
     pub const PROJECT_DOCUMENT_INVENTORY: &str = "ProjectDocumentInventory";
     pub const READ_PROJECT_DOCUMENT_INVENTORY: &str = "ReadProjectDocumentInventory";

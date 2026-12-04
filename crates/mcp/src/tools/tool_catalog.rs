@@ -89,7 +89,7 @@ pub(super) fn catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: agent_tool_names::SWAP_WORKER,
-            description: "Move one of your workers to a new chat on another harness, model or account, for example off a provider near its cap. Mast starts a successor on the same item and keeps the old chat. It tries to save the checkout as a checkpoint before starting the successor. chat is a worker you created or one in your item's subtree. Omit harness and model to keep the worker's. By default the swap waits for the worker's turn to end; when=now interrupts a running turn first, which can cut off a tool call. Reuse idempotencyKey on retry; a chat is swapped once.",
+            description: "Move one of your workers to a new chat on another harness, model or account, for example off a provider near its cap. Mast starts a successor on the same item and keeps the old chat. It tries to save the checkout as a checkpoint before starting the successor. chat is a worker you created or one in your item's subtree. Omit harness and model to keep the worker's. By default the swap waits for the worker's turn to end; when=now interrupts a running turn first, which can cut off a tool call. idempotencyKey is optional (derived per turn when omitted); a chat is swapped once.",
             input_schema: json!({"type":"object", "properties": {
                 "chat": {"type":"string", "description":"The worker's chat id or unique prefix (at least six characters)."},
                 "harness": {"type":"string", "description":"Target harness id (see list_harnesses)."},
@@ -97,18 +97,18 @@ pub(super) fn catalog() -> Vec<ToolDef> {
                 "accountId": {"type":"string", "description":"Managed account of the target harness; omit for the project's default."},
                 "when": {"type":"string", "enum":["after_turn","now"], "default":"after_turn"},
                 "reason": {"type":"string", "description":"Short reason recorded with the request, at most 200 characters."},
-                "idempotencyKey": {"type":"string", "description":"Stable key for this swap; reuse on retry."}
-            }, "required":["chat", "idempotencyKey"]}),
+                "idempotencyKey": turn_idempotency_key_schema()
+            }, "required":["chat"]}),
         },
         ToolDef {
             name: agent_tool_names::MCP_ONLY[7],
-            description: "With workItemId, reuse a live chat on that item and send it the prompt using the composer's auto delivery (a running worker is steered, unlike a plain send_message note); set newChat to true to force a new chat. Create a chat in a Space (or without a Space on a device) with a harness and model. Mast tools, worker reports and Required Actions work for claude-code, codex and antigravity workers; worker approvals reach the user as prompts, and pending approvals wake the orchestrator. The new chat records your chat as its parent (parentChatId); a child in your Space inherits your work item and instructions. To run work on an allowed work item, pass `workItemId`: the child is started for that item (the same way Start Chat on an item is), attached to it with that item's effective instructions and execution setup, and a `prompt` is required when starting a new chat (`cwd` and `branch` come from the item, so they are refused). `workItemId` must be your own item, one of its descendants, or anything inside your project (the nearest ancestor marked as a project; see `work_outline_read_subtree`; create items with `work_outline_create_child`). If `workItemId` is a project that has a worker destination (e.g. its \"Tasks\" container), the chat starts for that destination. Without `workItemId`, a chat inside a project that has a worker destination (and a `prompt`) starts its worker on a NEW item created under that destination, titled from `title` or the prompt, instead of nesting under your own item. Finished workers (`archivable: true` in list_chats / get_chat) can be archived with `archive_chat`. A child reports back with `report_to_parent` (queued, batched into your next \"Worker updates:\" when you are idle); suggest a compact STATUS / RESULT / NEXT report of at most 5 lines, without restating the task; you can also collect its result with `wait_for_turn` / `read_chat`, or from the Required Actions it raises (use `work_outline_read_subtree` for open requests). Optionally send a first prompt and wait for the reply. Returns the new chat id. When you run inside a Mast chat, idempotency_key (idempotencyKey also works) is required: reuse it when retrying the same request and you get the same chat back (never a duplicate; the same key with different inputs is an error), and the chat is created in your own Space on your device, with a sandbox no wider than yours (a child is Ask unless `autoApprove: true`, allowed only when you are on Auto).",
+            description: "With workItemId, reuse a live chat on that item and send it the prompt using the composer's auto delivery (a running worker is steered, unlike a plain send_message note); set newChat to true to force a new chat, and always for a reviewer or a second, parallel worker on the same item (without it the call reuses the live worker, and a reused idempotency key with different inputs is refused). Create a chat in a Space (or without a Space on a device) with a harness and model. Mast tools, worker reports and Required Actions work for claude-code, codex and antigravity workers; worker approvals reach the user as prompts, and pending approvals wake the orchestrator. The new chat records your chat as its parent (parentChatId); a child in your Space inherits your work item and instructions. To run work on an allowed work item, pass `workItemId`: the child is started for that item (the same way Start Chat on an item is), attached to it with that item's effective instructions and execution setup, and a `prompt` is required when starting a new chat (`cwd` and `branch` come from the item, so they are refused). `workItemId` must be your own item, one of its descendants, or anything inside your project (the nearest ancestor marked as a project; see `work_outline_read_subtree`; create items with `work_outline_create_child`). If `workItemId` is a project that has a worker destination (e.g. its \"Tasks\" container), the chat starts for that destination. Without `workItemId`, a chat inside a project that has a worker destination (and a `prompt`) starts its worker on a NEW item created under that destination, titled from `title` or the prompt, instead of nesting under your own item. Finished workers (`archivable: true` in list_chats / get_chat) can be archived with `archive_chat`. A child reports back with `report_to_parent` (queued, batched into your next \"Worker updates:\" when you are idle); suggest a compact STATUS / RESULT / NEXT report of at most 5 lines, without restating the task; you can also collect its result with `wait_for_turn` / `read_chat`, or from the Required Actions it raises (use `work_outline_read_subtree` for open requests). Optionally send a first prompt and wait for the reply. Returns the new chat id. When you run inside a Mast chat, idempotency_key (idempotencyKey also works) is optional: when omitted Mast derives one from the call, your chat and the turn, so a retry in the same turn returns the same chat (never a duplicate); pass your own to retry in a later turn (the same key with different inputs is an error). The chat is created in your own Space on your device, with a sandbox no wider than yours (a child is Ask unless `autoApprove: true`, allowed only when you are on Auto).",
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "idempotency_key": { "type": "string", "description": "Stable key for this request (required inside a Mast chat). The same key returns the same chat; a new chat needs a new key." },
+                    "idempotency_key": { "type": "string", "description": "Optional; derived from the call, your chat and the turn when omitted. The same key returns the same chat; a new chat needs a new key." },
                     "newChat": { "type": "boolean", "default": false, "description": "Start a separate assignment (a reviewer or a parallel worker) instead of reusing or continuing the item's existing worker. Without it, a worker of yours that stopped is continued as a hand-off that keeps its assignment, worktree and settings." },
-                    "standingRole": { "type": "string", "enum": ["lead", "manager"], "description": "Manager only: start the child as a Lead of workItemId, or as the Manager of a project under yours." },
+                    "standingRole": { "type": "string", "enum": ["lead", "coordinator", "manager"], "description": "Manager or Lead: start the child as the Lead (lead) or Coordinator of workItemId. Manager only: start the child as the Manager of a project under yours (manager)." },
                     "role": { "type": "string", "enum": ["verifier", "reviewer"], "description": "Start a review chat on the narrower Verifier tool catalog; needs workItemId." },
                     "peer": { "type": "string", "description": "With standingRole lead: run the Lead on this paired device (its saved name). Your engine counts it with your local Leads and checks its lease, then creates it there; send its first prompt with the paired device's send_message." },
                     "peerProject": { "type": "string", "description": "With peer: the Space id on the paired device (its list_projects)." },
@@ -149,8 +149,8 @@ pub(super) fn catalog() -> Vec<ToolDef> {
                 "mode": { "type": "string", "enum": ["auto", "run", "steer", "queue"], "default": "auto" },
                 "wait": { "type": "boolean", "default": false },
                 "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 3600, "default": 600 },
-                "holdUntilWork": { "type": "boolean", "description": "Hold the note for the recipient's next turn. Needs idempotencyKey." },
-                "idempotencyKey": { "type": "string", "description": "Required with holdUntilWork." }
+                "holdUntilWork": { "type": "boolean", "description": "Hold the note for the recipient's next turn." },
+                "idempotencyKey": { "type": "string", "description": "Optional; derived from the call, your chat and the turn when omitted. The same key sends or holds the note once." }
             })),
         },
         ToolDef {
@@ -245,6 +245,16 @@ fn optional_idempotency_key_schema() -> Value {
     })
 }
 
+/// For mutations whose key, when omitted, is derived from the call's
+/// arguments, the calling chat and the current turn
+/// (`agent_tools::TURN_KEY_TOOLS`).
+fn turn_idempotency_key_schema() -> Value {
+    json!({
+        "type": "string",
+        "description": "Optional: omitted, Mast derives one per call and turn. Pass your own to retry in a later turn."
+    })
+}
+
 fn idempotency_key_schema() -> Value {
     json!({
         "type": "string",
@@ -296,7 +306,7 @@ pub(super) fn work_outline_catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: agent_tool_names::WORK_QUEUE_SET,
-            description: "Change your project's work queue. action `place` queues the item or moves it (position: first, last, {before: id} or {after: id}; an anchor must already be queued in the project), `remove` takes it out, `prerequisites` sets the items of the project that must be complete before this one is offered (an empty list clears them; the queue shows the item as waiting, with the reason), `completion` sets what counts as this item being complete for items waiting on it (`reported`: done as the queue derives it; `landed`: its pull request merged or a person completed it, so a worker's report and passing tests alone are not enough), `offload` marks it waiting on someone else (needs reason; waitingUntil defaults to 7 days) so the queue shows it blocked, `resume` clears that mark. Only items inside your project; a retry with the same idempotencyKey changes nothing twice. Replies with the queue after the change. Only the project's Manager role holder or an admin chat can call it; the role is checked on every call, so a hand-off takes effect at once.",
+            description: "Change your project's work queue. action `place` queues the item or moves it (position: first, last, {before: id} or {after: id}; an anchor must already be queued in the project), `remove` takes it out, `prerequisites` sets the items of the project that must be complete before this one is offered (an empty list clears them; the queue shows the item as waiting, with the reason), `completion` sets what counts as this item being complete for items waiting on it (`reported`: done as the queue derives it; `landed`: its pull request merged or a person completed it, so a worker's report and passing tests alone are not enough), `offload` marks it waiting on someone else (needs reason; waitingUntil defaults to 7 days) so the queue shows it blocked, `resume` clears that mark. Only items inside your project; a retry with the same idempotencyKey (derived per turn when omitted) changes nothing twice. Replies with the queue after the change. Only the project's Manager role holder or an admin chat can call it; the role is checked on every call, so a hand-off takes effect at once.",
             input_schema: json!({ "type": "object", "properties": {
                 "workItemId": { "type": "string", "description": "An item inside your project." },
                 "action": { "type": "string", "enum": ["place", "remove", "prerequisites", "completion", "offload", "resume"] },
@@ -305,8 +315,8 @@ pub(super) fn work_outline_catalog() -> Vec<ToolDef> {
                 "completion": { "type": "string", "enum": ["reported", "landed"], "description": "For completion." },
                 "reason": { "type": "string", "description": "Required for offload." },
                 "waitingUntil": { "description": "For offload: a future unix-ms or ISO time." },
-                "idempotencyKey": idempotency_key_schema()
-            }, "required": ["workItemId", "action", "idempotencyKey"] }),
+                "idempotencyKey": turn_idempotency_key_schema()
+            }, "required": ["workItemId", "action"] }),
         },
         ToolDef {
             name: agent_tool_names::WORK_QUEUE_PAUSE,
@@ -315,8 +325,8 @@ pub(super) fn work_outline_catalog() -> Vec<ToolDef> {
                 "paused": { "type": "boolean" },
                 "reason": { "type": "string", "description": "Why, at most 500 characters. Required for a Manager (pause and resume), optional for an admin." },
                 "projectId": { "type": "string", "description": "Defaults to the project you manage." },
-                "idempotencyKey": idempotency_key_schema()
-            }, "required": ["paused", "idempotencyKey"] }),
+                "idempotencyKey": turn_idempotency_key_schema()
+            }, "required": ["paused"] }),
         },
         ToolDef {
             name: agent_tool_names::MERGE_QUEUE_ARM,
@@ -341,11 +351,11 @@ pub(super) fn work_outline_catalog() -> Vec<ToolDef> {
                 "commit": { "type": "string" },
                 "reason": { "type": "string" },
                 "owner": { "type": "string", "description": "Owner item." },
-                "linkedReqIds": { "type": "array", "items": { "type": "string" }, "description": "Plan REQ ids; [] clears." },
+                "linkedReqIds": { "type": "array", "maxItems": 64, "items": { "type": "string" }, "description": "Plan REQ ids, at most 64; [] clears." },
                 "watchGlobs": { "type": "array", "items": { "type": "string" }, "description": "Repo globs." },
                 "projectId": { "type": "string", "description": "Defaults to your project." },
-                "idempotencyKey": idempotency_key_schema()
-            }, "required": ["doc", "idempotencyKey"] }),
+                "idempotencyKey": turn_idempotency_key_schema()
+            }, "required": ["doc"] }),
         },
         ToolDef {
             name: agent_tool_names::SPEC_LOOP,
@@ -358,7 +368,7 @@ pub(super) fn work_outline_catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: agent_tool_names::CREATE_CHILD,
-            description: "Create a work item under your chat's item, a descendant, or an item inside your project. The item records your chat as its creator. Required: title and idempotencyKey. Optional: description, parentWorkItemId, status. Without parentWorkItemId, a chat inside a project creates the item in the project's worker destination (e.g. its \"Tasks\" container) when it has one, otherwise under your own item; the reply says which (resolvedToWorkerDestination). Inside a project you may also name any item of that project (e.g. a sibling Tasks container) as parentWorkItemId.",
+            description: "Create a work item under your chat's item, a descendant, or an item inside your project. The item records your chat as its creator. Required: title. Optional: description, parentWorkItemId, status, idempotencyKey (derived per turn when omitted). Without parentWorkItemId, a chat inside a project creates the item in the project's worker destination (e.g. its \"Tasks\" container) when it has one, otherwise under your own item; the reply says which (resolvedToWorkerDestination). Inside a project you may also name any item of that project (e.g. a sibling Tasks container) as parentWorkItemId.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -367,9 +377,9 @@ pub(super) fn work_outline_catalog() -> Vec<ToolDef> {
                     "linearIssue": { "type": "string", "description": "Linear issue identifier or URL." },
                     "parentWorkItemId": { "type": "string", "description": "Your chat's item, a descendant, or any item inside your project. Defaults to the project worker destination if configured, otherwise your chat's item." },
                     "status": { "type": "string", "enum": ["pending", "active"], "default": "pending" },
-                    "idempotencyKey": idempotency_key_schema()
+                    "idempotencyKey": turn_idempotency_key_schema()
                 },
-                "required": ["title", "idempotencyKey"]
+                "required": ["title"]
             }),
         },
         ToolDef {
@@ -382,9 +392,9 @@ pub(super) fn work_outline_catalog() -> Vec<ToolDef> {
                     "linearIssue": { "type": "string" },
                     "linearProject": { "type": "string", "description": "Linear project URL or id." },
                     "pullRequest": { "type": "string" },
-                    "idempotencyKey": idempotency_key_schema()
+                    "idempotencyKey": turn_idempotency_key_schema()
                 },
-                "required": ["workItemId", "idempotencyKey"]
+                "required": ["workItemId"]
             }),
         },
         ToolDef {
@@ -455,23 +465,23 @@ pub(super) fn work_outline_catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: agent_tool_names::SET_STATUS,
-            description: "Mark an item active or completed, or set waitingUntil (Unix milliseconds) when work is intentionally paused. Set waitingUntil and waitingReason to null to clear them. Waiting prevents auto-continue; when due it appears in Needs-you without starting a worker. Waiting changes require idempotencyKey. Completing an item fails while it has open asks, reviews or choices (resolve them first); your own open `handoff` requests (Ready to merge) do not block it and stay open for the user. Defaults to your chat's item; descendants are also allowed. Work item IDs accept unique prefixes of at least 6 characters.",
+            description: "Mark an item active or completed, or set waitingUntil (Unix milliseconds) when work is intentionally paused. Set waitingUntil and waitingReason to null to clear them. Waiting prevents auto-continue; when due it appears in Needs-you without starting a worker. idempotencyKey is derived when omitted (per turn for waiting changes). Completing an item fails while it has open asks, reviews or choices (resolve them first); your own open `handoff` requests (Ready to merge) do not block it and stay open for the user. Defaults to your chat's item; descendants are also allowed. Work item IDs accept unique prefixes of at least 6 characters.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "workItemId": { "type": "string", "description": "Defaults to your chat's item." },
                     "status": { "type": "string", "enum": ["active", "completed"] },
                     "waitingUntil": { "type": ["integer", "null"], "description": "Unix milliseconds, or null to clear." },
-                    "waitingReason": { "type": ["string", "null"], "description": "Short reason, or null to clear." },
+                    "waitingReason": { "type": ["string", "null"], "maxLength": 200, "description": "Short reason, at most 200 characters, or null to clear." },
                     "idempotencyKey": optional_idempotency_key_schema()
                 },
                 "required": [],
-                "anyOf": [{"required": ["status"]}, {"required": ["waitingUntil", "idempotencyKey"]}, {"required": ["waitingReason", "idempotencyKey"]}]
+                "anyOf": [{"required": ["status"]}, {"required": ["waitingUntil"]}, {"required": ["waitingReason"]}]
             }),
         },
         ToolDef {
             name: agent_tool_names::CREATE_USER_ACTION_REQUEST,
-            description: "Use this, alongside asking in chat and instead of relying only on your built-in ask-user prompt, whenever your chat's work item is blocked on a decision, approval, or missing information from the user; it stays open in Required Actions until resolved. Put a one-line question in `request`, context in `detail`, and a `dedupeKey` per topic. Calling again with the same key updates your open request. A plan approval linked to a plan shares that plan's card. The user may answer via Required Actions' Reply & resolve, which arrives as a chat message starting `Re: \"…\"`; resolve the matching request when it does. Check that your chat has a work item with `work_outline_read_current`. Use your built-in quick question prompt only for small clarifications that do not block the work item. Required: request, and either idempotencyKey or dedupeKey (the dedupeKey stands in for the key). Use kind to distinguish ask, review, approve, choose, handoff (finished work), and notice (FYI); optional priority is blocking, normal, or fyi. Optional: kind, priority, options, links, facts, detail, dedupeKey, toolCallId. Options have an id, label, and optional detail. Links target artifact, file, diff, pr, chat, or https url; at most eight links and eight facts. Labels are limited to 40 characters and fact values to 120; longer text is truncated with a warning.",
+            description: "Use this, alongside asking in chat and instead of relying only on your built-in ask-user prompt, whenever your chat's work item is blocked on a decision, approval, or missing information from the user; it stays open in Required Actions until resolved. Put a one-line question in `request`, context in `detail`, and a `dedupeKey` per topic. Calling again with the same key updates your open request. A plan approval linked to a plan shares that plan's card. The user may answer via Required Actions' Reply & resolve, which arrives as a chat message starting `Re: \"…\"`; resolve the matching request when it does. Check that your chat has a work item with `work_outline_read_current`. Use your built-in quick question prompt only for small clarifications that do not block the work item. Required: request. idempotencyKey is derived per turn when omitted (a dedupeKey stands in for it). Use kind to distinguish ask, review, approve, choose, handoff (finished work), and notice (FYI); optional priority is blocking, normal, or fyi. Optional: kind, priority, options, links, facts, detail, dedupeKey, toolCallId. Options have an id, label, and optional detail. Links target artifact, file, diff, pr, chat, or https url; at most eight links and eight facts. Labels are limited to 40 characters and fact values to 120; longer text is truncated with a warning.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -489,12 +499,9 @@ pub(super) fn work_outline_catalog() -> Vec<ToolDef> {
                     "options": { "type": "array", "items": { "type": "object", "required": ["id", "label"], "properties": { "id": { "type": "string", "maxLength": 120 }, "label": { "type": "string", "maxLength": 120 }, "detail": { "type": "string", "maxLength": 1000, "description": "What choosing this option means: consequences, cost, what proceeds." }, "recommended": { "type": "boolean", "description": "Mark your recommended option (at most one). It gets a badge and a one-click button." } } } },
                     "facts": { "type": "array", "maxItems": 8, "items": { "type": "object", "required": ["label", "value"], "properties": { "label": { "type": "string", "maxLength": 40 }, "value": { "type": "string", "maxLength": 120 } } } },
                     "detail": { "type": "string" },
-                    "dedupeKey": { "type": "string", "description": "An open request raised by this chat with the same key is updated in place. With a dedupeKey, idempotencyKey is optional." },
+                    "dedupeKey": { "type": "string", "description": "An open request raised by this chat with the same key is updated in place." },
                     "toolCallId": { "type": "string" },
-                    "idempotencyKey": json!({
-                        "type": "string",
-                        "description": "Stable key for this change; required unless you pass dedupeKey. Reuse it when you retry the same call."
-                    })
+                    "idempotencyKey": turn_idempotency_key_schema()
                 },
                 "required": ["request"]
             }),
@@ -520,15 +527,15 @@ pub(super) fn work_outline_catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: agent_tool_names::ANSWER_USER_ACTION_REQUEST,
-            description: "Carry the user's own answer to an open Required Action. When the user answers a request in YOUR chat (for example they tell you to go ahead), call this with the request id and the id of their message instead of relaying their wording with `send_message` (a relayed message is never accepted as approval). You pass only pointers: `userMessageId` must be a message the user typed in your own chat (find its id with `read_chat` on yourself), written after the request; assistant messages, messages from other agents, and Mast system or wake messages are refused. Mast delivers it to the request's origin chat as the user's own `Re: \"…\"` reply and resolves the request as the user's answer. Reaches requests of your own chat, chats you created, and items in your item's subtree or your project. Required: requestId (a unique prefix of at least 6 characters is accepted), userMessageId, idempotencyKey.",
+            description: "Carry the user's own answer to an open Required Action. When the user answers a request in YOUR chat (for example they tell you to go ahead), call this with the request id and the id of their message instead of relaying their wording with `send_message` (a relayed message is never accepted as approval). You pass only pointers: `userMessageId` must be a message the user typed in your own chat (find its id with `read_chat` on yourself), written after the request; assistant messages, messages from other agents, and Mast system or wake messages are refused. Mast delivers it to the request's origin chat as the user's own `Re: \"…\"` reply and resolves the request as the user's answer. Reaches requests of your own chat, chats you created, and items in your item's subtree or your project. Required: requestId (a unique prefix of at least 6 characters is accepted), userMessageId. Optional: idempotencyKey (derived per turn when omitted).",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "requestId": { "type": "string", "description": "The open request (see work_outline_read_subtree)." },
                     "userMessageId": { "type": "string", "description": "The user's message in your own chat." },
-                    "idempotencyKey": idempotency_key_schema()
+                    "idempotencyKey": turn_idempotency_key_schema()
                 },
-                "required": ["requestId", "userMessageId", "idempotencyKey"]
+                "required": ["requestId", "userMessageId"]
             }),
         },
         ToolDef {
@@ -545,7 +552,7 @@ pub(super) fn work_outline_catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: agent_tool_names::PROPOSE_INSTRUCTION,
-            description: "Propose an instruction change for user review. For edit/remove provide instructionId from work_outline_read_current. Template-linked instructions propose changes to their child template. For add, target childTemplate defaults to the node followed by your item, or the template root for a direct child. If the template or node cannot be resolved, the call fails. Alternatively, ruleNodePath is an array of child rule titles from the template root. Target mastGlobal proposes a Mast-global instruction (applies to every chat; add only, only the user approves). Required: idempotencyKey, and text for add/edit.",
+            description: "Propose an instruction change for user review. For edit/remove provide instructionId from work_outline_read_current. Template-linked instructions propose changes to their child template. For add, target childTemplate defaults to the node followed by your item, or the template root for a direct child. If the template or node cannot be resolved, the call fails. Alternatively, ruleNodePath is an array of child rule titles from the template root. Target mastGlobal proposes a Mast-global instruction (applies to every chat; add only, only the user approves). Required: text for add/edit. Optional: idempotencyKey (derived per turn when omitted).",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -558,9 +565,8 @@ pub(super) fn work_outline_catalog() -> Vec<ToolDef> {
                     "ruleNodeId": { "type": "string" },
                     "ruleNodePath": { "type": "array", "items": { "type": "string" } },
                     "toolCallId": { "type": "string" },
-                    "idempotencyKey": idempotency_key_schema()
-                },
-                "required": ["idempotencyKey"]
+                    "idempotencyKey": turn_idempotency_key_schema()
+                }
             }),
         },
         ToolDef {
@@ -570,12 +576,12 @@ pub(super) fn work_outline_catalog() -> Vec<ToolDef> {
                 "label": {"type": "string"}, "argvPrefix": {"type": "array", "items": {"type": "string"}},
                 "commandRegex": {"type": "string"}, "cwdScope": {"type": "string"},
                 "harness": {"type": "string", "enum": ["codex", "claude-code", "any"]},
-                "rationale": {"type": "string"}, "idempotencyKey": idempotency_key_schema()
-            }, "required": ["label", "idempotencyKey"] }),
+                "rationale": {"type": "string"}, "idempotencyKey": {"type": "string", "description": "Optional; the card is deduplicated by its rule."}
+            }, "required": ["label"] }),
         },
         ToolDef {
             name: agent_tool_names::ADMIN,
-            description: "ADMIN CHATS AND PROJECT MANAGER CHATS ONLY (the user grants admin per chat and Space, with an expiry; a project manager holds this for its project with no expiry; refused otherwise). A project manager is limited to items and chats inside its own project: it cannot create at, move out of, or touch anything beyond the project subtree, cannot move, archive or re-flag the project item itself, and has no instruction-proposal steps. Batch of outline changes anywhere in your granted Space, attributed to you as an admin chat and undoable per turn by the user. Child template rules are managed with template_set and applied with template_apply. A project is an outline item marked as a project. steps[] ops: create{parentId?,title,description?,status?,ref?} rename{itemId,title} describe{itemId,description|null} move{itemId,parentId|null,position?} group{title,itemIds[],parentId?} status{itemId,status} archive{itemId} restore{itemId} project{itemId,isProject} destination{itemId,destinationId|null} convert_to_project{itemId,destinationId?} assign_chat{chatId,itemId|null} instruction_add{itemId|null,text} instruction_edit{instructionId,text} instruction_remove{instructionId} proposal_accept{proposalId,text?} proposal_dismiss{proposalId,reason?} resolve_request{requestId,note?} template_set{itemId,template|null} template_apply{itemId}; `$ref` names an item an earlier step created. dryRun:true previews. Over 10 steps nothing runs: you get a preview plus confirmToken and an \"Approve bulk change\" Required Action; wait for the user to resolve it themself, then repeat the SAME steps with confirmToken (30 min, one use). {read:true,maxDepth?} lists the Space tree, open requests and proposals. Never reaches other Spaces, Linear/GitHub, or irreversible deletes. Required: idempotencyKey.",
+            description: "ADMIN CHATS AND PROJECT MANAGER CHATS ONLY (the user grants admin per chat and Space, with an expiry; a project manager holds this for its project with no expiry; refused otherwise). A project manager is limited to items and chats inside its own project: it cannot create at, move out of, or touch anything beyond the project subtree, cannot move, archive or re-flag the project item itself, and has no instruction-proposal steps. Batch of outline changes anywhere in your granted Space, attributed to you as an admin chat and undoable per turn by the user. Child template rules are managed with template_set and applied with template_apply. A project is an outline item marked as a project. steps[] ops: create{parentId?,title,description?,status?,ref?} rename{itemId,title} describe{itemId,description|null} move{itemId,parentId|null,position?} group{title,itemIds[],parentId?} status{itemId,status} archive{itemId} restore{itemId} project{itemId,isProject} destination{itemId,destinationId|null} convert_to_project{itemId,destinationId?} assign_chat{chatId,itemId|null} instruction_add{itemId|null,text} instruction_edit{instructionId,text} instruction_remove{instructionId} proposal_accept{proposalId,text?} proposal_dismiss{proposalId,reason?} resolve_request{requestId,note?} template_set{itemId,template|null} template_apply{itemId}. Submit setProjectCoordination{workItemId,coordination,operationId,userMessageId?} as a single step. Supply the user message ID for an exact request or retry the same operation after the user approves its Required Action. `$ref` names an item an earlier step created. dryRun:true previews. Over 10 steps nothing runs: you get a preview plus confirmToken and an \"Approve bulk change\" Required Action; wait for the user to resolve it themself, then repeat the SAME steps with confirmToken (30 min, one use). {read:true,maxDepth?} lists the Space tree, open requests and proposals. Never reaches other Spaces, Linear/GitHub, or irreversible deletes. Required: idempotencyKey.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -666,9 +672,9 @@ pub(super) fn artifact_catalog() -> Vec<ToolDef> {
                     "note": { "type": "string", "description": "One line: what changed in this revision." },
                     "pinAsPlan": { "type": "boolean", "default": false, "description": "Make this the work item's plan (unpins the previous one)." },
                     "addressedComments": { "type": "array", "items": { "type": "string" }, "description": "Comment ids (C-n from artifact_get_plan) this revision addresses; they are marked resolved." },
-                    "idempotencyKey": idempotency_key_schema()
+                    "idempotencyKey": { "type": "string", "description": "Optional; derived from the call, your chat, the turn and the file's bytes when omitted, so republishing an edited file adds a revision. Reuse your own to retry." }
                 },
-                "required": ["title", "note", "idempotencyKey"],
+                "required": ["title", "note"],
                 "anyOf": [{ "required": ["path"] }, { "required": ["content"] }]
             }),
         },
@@ -689,13 +695,15 @@ pub(super) fn artifact_catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: agent_tool_names::BRIEFING_READ,
-            description: "Read-only. The latest results artifact (briefing) of one scheduled task, or of every task in your Space, with run times: {briefings: [{task, taskId, artifactId, title, revision, runAt (epoch ms), runAtLocal (the chat host's time zone), runId, workItemId, content, contentTruncated, contentAvailable}], needYou}. runAt is when the newest genuine revision was published; content is that revision as recorded. needYou counts open Required Actions raised by scheduled tasks: all of them in the Space (failed runs included), or only the named task's. Pass `task` (the task's current or original name, its id, or the results artifact id) for one briefing; omit it for all. Pass `index: true` for run times only, without content. contentAvailable true means content was read; false means it was not read (the file lives on another device, or its recorded content could not be read), so open the artifact in Mast instead. With index true it only says the file is on this device and a later read can still fail. Use this instead of read_chat or Notion to see what a briefing found. Pass `kind: \"manager-status\"` to read your project's Manager status record instead (one entry, content is the status document); it only returns the project the calling chat works in.",
+            description: "Read-only. The latest results artifact (briefing) of one scheduled task, or of every task in your Space, with run times: {briefings: [{task, taskId, artifactId, title, revision, runAt (epoch ms), runAtLocal (the chat host's time zone), runId, workItemId, content, contentTruncated, contentAvailable}], needYou}. runAt is when the newest genuine revision was published; content is that revision as recorded. needYou counts open Required Actions raised by scheduled tasks: all of them in the Space (failed runs included), or only the named task's. Pass `task` (the task's current or original name, its id, or the results artifact id) for one briefing; omit it for all. Pass `index: true` for run times only, without content. contentAvailable true means content was read; false means it was not read (the file lives on another device, or its recorded content could not be read), so open the artifact in Mast instead. With index true it only says the file is on this device and a later read can still fail. Use this instead of read_chat or Notion to see what a briefing found. Pass `kind: \"manager-status\"` to read your project's Manager status record instead (one entry, content is the status document); it only returns the project the calling chat works in. Pass `kind: \"edition\"` for one Daily Briefing edition: {briefing, edition}, where `briefing` is \"global\" or \"space:<your Space id>\" (default: your Space) and `date` is YYYY-MM-DD (default: today); edition is null when there is none.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "task": { "type": "string", "description": "Task name, task id, or results artifact id. Omit for every task in the Space." },
                     "index": { "type": "boolean", "default": false, "description": "Run times only, no content." },
-                    "kind": { "type": "string", "enum": ["scheduled-results", "manager-status"], "default": "scheduled-results", "description": "manager-status reads the project's Manager status record." }
+                    "kind": { "type": "string", "enum": ["scheduled-results", "manager-status", "edition"], "default": "scheduled-results", "description": "manager-status reads the project's Manager status record." },
+                    "briefing": { "type": "string" },
+                    "date": { "type": "string" }
                 }
             }),
         },
@@ -741,7 +749,7 @@ pub(super) fn artifact_catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: agent_tool_names::REVIEW_PUBLISH,
-            description: "Publish a review for a PR or committed branch range. summary is one string of 3–8 lines separated by newlines. Risk: none means no risk, low means limited risk, med means material risk, high means severe risk. Hunks and anchors must match valid merge-base diff hunks; errors list the valid hunks. Verdict hints and suggested comments are never posted. Example: {\"prUrl\":\"https://github.com/a/b/pull/1\",\"headSha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"review\":{\"schema\":\"mast.review/v1\",\"pr\":{\"repo\":\"a/b\",\"number\":1,\"headSha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"baseSha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"},\"summary\":\"Reviewed changes\\nChecked tests\\nNo findings\",\"steps\":[],\"highlights\":[],\"questions\":[],\"suggestedComments\":[]}}",
+            description: intern(format!("Publish a review for a PR or committed branch range. summary is one string of 3–8 lines separated by newlines, never an array. Every step needs id, title, file, hunks [{{newStart, newEnd}}], what, why, risk, riskNote and tags. Risk: none means no risk, low means limited risk, med means material risk, high means severe risk. Step hunks must match valid merge-base diff hunks; errors list the valid hunks. A highlight or suggested-comment anchor outside the diff does not refuse the review: it is moved onto a hunk of the same file and side within {} lines, or dropped, and the reply's warnings name each one with the valid hunks. Verdict hints and suggested comments are never posted. Example: {}", mast_proto::REVIEW_REANCHOR_LINES, mast_proto::agent_tools::REVIEW_PUBLISH_EXAMPLE)),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -784,7 +792,7 @@ fn review_schema() -> Value {
     json!({"type": "object", "properties": {
         "schema": {"type": "string", "enum": ["mast.review/v1"]},
         "pr": {"type": "object", "properties": {"repo": {"type": "string"}, "number": {"type": "integer", "minimum": 0}, "headSha": {"type": "string"}, "baseSha": {"type": "string"}}, "required": ["repo", "number", "headSha", "baseSha"]},
-        "summary": {"type": "string"}, "verdictHint": {"type": "string"},
+        "summary": {"type": "string", "description": "One string of 3–8 lines separated by newlines; an array is refused."}, "verdictHint": {"type": "string"},
         "steps": {"type": "array", "items": {"type": "object", "properties": {
             "id": {"type": "string"}, "title": {"type": "string"}, "file": {"type": "string"},
             "hunks": {"type": "array", "items": {"type": "object", "properties": {"newStart": {"type": "integer", "minimum": 0}, "newEnd": {"type": "integer", "minimum": 0}, "hunkHash": {"type": "string"}}, "required": ["newStart", "newEnd"]}},
@@ -854,7 +862,7 @@ pub(super) fn friction_catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "build_enqueue",
             description: "Queue a validated build argv; unmatched Space rules require approval.",
-            input_schema: json!({"type":"object","properties":{"idempotencyKey":{"type":"string"},"argv":{"type":"array","items":{"type":"string"}},"cwd":{"type":"string"},"headSha":{"type":"string"},"host":{"type":"string"},"label":{"type":"string"},"wake":{"type":"boolean"},"integration":{"type":"boolean"}},"required":["idempotencyKey","argv"]}),
+            input_schema: json!({"type":"object","properties":{"idempotencyKey":{"type":"string"},"argv":{"type":"array","items":{"type":"string"}},"cwd":{"type":"string"},"headSha":{"type":"string"},"host":{"type":"string"},"label":{"type":"string"},"wake":{"type":"boolean"},"integration":{"type":"boolean"}},"required":["argv"]}),
         },
         ToolDef {
             name: "build_status", description: "Read a build job's state and queue position.",
@@ -878,10 +886,10 @@ pub(super) fn friction_catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: agent_tool_names::RUN_COMMAND,
-            description: "Start a long command (a test suite, build or preview) on the engine, or attach to it when `idempotencyKey` was already used by this chat. Returns at once with the run's log path. When the command exits, the engine wakes this chat exactly once with the exit code, the log path and a short failure summary, so end your turn instead of polling. Only commands the user's permission rules allow run, unless the chat auto-approves or its harness never asks for approval (Cursor), where any command not denied by a rule runs; a read-only chat is refused. To wait for a job on another host, run `scripts/remote-cargo.sh wait <host> <name> <minutes>` (or `ssh`) here: the wake carries the trimmed result, and a timeout (exit 124) or ssh failure (255) is explained in a Note. A chat may have four commands running at once. Use `command_status` for the current state. Output goes to the log file, not the chat (capped: older output is rotated out of very long logs).",
+            description: "Start a long command (a test suite, build or preview) on the engine, or attach to it by repeating an `idempotencyKey` this chat already used; omitted, a fresh key is made and returned. Returns at once with the run's log path. When the command exits, the engine wakes this chat exactly once with the exit code, the log path and a short failure summary, so end your turn instead of polling. Only commands the user's permission rules allow run, unless the chat auto-approves or its harness never asks for approval (Cursor), where any command not denied by a rule runs; a read-only chat is refused. To wait for a job on another host, run `scripts/remote-cargo.sh wait <host> <name> <minutes>` (or `ssh`) here: the wake carries the trimmed result, and a timeout (exit 124) or ssh failure (255) is explained in a Note. A chat may have four commands running at once. Use `command_status` for the current state. Output goes to the log file, not the chat (capped: older output is rotated out of very long logs).",
             input_schema: json!({"type":"object", "properties": {
                 "idempotencyKey":{"type":"string"}, "command":{"type":"string"}, "cwd":{"type":"string"}
-            }, "required":["idempotencyKey","command"]}),
+            }, "required":["command"]}),
         },
         ToolDef {
             name: agent_tool_names::COMMAND_STATUS,
@@ -947,9 +955,9 @@ pub(super) fn directive_catalog() -> Vec<ToolDef> {
             name: agent_tool_names::DIRECTIVE_PROPOSE,
             description: "Record a user's focus, task, override or decision. Cite sourceMessageId; supersedes: ids it replaces; overrides: {instructionId|quote}.",
             input_schema: json!({"type":"object","properties":{
-                "text":{"type":"string"},
+                "text":{"type":"string","maxLength":400},
                 "kind":{"type":"string","enum":["focus","task","override","decision"]},
-                "topic":{"type":"string"},
+                "topic":{"type":"string","maxLength":64,"description":"Lowercase slug (a-z, 0-9, . _ -) such as cargo.slots."},
                 "scope":{"type":"string","enum":["project","item","spaceRoot"]},
                 "overrides":{"type":"object"},
                 "sourceMessageId":{"type":"string"},
@@ -957,7 +965,7 @@ pub(super) fn directive_catalog() -> Vec<ToolDef> {
                 "supersedes":{"type":"array","items":{"type":"string"}},
                 "coexists":{"type":"boolean"},
                 "idempotencyKey":{"type":"string"}
-            },"required":["text","idempotencyKey"]}),
+            },"required":["text"]}),
         },
         ToolDef {
             name: agent_tool_names::DIRECTIVE_LIST,
@@ -977,7 +985,7 @@ pub(super) fn directive_catalog() -> Vec<ToolDef> {
                 "locator":{"type":"string"},
                 "hash":{"type":"string"},
                 "idempotencyKey":{"type":"string"}
-            },"required":["directiveId","kind","locator","idempotencyKey"]}),
+            },"required":["directiveId","kind","locator"]}),
         },
     ]
 }
@@ -1026,12 +1034,12 @@ pub(super) fn approved_build_catalog() -> Vec<ToolDef> {
                 "timeoutSecs":{"type":"integer"},
                 "sha":{"type":"string"},
                 "idempotencyKey":{"type":"string"}
-            },"required":["action","item","idempotencyKey"]}),
+            },"required":["action","item"]}),
         },
     ]
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) enum ToolCatalogProfile {
     #[default]
     Full,
@@ -1057,22 +1065,28 @@ pub(crate) fn tool_visible(role: Option<AgentRoleProfile>, name: &str) -> bool {
         // Declared once in `work_outline_catalog`; visible to coordinators only.
         "quota_status" => matches!(
             role,
-            Some(AgentRoleProfile::Manager | AgentRoleProfile::Lead)
+            Some(AgentRoleProfile::Manager | AgentRoleProfile::Lead | AgentRoleProfile::Coordinator)
         ),
         // Orchestrators move workers; a Worker or Verifier never sees it.
         agent_tool_names::SWAP_WORKER => matches!(
             role,
-            Some(AgentRoleProfile::Manager | AgentRoleProfile::Lead)
+            Some(AgentRoleProfile::Manager | AgentRoleProfile::Lead | AgentRoleProfile::Coordinator)
         ),
         // Worker and Verifier sets only; coordinators read the whole plan.
         agent_tool_names::CONTEXT_READ_SLICE => !matches!(
             role,
-            Some(AgentRoleProfile::Manager | AgentRoleProfile::Lead | AgentRoleProfile::Admin)
+            Some(
+                AgentRoleProfile::Manager
+                    | AgentRoleProfile::Lead
+                    | AgentRoleProfile::Coordinator
+                    | AgentRoleProfile::Admin
+                    | AgentRoleProfile::SpaceManager
+            )
         ),
         _ if worker_catalog(role) => WORKER_TOOLS.contains(&name),
         name if matches!(
             role,
-            Some(AgentRoleProfile::Lead | AgentRoleProfile::Manager)
+            Some(AgentRoleProfile::Lead | AgentRoleProfile::Manager | AgentRoleProfile::Coordinator)
         ) =>
         {
             name != mast_proto::mast_management::TOOL
@@ -1096,7 +1110,7 @@ impl ToolCatalogProfile {
                 tool.description = "Start a successor on this item (or sourceChat's) transferring workers and wakes. Needs summary, idempotencyKey; hand off last.";
             }
             agent_tool_names::SWAP_WORKER => {
-                tool.description = "Move a worker chat to another harness, model or account on its item, checkpointing first. Needs chat, idempotencyKey.";
+                tool.description = "Move a worker chat to another harness, model or account on its item, checkpointing first. Needs chat.";
             }
             "create_chat" => {
                 tool.description = "Start or reuse a child chat. With workItemId, pass prompt, omit cwd/branch; newChat skips reuse. Ask by default; autoApprove needs Auto.";
@@ -1138,10 +1152,10 @@ impl ToolCatalogProfile {
                 tool.description = "Read your project's work queue order, entry states, waiting reasons and pause state (Manager/admin only).";
             }
             agent_tool_names::WORK_QUEUE_SET => {
-                tool.description = "Update work queue (Manager/admin): place, remove, prerequisites, completion (reported|landed), offload (reason, waitingUntil), resume. Needs idempotencyKey.";
+                tool.description = "Update work queue (Manager/admin): place, remove, prerequisites, completion (reported|landed), offload (reason, waitingUntil), resume.";
             }
             agent_tool_names::WORK_QUEUE_PAUSE => {
-                tool.description = "Pause/resume project work-queue auto-start (Manager/admin; Manager gives reason). Needs idempotencyKey.";
+                tool.description = "Pause/resume project work-queue auto-start (Manager/admin; Manager gives reason).";
             }
             agent_tool_names::MERGE_QUEUE_ARM => {
                 tool.description = "Arm or disarm auto-landing onto mast/int/<project>/<lead> (Manager only). Arming needs buildArgv, expectedGeneration.";
@@ -1186,10 +1200,10 @@ impl ToolCatalogProfile {
                 tool.description = "Associate this chat with a work item (workItemId, optional idempotencyKey).";
             }
             agent_tool_names::SET_STATUS => {
-                tool.description = "Set item status (active|completed) or waitingUntil (epoch ms)/waitingReason (null clears); waiting needs idempotencyKey.";
+                tool.description = "Set item status (active|completed) or waitingUntil (epoch ms)/waitingReason (null clears).";
             }
             agent_tool_names::CREATE_USER_ACTION_REQUEST => {
-                tool.description = "Raise a Required Action when blocked: one-line request, detail, dedupeKey (or idempotencyKey), optional kind/options/links/facts.";
+                tool.description = "Raise a Required Action when blocked: one-line request, detail, dedupeKey, optional kind/options/links/facts.";
                 tool.input_schema["properties"]["links"]["items"]["properties"]["target"] = json!({"type": "object"});
             }
             agent_tool_names::GET_USER_ACTION_REQUEST => {
@@ -1235,13 +1249,13 @@ impl ToolCatalogProfile {
                 tool.description = "Read sent decisions for a decision sheet (artifactId): row IDs, outcomes, notes and revisions.";
             }
             agent_tool_names::BRIEFING_READ => {
-                tool.description = "Read scheduled-task briefings (or kind=manager-status for project Manager status) and open needYou count. Pass task for one, index:true for run times only.";
+                tool.description = "Scheduled-task briefings, needYou count; kind=manager-status|edition. task: one; index:true: run times.";
             }
             agent_tool_names::ARTIFACT_RENDER_CHECK => {
                 tool.description = "Check by artifactId or path after visual edits. Read warnings and open local screenshot paths. Report renderUnavailable.";
             }
             agent_tool_names::RUN_COMMAND => {
-                tool.description = "Start an allowed long command or attach by its idempotencyKey. Returns the log path; end the turn and Mast wakes you on exit. command_status checks state.";
+                tool.description = "Start an allowed long command (omit idempotencyKey for a fresh run) or attach by its idempotencyKey. Returns the log path; end the turn and Mast wakes you on exit. command_status checks state.";
             }
             agent_tool_names::COMMAND_STATUS => {
                 tool.description = "Check state, exit code, log path and failure summary of a run_command started by this chat.";
@@ -1272,7 +1286,10 @@ impl ToolCatalogProfile {
                 tool.description = "Read this chat's published review, or null. Select with prUrl or target (kind pr or branch, headSha, repo, base fields); omit both for the latest.";
             }
             agent_tool_names::REVIEW_PUBLISH => {
-                tool.description = "Publish a mast.review/v1 review with target (or prUrl+headSha+review.pr), 3-8 line summary, steps, highlights, questions and suggestedComments.";
+                // Names the step fields in one line instead of typing them in
+                // the schema (per-tool budget); the first invalid call's error
+                // carries the complete example (C29).
+                tool.description = "Publish a mast.review/v1 review for target (or prUrl+headSha+review.pr). summary: one string. Steps need id, title, file, hunks[{newStart,newEnd}], what, why, risk, riskNote, tags. Off-diff anchors: warnings.";
                 tool.input_schema["properties"]["review"] = json!({
                     "type": "object",
                     "properties": {
@@ -1295,11 +1312,134 @@ impl ToolCatalogProfile {
             }
             _ => {}
         }
+        // The compact schema keeps `required` but loses every field description
+        // and the `anyOf` alternatives, and the short descriptions above do not
+        // always name what is required, so agents omitted fields (C09). Name
+        // whatever the description does not already mention.
+        let hint = required_hint(tool.description, &tool.input_schema);
+        if !hint.is_empty() {
+            tool.description = intern(format!("{} {hint}", tool.description));
+        }
         // Strip nested schema descriptions across the whole compact catalog so
         // every role (including Lead, Manager and interactive/plain child chats)
         // stays well inside Antigravity's total MCP tool-declaration budget.
         normalize_schema(&mut tool.input_schema, true);
     }
+}
+
+/// Usage text for a tool without a [`mast_proto::agent_tools::USAGE`] entry,
+/// in the same shape (`Usage of X:` / `required:` / `optional:` /
+/// `example:`), built from its input schema: the required fields (and
+/// `anyOf` alternatives), the optional ones, and a minimal example call with
+/// a placeholder per required field.
+pub(crate) fn schema_usage(tool: &str, schema: &Value) -> String {
+    let names = |value: &Value| -> Vec<String> {
+        value
+            .as_array()
+            .map(|names| names.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+            .unwrap_or_default()
+    };
+    let required = names(&schema["required"]);
+    let alternatives: Vec<Vec<String>> = schema["anyOf"]
+        .as_array()
+        .map(|alternatives| alternatives.iter().map(|a| names(&a["required"])).collect())
+        .unwrap_or_default();
+    let properties = schema["properties"].as_object();
+    let optional: Vec<&str> = properties
+        .map(|properties| {
+            properties
+                .keys()
+                .map(String::as_str)
+                .filter(|name| {
+                    !required.iter().any(|r| r == name)
+                        && !alternatives.iter().flatten().any(|r| r == name)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let placeholder = |name: &str| -> Value {
+        let field = properties.and_then(|p| p.get(name)).cloned().unwrap_or(Value::Null);
+        if let Some(first) = field["enum"].as_array().and_then(|values| values.first()) {
+            return first.clone();
+        }
+        match field["type"].as_str() {
+            Some("integer" | "number") => json!(1),
+            Some("boolean") => json!(true),
+            Some("array") => json!([]),
+            Some("object") => json!({}),
+            _ => json!(format!("<{name}>")),
+        }
+    };
+    let mut example = serde_json::Map::new();
+    for name in required.iter().chain(alternatives.first().into_iter().flatten()) {
+        example.insert(name.clone(), placeholder(name));
+    }
+    let mut required_text = if required.is_empty() { "none".to_owned() } else { required.join(", ") };
+    if alternatives.len() > 1 {
+        let groups: Vec<String> = alternatives.iter().map(|group| group.join(" + ")).collect();
+        required_text.push_str(&format!("; one of: {}", groups.join(" | ")));
+    }
+    let optional_text = if optional.is_empty() { "none".to_owned() } else { optional.join(", ") };
+    format!(
+        "Usage of {tool}:\n  required: {required_text}\n  optional: {optional_text}\n  example: {}",
+        Value::Object(example)
+    )
+}
+
+/// `Required: a, b.` for the top-level required fields `description` does
+/// not name, plus `One of: a | b.` for `anyOf` alternatives (which the
+/// compact schema drops); empty when the description already names them all.
+fn required_hint(description: &str, schema: &Value) -> String {
+    let names = |value: Option<&Value>| -> Vec<String> {
+        value
+            .and_then(Value::as_array)
+            .map(|names| names.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+            .unwrap_or_default()
+    };
+    let mentioned = |name: &str| description.contains(name);
+    let mut hint = String::new();
+    let missing: Vec<String> = names(schema.get("required"))
+        .into_iter()
+        .filter(|name| !mentioned(name))
+        .collect();
+    if !missing.is_empty() {
+        hint.push_str(&format!("Required: {}.", missing.join(", ")));
+    }
+    if let Some(alternatives) = schema.get("anyOf").and_then(Value::as_array) {
+        let groups: Vec<String> = alternatives
+            .iter()
+            .map(|alternative| names(alternative.get("required")).join(" + "))
+            .filter(|group| !group.is_empty())
+            .collect();
+        let all_named = groups
+            .iter()
+            .all(|group| group.split(" + ").all(mentioned));
+        if groups.len() > 1 && !all_named {
+            if !hint.is_empty() {
+                hint.push(' ');
+            }
+            hint.push_str(&format!("One of: {}.", groups.join(" | ")));
+        }
+    }
+    hint
+}
+
+/// A `'static` copy of a shaped description. The catalog is a fixed set,
+/// so each distinct text is leaked once and reused on every `tools/list`.
+fn intern(text: String) -> &'static str {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static TEXTS: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    let mut texts = TEXTS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(&text) = texts.get(text.as_str()) {
+        return text;
+    }
+    let text: &'static str = Box::leak(text.into_boxed_str());
+    texts.insert(text);
+    text
 }
 
 /// Flatten client-incompatible alternatives while keeping argument names and
@@ -1392,5 +1532,54 @@ mod retire_surface_tests {
             }
         }
         assert!(all.iter().any(|t| t.name.contains("directive_record_copy")), "the test sees the directive tools");
+    }
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+
+    #[test]
+    fn schema_usage_names_required_fields_alternatives_and_an_example() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "title": { "type": "string" },
+                "count": { "type": "integer" },
+                "mode": { "type": "string", "enum": ["auto", "run"] },
+                "path": { "type": "string" },
+                "content": { "type": "string" },
+                "note": { "type": "string" }
+            },
+            "required": ["title", "count", "mode"],
+            "anyOf": [{ "required": ["path"] }, { "required": ["content"] }]
+        });
+        let text = schema_usage("demo", &schema);
+        assert!(text.starts_with("Usage of demo:\n  required: title, count, mode; one of: path | content\n"), "{text}");
+        assert!(text.contains("\n  optional: note\n"), "{text}");
+        let example: Value = serde_json::from_str(text.split("example: ").nth(1).unwrap()).unwrap();
+        assert_eq!(example, json!({ "title": "<title>", "count": 1, "mode": "auto", "path": "<path>" }));
+        let bare = schema_usage("bare", &json!({ "type": "object", "properties": {} }));
+        assert_eq!(bare, "Usage of bare:\n  required: none\n  optional: none\n  example: {}");
+    }
+
+    #[test]
+    fn the_required_hint_names_only_what_the_description_omits() {
+        let schema = json!({
+            "required": ["title", "note"],
+            "anyOf": [{ "required": ["path"] }, { "required": ["content"] }]
+        });
+        assert_eq!(
+            required_hint("Publish a file.", &schema),
+            "Required: title, note. One of: path | content."
+        );
+        assert_eq!(
+            required_hint("Publish path or content with a title and note.", &schema),
+            ""
+        );
+        assert_eq!(required_hint("Give it a title.", &json!({ "required": ["title"] })), "");
+        assert_eq!(required_hint("x", &json!({})), "");
+        // Interned text is reused, not leaked again.
+        assert!(std::ptr::eq(intern("same".into()), intern("same".into())));
     }
 }

@@ -246,6 +246,7 @@ fn apply_create(
         rollup: WorkItemRollup::default(),
         external_sync_state: None,
         is_project: false,
+        coordination: None,
         worker_destination_id: None,
         model_defaults: Default::default(),
         queue_order_key: None,

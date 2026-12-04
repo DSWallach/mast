@@ -32,6 +32,7 @@ pub(super) fn forwardable(method: &str) -> bool {
             | methods::TOKEN_USAGE
             | methods::HAND_OFF_ORCHESTRATOR
             | methods::ADOPT_MANAGER_CHAT
+            | methods::START_SPACE_MANAGER
             | methods::REPARENT_CHAT
             | methods::GET_PERMISSION_RULES
             | methods::REMOVE_PERMISSION_RULE
@@ -121,6 +122,8 @@ pub(super) fn forwardable(method: &str) -> bool {
             | methods::DELETE_WORKTREE
             // Project Actions live in the owning engine's private profile store.
             | methods::SCHEDULED_TASKS
+            // A binding is written by its task's execution device.
+            | methods::BRIEFING
             | methods::LIST_PROJECT_ACTIONS
             | methods::UPSERT_PROJECT_ACTION
             | methods::DELETE_PROJECT_ACTION

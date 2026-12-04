@@ -353,6 +353,7 @@ pub mod redact;
 mod scratch;
 pub mod shell_env;
 pub mod soak;
+pub mod user_mast_servers;
 
 /// Add the login shell's PATH to a child process while preserving the PATH of
 /// the current process. This lets GUI/service launches find user-installed

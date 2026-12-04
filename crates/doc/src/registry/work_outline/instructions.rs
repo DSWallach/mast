@@ -579,6 +579,25 @@ impl RegistryDoc {
         ))
     }
 
+    /// The Space Manager's instruction entries: its built-in role text, then
+    /// the Space root's own live instructions. It has no work item, so these
+    /// are rendered into an envelope with its first prompt, never stored as
+    /// a revision.
+    pub fn space_manager_instruction_entries(
+        &self,
+        space_id: &str,
+    ) -> Vec<mast_proto::InstructionRevisionEntry> {
+        const ROOT_PROBE: &str = "\u{0}space-root";
+        let probe = bare_view(ROOT_PROBE, space_id, None, SPACE_ROOT_SCOPE_TITLE.into(), true);
+        let instructions = self.instructions_of_space(space_id);
+        let root = resolve_effective_instructions(
+            ROOT_PROBE,
+            |id| (id == ROOT_PROBE).then_some(&probe),
+            &instructions,
+        );
+        mast_proto::stack_space_manager_role_entry(space_id, root.revision_entries())
+    }
+
     /// Whether `scope_item_id` would still fit the instruction budget as the
     /// Manager `role` (its resulting holder and worker model) would carry it.
     /// Nothing is written; the error names what to shorten.

@@ -41,6 +41,10 @@ pub(super) struct WorkOutlineMenu {
     /// The Outline's focus, restored on close.
     restore_focus: FocusHandle,
     outline: WeakEntity<OutlineView>,
+    /// The list scrolls when the menu is taller than the window; the
+    /// keyboard cursor is kept in view.
+    scroll: gpui::ScrollHandle,
+    scrolled_to: Option<usize>,
 }
 
 impl WorkOutlineMenu {
@@ -111,6 +115,8 @@ impl Shell {
             focus_pending: true,
             restore_focus,
             outline,
+            scroll: gpui::ScrollHandle::new(),
+            scrolled_to: None,
         };
         if from_keyboard {
             state.step(1);
@@ -530,6 +536,11 @@ impl Shell {
                     details.set_status(status, cx)
                 })
             }
+            MenuAction::SetRole(choice) => {
+                if let Some((space_id, item_id)) = target {
+                    self.open_set_role(&space_id, &item_id, choice, cx);
+                }
+            }
             MenuAction::AddInstruction => {
                 self.with_menu_details(target, window, cx, |details, window, cx| {
                     details.begin_instruction_draft(None, window, cx)
@@ -736,14 +747,43 @@ impl Shell {
         {
             window.focus(&state.focus, cx);
         }
+        if let Some(state) = self.work_outline_menu.open_mut()
+            && state.active != state.scrolled_to
+        {
+            if let Some(active) = state.active {
+                state.scroll.scroll_to_item(active);
+            }
+            state.scrolled_to = state.active;
+        }
         let state = self.work_outline_menu.get()?;
+        let scroll = state.scroll.clone();
         let position = state.position;
         let focus = state.focus.clone();
         let page = state.page;
         let closing = self.work_outline_menu.closing_since();
         let rows = self.work_outline_menu_rows(cx);
         let theme = Theme::of(cx).for_popup();
-        let mut card = popover::popover_card(&theme)
+        // Never taller than the window: the list scrolls instead (the item
+        // menu runs past 1000 px).
+        let max_h = window.viewport_size().height - px(MENU_WINDOW_MARGIN);
+        let mut list = popover::menu_scroll_list("outline-menu-list", &scroll)
+            .flex()
+            .flex_col()
+            .gap(px(popover::MENU_GAP))
+            .max_h(max_h);
+        for (ix, row) in rows.into_iter().enumerate() {
+            // One child per entry, so the scroll handle's item index is the
+            // entry index.
+            list = list.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(popover::MENU_GAP))
+                    .when(row.separator_before, |el| el.child(popover::menu_separator(&theme)))
+                    .child(menu_row(ix, row, page, &theme, cx)),
+            );
+        }
+        let card = popover::popover_card(&theme)
             .w(px(264.0))
             .flex()
             .flex_col()
@@ -754,13 +794,8 @@ impl Shell {
             }))
             .on_mouse_down_out(
                 cx.listener(|this, _, window, cx| this.dismiss_work_outline_menu(window, cx)),
-            );
-        for (ix, row) in rows.into_iter().enumerate() {
-            if row.separator_before {
-                card = card.child(popover::menu_separator(&theme));
-            }
-            card = card.child(menu_row(ix, row, page, &theme, cx));
-        }
+            )
+            .child(popover::menu_scroll_host("outline-menu-host").child(list));
         Some(popover::menu_at(
             "work-outline-context-menu",
             position,
@@ -769,6 +804,10 @@ impl Shell {
         ))
     }
 }
+
+/// Window height the menu leaves free: the 8 px snap margin above and below
+/// plus the card's border and padding.
+const MENU_WINDOW_MARGIN: f32 = 32.0;
 
 fn menu_row(
     ix: usize,
@@ -886,7 +925,11 @@ mod tests {
             gpui_base::init(cx);
             cx.set_global(Theme::default());
             crate::app_menus::init(cx);
-            settings::init(settings::UiSettings::default(), &settings_dir, cx);
+            // These tests drive the Manager's own row; combining is tested in
+            // the model tests (`combined_role_*`).
+            let mut ui_settings = settings::UiSettings::default();
+            ui_settings.combine_role_with_item = false;
+            settings::init(ui_settings, &settings_dir, cx);
             // The chat route renders the transcript too.
             crate::history::init(
                 Default::default(),
@@ -1146,9 +1189,10 @@ mod tests {
         })
     }
 
-    const ITEM_ENTRIES: [&str; 24] = [
+    const ITEM_ENTRIES: [&str; 25] = [
         "open-details",
         "start-chat",
+        "set-role",
         "rename",
         "new-sibling",
         "new-child",
@@ -1172,6 +1216,30 @@ mod tests {
         "redo",
         "recent-changes",
     ];
+
+    /// In a short window the item menu stays inside it and scrolls; Set Role…
+    /// sits near the top, and End brings the last entry into view.
+    #[gpui::test]
+    fn item_menu_fits_a_short_window_and_scrolls(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = crate::work_outline::store::fixture_snapshot("s1");
+        let (_shell, _outline, _calls, cx) = menu_shell(cx, dir.path(), fixture);
+        cx.simulate_resize(gpui::size(px(1000.0), px(600.0)));
+        cx.run_until_parked();
+        right_click(cx, &row_key::item("s1", API));
+        let menu = cx.debug_bounds("outline-menu").expect("the card renders");
+        assert!(menu.top() >= px(0.0) && menu.bottom() <= px(600.0), "menu {menu:?} fits the window");
+        let set_role = cx.debug_bounds("outline-menu-set-role").expect("Set Role… renders");
+        assert!(set_role.bottom() <= menu.bottom(), "Set Role… is in view without scrolling");
+        press(cx, "end");
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear();
+        });
+        cx.run_until_parked();
+        let last = cx.debug_bounds("outline-menu-recent-changes").expect("the last entry renders");
+        assert!(last.bottom() <= menu.bottom() + px(1.0), "End scrolls {last:?} into {menu:?}");
+    }
 
     /// Right-click selects the row and opens its menu; invalid actions are
     /// greyed out with the reason; Escape closes and hands focus back.
@@ -1334,6 +1402,7 @@ mod tests {
             state: mast_proto::StandingRoleState::Idle,
             worker_model: None,
             read_only: None,
+            disabled_at_ms: None,
         });
         let (shell, _outline, _calls, cx) = menu_shell(cx, dir.path(), fixture);
         let manager = selector(format!("outline-row-{}", row_key::manager("s1", API)));
@@ -1389,6 +1458,7 @@ mod tests {
             state: mast_proto::StandingRoleState::Idle,
             worker_model: None,
             read_only: None,
+            disabled_at_ms: None,
         };
         let move_under = |shell: &Entity<Shell>, cx: &mut gpui::VisualTestContext| {
             ids(shell, cx).into_iter().filter(|id| id.starts_with("move-under-chat")).collect::<Vec<_>>()
@@ -2667,6 +2737,7 @@ mod tests {
             state: mast_proto::StandingRoleState::Idle,
             worker_model: None,
             read_only: None,
+            disabled_at_ms: None,
         });
         let (shell, outline, _calls, cx) = menu_shell(cx, dir.path(), fixture);
         shell.update(cx, |shell, _| {
@@ -2742,12 +2813,9 @@ mod tests {
     fn manager_placeholder_context_menu_starts_manager(cx: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let mut fixture = crate::work_outline::store::fixture_snapshot("s1");
-        fixture
-            .items
-            .iter_mut()
-            .find(|item| item.id == API)
-            .unwrap()
-            .is_project = true;
+        let api = fixture.items.iter_mut().find(|item| item.id == API).unwrap();
+        api.is_project = true;
+        api.coordination = Some(mast_proto::ProjectCoordination::Manager { delegate: true });
         let (shell, outline, _calls, cx) = menu_shell(cx, dir.path(), fixture);
 
         let manager_key = row_key::manager("s1", API);

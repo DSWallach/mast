@@ -43,6 +43,11 @@ pub const KIND_REVIEW_DRAFTS: &str = "reviewDrafts";
 pub const KIND_DIFF_REVIEW_STATE: &str = "diffReviewState";
 pub const KIND_SESSIONS: &str = "sessions";
 pub const KIND_PREFERENCES: &str = "preferences";
+/// Daily Briefing row kinds (shapes in `mast_proto::briefing`).
+pub use mast_proto::briefing::{
+    BRIEFING_KINDS, KIND_BRIEFING_BINDING, KIND_BRIEFING_EDITION, KIND_BRIEFING_FEED,
+    KIND_BRIEFING_SETTINGS,
+};
 
 /// Readiness only; membership and order live on individual pins.
 pub const SIDEBAR_PINS_STATE_ID: &str = "sidebarPins";
@@ -51,6 +56,7 @@ pub const KIND_SIDEBAR_PINS: &str = "sidebarPins";
 type RegistryUpdate = (&'static str, String, OpKind, BTreeMap<String, Value>);
 pub mod artifacts;
 mod orchestration_states;
+pub mod briefing_rows;
 pub mod project_document_inventory;
 mod chat_diff_targets;
 mod commit_provenance;
@@ -67,7 +73,9 @@ mod sidebar_pins;
 mod sidebar_sections;
 mod standing_roles;
 pub mod user_config;
-pub use standing_roles::KIND_STANDING_ROLES;
+pub use standing_roles::{
+    KIND_STANDING_ROLES, MAX_SPACE_MANAGER_OPERATION_ID_LEN, SpaceManagerDisablePending, SpaceManagerToggle,
+};
 pub mod work_outline;
 pub use work_outline::{
     KIND_INSTRUCTION_REVISION_APPLICATIONS, KIND_INSTRUCTION_REVISIONS,
@@ -438,6 +446,41 @@ struct PersistedState {
     pending: Vec<PendingBatch>,
 }
 
+/// Borrowing twin of [`PersistedState`] for [`RegistryDoc::to_bytes`]: same
+/// fields in the same order, so the bytes are identical.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedStateRef<'a> {
+    v: u32,
+    resync_epoch: u32,
+    device_id: &'a str,
+    server_seq: u64,
+    gc_floor: u64,
+    clock: &'a HlcClock,
+    rows: RowsRef<'a>,
+    pending: &'a [PendingBatch],
+}
+
+struct RowsRef<'a>(&'a HashMap<String, HashMap<String, RegistryRow>>);
+
+impl Serialize for RowsRef<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.values().flat_map(|by_id| by_id.values()))
+    }
+}
+
+/// See [`RegistryDoc::persist_mark`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PersistMark {
+    generation: u64,
+    server_seq: u64,
+    gc_floor: u64,
+    clock_ms: i64,
+    clock_counter: u32,
+    pending: usize,
+    batches_written: u64,
+}
+
 /// The local registry replica. Pure data — no I/O, no async; the transport
 /// (`mast_sync::RegistryClient`) and the engine host drive it under a lock.
 pub struct RegistryDoc {
@@ -566,21 +609,36 @@ impl RegistryDoc {
 
     // (see PersistedState::resync_epoch)
 
-    pub fn to_bytes(&self) -> Result<Vec<u8>, DocError> {
-        let rows = self
-            .authoritative
-            .values()
-            .flat_map(|m| m.values().cloned())
-            .collect();
-        let state = PersistedState {
-            v: 1,
-            resync_epoch: CURRENT_RESYNC_EPOCH,
-            device_id: self.device_id.clone(),
+    /// Cheap fingerprint of everything [`Self::to_bytes`] writes. Every row,
+    /// cursor or queue change bumps [`Self::generation`]. The clock and queue
+    /// length are included too, because minting an HLC moves the clock
+    /// without a row write. Equal marks mean equal snapshots, so a host can
+    /// skip re-encoding and rewriting a snapshot that is already on disk.
+    pub fn persist_mark(&self) -> PersistMark {
+        PersistMark {
+            generation: self.generation,
             server_seq: self.server_seq,
             gc_floor: self.gc_floor,
-            clock: self.clock.clone(),
-            rows,
-            pending: self.pending.clone(),
+            clock_ms: self.clock.last_ms,
+            clock_counter: self.clock.counter,
+            pending: self.pending.len(),
+            batches_written: self.batches_written,
+        }
+    }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>, DocError> {
+        // Serialized by reference: the registry is tens of MB, and a deep
+        // clone of every row doubled the allocation and the time the caller
+        // holds the registry lock. The bytes match `PersistedState`.
+        let state = PersistedStateRef {
+            v: 1,
+            resync_epoch: CURRENT_RESYNC_EPOCH,
+            device_id: &self.device_id,
+            server_seq: self.server_seq,
+            gc_floor: self.gc_floor,
+            clock: &self.clock,
+            rows: RowsRef(&self.authoritative),
+            pending: &self.pending,
         };
         Ok(serde_json::to_vec(&state)?)
     }
@@ -1332,6 +1390,9 @@ impl RegistryDoc {
         let item_ids: Vec<&str> = outline_keys.iter().filter_map(|(kind, id)| (*kind == work_outline::KIND_WORK_ITEMS).then_some(id.as_str())).collect();
         let inventory_ids = self.project_document_inventory_rows_of_space(space_id, &item_ids);
         let orchestration_ids = self.orchestration_state_rows_of_space(space_id);
+        // Its briefing settings and editions (bindings and feeds belong to
+        // their execution devices; see `briefing_rows_of_space`).
+        let briefing_keys = self.briefing_rows_of_space(space_id);
         let mut keys: Vec<(&str, &str)> = Vec::with_capacity(
             chat_ids.len() * 2 + pr_link_ids.len() + diff_target_ids.len() + outline_keys.len() + 1,
         );
@@ -1352,6 +1413,9 @@ impl RegistryDoc {
             keys.push((KIND_ORCHESTRATION_STATES, id));
         }
         for (kind, id) in &outline_keys {
+            keys.push((kind, id));
+        }
+        for (kind, id) in &briefing_keys {
             keys.push((kind, id));
         }
         keys.push((KIND_SPACES, space_id));
@@ -1693,6 +1757,23 @@ impl RegistryDoc {
         stale.into_iter().map(|(chat, _)| chat).collect()
     }
 
+    /// Move every chat whose parent is `from` under `to`, leaving no hand-off
+    /// provenance (a role holder's item completed: its children go up one
+    /// level). Idempotent: a second call finds nothing under `from`.
+    pub fn reparent_chat_children(&mut self, from: &str, to: &str) -> Vec<String> {
+        if from == to || !matches!(self.chat(to), Ok(Some(_))) {
+            return Vec::new();
+        }
+        let moved: Vec<String> = self.read_chats().unwrap_or_default().into_iter()
+            .filter(|chat| chat.parent_chat_id.as_deref() == Some(from))
+            .map(|chat| chat.id)
+            .collect();
+        for chat in &moved {
+            self.write(KIND_CHATS, chat, OpKind::Update, fields([("parentChatId", json!(to))]));
+        }
+        moved
+    }
+
     /// Reparent worker chats (including archived ones) and record the hand-off on the destination.
     pub fn hand_off_chat_children(
         &mut self,
@@ -1731,11 +1812,17 @@ impl RegistryDoc {
         if from == to || source.archived || destination.archived {
             return Err("hand-off requires two distinct, active chats".into());
         }
-        if source.space_id.is_none() || source.space_id != destination.space_id {
-            return Err("chats must belong to the same Space".into());
-        }
-        if !self.chats_share_project(source.space_id.as_deref().unwrap(), from, to) {
-            return Err("chats must belong to the same project".into());
+        // Two chats with no Space on one device: the engine hands off only
+        // the Mast Manager this way.
+        let spaceless = has_no_space(&source) && has_no_space(&destination)
+            && source.device_id == destination.device_id;
+        if !spaceless {
+            if source.space_id.is_none() || source.space_id != destination.space_id {
+                return Err("chats must belong to the same Space".into());
+            }
+            if !self.chats_share_project(source.space_id.as_deref().unwrap(), from, to) {
+                return Err("chats must belong to the same project".into());
+            }
         }
         let mut ancestor = destination.parent_chat_id.as_deref();
         let chats = self.read_chats().map_err(|e| e.to_string())?;
@@ -2601,6 +2688,11 @@ fn row_to<T: serde::de::DeserializeOwned>(row: &RegistryRow) -> Option<T> {
 // SessionStatus needs to serialize to the same strings the loro doc used
 // ("idle"/"working"/…) — mast_proto's serde derives already use camelCase;
 // the compile-time check lives in the tests below.
+
+/// A chat with no Space: none, or an empty id, as the engine reads it.
+fn has_no_space(chat: &Chat) -> bool {
+    chat.space_id.as_deref().is_none_or(str::is_empty)
+}
 
 #[cfg(test)]
 mod tests;
