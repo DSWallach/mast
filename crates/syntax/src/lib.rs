@@ -157,10 +157,9 @@ pub fn enclosing_symbols(source: &str, path: &str, lines: &[u32]) -> Vec<Option<
         let point = tree_sitter::Point::new(line.saturating_sub(1) as usize, 0);
         let mut node = tree.root_node().descendant_for_point_range(point, point)?;
         loop {
-            if matches!(node.kind(), "function_item" | "function_definition" | "function_declaration" | "method_definition" | "method_declaration" | "class_definition" | "class_declaration" | "struct_item" | "interface_declaration") {
-                if let Some(name) = node.child_by_field_name("name").and_then(|name| name.utf8_text(source.as_bytes()).ok()) {
-                    return Some(name.to_owned());
-                }
+            if matches!(node.kind(), "function_item" | "function_definition" | "function_declaration" | "method_definition" | "method_declaration" | "class_definition" | "class_declaration" | "struct_item" | "interface_declaration")
+                && let Some(name) = node.child_by_field_name("name").and_then(|name| name.utf8_text(source.as_bytes()).ok()) {
+                return Some(name.to_owned());
             }
             node = node.parent()?;
         }

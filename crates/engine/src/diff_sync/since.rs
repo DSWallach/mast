@@ -260,11 +260,10 @@ fn chunk_path(chunk: &str) -> String {
                 let path = unquote(path);
                 return path.strip_prefix("b/").unwrap_or(&path).to_owned();
             }
-        } else if let Some(path) = line.strip_prefix("--- ") {
-            if path != "/dev/null" {
-                let path = unquote(path);
-                fallback = Some(path.strip_prefix("a/").unwrap_or(&path).to_owned());
-            }
+        } else if let Some(path) = line.strip_prefix("--- ")
+            && path != "/dev/null" {
+            let path = unquote(path);
+            fallback = Some(path.strip_prefix("a/").unwrap_or(&path).to_owned());
         }
     }
     fallback.unwrap_or_else(|| {

@@ -46,7 +46,9 @@ Chats on Antigravity, Grok, Devin, Hermes, Pi and opencode tag a quota error the
 
 ## Quota cap modes
 
-Cap modes apply when a worker is launched (a child chat started by a Manager or Lead). Before it starts, the quota broker checks its provider. **Balanced failover** moves the launch to the provider with the most room if the asked-for one would pass its hard cap, and refuses it only when none has room. **Pinned freeze** keeps the provider and refuses the launch with a message naming the usage and cap, so you can checkpoint and retry after the window resets. A new worker needs a fresh provider reading. A signed-out account, an unknown reading or a local estimate cannot authorize the launch. Each launch reserves a small share of the provider until the next reading includes it. The broker polls in the background only while a Manager or worker is running, and otherwise shows the last readings. Moving work between providers while it runs, and notifications, are not done yet.
+Cap modes apply when a worker is launched (a child chat started by a Manager or Lead). Before it starts, the quota broker checks its provider. **Balanced failover** moves the launch to the provider with the most room if the asked-for one would pass its hard cap, and refuses it only when none has room. **Pinned freeze** keeps the provider and refuses the launch with a message naming the usage and cap, so you can checkpoint and retry after the window resets. A new worker needs a fresh provider reading. A signed-out account, an unknown reading or a local estimate cannot authorize the launch. Each launch reserves its expected cost until the next reading includes it. The cost depends on the kind of turn (a worker turn costs more than a reviewer turn, a message you write more than a steer) and on the model (a Fable turn costs several times a Sonnet turn), and it is counted against each window as its share of that window, so it is a larger share of a 5-hour window than of a week. The broker polls in the background only while a Manager or worker is running, and otherwise shows the last readings. Moving work between providers while it runs, and notifications, are not done yet.
+
+If Claude's usage endpoint rate-limits a check, the broker keeps using its last good reading. For the first 10 minutes it counts as fresh. After that, up to an hour old, it still admits a launch if usage plus a staleness margin stays under the hard cap. The margin is 10% of a 5-hour window for each hour of age, a smaller share of a weekly window. Launches admitted since that reading stay counted until a new reading arrives. A window reset, sign-out, rejected credentials or a login change drops the reading. This applies only to Claude's rate-limited usage checks; any other failed check holds launches until a good reading returns.
 
 Quota is decided on the host that runs the work, from that host's own readings and reservations. Each login on the host is read separately: the Default login, and every per-project login a chat on this host uses. They keep separate budgets unless they are the same provider account. A paired device that is offline or only saved changes nothing here, and work sent from another device is checked on the host that runs it. Two hosts signed in to the same account may both see the account's usage; neither counts the other's in-flight work.
 
@@ -70,19 +72,6 @@ The caps only ever stop work that agents start: messages from other chats, auto-
 The hard and freeze caps must each stay above the soft cap. The hard cap applies in both modes. Pinned freeze uses the lower of a provider's hard cap and the freeze cap. The usage bars mark the effective limit for the selected mode.
 
 ### Headroom bars
-
-If Claude's usage endpoint rate limits a probe, the broker can keep its last
-successful reading (or seed a cold broker from the token gate's verified last
-good reading for the same login generation) for up to `reservation_ttl`
-(normally 10 minutes, capped at 15 minutes) from the original observation,
-including time spent in the account cache. Keeping the grace window within
-`reservation_ttl` guarantees every launch admitted during throttling stays
-reserved against the cached sample until the reading expires. Retries do not
-renew that age. A window reset, sign-out, rejected credentials, or a detected
-login change invalidates the reading. Expired windows disappear from the
-headroom bars and cannot authorize delivery. This exception applies only to
-verified Claude usage-endpoint throttling; other failed probes still hold
-delivery until a valid reading returns. Genuine cap denials remain in force.
 
 Under each slider are that provider's usage windows, read by the quota broker from the sign-in the provider's own app is using (normally every 90 seconds, 180 for Antigravity, or earlier at a known reset). If a provider can't be read, the section shows a single bar, **Estimated**: local usage scaled from the last reading of the past 5 hours by the tokens Mast has recorded since; with no such reading it shows "Usage unavailable". Until the broker answers, or if the chosen device runs an older Mast, the bars show the same windows as the account rows. A window is a bar with a small tick at the provider's effective cap, how much is used, and how much room is left before the cap ("23% left to cap"). A bar turns amber when it is within 10 points of the cap, and red, reading "over cap by 4%", once it passes it. Windows the provider reports per model, such as a Sonnet or Opus limit, are listed under **Per model**. Dragging a slider moves the ticks at once, before you save. A provider with no usage reading shows "Usage unavailable".
 

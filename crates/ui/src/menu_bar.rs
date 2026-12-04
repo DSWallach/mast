@@ -151,7 +151,7 @@ pub fn lamp_rgba(glyph: Glyph) -> Vec<u8> {
     let base = (GLYPH_PX + BAR_H) / 2; // bars stand on a shared baseline, centred vertically
     for (i, level) in glyph.bars.levels().enumerate() {
         let x0 = GLYPH_PX + BAR_LEAD + i as u32 * (BAR_W + BAR_GAP);
-        let filled = (BAR_H * u32::from(level.min(100)) / 100).max(BAR_MIN_H).min(BAR_H);
+        let filled = (BAR_H * u32::from(level.min(100)) / 100).clamp(BAR_MIN_H, BAR_H);
         for dx in 0..BAR_W {
             for dy in 0..BAR_H {
                 let y = base - 1 - dy;
@@ -1249,6 +1249,7 @@ pub fn take_events() -> Option<futures::channel::mpsc::UnboundedReceiver<MenuEve
     platform::take_events()
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // used by the macOS menu bar and by tests
 fn glyph_png(glyph: Glyph) -> Vec<u8> {
     let mut out = Vec::new();
     let mut encoder = png::Encoder::new(&mut out, glyph_width(glyph), GLYPH_PX);
@@ -1271,6 +1272,7 @@ fn glyph_png(glyph: Glyph) -> Vec<u8> {
 /// that differ nearly every tick; the menu is therefore rebuilt only while it
 /// is open or when it next opens, never while it is closed.
 #[derive(Debug, Default)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // used by the macOS menu bar and by tests
 pub(crate) struct MenuSync {
     glyph: Option<Glyph>,
     tooltip: Option<String>,
@@ -1281,12 +1283,14 @@ pub(crate) struct MenuSync {
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // used by the macOS menu bar and by tests
 pub(crate) struct SyncPlan {
     pub set_icon: bool,
     pub set_tooltip: bool,
     pub rebuild_menu: bool,
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // used by the macOS menu bar and by tests
 impl MenuSync {
     pub(crate) fn apply(&mut self, view: &MenuView) -> SyncPlan {
         let set_icon = self.glyph != Some(view.glyph);

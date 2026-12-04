@@ -117,6 +117,7 @@ impl Changes {
 
     /// The files and hunk identities reviews anchor to: the full PR diff, even
     /// while the delta is shown. `None` while the full diff is still loading.
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     pub(super) fn review_files(&self) -> Option<(Arc<Vec<FileDiff>>, Arc<Vec<Vec<String>>>)> {
         if !self.rereview_active() {
             let parsed = self.parsed.as_ref()?;
@@ -130,6 +131,7 @@ impl Changes {
     }
 
     /// Full-diff identities for `head`, if known.
+    #[allow(dead_code)] // no caller yet
     pub(super) fn full_identities_for(&self, head: &str) -> Option<&Vec<Vec<String>>> {
         self.full_identities
             .as_ref()

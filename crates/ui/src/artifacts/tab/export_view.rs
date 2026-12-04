@@ -267,6 +267,7 @@ impl ArtifactTab {
         );
     }
 
+    #[allow(clippy::too_many_arguments)] // flat parameters; a params struct would reshape every caller
     fn save_export(
         &mut self,
         format: ExportFormat,

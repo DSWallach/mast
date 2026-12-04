@@ -446,6 +446,7 @@ impl Rig {
         mast_doc::materialize_work_outline(space, &inputs)
     }
 
+    #[allow(clippy::wrong_self_convention)] // test helper: "a change from Linear", not a constructor
     async fn from_linear(&self, op: &str, parent: Option<&str>, identifier: &str) -> String {
         let node = self.mock.state.lock().unwrap().issues[identifier].clone();
         let mut params = json!({

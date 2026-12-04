@@ -42,6 +42,7 @@ pub(crate) fn post_request(title: &str, body: &str, target: &str, actions: &[(St
     }
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // used by the macOS notifications and by tests
 fn decision_identifier(decision: &crate::menu_bar::RequestDecision) -> String {
     use crate::menu_bar::RequestDecision;
     match decision {

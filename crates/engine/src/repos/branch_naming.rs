@@ -13,27 +13,6 @@ pub(crate) fn is_owned_branch_of(branch: &str, folder: &str) -> bool {
     branch.strip_prefix(BRANCH_PREFIX) == Some(folder)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_mast_prefixed_branches_are_owned() {
-        assert!(is_owned_branch("mast/swift-otter"));
-        for b in [
-            "v0.3.0",
-            "int/v0.3.0/x",
-            "work/v030-x",
-            "zeron/swift-otter",
-            "refs/mast/pr/9/head",
-            "refs/mast/int/x",
-        ] {
-            assert!(!is_owned_branch(b), "{b}");
-        }
-        assert!(!is_owned_branch_of("zeron/swift-otter", "swift-otter"));
-    }
-}
-
 pub(super) const ADJECTIVES: &[&str] = &[
     "swift", "calm", "bright", "bold", "keen", "brave", "clever", "lucky", "quiet", "warm", "cool",
     "sharp", "gentle", "vivid", "amber", "cobalt",
@@ -65,4 +44,25 @@ pub fn worktree_branch_from_title(title: &str) -> String {
         "{BRANCH_PREFIX}{}",
         if slug.is_empty() { "update" } else { slug }
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_mast_prefixed_branches_are_owned() {
+        assert!(is_owned_branch("mast/swift-otter"));
+        for b in [
+            "v0.3.0",
+            "int/v0.3.0/x",
+            "work/v030-x",
+            "zeron/swift-otter",
+            "refs/mast/pr/9/head",
+            "refs/mast/int/x",
+        ] {
+            assert!(!is_owned_branch(b), "{b}");
+        }
+        assert!(!is_owned_branch_of("zeron/swift-otter", "swift-otter"));
+    }
 }

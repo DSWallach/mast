@@ -41,6 +41,8 @@
 //! non-forced lists in between; after that, and after a restart, the last
 //! fresh reading up to 30 minutes old.
 
+#![allow(clippy::result_large_err)] // ProbeError is returned by value across the probe/broker APIs; boxing it reshapes every caller
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -547,11 +549,10 @@ impl AgentAccounts {
             }
             HarnessId::Antigravity => {
                 if mast_harness::antigravity_cli_path().is_some() {
-                    if detect_antigravity_email().is_some() {
-                        LocalSignInStatus::SignedIn
-                    } else if mast_harness::antigravity_home()
-                        .map(|h| h.join("antigravity-cli").exists())
-                        .unwrap_or(false)
+                    if detect_antigravity_email().is_some()
+                        || mast_harness::antigravity_home()
+                            .map(|h| h.join("antigravity-cli").exists())
+                            .unwrap_or(false)
                     {
                         LocalSignInStatus::SignedIn
                     } else {
@@ -2512,10 +2513,9 @@ impl AgentAccounts {
 
     async fn antigravity_usage(&self) -> Option<UsageSnapshot> {
         #[cfg(test)]
-        if let Ok(fake_json) = std::env::var("MAST_TEST_ANTIGRAVITY_USAGE_JSON") {
-            if let Ok(val) = serde_json::from_str(&fake_json) {
-                return parse_antigravity_usage(&val);
-            }
+        if let Ok(fake_json) = std::env::var("MAST_TEST_ANTIGRAVITY_USAGE_JSON")
+            && let Ok(val) = serde_json::from_str(&fake_json) {
+            return parse_antigravity_usage(&val);
         }
 
         if crate::driver_hooks::fake_usage().is_some() {
@@ -2523,6 +2523,7 @@ impl AgentAccounts {
         }
 
         let exe = mast_harness::antigravity_cli_path()?;
+        #[allow(clippy::disallowed_methods)] // absolute path from mast_harness::antigravity_cli_path
         let mut cmd = tokio::process::Command::new(exe);
         cmd.args(["--output-format", "json", "--print", "/usage"]);
         let child = cmd.output();
@@ -3246,6 +3247,7 @@ fn claude_usage_windows(body: &serde_json::Value) -> Option<UsageSnapshot> {
             windows.push(w);
         }
     }
+    claude_limit_windows(body, &mut windows);
     // The credit budget rides along with rate windows; alone it is not a
     // snapshot (the UI then says "Usage unavailable").
     if !windows.is_empty()
@@ -3279,6 +3281,84 @@ fn claude_usage_windows(body: &serde_json::Value) -> Option<UsageSnapshot> {
         stale_for: None,
         observed_age: Duration::ZERO,
     })
+}
+
+/// Weekly windows that Claude's usage endpoint reports only in its `limits`
+/// list, appended to `windows`. A model-scoped weekly limit, such as Fable's
+/// (`{"kind": "weekly_scoped", "scope": {"model": {"display_name": "Fable"}},
+/// "percent_precise": 2.9}`, seen 2026-12-03 with no `seven_day_fable` key),
+/// becomes a `"Fable Week"` window scoped to that family, so Fable chats are
+/// capped on it and other models are not. A family that a `seven_day_<x>` bucket
+/// already gave is not added twice. `weekly_all` fills in `"Week"` only when
+/// `seven_day` was missing. The limit is read whatever its `is_active` says, because
+/// an inactive limit can still fill. A limit with no model scope (a surface-only
+/// one, say) is skipped, because nothing yet says which work it limits.
+/// The family word of a Claude model name or id, capitalized: "Opus 4" and
+/// "claude-fable-5-1" give "Opus" and "Fable", so a limit matches every
+/// version of its family. `None` when the name has no word but "claude".
+fn claude_family_word(name: &str) -> Option<String> {
+    let word = name
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .find(|tok| {
+            !tok.is_empty()
+                && tok.chars().any(|c| c.is_ascii_alphabetic())
+                && !tok.eq_ignore_ascii_case("claude")
+                && !(tok.starts_with(['v', 'V']) && tok[1..].chars().all(|c| c.is_ascii_digit()))
+        })?
+        .to_ascii_lowercase();
+    let mut chars = word.chars();
+    let first = chars.next()?.to_ascii_uppercase();
+    Some(std::iter::once(first).chain(chars).collect())
+}
+
+fn claude_limit_windows(body: &serde_json::Value, windows: &mut Vec<ScopedUsageWindow>) {
+    let Some(limits) = body.get("limits").and_then(|v| v.as_array()) else {
+        return;
+    };
+    for limit in limits {
+        let Some(used) = limit
+            .get("percent_precise")
+            .and_then(|v| v.as_f64())
+            .or_else(|| limit.get("percent").and_then(|v| v.as_f64()))
+        else {
+            continue;
+        };
+        let (label, scope) = match limit.get("kind").and_then(|v| v.as_str()) {
+            Some("weekly_all") => {
+                if windows.iter().any(|w| w.label == "Week") {
+                    continue;
+                }
+                ("Week".to_string(), UsageWindowScope::AccountWide)
+            }
+            Some("weekly_scoped") => {
+                let model = limit.get("scope").and_then(|s| s.get("model"));
+                let Some(family) = model
+                    .and_then(|m| m.get("display_name").or_else(|| m.get("id")))
+                    .and_then(|v| v.as_str())
+                    .and_then(claude_family_word)
+                else {
+                    continue;
+                };
+                let family = family.as_str();
+                let known = windows.iter().any(|w| {
+                    matches!(&w.scope, UsageWindowScope::ModelFamily(f) if f.eq_ignore_ascii_case(family))
+                });
+                if known {
+                    continue;
+                }
+                (format!("{family} Week"), UsageWindowScope::ModelFamily(family.to_string()))
+            }
+            _ => continue,
+        };
+        windows.push(ScopedUsageWindow {
+            label,
+            used_fraction: (used / 100.0) as f32,
+            resets_at: parse_when(limit.get("resets_at")),
+            scope,
+            credit_budget_fraction: None,
+            models: Vec::new(),
+        });
+    }
 }
 
 /// The billing-cycle window from Cursor's `GetCurrentPeriodUsage`. The blended
@@ -4337,6 +4417,75 @@ mod tests {
             "extra_usage": { "is_enabled": true, "utilization": 50.0 }
         }))
         .is_none());
+    }
+
+    /// The 2026-12-03 live shape: Fable's weekly limit appears only in
+    /// `limits`, not as a `seven_day_fable` bucket.
+    #[test]
+    fn claude_usage_windows_read_a_model_scoped_weekly_limit_from_limits() {
+        let body = serde_json::json!({
+            "five_hour": null,
+            "seven_day": { "utilization": 23.0, "resets_at": "2026-12-04T07:00:00Z" },
+            "seven_day_opus": { "utilization": 40.0, "resets_at": "2026-12-04T07:00:00Z" },
+            "seven_day_sonnet": null,
+            "limits": [
+                { "kind": "weekly_all", "group": "weekly", "percent": 23, "percent_precise": 22.5,
+                  "resets_at": "2026-12-04T07:00:00Z", "scope": null, "is_active": true },
+                { "kind": "weekly_scoped", "group": "weekly", "percent": 3, "percent_precise": 2.9,
+                  "resets_at": "2026-12-04T06:59:59Z", "is_active": false,
+                  "scope": { "model": { "id": null, "display_name": "Fable" }, "surface": null } },
+                // Already given by `seven_day_opus`: not added twice.
+                { "kind": "weekly_scoped", "percent": 41,
+                  "scope": { "model": { "display_name": "opus" } } },
+                // No model scope, unknown kind, or no figure: skipped.
+                { "kind": "weekly_scoped", "percent": 5, "scope": { "model": null, "surface": "x" } },
+                { "kind": "monthly_scoped", "percent": 5, "scope": { "model": { "display_name": "Haiku" } } },
+                { "kind": "weekly_scoped", "scope": { "model": { "display_name": "Haiku" } } },
+            ],
+        });
+        let snapshot = claude_usage_windows(&body).expect("windows");
+        let rows: Vec<_> = snapshot
+            .windows
+            .iter()
+            .map(|w| (w.label.as_str(), (w.used_fraction * 1000.0).round() / 1000.0, &w.scope))
+            .collect();
+        let family = |name: &str| UsageWindowScope::ModelFamily(name.to_string());
+        assert_eq!(
+            rows,
+            [
+                ("Week", 0.23, &UsageWindowScope::AccountWide),
+                ("Opus Week", 0.4, &family("Opus")),
+                ("Fable Week", 0.029, &family("Fable")),
+            ]
+        );
+        assert_eq!(
+            snapshot.windows[2].resets_at,
+            Some("2026-12-04T06:59:59Z".parse::<chrono::DateTime<Utc>>().unwrap())
+        );
+        // A versioned name or the id fallback is cut to its family word.
+        for (model, label) in [
+            (serde_json::json!({ "display_name": "Opus 4" }), "Opus Week"),
+            (serde_json::json!({ "id": "claude-fable-5-1" }), "Fable Week"),
+        ] {
+            let body = serde_json::json!({
+                "limits": [{ "kind": "weekly_scoped", "percent": 7, "scope": { "model": model } }]
+            });
+            let snapshot = claude_usage_windows(&body).expect("windows");
+            assert_eq!(snapshot.windows[0].label, label);
+            assert_eq!(
+                snapshot.windows[0].scope,
+                family(label.trim_end_matches(" Week"))
+            );
+        }
+        assert_eq!(claude_family_word("claude v2"), None);
+        // Without `seven_day`, `weekly_all` stands in for the all-model week.
+        let body = serde_json::json!({
+            "limits": [{ "kind": "weekly_all", "percent": 23, "percent_precise": 22.5, "scope": null }]
+        });
+        let snapshot = claude_usage_windows(&body).expect("windows");
+        assert_eq!(snapshot.windows.len(), 1);
+        assert_eq!(snapshot.windows[0].label, "Week");
+        assert_eq!(snapshot.windows[0].scope, UsageWindowScope::AccountWide);
     }
 
     #[test]

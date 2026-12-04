@@ -1,4 +1,5 @@
 #[cfg(test)]
+#[allow(clippy::duplicate_mod)] // each test target shares the one isolation helper file
 #[path = "../../../test_support/isolation.rs"]
 mod test_isolation;
 

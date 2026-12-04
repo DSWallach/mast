@@ -437,6 +437,7 @@ pub(crate) fn capture_task_run(
     capture_task_run_with_build(ledger, workspace, usage, chat_id, at_end, end, link, None)
 }
 
+#[allow(clippy::too_many_arguments)] // flat parameters; a params struct would reshape every caller
 pub(super) fn capture_task_run_with_build(
     ledger: &ModelFitLedger,
     workspace: &crate::WorkspaceHost,

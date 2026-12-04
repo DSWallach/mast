@@ -271,6 +271,7 @@ mod tests {
             underline: None,
             strikethrough: None,
         };
+        #[allow(clippy::single_range_in_vec_init)] // one highlighted range, intended
         let painted = tint_runs(vec![run], &[2..5], bg);
         assert_eq!(
             painted.iter().map(|run| run.len).collect::<Vec<_>>(),

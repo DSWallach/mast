@@ -2504,6 +2504,7 @@ impl Tools {
     }
 
     /// Pick and perform the delivery the composer would.
+    #[allow(clippy::too_many_arguments)] // flat delivery inputs; a params struct would reshape every caller
     async fn deliver(
         &self,
         chat: &Chat,
@@ -3284,10 +3285,7 @@ fn passes_approval_safety_rails(argv: &[String]) -> bool {
             return false;
         }
     }
-    if program == "rg" && (argv.len() != 2 || argv[1].starts_with('-')) {
-        return false;
-    }
-    true
+    !(program == "rg" && (argv.len() != 2 || argv[1].starts_with('-')))
 }
 
 fn is_read_only_approval_probe(argv: &[String]) -> bool {

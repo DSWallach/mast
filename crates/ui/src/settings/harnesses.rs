@@ -168,7 +168,7 @@ impl SignInPhase {
     }
 }
 
-/// harnesses whose toggle runs the agent's own sign-in before switching on.
+// harnesses whose toggle runs the agent's own sign-in before switching on.
 
 impl HarnessesPage {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {

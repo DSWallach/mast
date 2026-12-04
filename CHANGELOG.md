@@ -1,5 +1,46 @@
 # Changelog
 
+## [0.3.10]
+
+- `scripts/desktop-gate.sh` averages CPU over 5 seconds instead of 30 (D-110). The window is one variable, `DESKTOP_GATE_SECS` (default 5); the thresholds are unchanged: memory at most 75%, CPU at most 190% of the 12 cores.
+
+## [0.3.9]
+
+- Desktop auto-prune: a slot whose build output changed recently is skipped only within a quiet window that shrinks as the volume fills. The window is 30 minutes with at least 50 GiB free, 10 minutes below 50 GiB, and 2 minutes below 25 GiB, where only the hard checks still apply: slot locks, running jobs, processes in the slot, and Cargo's own locks. Free space is measured again before each delete. Before this, back-to-back jobs kept every slot "recent", and `/mnt/rust-builds` ran down to 11 GiB. Each pass now ends with one line that lists every skipped slot and why.
+
+## [0.3.8]
+
+- Desktop builds: the slot policy is D-73 as amended by D-75. Slots `a`, `b` and `c` are the default, with targets on `/mnt/rust-builds`. The overflow slots `d` and `e` keep their targets on `/home` and take builds when the live gate passes and either `a`, `b` and `c` are all busy or `/mnt/rust-builds` is short on disk. Slot `f` is retired, and `remote-cargo.sh` refuses it like `g` and `h`.
+- `remote-cargo.sh --admit` measures the disk floor on the filesystem the slot's target really lives on.
+- The automatic desktop prune also cleans the `d` and `e` targets on `/home`, with its own thresholds. It still runs when `/mnt/rust-builds` is not mounted.
+- New `scripts/desktop-gate.sh` runs the D-25 live gate. CPU is measured in percent of the physical cores: busy means above 190% of the 12 cores, which is 95% of the 24 threads. I/O wait counts as idle. The memory limit stays at 75%. Only exit 0 permits a start.
+
+## [0.3.7]
+
+- Build: `cargo clippy --workspace --all-targets -- -D warnings` passes again on stable Rust 1.100 without pinning the toolchain. The lints are fixed mechanically, with no behaviour change. Where a fix would reshape a wire type or its callers, or behave differently on macOS, the lint is allowed on that one item with a one-line reason.
+
+## [0.3.6]
+
+- Manager hand-off: an automatic hand-off whose successor starts late now still moves the Manager role. It commits when the original chat's turn ends, or after 30 s, and the original chat's queued messages go to the successor. Moving the role and archiving the original chat happen in one step, so one item can no longer have two live Managers.
+- Manager hand-off: a manual hand-off cancels a parked automatic one instead of being refused. A parked hand-off resumes after the successor's parent has itself handed off. If it still can't finish, it is cancelled with a notice naming the chat that holds the role: the reservation is released, the unused successor archived, and Workers go back to the original chat.
+
+## [0.3.5]
+
+- Quota: when Claude's usage endpoint is rate-limited, a reading up to an hour old still admits launches if it fits under the hard cap with a staleness margin (10% of a 5-hour window per hour of age, scaled to the window). It no longer holds every launch once it is 10 minutes old. Launches taken since that reading stay counted until a new reading arrives, and the reroute note gives the reading's age and the margin.
+- Quota: Claude's Fable weekly limit is read from the usage endpoint as a "Fable Week" window. It caps Fable launches only and is shown with the other windows.
+- Quota: "in flight" in quota status is now the share of the limiting window, to four decimal places. Twenty Claude launches at 2% show as 5.5% of a week, not 40%.
+- Quota: each admitted turn reserves its expected cost by kind (worker, lead, manager, reviewer, your own message, steer, title) and model, instead of a flat 2%. A Fable turn reserves several times a Sonnet turn, and the cost is counted against each window from that window's real capacity, including the Fable weekly window. A steer into a running turn is now reserved too. The numbers are in `docs/design/quota-turn-costs.md`.
+- Quota: a message you send over the cap ("sent anyway") is no longer dropped when the chat's running turn ends just as it is delivered. It now starts a new turn.
+- Quota: "Earliest room" in a held launch's note no longer shows a time in the past. While a rate-limited reading is aged it counts the staleness margin, and launches kept past their reservation time count until the next poll.
+- Quota: a fresh reading from one login ends the extra reservation hold that an aged reading from another login on the same account kept.
+- Quota: a Claude model-scoped weekly limit named with a version ("Opus 4") or only by id ("claude-fable-5-1") is read as its family ("Opus Week", "Fable Week"), so it caps every version of that family.
+- Quota: a steer is reserved on the account its running turn was admitted on, not on the chat's pinned or default login.
+- Quota: a message sent anyway over the cap, whose send stopped before delivery (the running turn would not stop, or queued messages were being recovered), keeps its claim, so the retry goes out instead of being dropped as a replay.
+
+## [0.3.4]
+
+- Dev tooling: `scripts/desktop-auto-prune.py` and a systemd --user timer (`scripts/systemd/`) free the desktop build volume every 10 minutes. Below 100G free on /mnt/rust-builds it deletes build output (debug/, incremental/ caches, stale profiles) from the biggest idle slot targets until 200G is free, one directory at a time. It skips a slot whose remote-cargo lock is held, whose recorded job still runs, that a process uses (cwd or CARGO_TARGET_DIR, sccache excepted), whose Cargo lock is held, or whose output changed in the last 30 minutes. Runs are logged to /mnt/rust-builds/desktop-auto-prune.log; `--dry-run` only reports.
+
 ## [0.3.3]
 
 - Feature: a project's Manager or an admin chat can start, resume, stop and read the spec loop (stages S0-S7) with the new `spec_loop` tool. The loop never starts on its own, a stop finishes the stage in flight and saves a `halted` flag, and a start resumes from the saved stage. Closeout-side effects (lead merge, integrate, worktrees, archive, hand-off) are not wired to the engine yet and block the loop with a reason. See `docs/internal/spec-loop.md`.

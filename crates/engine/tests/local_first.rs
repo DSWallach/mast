@@ -138,6 +138,7 @@ impl Drop for ActiveSocket {
     }
 }
 
+#[allow(clippy::result_large_err)] // tungstenite's handshake callback signature
 async fn serve_daemon_edge(
     mut stream: tokio::net::TcpStream,
     active: Arc<Mutex<HashMap<String, usize>>>,

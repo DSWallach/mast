@@ -1,0 +1,11 @@
+[Unit]
+Description=Prune build output from idle Mast slot targets when /mnt/rust-builds or /home runs low
+# No RequiresMountsFor=/mnt/rust-builds: the /home pass (slots d e) must run without that disk. The
+# script refuses the /mnt pass itself when it is not mounted and then logs under ~/.local/state.
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I %h/.local/libexec/mast/desktop-auto-prune.py
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=1h

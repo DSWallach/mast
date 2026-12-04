@@ -220,13 +220,12 @@ fn print_attribution(report: &AttributionReport, runs: usize) {
     }
 }
 
+#[allow(clippy::manual_checked_ops)] // zero requests print "?"
 fn print_groups(title: &str, groups: &[TurnGroup]) {
     println!("\n== {title} ==");
     for g in groups {
         let share = |part: u64| {
-            (g.cache_known_input > 0)
-                .then(|| format!("{:.1}%", part as f64 * 100.0 / g.cache_known_input as f64))
-                .unwrap_or_else(|| "?".into())
+            if g.cache_known_input > 0 { format!("{:.1}%", part as f64 * 100.0 / g.cache_known_input as f64) } else { "?".into() }
         };
         println!(
             "{:<55} turns={:<4} input={:<11} out={:<9} median={:<9} p90={:<10} cacheRead={} cacheWrite={} (on {}/{} turns) perRequest={} requests={} peakMax={} toolBytes={}",
@@ -240,9 +239,7 @@ fn print_groups(title: &str, groups: &[TurnGroup]) {
             share(g.cache_write),
             g.cache_known_turns,
             g.turns,
-            (g.requests > 0)
-                .then(|| (g.request_known_input / g.requests).to_string())
-                .unwrap_or_else(|| "?".into()),
+            if g.requests > 0 { (g.request_known_input / g.requests).to_string() } else { "?".into() },
             g.requests,
             g.peak_context_max,
             g.tool_result_bytes

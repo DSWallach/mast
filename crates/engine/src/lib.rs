@@ -81,6 +81,7 @@ mod worker_swap;
 mod stale_needs_you;
 pub mod quota_admission;
 pub mod quota_broker;
+pub mod quota_costs;
 pub mod quota_probes;
 mod quota_override;
 pub mod quota_settings;
@@ -1048,12 +1049,11 @@ impl EngineCore {
                 .ok(),
             _ => None,
         };
-        if !soak && let (Some(queue), Some(ledger)) = (&merge_queue, model_fit) {
-            if let Err(error) = ledger.observe_merge_queue(
-                queue, workspace.clone(), artifacts.clone(), sessions.token_usage(),
-            ) {
-                tracing::warn!(%error, "model-fit queue capture unavailable");
-            }
+        if !soak && let (Some(queue), Some(ledger)) = (&merge_queue, model_fit)
+            && let Err(error) = ledger.observe_merge_queue(
+            queue, workspace.clone(), artifacts.clone(), sessions.token_usage(),
+        ) {
+            tracing::warn!(%error, "model-fit queue capture unavailable");
         }
         if !soak && let Some(queue) = &merge_queue {
             merge_queue::host::install(

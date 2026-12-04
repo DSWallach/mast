@@ -268,6 +268,9 @@ struct Inner {
     // Removed runs hand off under the transition fence; only the queue host
     // retires these entries after a checked flush under its drain lock.
     queued_steer_recovery: Mutex<HashMap<String, Vec<QueuedSteer>>>,
+    /// Claimed user-turn attempts whose message was never sent; see
+    /// `keep_undelivered_claim`.
+    undelivered_claims: Mutex<HashSet<String>>,
     /// Message outcomes currently crossing the fenced publication boundary.
     outcome_finalizing: Mutex<HashSet<(String, String)>>,
     /// chat_id → broadcast hub (retained across runs so subscribers survive turns).
@@ -464,6 +467,7 @@ fn skill_read_paths(call: &mast_proto::ToolCall, home: &std::path::Path) -> Vec<
 #[derive(Clone)]
 pub struct ChatStartNotice {
     pub enabled: Arc<dyn Fn() -> bool + Send + Sync>,
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     pub text: Arc<dyn Fn(&str) -> Option<String> + Send + Sync>,
 }
 
@@ -554,6 +558,7 @@ impl SessionsEngine {
                 transitions: Mutex::new(HashMap::new()),
                 status_publication: Mutex::new(()),
                 queued_steer_recovery: Mutex::new(HashMap::new()),
+                undelivered_claims: Mutex::new(HashSet::new()),
                 outcome_finalizing: Mutex::new(HashSet::new()),
                 hubs: Mutex::new(HashMap::new()),
                 statuses: Mutex::new(HashMap::new()),
@@ -668,7 +673,7 @@ impl SessionsEngine {
     }
 
     fn launch_context_profile(&self, chat_id: &str) -> Option<mast_proto::context_profile::ContextProfile> {
-        use mast_proto::{StandingRoleKind, TaskRole, context_profile::ProfileRole};
+        use mast_proto::context_profile::ProfileRole;
 
         let workspace = self.inner.workspace()?;
         let chat = workspace.chat(chat_id).ok().flatten()?;
@@ -689,23 +694,8 @@ impl SessionsEngine {
         }
         let role = if chat.parent_chat_id.is_none() {
             ProfileRole::Interactive
-        } else if let Some(standing) = workspace.standing_role_of_chat(chat_id) {
-            match standing.role {
-                StandingRoleKind::Manager => ProfileRole::Manager,
-                StandingRoleKind::Lead => ProfileRole::Lead,
-                StandingRoleKind::Assistant => ProfileRole::Interactive,
-            }
-        } else if workspace.peer_lead_item(chat_id).is_some() {
-            ProfileRole::Lead
-        } else if let Some(role) = workspace.chat_launch_role(chat_id).as_deref().and_then(ProfileRole::parse) {
-            role
         } else {
-            match workspace.chat_task_spec(chat_id, space_id).map(|spec| spec.task_class.role) {
-                Some(TaskRole::Reviewer) => ProfileRole::Reviewer,
-                Some(TaskRole::SpecAuditor) => ProfileRole::Verifier,
-                Some(TaskRole::LeadIntegrator | TaskRole::ArchitectPlanner) => ProfileRole::Coordinator,
-                _ => ProfileRole::Worker,
-            }
+            child_role(&workspace, chat_id, Some(space_id))
         };
         Some(profiles.for_role(role))
     }
@@ -1661,6 +1651,7 @@ impl SessionsEngine {
         self.dispatch_locked(chat_id, harness_id, request, message_id, startup_retry, retry_error, force_fresh, queued, retrying_run).await
     }
 
+    #[allow(clippy::too_many_arguments)] // flat parameters; a params struct would reshape every caller
     async fn dispatch_locked(
         &self,
         chat_id: &str,
@@ -1783,6 +1774,11 @@ impl SessionsEngine {
         let routed = lock(&self.inner.runs).get(chat_id).map(|h| {
             (h.run_id.clone(), h.steerable && h.runtime_config.can_route(harness_id, &request), h.quota_account)
         });
+        // A user turn claimed on the routed path whose live run closed before
+        // delivery. The claim stands, so the fresh start below goes out on it
+        // instead of claiming again (a second claim reads as a replay and
+        // drops the message).
+        let mut carried_claim: Option<String> = None;
         if let Some((run_id, can_route, warm_account)) = routed {
             if can_route {
                 let user_id = message_id.clone().unwrap_or_else(new_id);
@@ -1791,7 +1787,12 @@ impl SessionsEngine {
                 if quota.is_some() && active && !mid_turn {
                     return Err(EngineError::ProviderTurnBusy);
                 }
-                let permit = if let Some(quota) = quota.filter(|_| !mid_turn) {
+                let undelivered = quota.is_some()
+                    && !mid_turn
+                    && self.inner.take_undelivered_claim(command_id.as_deref().unwrap_or(&user_id));
+                let permit = if undelivered {
+                    None
+                } else if let Some(quota) = quota.filter(|_| !mid_turn) {
                     quota.claim_scoped(
                         SubmissionAttempt {
                             attempt_id: command_id.as_deref().unwrap_or(&user_id),
@@ -1799,6 +1800,7 @@ impl SessionsEngine {
                             chat_id,
                             command_id: command_id.as_deref(),
                             origin: request.origin,
+                            job: self.inner.turn_kind(chat_id),
                         },
                         harness_id,
                         request.model.as_deref(),
@@ -1812,11 +1814,11 @@ impl SessionsEngine {
                 } else {
                     None
                 };
-                if quota.is_some() && !mid_turn {
-                    self.inner.note_user_quota_warning(chat_id, command_id.as_deref().unwrap_or(&user_id));
-                }
+                let claimed_attempt = (quota.is_some() && !mid_turn)
+                    .then(|| command_id.as_deref().unwrap_or(&user_id).to_owned());
                 if quota.is_some()
                     && !mid_turn
+                    && !undelivered
                     && crate::quota_probes::provider_untracked(harness_id)
                 {
                     self.inner.note_provider_untracked(
@@ -1849,9 +1851,39 @@ impl SessionsEngine {
                 );
                 if !matches!(routed, Ok(true)) && let Some(permit) = permit {
                     permit.release();
+                    if let Some(attempt) = &claimed_attempt {
+                        self.inner.discard_user_quota_warning(attempt);
+                    }
                     return Err(routed.err().unwrap_or_else(|| EngineError::Other("The admitted turn's mailbox closed before delivery".into())));
                 }
-                if routed? {
+                let routed = match routed {
+                    Ok(routed) => routed,
+                    Err(error) => {
+                        if let Some(attempt) = &claimed_attempt {
+                            self.inner.discard_user_quota_warning(attempt);
+                        }
+                        return Err(error);
+                    }
+                };
+                if !routed {
+                    carried_claim = claimed_attempt.clone();
+                }
+                if routed {
+                    if let Some(attempt) = &claimed_attempt {
+                        self.inner.note_user_quota_warning(chat_id, attempt);
+                    }
+                    if mid_turn
+                        && let Some(quota) = quota
+                        && !self.inner.quota_overridden(chat_id)
+                    {
+                        quota.reserve_steer(
+                            harness_id,
+                            request.model.as_deref(),
+                            self.chat_account_pin(chat_id, harness_id).filter(|pin| !pin.is_empty()).as_deref(),
+                            warm_account,
+                            self.token_usage(),
+                        );
+                    }
                     if let Some(usage) = self.inner.token_usage.get() {
                         usage.set_trigger(chat_id, crate::token_usage::trigger_label(&request.prompt), true);
                     }
@@ -1862,12 +1894,19 @@ impl SessionsEngine {
             }
             // Closed mailbox, cancellation or a configuration change: retire
             // the live child before replacing it.
-            self.interrupt(chat_id).await?;
-            if self.is_live(chat_id, &run_id) {
+            let interrupted = self.interrupt(chat_id).await;
+            if interrupted.is_err() || self.is_live(chat_id, &run_id) {
+                if let Some(attempt) = carried_claim.take() {
+                    self.inner.keep_undelivered_claim(attempt);
+                }
+                interrupted?;
                 return Err(EngineError::Other("The previous run has not stopped".into()));
             }
         }
         if queued.is_some() && self.has_queued_steer_recovery(chat_id) {
+            if let Some(attempt) = carried_claim.take() {
+                self.inner.keep_undelivered_claim(attempt);
+            }
             return Err(EngineError::Other("Queued messages are still being recovered for review".into()));
         }
 
@@ -1970,6 +2009,7 @@ impl SessionsEngine {
             let (tx, rx) = oneshot::channel();
             (Some(PendingTurnAdmission {
                 gate: quota.clone(), command_id, account_id: quota_account, queued: queued.is_some(),
+                claimed_attempt: carried_claim.take(),
                 queued_prompt: queued.as_ref().map(|_| QueuedSteer::note_text(queued.as_ref(), &shown_prompt).to_owned()),
                 result: tx,
             }), Some(rx))
@@ -2339,6 +2379,16 @@ impl SessionsEngine {
         self.inner.agent_tokens.manager_status().test_hook("after_steer_fence", chat_id);
         self.inner.mirror_status(chat_id);
         Ok(true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn keep_undelivered_claim(&self, attempt_id: &str) {
+        self.inner.keep_undelivered_claim(attempt_id.to_owned());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_undelivered_claim(&self, attempt_id: &str) -> bool {
+        self.inner.take_undelivered_claim(attempt_id)
     }
 
     pub(crate) fn has_queued_steer_recovery(&self, chat_id: &str) -> bool {
@@ -3248,6 +3298,20 @@ impl Inner {
 
     /// Drop the pending warning of a user turn that was admitted but never
     /// went out, so the map does not keep it.
+    /// Keep a claim whose message went out on none of the send paths (the
+    /// live run would not stop, or queued messages were being recovered).
+    /// The attempt stays claimed in the store, so the retry must go out on it
+    /// instead of claiming again, which reads as a replay and drops it. Its
+    /// "sent anyway" warning stays for the retry to show.
+    fn keep_undelivered_claim(&self, attempt_id: String) {
+        lock(&self.undelivered_claims).insert(attempt_id);
+    }
+
+    /// Whether `attempt_id` is a kept claim, consuming it.
+    fn take_undelivered_claim(&self, attempt_id: &str) -> bool {
+        lock(&self.undelivered_claims).remove(attempt_id)
+    }
+
     fn discard_user_quota_warning(&self, attempt_id: &str) {
         if let Some(gate) = self.turn_gate() {
             let _ = gate.take_user_warning(attempt_id);
@@ -3481,12 +3545,11 @@ impl Inner {
         // it and a new wait keeps what it recorded (todo progress, last completed turn).
         let persisted = if live { None } else { self.workspace().and_then(|workspace| workspace.session(chat_id)) };
         if !live && wait.is_none() {
-            if let (Some(workspace), Some(mut row)) = (self.workspace(), persisted) {
-                if row.job_wait.is_some() {
-                    row.job_wait = None;
-                    row.updated_at = Utc::now();
-                    workspace.record_session(&row);
-                }
+            if let (Some(workspace), Some(mut row)) = (self.workspace(), persisted)
+                && row.job_wait.is_some() {
+                row.job_wait = None;
+                row.updated_at = Utc::now();
+                workspace.record_session(&row);
             }
             return;
         }
@@ -3779,6 +3842,40 @@ impl Inner {
 
     fn workspace(&self) -> Option<crate::workspace_host::WorkspaceHost> {
         self.doc_host().and_then(|host| host.workspace().cloned())
+    }
+
+    /// The kind of job a chat's agent-led turns do, for sizing their quota
+    /// reservation. A top-level chat counts as a Manager when it holds that
+    /// standing role and as a user conversation otherwise.
+    fn turn_kind(&self, chat_id: &str) -> crate::quota_costs::TurnKind {
+        use crate::quota_costs::TurnKind;
+        use mast_proto::{StandingRoleKind, context_profile::ProfileRole};
+
+        let Some(workspace) = self.workspace() else {
+            return TurnKind::Worker;
+        };
+        let Some(chat) = workspace.chat(chat_id).ok().flatten() else {
+            return TurnKind::Worker;
+        };
+        let role = if chat.parent_chat_id.is_none() {
+            match workspace.standing_role_of_chat(chat_id).map(|standing| standing.role) {
+                Some(StandingRoleKind::Manager) => ProfileRole::Manager,
+                Some(StandingRoleKind::Lead) => ProfileRole::Lead,
+                _ => ProfileRole::Interactive,
+            }
+        } else {
+            child_role(&workspace, chat_id, chat.space_id.as_deref())
+        };
+        match role {
+            ProfileRole::Worker => TurnKind::Worker,
+            ProfileRole::Verifier => TurnKind::Verifier,
+            ProfileRole::Reviewer => TurnKind::Reviewer,
+            ProfileRole::Coordinator => TurnKind::Coordinator,
+            ProfileRole::Lead => TurnKind::Lead,
+            ProfileRole::Manager => TurnKind::Manager,
+            ProfileRole::Title => TurnKind::Optional,
+            ProfileRole::Interactive => TurnKind::UserMessage,
+        }
     }
 
     /// Whether an "ignore quota limits" override covers `chat_id`: its Space,
@@ -4233,9 +4330,7 @@ impl Inner {
         let fence = lock(&transition);
         let confirmed = {
             let mut runs = lock(&self.runs);
-            let Some(run) = runs.get_mut(chat_id).filter(|run| run.run_id == run_id) else {
-                return None;
-            };
+            let run = runs.get_mut(chat_id).filter(|run| run.run_id == run_id)?;
             run.routed_steers.pop_front()
         };
         let message_id = confirmed.as_ref().map(|steer| steer.item.id.clone());
@@ -4258,9 +4353,7 @@ impl Inner {
         let fence = lock(&transition);
         let pending = {
             let mut runs = lock(&self.runs);
-            let Some(run) = runs.get_mut(chat_id).filter(|run| run.run_id == run_id) else {
-                return None;
-            };
+            let run = runs.get_mut(chat_id).filter(|run| run.run_id == run_id)?;
             std::mem::take(&mut run.routed_steers)
         };
         let had_pending = !pending.is_empty();
@@ -4312,6 +4405,38 @@ impl Inner {
 /// A turn is in flight: streaming, or parked on a question it is still owed an
 /// answer to. Notably NOT a persistent session that has parked between turns —
 /// that holds a warm child with nothing outstanding.
+/// The profile role of a child chat: its standing role, a peer Lead, its
+/// recorded launch role, or the role of its task.
+fn child_role(
+    workspace: &crate::workspace_host::WorkspaceHost,
+    chat_id: &str,
+    space_id: Option<&str>,
+) -> mast_proto::context_profile::ProfileRole {
+    use mast_proto::{StandingRoleKind, TaskRole, context_profile::ProfileRole};
+
+    if let Some(standing) = workspace.standing_role_of_chat(chat_id) {
+        match standing.role {
+            StandingRoleKind::Manager => ProfileRole::Manager,
+            StandingRoleKind::Lead => ProfileRole::Lead,
+            StandingRoleKind::Assistant => ProfileRole::Interactive,
+        }
+    } else if workspace.peer_lead_item(chat_id).is_some() {
+        ProfileRole::Lead
+    } else if let Some(role) = workspace.chat_launch_role(chat_id).as_deref().and_then(ProfileRole::parse) {
+        role
+    } else {
+        match space_id
+            .and_then(|space_id| workspace.chat_task_spec(chat_id, space_id))
+            .map(|spec| spec.task_class.role)
+        {
+            Some(TaskRole::Reviewer) => ProfileRole::Reviewer,
+            Some(TaskRole::SpecAuditor) => ProfileRole::Verifier,
+            Some(TaskRole::LeadIntegrator | TaskRole::ArchitectPlanner) => ProfileRole::Coordinator,
+            _ => ProfileRole::Worker,
+        }
+    }
+}
+
 fn is_active(session: &Session) -> bool {
     matches!(
         session.status,
@@ -4739,6 +4864,9 @@ struct PendingTurnAdmission {
     account_id: Option<String>,
     queued: bool,
     queued_prompt: Option<String>,
+    /// An attempt already claimed for this message on the routed path (see
+    /// `carried_claim` in `send`): the start goes out on it without a claim.
+    claimed_attempt: Option<String>,
     result: oneshot::Sender<Result<(), EngineError>>,
 }
 
@@ -5018,29 +5146,37 @@ async fn drive_run(
     if let Some(start) = resume_state.quota_start.take() {
         if prepared.is_ok() {
             let command_id = start.command_id.as_deref();
-            let attempt_id = command_id.unwrap_or_else(|| {
-                if start.queued { &resume_state.user_message_id } else { &run_id }
+            let attempt_id = start.claimed_attempt.as_deref().unwrap_or_else(|| {
+                command_id.unwrap_or_else(|| {
+                    if start.queued { &resume_state.user_message_id } else { &run_id }
+                })
             });
             let overridden = inner.quota_overridden(&chat_id);
-            let admitted = start.gate.claim_scoped(
-                SubmissionAttempt {
-                    attempt_id,
-                    operation_id: &resume_state.user_message_id,
-                    chat_id: &chat_id,
-                    command_id,
-                    origin: request.origin,
-                },
-                harness_id,
-                request.model.as_deref(),
-                start.account_id.as_deref(),
-                None,
-                inner.token_usage.get().cloned(),
-                overridden,
-            ).await;
+            let carried = start.claimed_attempt.is_some() || inner.take_undelivered_claim(attempt_id);
+            let admitted = if carried {
+                Ok(None)
+            } else {
+                start.gate.claim_scoped(
+                    SubmissionAttempt {
+                        attempt_id,
+                        operation_id: &resume_state.user_message_id,
+                        chat_id: &chat_id,
+                        command_id,
+                        origin: request.origin,
+                        job: inner.turn_kind(&chat_id),
+                    },
+                    harness_id,
+                    request.model.as_deref(),
+                    start.account_id.as_deref(),
+                    None,
+                    inner.token_usage.get().cloned(),
+                    overridden,
+                ).await
+            };
             match admitted {
                 Ok(admitted) => {
                     permit = admitted;
-                    if crate::quota_probes::provider_untracked(harness_id) {
+                    if !carried && crate::quota_probes::provider_untracked(harness_id) {
                         inner.note_provider_untracked(&chat_id, attempt_id, harness_id);
                     }
                 }
@@ -5983,7 +6119,7 @@ async fn drive_run(
         // and no response or tool activity has begun.
         let rejected_by = |rejects: &dyn Fn(&str) -> bool| match &event {
             AgentEvent::Done { status: DoneStatus::Errored, error, .. } => error.as_deref()
-                .is_some_and(|message| rejects(message))
+                .is_some_and(rejects)
                 || folded.iter().any(|part| matches!(part, MessagePart::Error { message, .. } if rejects(message))),
             _ => false,
         };
@@ -6389,7 +6525,7 @@ async fn drive_run(
     } else if no_pending == Some(false) && final_outcome.is_some() && !finalizing.message_ids.is_empty() {
         // The accepted steer remains in recovery; the prior run is not a
         // success. Commit a distinct Interrupted observation after retirement.
-        let ids: Vec<String> = finalizing.message_ids.iter().cloned().collect();
+        let ids: Vec<String> = finalizing.message_ids.to_vec();
         let event = AgentEvent::Done { status: DoneStatus::Interrupted, result: None, error: None, session_id: None };
         let observation = new_id();
         match inner.journal.append_observation(&chat_id, &event, &ids, &observation, true) {

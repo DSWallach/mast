@@ -367,6 +367,7 @@ impl ModelFitLedger {
             if terminal_exists(tx, &request.id)? {
                 return Ok(());
             }
+            #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
             let run: Option<(String, String, Option<i64>, Option<String>, bool, Option<u64>)> = tx.query_row(
                 "SELECT record_id,task_class,tier,version,experiment_pinned,context_window_tokens FROM run_records
                  WHERE record_id=?1 AND work_item_id=?2 AND kind='task'",
@@ -432,6 +433,7 @@ impl ModelFitLedger {
         })
     }
 
+    #[allow(clippy::too_many_arguments)] // flat parameters; a params struct would reshape every caller
     fn record_review(
         &self,
         request: &LandRequest,

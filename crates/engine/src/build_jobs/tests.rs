@@ -2,6 +2,7 @@
 //! network. The detached supervisor is exercised for real: the test binary re-enters itself as
 //! `build-job-supervise <id>` (see [`supervisor_entry`]).
 
+#![allow(clippy::cloned_ref_to_slice_refs)] // assert_eq! against one-element array literals
 #![allow(clippy::disallowed_methods)] // test repositories are built with plain `git`
 
 use super::*;
@@ -1422,9 +1423,9 @@ impl RealHost {
         git_in(&home, &["init", "-q"]);
         git_in(&home, &["commit", "-q", "--allow-empty", "-m", "base"]);
         let sha = git_in(&home, &["rev-parse", "HEAD"]);
-        // The script accepts only slots a-f. The throwaway HOME, conf and lock paths keep slot `f`
-        // away from a real host, and the script is run for this test alone.
-        let slot = "f".to_string();
+        // The script accepts only slots a-e (f, g and h are retired). The throwaway HOME, conf and
+        // lock paths keep slot `e` away from a real host, and the script is run for this test alone.
+        let slot = "e".to_string();
         let mut profile = HostProfile::desktop("fakehost");
         profile.slots = vec![SlotConfig {
             name: slot.clone(),

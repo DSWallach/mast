@@ -1684,7 +1684,7 @@ impl RegistryDoc {
                 .map_err(|message| invalid(&message))?;
             // The spawn path parses the harness the same way and silently drops one it can't.
             serde_json::from_value::<mast_proto::HarnessId>(serde_json::Value::String(model.harness.clone()))
-                .map_err(|_| invalid(&format!("Unknown harness {:?}", model.harness)))?;
+                .map_err(|_| invalid(format!("Unknown harness {:?}", model.harness)))?;
         }
         self.set_manager_worker_model(&p.work_item_id, p.worker_model.as_ref(), &p.operation_id)
             .map_err(|message| invalid(&message))?;
@@ -1705,7 +1705,7 @@ impl RegistryDoc {
             .map_err(|message| invalid(&message))?;
         for entry in &p.fallback_chain {
             serde_json::from_value::<mast_proto::HarnessId>(serde_json::Value::String(entry.harness.clone()))
-                .map_err(|_| invalid(&format!("Unknown harness {:?}", entry.harness)))?;
+                .map_err(|_| invalid(format!("Unknown harness {:?}", entry.harness)))?;
         }
         self.set_manager_fallback_chain(&p.work_item_id, &p.fallback_chain, &p.operation_id)
             .map_err(|message| invalid(&message))
@@ -1819,7 +1819,7 @@ impl RegistryDoc {
                     }
                 }
                 if ids.len() > QUEUE_MAX_PREREQUISITES {
-                    return Err(invalid(&format!(
+                    return Err(invalid(format!(
                         "A queued item can have at most {QUEUE_MAX_PREREQUISITES} prerequisites"
                     )));
                 }

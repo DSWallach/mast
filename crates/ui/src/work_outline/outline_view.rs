@@ -2934,6 +2934,7 @@ impl OutlineView {
         })
     }
 
+    #[allow(clippy::some_filter)] // optional child gated by a theme flag; kept as written
     fn render_row(
         &self,
         ix: usize,
@@ -3360,7 +3361,7 @@ impl OutlineView {
         crate::components::outline_row(
             SharedString::from(format!("outline-row-{key}")),
             self.rendered_row_height(compact, theme.ui_style.tokens, cx),
-            if !self.sidebar && crate::components::outline_uses_rounded_nesting(&theme) {
+            if !self.sidebar && crate::components::outline_uses_rounded_nesting(theme) {
                 8.0
             } else {
                 Self::indent(row.depth)
@@ -3397,7 +3398,7 @@ impl OutlineView {
             crate::components::outline_row_selection(el, theme, selected)
         })
         .when(
-            crate::components::outline_uses_rounded_nesting(&theme),
+            crate::components::outline_uses_rounded_nesting(theme),
             |el| el.max_w(px(10000.)),
         )
         .when(dimmed, |el| el.opacity(0.6))
@@ -3730,6 +3731,7 @@ type GlyphHandlers = (
     Box<dyn Fn(&gpui::ClickEvent, &mut Window, &mut App)>,
 );
 
+#[allow(clippy::too_many_arguments)] // flat parameters; a params struct would reshape every caller
 fn item_body(
     key: &str,
     item: &ItemRow,

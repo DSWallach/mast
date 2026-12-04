@@ -306,7 +306,7 @@ fn env_file_value(contents: &str, key: &str) -> Option<String> {
                 unquoted.unwrap_or(value).to_string()
             })
         })
-        .last()
+        .next_back()
 }
 
 /// The port the engine will actually bind under the unit. On Linux the unit's

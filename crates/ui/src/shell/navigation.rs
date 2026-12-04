@@ -70,6 +70,7 @@ pub enum NavEntry {
 /// Back/Forward walk the stack without changing it; pushing while behind the
 /// tip truncates the entries ahead (a new branch, exactly like a browser).
 #[derive(Debug)]
+#[allow(clippy::len_without_is_empty)] // len is a cursor bound; emptiness is never asked
 pub struct NavHistory {
     entries: Vec<NavEntry>,
     index: usize,

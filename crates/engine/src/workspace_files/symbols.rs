@@ -74,9 +74,8 @@ pub(super) fn retire_idle_symbol_index(indexes: &std::sync::Mutex<HashMap<String
     let mut indexes = lock(indexes);
     let Some(slot) = indexes.get_mut(checkout_id) else { return; };
     if slot.sender.receiver_count() == 0 { slot.idle_checks = slot.idle_checks.saturating_add(1); } else { slot.idle_checks = 0; }
-    if slot.idle_checks >= 2 {
-        if let Some(slot) = indexes.remove(checkout_id) { slot.cancel.cancel(); }
-    }
+    if slot.idle_checks >= 2
+        && let Some(slot) = indexes.remove(checkout_id) { slot.cancel.cancel(); }
 }
 
 impl WorkspaceFiles {
@@ -167,6 +166,7 @@ impl WorkspaceFiles {
     }
 }
 
+#[allow(clippy::too_many_arguments)] // flat parameters; a params struct would reshape every caller
 fn search_snapshot(index: &SymbolIndex, query: &str, limit: usize, generation: &std::sync::atomic::AtomicU64, expected: u64, exact_name: bool, kinds: Option<&[mast_syntax::symbols::SymbolKind]>, source_path: Option<&str>) -> Option<SymbolQueryResult> {
     let mut best = Vec::with_capacity(limit + 1);
     let mut count = 0usize;
@@ -174,7 +174,7 @@ fn search_snapshot(index: &SymbolIndex, query: &str, limit: usize, generation: &
     for (path, file) in index.files() {
         for (symbol, lower_name) in file.symbols.iter().zip(&file.lower_names) {
             visited += 1;
-            if visited % 128 == 0 && generation.load(Ordering::Acquire) != expected { return None; }
+            if visited.is_multiple_of(128) && generation.load(Ordering::Acquire) != expected { return None; }
             // A release-114 client does not know the newer constant kind.
             // New clients request the kinds they understand explicitly.
             if kinds.is_none() && !exact_name && !matches!(symbol.kind,
@@ -227,6 +227,7 @@ fn symbol_score(name: &str, path: &str, query: &str) -> Option<i64> {
     None
 }
 
+#[allow(clippy::too_many_arguments)] // flat parameters; a params struct would reshape every caller
 async fn run_index(
     service: &WorkspaceFiles,
     workspace: &ResolvedWorkspace,

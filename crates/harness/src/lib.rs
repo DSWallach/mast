@@ -890,6 +890,7 @@ mod git_command_tests {
 }
 
 #[cfg(test)]
+#[allow(clippy::cloned_ref_to_slice_refs)] // assert_eq! against one-element array literals
 mod sandbox_support_tests {
     use super::*;
 
@@ -959,10 +960,9 @@ pub use acp::antigravity_home;
 
 /// Path to the `agy` CLI binary, if installed.
 pub fn antigravity_cli_path() -> Option<std::path::PathBuf> {
-    if let Some(p) = std::env::var_os("AGY_EXECUTABLE").map(std::path::PathBuf::from) {
-        if executable::validate_native_override(&p).is_ok() {
-            return Some(p);
-        }
+    if let Some(p) = std::env::var_os("AGY_EXECUTABLE").map(std::path::PathBuf::from)
+        && executable::validate_native_override(&p).is_ok() {
+        return Some(p);
     }
     executable::find_on_paths("agy", acp::agy_install_paths())
 }

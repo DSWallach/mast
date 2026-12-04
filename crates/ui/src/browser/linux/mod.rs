@@ -54,6 +54,7 @@ struct Route {
     frame: Mutex<Option<(Arc<RenderImage>, f32)>>,
     input: Mutex<Value>,
     evals: Mutex<HashMap<u32, futures::channel::oneshot::Sender<Option<String>>>>,
+    #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     snapshots: Mutex<HashMap<u32, futures::channel::oneshot::Sender<Result<Vec<u8>, String>>>>,
     next_req: AtomicU32,
     #[cfg(feature = "browser-fixture")]
@@ -181,18 +182,18 @@ fn helper_path() -> Result<std::path::PathBuf, String> {
 impl BrowserData {
     fn worker(&self) -> Result<Arc<Worker>, String> {
         let mut current = self.0.lock().unwrap();
-        if let Some(worker) = current.upgrade() {
-            if worker
-                .child
-                .lock()
-                .unwrap()
-                .try_wait()
-                .map_err(|e| e.to_string())?
-                .is_none()
-            {
-                return Ok(worker);
-            }
+        if let Some(worker) = current.upgrade()
+            && worker
+            .child
+            .lock()
+            .unwrap()
+            .try_wait()
+            .map_err(|e| e.to_string())?
+            .is_none()
+        {
+            return Ok(worker);
         }
+        #[allow(clippy::disallowed_methods)] // pre-existing bare spawn; moving it behind mast_harness is a behaviour change
         let mut child = Command::new(helper_path()?).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()
             .map_err(|e| format!("Could not start WebKitGTK: {e}. Install the WebKitGTK 4.1 runtime for your distribution."))?;
         let stdin = child.stdin.take().unwrap();
@@ -639,11 +640,10 @@ impl super::BrowserSurface {
                     page.loading = false;
                 }
                 if !self.address.focus_handle(cx).is_focused(window) {
-                    if let Some(url) = &page.url {
-                        if self.address.read(cx).text() != url {
-                            self.address
-                                .update(cx, |input, cx| input.set_text(url.clone(), cx));
-                        }
+                    if let Some(url) = &page.url
+                        && self.address.read(cx).text() != url {
+                        self.address
+                            .update(cx, |input, cx| input.set_text(url.clone(), cx));
                     }
                     self.address_edited = false;
                 }
@@ -859,21 +859,20 @@ impl super::BrowserSurface {
         cx.notify();
     }
     pub(super) fn linux_choose_menu(&mut self, index: usize, cx: &mut gpui::Context<Self>) {
-        if let Some(native) = &mut self.native {
-            if let Some(item) = native
-                .menu
-                .as_ref()
-                .and_then(|m| m["items"].get(index))
-                .filter(|i| i["enabled"].as_bool().unwrap_or(false))
-            {
-                let action = item["action"].as_str().unwrap_or("");
-                if action == "text" {
-                    if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
-                        native.command(json!({"cmd":"text","text":text}));
-                    }
-                } else {
-                    native.command(json!({"cmd":action}));
+        if let Some(native) = &mut self.native
+            && let Some(item) = native
+            .menu
+            .as_ref()
+            .and_then(|m| m["items"].get(index))
+            .filter(|i| i["enabled"].as_bool().unwrap_or(false))
+        {
+            let action = item["action"].as_str().unwrap_or("");
+            if action == "text" {
+                if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                    native.command(json!({"cmd":"text","text":text}));
                 }
+            } else {
+                native.command(json!({"cmd":action}));
             }
         }
         self.linux_dismiss_menu(cx);
@@ -990,6 +989,7 @@ mod tests {
 
     #[test]
     fn dropping_the_worker_reaps_the_child_and_joins_the_reader() {
+        #[allow(clippy::disallowed_methods)] // test helper spawns the process directly
         let mut child = Command::new("sleep")
             .arg("60")
             .stdin(Stdio::piped())

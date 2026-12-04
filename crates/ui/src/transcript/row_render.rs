@@ -79,7 +79,7 @@ impl Transcript {
         let inner = if matches!(row.kind, RowKind::Markdown { .. } | RowKind::LiveMarkdown { .. }) {
             let model = self.state.read(cx).selected_chat_row().and_then(|chat| chat.config.as_ref()).and_then(|config| config.model.clone());
             let first_block = matches!(&row.kind, RowKind::Markdown { block_ix, .. } | RowKind::LiveMarkdown { block_ix, .. } if *block_ix == 0);
-            crate::components::agent_message_bubble(&theme, identity, is_first_entry_row, first_block, continues, continued_by_next, top_gap, model, inner)
+            crate::components::agent_message_bubble(theme, identity, is_first_entry_row, first_block, continues, continued_by_next, top_gap, model, inner)
         } else { inner };
 
         let strip = self.render_row_metadata(&row, theme, cx);
@@ -118,12 +118,12 @@ impl Transcript {
             .w_full()
             .flex()
             .justify_center()
-            .pt(px(crate::components::agent_message_row_gap(&theme, continues, top_gap)))
+            .pt(px(crate::components::agent_message_row_gap(theme, continues, top_gap)))
             .pb(px(bottom_pad))
             // Keep side gutters as the configurable column shrinks to fit.
             .px(px(48.0))
             .child(
-                crate::components::conversation_column(&theme, self.content_width)
+                crate::components::conversation_column(theme, self.content_width)
                     .child(inner)
                     .children(strip)
                     .children(trailer),
@@ -184,7 +184,7 @@ impl Transcript {
                                 crate::badges::render(
                                     SharedString::from(format!("{}#badge{bix}", row.id)),
                                     badge,
-                                    &theme,
+                                    theme,
                                 )
                             })),
                     );
@@ -216,7 +216,7 @@ impl Transcript {
                     }
                     column = column.child(div().w_full().border_l_1().border_color(theme.accent).pl(px(10.0)).text_size(crate::typography::ui_rems(13.0)).line_height(crate::typography::ui_rems(USER_LINE_HEIGHT)).text_color(theme.text_muted)
                         .child(header)
-                        .child(self.render_user_body(&row.id, ix, text, mentions, true, &theme, window, cx)));
+                        .child(self.render_user_body(&row.id, ix, text, mentions, true, theme, window, cx)));
                 } else if !text.is_empty() {
                     // `min_w_0` is load-bearing: gpui text answers min/max-content
                     // probes with its UNWRAPPED width, so without it the bubble's
@@ -224,20 +224,18 @@ impl Transcript {
                     // item can't shrink, `justify_end` pushes the overflow off the
                     // left edge, and long prompts render as one clipped line
                     // instead of wrapping inside the 80% column cap.
-                    let bubble_theme = crate::components::user_message_theme(&theme, identity);
+                    let bubble_theme = crate::components::user_message_theme(theme, identity);
                     let content = self.render_user_body(&row.id, ix, text, mentions, false, &bubble_theme, window, cx);
                     let bubble = crate::components::conversation_user_bubble(
-                        &theme, identity, self.content_width, USER_LINE_HEIGHT, pending, content,
+                        theme, identity, self.content_width, USER_LINE_HEIGHT, pending, content,
                     );
                     column = column.child(div().w_full().flex().justify_end().child(bubble));
                 }
                 column.into_any_element()
             }
             RowKind::Markdown { tree, block_ix } => {
-                let theme = crate::components::agent_message_theme(&theme, identity);
-                let Some(top) = tree.blocks.get(*block_ix) else {
-                    return None;
-                };
+                let theme = crate::components::agent_message_theme(theme, identity);
+                let top = tree.blocks.get(*block_ix)?;
                 let code = self.code_uis_for(&row.id, &top.block, *block_ix, cx);
                 let opts = RenderOptions {
                     body_metrics: None,
@@ -270,10 +268,8 @@ impl Transcript {
                 )
             }
             RowKind::LiveMarkdown { tree, block_ix } => {
-                let theme = crate::components::agent_message_theme(&theme, identity);
-                let Some(top) = tree.blocks.get(*block_ix) else {
-                    return None;
-                };
+                let theme = crate::components::agent_message_theme(theme, identity);
+                let top = tree.blocks.get(*block_ix)?;
                 let code = self.code_uis_for(&row.id, &top.block, *block_ix, cx);
                 // Per-appended-chunk fade veil (opacity only — layout commits
                 // instantly). Reduced motion renders with no veil at all.
@@ -363,12 +359,12 @@ impl Transcript {
                 auto_open,
                 summary,
             } => {
-                let panel_theme = crate::components::conversation_tool_theme(&theme);
+                let panel_theme = crate::components::conversation_tool_theme(theme);
                 let body = self.render_tool_group(&row.id, tools, summary, *auto_open, &panel_theme, cx);
                 crate::components::conversation_tool_panel(&panel_theme, identity, body)
             },
             RowKind::InputChip { header, resolved } => {
-                crate::components::conversation_question_chip(header.clone(), *resolved, &theme)
+                crate::components::conversation_question_chip(header.clone(), *resolved, theme)
             }
             RowKind::GeneratedImage {
                 owner,
@@ -391,7 +387,7 @@ impl Transcript {
                     workspace_root.as_deref(),
                     registered,
                     self.link_ui(),
-                    &theme,
+                    theme,
                 )
             }
             RowKind::ArtifactCard { label, target } => {
@@ -401,9 +397,9 @@ impl Transcript {
                     self.state.read(cx).artifacts(),
                     workspace_root.as_deref(),
                 );
-                let thumbnail = card.preview.as_ref().and_then(|artifact| crate::artifacts::preview_thumb::thumbnail(artifact, self.state.clone(), &theme, window, cx));
-                let footer = card.preview.as_ref().map(|_| crate::artifacts::preview_thumb::card_footer(&row.id, &theme, crate::settings::current(cx).open_diagrams_automatically, cx));
-                crate::artifacts::cards::artifact_card(&row.id, card, self.link_ui(), &theme, thumbnail, footer)
+                let thumbnail = card.preview.as_ref().and_then(|artifact| crate::artifacts::preview_thumb::thumbnail(artifact, self.state.clone(), theme, window, cx));
+                let footer = card.preview.as_ref().map(|_| crate::artifacts::preview_thumb::card_footer(&row.id, theme, crate::settings::current(cx).open_diagrams_automatically, cx));
+                crate::artifacts::cards::artifact_card(&row.id, card, self.link_ui(), theme, thumbnail, footer)
             }
             RowKind::ErrorChip { message } => {
                 let chat = self.chat_id.clone().filter(|_| self.doc_override.is_none());
@@ -420,7 +416,7 @@ impl Transcript {
                         && self.state.read(cx).sessions.iter().any(|session| session.chat_id == *chat_id && session.status == mast_proto::SessionStatus::Errored)
                 });
                 let error_entry_id = row.entry_id.to_string();
-                div().child(crate::components::conversation_error_chip(&theme, message.clone()))
+                div().child(crate::components::conversation_error_chip(theme, message.clone()))
                     .when_some(action, |el, chat_id| el.child(
                         div().id(SharedString::from(format!("{}-sign-in-again", row.id)))
                             .debug_selector({ let selector = format!("{}-sign-in-again", row.id); move || selector.clone() })
@@ -464,7 +460,7 @@ impl Transcript {
                 .child(SharedString::from(format_timestamp(ms, &chrono::Local)));
             let copy = copy_text.map(|text| {
                 let entry_id = copy_entry_id.clone();
-                crate::components::conversation_message_copy_button(&theme, &entry_id, copied_message)
+                crate::components::conversation_message_copy_button(theme, &entry_id, copied_message)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.copy_message(entry_id.clone(), text.clone(), cx)
                     }))
