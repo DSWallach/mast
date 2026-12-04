@@ -92,5 +92,5 @@ fn the_feed_cap_gap_row_draws_when_the_section_opens(cx: &mut TestAppContext) {
     });
     page.update(cx, |p, cx| p.toggle_section(&key, cx));
     cx.run_until_parked();
-    assert!(cx.debug_bounds(&format!("briefing-gap-{key}")).is_some());
+    assert!(cx.debug_bounds(format!("briefing-gap-{key}").leak()).is_some());
 }

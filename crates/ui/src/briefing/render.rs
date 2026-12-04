@@ -121,7 +121,6 @@ impl BriefingPage {
             first_name: first_name.as_deref(),
             hour: self.fixed_hour.unwrap_or(hour),
             space_name: space_name.as_deref(),
-            now_ms: chrono::Utc::now().timestamp_millis(),
         };
         Some(view::edition_view(reply, &ctx))
     }

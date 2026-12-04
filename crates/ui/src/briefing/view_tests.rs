@@ -14,7 +14,7 @@ fn names(id: &str) -> Option<String> {
 }
 
 fn ctx<'a>(device_name: &'a dyn Fn(&str) -> Option<String>, space: Option<&'a str>) -> ViewContext<'a> {
-    ViewContext { device_name, first_name: Some("David"), hour: 7, space_name: space, now_ms: 0 }
+    ViewContext { device_name, first_name: Some("David"), hour: 7, space_name: space }
 }
 
 #[test]

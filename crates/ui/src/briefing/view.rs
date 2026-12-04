@@ -195,7 +195,10 @@ pub(crate) struct SpaceRowView {
 pub(crate) enum SpaceStatusView {
     Normal { summary: String, project_lines: Vec<String>, artifact: Option<String> },
     NotYet,
+    // Not produced by the engine yet (follow-up 07fa982d); the copy is ready.
+    #[allow(dead_code)]
     Off,
+    #[allow(dead_code)]
     Invalid,
 }
 
@@ -267,7 +270,6 @@ pub(crate) struct ViewContext<'a> {
     pub hour: u32,
     /// The Space's name, for a Space page's kicker.
     pub space_name: Option<&'a str>,
-    pub now_ms: i64,
 }
 
 impl ViewContext<'_> {
