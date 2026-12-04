@@ -21,6 +21,8 @@ pub struct ComposerInput {
     /// palette filters whose navigation keys must bubble).
     pub(super) key_context: &'static str,
     pub(super) accessibility_role: Role,
+    /// The accessible name when it differs from the placeholder.
+    pub(super) accessibility_label: Option<SharedString>,
     pub(super) focus_handle: FocusHandle,
     pub(super) content: String,
     pub(crate) read_only: bool,
@@ -128,6 +130,7 @@ impl ComposerInput {
         Self {
             key_context,
             accessibility_role: Role::MultilineTextInput,
+            accessibility_label: None,
             focus_handle: cx.focus_handle(),
             content: String::new(),
             read_only: false,
@@ -254,6 +257,13 @@ impl ComposerInput {
 
     pub fn with_accessibility_role(mut self, role: Role) -> Self {
         self.accessibility_role = role;
+        self
+    }
+
+    /// Name the input for assistive technology when several inputs share
+    /// a placeholder, e.g. one reply box per Needs You card.
+    pub fn with_accessibility_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.accessibility_label = Some(label.into());
         self
     }
 
@@ -2262,7 +2272,11 @@ impl Render for ComposerInput {
         let child = div()
             .id(("composer-input", cx.entity_id()))
             .role(self.accessibility_role)
-            .aria_label(self.placeholder.clone())
+            .aria_label(
+                self.accessibility_label
+                    .clone()
+                    .unwrap_or_else(|| self.placeholder.clone()),
+            )
             .aria_placeholder(self.placeholder.clone())
             .when(window.is_a11y_active(), |el| {
                 el.aria_value(SharedString::from(self.content.clone()))

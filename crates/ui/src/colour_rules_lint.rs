@@ -1,10 +1,15 @@
 //! UI overhaul colour rule R4 (D-68, D-72), enforced over the UI sources.
 //!
-//! - The role stripe (`outline_role_stripe`) is painted only on chat and
-//!   work-item rows in the Overview rail, and role colours
-//!   (`Theme::role_stripe`, `manager_accent`, `manager_wash`, `lead_accent`,
-//!   `space_manager_accent`, `coordinator_accent`) appear nowhere else but
-//!   those rows.
+//! Role colours come from Manager-UI's model (`Theme::role_strip` over
+//! `RoleColorKey`, with `manager_accent`, `coordinator_accent` and
+//! `role_border`; the Lead is the Manager hue at 60%).
+//!
+//! - The indented role stripe (`outline_role_stripe`) is painted only on
+//!   chat and work-item rows in the Overview rail. Outline rows never use the
+//!   flush card edge (`role_accent_strip`), which is kept for role cards,
+//!   briefings and the settings preview.
+//! - Role colours appear only at the listed sites: those rows, and the role
+//!   badges, popovers, cards and settings that name a role.
 //! - D-72: the stripe is drawn at the row's indent (`role_stripe_x`), not at
 //!   the rail edge.
 //!
@@ -14,19 +19,33 @@ use std::{collections::BTreeMap, fs, path::Path};
 
 /// Files that may use a role colour, with their counts.
 const ROLE_COLOUR_ALLOWED: &[(&str, usize, &str)] = &[
+    ("components/mast_manager_parts.rs", 1, "Mast Manager badge"),
+    ("overview/space_briefing.rs", 6, "Space Manager briefing card"),
+    ("overview/top_sessions.rs", 1, "Mast Manager session card edge"),
+    ("settings/appearance/role_colours.rs", 9, "Role colours settings and preview"),
+    ("settings/space_manager.rs", 2, "Space Manager settings badge"),
+    ("shell/set_role_ui.rs", 4, "Set Role dialog role chips"),
+    ("shell/spaces/sidebar_scheduled_section.rs", 2, "pinned schedule edge"),
+    ("work_outline/details_project.rs", 1, "project role badge"),
+    ("work_outline/details_project_tests.rs", 2, "tests of the project role badge"),
+    ("work_outline/details_role_tree.rs", 1, "role tree in Details"),
+    ("work_outline/details_space_manager.rs", 3, "Space Manager Details"),
+    ("work_outline/details_tab.rs", 2, "role chat Details tab header strip"),
     (
         "work_outline/outline_view.rs",
-        2,
-        "role stripe colour and the Manager row wash",
+        1,
+        "Space Manager stripe on its Space row or own row",
     ),
     (
-        "work_outline/outline_view/quiet_tree.rs",
-        1,
-        "role chat row label",
+        "work_outline/outline_view/role_accent.rs",
+        7,
+        "role row stripe colour, label and plain-row stripe",
     ),
+    ("work_outline/outline_view/role_accent_tests.rs", 7, "tests of the role rows"),
+    ("work_outline/outline_view/space_manager_row.rs", 2, "single-Space Space Manager entry"),
 ];
 
-/// Files that may paint the role stripe, with their counts.
+/// Files that may paint the indented role stripe, with their counts.
 const ROLE_STRIPE_ALLOWED: &[(&str, usize, &str)] = &[
     (
         "components/outline_parts/rows.rs",
@@ -37,6 +56,22 @@ const ROLE_STRIPE_ALLOWED: &[(&str, usize, &str)] = &[
         "work_outline/outline_view.rs",
         1,
         "chat and work-item rows in the Overview rail",
+    ),
+];
+
+/// Files that may paint the flush card edge, with their counts. The
+/// Overview rail's rows are not among them: they take the indented stripe.
+const CARD_EDGE_ALLOWED: &[(&str, usize, &str)] = &[
+    ("components/outline_parts/rows.rs", 1, "the edge component itself"),
+    ("overview/space_briefing.rs", 1, "Space Manager briefing card"),
+    ("overview/top_sessions.rs", 1, "Mast Manager session card"),
+    ("settings/appearance/role_colours.rs", 1, "Role colours preview"),
+    ("shell/spaces/sidebar_scheduled_section.rs", 1, "pinned schedule card"),
+    ("work_outline/details_space_manager.rs", 1, "Space Manager Details card"),
+    (
+        "work_outline/outline_view/space_manager_row.rs",
+        1,
+        "single-Space Space Manager entry card",
     ),
 ];
 
@@ -54,28 +89,29 @@ fn code_only(source: &str) -> String {
 
 fn count_role_colour(source: &str) -> usize {
     [
+        "role_strip(",
         "manager_accent(",
-        "manager_wash(",
-        "lead_accent(",
-        "space_manager_accent(",
         "coordinator_accent(",
-        ".role_stripe(",
+        "role_border(",
     ]
     .iter()
     .map(|token| source.matches(token).count())
     .sum::<usize>()
-        // `manager_accent(` also matches inside `space_manager_accent(`.
-        - source.matches("space_manager_accent(").count()
 }
 
 fn count_role_stripe(source: &str) -> usize {
     source.matches("outline_role_stripe(").count()
 }
 
+fn count_card_edge(source: &str) -> usize {
+    source.matches("role_accent_strip(").count()
+}
+
 #[derive(Default)]
 struct Counts {
     role: BTreeMap<String, usize>,
     stripe: BTreeMap<String, usize>,
+    edge: BTreeMap<String, usize>,
 }
 
 fn visit(root: &Path, path: &Path, counts: &mut Counts) {
@@ -104,6 +140,7 @@ fn visit(root: &Path, path: &Path, counts: &mut Counts) {
         for (map, count) in [
             (&mut counts.role, count_role_colour(&source)),
             (&mut counts.stripe, count_role_stripe(&source)),
+            (&mut counts.edge, count_card_edge(&source)),
         ] {
             if count > 0 {
                 map.insert(relative.clone(), count);
@@ -126,12 +163,17 @@ fn role_stripe_and_role_colours_stay_on_their_rows() {
     assert_eq!(
         counts.role,
         allowed(ROLE_COLOUR_ALLOWED),
-        "D-68: role colours appear only on chat and work-item rows in the Overview rail"
+        "D-68: role colours appear only at the listed rows, badges and cards"
     );
     assert_eq!(
         counts.stripe,
         allowed(ROLE_STRIPE_ALLOWED),
         "D-68: the role stripe is painted only on chat and work-item rows in the Overview rail"
+    );
+    assert_eq!(
+        counts.edge,
+        allowed(CARD_EDGE_ALLOWED),
+        "D-72: Overview rail rows take the indented stripe, not the flush card edge"
     );
 }
 
@@ -148,7 +190,7 @@ fn role_stripe_is_drawn_at_the_row_indent() {
     );
     let calls: Vec<&str> = source.split("outline_role_stripe(").skip(1).collect();
     assert_eq!(calls.len(), 1, "one stripe call site");
-    let args = &calls[0][..calls[0].find("theme.role_stripe").unwrap_or(calls[0].len())];
+    let args = &calls[0][..calls[0].find("theme,").unwrap_or(calls[0].len())];
     assert!(
         args.contains("Self::indent(row.depth)"),
         "D-72: the stripe is placed from the row's indent: {args}"
@@ -168,20 +210,21 @@ fn role_stripe_is_drawn_at_the_row_indent() {
 #[test]
 fn role_counters_match_calls_not_prose() {
     assert_eq!(
-        count_role_colour("theme.manager_wash() theme.manager_accent()"),
+        count_role_colour("theme.role_strip(k) theme.manager_accent()"),
         2
     );
     assert_eq!(
-        count_role_colour("theme.lead_accent() theme.space_manager_accent() theme.role_stripe(r)"),
+        count_role_colour("theme.space_manager_accent() theme.coordinator_accent() theme.role_border(k)"),
         3
     );
     assert_eq!(
-        count_role_colour(&code_only("// theme.manager_accent()\nx")),
+        count_role_colour(&code_only("// theme.role_strip(k)\nx")),
         0
     );
-    let painted = "crate::components::outline_role_stripe(key, theme.role_stripe(role))";
+    let painted = "crate::components::outline_role_stripe(key, x, theme.role_strip(k), theme)";
     assert_eq!(
-        (count_role_stripe(painted), count_role_colour(painted)),
-        (1, 1)
+        (count_role_stripe(painted), count_role_colour(painted), count_card_edge(painted)),
+        (1, 1, 0)
     );
+    assert_eq!(count_card_edge("crate::components::role_accent_strip(c, theme)"), 1);
 }

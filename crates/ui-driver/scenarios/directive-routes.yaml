@@ -1,0 +1,62 @@
+# The directive review's routes (R20, T10) on the embedded engine, with the handoff-directives world: the Needs you
+# entry counts the two directive cards apart from blocking requests, a project's card accepts one row on its own,
+# and Open diff opens the diff view of the same project. The world seeds engine data only; every step is a UI action.
+# Project A ("Add search to the sidebar") has D-10 (provisional, cites David), D-11 (provisional, replaces D-5),
+# D-12 and D-13 (agent proposals); project B has its own card (see handoff-directives.yaml for the seed).
+name: directive-routes
+world: { preset: handoff-directives, seed: 1 }
+screenshot: every-step
+steps:
+  - settle
+  # 1: route 1, the Needs you entry carries the FYI count beside its own.
+  - expect:
+      visible: "#outline-required-actions-fyi"
+      timeout_ms: 10000
+    criterion: directive-routes.1
+    caption: The Needs you entry shows "+2 FYI" for the two directive cards, apart from what blocks.
+  # Open Needs You from its outline entry. The Space root's menu keeps its occluding layer over the card's
+  # Review button until the Shell redraws after the menu's exit animation, so the first click there is lost.
+  - click: "#outline-required-actions-fyi"
+    caption: Open Needs You from its outline entry.
+  - expect:
+      visible: "#directive-card-cb110fa21791f9627f49ae2ac2f60190"
+      timeout_ms: 10000
+    caption: Project A has a directive review card.
+  # The card shows its facts once the project's directives have loaded; clicking Review before then
+  # can land where the button was before the card grew.
+  - expect:
+      visible: "#directive-card-facts-cb110fa21791f9627f49ae2ac2f60190"
+      timeout_ms: 10000
+    caption: Project A's card has loaded its directives.
+  - click: "#directive-card-expand-cb110fa21791f9627f49ae2ac2f60190"
+    caption: Open project A's card with Review.
+  # R13: the open card stops at its 340 px cap with Open diff pinned inside it, so no scrolling is needed.
+  - expect:
+      visible: "#directive-card-row-cb110fa21791f9627f49ae2ac2f60190-D-10"
+      bounds:
+        "#directive-card-cb110fa21791f9627f49ae2ac2f60190": { height_within: [0, 341] }
+        "#directive-card-open-diff-cb110fa21791f9627f49ae2ac2f60190": { inside: "#directive-card-cb110fa21791f9627f49ae2ac2f60190" }
+      timeout_ms: 10000
+    caption: The card is open, within its cap, with Open diff inside it.
+  # 2: accept one row; the others stay to review.
+  - click: "#directive-card-row-cb110fa21791f9627f49ae2ac2f60190-D-10-approve"
+    caption: Accept D-10 on its own.
+  - expect:
+      not_visible: "#directive-card-row-cb110fa21791f9627f49ae2ac2f60190-D-10-state-provisional"
+      visible: "#directive-card-row-cb110fa21791f9627f49ae2ac2f60190-D-13-state-proposed"
+      timeout_ms: 10000
+    criterion: directive-routes.2
+    caption: D-10 is no longer provisional; D-13, an agent proposal, still waits.
+  # 3: open the diff of the same project.
+  - click: "#directive-card-open-diff-cb110fa21791f9627f49ae2ac2f60190"
+    caption: Open the diff.
+  - expect:
+      visible: "#directive-diff-dialog"
+      timeout_ms: 10000
+    caption: The diff view opens.
+  - expect:
+      visible: "#directive-diff-row-D-13"
+    criterion: directive-routes.3
+    caption: It lists D-13, the proposal still to review.
+  - click: "#directive-diff-close"
+    caption: Close the diff view.

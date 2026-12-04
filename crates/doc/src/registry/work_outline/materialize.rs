@@ -106,6 +106,8 @@ pub struct WorkOutlineInputs {
     /// Every live standing role (every Space; the reader keeps those scoped
     /// to an item of this Space).
     pub standing_roles: Vec<mast_proto::StandingRole>,
+    /// Role id → skips the bulk-change confirmation (`true` entries only).
+    pub skip_bulk_confirmation: std::collections::BTreeMap<String, bool>,
 }
 
 // ── lenient row decoding ────────────────────────────────────────────────────
@@ -174,6 +176,7 @@ pub(crate) struct DecodedItem {
     pub external_sync_state: Option<mast_proto::pr_review_sync::WorkItemExternalSyncState>,
     /// `isProject` (project templates).
     pub is_project: bool,
+    pub coordination: Option<mast_proto::ProjectCoordination>,
     /// `workerDestinationId` (project templates).
     pub worker_destination_id: Option<String>,
     /// `modelDefault:<role>` fields: per-role model, effort and window.
@@ -226,6 +229,7 @@ pub(crate) fn decode_item(row: &RegistryRow) -> Result<DecodedItem, WorkOutlineR
     };
     let archived_at = i64_field(row, "archivedAt");
     let created_at = i64_field(row, "createdAt").unwrap_or(0);
+    let is_project = row.fields.get("isProject").and_then(Value::as_bool).unwrap_or(false);
     Ok(DecodedItem {
         id: row.id.clone(),
         space_id,
@@ -256,11 +260,9 @@ pub(crate) fn decode_item(row: &RegistryRow) -> Result<DecodedItem, WorkOutlineR
         updated_at: i64_field(row, "updatedAt").unwrap_or(created_at),
         external_sync_modified_fields: super::linear::decode_modified_fields(row),
         external_sync_state: super::pr_review_sync::decode_sync_state(row),
-        is_project: row
-            .fields
-            .get("isProject")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
+        is_project,
+        coordination: is_project.then(|| row.fields.get("coordination"))
+            .flatten().and_then(|value| serde_json::from_value(value.clone()).ok()),
         worker_destination_id: str_field(row, "workerDestinationId").filter(|id| !id.is_empty()),
         model_defaults: super::role_model_defaults::decode_role_model_defaults(Some(row)),
         queue_order_key: str_field(row, "queueOrderKey").filter(|key| !key.is_empty()),
@@ -748,6 +750,7 @@ pub(crate) fn bare_view(
         external_sync_modified_fields: Vec::new(),
         external_sync_state: None,
         is_project: false,
+        coordination: None,
         worker_destination_id: None,
         model_defaults: Default::default(),
         queue_order_key: None,
@@ -1126,6 +1129,7 @@ pub fn materialize_work_outline(space_id: &str, inputs: &WorkOutlineInputs) -> W
             external_sync_modified_fields: item.external_sync_modified_fields.clone(),
             external_sync_state: item.external_sync_state.clone(),
             is_project: item.is_project,
+            coordination: item.coordination,
             worker_destination_id: item.worker_destination_id.clone(),
             model_defaults: item.model_defaults.clone(),
             queue_order_key: item.queue_order_key.clone(),
@@ -1202,10 +1206,17 @@ pub fn materialize_work_outline(space_id: &str, inputs: &WorkOutlineInputs) -> W
     let mut standing_roles: Vec<mast_proto::StandingRole> = inputs
         .standing_roles
         .iter()
-        .filter(|role| item_ids.contains(role.scope_item_id.as_str()))
+        // An item's roles, and the Space Manager (scoped to the Space).
+        .filter(|role| item_ids.contains(role.scope_item_id.as_str()) || role.scope_item_id == space_id)
         .cloned()
         .collect();
     standing_roles.sort_by(|a, b| a.id.cmp(&b.id));
+    let skip_bulk_confirmation = inputs
+        .skip_bulk_confirmation
+        .iter()
+        .filter(|(id, _)| standing_roles.iter().any(|role| &role.id == *id))
+        .map(|(id, skip)| (id.clone(), *skip))
+        .collect();
     WorkOutlineSnapshot {
         space_id: space_id.into(),
         available: true,
@@ -1246,6 +1257,7 @@ pub fn materialize_work_outline(space_id: &str, inputs: &WorkOutlineInputs) -> W
         },
         templates,
         standing_roles,
+        skip_bulk_confirmation,
     }
 }
 

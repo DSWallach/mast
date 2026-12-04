@@ -79,6 +79,10 @@ impl Shell {
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
                 this.open_settings(SettingsSection::Devices, cx)
             }))
+            // The Mast Manager's off placeholder opens its switch in General.
+            .on_action(cx.listener(|this, _: &OpenGeneralSettings, _, cx| {
+                this.open_settings(SettingsSection::General, cx)
+            }))
             // Chat-scoped, unlike new-session — `cycle_session` holds the guard
             // and says why.
             .on_action(cx.listener(|this, _: &NextSession, _, cx| this.cycle_session(true, cx)))

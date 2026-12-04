@@ -27,6 +27,33 @@ use crate::work_outline::directives_store::{
 };
 use crate::work_outline::section_summaries;
 
+impl WorkItemDetails {
+    /// R20 route 2: the header chip of a project with an open directive
+    /// review card, `Directives: 4 to review · confirms 5h` (no countdown in
+    /// Compact). It reveals the Directives section. `None` without a card.
+    pub(super) fn render_directive_chip(
+        &self,
+        item: &WorkItemView,
+        snapshot: &WorkOutlineSnapshot,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let card = crate::work_outline::directive_routes::project_cards(&self.space_id, snapshot)
+            .find(|card| card.project_id == item.id)?;
+        let summary = crate::work_outline::directive_routes::DirectiveSummary::of([&card]);
+        let countdown = !theme.ui_style.behavior.status_bar;
+        let label = summary.chip_label(chrono::Utc::now().timestamp_millis(), countdown)?;
+        Some(
+            crate::components::directive_review_chip("work-item-directives-chip", label, theme)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.reveal_section("directives", cx);
+                    cx.notify();
+                }))
+                .into_any_element(),
+        )
+    }
+}
+
 /// Rows shown before "Show all N".
 pub(crate) const COLLAPSED_ROWS: usize = 4;
 
@@ -525,7 +552,7 @@ impl WorkItemDetails {
                     })),
                 );
             }
-            if is_project {
+            if is_project && !this.embedded {
                 let space_id = space_id.clone();
                 let project_id = diff_project.clone().unwrap_or_default();
                 buttons = buttons.child(

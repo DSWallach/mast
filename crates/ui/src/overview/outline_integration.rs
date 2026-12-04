@@ -88,6 +88,8 @@ impl Overview {
                 compact_single_chat: false,
                 // Likewise: the view applies the setting to its own pins.
                 pinned_always_visible: false,
+                // Likewise: the view applies the setting itself.
+                combine_role_with_item: false,
             },
         };
         self.outline
@@ -153,8 +155,13 @@ impl Overview {
             &self.outline_chats,
             &RequestScope::Global,
         );
-        let open = needs_you_count(&spaces, native.len());
-        let label = needs_you_row_label(open);
+        // R20 route 1: FYI (notices, directive cards) is counted apart, in
+        // grey, so it never reads as a stuck worker; only waiting requests
+        // take the attention colour.
+        let split = crate::work_outline::directive_routes::needs_you_split(&spaces, native.len());
+        debug_assert_eq!(split.total(), needs_you_count(&spaces, native.len()));
+        let label = needs_you_row_label(split.waiting);
+        let fyi = split.fyi_label();
         out.push(
             pill(
                 "outline-required-actions",
@@ -167,8 +174,19 @@ impl Overview {
                 "Requests waiting on you",
                 HintKey::Command(WorkOutlineCommand::OpenRequiredActions),
             )
-            .when(open > 0, |el| {
+            .when(split.waiting > 0, |el| {
                 el.text_color(crate::work_outline::chips::attention_color(theme))
+            })
+            .when_some(fyi, |el, fyi| {
+                el.flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .debug_selector(|| "outline-required-actions-fyi".into())
+                            .text_color(theme.text_faint)
+                            .child(SharedString::from(fyi)),
+                    )
             })
             .on_click(cx.listener(|this, _, _, cx| {
                 if this.required_actions_panel.is_some() {
@@ -556,6 +574,12 @@ impl Overview {
                 });
                 self.open_chat_panel(chat_id, cx);
             }
+            DetailsExit::OpenRoleDetails(chat_id) => {
+                self.apply_details_exit(DetailsExit::OpenFullChat(chat_id), cx);
+                if let Some(shell) = self.shell.upgrade() {
+                    cx.defer(move |cx| shell.update(cx, |shell, cx| shell.open_details_tab(cx)));
+                }
+            }
             DetailsExit::OpenTracker(chat_id) => {
                 self.close_work_item_details(cx);
                 if let Some(shell) = self.shell.upgrade() {
@@ -638,6 +662,12 @@ impl Overview {
                     outline.reassociate_chat(space_id, chat_id, work_item_id.clone(), cx)
                 });
             }
+            DetailsEvent::SetRole { space_id, item_id, choice } => {
+                let (space_id, item_id, choice) = (space_id.clone(), item_id.clone(), *choice);
+                this.shell
+                    .update(cx, |shell, cx| shell.open_set_role(&space_id, &item_id, choice, cx))
+                    .ok();
+            }
             DetailsEvent::StartChat { space_id, item_id } => {
                 if let Err(notice) = this.start_chat_for_item(space_id.clone(), item_id.clone(), cx)
                 {
@@ -693,7 +723,10 @@ impl Overview {
         });
         self.outline
             .update(cx, |outline, cx| outline.select(&key, cx));
-        if self.pending_effective.is_some() || self.pending_proposals.is_some() {
+        if self.pending_effective.is_some()
+            || self.pending_proposals.is_some()
+            || self.pending_directives.is_some()
+        {
             // A section opens under the page's kind, which needs the snapshot.
             let space_id = details.read(cx).space_id.clone();
             let snapshot = self.outline_snapshot(&space_id, cx);
@@ -711,6 +744,13 @@ impl Overview {
             details.update(cx, |details, cx| {
                 if details.space_id == space && details.item_id == item {
                     details.open_proposals(cx);
+                }
+            });
+        }
+        if let Some((space, item)) = self.pending_directives.take() {
+            details.update(cx, |details, cx| {
+                if details.space_id == space && details.item_id == item {
+                    details.open_directives(cx);
                 }
             });
         }
@@ -894,7 +934,7 @@ impl Overview {
             let row = (self.view_mode == OverviewMode::Outline)
                 .then(|| self.outline.read(cx).selected_row())
                 .flatten()?;
-            if let Some(manager) = row.manager() {
+            if let Some(manager) = row.role() {
                 return manager.chat_id.clone();
             }
             row.open_chat()
@@ -1184,6 +1224,25 @@ impl Overview {
         self.open_work_item_details(space_id, item_id, cx);
     }
 
+    /// Open Work Item Details of `item_id` with its Directives section
+    /// revealed (directive notices, the Manager chat's directive chip).
+    pub(crate) fn open_directives(
+        &mut self,
+        space_id: String,
+        item_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(details) = self.work_item_details.as_ref().filter(|details| {
+            let details = details.read(cx);
+            details.space_id == space_id && details.item_id == item_id
+        }) {
+            details.update(cx, |details, cx| details.open_directives(cx));
+            return;
+        }
+        self.pending_directives = Some((space_id.clone(), item_id.clone()));
+        self.open_work_item_details(space_id, item_id, cx);
+    }
+
     /// Every loaded Space's snapshot, in Outline Space order (the global
     /// Required Actions view).
     pub(super) fn required_action_spaces(
@@ -1236,7 +1295,7 @@ impl Overview {
                     this.open_directive_diff(space_id.clone(), item_id.clone(), cx);
                 }
                 RequiredActionsEvent::OpenDirectives { space_id, item_id } => {
-                    this.open_work_item_details(space_id.clone(), item_id.clone(), cx);
+                    this.open_directives(space_id.clone(), item_id.clone(), cx);
                 }
             });
             self.required_actions_panel = Some(list);

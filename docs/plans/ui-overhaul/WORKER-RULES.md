@@ -29,7 +29,12 @@ Read this before you start. These rules are in force, and the plan is `docs/plan
    ssh -o BatchMode=yes desktop "tail -80 /tmp/$name.log"
    ```
    `slot <s> busy` means another job holds the slot, so try the next one. Names are single-use.
-4. Before handing in, run on the desktop: `cargo clippy -p <crates you touched> --all-targets -- -D warnings` and `cargo nextest run` for every crate you touched (`-p mast-ui`, `-p mast-theme`, and so on). Changes to `crates/engine/src/rpc.rs` need `cargo nextest run --workspace`.
+4. Before handing in, run per-crate checks only (policy of 2026-12-03, David via the Masts Manager):
+   - `cargo clippy -p mast-ui -p mast-ui-driver --all-targets -- -D warnings`, once with and once without `--features snapshot`;
+   - `cargo nextest run -p mast-ui -p mast-ui-driver`;
+   - your ui-flow scenarios and previews.
+   If your ticket touches crates outside mast-ui, mast-ui-driver and mast-theme, also run those crates' tests (and `-p mast-theme` if you touched it). If you change a `pub` signature in mast-ui, grep the other crates for callers (apps/mast-gallery is one) and run `cargo clippy -p <that crate>` too; the per-crate checks miss broken callers elsewhere. Changes to `crates/engine/src/rpc.rs` still need `cargo nextest run --workspace`. Don't run the full-workspace nextest or clippy yourself: the Manager runs them once, at integration, before each fast-forward of the feature branch.
+5. Release priority: when the Manager says a release's checks have desktop priority, submit no new desktop jobs until told. Jobs already running finish; never kill anything.
 
 ## UI previews
 Read `.claude/skills/mast-ui-render/SKILL.md` and `docs/internal/ui-preview.md`. `scripts/ui-preview.sh` wraps `cargo test -p mast-ui --features snapshot --test ui_preview render_ui_preview -- --ignored` and passes its options as `MAST_PREVIEW_*` environment variables.

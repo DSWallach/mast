@@ -1,0 +1,5 @@
+- Restyled Start Chat, New item and Hand off on a shared dialog kit, following the overhaul mockups.
+  - Start Chat names the item in its header, lists each place it can run on one line, and moves the account to the footer.
+  - New item puts title, parent and status first.
+  - Hand off shows the directive changes and the workers before the summary, with the successor's model in the footer.
+  - Guided adds hints and key chips; Compact uses narrower dialogs and drops paths and the directive rows.

@@ -1,0 +1,25 @@
+# Folded tool rows (R9): each tool is one line with its count, and a click
+# unfolds its output and folds it again.
+name: tool-row-fold
+world: { preset: small, seed: 1 }
+screenshot: on-fail
+steps:
+  - open: { chat: "Review the workspace" }
+    caption: Open Review the workspace.
+  - expect: { visible: "#tool-group-header" }
+    caption: The turn's tools fold under one summary line.
+  - click: "#tool-group-header"
+    caption: Unfold the turn's tool group.
+  - expect: { visible: "#tool-row-count-tool-0" }
+    criterion: tool-row-count
+    caption: Each tool is one line, with its output line count.
+  - click: "#tool-row-tool-0"
+    caption: Click the cargo test row.
+  - expect: { visible: "#tool-row-output-tool-0" }
+    criterion: tool-row-unfold
+    caption: The row unfolds its output.
+  - click: "#tool-row-tool-0"
+    caption: Click the row again.
+  - expect: { not_visible: "#tool-row-output-tool-0", timeout_ms: 5000 }
+    criterion: tool-row-fold
+    caption: The row folds back to one line.

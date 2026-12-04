@@ -1262,7 +1262,7 @@ async fn background_tasks_require_an_item_and_launch_a_hidden_run() {
     assert!(
         error
             .to_string()
-            .contains("background task runs cannot be the personal assistant")
+            .contains("background task runs cannot be the Mast Manager")
     );
     core.shutdown().await;
 }
@@ -1744,7 +1744,7 @@ async fn pending_archive_survives_restart_and_respects_open_actions_and_pins() {
                 .unwrap(),
             "assistant" => {
                 let chat = core.workspace.chat(chat_id).unwrap().unwrap();
-                core.sessions.agent_tokens().personal_assistant().set(&chat);
+                core.sessions.agent_tokens().personal_assistant().set(&chat).unwrap();
             }
             _ => {
                 core.workspace

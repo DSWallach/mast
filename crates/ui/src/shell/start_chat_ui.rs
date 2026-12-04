@@ -59,6 +59,9 @@ pub(super) struct StartChatDialog {
     /// Start the project's Manager (its first message creates the role's
     /// Chat) instead of an ordinary Chat in the item.
     pub(super) standing_role: Option<mast_proto::StandingRoleKind>,
+    /// The chat of the role an item role (Lead or Coordinator) starts under:
+    /// the nearest live Manager or Lead above the item.
+    pub(super) role_parent_chat_id: Option<String>,
     /// PR mode: a review of this PR instead of a work-item launch. The
     /// prompt, the checkout and the PR link come from the host's
     /// `StartPrReview` when Start is confirmed; the dialog adds the agent.
@@ -96,6 +99,10 @@ pub(super) struct StartChatDialog {
     pub(super) worktrees: Option<Result<Vec<ExecutionWorktreeIdentity>, String>>,
     pub(super) pick: WorktreePick,
     pub(super) validation: ValidationState,
+    /// Preview only: the engine's answers were filled in by the scene, so late
+    /// replies (the preview has no engine, they fail) leave them alone.
+    #[cfg(feature = "snapshot")]
+    preview_pinned: bool,
     effective: Vec<EffectiveInstructionEntry>,
     pub(super) instructions_changed: bool,
     pub(super) instructions_open: bool,
@@ -132,6 +139,18 @@ pub(super) struct StartChatDialog {
 }
 
 impl StartChatDialog {
+    /// Whether a preview scene filled in the engine's answers (always false outside previews).
+    fn preview_pinned(&self) -> bool {
+        #[cfg(feature = "snapshot")]
+        {
+            self.preview_pinned
+        }
+        #[cfg(not(feature = "snapshot"))]
+        {
+            false
+        }
+    }
+
     pub(super) fn input_focus(&self, cx: &App) -> FocusHandle {
         self.input.read(cx).focus_handle(cx)
     }
@@ -250,29 +269,21 @@ impl Shell {
         item_id: &str,
         cx: &mut Context<Self>,
     ) -> Result<(), &'static str> {
-        let held = self
-            .state
-            .read(cx)
-            .work_outline(space_id)
-            .snapshot()
-            .and_then(|snapshot| {
-                snapshot
-                    .standing_role(mast_proto::StandingRoleKind::Manager, item_id)
-                    .and_then(|role| role.current_chat_id.clone())
-            });
+        let snapshot = self.state.read(cx).work_outline(space_id).snapshot().cloned();
+        let kind = snapshot.as_deref().map_or(mast_proto::StandingRoleKind::Manager, |snapshot| {
+            project_top_role(snapshot, item_id)
+        });
+        let held = snapshot.as_deref().and_then(|snapshot| {
+            snapshot.standing_role(kind, item_id).and_then(|role| role.current_chat_id.clone())
+        });
         if let Some(chat_id) = held {
             self.open_chat(chat_id, cx);
             return Ok(());
         }
-        self.open_start_chat_as(
-            space_id,
-            item_id,
-            Some(mast_proto::StandingRoleKind::Manager),
-            cx,
-        )
+        self.open_start_chat_as(space_id, item_id, Some(kind), cx)
     }
 
-    fn open_start_chat_as(
+    pub(super) fn open_start_chat_as(
         &mut self,
         space_id: &str,
         item_id: &str,
@@ -290,9 +301,9 @@ impl Shell {
         if item.archived_at.is_some() {
             return Err("Restore the work item to start a Chat in it");
         }
-        if standing_role.is_some() && !item.is_project {
-            return Err("Only a project has a Manager");
-        }
+        // With the Space's chats, a role whose holder chat is archived is not
+        // a parent, as the engine sees it.
+        let role_parent_chat_id = role_launch_parent(&snapshot, Some(&self.state.read(cx).chats), item, standing_role)?;
         let item_path = model::path_label(
             model::item_path(&snapshot, item_id)
                 .iter()
@@ -342,6 +353,18 @@ impl Shell {
                         })
                         .map(|device| {
                             format!("Update Mast on {} to start a project Manager", device.name)
+                        })
+                        .or_else(|| {
+                            // An owner without Coordinators would refuse the launch.
+                            state
+                                .devices
+                                .iter()
+                                .find(|device| device.id == device_id)
+                                .filter(|device| {
+                                    standing_role == Some(mast_proto::StandingRoleKind::Coordinator)
+                                        && !device.supports(mast_proto::capabilities::COORDINATOR_ROLE_V1)
+                                })
+                                .map(|device| format!("Update Mast on {} to start a Coordinator", device.name))
                         })
                 })
         };
@@ -434,6 +457,7 @@ impl Shell {
             item_id: item_id.to_owned(),
             item_path,
             standing_role,
+            role_parent_chat_id,
             pr: None,
             branch_review: None,
             device_id,
@@ -453,6 +477,8 @@ impl Shell {
             worktrees: None,
             pick: WorktreePick::SpaceWorkspace,
             validation: ValidationState::Idle,
+            #[cfg(feature = "snapshot")]
+            preview_pinned: false,
             effective: effective.entries,
             instructions_changed,
             instructions_open: instructions_changed,
@@ -499,6 +525,31 @@ impl Shell {
         if let Err(notice) = self.open_start_chat(space_id, item_id, cx) {
             self.set_sidebar_error(notice);
             cx.notify();
+        }
+    }
+
+    /// [`Self::open_start_chat_or_notice`] with `prompt` already in the
+    /// dialog's input (the living-docs ledger's "Update in a chat").
+    pub(crate) fn open_start_chat_with_prompt(
+        &mut self,
+        space_id: &str,
+        item_id: &str,
+        prompt: &str,
+        cx: &mut Context<Self>,
+    ) {
+        // Fill the prompt only when this call opened the dialog: a failed open
+        // leaves any other Start chat dialog untouched. Opening validated it.
+        match self.open_start_chat(space_id, item_id, cx) {
+            Ok(()) => {
+                if let Some(dialog) = self.start_chat_dialog() {
+                    let input = dialog.input.clone();
+                    input.update(cx, |input, cx| input.set_text(prompt, cx));
+                }
+            }
+            Err(notice) => {
+                self.set_sidebar_error(notice);
+                cx.notify();
+            }
         }
     }
 
@@ -623,6 +674,7 @@ impl Shell {
             item_id,
             item_path,
             standing_role: None,
+            role_parent_chat_id: None,
             pr,
             branch_review,
             device_id: device_id.clone(),
@@ -642,6 +694,8 @@ impl Shell {
             worktrees: None,
             pick: WorktreePick::SpaceWorkspace,
             validation: ValidationState::Idle,
+            #[cfg(feature = "snapshot")]
+            preview_pinned: false,
             effective: Vec::new(),
             instructions_changed: false,
             instructions_open: false,
@@ -842,6 +896,37 @@ impl Shell {
         .detach();
     }
 
+    /// Preview only: the open dialog as it looks once the engine answered, with the
+    /// target's worktrees listed and validation passed. The preview has no engine, so
+    /// the real calls fail; the dialog is pinned so their replies are dropped.
+    #[cfg(feature = "snapshot")]
+    pub(crate) fn preview_start_chat_ready(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = self.start_chat_dialog() else {
+            return;
+        };
+        dialog.preview_pinned = true;
+        let root = dialog.target.describe_path().unwrap_or_default().to_owned();
+        dialog.worktrees = Some(Ok(["dialogs-polish", "outline-rail"]
+            .into_iter()
+            .map(|name| ExecutionWorktreeIdentity {
+                path: format!("{root}/.worktrees/{name}"),
+                checkout_id: Some(format!("checkout:{name}")),
+                branch: Some(format!("work/{name}")),
+                head_sha: None,
+                main: false,
+                prunable: false,
+                locked: false,
+            })
+            .collect()));
+        dialog.validation = ValidationState::Done(mast_proto::ValidateExecutionConfigurationReply {
+            ok: true,
+            validated: None,
+            errors: Vec::new(),
+            resolved: dialog.resolved.clone(),
+        });
+        cx.notify();
+    }
+
     /// Validate the item's configuration on its owning device (the engine
     /// forwards). Start stays disabled until it passes.
     pub(super) fn validate_start_chat(&mut self, cx: &mut Context<Self>) {
@@ -861,7 +946,7 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
-                let Some(dialog) = this.start_chat_dialog().filter(|d| d.item_id == item_id) else {
+                let Some(dialog) = this.start_chat_dialog().filter(|d| d.item_id == item_id && !d.preview_pinned()) else {
                     return;
                 };
                 dialog.validation = match result {
@@ -895,7 +980,7 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
-                let Some(dialog) = this.start_chat_dialog().filter(|d| d.item_id == item_id) else {
+                let Some(dialog) = this.start_chat_dialog().filter(|d| d.item_id == item_id && !d.preview_pinned()) else {
                     return;
                 };
                 match result {
@@ -1203,7 +1288,7 @@ impl Shell {
             execution_override: None,
             worktree_choice,
             operation_id: String::new(),
-            parent_chat_id: None,
+            parent_chat_id: dialog.role_parent_chat_id.clone(),
             target_device_id: None,
             account_id,
             standing_role: dialog.standing_role,
@@ -1402,8 +1487,10 @@ fn start_chat_body_max_height(viewport_height: f32) -> f32 {
 pub(super) fn start_chat_card(
     dialog: &StartChatDialog,
     shell: &Shell,
+    viewport_width: f32,
     viewport_height: f32,
     theme: &Theme,
+    window: &Window,
     cx: &mut Context<Shell>,
 ) -> AnyElement {
     let can_start = dialog.can_start(cx);
@@ -1413,18 +1500,19 @@ pub(super) fn start_chat_card(
     if let Some(branch) = &dialog.branch_review {
         return branch_start_chat_card(dialog, branch, shell, can_start, theme, cx);
     }
+    use crate::components::dialog_parts as parts;
     // Agent: the composer's own model chip (harness/model/traits popover)
     // and Ask/Auto chip, hosted in launcher mode.
     let agents = div()
         .debug_selector(|| "start-chat-agent".into())
-        .mt(px(4.0))
         .flex()
         .flex_row()
         .items_center()
         .child(dialog.pickers.clone());
     let model_source = dialog.prefill.as_ref().map(|prefill| {
         let text = if dialog.prefill_unchanged(cx) { prefill.label.clone() } else { "Chosen here".to_owned() };
-        note("start-chat-model-source", text, theme.text_muted)
+        let text = if parts::shows_detail(theme) { format!("Launch settings: {text}") } else { text };
+        parts::dialog_hint(theme, "start-chat-model-source", text)
     });
     let account_chip = start_chat_account_chip(dialog, shell, theme, cx);
     let sign_in_harness = shell.start_chat_sign_in_selection(cx).map(|selection| selection.0);
@@ -1537,60 +1625,33 @@ pub(super) fn start_chat_card(
             WorktreeTarget::None | WorktreeTarget::Unavailable { .. }
         ))
         .then(|| {
-            let option =
-                |id: SharedString, label: String, pick: WorktreePick, cx: &mut Context<Shell>| {
-                    let selected = dialog.pick == pick;
-                    let selector = id.to_string();
-                    popover::menu_row(theme, selected, id.clone())
-                        .id(id)
-                        .debug_selector(move || selector.clone())
-                        .role(gpui::Role::RadioButton)
-                        .aria_label(label.clone())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.set_start_chat_pick(pick.clone(), cx)
-                        }))
-                        .child(icon(icons::CHECK).size(px(14.0)).flex_none().text_color(
-                            if selected {
-                                theme.text
-                            } else {
-                                gpui::transparent_black()
-                            },
-                        ))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .child(SharedString::from(label)),
-                        )
-                };
+            // One line per launch choice: new worktree first, then the
+            // existing checkouts, then the Space folder. Paths are dropped in Compact.
+            let show_paths = parts::shows_optional(theme);
+            let option = |id: SharedString,
+                          label: String,
+                          detail: Option<String>,
+                          pick: WorktreePick,
+                          cx: &mut Context<Shell>| {
+                let selected = dialog.pick == pick;
+                let selector = id.to_string();
+                parts::dialog_radio(theme, id, selected, label, detail.filter(|_| show_paths).map(SharedString::from))
+                    .debug_selector(move || selector.clone())
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_start_chat_pick(pick.clone(), cx)))
+            };
             let workspace_path = dialog.target.describe_path().unwrap_or_default().to_owned();
             let mut list = div()
                 .debug_selector(|| "start-chat-worktree".into())
                 .flex()
                 .flex_col()
-                .gap(px(2.0))
-                .child(option(
-                    "start-chat-worktree-workspace".into(),
-                    format!("Space workspace \u{b7} {workspace_path}"),
-                    WorktreePick::SpaceWorkspace,
-                    cx,
-                ));
+                .gap(px(4.0))
+                .child(option("start-chat-worktree-new".into(), "New worktree".into(), None, WorktreePick::CreateNew, cx));
             match &dialog.worktrees {
                 None => {
-                    list = list.child(note(
-                        "start-chat-worktree-loading",
-                        "Loading worktrees\u{2026}",
-                        theme.text_muted,
-                    ));
+                    list = list.child(note("start-chat-worktree-loading", "Loading worktrees\u{2026}", theme.text_muted));
                 }
                 Some(Err(message)) => {
-                    list = list.child(error_card(
-                        "start-chat-worktree-error",
-                        theme,
-                        "Couldn't list worktrees",
-                        message.clone(),
-                    ));
+                    list = list.child(error_card("start-chat-worktree-error", theme, "Couldn't list worktrees", message.clone()));
                 }
                 Some(Ok(worktrees)) => {
                     for (ix, checkout) in worktrees.iter().enumerate() {
@@ -1599,36 +1660,21 @@ pub(super) fn start_chat_card(
                         };
                         list = list.child(option(
                             format!("start-chat-worktree-existing-{ix}").into(),
-                            format!(
-                                "{} \u{b7} {}",
-                                exec::path_name(&checkout.path),
-                                exec::ref_label(
-                                    checkout.branch.as_deref(),
-                                    checkout.head_sha.as_deref()
-                                )
-                            ),
-                            WorktreePick::Existing {
-                                worktree_id: id,
-                                worktree_path: checkout.path.clone(),
-                            },
+                            exec::path_name(&checkout.path).to_string(),
+                            Some(exec::ref_label(checkout.branch.as_deref(), checkout.head_sha.as_deref()).to_string()),
+                            WorktreePick::Existing { worktree_id: id, worktree_path: checkout.path.clone() },
                             cx,
                         ));
                     }
                 }
             }
-            list = list.child(option(
-                "start-chat-worktree-new".into(),
-                "New worktree".into(),
-                WorktreePick::CreateNew,
+            list.child(option(
+                "start-chat-worktree-workspace".into(),
+                parts::label_for(theme, "Space folder, no worktree", "Space folder").into(),
+                Some(workspace_path),
+                WorktreePick::SpaceWorkspace,
                 cx,
-            ));
-            if dialog.pick == WorktreePick::CreateNew {
-                list = list.child(
-                    crate::components::shell_parts::start_chat_worktree_input(theme)
-                        .child(dialog.worktree_name.clone()),
-                );
-            }
-            list
+            ))
         });
 
     // Effective Instructions.
@@ -1638,8 +1684,17 @@ pub(super) fn start_chat_card(
         .flex_col()
         .gap(px(2.0))
         .child(
-            crate::components::shell_parts::start_chat_instructions_toggle(theme, dialog.instructions_open, count)
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_start_chat_instructions(cx))),
+            crate::components::shell_parts::start_chat_instructions_toggle(
+                theme,
+                dialog.instructions_open,
+                SharedString::from(if parts::shows_detail(theme) {
+                    format!("Instructions delivered with it: {count}")
+                } else {
+                    format!("Instructions: {count}")
+                }),
+            )
+            .mt(px(2.0))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_start_chat_instructions(cx))),
         )
         .when(dialog.instructions_changed, |el| {
             el.child(note(
@@ -1713,85 +1768,127 @@ pub(super) fn start_chat_card(
     } else {
         "Start Chat"
     };
-    popover::dialog_card(theme)
-        .w(px(520.0))
+    let (item_title, parent_path) = split_item_path(&dialog.item_path);
+    // Without an item path there is nothing to name, so the header drops "in" and the chip.
+    let role = match dialog.standing_role {
+        Some(mast_proto::StandingRoleKind::Coordinator) => "Start Coordinator",
+        Some(mast_proto::StandingRoleKind::Lead) => "Start Lead",
+        Some(_) => "Start Manager",
+        None => "Start chat",
+    };
+    let header_title = if item_title.is_empty() {
+        SharedString::from(role)
+    } else {
+        SharedString::from(format!("{role} in"))
+    };
+    let header = parts::dialog_header(theme, header_title)
+        .when(!item_title.is_empty(), |header| {
+            header.child(parts::dialog_header_chip(theme, item_title, true).debug_selector(|| "start-chat-item-chip".into()))
+        })
+        .child(div().flex_1())
+        .when(parts::shows_optional(theme), |header| {
+            header.child(parts::dialog_header_path(theme, parent_path).debug_selector(|| "start-chat-item".into()))
+        });
+
+    let prompt = parts::dialog_field_block(theme)
+        .child(parts::dialog_label(theme, "Prompt", None))
+        // Auto-grows with the prompt (the input owns the cap and scrolls
+        // past it); no height cap here, which would clip.
+        .child(
+            crate::components::shell_parts::start_chat_prompt(theme)
+                .mt_0()
+                .child(dialog.input.clone())
+                .child(dialog.skills.clone()),
+        )
+        .child(instructions);
+    let agent = parts::dialog_field_block(theme)
+        .child(parts::dialog_label(theme, "Agent", None))
+        .child(agents)
+        .when_some(model_source, |el, note| el.child(note))
+        .when_some(sign_in_notice, |el, notice| el.child(notice));
+    let runs_in = parts::dialog_field_block(theme)
+        .child(parts::dialog_label(theme, "Runs in", None))
+        .child(execution);
+    let place = match worktree {
+        Some(worktree) => {
+            let name = (dialog.pick == WorktreePick::CreateNew).then(|| {
+                parts::dialog_field_block(theme)
+                    .child(parts::dialog_label(theme, "Worktree name", None))
+                    .child(parts::dialog_input(theme, dialog.worktree_name.clone().into_any_element(), gpui::Focusable::focus_handle(&dialog.worktree_name, cx).is_focused(window)))
+            });
+            parts::dialog_grid(vec![
+                parts::dialog_field_block(theme)
+                    .child(parts::dialog_label(theme, "Where it runs", None))
+                    .child(worktree)
+                    .into_any_element(),
+                div().flex().flex_col().children(name).child(runs_in).into_any_element(),
+            ])
+        }
+        None => div().flex().flex_col().children(worktree_unavailable.map(|unavailable| {
+            parts::dialog_field_block(theme).child(parts::dialog_label(theme, "Where it runs", None)).child(unavailable)
+        })).child(runs_in),
+    };
+
+    let body = parts::dialog_body_band(theme, "start-chat-body")
+        .children(crate::components::help_card(
+            "start-chat",
+            "Start a chat on this item",
+            "The agent and settings come from the item's launch defaults. The item's instructions travel with your prompt, and the chat runs where you choose below.",
+            theme,
+            cx,
+        ))
+        .child(prompt)
+        .child(agent)
+        .child(place)
+        .when_some(dialog.launch_blocker.clone(), |el, blocker| el.child(note("start-chat-blocker", blocker, theme.warning).mt(px(8.0))))
+        .when_some(failure, |el, failure| el.child(failure))
+        .when_some(rejected, |el, rejected| el.child(rejected));
+
+    let footer = parts::dialog_footer(theme)
+        .items_end()
+        .child(div().min_w_0().flex_1().children(account_chip.map(|chip| chip.mt_0())))
+        .child(
+            popover::btn_ghost(theme, "Cancel", "start-chat-cancel")
+                .id("start-chat-cancel")
+                .debug_selector(|| "start-chat-cancel".into())
+                .flex()
+                .items_center()
+                .children(parts::dialog_key(theme, "escape"))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.resolve_work_outline_modal(false, window, cx);
+                })),
+        )
+        .child(
+            popover::btn_primary(theme, start_label)
+                .id("start-chat-start")
+                .debug_selector(|| "start-chat-start".into())
+                .flex()
+                .items_center()
+                .children(parts::dialog_key(theme, "mod-enter"))
+                .when(!can_start, |el| el.opacity(0.5))
+                .on_click(cx.listener(|this, _, _, cx| this.submit_start_chat(cx))),
+        );
+
+    parts::dialog_frame(theme, parts::DialogWidth::Wide, viewport_width)
+        .max_h(px((viewport_height - 32.0).max(240.0)))
+        .flex()
+        .flex_col()
         .debug_selector(|| "start-chat".into())
         .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
             this.start_chat_tab(event, window, cx)
         }))
-        .child(popover::dialog_title(
-            theme,
-            if dialog.standing_role.is_some() {
-                "Start Manager"
-            } else {
-                "Start Chat"
-            },
-        ))
-        .child(note(
-            "start-chat-item",
-            dialog.item_path.clone(),
-            theme.text_muted,
-        ))
-        .child(
-            div()
-                .id("start-chat-body")
-                // Room for the prompt at its auto-grow cap (40% of the
-                // window) plus the sections under it; the rest scrolls.
-                .max_h(px(start_chat_body_max_height(viewport_height)))
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .child(
-                    // Auto-grows with the prompt (the input owns the cap and
-                    // scrolls past it); no height cap here, which would clip.
-                    crate::components::shell_parts::start_chat_prompt(theme)
-                        .child(dialog.input.clone())
-                        .child(dialog.skills.clone()),
-                )
-                .child(section_label("Agent", theme))
-                .child(agents)
-                .when_some(model_source, |el, note| el.child(note))
-                .when_some(account_chip, |el, chip| el.child(chip))
-                .when_some(sign_in_notice, |el, notice| el.child(notice))
-                .child(section_label("Runs in", theme))
-                .child(execution)
-                .when_some(worktree_unavailable, |el, unavailable| {
-                    el.child(section_label("Worktree", theme))
-                        .child(unavailable)
-                })
-                .when_some(worktree, |el, worktree| {
-                    el.child(section_label("Worktree", theme)).child(worktree)
-                })
-                .child(instructions)
-                .when_some(dialog.launch_blocker.clone(), |el, blocker| {
-                    el.child(note("start-chat-blocker", blocker, theme.warning).mt(px(8.0)))
-                })
-                .when_some(failure, |el, failure| el.child(failure))
-                .when_some(rejected, |el, rejected| el.child(rejected)),
-        )
-        .child(
-            div()
-                .mt(px(16.0))
-                .flex()
-                .justify_end()
-                .gap(px(8.0))
-                .child(
-                    popover::btn_ghost(theme, "Cancel", "start-chat-cancel")
-                        .id("start-chat-cancel")
-                        .debug_selector(|| "start-chat-cancel".into())
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.resolve_work_outline_modal(false, window, cx);
-                        })),
-                )
-                .child(
-                    popover::btn_primary(theme, start_label)
-                        .id("start-chat-start")
-                        .debug_selector(|| "start-chat-start".into())
-                        .when(!can_start, |el| el.opacity(0.5))
-                        .on_click(cx.listener(|this, _, _, cx| this.submit_start_chat(cx))),
-                ),
-        )
+        .child(header)
+        .child(body)
+        .child(footer)
         .into_any_element()
+}
+
+/// The item's own title and the path above it, from a " \u{203a} " joined path.
+fn split_item_path(path: &str) -> (String, String) {
+    match path.rsplit_once(" \u{203a} ") {
+        Some((parents, title)) => (title.to_owned(), parents.to_owned()),
+        None => (path.to_owned(), String::new()),
+    }
 }
 
 /// Point a review launcher at the Space's review harness and its model for
@@ -2046,6 +2143,86 @@ fn pr_start_chat_card(
         .into_any_element()
 }
 
+/// A project's top role: its Coordinator in Coordinator mode, else its Manager.
+pub(crate) fn project_top_role(snapshot: &WorkOutlineSnapshot, item_id: &str) -> mast_proto::StandingRoleKind {
+    match snapshot.item(item_id) {
+        Some(item) if item.is_project
+            && item.effective_coordination(snapshot) == mast_proto::ProjectCoordination::Coordinator =>
+        {
+            mast_proto::StandingRoleKind::Coordinator
+        }
+        _ => mast_proto::StandingRoleKind::Manager,
+    }
+}
+
+/// The gate for starting a project's top role, shared by the Outline's
+/// placeholder row and Start Chat: a held role only opens its chat; otherwise
+/// [`role_launch_parent`] decides, with the engine's checks.
+pub(crate) fn check_project_role_start(snapshot: &WorkOutlineSnapshot, item_id: &str) -> Result<(), &'static str> {
+    let item = snapshot.item(item_id).ok_or("That work item is gone")?;
+    let kind = project_top_role(snapshot, item_id);
+    if snapshot.standing_role(kind, item_id).is_some_and(|role| role.current_chat_id.is_some()) {
+        return Ok(());
+    }
+    role_launch_parent(snapshot, None, item, Some(kind)).map(|_| ())
+}
+
+/// The checks a role start makes before its dialog opens, and the chat of the
+/// role an item role starts under. A project's role is its Manager; an item's
+/// is a Lead or a Coordinator, under the nearest live Manager or Lead above it,
+/// or a Reviewer or Verifier, under the nearest live Manager, Lead or
+/// Coordinator on or above it. `chats`, when known, rule out a role whose
+/// holder chat is archived.
+pub(super) fn role_launch_parent(
+    snapshot: &WorkOutlineSnapshot,
+    chats: Option<&[mast_proto::Chat]>,
+    item: &mast_proto::WorkItemView,
+    standing_role: Option<mast_proto::StandingRoleKind>,
+) -> Result<Option<String>, &'static str> {
+    use mast_proto::StandingRoleKind as Kind;
+    match standing_role {
+        None => Ok(None),
+        Some(Kind::Manager) => {
+            if !item.is_project {
+                return Err("Only a project has a Manager");
+            }
+            // The engine's gate: only an explicit Off or Coordinator mode
+            // refuses; a project with no saved mode may start its Manager.
+            if matches!(
+                item.coordination,
+                Some(mast_proto::ProjectCoordination::Off | mast_proto::ProjectCoordination::Coordinator)
+            ) {
+                return Err("Choose Manager in the project's Coordination settings first");
+            }
+            Ok(None)
+        }
+        // In Coordinator mode the project's Coordinator is its top role.
+        Some(Kind::Coordinator)
+            if item.is_project
+                && item.effective_coordination(snapshot) == mast_proto::ProjectCoordination::Coordinator =>
+        {
+            Ok(None)
+        }
+        Some(Kind::Lead | Kind::Coordinator) => {
+            if item.is_project {
+                return Err("A project's role is its Manager or, in Coordinator mode, its Coordinator; set item roles on items inside it");
+            }
+            crate::work_outline::set_role::nearest_live_role(snapshot, chats, &item.id)
+                .map(|parent| Some(parent.chat_id))
+                .ok_or("A running Manager or Lead above this item must exist first")
+        }
+        Some(Kind::Reviewer | Kind::Verifier) => {
+            if item.is_project {
+                return Err("A Reviewer or Verifier is set on an item inside a project");
+            }
+            crate::work_outline::set_role::nearest_check_parent(snapshot, chats, &item.id)
+                .map(|parent| Some(parent.chat_id))
+                .ok_or("A running Manager, Lead or Coordinator on or above this item must exist first")
+        }
+        Some(_) => Err("That role can't be started from a work item"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2170,6 +2347,7 @@ mod tests {
                     vec![
                         mast_proto::capabilities::WORK_OUTLINE_LAUNCH_V1,
                         mast_proto::capabilities::STANDING_ROLE_LAUNCH_V1,
+                        mast_proto::capabilities::COORDINATOR_ROLE_V1,
                     ]
                 } else {
                     Vec::new()
@@ -2395,12 +2573,13 @@ mod tests {
 
     fn project_snapshot() -> WorkOutlineSnapshot {
         let mut snapshot = execution_fixture::snapshot("s1");
-        snapshot
+        let item = snapshot
             .items
             .iter_mut()
             .find(|item| item.id == HOUSEKEEPING)
-            .unwrap()
-            .is_project = true;
+            .unwrap();
+        item.is_project = true;
+        item.coordination = Some(mast_proto::ProjectCoordination::Manager { delegate: true });
         snapshot
     }
 
@@ -2501,6 +2680,239 @@ mod tests {
         assert!(cx.debug_bounds("start-chat-failure").is_some());
     }
 
+    /// A3's item "Set Lead…" / "Set Coordinator…" start the engine's item
+    /// roles: a Lead or a Coordinator launched under the nearest live Manager,
+    /// whose chat goes as the parent. Without one, or on a project, the start
+    /// is refused before the dialog opens.
+    #[gpui::test]
+    fn item_role_start_sends_the_role_and_its_parent_role_chat(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (shell, cx) = test_shell(cx, dir.path());
+        let mut snapshot = execution_fixture::snapshot("s1");
+        snapshot.items.iter_mut().find(|item| item.id == LAUNCH).unwrap().is_project = true;
+        let no_manager = snapshot.clone();
+        snapshot.standing_roles.push(mast_proto::StandingRole {
+            id: mast_proto::standing_role_id(mast_proto::StandingRoleKind::Manager, LAUNCH),
+            role: mast_proto::StandingRoleKind::Manager,
+            scope_item_id: LAUNCH.into(),
+            current_chat_id: Some(CHAT_API.into()),
+            chain: vec![CHAT_API.into()],
+            fallback_chain: Vec::new(),
+            state: mast_proto::StandingRoleState::Idle,
+            worker_model: None,
+            read_only: None,
+            disabled_at_ms: None,
+        });
+        let item = |snapshot: &WorkOutlineSnapshot, id: &str| snapshot.item(id).unwrap().clone();
+        for kind in [mast_proto::StandingRoleKind::Lead, mast_proto::StandingRoleKind::Coordinator] {
+            assert_eq!(role_launch_parent(&snapshot, None, &item(&snapshot, API), Some(kind)), Ok(Some(CHAT_API.to_owned())));
+            assert!(role_launch_parent(&snapshot, None, &item(&snapshot, LAUNCH), Some(kind)).is_err());
+            assert_eq!(
+                role_launch_parent(&no_manager, None, &item(&no_manager, API), Some(kind)),
+                Err("A running Manager or Lead above this item must exist first")
+            );
+        }
+        // A Reviewer or Verifier starts under the nearest live role on or above its item.
+        for kind in [mast_proto::StandingRoleKind::Reviewer, mast_proto::StandingRoleKind::Verifier] {
+            assert_eq!(role_launch_parent(&snapshot, None, &item(&snapshot, API), Some(kind)), Ok(Some(CHAT_API.to_owned())));
+            assert!(role_launch_parent(&snapshot, None, &item(&snapshot, LAUNCH), Some(kind)).is_err());
+            assert!(role_launch_parent(&no_manager, None, &item(&no_manager, API), Some(kind)).is_err());
+        }
+        assert_eq!(
+            role_launch_parent(&snapshot, None, &item(&snapshot, API), Some(mast_proto::StandingRoleKind::Manager)),
+            Err("Only a project has a Manager")
+        );
+
+        let calls = seed(&shell, cx, snapshot, true, validated_ok(), launched("chat-coordinator"));
+        shell
+            .update(cx, |shell, cx| {
+                shell.open_start_chat_as("s1", API, Some(mast_proto::StandingRoleKind::Coordinator), cx)
+            })
+            .unwrap();
+        draw(cx);
+        shell.read_with(cx, |shell, _| {
+            let Some(WorkOutlineModal::StartChat(dialog)) = &shell.work_outline_modal else {
+                panic!("the dialog is open");
+            };
+            assert_eq!(dialog.role_parent_chat_id.as_deref(), Some(CHAT_API));
+        });
+        set_prompt(&shell, cx, "Land the API");
+        click(cx, "start-chat-start");
+        let creates = calls_to(&calls, mast_rpc::methods::CREATE_CHAT_FOR_WORK_ITEM);
+        assert_eq!(creates.len(), 1);
+        assert_eq!(creates[0]["standingRole"], "coordinator");
+        assert_eq!(creates[0]["parentChatId"], CHAT_API);
+        assert_eq!(creates[0]["workItemId"], API);
+    }
+
+    /// The Manager gate matches the engine's: only an explicit Off or
+    /// Coordinator mode refuses; a project with no saved mode may start one.
+    #[test]
+    fn a_manager_start_is_refused_only_by_an_explicit_mode() {
+        use mast_proto::{ProjectCoordination, StandingRoleKind as Kind};
+        let mut snapshot = execution_fixture::snapshot("s1");
+        snapshot.items.iter_mut().find(|item| item.id == LAUNCH).unwrap().is_project = true;
+        for (mode, ok) in [
+            (None, true),
+            (Some(ProjectCoordination::Manager { delegate: true }), true),
+            (Some(ProjectCoordination::Off), false),
+            (Some(ProjectCoordination::Coordinator), false),
+        ] {
+            snapshot.items.iter_mut().find(|item| item.id == LAUNCH).unwrap().coordination = mode;
+            let item = snapshot.item(LAUNCH).unwrap().clone();
+            assert_eq!(role_launch_parent(&snapshot, None, &item, Some(Kind::Manager)).is_ok(), ok, "{mode:?}");
+        }
+    }
+
+    /// The Outline's placeholder and Start Chat share one gate: only an
+    /// explicit Off refuses a vacant top role, Coordinator mode starts the
+    /// Coordinator, and a held role always opens.
+    #[test]
+    fn the_project_role_start_gate_matches_the_engine() {
+        use mast_proto::ProjectCoordination;
+        let mut snapshot = execution_fixture::snapshot("s1");
+        snapshot.items.iter_mut().find(|item| item.id == LAUNCH).unwrap().is_project = true;
+        for (mode, ok) in [
+            (None, true),
+            (Some(ProjectCoordination::Manager { delegate: false }), true),
+            (Some(ProjectCoordination::Coordinator), true),
+            (Some(ProjectCoordination::Off), false),
+        ] {
+            snapshot.items.iter_mut().find(|item| item.id == LAUNCH).unwrap().coordination = mode;
+            assert_eq!(check_project_role_start(&snapshot, LAUNCH).is_ok(), ok, "{mode:?}");
+        }
+        // Off, but a Manager still holds the role: the start opens its chat.
+        snapshot.standing_roles.push(mast_proto::StandingRole {
+            id: format!("manager:{LAUNCH}"),
+            role: mast_proto::StandingRoleKind::Manager,
+            scope_item_id: LAUNCH.into(),
+            current_chat_id: Some("held".into()),
+            chain: vec!["held".into()],
+            fallback_chain: Vec::new(),
+            state: mast_proto::StandingRoleState::Idle,
+            worker_model: None,
+            read_only: None,
+            disabled_at_ms: None,
+        });
+        assert_eq!(check_project_role_start(&snapshot, LAUNCH), Ok(()));
+        assert!(check_project_role_start(&snapshot, "gone").is_err());
+    }
+
+    /// A project in Coordinator mode starts its Coordinator as its top role,
+    /// with no parent; in Manager or Off mode a Coordinator on it is refused.
+    #[test]
+    fn a_project_in_coordinator_mode_starts_its_coordinator_without_a_parent() {
+        use mast_proto::{ProjectCoordination, StandingRoleKind as Kind};
+        let mut snapshot = execution_fixture::snapshot("s1");
+        snapshot.items.iter_mut().find(|item| item.id == LAUNCH).unwrap().is_project = true;
+        for (mode, coordinator_ok, top) in [
+            (ProjectCoordination::Coordinator, true, Kind::Coordinator),
+            (ProjectCoordination::Manager { delegate: false }, false, Kind::Manager),
+            (ProjectCoordination::Off, false, Kind::Manager),
+        ] {
+            snapshot.items.iter_mut().find(|item| item.id == LAUNCH).unwrap().coordination = Some(mode);
+            let item = snapshot.item(LAUNCH).unwrap().clone();
+            let started = role_launch_parent(&snapshot, None, &item, Some(Kind::Coordinator));
+            assert_eq!(started.is_ok(), coordinator_ok, "{mode:?}");
+            if coordinator_ok {
+                assert_eq!(started, Ok(None), "the project's Coordinator reports to no role");
+            }
+            assert!(role_launch_parent(&snapshot, None, &item, Some(Kind::Lead)).is_err(), "{mode:?}");
+            assert_eq!(project_top_role(&snapshot, LAUNCH), top, "{mode:?}");
+        }
+    }
+
+    /// "Set Lead…" on an item hands over to Start Chat as the engine's
+    /// Lead under the project's Manager; "Use an existing chat" needs a pick
+    /// before it submits.
+    #[gpui::test]
+    fn set_role_dialog_starts_an_item_manager_as_a_lead(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (shell, cx) = test_shell(cx, dir.path());
+        let mut snapshot = execution_fixture::snapshot("s1");
+        snapshot.items.iter_mut().find(|item| item.id == LAUNCH).unwrap().is_project = true;
+        snapshot.standing_roles.push(mast_proto::StandingRole {
+            id: mast_proto::standing_role_id(mast_proto::StandingRoleKind::Manager, LAUNCH),
+            role: mast_proto::StandingRoleKind::Manager,
+            scope_item_id: LAUNCH.into(),
+            current_chat_id: Some(CHAT_API.into()),
+            chain: vec![CHAT_API.into()],
+            fallback_chain: Vec::new(),
+            state: mast_proto::StandingRoleState::Idle,
+            worker_model: None,
+            read_only: None,
+            disabled_at_ms: None,
+        });
+        let _calls = seed(&shell, cx, snapshot, true, validated_ok(), launched("chat-lead"));
+        shell.update(cx, |shell, cx| {
+            shell.open_set_role("s1", API, crate::work_outline::set_role::RoleChoice::Lead, cx)
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("set-role-dialog").is_some());
+        click(cx, "set-role-mode-existing");
+        draw(cx);
+        click(cx, "set-role-submit");
+        assert!(matches!(shell.read_with(cx, |shell, _| shell.work_outline_modal.as_ref().map(|m| matches!(m, WorkOutlineModal::SetRole(_)))), Some(true)));
+        click(cx, "set-role-mode-new");
+        click(cx, "set-role-submit");
+        draw(cx);
+        shell.read_with(cx, |shell, _| {
+            let Some(WorkOutlineModal::StartChat(dialog)) = &shell.work_outline_modal else {
+                panic!("Start Chat replaced the Set role dialog");
+            };
+            assert_eq!(dialog.standing_role, Some(mast_proto::StandingRoleKind::Lead));
+            assert_eq!(dialog.role_parent_chat_id.as_deref(), Some(CHAT_API));
+        });
+    }
+
+    /// "Use an existing chat" offers the Space's ordinary chats, never the
+    /// role holder, and sends `AdoptManagerChat` with the item role; a host
+    /// refusal keeps the dialog open with the reason.
+    #[gpui::test]
+    fn set_role_dialog_adopts_an_existing_chat_into_the_item_role(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (shell, cx) = test_shell(cx, dir.path());
+        let mut snapshot = execution_fixture::snapshot("s1");
+        snapshot.items.iter_mut().find(|item| item.id == LAUNCH).unwrap().is_project = true;
+        snapshot.standing_roles.push(mast_proto::StandingRole {
+            id: mast_proto::standing_role_id(mast_proto::StandingRoleKind::Manager, LAUNCH),
+            role: mast_proto::StandingRoleKind::Manager,
+            scope_item_id: LAUNCH.into(),
+            current_chat_id: Some(CHAT_API.into()),
+            chain: vec![CHAT_API.into()],
+            fallback_chain: Vec::new(),
+            state: mast_proto::StandingRoleState::Idle,
+            worker_model: None,
+            read_only: None,
+            disabled_at_ms: None,
+        });
+        let calls = seed(&shell, cx, snapshot, true, validated_ok(), launched("unused"));
+        shell.update(cx, |shell, cx| {
+            shell.open_set_role("s1", API, crate::work_outline::set_role::RoleChoice::Coordinator, cx)
+        });
+        draw(cx);
+        click(cx, "set-role-mode-existing");
+        draw(cx);
+        assert!(cx.debug_bounds(format!("set-role-adopt:{CHAT_API}").leak()).is_none(), "the Manager is not offered");
+        let pick: &'static str = format!("set-role-adopt:{CHAT_AUTH}").leak();
+        click(cx, pick);
+        click(cx, "set-role-submit");
+        draw(cx);
+        let adopts = calls_to(&calls, mast_rpc::methods::ADOPT_MANAGER_CHAT);
+        assert_eq!(adopts.len(), 1);
+        assert_eq!(adopts[0]["role"], "coordinator");
+        assert_eq!(adopts[0]["chatId"], CHAT_AUTH);
+        assert_eq!(adopts[0]["projectItemId"], API);
+        assert!(calls_to(&calls, mast_rpc::methods::CREATE_CHAT_FOR_WORK_ITEM).is_empty());
+        // The scripted host answers with no role: the dialog stays, with an error.
+        shell.read_with(cx, |shell, _| {
+            let Some(WorkOutlineModal::SetRole(dialog)) = &shell.work_outline_modal else {
+                panic!("the dialog stays open on a refusal");
+            };
+            assert!(!dialog.is_submitting());
+        });
+    }
+
     /// Once the role has a chat, its row opens that chat: no dialog, no
     /// launch. A plain item has no Manager to start.
     #[gpui::test]
@@ -2518,6 +2930,7 @@ mod tests {
             state: mast_proto::StandingRoleState::Idle,
             worker_model: None,
             read_only: None,
+            disabled_at_ms: None,
         });
         cx.update(|_, cx| {
             crate::history::init(Default::default(), Default::default(), Default::default(), Default::default(), cx)

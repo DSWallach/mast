@@ -21,8 +21,13 @@ pub(crate) use settings_parts::{
     settings_theme_miniature, settings_unarchive_action, settings_warning_strip,
 };
 
+mod ledger_parts;
+pub use ledger_parts::*;
+pub(crate) mod dialog_parts;
 mod help_card_parts;
 pub use help_card_parts::help_card;
+mod directive_parts;
+pub use directive_parts::directive_review_chip;
 mod outline_parts;
 mod changes_parts;
 pub(crate) use changes_parts::*;
@@ -34,6 +39,7 @@ pub(crate) mod side_chat_parts;
 pub(crate) mod scheduled_task_parts;
 pub(crate) mod table_parts;
 pub(crate) mod quota_parts;
+pub(crate) mod mast_manager_parts;
 
 use crate::motion;
 use crate::theme::{Theme, hairline, ink};
@@ -113,7 +119,13 @@ fn layout_spacing(theme: &Theme) -> f32 {
 pub(crate) fn design_surface<T: gpui::Styled>(mut element: T, theme: &Theme, surface: crate::style_overrides::DesignSurface) -> T {
     let roles = theme.ui_style.design_roles.surface(surface);
     if let Some(visible) = roles.border { element = if visible { element.border_1().border_color(theme.border) } else { element.border_color(gpui::transparent_black()) }; }
-    if let Some(page) = roles.page_colour { element = element.bg(if page { theme.page_bg() } else { theme.inset_bg() }); }
+    // Rows rest unpainted: turning page colour off must not fill every resting row.
+    let row = matches!(surface, crate::style_overrides::DesignSurface::SidebarRow | crate::style_overrides::DesignSurface::OutlineRow);
+    match roles.page_colour {
+        Some(true) => element = element.bg(theme.page_bg()),
+        Some(false) if !row => element = element.bg(theme.inset_bg()),
+        _ => {}
+    }
     element
 }
 
@@ -613,6 +625,19 @@ mod tests {
             let mut off = button_disabled("b", "x", variant, ButtonSize::Sm, &theme, true);
             assert_eq!(off.style().opacity, Some(DISABLED_BUTTON_OPACITY));
         }
+    }
+
+    #[test]
+    fn page_colour_off_leaves_resting_sidebar_and_outline_rows_unpainted() {
+        use crate::style_overrides::DesignSurface;
+        use crate::ui_style::{UiLayout, UiStyle, UiStyleId};
+        use gpui::Styled as _;
+        let overrides = crate::style_overrides::Overrides::parse(r#"{"version":"mast.style-overrides/v1","styles":{"default":{"surfaces":{"sidebarRow":{"pageColour":false},"outlineRow":{"pageColour":false},"toolbar":{"pageColour":false}}}}}"#);
+        let theme = Theme::dark().with_ui_style(overrides.apply(UiStyle::resolve(UiStyleId::Default, UiLayout::Minimal)));
+        for surface in [DesignSurface::SidebarRow, DesignSurface::OutlineRow] {
+            assert_eq!(design_surface(div(), &theme, surface).style().background, None, "{surface:?}");
+        }
+        assert!(design_surface(div(), &theme, DesignSurface::Toolbar).style().background.is_some(), "other surfaces still take the inset colour");
     }
 
     #[test]

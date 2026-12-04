@@ -379,7 +379,8 @@ pub struct ExemptLivingDocCommitReply {
 }
 
 /// `CheckLivingDocDrift`: run the structural drift check now, against the
-/// commit checked out in the Space folder. Forwardable with `targetDeviceId`.
+/// project's last landed commit (the commit checked out in the Space folder
+/// only before anything has landed). Forwardable with `targetDeviceId`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct CheckLivingDocDriftParams {

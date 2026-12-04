@@ -100,7 +100,7 @@ pub fn adopt_manager_chat(
         return Err(AdoptRefusal::NotOrdinary);
     }
     let role = workspace
-        .adopt_standing_role(StandingRoleKind::Manager, &p.project_item_id, &p.chat_id, &[])
+        .adopt_project_manager(&p.project_item_id, &p.chat_id)
         .map_err(AdoptRefusal::Other)?;
     assign_to_project(workspace, actor, p, &space_id)?;
     // The adopting Manager becomes the new Manager's parent, so it reports
@@ -112,6 +112,61 @@ pub fn adopt_manager_chat(
         workspace.set_chat_parent(&p.chat_id, Some(caller), caller, now).map_err(AdoptRefusal::Other)?;
     }
     Ok(AdoptManagerChatReply { role, replayed: false })
+}
+
+/// "Use an existing chat" for an item's Lead or Coordinator slot (`p.role`).
+/// The chat checks match [`adopt_manager_chat`]; the role checks are a
+/// launch's, run by [`WorkItemLaunchService::adopt_item_role`] under its gate.
+/// A chat actor must hold a Manager or Lead whose item strictly encloses
+/// this one.
+pub async fn adopt_item_role_chat(
+    workspace: &WorkspaceHost,
+    outline: &WorkOutlineService,
+    launch: &crate::work_outline_launch::WorkItemLaunchService,
+    actor: Actor<'_>,
+    p: &AdoptManagerChatParams,
+) -> Result<AdoptManagerChatReply, AdoptRefusal> {
+    let Some(kind) = p.role.filter(|kind| crate::coordination_tier::is_item_role(*kind) || kind.is_check_role()) else {
+        return Err(AdoptRefusal::Other("only a Lead, Coordinator, Reviewer or Verifier slot is filled here".into()));
+    };
+    if p.operation_id.trim().is_empty() {
+        return Err(AdoptRefusal::Other("operationId is required".into()));
+    }
+    let item_id = &p.project_item_id;
+    let space_id = workspace.work_item_space(item_id).ok_or_else(|| AdoptRefusal::Other("the work item does not exist".into()))?;
+    let snapshot = outline.snapshot(&space_id);
+    if let Actor::Chat(caller) = actor {
+        // A Reviewer or Verifier may also be set by a Coordinator, and by the
+        // role on the checked item itself.
+        let check = kind.is_check_role();
+        let held = workspace.standing_role_of_chat(caller).filter(|role| {
+            matches!(role.role, StandingRoleKind::Manager | StandingRoleKind::Lead)
+                || (check && role.role == StandingRoleKind::Coordinator)
+        });
+        if !held.is_some_and(|role| (check || role.scope_item_id != *item_id) && snapshot.is_within(&role.scope_item_id, item_id)) {
+            return Err(AdoptRefusal::NotAncestor);
+        }
+    }
+    if let Some(role) = workspace.standing_role(kind, item_id).filter(|role| role.current_chat_id.as_deref() == Some(p.chat_id.as_str())) {
+        return Ok(AdoptManagerChatReply { role, replayed: true });
+    }
+    let chat = workspace.chat(&p.chat_id).ok().flatten().ok_or(AdoptRefusal::ChatMissing)?;
+    if chat.space_id.as_deref() != Some(space_id.as_str()) {
+        return Err(AdoptRefusal::OtherSpace);
+    }
+    if chat.parent_chat_id.is_some()
+        || chat.side_of.is_some()
+        || chat.scheduled_task.is_some()
+        || workspace.chat_in_standing_role(&p.chat_id)
+        || chat.standing_role_provisional().is_some()
+    {
+        return Err(AdoptRefusal::NotOrdinary);
+    }
+    let (role, replayed) = launch
+        .adopt_item_role(item_id, kind, &p.chat_id, &p.operation_id)
+        .await
+        .map_err(|error| AdoptRefusal::Other(error.message))?;
+    Ok(AdoptManagerChatReply { role, replayed })
 }
 
 /// An adopted chat that was assigned to another item (a Worker's task) is

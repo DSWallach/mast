@@ -1,0 +1,129 @@
+# A project's Coordination picker (picker B: three role cards), on the embedded engine. Open the
+# project's details and see the three cards with Off selected and no Manager row. Pick Manager; Down
+# and Up then move the choice from the keyboard. The choice is still selected after leaving the
+# project and reopening its details (CP-B-1). Manager gives the placeholder row, Off removes it, and
+# Start Manager from the placeholder opens the start dialog (CP-B-2). The world seeds engine data
+# only; every step below is a UI action. Same preset and navigation as item-model-defaults.yaml: the
+# project is reached through its chat. The selected card carries a `#<card id>-selected` mark; the
+# Manager row's selector is outline-row-manager:<space>:<project item id>, looked up by prefix
+# because the item id is not known here.
+name: roles-a1-project-coordination
+world: { preset: item-model-defaults, seed: 1 }
+screenshot: every-step
+steps:
+  - click: "button[name='Review the workspace']"
+    caption: Open the Review the workspace chat, which belongs to the project.
+  - click: "#chat-header-crumb-1"
+    caption: Click the project in the chat's breadcrumb, which selects it in the Overview's outline.
+  - key: "mod-i"
+    caption: Open the project's details.
+  - expect:
+      visible: "#work-item-start-chat"
+      timeout_ms: 10000
+    caption: The project's details are open.
+  - click: "#details-collapse-all"
+    caption: Collapse every section.
+  - scroll: { at: "#detail-section-items", dy: -800 }
+    caption: Scroll the details down to the Project section.
+  - click: "#detail-section-project-toggle"
+    caption: Open the Project section, which holds the Coordination picker.
+  - scroll: { at: "#detail-section-project-toggle", dy: -800 }
+    caption: Scroll until all three cards are in view.
+  # CP-B-1: three cards, and the choice persists.
+  - expect:
+      visible: "#project-coordination-off"
+    criterion: CP-B-1.cards-off
+    caption: The Off card shows.
+  - expect:
+      visible: "#project-coordination-manager"
+    criterion: CP-B-1.cards-manager
+    caption: The Manager card shows.
+  - expect:
+      visible: "#project-coordination-coordinator"
+    criterion: CP-B-1.cards-coordinator
+    caption: The Coordinator card shows.
+  - expect:
+      visible: "#project-coordination-off-selected"
+    criterion: CP-B-1.default
+    caption: A project starts on Off.
+  - expect:
+      not_visible: "#outline-row-manager:*"
+    criterion: REQ-8.no-row
+    caption: With Coordination Off the outline has no Manager row under the project.
+  - click: "#project-coordination-manager"
+    caption: Pick the Manager card.
+  - expect:
+      visible: "#project-coordination-manager-selected"
+      timeout_ms: 10000
+    criterion: CP-B-1.select
+    caption: The Manager card is selected and takes the Manager colour.
+  - key: "down"
+    caption: Press Down; the cards are one tab stop and the arrow keys pick.
+  - expect:
+      visible: "#project-coordination-coordinator-selected"
+      timeout_ms: 10000
+    criterion: CP-B-1.keyboard-down
+    caption: Down picks the Coordinator card.
+  - key: "up"
+    caption: Press Up.
+  - expect:
+      visible: "#project-coordination-manager-selected"
+      timeout_ms: 10000
+    criterion: CP-B-1.keyboard-up
+    caption: Up picks the Manager card again.
+  - click: "button[name='Design review']"
+    caption: Leave the project by opening another chat, which replaces its details.
+  - expect:
+      not_visible: "#project-coordination"
+    caption: The project's details are gone.
+  - click: "#chat-header-crumb-0"
+    caption: Click the project in Design review's breadcrumb, which selects it in the outline again.
+  - key: "mod-i"
+    caption: Reopen the project's details.
+  - expect:
+      visible: "#work-item-start-chat"
+      timeout_ms: 10000
+    caption: The project's details are open again.
+  - click: "#details-collapse-all"
+    caption: Collapse every section.
+  - scroll: { at: "#detail-section-items", dy: -800 }
+    caption: Scroll down to the Project section.
+  - click: "#detail-section-project-toggle"
+    caption: Open the Project section.
+  - scroll: { at: "#detail-section-project-toggle", dy: -800 }
+    caption: Bring the cards into view.
+  - expect:
+      visible: "#project-coordination-manager-selected"
+    criterion: CP-B-1.persists
+    caption: Manager is still selected after reopening.
+  # CP-B-2: the placeholder rule is unchanged.
+  - expect:
+      visible: "#outline-row-manager:*"
+      timeout_ms: 10000
+    criterion: CP-B-2.placeholder
+    caption: Manager gives the Manager placeholder row under the project.
+  - click: "#project-coordination-off"
+    caption: Pick the Off card.
+  - expect:
+      not_visible: "#outline-row-manager:*"
+      timeout_ms: 10000
+    criterion: CP-B-2.off
+    caption: Off removes the placeholder.
+  - click: "#project-coordination-manager"
+    caption: Pick the Manager card again.
+  - expect:
+      visible: "#outline-row-manager:*"
+      timeout_ms: 10000
+    caption: The placeholder is back.
+  - right_click: "#outline-row-manager:*"
+    caption: Open the placeholder's menu.
+  - click: "#outline-menu-start-manager"
+    caption: Start Manager.
+  - expect:
+      visible: "#start-chat-start"
+      timeout_ms: 10000
+    criterion: CP-B-2.start
+    caption: Start Manager opens the start dialog for the project's Manager.
+  # The sandbox's Claude Code cannot launch a chat (not signed in, and too old to pin Work Outline
+  # instructions), so the flow stops at the dialog; the live Manager row is covered by
+  # an_item_with_a_manager_gets_a_role_row_and_no_placeholder_without_one.

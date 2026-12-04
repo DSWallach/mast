@@ -3783,6 +3783,27 @@ fn chip_header_row(
                 }
             }),
     )
+    .when_some(
+        activity
+            .then(|| tool_count_label(tool.detail.as_deref()))
+            .flatten(),
+        |row, count| {
+            // The folded row's count (R9): one line, name · target · count.
+            row.child(
+                div()
+                    .debug_selector(|| format!("tool-row-count-{}", tool.part_id))
+                    .flex_none()
+                    .ml(px(6.0))
+                    .h(px(TOOL_LABEL_LINE_HEIGHT))
+                    .flex()
+                    .items_center()
+                    .font_family(theme.font_mono.clone())
+                    .text_size(px(11.0))
+                    .text_color(theme.text_faint)
+                    .child(SharedString::from(count)),
+            )
+        },
+    )
     .when_some(tool.call.subagent_model(), |row, model| {
         // Which model the child runs on, when the spawn named one.
         //

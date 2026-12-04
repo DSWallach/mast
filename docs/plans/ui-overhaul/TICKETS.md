@@ -148,9 +148,21 @@ The first T1 and T2 workers ran in-session and stopped at a session restart. The
 - **After D-70 sign-off:** redraw the Appearance Layout card previews (crates/ui/src/components/settings_parts.rs). They still draw a right pane in every layout. T3 only fixed the Compact card text.
 - **T2 review nit:** in crates/ui-driver/scenarios/reparent-chat.yaml step 7 (line 22), add `not_visible` for the row the filter hides.
 - **T1 review nit:** add a test that the bridge's `/appearance` route now returns 404.
+- **TM follow-up:** light-theme Worker vs Coordinator accent distinguishability (Manager-UI's light `worker_accent` is a green close to the Coordinator green; it shows when the Worker colour is on).
 - T5 review nits (9bf8fa3e):
   - The status bar's native Needs-you count uses the running snapshot's needs_you (awaiting, errored and tool-failed chats), not pending_native_inputs, so it can differ from the Overview pill when a chat has errored. Use the same source as the pill.
   - Remove the unread `walkthrough_rail` field beside `pane_dock` in ui_style.rs (a base merge restored it, and T9a keeps it).
+- T9a review nits (ae7fcfc9):
+  - N3: switch the Token usage page to the shared `side_column` flag once T7 and T11 have landed.
+  - D1: a failed toggle leaves `toggling` set; clear it on Err.
+  - D2: the leave guard can fire when the host normalises fields on a toggle; compare against the normalised values.
+  - D3: trimming name and cwd counts trailing spaces as edits; compare trimmed values.
+- Modifier audit (from T6 review 4f63a3ab): "open in new pane" and other ⌘ shortcuts must use `Modifiers::secondary()` (⌘ on Mac, Ctrl elsewhere), not `modifiers.platform` (Super off Mac). T6 fixes its own handlers and running_ui.rs:341. Audit the remaining `modifiers.platform` uses that predate the overhaul: changes/file_list.rs:1083, changes/ref_and_checkout_menus.rs:100/229, changes/ref_picker.rs:104, pickers.rs:3931/3941, popover/choice_menu.rs:88, settings/appearance.rs:837/2239. Some may be correct as is (for example, "no modifier held" guards).
+- Living-docs table scroll cue (T12b review 63d6428c): GPUI draws no horizontal scrollbar, so a narrow pane hides columns with no hint. Add a right-edge (and, once scrolled, left-edge) fade on `#living-docs-table-scroll` from its ScrollHandle, and drop Since, Watch and Class by width below the table's minimum width. Include a narrow preview and a unit test for the fade rule.
+- Needs-you origin chat tail, multi-turn (R13, from T7): T7 now shows the origin chat's last message (Chat.last_message_preview through origin_tail, per review f426a94a). Later, fetch the last few turns of origin.chatId for the side card, cached per request and independent of the selected chat (mast-ui keeps only the selected chat's transcript in state.prepared_transcripts).
+- T7 review nits (f426a94a, 7a9cdcb1): the capped rule lags one frame; section_is_open ignores the layout; the docked Items title is about 70 px; native approvals are counted under Asks; add tests for a many-option wizard and the Compact 232 px cap.
+- T10 review nits (da626ef4): directive CardState entries are never removed per project, and the card body's scroll position carries over after Review later; drop a project's entry when its card goes and reset the scroll on reopen.
+- T10 review nit: `RequiredActionsList::directive_cards_open` (required_actions_view.rs:440) is used only by the preview snapshots but is compiled into release builds; gate it behind the snapshot feature.
 
 ## After D-70 is approved
 
@@ -259,6 +271,7 @@ When the Manager lands those branches, the merge is already in, so it lands clea
   - the item's Directives entry.
 - Screens: needs-you-directives, hand-off-directives.
 - Interactive: accept one row; open the diff.
+- **R13 cap applies (2026-12-03):** the directive card renders through RequiredActionsList (Needs You page, item Needs You list, details requests), so after T7 lands it moves into T7's capped card. The title and chips go in the pinned header, and Accept all, Accept mine, Open diff and Review later in the pinned action row. Its first flow run showed a 727 px card with Open diff off-screen; the -400 scroll workaround (bc9253443) is reverted, and a view test checks 340/232 px with Open diff visible.
 
 ### T11 · Swarm and the verification matrix (item d873acfa; R21, R22)
 - Branch `work/uio-t11-swarm-matrix`. Page: 11-directives-swarm-docs, Swarm section.
@@ -293,10 +306,16 @@ When the Manager lands those branches, the merge is already in, so it lands clea
 | T10 | 427df61f | 876f132b | work/uio-t10-directives |
 | T11 | 43a7450b | d873acfa | work/uio-t11-swarm-matrix |
 
-T4, T4b and T5 are merged (4beac82f9, 970d8bb70, 7800a849b). T11 is reviewed CLEAR at 7e15549df and lands last. Merge order: T5, T9a, T8 (T8 carries T9a), then T6, T7, T12b, T10, T11 and T9b as they clear.
+T4, T4b, T5, T9a, T8, T6, T7, T12b and TM (main v0.3.13 with Manager-UI; reviewed CLEAR at 16eb1dc77, delta to 051025702 checked by the UI overhaul Manager; workspace nextest and clippy -D green at cb2585134, one known flake re-run green) are merged (4beac82f9, 970d8bb70, 7800a849b, 652e03eeb, 68159dc66, 097b5bd93, 5b95f8e62, 228ab637c, cb2585134). T10 is merged at a8edc6de8 (cap rework reviewed CLEAR at dd90da4f8, add-on test checked by the UI overhaul Manager; workspace clippy -D green; workspace nextest green apart from the engine work_outline_launch flake, which passes alone at the same commit). T11 is reviewed CLEAR at 7e15549df and lands last. Merge order (from 2026-12-04, one worker and one reviewer at a time): T7, T12b, TM (main v0.3.13 / Manager-UI merge, in chat 43a7450b), T10 (cap rework), T9b (d5c0279e9, unreviewed; chat 0d7d11c8), T11, the follow-up batch, T13, then T14, a final merge of the latest main (it was at 0.3.14 b99b391a9 on 2026-12-04), and the release.
 - **Engine data gaps found by the page tickets:**
   - token usage needs per-model prices (`GetPricingStatus`) and a per-model usage split, so T9a can show a cost column;
   - tool calls have no recorded durations (T6);
   - there is no file index for the palette (T6);
   - Lead digests and burn per hour (T11).
-- **T6b** (work/uio-t6b-workspace-rest, a fresh worker after T6 hands in): rail hover actions (open, pin, archive), flat View options, and the composer's effort, context and Auto/Ask controls on top of T5's dock.
+- **T6b** (no new chat while new UIO chats are paused; continue in T6's chat 4613bb7d after T6 lands, or join the follow-up batch). Brief from T6 (241b84d21):
+  1. Rail hover open, pin and archive on chat and item rows: work_outline/outline_view.rs render_row and components/outline_parts/rows.rs, gated on secondary_surfaces, with the D-68 stripe only.
+  2. Flat View options menu per mockup 02-outline: shell/spaces/sidebar_view_menu.rs. "Pinned always visible" has no setting yet.
+  3. Composer effort, context and Auto/Ask controls on top of T5's dock.
+  4. A distinct ⌘↩ / ⌘-click on a chat (palette, running popover, rail): open it in the right pane in Minimal and Guided (D-70), and as the main window with the dock in Compact. In T6, ⌘↩ = ↩, because the Shell's Overview is in_sidebar and open_chat_panel opens the chat route.
+  5. Reword the Guided legend "open in right pane" (true only for items and artifacts until item 4 lands).
+  Each needs a ui-flow plus previews in all 3 layouts.

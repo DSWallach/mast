@@ -1,0 +1,54 @@
+# The Needs You card height cap (R13), on the embedded engine with the scripted Mock agent. The `command`
+# mock (crates/harness/src/mock.rs `command_approval_script`) answers the first message with a Yes/No
+# approval of a nine-line script. Needs You shows it as a capped card: the command shows the layout's lines
+# under a fade with "Show all · 9 lines"; opened, the command scrolls inside the card and the answer
+# buttons stay on screen. The request id is minted by the engine, so the steps find the card's controls by
+# their accessible names: only this card has "Allow once", "Deny" and the command toggle, and the card
+# itself is the group "Approval request".
+name: needs-you-command-cap
+world: { preset: small, seed: 1, mock: command }
+screenshot: every-step
+steps:
+  - type: { into: "#palette-search-input", text: "Fresh chat" }
+    caption: Find Fresh chat in Overview.
+  - open: { chat: "Fresh chat" }
+    caption: Open Fresh chat.
+  - type: { into: "multilinetextinput[name='Do anything…']", text: "run the release checks" }
+    caption: Type the message.
+  - key: "enter"
+    caption: Send it; the agent asks to run a nine-line script.
+  - expect:
+      visible: "#question-panel"
+      timeout_ms: 15000
+    caption: The approval is waiting in the chat.
+  - right_click: "#outline-space-root-entry"
+    caption: Open the Space root's menu.
+  - click: "#outline-menu-required-actions"
+    caption: Open Needs You.
+  - expect:
+      visible: "button[name='Show all · 9 lines']"
+      timeout_ms: 10000
+    criterion: needs-you-command-cap.1
+    caption: The approval card shows the first lines of the command under a fade, with Show all.
+  - expect:
+      visible: "button[name='Allow once']"
+    caption: The card's answer buttons are on screen.
+  - click: "button[name='Show all · 9 lines']"
+    caption: Open the whole command.
+  - expect:
+      visible: "button[name='Show less']"
+    criterion: needs-you-command-cap.2
+    caption: The command is open; Show less collapses it again.
+  - expect:
+      visible: "button[name='Allow once']"
+      bounds:
+        "group[name='Approval request']": { height_within: [0, 341] }
+        "button[name='Allow once']": { inside: "group[name='Approval request']" }
+        "button[name='Deny']": { inside: "group[name='Approval request']" }
+    criterion: needs-you-command-cap.3
+    caption: With the command open the card stays within its 340 px cap and Allow once and Deny sit inside it.
+  - click: "button[name='Show less']"
+    caption: Collapse the command.
+  - expect:
+      visible: "button[name='Show all · 9 lines']"
+    caption: The command is closed again.

@@ -630,8 +630,24 @@ impl SessionsEngine {
             return None;
         }
         let launch = lock(&self.inner.agent_tools_launch).clone()?;
-        let chat = self.inner.workspace()?.chat(chat_id).ok().flatten()?;
-        let space_id = chat.space_id.clone().filter(|space| !space.is_empty())?;
+        let workspace = self.inner.workspace()?;
+        let chat = workspace.chat(chat_id).ok().flatten()?;
+        // A chat with no Space gets tools only as this device's Mast Manager;
+        // its token carries no Space, and authenticate re-checks the
+        // designation on every call.
+        let space_id = match chat.space_id.clone().filter(|space| !space.is_empty()) {
+            Some(space_id) => space_id,
+            None if chat.device_id == self.inner.device_id
+                && self
+                    .inner
+                    .agent_tokens
+                    .personal_assistant()
+                    .is_assistant(&chat, || workspace.read_chats().unwrap_or_default()) =>
+            {
+                String::new()
+            }
+            None => return None,
+        };
         let lease = self
             .inner
             .agent_tokens
@@ -645,7 +661,6 @@ impl SessionsEngine {
         // on this flag; it cannot see roles itself.
         stamp_worker_flag(&mut injection, self.is_task_worker_chat(&chat, &space_id));
         // The lean tool policy is harness-neutral; each adapter translates it.
-        let workspace = self.inner.workspace()?;
         let spec = workspace.chat_task_spec(&chat.id, &space_id);
         if harness.id() == HarnessId::ClaudeCode
             && isolates_claude_settings(
@@ -4418,7 +4433,11 @@ fn child_role(
         match standing.role {
             StandingRoleKind::Manager => ProfileRole::Manager,
             StandingRoleKind::Lead => ProfileRole::Lead,
+            StandingRoleKind::Coordinator => ProfileRole::Coordinator,
             StandingRoleKind::Assistant => ProfileRole::Interactive,
+            StandingRoleKind::SpaceManager => ProfileRole::Manager,
+            StandingRoleKind::Reviewer => ProfileRole::Reviewer,
+            StandingRoleKind::Verifier => ProfileRole::Verifier,
         }
     } else if workspace.peer_lead_item(chat_id).is_some() {
         ProfileRole::Lead

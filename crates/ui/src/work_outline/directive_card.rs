@@ -42,6 +42,8 @@ pub(super) struct CardState {
     /// "Review later" folds the card to its header; nothing is written.
     collapsed: bool,
     edit: Option<CardEdit>,
+    /// The capped card's body (R13), kept here so its offset survives frames.
+    scroll: gpui::ScrollHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -86,9 +88,10 @@ pub(super) fn render(
     let Some(card) = list.directive_cards.get(&project) else {
         return div().into_any_element();
     };
-    let (store, collapsed, editing) = (
+    let (store, collapsed, card_scroll, editing) = (
         card.store.clone(),
         card.collapsed,
+        card.scroll.clone(),
         card.edit.as_ref().map(|edit| (edit.id.clone(), edit.input.clone(), edit.error.clone())),
     );
     let info = CardInfo {
@@ -134,52 +137,73 @@ pub(super) fn render(
         card.edit = None;
     }
     let is_editing = editing.is_some();
+    let behavior = &theme.ui_style.behavior;
+    let guided = behavior.labels == crate::ui_style::LabelMode::All;
+    let compact = behavior.status_bar;
+    let project_name = row.path.rsplit(" \u{203a} ").next().unwrap_or(&row.path).to_owned();
+    let mut source = vec![project_name];
+    if let Some(merged) = chips.merged {
+        source.push(format!("{merged} hand-offs merged"));
+    }
+    if guided && let Some(base) = &base {
+        source.push(format!("compares the set you approved at generation {} with the set now", base.generation));
+    }
 
-    let mut card = div()
-        .debug_selector({
-            let selector = format!("directive-card-{project}");
-            move || selector
-        })
-        .flex()
-        .flex_col()
-        .gap(px(6.0))
-        .p(px(8.0))
-        .rounded(px(Theme::CONTROL_RADIUS))
-        .border_1()
-        .border_color(theme.border)
-        .child(rows::text(
-            format!("Needs you \u{00b7} Review \u{00b7} {}", row.path),
-            10.5,
-            theme.text_faint,
-        ))
-        .child(
-            rows::text(title, 13.5, theme.text)
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .debug_selector({
-                    let selector = format!("directive-card-title-{project}");
-                    move || selector
-                }),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(5.0))
-                .child(rows::chips_row(&chips, &format!("-{project}"), theme))
-                .child(div().flex_1())
-                .when_some(chips.merged, |el, merged| {
-                    el.child(
-                        rows::chip(format!("{merged} hand-offs merged"), theme.text_muted)
+    // R13: the card stops at the layout's cap. The title and chips stay pinned
+    // above, the buttons below, and the facts and row groups scroll between.
+    let capped = crate::components::needs_card_is_capped(&card_scroll);
+    let card = crate::components::needs_card_capped(
+        div()
+            .debug_selector({
+                let selector = format!("directive-card-{project}");
+                move || selector
+            })
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .p(px(8.0))
+            .rounded(px(Theme::CONTROL_RADIUS))
+            .border_1()
+            .border_color(theme.border),
+        theme,
+    );
+    // The body's contents sit in one block that does not shrink, so the scroll
+    // body scrolls them instead of squeezing the help card and rows.
+    let mut body = div().flex_none().flex().flex_col().gap(px(6.0));
+    let scroller = crate::components::needs_card_body(format!("directive-card-body-{project}"), &card_scroll, theme);
+    let head = crate::components::needs_card_head(theme).child(
+        div()
+            .flex()
+            .items_start()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .when(guided, |el| {
+                        el.child(rows::text("Directive review \u{00b7} FYI", 10.5, theme.text_faint))
+                    })
+                    .child(
+                        rows::text(title, 13.5, theme.text)
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
                             .debug_selector({
-                                let selector = format!("directive-chip-merged-{project}");
+                                let selector = format!("directive-card-title-{project}");
                                 move || selector
                             }),
                     )
-                }),
-        );
-    if !facts.is_empty() {
-        card = card.child(
+                    .child(rows::text(source.join(" \u{00b7} "), 10.5, theme.text_muted).debug_selector({
+                        let selector = format!("directive-card-source-{project}");
+                        move || selector
+                    })),
+            )
+            .child(rows::chips_row(&chips, &format!("-{project}"), theme).flex_none()),
+    );
+    let agent_line = facts.agent_proposals && !compact;
+    if facts.confirm.is_some() || agent_line {
+        body = body.child(
             div()
                 .flex()
                 .flex_col()
@@ -192,12 +216,27 @@ pub(super) fn render(
                     let selector = format!("directive-card-facts-{project}");
                     move || selector
                 })
-                .children(facts.into_iter().map(|line| rows::text(line, 10.5, theme.text_muted))),
+                .when_some(facts.confirm.clone(), |el, line| {
+                    el.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(
+                                crate::icons::icon(crate::icons::CLOCK_CIRCLE)
+                                    .size(px(11.0))
+                                    .flex_none()
+                                    .text_color(theme.text_muted),
+                            )
+                            .child(rows::text(line, 10.5, theme.text_muted)),
+                    )
+                })
+                .when(agent_line, |el| el.child(rows::text(rows::CardFacts::AGENT_LINE, 10.5, theme.text_muted))),
         );
     }
     match &load {
         Load::HostTooOld(note) => {
-            card = card.child(
+            body = body.child(
                 rows::text(note.clone(), 11.0, theme.text_muted)
                     .debug_selector({
                         let selector = format!("directive-card-old-host-{project}");
@@ -206,7 +245,7 @@ pub(super) fn render(
             );
         }
         Load::Failed(error) if views.is_empty() => {
-            card = card.child(
+            body = body.child(
                 rows::text(error.clone(), 11.0, theme.warning)
                     .debug_selector({
                         let selector = format!("directive-card-load-error-{project}");
@@ -215,7 +254,7 @@ pub(super) fn render(
             );
         }
         Load::Idle | Load::Loading if views.is_empty() => {
-            card = card.child(rows::text("Loading directives\u{2026}", 11.0, theme.text_faint));
+            body = body.child(rows::text("Loading directives\u{2026}", 11.0, theme.text_faint));
         }
         _ => {}
     }
@@ -224,7 +263,7 @@ pub(super) fn render(
             let project = project.clone();
             cx.listener(move |this, _: &gpui::ClickEvent, _, cx| this.set_card_collapsed(&project, false, cx))
         };
-        card = card.child(div().flex().child(footer_button(
+        let actions = crate::components::needs_card_actions(capped, theme).child(div().flex().child(footer_button(
             format!("directive-card-expand-{project}"),
             "Review",
             ButtonVariant::Secondary,
@@ -232,17 +271,27 @@ pub(super) fn render(
             theme,
             expand,
         )));
-        return outer(row, theme).child(card).into_any_element();
+        return outer(row, theme).child(card.child(head).child(scroller.child(body)).child(actions)).into_any_element();
     }
     if diff_rows.is_empty() && matches!(load, Load::Ready) {
-        card = card.child(rows::text("No pending directive changes", 11.0, theme.text_muted));
+        body = body.child(rows::text("No pending directive changes", 11.0, theme.text_muted));
     }
-    for group in [Group::New, Group::Dropped, Group::Changed] {
+    // T13 may reword this Guided explainer; the text says what the card compares and what the buttons do.
+    body = body.children(crate::components::help_card(
+        "directive-review",
+        "Directive review",
+        "This compares the directives you approved at the last hand-off with the set now. Accept or Confirm keeps a row, \
+         Undo or Reject drops it, and Edit changes its text. Your cited changes confirm themselves when the countdown ends; \
+         agent proposals wait for you.",
+        theme,
+        cx,
+    ));
+    for group in [Group::New, Group::Changed, Group::Dropped] {
         let in_group: Vec<&DiffRow> = diff_rows.iter().filter(|row| row.group == group).collect();
         if in_group.is_empty() {
             continue;
         }
-        card = card.child(
+        body = body.child(
             rows::text(group.label().to_uppercase(), 10.0, group.color(theme))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .pt(px(4.0))
@@ -252,12 +301,12 @@ pub(super) fn render(
                 }),
         );
         for diff_row in in_group {
-            card = card.child(render_row(list, &project, diff_row, &views, now_ms, editing.as_ref(), theme, cx));
+            body = body.child(render_row(list, &project, diff_row, &views, now_ms, editing.as_ref(), theme, cx));
         }
     }
     for (ix, (pair, note, error)) in conflicts.iter().enumerate() {
         let (pick_project, hide_project) = (project.clone(), project.clone());
-        card = card.child(rows::conflict_block(
+        body = body.child(rows::conflict_block(
             pair,
             ix,
             &format!("directive-card-conflict-{project}"),
@@ -269,14 +318,12 @@ pub(super) fn render(
             move |this: &mut RequiredActionsList, pair, cx| this.card_hide_conflict(&hide_project, &pair, cx),
         ));
     }
-    if let Some(error) = &batch_error {
-        card = card.child(
-            rows::text(error.clone(), 11.0, theme.warning).debug_selector({
-                let selector = format!("directive-card-error-{project}");
-                move || selector
-            }),
-        );
-    }
+    let accept_all_label = SharedString::from(format!("Accept all ({})", all_ids.len()));
+    let accept_user_label = SharedString::from(if compact {
+        "Accept David\u{2019}s only".to_owned()
+    } else {
+        format!("Accept David\u{2019}s only ({})", user_ids.len())
+    });
     let footer = div()
         .flex()
         .flex_wrap()
@@ -285,7 +332,7 @@ pub(super) fn render(
         .pt(px(4.0))
         .child(footer_button(
             format!("directive-card-accept-all-{project}"),
-            "Accept all",
+            accept_all_label,
             ButtonVariant::Primary,
             batch_busy || is_editing || all_ids.is_empty(),
             theme,
@@ -296,7 +343,7 @@ pub(super) fn render(
         ))
         .child(footer_button(
             format!("directive-card-accept-user-{project}"),
-            "Accept David\u{2019}s only",
+            accept_user_label,
             ButtonVariant::Secondary,
             batch_busy || is_editing || user_ids.is_empty(),
             theme,
@@ -308,7 +355,7 @@ pub(super) fn render(
         .child(footer_button(
             format!("directive-card-open-diff-{project}"),
             "Open diff",
-            ButtonVariant::Secondary,
+            ButtonVariant::Ghost,
             false,
             theme,
             {
@@ -333,7 +380,15 @@ pub(super) fn render(
                 cx.listener(move |this, _: &gpui::ClickEvent, _, cx| this.set_card_collapsed(&project, true, cx))
             },
         ));
-    outer(row, theme).child(card.child(footer)).into_any_element()
+    let actions = crate::components::needs_card_actions(capped, theme)
+        .when_some(batch_error, |el, error| {
+            el.child(rows::text(error, 11.0, theme.warning).debug_selector({
+                let selector = format!("directive-card-error-{project}");
+                move || selector
+            }))
+        })
+        .child(footer);
+    outer(row, theme).child(card.child(head).child(scroller.child(body)).child(actions)).into_any_element()
 }
 
 /// The list's own row container, so the card sorts and selects like any row.
@@ -348,7 +403,7 @@ fn outer(row: &RequiredActionRow, theme: &Theme) -> gpui::Stateful<gpui::Div> {
 
 fn footer_button(
     selector: String,
-    label: &'static str,
+    label: impl Into<SharedString>,
     variant: ButtonVariant,
     disabled: bool,
     theme: &Theme,
@@ -427,8 +482,9 @@ fn ensure(list: &mut RequiredActionsList, row: &RequiredActionRow, cx: &mut Cont
         CardState {
             store,
             lease,
-            collapsed: true,
+            collapsed: !list.directive_cards_open,
             edit: None,
+            scroll: gpui::ScrollHandle::new(),
             _subscriptions: vec![observation, finished],
         },
     );

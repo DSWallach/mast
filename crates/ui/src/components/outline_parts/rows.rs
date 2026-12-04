@@ -39,7 +39,8 @@ pub fn outline_role_stripe_x(content_x: f32, layout: crate::ui_style::UiLayout) 
 }
 
 /// D-68: the role stripe on a chat or work-item row in the Overview rail, in
-/// the row's role colour ([`Theme::role_stripe`]). D-72: it is indented with
+/// the row's role colour ([`Theme::role_strip`], or the plain-row fallback).
+/// D-72: it is indented with
 /// the row, drawn just left of the content at `content_x`. The row must be
 /// `relative`. Only those rows may paint it (colour_rules_lint).
 pub fn outline_role_stripe(
@@ -135,6 +136,24 @@ pub fn outline_row_selection<T: gpui::Styled>(element: T, theme: &Theme, selecte
         theme,
         crate::style_overrides::DesignSurface::OutlineRow,
     )
+}
+
+/// Partial accent for a role: a slim strip along the leading edge of a
+/// `relative` row or card. Never a wash behind the content. Transparent roles
+/// paint nothing.
+pub fn role_accent_strip(color: gpui::Hsla, theme: &Theme) -> Option<Div> {
+    let radius = px(theme.ui_style.tokens.panel_radius.unwrap_or(4.0));
+    // A flush 4px rail on the leading edge.
+    (color.a > 0.0).then(|| {
+        div()
+            .absolute()
+            .left_0()
+            .top_0()
+            .bottom_0()
+            .w(px(4.0))
+            .bg(color)
+            .rounded(radius)
+    })
 }
 
 /// Overview filter menu trigger.

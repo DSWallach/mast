@@ -8,8 +8,8 @@
 #   project A: D-10 (provisional, cites David), D-11 (provisional, replaces D-5), D-12 and D-13 (agent proposals)
 #   project B: D-14 (provisional), D-15 (agent proposal), D-16 (import)
 # The seed raises both cards itself, A's first, so project A's card is the first in Needs You.
-# Needs You opens from the Space root's menu (UNVERIFIED: needs a run on Fedora: assumes the outline's Space
-# root entry is on screen from every page this flow visits, and that the menu row is #outline-menu-required-actions).
+# Needs You first opens from its outline entry, then from the Space root's menu (the outline's Space root entry
+# is on screen from every page this flow visits, and the menu row is #outline-menu-required-actions).
 # An ambiguous locator is an error, so every selector is unique per surface and per card: the card's buttons
 # and rows carry the project id (#directive-card-accept-all-<project>, #directive-card-row-<project>-<label>...),
 # the diff view's rows are #directive-diff-row-<label>... and the item page's are #directives-row-<label>...
@@ -19,10 +19,10 @@ screenshot: every-step
 steps:
   - settle
   # 1: both projects have a card.
-  - right_click: "#outline-space-root-entry"
-    caption: Open the Space root's menu.
-  - click: "#outline-menu-required-actions"
-    caption: Open Needs You.
+  # Open Needs You from its outline entry. The Space root's menu keeps its occluding layer over the card's
+  # Review button until the Shell redraws after the menu's exit animation, so the first click there is lost.
+  - click: "#outline-required-actions-fyi"
+    caption: Open Needs You from its outline entry.
   - expect:
       visible: "#directive-card-cb110fa21791f9627f49ae2ac2f60190"
       timeout_ms: 10000
@@ -31,7 +31,23 @@ steps:
       visible: "#directive-card-18e028c64e0d1712f617b405fde1acea"
     criterion: handoff-directives.1
     caption: Project B, Crash when a worktree is deleted, has one too.
-  # 2: the diff view opens on project A's card.
+  # 2: the diff view opens on project A's card (cards start collapsed; Review opens one).
+  # The card shows its facts once the project's directives have loaded; clicking Review before then
+  # can land where the button was before the card grew.
+  - expect:
+      visible: "#directive-card-facts-cb110fa21791f9627f49ae2ac2f60190"
+      timeout_ms: 10000
+    caption: Project A's card has loaded its directives.
+  - click: "#directive-card-expand-cb110fa21791f9627f49ae2ac2f60190"
+    caption: Open project A's card with Review.
+  # R13: the open card stops at its 340 px cap with Open diff pinned inside it, so no scrolling is needed.
+  - expect:
+      visible: "#directive-card-row-cb110fa21791f9627f49ae2ac2f60190-D-10"
+      bounds:
+        "#directive-card-cb110fa21791f9627f49ae2ac2f60190": { height_within: [0, 341] }
+        "#directive-card-open-diff-cb110fa21791f9627f49ae2ac2f60190": { inside: "#directive-card-cb110fa21791f9627f49ae2ac2f60190" }
+      timeout_ms: 10000
+    caption: The card is open, within its cap, with Open diff inside it.
   - click: "#directive-card-open-diff-cb110fa21791f9627f49ae2ac2f60190"
     caption: Open the diff of project A's card.
   - expect:
@@ -80,7 +96,7 @@ steps:
   # 6: project A's item page lists the accepted row.
   - click: "button[name='Review the workspace']"
     caption: Open the Review the workspace chat, which belongs to project A.
-  # UNVERIFIED: needs a run on Fedora: the same route item-model-defaults.yaml takes to the project's details.
+  # The same route item-model-defaults.yaml takes to the project's details.
   - click: "#chat-header-crumb-1"
     caption: Click the project in the chat's breadcrumb, which selects it in the Overview's outline.
   - key: "mod-i"
@@ -89,6 +105,9 @@ steps:
       visible: "#work-item-start-chat"
       timeout_ms: 10000
     caption: The project's details are open.
+  # The item page holds Required actions, Chats and Items above Directives, so it starts below the window.
+  - scroll: { at: "#work-item-details", dy: -1000 }
+    caption: Scroll the item page down to its Directives section.
   - click: "#detail-section-directives-toggle"
     caption: Open the Directives section.
   - expect:
@@ -102,6 +121,8 @@ steps:
     criterion: handoff-directives.6
     caption: D-10, accepted a moment ago, is listed.
   # 7: the project's skip-review rule.
+  - scroll: { at: "#work-item-details", dy: -400 }
+    caption: Scroll past the listed rows to the section's Skip review rule.
   - click: "#directives-skip-review"
     caption: Turn on Skip review for changes citing David.
   - expect:
@@ -110,6 +131,9 @@ steps:
     criterion: handoff-directives.7
     caption: The rule reads on.
   # 8: the hand-off dialog of project B's chat shows the diff.
+  # Project B's rows sit below the outline's visible rows, which it draws only while on screen.
+  - scroll: { at: "button[name='Review the workspace']", dy: -350 }
+    caption: Scroll the outline down to project B.
   - click: "button[name='Verify the changes']"
     caption: Open the Verify the changes chat, which belongs to project B.
   - right_click: "button[name='Verify the changes']"
@@ -131,8 +155,8 @@ steps:
       not_visible: "#hand-off-dialog"
       timeout_ms: 15000
     caption: The dialog closes.
-  # UNVERIFIED: needs a run on Fedora: the hand-off opens the successor chat, so this assumes the outline's
-  # Space root entry is still on screen from there. Step 10 relies on the same.
+  # The hand-off opens the successor chat; the outline's Space root entry is still on screen from there.
+  # Step 10 relies on the same.
   - right_click: "#outline-space-root-entry"
     caption: Open the Space root's menu.
   - click: "#outline-menu-required-actions"

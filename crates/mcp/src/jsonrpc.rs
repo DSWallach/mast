@@ -590,6 +590,7 @@ mod catalog_tests {
         for role in [
             None,
             Some(AgentRoleProfile::Admin),
+            Some(AgentRoleProfile::SpaceManager),
         ] {
             *engine.role.lock().unwrap() = role;
             let response = request("tools/list", json!({})).await;
@@ -624,6 +625,7 @@ mod catalog_tests {
             (Some(Worker), true),
             (Some(Verifier), true),
             (Some(Admin), false),
+            (Some(SpaceManager), false),
             (Some(Lead), false),
             (Some(Manager), false),
         ] {
@@ -710,6 +712,7 @@ mod catalog_tests {
             (Some(Worker), false),
             (Some(Verifier), false),
             (Some(Admin), false),
+            (Some(SpaceManager), false),
             (Some(Lead), true),
             (Some(Manager), true),
         ] {
@@ -728,6 +731,7 @@ mod catalog_tests {
             (Some(Worker), false),
             (Some(Verifier), false),
             (Some(Admin), false),
+            (Some(SpaceManager), false),
             (Some(Lead), true),
             (Some(Manager), true),
         ] {

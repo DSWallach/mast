@@ -794,6 +794,45 @@ impl WorkOutlineActions {
         }
     }
 
+    /// `SetSpaceManagerEnabled`: turn the Space's Space Manager on or off.
+    pub(crate) fn set_space_manager_enabled(
+        &self,
+        params: mast_proto::SetSpaceManagerEnabledParams,
+    ) -> Task<Result<mast_proto::SetSpaceManagerEnabledReply, WorkOutlineError>> {
+        self.typed_call(methods::SET_SPACE_MANAGER_ENABLED, &params, decode_json::<mast_proto::SetSpaceManagerEnabledReply>)
+    }
+
+    /// `StartSpaceManager`: start a chat in the Space's vacant Space Manager role.
+    pub(crate) fn start_space_manager(
+        &self,
+        params: mast_proto::StartSpaceManagerParams,
+    ) -> Task<Result<mast_proto::StartSpaceManagerReply, WorkOutlineError>> {
+        self.typed_call(methods::START_SPACE_MANAGER, &params, decode_json::<mast_proto::StartSpaceManagerReply>)
+    }
+
+    /// `SetSpaceManagerBulkConfirmation`: the user's "Skip bulk confirmation" choice.
+    pub(crate) fn set_space_manager_bulk_confirmation(
+        &self,
+        params: mast_proto::SetSpaceManagerBulkConfirmationParams,
+    ) -> Task<Result<serde_json::Value, WorkOutlineError>> {
+        self.typed_call(methods::SET_SPACE_MANAGER_BULK_CONFIRMATION, &params, decode_json::<serde_json::Value>)
+    }
+
+    fn typed_call<P: serde::Serialize, T: Send + 'static>(
+        &self,
+        method: &'static str,
+        params: &P,
+        decode: fn(serde_json::Value) -> Result<T, WorkOutlineError>,
+    ) -> Task<Result<T, WorkOutlineError>> {
+        match serde_json::to_value(params) {
+            Ok(value) => self.call(method, value, decode),
+            Err(error) => Task::ready(Err(WorkOutlineError::new(
+                WorkOutlineErrorCode::Invalid,
+                error.to_string(),
+            ))),
+        }
+    }
+
     /// `ReparentChat`: make a chat a child of another (or detach it). The
     /// host replays a retry that finds the chat already there.
     pub(crate) fn reparent_chat(

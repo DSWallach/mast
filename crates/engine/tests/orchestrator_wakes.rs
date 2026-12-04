@@ -22,6 +22,24 @@ use mast_proto::{
 
 const ORCH: &str = "orch";
 
+/// Bug daf1a2fd: evaluating a coordinator, or reading its wake status, used
+/// to open and cache its whole session doc just to see whether its queue held
+/// anything. With nothing to deliver, neither leaves the doc open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn evaluating_or_reading_a_coordinator_does_not_open_its_doc() {
+    let rig = Rig::new().await;
+    rig.chat("cold", None);
+    rig.chat("cold-worker", Some("cold"));
+    rig.wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
+    assert!(!rig.core.doc_host.is_open("cold"));
+    rig.wakes.evaluate("cold", false).await;
+    rig.wakes.evaluate("cold", true).await;
+    let status = rig.wakes.status_async("cold").await;
+    assert!(status.held.is_empty());
+    assert!(!rig.core.doc_host.is_open("cold"), "a wake check must not open or cache the doc");
+    rig.core.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn usage_limit_holds_orchestrator_wakes_until_reset() {
     let rig = Rig::new().await;

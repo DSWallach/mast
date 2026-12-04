@@ -167,6 +167,8 @@ pub(crate) struct StripMark {
     pub count: usize,
     /// Where `at` falls across the 24 hours, 0..1.
     pub fraction: f32,
+    /// `at` on the schedule's own clock (`07:00 EST`), not the viewer's.
+    pub time: String,
 }
 
 /// The enabled tasks' runs over the next 24 hours, soonest first.
@@ -194,11 +196,123 @@ pub(crate) fn day_strip(tasks: &[ScheduledTask], now: i64) -> Vec<StripMark> {
                 at: first,
                 count,
                 fraction: ((first - now) as f32 / DAY_MS as f32).clamp(0.0, 1.0),
+                time: mast_engine::scheduled_tasks::evaluator::clock_time(
+                    &task.draft.schedule,
+                    first,
+                ),
             })
         })
         .collect();
     marks.sort_by_key(|m| m.at);
     marks
+}
+
+/// Fixed column widths (mockup 07 `.tbl`); Task takes what is left.
+const DOT_WIDTH: f32 = 8.0;
+const SCHEDULE_WIDTH: f32 = 120.0;
+const NEXT_WIDTH: f32 = 120.0;
+const LAST_WIDTH: f32 = 170.0;
+const AGENT_WIDTH: f32 = 120.0;
+const WORK_ITEM_WIDTH: f32 = 110.0;
+const ACTION_WIDTH: f32 = 56.0;
+const SWITCH_WIDTH: f32 = 36.0;
+/// The narrowest Task column before another column is dropped.
+const TASK_MIN_WIDTH: f32 = 160.0;
+/// Between cells and at each side of a row, inside the table's 1 px border.
+const CELL_GAP: f32 = table::CELL_GAP;
+
+/// The columns the task table shows besides the state dot, Task, Next run
+/// and the switch, which are always there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TableColumns {
+    pub schedule: bool,
+    pub last: bool,
+    pub agent: bool,
+    pub work_item: bool,
+    pub action: bool,
+}
+
+impl TableColumns {
+    /// The width the row needs with Task at its minimum.
+    fn needed(self) -> f32 {
+        let widths = [
+            (true, DOT_WIDTH),
+            (true, TASK_MIN_WIDTH),
+            (self.schedule, SCHEDULE_WIDTH),
+            (true, NEXT_WIDTH),
+            (self.last, LAST_WIDTH),
+            (self.agent, AGENT_WIDTH),
+            (self.work_item, WORK_ITEM_WIDTH),
+            (self.action, ACTION_WIDTH),
+            (true, SWITCH_WIDTH),
+        ];
+        let shown: Vec<f32> = widths
+            .iter()
+            .filter(|(on, _)| *on)
+            .map(|(_, w)| *w)
+            .collect();
+        shown.iter().sum::<f32>() + CELL_GAP * (shown.len() as f32 + 1.0) + 2.0
+    }
+}
+
+/// The columns that fit `width` (the table's measured width; `None` before
+/// the first paint). The layout's own columns come first; as the table
+/// narrows (the sidebar and the definition pane beside it) Work item, Agent,
+/// the Run/Open action, Schedule and Last run drop in that order, so Task,
+/// Next run and the switch always fit.
+pub(crate) fn table_columns(
+    width: Option<f32>,
+    behavior: crate::ui_style::StyleBehavior,
+) -> TableColumns {
+    let mut columns = TableColumns {
+        schedule: true,
+        last: true,
+        agent: behavior.secondary_columns,
+        work_item: behavior.detail_columns,
+        action: behavior.secondary_columns,
+    };
+    let Some(width) = width else {
+        return columns;
+    };
+    let drops: [fn(&mut TableColumns); 5] = [
+        |c| c.work_item = false,
+        |c| c.agent = false,
+        |c| c.action = false,
+        |c| c.schedule = false,
+        |c| c.last = false,
+    ];
+    for drop in drops {
+        if columns.needed() <= width {
+            break;
+        }
+        drop(&mut columns);
+    }
+    columns
+}
+
+/// Where a click or key wants to take the definition pane; held while the
+/// unsaved-edits guard asks.
+#[derive(Debug, Clone)]
+pub(crate) enum Leave {
+    /// Open another task's definition.
+    Open(Box<ScheduledTask>),
+    /// Start a new task.
+    New,
+    /// Close the definition (esc, Close).
+    Close,
+}
+
+/// The filter the table applies in a layout: Compact has no Paused
+/// segment, so a Paused choice reads as All there.
+pub(crate) fn shown_filter(
+    filter: TaskFilter,
+    behavior: crate::ui_style::StyleBehavior,
+) -> TaskFilter {
+    if filter == TaskFilter::Paused && !behavior.secondary_columns {
+        TaskFilter::All
+    } else {
+        filter
+    }
 }
 
 /// Which definition-pane sections are open.
@@ -365,6 +479,17 @@ impl ScheduledTasksPage {
             runs,
             ..Default::default()
         };
+        // The catalog the engine would return, so the Agent column reads the
+        // model's name rather than its id.
+        page.catalogs.insert(
+            HarnessId::ClaudeCode,
+            vec![
+                serde_json::from_value(serde_json::json!({
+                    "id": "claude-sonnet-5-5", "label": "Sonnet 5.5"
+                }))
+                .expect("fixture model"),
+            ],
+        );
         page.edit(Some(tasks[0].clone()), cx);
         page.error = None;
         page
@@ -378,6 +503,12 @@ impl ScheduledTasksPage {
         )
     }
 
+    /// Whether esc belongs to the definition pane: it is open, in any
+    /// layout (Minimal and Guided show it beside the table, Compact docks).
+    pub(crate) fn esc_closes_pane(&self) -> bool {
+        self.pane_open()
+    }
+
     pub(super) fn run_now(&mut self, id: &str, cx: &mut Context<Self>) {
         self.call(
             ScheduledTasksRequest::RunNow {
@@ -388,15 +519,24 @@ impl ScheduledTasksPage {
         )
     }
 
-    /// Pause or enable a saved task without opening it.
+    /// Pause or enable a saved task: the row switch and the pane's Pause or
+    /// Enable. Saves the stored definition with only `enabled` changed; when
+    /// the task is open, the reply updates the editor's revision and enabled
+    /// state in place (see [`Self::finish_toggle`]) so unsaved edits stay.
+    /// The stored state is the one source of truth: the editor has no
+    /// enabled toggle of its own once the task is saved.
     pub(super) fn set_enabled(
         &mut self,
         task: &ScheduledTask,
         enabled: bool,
         cx: &mut Context<Self>,
     ) {
+        if self.busy {
+            return;
+        }
         let mut draft = task.draft.clone();
         draft.enabled = enabled;
+        self.toggling = Some(task.id.clone());
         self.call(
             ScheduledTasksRequest::Save {
                 id: task.id.clone(),
@@ -405,7 +545,36 @@ impl ScheduledTasksPage {
                 operation_id: uuid::Uuid::new_v4().to_string(),
             },
             cx,
-        )
+        );
+        if !self.busy {
+            // The request was refused before it was sent.
+            self.toggling = None;
+        }
+    }
+
+    /// A Pause or Enable reply for `id`: when that task is open, take the
+    /// new revision and enabled state without rebuilding the editor.
+    /// Returns false when the reply was not a toggle.
+    pub(super) fn finish_toggle(&mut self, id: &str) -> bool {
+        if self.toggling.as_deref() != Some(id) {
+            return false;
+        }
+        self.toggling = None;
+        let Some(task) = self.snapshot.tasks.iter().find(|t| t.id == id) else {
+            return true;
+        };
+        let enabled = task.draft.enabled;
+        let revision = task.revision;
+        if let Some(editor) = self.editor.as_mut().filter(|e| e.id == id) {
+            editor.revision = revision;
+            editor.draft.enabled = enabled;
+        }
+        self.message = Some(if enabled {
+            "Scheduled runs enabled.".into()
+        } else {
+            "Task paused. It keeps its definition and history.".into()
+        });
+        true
     }
 
     pub(super) fn delete_task(&mut self, task: &ScheduledTask, cx: &mut Context<Self>) {
@@ -417,7 +586,156 @@ impl ScheduledTasksPage {
             },
             cx,
         );
-        self.close_pane(cx);
+        self.go(Leave::Close, cx);
+    }
+
+    /// Whether the open editor holds changes its saved task does not: any
+    /// field differs from the stored definition, a field does not parse, or
+    /// a new task has a name or instructions.
+    pub(crate) fn editor_dirty(&self, cx: &gpui::App) -> bool {
+        let Some(editor) = &self.editor else {
+            return false;
+        };
+        let Ok(draft) = self.editor_draft(cx) else {
+            return true;
+        };
+        match self.snapshot.tasks.iter().find(|t| t.id == editor.id) {
+            Some(saved) => draft != saved.draft,
+            None => !draft.name.is_empty() || !draft.prompt.trim().is_empty(),
+        }
+    }
+
+    /// Leave the open definition for `to`, asking first when it holds
+    /// unsaved edits. Opening the task that is already open keeps it.
+    pub(crate) fn leave(&mut self, to: Leave, cx: &mut Context<Self>) {
+        if let Leave::Open(task) = &to
+            && self.editor.as_ref().is_some_and(|e| e.id == task.id)
+        {
+            self.dock
+                .apply(crate::pane_dock::DockEvent::PaneOpened, true);
+            cx.notify();
+            return;
+        }
+        if self.editor_dirty(cx) {
+            self.leaving = Some(to);
+            cx.notify();
+            return;
+        }
+        self.go(to, cx);
+    }
+
+    /// Go without asking: the guard's Discard, or nothing to lose.
+    pub(crate) fn go(&mut self, to: Leave, cx: &mut Context<Self>) {
+        self.leaving = None;
+        match to {
+            Leave::Open(task) => {
+                self.dock
+                    .apply(crate::pane_dock::DockEvent::PaneOpened, true);
+                self.edit(Some(*task), cx);
+            }
+            Leave::New => {
+                self.dock
+                    .apply(crate::pane_dock::DockEvent::PaneOpened, true);
+                self.edit(None, cx);
+            }
+            Leave::Close => {
+                self.dock
+                    .apply(crate::pane_dock::DockEvent::PaneClosed, false);
+                self.show_tasks(cx);
+            }
+        }
+    }
+
+    /// The filter the table applies: Compact has no Paused segment, so a
+    /// Paused choice made in another layout reads as All there.
+    pub(super) fn shown_filter(&self, behavior: crate::ui_style::StyleBehavior) -> TaskFilter {
+        shown_filter(self.filter, behavior)
+    }
+
+    /// The Agent cell: the model's catalog name when a catalog lists it,
+    /// else the stored id; the harness when the task keeps its default.
+    pub(super) fn agent_label(&self, config: &ChatConfig) -> String {
+        let Some(id) = config.model.as_deref() else {
+            return crate::manager_models::harness_name(config.harness);
+        };
+        self.catalogs
+            .get(&config.harness)
+            .into_iter()
+            .chain((self.catalog_harness == config.harness).then_some(&self.models))
+            .flatten()
+            .find(|m| m.id == id)
+            .map(|m| m.label.clone())
+            .unwrap_or_else(|| id.to_owned())
+    }
+
+    /// An invisible layer that records the task table's width while it
+    /// paints and repaints the page when it changes, so columns can drop.
+    fn table_width_probe(&self, cx: &mut Context<Self>) -> AnyElement {
+        let measured = self.table_width.clone();
+        let view = cx.entity_id();
+        gpui::canvas(
+            move |bounds, _, cx| {
+                let width = f32::from(bounds.size.width);
+                if (measured.get() - width).abs() >= 1.0 {
+                    measured.set(width);
+                    cx.notify(view);
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full()
+        .into_any_element()
+    }
+
+    /// The unsaved-edits guard over the definition: Discard goes where the
+    /// click or key asked; Keep editing (or esc) stays.
+    fn render_leave_guard(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let to = self.leaving.as_ref()?;
+        let question = match to {
+            Leave::Open(task) => format!("Discard unsaved changes and open {}?", task.draft.name),
+            Leave::New => "Discard unsaved changes and start a new task?".into(),
+            Leave::Close => "Discard unsaved changes and close the definition?".into(),
+        };
+        Some(
+            div()
+                .id("task-leave-guard")
+                .debug_selector(|| "task-leave-guard".into())
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .p(px(8.0))
+                .rounded(px(theme.ui_style.tokens.control_radius.unwrap_or(6.0)))
+                .bg(theme.inset_bg())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(theme.warning)
+                        .child(question),
+                )
+                .child(
+                    popover::btn_ghost(theme, "Keep editing", "task-keep-editing")
+                        .id("task-keep-editing")
+                        .debug_selector(|| "task-keep-editing".into())
+                        .on_click(cx.listener(|p, _, _, cx| {
+                            p.leaving = None;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    popover::btn_ghost(theme, "Discard", "task-discard")
+                        .id("task-discard")
+                        .debug_selector(|| "task-discard".into())
+                        .text_color(theme.danger)
+                        .on_click(cx.listener(|p, _, _, cx| {
+                            if let Some(to) = p.leaving.take() {
+                                p.go(to, cx);
+                            }
+                        })),
+                ),
+        )
     }
 
     /// The definition's Run now, Pause or Enable, and Delete, once the
@@ -474,11 +792,15 @@ impl ScheduledTasksPage {
         }
     }
 
-    /// esc and Close: shut the definition and give the table the window.
+    /// esc and Close: shut the definition and give the table the window,
+    /// asking first when it holds unsaved edits. esc while that question
+    /// shows keeps editing.
     pub(crate) fn close_pane(&mut self, cx: &mut Context<Self>) {
-        self.dock
-            .apply(crate::pane_dock::DockEvent::PaneClosed, false);
-        self.show_tasks(cx);
+        if self.leaving.take().is_some() {
+            cx.notify();
+            return;
+        }
+        self.leave(Leave::Close, cx);
     }
 
     pub(super) fn render_topbar(&self, theme: &Theme, cx: &mut Context<Self>) -> Div {
@@ -524,7 +846,7 @@ impl ScheduledTasksPage {
                 table::segment(
                     theme,
                     format!("{} {count}", filter.label()),
-                    self.filter == filter,
+                    self.shown_filter(behavior) == filter,
                 )
                 .id(SharedString::from(format!(
                     "tasks-filter-{}",
@@ -562,7 +884,7 @@ impl ScheduledTasksPage {
                     .debug_selector(|| "tasks-new".into())
                     .on_click(cx.listener(|p, _, _, cx| {
                         if !p.busy {
-                            p.edit(None, cx)
+                            p.leave(Leave::New, cx)
                         }
                     })),
             )
@@ -573,31 +895,40 @@ impl ScheduledTasksPage {
         let words = behavior.status_words;
         let now = chrono::Utc::now().timestamp_millis();
         let selected = self.editor.as_ref().map(|e| e.id.clone());
+        let measured = self.table_width.get();
+        let columns = table_columns((measured > 0.0).then_some(measured), behavior);
+        let filter = self.shown_filter(behavior);
         let mut header = table::table_header(theme)
-            .child(table::cell(Some(8.0)))
-            .child(table::cell(None).child("Task"))
-            .child(table::cell(Some(120.0)).child("Schedule"))
-            .child(table::cell(Some(120.0)).child("Next run"))
-            .child(table::cell(Some(170.0)).child("Last run"));
-        if behavior.secondary_columns {
-            header = header.child(table::cell(Some(120.0)).child("Agent"));
+            .child(table::cell(Some(DOT_WIDTH)))
+            .child(table::cell(None).child("Task"));
+        if columns.schedule {
+            header = header.child(table::cell(Some(SCHEDULE_WIDTH)).child("Schedule"));
         }
-        if behavior.detail_columns {
-            header = header.child(table::cell(Some(110.0)).child("Work item"));
+        header = header.child(table::cell(Some(NEXT_WIDTH)).child("Next run"));
+        if columns.last {
+            header = header.child(table::cell(Some(LAST_WIDTH)).child("Last run"));
         }
-        if behavior.secondary_columns {
-            header = header.child(table::cell(Some(56.0)));
+        if columns.agent {
+            header = header.child(table::cell(Some(AGENT_WIDTH)).child("Agent"));
         }
-        header = header.child(table::cell(Some(36.0)));
+        if columns.work_item {
+            header = header.child(table::cell(Some(WORK_ITEM_WIDTH)).child("Work item"));
+        }
+        if columns.action {
+            header = header.child(table::cell(Some(ACTION_WIDTH)));
+        }
+        header = header.child(table::cell(Some(SWITCH_WIDTH)));
         let mut rows = table::data_table(theme)
+            .relative()
             .id("scheduled-task-table")
             .debug_selector(|| "scheduled-task-table".into())
+            .child(self.table_width_probe(cx))
             .child(header);
         let tasks: Vec<ScheduledTask> = self
             .snapshot
             .tasks
             .iter()
-            .filter(|t| self.filter.matches(t, &self.snapshot.runs, now))
+            .filter(|t| filter.matches(t, &self.snapshot.runs, now))
             .cloned()
             .collect();
         if tasks.is_empty() {
@@ -627,10 +958,7 @@ impl ScheduledTasksPage {
                 .map(|r| last_run_label(r, now, words))
                 .unwrap_or_else(|| "never".into());
             let interactive = task.draft.output == ScheduledTaskOutput::Interactive;
-            let agent =
-                task.draft.config.model.clone().unwrap_or_else(|| {
-                    crate::manager_models::harness_name(task.draft.config.harness)
-                });
+            let agent = self.agent_label(&task.draft.config);
             let work_item = task.draft.work_item_id.as_deref().and_then(|id| {
                 let space = task.draft.space_id.as_deref()?;
                 self.state
@@ -664,20 +992,28 @@ impl ScheduledTasksPage {
                 .cursor_pointer()
                 .on_click(cx.listener(move |p, _, _, cx| {
                     if !p.busy {
-                        p.dock.apply(crate::pane_dock::DockEvent::PaneOpened, true);
-                        p.edit(Some(edit.clone()), cx)
+                        p.leave(Leave::Open(Box::new(edit.clone())), cx)
                     }
                 }))
-                .child(table::cell(Some(8.0)).child(table::state_dot(dot)))
-                .child(name)
-                .child(
-                    table::cell(Some(120.0))
+                .child(table::cell(Some(DOT_WIDTH)).child(table::state_dot(dot)))
+                .child(name);
+            if columns.schedule {
+                row = row.child(
+                    table::cell(Some(SCHEDULE_WIDTH))
                         .font_family(theme.font_mono.clone())
+                        .truncate()
                         .child(schedule_cell(&task.draft.schedule)),
-                )
-                .child(table::cell(Some(120.0)).child(next_label(&task, now)))
-                .child(
-                    table::cell(Some(170.0))
+                );
+            }
+            row = row.child(
+                table::cell(Some(NEXT_WIDTH))
+                    .truncate()
+                    .child(next_label(&task, now)),
+            );
+            if columns.last {
+                row = row.child(
+                    table::cell(Some(LAST_WIDTH))
+                        .truncate()
                         .text_color(if dot == theme.danger {
                             theme.danger
                         } else {
@@ -685,21 +1021,24 @@ impl ScheduledTasksPage {
                         })
                         .child(last),
                 );
-            if behavior.secondary_columns {
+            }
+            if columns.agent {
                 row = row.child(
-                    table::cell(Some(120.0))
+                    table::cell(Some(AGENT_WIDTH))
+                        .truncate()
                         .text_color(theme.text_muted)
                         .child(agent),
                 );
             }
-            if behavior.detail_columns {
+            if columns.work_item {
                 row = row.child(
-                    table::cell(Some(110.0))
+                    table::cell(Some(WORK_ITEM_WIDTH))
+                        .truncate()
                         .text_color(theme.text_muted)
                         .child(work_item.unwrap_or_else(|| "—".into())),
                 );
             }
-            if behavior.secondary_columns {
+            if columns.action {
                 let action = match latest_chat {
                     Some(chat) => popover::btn_ghost(theme, "Open", format!("open-{id}"))
                         .id(SharedString::from(format!("open-{id}")))
@@ -718,10 +1057,10 @@ impl ScheduledTasksPage {
                             p.run_now(&run_id, cx)
                         })),
                 };
-                row = row.child(table::cell(Some(56.0)).child(action));
+                row = row.child(table::cell(Some(ACTION_WIDTH)).child(action));
             }
             row = row.child(
-                table::cell(Some(36.0)).child(
+                table::cell(Some(SWITCH_WIDTH)).child(
                     crate::components::toggle_switch(theme, task.draft.enabled)
                         .id(SharedString::from(format!("toggle-{id}")))
                         .debug_selector(move || format!("task-toggle-{id}"))
@@ -757,10 +1096,7 @@ impl ScheduledTasksPage {
             let label = if mark.count > 1 {
                 format!("{} ×{}", mark.name, mark.count)
             } else {
-                let time = chrono::DateTime::from_timestamp_millis(mark.at)
-                    .map(|d| d.with_timezone(&chrono::Local).format("%H:%M").to_string())
-                    .unwrap_or_default();
-                format!("{} {time}", mark.name)
+                format!("{} {}", mark.name, mark.time)
             };
             line = line.child(
                 div()
@@ -863,6 +1199,9 @@ impl ScheduledTasksPage {
             .flex()
             .flex_col()
             .gap(px(10.0));
+        if let Some(guard) = self.render_leave_guard(theme, cx) {
+            body = body.child(guard);
+        }
         if self.editor.is_some() {
             let open = self.sections.definition;
             body = body.child(
@@ -1186,6 +1525,68 @@ mod tests {
         assert_eq!(daily.count, 1);
         let first = due("0 7 * * *").unwrap();
         assert!((daily.fraction - (first - NOW) as f32 / DAY_MS as f32).abs() < 0.001);
+        assert_eq!(
+            daily.time, "07:00 UTC",
+            "the schedule's zone, not the viewer's"
+        );
+    }
+
+    /// The layout's behaviour, picked by label so the screen-branch ratchet
+    /// (component_lint) stays where it is.
+    fn behavior(name: &str) -> crate::ui_style::StyleBehavior {
+        use crate::ui_style::{UiStyle, UiStyleId};
+        let layout = crate::ui_style::UiLayout::ALL
+            .iter()
+            .copied()
+            .find(|l| l.label().eq_ignore_ascii_case(name))
+            .expect("a layout label");
+        UiStyle::resolve(UiStyleId::Default, layout).behavior
+    }
+
+    #[test]
+    fn columns_drop_in_order_as_the_table_narrows() {
+        let guided = behavior("guided");
+        let all = table_columns(None, guided);
+        assert!(all.schedule && all.last && all.agent && all.work_item && all.action);
+        assert_eq!(table_columns(Some(2000.0), guided), all);
+        assert_eq!(
+            table_columns(Some(all.needed()), guided),
+            all,
+            "an exact fit keeps all"
+        );
+        let narrower = table_columns(Some(all.needed() - 1.0), guided);
+        assert!(
+            !narrower.work_item && narrower.agent,
+            "Work item goes first"
+        );
+        // The 400 px pane and the sidebar beside a 1280 px window leave
+        // the table about 560 px.
+        let beside = table_columns(Some(560.0), guided);
+        assert!(!beside.work_item && !beside.agent && !beside.action);
+        assert!(beside.needed() <= 560.0, "what is left fits");
+        let narrow = table_columns(Some(300.0), guided);
+        assert!(
+            !narrow.schedule && !narrow.last,
+            "Task, Next run and the switch stay"
+        );
+        let compact = table_columns(None, behavior("compact"));
+        assert!(!compact.agent && !compact.action && !compact.work_item);
+    }
+
+    #[test]
+    fn compact_reads_a_paused_filter_as_all() {
+        assert_eq!(
+            shown_filter(TaskFilter::Paused, behavior("compact")),
+            TaskFilter::All
+        );
+        assert_eq!(
+            shown_filter(TaskFilter::Paused, behavior("minimal")),
+            TaskFilter::Paused
+        );
+        assert_eq!(
+            shown_filter(TaskFilter::Due, behavior("compact")),
+            TaskFilter::Due
+        );
     }
 
     #[test]

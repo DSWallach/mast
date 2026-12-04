@@ -4,13 +4,98 @@ use super::work_outline_ui::WorkOutlineModal;
 use crate::work_outline::actions::OperationSlot;
 use crate::pickers::Pickers;
 
+/// A live worker of the chat handing off: its reports follow the successor.
+#[derive(Clone, Debug)]
+pub(super) struct HandOffWorker {
+    pub(super) title: String,
+    pub(super) status: Option<mast_proto::SessionStatus>,
+    /// `None` while the outline isn't loaded.
+    pub(super) requests: Option<usize>,
+}
+
+impl HandOffWorker {
+    /// `None` when the worker has no live status yet: the row then shows only its title.
+    fn status_word(&self) -> Option<&'static str> {
+        Some(match self.status? {
+            mast_proto::SessionStatus::Idle => "Idle",
+            mast_proto::SessionStatus::Working => "Working",
+            mast_proto::SessionStatus::AwaitingInput => "Awaiting input",
+            mast_proto::SessionStatus::Errored => "Errored",
+        })
+    }
+
+    /// One line: title, status and open requests.
+    #[cfg(test)]
+    pub(super) fn label(&self) -> String {
+        let requests = self
+            .requests
+            .map(|count| format!("{count} open requests"))
+            .unwrap_or_else(|| "Request count unavailable".into());
+        let status = self.status_word().unwrap_or("No status");
+        format!("{} \u{b7} {status} \u{b7} {requests}", self.title)
+    }
+}
+
+/// The chat's live workers, with their open requests when the outline is loaded.
+fn live_workers(
+    state: &crate::state::AppState,
+    snapshot: Option<&mast_proto::WorkOutlineSnapshot>,
+    chat_id: &str,
+) -> Vec<HandOffWorker> {
+    state
+        .chats
+        .iter()
+        .filter(|worker| !worker.archived && worker.parent_chat_id.as_deref() == Some(chat_id))
+        .map(|worker| HandOffWorker {
+            title: worker.title.clone().unwrap_or_else(|| "Untitled".into()),
+            status: state
+                .sessions
+                .iter()
+                .find(|session| session.chat_id == worker.id)
+                .map(|session| session.status),
+            requests: snapshot.map(|snapshot| {
+                snapshot
+                    .user_action_requests
+                    .iter()
+                    .filter(|request| request.chat_id == worker.id && request.is_unresolved() && !request.deduped)
+                    .count()
+            }),
+        })
+        .collect()
+}
+
+/// The header chip: the item and role the chat holds ("API Manager"), or its title.
+fn source_label(
+    chat: &mast_proto::Chat,
+    snapshot: Option<&mast_proto::WorkOutlineSnapshot>,
+    item: Option<&mast_proto::WorkItemView>,
+) -> String {
+    let role = snapshot.zip(item).and_then(|(snapshot, item)| snapshot.standing_role_kind_of_chat(&chat.id, &item.id));
+    match (role, item) {
+        (Some(role), Some(item)) => format!(
+            "{} {}",
+            item.title,
+            match role {
+                mast_proto::StandingRoleKind::Manager => "Manager",
+                mast_proto::StandingRoleKind::Assistant | mast_proto::StandingRoleKind::SpaceManager => "Space Manager",
+                mast_proto::StandingRoleKind::Lead => "Lead",
+                mast_proto::StandingRoleKind::Coordinator => "Coordinator",
+                mast_proto::StandingRoleKind::Reviewer => "Reviewer",
+                mast_proto::StandingRoleKind::Verifier => "Verifier",
+            }
+        ),
+        _ => chat.title.clone().unwrap_or_else(|| "this chat".into()),
+    }
+}
+
 pub(super) struct HandOffDialog {
     pub(super) chat_id: String,
+    source_label: String,
     input: Entity<ComposerInput>,
     default_summary: String,
     pickers: Entity<Pickers>,
     _picker_observe: Subscription,
-    pub(super) workers: Vec<String>,
+    pub(super) workers: Vec<HandOffWorker>,
     details_available: bool,
     archive: bool,
     archive_locked: bool,
@@ -138,18 +223,8 @@ impl Shell {
         let details_available = item.is_some();
         let config = chat.config.clone();
         let device = chat.space_id.as_deref().and_then(|id| state.space_row(id)).map(|space| space.device_id.clone());
-        let workers: Vec<String> = state.chats.iter().filter(|worker| !worker.archived && worker.parent_chat_id.as_deref() == Some(chat_id.as_str())).map(|worker| {
-            let status = state.sessions.iter().find(|session| session.chat_id == worker.id)
-                .map(|session| match session.status {
-                    mast_proto::SessionStatus::Idle => "Idle",
-                    mast_proto::SessionStatus::Working => "Working",
-                    mast_proto::SessionStatus::AwaitingInput => "Awaiting input",
-                    mast_proto::SessionStatus::Errored => "Errored",
-                }).unwrap_or("Unknown");
-            let requests = snapshot.map(|snapshot| snapshot.user_action_requests.iter().filter(|request| request.chat_id == worker.id && request.is_unresolved() && !request.deduped).count());
-            let requests = requests.map(|count| format!("{count} open requests")).unwrap_or_else(|| "Request count unavailable".into());
-            format!("{} · {} · {}", worker.title.as_deref().unwrap_or("Untitled"), status, requests)
-        }).collect();
+        let workers = live_workers(state, snapshot.map(|s| &**s), &chat_id);
+        let source_label = source_label(chat, snapshot.map(|s| &**s), item);
         let composer_pickers = self.composer.read(cx).pickers().clone();
         let pickers = cx.new(|cx| {
             let mut pickers = Pickers::new_chat_launcher(&composer_pickers, device, cx);
@@ -167,7 +242,7 @@ impl Shell {
             self.open_chat(chat_id.clone(), cx);
         }
         self.begin_work_outline_modal(WorkOutlineModal::HandOff(HandOffDialog {
-            chat_id, input, default_summary: summary, pickers, _picker_observe: picker_observe, workers, details_available, archive: true, archive_locked: false, submitting: false,
+            chat_id, source_label, input, default_summary: summary, pickers, _picker_observe: picker_observe, workers, details_available, archive: true, archive_locked: false, submitting: false,
             error: None,
             operation: OperationSlot::default(),
             directives: None,
@@ -185,16 +260,13 @@ impl Shell {
         let Some(snapshot) = load.snapshot() else { return };
         let Some(item) = crate::work_outline::instructions::assigned_chats(snapshot).remove(&chat_id).and_then(|id| snapshot.item(&id)) else { return };
         let summary = hand_off_summary(Some(&item.title));
-        let workers = state.chats.iter().filter(|worker| !worker.archived && worker.parent_chat_id.as_deref() == Some(chat_id.as_str())).map(|worker| {
-            let status = state.sessions.iter().find(|session| session.chat_id == worker.id).map(|session| match session.status {
-                mast_proto::SessionStatus::Idle => "Idle", mast_proto::SessionStatus::Working => "Working",
-                mast_proto::SessionStatus::AwaitingInput => "Awaiting input", mast_proto::SessionStatus::Errored => "Errored",
-            }).unwrap_or("Unknown");
-            let requests = snapshot.user_action_requests.iter().filter(|request| request.chat_id == worker.id && request.is_unresolved() && !request.deduped).count();
-            format!("{} · {} · {} open requests", worker.title.as_deref().unwrap_or("Untitled"), status, requests)
-        }).collect();
+        let workers = live_workers(state, Some(snapshot), &chat_id);
+        let label = state.chats.iter().find(|chat| chat.id == chat_id).map(|chat| source_label(chat, Some(snapshot), Some(item)));
         let Some(WorkOutlineModal::HandOff(dialog)) = self.work_outline_modal.as_mut() else { return };
         dialog.workers = workers;
+        if let Some(label) = label {
+            dialog.source_label = label;
+        }
         dialog.details_available = true;
         dialog.input.update(cx, |input, cx| {
             if input.text() == dialog.default_summary {
@@ -470,44 +542,130 @@ fn hand_off_summary(title: Option<&str>) -> String {
     format!("Continue {}. Read the source chat and work item for context, instructions, and any active workers.", title.unwrap_or("this work"))
 }
 
-pub(super) fn hand_off_card(dialog: &HandOffDialog, viewport_height: f32, theme: &Theme, cx: &mut Context<Shell>) -> AnyElement {
+/// The source chat's context use as a whole percent, when it is the selected
+/// chat (the only one whose usage the UI holds).
+fn context_percent(shell: &Shell, chat_id: &str, cx: &Context<Shell>) -> Option<u32> {
+    let state = shell.state.read(cx);
+    if state.selected_chat.as_deref() != Some(chat_id) {
+        return None;
+    }
+    crate::context_usage::limited_usage(state)
+        .and_then(mast_proto::ContextUsage::fraction)
+        .map(|fraction| (fraction * 100.0).round().clamp(0.0, 999.0) as u32)
+}
+
+fn worker_dot(theme: &Theme, worker: &HandOffWorker) -> gpui::Hsla {
+    match worker.status {
+        Some(mast_proto::SessionStatus::Working) => theme.accent,
+        Some(mast_proto::SessionStatus::AwaitingInput) => theme.warning,
+        Some(mast_proto::SessionStatus::Errored) => theme.danger,
+        _ => theme.text_faint,
+    }
+}
+
+pub(super) fn hand_off_card(
+    dialog: &HandOffDialog,
+    shell: &Shell,
+    viewport: gpui::Size<gpui::Pixels>,
+    theme: &Theme,
+    cx: &mut Context<Shell>,
+) -> AnyElement {
+    use crate::components::dialog_parts as parts;
+    let (viewport_width, viewport_height) = (f32::from(viewport.width), f32::from(viewport.height));
     let directive_block = super::hand_off_directives::block(dialog.directives.as_ref(), dialog.submitting, theme, cx);
-    let mut workers = div().flex().flex_col().gap(px(4.0));
-    for worker in &dialog.workers { workers = workers.child(div().child(SharedString::from(worker.clone()))); }
-    popover::dialog_card(theme)
-        .max_h(px((viewport_height - 32.0).max(160.0)))
-        .overflow_hidden()
-        .debug_selector(|| "hand-off-dialog".into())
-        .child(div().flex_none().child(popover::dialog_title(theme, "Hand off to new chat")))
-        .child(div()
-            .id("hand-off-body")
-            .debug_selector(|| "hand-off-body".into())
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-        .children(directive_block)
-        .child(div().mt(px(12.0)).child(popover::dialog_field(theme, dialog.input.clone().into_any_element())))
-        .child(div().mt(px(12.0)).child(dialog.pickers.clone()))
-        .when(!dialog.workers.is_empty(), |card| card
-            .child(div().mt(px(12.0)).child(SharedString::from("Workers")))
-            .child(div().id("hand-off-workers").max_h(px(180.0)).overflow_y_scroll().text_color(theme.text_muted).child(workers)))
-        .child(div().id("hand-off-archive").debug_selector(|| "hand-off-archive".into()).mt(px(12.0)).when(!dialog.archive_locked, |row| row.cursor_pointer()).on_click(cx.listener(|this, _, _, cx| {
-            if let Some(WorkOutlineModal::HandOff(dialog)) = this.work_outline_modal.as_mut()
-                && !dialog.archive_locked
-            {
-                dialog.archive = !dialog.archive;
-                cx.notify();
-            }
-        })).child(SharedString::from(if dialog.archive { "☑ Archive old chat" } else { "☐ Archive old chat" })))
-        .when(dialog.archive_locked && !dialog.submitting && dialog.error.is_some(), |card| {
-            card.child(div().mt(px(4.0)).text_color(theme.text_muted).child("Retry uses the original archive choice."))
+    let context = context_percent(shell, &dialog.chat_id, cx);
+    // The role chip stays neutral: role colours belong to the outline rows (D-68).
+    let header = parts::dialog_header(theme, "Hand off")
+        .child(parts::dialog_header_chip(theme, dialog.source_label.clone(), false).debug_selector(|| "hand-off-source".into()))
+        .child(div().flex_1())
+        .children(context.map(|percent| {
+            let color = if percent >= 80 { theme.warning } else { theme.text_muted };
+            parts::dialog_tag(theme, format!("ctx {percent}%"), color).debug_selector(|| "hand-off-context".into())
+        }));
+
+    let mut body = parts::dialog_body_band(theme, "hand-off-body")
+        .debug_selector(|| "hand-off-body".into())
+        .children(directive_block);
+    if !dialog.workers.is_empty() {
+        let mut list = div().flex().flex_col();
+        for (index, worker) in dialog.workers.iter().enumerate() {
+            let tag = worker.requests.filter(|count| *count > 0).map(|count| {
+                parts::dialog_tag(theme, if count == 1 { "1 open request".to_string() } else { format!("{count} open requests") }, theme.warning).ml(px(4.0))
+            });
+            // The status is spelled out in every layout so the dot's colour is never the only cue.
+            let title = match worker.status_word() {
+                Some(status) => format!("{} \u{b7} {status}", worker.title),
+                None => worker.title.clone(),
+            };
+            list = list.child(parts::dialog_worker_row(theme, index, worker_dot(theme, worker), title, tag));
+        }
+        body = body.child(
+            parts::dialog_field_block(theme)
+                .child(parts::dialog_label(theme, parts::label_for(theme, "Workers that move with it", "Workers"), None))
+                .child(div().id("hand-off-workers").debug_selector(|| "hand-off-workers".into()).max_h(px(180.0)).overflow_y_scroll().child(list)),
+        );
+    }
+    body = body
+        .child(
+            parts::dialog_field_block(theme)
+                .child(parts::dialog_label(theme, "Summary for the successor", None))
+                .child(parts::dialog_textarea(theme, dialog.input.clone().into_any_element(), 64.0)),
+        )
+        .child(
+            parts::dialog_check(theme, "hand-off-archive", dialog.archive, "Archive this chat")
+                .debug_selector(|| "hand-off-archive".into())
+                .when(dialog.archive_locked, |row| row.cursor_default())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(WorkOutlineModal::HandOff(dialog)) = this.work_outline_modal.as_mut()
+                        && !dialog.archive_locked
+                    {
+                        dialog.archive = !dialog.archive;
+                        cx.notify();
+                    }
+                })),
+        )
+        .when(dialog.archive_locked && !dialog.submitting && dialog.error.is_some(), |body| {
+            body.child(div().mt(px(4.0)).text_color(theme.text_muted).child("Retry uses the original archive choice."))
         })
-        .when_some(dialog.error.clone(), |card, error| card.child(div().mt(px(8.0)).text_color(theme.warning).child(SharedString::from(error)))))
-        .child(div().flex_none().mt(px(16.0)).flex().justify_end().gap(px(8.0))
-            .child(popover::btn_ghost(theme, "Cancel", "hand-off-cancel").id("hand-off-cancel").debug_selector(|| "hand-off-cancel".into()).on_click(cx.listener(|this, _, window, cx| { this.cancel_work_outline_modal(window, cx); })))
-            .child(popover::btn_primary(theme, if dialog.submitting { "Handing off…" } else { "Hand off" }).id("hand-off-submit").debug_selector(|| "hand-off-submit".into()).on_click(cx.listener(|this, _, _, cx| this.submit_hand_off(cx)))))
+        .when_some(dialog.error.clone(), |body, error| body.child(div().mt(px(8.0)).text_color(theme.warning).child(SharedString::from(error))));
+
+    let footer = parts::dialog_footer(theme)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .min_w_0()
+                .child(parts::dialog_footer_meta(theme, "Successor:").flex_none())
+                .child(dialog.pickers.clone()),
+        )
+        .child(div().flex_1())
+        .child(
+            popover::btn_ghost(theme, "Cancel", "hand-off-cancel")
+                .id("hand-off-cancel")
+                .debug_selector(|| "hand-off-cancel".into())
+                .flex()
+                .items_center()
+                .children(parts::dialog_key(theme, "escape"))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.cancel_work_outline_modal(window, cx);
+                })),
+        )
+        .child(
+            popover::btn_primary(theme, if dialog.submitting { "Handing off\u{2026}" } else { "Hand off" })
+                .id("hand-off-submit")
+                .debug_selector(|| "hand-off-submit".into())
+                .on_click(cx.listener(|this, _, _, cx| this.submit_hand_off(cx))),
+        );
+
+    parts::dialog_frame(theme, parts::DialogWidth::Small, viewport_width)
+        .max_h(px((viewport_height - 32.0).max(160.0)))
+        .flex()
+        .flex_col()
+        .debug_selector(|| "hand-off-dialog".into())
+        .child(header)
+        .child(body)
+        .child(footer)
         .into_any_element()
 }
 
@@ -578,8 +736,8 @@ mod tests {
             assert!(dialog.input.read(cx).text().starts_with("Continue "));
             assert!(dialog.input.read(cx).text().ends_with("Read the source chat and work item for context, instructions, and any active workers."));
             assert_eq!(dialog.workers.len(), 1);
-            assert!(dialog.workers[0].contains("Title of"));
-            assert!(dialog.workers[0].contains("0 open requests"));
+            assert!(dialog.workers[0].label().contains("Title of"));
+            assert!(dialog.workers[0].label().contains("0 open requests"));
             assert!(dialog.archive);
         });
     }
@@ -600,7 +758,7 @@ mod tests {
             let Some(WorkOutlineModal::HandOff(dialog)) = &shell.work_outline_modal else { panic!() };
             assert!(dialog.details_available);
             assert!(dialog.error.is_none());
-            assert!(dialog.workers[0].contains("0 open requests"));
+            assert!(dialog.workers[0].label().contains("0 open requests"));
         });
     }
 

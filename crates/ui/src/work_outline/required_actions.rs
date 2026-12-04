@@ -66,6 +66,16 @@ impl NeedsGroup {
         }
     }
 
+    /// The heading the user reads over the group (R13): grouped by what
+    /// waiting costs. [`Self::label`] stays the stable selector key.
+    pub(crate) fn heading(self) -> &'static str {
+        match self {
+            Self::Blocking => "Blocking a worker",
+            Self::ReadyToMerge => "Ready for you",
+            Self::Fyi => "Notices",
+        }
+    }
+
     /// Classify an open request by its kind and optional priority.
     pub(crate) fn of(
         kind: mast_proto::work_outline_user_actions::UserActionKind,
@@ -81,6 +91,70 @@ impl NeedsGroup {
         } else {
             Self::Blocking
         }
+    }
+}
+
+/// A filter chip over Needs you (R13): one per kind of request. Compact
+/// offers only the kinds that block a worker ([`Self::COMPACT`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum NeedsFilter {
+    #[default]
+    All,
+    Asks,
+    Choices,
+    Approvals,
+    ReadyToMerge,
+    Reviews,
+    Notices,
+}
+
+impl NeedsFilter {
+    pub(crate) const ALL: [Self; 7] =
+        [Self::All, Self::Asks, Self::Choices, Self::Approvals, Self::ReadyToMerge, Self::Reviews, Self::Notices];
+    pub(crate) const COMPACT: [Self; 4] = [Self::All, Self::Asks, Self::Choices, Self::Approvals];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Asks => "Asks",
+            Self::Choices => "Choices",
+            Self::Approvals => "Approvals",
+            Self::ReadyToMerge => "Ready to merge",
+            Self::Reviews => "Reviews",
+            Self::Notices => "Notices",
+        }
+    }
+
+    /// Whether a request of `kind` shows under this filter.
+    pub(crate) fn admits(self, kind: mast_proto::work_outline_user_actions::UserActionKind) -> bool {
+        use mast_proto::work_outline_user_actions::UserActionKind;
+        match self {
+            Self::All => true,
+            Self::Asks => kind == UserActionKind::Ask,
+            Self::Choices => kind == UserActionKind::Choose,
+            Self::Approvals => kind == UserActionKind::Approve,
+            Self::ReadyToMerge => kind == UserActionKind::Handoff,
+            Self::Reviews => kind == UserActionKind::Review,
+            Self::Notices => kind == UserActionKind::Notice,
+        }
+    }
+
+    /// How many of `kinds` show under this filter.
+    pub(crate) fn count(self, kinds: &[mast_proto::work_outline_user_actions::UserActionKind]) -> usize {
+        kinds.iter().filter(|kind| self.admits(**kind)).count()
+    }
+}
+
+/// The word for a request's kind on a Guided card: "Choice · Blocking".
+pub(crate) fn kind_word(kind: mast_proto::work_outline_user_actions::UserActionKind) -> &'static str {
+    use mast_proto::work_outline_user_actions::UserActionKind;
+    match kind {
+        UserActionKind::Ask => "Ask",
+        UserActionKind::Choose => "Choice",
+        UserActionKind::Approve => "Approval",
+        UserActionKind::Handoff => "Ready to merge",
+        UserActionKind::Review => "Review",
+        UserActionKind::Notice => "Notice",
     }
 }
 
@@ -112,6 +186,9 @@ pub(crate) struct RequiredActionRow {
     /// The per-project directive review card (`directives:<project>`): drawn by
     /// the directive card, with no Approve, Decline or Dismiss of its own.
     pub directive_review: bool,
+    /// The engine's directive confirm or lapse notice: its action opens the
+    /// project's Directives section (R20 route 5).
+    pub directive_notice: Option<super::directive_routes::DirectiveNotice>,
     /// Made by the engine's `propose_approval_rule` tool: an agent's approve
     /// request under the reserved proposal `dedupeKey`. Only such a card may
     /// offer Accept; the title alone proves nothing.
@@ -390,6 +467,11 @@ fn row_for(
         merged_pr_completion: system && request.dedupe_key.as_deref().is_some_and(|key| key.starts_with("merged-pr-completion:")),
         directive_review: system
             && request.dedupe_key.as_deref().is_some_and(|key| key.starts_with(mast_proto::directives::DIRECTIVE_CARD_KEY_PREFIX)),
+        directive_notice: if system {
+            super::directive_routes::DirectiveNotice::of_key(request.dedupe_key.as_deref())
+        } else {
+            None
+        },
         pr_url,
         created_at: request.created_at,
         duplicates,
@@ -1089,6 +1171,18 @@ pub(crate) mod fixture {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn needs_filters_admit_their_kind_and_compact_keeps_the_blocking_ones() {
+        use mast_proto::work_outline_user_actions::UserActionKind as K;
+        let kinds = [K::Ask, K::Choose, K::Choose, K::Approve, K::Handoff, K::Review, K::Notice];
+        let counts: Vec<usize> = NeedsFilter::ALL.iter().map(|filter| filter.count(&kinds)).collect();
+        assert_eq!(counts, [7, 1, 2, 1, 1, 1, 1]);
+        assert!(NeedsFilter::COMPACT.iter().all(|filter| NeedsFilter::ALL.contains(filter)));
+        assert_eq!(kind_word(K::Choose), "Choice");
+        assert_eq!(NeedsGroup::Blocking.heading(), "Blocking a worker");
+        assert_eq!(NeedsGroup::Fyi.label(), "FYI", "selector key unchanged");
+    }
+
     use super::fixture::*;
     use super::*;
     use crate::work_outline::store::fixture_ids::*;
@@ -1153,6 +1247,7 @@ mod tests {
             pr_number: None,
             visible: true,
             activity: 0,
+            launch_role: None,
             tool_failures: None,
         }
     }
@@ -1436,6 +1531,9 @@ mod tests {
             card("card", "directives:api", true),
             card("lookalike", "directives:api", false),
             card("other", "directives-overflow:api", true),
+            card("confirmed", "directive-autoconfirm:api", true),
+            card("lapsed", "directive-lapsed:api", true),
+            card("fake-lapsed", "directive-lapsed:api", false),
             request("plain", "s1", UI, CHAT_UI, "Plain question"),
         ];
         let rows = collect_rows(&spaces(snapshot), &[], &RequestScope::Global);
@@ -1446,6 +1544,11 @@ mod tests {
         assert!(!row("other").directive_review, "the overflow notice is not the card");
         assert!(!row("plain").directive_review);
         assert_eq!(row("plain").group, NeedsGroup::Blocking, "any other request is classified as before");
+        use crate::work_outline::directive_routes::DirectiveNotice;
+        assert_eq!(row("confirmed").directive_notice, Some(DirectiveNotice::AutoConfirmed));
+        assert_eq!(row("lapsed").directive_notice, Some(DirectiveNotice::Lapsed));
+        assert_eq!(row("fake-lapsed").directive_notice, None, "only the engine's notice carries the action");
+        assert_eq!(row("card").directive_notice, None);
 
         let mut notifier = UserActionNotifier::default();
         notifier.observe("s1", &with(vec![]));

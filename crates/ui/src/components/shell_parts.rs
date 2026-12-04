@@ -47,18 +47,6 @@ pub(crate) fn sidebar_group_menu(id: SharedString, theme: &Theme, open: bool) ->
         .hover(|style| style.bg(theme.glass_hover()))
 }
 
-pub(crate) fn sidebar_separator(theme: &Theme) -> gpui::Div {
-    div()
-        .h(px(if theme.ui_style.design_roles.sidebar_border.unwrap_or(true) {
-            theme.ui_style.tokens.rule_width.unwrap_or(1.0)
-        } else { 0.0 }))
-        .bg(if theme.ui_style.tokens.rule_width.is_some() {
-            theme.border
-        } else {
-            theme.border.opacity(0.6)
-        })
-}
-
 pub(crate) fn settings_sidebar_heading(theme: &Theme) -> gpui::Div {
     div()
         .px(px(Theme::SPACE_SM))
@@ -2045,17 +2033,6 @@ pub(crate) fn start_chat_validation_issue(
         )
 }
 
-pub(crate) fn start_chat_worktree_input(theme: &Theme) -> gpui::Div {
-    div()
-        .ml(px(22.0))
-        .px(px(8.0))
-        .py(px(4.0))
-        .rounded(px(6.0))
-        .border_1()
-        .border_color(theme.border_strong)
-        .bg(theme.input_bg)
-}
-
 pub(crate) fn start_chat_prompt(theme: &Theme) -> gpui::Div {
     div()
         .relative()
@@ -2074,7 +2051,7 @@ pub(crate) fn start_chat_prompt(theme: &Theme) -> gpui::Div {
 pub(crate) fn start_chat_instructions_toggle(
     theme: &Theme,
     open: bool,
-    count: usize,
+    label: SharedString,
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id("start-chat-instructions-toggle")
@@ -2097,9 +2074,7 @@ pub(crate) fn start_chat_instructions_toggle(
             .size(px(10.0))
             .text_color(theme.text_muted),
         )
-        .child(SharedString::from(format!(
-            "Effective instructions ({count})"
-        )))
+        .child(label)
 }
 
 pub(crate) fn start_chat_instruction(
