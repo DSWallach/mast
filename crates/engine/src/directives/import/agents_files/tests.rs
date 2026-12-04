@@ -96,6 +96,8 @@ impl Rig {
         let fresh = import.prepare(&service, &host, now()).unwrap().fresh;
         let run = import.start_run(&service, DEVICE, SPACE, &fresh, &[], now()).unwrap();
         let worker = run.chat_id.clone();
+        // The RPC launches the worker's chat; here it is created directly.
+        host.create_chat(&worker, Some(SPACE), Some(DEVICE), None, None).unwrap();
         Rig { dir, host, service, import, run, worker }
     }
 
@@ -583,8 +585,10 @@ async fn agents_file_import_skips_project_level_skills_and_hooks_with_a_note() {
     assert!(skipped.iter().any(|p| p.ends_with("proj/.claude/settings.json")));
     assert!(prepared.skipped.iter().all(|s| s.note == PROJECT_LEVEL_SKIPPED_NOTE));
 
-    // The run's item says what was skipped.
-    let run = rig.import.start_run(&rig.service, DEVICE, SPACE, &prepared.fresh, &prepared.skipped, now()).unwrap();
+    // The run's item says what was skipped. (Other clauses than the rig's
+    // live run, so this is a new run.)
+    let run = rig.import.start_run(&rig.service, DEVICE, SPACE, &prepared.fresh[..1], &prepared.skipped, now()).unwrap();
+    assert!(!run.existing);
     let item = rig.items_titled_import().into_iter().find(|i| i.id == run.work_item_id).unwrap();
     assert!(item.description.as_deref().is_some_and(|d| d.contains(PROJECT_LEVEL_SKIPPED_NOTE)));
 }
