@@ -268,25 +268,26 @@ impl PrBatcher {
                 by_host.entry(repo.host.as_str()).or_default().push((repo, targets));
             }
         }
-        let mut answers = HashMap::new();
+        let mut answers: HashMap<RepoId, Result<RepoAnswer, BatchError>> = HashMap::new();
         let mut hosts: Vec<_> = by_host.into_iter().collect();
         hosts.sort_by(|a, b| a.0.cmp(b.0));
         for (host, mut repos) in hosts {
             repos.sort_by(|a, b| a.0.cmp(b.0));
             for chunk in chunk_targets(repos) {
                 let result = self.call(host, &chunk, fields).await;
-                match result {
-                    Ok(mut parsed) => {
-                        for (repo, _) in &chunk {
-                            let answer = parsed.remove(*repo).unwrap_or_default();
-                            answers.insert((*repo).clone(), Ok(answer));
-                        }
-                    }
-                    Err(error) => {
-                        for (repo, _) in &chunk {
-                            answers.insert((*repo).clone(), Err(error.clone()));
-                        }
-                    }
+                // A repository with more targets than one call carries spans
+                // several chunks: merge them, and any failed chunk fails it.
+                for (repo, _) in &chunk {
+                    let piece = match &result {
+                        Ok(parsed) => Ok(parsed.get(*repo).cloned().unwrap_or_default()),
+                        Err(error) => Err(error.clone()),
+                    };
+                    let merged = match answers.remove(*repo) {
+                        None => piece,
+                        Some(Err(error)) => Err(error),
+                        Some(Ok(earlier)) => piece.map(|later| merge_answers(earlier, later)),
+                    };
+                    answers.insert((*repo).clone(), merged);
                 }
             }
         }
@@ -349,6 +350,15 @@ impl PrBatcher {
         };
         Ok(parse_answers(data, repos))
     }
+}
+
+/// One repository's answers from two calls, each covering different targets.
+fn merge_answers(mut earlier: RepoAnswer, later: RepoAnswer) -> RepoAnswer {
+    earlier.found = earlier.found && later.found;
+    earlier.default_branch = earlier.default_branch.or(later.default_branch);
+    earlier.heads.extend(later.heads);
+    earlier.numbers.extend(later.numbers);
+    earlier
 }
 
 fn dedupe(targets: &mut Vec<Target>) {
@@ -807,13 +817,58 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn targets_beyond_the_cap_split_into_bounded_calls() {
-        let host = "batch-split.test";
+        let cap = MAX_TARGETS_PER_CALL as u64;
+        for total in [cap, cap + 1, cap * 2, cap * 2 + 1] {
+            every_target_resolves_across_chunks(total).await;
+        }
+    }
+
+    async fn every_target_resolves_across_chunks(total: u64) {
+        let host = format!("batch-split-{total}.test");
+        let host = host.as_str();
         reset_gate_for_test(host);
-        let gh = FakeGh::new(|_| ok(serde_json::json!({"data": {}})));
+        // Answers every `nI: pullRequest(number: N)` alias with PR N.
+        let gh = FakeGh::new(|query| {
+            let mut repo = serde_json::Map::new();
+            repo.insert("defaultBranchRef".into(), serde_json::json!({"name": "main"}));
+            for i in 0..MAX_TARGETS_PER_CALL {
+                let alias = format!("n{i}: pullRequest(number: ");
+                if let Some(at) = query.find(&alias) {
+                    let digits: String = query[at + alias.len()..].chars().take_while(char::is_ascii_digit).collect();
+                    repo.insert(format!("n{i}"), serde_json::json!({"number": digits.parse::<u64>().unwrap()}));
+                }
+            }
+            ok(serde_json::json!({"data": {"r0": repo}}))
+        });
         let batcher = PrBatcher::new(gh.clone());
-        let targets: Vec<Target> = (0..(MAX_TARGETS_PER_CALL as u64 * 2 + 1)).map(Target::Number).collect();
-        batcher.fetch(&HashMap::from([(repo(host), targets)]), Fields::Detail).await;
-        assert_eq!(gh.calls(), 3);
+        let targets: Vec<Target> = (1..=total).map(Target::Number).collect();
+        let answers = batcher.fetch(&HashMap::from([(repo(host), targets)]), Fields::Detail).await;
+        assert_eq!(gh.calls() as u64, total.div_ceil(MAX_TARGETS_PER_CALL as u64), "{total} targets");
+        // Every chunk's answers survive, not only the last call's.
+        let answer = answers[&repo(host)].as_ref().unwrap();
+        assert!(answer.found);
+        assert_eq!(answer.numbers.len(), total as usize);
+        for n in 1..=total {
+            assert_eq!(answer.numbers[&n].as_ref().unwrap()["number"], n, "PR {n}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_chunk_fails_the_whole_repository() {
+        let host = "batch-split-fail.test";
+        reset_gate_for_test(host);
+        let gh = FakeGh::new(|query| {
+            if query.contains("pullRequest(number: 1)") {
+                ok(serde_json::json!({"data": {"r0": {"n0": {"number": 1}}}}))
+            } else {
+                GhOutput { success: false, stdout: b"HTTP/2.0 502 Bad Gateway\r\n\r\n".to_vec(), stderr: b"gh: HTTP 502".to_vec() }
+            }
+        });
+        let batcher = PrBatcher::new(gh.clone());
+        let targets: Vec<Target> = (1..=MAX_TARGETS_PER_CALL as u64 + 1).map(Target::Number).collect();
+        let answers = batcher.fetch(&HashMap::from([(repo(host), targets)]), Fields::Detail).await;
+        assert_eq!(gh.calls(), 2);
+        assert_eq!(answers[&repo(host)], Err(BatchError::Failed));
     }
 
     #[tokio::test]
