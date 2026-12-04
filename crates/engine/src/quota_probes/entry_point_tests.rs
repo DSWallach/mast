@@ -2282,9 +2282,12 @@ async fn a_command_held_when_the_chat_is_archived_runs_once_when_it_is_unarchive
     assert!(fixture.starts(prompt).is_empty());
     assert!(!held_attempts(&fixture), "a paused command takes no quota hold");
 
-    // Un-archiving runs it, once.
+    // Un-archiving runs it, once. The un-archive's drain either starts it or,
+    // when the room reading has not landed yet, holds it again; the wake that
+    // reading brings reaches only a held command, so a start still shows the
+    // un-archive drained the chat.
     fixture.core.workspace.set_chat_archived(&held.chat_id, false).unwrap();
-    fixture.wait_for_start(prompt).await;
+    fixture.poll_until_start(prompt).await;
     fixture.drain(&held.chat_id).await;
     fixture.core.doc_host.kick_drains();
     fixture.drain(&held.chat_id).await;
@@ -2320,8 +2323,8 @@ async fn a_send_to_a_chat_archived_with_a_held_command_revives_it() {
     // each command still starts once, the older first.
     fixture.core.doc_host.kick_drains();
     tokio::join!(fixture.drain(&held.chat_id), fixture.drain(&held.chat_id));
-    fixture.wait_for_start(prompt).await;
-    fixture.wait_for_start(later).await;
+    fixture.poll_until_start(prompt).await;
+    fixture.poll_until_start(later).await;
     fixture.core.doc_host.kick_drains();
     fixture.drain(&held.chat_id).await;
     assert_eq!(fixture.starts(prompt).len(), 1, "the paused command starts once");
