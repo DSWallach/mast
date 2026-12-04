@@ -4048,6 +4048,7 @@ impl AgentToolsService {
         let target = match args.target.as_deref().map(str::trim).unwrap_or("item") {
             "item" => InstructionProposalTarget::work_item(item),
             "spaceRoot" => InstructionProposalTarget::space_root(),
+            "mastGlobal" => InstructionProposalTarget::mast_global(),
             "childTemplate" => InstructionProposalTarget {
                 scope: mast_proto::work_outline_user_actions::ProposalTargetScope::ChildTemplate,
                 work_item_id: Some(item.clone()),

@@ -58,3 +58,94 @@ The Cursor and ACP instruction channel is a separate item.
 - the Codex floor, home-file and shadow-sync unit tests.
 - the per-adapter declaration tests and the OpenCode env test.
 - the Claude profile-cannot-widen test.
+
+## Mast-global level and envelope version 3
+
+This note covers how Mast-global instructions (D-85, D-97) join the effective
+instruction list and the revision envelope. The rows themselves, their sync and
+their write rules are in `docs/internal/user-config.md`; envelope version 2 and
+the directive section are in `docs/internal/directives.md`.
+
+### Effective order
+
+`resolve_effective_instructions_with_global` (proto,
+`work_outline_instructions.rs`) builds the effective list as:
+
+1. Mast-global entries (`InstructionSourceKind::MastGlobal`, scope id
+   `mastGlobal`, scope title "Mast global"), non-archived
+   `userInstructions` rows sorted by `(orderKey, id)`
+   (`mast_global_effective_entries`).
+2. Space-root entries.
+3. Work-item entries from the root down to the item, as before.
+
+The built-in Manager role entry is stacked after the leading Mast-global
+entries and before the Space root (`stack_manager_role_entry`).
+`InstructionScope::MastGlobal` and `InstructionSourceKind::MastGlobal` are
+lenient on read: an older reader maps an unknown value to its fallback instead
+of failing.
+
+### Budgets
+
+Mast-global entries have their own budget, `mast_global_limits`: 4,000
+characters and 16 entries. They do not count toward the Space budget (9,000
+characters, 32 entries); `EffectiveInstructions` reports
+`mastGlobalChars`, `mastGlobalEntryCount` and `mastGlobalBudget` next to the
+Space totals. The budget is checked:
+
+- when a revision body is built (`build_revision_body_with`);
+- on `createUserInstruction` and `updateUserInstruction`
+  (`check_mast_global_budget_after`; an edit that does not grow the list
+  passes);
+- when a Mast-global proposal is approved.
+
+Over budget, the error names the overflow ("N characters over, M instruction(s)
+over"). The single revision body cap (14,000 UTF-16 units) still applies to the
+whole body, so a Space at its full budget plus a full Mast-global list can be
+refused by that cap.
+
+### Envelope version 3
+
+A body with at least one Mast-global entry is version 3
+(`INSTRUCTION_ENVELOPE_VERSION_MAST_GLOBAL`). Its hash is
+`canonical_revision_hash_v3`, which covers the entries (with their
+`mastGlobal` source kind) and, when present, the directive section from
+version 2. The envelope renders the Mast-global entries first under a
+`[Mast global]` label. Version 1 and version 2 bodies serialize, hash and
+render exactly as before.
+
+A revision is built as version 3 only when
+`CreateInstructionRevisionParams.mastGlobal` is set. The engine sets it for a
+launch on this device, and otherwise only when the chat's hosting peer
+advertises `user-config-v1` (`host_reads_user_config`). For a host that does
+not, Mast-global entries are left out and the body is version 1 or 2 as
+before.
+
+### Drift and delivery
+
+`instruction_content_key` skips Mast-global entries, so a Mast-global change
+does not show "Instructions changed" on every chat. `mast_global_content_key`
+covers the Mast-global entries alone.
+
+Delivery extends the directive refresh. At a chat's next send,
+`directive_refresh(chat, now, mastGlobal)` compares the selected revision's
+Mast-global key with the current one (when the host reads Mast global). If it
+differs it returns `Needed { mastGlobalChanged: true, mastGlobalKey }` and
+`refresh_directive_revision` mints a revision from the selected one (so
+unapplied Space or item edits stay unapplied) with the current Mast-global
+entries, and applies it at that send's turn boundary through the harness's
+Replace strategy. The system-message fallback used for directive-only changes
+is not used for a Mast-global change. The revision and apply operation ids
+carry the Mast-global key, so each device mints the same ids for the same
+change. Because the rows sync, an edit on device A changes the envelope hash of
+a running chat on device B at that chat's next send.
+
+### Proposals
+
+`proposeWorkItemInstruction` accepts target `mastGlobal`
+(`ProposalTargetScope::MastGlobal`). It takes no work item; the proposal row is
+stored in the proposing chat's Space. Agents may only propose from their own
+Space. Approval and rejection are user-only: an admin grant (`admin_proposal`)
+does not cover a Mast-global proposal, and only an Add is accepted. Approval
+writes the `userInstructions` row (id derived from the proposal id), the
+review update and the supersede in one commit, after the writer, character and
+budget checks (`plan_user_instruction_from_proposal`).

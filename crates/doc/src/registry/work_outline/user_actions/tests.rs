@@ -1764,6 +1764,7 @@ fn agent_is_denied_every_other_operation() {
             role: None,
             base_revision_id: None,
             directives: false,
+            mast_global: false,
         }),
         WorkOutlineMutation::ConfigureExecution(ConfigureExecutionParams {
             scope: ExecutionScope::WorkItem {

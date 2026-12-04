@@ -1654,6 +1654,23 @@ impl WorkOutlineSnapshot {
         resolve_effective_instructions_in(work_item_id, &self.items, &self.instructions)
     }
 
+    /// [`Self::effective_instructions`] with the user's Mast-global
+    /// instructions first (D-85).
+    pub fn effective_instructions_with_global(
+        &self,
+        work_item_id: &str,
+        mast_global: &[crate::user_config::UserInstruction],
+    ) -> EffectiveInstructions {
+        let by_id: std::collections::HashMap<&str, &WorkItemView> =
+            self.items.iter().map(|item| (item.id.as_str(), item)).collect();
+        crate::work_outline_instructions::resolve_effective_instructions_with_global(
+            work_item_id,
+            |id| by_id.get(id).copied(),
+            &self.instructions,
+            mast_global,
+        )
+    }
+
     /// [`Self::effective_instructions`] as the item's budget is judged: a
     /// project with a Manager record also carries the built-in Manager role,
     /// which its Manager's revisions include. For display and budget checks
@@ -2150,6 +2167,12 @@ pub struct CreateInstructionRevisionParams {
     /// advertises `directive-ledger-v1`; otherwise the revision is version 1.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub directives: bool,
+    /// Put the user's Mast-global instructions first (D-85), which makes an
+    /// envelope version 3 revision when there are any. Set only for a host
+    /// that advertises `user-config-v1`; otherwise they are left out and the
+    /// revision is version 1 or 2 as before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mast_global: bool,
 }
 
 /// `applyInstructionRevision`: select a revision for a Chat (an immutable

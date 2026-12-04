@@ -442,6 +442,10 @@ pub struct ResolveUserActionRequestParams {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ProposalTargetScope {
+    /// The user's Mast-global instructions (D-85). Add only; only the user
+    /// approves (an admin grant does not cover it). Peers without
+    /// `user-config-v1` read it as `unknown`.
+    MastGlobal,
     SpaceRoot,
     ChildTemplate,
     #[default]
@@ -500,6 +504,14 @@ pub struct InstructionProposalTarget {
 }
 
 impl InstructionProposalTarget {
+    pub fn mast_global() -> Self {
+        Self {
+            scope: ProposalTargetScope::MastGlobal,
+            work_item_id: None,
+            ..Default::default()
+        }
+    }
+
     pub fn space_root() -> Self {
         Self {
             scope: ProposalTargetScope::SpaceRoot,

@@ -682,9 +682,11 @@ impl WorkItemDetails {
             }
             for (ix, entry) in effective.entries.iter().enumerate() {
                 let space_id = this.space_id.clone();
+                // Mast-global entries belong to no Space item: not a link.
                 let target = match entry.source_kind {
-                    mast_proto::InstructionSourceKind::SpaceRoot => SPACE_ROOT_ITEM_ID.to_owned(),
-                    mast_proto::InstructionSourceKind::WorkItem => entry.scope_id.clone(),
+                    mast_proto::InstructionSourceKind::MastGlobal => None,
+                    mast_proto::InstructionSourceKind::SpaceRoot => Some(SPACE_ROOT_ITEM_ID.to_owned()),
+                    mast_proto::InstructionSourceKind::WorkItem => Some(entry.scope_id.clone()),
                 };
                 let local = !entry.inherited;
                 section = section.child(
@@ -696,14 +698,17 @@ impl WorkItemDetails {
                                 )
                                 .child(
                                     crate::components::outline_effective_source(ix, entry.scope_title.clone(), theme)
-                                        .when(!local && entry.instruction_id != mast_proto::MANAGER_ROLE_INSTRUCTION_ID, |el| {
-                                            el.on_click(cx.listener(move |_, _, _, cx| {
-                                                cx.emit(DetailsEvent::OpenItem {
-                                                    space_id: space_id.clone(),
-                                                    item_id: target.clone(),
-                                                })
-                                            }))
-                                        }),
+                                        .when_some(
+                                            target.filter(|_| !local && entry.instruction_id != mast_proto::MANAGER_ROLE_INSTRUCTION_ID),
+                                            |el, target| {
+                                                el.on_click(cx.listener(move |_, _, _, cx| {
+                                                    cx.emit(DetailsEvent::OpenItem {
+                                                        space_id: space_id.clone(),
+                                                        item_id: target.clone(),
+                                                    })
+                                                }))
+                                            },
+                                        ),
                                 ),
                         )
                         .child(

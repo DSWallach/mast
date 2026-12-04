@@ -146,6 +146,16 @@ pub(crate) fn chat_instruction_context(
 /// Whether the device hosting `chat_id` reads envelope version 2, so an Apply
 /// keeps the chat's directive block instead of dropping it.
 fn chat_host_reads_directives(state: &AppState, chat_id: &str) -> bool {
+    chat_host_supports(state, chat_id, mast_proto::capabilities::DIRECTIVE_LEDGER_V1)
+}
+
+/// Whether the Chat's host reads envelope version 3 (Mast-global
+/// instructions): this device or a peer advertising `user-config-v1`.
+fn chat_host_reads_mast_global(state: &AppState, chat_id: &str) -> bool {
+    chat_host_supports(state, chat_id, mast_proto::capabilities::USER_CONFIG_V1)
+}
+
+fn chat_host_supports(state: &AppState, chat_id: &str, capability: &str) -> bool {
     let device_id = state
         .chats
         .iter()
@@ -157,7 +167,7 @@ fn chat_host_reads_directives(state: &AppState, chat_id: &str) -> bool {
             .devices
             .iter()
             .find(|device| device.id == device_id)
-            .is_some_and(|device| device.supports(mast_proto::capabilities::DIRECTIVE_LEDGER_V1))
+            .is_some_and(|device| device.supports(capability))
 }
 
 /// Why the Chat's host cannot take Work Outline instructions (with an
@@ -756,13 +766,14 @@ impl Shell {
         }
         let role = snapshot.standing_role_kind_of_chat(chat_id, &item_id);
         let directives = chat_host_reads_directives(self.state.read(cx), chat_id);
+        let mast_global = chat_host_reads_mast_global(self.state.read(cx), chat_id);
         let entry = self
             .instruction_apply
             .entry(chat_id.to_owned())
             .or_default();
         let revision_op = entry
             .revision_op
-            .id_for(&format!("{item_id}\n{effective}\n{role:?}\n{directives}"));
+            .id_for(&format!("{item_id}\n{effective}\n{role:?}\n{directives}\n{mast_global}"));
         entry.in_flight = true;
         entry.error = None;
         entry.done = None;
@@ -776,6 +787,7 @@ impl Shell {
                 role,
                 base_revision_id: None,
                 directives,
+                mast_global,
             });
         cx.notify();
         let chat_id = chat_id.to_owned();

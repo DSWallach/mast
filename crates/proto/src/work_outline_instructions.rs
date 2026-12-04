@@ -35,6 +35,11 @@ pub const INSTRUCTION_ENVELOPE_VERSION: u32 = 1;
 /// Version 2 adds the directive section. Only built for hosts advertising
 /// `directive-ledger-v1`; other hosts get version 1 and the hand-off text.
 pub const INSTRUCTION_ENVELOPE_VERSION_DIRECTIVES: u32 = 2;
+/// Version 3 adds the Mast-global section (D-85): Mast-global entries ahead
+/// of the Space root, plus the directive block when there is one. Only built
+/// for hosts advertising `user-config-v1`, and only when Mast-global entries
+/// apply; every other revision stays version 1 or 2, byte for byte.
+pub const INSTRUCTION_ENVELOPE_VERSION_MAST_GLOBAL: u32 = 3;
 
 /// The precedence rule shown by the Effective Instructions view (fixed text;
 /// [`EffectiveInstructions::precedence_rule`]).
@@ -72,6 +77,23 @@ Use history for facts, never for rules.\n";
 /// outline; the label is fixed so revisions do not drift on a Space rename).
 pub const SPACE_ROOT_SCOPE_TITLE: &str = "Space root";
 
+/// `scopeTitle` of Mast-global entries.
+pub const MAST_GLOBAL_SCOPE_TITLE: &str = "Mast global";
+
+/// `scopeId` of Mast-global entries: they belong to the user, not to a Space.
+pub const MAST_GLOBAL_SCOPE_ID: &str = "mastGlobal";
+
+/// Budget of the Mast-global instructions, counted apart from the Space and
+/// item budget ([`limits::MAX_EFFECTIVE_INSTRUCTION_CHARS`] /
+/// [`limits::MAX_REVISION_ENTRIES`]) so a long global list never squeezes a
+/// Space out (D-86).
+pub mod mast_global_limits {
+    /// Sum of the live Mast-global instruction texts, in Unicode scalar values.
+    pub const MAX_CHARS: usize = 4_000;
+    /// Live Mast-global instructions.
+    pub const MAX_ENTRIES: usize = 16;
+}
+
 /// Title used for a work item whose title is missing or blank.
 const UNTITLED: &str = "Untitled";
 
@@ -94,12 +116,16 @@ fn sha256_hex(bytes: &[u8]) -> String {
 // --------------------------------------------------------------------------
 
 /// Where an instruction lives. Internally tagged by `type`:
-/// `{"type":"spaceRoot"}` or `{"type":"workItem","workItemId":"…"}`. Strict
-/// (request enum). The Space of a Space-root instruction is carried next to
-/// the scope (for example [`crate::CreateWorkItemInstructionParams::space_id`]).
+/// `{"type":"mastGlobal"}`, `{"type":"spaceRoot"}` or
+/// `{"type":"workItem","workItemId":"…"}`. Strict (request enum). The Space of
+/// a Space-root instruction is carried next to the scope (for example
+/// [`crate::CreateWorkItemInstructionParams::space_id`]). Mast-global
+/// instructions are the user's own (`userInstructions`, D-85); no Space owns
+/// them and only the user writes them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum InstructionScope {
+    MastGlobal,
     SpaceRoot,
     #[serde(rename_all = "camelCase")]
     WorkItem {
@@ -195,13 +221,15 @@ impl WorkItemInstructionView {
     }
 }
 
-/// Whether an entry comes from the Space root or a work item. Lenient:
-/// unknown reads as `workItem` (a revision whose entry changed this way then
-/// fails its hash check and reads as corrupt, which is the fail-closed
-/// outcome).
+/// Whether an entry comes from the user's Mast-global list, the Space root
+/// or a work item. Lenient: unknown reads as `workItem` (a revision whose
+/// entry changed this way then fails its hash check and reads as corrupt,
+/// which is the fail-closed outcome; an older peer reads `mastGlobal` this
+/// way, and never gets a version 3 revision to read).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum InstructionSourceKind {
+    MastGlobal,
     SpaceRoot,
     /// Declared last because `#[serde(other)]` must sit on the last variant.
     #[default]
@@ -302,11 +330,21 @@ pub struct EffectiveInstructions {
     /// Effective instruction characters: the sum of entry text lengths in
     /// Unicode scalar values (the quantity
     /// [`limits::MAX_EFFECTIVE_INSTRUCTION_CHARS`] limits; the envelope
-    /// preamble and labels are not counted).
+    /// preamble and labels are not counted). Mast-global entries are not
+    /// counted here; see `mastGlobalChars`.
     #[serde(default)]
     pub rendered_chars: u32,
+    /// Entries counted against [`limits::MAX_REVISION_ENTRIES`] (Mast-global
+    /// entries excluded; see `mastGlobalEntryCount`).
     #[serde(default)]
     pub entry_count: u32,
+    /// Characters of the Mast-global entries (limited by
+    /// [`mast_global_limits::MAX_CHARS`]).
+    #[serde(default)]
+    pub mast_global_chars: u32,
+    /// Mast-global entries (limited by [`mast_global_limits::MAX_ENTRIES`]).
+    #[serde(default)]
+    pub mast_global_entry_count: u32,
     /// Whether [`build_revision_body`] accepts these entries.
     #[serde(default)]
     pub within_budget: bool,
@@ -315,6 +353,84 @@ pub struct EffectiveInstructions {
     pub budget_error: Option<String>,
     #[serde(default)]
     pub budget: InstructionBudget,
+    /// The separate Mast-global budget (D-86).
+    #[serde(default = "InstructionBudget::mast_global")]
+    pub mast_global_budget: InstructionBudget,
+}
+
+impl InstructionBudget {
+    /// [`mast_global_limits`] as a budget.
+    pub fn mast_global() -> Self {
+        Self {
+            max_chars: mast_global_limits::MAX_CHARS as u32,
+            max_entries: mast_global_limits::MAX_ENTRIES as u32,
+        }
+    }
+}
+
+impl EffectiveInstructionEntry {
+    pub fn is_mast_global(&self) -> bool {
+        self.source_kind == InstructionSourceKind::MastGlobal
+    }
+}
+
+impl InstructionRevisionEntry {
+    pub fn is_mast_global(&self) -> bool {
+        self.source_kind == InstructionSourceKind::MastGlobal
+    }
+}
+
+/// `(characters, entries)` of the Mast-global and of the other entries.
+fn split_totals<'a>(entries: impl Iterator<Item = (bool, &'a str)>) -> ((usize, usize), (usize, usize)) {
+    let mut global = (0, 0);
+    let mut rest = (0, 0);
+    for (is_global, text) in entries {
+        let slot = if is_global { &mut global } else { &mut rest };
+        slot.0 += text.chars().count();
+        slot.1 += 1;
+    }
+    (global, rest)
+}
+
+/// Why `texts`, as the whole live Mast-global list, is over the Mast-global
+/// budget, naming the overflow; `None` within budget.
+pub fn mast_global_budget_error<'a>(texts: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let (chars, count) = texts
+        .into_iter()
+        .fold((0usize, 0usize), |(c, n), t| (c + t.chars().count(), n + 1));
+    let over_chars = chars.saturating_sub(mast_global_limits::MAX_CHARS);
+    let over_entries = count.saturating_sub(mast_global_limits::MAX_ENTRIES);
+    if over_chars == 0 && over_entries == 0 {
+        return None;
+    }
+    let mut overflow = Vec::new();
+    if over_chars > 0 {
+        overflow.push(format!("{over_chars} characters over"));
+    }
+    if over_entries > 0 {
+        overflow.push(format!(
+            "{over_entries} instruction{} over",
+            if over_entries == 1 { "" } else { "s" }
+        ));
+    }
+    Some(format!(
+        "Mast-global instructions would total {chars} characters in {count} instructions; the \
+         limit is {} characters and {} instructions ({}). Shorten or archive Mast-global \
+         instructions",
+        mast_global_limits::MAX_CHARS,
+        mast_global_limits::MAX_ENTRIES,
+        overflow.join(", ")
+    ))
+}
+
+/// [`mast_global_budget_error`] as a `limitExceeded` error.
+pub fn check_mast_global_budget<'a>(
+    texts: impl IntoIterator<Item = &'a str>,
+) -> Result<(), WorkOutlineError> {
+    match mast_global_budget_error(texts) {
+        None => Ok(()),
+        Some(message) => Err(limit_exceeded(message)),
+    }
 }
 
 impl EffectiveInstructions {
@@ -327,13 +443,15 @@ impl EffectiveInstructions {
     }
 
     /// These instructions as a Manager's revision carries them: the built-in
-    /// role entry first, with the totals and budget check recomputed over it.
+    /// role entry first (after any Mast-global entries), with the totals and
+    /// budget check recomputed over it.
     /// `role` supplies the worker model; `None` uses the default.
     pub fn with_manager_role(mut self, role: Option<&crate::StandingRole>) -> Self {
         let role_entry = stack_manager_role_entry(Vec::new(), role).remove(0);
         let role_chars = role_entry.text.chars().count();
+        let after_global = self.entries.iter().take_while(|e| e.is_mast_global()).count();
         self.entries.insert(
-            0,
+            after_global,
             EffectiveInstructionEntry {
                 instruction_id: role_entry.instruction_id,
                 source_kind: role_entry.source_kind,
@@ -348,12 +466,13 @@ impl EffectiveInstructions {
         for (index, entry) in self.entries.iter_mut().enumerate() {
             entry.order = index as u32;
         }
-        self.entry_count = self.entries.len() as u32;
-        self.rendered_chars = self
-            .entries
-            .iter()
-            .map(|e| e.text.chars().count())
-            .sum::<usize>() as u32;
+        let ((global_chars, global_count), (chars, count)) = split_totals(
+            self.entries.iter().map(|e| (e.is_mast_global(), e.text.as_str())),
+        );
+        self.entry_count = count as u32;
+        self.rendered_chars = chars as u32;
+        self.mast_global_chars = global_chars as u32;
+        self.mast_global_entry_count = global_count as u32;
         self.budget_error = build_revision_body(self.revision_entries())
             .err()
             .map(|error| {
@@ -411,6 +530,43 @@ pub fn resolve_effective_instructions<'a>(
     items_by_id: impl Fn(&str) -> Option<&'a WorkItemView>,
     instructions: &[WorkItemInstructionView],
 ) -> EffectiveInstructions {
+    resolve_effective_instructions_with_global(work_item_id, items_by_id, instructions, &[])
+}
+
+/// The live Mast-global rows as effective entries, in `(orderKey, id)`
+/// order, archived rows skipped. `order` is left 0; resolution numbers it.
+pub fn mast_global_effective_entries(
+    rows: &[crate::user_config::UserInstruction],
+) -> Vec<EffectiveInstructionEntry> {
+    let mut global: Vec<_> = rows.iter().filter(|i| i.meta.archived_at.is_none()).collect();
+    global.sort_by(|a, b| (&a.order_key, &a.id).cmp(&(&b.order_key, &b.id)));
+    global
+        .into_iter()
+        .map(|instruction| EffectiveInstructionEntry {
+            instruction_id: instruction.id.clone(),
+            source_kind: InstructionSourceKind::MastGlobal,
+            scope_id: MAST_GLOBAL_SCOPE_ID.to_owned(),
+            scope_title: MAST_GLOBAL_SCOPE_TITLE.to_owned(),
+            text: instruction.text.clone(),
+            order: 0,
+            inherited: true,
+            provenance: InstructionProvenance::default(),
+        })
+        .collect()
+}
+
+/// [`resolve_effective_instructions`] with the user's Mast-global
+/// instructions (D-85) ahead of everything else: Mast global (`scopeTitle`
+/// [`MAST_GLOBAL_SCOPE_TITLE`], in `(orderKey, id)` order, archived rows
+/// skipped), then Space root, then items. Mast-global entries carry no
+/// provenance (their id names the `userInstructions` row) and count against
+/// [`mast_global_limits`], not the Space budget. An unknown item gets none.
+pub fn resolve_effective_instructions_with_global<'a>(
+    work_item_id: &str,
+    items_by_id: impl Fn(&str) -> Option<&'a WorkItemView>,
+    instructions: &[WorkItemInstructionView],
+    mast_global: &[crate::user_config::UserInstruction],
+) -> EffectiveInstructions {
     // Walk self -> boundary (inclusive).
     let mut chain: Vec<&WorkItemView> = Vec::new();
     let mut boundary = None;
@@ -430,6 +586,9 @@ pub fn resolve_effective_instructions<'a>(
     let space_id = chain.first().map(|item| item.space_id.clone());
 
     let mut entries = Vec::new();
+    if !chain.is_empty() {
+        entries.extend(mast_global_effective_entries(mast_global));
+    }
     let mut push = |instruction: &WorkItemInstructionView,
                     source_kind: InstructionSourceKind,
                     scope_id: &str,
@@ -479,10 +638,8 @@ pub fn resolve_effective_instructions<'a>(
         entry.order = index as u32;
     }
 
-    let rendered_chars = entries
-        .iter()
-        .map(|e| e.text.chars().count())
-        .sum::<usize>();
+    let ((global_chars, global_count), (rendered_chars, entry_count)) =
+        split_totals(entries.iter().map(|e| (e.is_mast_global(), e.text.as_str())));
     let budget_error = build_revision_body(
         entries
             .iter()
@@ -494,13 +651,16 @@ pub fn resolve_effective_instructions<'a>(
     EffectiveInstructions {
         work_item_id: work_item_id.to_owned(),
         boundary_work_item_id: boundary,
-        entry_count: entries.len() as u32,
+        entry_count: entry_count as u32,
         entries,
         precedence_rule: INSTRUCTION_PRECEDENCE_RULE.to_owned(),
         rendered_chars: rendered_chars as u32,
+        mast_global_chars: global_chars as u32,
+        mast_global_entry_count: global_count as u32,
         within_budget: budget_error.is_none(),
         budget_error,
         budget: InstructionBudget::default(),
+        mast_global_budget: InstructionBudget::mast_global(),
     }
 }
 
@@ -555,11 +715,13 @@ pub struct InstructionRevisionBody {
     #[serde(default)]
     pub envelope_sha256: String,
     /// [`canonical_revision_hash`] of `(entries, envelopeVersion)`; for
-    /// envelope version 2 it also covers `directives`.
+    /// envelope version 2 it also covers `directives`, as it does for
+    /// version 3 when present ([`canonical_revision_hash_v3`]).
     #[serde(default)]
     pub hash: String,
     /// The `<mast_directives>` section of an envelope version 2 revision
-    /// (IS-T2). Absent on version 1, whose bytes and hash never change.
+    /// (IS-T2), and of a version 3 revision that has directives. Absent on
+    /// version 1, whose bytes and hash never change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directives: Option<DirectivesSection>,
 }
@@ -1085,28 +1247,66 @@ pub fn canonical_revision_hash_v2(
     sha256_hex(canonical_json(&value).as_bytes())
 }
 
-/// The instruction-content key drift compares: instruction ids, source
-/// kinds, text, and order, ignoring scope ids and titles and provenance. A
-/// renamed item (or ancestor) keeps its key, so a title change is not drift,
-/// while any instruction text, order, or membership change is. Not a stored
-/// value: revision hashes and the envelope are unchanged.
-pub fn instruction_content_key(entries: &[InstructionRevisionEntry]) -> String {
+/// Version 3 hash: `hex(sha256(canonical_json({"directives": section,
+/// "entries": entries, "envelopeVersion": 3})))`, with no `directives` key
+/// when the revision has no directive section.
+pub fn canonical_revision_hash_v3(
+    entries: &[InstructionRevisionEntry],
+    directives: Option<&DirectivesSection>,
+) -> String {
+    let mut value = serde_json::json!({
+        "entries": entries,
+        "envelopeVersion": INSTRUCTION_ENVELOPE_VERSION_MAST_GLOBAL,
+    });
+    if let (Some(section), Value::Object(map)) = (directives, &mut value) {
+        map.insert(
+            "directives".to_owned(),
+            serde_json::to_value(section).unwrap_or(Value::Null),
+        );
+    }
+    sha256_hex(canonical_json(&value).as_bytes())
+}
+
+fn content_key_of<'a>(entries: impl Iterator<Item = &'a InstructionRevisionEntry>) -> String {
     let content: Vec<Value> = entries
-        .iter()
-        .map(|entry| {
+        .enumerate()
+        .map(|(order, entry)| {
             serde_json::json!({
                 "instructionId": entry.instruction_id,
                 "sourceKind": entry.source_kind,
                 "text": entry.text,
-                "order": entry.order,
+                "order": order,
             })
         })
         .collect();
     sha256_hex(canonical_json(&Value::Array(content)).as_bytes())
 }
 
+/// The instruction-content key drift compares: instruction ids, source
+/// kinds, text, and order, ignoring scope ids and titles and provenance. A
+/// renamed item (or ancestor) keeps its key, so a title change is not drift,
+/// while any instruction text, order, or membership change is. Not a stored
+/// value: revision hashes and the envelope are unchanged.
+///
+/// Mast-global entries are left out (and the rest numbered without them):
+/// a Mast-global change reaches every running chat by itself (see
+/// [`mast_global_content_key`]), so it is never drift the user must apply,
+/// and a chat whose host cannot take Mast-global entries never shows drift
+/// for them. Revisions without Mast-global entries keep their key.
+pub fn instruction_content_key(entries: &[InstructionRevisionEntry]) -> String {
+    content_key_of(entries.iter().filter(|entry| !entry.is_mast_global()))
+}
+
+/// The content key of only the Mast-global entries: what a running chat is
+/// compared by to see whether the user's Mast-global list changed since its
+/// selected revision was made.
+pub fn mast_global_content_key(entries: &[InstructionRevisionEntry]) -> String {
+    content_key_of(entries.iter().filter(|entry| entry.is_mast_global()))
+}
+
 /// The Manager's built-in instructions as a revision entry, placed before
-/// every effective entry so the project's own instructions, which come later,
+/// every Space entry (Mast-global entries stay first) so the project's own
+/// instructions, which come later,
 /// take precedence under the envelope's precedence rule. `role` supplies the
 /// worker model; `None` (no role record yet) uses the default.
 pub fn stack_manager_role_entry(
@@ -1125,7 +1325,12 @@ pub fn stack_manager_role_entry(
         order: 0,
         provenance: InstructionProvenance::default(),
     }];
-    stacked.extend(entries);
+    // Mast-global entries stay first; the role leads everything else.
+    let global = entries.iter().take_while(|e| e.is_mast_global()).count();
+    let mut entries = entries;
+    let rest = entries.split_off(global);
+    stacked.splice(0..0, entries);
+    stacked.extend(rest);
     // Renumbered like `build_revision_body` does, so a drift key over these
     // entries equals the key of the stored revision.
     for (index, entry) in stacked.iter_mut().enumerate() {
@@ -1214,6 +1419,27 @@ fn render_v2_envelope(
     out
 }
 
+/// Version 3: the version 1 layout with `version="3"`, its Mast-global
+/// entries first under `[Mast global]`, then the directive block when there
+/// is one, as in version 2.
+fn render_v3_envelope(
+    entries: &[InstructionRevisionEntry],
+    directives: Option<&DirectivesSection>,
+    hash: &str,
+) -> String {
+    let mut out = render_envelope_text(
+        entries,
+        hash,
+        ENVELOPE_TAG,
+        INSTRUCTION_ENVELOPE_VERSION_MAST_GLOBAL,
+    );
+    if let Some(directives) = directives {
+        out.push_str(directives.block.trim_end());
+        out.push('\n');
+    }
+    out
+}
+
 fn render_envelope_text(
     entries: &[InstructionRevisionEntry],
     hash: &str,
@@ -1236,6 +1462,7 @@ fn render_envelope_text(
             previous_scope = Some(scope);
             out.push('\n');
             match entry.source_kind {
+                InstructionSourceKind::MastGlobal => out.push_str("[Mast global]\n"),
                 InstructionSourceKind::SpaceRoot => out.push_str("[Space root]\n"),
                 InstructionSourceKind::WorkItem => {
                     let title = single_line(&neutralize_tag(&entry.scope_title, tag));
@@ -1279,7 +1506,10 @@ pub fn build_revision_body(
 }
 
 /// [`build_revision_body`] with an optional directive section: `Some` builds
-/// an envelope version 2 body, `None` the unchanged version 1 body.
+/// an envelope version 2 body, `None` the unchanged version 1 body. Entries
+/// that include Mast-global ones build a version 3 body (with or without the
+/// directive section); the Mast-global entries are checked against
+/// [`mast_global_limits`] and the rest against the Space budget, apart.
 pub fn build_revision_body_with(
     mut entries: Vec<InstructionRevisionEntry>,
     directives: Option<DirectivesSection>,
@@ -1295,15 +1525,24 @@ pub fn build_revision_body_with(
             )));
         }
     }
-    if entries.len() > limits::MAX_REVISION_ENTRIES {
+    let has_mast_global = entries.iter().any(InstructionRevisionEntry::is_mast_global);
+    if has_mast_global {
+        check_mast_global_budget(
+            entries
+                .iter()
+                .filter(|e| e.is_mast_global())
+                .map(|e| e.text.as_str()),
+        )?;
+    }
+    let (_, (total, count)) =
+        split_totals(entries.iter().map(|e| (e.is_mast_global(), e.text.as_str())));
+    if count > limits::MAX_REVISION_ENTRIES {
         return Err(limit_exceeded(format!(
-            "{} instructions apply; at most {} can be sent to a Chat. Archive some, or stop \
+            "{count} instructions apply; at most {} can be sent to a Chat. Archive some, or stop \
              inheriting parent instructions on this item",
-            entries.len(),
             limits::MAX_REVISION_ENTRIES
         )));
     }
-    let total: usize = entries.iter().map(|e| e.text.chars().count()).sum();
     if total > limits::MAX_EFFECTIVE_INSTRUCTION_CHARS {
         return Err(limit_exceeded(format!(
             "Effective instructions total {total} characters; the limit is {}. Shorten or archive \
@@ -1312,6 +1551,17 @@ pub fn build_revision_body_with(
         )));
     }
     let body = match directives {
+        directives if has_mast_global => {
+            let hash = canonical_revision_hash_v3(&entries, directives.as_ref());
+            let rendered = render_v3_envelope(&entries, directives.as_ref(), &hash);
+            InstructionRevisionBody {
+                envelope_sha256: envelope_sha256(&rendered),
+                envelope_version: INSTRUCTION_ENVELOPE_VERSION_MAST_GLOBAL,
+                hash,
+                entries,
+                directives,
+            }
+        }
         None => {
             let version = INSTRUCTION_ENVELOPE_VERSION;
             let rendered = render_instruction_envelope(version, &entries).map_err(|e| {
@@ -1364,6 +1614,25 @@ fn verified_revision_envelope(body: &InstructionRevisionBody) -> Result<String, 
         if entry.order as usize != index {
             return Err(IntegrityError::EntryOrder { index });
         }
+    }
+    if body.envelope_version == INSTRUCTION_ENVELOPE_VERSION_MAST_GLOBAL {
+        let directives = body.directives.as_ref();
+        let computed = canonical_revision_hash_v3(&body.entries, directives);
+        if computed != body.hash {
+            return Err(IntegrityError::HashMismatch {
+                stored: body.hash.clone(),
+                computed,
+            });
+        }
+        let rendered = render_v3_envelope(&body.entries, directives, &computed);
+        let digest = envelope_sha256(&rendered);
+        if digest == body.envelope_sha256 {
+            return Ok(rendered);
+        }
+        return Err(IntegrityError::EnvelopeMismatch {
+            stored: body.envelope_sha256.clone(),
+            computed: digest,
+        });
     }
     if body.envelope_version == INSTRUCTION_ENVELOPE_VERSION_DIRECTIVES {
         let Some(directives) = &body.directives else {
@@ -1557,11 +1826,15 @@ pub fn diff_lines(source: &str, target: &str) -> Vec<TextDiffLine> {
     out
 }
 
-/// The text of a body for comparison: the version 1 envelope, or version 2
-/// with its directive block. Not verified; verification is
+/// The text of a body for comparison: the version 1 envelope, version 2
+/// with its directive block, or version 3 with its Mast-global section. Not verified; verification is
 /// [`verify_revision_body`].
 fn render_revision_body_text(body: &InstructionRevisionBody) -> Result<String, IntegrityError> {
     match (&body.directives, body.envelope_version) {
+        (directives, INSTRUCTION_ENVELOPE_VERSION_MAST_GLOBAL) => {
+            let hash = canonical_revision_hash_v3(&body.entries, directives.as_ref());
+            Ok(render_v3_envelope(&body.entries, directives.as_ref(), &hash))
+        }
         (Some(directives), INSTRUCTION_ENVELOPE_VERSION_DIRECTIVES) => {
             let hash = canonical_revision_hash_v2(&body.entries, directives);
             Ok(render_v2_envelope(&body.entries, directives, &hash))

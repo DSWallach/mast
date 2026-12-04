@@ -589,7 +589,21 @@ so the model's limit applies.
   Closing Details, switching items, or pressing Escape with an unsaved draft asks
   you to keep editing or discard. Blur never saves.
 - Turning off inheritance on an item starts a new boundary. Ancestor work-item
-  instructions stop there, but Space-root instructions still apply.
+  instructions stop there, but Space-root and Mast-global instructions still
+  apply.
+- **Mast global** instructions sit above every Space. They are part of your
+  Mast config, synced to your paired devices, and every Mast chat receives
+  them. The effective order is Mast global first, then the Space root, then
+  each work item from the root down; Details lists them under "Mast global".
+  They have their own budget of 4,000 characters and 16 entries, separate from
+  the Space budget below. Only you can write them. An agent may propose one
+  (target `mastGlobal`), but only you can approve or reject it; an admin grant
+  does not cover it. An approval that would go over the budget is refused and
+  says by how much. A change reaches every running Mast chat on every device at
+  that chat's next send, through the same per-harness Apply behaviour described
+  below, without an **Instructions changed** prompt. A device running a Mast
+  version from before Mast-global instructions keeps giving its chats the
+  Space and item instructions only.
 - A Chat launch records an immutable **revision** of its effective instructions.
   A revision allows at most 9,000 characters and 32 entries. For a project
   with a Manager record, the built-in Manager role counts toward both limits,

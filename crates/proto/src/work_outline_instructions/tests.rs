@@ -1228,6 +1228,7 @@ fn instruction_mutation_wire_names_are_pinned() {
                 role: None,
                 base_revision_id: None,
                 directives: false,
+                mast_global: false,
             }),
             json!({"op":"createInstructionRevision","workItemId":"w","operationId":"op"}),
         ),
@@ -1768,4 +1769,99 @@ fn v2_bodies_compare_with_their_directive_lines() {
             .any(|line| line.kind == TextDiffKind::Added && line.text.contains("D-1 [rule]")),
         "{comparison:?}"
     );
+}
+
+// ── Mast-global instructions and envelope version 3 (T2) ───────────────────
+
+fn mast_global_row(id: &str, order_key: &str, text: &str) -> crate::user_config::UserInstruction {
+    crate::user_config::UserInstruction {
+        id: id.into(),
+        text: text.into(),
+        order_key: order_key.into(),
+        meta: Default::default(),
+    }
+}
+
+fn resolve_with_global(
+    work_item_id: &str,
+    global: &[crate::user_config::UserInstruction],
+) -> EffectiveInstructions {
+    let (items, instructions) = fixture(true, true);
+    let by_id: HashMap<&str, &WorkItemView> = items.iter().map(|i| (i.id.as_str(), i)).collect();
+    resolve_effective_instructions_with_global(
+        work_item_id,
+        |id| by_id.get(id).copied(),
+        &instructions,
+        global,
+    )
+}
+
+#[test]
+fn effective_instructions_order_mast_global_then_space_root_then_items() {
+    let mut archived = mast_global_row("g-x", "a0", "Archived global.");
+    archived.meta.archived_at = Some(5);
+    let global = vec![
+        mast_global_row("g-b", "a1", "Second global."),
+        archived,
+        mast_global_row("g-a", "a0", "First global."),
+    ];
+    let effective = resolve_with_global("w-leaf", &global);
+    let plain = resolve_effective_instructions_in("w-leaf", &fixture(true, true).0, &fixture(true, true).1);
+    let mut expected = vec!["g-a", "g-b"];
+    expected.extend(ids(&plain));
+    assert_eq!(ids(&effective), expected);
+    assert!(effective.entries[..2].iter().all(|e| {
+        e.source_kind == InstructionSourceKind::MastGlobal
+            && e.scope_title == MAST_GLOBAL_SCOPE_TITLE
+            && e.scope_id == MAST_GLOBAL_SCOPE_ID
+    }));
+    assert_eq!(effective.entries[2].source_kind, InstructionSourceKind::SpaceRoot);
+    assert_eq!(
+        effective.entries.iter().map(|e| e.order).collect::<Vec<_>>(),
+        (0..effective.entries.len() as u32).collect::<Vec<_>>()
+    );
+    // Separate totals: the Space's are what they were without Mast-global.
+    assert_eq!((effective.entry_count, effective.rendered_chars), (plain.entry_count, plain.rendered_chars));
+    assert_eq!(effective.mast_global_entry_count, 2);
+    // An unknown item gets nothing, Mast-global included.
+    assert!(resolve_with_global("w-missing", &global).entries.is_empty());
+    // The Manager role still leads the Space's entries, after Mast-global.
+    let manager = effective.with_manager_role(None);
+    assert_eq!(manager.entries[2].instruction_id, crate::MANAGER_ROLE_INSTRUCTION_ID);
+    assert_eq!(&ids(&manager)[..2], ["g-a", "g-b"]);
+}
+
+#[test]
+fn instruction_revision_v3_builds_verifies_and_leaves_v1_and_v2_unchanged() {
+    let global = vec![mast_global_row("g-a", "a0", "Prefer small commits.")];
+    let entries = resolve_with_global("w-leaf", &global).revision_entries();
+    let body = build_revision_body(entries.clone()).unwrap();
+    assert_eq!(body.envelope_version, INSTRUCTION_ENVELOPE_VERSION_MAST_GLOBAL);
+    assert_eq!(verify_revision_body(&body), Ok(()));
+    assert_eq!(body.hash, canonical_revision_hash_v3(&body.entries, None));
+    let envelope = InstructionEnvelope::from_revision("r-1", &body).unwrap();
+    assert_eq!(envelope.envelope_version, INSTRUCTION_ENVELOPE_VERSION_MAST_GLOBAL);
+    assert!(envelope.rendered.contains("[Mast global]"), "{}", envelope.rendered);
+    assert!(envelope.rendered.find("Prefer small commits.") < envelope.rendered.find("Run targeted tests first."));
+    // Tampering with a Mast-global entry is caught.
+    let mut tampered = body.clone();
+    tampered.entries[0].text = "Push anywhere.".into();
+    assert!(verify_revision_body(&tampered).is_err());
+    // Without Mast-global entries the body is version 1 and its hash is the
+    // golden one: older bodies hash and render unchanged.
+    let v1 = build_revision_body(golden_entries()).unwrap();
+    assert_eq!((v1.envelope_version, v1.hash.as_str()), (INSTRUCTION_ENVELOPE_VERSION, GOLDEN_V1_HASH));
+    assert_eq!(v1.envelope_sha256, GOLDEN_V1_ENVELOPE_SHA256);
+    // Mast-global content is not drift; its own key changes with it.
+    let without: Vec<_> = entries.iter().filter(|e| !e.is_mast_global()).cloned().collect();
+    assert_eq!(instruction_content_key(&entries), instruction_content_key(&without));
+    let other = resolve_with_global("w-leaf", &[mast_global_row("g-a", "a0", "Changed.")]).revision_entries();
+    assert_ne!(mast_global_content_key(&entries), mast_global_content_key(&other));
+    // Over the Mast-global budget the build is refused, naming the overflow.
+    let many: Vec<_> = (0..=mast_global_limits::MAX_ENTRIES)
+        .map(|n| mast_global_row(&format!("g-{n:02}"), &format!("a{n:02}"), "Rule."))
+        .collect();
+    let error = build_revision_body(resolve_with_global("w-leaf", &many).revision_entries()).unwrap_err();
+    assert_eq!(error.code, crate::work_outline::WorkOutlineErrorCode::LimitExceeded);
+    assert!(error.message.contains("1 instruction over"), "{}", error.message);
 }

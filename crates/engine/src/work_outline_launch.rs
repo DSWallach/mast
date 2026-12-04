@@ -240,6 +240,8 @@ fn scheduled_item_payload(
                 role: None,
                 base_revision_id: None,
                 directives: false,
+                // Runs on this device, which reads envelope version 3.
+                mast_global: true,
             }),
             &actor,
             &[],
@@ -2626,6 +2628,8 @@ No active workers.");
             role: manager_role,
             base_revision_id: None,
             directives: true,
+            // The launch runs on this device, which reads envelope version 3.
+            mast_global: true,
         };
         let prepared_revision = if manager_role.is_some() && existing_revision.is_none() {
             let body = self.workspace.prepare_launch_instruction_revision(&revision_params)?;

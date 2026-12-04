@@ -1151,6 +1151,7 @@ mod tests {
                 role: None,
                 base_revision_id: None,
                 directives: false,
+                mast_global: false,
             },
         ))
         .unwrap();

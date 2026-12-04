@@ -545,7 +545,7 @@ pub(super) fn work_outline_catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: agent_tool_names::PROPOSE_INSTRUCTION,
-            description: "Propose an instruction change for user review. For edit/remove provide instructionId from work_outline_read_current. Template-linked instructions propose changes to their child template. For add, target childTemplate defaults to the node followed by your item, or the template root for a direct child. If the template or node cannot be resolved, the call fails. Alternatively, ruleNodePath is an array of child rule titles from the template root. Required: idempotencyKey, and text for add/edit.",
+            description: "Propose an instruction change for user review. For edit/remove provide instructionId from work_outline_read_current. Template-linked instructions propose changes to their child template. For add, target childTemplate defaults to the node followed by your item, or the template root for a direct child. If the template or node cannot be resolved, the call fails. Alternatively, ruleNodePath is an array of child rule titles from the template root. Target mastGlobal proposes a Mast-global instruction (applies to every chat; add only, only the user approves). Required: idempotencyKey, and text for add/edit.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -553,7 +553,7 @@ pub(super) fn work_outline_catalog() -> Vec<ToolDef> {
                     "instructionId": { "type": "string" },
                     "text": { "type": "string" },
                     "rationale": { "type": "string" },
-                    "target": { "type": "string", "enum": ["item", "parent", "spaceRoot", "childTemplate"], "default": "item" },
+                    "target": { "type": "string", "enum": ["item", "parent", "spaceRoot", "childTemplate", "mastGlobal"], "default": "item" },
                     "containerWorkItemId": { "type": "string" },
                     "ruleNodeId": { "type": "string" },
                     "ruleNodePath": { "type": "array", "items": { "type": "string" } },
@@ -1181,7 +1181,7 @@ impl ToolCatalogProfile {
                 tool.description = "Apply a container's child template to workItemId (or its children), creating missing sub-items by title.";
             }
             agent_tool_names::PROPOSE_INSTRUCTION => {
-                tool.description = "Propose an instruction add/edit/remove for user review (target item|parent|spaceRoot|childTemplate). add/edit need text.";
+                tool.description = "Propose an instruction add/edit/remove for user review (target item|parent|spaceRoot|childTemplate|mastGlobal). add/edit need text.";
             }
             agent_tool_names::PROPOSE_APPROVAL_RULE => {
                 tool.description = "Propose a command approval rule for user review via a Required Action; never enables a rule.";

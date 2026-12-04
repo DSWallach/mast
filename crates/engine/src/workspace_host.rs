@@ -1081,13 +1081,20 @@ impl WorkspaceHost {
     }
 
     /// Whether `chat_id`'s selected instruction revision is behind the
-    /// directive ledger as of `now_ms`.
+    /// directive ledger as of `now_ms`, or (`mast_global`: its host reads
+    /// envelope version 3) behind the user's Mast-global instructions.
     pub fn directive_refresh(
         &self,
         chat_id: &str,
         now_ms: i64,
+        mast_global: bool,
     ) -> mast_doc::work_outline::instructions::DirectiveRefresh {
-        self.read(|doc| doc.directive_refresh(chat_id, now_ms))
+        self.read(|doc| doc.directive_refresh(chat_id, now_ms, mast_global))
+    }
+
+    /// The user's live Mast-global instructions, in order (D-85).
+    pub fn mast_global_instructions(&self) -> Vec<mast_proto::user_config::UserInstruction> {
+        self.read(|doc| doc.user_instructions(false))
     }
 
     /// Record the directive set revision a hand-off gave its successor.
