@@ -892,16 +892,18 @@ pub fn rule_covers(rule: &str, request: &PermissionRequest) -> Result<bool, Stri
                 .into(),
         );
     }
-    let set = RuleSet {
+    // The rule must be what allows the request: with Mast's defaults it
+    // allows (a compound like `cargo test | tail` leans on the defaults for
+    // `tail`), and the defaults alone do not.
+    let with_rule = RuleSet {
         allow: vec![Rule {
             text: rule.to_owned(),
             pattern: parse_rule(rule).expect("checked above"),
         }],
-        // The rule alone must cover the request, not Mast's defaults.
-        defaults_off: true,
         ..RuleSet::default()
     };
-    Ok(matches!(set.decide(request), RuleDecision::Allow(_)))
+    let allowed = |set: &RuleSet| matches!(set.decide(request), RuleDecision::Allow(_));
+    Ok(allowed(&with_rule) && !allowed(&RuleSet::default()))
 }
 
 /// The settings file, re-read whenever it changes on disk.
