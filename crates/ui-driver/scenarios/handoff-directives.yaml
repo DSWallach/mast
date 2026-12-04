@@ -130,6 +130,9 @@ steps:
     criterion: handoff-directives.7
     caption: The rule reads on.
   # 8: the hand-off dialog of project B's chat shows the diff.
+  # Project B's chat sits below project A in the sidebar, past the bottom of the window.
+  - scroll: { at: "button[name='Review the workspace']", dy: -1800 }
+    caption: Scroll the sidebar down to project B.
   - click: "button[name='Verify the changes']"
     caption: Open the Verify the changes chat, which belongs to project B.
   - right_click: "button[name='Verify the changes']"
