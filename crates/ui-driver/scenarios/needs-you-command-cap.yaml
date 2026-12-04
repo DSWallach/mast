@@ -3,7 +3,8 @@
 # approval of a nine-line script. Needs You shows it as a capped card: the command shows the layout's lines
 # under a fade with "Show all · 9 lines"; opened, the command scrolls inside the card and the answer
 # buttons stay on screen. The request id is minted by the engine, so the steps find the card's controls by
-# their accessible names: only this card has "Allow once", "Deny" and the command toggle.
+# their accessible names: only this card has "Allow once", "Deny" and the command toggle, and the card
+# itself is the group "Approval request".
 name: needs-you-command-cap
 world: { preset: small, seed: 1, mock: command }
 screenshot: every-step
@@ -40,11 +41,12 @@ steps:
     caption: The command is open; Show less collapses it again.
   - expect:
       visible: "button[name='Allow once']"
+      bounds:
+        "group[name='Approval request']": { height_within: [0, 341] }
+        "button[name='Allow once']": { inside: "group[name='Approval request']" }
+        "button[name='Deny']": { inside: "group[name='Approval request']" }
     criterion: needs-you-command-cap.3
-    caption: With the command open the card stays capped and its answer buttons stay visible.
-  - expect:
-      visible: "button[name='Deny']"
-    caption: Deny is visible too.
+    caption: With the command open the card stays within its 340 px cap and Allow once and Deny sit inside it.
   - click: "button[name='Show less']"
     caption: Collapse the command.
   - expect:

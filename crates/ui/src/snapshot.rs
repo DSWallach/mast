@@ -2095,7 +2095,8 @@ pub fn needs_you_fixture(cx: &mut App) -> Entity<impl Render + use<>> {
     state.update(cx, |state, _| {
         state.chats = vec![serde_json::from_value(serde_json::json!({
             "id": CHAT_UI, "deviceId": "local", "spaceId": "s1", "title": "UI worker",
-            "archived": false, "createdAt": "2026-09-08T00:00:00Z"
+            "archived": false, "createdAt": "2026-09-08T00:00:00Z",
+            "lastMessagePreview": "I'll keep the Items table empty state to one line unless you want the Start Chat button."
         })).unwrap()];
         state.sessions = vec![mast_proto::Session {
             last_completed_turn: None, last_turn_tool_failures: None, todo_progress: None, job_wait: None,

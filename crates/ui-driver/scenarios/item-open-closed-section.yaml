@@ -8,7 +8,6 @@ screenshot: every-step
 steps:
   - click: "button[name='Review the workspace']"
     caption: Open the Review the workspace chat, which belongs to the project.
-  # UNVERIFIED: needs a run on Fedora: same breadcrumb assumption as item-model-defaults.yaml.
   - click: "#chat-header-crumb-1"
     caption: Click the project in the chat's breadcrumb, which selects it in the Overview's outline.
   - key: "mod-i"

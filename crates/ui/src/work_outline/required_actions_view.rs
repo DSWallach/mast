@@ -1359,7 +1359,9 @@ impl RequiredActionsList {
         cx.notify();
     }
 
-    fn render_native_answer(&self, row: &NativeInputRow, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// The open answer wizard as (question body, button row): the body
+    /// scrolls with the card and only the buttons are pinned.
+    fn render_native_answer(&self, row: &NativeInputRow, theme: &Theme, cx: &mut Context<Self>) -> Option<(AnyElement, AnyElement)> {
         let (chat_id, wizard) = self.native_answer.as_ref()?;
         if chat_id != &row.chat_id || wizard.request_id != row.input.request_id {
             return None;
@@ -1389,12 +1391,13 @@ impl RequiredActionsList {
                     })),
             );
         }
-        Some(div().flex().flex_col().gap(px(4.0))
+        let body = div().flex().flex_col().gap(px(4.0))
             .child(crate::markdown::render::plain_text(format!("Question {counter}"), theme))
             .child(crate::markdown::render::plain_text(prompt, theme))
             .child(options)
             .children(accepts_typed.then(|| self.native_answer_input.clone()))
-            .child(div().flex().gap(px(4.0))
+            .into_any_element();
+        let buttons = div().flex().gap(px(4.0))
                 .children(can_go_back.then(|| Self::button(SharedString::from(format!("native-back-{id}")), "Back", !busy, theme)
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Some((_, wizard)) = &mut this.native_answer
@@ -1411,8 +1414,9 @@ impl RequiredActionsList {
                 .child(Self::button(SharedString::from(format!("native-submit-{id}")), if last_page { "Send answer" } else { "Next" }, !busy && ready, theme)
                     .on_click(cx.listener(|this, _, _, cx| this.advance_native_answer(cx))))
                 .child(Self::button(SharedString::from(format!("native-cancel-{id}")), "Cancel", true, theme)
-                    .on_click(cx.listener(|this, _, _, cx| { this.native_answer = None; cx.notify(); }))))
-            .into_any_element())
+                    .on_click(cx.listener(|this, _, _, cx| { this.native_answer = None; cx.notify(); })))
+            .into_any_element();
+        Some((body, buttons))
     }
 
     fn prefill_pending_approval(&mut self, space_id: String, chat_id: String, request_id: String, question: mast_proto::UserInputQuestion, cx: &mut Context<Self>) {
@@ -2000,7 +2004,8 @@ impl RequiredActionsList {
         } else {
             None
         };
-        let resolve_form = resolving.then(|| {
+        // The note scrolls with the card body; only its buttons are pinned.
+        let resolve_input = resolving.then(|| {
             crate::components::outline_detail_section(theme)
                 .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
                     if event.keystroke.key == "escape" {
@@ -2011,7 +2016,8 @@ impl RequiredActionsList {
                 .child(
                     crate::components::outline_resolve_input(self.note_input.clone(), theme),
                 )
-                .child(
+        });
+        let resolve_form = resolving.then(|| {
                     crate::components::outline_action_row(theme)
                         .when(self.decision.is_some(), |el| {
                             el.child(
@@ -2072,8 +2078,7 @@ impl RequiredActionsList {
                         .child(
                             Self::button("required-actions-resolve-cancel", "Cancel", true, theme)
                                 .on_click(cx.listener(|this, _, _, cx| this.cancel_resolve(cx))),
-                        ),
-                )
+                        )
         });
         // Answered by Reply & resolve here: the resolved row links the Chat.
         let replied_chat = self
@@ -2260,7 +2265,7 @@ impl RequiredActionsList {
                                 .text_color(if open { attention } else { theme.text_faint })),
                         )
                         .child(
-                            crate::components::outline_required_text(format!("required-actions-text-{id}"), row.text.clone(), open, info_open, theme),
+                            crate::components::outline_required_text(format!("required-actions-text-{id}"), row.text.clone(), open, false, theme),
                         )
                         .when_some(lifecycle, |el, lifecycle| el.child(
                             crate::components::outline_required_lifecycle(format!("required-actions-lifecycle-{id}-{lifecycle}"), lifecycle.to_string(), theme)
@@ -2277,7 +2282,12 @@ impl RequiredActionsList {
                 .when_some(request_links, |el, links| el.child(links))
                 .when_some(artifact_links, |el, links| el.child(links))
                 .when(info_open, |el| {
-                    el.child(
+                    // The pinned title stays clamped; Details shows the
+                    // whole text here, where it scrolls.
+                    el.when(open, |el| el.child(div().pl(px(18.0)).child(
+                        crate::components::outline_required_text(format!("required-actions-full-text-{id}"), row.text.clone(), open, true, theme),
+                    )))
+                    .child(
                         crate::components::outline_required_info(format!("required-actions-info-{id}"))
                             .children(detail),
                     )
@@ -2285,6 +2295,7 @@ impl RequiredActionsList {
                 .when_some(resolution, |el, line| {
                     el.child(div().pl(px(12.0)).child(line))
                 })
+                .when_some(resolve_input, |el, input| el.child(div().pl(px(12.0)).child(input)))
             )
             .child(
                 crate::components::needs_card_actions(capped, theme)
@@ -2497,12 +2508,13 @@ impl RequiredActionsList {
     fn render_filter_strip(&self, open: &[RequiredActionRow], native: usize, theme: &Theme, cx: &mut Context<Self>) -> gpui::Div {
         use required_actions::NeedsFilter;
         let kinds: Vec<_> = open.iter().map(|row| row.kind).collect();
-        let filters: &[NeedsFilter] = if theme.ui_style.behavior.side_column { &NeedsFilter::ALL } else { &NeedsFilter::COMPACT };
+        let filters = Self::offered_filters(theme);
+        let current = self.effective_filter(theme);
         let chips = filters.iter().map(|filter| {
             let filter = *filter;
             let native = if matches!(filter, NeedsFilter::All | NeedsFilter::Asks) { native } else { 0 };
             let selector = format!("needs-you-filter-{}", filter.label().replace(' ', "-").to_lowercase());
-            crate::components::needs_filter_chip(selector, filter.label(), filter.count(&kinds) + native, self.needs_filter == filter, theme)
+            crate::components::needs_filter_chip(selector, filter.label(), filter.count(&kinds) + native, current == filter, theme)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.needs_filter = filter;
                     cx.notify();
@@ -2515,6 +2527,19 @@ impl RequiredActionsList {
             })
     }
 
+    /// The filters the layout offers: Compact keeps the kinds that block a
+    /// worker.
+    fn offered_filters(theme: &Theme) -> &'static [required_actions::NeedsFilter] {
+        use required_actions::NeedsFilter;
+        if theme.ui_style.behavior.side_column { &NeedsFilter::ALL } else { &NeedsFilter::COMPACT }
+    }
+
+    /// The filter in force. A filter picked in another layout that this one
+    /// does not offer falls back to All, so no hidden chip filters the list.
+    fn effective_filter(&self, theme: &Theme) -> required_actions::NeedsFilter {
+        if Self::offered_filters(theme).contains(&self.needs_filter) { self.needs_filter } else { required_actions::NeedsFilter::All }
+    }
+
     /// The origin column beside the global list (R13): the chat that asked
     /// the selected (or first) request, its item, model and branch, with
     /// Open chat and Open item. Only in a layout with a side column and when
@@ -2524,7 +2549,8 @@ impl RequiredActionsList {
         if !(self.global && theme.ui_style.behavior.side_column && self.panel_width >= 760.0) {
             return None;
         }
-        let shown: Vec<&RequiredActionRow> = open.iter().filter(|row| self.needs_filter.admits(row.kind) && !row.system).collect();
+        let filter = self.effective_filter(theme);
+        let shown: Vec<&RequiredActionRow> = open.iter().filter(|row| filter.admits(row.kind) && !row.system).collect();
         let row = self
             .selected_request
             .as_ref()
@@ -2540,8 +2566,19 @@ impl RequiredActionsList {
             .child(glance_row("Item", theme).child(glance_value(row.path.clone(), false, theme)))
             .child(glance_row("Model", theme).child(glance_value(chat.and_then(|chat| chat.harness.clone()).unwrap_or_else(|| "—".into()), false, theme)))
             .child(glance_row("Branch", theme).child(glance_value(chat.and_then(|chat| chat.branch.clone()).unwrap_or_else(|| "—".into()), true, theme)));
-        if guided {
-            card = card.child(side_card_note("The chat's latest messages are not in the outline yet; open the chat to read them.", theme));
+        // The origin chat's last message, from the chat list the app
+        // already holds. A multi-turn tail needs a transcript fetch.
+        let tail = self.state.read(cx).chats.iter().find(|chat| chat.id == row.chat_id)
+            .and_then(|chat| chat.last_message_preview.clone())
+            .map(|text| text.trim().to_owned())
+            .filter(|text| !text.is_empty());
+        if let Some(text) = tail {
+            if guided {
+                card = card.child(side_card_note("Last message", theme));
+            }
+            card = card.child(crate::components::origin_tail(text, theme));
+        } else if guided {
+            card = card.child(side_card_note("The chat has no messages yet.", theme));
         }
         card = card.child(
             div()
@@ -2571,6 +2608,18 @@ impl RequiredActionsList {
         let now = chrono::Utc::now();
         let history_count = rows.resolved.len();
         let mut body = div().flex().flex_col().gap(px(2.0));
+        // Keep a card's scroll handle only while its request is listed, so
+        // the map does not grow with every request the session has seen.
+        let live: std::collections::HashSet<String> = rows
+            .open
+            .iter()
+            .chain(rows.resolved.iter())
+            .map(|row| format!("required-actions-body-{}", row.request_id))
+            .chain(pending.iter().flat_map(|row| {
+                row.input.questions.first().map(|question| format!("approval-body-{}", derive_id(&row.input.request_id, &question.id)))
+            }))
+            .collect();
+        self.card_scroll.retain(|key, _| live.contains(key));
         let proposal_count = if self.global {
             required_actions::pending_instruction_proposals(&self.spaces).count()
         } else {
@@ -2586,11 +2635,13 @@ impl RequiredActionsList {
                     .child("Nothing needs you right now"),
             );
         }
-        let filter = self.needs_filter;
+        let filter = self.effective_filter(theme);
+        let anything_open = !(rows.open.is_empty() && pending.is_empty() && proposal_count == 0);
         if self.global && (rows.open.len() + pending.len()) > 0 {
             body = body.child(self.render_filter_strip(&rows.open, pending.len(), theme, cx));
         }
         let pending: Vec<NativeInputRow> = if matches!(filter, required_actions::NeedsFilter::All | required_actions::NeedsFilter::Asks) { pending } else { Vec::new() };
+        let pending_shown = pending.len();
         let proposal_count = if filter == required_actions::NeedsFilter::All { proposal_count } else { 0 };
         if self.global && !pending.is_empty() {
             body = body.child(group_heading(ActionGroup::Native, pending.len(), theme));
@@ -2686,7 +2737,8 @@ impl RequiredActionsList {
                 });
                 buttons_row = buttons_row.children(buttons);
             } else if supported && !row.input.questions.iter().any(mast_proto::UserInputQuestion::is_approval) {
-                if let Some(answer) = self.render_native_answer(&row, theme, cx) {
+                if let Some((question, answer)) = self.render_native_answer(&row, theme, cx) {
+                    card_body = card_body.child(question);
                     actions = actions.child(answer);
                 } else {
                     let chat_id = row.chat_id.clone();
@@ -2723,7 +2775,10 @@ impl RequiredActionsList {
             }
             actions = actions.child(buttons_row);
             let card = crate::components::needs_card_capped(
-                crate::components::outline_approval_card(selector.clone(), theme).id(SharedString::from(selector)),
+                crate::components::outline_approval_card(selector.clone(), theme)
+                    .id(SharedString::from(selector))
+                    .role(gpui::Role::Group)
+                    .aria_label("Approval request"),
                 theme,
             )
             .child(head)
@@ -2740,6 +2795,18 @@ impl RequiredActionsList {
         }
         let mut open_rows = rows.open;
         open_rows.retain(|row| filter.admits(row.kind));
+        // Requests are open but the filter leaves none: say so rather than
+        // show a blank list.
+        if anything_open && open_rows.is_empty() && pending_shown == 0 && proposal_count == 0 {
+            body = body.child(
+                div()
+                    .debug_selector(|| "required-actions-filter-empty".into())
+                    .px(px(6.0))
+                    .text_size(crate::typography::ui_rems(11.5))
+                    .text_color(theme.text_faint)
+                    .child(SharedString::from(format!("Nothing under {}; pick All to see the rest", filter.label()))),
+            );
+        }
         if let Some(id) = &self.selected_request
             && let Some(index) = open_rows.iter().position(|row| &row.request_id == id) {
                 let selected = open_rows.remove(index);

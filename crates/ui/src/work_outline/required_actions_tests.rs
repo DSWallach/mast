@@ -1997,6 +1997,42 @@ fn clicking_a_card_opens_only_that_card(cx: &mut gpui::TestAppContext) {
     assert!(!info_drawn(vcx, m4::R_UI), "a second click hides it again");
 }
 
+/// R13 cap on the real list: a long Ask with Details open, then with the
+/// resolve form open, stays within the cap and keeps its buttons inside
+/// the card. The pinned title stays clamped; the full text scrolls.
+#[gpui::test]
+fn a_long_ask_keeps_its_actions_inside_the_capped_card(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut snapshot = m4::snapshot("s1");
+    snapshot.user_action_requests.retain(|request| request.id == m4::R_UI);
+    snapshot.user_action_requests[0].text = "A very long question that keeps going. ".repeat(40);
+    snapshot.user_action_requests[0].info = Some("More context. ".repeat(80));
+    let (overview, _calls, vcx) = m4_overview(cx, dir.path(), snapshot, reply_ok);
+    open_details(&overview, vcx, UI);
+    let id = m4::R_UI;
+    let cap = px(340.0 + 1.0);
+    let inside = |vcx: &mut gpui::VisualTestContext, what: &str| {
+        let card = row_bounds(vcx, format!("required-actions-row-{id}")).expect("the card is drawn");
+        assert!(card.size.height <= cap, "{what}: the card {card:?} stays within the cap");
+        card
+    };
+    click(vcx, format!("required-actions-info-toggle-{id}"));
+    draw(vcx);
+    assert!(info_drawn(vcx, id), "Details is open");
+    let card = inside(vcx, "Details open");
+    let title = row_bounds(vcx, format!("required-actions-text-{id}")).unwrap();
+    assert!(title.size.height < px(40.0), "the pinned title stays two lines: {title:?}");
+    assert!(row_bounds(vcx, format!("required-actions-full-text-{id}")).is_some(), "the full text is in the body");
+    let open = row_bounds(vcx, format!("required-actions-open-{id}")).expect("Open is drawn");
+    assert!(open.top() >= card.top() && open.bottom() <= card.bottom() + px(0.5), "Open {open:?} inside {card:?}");
+
+    click(vcx, format!("required-actions-resolve-{id}"));
+    draw(vcx);
+    let card = inside(vcx, "resolve form open");
+    let submit = row_bounds(vcx, "required-actions-resolve-submit".into()).expect("Resolve is drawn");
+    assert!(submit.top() >= card.top() && submit.bottom() <= card.bottom() + px(0.5), "Resolve {submit:?} inside {card:?}");
+}
+
 #[gpui::test]
 fn required_actions_forced_open_ignores_a_stored_collapse_and_keeps_cards_collapsed(
     cx: &mut gpui::TestAppContext,
@@ -2085,4 +2121,35 @@ fn a_collapsed_request_card_keeps_answer_and_reply_controls(cx: &mut gpui::TestA
     ] {
         assert!(row_bounds(vcx, selector.clone()).is_some(), "{selector} stays on a collapsed card");
     }
+}
+
+#[gpui::test]
+fn a_filter_compact_does_not_offer_falls_back_to_all(cx: &mut gpui::TestAppContext) {
+    use crate::ui_style::UiStyle;
+    use mast_proto::work_outline_user_actions::UserActionKind;
+    let dir = tempfile::tempdir().unwrap();
+    let mut snapshot = m4::snapshot("s1");
+    snapshot.user_action_requests.retain(|request| request.id == m4::R_UI);
+    snapshot.user_action_requests[0].kind = Some(UserActionKind::Ask);
+    let (overview, _calls, vcx) = m4_overview(cx, dir.path(), snapshot, reply_ok);
+    let set_layout = |vcx: &mut gpui::VisualTestContext, style: UiStyle| {
+        vcx.update(|_, cx| cx.set_global(Theme::default().with_ui_style(style)));
+    };
+    set_layout(vcx, UiStyle::GUIDED);
+    let list = open_global(&overview, vcx);
+    let row = format!("required-actions-row-{}", m4::R_UI);
+    assert!(row_bounds(vcx, row.clone()).is_some(), "the Ask shows under All");
+
+    click(vcx, "needs-you-filter-reviews".into());
+    draw(vcx);
+    assert!(row_bounds(vcx, row.clone()).is_none(), "Reviews hides the Ask");
+    assert!(vcx.debug_bounds("required-actions-filter-empty").is_some(), "an empty filter says so");
+
+    // Compact has no Reviews chip, so the list falls back to All.
+    set_layout(vcx, UiStyle::COMPACT);
+    list.update(vcx, |_, cx| cx.notify());
+    draw(vcx);
+    assert!(row_bounds(vcx, row).is_some(), "Compact shows the Ask again");
+    assert!(vcx.debug_bounds("required-actions-filter-empty").is_none());
+    assert!(vcx.debug_bounds("needs-you-filter-reviews").is_none(), "Compact offers no Reviews chip");
 }
