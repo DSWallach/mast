@@ -122,7 +122,7 @@ may discard it when rewriting the options.
 
 | Tool | With a token |
 | --- | --- |
-| `create_chat` | Takes `idempotency_key` (or `idempotencyKey`); in a Mast chat it is derived from the call, the chat and the turn when omitted. With `workItemId`, reuses a live chat on that item and sends the prompt with the composer's auto delivery (a running worker is steered, unlike an agent's plain `send_message` note); `newChat: true` forces a new chat. The item must be the caller's, a descendant, or inside its project. A new item chat requires `prompt` and rejects `cwd` and `branch`; it uses the item's instructions and execution setup. If a project has a worker destination, it is used. Without `workItemId`, a prompt in such a project starts a worker on a new item there. A child has a sandbox no wider than the caller's. A Lead's own runs are always read-only, while its stored sandbox (never wider than the Manager's) caps the Workers it starts; a Lead whose stored sandbox is itself read-only may still start workers with workspace-write on any harness, Antigravity included. Auto still needs an Auto caller, and any other read-only caller is refused a wider child. A child uses Ask unless `autoApprove: true` is requested by a caller on Auto. If the requested sandbox cannot be enforced or an existing worker has a different explicitly requested sandbox or approval mode, the launch is refused. A fresh Auto worker that would inherit read-only must request that sandbox explicitly. Reuse and continuation keep the stored configuration. A Manager's worker started without an explicit config inherits the Manager's Auto and Rules modes. Optional `contextWindow` (`default`, or a size written `200k`, `250K`, `1m` or as a token count such as `200000`; every harness takes every spelling and stores the model's own choice id) must be one of the sizes `list_models` shows for the model; it is ignored when an existing chat is reused. A Codex worker started for a work item without it gets the Space's worker context window (200K; the Space's **Worker context window** setting overrides it, and **No cap** (stored as 0) removes it; see Space settings in `docs/work-outline.md`), dropped when the model's cached limit is lower. A Codex chat with no `model` is not clamped. A Claude worker, reviewer or role chat started for a work item without it starts at a 200k window; chats that are not work-item launches keep the model's window. Without `model`, a Claude Code worker started for a work item gets the Space's worker default model (`claude-sonnet-5-5` unless the Space chose another; passing `contextWindow` without `model` keeps Mast's `claude-opus-5-5`); an explicit `model` always wins. An explicit `accountId` (with `workItemId`) runs the chat on that managed account only when it is the caller's own pinned account for that harness; the engine refuses any other account and never falls back to the default login. A reusable chat is kept only when its own pin is that account; otherwise a fresh chat starts on it. Omitting `accountId` leaves reuse unchanged, and `accountId` without `workItemId` is refused. Pi, Grok, Devin, Hermes and opencode carry Work Outline instructions on the first prompt of a new session (instruction channel `FirstTurnPrompt`); a `/command` first turn that needs instructions is refused. A revision change on those harnesses needs the user's confirmed context reset (`FreshSession`): the transcript stays, and nothing is discarded automatically. The result names what was asked for (`requested`: harness and model) next to what runs (`harness`, `model`); when quota failover moved the launch to another provider it also has `failedOver: true` and a `failover` object (requested and actual harness and model, and the reason), and the chat row keeps the record. Reusing a key with different inputs is an error. Keys recorded before reuse began checking explicit posture still replay under their earlier fingerprint, and a reused worker is still checked against any explicit sandbox or approval mode the retry names. |
+| `create_chat` | Takes `idempotency_key` (or `idempotencyKey`); in a Mast chat it is derived from the call, the chat and the turn when omitted. With `workItemId`, reuses a live chat on that item and sends the prompt with the composer's auto delivery (a running worker is steered, unlike an agent's plain `send_message` note); `newChat: true` forces a new chat; pass it for a reviewer or a second, parallel worker on the same item. The item must be the caller's, a descendant, or inside its project. A new item chat requires `prompt` and rejects `cwd` and `branch`; it uses the item's instructions and execution setup. If a project has a worker destination, it is used. Without `workItemId`, a prompt in such a project starts a worker on a new item there. A child has a sandbox no wider than the caller's. A Lead's own runs are always read-only, while its stored sandbox (never wider than the Manager's) caps the Workers it starts; a Lead whose stored sandbox is itself read-only may still start workers with workspace-write on any harness, Antigravity included. Auto still needs an Auto caller, and any other read-only caller is refused a wider child. A child uses Ask unless `autoApprove: true` is requested by a caller on Auto. If the requested sandbox cannot be enforced or an existing worker has a different explicitly requested sandbox or approval mode, the launch is refused. A fresh Auto worker that would inherit read-only must request that sandbox explicitly. Reuse and continuation keep the stored configuration. A Manager's worker started without an explicit config inherits the Manager's Auto and Rules modes. Optional `contextWindow` (`default`, or a size written `200k`, `250K`, `1m` or as a token count such as `200000`; every harness takes every spelling and stores the model's own choice id) must be one of the sizes `list_models` shows for the model; it is ignored when an existing chat is reused. A Codex worker started for a work item without it gets the Space's worker context window (200K; the Space's **Worker context window** setting overrides it, and **No cap** (stored as 0) removes it; see Space settings in `docs/work-outline.md`), dropped when the model's cached limit is lower. A Codex chat with no `model` is not clamped. A Claude worker, reviewer or role chat started for a work item without it starts at a 200k window; chats that are not work-item launches keep the model's window. Without `model`, a Claude Code worker started for a work item gets the Space's worker default model (`claude-sonnet-5-5` unless the Space chose another; passing `contextWindow` without `model` keeps Mast's `claude-opus-5-5`); an explicit `model` always wins. An explicit `accountId` (with `workItemId`) runs the chat on that managed account only when it is the caller's own pinned account for that harness; the engine refuses any other account and never falls back to the default login. A reusable chat is kept only when its own pin is that account; otherwise a fresh chat starts on it. Omitting `accountId` leaves reuse unchanged, and `accountId` without `workItemId` is refused. Pi, Grok, Devin, Hermes and opencode carry Work Outline instructions on the first prompt of a new session (instruction channel `FirstTurnPrompt`); a `/command` first turn that needs instructions is refused. A revision change on those harnesses needs the user's confirmed context reset (`FreshSession`): the transcript stays, and nothing is discarded automatically. The result names what was asked for (`requested`: harness and model) next to what runs (`harness`, `model`); when quota failover moved the launch to another provider it also has `failedOver: true` and a `failover` object (requested and actual harness and model, and the reason), and the chat row keeps the record. Reusing a key with different inputs is an error. Keys recorded before reuse began checking explicit posture still replay under their earlier fingerprint, and a reused worker is still checked against any explicit sandbox or approval mode the retry names. |
 | `interrupt_chat`, `respond_to_input` | Only chats the caller created. On approval prompts, an agent caller may always answer `"No"`, while `"Yes"` requires caller `Auto` (`autoApprove` with a writable sandbox, never `read-only`) or caller `Rules` matching an enabled Space approval rule on the command; `"Always allow"` is always refused for agents. |
 | `wait_for_turn`, `read_chat` | Chats the caller created, plus non-archived chats on items in its subtree or project; `read_chat` also reads the caller and recorded handoff predecessors in scope even after archiving. |
 | `archive_chat` | Chats the caller created; eligible project workers can also be archived. Archiving also cancels the build jobs the chat waits on (a job another chat still waits on only drops this chat), unless a hand-off successor took over. |
@@ -132,7 +132,7 @@ may discard it when rewriting the options.
 | `list_chats` | Lists reachable chats in the caller’s Space by default, excluding archived chats. Use `project` to select a Space, `all_projects: true` to list across reachable Spaces, or `include_archived: true` to include reachable archived chats. `workers: true` also lists workers in project scope. Each summary includes `autoApprove` and the configured `contextWindow` option, or `null` when no window is configured. |
 | `get_chat` | Reads a reachable chat’s metadata and status, including the same `autoApprove` and `contextWindow` fields. |
 | `list_projects`, `list_devices` | Only the token's project / device. |
-| `whoami`, `list_harnesses`, `list_models` | Unscoped (this device's capabilities). |
+| `whoami`, `list_harnesses`, `list_models` | Unscoped (this device's capabilities). `whoami` accepts no target; the literal `whoami` as a `chat` argument of `read_chat` or `get_chat` names the caller's own chat, and a tool that cannot target the caller says so. `whoami`'s `workOutlineTools` and `artifactTools` list only the tools in the caller's role catalog, and a Worker's or Verifier's note does not mention `create_chat` or `mast_manage`. |
 | `model_stats`, `refetch_pricing` | Unscoped, this profile's model-fit ledger and price cache; not offered to Workers or Verifiers. |
 
 ### Long commands: `run_command` / `command_status`
@@ -315,6 +315,11 @@ sees a read-and-review list: chat and plan reads, `report_to_parent`,
 its verdict too). Deliberately, it cannot start commands (`run_command`) or builds,
 start or message chats, publish artifacts, raise user action requests or change
 the Work Outline.
+
+Workers and Verifiers each get their own MCP server instructions, naming only
+tools in their catalog (`WORKER_ROLE_PROMPT` and `VERIFIER_ROLE_PROMPT` in
+`crates/proto/src/context_slice.rs`; a test checks every tool they name). Other
+roles get the shared instructions.
 
 A child chat's role is the narrower of the `launchRole` stored on the chat and
 the `taskSpec` of the work item it is assigned to. Reviewers, spec audits and
@@ -739,6 +744,10 @@ contentAvailable}], needYou}`.
   has synced, and when the publishing chat is deleted on that device, while the
   chat still proves them. Until then they are verified through their chat; one
   whose chat is already gone unstamped cannot be verified and is not returned.
+- `task` matches exactly first. With no exact match, a label ending in a
+  display time (`Morning briefing 07:30`, `Mon 07:30`, `(07:30)`) is matched
+  without the time, case-insensitively, and as a prefix of a task name or
+  results title.
 - An unknown task is an error that lists the tasks that do have results. Hosts
   that predate the tool answer `unknown agent tool`.
 
@@ -783,10 +792,11 @@ instead of `path`, because a manager cannot write files. `title` must be
 every revision, from any chat that held the manager role, adds to one artifact.
 Only the current chat of a project's manager may publish it. Any other caller,
 a file `path` with that role, `pinAsPlan`, or another title or role is refused.
-The document must start with `Updated: <date and time>` and have exactly the
+The document must start with `Updated: <date and time>` and have the
 level-two sections Goals and priorities, Active work items and workers,
-Decisions, Open questions, Standing preferences and Recent user requests, in that
-order. `content` and `kind` are optional fields: a host that predates them
+Decisions, Open questions, Standing preferences and Recent user requests first,
+in that order. Headings match in any case, and extra sections may follow them.
+A refusal carries the whole template with a hint under each heading. `content` and `kind` are optional fields: a host that predates them
 rejects the call or reads the default kind, and nothing else changes.
 
 `report_to_parent` is not a direct send (calling `send_message` targeting your
@@ -852,6 +862,12 @@ done (this was the one bug the first live run found).
 Some results are large and every later call resends them, so three tools return
 less by default. Each has an opt-in to get everything.
 
+- `mast_manage` is called as `{"method": <entry>, "params": {…}}`. A malformed
+  call is refused with that shape, and a bad `params` names the guide entry and
+  its example for the `op`, `action` or `query` you sent. Guide examples use
+  real UUIDs for `operationId`. `updateWorkItem` and its `changes` refuse unknown
+  fields and name the accepted ones; approving an instruction proposal needs
+  `approvedText`.
 - `mast_manage` takes an optional `view` next to `method` and `params`:
   `path` (dot path into the reply; an array segment is an index or an element
   `id`), `match` (equality on array element fields), `fields` (keys to keep),

@@ -8795,6 +8795,89 @@ async fn start_worker(rig: &Rig, item: &str, op: &str, parent: &str) -> Result<S
     Ok(launch(rig, &p).await?.chat_id)
 }
 
+/// Item orchestration is an explicit grant, the Coordinator item role: a
+/// worker on an item that merely has child items keeps the Worker catalog and
+/// can neither run those items' chats nor grant itself the role, while the
+/// Coordinator a Manager starts on the item lists its subtree and starts chats
+/// for its descendants, never for an item outside it.
+#[tokio::test(flavor = "multi_thread")]
+async fn item_orchestration_needs_the_coordinator_role_a_manager_grants() {
+    use mast_proto::agent_tools::{AUTHENTICATE_METHOD, TOOL_CALL_METHOD};
+
+    let (rig, manager) = lead_rig().await;
+    // A worker's item: an implementer spec that wants a report.
+    let item = lead_item(&rig, "Bugs", None, json!({ "requiredReport": true, "ownedPaths": ["crates/bugs/**"] })).await;
+    let bug = lead_item(&rig, "A bug", Some(&item), json!({ "ownedPaths": ["crates/bugs/a/**"] })).await;
+    let elsewhere = lead_item(&rig, "Elsewhere", None, json!({ "ownedPaths": ["crates/else/**"] })).await;
+    let tokens = rig.core.sessions.agent_tokens();
+    let call = |token: String, tool: &'static str, arguments: Value| {
+        let client = &rig.client;
+        async move { client.call(TOOL_CALL_METHOD, json!({ "token": token, "tool": tool, "arguments": arguments })).await }
+    };
+    let role_of = |token: String| {
+        let client = &rig.client;
+        async move { client.call(AUTHENTICATE_METHOD, json!({ "token": token })).await.unwrap()["catalogRole"].clone() }
+    };
+    let launch_args = |key: &str, item: &str, standing: Option<&str>| {
+        let mut args = json!({
+            "idempotencyKey": key, "workItemId": item, "prompt": "go",
+            "config": { "harness": "mock", "model": null, "reasoning": null,
+                        "modelOptions": {}, "sandbox": "workspace-write", "autoApprove": false },
+        });
+        if let Some(role) = standing {
+            args["standingRole"] = json!(role);
+        }
+        args
+    };
+
+    // Ungranted: a worker on the item with a child item.
+    let worker = start_worker(&rig, &item, "bugs-worker", &manager).await.unwrap();
+    rig.core.workspace.set_chat_launch_role_if_absent(&worker, mast_proto::LaunchRole::Worker).unwrap();
+    let worker_token = tokens.mint(&worker, "bugs-worker-run", SPACE, &rig.core.device_id);
+    assert_eq!(role_of(worker_token.token().to_owned()).await, "worker");
+    let refused = call(worker_token.token().to_owned(), "work_outline_read_subtree", json!({})).await.unwrap_err();
+    assert!(refused.to_string().contains("not available to this role"), "{refused}");
+    let refused = call(worker_token.token().to_owned(), "chat_launch_child_for_item", launch_args("w-bug", &bug, None))
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("not available to this role"), "{refused}");
+    // Nor can it grant the role, to itself or a new chat.
+    let refused = call(worker_token.token().to_owned(), "chat_launch_child_for_item", launch_args("w-coord", &item, Some("coordinator")))
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("not available to this role"), "{refused}");
+    assert!(rig.core.workspace.standing_role_chat(Coordinator, &item).is_none());
+
+    // Granted: the Manager starts the item's Coordinator.
+    let manager_token = tokens.mint(&manager, "manager-run", SPACE, &rig.core.device_id);
+    let started = call(manager_token.token().to_owned(), "chat_launch_child_for_item", launch_args("m-coord", &item, Some("coordinator")))
+        .await
+        .unwrap();
+    let coordinator = started["chatId"].as_str().unwrap().to_owned();
+    wait_for(|| rig.core.workspace.standing_role_chat(Coordinator, &item).as_deref() == Some(coordinator.as_str()), "Coordinator role").await;
+    let token = tokens.mint(&coordinator, "coordinator-run", SPACE, &rig.core.device_id);
+    assert_eq!(role_of(token.token().to_owned()).await, "coordinator");
+    let subtree = call(token.token().to_owned(), "work_outline_read_subtree", json!({})).await.unwrap();
+    assert!(subtree.to_string().contains(&bug), "{subtree}");
+    call(token.token().to_owned(), "list_friction", json!({})).await.unwrap();
+    let launched = call(token.token().to_owned(), "chat_launch_child_for_item", launch_args("c-bug", &bug, None)).await.unwrap();
+    let bug_worker = launched["chatId"].as_str().unwrap();
+    assert_eq!(rig.core.workspace.chat(bug_worker).unwrap().unwrap().parent_chat_id.as_deref(), Some(coordinator.as_str()));
+    // Reach stays inside its own item subtree.
+    let chats_before = rig.core.workspace.read_chats().unwrap().len();
+    let refused = call(token.token().to_owned(), "chat_launch_child_for_item", launch_args("c-else", &elsewhere, None))
+        .await
+        .unwrap_err();
+    // Refused by the item scope or, first, by the subtree's path lease.
+    let refused = refused.to_string();
+    assert!(
+        refused.contains("their own work item, its descendants") || refused.contains("outside the Lead's subtree lease"),
+        "{refused}"
+    );
+    assert_eq!(rig.core.workspace.read_chats().unwrap().len(), chats_before, "no chat starts outside it");
+    rig.core.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn lead_launch_is_read_only_under_the_manager_and_refused_elsewhere() {
     let (rig, manager) = lead_rig().await;

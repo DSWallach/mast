@@ -5094,7 +5094,7 @@ dependencies = [
 
 [[package]]
 name = "mast"
-version = "0.3.27"
+version = "0.3.25"
 dependencies = [
  "anyhow",
  "clap",
