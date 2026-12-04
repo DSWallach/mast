@@ -5696,6 +5696,10 @@ pub enum ManagerClaim {
 mod snapshot_save_tests;
 
 #[cfg(test)]
+#[path = "workspace_host/snapshot_bench.rs"]
+mod snapshot_bench;
+
+#[cfg(test)]
 #[allow(clippy::items_after_test_module)] // moving the module would conflict with open branches
 mod tests {
     use super::{ChatLinkKind, WorkspaceHost, device_name_on_boot, linked_worktree_root};
