@@ -2469,7 +2469,8 @@ async fn assert_request_link_targets(rig: &Rig, good: Value, bad: Value) {
     })).await.unwrap_err();
     assert!(
         error.contains("Bad reference") && error.contains("artifact, file, diff, pr, chat, url")
-            && error.contains(r#"{"label":"Changes","target":{"type":"diff","branch":"feature"}}"#),
+            && error.contains(r#"{"type":"diff","branch":"feature"}"#)
+            && error.contains(r#"{"label":"Plan","target":{"type":"artifact","id":"<artifact id>"}}"#),
         "{error}"
     );
 }

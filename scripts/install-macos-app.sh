@@ -32,7 +32,7 @@ codesign_command=${MAST_CODESIGN:-codesign}
   exit 1
 }
 
-# Perf gate (HANDOFF "Perf gate before every install"): a stamp for HEAD with release
+# Perf gate (HANDOFF "Perf gate before every install"; landing on main: scripts/land-main.sh): a stamp for HEAD with release
 # tests and a real-data soak of this exact binary, or an explicit logged override.
 gate="$(cd "$(dirname "$0")" && pwd)/perf-gate.py"
 if [[ -n "$skip_reason" ]]; then

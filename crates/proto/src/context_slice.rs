@@ -25,6 +25,20 @@ For a blocked decision, approval or missing input, ask in chat and use `work_out
 Reuse the same idempotency key when retrying a mutation. Send your parent a compact `report_to_parent` of at most 5 lines using STATUS / RESULT / NEXT.\n\
 If your role changes, request tools/list again for the current catalog.";
 
+/// The server instructions a Verifier's MCP session starts with. It names only
+/// tools in [`VERIFIER_TOOL_NAMES`]: a Verifier cannot message chats, publish
+/// artifacts or raise requests, so the shared instructions would mislead it.
+pub const VERIFIER_ROLE_PROMPT: &str = "\
+Mast runs coding agents in Space chats. Report friction with `report_friction`.\n\
+After git worktree add or when resuming, call `bind_chat_worktree` with the absolute top-level path.\n\
+You review: read your work item with `work_outline_read_current` and its plan with `artifact_get_plan` \
+or `context_read_slice`. Read reviews with `review_get` and publish yours with `review_publish`; \
+record a build verdict with `approved_build_verdict` when asked. Follow builds with `build_status`, \
+`build_log` and `build_list`, and background work with `command_status` and `await_background`.\n\
+You cannot message other chats, start chats or builds, or change the Work Outline: send findings \
+and questions to your parent with `report_to_parent` (at most 5 lines, STATUS / RESULT / NEXT).\n\
+If your role changes, request tools/list again for the current catalog.";
+
 /// The tools a Worker's catalog lists, in catalog order. `mast-mcp` serves the
 /// schemas; the context packet names them.
 pub const WORKER_TOOL_NAMES: [&str; 27] = [
@@ -188,6 +202,26 @@ pub fn worker_read_chat_window(
 
 #[cfg(test)]
 mod tests {
+    fn backticked(text: &str) -> Vec<&str> {
+        text.split('`')
+            .skip(1)
+            .step_by(2)
+            .filter(|name| name.chars().all(|c| c.is_ascii_lowercase() || c == '_'))
+            .collect()
+    }
+
+    #[test]
+    fn role_prompts_name_only_tools_in_their_catalog() {
+        for name in backticked(WORKER_ROLE_PROMPT) {
+            assert!(WORKER_TOOL_NAMES.contains(&name), "worker prompt names {name}");
+        }
+        let verifier = backticked(VERIFIER_ROLE_PROMPT);
+        assert!(verifier.len() > 10);
+        for name in verifier {
+            assert!(VERIFIER_TOOL_NAMES.contains(&name), "verifier prompt names {name}");
+        }
+    }
+
     use super::*;
 
     #[test]

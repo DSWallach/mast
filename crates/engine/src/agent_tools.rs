@@ -1447,6 +1447,34 @@ enum ReservedCard {
 /// Dedupe keys only the engine's own build approval cards may use.
 const BUILD_APPROVAL_KEY_PREFIX: &str = "build:";
 
+/// How long `bind_chat_worktree` waits for its git probes.
+const BIND_WORKTREE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Runs `work` on a thread of its own and waits at most `timeout` for it.
+/// `None` when it did not finish in time (or could not start); the thread is
+/// left to finish on its own, since a blocked git call cannot be cancelled.
+pub(crate) fn run_with_deadline<T: Send + 'static>(
+    name: &str,
+    timeout: std::time::Duration,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(move || {
+            let _ = tx.send(work());
+        })
+        .map_err(|error| tracing::warn!(%error, name, "cannot start a deadline thread"))
+        .ok()?;
+    match rx.recv_timeout(timeout) {
+        Ok(value) => Some(value),
+        Err(_) => {
+            tracing::warn!(name, timeout_secs = timeout.as_secs(), "gave up waiting");
+            None
+        }
+    }
+}
+
 pub(crate) fn is_build_approval_key(key: &str) -> bool {
     key.trim_start().starts_with(BUILD_APPROVAL_KEY_PREFIX)
 }
@@ -2827,7 +2855,9 @@ impl AgentToolsService {
     }
 
     /// `bind_chat_worktree`: record a worktree as the calling Chat's diff
-    /// target. Blocking git runs inline (this is already on a blocking thread).
+    /// target. Its git probes run on their own thread with a deadline
+    /// ([`BIND_WORKTREE_TIMEOUT`]): a git that hangs (a stuck lock, a slow
+    /// filesystem) used to hold the call for 300 s and more.
     fn bind_chat_worktree(
         &self,
         context: &CallContext,
@@ -2855,19 +2885,27 @@ impl AgentToolsService {
             )
         })?;
         let chat_id = &context.grant.chat_id;
-        let outcome = diff_targets
-            .bind(
-                chat_id,
-                path,
-                ChatDiffTargetSource::Agent,
-                operation_id.as_deref(),
-            )
-            .map_err(|e| match e {
-                DiffTargetError::NotLocal { .. } => {
-                    AgentToolError::refused(AgentToolErrorCode::Forbidden, e.to_string())
-                }
-                other => AgentToolError::invalid(other.to_string()),
-            })?;
+        let bind = {
+            let (chat_id, path, operation_id) = (chat_id.clone(), path.to_owned(), operation_id.clone());
+            move || diff_targets.bind(&chat_id, &path, ChatDiffTargetSource::Agent, operation_id.as_deref())
+        };
+        let Some(result) = run_with_deadline("bind-chat-worktree", BIND_WORKTREE_TIMEOUT, bind) else {
+            return Err(AgentToolError::refused(
+                AgentToolErrorCode::Internal,
+                format!(
+                    "bind_chat_worktree gave up after {} s: git did not answer for {path} (a stuck \
+                     index.lock or a slow disk?). The bind may still finish in the background; check \
+                     `git -C {path} status` and call bind_chat_worktree again with the same arguments.",
+                    BIND_WORKTREE_TIMEOUT.as_secs()
+                ),
+            ));
+        };
+        let outcome = result.map_err(|e| match e {
+            DiffTargetError::NotLocal { .. } => {
+                AgentToolError::refused(AgentToolErrorCode::Forbidden, e.to_string())
+            }
+            other => AgentToolError::invalid(other.to_string()),
+        })?;
         Ok(json!({
             "chatId": chat_id,
             "path": outcome.path,
@@ -3459,7 +3497,8 @@ impl AgentToolsService {
                         .and_then(Value::as_str)
                         .unwrap_or("<unlabeled>");
                     return Err(AgentToolError::invalid(format!(
-                        "invalid link {index} '{label}'; allowed target types: artifact, file, diff, pr, chat, url"
+                        "invalid link {index} '{label}'; allowed target types: artifact, file, diff, pr, chat, url; {}",
+                        mast_proto::work_outline_user_actions::REQUEST_LINK_SHAPES
                     )));
                 }
             }
@@ -3613,8 +3652,9 @@ impl AgentToolsService {
                 };
             if !valid {
                 return Err(AgentToolError::invalid(format!(
-                    "invalid link '{}'; allowed target types: artifact, file, diff, pr, chat, url; example: {{\"label\":\"Changes\",\"target\":{{\"type\":\"diff\",\"branch\":\"feature\"}}}}",
-                    link.label
+                    "invalid link '{}'; allowed target types: artifact, file, diff, pr, chat, url; {}",
+                    link.label,
+                    mast_proto::work_outline_user_actions::REQUEST_LINK_SHAPES
                 )));
             }
         }
@@ -5608,6 +5648,19 @@ fn live_build_approval(state: crate::build_jobs::JobState, approval: Option<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn work_past_its_deadline_is_given_up_on_and_work_within_it_returns() {
+        let quick = run_with_deadline("quick", std::time::Duration::from_secs(5), || 7);
+        assert_eq!(quick, Some(7));
+        let started = std::time::Instant::now();
+        let stuck = run_with_deadline("stuck", std::time::Duration::from_millis(100), || {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            7
+        });
+        assert_eq!(stuck, None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "the caller does not wait for the stuck work");
+    }
 
     #[test]
     fn a_build_cancelled_before_its_card_was_raised_replies_without_an_approval_id() {
