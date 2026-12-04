@@ -7,7 +7,7 @@
 - **Landing on main.** `scripts/land-main.sh <candidate>` is the only way to move `main`; do not push to `main` by hand. It refuses unless all three checks pass:
   - the candidate is a fast-forward of `origin/main`;
   - its workspace version is greater than main's;
-  - a passing release+budget stamp exists whose run diffed against a commit already in `main`. The stamp may be for the candidate itself, or for an ancestor when only docs, `CHANGELOG.md`, crate tests or the version bump changed since.
+  - a passing release+budget stamp exists whose run diffed against a commit already in `main`. The stamp may be for the candidate itself, or for an ancestor when only docs, `CHANGELOG.md`, crate or script tests, or the version bump changed since.
 
   It copies stamps from the desktop build slots first (`perf-gate.py fetch desktop`), then pushes. `--dry-run` checks without pushing. `--skip-perf-gate "<reason>"` skips only the stamp check: it lands one extra commit that appends the reason to `docs/internal/perf-gate-overrides.md`. Procedure: [docs/internal/landing-main.md](../internal/landing-main.md).
 - **Desktop (Linux) slots.** `scripts/remote-cargo.sh start` also runs `scripts/run_release_tests.sh` from the slot's checkout, for example `scripts/remote-cargo.sh start --admit --checkout <repo> <sha> <target> 0 <host> ~/Work/mast-wt-build-a a rc-<short sha> -- scripts/run_release_tests.sh <main sha>`. Pass main's commit id, not `origin/main`: the slot checkout's remote refs may be stale. The stamp stays in that slot worktree until `perf-gate.py fetch <host>` copies it.

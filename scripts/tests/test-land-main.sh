@@ -78,6 +78,25 @@ case "$log" in *"- earlier line"*"$next land-main: desktop down, David OK"*) ech
   *) echo "FAIL: override log: $log"; fails=$((fails+1)) ;; esac
 [ -z "$(git status --porcelain)" ] && echo "ok: the override leaves the checkout untouched" || { echo "FAIL: checkout changed: $(git status --porcelain)"; fails=$((fails+1)); }
 
+# A merge commit that only folds the changelog and bumps the version on top of a stamped head.
+git checkout -q -b merged "$(origin_main)"
+echo 4 >> crates/a/src/lib.rs; git commit -qam "release 0.3.12 code"
+head4=$(git rev-parse HEAD)
+stamp "$head4" "$(origin_main)"
+git checkout -q -b bump "$head4"
+echo "## [0.3.12]" > CHANGELOG.md; git add CHANGELOG.md
+sed -i.bak 's/^version = "0.3.11"/version = "0.3.12"/' Cargo.toml && rm -f Cargo.toml.bak; git commit -qam "fold and bump"
+git checkout -q merged
+echo 5 >> docs/internal/notes.md; git add docs/internal/notes.md; git commit -qm "docs after the run"
+git merge -q --no-ff -m "Merge the 0.3.12 bump" bump
+expect 0 "a merge commit that only bumps the version and changelog on a stamped head passes" "$land" merged --dry-run
+has "version bump"
+echo 6 >> crates/a/src/lib.rs; git commit -qam "code after the merge"
+expect 1 "a code change after that merge refuses" "$land" merged --dry-run
+has "stale"
+expect 2 "a whitespace-only override reason is a usage error" "$land" merged --skip-perf-gate "   "
+expect 2 "an empty override reason is a usage error" "$land" merged --skip-perf-gate ""
+
 expect 2 "an unknown candidate is a usage error" "$land" no-such-ref --dry-run
 expect 2 "no candidate is a usage error" "$land"
 

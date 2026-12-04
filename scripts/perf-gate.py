@@ -17,7 +17,7 @@ A stamp is target/perf-gate/<commit>.json:
 
 `check` passes when a stamp for the commit (default HEAD) has release_tests == "pass" and a passing
 real-data soak, or when the newest such stamp is for an ancestor commit and every change since is
-to docs/**, CHANGELOG.md or crates/*/tests/**, or is a version-only release bump (every changed line
+to docs/**, CHANGELOG.md, crates/*/tests/** or scripts/tests/**, or is a version-only release bump (every changed line
 of Cargo.toml, crates/*/Cargo.toml and Cargo.lock is a `version = "..."` line). With --binary the
 soaked candidate must be byte-identical to the binary being installed. --release-only skips the soak
 (landing on main, Linux installs). --main REF also requires the release run to have covered every
@@ -51,7 +51,7 @@ ROOT = os.environ.get("MAST_PERF_GATE_REPO") or subprocess.run(
 STAMP_DIR = os.environ.get("MAST_PERF_GATE_DIR") or os.path.join(ROOT, "target", "perf-gate")
 OVERRIDES = os.environ.get("MAST_PERF_GATE_OVERRIDES_FILE") or os.path.join(
     ROOT, "docs", "internal", "perf-gate-overrides.md")
-TEST_ONLY = ("docs/**", "CHANGELOG.md", "crates/*/tests/**")
+TEST_ONLY = ("docs/**", "CHANGELOG.md", "crates/*/tests/**", "scripts/tests/**")
 VERSION_FILES = ("Cargo.toml", "crates/*/Cargo.toml", "Cargo.lock")
 RELEASE_FIELDS = ("release_tests", "release_selection", "release_base", "budget_tests", "host")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")

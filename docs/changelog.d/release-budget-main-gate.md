@@ -1,7 +1,7 @@
 - Releases: the release and budget tests are now a required check before main moves, not only at Mac install time. The new `scripts/land-main.sh <candidate>` fast-forwards `main` only when three checks pass:
   - the candidate is a fast-forward of `origin/main`;
   - its version is greater than main's;
-  - a passing `scripts/run_release_tests.sh` stamp covers the candidate. The stamp's run must have diffed against a commit already in main, and only docs, `CHANGELOG.md`, crate tests or the version bump may have changed since.
+  - a passing `scripts/run_release_tests.sh` stamp covers the candidate. The stamp's run must have diffed against a commit already in main, and only docs, `CHANGELOG.md`, crate or script tests, or the version bump may have changed since.
 
   `--skip-perf-gate "<reason>"` lands an extra commit that records the override in `docs/internal/perf-gate-overrides.md`.
 - Desktop build slots can produce stamps:

@@ -1,11 +1,11 @@
 # Landing a release on main
 
-Every merge to `main` is a release with a version bump (0.3.x+1). Releases land by hand, because the merge queue has no caller. The release and budget tests are a required check: `scripts/land-main.sh` is the only path that moves `main`. Never push to `main` directly.
+Every merge to `main` is a release with a version bump (0.3.x+1). Releases land by hand, because the merge queue has no caller. The release and budget tests are a required check: `scripts/land-main.sh` is the only path that moves `main`. Never push to `main` directly. This applies to Managers and coordinators too: land every release with `scripts/land-main.sh`, not `git push origin <sha>:main`.
 
 ## Procedure
 
 1. On the feature branch, merge the current `origin/main` if it moved. Resolve conflicts and push the branch (D-53).
-2. Fold the branch's `docs/changelog.d/*.md` fragment into `CHANGELOG.md` under a new `## [0.3.N]` heading, and bump `[workspace.package] version` in the root `Cargo.toml` (and the workspace entries in `Cargo.lock`). You may do this before or after step 3: the stamp stays valid across commits that change only docs, `CHANGELOG.md`, crate tests or the version lines.
+2. Fold the branch's `docs/changelog.d/*.md` fragment into `CHANGELOG.md` under a new `## [0.3.N]` heading, and bump `[workspace.package] version` in the root `Cargo.toml` (and the workspace entries in `Cargo.lock`). You may do this before or after step 3, as plain commits or as a merge commit on top of the tested head: the stamp stays valid across commits that change only docs, `CHANGELOG.md`, crate or script tests, or the version lines.
 3. Run the release tests on a desktop slot. Release-candidate runs for main get the next free slot (D-114), and the D-73/D-112 admission gate applies:
 
    ```sh
