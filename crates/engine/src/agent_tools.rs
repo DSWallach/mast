@@ -5278,7 +5278,7 @@ pub struct ChildLaunch {
     pub requested_sandbox: Option<SandboxLevel>,
     pub requested_auto: Option<bool>,
     /// The caller named the harness or the model: balanced failover keeps the
-    /// launch there while that provider fits under its hard cap.
+    /// launch there while that provider is under its soft cap.
     pub explicit_route: bool,
 }
 

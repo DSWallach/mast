@@ -840,14 +840,22 @@ impl WorkItemLaunchService {
                     ));
                     return Ok(resumed);
                 }
-                let catalog = match self.doc_host.data_dir() {
-                    Some(root) => self.sessions.window_catalog(&root, harness).await.unwrap_or_default(),
-                    None => Vec::new(),
+                let (catalog, from_catalog) = match self.doc_host.data_dir() {
+                    Some(root) => (
+                        self.sessions.window_catalog(&root, harness).await.unwrap_or_default(),
+                        // Read only for its default when the request names no model.
+                        if config.model.is_none() {
+                            self.sessions.window_catalog(&root, config.harness).await.unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        },
+                    ),
+                    None => (Vec::new(), Vec::new()),
                 };
                 let window = crate::failover_tier::requested_window(&config.model_options);
                 let to = harness_name(harness);
                 let equivalent = match crate::failover_tier::equivalent(
-                    config.harness, config.model.as_deref(), config.reasoning, window.as_deref(), harness, &catalog,
+                    config.harness, &from_catalog, config.model.as_deref(), config.reasoning, window.as_deref(), harness, &catalog,
                 ) {
                     Ok(equivalent) => equivalent,
                     // Never the new provider's default model: stay where the
@@ -872,13 +880,18 @@ impl WorkItemLaunchService {
                 };
                 tracing::info!(target: "usage", from = ?config.harness, to = ?harness, model = %equivalent.model, why = %why.detail, "quota failover");
                 let level = |l: Option<mast_proto::ReasoningLevel>| l.map_or_else(|| "default reasoning".to_owned(), level_name);
-                let tier = config.model.as_deref()
-                    .and_then(|m| crate::model_fit::known_tier(config.harness, m))
-                    .or_else(|| crate::model_fit::known_tier(harness, &equivalent.model))
-                    .map_or("same", crate::failover_tier::tier_name);
+                let tier = match crate::failover_tier::failover_tier(harness, &equivalent.model) {
+                    Some(mast_proto::ModelTier::Small) => "small",
+                    Some(mast_proto::ModelTier::Medium) => "mid",
+                    Some(mast_proto::ModelTier::Large) => "top",
+                    None => "same",
+                };
+                let source = match config.model {
+                    Some(_) => equivalent.source.clone(),
+                    None => format!("{} (the default)", equivalent.source),
+                };
                 let mut mapping = format!(
-                    "Model: {} ({}) on {from} became {} ({}) on {to}, the {tier} tier.",
-                    mast_proto::resolve_model(config.harness, config.model.as_deref()).unwrap_or_else(|| "the default model".into()),
+                    "Model: {source} ({}) on {from} became {} ({}) on {to}, the {tier} tier.",
                     level(config.reasoning),
                     equivalent.model,
                     level(equivalent.reasoning),
@@ -4942,6 +4955,7 @@ mod launch_quota_tests {
             Ok(match self.0 {
                 HarnessId::Codex => vec![
                     model("gpt-6.2-sol", &[Low, Medium, High, XHigh]),
+                    model("gpt-6.1-terra", &[Low, Medium, High]),
                     model("gpt-6.1-luna", &[Minimal, Low, Medium]),
                     model("gpt-6-astra", &[High, XHigh]),
                 ],
@@ -5055,7 +5069,7 @@ mod launch_quota_tests {
         assert_eq!((failover.requested_harness, failover.requested_model.as_deref()), (HarnessId::ClaudeCode, Some("claude-sonnet-5-5")));
         assert_eq!(failover.actual_harness, HarnessId::Codex);
         // The mid-tier role default keeps its tier on Codex, never Codex's default.
-        assert_eq!(failover.actual_model.as_deref(), Some("gpt-6.2-sol"));
+        assert_eq!(failover.actual_model.as_deref(), Some("gpt-6.1-terra"));
         assert!(failover.reason.contains("Balanced failover preferred Codex"), "{failover:?}");
         assert_eq!(core.workspace.chat_launch_failover(&moved.chat_id), Some((*failover).clone()));
         script(vec![(LaunchQuota::Proceed, Some(2))]);
@@ -5403,9 +5417,10 @@ mod launch_quota_tests {
         let f = Failover::new().await;
         f.reroute(HarnessId::Codex, false, Some(1));
         let reply = f.launch(&asked("tier-mid", "claude-sonnet-5-5", ReasoningLevel::Medium), false).await.unwrap();
-        assert_eq!(f.ran(&reply), (HarnessId::Codex, Some("gpt-6.2-sol".into()), Some(ReasoningLevel::Medium)));
+        assert_eq!(f.ran(&reply), (HarnessId::Codex, Some("gpt-6.1-terra".into()), Some(ReasoningLevel::Medium)));
         let failover = reply.failover.clone().expect("the move is reported");
-        assert_eq!((failover.actual_model.as_deref(), failover.actual_reasoning), (Some("gpt-6.2-sol"), Some(ReasoningLevel::Medium)));
+        assert_eq!((failover.actual_model.as_deref(), failover.actual_reasoning), (Some("gpt-6.1-terra"), Some(ReasoningLevel::Medium)));
+        assert!(reply.detail.as_deref().is_some_and(|d| d.contains("on Codex, the mid tier")), "{:?}", reply.detail);
         f.core.shutdown().await;
     }
 
@@ -5413,12 +5428,16 @@ mod launch_quota_tests {
     async fn a_top_request_that_fails_over_keeps_the_top_tier_and_the_nearest_reasoning() {
         let f = Failover::new().await;
         f.reroute(HarnessId::Codex, false, Some(1));
+        // Opus maps to Sol, the top-tier Codex model that costs no more.
         let reply = f.launch(&asked("tier-top", "claude-opus-5-5", ReasoningLevel::Low), false).await.unwrap();
-        // gpt-6-astra offers only high and xhigh, so low becomes high, with a note.
+        assert_eq!(f.ran(&reply), (HarnessId::Codex, Some("gpt-6.2-sol".into()), Some(ReasoningLevel::Low)));
+        // Fable maps to Astra, which offers only high and xhigh: low becomes high, with a note.
+        f.reroute(HarnessId::Codex, false, Some(2));
+        let reply = f.launch(&asked("tier-top-fable", "claude-fable-5-2", ReasoningLevel::Low), false).await.unwrap();
         assert_eq!(f.ran(&reply), (HarnessId::Codex, Some("gpt-6-astra".into()), Some(ReasoningLevel::High)));
         let failover = reply.failover.clone().expect("the move is reported");
         assert_eq!((failover.requested_reasoning, failover.actual_reasoning), (Some(ReasoningLevel::Low), Some(ReasoningLevel::High)));
-        assert!(reply.detail.as_deref().is_some_and(|d| d.contains("reasoning low is not offered by gpt-6-astra, so high (the nearest)")), "{:?}", reply.detail);
+        assert!(reply.detail.as_deref().is_some_and(|d| d.contains("reasoning low is not offered by gpt-6-astra, so high (nothing lower is offered)")), "{:?}", reply.detail);
         f.core.shutdown().await;
     }
 
@@ -5431,10 +5450,10 @@ mod launch_quota_tests {
         let mut p = params("role-default", HarnessId::ClaudeCode);
         p.config.as_mut().unwrap().reasoning = Some(ReasoningLevel::High);
         let reply = f.launch(&p, false).await.unwrap();
-        assert_eq!(f.ran(&reply), (HarnessId::Codex, Some("gpt-6.2-sol".into()), Some(ReasoningLevel::High)));
+        assert_eq!(f.ran(&reply), (HarnessId::Codex, Some("gpt-6.1-terra".into()), Some(ReasoningLevel::High)));
         let failover = reply.failover.clone().expect("the move is reported");
         assert_eq!(failover.requested_model.as_deref(), Some(mast_proto::DEFAULT_WORKER_CLAUDE_MODEL));
-        assert_eq!((failover.actual_model.as_deref(), failover.actual_reasoning), (Some("gpt-6.2-sol"), Some(ReasoningLevel::High)));
+        assert_eq!((failover.actual_model.as_deref(), failover.actual_reasoning), (Some("gpt-6.1-terra"), Some(ReasoningLevel::High)));
         f.core.shutdown().await;
     }
 

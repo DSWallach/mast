@@ -89,11 +89,12 @@ struct Submissions {
     release_first: Notify,
 }
 
-/// A small, a mid-tier and a top-tier model for `id`, at medium reasoning.
+/// A model of each tier for `id`, at medium reasoning. Codex lists its
+/// default (Sol) first, as its `model/list` discovery does.
 fn tier_catalog(id: HarnessId) -> Vec<Model> {
     let ids: &[&str] = match id {
         HarnessId::ClaudeCode => &["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"],
-        HarnessId::Codex => &["gpt-6.1-luna", "gpt-6.2-sol", "gpt-6-astra"],
+        HarnessId::Codex => &["gpt-6.2-sol", "gpt-6.1-luna", "gpt-6.1-terra", "gpt-6-astra"],
         _ => &[],
     };
     ids.iter()
@@ -2963,13 +2964,12 @@ async fn balanced_failover_moves_to_claude_with_more_headroom_and_accurate_note(
     let prompt = "failover to claude with more headroom";
     let mut args = Fixture::args("claude-headroom-failover", prompt);
     args["config"]["harness"] = json!("codex");
-    // Codex has no built-in default model, so the launch names one: a model
-    // with no known tier is never moved (it has no equivalent to move to).
-    args["config"]["model"] = json!("gpt-6.2-sol");
     let reply = fixture.create(&args).await.unwrap();
     fixture.wait_for_start(prompt).await;
     assert_eq!(fixture.starts(prompt), [HarnessId::ClaudeCode]);
-    assert_eq!(reply.failover.as_ref().and_then(|f| f.actual_model.as_deref()), Some("claude-sonnet-5-5"));
+    // No model named, and Codex has no built-in default: the tier is that of
+    // the default its catalog lists first (Sol, top tier), so Opus.
+    assert_eq!(reply.failover.as_ref().and_then(|f| f.actual_model.as_deref()), Some("claude-opus-5-5"));
     let detail = reply.detail.as_deref().unwrap_or_default();
     assert!(
         detail.contains("Balanced failover preferred Claude Code") && detail.contains("Claude Code Session 12% / Week 78%")
