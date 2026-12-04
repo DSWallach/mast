@@ -590,6 +590,42 @@ mod tests {
     }
 
     #[test]
+    fn old_style_overrides_file_with_style_entries_still_loads() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            Overrides::path(directory.path()),
+            r#"{
+  "version": "mast.style-overrides/v1",
+  "styles": {
+    "industrial": {"controlRadius": 2, "layouts": {"compact": {"rowHeight": 18}}},
+    "default": {"controlRadius": 6, "layouts": {"guided": {"rowHeight": 36}}},
+    "horizon": {"panelRadius": 20}
+  }
+}"#,
+        )
+        .unwrap();
+        let overrides = Overrides::load(directory.path());
+        assert_eq!(overrides.styles.len(), 1);
+        for &layout in UiLayout::ALL {
+            let preset = UiStyle::resolve(layout);
+            let style = overrides.apply(preset);
+            assert_eq!(style.tokens.control_radius, Some(6.0));
+            assert_eq!(style.tokens.panel_radius, preset.tokens.panel_radius);
+            let row = if layout == UiLayout::Guided {
+                36.0
+            } else {
+                preset.tokens.sidebar_row_compact_h
+            };
+            assert_eq!(style.tokens.sidebar_row_compact_h, row);
+        }
+        let saved = serde_json::to_value(&overrides).unwrap();
+        assert_eq!(saved["version"], VERSION);
+        assert!(saved["styles"].get(STYLE_KEY).is_some());
+        assert!(saved["styles"].get("industrial").is_none());
+        assert_eq!(Overrides::parse(&saved.to_string()), overrides);
+    }
+
+    #[test]
     fn empty_overrides_preserve_default_minimal() {
         let directory = tempfile::tempdir().unwrap();
         let original = UiStyle::resolve(UiLayout::Minimal);
