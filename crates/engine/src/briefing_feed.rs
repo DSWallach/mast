@@ -657,8 +657,6 @@ pub fn sanitize(body: &str) -> (String, Vec<Link>) {
     let mut text = String::new();
     let mut fence: Option<String> = None;
     for line in body.split_inclusive('\n') {
-        let trimmed = line.trim_start();
-        let indent_ok = line.len() - trimmed.len() <= 3;
         if let Some(open) = &fence {
             out.push_str(line);
             if closes_fence(line, open) {

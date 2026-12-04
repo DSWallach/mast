@@ -960,11 +960,11 @@ pub fn fit_edition(edition: &mut BriefingEdition) {
         }
         edition.sections[i].digest = None;
     }
-    for ask in &mut edition.asks {
+    for i in 0..edition.asks.len() {
         if edition_fits(edition) {
             return;
         }
-        ask.detail = None;
+        edition.asks[i].detail = None;
     }
     while !edition_fits(edition) {
         if let Some(pos) = edition.asks.iter().rposition(|a| a.state != AskState::Open) {
