@@ -165,6 +165,11 @@ impl Transcript {
         // moving it again. This is what lets a stationary edge pointer consume
         // successive virtualized rows.
         render::update_drag_at(position);
+        if step < 0.0 {
+            // Scrolling up into history is navigation: drop the tail pin so
+            // release keeps the selection in view instead of resuming.
+            self.begin_scroll_navigation();
+        }
         self.list.scroll_by(px(step));
         self.last_scroll_distance = self.distance_from_bottom();
         self.show_jump_button = jump_visibility(self.show_jump_button, self.last_scroll_distance);

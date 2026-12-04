@@ -4594,6 +4594,60 @@ mod transcript_selection {
         });
     }
 
+    /// Edge-scrolling a selection up into history is navigation: release
+    /// must leave the view on the selection, not spring back to the tail.
+    #[test]
+    fn upward_edge_scroll_selection_stays_in_history_on_release() {
+        let _selection = crate::markdown::selection::test_state_lock();
+        with_window(|transcript, window, cx| {
+            let text = "Original reply text.\n\n".repeat(80);
+            motion::set_reduced_motion(cx, false);
+            transcript.update(cx, |this, cx| {
+                this.rail_enabled = false;
+                this.pinned = true;
+                feed(
+                    this,
+                    vec![assistant(
+                        "reply",
+                        MessageStatus::Streaming,
+                        vec![text_part("text", &text)],
+                    )],
+                    cx,
+                );
+                this.list.scroll_to_end();
+            });
+            draw(window, cx);
+            let bounds = render::selection_test_bounds("reply#text.79:79");
+            let start = bounds.origin + gpui::point(px(1.0), px(8.0));
+            press_selection(window, start, cx);
+            let viewport = transcript.read(cx).list.viewport_bounds();
+            let edge = gpui::point(start.x, viewport.top() + px(2.0));
+            move_selection(window, edge, cx);
+            assert!(crate::markdown::selection::selected_text().is_some());
+            for _ in 0..20 {
+                transcript.update(cx, |this, cx| this.step_selection_scroll(cx));
+                draw(window, cx);
+            }
+            let scrolled = transcript.read(cx).distance_from_bottom();
+            assert!(scrolled > 200.0, "edge scroll moved only {scrolled}px");
+            assert!(!transcript.read(cx).pinned, "upward edge scroll must unpin");
+            release_selection(window, edge, cx);
+            draw(window, cx);
+            for _ in 0..80 {
+                tick(&transcript, window, cx);
+            }
+            let after = transcript.read(cx).distance_from_bottom();
+            let selected = crate::markdown::selection::selected_text();
+            clear_transcript_selection();
+            assert!(!transcript.read(cx).selection_holds_viewport());
+            assert!(
+                after >= scrolled - 0.5,
+                "release sprang back toward the tail: {scrolled}px -> {after}px"
+            );
+            assert!(selected.is_some(), "release must keep the selection");
+        });
+    }
+
     fn press_selection(
         window: gpui::WindowHandle<CachedTranscript>,
         position: Point<Pixels>,
