@@ -10302,8 +10302,9 @@ mod resident_doc_tests {
 
     /// Cost of one wake check per chat on a copy of a real profile (bug daf1a2fd review):
     /// `MAST_QUEUE_PEEK_BENCH_DIR` names a data dir holding a copied `docs.sqlite3`.
-    /// Times v0.3.7's `open`, a full snapshot decode (the first fix, on every check) and the
-    /// cached bit (this fix, after the first check). Ignored: it needs the copy.
+    /// Times a full snapshot decode (the first fix, on every check; v0.3.7's `open` paid it
+    /// once per doc and then kept the doc) and the cached bit (this fix, after the first
+    /// check). Ignored: it needs the copy.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore]
     async fn queue_check_cost_on_a_profile_copy() {
@@ -10345,14 +10346,6 @@ mod resident_doc_tests {
         });
         time("later checks, cached bit", &ids, &|id| {
             assert!(host.cached_queue_nonempty(id).is_some());
-        });
-        // Opening caches every doc; a few hundred are enough to time it.
-        let some = &ids[..ids.len().min(300)];
-        time("v0.3.7 open, first check", some, &|id| {
-            let _ = host.open(id);
-        });
-        time("v0.3.7 open, later checks", some, &|id| {
-            let _ = host.open(id);
         });
         host.shutdown_workers().await;
     }

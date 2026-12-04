@@ -2,9 +2,9 @@
 
 ## [Unreleased]
 
-- Engine memory (bug daf1a2fd). The wake evaluator no longer opens a coordinator's transcript just to check its queue: it reads the saved snapshot and leaves the doc closed, unless the queue holds something. Before, every coordinator it looked at stayed open; on a copy of a real profile that held over 130 MB after startup and kept growing.
+- Engine memory (bug daf1a2fd). The wake evaluator no longer opens a coordinator's transcript just to check its queue. It keeps one cached bit per closed transcript, checked against the saved snapshot's row stamp, and decodes the snapshot only when that changes, outside the wake lock and off the async executor. It still opens the doc when the queue holds something. Before, every coordinator it looked at stayed open; on a copy of a real profile that held over 130 MB after startup and kept growing. A queue check during an eviction reads the closing doc rather than the older snapshot.
 - Engine memory: open transcripts are swept against the warm-doc limits every 30 seconds. Before, eviction ran only when another doc opened, so docs opened in a burst stayed resident.
-- Linux: the engine limits glibc to 2 malloc arenas (unless `MALLOC_ARENA_MAX` is set) and returns freed heap pages to the OS once a minute. Per-thread arenas kept freed memory resident, which is how the laptop engine reached 2.3 GiB.
+- Linux: the engine limits glibc to 2 malloc arenas (unless `MALLOC_ARENA_MAX` or `glibc.malloc.arena_max` in `GLIBC_TUNABLES` is set) and returns freed heap pages to the OS once a minute. Per-thread arenas kept freed memory resident, which is how the laptop engine reached 2.3 GiB.
 
 ## [0.3.10]
 
