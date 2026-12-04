@@ -3008,6 +3008,73 @@ pub(crate) fn sidebar_row_height(
     }
 }
 
+/// A Space filter chip on the Mast Manager's Needs you card. The picked chip
+/// is filled, never outlined in the accent (that is for submit and suggested).
+pub(crate) fn needs_filter_chip(theme: &Theme, on: bool) -> gpui::Div {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .h(px(20.0))
+        .px(px(8.0))
+        .rounded(px(10.0))
+        .border_1()
+        .border_color(theme.border)
+        .text_size(crate::typography::ui_rems(11.0))
+        .cursor_pointer()
+        .map(|el| {
+            if on {
+                el.bg(theme.element_active).text_color(theme.text)
+            } else {
+                el.text_color(theme.text_muted)
+            }
+        })
+}
+
+/// The banner for one offline host device on the Mast Manager's Needs you card.
+pub(crate) fn needs_offline_banner(theme: &Theme) -> gpui::Div {
+    div()
+        .flex()
+        .flex_row()
+        .gap(px(6.0))
+        .px(px(8.0))
+        .py(px(5.0))
+        .rounded(px(5.0))
+        .border_1()
+        .border_color(theme.warning.opacity(0.6))
+        .text_size(crate::typography::ui_rems(11.0))
+        .text_color(theme.text_muted)
+}
+
+/// The faint scope note at the right of a Needs you card's header.
+pub(crate) fn needs_scope_note(theme: &Theme) -> gpui::Div {
+    div()
+        .ml_auto()
+        .min_w_0()
+        .truncate()
+        .text_size(crate::typography::ui_rems(11.0))
+        .text_color(theme.text_faint)
+}
+
+/// A small tag in a Needs you row's source line: the kind (filled) or the
+/// host device (outlined; amber when it is offline).
+pub(crate) fn needs_source_tag(theme: &Theme, filled: bool, warn: bool) -> gpui::Div {
+    div()
+        .flex_none()
+        .px(px(if filled { 5.0 } else { 4.0 }))
+        .rounded(px(if filled { 6.0 } else { 5.0 }))
+        .map(|el| {
+            if filled {
+                el.bg(theme.element_hover).text_color(theme.text_muted)
+            } else {
+                el.border_1()
+                    .border_color(if warn { theme.warning } else { theme.border })
+                    .text_color(if warn { theme.warning } else { theme.text_muted })
+            }
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3133,69 +3200,3 @@ mod tests {
     }
 }
 
-/// A Space filter chip on the Mast Manager's Needs you card. The picked chip
-/// is filled, never outlined in the accent (that is for submit and suggested).
-pub(crate) fn needs_filter_chip(theme: &Theme, on: bool) -> gpui::Div {
-    div()
-        .flex_none()
-        .flex()
-        .items_center()
-        .gap(px(4.0))
-        .h(px(20.0))
-        .px(px(8.0))
-        .rounded(px(10.0))
-        .border_1()
-        .border_color(theme.border)
-        .text_size(crate::typography::ui_rems(11.0))
-        .cursor_pointer()
-        .map(|el| {
-            if on {
-                el.bg(theme.element_active).text_color(theme.text)
-            } else {
-                el.text_color(theme.text_muted)
-            }
-        })
-}
-
-/// The banner for one offline host device on the Mast Manager's Needs you card.
-pub(crate) fn needs_offline_banner(theme: &Theme) -> gpui::Div {
-    div()
-        .flex()
-        .flex_row()
-        .gap(px(6.0))
-        .px(px(8.0))
-        .py(px(5.0))
-        .rounded(px(5.0))
-        .border_1()
-        .border_color(theme.warning.opacity(0.6))
-        .text_size(crate::typography::ui_rems(11.0))
-        .text_color(theme.text_muted)
-}
-
-/// The faint scope note at the right of a Needs you card's header.
-pub(crate) fn needs_scope_note(theme: &Theme) -> gpui::Div {
-    div()
-        .ml_auto()
-        .min_w_0()
-        .truncate()
-        .text_size(crate::typography::ui_rems(11.0))
-        .text_color(theme.text_faint)
-}
-
-/// A small tag in a Needs you row's source line: the kind (filled) or the
-/// host device (outlined; amber when it is offline).
-pub(crate) fn needs_source_tag(theme: &Theme, filled: bool, warn: bool) -> gpui::Div {
-    div()
-        .flex_none()
-        .px(px(if filled { 5.0 } else { 4.0 }))
-        .rounded(px(if filled { 6.0 } else { 5.0 }))
-        .map(|el| {
-            if filled {
-                el.bg(theme.element_hover).text_color(theme.text_muted)
-            } else {
-                el.border_1()
-                    .border_color(if warn { theme.warning } else { theme.border })
-                    .text_color(if warn { theme.warning } else { theme.text_muted })
-            }
-        })
-}
