@@ -8861,10 +8861,17 @@ async fn item_orchestration_needs_the_coordinator_role_a_manager_grants() {
     let bug_worker = launched["chatId"].as_str().unwrap();
     assert_eq!(rig.core.workspace.chat(bug_worker).unwrap().unwrap().parent_chat_id.as_deref(), Some(coordinator.as_str()));
     // Reach stays inside its own item subtree.
+    let chats_before = rig.core.workspace.read_chats().unwrap().len();
     let refused = call(token.token().to_owned(), "chat_launch_child_for_item", launch_args("c-else", &elsewhere, None))
         .await
         .unwrap_err();
-    assert!(refused.to_string().contains("their own work item, its descendants"), "{refused}");
+    // Refused by the item scope or, first, by the subtree's path lease.
+    let refused = refused.to_string();
+    assert!(
+        refused.contains("their own work item, its descendants") || refused.contains("outside the Lead's subtree lease"),
+        "{refused}"
+    );
+    assert_eq!(rig.core.workspace.read_chats().unwrap().len(), chats_before, "no chat starts outside it");
     rig.core.shutdown().await;
 }
 
