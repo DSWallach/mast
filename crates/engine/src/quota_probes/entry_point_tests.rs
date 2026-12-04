@@ -265,6 +265,13 @@ impl Fixture {
         policy: ProviderQuotaPolicy,
         peers: &[crate::peer_outbound::SavedPeer],
     ) -> Self {
+        // Opt-in engine logs for a flaky run: MAST_TEST_LOG=mast_engine=debug.
+        if let Ok(filter) = std::env::var("MAST_TEST_LOG") {
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
+                .with_test_writer()
+                .try_init();
+        }
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         let data = root.join("engine");
