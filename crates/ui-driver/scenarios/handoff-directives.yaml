@@ -37,6 +37,9 @@ steps:
   # 2: the diff view opens on project A's card. Cards start folded to their header (39c13bbca), so expand it first.
   - click: "#directive-card-expand-cb110fa21791f9627f49ae2ac2f60190"
     caption: Expand project A's card.
+  # The expanded card runs past the bottom of the window; bring its footer into view.
+  - scroll: { at: "#required-actions-panel", dy: -250 }
+    caption: Scroll Needs You down to the card's buttons.
   - click: "#directive-card-open-diff-cb110fa21791f9627f49ae2ac2f60190"
     caption: Open the diff of project A's card.
   - expect:
