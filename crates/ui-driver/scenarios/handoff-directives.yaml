@@ -34,7 +34,9 @@ steps:
       visible: "#directive-card-18e028c64e0d1712f617b405fde1acea"
     criterion: handoff-directives.1
     caption: Project B, Crash when a worktree is deleted, has one too.
-  # 2: the diff view opens on project A's card.
+  # 2: the diff view opens on project A's card. Cards start folded to their header (39c13bbca), so expand it first.
+  - click: "#directive-card-expand-cb110fa21791f9627f49ae2ac2f60190"
+    caption: Expand project A's card.
   - click: "#directive-card-open-diff-cb110fa21791f9627f49ae2ac2f60190"
     caption: Open the diff of project A's card.
   - expect:
