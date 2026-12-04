@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.30]
+
+- Transcript: drag-selecting text while a reply streams works again. Previously the transcript could scroll before the first mouse move, so the drag did nothing or selected the wrong text. The drag now stays anchored to the text you pressed beside. Following the reply pauses only while the button is down and resumes on release or when the window loses focus. Dragging up past the top edge into history stops following, so the selection stays in view.
+
 ## [0.3.28]
 
 - Releases: the release and budget tests are now a required check before main moves, not only at Mac install time. The new `scripts/land-main.sh <candidate>` fast-forwards `main` only when three checks pass:
