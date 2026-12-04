@@ -3319,6 +3319,73 @@ mod user_fold_scroll {
     }
 
     #[test]
+    fn drag_from_live_tail_gutter_selects_original_text_after_stream_burst() {
+        with_window(|transcript, window, cx| {
+            let text = (0..40)
+                .map(|i| format!("Paragraph {i} has selectable response text.\n\n"))
+                .collect::<String>();
+            transcript.update(cx, |this, cx| {
+                feed(
+                    this,
+                    vec![assistant(
+                        "reply",
+                        MessageStatus::Streaming,
+                        vec![text_part("text", &text)],
+                    )],
+                    cx,
+                );
+                this.rail_enabled = false;
+            });
+            draw(window, cx);
+            let bounds = render::selection_test_bounds("reply#text.39:39");
+            let start = bounds.origin + gpui::point(px(-8.0), px(8.0));
+            cx.update_window(window.into(), |_, window, cx| {
+                window.dispatch_event(
+                    gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                        button: MouseButton::Left,
+                        position: start,
+                        click_count: 1,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+            })
+            .unwrap();
+            transcript.update(cx, |this, cx| {
+                feed(
+                    this,
+                    vec![assistant(
+                        "reply",
+                        MessageStatus::Streaming,
+                        vec![text_part("text", &(text.clone() + &"New streaming output.\n\n".repeat(40)))],
+                    )],
+                    cx,
+                );
+            });
+            draw(window, cx);
+            cx.update_window(window.into(), |_, window, cx| {
+                window.dispatch_event(
+                    gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                        position: start + gpui::point(px(90.0), px(0.0)),
+                        pressed_button: Some(MouseButton::Left),
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+            })
+            .unwrap();
+            let selected = crate::markdown::selection::selected_text();
+            if let Some(anchor) = crate::markdown::selection::anchor_key() {
+                crate::markdown::selection::clear_if_owner(&anchor);
+            }
+            assert!(
+                selected.as_deref().is_some_and(|text| text.starts_with("Paragraph 39")),
+                "the drag must select the text beside the press, got {selected:?}"
+            );
+        });
+    }
+
+    #[test]
     fn active_reply_text_selection_survives_streaming_and_completion() {
         with_window(|transcript, window, cx| {
             transcript.update(cx, |this, cx| {
