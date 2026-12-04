@@ -293,7 +293,7 @@ fn parse(locator: &str) -> Result<Query, String> {
     {
         return Ok(Query::Id(locator.to_owned()));
     }
-    Err("use #selector, role[name=\"..\"], text=\"..\"[:nth(n)] or eN".into())
+    Err("use #selector, #prefix*, role[name=\"..\"], text=\"..\"[:nth(n)] or eN".into())
 }
 
 fn role_matches(wanted: &str, actual: &str) -> bool {
@@ -330,22 +330,31 @@ impl Frame {
         let query = parse(locator).map_err(LocateError::Syntax)?;
         let mut found: Vec<Match> = match &query {
             Query::Selector(name) => {
+                // `#prefix*` matches every selector that starts with `prefix`, for ids
+                // that embed a generated key a scenario cannot know.
+                let matches = |selector: &str| match name.strip_suffix('*') {
+                    Some(prefix) => selector.starts_with(prefix),
+                    None => selector == name,
+                };
                 let mut v: Vec<Match> = self
                     .nodes
                     .iter()
                     .enumerate()
-                    .filter(|(_, n)| n.selector.as_deref() == Some(name))
+                    .filter(|(_, n)| n.selector.as_deref().is_some_and(matches))
                     .map(|(i, _)| self.node_match(i))
                     .collect();
-                if v.is_empty()
-                    && let Some((_, rect)) = self.loose_bounds.iter().find(|(k, _)| k == name)
-                {
-                    v.push(Match {
-                        id: format!("#{name}"),
-                        description: format!("#{name} (no a11y node)"),
-                        bounds: Some(*rect),
-                        node: None,
-                    });
+                if v.is_empty() {
+                    for (key, rect) in self.loose_bounds.iter().filter(|(k, _)| matches(k)) {
+                        v.push(Match {
+                            id: format!("#{key}"),
+                            description: format!("#{key} (no a11y node)"),
+                            bounds: Some(*rect),
+                            node: None,
+                        });
+                        if !name.ends_with('*') {
+                            break;
+                        }
+                    }
                 }
                 v
             }
@@ -384,9 +393,12 @@ impl Frame {
     /// Exactly one element, or an error naming every candidate.
     pub fn resolve(&self, locator: &str) -> Result<Match, LocateError> {
         let mut found = self.find(locator)?;
+        // A `#prefix*` locator names a family of elements: it resolves to the first in tree order.
+        let prefix = matches!(parse(locator), Ok(Query::Selector(name)) if name.ends_with('*'));
         match found.len() {
             0 => Err(LocateError::NotFound(locator.to_owned())),
             1 => Ok(found.remove(0)),
+            _ if prefix => Ok(found.remove(0)),
             _ => Err(LocateError::Ambiguous {
                 locator: locator.to_owned(),
                 matches: found.into_iter().map(|m| m.description).collect(),
@@ -553,6 +565,18 @@ mod tests {
         assert_eq!(f.resolve("text=\"Review more\"").unwrap().id, "e5");
         assert_eq!(f.resolve("text=\"Review\":nth(0)").unwrap().id, "e4");
         assert_eq!(f.resolve("text=\"Review\":nth(1)").unwrap().id, "e5");
+    }
+
+    #[test]
+    fn a_prefix_selector_resolves_to_the_first_match() {
+        let f = frame();
+        assert_eq!(f.resolve("#se*").unwrap().id, "e2");
+        assert_eq!(f.find("#chat-row-*").unwrap().len(), 2);
+        assert_eq!(f.resolve("#chat-row-*").unwrap().id, "e4");
+        assert_eq!(f.find("#*").unwrap().first().map(|m| m.id.as_str()), Some("e2"));
+        assert_eq!(f.resolve("#loo*").unwrap().node, None);
+        assert!(matches!(f.resolve("#nope*"), Err(LocateError::NotFound(_))));
+        assert!(matches!(f.resolve("#se"), Err(LocateError::NotFound(_))));
     }
 
     #[test]

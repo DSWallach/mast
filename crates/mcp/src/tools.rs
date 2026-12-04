@@ -489,7 +489,7 @@ fn take_peer_argument(name: &str, args: &mut Value) -> Result<Option<String>, St
     let Some(object) = args.as_object_mut() else {
         return Ok(None);
     };
-    if name == "create_chat" && object.get("standingRole").and_then(Value::as_str) == Some("lead") {
+    if name == "create_chat" && matches!(object.get("standingRole").and_then(Value::as_str), Some("lead" | "coordinator")) {
         return Ok(None);
     }
     match object.get("peer") {
@@ -786,6 +786,10 @@ impl Tools {
             "runId": origin.map(|o| o.run_id.clone()),
             "adminSpaceId": origin.and_then(|o| o.admin_space_id.clone()),
             "personalAssistant": origin.is_some_and(|o| o.personal_assistant),
+            "mastManager": origin.map(|o| json!({
+                "enabled": o.mast_manager_enabled,
+                "designated": o.personal_assistant,
+            })),
             "managerScopeItemId": origin.and_then(|o| o.manager_scope_item_id.clone()),
             "managementTools": if origin.is_some_and(|o| o.personal_assistant) {
                 json!([mast_proto::mast_management::TOOL])
@@ -1184,6 +1188,22 @@ impl Tools {
             None => None,
         };
         let sandbox = Box::pin(self.child_sandbox(origin.is_some(), caller.as_ref(), requested_sandbox)).await?;
+        // A Space Manager reads and organises; it never changes files. Its
+        // workers inherit that: read-only, never Auto, never a role chat, and
+        // never reused (a reused chat would keep its own, wider sandbox).
+        let space_manager = origin.is_some_and(|origin| origin.space_manager_space_id.is_some());
+        if space_manager {
+            if args.auto_approve == Some(true) {
+                anyhow::bail!("autoApprove refused: a Space Manager's workers run read-only and on Ask");
+            }
+            if requested_sandbox.is_some_and(|level| level != SandboxLevel::ReadOnly) {
+                anyhow::bail!("sandbox refused: a Space Manager's workers run read-only; omit sandbox or request read-only");
+            }
+            if args.standing_role.as_deref().map(str::trim).is_some_and(|role| !role.is_empty()) {
+                anyhow::bail!("standingRole refused: a Space Manager does not start Leads, Managers or Coordinators; the user sets a project's coordination");
+            }
+        }
+        let sandbox = if space_manager { SandboxLevel::ReadOnly } else { sandbox };
         // Auto (full access, never asks) is never wider than the parent: only
         // a chat that is itself on Auto may start an Auto child.
         let auto_approve = args.auto_approve.unwrap_or(false);
@@ -1197,8 +1217,8 @@ impl Tools {
                  omit autoApprove to start the child on Ask"
             );
         }
-        let lead_requested = matches!(args.standing_role.as_deref().map(str::trim), Some("lead" | "manager"));
-        let may_reuse = !args.new_chat && !lead_requested
+        let lead_requested = matches!(args.standing_role.as_deref().map(str::trim), Some("lead" | "coordinator" | "manager"));
+        let may_reuse = !args.new_chat && !lead_requested && !space_manager
             && args.work_item_id.as_deref().is_some_and(|item| !item.trim().is_empty());
         // An item worker can reuse a live chat or continue a stopped one with
         // its stored configuration. The engine checks the sandbox on a fresh
@@ -1289,7 +1309,11 @@ impl Tools {
                 let device_id = space.device_id.clone();
                 (Some(space), device_id)
             }
-            (Some(origin), None) if origin.personal_assistant && args.device.is_some() => (
+            // A Mast Manager with no Space of its own defaults to no Space
+            // on its own device.
+            (Some(origin), None)
+                if origin.personal_assistant && (args.device.is_some() || origin.space_id.is_empty()) =>
+            (
                 None,
                 self.mast.resolve_device_id(args.device.as_deref()).await?,
             ),
@@ -1454,9 +1478,10 @@ impl Tools {
         let standing_name: Option<&'static str> = match args.standing_role.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
             None => None,
             Some("lead") if work_item_id.is_some() => Some("lead"),
+            Some("coordinator") if work_item_id.is_some() => Some("coordinator"),
             Some("manager") if work_item_id.is_some() => Some("manager"),
-            Some(role @ ("lead" | "manager")) => anyhow::bail!("standingRole {role} needs a workItemId"),
-            Some(other) => anyhow::bail!("standingRole must be \"lead\" or \"manager\", not {other:?}"),
+            Some(role @ ("lead" | "coordinator" | "manager")) => anyhow::bail!("standingRole {role} needs a workItemId"),
+            Some(other) => anyhow::bail!("standingRole must be \"lead\", \"coordinator\" or \"manager\", not {other:?}"),
         };
         let lead = standing_name.is_some();
         let review_role: Option<&'static str> = match args.role.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
@@ -1542,7 +1567,11 @@ impl Tools {
                             "harness": harness, "accountId": pins.account_id,
                             "requestedSandbox": requested_sandbox,
                             "requestedAutoApprove": args.auto_approve,
-                            "legacyInputsHash": legacy_inputs_hash }),
+                            "legacyInputsHash": legacy_inputs_hash,
+                            // The engine refuses a Mast Manager's first turn in
+                            // another Space before any chat is created.
+                            "spaceId": space.as_ref().map(|s| &s.id),
+                            "firstTurn": args.prompt.as_deref().is_some_and(|p| !p.trim().is_empty()) }),
                     )
                     .await?;
                 let operation_id = agent_tools::operation_id(&origin.chat_id, key);
@@ -1726,6 +1755,7 @@ impl Tools {
                 scheduled_task: None,
                 scheduled_task_info: None,
                 standing_role_successor: None,
+                launch_role: None,
                 hand_off_from: None,
                 parent_chat_id: parent_chat_id.clone(),
                 side_of: None,
@@ -1892,6 +1922,20 @@ impl Tools {
                 "refusing to send a message to your own chat ({})",
                 short(&chat.id)
             );
+        }
+        // The Mast Manager messages only role holders in another Space; the
+        // engine decides on the live designation. This is an early, clearer
+        // refusal only: delivery is checked again engine-side, so a reply
+        // without a verdict lets the send through to that check.
+        if origin.is_some_and(|o| o.personal_assistant) {
+            let reply = self
+                .mast
+                .agent_tool(agent_tool_names::PROJECT_SCOPE_CHATS, json!({ "mastManagerMessageTo": chat.id }))
+                .await?;
+            if reply["allowed"] == false {
+                let reason = reply["reason"].as_str().unwrap_or("refused: the Mast Manager may not message this chat");
+                anyhow::bail!("{reason}");
+            }
         }
         let caller = match origin {
             Some(origin) => Some(
@@ -2118,9 +2162,11 @@ impl Tools {
         args: ChatArgs,
     ) -> anyhow::Result<Value> {
         let chat = self.reach_chat(origin, &args.chat, Reach::Child).await?;
+        // The source lets the engine apply the Mast Manager's rule; a
+        // non-Run command is queued the same either way.
         let command_id = self
             .mast
-            .queue_command(&chat.id, &SessionCommandPayload::Interrupt {})
+            .queue_command_from(&chat.id, &SessionCommandPayload::Interrupt {}, origin.map(|o| o.chat_id.as_str()))
             .await?;
         Ok(json!({ "chatId": chat.id, "commandId": command_id }))
     }
@@ -2172,13 +2218,14 @@ impl Tools {
         }
         let command_id = self
             .mast
-            .queue_command(
+            .queue_command_from(
                 &chat.id,
                 &SessionCommandPayload::RespondInput {
                     request_id: request_id.clone(),
                     answers,
                     origin: mast_proto::TurnOrigin::Agent,
                 },
+                origin.map(|o| o.chat_id.as_str()),
             )
             .await?;
         Ok(json!({ "chatId": chat.id, "requestId": request_id, "commandId": command_id }))
@@ -2483,6 +2530,8 @@ impl Tools {
         };
         let admin = if origin.is_some_and(|o| o.personal_assistant) {
             " (the user's personal assistant chat; this is not the user's own message)"
+        } else if origin.is_some_and(|o| o.space_manager_space_id.is_some()) {
+            " (the Space's Space Manager chat; this is not the user's own message)"
         } else if origin.is_some_and(|o| o.admin_space_id.is_some()) {
             " (an admin chat, granted by Mikey; this is not Mikey's own message)"
         } else if origin.is_some_and(|o| o.manager_scope_item_id.is_some()) {

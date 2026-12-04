@@ -11,6 +11,10 @@ Crate: `crates/mcp` (`mast-mcp`). The protocol layer is hand-rolled
 2.0) — the repo already owns JSON-RPC framing for the Codex and ACP drivers and
 the stdio tool-server subset is tiny, so no SDK dependency was taken.
 
+Which tools a chat gets, and what it may do with them, depends on its role. See
+[Roles](guide/roles.md) for the six project roles, the Space Manager and the
+Mast Manager.
+
 ## Identity
 
 The engine injects this server into Claude Code, Codex and Cursor Runs of Chats that

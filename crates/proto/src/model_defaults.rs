@@ -60,7 +60,12 @@ impl LaunchRole {
         match kind {
             StandingRoleKind::Manager => Self::Manager,
             StandingRoleKind::Lead => Self::Lead,
+            StandingRoleKind::Coordinator => Self::Coordinator,
             StandingRoleKind::Assistant => Self::Assistant,
+            // A Space Manager takes the Manager tier's defaults.
+            StandingRoleKind::SpaceManager => Self::Manager,
+            StandingRoleKind::Reviewer => Self::Reviewer,
+            StandingRoleKind::Verifier => Self::Verifier,
         }
     }
 }

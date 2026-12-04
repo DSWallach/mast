@@ -139,10 +139,42 @@ fn workos_client_id_from_env() -> Option<String> {
 /// (docs/memory-plan.md §1). Pinned to mimalloc v2 in the workspace manifest —
 /// the crate's default v3 has the same pathology (churn retained as permanent
 /// RSS, ~6x glibc's growth on identical workloads, no idle recovery). Linux
-/// measured flat on glibc, so it keeps the system allocator.
+/// keeps glibc, tuned by `limit_malloc_arenas` and `spawn_malloc_trim`.
 #[cfg(target_os = "macos")]
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// glibc, Linux: by default every thread that contends gets its own arena (up
+/// to 8 per core), and memory freed in an arena stays there. The engine's
+/// allocation churn spread over its many threads then kept 2+ GiB resident
+/// (bug daf1a2fd). Two arenas cut peak RSS on a copy of a real profile from
+/// 912 MB to 375 MB and RSS after five minutes from 517 MB (still rising) to
+/// 259 MB. Runs before any thread starts. `MALLOC_ARENA_MAX`, or
+/// `glibc.malloc.arena_max` in `GLIBC_TUNABLES`, wins when set.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn limit_malloc_arenas() {
+    const ENGINE_MALLOC_ARENAS: libc::c_int = 2;
+    let tuned = std::env::var_os("GLIBC_TUNABLES")
+        .is_some_and(|tunables| tunables.to_string_lossy().contains("glibc.malloc.arena_max"));
+    if std::env::var_os("MALLOC_ARENA_MAX").is_none() && !tuned {
+        // SAFETY: mallopt only adjusts allocator parameters.
+        unsafe { libc::mallopt(libc::M_ARENA_MAX, ENGINE_MALLOC_ARENAS) };
+    }
+}
+
+/// Hand freed glibc heap pages back to the OS once a minute. glibc trims
+/// only the top of the main heap on free, so pages freed mid-heap or in a
+/// thread arena after a burst stay resident until something calls this.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn spawn_malloc_trim() {
+    let _ = std::thread::Builder::new().name("malloc-trim".into()).spawn(|| {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+            // SAFETY: malloc_trim only releases free heap memory.
+            unsafe { libc::malloc_trim(0) };
+        }
+    });
+}
 
 /// The build id scanned out of an installed binary by a running Mast (see
 /// `mast_ui::build_watch`). `#[used]` keeps it in the image.
@@ -218,12 +250,16 @@ fn mcp_config(peer: Option<String>) -> anyhow::Result<mast_mcp::McpConfig> {
 }
 
 fn main() -> anyhow::Result<()> {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    limit_malloc_arenas();
     let file_limit = raise_file_limit();
     mast_ui::build_watch::set_running_build(env!("MAST_BUILD_SHA"), env!("MAST_BUILD_GIT_DIR"));
     let cli = Cli::parse();
     // Classify before logging or either engine mode creates startup files.
     if cli.command.is_none() || matches!(cli.command, Some(Command::Headless)) {
         mast_ui::settings::UiSettings::load_for_startup(&paths::data_dir());
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        spawn_malloc_trim();
     }
     // Long-running modes log at info, one-shot CLI commands at warn (RUST_LOG
     // overrides either).

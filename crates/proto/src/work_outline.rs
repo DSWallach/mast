@@ -482,6 +482,9 @@ pub struct WorkItemView {
     /// nearest project at or above a Chat's item is its agent "project scope".
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_project: bool,
+    /// Explicit project coordination. An absent value uses Manager history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordination: Option<ProjectCoordination>,
     /// Project templates: the container where workers created by Chats on this
     /// project go (`workItems.workerDestinationId`), e.g. its "Tickets" child.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -539,7 +542,35 @@ pub struct WorkItemView {
     pub directive_auto_accept: bool,
 }
 
+/// The standing role a project is configured to use.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum ProjectCoordination {
+    #[default]
+    Off,
+    Manager { delegate: bool },
+    Coordinator,
+}
+
+impl ProjectCoordination {
+    pub fn infer(manager: Option<&crate::StandingRole>) -> Self {
+        if manager.is_some_and(|role| !role.chain.is_empty()) {
+            Self::Manager { delegate: false }
+        } else {
+            Self::Off
+        }
+    }
+}
+
 impl WorkItemView {
+    pub fn effective_coordination(&self, snapshot: &WorkOutlineSnapshot) -> ProjectCoordination {
+        if !self.is_project {
+            return ProjectCoordination::Off;
+        }
+        self.coordination.unwrap_or_else(|| {
+            ProjectCoordination::infer(snapshot.standing_role(crate::StandingRoleKind::Manager, &self.id))
+        })
+    }
     /// Whether Linear sync may still update `field`
     /// ([`crate::linear::SYNC_FIELD_TITLE`] / `SYNC_FIELD_DESCRIPTION`).
     pub fn follows_external_sync(&self, field: &str) -> bool {
@@ -1425,6 +1456,10 @@ pub struct WorkOutlineSnapshot {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub standing_roles: Vec<crate::StandingRole>,
+    /// Space Manager role id → the user chose to skip the bulk-change
+    /// confirmation. Only `true` entries; an older peer sends none (off).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub skip_bulk_confirmation: std::collections::BTreeMap<String, bool>,
 }
 
 impl WorkOutlineSnapshot {
@@ -1437,6 +1472,11 @@ impl WorkOutlineSnapshot {
         self.standing_roles
             .iter()
             .find(|role| role.role == kind && role.scope_item_id == item_id)
+    }
+
+    /// Whether the role `role_id` skips the bulk-change confirmation.
+    pub fn skips_bulk_confirmation(&self, role_id: &str) -> bool {
+        self.skip_bulk_confirmation.get(role_id).copied().unwrap_or(false)
     }
 
     /// The role `chat_id` currently holds at `item_id`, if any.
@@ -1549,6 +1589,7 @@ impl WorkOutlineSnapshot {
             && self.space_settings == other.space_settings
             && self.templates == other.templates
             && self.standing_roles == other.standing_roles
+            && self.skip_bulk_confirmation == other.skip_bulk_confirmation
     }
 
     /// The Linear issue reference of an item (provider `linear`, type
@@ -1857,6 +1898,9 @@ pub struct WorkItemChanges {
     /// Mark or unmark the item as a project (users only; absent = unchanged).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_project: Option<bool>,
+    /// Set project coordination. An absent patch preserves the stored mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordination: Option<ProjectCoordination>,
     /// Set or clear the project's worker destination (a live item inside the
     /// project's own subtree; users only; absent = unchanged).
     #[serde(default, skip_serializing_if = "FieldPatch::is_unchanged")]
@@ -1878,6 +1922,15 @@ pub struct UpdateWorkItemParams {
     pub work_item_id: String,
     #[serde(default)]
     pub changes: WorkItemChanges,
+    pub operation_id: String,
+}
+
+/// Set a project's coordination through the shared work item update path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetProjectCoordinationParams {
+    pub work_item_id: String,
+    pub coordination: ProjectCoordination,
     pub operation_id: String,
 }
 
@@ -2452,6 +2505,7 @@ pub struct SetLinearAssignedDestinationParams {
 pub enum WorkOutlineMutation {
     CreateWorkItem(CreateWorkItemParams),
     UpdateWorkItem(UpdateWorkItemParams),
+    SetProjectCoordination(SetProjectCoordinationParams),
     MoveWorkItem(MoveWorkItemParams),
     SetQueuePosition(SetQueuePositionParams),
     SetQueuePaused(SetQueuePausedParams),
@@ -2531,6 +2585,7 @@ impl WorkOutlineMutation {
         match self {
             Self::CreateWorkItem(p) => &p.operation_id,
             Self::UpdateWorkItem(p) => &p.operation_id,
+            Self::SetProjectCoordination(p) => &p.operation_id,
             Self::MoveWorkItem(p) => &p.operation_id,
             Self::SetQueuePosition(p) => &p.operation_id,
             Self::SetQueuePaused(p) => &p.operation_id,
@@ -2598,6 +2653,7 @@ impl WorkOutlineMutation {
         match self {
             Self::CreateWorkItem(_) => "createWorkItem",
             Self::UpdateWorkItem(_) => "updateWorkItem",
+            Self::SetProjectCoordination(_) => "setProjectCoordination",
             Self::MoveWorkItem(_) => "moveWorkItem",
             Self::SetQueuePosition(_) => "setQueuePosition",
             Self::SetQueuePaused(_) => "setQueuePaused",
@@ -3326,6 +3382,7 @@ mod tests {
             worker_destination: FieldPatch::Unchanged,
             task_spec: FieldPatch::Unchanged,
             template: FieldPatch::Unchanged,
+            coordination: None,
         };
         round_trip(
             &all,
@@ -3400,6 +3457,7 @@ mod tests {
                 external_sync_modified_fields: Vec::new(),
                 external_sync_state: None,
                 is_project: false,
+                coordination: None,
                 worker_destination_id: None,
                 model_defaults: Default::default(),
                 queue_order_key: None,
@@ -3477,6 +3535,7 @@ mod tests {
             space_settings: Default::default(),
             templates: Vec::new(),
             standing_roles: Vec::new(),
+            skip_bulk_confirmation: Default::default(),
         };
         let actor_json =
             json!({"kind":"agent","deviceId":"dev-1","chatId":"chat-1","messageId":"msg-1"});
@@ -3649,6 +3708,7 @@ mod tests {
             state: crate::StandingRoleState::Idle,
             worker_model: None,
             read_only: None,
+            disabled_at_ms: None,
         };
         let mut a = WorkOutlineSnapshot::unavailable("s", true, 1);
         a.standing_roles = vec![role.clone()];
@@ -3665,6 +3725,64 @@ mod tests {
         let mut same = a.clone();
         same.revision = 9;
         assert!(a.same_content_as(&same));
+    }
+
+    fn project_manager_role(chain: &[&str]) -> crate::StandingRole {
+        crate::StandingRole {
+            id: "manager:p".into(),
+            role: crate::StandingRoleKind::Manager,
+            scope_item_id: "p".into(),
+            current_chat_id: chain.last().map(|chat| (*chat).to_owned()),
+            chain: chain.iter().map(|chat| (*chat).to_owned()).collect(),
+            fallback_chain: Vec::new(),
+            state: crate::StandingRoleState::Idle,
+            worker_model: None,
+            read_only: None,
+            disabled_at_ms: None,
+        }
+    }
+
+    #[test]
+    fn project_coordination_inference_table() {
+        let project: WorkItemView =
+            serde_json::from_value(json!({"id": "p", "spaceId": "s", "isProject": true})).unwrap();
+        let mut snapshot = WorkOutlineSnapshot::unavailable("s", true, 1);
+        // No role, or a role that never had a chat: Off.
+        assert_eq!(project.effective_coordination(&snapshot), ProjectCoordination::Off);
+        snapshot.standing_roles = vec![project_manager_role(&[])];
+        assert_eq!(project.effective_coordination(&snapshot), ProjectCoordination::Off);
+        // A role with a chain: Manager, without delegation.
+        snapshot.standing_roles = vec![project_manager_role(&["c1", "c2"])];
+        assert_eq!(project.effective_coordination(&snapshot), ProjectCoordination::Manager { delegate: false });
+        // An explicit mode wins over the role, Off included.
+        for explicit in [
+            ProjectCoordination::Off,
+            ProjectCoordination::Coordinator,
+            ProjectCoordination::Manager { delegate: true },
+        ] {
+            let chosen = WorkItemView { coordination: Some(explicit), ..project.clone() };
+            assert_eq!(chosen.effective_coordination(&snapshot), explicit, "{explicit:?}");
+        }
+        // A plain item is Off whatever it stores.
+        let plain = WorkItemView { is_project: false, coordination: Some(ProjectCoordination::Coordinator), ..project };
+        assert_eq!(plain.effective_coordination(&snapshot), ProjectCoordination::Off);
+    }
+
+    #[test]
+    fn older_peer_decodes_project_coordination_snapshot() {
+        let mut project: WorkItemView =
+            serde_json::from_value(json!({"id": "p", "spaceId": "s", "isProject": true})).unwrap();
+        project.coordination = Some(ProjectCoordination::Coordinator);
+        let mut snapshot = WorkOutlineSnapshot::unavailable("s", true, 1);
+        snapshot.items = vec![project];
+        snapshot.standing_roles = vec![project_manager_role(&["c1"])];
+        let mut wire = serde_json::to_value(&snapshot).unwrap();
+        assert_eq!(wire["items"][0]["coordination"], json!({"kind": "coordinator"}));
+        // A peer from before project coordination sends no `coordination`.
+        wire["items"][0].as_object_mut().unwrap().remove("coordination");
+        let old: WorkOutlineSnapshot = serde_json::from_value(wire).unwrap();
+        assert_eq!(old.items[0].coordination, None);
+        assert_eq!(old.items[0].effective_coordination(&old), ProjectCoordination::Manager { delegate: false });
     }
 
     #[test]
@@ -3858,6 +3976,7 @@ mod tests {
                     worker_destination: FieldPatch::Unchanged,
                     task_spec: FieldPatch::Unchanged,
                     template: FieldPatch::Unchanged,
+                    coordination: None,
                 },
                 operation_id: "op".into(),
             }),
@@ -4200,4 +4319,24 @@ mod tests {
         let item = WorkOutlineMutation::SetRoleModelDefault(p).operation_id().to_owned();
         assert_eq!(item, "op");
     }
+
+    #[test]
+    fn an_older_peer_snapshot_reads_the_bulk_choice_as_off() {
+        // T11: a peer without `skipBulkConfirmation` decodes to an empty map,
+        // so the Space Manager's switch shows off.
+        let older: WorkOutlineSnapshot = serde_json::from_value(serde_json::json!({
+            "spaceId": "space",
+            "standingRoles": [{"id": "spaceManager:space", "role": "spaceManager", "scopeItemId": "space", "chain": [], "fallbackChain": [], "state": "idle"}],
+        }))
+        .unwrap();
+        assert!(older.skip_bulk_confirmation.is_empty());
+        assert!(!older.skips_bulk_confirmation("spaceManager:space"));
+        let mut newer = older.clone();
+        newer.skip_bulk_confirmation.insert("spaceManager:space".into(), true);
+        let wire = serde_json::to_value(&newer).unwrap();
+        assert_eq!(wire["skipBulkConfirmation"]["spaceManager:space"], true);
+        assert!(serde_json::from_value::<WorkOutlineSnapshot>(wire).unwrap().skips_bulk_confirmation("spaceManager:space"));
+        assert!(serde_json::to_value(&older).unwrap().get("skipBulkConfirmation").is_none(), "empty is omitted");
+    }
+
 }

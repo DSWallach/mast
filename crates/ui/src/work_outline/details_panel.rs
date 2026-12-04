@@ -16,7 +16,7 @@
 //! (`details_instructions.rs`). Instruction edits save only on an explicit
 //! Save; Cancel discards the draft; closing, switching items, or Escape with
 //! an unsaved draft asks "Keep Editing / Discard" first.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui::{
@@ -59,8 +59,17 @@ mod pr_sync_section;
 #[path = "details_friction.rs"]
 mod friction_section;
 
+#[path = "details_tab.rs"]
+mod tab_section;
+
+#[path = "details_space_manager.rs"]
+mod space_manager_section;
+
 #[path = "details_swarm.rs"]
 mod swarm_section;
+
+#[path = "details_role_tree.rs"]
+mod role_tree_section;
 #[cfg(feature = "snapshot")]
 pub(crate) use swarm_section::preview_snapshot as swarm_preview_snapshot;
 
@@ -211,6 +220,12 @@ pub(crate) enum DetailsEvent {
         space_id: String,
         item_id: String,
     },
+    /// "Set Lead… / Set Coordinator…" on this item (the shell opens the dialog).
+    SetRole {
+        space_id: String,
+        item_id: String,
+        choice: super::set_role::RoleChoice,
+    },
     /// Start a Chat in this work item (Milestone 3).
     StartChat {
         space_id: String,
@@ -318,6 +333,9 @@ pub(crate) struct WorkItemDetails {
     pub(crate) panel_surface: bool,
     state: Entity<AppState>,
     shell: WeakEntity<Shell>,
+    /// Space settings → Roles → Space Manager: the card, made on first draw
+    /// of the Space root and kept so a call in flight survives a redraw.
+    pub(super) space_manager_card: Option<Entity<crate::settings::space_manager::SpaceManagerSettings>>,
     pub(crate) space_id: String,
     pub(crate) item_id: String,
     snapshot: Option<Arc<WorkOutlineSnapshot>>,
@@ -352,6 +370,19 @@ pub(crate) struct WorkItemDetails {
     resync_busy: bool,
     /// The one instruction being written or edited (explicit Save/Cancel).
     pub(crate) instruction_draft: Option<InstructionDraft>,
+    /// The right-pane Details tab's copy: no close button or breadcrumb, the
+    /// sections in the tab's order (`details_tab.rs`).
+    embedded: bool,
+    /// The chat the Details tab sits beside: its role colours the header.
+    pub(crate) role_chat_id: Option<String>,
+    /// The Details tab's sections that need attention this frame (beyond a
+    /// renderer's own forcing rule); they open unless the user closed them.
+    tab_attention: HashSet<&'static str>,
+    /// The attention episode of each section in `tab_attention` this frame
+    /// (Details C): a fold made during one episode does not hide the next.
+    tab_episode: HashMap<&'static str, u64>,
+    /// The draft text this surface last saw in the shared store.
+    draft_seen: Option<String>,
     instruction_input: Entity<ComposerInput>,
     pr_review_input: Entity<ComposerInput>,
     pr_self_review_input: Entity<ComposerInput>,
@@ -645,6 +676,7 @@ impl WorkItemDetails {
         Self {
             state,
             shell,
+            space_manager_card: None,
             space_id,
             item_id,
             snapshot: None,
@@ -665,6 +697,11 @@ impl WorkItemDetails {
             in_flight: HashSet::new(),
             error: None,
             instruction_draft: None,
+            embedded: false,
+            role_chat_id: None,
+            tab_attention: HashSet::new(),
+            tab_episode: HashMap::new(),
+            draft_seen: None,
             instruction_input,
             pr_review_input,
             pr_self_review_input,
@@ -747,9 +784,18 @@ impl WorkItemDetails {
         &mut self,
         snapshot: Option<Arc<WorkOutlineSnapshot>>,
         chats: Arc<Vec<OutlineChat>>,
-    ) {
-        self.snapshot = snapshot;
-        self.chats = chats;
+    ) -> bool {
+        let same_snapshot = match (&self.snapshot, &snapshot) {
+            (Some(old), Some(new)) => Arc::ptr_eq(old, new),
+            (None, None) => true,
+            _ => false,
+        };
+        let changed = !same_snapshot || *self.chats != *chats;
+        if changed {
+            self.snapshot = snapshot;
+            self.chats = chats;
+        }
+        changed
     }
 
     pub(crate) fn details_focus(&self) -> &FocusHandle {
@@ -826,6 +872,7 @@ impl WorkItemDetails {
                 let discarded = weak
                     .update(cx, |this, cx| {
                         this.discard_drafts();
+                        this.clear_shared_draft(cx);
                         cx.notify();
                     })
                     .is_ok();
@@ -1284,6 +1331,7 @@ impl Render for WorkItemDetails {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx).clone();
         self.sync_skill_sources(cx);
+        self.sync_shared_draft(cx);
         let shell_frame = crate::components::outline_details_frame(&theme)
             .when(self.panel_surface, |el| el.bg(theme.panel_bg()))
             .track_focus(&self.focus)
@@ -1302,7 +1350,7 @@ impl Render for WorkItemDetails {
                     if this.instruction_draft_dirty(cx) {
                         this.confirm_discard(cx, |_| {});
                     } else {
-                        this.instruction_draft = None;
+                        this.cancel_instruction(cx);
                     }
                 } else if this.proposal_review.is_some() {
                     if this.proposal_review_dirty(cx) {
@@ -1335,6 +1383,10 @@ impl Render for WorkItemDetails {
             .on_click(cx.listener(|this, _, _, cx| this.request_close(cx)));
         self.watch_directives_focus(window, cx);
         if self.is_space_root() {
+            // The Space Manager's chat shows its Details tab on the Space root.
+            if self.embedded {
+                return self.render_space_manager_details(shell_frame, &theme, cx);
+            }
             return self.render_space_root(shell_frame, close, &theme, cx);
         }
         let Some(item) = self.item().cloned() else {
@@ -1345,6 +1397,9 @@ impl Render for WorkItemDetails {
                 );
         };
         let snapshot = self.snapshot.clone().expect("item implies snapshot");
+        if self.embedded {
+            return self.render_details_tab(shell_frame, &item, &snapshot, &theme, window, cx);
+        }
         let header = self.render_breadcrumb_header(&item, &snapshot, close, &theme, cx);
         let title = self.render_title(&item, &theme, cx);
         let title_synced = self.linear_sync_marker(&item, &snapshot, mast_proto::linear::SYNC_FIELD_TITLE, &theme);
@@ -1469,6 +1524,7 @@ mod manager_settings_tests {
             state: StandingRoleState::Idle,
             worker_model: None,
             read_only: None,
+            disabled_at_ms: None,
         }
     }
 

@@ -104,10 +104,11 @@ pub(crate) fn plan_instantiation(
                     operation_id: op.clone(),
                 })
             }
-            InstantiationStep::MarkProject { path_id } => update(
+            InstantiationStep::MarkProject { path_id, coordination } => update(
                 item(path_id),
                 WorkItemChanges {
                     is_project: Some(true),
+                    coordination: *coordination,
                     ..Default::default()
                 },
                 op,
@@ -302,6 +303,7 @@ mod tests {
             title: title.into(),
             description: None,
             is_project: false,
+            coordination: None,
             is_worker_destination: false,
             instructions: Vec::new(),
             children,

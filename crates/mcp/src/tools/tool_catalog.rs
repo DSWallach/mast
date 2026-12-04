@@ -108,7 +108,7 @@ pub(super) fn catalog() -> Vec<ToolDef> {
                 "properties": {
                     "idempotency_key": { "type": "string", "description": "Stable key for this request (required inside a Mast chat). The same key returns the same chat; a new chat needs a new key." },
                     "newChat": { "type": "boolean", "default": false, "description": "Start a separate assignment (a reviewer or a parallel worker) instead of reusing or continuing the item's existing worker. Without it, a worker of yours that stopped is continued as a hand-off that keeps its assignment, worktree and settings." },
-                    "standingRole": { "type": "string", "enum": ["lead", "manager"], "description": "Manager only: start the child as a Lead of workItemId, or as the Manager of a project under yours." },
+                    "standingRole": { "type": "string", "enum": ["lead", "coordinator", "manager"], "description": "Manager or Lead: start the child as the Lead (lead) or Coordinator of workItemId. Manager only: start the child as the Manager of a project under yours (manager)." },
                     "role": { "type": "string", "enum": ["verifier", "reviewer"], "description": "Start a review chat on the narrower Verifier tool catalog; needs workItemId." },
                     "peer": { "type": "string", "description": "With standingRole lead: run the Lead on this paired device (its saved name). Your engine counts it with your local Leads and checks its lease, then creates it there; send its first prompt with the paired device's send_message." },
                     "peerProject": { "type": "string", "description": "With peer: the Space id on the paired device (its list_projects)." },
@@ -575,7 +575,7 @@ pub(super) fn work_outline_catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: agent_tool_names::ADMIN,
-            description: "ADMIN CHATS AND PROJECT MANAGER CHATS ONLY (the user grants admin per chat and Space, with an expiry; a project manager holds this for its project with no expiry; refused otherwise). A project manager is limited to items and chats inside its own project: it cannot create at, move out of, or touch anything beyond the project subtree, cannot move, archive or re-flag the project item itself, and has no instruction-proposal steps. Batch of outline changes anywhere in your granted Space, attributed to you as an admin chat and undoable per turn by the user. Child template rules are managed with template_set and applied with template_apply. A project is an outline item marked as a project. steps[] ops: create{parentId?,title,description?,status?,ref?} rename{itemId,title} describe{itemId,description|null} move{itemId,parentId|null,position?} group{title,itemIds[],parentId?} status{itemId,status} archive{itemId} restore{itemId} project{itemId,isProject} destination{itemId,destinationId|null} convert_to_project{itemId,destinationId?} assign_chat{chatId,itemId|null} instruction_add{itemId|null,text} instruction_edit{instructionId,text} instruction_remove{instructionId} proposal_accept{proposalId,text?} proposal_dismiss{proposalId,reason?} resolve_request{requestId,note?} template_set{itemId,template|null} template_apply{itemId}; `$ref` names an item an earlier step created. dryRun:true previews. Over 10 steps nothing runs: you get a preview plus confirmToken and an \"Approve bulk change\" Required Action; wait for the user to resolve it themself, then repeat the SAME steps with confirmToken (30 min, one use). {read:true,maxDepth?} lists the Space tree, open requests and proposals. Never reaches other Spaces, Linear/GitHub, or irreversible deletes. Required: idempotencyKey.",
+            description: "ADMIN CHATS AND PROJECT MANAGER CHATS ONLY (the user grants admin per chat and Space, with an expiry; a project manager holds this for its project with no expiry; refused otherwise). A project manager is limited to items and chats inside its own project: it cannot create at, move out of, or touch anything beyond the project subtree, cannot move, archive or re-flag the project item itself, and has no instruction-proposal steps. Batch of outline changes anywhere in your granted Space, attributed to you as an admin chat and undoable per turn by the user. Child template rules are managed with template_set and applied with template_apply. A project is an outline item marked as a project. steps[] ops: create{parentId?,title,description?,status?,ref?} rename{itemId,title} describe{itemId,description|null} move{itemId,parentId|null,position?} group{title,itemIds[],parentId?} status{itemId,status} archive{itemId} restore{itemId} project{itemId,isProject} destination{itemId,destinationId|null} convert_to_project{itemId,destinationId?} assign_chat{chatId,itemId|null} instruction_add{itemId|null,text} instruction_edit{instructionId,text} instruction_remove{instructionId} proposal_accept{proposalId,text?} proposal_dismiss{proposalId,reason?} resolve_request{requestId,note?} template_set{itemId,template|null} template_apply{itemId}. Submit setProjectCoordination{workItemId,coordination,operationId,userMessageId?} as a single step. Supply the user message ID for an exact request or retry the same operation after the user approves its Required Action. `$ref` names an item an earlier step created. dryRun:true previews. Over 10 steps nothing runs: you get a preview plus confirmToken and an \"Approve bulk change\" Required Action; wait for the user to resolve it themself, then repeat the SAME steps with confirmToken (30 min, one use). {read:true,maxDepth?} lists the Space tree, open requests and proposals. Never reaches other Spaces, Linear/GitHub, or irreversible deletes. Required: idempotencyKey.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1034,22 +1034,28 @@ pub(crate) fn tool_visible(role: Option<AgentRoleProfile>, name: &str) -> bool {
         // Declared once in `work_outline_catalog`; visible to coordinators only.
         "quota_status" => matches!(
             role,
-            Some(AgentRoleProfile::Manager | AgentRoleProfile::Lead)
+            Some(AgentRoleProfile::Manager | AgentRoleProfile::Lead | AgentRoleProfile::Coordinator)
         ),
         // Orchestrators move workers; a Worker or Verifier never sees it.
         agent_tool_names::SWAP_WORKER => matches!(
             role,
-            Some(AgentRoleProfile::Manager | AgentRoleProfile::Lead)
+            Some(AgentRoleProfile::Manager | AgentRoleProfile::Lead | AgentRoleProfile::Coordinator)
         ),
         // Worker and Verifier sets only; coordinators read the whole plan.
         agent_tool_names::CONTEXT_READ_SLICE => !matches!(
             role,
-            Some(AgentRoleProfile::Manager | AgentRoleProfile::Lead | AgentRoleProfile::Admin)
+            Some(
+                AgentRoleProfile::Manager
+                    | AgentRoleProfile::Lead
+                    | AgentRoleProfile::Coordinator
+                    | AgentRoleProfile::Admin
+                    | AgentRoleProfile::SpaceManager
+            )
         ),
         _ if worker_catalog(role) => WORKER_TOOLS.contains(&name),
         name if matches!(
             role,
-            Some(AgentRoleProfile::Lead | AgentRoleProfile::Manager)
+            Some(AgentRoleProfile::Lead | AgentRoleProfile::Manager | AgentRoleProfile::Coordinator)
         ) =>
         {
             name != mast_proto::mast_management::TOOL

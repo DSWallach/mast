@@ -6,6 +6,11 @@ impl Overview {
             .update(cx, |outline, cx| outline.set_compact_single_chat(value, cx));
     }
 
+    pub(crate) fn set_combine_role_with_item(&mut self, value: bool, cx: &mut Context<Self>) {
+        self.outline
+            .update(cx, |outline, cx| outline.set_combine_role_with_item(value, cx));
+    }
+
     pub(crate) fn set_pinned_always_visible(&mut self, value: bool, cx: &mut Context<Self>) {
         self.outline
             .update(cx, |outline, cx| outline.set_pinned_always_visible(value, cx));

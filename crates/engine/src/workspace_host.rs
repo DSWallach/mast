@@ -274,6 +274,8 @@ struct WorkspaceHostInner {
     /// Whether briefing rows may be written (`briefing-v1` advertised; see
     /// [`BRIEFING_NOT_ENABLED`]).
     briefing_writes: std::sync::atomic::AtomicBool,
+    /// Test hook: `reparent_chat_children` fails while set.
+    fail_reparent: std::sync::atomic::AtomicBool,
 }
 
 /// The refusal for any briefing row write while this build does not
@@ -296,7 +298,19 @@ fn check_manager_handoff_reservation(
     scope: Option<&str>,
 ) -> Result<(), String> {
     let Some(scope) = scope else { return Ok(()) };
-    let kind = mast_proto::StandingRoleKind::Manager;
+    check_standing_handoff_reservation(doc, mast_proto::StandingRoleKind::Manager, from, to, operation, scope)
+}
+
+/// `from` still holds the `kind` role on `scope`, the reservation for `to`
+/// under `operation` is the saved one, and `from` is not archived.
+fn check_standing_handoff_reservation(
+    doc: &RegistryDoc,
+    kind: mast_proto::StandingRoleKind,
+    from: &str,
+    to: &str,
+    operation: &str,
+    scope: &str,
+) -> Result<(), String> {
     let owns_role = doc.standing_role_chat(kind, scope).as_deref() == Some(from);
     let owns_reservation = doc
         .pending_standing_hand_off(kind, scope)
@@ -311,7 +325,10 @@ fn check_manager_handoff_reservation(
         .is_some_and(|chat| !chat.archived);
     if !owns_role || !owns_reservation || !active {
         return Err(
-            "The Manager role or its saved reservation changed before handoff could commit".into(),
+            format!(
+                "The {} role or its saved reservation changed before handoff could commit",
+                if kind == mast_proto::StandingRoleKind::SpaceManager { "Space Manager" } else { "Manager" },
+            ),
         );
     }
     Ok(())
@@ -565,6 +582,7 @@ impl WorkspaceHost {
                 approval_proposals: Default::default(),
                 local_authority: std::sync::atomic::AtomicBool::new(local_authority),
                 briefing_writes: std::sync::atomic::AtomicBool::new(mast_proto::capabilities::briefing_enabled()),
+                fail_reparent: std::sync::atomic::AtomicBool::new(false),
             }),
         };
         // Persist immediately: after this boot the migration source is never
@@ -985,6 +1003,29 @@ impl WorkspaceHost {
         Ok(self.read(|doc| doc.read_chats())?)
     }
 
+    pub fn standing_role_completion_notified(&self, role: mast_proto::StandingRoleKind, scope_item_id: &str) -> bool {
+        self.read(|doc| doc.standing_role_completion_notified(role, scope_item_id))
+    }
+
+    pub fn set_standing_role_completion_notified(&self, role: mast_proto::StandingRoleKind, scope_item_id: &str, notified: bool) -> Result<(), String> {
+        self.mutate(|doc| doc.set_standing_role_completion_notified(role, scope_item_id, notified))
+    }
+
+    /// Re-parent `from`'s children under `to` without hand-off provenance.
+    pub fn reparent_chat_children(&self, from: &str, to: &str) -> Result<Vec<String>, String> {
+        if self.inner.fail_reparent.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("injected re-parent failure".into());
+        }
+        self.mutate(|doc| Ok(doc.reparent_chat_children(from, to)))
+    }
+
+    /// Make `reparent_chat_children` fail until cleared. For tests of that
+    /// error path.
+    #[doc(hidden)]
+    pub fn set_fail_reparent_chat_children(&self, fail: bool) {
+        self.inner.fail_reparent.store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Point `chat_id` at `new_parent` (`None` detaches it); see
     /// `RegistryDoc::set_chat_parent`. `Ok(false)` when nothing changed.
     pub fn set_chat_parent(&self, chat_id: &str, new_parent: Option<&str>, actor: &str, at_ms: i64) -> Result<bool, String> {
@@ -1110,7 +1151,75 @@ impl WorkspaceHost {
         self.read(|doc| doc.chat_is_lead(chat_id)) || self.peer_lead_item(chat_id).is_some()
     }
 
-    /// Whether `chat_id` is a Manager whose runs are read-only right now.
+    /// Whether `chat_id` is, or is about to become, a Space Manager.
+    pub fn chat_is_space_manager(&self, chat_id: &str) -> bool {
+        self.read(|doc| doc.chat_is_space_manager(chat_id))
+    }
+
+    /// Whether `chat_id` ever held a Space Manager role (on or off).
+    pub fn chat_was_space_manager(&self, chat_id: &str) -> bool {
+        self.read(|doc| doc.chat_was_space_manager(chat_id))
+    }
+
+    /// The Space `chat_id` administers as its Space Manager right now.
+    pub fn space_manager_space_of_chat(&self, chat_id: &str) -> Option<String> {
+        self.read(|doc| doc.space_manager_space_of_chat(chat_id))
+    }
+
+    /// The Space Manager's instruction entries (built-in role text, then the
+    /// Space root's own), for the envelope its first prompt carries.
+    pub fn space_manager_instruction_entries(&self, space_id: &str) -> Vec<mast_proto::InstructionRevisionEntry> {
+        self.read(|doc| doc.space_manager_instruction_entries(space_id))
+    }
+
+    /// The Space's Space Manager row, on or off.
+    pub fn space_manager(&self, space_id: &str) -> Option<mast_proto::StandingRole> {
+        self.read(|doc| doc.space_manager(space_id))
+    }
+
+    /// Whether the user lets this Space's Space Manager skip the bulk-change
+    /// confirmation.
+    pub fn space_manager_skips_bulk_confirmation(&self, space_id: &str) -> bool {
+        self.read(|doc| doc.space_manager_skips_bulk_confirmation(space_id))
+    }
+
+    /// Turn the Space's Space Manager on or off (see
+    /// `RegistryDoc::set_space_manager_enabled`), saved before it returns.
+    pub fn set_space_manager_enabled(
+        &self,
+        space_id: &str,
+        enabled: bool,
+        operation_id: &str,
+    ) -> Result<mast_doc::registry::SpaceManagerToggle, String> {
+        let toggle = self.mutate(|doc| doc.set_space_manager_enabled(space_id, enabled, operation_id))?;
+        self.persist_registry_now().map_err(|e| e.to_string())?;
+        Ok(toggle)
+    }
+
+    /// Record the user's bulk-confirmation choice for the Space Manager.
+    pub fn set_space_manager_skip_bulk_confirmation(
+        &self,
+        space_id: &str,
+        skip: bool,
+        operation_id: &str,
+    ) -> Result<(), String> {
+        self.mutate(|doc| doc.set_space_manager_skip_bulk_confirmation(space_id, skip, operation_id))?;
+        self.persist_registry_now().map_err(|e| e.to_string())
+    }
+
+    /// Turn-offs of Space Managers in Spaces this device owns, not acted on yet.
+    pub fn space_manager_disables_pending(&self) -> Vec<mast_doc::registry::SpaceManagerDisablePending> {
+        let device = self.device_id().to_owned();
+        self.read(|doc| doc.space_manager_disables_pending(&device))
+    }
+
+    /// Record that this owner acted on the Space Manager turn-off.
+    pub fn mark_space_manager_disable_handled(&self, space_id: &str, disabled_at_ms: i64) -> Result<(), String> {
+        self.mutate(|doc| doc.mark_space_manager_disable_handled(space_id, disabled_at_ms))
+    }
+
+    /// Whether `chat_id` is a Manager whose runs are read-only right now (a
+    /// Space Manager always is).
     pub fn manager_runs_read_only(&self, chat_id: &str) -> bool {
         self.read(|doc| doc.manager_runs_read_only(chat_id))
     }
@@ -1161,6 +1270,37 @@ impl WorkspaceHost {
             return Err("a role can only be adopted on the chat's own host".into());
         }
         self.mutate(|doc| doc.adopt_standing_role(role, scope_item_id, chat_id, fallback_chain))
+    }
+
+    pub(crate) fn adopt_project_manager(
+        &self,
+        item_id: &str,
+        chat_id: &str,
+    ) -> Result<mast_proto::StandingRole, String> {
+        self.mutate(|doc| {
+            if !doc.chat(chat_id).ok().flatten().is_some_and(|chat| chat.device_id == self.device_id()) {
+                return Err("a role can only be adopted on the chat's own host".into());
+            }
+            doc.check_project_manager_start(item_id).map_err(|error| error.to_wire_message())?;
+            doc.adopt_standing_role(mast_proto::StandingRoleKind::Manager, item_id, chat_id, &[])
+        })
+    }
+
+    /// Put an existing chat into an item role and move it under its parent
+    /// role's chat, in one registry batch (see `RegistryDoc::adopt_item_role`).
+    pub(crate) fn adopt_item_role(
+        &self,
+        role: mast_proto::StandingRoleKind,
+        item_id: &str,
+        chat_id: &str,
+        parent_chat_id: Option<&str>,
+    ) -> Result<mast_proto::StandingRole, String> {
+        self.mutate(|doc| {
+            if !doc.chat(chat_id).ok().flatten().is_some_and(|chat| chat.device_id == self.device_id()) {
+                return Err("a role can only be adopted on the chat's own host".into());
+            }
+            doc.adopt_item_role(role, item_id, chat_id, parent_chat_id)
+        })
     }
 
     /// Adopt the role's provisional first-start chat and clear its marker in
@@ -1361,6 +1501,22 @@ impl WorkspaceHost {
     ) -> Result<Option<mast_proto::StandingRole>, String> {
         self.mutate(|doc| {
             check_manager_handoff_reservation(doc, from, to, operation, manager_scope)?;
+            doc.rotate_standing_role_for_chat(from, to)
+        })
+    }
+
+    /// [`Self::rotate_standing_role_for_handoff`] for a Space Manager: the
+    /// rotation commits only while `from` still holds the Space's role and
+    /// the reservation `operation` made for `to`.
+    pub(crate) fn rotate_space_manager_for_handoff(
+        &self,
+        from: &str,
+        to: &str,
+        operation: &str,
+        space_id: &str,
+    ) -> Result<Option<mast_proto::StandingRole>, String> {
+        self.mutate(|doc| {
+            check_standing_handoff_reservation(doc, mast_proto::StandingRoleKind::SpaceManager, from, to, operation, space_id)?;
             doc.rotate_standing_role_for_chat(from, to)
         })
     }
@@ -2574,6 +2730,19 @@ impl WorkspaceHost {
         self.read(|doc| doc.work_item_space(work_item_id))
     }
 
+    pub(crate) fn work_item_has_explicit_coordination(&self, id: &str) -> bool {
+        self.registry_row(mast_doc::work_outline::KIND_WORK_ITEMS, id)
+            .is_some_and(|row| row.fields.get("coordination").is_some_and(|mode| !mode.is_null()))
+    }
+
+    pub(crate) fn validate_project_coordination(&self, item_id: &str, mode: mast_proto::ProjectCoordination) -> Result<(), mast_proto::WorkOutlineError> {
+        self.read(|doc| doc.validate_project_coordination(item_id, mode))
+    }
+
+    pub(crate) fn coordination_approval(&self, id: &str) -> Option<mast_proto::UserActionRequestView> {
+        self.read(|doc| doc.user_action_request(id))
+    }
+
     pub(crate) fn prepare_launch_instruction_revision(
         &self,
         params: &mast_proto::CreateInstructionRevisionParams,
@@ -2990,6 +3159,13 @@ impl WorkspaceHost {
                     "An archived chat cannot start new work".into(),
                 ));
             }
+            // A Space Manager works across its Space and is never filed
+            // under one item, before, during or after holding the role.
+            if doc.chat_is_space_manager(chat_id) || doc.chat_was_space_manager(chat_id) {
+                return Err(EngineError::Other(
+                    "A Space Manager chat has no work item".into(),
+                ));
+            }
             let space_id = match chat.space_id.as_deref() {
                 Some(id) => id.to_owned(),
                 None => {
@@ -3142,6 +3318,12 @@ impl WorkspaceHost {
     /// Record how the chat was launched, once. Later calls leave the first
     /// value in place. Returns whether this call wrote it.
     pub fn set_chat_launch_role_if_absent(&self, chat_id: &str, role: mast_proto::LaunchRole) -> Result<bool, EngineError> {
+        // A no-op write would still bump the change counter and wake every
+        // list watcher; only a missing row or a recorded role is skipped.
+        let row = self.registry_row(mast_doc::KIND_CHATS, chat_id);
+        if row.as_ref().is_none_or(|row| row.fields.contains_key("launchRole")) {
+            return Ok(false);
+        }
         Ok(self.mutate(|doc| doc.set_chat_launch_role_if_absent(chat_id, role.as_str()))?)
     }
 
@@ -3330,6 +3512,13 @@ impl WorkspaceHost {
             _ => (None, None),
         };
         self.mutate(|doc| {
+            if let Some(scope) = provisional.as_deref().and_then(|tag| {
+                let prefix = mast_proto::standing_role_provisional_tag(mast_proto::StandingRoleKind::Manager, "");
+                tag.strip_prefix(&prefix).and_then(|rest| rest.split('|').next())
+            }) {
+                doc.check_project_manager_start(scope)
+                    .map_err(|error| mast_doc::DocError::Schema(error.to_wire_message()))?;
+            }
             doc.upsert_chat(&Chat {
                 id: chat_id.to_string(),
                 device_id: host_device.clone(),
@@ -3361,6 +3550,7 @@ impl WorkspaceHost {
                     .map(|task| task.task_name.clone()),
                 scheduled_task_info,
                 standing_role_successor: provisional.clone(),
+                launch_role: None,
                 hand_off_from: None,
                 space_id: space.as_ref().map(|s| s.id.clone()),
                 last_seen_at: None,
@@ -3426,6 +3616,7 @@ impl WorkspaceHost {
             scheduled_task: None,
             scheduled_task_info: None,
             standing_role_successor: None,
+            launch_role: None,
             hand_off_from: None,
             linked_pr_url: None,
             linked_pr_source: None,
@@ -3497,6 +3688,7 @@ impl WorkspaceHost {
             scheduled_task: None,
             scheduled_task_info: None,
             standing_role_successor: None,
+            launch_role: None,
             hand_off_from: None,
             linked_pr_url: None,
             linked_pr_source: None,

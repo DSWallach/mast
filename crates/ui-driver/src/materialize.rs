@@ -702,15 +702,21 @@ pub(crate) async fn materialize_engine(
             )
             .map_err(|e| e.to_string())?;
     }
-    for chat in &world.chats {
+    for (index, chat) in world.chats.iter().enumerate() {
         let cwd = worktree_path(scratch, &chat.worktree);
+        // `roles-details-tab`: the Lead started chat 3 (its Reviewer, which shows "Reports to") and
+        // chat 2 (its Verifier); `seed_details_tab_tree` records their launch roles.
+        let under_lead = [SmallWorld::ROLES_DETAILS_TAB_REPORT, SmallWorld::ROLES_DETAILS_TAB_VERIFIER];
+        let parent = (world.preset == SmallWorld::ROLES_DETAILS_TAB && under_lead.contains(&index))
+            .then(|| world.chats[SmallWorld::ROLES_DETAILS_TAB_CHAT].id.clone());
         core.workspace
-            .create_chat(
+            .create_chat_with_parent(
                 &chat.id,
                 Some(&chat.space_id),
                 None,
                 None,
                 Some(cwd.to_string_lossy().into_owned()),
+                parent,
             )
             .map_err(|e| e.to_string())?;
         core.workspace
@@ -881,10 +887,195 @@ pub(crate) async fn materialize_engine(
     if world.preset == SmallWorld::HANDOFF_DIRECTIVES {
         seed_directives(core, &client, world).await?;
     }
+    if world.preset == SmallWorld::ROLES_DETAILS_TAB {
+        let item = &world.items[SmallWorld::ROLES_DETAILS_TAB_ITEM];
+        let chat = &world.chats[SmallWorld::ROLES_DETAILS_TAB_CHAT];
+        core.workspace
+            .adopt_standing_role(mast_proto::StandingRoleKind::Lead, &item.id, &chat.id, &[])
+            .map_err(|error| format!("adopting the Lead role: {error}"))?;
+        seed_details_tab_tree(core, &client, world).await?;
+    }
+    if world.preset == SmallWorld::ROLES_ROWS
+        || world.preset == SmallWorld::SPACE_MANAGER
+        || world.preset == SmallWorld::SPACE_MANAGER_START
+        || world.preset == SmallWorld::ROLES_OUTLINE_C
+    {
+        seed_role_rows(core, &client, world).await?;
+    }
+    if world.preset == SmallWorld::SPACE_MANAGER {
+        seed_space_manager(scratch, core, &client, world).await?;
+    }
+    if world.preset == SmallWorld::SPACE_MANAGER_START {
+        mark_bugs_a_project(&client, world).await?;
+    }
+    if world.preset == SmallWorld::ROLES_OUTLINE_C {
+        seed_outline_c(core, &client, world).await?;
+    }
     if world.preset == SmallWorld::REPARENT {
         seed_reparent(core, &client, world).await?;
     }
     materialize_feature_data(scratch, world, core, &client).await
+}
+
+/// The rest of the `roles-details-tab` role tree: a Manager over the Lead's project, a
+/// Coordinator under the Lead's item, and the Lead's Reviewer and Verifier chats, so the Details
+/// tab draws three levels with every role kind.
+async fn seed_details_tab_tree(core: &EngineCore, client: &mast_rpc::RpcClient, world: &SmallWorld) -> Result<(), String> {
+    let (manager_item, manager_chat) = SmallWorld::ROLES_DETAILS_TAB_MANAGER;
+    let project = &world.items[manager_item];
+    let mark_project = mast_proto::WorkOutlineMutation::UpdateWorkItem(mast_proto::UpdateWorkItemParams {
+        work_item_id: project.id.clone(),
+        changes: mast_proto::WorkItemChanges { is_project: Some(true), ..Default::default() },
+        operation_id: format!("{}-details-tab-project", project.operation_id),
+    });
+    outline(client, serde_json::to_value(mark_project).map_err(|e| e.to_string())?).await?;
+    let (coordinator_item, coordinator_chat) = SmallWorld::ROLES_DETAILS_TAB_COORDINATOR;
+    for (role, item, chat) in [
+        (mast_proto::StandingRoleKind::Manager, manager_item, manager_chat),
+        (mast_proto::StandingRoleKind::Coordinator, coordinator_item, coordinator_chat),
+    ] {
+        core.workspace
+            .adopt_standing_role(role, &world.items[item].id, &world.chats[chat].id, &[])
+            .map_err(|error| format!("adopting the {role:?} role: {error}"))?;
+    }
+    for (chat, role) in [
+        (SmallWorld::ROLES_DETAILS_TAB_REPORT, mast_proto::LaunchRole::Reviewer),
+        (SmallWorld::ROLES_DETAILS_TAB_VERIFIER, mast_proto::LaunchRole::Verifier),
+    ] {
+        seed_launch_role(core, &world.chats[chat].id, role)?;
+    }
+    Ok(())
+}
+
+/// The `roles-rows` preset: the project goes through the same mutation the UI sends, then each
+/// chat adopts its role through the engine, as a role's first start does.
+async fn seed_role_rows(core: &EngineCore, client: &mast_rpc::RpcClient, world: &SmallWorld) -> Result<(), String> {
+    let project = &world.items[SmallWorld::ROLES_ROWS_PROJECT];
+    let mark_project = mast_proto::WorkOutlineMutation::UpdateWorkItem(mast_proto::UpdateWorkItemParams {
+        work_item_id: project.id.clone(),
+        changes: mast_proto::WorkItemChanges { is_project: Some(true), ..Default::default() },
+        operation_id: format!("{}-roles-project", project.operation_id),
+    });
+    outline(client, serde_json::to_value(mark_project).map_err(|e| e.to_string())?).await?;
+    for (index, (role, item, chat)) in SmallWorld::ROLES_ROWS_ROLES.into_iter().enumerate() {
+        // Each role chat belongs to the item it holds the role on.
+        outline(
+            client,
+            json!({"op": "assignChatToWorkItem", "chatId": world.chats[chat].id,
+                   "workItemId": world.items[item].id,
+                   "operationId": format!("{}-roles-assign-{index}", world.items[0].operation_id)}),
+        )
+        .await?;
+        core.workspace
+            .adopt_standing_role(role, &world.items[item].id, &world.chats[chat].id, &[])
+            .map_err(|error| format!("adopting the {role:?} role: {error}"))?;
+    }
+    Ok(())
+}
+
+/// The Space status the `space-manager` preset publishes, with `{features}`, `{bugs}` and
+/// `{manager}` replaced by item and chat ids, and `{now}` by the wall clock.
+pub const SPACE_MANAGER_STATUS: &str = r#"{
+  "updatedAtMs": {now},
+  "summary": "Features is moving; Bugs is blocked on a crash repro. Two things need you.",
+  "asks": [
+    {"topic": "release", "title": "Approve the search release", "detail": "Every Features item has landed and been reviewed.",
+     "project": "{features}", "actions": ["Approve", "Hold"], "dedupeKey": "release-search"},
+    {"topic": "triage", "title": "Pick an owner for the worktree crash", "detail": "No one has taken it for three days.",
+     "project": "{bugs}", "actions": ["Open"], "dedupeKey": "owner-worktree-crash"}
+  ],
+  "projects": [
+    {"itemId": "{features}", "name": "Features", "coordination": "manager", "roleChat": "{manager}", "state": "building",
+     "lastDigest": {"atMs": {now}, "text": "Search lands today; Dark theme polish is next."},
+     "openActions": 1, "done": 1, "total": 5},
+    {"itemId": "{bugs}", "name": "Bugs", "coordination": "off", "state": "blocked",
+     "blockers": ["Waiting on a crash repro"], "staleSinceMs": {stale}, "done": 1, "total": 5}
+  ]
+}"#;
+
+/// Make "Bugs" (item 2) a project, so the Space Manager watches two.
+async fn mark_bugs_a_project(client: &mast_rpc::RpcClient, world: &SmallWorld) -> Result<(), String> {
+    let bugs = &world.items[2];
+    let mark_bugs = WorkOutlineMutation::UpdateWorkItem(mast_proto::UpdateWorkItemParams {
+        work_item_id: bugs.id.clone(),
+        changes: mast_proto::WorkItemChanges { is_project: Some(true), ..Default::default() },
+        operation_id: format!("{}-sm-project", bugs.operation_id),
+    });
+    outline(client, serde_json::to_value(mark_bugs).map_err(|e| e.to_string())?).await?;
+    Ok(())
+}
+
+/// Turn the Space Manager on, give it chat [`SmallWorld::SPACE_MANAGER_CHAT`] and publish its Space
+/// status, as its first start and first report do.
+async fn seed_space_manager(
+    scratch: &ScratchDirectories,
+    core: &EngineCore,
+    client: &mast_rpc::RpcClient,
+    world: &SmallWorld,
+) -> Result<(), String> {
+    let space = &world.spaces[0];
+    let chat = &world.chats[SmallWorld::SPACE_MANAGER_CHAT];
+    let bugs = &world.items[2];
+    mark_bugs_a_project(client, world).await?;
+    core.workspace.set_space_manager_enabled(&space.id, true, "fixture-space-manager-on")?;
+    core.workspace
+        .adopt_standing_role(mast_proto::StandingRoleKind::SpaceManager, &space.id, &chat.id, &[])
+        .map_err(|error| format!("adopting the Space Manager role: {error}"))?;
+    // The briefing reads "Updated … ago" against the wall clock, so the status is stamped now
+    // rather than at the fixed world clock (which would read as months old).
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or(world.clock_ms);
+    let body = SPACE_MANAGER_STATUS
+        .replace("{features}", &world.items[SmallWorld::ROLES_ROWS_PROJECT].id)
+        .replace("{bugs}", &bugs.id)
+        .replace("{manager}", &world.chats[0].id)
+        .replace("{stale}", &(now_ms - 3 * 24 * 60 * 60 * 1000).to_string())
+        .replace("{now}", &now_ms.to_string());
+    mast_proto::validate_space_status(&body)?;
+    let path = main_repo(scratch, world).join("fixture-space-status.md");
+    std::fs::write(&path, body).map_err(|e| e.to_string())?;
+    core.artifacts
+        .register(&ArtifactRegisterParams {
+            space_id: space.id.clone(),
+            chat_id: Some(chat.id.clone()),
+            path: path.to_string_lossy().into_owned(),
+            title: Some(mast_proto::SPACE_STATUS_TITLE.into()),
+            kind: Some(mast_proto::ArtifactKind::Markdown),
+            role: Some(mast_proto::SPACE_STATUS_ROLE.into()),
+            ..Default::default()
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// The `roles-outline-c` preset's Chats: each joins its item, then records its launch role.
+async fn seed_outline_c(core: &EngineCore, client: &mast_rpc::RpcClient, world: &SmallWorld) -> Result<(), String> {
+    for (index, (chat, item, role)) in SmallWorld::ROLES_OUTLINE_C_CHATS.into_iter().enumerate() {
+        outline(
+            client,
+            json!({"op": "assignChatToWorkItem", "chatId": world.chats[chat].id,
+                   "workItemId": world.items[item].id,
+                   "operationId": format!("{}-outline-c-assign-{index}", world.items[0].operation_id)}),
+        )
+        .await?;
+        seed_launch_role(core, &world.chats[chat].id, role)?;
+    }
+    Ok(())
+}
+
+/// Record `role` as the launch role of a materialized chat row (its registry `launchRole`), as
+/// the engine does when it starts a chat in a role. Shared by the presets that need role rows.
+pub(crate) fn seed_launch_role(
+    core: &EngineCore,
+    chat_id: &str,
+    role: mast_proto::LaunchRole,
+) -> Result<(), String> {
+    core.workspace
+        .set_chat_launch_role_if_absent(chat_id, role)
+        .map_err(|error| format!("recording the {role:?} launch role on {chat_id}: {error}"))?;
+    Ok(())
 }
 
 /// A Manager over project item 3, a Lead over item 4, a worker parented to the Manager and a chat on

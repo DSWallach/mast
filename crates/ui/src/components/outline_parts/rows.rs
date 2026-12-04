@@ -177,6 +177,24 @@ pub fn outline_selected_dot_color(theme: &Theme, selected: bool, color: gpui::Hs
     }
 }
 
+/// Partial accent for a role: a slim strip along the leading edge of a
+/// `relative` row or card. Never a wash behind the content. Transparent roles
+/// paint nothing.
+pub fn role_accent_strip(color: gpui::Hsla, theme: &Theme) -> Option<Div> {
+    let radius = px(theme.ui_style.tokens.panel_radius.unwrap_or(4.0));
+    // A flush 4px rail on the leading edge.
+    (color.a > 0.0).then(|| {
+        div()
+            .absolute()
+            .left_0()
+            .top_0()
+            .bottom_0()
+            .w(px(4.0))
+            .bg(color)
+            .rounded(radius)
+    })
+}
+
 pub fn outline_row_highlight(theme: &Theme) -> gpui::Hsla {
     if super::is_horizon(theme) {
         gpui::transparent_black()

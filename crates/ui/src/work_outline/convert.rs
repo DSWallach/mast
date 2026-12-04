@@ -299,6 +299,7 @@ pub(crate) fn plan_conversion(
     mutations.push(update(
         WorkItemChanges {
             is_project: Some(true),
+            coordination: template.body.coordination,
             ..Default::default()
         },
         next_op(),

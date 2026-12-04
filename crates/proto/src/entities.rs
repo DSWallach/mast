@@ -465,6 +465,11 @@ pub struct Chat {
     /// predecessors without loading roles. Write-once; never cleared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub standing_role_successor: Option<String>,
+    /// The role the chat was launched in (the registry row's `launchRole`),
+    /// so views can show a Reviewer or Verifier as such. Engine-owned and
+    /// set once at launch; `None` for chats launched before roles were stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_role: Option<crate::LaunchRole>,
     /// The chat this one continues, set on a hand-off successor: read from the
     /// hand-off provenance the engine records on it. Lets a view find a
     /// chat's successor (the chat whose `hand_off_from` is its id).
@@ -1628,6 +1633,7 @@ mod tests {
             scheduled_task: None,
             scheduled_task_info: None,
             standing_role_successor: None,
+            launch_role: None,
             hand_off_from: None,
             space_id: None,
             last_seen_at: None,
@@ -1641,6 +1647,29 @@ mod tests {
             linked_ticket_id: None,
             linked_ticket_source: None,
         }
+    }
+
+    #[test]
+    fn launch_role_is_optional_on_the_wire() {
+        // A chat without a role writes no key, so an older peer sees the
+        // payload it always did, and an older payload still decodes.
+        let chat = bare_chat(None, None);
+        let value = serde_json::to_value(&chat).unwrap();
+        assert!(value.get("launchRole").is_none());
+        let old: Chat = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(old.launch_role, None);
+        assert_eq!(old, chat);
+
+        let mut with_role = value;
+        with_role["launchRole"] = serde_json::json!("reviewer");
+        let decoded: Chat = serde_json::from_value(with_role.clone()).unwrap();
+        assert_eq!(decoded.launch_role, Some(crate::LaunchRole::Reviewer));
+        assert_eq!(serde_json::to_value(&decoded).unwrap(), with_role);
+
+        // A role from a newer peer reads as Unknown instead of failing the row.
+        with_role["launchRole"] = serde_json::json!("auditor");
+        let newer: Chat = serde_json::from_value(with_role).unwrap();
+        assert_eq!(newer.launch_role, Some(crate::LaunchRole::Unknown));
     }
 
     #[test]
