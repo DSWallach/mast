@@ -974,6 +974,7 @@ mod instruction_mock_tests {
                 interrupt: crate::CancellationToken::new(),
                 context_profile: None,
                 approval: None,
+                user_config: Default::default(),
             },
             steer_tx,
         )

@@ -175,6 +175,84 @@ matchers and import locators (at most 512 characters) have no control
 characters; order keys over 64 characters are re-keyed; chunks are at most
 9,000 escaped units. The worst-case row of each kind re-seeds under the cap.
 
+## Delivery
+
+Skills and hooks reach a launch through the harness's own mechanism (D-102,
+T8). Mast runs no hook engine.
+
+- Code: `crates/engine/src/user_config_delivery.rs` (which rows a launch
+  gets), `crates/harness/src/agent_tools.rs` (`UserConfigLaunch`,
+  `declared_user_config_support`), `crates/harness/src/claude/hooks.rs`
+  (hooks into the settings JSON), `crates/harness/src/account_home.rs`
+  (`materialize_user_skills`).
+- Tests: `cargo nextest run --workspace -E 'test(user_config_passthrough)'`,
+  including the fixture runs in `crates/harness/tests/claude_user_config.rs`.
+
+**Selection.** At launch the engine reads every skill and hook from the
+registry and keeps, for the launch's harness id (`claude-code`, `codex`, …):
+skills that are enabled, unarchived and `complete` (a revision still syncing
+is skipped, never half-installed); hooks that are enabled, unarchived and
+whose `devices` include this device. `harnesses: "all"` means every harness
+with a native mechanism. A row whose `harnesses` *names* a harness without
+one is skipped with the note `not supported on <harness>` (logged at launch;
+`DeliveryPlan::notes` carries it for a settings UI to show). The payload rides
+`RunControls::user_config`, apart from the agent-tool injection: the engine
+fills it for every chat run, in a Space or projectless, with agent tools or
+without (no IPC port). Title runs and Mast's own one-shot model steps (the
+project re-sync) build their own controls and get none. The engine test
+`user_config_passthrough_store_rows_reach_every_claude_launch` (in
+`crates/engine/tests/e2e.rs`) seeds store rows and checks all three launch
+kinds.
+
+**Support.**
+
+| Harness | Skills | Hooks |
+|---|---|---|
+| Claude Code | `--plugin-dir` | `--settings` JSON `hooks` |
+| everything else | no | no |
+
+Codex 0.169 has `$CODEX_HOME/skills`; delivering into T7's shadow home is
+follow-up work.
+
+**Claude Code hooks.** Each hook becomes one matcher group,
+`{"matcher"?, "hooks": [{"type": "command", "command", "timeout"?}]}`, under
+its Claude event in the Mast settings JSON, after Mast's own groups
+(PreCompact on autonomous runs; the two merge, neither replaces the other).
+Store event names are camelCase (`preToolUse`); the Claude name is the
+case-insensitive match in Claude's event list (`PreToolUse`, `PostToolUse`,
+`PostToolUseFailure`, `PermissionRequest`, `UserPromptSubmit`,
+`Notification`, `Stop`, `SubagentStart`, `SubagentStop`, `PreCompact`,
+`SessionStart`, `SessionEnd`). Other events are skipped: in print mode a
+settings value that fails validation is dropped silently, which would take
+Mast's own settings with it.
+
+**Claude Code skills.** Findings on 2.1.336 (F-13), with the no-model
+`initialize` handshake under `--setting-sources ""`:
+
+- `~/.claude/skills` (`$CLAUDE_CONFIG_DIR/skills`) does not load.
+- `--add-dir <dir>` does not load `<dir>/.claude/skills`.
+- `--plugin-dir <dir>` loads `<dir>/skills/<name>/SKILL.md` as
+  `<plugin>:<name>`, the plugin name from `.claude-plugin/plugin.json`
+  (the folder name without one). A live Haiku run confirmed the skill's body
+  reaches the model and a `PreToolUse` hook in `--settings` fires.
+
+So the enabled skills are written as one plugin named `mast` under
+`<agent-tools>/user-skills/<home key>/<set hash>/`: the home key is
+`default` or the first 16 hex of SHA-256 over the account home path, and the
+set hash covers every name, path, mode and content. A launch with the same
+set reuses the directory (only its `.last-used` marker is touched); a new set
+is written to a staging directory and renamed into place. Directories are
+`0700`, files `0600` (`0700` when executable). Sets unused for 7 days are
+pruned when a new set is written. Names that are not safe directory names
+(`[A-Za-z0-9._-]`, no leading `.`, at most 64) and paths with empty, `.` or
+`..` segments are skipped with a warning. Names and paths are compared
+without case (a case-insensitive file system would fold them): a second
+skill of one name, a path listed twice, and a path used both as a file and as
+a folder (`x` alongside `x/y`) are skipped with a warning too. Each skill is
+written on its own; one that fails to write is removed and skipped with a
+warning, and the set is addressed by the skills actually written.
+Nothing is written into the account home.
+
 ## Edge precondition
 
 The edge (`edge/src/registry-core.ts`, not in this repo) must accept these

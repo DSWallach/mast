@@ -576,6 +576,7 @@ async fn collect_text_observed(
         interrupt: interrupt.clone(),
         context_profile: None,
         approval: None,
+        user_config: Default::default(),
     };
     let mut stream = harness.run_title(request, controls).await?;
     let mut text = String::new();

@@ -672,6 +672,28 @@ impl SessionsEngine {
         Some((lease, injection))
     }
 
+    /// The user-config skills and hooks for one Run on `harness` (T8, D-102):
+    /// every launch gets them, in a Space or not, with agent tools or not.
+    /// They travel in [`RunControls::user_config`], apart from the agent-tool
+    /// injection. Title runs build their own controls and get none.
+    fn user_config_for(&self, chat_id: &str, harness: &dyn Harness) -> mast_harness::agent_tools::UserConfigLaunch {
+        let Some(workspace) = self.inner.workspace() else {
+            return Default::default();
+        };
+        let (skills, hooks) = workspace.user_config_rows();
+        let delivery = crate::user_config_delivery::plan(
+            &skills,
+            &hooks,
+            &self.inner.device_id,
+            harness.id(),
+            harness.display_name(),
+        );
+        for note in &delivery.notes {
+            tracing::warn!(chat_id, note = %note, "user config not delivered");
+        }
+        delivery.launch
+    }
+
     fn launch_context_profile(&self, chat_id: &str) -> Option<mast_proto::context_profile::ContextProfile> {
         use mast_proto::context_profile::ProfileRole;
 
@@ -2164,6 +2186,7 @@ impl SessionsEngine {
             interrupt: interrupt_token.clone(),
             context_profile: self.launch_context_profile(chat_id),
             approval: Some(approval_rx),
+            user_config: self.user_config_for(chat_id, harness.as_ref()),
         };
 
         {

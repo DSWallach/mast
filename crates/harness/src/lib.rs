@@ -135,6 +135,12 @@ pub struct RunControls {
     /// change its own permission posture mid-run follows it; the rest ignore
     /// it and keep the posture they started with.
     pub approval: Option<watch::Receiver<ApprovalPosture>>,
+    /// The user-config skills and hooks this launch delivers (T8, D-102).
+    /// Set for every launch, apart from the agent-tool injection, so a
+    /// projectless chat or a run without agent tools still gets them. An
+    /// adapter without a delivery mechanism ignores it (see
+    /// [`agent_tools::declared_user_config_support`]).
+    pub user_config: agent_tools::UserConfigLaunch,
 }
 
 /// The approval mode a live run should follow: `auto_approve` runs tools

@@ -3060,3 +3060,134 @@ async fn real_image_generation_profile_smoke() {
     );
     core.sessions.shutdown().await;
 }
+
+/// Seed the synced store with user-config rows (T8): an enabled skill, a
+/// disabled one, a PreToolUse hook for this device and one for another.
+#[cfg(unix)]
+fn seed_user_config(core: &EngineCore, marker: &std::path::Path, other_marker: &std::path::Path) {
+    use mast_proto::user_config::{CreateUserHookParams, DeviceScope, HarnessScope, PutUserSkillParams, SkillFileInput};
+    use mast_proto::work_outline::{WorkOutlineActor, WorkOutlineActorKind};
+    let actor = WorkOutlineActor {
+        kind: WorkOutlineActorKind::User,
+        device_id: core.device_id.clone(),
+        chat_id: None,
+        message_id: None,
+    };
+    let skill = |op: &str, name: &str, enabled: bool| PutUserSkillParams {
+        id: None,
+        operation_id: op.into(),
+        name: name.into(),
+        description: "test".into(),
+        enabled,
+        harnesses: HarnessScope::All,
+        files: vec![SkillFileInput {
+            path: "SKILL.md".into(),
+            content: format!("---\nname: {name}\ndescription: test\n---\nSTORE {name}\n"),
+            executable: false,
+        }],
+        source: None,
+    };
+    let hook = |op: &str, path: &std::path::Path, devices: Option<DeviceScope>| CreateUserHookParams {
+        operation_id: op.into(),
+        event: "preToolUse".into(),
+        matcher: Some("Bash".into()),
+        command: format!("echo store >> '{}'", path.display()),
+        timeout_secs: Some(10),
+        enabled: true,
+        harnesses: HarnessScope::All,
+        devices,
+        source: None,
+    };
+    core.workspace.mutate_registry(|doc| {
+        doc.put_user_skill(&skill("op-skill-on", "release-notes", true), &actor, 1).unwrap();
+        doc.put_user_skill(&skill("op-skill-off", "switched-off", false), &actor, 2).unwrap();
+        doc.create_user_hook(&hook("op-hook-here", marker, None), &actor, 3).unwrap();
+        doc.create_user_hook(
+            &hook("op-hook-there", other_marker, Some(DeviceScope::Only(vec!["other-device".into()]))),
+            &actor,
+            4,
+        )
+        .unwrap();
+    });
+}
+
+/// Run one turn on `chat` with `cwd` and return what the fake Claude CLI
+/// loaded (`user-config-report.json`, written in its cwd).
+#[cfg(unix)]
+async fn user_config_report(core: &EngineCore, chat: &str, cwd: &std::path::Path) -> serde_json::Value {
+    let handle = core.doc_host.open(chat).unwrap();
+    let mut request = run_request("go");
+    request.cwd = cwd.to_string_lossy().into_owned();
+    queue_as_viewer(handle.doc(), &format!("cmd-{chat}"), SessionCommandPayload::Run { request, message_id: format!("msg-{chat}") });
+    let report = cwd.join("user-config-report.json");
+    wait_for_within_secs(
+        || std::fs::read(&report).ok().and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok()).is_some(),
+        "fake Claude report",
+        30,
+    )
+    .await;
+    wait_for_within_secs(
+        || core.sessions.session_status(chat).is_some_and(|s| s.status == SessionStatus::Idle && s.last_completed_turn.is_some()),
+        "turn completed",
+        30,
+    )
+    .await;
+    serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap()
+}
+
+/// The store's skills and hooks reach every Claude launch through the engine
+/// (T8): a Space chat with agent tools, a projectless chat, and a Space chat
+/// with no IPC port (no agent tools). Each gets the enabled skill through
+/// `--plugin-dir` and this device's PreToolUse hook in `--settings`; the
+/// disabled skill and the other device's hook stay out.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn user_config_passthrough_store_rows_reach_every_claude_launch() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../harness/tests/fixtures/fake-claude-user-config.py");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o755));
+    }
+    let claude_home = dir.path().join("claude-home");
+    std::fs::create_dir_all(&claude_home).unwrap();
+    let harness = mast_harness::ClaudeHarness::new()
+        .with_executable(fixture)
+        .with_account_home(&claude_home)
+        .with_agent_tools_dir(dir.path().join("agent-tools"));
+    let core = EngineCore::assemble(&dir.path().join("engine"), registry_with(Arc::new(harness)), HarnessId::ClaudeCode, None).unwrap();
+    let marker = dir.path().join("hook-here");
+    let other_marker = dir.path().join("hook-there");
+    seed_user_config(&core, &marker, &other_marker);
+
+    let space_root = dir.path().join("space");
+    std::fs::create_dir_all(&space_root).unwrap();
+    core.workspace.create_space("space-uc", &core.device_id, &space_root.to_string_lossy(), None, false).unwrap();
+    let cases = [
+        ("chat-uc-space", Some("space-uc"), true),
+        ("chat-uc-projectless", None, true),
+        ("chat-uc-no-ipc", Some("space-uc"), false),
+    ];
+    for (chat, space, agent_tools) in cases {
+        core.sessions.set_agent_tools_launch(agent_tools.then(|| mast_engine::agent_tools::AgentToolsLaunch {
+            command: "/bin/true".into(),
+            args: vec!["mcp".into()],
+            ipc_port: Some(1),
+        }));
+        core.workspace.create_chat_with_parent(chat, space, Some(&core.device_id), None, None, None).unwrap();
+        let cwd = dir.path().join(chat);
+        std::fs::create_dir_all(&cwd).unwrap();
+        let _ = std::fs::remove_file(&marker);
+        let report = user_config_report(&core, chat, &cwd).await;
+
+        let skills = report["skills"].as_object().unwrap();
+        assert_eq!(skills.keys().collect::<Vec<_>>(), ["mast:release-notes"], "{chat}");
+        assert!(skills["mast:release-notes"].as_str().unwrap().contains("STORE release-notes"), "{chat}");
+        let hooks = &report["settings"]["hooks"]["PreToolUse"];
+        assert_eq!(hooks.as_array().map(Vec::len), Some(1), "{chat}: {hooks}");
+        assert_eq!(hooks[0]["hooks"][0]["command"], format!("echo store >> '{}'", marker.display()), "{chat}");
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "store\n", "{chat}: this device's hook ran");
+        assert!(!other_marker.exists(), "{chat}: another device's hook stays out");
+    }
+    core.shutdown().await;
+}

@@ -49,6 +49,7 @@ fn controls() -> RunControls {
         interrupt: CancellationToken::new(),
         context_profile: None,
         approval: None,
+        user_config: Default::default(),
     }
 }
 

@@ -43,6 +43,7 @@ async fn silent_npm_enoent_death_surfaces_decoded_error() {
         interrupt: CancellationToken::new(),
         context_profile: None,
         approval: None,
+        user_config: Default::default(),
     };
     let request = RunRequest {
         origin: Default::default(),
