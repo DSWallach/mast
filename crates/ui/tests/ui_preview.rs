@@ -156,6 +156,7 @@ fn render_preview(request: Option<&serde_json::Value>) -> anyhow::Result<std::pa
         "details-collapsed",
         "tracker-docked-narrow",
         "start-chat-prefill",
+        "needs-you",
         "start-chat-worktrees",
         "needs-you-directives",
         "directive-diff",

@@ -66,6 +66,16 @@ impl NeedsGroup {
         }
     }
 
+    /// The heading the user reads over the group (R13): grouped by what
+    /// waiting costs. [`Self::label`] stays the stable selector key.
+    pub(crate) fn heading(self) -> &'static str {
+        match self {
+            Self::Blocking => "Blocking a worker",
+            Self::ReadyToMerge => "Ready for you",
+            Self::Fyi => "Notices",
+        }
+    }
+
     /// Classify an open request by its kind and optional priority.
     pub(crate) fn of(
         kind: mast_proto::work_outline_user_actions::UserActionKind,
@@ -81,6 +91,70 @@ impl NeedsGroup {
         } else {
             Self::Blocking
         }
+    }
+}
+
+/// A filter chip over Needs you (R13): one per kind of request. Compact
+/// offers only the kinds that block a worker ([`Self::COMPACT`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum NeedsFilter {
+    #[default]
+    All,
+    Asks,
+    Choices,
+    Approvals,
+    ReadyToMerge,
+    Reviews,
+    Notices,
+}
+
+impl NeedsFilter {
+    pub(crate) const ALL: [Self; 7] =
+        [Self::All, Self::Asks, Self::Choices, Self::Approvals, Self::ReadyToMerge, Self::Reviews, Self::Notices];
+    pub(crate) const COMPACT: [Self; 4] = [Self::All, Self::Asks, Self::Choices, Self::Approvals];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Asks => "Asks",
+            Self::Choices => "Choices",
+            Self::Approvals => "Approvals",
+            Self::ReadyToMerge => "Ready to merge",
+            Self::Reviews => "Reviews",
+            Self::Notices => "Notices",
+        }
+    }
+
+    /// Whether a request of `kind` shows under this filter.
+    pub(crate) fn admits(self, kind: mast_proto::work_outline_user_actions::UserActionKind) -> bool {
+        use mast_proto::work_outline_user_actions::UserActionKind;
+        match self {
+            Self::All => true,
+            Self::Asks => kind == UserActionKind::Ask,
+            Self::Choices => kind == UserActionKind::Choose,
+            Self::Approvals => kind == UserActionKind::Approve,
+            Self::ReadyToMerge => kind == UserActionKind::Handoff,
+            Self::Reviews => kind == UserActionKind::Review,
+            Self::Notices => kind == UserActionKind::Notice,
+        }
+    }
+
+    /// How many of `kinds` show under this filter.
+    pub(crate) fn count(self, kinds: &[mast_proto::work_outline_user_actions::UserActionKind]) -> usize {
+        kinds.iter().filter(|kind| self.admits(**kind)).count()
+    }
+}
+
+/// The word for a request's kind on a Guided card: "Choice · Blocking".
+pub(crate) fn kind_word(kind: mast_proto::work_outline_user_actions::UserActionKind) -> &'static str {
+    use mast_proto::work_outline_user_actions::UserActionKind;
+    match kind {
+        UserActionKind::Ask => "Ask",
+        UserActionKind::Choose => "Choice",
+        UserActionKind::Approve => "Approval",
+        UserActionKind::Handoff => "Ready to merge",
+        UserActionKind::Review => "Review",
+        UserActionKind::Notice => "Notice",
     }
 }
 
@@ -1089,6 +1163,18 @@ pub(crate) mod fixture {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn needs_filters_admit_their_kind_and_compact_keeps_the_blocking_ones() {
+        use mast_proto::work_outline_user_actions::UserActionKind as K;
+        let kinds = [K::Ask, K::Choose, K::Choose, K::Approve, K::Handoff, K::Review, K::Notice];
+        let counts: Vec<usize> = NeedsFilter::ALL.iter().map(|filter| filter.count(&kinds)).collect();
+        assert_eq!(counts, [7, 1, 2, 1, 1, 1, 1]);
+        assert!(NeedsFilter::COMPACT.iter().all(|filter| NeedsFilter::ALL.contains(filter)));
+        assert_eq!(kind_word(K::Choose), "Choice");
+        assert_eq!(NeedsGroup::Blocking.heading(), "Blocking a worker");
+        assert_eq!(NeedsGroup::Fyi.label(), "FYI", "selector key unchanged");
+    }
+
     use super::fixture::*;
     use super::*;
     use crate::work_outline::store::fixture_ids::*;

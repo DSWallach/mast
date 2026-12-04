@@ -1,0 +1,40 @@
+# Answer an Ask in place from Needs You (R13), on the embedded engine. The world seeds engine data only;
+# every step below is a UI action. The `needs-you-ask` preset has chat 0, "Review the workspace", ask a
+# blocking question on item 3 (crates/ui-driver/src/materialize.rs `seed_needs_you_ask`). The request id
+# derives from the fixed operation id "needs-you-ask-request", so it does not depend on the seed:
+# 8a3490d2df8d7fda8de8ec2329f7082b.
+# Needs You opens from the Space root's menu, the same route handoff-directives.yaml takes.
+name: needs-you-answer-ask
+world: { preset: needs-you-ask, seed: 1 }
+screenshot: every-step
+steps:
+  - settle
+  - right_click: "#outline-space-root-entry"
+    caption: Open the Space root's menu.
+  - click: "#outline-menu-required-actions"
+    caption: Open Needs You.
+  - expect:
+      visible: "#required-actions-row-8a3490d2df8d7fda8de8ec2329f7082b"
+      timeout_ms: 10000
+    criterion: needs-you-answer-ask.1
+    caption: The Ask from Review the workspace is listed under Blocking a worker.
+  - expect:
+      visible: "#needs-you-filter-asks"
+    caption: The filter strip offers Asks.
+  - click: "#needs-you-filter-asks"
+    caption: Show Asks only.
+  - expect:
+      visible: "#required-actions-row-8a3490d2df8d7fda8de8ec2329f7082b"
+    criterion: needs-you-answer-ask.2
+    caption: The Ask stays listed under the Asks filter.
+  # Each card's reply box is named "Reply to: <the request's text>", so it is unique when
+  # several Asks are open.
+  - type: { into: "multilinetextinput[name='Reply to: Should search match chat titles only, or transcripts too?']", text: "Titles only for now." }
+    caption: Type the answer into the card's reply box.
+  - click: "#required-actions-inline-submit-8a3490d2df8d7fda8de8ec2329f7082b"
+    caption: Send the answer from the card.
+  - expect:
+      not_visible: "#required-actions-row-8a3490d2df8d7fda8de8ec2329f7082b"
+      timeout_ms: 15000
+    criterion: needs-you-answer-ask.3
+    caption: The Ask is answered and leaves the open list; the user never left Needs You.

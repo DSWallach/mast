@@ -114,7 +114,7 @@ fn the_project_toggle_and_worker_destination_send_updates_and_are_not_undoable(
         instruction_fixture::snapshot("s1"),
         reply_ok,
     );
-    let details = open_details(&overview, vcx, HOUSEKEEPING);
+    let details = open_details_expanded(&overview, vcx, HOUSEKEEPING);
     let at = vcx
         .debug_bounds("work-item-project-toggle")
         .expect("project toggle")
@@ -162,7 +162,7 @@ fn project_page_queue_section_shows_who_paused_and_why(cx: &mut gpui::TestAppCon
         chat_id: None,
     });
     let (overview, _, vcx) = instruction_overview(cx, dir.path(), snapshot, reply_ok);
-    let _details = open_details(&overview, vcx, HOUSEKEEPING);
+    let _details = open_details_expanded(&overview, vcx, HOUSEKEEPING);
     assert!(vcx.debug_bounds("work-queue-pause-toggle").is_some());
     assert!(vcx.debug_bounds("work-queue-pause-note").is_some());
 }
@@ -173,7 +173,7 @@ fn project_page_queue_section_has_no_note_for_a_running_queue(cx: &mut gpui::Tes
     let mut snapshot = instruction_fixture::snapshot("s1");
     snapshot.items.iter_mut().find(|item| item.id == HOUSEKEEPING).unwrap().is_project = true;
     let (overview, _, vcx) = instruction_overview(cx, dir.path(), snapshot, reply_ok);
-    let _details = open_details(&overview, vcx, HOUSEKEEPING);
+    let _details = open_details_expanded(&overview, vcx, HOUSEKEEPING);
     assert!(vcx.debug_bounds("work-queue-pause-toggle").is_some());
     assert!(vcx.debug_bounds("work-queue-pause-note").is_none());
 }
