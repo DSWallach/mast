@@ -136,10 +136,15 @@ that hosts the Space runs it, from the card loop before each reconcile
 (`crates/engine/src/directives/migrate.rs`). The pass decides with a read
 first: it skips a Space whose shared resolve holds no legacy row in force or
 proposed, then asks `ledger_migration_preview` and takes the write path only
-when the gate is open and some row would be rewritten. A row that stays legacy
-for good (its item completed) keeps the first check true, so the preview is
-what keeps the loop quiet: a write would bump the change counter and wake the
-loop again. It writes only while the
+when the gate is open and some row would be rewritten. A closed gate keeps the
+first check true, so the preview is what keeps the loop quiet: a write would
+bump the change counter and wake the loop again. A row tied to a work item that
+completed while the row was still legacy is migrated too, and so lapses with
+its item (D-99); it is the one row the migration takes out of force. Any other
+row the rewrite would take out of force stays legacy
+(`LedgerMigration::kept_v1`, a safety net). A set holding more than 60 rows
+(`MAX_REVISION_ENTRIES`) gets no migration revision; the report lists it
+(`oversized_sets`) and the engine logs a warning. It writes only while the
 v2 gate is open (no paired device seen in 30 days lacks `directive-ledger-v2`),
 in one batch, with one set revision per touched set: the Space-level set when a
 Space-root row moved, and each live project whose set holds a moved row. A
