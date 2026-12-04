@@ -3,9 +3,15 @@
 //! A background thread pings the main thread every [`Config::poll`]. The main
 //! thread answers from a task parked on [`Heartbeat::serve`], which stores a
 //! tick. When the tick is older than [`Config::threshold`] the watchdog records
-//! one freeze: a `warn`, one `/usr/bin/sample` capture of this process written
-//! to `freeze-<timestamp>.txt` in the logs dir (newest [`Config::max_files`]
+//! one freeze: a `warn`, one main-thread stack capture written to
+//! `freeze-<timestamp>.txt` in the logs dir (newest [`Config::max_files`]
 //! kept), and a second log line with the total stall once the thread recovers.
+//! macOS captures with `/usr/bin/sample`; Linux signals the main thread and
+//! walks its stack in-process, falling back to `eu-stack` or `gdb`
+//! ([`linux::LinuxCapturer`]).
+//!
+//! [`ui_action`] marks clicks that do real work on the main thread, so the
+//! freeze warn and the capture name the last action and how long ago it began.
 //!
 //! The ping is sent from the watchdog thread, so the main thread runs no timer
 //! and does no work beyond one wake, one atomic swap and one atomic store per
@@ -19,6 +25,10 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use futures::task::AtomicWaker;
+
+#[cfg(target_os = "linux")]
+#[path = "freeze_watchdog_linux.rs"]
+pub mod linux;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -165,8 +175,103 @@ impl Detector {
 }
 
 /// Captures the main thread's stack to `path`. Injectable for tests.
+/// Returns whether a capture was written.
 pub trait Capturer: Send {
-    fn capture(&mut self, pid: u32, path: &Path);
+    fn capture(&mut self, pid: u32, path: &Path) -> bool;
+}
+
+/// The capturer for this platform (`sample`).
+#[cfg(target_os = "macos")]
+pub fn platform_capturer() -> Box<dyn Capturer> {
+    Box::new(SampleCapturer)
+}
+
+/// The capturer for this platform. Call on the main thread: it targets the
+/// calling thread.
+#[cfg(target_os = "linux")]
+pub fn platform_capturer() -> Box<dyn Capturer> {
+    Box::new(linux::LinuxCapturer::for_current_thread())
+}
+
+/// The capturer for this platform: none.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn platform_capturer() -> Box<dyn Capturer> {
+    Box::new(NoCapturer::default())
+}
+
+/// Platforms with no capture method: logs once, writes nothing.
+#[derive(Default)]
+pub struct NoCapturer {
+    logged: bool,
+}
+
+impl Capturer for NoCapturer {
+    fn capture(&mut self, _pid: u32, _path: &Path) -> bool {
+        if !self.logged {
+            self.logged = true;
+            tracing::warn!("freeze watchdog: no stack capture method on this platform");
+        }
+        false
+    }
+}
+
+/// The most recent [`ui_action`]: name and start time.
+static LAST_ACTION: std::sync::Mutex<Option<(&'static str, Instant)>> = std::sync::Mutex::new(None);
+
+/// Actions that hold the main thread this long log a `warn` when they end.
+const SLOW_ACTION: Duration = Duration::from_millis(250);
+
+/// Mark the start of a main-thread UI action (a click handler). The freeze
+/// warn and capture header name the latest one; the returned guard logs a
+/// `warn` if the action itself held the main thread for [`SLOW_ACTION`].
+#[must_use = "the guard times the action until it is dropped"]
+pub fn ui_action(name: &'static str) -> UiActionGuard {
+    let started = Instant::now();
+    *LAST_ACTION.lock().unwrap_or_else(|p| p.into_inner()) = Some((name, started));
+    UiActionGuard { name, started }
+}
+
+pub struct UiActionGuard {
+    name: &'static str,
+    started: Instant,
+}
+
+impl Drop for UiActionGuard {
+    fn drop(&mut self) {
+        let elapsed = self.started.elapsed();
+        if elapsed >= SLOW_ACTION {
+            tracing::warn!(action = self.name, elapsed_ms = elapsed.as_millis() as u64, "UI action held the main thread");
+        }
+    }
+}
+
+/// The latest [`ui_action`] and its age. Never blocks: `None` if the main
+/// thread holds the lock right now.
+pub fn last_action() -> Option<(&'static str, Duration)> {
+    let (name, started) = (*LAST_ACTION.try_lock().ok()?)?;
+    Some((name, started.elapsed()))
+}
+
+/// First lines of every non-`sample` capture file.
+pub fn capture_header(pid: u32, tid: Option<i32>, method: &str) -> String {
+    use std::fmt::Write as _;
+    let mut header = String::from("Mast freeze capture\n");
+    let _ = writeln!(header, "Time:    {}", chrono::Local::now().to_rfc3339());
+    let _ = writeln!(header, "Process: {pid}");
+    match tid {
+        Some(tid) => {
+            let _ = writeln!(header, "Thread:  main (tid {tid})");
+        }
+        None => header.push_str("Thread:  main\n"),
+    }
+    let _ = writeln!(header, "Method:  {method}");
+    match last_action() {
+        Some((name, age)) => {
+            let _ = writeln!(header, "Last UI action: {name}, started {} ms ago", age.as_millis());
+        }
+        None => header.push_str("Last UI action: none recorded\n"),
+    }
+    header
 }
 
 /// `/usr/bin/sample <pid> 1 -file <path>` (needs no permission for our own
@@ -174,7 +279,7 @@ pub trait Capturer: Send {
 pub struct SampleCapturer;
 
 impl Capturer for SampleCapturer {
-    fn capture(&mut self, pid: u32, path: &Path) {
+    fn capture(&mut self, pid: u32, path: &Path) -> bool {
         let result = mast_harness::command("/usr/bin/sample")
             .arg(pid.to_string())
             .arg("1")
@@ -185,9 +290,15 @@ impl Capturer for SampleCapturer {
             .stderr(std::process::Stdio::null())
             .status();
         match result {
-            Ok(status) if status.success() => {}
-            Ok(status) => tracing::warn!(%status, "freeze watchdog: sample exited unsuccessfully"),
-            Err(error) => tracing::warn!(%error, "freeze watchdog: could not run sample"),
+            Ok(status) if status.success() => true,
+            Ok(status) => {
+                tracing::warn!(%status, "freeze watchdog: sample exited unsuccessfully");
+                false
+            }
+            Err(error) => {
+                tracing::warn!(%error, "freeze watchdog: could not run sample");
+                false
+            }
         }
     }
 }
@@ -253,13 +364,18 @@ pub fn start(
             match detector.observe(heartbeat.now_ms(), heartbeat.last_tick_ms()) {
                 Decision::Idle => {}
                 Decision::Frozen { stalled_ms, capture } => {
-                    tracing::warn!(stalled_ms, capture, "main thread frozen");
+                    let (last_action, last_action_age_ms) = match last_action() {
+                        Some((name, age)) => (name, age.as_millis() as u64),
+                        None => ("none", 0),
+                    };
+                    tracing::warn!(stalled_ms, capture, last_action, last_action_age_ms, "main thread frozen");
                     if capture {
                         let _ = std::fs::create_dir_all(&dir);
                         let path = capture_path(&dir);
-                        capturer.capture(pid, &path);
-                        prune_captures(&dir, config.max_files);
-                        tracing::warn!(path = %path.display(), "freeze stack captured");
+                        if capturer.capture(pid, &path) {
+                            prune_captures(&dir, config.max_files);
+                            tracing::warn!(path = %path.display(), "freeze stack captured");
+                        }
                     }
                 }
                 Decision::Recovered { total_ms } => {
@@ -380,9 +496,10 @@ mod tests {
 
     struct Recording(Arc<Mutex<Vec<PathBuf>>>);
     impl Capturer for Recording {
-        fn capture(&mut self, _pid: u32, path: &Path) {
+        fn capture(&mut self, _pid: u32, path: &Path) -> bool {
             std::fs::write(path, b"fake sample").unwrap();
             self.0.lock().unwrap().push(path.to_path_buf());
+            true
         }
     }
 
@@ -452,6 +569,28 @@ mod tests {
         fake_main.join().unwrap();
         handle.stop();
         assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn capture_header_names_method_thread_and_last_action() {
+        let _guard = ui_action("test_header_action");
+        let header = capture_header(42, Some(7), "in-process signal");
+        assert!(header.starts_with("Mast freeze capture\n"), "{header}");
+        assert!(header.contains("Process: 42\n"));
+        assert!(header.contains("Thread:  main (tid 7)\n"));
+        assert!(header.contains("Method:  in-process signal\n"));
+        // Other tests may record actions concurrently; the line is always there.
+        assert!(header.contains("Last UI action: "));
+    }
+
+    #[test]
+    fn no_capturer_never_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("freeze.txt");
+        let mut capturer = NoCapturer::default();
+        assert!(!capturer.capture(1, &path));
+        assert!(!capturer.capture(1, &path));
+        assert!(!path.exists());
     }
 
     #[test]
