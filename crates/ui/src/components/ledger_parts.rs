@@ -97,8 +97,8 @@ pub fn ledger_table_scroll(min_width: f32) -> Stateful<Div> {
         .id("living-docs-table-scroll")
         .debug_selector(|| "living-docs-table-scroll".into())
         .flex_basis(px(min_width))
-        .flex_grow()
-        .flex_shrink()
+        .flex_grow_1()
+        .flex_shrink_1()
         .min_w_0()
         .overflow_x_scroll()
 }
