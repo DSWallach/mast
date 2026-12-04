@@ -486,7 +486,7 @@ mod tests {
     use super::*;
 
     fn balanced(text: &str) -> bool {
-        text.matches("**").count() % 2 == 0
+        text.matches("**").count().is_multiple_of(2)
     }
 
     #[test]
