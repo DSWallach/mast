@@ -12,7 +12,9 @@ use std::io::Read as _;
 use std::path::Path;
 #[cfg(test)]
 use mast_harness::shell_commands::is_alarm_wrapper;
-pub(crate) use mast_harness::shell_commands::{CommandSegment, normalize_segment, parse_command, parse_command_with};
+pub(crate) use mast_harness::shell_commands::{CommandSegment, normalize_segment, parse_command_with};
+#[cfg(test)]
+use mast_harness::shell_commands::parse_command;
 
 
 /// Whether `text` holds a control, bidirectional or invisible character: one that could make

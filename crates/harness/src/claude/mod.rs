@@ -1808,7 +1808,7 @@ mod tests {
         assert!(refused["message"].as_str().unwrap().contains("`git push origin main`"), "{refused}");
         // In Rules mode a command that passes still goes to the engine.
         let asked: Arc<RequestInputFn> = Arc::new(Box::new(|questions: Vec<UserInputQuestion>| {
-            assert_eq!(questions[0].permission, Some(PermissionRequest::Command { command: json!("ls") }));
+            assert_eq!(questions[0].permission, Some(mast_proto::PermissionRequest::Command { command: json!("ls") }));
             let (tx, rx) = tokio::sync::oneshot::channel();
             tx.send(vec![UserInputAnswer { question_id: questions[0].id.clone(), labels: vec!["No".into()] }]).unwrap();
             rx

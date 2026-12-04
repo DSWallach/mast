@@ -263,9 +263,13 @@ impl RuleSet {
         if self.error.is_some() {
             return RuleDecision::Ask;
         }
+        let tool_name;
         let tools: &[&str] = match request {
             PermissionRequest::Command { .. } => &["Bash"],
-            PermissionRequest::Tool { name } => std::slice::from_ref(&name.as_str()),
+            PermissionRequest::Tool { name } => {
+                tool_name = name.as_str();
+                std::slice::from_ref(&tool_name)
+            }
             PermissionRequest::File { access: FileAccess::Read, .. } => &["Read"],
             PermissionRequest::File { .. } => &["Edit", "Write"],
             _ => &[],
