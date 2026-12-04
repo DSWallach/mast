@@ -207,7 +207,8 @@ pub(crate) fn main_shell_or_reopen(cx: &mut App) -> Option<gpui::WindowHandle<sh
 
 /// Main-thread freeze watchdog: the main-thread executor answers the watchdog
 /// thread's pings (no timer on the main thread); a stall of 2 s or more leaves
-/// a `warn` and a `freeze-<timestamp>.txt` stack sample in the logs dir.
+/// a `warn` and a `freeze-<timestamp>.txt` main-thread stack in the logs dir
+/// (`sample` on macOS, in-process signal capture on Linux).
 /// `MAST_FREEZE_WATCHDOG=0` turns it off.
 fn start_freeze_watchdog(data_dir: &std::path::Path, cx: &mut App) {
     if std::env::var("MAST_FREEZE_WATCHDOG").is_ok_and(|v| v == "0") {
@@ -223,7 +224,8 @@ fn start_freeze_watchdog(data_dir: &std::path::Path, cx: &mut App) {
         freeze_watchdog::Config::default(),
         heartbeat,
         data_dir.join("logs"),
-        Box::new(freeze_watchdog::SampleCapturer),
+        // Runs on the main thread: the Linux capturer targets this thread.
+        freeze_watchdog::platform_capturer(),
     ) {
         // Runs for the life of the process.
         Ok(handle) => std::mem::forget(handle),

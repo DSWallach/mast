@@ -591,6 +591,9 @@ impl RequiredActionsList {
     /// Accept all (`user_only`: Accept David's only): one review of exactly the
     /// pending rows the card shows. Disabled while an edit field is open.
     fn card_accept(&mut self, project: &str, user_only: bool, cx: &mut Context<Self>) {
+        let action = if user_only { "directive_card_accept_user_only" } else { "directive_card_accept_all" };
+        let _span = tracing::info_span!("directive_card_accept", project, user_only).entered();
+        let _timer = crate::freeze_watchdog::ui_action(action);
         let Some(card) = self.directive_cards.get(project) else { return };
         if card.edit.is_some() {
             return;
@@ -605,6 +608,7 @@ impl RequiredActionsList {
         if ids.is_empty() {
             return;
         }
+        tracing::info!(action, rows = ids.len(), "directive card: accept clicked");
         store.update(cx, |store, cx| store.accept_ids(surface, ids, cx));
     }
 
@@ -623,6 +627,9 @@ impl RequiredActionsList {
             self.begin_card_edit(project, row_id, row_text, window, cx);
             return;
         }
+        let _span = tracing::info_span!("directive_card_row_action", project, row_id, ?action).entered();
+        let _timer = crate::freeze_watchdog::ui_action("directive_card_row_action");
+        tracing::info!(?action, "directive card: row action clicked");
         let Some((store, surface)) = self.card_handles(project) else { return };
         let decisions = model::decisions_for(action, &targets, None);
         let key = row_id.to_owned();

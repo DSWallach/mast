@@ -317,6 +317,9 @@ impl WorkItemDetails {
             self.begin_directive_edit(row_id, row_text, window, cx);
             return;
         }
+        let _span = tracing::info_span!("directive_row_action", row_id = %row_id, ?action).entered();
+        let _timer = crate::freeze_watchdog::ui_action("directive_row_action");
+        tracing::info!(?action, "directives: row action clicked");
         let (Some(store), Some(surface)) = (self.directives.store.clone(), self.directives_surface()) else {
             return;
         };

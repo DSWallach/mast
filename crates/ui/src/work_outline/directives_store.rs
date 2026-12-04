@@ -750,6 +750,9 @@ impl DirectivesStore {
         batch: bool,
         cx: &mut Context<Self>,
     ) {
+        let total: usize = chunks.iter().map(|chunk| chunk.decisions.len()).sum();
+        let _span = tracing::info_span!("directive_review_send", key = %key, batch, decisions = total, chunks = chunks.len())
+            .entered();
         let host = self.host(cx);
         if !host.ledger {
             self.errors.insert(key, model::OLD_HOST_TEXT.to_owned());
@@ -759,7 +762,7 @@ impl DirectivesStore {
         self.in_flight.insert(key.clone());
         self.errors.remove(&key);
         self.notes.remove(&key);
-        let total: usize = chunks.iter().map(|chunk| chunk.decisions.len()).sum();
+        let started = std::time::Instant::now();
         let space_id = self.space_id.clone();
         let project = self.project.clone();
         let review_id = self.card_id().map(str::to_owned);
@@ -789,7 +792,17 @@ impl DirectivesStore {
                     break;
                 }
             }
+            tracing::info!(
+                key = %key,
+                batch,
+                decisions = total,
+                ok = outcome.is_ok(),
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "directive review reply"
+            );
             this.update(cx, |this, cx| {
+                let _span = tracing::info_span!("directive_review_finish", key = %key, batch).entered();
+                let _timer = crate::freeze_watchdog::ui_action("directive_review_finish");
                 this.finish(surface, key, batch.then_some(total), true, outcome, cx)
             })
             .ok();
