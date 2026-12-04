@@ -2558,22 +2558,30 @@ impl OrchestratorWakes {
                     || (request.work_item_id == item.id
                         && request.effective_kind() == mast_proto::UserActionKind::Handoff))
         });
+        // A resolved hand-off ends the nudging only until the next
+        // instruction: a parent that sends more work after it reopens it.
         let handoff_resolved = snapshot.user_action_requests.iter().any(|request| {
+            let resolved_at = request.resolution.as_ref()
+                .map(|resolution| resolution.at)
+                .filter(|at| *at > 0)
+                .unwrap_or(request.created_at);
             request.chat_id == *worker && request.work_item_id == item.id
                 && request.created_at >= assignment.assigned_at
                 && request.effective_kind() == mast_proto::UserActionKind::Handoff
                 && request.state == mast_proto::UserActionRequestState::Resolved
+                && instructed_at.is_none_or(|at| resolved_at >= at)
         });
         let reports = self.inner.latest_reports.clone();
         let (reporter, assigned_at) = (worker.to_owned(), assignment.assigned_at);
-        // A completion since the assignment, or any report since the last
+        // A completion or any report since both the assignment and the last
         // instruction: the parent owns the next step, so a worker told to
-        // report and wait for a GO is not nudged (C40).
+        // report and wait for a GO is not nudged, but one sent more work
+        // after its completion is (C40).
         let work_reported = handoff_resolved || tokio::task::spawn_blocking(move || {
+            let since_instruction = |at: i64| at >= assigned_at && instructed_at.is_none_or(|sent| at >= sent);
             reports.latest(&reporter).ok().flatten().is_some_and(|report| {
-                report.completion_time().is_some_and(|completed_at| completed_at >= assigned_at)
-                    || (report.recorded_at_ms >= assigned_at
-                        && instructed_at.is_none_or(|at| report.recorded_at_ms >= at))
+                report.completion_time().is_some_and(since_instruction)
+                    || since_instruction(report.recorded_at_ms)
             })
         }).await.unwrap_or(false);
         let child_running = chats.iter().any(|child| {

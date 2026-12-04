@@ -1,4 +1,4 @@
-- Auto-continue nudges work owners and skips check roles, project-root helpers and owners who have reported completion, reported to their parent since their last instruction, resolved a hand-off, have a running child, or whose item has an open hand-off from an earlier chat (C40).
+- Auto-continue nudges work owners and skips check roles, project-root helpers and owners who, since their last instruction, have reported completion, reported to their parent or resolved a hand-off, have a running child, or whose item has an open hand-off from an earlier chat (C40).
 - Child-template instruction approvals check every affected follower's effective instruction budget before saving (C53).
 - Antigravity starts a fresh session when its saved trajectory is gone. Cursor's missing-agent recovery was already on main (C69).
 - Completion and progress reports with an archived or missing parent try the nearest live Lead, then the Manager (C75).

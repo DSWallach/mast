@@ -1321,6 +1321,53 @@ async fn worker_that_reported_and_waits_for_a_go_is_not_nudged() {
     rig.core.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_sent_more_work_after_its_completion_is_nudged_again() {
+    let rig = Rig::new().await;
+    let ws = &rig.core.workspace;
+    ws.create_space("space-redo", &rig.core.device_id, "/tmp", None, false).unwrap();
+    ws.create_chat_with_parent("redo-orch", Some("space-redo"), None, None, None, None).unwrap();
+    ws.create_chat_with_parent("redo-worker", Some("space-redo"), None, None, None, Some("redo-orch".into())).unwrap();
+    let actor = mast_proto::WorkOutlineActor {
+        kind: mast_proto::WorkOutlineActorKind::User,
+        device_id: rig.core.device_id.clone(),
+        ..Default::default()
+    };
+    let mutate = |value: serde_json::Value| {
+        let mutation: mast_proto::WorkOutlineMutation = serde_json::from_value(value).unwrap();
+        ws.work_outline_mutate(&mutation, &actor, &[]).unwrap();
+    };
+    mutate(serde_json::json!({"op": "createWorkItem", "spaceId": "space-redo", "title": "Redo item", "status": "active", "operationId": "item-redo"}));
+    let item = mast_proto::derive_id("item-redo", mast_proto::roles::ITEM);
+    mutate(serde_json::json!({"op": "assignChatToWorkItem", "chatId": "redo-worker", "workItemId": item, "operationId": "assign-redo"}));
+    rig.wakes.set_settings("redo-orch", WakeSettings { auto_continue: true, ..Default::default() }).await;
+    let now = chrono::Utc::now().timestamp_millis();
+    rig.clock.store(now + 1_000, Ordering::SeqCst);
+    let completion = mast_proto::ReportCompletion { tested_sha: "abcdef1".into(), evidence: "tests pass".into(), ..Default::default() };
+    rig.wakes.report_to_parent_with("redo-worker", "done", Some(&completion)).await.unwrap();
+    auto_continue_finish(&rig, "redo-worker").await;
+    rig.settle().await;
+    assert!(!rig.nudge_issued("redo-worker").await, "a worker that just completed gets no nudge");
+    // The parent sends more work after the completion; the worker stops
+    // without a new report, so it is nudged again.
+    rig.core.doc_host.open("redo-worker").unwrap().doc().push_message(&mast_doc::SessionMessageEntry {
+        id: "m-fix-x".into(),
+        role: mast_doc::MessageRole::User,
+        parts: vec![mast_doc::MessagePart::Text {
+            id: "t0".into(),
+            text: "[Message from Mast chat redo-orch] fix X".into(),
+        }],
+        created_at: now + 2_000,
+        device_id: rig.core.device_id.clone(),
+        status: Some(mast_doc::MessageStatus::Complete),
+        continuation_of: None,
+    }).unwrap();
+    rig.clock.store(now + 3_000, Ordering::SeqCst);
+    auto_continue_finish(&rig, "redo-worker").await;
+    assert!(rig.nudge_issued("redo-worker").await, "an instruction after the completion reopens auto-continue");
+    rig.core.shutdown().await;
+}
+
 /// A session whose current turn began at `started_ms`.
 fn turn_started(chat: &str, started_ms: i64) -> Session {
     let mut working = session(chat, SessionStatus::Working);
