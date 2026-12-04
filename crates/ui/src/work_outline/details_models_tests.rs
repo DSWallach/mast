@@ -87,7 +87,11 @@ fn source_badges_name_item_project_space_auto_and_built_in() {
     let lead = role_row(&snapshot, fixture_ids::API_AUTH, LaunchRole::Lead);
     assert_eq!((lead.model.text.as_str(), lead.model.badge.as_str()), ("claude-code, claude-opus-5-5", "This item"));
     let reviewer = role_row(&snapshot, fixture_ids::API_AUTH, LaunchRole::Reviewer);
-    assert_eq!((reviewer.model.text.as_str(), reviewer.model.badge.as_str()), ("Auto (router picks)", "Auto"));
+    assert_eq!(
+        (reviewer.model.text.as_str(), reviewer.model.badge.as_str()),
+        ("claude-code, claude-sonnet-5-5", "Built-in"),
+        "a stored Auto takes the next level up until a router chooses"
+    );
     let verifier = role_row(&snapshot, fixture_ids::API_AUTH, LaunchRole::Verifier);
     assert_eq!((verifier.model.text.as_str(), verifier.model.badge.as_str()), ("claude-code, claude-sonnet-5-5", "Built-in"));
     assert_eq!((verifier.effort.text.as_str(), verifier.effort.badge.as_str()), ("Default", "Built-in"));
@@ -122,7 +126,7 @@ fn inherit_label_names_the_next_level_up() {
     assert_eq!(label(fixture_ids::API_AUTH, LaunchRole::Worker, Field::Model), "Inherit: codex, gpt-5 \u{b7} From API");
     assert_eq!(label(fixture_ids::API_AUTH, LaunchRole::Worker, Field::Effort), "Inherit: Low \u{b7} From project");
     assert_eq!(label(fixture_ids::API_AUTH, LaunchRole::Worker, Field::Window), "Inherit: 200K \u{b7} Space");
-    assert_eq!(label(fixture_ids::API_AUTH, LaunchRole::Reviewer, Field::Model), "Inherit: Auto (router picks)");
+    assert_eq!(label(fixture_ids::API_AUTH, LaunchRole::Reviewer, Field::Model), "Inherit: Built-in", "Auto above falls through");
     assert_eq!(
         label(fixture_ids::LAUNCH, LaunchRole::Worker, Field::Effort),
         "Inherit: Built-in",
