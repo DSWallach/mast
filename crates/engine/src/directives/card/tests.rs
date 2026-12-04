@@ -64,6 +64,7 @@ fn row(
         copies: Vec::new(),
         review: None,
         auto_confirmed_at: None,
+        expiry: None,
         rejection: None,
         rationale: None,
         created_by: None,

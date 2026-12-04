@@ -315,3 +315,42 @@ fn directive_overrides_round_trip() {
     let newer: DirectiveOverrides = serde_json::from_value(serde_json::json!({"kind": "glob"})).unwrap();
     assert_eq!(newer, DirectiveOverrides::Unknown);
 }
+
+#[test]
+fn directive_undoable_row_awaits_review_until_seen_or_approved() {
+    let cited_row = v2("c", 1, DirectiveKind::Decision, cited());
+    let view = one(&cited_row, T0 + HOUR);
+    assert!(view.undoable && view.approved);
+    assert!(view.awaits_review(), "an undoable row is on the card");
+
+    let mut seen = cited_row.clone();
+    seen.seen = Some(DirectiveMark { by: user(), at: T0 + HOUR, reason: None });
+    assert!(!one(&seen, T0 + 2 * HOUR).awaits_review());
+
+    // Accepting writes an approval, which closes the undo window.
+    let accepted = approve(cited_row, T0 + HOUR);
+    let view = one(&accepted, T0 + 2 * HOUR);
+    assert!(!view.undoable && !view.awaits_review());
+}
+
+#[test]
+fn directive_unapproved_override_is_not_rendered_in_force() {
+    use crate::directives_render::{BlockOptions, render_directive_block};
+    let mut decision = approve(v2("d", 1, DirectiveKind::Decision, agent_source()), T0);
+    decision.text = "An approved decision.".into();
+    let mut over = v2("o", 2, DirectiveKind::Override, agent_source());
+    over.text = "Agent override waiting for approval.".into();
+    let options = BlockOptions { project_title: "p", ..BlockOptions::default() };
+
+    let views = resolve(&[decision.clone(), over.clone()], T0 + HOUR);
+    assert!(!views[1].has_effect());
+    let block = render_directive_block(&views, None, &options).unwrap().text;
+    let in_force = &block[block.find("In force:").unwrap()..];
+    assert!(in_force.contains("An approved decision."), "{block}");
+    assert!(!block.contains("Agent override waiting for approval."), "{block}");
+
+    // Approved, it has effect and is listed.
+    let views = resolve(&[decision, approve(over, T0 + HOUR)], T0 + 2 * HOUR);
+    let block = render_directive_block(&views, None, &options).unwrap().text;
+    assert!(block.contains("Agent override waiting for approval."), "{block}");
+}

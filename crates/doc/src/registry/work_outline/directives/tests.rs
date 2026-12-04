@@ -1053,3 +1053,37 @@ fn directive_undo_restores_what_it_replaced() {
     assert!(matches!(status(&doc, &new), DirectiveStatus::Rejected { .. }));
     assert_eq!(status(&doc, &old), DirectiveStatus::Active);
 }
+
+#[test]
+fn directive_accept_user_cited_clears_an_undoable_v2_row_and_leaves_agent_rows() {
+    let mut doc = doc_with_spaces("dev-a");
+    let w = item(&mut doc, "op-w", None);
+    assign(&mut doc, "as-1", "c1", &w);
+    let cited_id = directive_id(apply_as(&mut doc, &agent("c1"), propose("op-c", "Use slots a–f", &[], Some(cited("c1")))));
+    let agent_id = directive_id(apply_as(&mut doc, &agent("c1"), propose("op-a", "Release notes on Fridays", &[], None)));
+    assert!(view(&doc, &cited_id).awaits_review() && view(&doc, &agent_id).awaits_review());
+
+    apply(&mut doc, review("accept", vec![], Some(DirectiveAcceptScope::UserCited))).unwrap();
+    let cited_view = view(&doc, &cited_id);
+    assert!(!cited_view.undoable && !cited_view.awaits_review(), "{cited_view:?}");
+    let agent_view = view(&doc, &agent_id);
+    assert!(agent_view.unapproved() && agent_view.awaits_review(), "agent rows stay for review");
+
+    // acceptAll clears the rest.
+    apply(&mut doc, review("accept-all", vec![], Some(DirectiveAcceptScope::All))).unwrap();
+    assert!(!view(&doc, &agent_id).awaits_review());
+}
+
+#[test]
+fn directive_seen_and_the_reject_guard_apply_to_user_cited_rows_only() {
+    let mut doc = doc_with_spaces("dev-a");
+    let w = item(&mut doc, "op-w", None);
+    assign(&mut doc, "as-1", "c1", &w);
+    let agent_id = directive_id(apply_as(&mut doc, &agent("c1"), propose("op-a", "Release notes on Fridays", &[], None)));
+    // Seen writes nothing on an agent row, so a later reject still works.
+    apply(&mut doc, review("seen", vec![decide(&agent_id, DirectiveDecisionAction::Seen)], None)).unwrap();
+    let record = doc.directive_records(SPACE).into_iter().find(|r| r.id == agent_id).unwrap();
+    assert!(record.seen.is_none());
+    apply(&mut doc, review("reject", vec![decide(&agent_id, DirectiveDecisionAction::Reject)], None)).unwrap();
+    assert!(matches!(status(&doc, &agent_id), DirectiveStatus::Rejected { .. }));
+}

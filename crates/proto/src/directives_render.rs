@@ -20,7 +20,7 @@
 use std::collections::BTreeSet;
 
 use crate::directives::{
-    DirectiveExpiry, DirectiveKind, DirectiveRevEntry, DirectiveStatus, DirectiveView, current_entries,
+    DirectiveExpiry, DirectiveKind, DirectiveRevEntry, DirectiveStatus, DirectiveView, DirectiveWeight, current_entries,
     in_project_set, text_hash,
 };
 
@@ -217,7 +217,11 @@ pub fn render_directive_block(
 ) -> Option<RenderedBlock> {
     let keys = directive_keys(views, project_item_id);
     let in_set: Vec<&DirectiveView> = project_views(views, project_item_id).collect();
-    let active: Vec<&DirectiveView> = in_set.iter().copied().filter(|v| v.in_force()).collect();
+    // An unapproved override is in force but has no effect yet, so it is not
+    // listed as in force. (Views decoded without a weight read as `None` and
+    // stay listed.)
+    let active: Vec<&DirectiveView> =
+        in_set.iter().copied().filter(|v| v.in_force() && v.weight != DirectiveWeight::Inert).collect();
     let proposed: Vec<&DirectiveView> =
         in_set.iter().copied().filter(|v| v.status == DirectiveStatus::Proposed).collect();
     let mut retired: Vec<&DirectiveView> = in_set

@@ -715,7 +715,11 @@ impl RegistryDoc {
                     }
                     // A v2 user-cited row is undoable only until the user
                     // has looked at it.
-                    if record.is_v2() && record.seen.is_some() && record.rejection.is_none() {
+                    if record.is_v2()
+                        && record.source.is_user_message()
+                        && record.seen.is_some()
+                        && record.rejection.is_none()
+                    {
                         return Err(invalid(format!(
                             "{} was already reviewed; retire it instead",
                             view.label
@@ -774,7 +778,8 @@ impl RegistryDoc {
                     ));
                 }
                 DirectiveDecisionAction::Seen => {
-                    if record.seen.is_some() || !record.is_v2() {
+                    // Only a v2 user-cited row has an undo window to close.
+                    if record.seen.is_some() || !record.is_v2() || !record.source.is_user_message() {
                         continue;
                     }
                     plan.push(Planned::update(
@@ -806,7 +811,7 @@ impl RegistryDoc {
                     };
                     let pending = match scope {
                         DirectiveAcceptScope::All => view.awaits_review(),
-                        _ => view.provisional,
+                        _ => view.provisional || view.undoable,
                     };
                     if !in_set || !pending || named.contains(&view.id) {
                         continue;

@@ -713,6 +713,10 @@ pub struct DirectiveView {
     pub auto_confirmed_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rejection: Option<DirectiveMark>,
+    /// The explicit expiry mark (a retire), if any; a lapse by time or by
+    /// item completion leaves it `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expiry: Option<DirectiveMark>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rationale: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -737,11 +741,11 @@ impl DirectiveView {
     }
 
     /// Waiting for the user's review: a legacy proposal or provisional row,
-    /// or a ledger-v2 row in force unapproved.
+    /// or a ledger-v2 row in force unapproved or still undoable.
     pub fn awaits_review(&self) -> bool {
         match self.status {
             DirectiveStatus::Proposed => true,
-            DirectiveStatus::Active => self.provisional || self.unapproved(),
+            DirectiveStatus::Active => self.provisional || self.unapproved() || self.undoable,
             _ => false,
         }
     }
@@ -1177,6 +1181,7 @@ pub fn resolve_directives(
                 review: record.approval.clone(),
                 auto_confirmed_at,
                 rejection: record.rejection.clone(),
+                expiry: record.expiry.clone(),
                 rationale: record.rationale.clone(),
                 created_by: record.created_by.clone(),
                 created_at: record.created_at,
@@ -1573,7 +1578,8 @@ pub struct DirectiveDecision {
 pub enum DirectiveAcceptScope {
     /// Approve every pending directive in the set.
     All,
-    /// Confirm only provisional (user-cited) ones; agent proposals stay.
+    /// Confirm only user-cited ones (legacy provisional, or v2 still
+    /// undoable); agent proposals stay.
     UserCited,
     #[doc(hidden)]
     #[serde(other)]

@@ -21,7 +21,7 @@ use std::collections::BTreeSet;
 use mast_proto::directives::{
     ConflictPair, ConflictSide, DirectiveCopyKind, DirectiveKind, DirectiveScope, DirectiveSource,
     DirectiveStatus, DirectiveView, ImportDirectivesReply, ProposeDirectiveParams,
-    LEDGER_VERSION_2, RecordDirectiveCopyParams, UNREVIEWED_REASON, limits, roles, text_hash,
+    EXPIRY_TIME_REASON, LEDGER_VERSION_2, RecordDirectiveCopyParams, UNREVIEWED_REASON, limits, roles, text_hash,
 };
 use mast_proto::{WorkItemInstructionView, WorkOutlineMutation, derive_id};
 
@@ -211,8 +211,11 @@ fn reads_unreviewed(view: &DirectiveView) -> bool {
     }
     if view.ledger_version >= LEDGER_VERSION_2 {
         // A v2 import is in force unapproved; when it lapses by time without
-        // the user approving it, the next scan proposes it again.
-        return !view.approved && matches!(&view.status, DirectiveStatus::Expired { .. });
+        // the user approving it, the next scan proposes it again. A retire
+        // (an explicit expiry mark) or an item completion is final.
+        return !view.approved
+            && view.expiry.is_none()
+            && matches!(&view.status, DirectiveStatus::Expired { reason } if reason == EXPIRY_TIME_REASON);
     }
     matches!(&view.status, DirectiveStatus::Rejected { reason } if reason.as_deref() == Some(UNREVIEWED_REASON))
 }
