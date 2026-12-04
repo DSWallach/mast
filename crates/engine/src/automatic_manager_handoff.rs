@@ -338,6 +338,7 @@ fn start_inner(
                 {
                     continue;
                 }
+                tracing::debug!(chat = %session.chat_id, %turn, rescan_all, "automatic hand-off checks a completed turn");
                 let roles = roles_by_chat.get_or_insert_with(|| {
                     workspace.standing_roles().into_iter()
                         .filter_map(|role| Some((role.current_chat_id.clone()?, role)))
@@ -400,7 +401,10 @@ fn start_inner(
                 // composer send cannot land on the predecessor in between.
                 // Do not let one busy Manager's queue stall every other role.
                 // The deferred set retries this candidate on the next tick.
-                let Ok(_source_queue) = source_handle.drain_lock.try_lock() else { continue; };
+                let Ok(_source_queue) = source_handle.drain_lock.try_lock() else {
+                    tracing::debug!(chat = %session.chat_id, %turn, "automatic hand-off check waits for the queue drain");
+                    continue;
+                };
                 // The role may have changed while waiting for the queue gate.
                 if !coordinator
                     && workspace.standing_role_of_chat(&session.chat_id).as_ref() != Some(&role)
@@ -473,6 +477,8 @@ fn start_inner(
                 if verdict.warn
                     && !crate::coordinator_handoff::at_quiet_point(&sessions, &wakes, &source_handle, verdict.critical)
                 {
+                    tracing::debug!(chat = %session.chat_id, %turn, turn_in_flight = sessions.turn_in_flight(&session.chat_id),
+                        report_in_flight = wakes.report_in_flight(&session.chat_id), "automatic hand-off deferred to a quiet point");
                     // Tells a test that the gate held this chat back.
                     tokens.manager_status().test_hook("handoff_deferred", &session.chat_id);
                     continue;
@@ -592,6 +598,8 @@ fn start_inner(
                     }
                     deferred.remove(&session.chat_id);
                     previous.insert(session.chat_id.clone(), Some(turn.into()));
+                    tracing::debug!(chat = %session.chat_id, %turn, warn = verdict.warn, critical, usage = ?usage,
+                        "automatic hand-off judged not ready");
                     // Tells a test that this completion has been judged and
                     // found not ready, so it can assert what did not happen.
                     tokens.manager_status().test_hook("manager_handoff_evaluated", &session.chat_id);
