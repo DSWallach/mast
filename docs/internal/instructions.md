@@ -175,19 +175,23 @@ Delivery is pushed, not send-driven. Every engine runs `mast_global_push`: at
 startup and after each registry change (2 s debounce), when the Mast-global
 key differs from the last pass that succeeded,
 `DocHost::push_mast_global_revisions` refreshes every non-archived chat this
-device hosts (`refresh_instruction_revision`, turn boundary "next Turn").
-Because the rows sync, an edit on device A reaches a running chat on device B
-once the rows arrive on B, without waiting for a send there. Directive-only
-changes stay send-driven.
+device hosts that has a live session (`SessionsEngine::has_live_run`: a turn
+in flight or a warm child parked between turns), through
+`refresh_instruction_revision` with turn boundary "next Turn". Because the
+rows sync, an edit on device A reaches a running chat on device B once the
+rows arrive on B, without waiting for a send there. A chat with no live
+session gets no push: its next send refreshes the revision anyway
+(`capture_selected_revision`). Directive-only changes stay send-driven.
 
 Chats without a selected revision or without an assignment:
 
 - A chat assigned to a live work item but with no selected revision gets a
   revision on an empty base: the Mast-global entries only, so none of the
   item's unapplied instructions are applied by the push.
-- A chat with no assignment cannot apply a revision ("Assign the Chat to a
-  work item before applying instructions"), so it is left alone; it takes the
-  Mast-global list once it is assigned again or at its next launch.
+- A chat without a work item gets no push, live session or not: it cannot
+  apply a revision ("Assign the Chat to a work item before applying
+  instructions"). It takes the Mast-global list once it is assigned again or
+  at its next launch.
 
 Launches with only Mast-global rows: the snapshot carries
 `mastGlobalEntryCount` (live rows after the budget clamp, filled from the

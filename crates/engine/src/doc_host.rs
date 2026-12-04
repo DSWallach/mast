@@ -8123,13 +8123,15 @@ impl DocHost {
         self.refresh_instruction_revision(chat_id, Some(message_id))
     }
 
-    /// Push a Mast-global change (D-85) to every chat this device hosts: a
-    /// chat whose revision is behind the user's Mast-global instructions gets
-    /// a new revision now, applied at its next Turn (the ordinary delivery
-    /// path then replaces its instructions with the harness's Replace
-    /// strategy). Each device pushes for the chats it hosts, so an edit on
-    /// any device reaches every running Mast chat once the rows sync, whether
-    /// or not the chat sends. Directive-only changes stay send-driven. Runs
+    /// Push a Mast-global change (D-85) to every chat this device hosts that
+    /// has a live session and a work item: such a chat whose revision is
+    /// behind the user's Mast-global instructions gets a new revision now,
+    /// applied at its next Turn (the ordinary delivery path then replaces its
+    /// instructions with the harness's Replace strategy). Each device pushes
+    /// for the chats it hosts, so an edit on any device reaches every running
+    /// Mast chat once the rows sync, whether or not the chat sends. A chat
+    /// with no live session takes the list at its next send; a chat with no
+    /// work item gets no push. Directive-only changes stay send-driven. Runs
     /// only when the Mast-global list changed since the last push. Returns
     /// the chats that got a new revision.
     pub(crate) fn push_mast_global_revisions(&self, last_key: &mut Option<String>) -> Vec<String> {
@@ -8145,9 +8147,15 @@ impl DocHost {
             return Vec::new();
         }
         let Ok(chats) = workspace.read_chats() else { return Vec::new() };
+        // Only chats with a live session: any other chat takes the list at
+        // its next send (`capture_selected_revision`), so a push there would
+        // mint a revision nobody reads yet.
+        let Some(sessions) = self.sessions() else { return Vec::new() };
         let mut pushed = Vec::new();
         let mut failed = false;
-        for chat in chats.iter().filter(|chat| !chat.archived && chat.device_id == self.inner.config.device_id) {
+        for chat in chats.iter().filter(|chat| {
+            !chat.archived && chat.device_id == self.inner.config.device_id && sessions.has_live_run(&chat.id)
+        }) {
             match self.refresh_instruction_revision(&chat.id, None) {
                 Ok(Some(_)) => pushed.push(chat.id.clone()),
                 Ok(None) => {}

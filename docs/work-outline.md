@@ -609,10 +609,12 @@ so the model's limit applies.
   until you shorten or archive some. If a chat's Space and item instructions
   leave too little room in the revision, the last Mast-global instructions are
   left out of that chat with a warning; the Space and item instructions are
-  never cut for them. A change reaches every running Mast chat on every device
-  at that chat's next Turn, without waiting for you to send there, through the
-  same per-harness Apply behaviour described below and without an
-  **Instructions changed** prompt. A device running a Mast version from before
+  never cut for them. A change reaches every running Mast chat on a work item,
+  on every device, at that chat's next Turn, without waiting for you to send
+  there, through the same per-harness Apply behaviour described below and
+  without an **Instructions changed** prompt. An idle chat takes it when you
+  next send there; a chat without a work item gets no push and takes it at its
+  next launch. A device running a Mast version from before
   Mast-global instructions keeps giving its chats the Space and item
   instructions only, and agents cannot propose a Mast-global instruction until
   every paired device is updated.

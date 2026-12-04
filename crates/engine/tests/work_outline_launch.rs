@@ -12644,6 +12644,35 @@ async fn instruction_revision_mast_global_archive_then_restore_pushes_once_witho
     rig.core.shutdown().await;
 }
 
+/// The Mast-global push goes only to chats with a live session: a chat whose
+/// child is gone gets no pushed revision, and takes the list at its next send.
+#[tokio::test(flavor = "multi_thread")]
+async fn instruction_revision_mast_global_push_skips_a_chat_without_a_live_session() {
+    let rig = rig().await;
+    let chat = launch(&rig, &params(&rig, "op-mg-dead", "launch dead")).await.expect("launch").chat_id;
+    settle(&rig, &chat).await;
+    crash_turn(&rig, &chat, "[crash] child gone").await;
+    let before = rig.core.workspace.selected_instruction_revision(&chat).expect("launched with a revision");
+    add_mast_global_row(&rig, "op-mg-dead-row", "Prefer small commits.");
+    assert!(rig.core.doc_host.push_mast_global_revisions_for_test().is_empty(), "no live session, no push");
+    assert_eq!(rig.core.workspace.selected_instruction_revision(&chat).unwrap().revision_id, before.revision_id);
+    // The next send refreshes it.
+    rig.core.doc_host.queue_message(&chat, "after the push skipped me", Vec::new()).unwrap();
+    wait_for(
+        || {
+            rig.core.workspace.selected_instruction_revision(&chat).is_some_and(|pin| {
+                pin.revision_id != before.revision_id
+                    && rig.core.workspace.instruction_revision(&pin.revision_id).is_some_and(|revision| {
+                        revision.body.entries.iter().any(|entry| entry.text == "Prefer small commits.")
+                    })
+            })
+        },
+        "the send-driven refresh",
+    )
+    .await;
+    rig.core.shutdown().await;
+}
+
 /// D-85: a Mast-global row arriving from another device gives a running chat a
 /// new revision through the engine's push, before the chat sends anything, and
 /// the next Turn carries it.
