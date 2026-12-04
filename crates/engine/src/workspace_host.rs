@@ -313,6 +313,10 @@ struct WorkspaceHostInner {
     /// Registry generations of the chat/session/space rows last published,
     /// so `publish_lists` re-reads only the kinds that changed.
     published_generations: Mutex<PublishedGenerations>,
+    /// Held across a publish's read and send. Without it, a publish that read
+    /// first could send after one that read later, leaving the lists on the
+    /// older rows with the newer generation recorded as published.
+    publish_lock: Mutex<()>,
     sidebar_preferences_tx: watch::Sender<SidebarPreferencesState>,
     #[cfg(feature = "ui-driver-hooks")]
     writer_cancel: tokio_util::sync::CancellationToken,
@@ -654,6 +658,7 @@ impl WorkspaceHost {
                 sessions_tx,
                 spaces_tx,
                 published_generations: Mutex::new(PublishedGenerations::default()),
+                publish_lock: Mutex::new(()),
                 sidebar_preferences_tx,
                 #[cfg(feature = "ui-driver-hooks")]
                 writer_cancel: tokio_util::sync::CancellationToken::new(),
@@ -4006,6 +4011,9 @@ impl WorkspaceHost {
         *lock(&self.inner.before_ensure_chat_work_item) = Some(hook);
     }
 
+    /// Archive or restore `chat_id`. A change is in the chat list when this
+    /// returns: a Lead's slot and lease are judged from that list, so a start
+    /// right after an archive must see it.
     pub fn set_chat_archived(&self, chat_id: &str, archived: bool) -> Result<bool, EngineError> {
         let changed = {
             let _transition = lock(&self.inner.chat_archive_transition);
@@ -4015,6 +4023,7 @@ impl WorkspaceHost {
             }
             self.mutate(|doc| doc.set_chat_archived(chat_id, archived))?
         };
+        if changed { self.inner.publish(); }
         if archived && changed { self.settle_archived(chat_id); }
         Ok(changed)
     }
@@ -4044,7 +4053,10 @@ impl WorkspaceHost {
             }
             self.mutate(|doc| doc.set_chat_archived(chat_id, true))?
         };
-        if changed { self.settle_archived(chat_id); }
+        if changed {
+            self.inner.publish();
+            self.settle_archived(chat_id);
+        }
         Ok(changed)
     }
 
@@ -4885,6 +4897,7 @@ impl WorkspaceHostInner {
     }
 
     fn publish_lists(&self, clock_tick: bool) {
+        let _publishing = lock(&self.publish_lock);
         let registry_synced = lock(&self.room)
             .as_ref()
             .is_some_and(|room| room.stats().synced);
@@ -5998,6 +6011,40 @@ mod tests {
             assert!(message.contains("injected DNS lookup failure"), "{message}");
             assert!(!message.contains("token-secret"), "{message}");
         }
+    }
+
+    #[tokio::test]
+    async fn an_archive_is_in_the_chat_list_when_the_call_returns() {
+        use super::*;
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = WorkspaceHost::open(
+            Arc::new(DocsStore::open(dir.path()).unwrap()),
+            WorkspaceHostConfig {
+                device_id: "test-device".into(),
+                device_name: "Test device".into(),
+                platform: "macos".into(),
+                org_id: "test-org".into(),
+                user_id: "test-user".into(),
+                edge: None,
+            },
+        )
+        .unwrap();
+        host.create_chat("lead", None, Some("test-device"), None, None).unwrap();
+        host.inner.publish();
+        let chats = host.watch_chats();
+        let archived = |chats: &watch::Receiver<Vec<Chat>>| {
+            chats.borrow().iter().find(|chat| chat.id == "lead").map(|chat| chat.archived)
+        };
+        assert_eq!(archived(&chats), Some(false));
+        // No await in between: the list must not wait for the background publish.
+        assert!(host.set_chat_archived("lead", true).unwrap());
+        assert_eq!(archived(&chats), Some(true), "a start right after the archive reads this list");
+        let ingress = Mutex::new(());
+        assert!(host.set_chat_archived("lead", false).unwrap());
+        assert_eq!(archived(&chats), Some(false));
+        assert!(host.archive_chat_unless("lead", &ingress, || false).unwrap());
+        assert_eq!(archived(&chats), Some(true));
     }
 
     #[tokio::test]

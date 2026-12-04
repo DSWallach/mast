@@ -8,6 +8,7 @@
   - Archived side chats: an archived side chat no longer re-drains its queue. A queued row whose drain started just before the archive is now refused when it tries to start, instead of un-archiving the side chat and running.
   - Queue reads: reading a chat's queue could fail with "invalid queued message" when it caught a row another task had added but not yet filled in. The queue is now read under the same lock its writers hold.
   - Worker swap: a queue drain that checked the old worker while its swap was still running could start the queued row there after the swap had finished, alongside the successor. A queued row is now refused on a worker a finished swap replaced, and the swap's forward moves it to the successor.
+  - Archive then start: a Lead started right after its predecessor's archive could be refused for the lease and Lead slot the archived chat still seemed to hold, because the chat list it is judged from was updated in the background. Archiving or restoring a chat now updates that list before the call returns. The list is also no longer able to settle on an older snapshot when two updates race.
   - Wall-clock budget tests:
     - The tests: `mutations_stay_fast_on_a_large_local_registry`, `checkout_index_budget_and_no_changes` and `layout_budget_reuses_revision_and_bucket`.
     - They are now enforced only under the new nextest `budget` profile, which runs one test at a time. `scripts/run_release_tests.sh` runs that profile in its budget step.
