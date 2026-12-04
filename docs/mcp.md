@@ -164,7 +164,9 @@ does not list them.
 
 Auto-continue applies to chats that own open work. Reviewer, Verifier and
 project-root helper chats are skipped, as are owners with a running child, a
-completion report, or a resolved hand-off request for the assignment.
+completion report, a report to the parent since their last instruction (a
+worker waiting for a GO), a resolved hand-off request for the assignment, or an
+open hand-off request on the item, even one an earlier chat raised.
 
 While a chat has a `run_command` running, Mast sends it no auto-continue
 nudges: its exit wake is coming, so it is waiting rather than stopped. The

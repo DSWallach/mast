@@ -2542,6 +2542,7 @@ impl OrchestratorWakes {
         let Some(last_message) = self.last_external_message(worker) else {
             return;
         };
+        let instructed_at = last_message.as_ref().map(|(_, at)| *at);
         let last_message_id = last_message.map(|(id, _)| id);
         let Ok(handle) = self.inner.doc_host.open(worker) else {
             return;
@@ -2549,10 +2550,14 @@ impl OrchestratorWakes {
         let Ok(queue) = handle.doc().read_queue() else {
             return;
         };
-        let action_open = snapshot
-            .user_action_requests
-            .iter()
-            .any(|request| request.chat_id == *worker && request.is_unresolved());
+        // An open hand-off on the item counts even when an earlier chat raised
+        // it: a re-parented item keeps its predecessor's request (C40).
+        let action_open = snapshot.user_action_requests.iter().any(|request| {
+            request.is_unresolved()
+                && (request.chat_id == *worker
+                    || (request.work_item_id == item.id
+                        && request.effective_kind() == mast_proto::UserActionKind::Handoff))
+        });
         let handoff_resolved = snapshot.user_action_requests.iter().any(|request| {
             request.chat_id == *worker && request.work_item_id == item.id
                 && request.created_at >= assignment.assigned_at
@@ -2561,10 +2566,15 @@ impl OrchestratorWakes {
         });
         let reports = self.inner.latest_reports.clone();
         let (reporter, assigned_at) = (worker.to_owned(), assignment.assigned_at);
+        // A completion since the assignment, or any report since the last
+        // instruction: the parent owns the next step, so a worker told to
+        // report and wait for a GO is not nudged (C40).
         let work_reported = handoff_resolved || tokio::task::spawn_blocking(move || {
-            reports.latest(&reporter).ok().flatten()
-                .and_then(|report| report.completion_time())
-                .is_some_and(|completed_at| completed_at >= assigned_at)
+            reports.latest(&reporter).ok().flatten().is_some_and(|report| {
+                report.completion_time().is_some_and(|completed_at| completed_at >= assigned_at)
+                    || (report.recorded_at_ms >= assigned_at
+                        && instructed_at.is_none_or(|at| report.recorded_at_ms >= at))
+            })
         }).await.unwrap_or(false);
         let child_running = chats.iter().any(|child| {
             child.parent_chat_id.as_deref() == Some(worker) && !child.archived

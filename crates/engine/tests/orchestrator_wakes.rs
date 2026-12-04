@@ -1283,6 +1283,21 @@ async fn worker_waiting_on_a_running_command_is_not_nudged_but_a_stopped_one_is(
     rig.core.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_that_reported_and_waits_for_a_go_is_not_nudged() {
+    let rig = Rig::new().await;
+    auto_continue_worker(&rig, "go-worker", "active");
+    rig.wakes.set_settings(ORCH, WakeSettings { auto_continue: true, ..Default::default() }).await;
+    // The report lands after the assignment and after the last instruction
+    // (there is none), so the parent owns the next step.
+    rig.clock.store(chrono::Utc::now().timestamp_millis() + 1_000, Ordering::SeqCst);
+    rig.wakes.report_to_parent("go-worker", "Phase 1 done; waiting for GO").await.unwrap();
+    auto_continue_finish(&rig, "go-worker").await;
+    rig.settle().await;
+    assert!(!rig.nudge_issued("go-worker").await, "a worker waiting for a GO after its report gets no nudge");
+    rig.core.shutdown().await;
+}
+
 /// A session whose current turn began at `started_ms`.
 fn turn_started(chat: &str, started_ms: i64) -> Session {
     let mut working = session(chat, SessionStatus::Working);
