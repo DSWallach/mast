@@ -63,6 +63,9 @@ use super::*;
 
 type Outcome<T> = Result<T, WorkOutlineError>;
 
+/// A row write joined into a user-config commit: kind, row id, op and fields.
+pub(crate) type JoinedWrite = (&'static str, String, OpKind, Option<BTreeMap<String, Value>>);
+
 /// Additive schema version stamped on every user-config row (`v`).
 pub const USER_CONFIG_ROW_VERSION: u32 = 1;
 
@@ -633,7 +636,7 @@ impl RegistryDoc {
         provenance: Value,
         actor: &WorkOutlineActor,
         now_ms: i64,
-        joined: Vec<(&'static str, String, OpKind, Option<BTreeMap<String, Value>>)>,
+        joined: Vec<JoinedWrite>,
     ) -> Outcome<()> {
         check_writer(UserConfigTarget::Instruction, actor)?;
         check_actor_ids(actor)?;
