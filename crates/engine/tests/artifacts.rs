@@ -1575,15 +1575,17 @@ async fn artifact_sync_load_bench() {
     tokio::time::sleep(Duration::from_secs(30)).await;
     eprintln!("artifact-sync-bench PHASE=idle");
     tokio::time::sleep(Duration::from_secs(30)).await;
-    eprintln!("artifact-sync-bench PHASE=friction");
     let cpu_ticks = || {
         let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
         let fields: Vec<_> = stat.rsplit_once(')').unwrap().1.split_whitespace().collect();
         fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap()
     };
-    let cpu_before = cpu_ticks();
-    let friction_started = std::time::Instant::now();
-    for n in 0..30 {
+    for (broad, offset) in [(true, 0), (false, 30)] {
+      mast_engine::artifact_questions::BENCH_BROAD_TRIGGER.store(broad, std::sync::atomic::Ordering::Relaxed);
+      eprintln!("artifact-sync-bench PHASE=friction broad={broad}");
+      let cpu_before = cpu_ticks();
+      let friction_started = std::time::Instant::now();
+      for n in offset..offset + 30 {
         let report: mast_proto::FrictionReport = serde_json::from_value(json!({
             "id": format!("bench-friction-{n}"), "kind": "bug", "summary": "benchmark",
             "whatHappened": "synthetic friction", "workaround": null, "suggestion": null,
@@ -1596,8 +1598,10 @@ async fn artifact_sync_load_bench() {
         })).unwrap();
         rig.core.workspace.record_friction(report).unwrap();
         tokio::time::sleep(Duration::from_secs(1)).await;
+      }
+      eprintln!("artifact-sync-bench PHASE=done broad={broad} cpu_ticks={} wall_ms={}", cpu_ticks() - cpu_before, friction_started.elapsed().as_millis());
+      tokio::time::sleep(Duration::from_secs(5)).await;
     }
-    eprintln!("artifact-sync-bench PHASE=done cpu_ticks={} wall_ms={}", cpu_ticks() - cpu_before, friction_started.elapsed().as_millis());
 }
 
 async fn publish_plan(rig: &Rig, body: &str, key: &str) -> String {

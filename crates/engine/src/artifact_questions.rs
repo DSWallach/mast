@@ -48,6 +48,8 @@ static PASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Enable pass diagnostics for the ignored load benchmark.
 #[doc(hidden)]
 pub static BENCH_DIAGNOSTICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[doc(hidden)]
+pub static BENCH_BROAD_TRIGGER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const KEY_PREFIX: &str = "artq:";
 /// Dedupe key of a Required Action about an options artifact's choice
 /// (`artopt:<artifactId>`); an agent raises it, a pick resolves it.
@@ -172,7 +174,11 @@ impl ArtifactQuestionSync {
             loop {
                 // Read before the pass: our own writes move the marker, so one
                 // more pass runs (writing nothing) and the marker then settles.
-                let generation = ws.artifact_question_generation();
+                let generation = if BENCH_BROAD_TRIGGER.load(std::sync::atomic::Ordering::Relaxed) {
+                    ws.work_outline_kinds_generation()
+                } else {
+                    ws.artifact_question_generation()
+                };
                 if seen != Some(generation) {
                     let started = std::time::Instant::now();
                     let kinds = if diagnose { ws.outline_kind_generations() } else { Vec::new() };
@@ -223,7 +229,7 @@ impl ArtifactQuestionSync {
             return 0;
         }
         let key = format!("{OPTION_KEY_PREFIX}{}", artifact.id);
-        let requests_in_space = ws.artifact_question_requests(&artifact.space_id);
+        let requests_in_space = self.question_requests(&artifact.space_id);
         let open: Vec<UserActionRequestView> = requests_in_space
             .iter()
             .filter(|r| r.work_item_id == item && r.is_open())
@@ -263,7 +269,7 @@ impl ArtifactQuestionSync {
         }
         let questions = self.artifacts.plan_questions(&artifact);
         let sheet_revision = self.artifacts.plan_sheet_revision(&artifact);
-        let requests_in_space = ws.artifact_question_requests(&artifact.space_id);
+        let requests_in_space = self.question_requests(&artifact.space_id);
         let origin = self.origin_for(&artifact);
         let approval_key = approval_key(&artifact.id);
         let mut changes = 0;
@@ -439,7 +445,7 @@ impl ArtifactQuestionSync {
         let open: Vec<_> = sheet.decision_rows().into_iter()
             .filter(|row| row.status.state == "open" && !artifact.decisions.iter().any(|decision| decision.row_id == row.id && decision.revision == artifact.current_revision)).collect();
         let key = format!("artsheet:{}", artifact.id);
-        let requests_in_space = self.artifacts.workspace().artifact_question_requests(&artifact.space_id);
+        let requests_in_space = self.question_requests(&artifact.space_id);
         let requests: Vec<_> = requests_in_space.iter()
             .filter(|request| request.work_item_id == item && request.dedupe_key.as_deref() == Some(key.as_str()))
             .collect();
@@ -528,6 +534,14 @@ impl ArtifactQuestionSync {
             chat_id: String::new(),
             message_id: None,
             tool_call_id: None,
+        }
+    }
+
+    fn question_requests(&self, space: &str) -> Vec<UserActionRequestView> {
+        if BENCH_BROAD_TRIGGER.load(std::sync::atomic::Ordering::Relaxed) {
+            self.outline.snapshot(space).user_action_requests
+        } else {
+            self.artifacts.workspace().artifact_question_requests(space)
         }
     }
 
