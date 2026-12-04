@@ -1760,6 +1760,10 @@ fn outline_fixture_with(data_dir: PathBuf, preview: DetailsPreview, cx: &mut App
         );
         // The plain item page draws as the Item tab (`panel_surface`), with its glance rail.
         details.panel_surface = preview == DetailsPreview::Plain;
+        // `MAST_PREVIEW_ITEM_TAB=1` draws any details screen as the Item tab, on the pane fill.
+        if std::env::var("MAST_PREVIEW_ITEM_TAB").as_deref() == Ok("1") {
+            details.panel_surface = true;
+        }
         if matches!(preview, DetailsPreview::ModelsEditor | DetailsPreview::ModelsSpaceEditor) {
             details.set_preview_models_editor(cx);
         }
