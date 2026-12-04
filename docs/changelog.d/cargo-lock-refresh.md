@@ -1,1 +1,0 @@
-- Cargo.lock lists pulldown-cmark as a dependency of mast-engine again, so `cargo metadata --locked` and `cargo build --locked` work. They had failed since 0.3.15. No dependency versions change.
