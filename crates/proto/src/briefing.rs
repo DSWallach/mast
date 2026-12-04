@@ -79,7 +79,7 @@ pub mod limits {
     /// A digest's asks and links together, serialized, in bytes. Past it the
     /// last links go first, then ask details, then the last asks.
     pub const MAX_DIGEST_META_BYTES: usize = 4 * 1024;
-    /// Runs listed per feed row; later runs are only counted.
+    /// Runs listed per feed row; older runs are only counted (`runsOmitted`).
     pub const MAX_FEED_RUNS: usize = 96;
     /// The body after the header of a quiet run, in characters (§6.4).
     pub const MAX_QUIET_LINE_CHARS: usize = 200;

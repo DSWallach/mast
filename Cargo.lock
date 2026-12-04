@@ -5150,6 +5150,7 @@ dependencies = [
  "grep-matcher",
  "grep-regex",
  "grep-searcher",
+ "iana-time-zone",
  "ignore",
  "libc",
  "loro",

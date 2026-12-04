@@ -2313,6 +2313,52 @@ impl WorkspaceHost {
         self.mutate(|doc| doc.put_orchestration_state(value).map_err(|error| error.to_string()))
     }
 
+    // ── Daily Briefing rows (chunked; see `mast_doc::registry::briefing_rows`) ──
+
+    /// One briefing row; an error for a torn or unreadable row.
+    pub fn briefing_row<T: serde::de::DeserializeOwned>(&self, kind: &str, id: &str) -> Result<Option<T>, String> {
+        self.read(|doc| doc.briefing_row(kind, id))
+    }
+
+    /// Every live briefing row of `kind` whose index fields pass `filter`.
+    pub fn briefing_rows<T: serde::de::DeserializeOwned>(
+        &self,
+        kind: &str,
+        filter: impl Fn(&std::collections::BTreeMap<String, serde_json::Value>) -> bool,
+    ) -> Vec<(String, Result<T, String>)> {
+        self.read(|doc| doc.briefing_rows(kind, filter))
+    }
+
+    /// Ids of the live briefing rows of `kind` whose index fields pass `filter`.
+    pub fn briefing_row_ids(
+        &self,
+        kind: &str,
+        filter: impl Fn(&std::collections::BTreeMap<String, serde_json::Value>) -> bool,
+    ) -> Vec<String> {
+        self.read(|doc| doc.briefing_row_ids(kind, filter))
+    }
+
+    /// Write a briefing row. `false` when unchanged.
+    pub(crate) fn put_briefing_row<T: serde::Serialize>(
+        &self,
+        kind: &str,
+        id: &str,
+        index: std::collections::BTreeMap<String, serde_json::Value>,
+        value: &T,
+    ) -> Result<bool, String> {
+        self.mutate(|doc| doc.put_briefing_row(kind, id, index, value).map_err(|error| error.to_string()))
+    }
+
+    /// Delete a briefing row and its parts. `false` when it was not live.
+    pub(crate) fn delete_briefing_row(&self, kind: &str, id: &str) -> bool {
+        self.mutate(|doc| doc.delete_briefing_row(kind, id))
+    }
+
+    /// Change marker of the briefing rows.
+    pub fn briefing_generation(&self) -> u64 {
+        self.read(|doc| doc.kinds_generation(mast_proto::briefing::BRIEFING_KINDS))
+    }
+
     /// Change marker of the artifact rows.
     pub fn artifacts_generation(&self) -> u64 {
         self.read(|doc| doc.artifacts_generation())

@@ -176,6 +176,18 @@ fn state_table() {
         case("manual covers", daily(), vec![manual(et("05:20"), S::Completed)], et("07:00")).want(Published, None, 1, 1),
         case("manual too early", daily(), vec![manual(et("03:00"), S::Completed)], et("07:00"))
             .want(Missing, Some("no run at 05:00 (grace 30 min)"), 1, 1),
+        // A manual run still active at the occurrence: the scheduler records
+        // the occurrence Skipped, so it is never Missing.
+        case(
+            "manual active at occurrence",
+            daily(),
+            vec![
+                FeedRun { finished_at: Some(et("05:40")), ..manual(et("04:00"), S::Completed) },
+                FeedRun { detail: Some("Previous edition is still active".into()), ..run(et("05:00"), S::Skipped) },
+            ],
+            et("07:00"),
+        )
+        .want(Skipped, Some("Previous edition is still active"), 2, 1),
         // Skipped and cancelled.
         case("skipped", daily(), vec![FeedRun { detail: Some("overlapping run".into()), ..run(et("05:00"), S::Skipped) }], et("06:00"))
             .want(Skipped, Some("overlapping run"), 1, 1),

@@ -2216,7 +2216,9 @@ pub mod agent_tools {
             optional: &[
                 p("task", "task name, task id or results artifact id; omit for every task in the Space"),
                 p("index", "true for run times only, no content"),
-                p("kind", "scheduled-results (default) or manager-status"),
+                p("kind", "scheduled-results (default), manager-status or edition"),
+                p("briefing", "kind=edition: global or space:<id> (default your Space)"),
+                p("date", "kind=edition: YYYY-MM-DD (default today)"),
             ],
             example: r#"{"task": "Slack"}"#,
         },

@@ -668,6 +668,16 @@ never receives another project's. A chat outside any project, or with no work
 item, gets an empty list. The reply has the same shape, with one entry and `needYou: 0`. An unknown
 `kind` is an error.
 
+`briefing_read {kind: "edition", briefing?, date?}` reads one Daily Briefing
+edition and returns `{briefing, edition}`. `briefing` is `"global"` or
+`"space:<id>"` for the caller's own Space (the default); another Space is
+refused. `date` is `YYYY-MM-DD` in the briefing's time zone, today by default.
+A Space edition is the row its home device assembled, or `null` when there is
+none. The Global edition is never synced: it is assembled on this device from
+the Global feeds it has. `task` and `index` are ignored. An edition is capped
+at 64 KB (sections, asks and bodies are trimmed in a fixed order), well within
+the single-briefing content limit, so it is never cut further.
+
 The Manager status is published with `artifact_publish` and inline `content`
 instead of `path`, because a manager cannot write files. `title` must be
 `Manager status` and `role` `manager-status`; Mast puts it on the project item, so

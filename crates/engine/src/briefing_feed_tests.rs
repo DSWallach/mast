@@ -465,6 +465,30 @@ fn sanitiser_table() {
     }
 }
 
+/// Which lines open a fence (CommonMark): a backtick fence's info string may
+/// not contain a backtick, so its "code" is sanitised as text.
+#[test]
+fn fence_opener_table() {
+    let cases: &[(&str, bool)] = &[
+        ("```", true),
+        ("```rust", true),
+        ("   ```", true),
+        ("    ```", false),
+        ("``", false),
+        ("```a`b", false),
+        ("``` a ` b", false),
+        ("~~~a`b", true),
+        ("~~~~", true),
+        ("````x", true),
+    ];
+    for (line, fenced) in cases {
+        let input = format!("{line}\n<script>x</script>\n");
+        let (out, _) = sanitize(&input);
+        assert_eq!(out.contains("<script>"), *fenced, "{line:?} -> {out:?}");
+        assert_eq!(is_fence(line), *fenced, "{line:?}");
+    }
+}
+
 #[test]
 fn no_disallowed_link_survives() {
     // Every emitted `](dest)` and `<dest>` uses an allowed scheme and an inert dest.
@@ -618,6 +642,14 @@ fn truncation_edges() {
     let (out, cut) = truncate_blocks(&fenced, 1024);
     assert!(cut && out.len() <= 1024);
     assert_eq!(out.matches("```").count(), 2, "{out}");
+    // The close repeats the opening fence, tildes and long runs included.
+    for open in ["~~~", "````", "~~~~~"] {
+        let fenced = format!("{open}md\n{}", "line of code\n".repeat(600));
+        let (out, cut) = truncate_blocks(&fenced, 1024);
+        assert!(cut && out.len() <= 1024, "{open}");
+        let close = out.trim_end_matches(TRUNCATION_MARKER).trim_end().lines().last().unwrap();
+        assert_eq!(close, open, "{out}");
+    }
     let (out, cut) = truncate_blocks(&"é".repeat(2000), 1001);
     assert!(cut && out.len() <= 1001);
     let (out, cut) = truncate_blocks("short", 1024);

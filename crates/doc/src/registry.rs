@@ -56,6 +56,7 @@ pub const KIND_SIDEBAR_PINS: &str = "sidebarPins";
 type RegistryUpdate = (&'static str, String, OpKind, BTreeMap<String, Value>);
 pub mod artifacts;
 mod orchestration_states;
+pub mod briefing_rows;
 pub mod project_document_inventory;
 mod chat_diff_targets;
 mod commit_provenance;

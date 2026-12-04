@@ -363,9 +363,42 @@ fn heading_text(line: &str) -> String {
     plain_text(t.trim().trim_end_matches('#'))
 }
 
-fn is_fence(line: &str) -> bool {
+/// The fence run (three or more backticks or tildes) when `line` opens a
+/// fenced code block (CommonMark: up to three spaces of indent; a backtick
+/// fence's info string may not contain a backtick).
+fn fence_opener(line: &str) -> Option<String> {
     let t = line.trim_start();
-    line.len() - t.len() <= 3 && (t.starts_with("```") || t.starts_with("~~~"))
+    if line.len() - t.len() > 3 {
+        return None;
+    }
+    let ch = t.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let run: String = t.chars().take_while(|c| *c == ch).collect();
+    if run.len() < 3 || (ch == '`' && t[run.len()..].contains('`')) {
+        return None;
+    }
+    Some(run)
+}
+
+/// Whether `line` closes a fence opened with `open`: the same character, at
+/// least as many, nothing else on the line.
+fn closes_fence(line: &str, open: &str) -> bool {
+    let t = line.trim_start();
+    let body = t.trim_end();
+    let ch = open.chars().next().unwrap_or('`');
+    line.len() - t.len() <= 3 && body.len() >= open.len() && body.chars().all(|c| c == ch)
+}
+
+/// Fence state after `line`, given the state before it.
+fn step_fence(open: Option<String>, line: &str) -> Option<String> {
+    match open {
+        Some(run) if closes_fence(line, &run) => None,
+        Some(run) => Some(run),
+        None => fence_opener(line),
+    }
+}
+
+fn is_fence(line: &str) -> bool {
+    fence_opener(line).is_some()
 }
 
 /// `(indent, text after the marker)` for a list item line.
@@ -628,15 +661,13 @@ pub fn sanitize(body: &str) -> (String, Vec<Link>) {
         let indent_ok = line.len() - trimmed.len() <= 3;
         if let Some(open) = &fence {
             out.push_str(line);
-            if indent_ok && trimmed.trim_end().starts_with(open.as_str()) && trimmed.trim_end().chars().all(|c| c == open.chars().next().unwrap_or('`')) {
+            if closes_fence(line, open) {
                 fence = None;
             }
             continue;
         }
-        if indent_ok && (trimmed.starts_with("```") || trimmed.starts_with("~~~")) {
+        if let Some(run) = fence_opener(line) {
             sanitize_text(&std::mem::take(&mut text), &mut out, &mut links);
-            let ch = trimmed.chars().next().unwrap_or('`');
-            let run: String = trimmed.chars().take_while(|c| *c == ch).collect();
             fence = Some(run);
             out.push_str(line);
             continue;
@@ -1281,14 +1312,13 @@ pub fn truncate_blocks(text: &str, max_bytes: usize) -> (String, bool) {
     let budget = max_bytes.saturating_sub(marker.len() + 5);
     let mut blocks: Vec<&str> = Vec::new();
     let mut start = 0;
-    let mut in_fence = false;
+    let mut fence: Option<String> = None;
     let mut offset = 0;
     let mut prev_blank = false;
     for line in text.split_inclusive('\n') {
         let blank = line.trim().is_empty();
-        if is_fence(line) {
-            in_fence = !in_fence;
-        }
+        fence = step_fence(fence, line);
+        let in_fence = fence.is_some();
         if blank && !in_fence && !prev_blank && offset > start {
             blocks.push(&text[start..offset]);
             start = offset;
@@ -1309,13 +1339,9 @@ pub fn truncate_blocks(text: &str, max_bytes: usize) -> (String, bool) {
     if out.trim().is_empty() {
         // The first block alone is too large: cut on a line boundary.
         let first = blocks.first().copied().unwrap_or(text);
-        let mut fence_open = false;
         for line in first.split_inclusive('\n') {
             if out.len() + line.len() > budget {
                 break;
-            }
-            if is_fence(line) {
-                fence_open = !fence_open;
             }
             out.push_str(line);
         }
@@ -1326,12 +1352,21 @@ pub fn truncate_blocks(text: &str, max_bytes: usize) -> (String, bool) {
             }
             out.push_str(&first[..end]);
         }
-        if fence_open {
-            if !out.ends_with('\n') {
-                out.push('\n');
-            }
-            out.push_str("```");
+    }
+    // A cut inside a fence is closed with the fence it opened with, dropping
+    // trailing lines until the close and the marker fit.
+    loop {
+        let open = out.split_inclusive('\n').fold(None, step_fence);
+        let Some(run) = open else { break };
+        let close_len = run.len() + 1;
+        if out.trim_end().len() + close_len + marker.len() <= max_bytes || !out.trim_end().contains('\n') {
+            out = out.trim_end().to_string();
+            out.push('\n');
+            out.push_str(&run);
+            break;
         }
+        let keep = out.trim_end().rfind('\n').unwrap_or(0);
+        out.truncate(keep);
     }
     let mut out = out.trim_end().to_string();
     out.push_str(&marker);
