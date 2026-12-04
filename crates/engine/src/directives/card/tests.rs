@@ -1083,8 +1083,8 @@ fn device_row(id: &str, v2: bool) -> mast_proto::entities::Device {
 /// The migration's change notification would wake the card loop again, so
 /// a pass that writes nothing must not take the write path: neither while
 /// the gate is closed nor for a row that stays v1 because its item is done.
-#[test]
-fn the_migration_pass_stays_quiet_when_it_has_nothing_to_write() {
+#[tokio::test(flavor = "multi_thread")]
+async fn the_migration_pass_stays_quiet_when_it_has_nothing_to_write() {
     let rig = Rig::new();
     rig.host.upsert_device_row(&device_row("dev-a", true));
     rig.host.upsert_device_row(&device_row("dev-b", false));
