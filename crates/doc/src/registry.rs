@@ -66,6 +66,7 @@ pub mod retention;
 mod sidebar_pins;
 mod sidebar_sections;
 mod standing_roles;
+pub mod user_config;
 pub use standing_roles::KIND_STANDING_ROLES;
 pub mod work_outline;
 pub use work_outline::{

@@ -53,6 +53,7 @@ pub mod manager_controls;
 pub mod manager_status;
 pub mod model_defaults;
 pub mod standing_role;
+pub mod user_config;
 pub mod view;
 pub mod visualize;
 pub mod work_outline;

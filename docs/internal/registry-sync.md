@@ -178,3 +178,17 @@ Not covered by a purge: the synced server document, devices that never see the
 record, harness-owned transcripts (Claude/Codex), artifacts and uploads, boot
 recovery and `doc_host.open` fencing for a purged id, and clients that predate
 the record and may revive a tombstone.
+
+## User config (`userInstructions`, `userSkills`, `userSkillFiles`, `userHooks`)
+
+Four row kinds in the per-user room, beside `preferences`, hold Mast-global
+instructions, skills and hooks (D-97). Every row carries `createdBy`,
+`createdAt`, `updatedAt`, `archivedAt?` and `source` (`user` or
+`import {locator, contentHash}`). Skill file content larger than one op is
+split into continuation rows of `userSkillFiles` keyed by the content hash;
+readers verify the hash and show a file as incomplete until every chunk has
+arrived. Only the user actor writes `userInstructions`. Devices advertise
+`user-config-v1`; a peer without it ignores the kinds and, since none of its
+write or delete paths name them, keeps and re-seeds them unchanged. The edge
+must accept these unknown kinds (same precondition as `chatPurges`). Row
+schemas, limits and write rules: `user-config.md`.

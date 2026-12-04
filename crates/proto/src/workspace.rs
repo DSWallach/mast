@@ -108,6 +108,10 @@ pub mod capabilities {
     /// seeds their first run from the main chat, and serves
     /// `AbsorbSideChat`.
     pub const SIDE_CHAT_V1: &str = "side-chat-v1";
+    /// The host reads and writes the per-user user-config rows
+    /// (`userInstructions`, `userSkills`, `userSkillFiles`, `userHooks`).
+    /// A peer without it ignores those kinds and never deletes them.
+    pub const USER_CONFIG_V1: &str = crate::user_config::USER_CONFIG_CAPABILITY_V1;
     /// The host supports solo chat handoff and automatic work-item ownership.
     pub const CHAT_HANDOFF_V1: &str = "chat-handoff-v1";
     /// The host applies the user's archive choice and transfers chat pins and roles.
@@ -222,6 +226,7 @@ pub mod capabilities {
         DIRECTIVE_LEDGER_V1,
         PEER_KEYED_CALL_V1,
         DIRECTIVE_RETIRE_V1,
+        USER_CONFIG_V1,
     ];
 
     pub fn current() -> Vec<String> {
