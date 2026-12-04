@@ -214,7 +214,7 @@ struct RoleRow {
 /// resolver, so the table never re-implements precedence.
 fn role_row(snapshot: &WorkOutlineSnapshot, item_id: &str, role: LaunchRole) -> RoleRow {
     let mut resolved = resolve(snapshot, item_id, role, &ExplicitChoice::default());
-    resolved.context_window = shown_window(role, resolved.context_window);
+    resolved.context_window = shown_window(snapshot, role, resolved.context_window);
     let badge = |source: &FieldSource| source_badge(source, item_id, snapshot);
     RoleRow {
         model: Cell { text: model_value_text(role, &resolved.model), badge: badge(&resolved.model.source) },
@@ -241,13 +241,20 @@ pub(super) fn worker_model_chip(snapshot: &WorkOutlineSnapshot, item_id: &str) -
     role_row(snapshot, item_id, LaunchRole::Worker).model
 }
 
-/// The Space's Worker window when it is the built-in size: the Space row
-/// always carries one (its default is [`DEFAULT_WORKER_CONTEXT_WINDOW`]), so
-/// a Space where nobody set a window would otherwise read as set there.
-fn shown_window(role: LaunchRole, field: ResolvedField<u64>) -> ResolvedField<u64> {
+/// The Space's Worker window when nobody saved one: the legacy cell always
+/// reads a size (its default is [`DEFAULT_WORKER_CONTEXT_WINDOW`]), so a Space
+/// where nobody set a window would otherwise read as set there. A saved
+/// built-in size is stored in the role's own cell and reads "Space".
+fn shown_window(snapshot: &WorkOutlineSnapshot, role: LaunchRole, field: ResolvedField<u64>) -> ResolvedField<u64> {
+    let saved = snapshot
+        .space_settings
+        .role_model_defaults
+        .get(LaunchRole::Worker)
+        .is_some_and(|setting| matches!(setting.context_window, FieldSetting::Value(_)));
     let built_in = role == LaunchRole::Worker
         && field.source == FieldSource::Space
-        && field.value == Some(DEFAULT_WORKER_CONTEXT_WINDOW);
+        && field.value == Some(DEFAULT_WORKER_CONTEXT_WINDOW)
+        && !saved;
     if built_in { ResolvedField { source: FieldSource::BuiltIn, ..field } } else { field }
 }
 
@@ -257,7 +264,7 @@ fn inherit_label(snapshot: &WorkOutlineSnapshot, item_id: &str, role: LaunchRole
     let layers = layers_for(snapshot, item_id, role);
     let above = layers.get(1..).unwrap_or(&[]);
     let mut resolved = resolve_layers(above, &ExplicitChoice::default());
-    resolved.context_window = shown_window(role, resolved.context_window);
+    resolved.context_window = shown_window(snapshot, role, resolved.context_window);
     let (text, source) = match field {
         Field::Model => (model_value_text(role, &resolved.model), resolved.model.source),
         Field::Effort => (effort_value_text(&resolved.effort), resolved.effort.source),

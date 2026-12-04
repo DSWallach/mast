@@ -1044,13 +1044,26 @@ fn manager_worker_config(
     }
 }
 
+/// The role the child launches as, as the launch itself resolves it
+/// ([`crate::model_defaults::launch_role`] with a parent): a standing role's
+/// own, else the role the caller named, else a worker.
+fn child_role(args: &LaunchChildArgs) -> mast_proto::LaunchRole {
+    if let Some(kind) = args.standing_role {
+        return mast_proto::LaunchRole::of_standing_role(kind);
+    }
+    match args.launch_role {
+        Some(mast_proto::LaunchRole::Unknown) | None => mast_proto::LaunchRole::Worker,
+        Some(role) => role,
+    }
+}
+
 /// The config of a child any caller but a Manager starts (D-107: every role
 /// launches on its defaults). The MCP server fills a config with the local
 /// default harness, and with the local default model when the caller named a
 /// window, so neither counts as a choice: an omitted model is dropped for the
-/// launch to resolve, and the child's role default (Reviewer for a review,
-/// else Worker) fills the harness and model as it does for a Manager's
-/// workers. With no role default configured the launch fills the built-in
+/// launch to resolve, and the child's own role default ([`child_role`]: a
+/// sub-Lead's Lead default, a verifier's Verifier default, else the Worker's)
+/// fills the harness and model as it does for a Manager's workers. With no role default configured the launch fills the built-in
 /// worker model. What the caller named is kept.
 fn lead_worker_config(
     snapshot: &mast_proto::WorkOutlineSnapshot,
@@ -1063,12 +1076,8 @@ fn lead_worker_config(
     {
         config.model = None;
     }
-    let role = match args.launch_role {
-        Some(mast_proto::LaunchRole::Reviewer | mast_proto::LaunchRole::Verifier) => mast_proto::LaunchRole::Reviewer,
-        _ => mast_proto::LaunchRole::Worker,
-    };
     let default = mast_proto::resolve_layers(
-        &crate::model_defaults::role_layers(snapshot, &args.work_item_id, role, true),
+        &crate::model_defaults::role_layers(snapshot, &args.work_item_id, child_role(args), true),
         &mast_proto::ExplicitChoice::default(),
     )
     .model
