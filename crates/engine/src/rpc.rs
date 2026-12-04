@@ -84,6 +84,7 @@ use crate::workspace_host::WorkspaceHost;
 
 mod build_watch;
 mod context_profile;
+mod agents_import;
 mod directives;
 mod forwarding_policy;
 mod model_recommendations;
@@ -730,6 +731,9 @@ pub struct EngineRpc {
     /// `AgentAuthenticate` / `AgentToolCall` (Work Outline Milestone 4):
     /// token-authenticated agent tools, local to this engine.
     agent_tools: std::sync::Arc<crate::agent_tools::AgentToolsService>,
+    /// Import Agents Files (T9): this device's import ledger, shared with
+    /// the agent tools (`import_propose`).
+    agents_import: std::sync::Arc<crate::directives::import::agents_files::AgentsImport>,
     /// `StartPrReview` (docs/pr-review.md): runs on the Space's owner.
     pr_review: crate::pr_review_launch::PrReviewLauncher,
     /// Linear integration (`LINEAR_*` methods; local, never forwarded).
@@ -861,6 +865,11 @@ impl EngineRpc {
             None,
             crate::orchestrator_wakes::system_clock(),
         );
+        let agents_import = std::sync::Arc::new(crate::directives::import::agents_files::AgentsImport::new(
+            repos.data_dir().to_path_buf(),
+            crate::repos::home_dir(),
+        ));
+        agent_tools.set_agents_import(agents_import.clone());
         let quota = crate::quota_probes::QuotaService::shared(&workspace.store_root());
         crate::quota_probes::wire_launch_quota(
             &quota,
@@ -904,6 +913,7 @@ impl EngineRpc {
             execution_scope,
             launch,
             agent_tools,
+            agents_import,
             pr_review,
             linear: crate::linear::LinearService::default(),
             pr_review_sync,
@@ -4197,6 +4207,9 @@ impl RpcService for EngineRpc {
             }
             methods::PROPOSE_DIRECTIVE | methods::REVIEW_DIRECTIVES | methods::LIST_DIRECTIVES | methods::GET_DIRECTIVE_SET | methods::COMPARE_DIRECTIVE_SETS | methods::RECORD_DIRECTIVE_COPY | methods::DISMISS_DIRECTIVE_COPY | methods::DISMISS_OWED_UPDATE | methods::IMPORT_DIRECTIVES => {
                 self.directive_rpc(method, params).await
+            }
+            methods::IMPORT_AGENTS_FILES | methods::LIST_AGENTS_IMPORT | methods::REVIEW_AGENTS_IMPORT => {
+                self.agents_import_rpc(method, params).await
             }
             methods::WORK_OUTLINE_QUERY => {
                 let query: mast_proto::WorkOutlineQueryRequest = parse_params(params)?;

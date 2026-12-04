@@ -57,6 +57,7 @@ pub use await_background::{chat_job_waits, JobWait, clear_awaiting_background, d
 mod codespace;
 mod approved_build;
 mod directive_tools;
+mod agents_import_tools;
 mod living_doc_tools;
 mod spec_loop_tools;
 pub(crate) use codespace::is_codespace_approval_key;
@@ -1383,6 +1384,9 @@ pub struct AgentToolsService {
     /// The engine's build queue, or why there is none.
     build_jobs: Mutex<Result<crate::build_jobs::BuildJobs, String>>,
     peer_data_dir: Option<std::path::PathBuf>,
+    /// Import Agents Files (T9): the import worker's ledger, for
+    /// `import_propose` and its one-tool catalog. `None` until wired.
+    agents_import: Mutex<Option<Arc<crate::directives::import::agents_files::AgentsImport>>>,
 }
 
 impl AgentToolsService {
@@ -1423,7 +1427,16 @@ impl AgentToolsService {
             command_runs: command_run::CommandRuns,
             build_jobs: Mutex::new(Err("no build queue is attached to this engine".into())),
             peer_data_dir: None,
+            agents_import: Mutex::new(None),
         }
+    }
+
+    pub fn set_agents_import(&self, import: Arc<crate::directives::import::agents_files::AgentsImport>) {
+        *lock(&self.agents_import) = Some(import);
+    }
+
+    pub(crate) fn agents_import(&self) -> Option<Arc<crate::directives::import::agents_files::AgentsImport>> {
+        lock(&self.agents_import).clone()
     }
 
     pub fn set_review_dispatch(&self, dispatch: crate::review_dispatch::ReviewDispatcher) {
@@ -1685,6 +1698,9 @@ impl AgentToolsService {
 
         if context.admin_space.is_some() || context.personal_assistant {
             return Some(AgentRoleProfile::Admin);
+        }
+        if self.agents_import().is_some_and(|import| import.is_worker(&context.grant.chat_id)) {
+            return Some(AgentRoleProfile::AgentsImport);
         }
         match self.workspace.standing_role_of_chat(&context.grant.chat_id).map(|role| role.role) {
             Some(StandingRoleKind::Manager) => Some(AgentRoleProfile::Manager),
@@ -1959,6 +1975,7 @@ impl AgentToolsService {
         let listed: &[&str] = match role {
             Some(mast_proto::AgentRoleProfile::Worker) => &mast_proto::context_slice::WORKER_TOOL_NAMES,
             Some(mast_proto::AgentRoleProfile::Verifier) => &mast_proto::context_slice::VERIFIER_TOOL_NAMES,
+            Some(mast_proto::AgentRoleProfile::AgentsImport) => &mast_proto::context_slice::AGENTS_IMPORT_TOOL_NAMES,
             _ => return Ok(()),
         };
         if listed.contains(&tool) || mast_proto::context_slice::INTERNAL_TOOL_CALLS.contains(&tool) {
@@ -2039,6 +2056,7 @@ impl AgentToolsService {
             tools::DIRECTIVE_PROPOSE => self.directive_propose(context, arguments),
             tools::DIRECTIVE_LIST => self.directive_list(context, arguments),
             tools::DIRECTIVE_RECORD_COPY => self.directive_record_copy(context, arguments),
+            tools::IMPORT_PROPOSE => self.import_propose(context, arguments),
             tools::APPROVED_BUILD_VERDICT => self.approved_build_verdict(context, arguments),
             tools::APPROVED_BUILD_CONTROL => self.approved_build_control(context, arguments),
             tools::PROPOSE_APPROVAL_RULE => self.propose_approval_rule(context, arguments),

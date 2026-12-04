@@ -37,6 +37,9 @@ pub enum AgentRoleProfile {
     Manager,
     Verifier,
     Admin,
+    /// The Import Agents Files worker (T9): its catalog is `import_propose`
+    /// alone.
+    AgentsImport,
 }
 
 /// Mast's built-in default Claude Code model: the composer default for a new
@@ -1413,6 +1416,9 @@ pub mod agent_tools {
         pub const DIRECTIVE_PROPOSE: &str = "directive_propose";
         pub const DIRECTIVE_LIST: &str = "directive_list";
         pub const DIRECTIVE_RECORD_COPY: &str = "directive_record_copy";
+        /// Import Agents Files (T9): the import worker proposes one cited
+        /// clause of an agents file. Only that worker sees or may call it.
+        pub const IMPORT_PROPOSE: &str = "import_propose";
         /// Approved-build recovery: the reviewer records its verdict against its own dispatch,
         /// and the item's Manager freezes the suite or retries a build.
         pub const APPROVED_BUILD_VERDICT: &str = "approved_build_verdict";
@@ -1539,6 +1545,9 @@ pub mod agent_tools {
         /// The directive ledger tools, in catalog order. Not in the
         /// Verifier catalog.
         pub const DIRECTIVES: [&str; 3] = [DIRECTIVE_PROPOSE, DIRECTIVE_LIST, DIRECTIVE_RECORD_COPY];
+
+        /// The Import Agents Files worker's whole catalog.
+        pub const AGENTS_IMPORT: [&str; 1] = [IMPORT_PROPOSE];
 
         /// The approved-build tools. The verdict tool is in the Worker and Verifier catalogs (a
         /// reviewer has either profile) and the engine's dispatch binding refuses any other
@@ -2038,6 +2047,20 @@ pub mod agent_tools {
                 p("rationale", "short reason"),
             ],
             example: r#"{"text": "Desktop slots a-f; heavy cap 2 in a-d, 1 in e/f.", "topic": "cargo.slots", "sourceMessageId": "<id from read_chat>", "supersedes": ["D-7"], "idempotencyKey": "slots-a-f"}"#,
+        },
+        ToolUsage {
+            tool: tools::IMPORT_PROPOSE,
+            required: &[
+                p("path", "the clause's file, as listed"),
+                p("startLine", "first line, as listed"),
+                p("endLine", "last line, as listed"),
+                p("contentHash", "the clause's contentHash, as listed"),
+                p("target", "mastGlobal, spaceInstruction, directive, userSkill or userHook, as listed"),
+                p("text", "the clause condensed to a short standing policy"),
+                KEY_CREATE,
+            ],
+            optional: &[p("directiveKind", "directive only: focus, task or decision (default)")],
+            example: r#"{"path": "/home/u/.claude/CLAUDE.md", "startLine": 3, "endLine": 4, "contentHash": "<hex>", "target": "mastGlobal", "text": "Never push to the fedora remote.", "idempotencyKey": "import-1"}"#,
         },
         ToolUsage {
             tool: tools::LIVING_DOC_REGISTER,
@@ -2578,6 +2601,7 @@ pub mod agent_tools {
             let mut names: Vec<&str> = tools::WORK_OUTLINE.to_vec();
             names.extend(tools::ARTIFACTS);
             names.extend(tools::DIRECTIVES);
+            names.extend(tools::AGENTS_IMPORT);
             names.extend(tools::APPROVED_BUILDS);
             names.extend([tools::BIND_CHAT_WORKTREE, tools::REPORT_FRICTION, tools::LIST_FRICTION, tools::DISMISS_FRICTION, tools::RUN_COMMAND, tools::COMMAND_STATUS, tools::PEER_COMMAND_STATUS, tools::AWAIT_BACKGROUND, tools::HAND_OFF_ORCHESTRATOR, tools::SWAP_WORKER, "create_chat", "respond_to_input"]);
             for name in names {

@@ -1,0 +1,1438 @@
+//! Import Agents Files (T9; D-90, D-92, D-93, D-104).
+//!
+//! The engine reads a fixed, device-local list of agents files (below), splits
+//! each into clauses, and hands the new clauses to one worker chat. The worker
+//! has one tool, `import_propose`: for each clause it writes one condensed
+//! proposal (D-86) at the clause's fixed target. Nothing is applied until the
+//! user approves it (D-93):
+//!
+//! | Source                                   | Target (D-104, D-92)            |
+//! |------------------------------------------|---------------------------------|
+//! | `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md` | Mast-global instruction proposal |
+//! | `CLAUDE.md`, `.claude/CLAUDE.md`, `AGENTS.md` in a Space (nested too) | Space-root instruction proposal |
+//! | `.claude/rules/*.md`, Claude memory notes | proposed directive (`decision` unless the worker knows better) |
+//! | `~/.claude/skills/*`, `<repo>/.claude/skills/*` | `userSkills` row, once approved |
+//! | `hooks` in user and project `settings.json` | `userHooks` row, once approved |
+//!
+//! Instruction and directive proposals are reviewed where they live (Proposed
+//! instructions; the Directive changes card). Skill and hook proposals live in
+//! the device-local import ledger (`agents-import.json` in the data dir) until
+//! the user approves one with `ReviewAgentsImport`.
+//!
+//! Idempotency: a clause is keyed by `(path, content hash)`. The ledger keeps
+//! every key ever proposed, so a re-run proposes only spans whose hash is new,
+//! and a rejected (or lapsed) span is never proposed again. Each record keeps
+//! the text it proposed (its copy), so an approved span whose file was edited
+//! since reads "source changed".
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use mast_proto::agents_import::{
+    AgentsFileKind, AgentsImportProposalView, ImportProposalState, ImportTargetKind,
+};
+use mast_proto::directives::{
+    DirectiveCopyKind, DirectiveKind, DirectiveScope, DirectiveSource, DirectiveStatus, DirectiveView,
+    ProposeDirectiveParams, RecordDirectiveCopyParams, limits as directive_limits, roles as directive_roles,
+    text_hash,
+};
+use mast_proto::user_config::{
+    CreateUserHookParams, DeviceScope, HarnessScope, PutUserSkillParams, SkillFileInput, UpdateUserHookParams,
+    UserConfigSource,
+};
+use mast_proto::work_outline_instructions::mast_global_budget_error;
+use mast_proto::work_outline_user_actions::{
+    InstructionProposalOrigin, InstructionProposalStatus, InstructionProposalTarget, ProposalAction,
+    ProposalTargetScope, ProposeWorkItemInstructionParams,
+};
+use mast_proto::{WorkOutlineErrorCode, WorkOutlineMutation, derive_id};
+use serde::{Deserialize, Serialize};
+
+use crate::WorkspaceHost;
+use crate::work_outline::WorkOutlineService;
+
+/// The device-local import ledger, in the engine data dir.
+pub const LEDGER_FILE: &str = "agents-import.json";
+
+/// Re-importing a skill or hook the user already has: `true` keeps the user's
+/// `enabled` and `harnesses` (and a hook's `devices`) edits and updates only
+/// the content; `false` resets them to the defaults of a fresh import.
+///
+/// PENDING DAVID'S CONFIRMATION (T9): flipping this constant is the whole
+/// change. See `docs/internal/user-config.md` § Import.
+pub const REIMPORT_KEEPS_USER_SETTINGS: bool = true;
+
+/// The setting a re-import writes: the user's `kept` value, or the `fresh`
+/// default, by [`REIMPORT_KEEPS_USER_SETTINGS`].
+pub fn reimport_setting<T>(kept: T, fresh: T) -> T {
+    if REIMPORT_KEEPS_USER_SETTINGS { kept } else { fresh }
+}
+
+/// Directories walked below a Space folder for nested `CLAUDE.md`/`AGENTS.md`.
+const MAX_WALK_DEPTH: usize = 8;
+/// Agents files larger than this are not read.
+const MAX_FILE_BYTES: u64 = 512 * 1024;
+/// Clauses one scan returns.
+const MAX_CLAUSES: usize = 2_000;
+/// Clauses one worker prompt lists; a later run picks up the rest.
+pub const MAX_PROMPT_CLAUSES: usize = 200;
+/// Text of one clause shown in the worker prompt.
+const MAX_PROMPT_TEXT_CHARS: usize = 2_000;
+/// Skill limits (the `userSkills` store's own: per file, per skill, files).
+const MAX_SKILL_FILE_BYTES: usize = 128 * 1024;
+const MAX_SKILL_BYTES: usize = 1024 * 1024;
+const MAX_SKILL_FILES: usize = 64;
+
+/// A Space hosted on this device, as the scanner reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportSpace {
+    pub space_id: String,
+    pub folder: PathBuf,
+    /// The Space's Claude memory folders (the directive allowlist's roots).
+    pub memory_roots: Vec<PathBuf>,
+}
+
+/// A skill folder's content, read at scan time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillPayload {
+    pub dir: PathBuf,
+    pub name: String,
+    pub description: String,
+    /// `(relative path, content, executable)`, sorted by path.
+    pub files: Vec<(String, String, bool)>,
+    /// Why the skill cannot be stored as it is (a store limit, an unreadable
+    /// file); the proposal is flagged, and approving it fails with this.
+    pub problem: Option<String>,
+}
+
+/// One command hook of a `settings.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HookPayload {
+    /// Harness-neutral event (`preToolUse`).
+    pub event: String,
+    pub matcher: Option<String>,
+    pub command: String,
+    pub timeout_secs: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Payload {
+    Text,
+    Skill(SkillPayload),
+    Hook(HookPayload),
+}
+
+/// One cited span of an agents file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Clause {
+    /// Absolute path of the file.
+    pub path: String,
+    /// 1-based, inclusive.
+    pub start_line: u32,
+    pub end_line: u32,
+    /// The span as written (a skill: its `SKILL.md`; a hook: a summary).
+    pub text: String,
+    /// Hex SHA-256 of the span (a skill: of its file manifest; a hook: of its
+    /// canonical JSON).
+    pub content_hash: String,
+    pub kind: AgentsFileKind,
+    /// The Space a Space-level clause belongs to.
+    pub space_id: Option<String>,
+    pub payload: Payload,
+}
+
+impl Clause {
+    /// `path#Lstart-Lend`.
+    pub fn citation(&self) -> String {
+        format!("{}#L{}-L{}", self.path, self.start_line, self.end_line)
+    }
+
+    fn key(&self) -> (String, String) {
+        (self.path.clone(), self.content_hash.clone())
+    }
+
+    pub fn target(&self) -> ImportTargetKind {
+        self.kind.target().unwrap_or(ImportTargetKind::Unknown)
+    }
+
+    /// The stable locator a written row carries. A skill and a hook keep it
+    /// across content edits, so a re-import finds the row it replaces.
+    fn locator(&self) -> String {
+        match &self.payload {
+            Payload::Text => format!("agentsFile:{}", self.citation()),
+            Payload::Skill(skill) => format!("agentsFile:{}", skill.dir.display()),
+            Payload::Hook(hook) => {
+                format!("agentsFile:{}#{}:{}", self.path, hook.event, hook.matcher.as_deref().unwrap_or("*"))
+            }
+        }
+    }
+}
+
+/// T6 hook point: the classifier's suggested directive kind for a clause.
+/// T6 is not on this branch, so there is no suggestion and the worker decides
+/// (`decision` when unsure). When T6 lands, return its kind here; the worker
+/// prompt already shows a suggestion when there is one.
+pub fn classification_hint(_clause: &Clause) -> Option<DirectiveKind> {
+    None
+}
+
+/// What one scan found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Scan {
+    /// Files (and skill folders) read.
+    pub files: u32,
+    pub clauses: Vec<Clause>,
+}
+
+// ── discovery ───────────────────────────────────────────────────────────────
+
+/// Every agents file this device reads, deduplicated by path (the first
+/// claim wins: user level, then Spaces by id), in a fixed order.
+pub fn scan(home: &Path, spaces: &[ImportSpace]) -> Scan {
+    mast_proto::env::assert_test_home_isolated(home);
+    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut files: Vec<(PathBuf, AgentsFileKind, Option<String>)> = Vec::new();
+    let mut claim = |path: PathBuf, kind: AgentsFileKind, space: Option<&str>, files: &mut Vec<_>| {
+        if seen.insert(path.clone()) {
+            files.push((path, kind, space.map(str::to_owned)));
+        }
+    };
+    for (dir, name) in [(".claude", "CLAUDE.md"), (".codex", "AGENTS.md"), (".gemini", "GEMINI.md")] {
+        let path = home.join(dir).join(name);
+        if path.is_file() {
+            claim(path, AgentsFileKind::UserInstructions, None, &mut files);
+        }
+    }
+    for dir in skill_dirs(&home.join(".claude").join("skills")) {
+        claim(dir, AgentsFileKind::Skill, None, &mut files);
+    }
+    let user_settings = home.join(".claude").join("settings.json");
+    if user_settings.is_file() {
+        claim(user_settings, AgentsFileKind::Hook, None, &mut files);
+    }
+    let mut spaces: Vec<&ImportSpace> = spaces.iter().collect();
+    spaces.sort_by(|a, b| a.space_id.cmp(&b.space_id));
+    for space in spaces {
+        let id = Some(space.space_id.as_str());
+        for path in repo_instruction_files(&space.folder) {
+            claim(path, AgentsFileKind::RepoInstructions, id, &mut files);
+        }
+        for path in markdown_files(&space.folder.join(".claude").join("rules")) {
+            claim(path, AgentsFileKind::Rule, id, &mut files);
+        }
+        for root in &space.memory_roots {
+            for path in markdown_files(root) {
+                if path.file_name().is_some_and(|n| n == "MEMORY.md") {
+                    continue;
+                }
+                claim(path, AgentsFileKind::MemoryNote, id, &mut files);
+            }
+        }
+        for dir in skill_dirs(&space.folder.join(".claude").join("skills")) {
+            claim(dir, AgentsFileKind::Skill, id, &mut files);
+        }
+        let settings = space.folder.join(".claude").join("settings.json");
+        if settings.is_file() {
+            claim(settings, AgentsFileKind::Hook, id, &mut files);
+        }
+    }
+
+    let mut scan = Scan::default();
+    let mut keys = BTreeSet::new();
+    for (path, kind, space_id) in files {
+        let clauses = match kind {
+            AgentsFileKind::Skill => skill_clause(&path, space_id.as_deref()).into_iter().collect(),
+            AgentsFileKind::Hook => match read_small(&path) {
+                Some(text) => hook_clauses(&path, &text, space_id.as_deref()),
+                None => continue,
+            },
+            AgentsFileKind::MemoryNote => match read_small(&path) {
+                Some(text) if crate::directives::memory::read_marker(&text).is_none() => {
+                    whole_file_clause(&path, &text, kind, space_id.as_deref()).into_iter().collect()
+                }
+                _ => continue,
+            },
+            _ => match read_small(&path) {
+                Some(text) => markdown_clauses(&path, &text, kind, space_id.as_deref()),
+                None => continue,
+            },
+        };
+        scan.files += 1;
+        for clause in clauses {
+            if scan.clauses.len() >= MAX_CLAUSES {
+                return scan;
+            }
+            if keys.insert(clause.key()) {
+                scan.clauses.push(clause);
+            }
+        }
+    }
+    scan
+}
+
+fn read_small(path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
+}
+
+/// `CLAUDE.md` and `AGENTS.md` anywhere below a Space folder (git-ignored and
+/// hidden directories skipped), and `.claude/CLAUDE.md`.
+fn repo_instruction_files(folder: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    if !folder.is_dir() {
+        return found;
+    }
+    let walker = ignore::WalkBuilder::new(folder)
+        .hidden(true)
+        .follow_links(false)
+        .max_depth(Some(MAX_WALK_DEPTH))
+        .build();
+    for entry in walker.flatten() {
+        let is_file = entry.file_type().is_some_and(|t| t.is_file());
+        let named = entry.file_name().to_str().is_some_and(|n| n == "CLAUDE.md" || n == "AGENTS.md");
+        if is_file && named {
+            found.push(entry.into_path());
+        }
+    }
+    let dot = folder.join(".claude").join("CLAUDE.md");
+    if dot.is_file() {
+        found.push(dot);
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+/// The `*.md` files directly in `dir`, sorted.
+fn markdown_files(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "md"))
+        .collect();
+    paths.sort();
+    paths
+}
+
+/// The skill folders (those with a `SKILL.md`) directly in `dir`, sorted.
+fn skill_dirs(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.path())
+        .filter(|p| p.join("SKILL.md").is_file())
+        .collect();
+    dirs.sort();
+    dirs
+}
+
+// ── clauses ─────────────────────────────────────────────────────────────────
+
+fn clause_from_lines(
+    path: &Path,
+    lines: &[&str],
+    (start, end): (usize, usize),
+    kind: AgentsFileKind,
+    space_id: Option<&str>,
+) -> Clause {
+    let text = lines[start..=end].join("\n");
+    Clause {
+        path: path.to_string_lossy().into_owned(),
+        start_line: (start + 1) as u32,
+        end_line: (end + 1) as u32,
+        content_hash: text_hash(&text),
+        text,
+        kind,
+        space_id: space_id.map(str::to_owned),
+        payload: Payload::Text,
+    }
+}
+
+/// One clause per top-level list item (with its continuation and nested
+/// lines) or paragraph; headings, frontmatter, rules and comments are not
+/// clauses, and a code fence stays with the clause it follows.
+pub fn markdown_clauses(path: &Path, text: &str, kind: AgentsFileKind, space_id: Option<&str>) -> Vec<Clause> {
+    let lines: Vec<&str> = text.lines().collect();
+    markdown_spans(&lines)
+        .into_iter()
+        .map(|span| clause_from_lines(path, &lines, span, kind, space_id))
+        .collect()
+}
+
+fn whole_file_clause(path: &Path, text: &str, kind: AgentsFileKind, space_id: Option<&str>) -> Option<Clause> {
+    let lines: Vec<&str> = text.lines().collect();
+    let first = lines.iter().position(|l| !l.trim().is_empty())?;
+    let last = lines.iter().rposition(|l| !l.trim().is_empty())?;
+    Some(clause_from_lines(path, &lines, (first, last), kind, space_id))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Block {
+    Paragraph,
+    Item,
+}
+
+fn is_list_item(trimmed: &str) -> bool {
+    if ["- ", "* ", "+ "].iter().any(|b| trimmed.starts_with(b)) || matches!(trimmed, "-" | "*" | "+") {
+        return true;
+    }
+    let digits = trimmed.chars().take_while(char::is_ascii_digit).count();
+    digits > 0 && {
+        let rest = &trimmed[digits..];
+        rest.starts_with(". ") || rest.starts_with(") ")
+    }
+}
+
+fn is_heading(trimmed: &str) -> bool {
+    let hashes = trimmed.chars().take_while(|c| *c == '#').count();
+    (1..=6).contains(&hashes) && trimmed[hashes..].chars().next().is_none_or(char::is_whitespace)
+}
+
+fn is_thematic_break(trimmed: &str) -> bool {
+    let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+    compact.len() >= 3
+        && ['-', '*', '_', '='].iter().any(|m| compact.chars().all(|c| c == *m))
+}
+
+fn fence_marker(trimmed: &str) -> Option<&'static str> {
+    if trimmed.starts_with("```") {
+        Some("```")
+    } else if trimmed.starts_with("~~~") {
+        Some("~~~")
+    } else {
+        None
+    }
+}
+
+/// 0-based inclusive line spans of the clauses of a markdown file.
+fn markdown_spans(lines: &[&str]) -> Vec<(usize, usize)> {
+    let mut i = 0;
+    if lines.first().map(|l| l.trim_end()) == Some("---")
+        && let Some(end) = lines.iter().skip(1).position(|l| matches!(l.trim_end(), "---" | "..."))
+    {
+        i = end + 2;
+    }
+    let mut spans = Vec::new();
+    let mut open: Option<(usize, usize, Block)> = None;
+    let mut fence: Option<&'static str> = None;
+    let mut comment = false;
+    let mut blank = false;
+    let close = |open: &mut Option<(usize, usize, Block)>, spans: &mut Vec<(usize, usize)>| {
+        if let Some((start, end, _)) = open.take() {
+            spans.push((start, end));
+        }
+    };
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim_start();
+        let indent = line.len() - trimmed.len();
+        i += 1;
+        if let Some(marker) = fence {
+            if trimmed.starts_with(marker) {
+                fence = None;
+            }
+            if let Some(block) = open.as_mut() {
+                block.1 = i - 1;
+            }
+            continue;
+        }
+        if comment {
+            comment = !trimmed.contains("-->");
+            continue;
+        }
+        if trimmed.is_empty() {
+            blank = true;
+            continue;
+        }
+        if trimmed.starts_with("<!--") {
+            comment = !trimmed.contains("-->");
+            continue;
+        }
+        if indent < 4 && (is_heading(trimmed) || is_thematic_break(trimmed)) {
+            // A setext underline (`===`) closes its one-line title too.
+            if trimmed.starts_with('=') && !blank && open.is_some_and(|(s, e, _)| s == e) {
+                open = None;
+            }
+            close(&mut open, &mut spans);
+            blank = false;
+            continue;
+        }
+        let item = indent == 0 && is_list_item(trimmed);
+        let marker = fence_marker(trimmed);
+        let continues = match open {
+            None => false,
+            Some(_) if item => false,
+            // A fence right after a clause (blank lines between) belongs to it.
+            Some(_) if marker.is_some() => true,
+            Some((_, _, Block::Item)) => indent > 0 || !blank,
+            Some((_, _, Block::Paragraph)) => !blank,
+        };
+        if continues {
+            if let Some(block) = open.as_mut() {
+                block.1 = i - 1;
+            }
+        } else {
+            // A one-line lead-in ("Rules:") of a list is not a clause.
+            let lead_in = item
+                && matches!(open, Some((s, e, Block::Paragraph)) if s == e && lines[e].trim_end().ends_with(':'));
+            if lead_in {
+                open = None;
+            }
+            close(&mut open, &mut spans);
+            open = Some((i - 1, i - 1, if item { Block::Item } else { Block::Paragraph }));
+        }
+        if let Some(marker) = marker {
+            fence = Some(marker);
+        }
+        blank = false;
+    }
+    close(&mut open, &mut spans);
+    spans
+}
+
+fn frontmatter_field(text: &str, field: &str) -> Option<String> {
+    let rest = text.strip_prefix("---\n").or_else(|| text.strip_prefix("---\r\n"))?;
+    let (front, _) = rest.split_once("\n---")?;
+    front.lines().find_map(|line| {
+        let value = line.strip_prefix(field)?.strip_prefix(':')?;
+        let value = value.trim().trim_matches('"').trim_matches('\'').trim();
+        (!value.is_empty()).then(|| value.to_owned())
+    })
+}
+
+/// A skill folder as one clause cited at its whole `SKILL.md`, hashed over its
+/// file manifest (so an edit to any file is a new hash).
+fn skill_clause(dir: &Path, space_id: Option<&str>) -> Option<Clause> {
+    let skill_md = dir.join("SKILL.md");
+    let manifest_text = std::fs::read_to_string(&skill_md).ok()?;
+    let mut files = Vec::new();
+    let mut problem = None;
+    let mut stack = vec![dir.to_path_buf()];
+    let mut total = 0usize;
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&current) else { continue };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else { continue };
+            let path = entry.path();
+            if entry.file_name().to_string_lossy().starts_with('.') || kind.is_symlink() {
+                continue;
+            }
+            if kind.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let relative = path
+                .strip_prefix(dir)
+                .map(|p| p.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/"))
+                .unwrap_or_default();
+            let bytes = std::fs::read(&path).unwrap_or_default();
+            total += bytes.len();
+            if bytes.len() > MAX_SKILL_FILE_BYTES {
+                problem.get_or_insert(format!("{relative} is over the 128 KiB file limit"));
+            }
+            let content = match String::from_utf8(bytes) {
+                Ok(content) => content,
+                Err(_) => {
+                    problem.get_or_insert(format!("{relative} is not UTF-8 text"));
+                    continue;
+                }
+            };
+            files.push((relative, content, executable(&path)));
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    if files.len() > MAX_SKILL_FILES {
+        problem.get_or_insert(format!("{} files, over the {MAX_SKILL_FILES} file limit", files.len()));
+    }
+    if total > MAX_SKILL_BYTES {
+        problem.get_or_insert("over the 1 MiB skill limit".to_owned());
+    }
+    let manifest: String = files
+        .iter()
+        .map(|(path, content, exec)| format!("{path}\0{}\0{}\n", text_hash(content), u8::from(*exec)))
+        .collect();
+    let dir_name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let lines = manifest_text.lines().count().max(1) as u32;
+    Some(Clause {
+        path: skill_md.to_string_lossy().into_owned(),
+        start_line: 1,
+        end_line: lines,
+        text: manifest_text.clone(),
+        content_hash: text_hash(&manifest),
+        kind: AgentsFileKind::Skill,
+        space_id: space_id.map(str::to_owned),
+        payload: Payload::Skill(SkillPayload {
+            dir: dir.to_path_buf(),
+            name: frontmatter_field(&manifest_text, "name").unwrap_or(dir_name),
+            description: frontmatter_field(&manifest_text, "description").unwrap_or_default(),
+            files,
+            problem,
+        }),
+    })
+}
+
+#[cfg(unix)]
+fn executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn executable(_path: &Path) -> bool {
+    false
+}
+
+/// `PreToolUse` → `preToolUse`.
+fn neutral_event(event: &str) -> String {
+    let mut chars = event.chars();
+    match chars.next() {
+        Some(first) => first.to_lowercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// One clause per command hook in a `settings.json`, cited at the line of its
+/// command.
+pub fn hook_clauses(path: &Path, text: &str, space_id: Option<&str>) -> Vec<Clause> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else { return Vec::new() };
+    let Some(events) = value.get("hooks").and_then(|h| h.as_object()) else { return Vec::new() };
+    let lines: Vec<&str> = text.lines().collect();
+    let mut clauses = Vec::new();
+    for (event, groups) in events {
+        for group in groups.as_array().into_iter().flatten() {
+            let matcher = group.get("matcher").and_then(|m| m.as_str()).filter(|m| !m.is_empty() && *m != "*");
+            for hook in group.get("hooks").and_then(|h| h.as_array()).into_iter().flatten() {
+                if hook.get("type").and_then(|t| t.as_str()).is_some_and(|t| t != "command") {
+                    continue;
+                }
+                let Some(command) = hook.get("command").and_then(|c| c.as_str()).filter(|c| !c.trim().is_empty())
+                else {
+                    continue;
+                };
+                let timeout_secs =
+                    hook.get("timeout").and_then(|t| t.as_u64()).and_then(|t| u32::try_from(t).ok());
+                let payload = HookPayload {
+                    event: neutral_event(event),
+                    matcher: matcher.map(str::to_owned),
+                    command: command.to_owned(),
+                    timeout_secs,
+                };
+                let escaped = serde_json::to_string(command).unwrap_or_default();
+                let needle = escaped.trim_matches('"');
+                let line = lines.iter().position(|l| l.contains(needle)).map_or(1, |n| n + 1) as u32;
+                let canonical = serde_json::to_string(&payload).unwrap_or_default();
+                clauses.push(Clause {
+                    path: path.to_string_lossy().into_owned(),
+                    start_line: line,
+                    end_line: line,
+                    text: format!(
+                        "{} hook{}: {command}",
+                        payload.event,
+                        matcher.map(|m| format!(" on {m}")).unwrap_or_default()
+                    ),
+                    content_hash: text_hash(&canonical),
+                    kind: AgentsFileKind::Hook,
+                    space_id: space_id.map(str::to_owned),
+                    payload: Payload::Hook(payload),
+                });
+            }
+        }
+    }
+    clauses
+}
+
+// ── ledger ──────────────────────────────────────────────────────────────────
+
+/// The row a proposal wrote.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum Written {
+    /// A `workItemInstructionProposals` row.
+    #[serde(rename_all = "camelCase")]
+    Instruction { space_id: String, proposal_id: String },
+    /// A proposed directive.
+    #[serde(rename_all = "camelCase")]
+    Directive { space_id: String, directive_id: String },
+    /// A skill or hook proposal, kept only here until reviewed.
+    #[serde(rename_all = "camelCase")]
+    Local {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decision: Option<Decision>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "state")]
+pub enum Decision {
+    #[serde(rename_all = "camelCase")]
+    Approved { at_ms: i64, row_id: String },
+    #[serde(rename_all = "camelCase")]
+    Rejected { at_ms: i64 },
+}
+
+/// One proposal the import made: its citation and the copy of what it
+/// proposed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpanRecord {
+    pub id: String,
+    pub path: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub content_hash: String,
+    pub file_kind: AgentsFileKind,
+    pub target: ImportTargetKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directive_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_id: Option<String>,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub over_budget: Option<String>,
+    pub written: Written,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerRecord {
+    pub chat_id: String,
+    pub space_id: String,
+    pub started_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Ledger {
+    #[serde(default)]
+    pub workers: Vec<WorkerRecord>,
+    #[serde(default)]
+    pub spans: Vec<SpanRecord>,
+}
+
+impl Ledger {
+    fn find(&self, path: &str, hash: &str) -> Option<&SpanRecord> {
+        self.spans.iter().find(|s| s.path == path && s.content_hash == hash)
+    }
+}
+
+/// The record id of a span.
+pub fn span_id(path: &str, hash: &str) -> String {
+    format!("agents-import:{}", &text_hash(&format!("{path}\n{hash}"))[..40])
+}
+
+/// The operation id of a span's write: one per `(path, hash, target)`, so a
+/// retry lands on the same row.
+fn write_operation_id(path: &str, hash: &str, target: ImportTargetKind) -> String {
+    format!("agents-import:{}", &text_hash(&format!("{path}\n{hash}\n{}", target.as_str()))[..40])
+}
+
+// ── the service ─────────────────────────────────────────────────────────────
+
+/// What `import_propose` asks for.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProposeArgs {
+    pub path: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub content_hash: String,
+    pub target: String,
+    #[serde(default)]
+    pub directive_kind: Option<String>,
+    pub text: String,
+}
+
+/// What `import_propose` answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProposeOutcome {
+    /// `proposed`, or `alreadyProposed` when the span was proposed before
+    /// (nothing written).
+    pub status: &'static str,
+    pub proposal_id: String,
+    pub target: ImportTargetKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub written_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub over_budget: Option<String>,
+}
+
+/// The import's state on this device: the ledger file, guarded by one lock.
+pub struct AgentsImport {
+    data_dir: PathBuf,
+    home: PathBuf,
+    lock: Mutex<()>,
+    /// The registered workers' chat ids, read once (the catalog asks on
+    /// every tool call).
+    workers: Mutex<Option<BTreeSet<String>>>,
+}
+
+/// What a start found: the clauses to hand the worker and the rest.
+#[derive(Debug, Default)]
+pub struct Prepared {
+    pub files: u32,
+    pub fresh: Vec<Clause>,
+    pub already_proposed: u32,
+    pub source_changed: Vec<AgentsImportProposalView>,
+}
+
+impl AgentsImport {
+    pub fn new(data_dir: PathBuf, home: PathBuf) -> Self {
+        Self { data_dir, home, lock: Mutex::new(()), workers: Mutex::new(None) }
+    }
+
+    fn ledger_path(&self) -> PathBuf {
+        self.data_dir.join(LEDGER_FILE)
+    }
+
+    pub fn load(&self) -> Ledger {
+        std::fs::read(self.ledger_path())
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self, ledger: &Ledger) -> Result<(), String> {
+        let bytes = serde_json::to_vec_pretty(ledger).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&self.data_dir).map_err(|e| format!("agents import ledger: {e}"))?;
+        crate::local_import::write_atomically(&self.ledger_path(), &bytes)
+            .map_err(|e| format!("agents import ledger: {e}"))
+    }
+
+    fn guard(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether `chat_id` is an import worker started on this device.
+    pub fn is_worker(&self, chat_id: &str) -> bool {
+        let mut workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+        workers
+            .get_or_insert_with(|| self.load().workers.into_iter().map(|w| w.chat_id).collect())
+            .contains(chat_id)
+    }
+
+    /// Record `chat_id` as an import worker (it may then call
+    /// `import_propose`, and only that).
+    pub fn register_worker(&self, chat_id: &str, space_id: &str, now_ms: i64) -> Result<(), String> {
+        let _guard = self.guard();
+        let mut ledger = self.load();
+        if !ledger.workers.iter().any(|w| w.chat_id == chat_id) {
+            ledger.workers.push(WorkerRecord {
+                chat_id: chat_id.to_owned(),
+                space_id: space_id.to_owned(),
+                started_at_ms: now_ms,
+            });
+            self.save(&ledger)?;
+        }
+        if let Some(workers) = self.workers.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            workers.insert(chat_id.to_owned());
+        }
+        Ok(())
+    }
+
+    /// The Spaces hosted on this device, each with its memory roots.
+    pub fn spaces(&self, workspace: &WorkspaceHost) -> Vec<ImportSpace> {
+        let device = workspace.device_id().to_owned();
+        workspace
+            .read_spaces()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| s.device_id == device && !s.path.is_empty())
+            .map(|space| {
+                let roots =
+                    crate::directives::retire::space_memory_roots(&device, &space, &self.data_dir, &self.home);
+                ImportSpace {
+                    space_id: space.id.clone(),
+                    folder: PathBuf::from(&space.path),
+                    memory_roots: roots.roots().to_vec(),
+                }
+            })
+            .collect()
+    }
+
+    pub fn scan(&self, workspace: &WorkspaceHost) -> Scan {
+        scan(&self.home, &self.spaces(workspace))
+    }
+
+    /// Scan, and split the clauses into new ones (for the worker) and ones
+    /// already proposed. Writes nothing.
+    pub fn prepare(&self, service: &WorkOutlineService, workspace: &WorkspaceHost, now_ms: i64) -> Prepared {
+        let scan = self.scan(workspace);
+        let ledger = self.load();
+        let mut prepared = Prepared { files: scan.files, ..Default::default() };
+        for clause in &scan.clauses {
+            if ledger.find(&clause.path, &clause.content_hash).is_some() {
+                prepared.already_proposed += 1;
+            } else {
+                prepared.fresh.push(clause.clone());
+            }
+        }
+        prepared.source_changed = self
+            .views(service, workspace, &ledger, &scan, now_ms)
+            .into_iter()
+            .filter(|v| v.source_changed)
+            .collect();
+        prepared
+    }
+
+    /// Every proposal the import made, with its current state.
+    pub fn list(
+        &self,
+        service: &WorkOutlineService,
+        workspace: &WorkspaceHost,
+        now_ms: i64,
+    ) -> Vec<AgentsImportProposalView> {
+        let ledger = self.load();
+        let scan = self.scan(workspace);
+        self.views(service, workspace, &ledger, &scan, now_ms)
+    }
+
+    fn views(
+        &self,
+        service: &WorkOutlineService,
+        workspace: &WorkspaceHost,
+        ledger: &Ledger,
+        scan: &Scan,
+        now_ms: i64,
+    ) -> Vec<AgentsImportProposalView> {
+        let mut proposals: HashMap<String, InstructionProposalStatus> = HashMap::new();
+        let mut directives: HashMap<String, DirectiveView> = HashMap::new();
+        let spaces: BTreeSet<&str> = ledger
+            .spans
+            .iter()
+            .filter_map(|s| match &s.written {
+                Written::Instruction { space_id, .. } | Written::Directive { space_id, .. } => Some(space_id.as_str()),
+                Written::Local { .. } => None,
+            })
+            .collect();
+        for space in spaces {
+            for p in service.snapshot(space).instruction_proposals {
+                proposals.insert(p.id, p.status);
+            }
+            for v in workspace.directive_views(space, now_ms) {
+                directives.insert(v.id.clone(), v);
+            }
+        }
+        let current: BTreeSet<(&str, &str)> =
+            scan.clauses.iter().map(|c| (c.path.as_str(), c.content_hash.as_str())).collect();
+        ledger
+            .spans
+            .iter()
+            .map(|span| {
+                let (state, written_id) = match &span.written {
+                    Written::Instruction { proposal_id, .. } => (
+                        match proposals.get(proposal_id) {
+                            Some(InstructionProposalStatus::Approved) => ImportProposalState::Approved,
+                            Some(InstructionProposalStatus::Rejected) => ImportProposalState::Rejected,
+                            _ => ImportProposalState::Pending,
+                        },
+                        Some(proposal_id.clone()),
+                    ),
+                    Written::Directive { directive_id, .. } => {
+                        (directive_state(directives.get(directive_id)), Some(directive_id.clone()))
+                    }
+                    Written::Local { decision } => match decision {
+                        None => (ImportProposalState::Pending, None),
+                        Some(Decision::Approved { row_id, .. }) => (ImportProposalState::Approved, Some(row_id.clone())),
+                        Some(Decision::Rejected { .. }) => (ImportProposalState::Rejected, None),
+                    },
+                };
+                let source_changed = state == ImportProposalState::Approved
+                    && !current.contains(&(span.path.as_str(), span.content_hash.as_str()));
+                AgentsImportProposalView {
+                    id: span.id.clone(),
+                    path: span.path.clone(),
+                    start_line: span.start_line,
+                    end_line: span.end_line,
+                    content_hash: span.content_hash.clone(),
+                    file_kind: span.file_kind,
+                    target: span.target,
+                    directive_kind: span.directive_kind.clone(),
+                    space_id: span.space_id.clone(),
+                    text: span.text.clone(),
+                    state,
+                    over_budget: span.over_budget.clone(),
+                    source_changed,
+                    written_id,
+                }
+            })
+            .collect()
+    }
+
+    /// `import_propose`: write one clause's proposal (as the system actor, so
+    /// it stays proposed) and record it. Only a registered worker may call it.
+    pub fn propose(
+        &self,
+        service: &WorkOutlineService,
+        workspace: &WorkspaceHost,
+        chat_id: &str,
+        args: &ProposeArgs,
+        now_ms: i64,
+    ) -> Result<ProposeOutcome, String> {
+        let _guard = self.guard();
+        let mut ledger = self.load();
+        let worker = ledger
+            .workers
+            .iter()
+            .find(|w| w.chat_id == chat_id)
+            .cloned()
+            .ok_or("Only the Import Agents Files worker may call import_propose")?;
+        if let Some(record) = ledger.find(&args.path, &args.content_hash) {
+            return Ok(ProposeOutcome {
+                status: "alreadyProposed",
+                proposal_id: record.id.clone(),
+                target: record.target,
+                written_id: None,
+                over_budget: record.over_budget.clone(),
+            });
+        }
+        let scan = scan(&self.home, &self.spaces(workspace));
+        let clause = scan
+            .clauses
+            .iter()
+            .find(|c| c.path == args.path && c.content_hash == args.content_hash)
+            .ok_or("No clause of that file has that contentHash now: the file changed or the citation is wrong")?;
+        if (clause.start_line, clause.end_line) != (args.start_line, args.end_line) {
+            return Err(format!(
+                "The clause with that contentHash is at lines {}-{}, not {}-{}",
+                clause.start_line, clause.end_line, args.start_line, args.end_line
+            ));
+        }
+        let target = clause.target();
+        if ImportTargetKind::parse(&args.target) != Some(target) {
+            return Err(format!("A {:?} clause can only be proposed as target {:?}", clause.kind, target.as_str()));
+        }
+        let text = args.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if text.is_empty() && matches!(clause.payload, Payload::Text) {
+            return Err("The proposed text is empty".to_owned());
+        }
+        let directive_kind = match target {
+            ImportTargetKind::Directive => Some(parse_directive_kind(args.directive_kind.as_deref())?),
+            _ => None,
+        };
+        let operation_id = write_operation_id(&clause.path, &clause.content_hash, target);
+        let (text, over_budget) = self.fit(service, workspace, clause, &worker, text);
+        let written = match target {
+            ImportTargetKind::MastGlobal | ImportTargetKind::SpaceInstruction => {
+                let (space_id, scope) = match target {
+                    ImportTargetKind::MastGlobal => (worker.space_id.clone(), InstructionProposalTarget::mast_global()),
+                    _ => (
+                        clause.space_id.clone().unwrap_or_else(|| worker.space_id.clone()),
+                        InstructionProposalTarget::space_root(),
+                    ),
+                };
+                let mutation = WorkOutlineMutation::ProposeWorkItemInstruction(ProposeWorkItemInstructionParams {
+                    space_id: Some(space_id.clone()),
+                    target: scope,
+                    origin: InstructionProposalOrigin { chat_id: Some(chat_id.to_owned()), ..Default::default() },
+                    text: text.clone(),
+                    action: ProposalAction::Add,
+                    instruction_id: None,
+                    rationale: Some(format!("Imported from {}", clause.citation())),
+                    supersedes_proposal_id: None,
+                    operation_id: operation_id.clone(),
+                });
+                let proposal_id = match service.mutate_as(&mutation, &service.system_actor()) {
+                    Ok(reply) => reply.proposal_id.unwrap_or_else(|| derive_id(&operation_id, mast_proto::roles::PROPOSAL)),
+                    Err(e) if e.code == WorkOutlineErrorCode::OperationConflict => {
+                        derive_id(&operation_id, mast_proto::roles::PROPOSAL)
+                    }
+                    Err(e) => return Err(e.to_wire_message()),
+                };
+                Written::Instruction { space_id, proposal_id }
+            }
+            ImportTargetKind::Directive => {
+                let space_id = clause.space_id.clone().unwrap_or_else(|| worker.space_id.clone());
+                let mutation = WorkOutlineMutation::ProposeDirective(Box::new(ProposeDirectiveParams {
+                    space_id: Some(space_id.clone()),
+                    scope: DirectiveScope::space_root(),
+                    kind: directive_kind.unwrap_or_default(),
+                    topic: String::new(),
+                    text: text.clone(),
+                    source: Some(DirectiveSource::Import { locator: clause.locator() }),
+                    supersedes: Vec::new(),
+                    expires_when: None,
+                    rationale: Some(format!("Imported from {}", clause.citation())),
+                    overrides: None,
+                    operation_id: operation_id.clone(),
+                }));
+                let actor = service.system_actor();
+                let directive_id = match service.mutate_as(&mutation, &actor) {
+                    Ok(reply) => {
+                        reply.directive_id.unwrap_or_else(|| derive_id(&operation_id, directive_roles::DIRECTIVE))
+                    }
+                    Err(e) if e.code == WorkOutlineErrorCode::OperationConflict => {
+                        derive_id(&operation_id, directive_roles::DIRECTIVE)
+                    }
+                    Err(e) => return Err(e.to_wire_message()),
+                };
+                if clause.kind == AgentsFileKind::MemoryNote {
+                    let copy = WorkOutlineMutation::RecordDirectiveCopy(Box::new(RecordDirectiveCopyParams {
+                        directive_id: directive_id.clone(),
+                        kind: DirectiveCopyKind::ClaudeMemory,
+                        locator: clause.path.clone(),
+                        device_id: Some(workspace.device_id().to_owned()),
+                        hash: None,
+                        operation_id: format!("{operation_id}:copy"),
+                    }));
+                    if let Err(error) = service.mutate_as(&copy, &actor) {
+                        tracing::debug!(%error, "agents import: memory copy link not written");
+                    }
+                }
+                Written::Directive { space_id, directive_id }
+            }
+            ImportTargetKind::UserSkill | ImportTargetKind::UserHook => Written::Local { decision: None },
+            ImportTargetKind::Unknown => return Err("This clause has no import target".to_owned()),
+        };
+        let written_id = match &written {
+            Written::Instruction { proposal_id, .. } => Some(proposal_id.clone()),
+            Written::Directive { directive_id, .. } => Some(directive_id.clone()),
+            Written::Local { .. } => None,
+        };
+        let record = SpanRecord {
+            id: span_id(&clause.path, &clause.content_hash),
+            path: clause.path.clone(),
+            start_line: clause.start_line,
+            end_line: clause.end_line,
+            content_hash: clause.content_hash.clone(),
+            file_kind: clause.kind,
+            target,
+            directive_kind: directive_kind.map(|k| directive_kind_name(k).to_owned()),
+            space_id: clause.space_id.clone(),
+            text,
+            over_budget: over_budget.clone(),
+            written,
+            created_at_ms: now_ms,
+        };
+        let outcome = ProposeOutcome {
+            status: "proposed",
+            proposal_id: record.id.clone(),
+            target,
+            written_id,
+            over_budget,
+        };
+        ledger.spans.push(record);
+        self.save(&ledger)?;
+        Ok(outcome)
+    }
+
+    /// Clip `text` to its row's cap and flag a proposal that would put its
+    /// level over budget (flagged, never refused).
+    fn fit(
+        &self,
+        service: &WorkOutlineService,
+        workspace: &WorkspaceHost,
+        clause: &Clause,
+        worker: &WorkerRecord,
+        text: String,
+    ) -> (String, Option<String>) {
+        let mut flags: Vec<String> = Vec::new();
+        let target = clause.target();
+        let cap = match target {
+            ImportTargetKind::MastGlobal => mast_proto::user_config::limits::MAX_INSTRUCTION_CHARS,
+            ImportTargetKind::SpaceInstruction => mast_proto::work_outline::limits::MAX_INSTRUCTION_TEXT_CHARS,
+            ImportTargetKind::Directive => directive_limits::MAX_TEXT_CHARS,
+            _ => usize::MAX,
+        };
+        let text = if text.chars().count() > cap {
+            flags.push(format!("clipped to the {cap}-character limit of one entry"));
+            let mut clipped: String = text.chars().take(cap - 1).collect();
+            clipped.push('…');
+            clipped
+        } else {
+            text
+        };
+        match target {
+            ImportTargetKind::MastGlobal => {
+                let snapshot = service.snapshot(&worker.space_id);
+                let live = workspace.mast_global_instructions();
+                let pending = pending_texts(&snapshot.instruction_proposals, ProposalTargetScope::MastGlobal);
+                let texts = live.iter().map(|i| i.text.as_str()).chain(pending.iter().copied()).chain([text.as_str()]);
+                if let Some(error) = mast_global_budget_error(texts) {
+                    flags.push(error);
+                }
+            }
+            ImportTargetKind::SpaceInstruction => {
+                let space = clause.space_id.as_deref().unwrap_or(&worker.space_id);
+                let snapshot = service.snapshot(space);
+                let live: usize = snapshot
+                    .instructions
+                    .iter()
+                    .filter(|i| i.archived_at.is_none() && i.work_item_id.is_none())
+                    .map(|i| i.text.chars().count())
+                    .sum();
+                let pending: usize = pending_texts(&snapshot.instruction_proposals, ProposalTargetScope::SpaceRoot)
+                    .iter()
+                    .map(|t| t.chars().count())
+                    .sum();
+                let total = live + pending + text.chars().count();
+                let budget = mast_proto::work_outline::limits::MAX_EFFECTIVE_INSTRUCTION_CHARS;
+                if total > budget {
+                    flags.push(format!(
+                        "the Space-root instructions would be {total} characters with the pending proposals, over the {budget}-character budget"
+                    ));
+                }
+            }
+            _ => {}
+        }
+        if let Payload::Skill(skill) = &clause.payload
+            && let Some(problem) = &skill.problem
+        {
+            flags.push(problem.clone());
+        }
+        (text, (!flags.is_empty()).then(|| flags.join("; ")))
+    }
+
+    /// `ReviewAgentsImport`: approve (write the `userSkills`/`userHooks` row)
+    /// or reject a skill or hook proposal. Approving re-reads the source and
+    /// refuses when it changed since the proposal.
+    pub fn review(
+        &self,
+        service: &WorkOutlineService,
+        workspace: &WorkspaceHost,
+        proposal_id: &str,
+        approve: bool,
+        now_ms: i64,
+    ) -> Result<AgentsImportProposalView, String> {
+        let _guard = self.guard();
+        let mut ledger = self.load();
+        let index = ledger
+            .spans
+            .iter()
+            .position(|s| s.id == proposal_id)
+            .ok_or("work-outline/notFound: no such import proposal")?;
+        let span = ledger.spans[index].clone();
+        let Written::Local { decision } = &span.written else {
+            return Err(
+                "Instruction and directive proposals are reviewed under Proposed instructions and Directive changes"
+                    .to_owned(),
+            );
+        };
+        if decision.is_some() {
+            return Err("This proposal was already reviewed".to_owned());
+        }
+        let scan = scan(&self.home, &self.spaces(workspace));
+        let decision = if approve {
+            let clause = scan
+                .clauses
+                .iter()
+                .find(|c| c.path == span.path && c.content_hash == span.content_hash)
+                .ok_or("The source changed since this was proposed: run Import Agents Files again")?;
+            let row_id = apply(service, workspace, clause)?;
+            Decision::Approved { at_ms: now_ms, row_id }
+        } else {
+            Decision::Rejected { at_ms: now_ms }
+        };
+        ledger.spans[index].written = Written::Local { decision: Some(decision) };
+        self.save(&ledger)?;
+        let view = self
+            .views(service, workspace, &ledger, &scan, now_ms)
+            .into_iter()
+            .find(|v| v.id == proposal_id)
+            .ok_or("The reviewed proposal could not be read back")?;
+        Ok(view)
+    }
+}
+
+fn pending_texts(
+    proposals: &[mast_proto::work_outline_user_actions::WorkItemInstructionProposalView],
+    scope: ProposalTargetScope,
+) -> Vec<&str> {
+    proposals
+        .iter()
+        .filter(|p| p.status == InstructionProposalStatus::Pending && p.target.scope == scope)
+        .map(|p| p.text.as_str())
+        .collect()
+}
+
+fn directive_state(view: Option<&DirectiveView>) -> ImportProposalState {
+    let Some(view) = view else { return ImportProposalState::Pending };
+    if view.rejection.is_some() || matches!(view.status, DirectiveStatus::Rejected { .. }) {
+        ImportProposalState::Rejected
+    } else if view.approved {
+        ImportProposalState::Approved
+    } else if matches!(view.status, DirectiveStatus::Expired { .. }) {
+        ImportProposalState::Lapsed
+    } else {
+        ImportProposalState::Pending
+    }
+}
+
+/// `focus`, `task` or `decision` (the default). An imported rule is never an
+/// override: an override names the instruction it suspends and lapses.
+fn parse_directive_kind(kind: Option<&str>) -> Result<DirectiveKind, String> {
+    match kind.map(str::trim).unwrap_or("decision") {
+        "" | "decision" => Ok(DirectiveKind::Decision),
+        "focus" => Ok(DirectiveKind::Focus),
+        "task" => Ok(DirectiveKind::Task),
+        "override" => Err("An imported rule cannot be an override (it names no instruction and lapses in 24 hours): use decision".to_owned()),
+        other => Err(format!("directiveKind must be focus, task or decision, not {other:?}")),
+    }
+}
+
+fn directive_kind_name(kind: DirectiveKind) -> &'static str {
+    match kind {
+        DirectiveKind::Focus => "focus",
+        DirectiveKind::Task => "task",
+        _ => "decision",
+    }
+}
+
+/// Write an approved skill or hook clause, replacing the row an earlier
+/// import of the same source wrote (keeping the user's settings per
+/// [`REIMPORT_KEEPS_USER_SETTINGS`]). Returns the row id.
+fn apply(service: &WorkOutlineService, workspace: &WorkspaceHost, clause: &Clause) -> Result<String, String> {
+    let actor = service.local_user();
+    let locator = clause.locator();
+    let source = UserConfigSource::Import { locator: locator.clone(), content_hash: clause.content_hash.clone() };
+    let from_here = |s: &UserConfigSource| matches!(s, UserConfigSource::Import { locator: l, .. } if *l == locator);
+    let (skills, hooks) = workspace.user_config_rows();
+    let operation_id = format!("agents-import-apply:{}", &text_hash(&format!("{locator}\n{}", clause.content_hash))[..40]);
+    match &clause.payload {
+        Payload::Skill(skill) => {
+            if let Some(problem) = &skill.problem {
+                return Err(format!("The skill cannot be stored: {problem}"));
+            }
+            let existing = skills.iter().find(|s| s.meta.archived_at.is_none() && from_here(&s.meta.source));
+            let params = PutUserSkillParams {
+                id: existing.map(|s| s.id.clone()),
+                operation_id,
+                name: skill.name.clone(),
+                description: skill.description.clone(),
+                enabled: reimport_setting(existing.is_none_or(|s| s.enabled), true),
+                harnesses: reimport_setting(existing.map_or(HarnessScope::All, |s| s.harnesses.clone()), HarnessScope::All),
+                files: skill
+                    .files
+                    .iter()
+                    .map(|(path, content, executable)| SkillFileInput {
+                        path: path.clone(),
+                        content: content.clone(),
+                        executable: *executable,
+                    })
+                    .collect(),
+                source: Some(source),
+            };
+            workspace.put_user_skill(&params, &actor).map_err(|e| e.to_wire_message())
+        }
+        Payload::Hook(hook) => {
+            let existing = hooks.iter().find(|h| h.meta.archived_at.is_none() && from_here(&h.meta.source));
+            if let Some(row) = existing
+                && row.command == hook.command
+                && row.timeout_secs == hook.timeout_secs
+            {
+                return Ok(row.id.clone());
+            }
+            let params = CreateUserHookParams {
+                operation_id,
+                event: hook.event.clone(),
+                matcher: hook.matcher.clone(),
+                command: hook.command.clone(),
+                timeout_secs: hook.timeout_secs,
+                enabled: reimport_setting(existing.is_none_or(|h| h.enabled), true),
+                harnesses: reimport_setting(existing.map_or(HarnessScope::All, |h| h.harnesses.clone()), HarnessScope::All),
+                devices: reimport_setting(existing.map(|h| h.devices.clone()), None::<DeviceScope>),
+                source: Some(source),
+            };
+            let id = workspace.create_user_hook(&params, &actor).map_err(|e| e.to_wire_message())?;
+            if let Some(old) = existing {
+                let archive = UpdateUserHookParams {
+                    id: old.id.clone(),
+                    enabled: None,
+                    devices: None,
+                    harnesses: None,
+                    archived: Some(true),
+                };
+                workspace.update_user_hook(&archive, &actor).map_err(|e| e.to_wire_message())?;
+            }
+            Ok(id)
+        }
+        Payload::Text => Err("Only skill and hook proposals are applied here".to_owned()),
+    }
+}
+
+// ── the worker ──────────────────────────────────────────────────────────────
+
+/// The worker chat's work item title.
+pub const WORK_ITEM_TITLE: &str = "Import agents files";
+
+/// The worker's first prompt: its job, the rules, and the clauses to propose.
+pub fn worker_prompt(fresh: &[Clause]) -> String {
+    use std::fmt::Write as _;
+    let mut prompt = String::from(
+        "You are the Import Agents Files worker. Turn each clause below into exactly one proposal by calling \
+         `import_propose` once per clause, with its path, startLine, endLine and contentHash exactly as listed, \
+         its target as listed, and `text`: the clause condensed to a short, broad, standing policy in plain \
+         words (D-86). Keep its meaning; drop examples, history and filler. Do not merge or split clauses, \
+         and do not skip one: if a clause says nothing a Mast agent should follow, still propose its gist.\n\
+         \n\
+         - Directive clauses: set `directiveKind` to `focus` (the current focus of work), `task` (an ongoing \
+         task) or `decision` (anything else; use it when unsure). Never `override`.\n\
+         - Skill and hook clauses: `text` is a one-line description of what it does; the content is imported \
+         as written.\n\
+         - Nothing you propose is applied until David approves it. A proposal over its budget is flagged, not \
+         refused.\n\
+         - `alreadyProposed` means it was proposed before; move on.\n\
+         \n\
+         When every clause is proposed, reply with one line: how many you proposed and how many were flagged.\n",
+    );
+    let shown = fresh.len().min(MAX_PROMPT_CLAUSES);
+    let _ = writeln!(prompt, "\n{} clauses:", fresh.len());
+    let mut by_file: BTreeMap<&str, Vec<&Clause>> = BTreeMap::new();
+    for clause in &fresh[..shown] {
+        by_file.entry(clause.path.as_str()).or_default().push(clause);
+    }
+    for (path, clauses) in by_file {
+        let _ = writeln!(prompt, "\n## {path}");
+        for clause in clauses {
+            let _ = write!(
+                prompt,
+                "\n- lines {}-{}, contentHash {}, target {}",
+                clause.start_line,
+                clause.end_line,
+                clause.content_hash,
+                clause.target().as_str()
+            );
+            if let Some(hint) = classification_hint(clause) {
+                let _ = write!(prompt, " (suggested directiveKind: {})", directive_kind_name(hint));
+            }
+            prompt.push('\n');
+            let body = match &clause.payload {
+                Payload::Skill(skill) => format!(
+                    "skill {:?}: {} ({} files)",
+                    skill.name,
+                    if skill.description.is_empty() { "no description" } else { &skill.description },
+                    skill.files.len()
+                ),
+                _ => clause.text.clone(),
+            };
+            let mut shown_body: String = body.chars().take(MAX_PROMPT_TEXT_CHARS).collect();
+            if body.chars().count() > MAX_PROMPT_TEXT_CHARS {
+                shown_body.push('…');
+            }
+            let body = shown_body;
+            for line in body.lines() {
+                let _ = writeln!(prompt, "    {line}");
+            }
+        }
+    }
+    if fresh.len() > shown {
+        let _ = writeln!(
+            prompt,
+            "\n{} more clauses are not listed: they are proposed when Import Agents Files runs again.",
+            fresh.len() - shown
+        );
+    }
+    prompt
+}
+
+#[cfg(test)]
+mod tests;

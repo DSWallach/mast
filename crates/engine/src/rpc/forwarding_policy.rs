@@ -64,6 +64,10 @@ pub(super) fn forwardable(method: &str) -> bool {
             | methods::DISMISS_DIRECTIVE_COPY
             | methods::DISMISS_OWED_UPDATE
             | methods::IMPORT_DIRECTIVES
+            // Agents files are this device's files.
+            | methods::IMPORT_AGENTS_FILES
+            | methods::LIST_AGENTS_IMPORT
+            | methods::REVIEW_AGENTS_IMPORT
             | methods::SET_HARNESS_ENABLED
             | methods::LIST_MODELS
             | methods::LIST_COMMANDS

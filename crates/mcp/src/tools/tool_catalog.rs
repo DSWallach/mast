@@ -982,6 +982,25 @@ pub(super) fn directive_catalog() -> Vec<ToolDef> {
     ]
 }
 
+/// Import Agents Files (T9): the import worker's one tool. Listed to that
+/// worker only (`AgentRoleProfile::AgentsImport`).
+pub(super) fn agents_import_catalog() -> Vec<ToolDef> {
+    vec![ToolDef {
+        name: agent_tool_names::IMPORT_PROPOSE,
+        description: "Propose one listed clause of an agents file, condensed. Cite path, startLine, endLine and contentHash exactly as listed.",
+        input_schema: json!({"type":"object","properties":{
+            "path":{"type":"string"},
+            "startLine":{"type":"integer"},
+            "endLine":{"type":"integer"},
+            "contentHash":{"type":"string"},
+            "target":{"type":"string","enum":["mastGlobal","spaceInstruction","directive","userSkill","userHook"]},
+            "directiveKind":{"type":"string","enum":["focus","task","decision"]},
+            "text":{"type":"string"},
+            "idempotencyKey":{"type":"string"}
+        },"required":["path","startLine","endLine","contentHash","target","text","idempotencyKey"]}),
+    }]
+}
+
 /// Approved-build recovery. The verdict tool is listed to Workers (a reviewer on a Worker's item
 /// has that profile) and to Verifiers, and refused by the engine for anyone but the reviewer
 /// Mast started; the control tool is for Managers and is in neither catalog.
@@ -1029,7 +1048,12 @@ pub(crate) fn tool_visible(role: Option<AgentRoleProfile>, name: &str) -> bool {
     if role == Some(AgentRoleProfile::Verifier) {
         return mast_proto::context_slice::VERIFIER_TOOL_NAMES.contains(&name);
     }
+    if role == Some(AgentRoleProfile::AgentsImport) {
+        return mast_proto::context_slice::AGENTS_IMPORT_TOOL_NAMES.contains(&name);
+    }
     match name {
+        // The import worker's tool; no other role sees it.
+        agent_tool_names::IMPORT_PROPOSE => false,
         // Declared once in `work_outline_catalog`; visible to coordinators only.
         "quota_status" => matches!(
             role,

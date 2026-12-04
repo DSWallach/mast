@@ -1,0 +1,422 @@
+//! Import Agents Files (T9) against a real `WorkspaceHost` and a fixture home:
+//! one proposal per clause with its citation, nothing in force until the user
+//! approves, and a re-run that proposes only what changed.
+
+use std::sync::Arc;
+
+use mast_proto::directives::{DirectiveDecision, DirectiveDecisionAction, ReviewDirectivesParams};
+use mast_proto::{ApproveWorkItemInstructionProposalParams, RejectWorkItemInstructionProposalParams};
+
+use super::*;
+use crate::directives::memory;
+
+const SPACE: &str = "sp-1";
+const DEVICE: &str = "dev-a";
+
+const USER_CLAUDE: &str = "\
+# Working rules
+
+- Never push to the fedora remote.
+- Commits carry no agent attribution.
+
+Builds run on the desktop,
+behind the gate.
+";
+const REPO_CLAUDE: &str = "\
+---
+owner: team
+---
+# Repo
+
+Build rules:
+- Use nextest for tests.
+- Run clippy with warnings denied.
+  It is part of every review.
+
+```sh
+cargo clippy --workspace
+```
+<!-- not a clause -->
+";
+const RULE: &str = "Prefer short module names.\n";
+const NOTE: &str = "---\nname: slots\nmetadata:\n  type: feedback\n---\n\nUse desktop slots a, b or c.\n";
+const SKILL: &str = "---\nname: fmt\ndescription: Format the tree\n---\n\nRun the formatter.\n";
+const SETTINGS: &str = r#"{
+  "model": "x",
+  "hooks": {
+    "PreToolUse": [
+      { "matcher": "Bash", "hooks": [ { "type": "command", "command": "echo pre", "timeout": 5 } ] }
+    ]
+  }
+}
+"#;
+
+struct Rig {
+    dir: tempfile::TempDir,
+    host: WorkspaceHost,
+    service: WorkOutlineService,
+    import: AgentsImport,
+}
+
+fn now() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+impl Rig {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let host = WorkspaceHost::open(
+            Arc::new(mast_sync::DocsStore::open(dir.path().join("store")).unwrap()),
+            crate::workspace_host::WorkspaceHostConfig {
+                device_id: DEVICE.into(),
+                device_name: "Desktop".into(),
+                platform: "linux".into(),
+                org_id: "org".into(),
+                user_id: "user".into(),
+                edge: None,
+            },
+        )
+        .unwrap();
+        let home = dir.path().join("home");
+        let project = dir.path().join("proj");
+        write(&home.join(".claude/CLAUDE.md"), USER_CLAUDE);
+        write(&home.join(".claude/skills/fmt/SKILL.md"), SKILL);
+        write(&home.join(".claude/settings.json"), SETTINGS);
+        write(&project.join("CLAUDE.md"), REPO_CLAUDE);
+        write(&project.join(".claude/rules/naming.md"), RULE);
+        let memory = home.join(".claude/projects").join(memory::project_key(&project)).join("memory");
+        write(&memory.join("feedback_slots.md"), NOTE);
+        write(&memory.join("MEMORY.md"), "- [Slots](feedback_slots.md)\n");
+        host.create_space(SPACE, DEVICE, &project.to_string_lossy(), None, false).unwrap();
+        host.create_chat("worker", Some(SPACE), Some(DEVICE), None, None).unwrap();
+        let service = WorkOutlineService::new(host.clone());
+        let import = AgentsImport::new(dir.path().join("data"), home);
+        import.register_worker("worker", SPACE, now()).unwrap();
+        Rig { dir, host, service, import }
+    }
+
+    fn home(&self) -> PathBuf {
+        self.dir.path().join("home")
+    }
+
+    fn prepare(&self) -> Prepared {
+        self.import.prepare(&self.service, &self.host, now())
+    }
+
+    /// What the worker does: one `import_propose` per clause it was given.
+    fn propose_all(&self, clauses: &[Clause]) -> Vec<ProposeOutcome> {
+        clauses.iter().map(|c| self.propose(c).unwrap()).collect()
+    }
+
+    fn propose(&self, clause: &Clause) -> Result<ProposeOutcome, String> {
+        self.import.propose(&self.service, &self.host, "worker", &args(clause), now())
+    }
+
+    fn list(&self) -> Vec<AgentsImportProposalView> {
+        self.import.list(&self.service, &self.host, now())
+    }
+
+    fn view(&self, outcome: &ProposeOutcome) -> AgentsImportProposalView {
+        self.list().into_iter().find(|v| v.id == outcome.proposal_id).unwrap()
+    }
+
+    fn mutate(&self, mutation: WorkOutlineMutation) {
+        self.service.mutate(&mutation).unwrap();
+    }
+}
+
+fn write(path: &Path, text: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+fn args(clause: &Clause) -> ProposeArgs {
+    ProposeArgs {
+        path: clause.path.clone(),
+        start_line: clause.start_line,
+        end_line: clause.end_line,
+        content_hash: clause.content_hash.clone(),
+        target: clause.target().as_str().to_owned(),
+        directive_kind: None,
+        text: format!("Condensed: {}", clause.text.lines().next().unwrap_or_default()),
+    }
+}
+
+fn by_target(clauses: &[Clause], target: ImportTargetKind) -> Vec<&Clause> {
+    clauses.iter().filter(|c| c.target() == target).collect()
+}
+
+#[test]
+fn agents_file_import_splits_markdown_into_one_clause_per_item_or_paragraph() {
+    let clauses = markdown_clauses(Path::new("/r/CLAUDE.md"), REPO_CLAUDE, AgentsFileKind::RepoInstructions, Some(SPACE));
+    let spans: Vec<(u32, u32)> = clauses.iter().map(|c| (c.start_line, c.end_line)).collect();
+    // Frontmatter, the heading, the "Build rules:" lead-in and the comment are
+    // not clauses; the fence stays with the item before it.
+    assert_eq!(spans, vec![(7, 7), (8, 13)], "{clauses:#?}");
+    assert_eq!(clauses[0].text, "- Use nextest for tests.");
+    assert!(clauses[1].text.contains("It is part of every review.") && clauses[1].text.ends_with("```"));
+    assert_eq!(clauses[0].citation(), "/r/CLAUDE.md#L7-L7");
+    assert_eq!(clauses[0].content_hash, text_hash("- Use nextest for tests."));
+
+    let user = markdown_clauses(Path::new("/h/CLAUDE.md"), USER_CLAUDE, AgentsFileKind::UserInstructions, None);
+    assert_eq!(user.iter().map(|c| (c.start_line, c.end_line)).collect::<Vec<_>>(), vec![(3, 3), (4, 4), (6, 7)]);
+}
+
+#[test]
+fn agents_file_import_reads_command_hooks_with_a_neutral_event() {
+    let clauses = hook_clauses(Path::new("/h/settings.json"), SETTINGS, None);
+    assert_eq!(clauses.len(), 1);
+    let Payload::Hook(hook) = &clauses[0].payload else { panic!("a hook") };
+    assert_eq!(hook.event, "preToolUse");
+    assert_eq!(hook.matcher.as_deref(), Some("Bash"));
+    assert_eq!((hook.command.as_str(), hook.timeout_secs), ("echo pre", Some(5)));
+    assert_eq!(clauses[0].start_line, 5, "cited at the command's line");
+    assert!(hook_clauses(Path::new("/x"), "{ not json", None).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_file_import_fixture_home_gives_one_proposal_per_clause_and_a_second_run_none() {
+    let rig = Rig::new();
+    let first = rig.prepare();
+    let fresh = &first.fresh;
+    assert_eq!(first.already_proposed, 0);
+    assert_eq!(by_target(fresh, ImportTargetKind::MastGlobal).len(), 3, "{fresh:#?}");
+    assert_eq!(by_target(fresh, ImportTargetKind::SpaceInstruction).len(), 2);
+    assert_eq!(by_target(fresh, ImportTargetKind::Directive).len(), 2, "the rule and the memory note");
+    assert_eq!(by_target(fresh, ImportTargetKind::UserSkill).len(), 1);
+    assert_eq!(by_target(fresh, ImportTargetKind::UserHook).len(), 1);
+    assert_eq!(fresh.len(), 9);
+    assert!(fresh.iter().all(|c| !c.path.ends_with("MEMORY.md")), "the memory index is not a clause");
+    let prompt = worker_prompt(fresh);
+    for clause in fresh {
+        assert!(prompt.contains(&clause.content_hash), "the prompt cites every clause");
+    }
+
+    let outcomes = rig.propose_all(fresh);
+    assert!(outcomes.iter().all(|o| o.status == "proposed"));
+    let list = rig.list();
+    assert_eq!(list.len(), 9, "exactly one proposal per clause");
+    for (clause, outcome) in fresh.iter().zip(&outcomes) {
+        let view = list.iter().find(|v| v.id == outcome.proposal_id).unwrap();
+        assert_eq!((view.path.as_str(), view.start_line, view.end_line), (clause.path.as_str(), clause.start_line, clause.end_line));
+        assert_eq!(view.content_hash, clause.content_hash);
+        assert_eq!(view.state, ImportProposalState::Pending);
+    }
+    // The proposals carry their citation.
+    let snapshot = rig.service.snapshot(SPACE);
+    assert_eq!(snapshot.instruction_proposals.len(), 5);
+    assert!(snapshot.instruction_proposals.iter().all(|p| p.rationale.as_deref().is_some_and(|r| r.contains("#L"))));
+    let directives = rig.host.directive_views(SPACE, now());
+    assert_eq!(directives.len(), 2);
+    assert!(directives.iter().all(|d| matches!(&d.source, DirectiveSource::Import { locator } if locator.starts_with("agentsFile:"))));
+
+    let second = rig.prepare();
+    assert!(second.fresh.is_empty(), "{:#?}", second.fresh);
+    assert_eq!(second.already_proposed, 9);
+    // A retried call writes nothing new.
+    assert_eq!(rig.propose(&fresh[0]).unwrap().status, "alreadyProposed");
+    assert_eq!(rig.list().len(), 9);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_file_import_changes_no_store_until_approval() {
+    let rig = Rig::new();
+    let fresh = rig.prepare().fresh;
+    rig.propose_all(&fresh);
+    let snapshot = rig.service.snapshot(SPACE);
+    assert!(snapshot.instructions.is_empty(), "no Space instruction in force");
+    assert!(rig.host.mast_global_instructions().is_empty(), "no Mast-global instruction in force");
+    assert!(rig.host.directive_views(SPACE, now()).iter().all(|d| !d.approved));
+    let (skills, hooks) = rig.host.user_config_rows();
+    assert!(skills.is_empty() && hooks.is_empty(), "no skill or hook until approved");
+
+    // Approving a Space instruction proposal puts it in force.
+    let space_clause = by_target(&fresh, ImportTargetKind::SpaceInstruction)[0];
+    let outcome = rig.propose(space_clause).unwrap();
+    let proposal_id = rig.view(&outcome).written_id.unwrap();
+    rig.mutate(WorkOutlineMutation::ApproveWorkItemInstructionProposal(ApproveWorkItemInstructionProposalParams {
+        proposal_id,
+        approved_text: "Use nextest.".into(),
+        placement: None,
+        allow_stale: false,
+        project_only: false,
+        operation_id: "approve-1".into(),
+    }));
+    assert_eq!(rig.service.snapshot(SPACE).instructions.len(), 1);
+    assert_eq!(rig.view(&outcome).state, ImportProposalState::Approved);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_file_import_never_proposes_a_rejected_span_again() {
+    let rig = Rig::new();
+    let fresh = rig.prepare().fresh;
+    let outcomes = rig.propose_all(&fresh);
+    let space = fresh.iter().position(|c| c.target() == ImportTargetKind::SpaceInstruction).unwrap();
+    let directive = fresh.iter().position(|c| c.target() == ImportTargetKind::Directive).unwrap();
+    let hook = fresh.iter().position(|c| c.target() == ImportTargetKind::UserHook).unwrap();
+
+    rig.mutate(WorkOutlineMutation::RejectWorkItemInstructionProposal(RejectWorkItemInstructionProposalParams {
+        proposal_id: outcomes[space].written_id.clone().unwrap(),
+        reason: Some("no".into()),
+        operation_id: "reject-1".into(),
+    }));
+    rig.mutate(WorkOutlineMutation::ReviewDirectives(Box::new(ReviewDirectivesParams {
+        space_id: SPACE.into(),
+        project_item_id: None,
+        review_id: None,
+        decisions: vec![DirectiveDecision {
+            directive_id: outcomes[directive].written_id.clone().unwrap(),
+            action: DirectiveDecisionAction::Reject,
+            text: None,
+            supersedes: None,
+            reason: Some("no".into()),
+            expires_at: None,
+        }],
+        accept_all: None,
+        operation_id: "reject-2".into(),
+    })));
+    rig.import.review(&rig.service, &rig.host, &outcomes[hook].proposal_id, false, now()).unwrap();
+
+    for index in [space, directive, hook] {
+        assert_eq!(rig.view(&outcomes[index]).state, ImportProposalState::Rejected, "{index}");
+    }
+    let again = rig.prepare();
+    assert!(again.fresh.is_empty());
+    assert_eq!(rig.propose(&fresh[space]).unwrap().status, "alreadyProposed");
+    assert!(rig.import.review(&rig.service, &rig.host, &outcomes[hook].proposal_id, true, now()).is_err(), "reviewed once");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_file_import_shows_source_changed_and_proposes_only_the_edited_span() {
+    let rig = Rig::new();
+    let fresh = rig.prepare().fresh;
+    let outcomes = rig.propose_all(&fresh);
+    let rule = fresh.iter().position(|c| c.kind == AgentsFileKind::Rule).unwrap();
+    rig.mutate(WorkOutlineMutation::ReviewDirectives(Box::new(ReviewDirectivesParams {
+        space_id: SPACE.into(),
+        project_item_id: None,
+        review_id: None,
+        decisions: vec![DirectiveDecision {
+            directive_id: outcomes[rule].written_id.clone().unwrap(),
+            action: DirectiveDecisionAction::Approve,
+            text: None,
+            supersedes: None,
+            reason: None,
+            expires_at: None,
+        }],
+        accept_all: None,
+        operation_id: "approve-rule".into(),
+    })));
+    assert_eq!(rig.view(&outcomes[rule]).state, ImportProposalState::Approved);
+    assert!(!rig.view(&outcomes[rule]).source_changed);
+
+    write(Path::new(&fresh[rule].path), "Prefer short, plain module names.\n");
+    let after = rig.prepare();
+    assert_eq!(after.fresh.len(), 1, "only the edited span is new: {:#?}", after.fresh);
+    assert_eq!(after.fresh[0].path, fresh[rule].path);
+    assert_eq!(after.source_changed.len(), 1);
+    assert_eq!(after.source_changed[0].id, outcomes[rule].proposal_id);
+    assert!(after.source_changed[0].source_changed);
+    assert_eq!(after.source_changed[0].text, "Condensed: Prefer short module names.", "the approved copy is kept");
+
+    // A citation of the old text no longer matches the file.
+    let mut old = args(&fresh[rule]);
+    old.content_hash = text_hash("Prefer something else.");
+    assert!(rig.import.propose(&rig.service, &rig.host, "worker", &old, now()).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_file_import_approves_skills_and_hooks_and_a_reimport_keeps_the_users_settings() {
+    let rig = Rig::new();
+    let fresh = rig.prepare().fresh;
+    let skill = by_target(&fresh, ImportTargetKind::UserSkill)[0].clone();
+    let hook = by_target(&fresh, ImportTargetKind::UserHook)[0].clone();
+    let skill_outcome = rig.propose(&skill).unwrap();
+    let hook_outcome = rig.propose(&hook).unwrap();
+    assert!(rig.host.user_config_rows().0.is_empty());
+
+    let skill_view = rig.import.review(&rig.service, &rig.host, &skill_outcome.proposal_id, true, now()).unwrap();
+    let hook_view = rig.import.review(&rig.service, &rig.host, &hook_outcome.proposal_id, true, now()).unwrap();
+    assert_eq!((skill_view.state, hook_view.state), (ImportProposalState::Approved, ImportProposalState::Approved));
+    let (skills, hooks) = rig.host.user_config_rows();
+    assert_eq!(skills.len(), 1);
+    assert_eq!((skills[0].name.as_str(), skills[0].description.as_str()), ("fmt", "Format the tree"));
+    assert_eq!(hooks.len(), 1);
+    assert_eq!((hooks[0].event.as_str(), hooks[0].command.as_str()), ("preToolUse", "echo pre"));
+
+    // The user turns both off; then the sources change and are imported again.
+    let actor = rig.service.local_user();
+    rig.host
+        .update_user_hook(&UpdateUserHookParams { id: hooks[0].id.clone(), enabled: Some(false), ..Default::default() }, &actor)
+        .unwrap();
+    let off = PutUserSkillParams {
+        id: Some(skills[0].id.clone()),
+        operation_id: "user-off".into(),
+        name: skills[0].name.clone(),
+        description: skills[0].description.clone(),
+        enabled: false,
+        harnesses: skills[0].harnesses.clone(),
+        files: vec![SkillFileInput { path: "SKILL.md".into(), content: SKILL.into(), executable: false }],
+        source: Some(skills[0].meta.source.clone()),
+    };
+    rig.host.put_user_skill(&off, &actor).unwrap();
+
+    write(&rig.home().join(".claude/skills/fmt/SKILL.md"), &SKILL.replace("Run the formatter.", "Run cargo fmt."));
+    write(&rig.home().join(".claude/settings.json"), &SETTINGS.replace("echo pre", "echo before"));
+    let again = rig.prepare();
+    assert_eq!(again.fresh.len(), 2, "{:#?}", again.fresh);
+    assert_eq!(again.source_changed.len(), 2);
+    for clause in &again.fresh {
+        let outcome = rig.propose(clause).unwrap();
+        rig.import.review(&rig.service, &rig.host, &outcome.proposal_id, true, now()).unwrap();
+    }
+    let (skills, hooks) = rig.host.user_config_rows();
+    let live_skills: Vec<_> = skills.iter().filter(|s| s.meta.archived_at.is_none()).collect();
+    let live_hooks: Vec<_> = hooks.iter().filter(|h| h.meta.archived_at.is_none()).collect();
+    assert_eq!(live_skills.len(), 1, "the skill row is updated in place");
+    assert_eq!(live_hooks.len(), 1, "the old hook row is archived");
+    assert_eq!(live_hooks[0].command, "echo before");
+    assert!(REIMPORT_KEEPS_USER_SETTINGS);
+    assert!(!live_skills[0].enabled && !live_hooks[0].enabled, "the user's settings are kept");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_file_import_refuses_a_non_worker_and_a_wrong_target() {
+    let rig = Rig::new();
+    let fresh = rig.prepare().fresh;
+    let clause = &fresh[0];
+    assert!(rig.import.propose(&rig.service, &rig.host, "someone-else", &args(clause), now()).is_err());
+    assert!(!rig.import.is_worker("someone-else") && rig.import.is_worker("worker"));
+    let mut wrong = args(clause);
+    wrong.target = "directive".into();
+    assert!(rig.propose_with(&wrong).is_err());
+    let mut lines = args(clause);
+    lines.end_line += 1;
+    assert!(rig.propose_with(&lines).is_err());
+    let rule = fresh.iter().find(|c| c.kind == AgentsFileKind::Rule).unwrap();
+    let mut over = args(rule);
+    over.directive_kind = Some("override".into());
+    assert!(rig.propose_with(&over).is_err(), "an imported rule is never an override");
+    assert!(rig.list().is_empty(), "nothing recorded");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_file_import_flags_an_over_budget_proposal_without_refusing_it() {
+    let rig = Rig::new();
+    let fresh = rig.prepare().fresh;
+    let global = by_target(&fresh, ImportTargetKind::MastGlobal)[0];
+    let mut long = args(global);
+    long.text = "word ".repeat(400);
+    let outcome = rig.propose_with(&long).unwrap();
+    assert_eq!(outcome.status, "proposed");
+    assert!(outcome.over_budget.as_deref().is_some_and(|f| f.contains("clipped")), "{outcome:?}");
+    let view = rig.view(&outcome);
+    assert_eq!(view.text.chars().count(), mast_proto::user_config::limits::MAX_INSTRUCTION_CHARS);
+    assert!(view.over_budget.is_some());
+}
+
+impl Rig {
+    fn propose_with(&self, args: &ProposeArgs) -> Result<ProposeOutcome, String> {
+        self.import.propose(&self.service, &self.host, "worker", args, now())
+    }
+}
