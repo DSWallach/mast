@@ -593,9 +593,9 @@ mod tests {
         );
         assert_eq!(run(&reviewer, Some(both.clone())).0.model.as_deref(), Some("r"));
         assert_eq!(run(&worker(HarnessId::ClaudeCode), Some(both)).0.model.as_deref(), Some("w"), "never reaches a worker");
-        // With no snapshot no role default applies; a Claude Code launch still
-        // carries the harness's built-in model, as it did before role defaults.
-        assert_eq!(run(&reviewer, None).0.model.as_deref(), Some("claude-opus-5-5"), "no snapshot, no role defaults");
+        // With no snapshot no configured default can be read, but a reviewer
+        // is still worker-like and starts on the built-in worker model.
+        assert_eq!(run(&reviewer, None).0.model.as_deref(), Some(mast_proto::DEFAULT_WORKER_CLAUDE_MODEL), "no snapshot");
     }
 
     #[test]
@@ -990,6 +990,28 @@ mod tests {
         assert!(successor_chain(&chats, "c").is_empty());
         let looped = vec![chat("x", Some("y")), chat("y", Some("x"))];
         assert_eq!(successor_chain(&looped, "x").len(), 2);
+    }
+
+    /// A worker launch that arrives without the work-outline snapshot (an
+    /// automatic hand-off) or without a role still starts on the worker
+    /// model, never on the harness default a user chat gets.
+    #[test]
+    fn a_worker_without_a_snapshot_or_a_role_still_starts_on_the_worker_model() {
+        for successor in [false, true] {
+            for role in [None, Some(LaunchRole::Worker), Some(LaunchRole::Unknown)] {
+                let mut p = worker(HarnessId::ClaudeCode);
+                p.launch_role = role;
+                let (p, _) = with_role_defaults(&p, HarnessId::ClaudeCode, "c", None, None, successor, &levels, &windows);
+                assert_eq!(
+                    p.config.unwrap().model.as_deref(),
+                    Some(mast_proto::DEFAULT_WORKER_CLAUDE_MODEL),
+                    "successor {successor}, role {role:?}"
+                );
+            }
+        }
+        // A chat the user starts (no parent) keeps the harness default.
+        let (p, _) = with_role_defaults(&params(Some(config(HarnessId::ClaudeCode))), HarnessId::ClaudeCode, "c", None, None, false, &levels, &windows);
+        assert_eq!(p.config.unwrap().model.as_deref(), Some("claude-opus-5-5"));
     }
 
     #[test]
