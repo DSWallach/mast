@@ -312,4 +312,5 @@ T4, T4b, T5, T9a and T8 are merged (4beac82f9, 970d8bb70, 7800a849b, 652e03eeb, 
   1. Rail hover open, pin and archive on chat and item rows: work_outline/outline_view.rs render_row and components/outline_parts/rows.rs, gated on secondary_surfaces, with the D-68 stripe only.
   2. Flat View options menu per mockup 02-outline: shell/spaces/sidebar_view_menu.rs. "Pinned always visible" has no setting yet.
   3. Composer effort, context and Auto/Ask controls on top of T5's dock.
+  4. A distinct ⌘↩ / ⌘-click on a chat (palette, running popover, rail): open it in the right pane in Minimal and Guided (D-70), and as the main window with the dock in Compact. In T6, ⌘↩ = ↩, because the Shell's Overview is in_sidebar and open_chat_panel opens the chat route.
   Each needs a ui-flow plus previews in all 3 layouts.
