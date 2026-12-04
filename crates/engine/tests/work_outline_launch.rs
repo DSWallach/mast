@@ -10782,7 +10782,9 @@ fn held_queue_ids(rig: &Rig, chat: &str) -> Vec<String> {
 async fn a_successor_takes_each_held_row_exactly_once() {
     let rig = rig().await;
     let (source, successor) = manager_handoff_with_held_rows(&rig).await;
-    wait_for(|| held_queue_ids(&rig,&successor) == ["held-1", "held-2"], "the held rows at the successor").await;
+    // The forward saves the successor's copy before it removes the source's rows.
+    wait_for(|| held_queue_ids(&rig,&successor) == ["held-1", "held-2"] && held_queue_ids(&rig,&source).is_empty(),
+        "the held rows to move to the successor").await;
     let rows = rig.core.doc_host.open(&successor).unwrap().doc().read_queue().unwrap();
     assert!(rows.iter().all(|row| matches!(row.delivery_gate, Some(mast_doc::QueueDeliveryGate::HeldUntilWork { .. }))));
     assert_eq!(rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>(), ["held one", "held two"], "not wrapped in any answer-now text");
@@ -10832,16 +10834,23 @@ async fn held_rows_follow_a_pending_successor(kick: bool) {
         _ => false,
     })));
     queue_run(&rig, &successor, "pending successor command", &rig.repo.to_string_lossy());
+    // Left on the predecessor (`hold_message` would route them to the successor).
+    let source_handle = rig.core.doc_host.open(&source).unwrap();
     for (id, text) in [("held-1", "held one"), ("held-2", "held two")] {
-        rig.core.doc_host.hold_message(&source, id, text, "peer-chat").await.unwrap();
+        source_handle.doc().push_queued(&mast_doc::QueuedMessage {
+            delivery_gate: Some(mast_doc::QueueDeliveryGate::HeldUntilWork { since_ms: 1 }),
+            source_chat_id: Some("peer-chat".into()),
+            hold_for_turn_end: false,
+            ..left_behind(id, text)
+        }).unwrap();
     }
-    rig.core.doc_host.drain_queue(&rig.core.doc_host.open(&source).unwrap()).await;
+    rig.core.doc_host.drain_queue(&source_handle).await;
     wait_for(|| waited.load(SeqCst), "the forward to wait for the successor's command").await;
     assert!(held_queue_ids(&rig, &successor).is_empty(), "nothing moves while its command is pending");
     holding.store(false, SeqCst);
     rig.core.doc_host.drain_commands(&rig.core.doc_host.open(&successor).unwrap()).await;
-    wait_for(|| held_queue_ids(&rig, &successor) == ["held-1", "held-2"], "the held rows at the successor").await;
-    assert!(held_queue_ids(&rig, &source).is_empty());
+    wait_for(|| held_queue_ids(&rig, &successor) == ["held-1", "held-2"] && held_queue_ids(&rig, &source).is_empty(),
+        "the held rows to move to the successor").await;
     rig.core.shutdown().await;
 }
 

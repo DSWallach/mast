@@ -2222,6 +2222,12 @@ impl SessionsEngine {
             approval: Some(approval_rx),
         };
 
+        // A fresh harness session starts a fresh context usage and peak. Cleared
+        // before the run is published as active: a usage report written once
+        // the chat shows a turn in flight then belongs to this run and is kept.
+        if request.resume.is_none() {
+            let _ = handle.doc().clear_context_usage();
+        }
         {
             let transition = self.inner.transition(chat_id);
             let mut latest = lock(&transition);
@@ -5166,9 +5172,6 @@ async fn drive_run(
     let harness_id = harness.id();
     let user_prompt = request.prompt.clone();
     let run_cwd = request.cwd.clone();
-    if request.resume.is_none() {
-        let _ = doc.clear_context_usage();
-    }
     // Kept whole for the startup-crash retry (same user entry; dispatch
     // re-injects the stored resume id). Option so the retry branch (inside
     // the event loop) can take ownership.

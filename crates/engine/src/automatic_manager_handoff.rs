@@ -333,9 +333,11 @@ fn start_inner(
                 let Some(turn) = session.last_completed_turn.as_deref() else {
                     continue;
                 };
-                if session.status != SessionStatus::Idle
-                    || old.and_then(|value| value.as_deref()) == Some(turn)
-                {
+                if old.and_then(|value| value.as_deref()) == Some(turn) {
+                    continue;
+                }
+                if session.status != SessionStatus::Idle {
+                    tracing::trace!(chat = %session.chat_id, %turn, status = ?session.status, "automatic hand-off waits for an idle session");
                     continue;
                 }
                 tracing::debug!(chat = %session.chat_id, %turn, rescan_all, "automatic hand-off checks a completed turn");
@@ -383,6 +385,7 @@ fn start_inner(
                 };
                 if role.current_chat_id.as_deref() != Some(session.chat_id.as_str()) {
                     deferred.remove(&session.chat_id);
+                    tracing::debug!(chat = %session.chat_id, %turn, "automatic hand-off check skipped: the role moved on");
                     continue;
                 }
                 // A coordinating chat that did not propose a directive David's
@@ -394,8 +397,8 @@ fn start_inner(
                 deferred.insert(session.chat_id.clone());
                 let manager_reserved = role.role == StandingRoleKind::Manager
                     && role.state == StandingRoleState::HandingOff;
-                if role.state != StandingRoleState::Idle && !manager_reserved { continue; }
-                let Ok(source_handle) = host.open(&session.chat_id) else { continue; };
+                if role.state != StandingRoleState::Idle && !manager_reserved { tracing::debug!(chat = %session.chat_id, %turn, "automatic hand-off check skipped: the role is handing off"); continue; }
+                let Ok(source_handle) = host.open(&session.chat_id) else { tracing::debug!(chat = %session.chat_id, %turn, "automatic hand-off check skipped: the chat doc did not open"); continue; };
                 // A drain can have removed a user row but not yet started its
                 // turn. Hold the same gate through the role rotation so a
                 // composer send cannot land on the predecessor in between.
@@ -409,19 +412,14 @@ fn start_inner(
                 if !coordinator
                     && workspace.standing_role_of_chat(&session.chat_id).as_ref() != Some(&role)
                     && !(role.role == StandingRoleKind::Lead && workspace.peer_lead_item(&session.chat_id).is_some())
-                {
-                    continue;
-                }
-                let Some(chat) = workspace.chat(&session.chat_id).ok().flatten() else {
-                    continue;
-                };
+                { tracing::debug!(chat = %session.chat_id, %turn, "automatic hand-off check skipped: the role changed while it waited"); continue; }
+                let Some(chat) = workspace.chat(&session.chat_id).ok().flatten() else { tracing::debug!(chat = %session.chat_id, %turn, "automatic hand-off check skipped: no chat row"); continue; };
                 if chat.device_id != workspace.device_id() || chat.archived {
                     deferred.remove(&session.chat_id);
+                    tracing::debug!(chat = %session.chat_id, %turn, "automatic hand-off check skipped: archived or hosted elsewhere");
                     continue;
                 }
-                let Some(space) = chat.space_id.as_deref() else {
-                    continue;
-                };
+                let Some(space) = chat.space_id.as_deref() else { tracing::debug!(chat = %session.chat_id, %turn, "automatic hand-off check skipped: no Space"); continue; };
                 let manager = role.role == StandingRoleKind::Manager;
                 // A Manager and any other coordinator hand off from a status
                 // they were asked to publish; a Lead or assistant hands off
