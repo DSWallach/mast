@@ -20,10 +20,11 @@ struct HealthArgs {
 impl AgentToolsService {
     pub(super) fn health(&self, context: &CallContext<'_>, arguments: &Value) -> Result<Value, AgentToolError> {
         let args: HealthArgs = parse_args(arguments)?;
-        let root = context.require_item("checking its subtree")?;
-        let target = non_empty(args.work_item_id)
-            .map(|id| self.resolve_work_item_id(context, &id)).transpose()?
-            .unwrap_or_else(|| root.clone());
+        let named = non_empty(args.work_item_id)
+            .map(|id| self.resolve_work_item_id(context, &id)).transpose()?;
+        // A Chat with no item checks any item of its Space it names.
+        let root = context.read_root(named.as_deref(), "checking a subtree")?;
+        let target = named.unwrap_or_else(|| root.clone());
         let snapshot = self.work_outline.snapshot(&context.grant.space_id);
         if snapshot.item(&target).is_none() || !in_subtree(&snapshot, &root, &target) {
             return Err(mast_proto::WorkOutlineError::unauthorized("Agents may only check their own work item and descendants").into());

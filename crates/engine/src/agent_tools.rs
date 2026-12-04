@@ -1257,6 +1257,65 @@ fn resolve_id<'a>(id: &str, ids: impl Iterator<Item = &'a str>, kind: &str) -> R
     }
 }
 
+/// What each Required Action link target may name (friction C52).
+const REQUEST_LINK_TARGET_RULES: &str = "artifact: one in your scope, or any on a paired device; \
+    chat: one in your scope, or any on a paired device; file: a path inside your workspace, or an \
+    existing absolute path on this device outside other users' home folders; diff: a branch; pr: \
+    a GitHub pull request or GitLab merge request https URL; url: https, mast://chat/<id>, \
+    mast://open/chat/<id> or mast-artifact:<id>";
+
+/// A `url` link into Mast itself: a chat (`mast://chat/<id>`,
+/// `mast://open/chat/<id>`) or an artifact (`mast-artifact:<id>`), on this
+/// device or a paired one.
+fn is_mast_link(url: &str) -> bool {
+    if mast_proto::session_link::parse_session_link(url).is_some() {
+        return true;
+    }
+    let id = url
+        .strip_prefix("mast://open/chat/")
+        .or_else(|| url.strip_prefix("mast-artifact:"))
+        .map(|rest| rest.split(['?', '#']).next().unwrap_or_default());
+    id.is_some_and(|id| {
+        !id.is_empty()
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~' | '%'))
+    })
+}
+
+/// A `file` link outside the chat's workspace: an absolute path that exists
+/// on this device and is not inside another user's home folder (a log under
+/// /tmp, a skill under the user's own home).
+fn outside_workspace_file_link(path: &std::path::Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    let Ok(resolved) = path.canonicalize() else {
+        return false;
+    };
+    let home = crate::repos::home_dir();
+    let home = home.canonicalize().unwrap_or(home);
+    not_another_users_home(&resolved, &home)
+}
+
+/// False when `path` lies under a sibling of `home` (another user's home
+/// folder in /home or /Users); true otherwise.
+fn not_another_users_home(path: &std::path::Path, home: &std::path::Path) -> bool {
+    match home.parent() {
+        Some(homes) if homes != std::path::Path::new("/") && path.starts_with(homes) => {
+            path.starts_with(home)
+        }
+        _ => true,
+    }
+}
+
+/// How a Chat with no work item finds one (friction C26).
+const UNASSOCIATED_WAY_OUT: &str = "Find an item id with list_projects (each Space lists its \
+    projects' workItemId and workerDestinationItemId) or work_outline_read_current, then call \
+    work_outline_associate_current_chat with it. work_outline_read_subtree, work_outline_health \
+    and work_item_external_run_list read any item of this Space by explicit workItemId without \
+    an association.";
+
 /// Most attachments a child's first Turn may carry.
 const MAX_CHILD_ATTACHMENTS: usize = 16;
 /// Longest `read_current` waits for a Linear issue that is not cached.
@@ -1314,14 +1373,30 @@ impl CallContext<'_> {
             .chat_assigned_work_item(&self.grant.chat_id, &self.grant.space_id)
     }
 
-    /// The Chat's item, or `unauthorized` naming what the agent tried.
+    /// The Chat's item, or `unauthorized` naming what the agent tried and
+    /// the way out.
     fn require_item(&self, what: &str) -> Result<String, AgentToolError> {
         self.current_item_id().ok_or_else(|| {
             WorkOutlineError::unauthorized(format!(
-                "This Chat is not associated with a work item; associate it before {what}"
+                "This Chat is not associated with a work item; associate it before {what}. \
+                 {UNASSOCIATED_WAY_OUT}"
             ))
             .into()
         })
+    }
+
+    /// The root a read-only outline tool reads from: the Chat's item, else,
+    /// for a Chat with no item, the item it named (any item of its Space).
+    fn read_root(&self, named: Option<&str>, what: &str) -> Result<String, AgentToolError> {
+        match (self.current_item_id(), named) {
+            (Some(item), _) => Ok(item),
+            (None, Some(named)) => Ok(named.to_owned()),
+            (None, None) => Err(WorkOutlineError::unauthorized(format!(
+                "This Chat is not associated with a work item; pass workItemId for {what}, or \
+                 associate the Chat. {UNASSOCIATED_WAY_OUT}"
+            ))
+            .into()),
+        }
     }
 
     fn operation_id(&self, arguments: &Value) -> Result<String, AgentToolError> {
@@ -2923,15 +2998,16 @@ impl AgentToolsService {
     }
 
     fn read_current(&self, context: &CallContext) -> Value {
-        let unassociated = json!({
+        let mut unassociated = json!({
             "chatId": context.grant.chat_id,
             "spaceId": context.grant.space_id,
             "workItem": null,
             "effectiveInstructions": null,
             "openUserActionRequests": [],
-            "note": "This Chat is not associated with a work item. Use \
+            "note": format!("This Chat is not associated with a work item. Use \
                      work_outline_associate_current_chat to associate it with one of this \
-                     Space's items before using the other Work Outline tools.",
+                     Space's items (entryPoints lists its projects and top-level items) \
+                     before using the Work Outline tools that write. {UNASSOCIATED_WAY_OUT}"),
         });
         // The shared read model: the item, its effective instructions, and
         // the open requests this Chat raised, from ONE snapshot (the path
@@ -2942,6 +3018,7 @@ impl AgentToolsService {
             &context.grant.space_id,
             &snapshot,
         ) else {
+            unassociated["entryPoints"] = json!(snapshot.entry_points());
             return unassociated;
         };
         let item = &agent.work_item;
@@ -3251,11 +3328,12 @@ impl AgentToolsService {
         arguments: &Value,
     ) -> Result<Value, AgentToolError> {
         let args: ExternalRunListArgs = parse_args(arguments)?;
-        let root = context.require_item("listing external runs")?;
-        let target = match non_empty(args.work_item_id) {
-            Some(id) => self.resolve_work_item_id(context, &id)?,
-            None => root.clone(),
-        };
+        let named = non_empty(args.work_item_id)
+            .map(|id| self.resolve_work_item_id(context, &id))
+            .transpose()?;
+        // A Chat with no item lists the runs of any item of its Space it names.
+        let root = context.read_root(named.as_deref(), "listing external runs")?;
+        let target = named.unwrap_or_else(|| root.clone());
         let snapshot = self.work_outline.snapshot(&context.grant.space_id);
         if snapshot.item(&target).is_none() || !in_agent_scope(&snapshot, &root, &target) {
             return Err(WorkOutlineError::unauthorized(
@@ -3558,7 +3636,10 @@ impl AgentToolsService {
                 && match &link.target {
                     RequestLinkTarget::Artifact { id } => {
                         self.workspace.artifact(id).is_some_and(|artifact| {
-                            artifact.archived_at.is_none()
+                            // An artifact a paired device published (C52).
+                            (artifact.archived_at.is_none()
+                                && artifact.device_id != context.grant.device_id)
+                            || artifact.archived_at.is_none()
                                 && artifact.space_id == context.grant.space_id
                                 && (context.admin_space.as_deref()
                                     == Some(artifact.space_id.as_str())
@@ -3581,7 +3662,9 @@ impl AgentToolsService {
                     }
                     RequestLinkTarget::Chat { id } => {
                         self.workspace.chat(id).ok().flatten().is_some_and(|chat| {
-                            chat.space_id.as_deref() == Some(context.grant.space_id.as_str())
+                            // A chat hosted on a paired device (C52).
+                            (!chat.archived && chat.device_id != context.grant.device_id)
+                            || chat.space_id.as_deref() == Some(context.grant.space_id.as_str())
                                 && (context.admin_space.as_deref()
                                     == Some(context.grant.space_id.as_str())
                                     || id == &context.grant.chat_id
@@ -3603,7 +3686,7 @@ impl AgentToolsService {
                             .components()
                             .any(|c| matches!(c, std::path::Component::ParentDir))
                             && *line != Some(0)
-                            && self
+                            && (outside_workspace_file_link(path) || self
                                 .workspace
                                 .chat(&context.grant.chat_id)
                                 .ok()
@@ -3622,13 +3705,16 @@ impl AgentToolsService {
                                             .find_map(|ancestor| ancestor.canonicalize().ok())
                                             .is_some_and(|ancestor| ancestor.starts_with(root))
                                     })
-                                })
+                                }))
                     }
                     RequestLinkTarget::Diff { branch } => {
                         branch.as_ref().is_none_or(|b| !b.trim().is_empty())
                     }
-                    RequestLinkTarget::Url { url } => reqwest::Url::parse(url)
-                        .is_ok_and(|url| url.scheme() == "https" && url.host_str().is_some()),
+                    RequestLinkTarget::Url { url } => {
+                        reqwest::Url::parse(url)
+                            .is_ok_and(|url| url.scheme() == "https" && url.host_str().is_some())
+                            || is_mast_link(url)
+                    }
                     RequestLinkTarget::Pr { url } => reqwest::Url::parse(url).is_ok_and(|url| {
                         let parts: Vec<_> =
                             url.path_segments().map(|p| p.collect()).unwrap_or_default();
@@ -3656,7 +3742,8 @@ impl AgentToolsService {
                 };
             if !valid {
                 return Err(AgentToolError::invalid(format!(
-                    "invalid link '{}'; allowed target types: artifact, file, diff, pr, chat, url; {}",
+                    "invalid link '{}'; allowed target types: artifact, file, diff, pr, chat, url \
+                     ({REQUEST_LINK_TARGET_RULES}); {}",
                     link.label,
                     mast_proto::work_outline_user_actions::REQUEST_LINK_SHAPES
                 )));
@@ -4765,13 +4852,8 @@ impl AgentToolsService {
     ) -> Result<Value, AgentToolError> {
         let args: ReadSubtreeArgs = parse_args(arguments)?;
         let target_arg = non_empty(args.work_item_id).map(|id| self.resolve_work_item_id(context, &id)).transpose()?;
-        let root = match (context.admin_space.is_some(), context.current_item_id()) {
-            (_, Some(item)) => item,
-            (true, None) => target_arg.clone().ok_or_else(|| {
-                AgentToolError::invalid("pass workItemId: this chat has no item of its own")
-            })?,
-            (false, None) => context.require_item("reading its subtree")?,
-        };
+        // A Chat with no item reads any item of its Space it names.
+        let root = context.read_root(target_arg.as_deref(), "reading a subtree")?;
         let target = target_arg.unwrap_or_else(|| root.clone());
         let max_depth = args
             .max_depth
@@ -5652,6 +5734,21 @@ fn live_build_approval(state: crate::build_jobs::JobState, approval: Option<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mast_links_and_other_users_homes() {
+        for url in ["mast://chat/c-1", "mast://open/chat/c-1?workspace=w", "mast-artifact:abc123"] {
+            assert!(is_mast_link(url), "{url}");
+        }
+        for url in ["mast://chat/", "mast-artifact:", "mast://open/chat/a b", "mast://other/x"] {
+            assert!(!is_mast_link(url), "{url}");
+        }
+        let home = std::path::Path::new("/home/me");
+        assert!(not_another_users_home(std::path::Path::new("/tmp/x.log"), home));
+        assert!(not_another_users_home(std::path::Path::new("/home/me/.skills/a.md"), home));
+        assert!(!not_another_users_home(std::path::Path::new("/home/other/a.md"), home));
+        assert!(not_another_users_home(std::path::Path::new("/home/other"), std::path::Path::new("/root")));
+    }
 
     #[test]
     fn work_past_its_deadline_is_given_up_on_and_work_within_it_returns() {

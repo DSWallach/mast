@@ -4207,3 +4207,69 @@ async fn any_chat_publishes_inline_content_with_the_file_limits() {
         "title": "Huge", "note": "n", "idempotencyKey": "inline-6"})).await.unwrap_err();
     assert!(too_large.to_lowercase().contains("large") || too_large.contains("MiB"), "{too_large}");
 }
+
+async fn link_result(rig: &Rig, key: &str, target: Value) -> Result<Value, String> {
+    tool(rig, &rig.token, "work_outline_create_user_action_request", json!({
+        "request": "Review", "idempotencyKey": key,
+        "links": [{"label": "Reference", "target": target}]
+    }))
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn request_links_reach_peer_chats_peer_artifacts_mast_urls_and_outside_files() {
+    let rig = rig().await;
+    // A chat hosted on a paired device.
+    mutate(&rig.client, json!({ "op": "createSpace", "spaceId": "space-peer", "deviceId": "dev-peer",
+        "path": "/srv/peer" })).await;
+    mutate(&rig.client, json!({ "op": "createChat", "chatId": "chat-peer", "spaceId": "space-peer",
+        "deviceId": "dev-peer" })).await;
+    let peer = link_result(&rig, "peer-chat", json!({"type": "chat", "id": "chat-peer"})).await;
+    assert!(peer.is_ok(), "{peer:?}");
+    // Mast URLs to chats and artifacts.
+    for (key, url) in [("u1", "mast://chat/chat-peer"), ("u2", "mast://open/chat/chat-peer?workspace=w"),
+                       ("u3", "mast-artifact:0123456789abcdef")] {
+        let result = link_result(&rig, key, json!({"type": "url", "url": url})).await;
+        assert!(result.is_ok(), "{url}: {result:?}");
+    }
+    let bad = link_result(&rig, "u4", json!({"type": "url", "url": "mast-artifact:"})).await.unwrap_err();
+    assert!(bad.contains("mast-artifact:<id>"), "{bad}");
+    // An existing file outside the workspace is accepted; a missing one is not.
+    let outside = rig.root.join("build.log");
+    std::fs::write(&outside, "ok\n").unwrap();
+    let ok = link_result(&rig, "f1", json!({"type": "file", "path": outside.to_string_lossy()})).await;
+    assert!(ok.is_ok(), "{ok:?}");
+    let missing = rig.root.join("absent.log");
+    let err = link_result(&rig, "f2", json!({"type": "file", "path": missing.to_string_lossy()})).await.unwrap_err();
+    assert!(err.contains("outside other users' home folders"), "{err}");
+    // A local chat outside the scope stays refused.
+    assert!(link_result(&rig, "c2", json!({"type": "chat", "id": OTHER_CHAT})).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unassociated_chat_reads_named_items_and_learns_the_way_out() {
+    let rig = rig().await;
+    let current = tool(&rig, &rig.lone_token, "work_outline_read_current", json!({})).await.unwrap();
+    let points = current["entryPoints"].as_array().unwrap();
+    assert!(points.iter().any(|p| p["workItemId"] == rig.item.as_str()), "{current}");
+    assert!(current["note"].as_str().unwrap().contains("list_projects"), "{current}");
+    // With an explicit item, the subtree reads without an association.
+    let subtree = tool(&rig, &rig.lone_token, "work_outline_read_subtree",
+        json!({"workItemId": rig.other_item})).await.unwrap();
+    assert_eq!(subtree["workItemId"], rig.other_item.as_str());
+    assert_eq!(subtree["rootWorkItemId"], rig.other_item.as_str());
+    let runs = tool(&rig, &rig.lone_token, "work_item_external_run_list",
+        json!({"workItemId": rig.item})).await.unwrap();
+    assert_eq!(runs["workItemId"], rig.item.as_str());
+    // Without one, the refusal names the way out.
+    let refused = tool(&rig, &rig.lone_token, "work_outline_read_subtree", json!({})).await.unwrap_err();
+    for phrase in ["pass workItemId", "list_projects", "work_outline_associate_current_chat"] {
+        assert!(refused.contains(phrase), "{phrase}: {refused}");
+    }
+    let propose = tool(&rig, &rig.lone_token, "work_outline_set_status",
+        json!({"status": "done", "idempotencyKey": "s"})).await.unwrap_err();
+    assert!(propose.contains("work_outline_associate_current_chat"), "{propose}");
+    // An unknown item is still refused.
+    assert!(tool(&rig, &rig.lone_token, "work_outline_read_subtree",
+        json!({"workItemId": "no-such-item"})).await.is_err());
+}

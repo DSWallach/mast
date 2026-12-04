@@ -32,7 +32,7 @@ pub(super) fn catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: agent_tool_names::MCP_ONLY[2],
-            description: "Spaces: folders on a device. Each chat belongs to one Space, which fixes its host device and working directory. The project field identifies a Space.",
+            description: "Spaces: folders on a device. Each chat belongs to one Space, which fixes its host device and working directory. The project field identifies a Space. Your own Space also lists workItems: its projects and top-level items with workItemId and workerDestinationItemId, for work_outline_read_subtree or work_outline_associate_current_chat.",
             input_schema: json!({ "type": "object", "properties": {} }),
         },
         ToolDef {

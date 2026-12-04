@@ -920,15 +920,37 @@ impl Tools {
             spaces.retain(|s| s.id == origin.space_id);
         }
         let device_name = |id: &str| devices.iter().find(|d| d.id == id).map(|d| d.name.clone());
+        // The caller's own Space also lists its outline's projects and
+        // top-level items, so a Chat with no work item can find one to read
+        // or associate with (friction C26). Best effort: a Space whose
+        // outline cannot be read is listed without them.
+        let entry_points = match origin {
+            Some(origin) => self
+                .mast
+                .snapshot(methods::WATCH_WORK_OUTLINE, json!({ "spaceId": origin.space_id }))
+                .await
+                .ok()
+                .and_then(|value| serde_json::from_value::<mast_proto::WorkOutlineSnapshot>(value).ok())
+                .map(|snapshot| (origin.space_id.clone(), snapshot.entry_points())),
+            None => None,
+        };
         Ok(json!({
-            "projects": spaces.iter().map(|s| json!({
-                "id": s.id,
-                "name": s.display_name(),
-                "path": s.path,
-                "deviceId": s.device_id,
-                "deviceName": device_name(&s.device_id),
-                "git": s.git_detected,
-            })).collect::<Vec<_>>()
+            "projects": spaces.iter().map(|s| {
+                let mut project = json!({
+                    "id": s.id,
+                    "name": s.display_name(),
+                    "path": s.path,
+                    "deviceId": s.device_id,
+                    "deviceName": device_name(&s.device_id),
+                    "git": s.git_detected,
+                });
+                if let Some((space_id, points)) = &entry_points
+                    && *space_id == s.id
+                {
+                    project["workItems"] = json!(points);
+                }
+                project
+            }).collect::<Vec<_>>()
         }))
     }
 

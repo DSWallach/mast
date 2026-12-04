@@ -1468,6 +1468,22 @@ pub struct WorkOutlineSnapshot {
     pub skip_bulk_confirmation: std::collections::BTreeMap<String, bool>,
 }
 
+/// A live project or top-level item of a Space's outline, and where its
+/// workers go: what a chat with no work item needs to read the outline or
+/// associate itself (`list_projects`, `work_outline_read_current`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutlineEntryPoint {
+    pub work_item_id: String,
+    pub title: String,
+    pub is_project: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_destination_item_id: Option<String>,
+}
+
+/// Most entry points listed for one Space.
+pub const MAX_OUTLINE_ENTRY_POINTS: usize = 50;
+
 impl WorkOutlineSnapshot {
     /// The standing role of `kind` scoped to `item_id`, if it has a record.
     pub fn standing_role(
@@ -1677,6 +1693,32 @@ impl WorkOutlineSnapshot {
     /// tickets), when set.
     pub fn linear_assigned_destination(&self) -> Option<&str> {
         self.space_settings.linear_assigned_work_item_id.as_deref()
+    }
+
+    /// The live projects, then the live top-level items that are not
+    /// projects, at most [`MAX_OUTLINE_ENTRY_POINTS`]: ids a chat with no
+    /// work item can pass to the read-only outline tools or associate with.
+    pub fn entry_points(&self) -> Vec<OutlineEntryPoint> {
+        let live = |item: &&WorkItemView| item.archived_at.is_none();
+        let projects = self.items.iter().filter(live).filter(|item| item.is_project);
+        let top = self
+            .items
+            .iter()
+            .filter(live)
+            .filter(|item| !item.is_project && item.parent_work_item_id.is_none());
+        projects
+            .chain(top)
+            .take(MAX_OUTLINE_ENTRY_POINTS)
+            .map(|item| OutlineEntryPoint {
+                work_item_id: item.id.clone(),
+                title: item.title.clone(),
+                is_project: item.is_project,
+                worker_destination_item_id: item
+                    .worker_destination_id
+                    .clone()
+                    .filter(|id| self.item(id).is_some_and(|target| target.archived_at.is_none())),
+            })
+            .collect()
     }
 
     pub fn item(&self, id: &str) -> Option<&WorkItemView> {
