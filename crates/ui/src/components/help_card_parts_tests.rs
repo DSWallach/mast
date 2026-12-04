@@ -110,13 +110,13 @@ fn explainers_and_strips_render_only_in_guided(cx: &mut gpui::TestAppContext) {
     let (_, vcx) = cx.add_window_view(|_, _| Layouts);
     vcx.update(|_, cx| crate::settings::init(Default::default(), directory.path(), cx));
     draw(vcx);
-    for layout in ["minimal", "compact"] {
-        let (explainer, strip) = (
-            format!("explainer-{layout}"),
-            format!("learn-strip-{layout}"),
-        );
-        assert!(vcx.debug_bounds(&explainer).is_none(), "{layout}");
-        assert!(vcx.debug_bounds(&strip).is_none(), "{layout}");
+    for selector in [
+        "explainer-minimal",
+        "learn-strip-minimal",
+        "explainer-compact",
+        "learn-strip-compact",
+    ] {
+        assert!(vcx.debug_bounds(selector).is_none(), "{selector}");
     }
     assert!(vcx.debug_bounds("explainer-guided").is_some());
     assert!(vcx.debug_bounds("learn-strip-guided").is_some());
