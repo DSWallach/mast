@@ -8300,6 +8300,12 @@ async fn queue_send_does_not_treat_a_rejected_command_as_delivered() {
     settle(&rig, &chat).await;
     continue_chat(&rig, &chat, "op-reject-busy", "Working [hold]").await.unwrap();
     wait_for(|| rig.core.sessions.turn_in_flight(&chat), "the busy turn").await;
+    // Keep the command pending until the test rejects it: a drain could
+    // otherwise steer it into the busy turn first.
+    let held = chat.clone();
+    rig.core.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(move |event, chat| {
+        event == "hold_command_drain" && chat == held
+    })));
     let pending = continue_chat(&rig, &chat, "op-rejected", "Re: the answer").await.unwrap();
     let command_id = pending["commandId"].as_str().unwrap().to_owned();
     let doc = rig.core.doc_host.open(&chat).unwrap();
