@@ -15,3 +15,5 @@ pub(crate) mod nudge;
 pub mod render;
 pub mod retire;
 pub mod retirement_notice;
+#[cfg(test)]
+mod latency_probe;
