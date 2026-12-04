@@ -132,7 +132,7 @@ steps:
     caption: The rule reads on.
   # 8: the hand-off dialog of project B's chat shows the diff.
   # Project B's rows sit below the outline's visible rows, which it draws only while on screen.
-  - scroll: { at: "button[name='Review the workspace']", dy: -600 }
+  - scroll: { at: "button[name='Review the workspace']", dy: -350 }
     caption: Scroll the outline down to project B.
   - click: "button[name='Verify the changes']"
     caption: Open the Verify the changes chat, which belongs to project B.
