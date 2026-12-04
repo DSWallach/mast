@@ -4636,6 +4636,7 @@ impl AgentToolsService {
             continues,
             requested_sandbox,
             requested_auto,
+            explicit_route: !(args.harness_omitted && args.model_omitted),
         })
     }
 
@@ -5019,6 +5020,9 @@ pub struct ChildLaunch {
     pub continues: Option<String>,
     pub requested_sandbox: Option<SandboxLevel>,
     pub requested_auto: Option<bool>,
+    /// The caller named the harness or the model: balanced failover keeps the
+    /// launch there while that provider fits under its hard cap.
+    pub explicit_route: bool,
 }
 
 /// An authorized `hand_off_orchestrator` launch.

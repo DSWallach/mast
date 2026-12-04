@@ -1378,7 +1378,7 @@ pub(crate) enum LaunchQuota {
 #[cfg(test)]
 const LAUNCH_COST: f32 = 0.02;
 
-fn provider_of(id: HarnessId) -> Option<Provider> {
+pub(crate) fn provider_of(id: HarnessId) -> Option<Provider> {
     Provider::ALL.into_iter().find(|p| harness(*p) == id)
 }
 

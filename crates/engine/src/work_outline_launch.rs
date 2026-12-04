@@ -571,6 +571,21 @@ pub struct WorkItemLaunchService {
     quota: Arc<Mutex<Option<Arc<dyn LaunchQuotaGate>>>>,
     /// Set by integration tests whose fake harnesses have no provider to read.
     quota_off: Arc<std::sync::atomic::AtomicBool>,
+    /// Operations whose caller named the harness or model: balanced failover
+    /// leaves them where they were asked while that provider fits.
+    explicit_routes: Arc<Mutex<std::collections::HashSet<String>>>,
+}
+
+/// Marks an operation's route as the caller's own choice until dropped.
+pub(crate) struct ExplicitRoute {
+    set: Arc<Mutex<std::collections::HashSet<String>>>,
+    operation_id: String,
+}
+
+impl Drop for ExplicitRoute {
+    fn drop(&mut self) {
+        self.set.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.operation_id);
+    }
 }
 
 /// Asks the quota broker whether a worker may start on a harness.
@@ -608,7 +623,9 @@ struct QuotaTicket {
     /// The note for a launch the broker moved: what the balancer chose and why.
     rerouted: Option<String>,
     /// What the caller asked for, when the broker moved the launch.
-    requested: Option<(mast_proto::HarnessId, Option<String>)>,
+    requested: Option<(mast_proto::HarnessId, Option<String>, Option<mast_proto::ReasoningLevel>)>,
+    /// Why a launch the balancer would have moved stayed where it was asked.
+    kept: Option<String>,
 }
 
 impl QuotaTicket {
@@ -674,6 +691,7 @@ impl WorkItemLaunchService {
             peer_leads: Arc::new(Mutex::new(std::collections::HashMap::new())),
             quota: Arc::new(Mutex::new(None)),
             quota_off: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            explicit_routes: Arc::default(),
         }
     }
 
@@ -694,6 +712,17 @@ impl WorkItemLaunchService {
     #[cfg(test)]
     pub(crate) fn force_quota_gate(&self, gate: Arc<dyn LaunchQuotaGate>) {
         *self.quota.lock().unwrap_or_else(|e| e.into_inner()) = Some(gate);
+    }
+
+    /// Mark `operation_id`'s harness and model as named by the caller for as
+    /// long as the guard lives (around the launch call).
+    pub(crate) fn mark_explicit_route(&self, operation_id: &str) -> ExplicitRoute {
+        self.explicit_routes.lock().unwrap_or_else(|e| e.into_inner()).insert(operation_id.to_owned());
+        ExplicitRoute { set: self.explicit_routes.clone(), operation_id: operation_id.to_owned() }
+    }
+
+    fn route_is_explicit(&self, operation_id: &str) -> bool {
+        self.explicit_routes.lock().unwrap_or_else(|e| e.into_inner()).contains(operation_id)
     }
 
     /// The quota broker's say on a plain worker launch (a child chat: no role,
@@ -797,7 +826,7 @@ impl WorkItemLaunchService {
             }
             crate::quota_probes::LaunchQuota::Reroute(harness, why) => {
                 tracing::info!(target: "usage", from = ?config.harness, to = ?harness, why = %why.detail, "quota failover");
-                ticket.requested = Some((config.harness, config.model.clone()));
+                ticket.requested = Some((config.harness, config.model.clone(), config.reasoning));
                 ticket.rerouted = Some(why.detail);
                 let mut moved = p.clone();
                 if let Some(config) = moved.config.as_mut() {
@@ -819,12 +848,14 @@ impl WorkItemLaunchService {
     /// fn is large and its frame is already near the worker-stack budget.
     #[inline(never)]
     fn record_failover(&self, chat_id: &str, ticket: &QuotaTicket) -> Result<Option<Box<mast_proto::LaunchFailover>>, WorkOutlineError> {
-        if let (Some(why), Some((requested_harness, requested_model))) = (ticket.rerouted.as_deref(), ticket.requested.clone()) {
+        if let (Some(why), Some((requested_harness, requested_model, requested_reasoning))) = (ticket.rerouted.as_deref(), ticket.requested.clone()) {
             let actual = self.workspace.chat_config(chat_id);
             let record = mast_proto::LaunchFailover {
                 requested_harness,
                 requested_model,
+                requested_reasoning,
                 actual_harness: actual.as_ref().map_or(requested_harness, |c| c.harness),
+                actual_reasoning: actual.as_ref().and_then(|c| c.reasoning),
                 actual_model: actual.and_then(|c| c.model),
                 reason: why.to_owned(),
             };
@@ -3126,8 +3157,9 @@ No active workers.");
                 None => note,
             })
         });
-        // A launch the broker moved to another provider says so.
-        let detail = match ticket.rerouted.as_deref() {
+        // A launch the broker moved to another provider says so, as does one
+        // it would have moved but left where it was asked.
+        let detail = match ticket.rerouted.as_deref().or(ticket.kept.as_deref()) {
             Some(why) => {
                 let note = format!("Quota: {why}");
                 Some(match detail {
@@ -4511,7 +4543,23 @@ mod launch_quota_tests {
         fn display_name(&self) -> &str { "Idle" }
         fn reasoning_levels(&self) -> &[ReasoningLevel] { &[ReasoningLevel::Medium] }
         fn deterministic_turn_end(&self) -> bool { true }
-        async fn models(&self) -> Result<Vec<Model>, HarnessError> { Ok(Vec::new()) }
+        /// Codex lists one model per tier and Antigravity only models off the
+        /// tier ladders, so a failover has something (or nothing) to map to.
+        async fn models(&self) -> Result<Vec<Model>, HarnessError> {
+            use ReasoningLevel::{High, Low, Medium, Minimal, XHigh};
+            let model = |id: &str, levels: &[ReasoningLevel]| Model {
+                id: id.into(), label: id.into(), description: None, reasoning_levels: levels.to_vec(), options: Vec::new(),
+            };
+            Ok(match self.0 {
+                HarnessId::Codex => vec![
+                    model("gpt-6.2-sol", &[Low, Medium, High, XHigh]),
+                    model("gpt-6.1-luna", &[Minimal, Low, Medium]),
+                    model("gpt-6-astra", &[High, XHigh]),
+                ],
+                HarnessId::Antigravity => vec![model("gemini-4-neon", &[Low, High])],
+                _ => Vec::new(),
+            })
+        }
         async fn run(
             &self, _request: RunRequest, _controls: RunControls,
         ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
@@ -4616,6 +4664,8 @@ mod launch_quota_tests {
         // The requested model is the one the launch resolved before the broker moved it.
         assert_eq!((failover.requested_harness, failover.requested_model.as_deref()), (HarnessId::ClaudeCode, Some("claude-sonnet-5-5")));
         assert_eq!(failover.actual_harness, HarnessId::Codex);
+        // The mid-tier role default keeps its tier on Codex, never Codex's default.
+        assert_eq!(failover.actual_model.as_deref(), Some("gpt-6.2-sol"));
         assert!(failover.reason.contains("Balanced failover preferred Codex"), "{failover:?}");
         assert_eq!(core.workspace.chat_launch_failover(&moved.chat_id), Some((*failover).clone()));
         script(vec![(LaunchQuota::Proceed, Some(2))]);
@@ -4866,6 +4916,115 @@ mod launch_quota_tests {
         assert_eq!(role("new-handoff"), Some(mast_proto::LaunchRole::Coordinator));
         core.workspace.ledger_mark(&ledger_launch_key("new-handoff")).unwrap();
         assert_eq!(role("new-handoff"), Some(mast_proto::LaunchRole::Coordinator));
+        core.shutdown().await;
+    }
+
+    /// A config naming `model` at `reasoning` on Claude Code.
+    fn asked(operation: &str, model: &str, reasoning: ReasoningLevel) -> CreateChatForWorkItemParams {
+        let mut p = params(operation, HarnessId::ClaudeCode);
+        let config = p.config.as_mut().unwrap();
+        config.model = Some(model.into());
+        config.reasoning = Some(reasoning);
+        p
+    }
+
+    #[tokio::test]
+    async fn a_failover_keeps_the_requested_tier_and_reasoning_or_does_not_move() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let (repo, data) = (root.join("repo"), root.join("data"));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("device-id"), "dev-a").unwrap();
+        let registry = HarnessRegistry::new();
+        for id in [HarnessId::ClaudeCode, HarnessId::Codex, HarnessId::Antigravity] {
+            registry.register(Arc::new(Idle(id)));
+        }
+        let core = EngineCore::assemble(&data, Arc::new(registry), HarnessId::ClaudeCode, None).unwrap();
+        let gate = Arc::new(FakeGate::default());
+        core.work_item_launch.force_quota_gate(gate.clone());
+        let client = mast_rpc::memory_client(core.rpc_service());
+        for params in [
+            json!({"op":"createSpace","spaceId":"space-1","deviceId":"dev-a","path":repo}),
+            json!({"op":"createChat","chatId":"manager","spaceId":"space-1","deviceId":"dev-a"}),
+        ] {
+            client.call(mast_rpc::methods::MUTATE, params).await.unwrap();
+        }
+        client.call(mast_rpc::methods::WORK_OUTLINE_MUTATE,
+            json!({"op":"createWorkItem","spaceId":"space-1","title":"w","operationId":"item-w"})).await.unwrap();
+        let launch = &core.work_item_launch;
+        let script = |answers: Vec<(LaunchQuota, Option<u64>)>| *gate.script.lock().unwrap() = answers.into();
+        let why = |pinned_fits| crate::quota_broker::RerouteWhy {
+            pinned_fits,
+            detail: "Balanced failover preferred Codex (the current provider, kept while under the 78% soft cap); Codex Week 12%; Claude Code Week 19%.".into(),
+        };
+        let to = |harness: HarnessId| crate::quota_broker::RerouteWhy { detail: format!("Balanced failover preferred {harness:?}."), ..why(false) };
+        let config = |reply: &CreateChatForWorkItemReply| core.workspace.chat_config(&reply.chat_id).unwrap();
+
+        // The reported case: Haiku at low moves to Codex's small model at low.
+        script(vec![(LaunchQuota::Reroute(HarnessId::Codex, why(false)), Some(1))]);
+        let small = launch.create_chat_for_work_item(&asked("tier-small", "claude-haiku-5-5", ReasoningLevel::Low)).await.unwrap();
+        let c = config(&small);
+        assert_eq!((c.harness, c.model.as_deref(), c.reasoning), (HarnessId::Codex, Some("gpt-6.1-luna"), Some(ReasoningLevel::Low)));
+        let failover = small.failover.clone().expect("the move is reported");
+        assert_eq!((failover.requested_model.as_deref(), failover.requested_reasoning), (Some("claude-haiku-5-5"), Some(ReasoningLevel::Low)));
+        assert_eq!((failover.actual_model.as_deref(), failover.actual_reasoning), (Some("gpt-6.1-luna"), Some(ReasoningLevel::Low)));
+        let detail = small.detail.clone().unwrap_or_default();
+        assert!(detail.contains("claude-haiku-5-5 (low) on Claude Code became gpt-6.1-luna (low) on Codex, the small tier"), "{detail}");
+
+        // Mid and top keep their tiers; a level the model lacks moves to the nearest.
+        script(vec![(LaunchQuota::Reroute(HarnessId::Codex, why(false)), Some(2))]);
+        let mid = launch.create_chat_for_work_item(&asked("tier-mid", "claude-sonnet-5-5", ReasoningLevel::Medium)).await.unwrap();
+        let c = config(&mid);
+        assert_eq!((c.model.as_deref(), c.reasoning), (Some("gpt-6.2-sol"), Some(ReasoningLevel::Medium)));
+        script(vec![(LaunchQuota::Reroute(HarnessId::Codex, why(false)), Some(3))]);
+        let top = launch.create_chat_for_work_item(&asked("tier-top", "claude-opus-5-5", ReasoningLevel::Low)).await.unwrap();
+        let c = config(&top);
+        assert_eq!((c.model.as_deref(), c.reasoning), (Some("gpt-6-astra"), Some(ReasoningLevel::High)));
+        assert!(top.detail.as_deref().is_some_and(|d| d.contains("reasoning low is not offered by gpt-6-astra, so high (the nearest)")), "{:?}", top.detail);
+
+        // No equivalent on the new provider: the launch stays on the requested
+        // one while it fits, and is refused (nothing made) when it does not.
+        script(vec![(LaunchQuota::Reroute(HarnessId::Antigravity, crate::quota_broker::RerouteWhy { pinned_fits: true, ..to(HarnessId::Antigravity) }), Some(4))]);
+        let stayed = launch.create_chat_for_work_item(&asked("tier-none-fits", "claude-haiku-5-5", ReasoningLevel::Low)).await.unwrap();
+        let c = config(&stayed);
+        assert_eq!((c.harness, c.model.as_deref(), c.reasoning), (HarnessId::ClaudeCode, Some("claude-haiku-5-5"), Some(ReasoningLevel::Low)));
+        assert!(stayed.failover.is_none(), "{:?}", stayed.failover);
+        assert!(stayed.detail.as_deref().is_some_and(|d| d.contains("kept on Claude Code") && d.contains("lists no small model")), "{:?}", stayed.detail);
+        script(vec![(LaunchQuota::Reroute(HarnessId::Antigravity, to(HarnessId::Antigravity)), None)]);
+        let refused = launch.create_chat_for_work_item(&asked("tier-none-full", "claude-haiku-5-5", ReasoningLevel::Low)).await.unwrap_err();
+        assert_eq!(refused.code, WorkOutlineErrorCode::LimitExceeded);
+        assert!(refused.message.contains("cannot move to Antigravity") && refused.message.contains("lists no small model"), "{refused:?}");
+        assert!(core.workspace.chat(&derive_id("tier-none-full", roles::CHAT)).unwrap().is_none());
+        // A model off the ladders has no tier to keep either.
+        script(vec![(LaunchQuota::Reroute(HarnessId::Codex, why(false)), None)]);
+        let unknown = launch.create_chat_for_work_item(&asked("tier-unknown", "custom-model", ReasoningLevel::Low)).await.unwrap_err();
+        assert!(unknown.message.contains("custom-model has no known tier"), "{unknown:?}");
+
+        // An explicit harness and model that fit stay put; one that does not
+        // fit still moves, at its tier.
+        script(vec![(LaunchQuota::Reroute(HarnessId::Codex, why(true)), Some(5))]);
+        let explicit = asked("explicit-fits", "claude-haiku-5-5", ReasoningLevel::Low);
+        let kept = {
+            let _mark = launch.mark_explicit_route(&explicit.operation_id);
+            launch.create_chat_for_work_item(&explicit).await.unwrap()
+        };
+        let c = config(&kept);
+        assert_eq!((c.harness, c.model.as_deref(), c.reasoning), (HarnessId::ClaudeCode, Some("claude-haiku-5-5"), Some(ReasoningLevel::Low)));
+        assert!(kept.failover.is_none());
+        assert!(kept.detail.as_deref().is_some_and(|d| d.contains("kept on Claude Code as requested")), "{:?}", kept.detail);
+        assert!(!launch.route_is_explicit(&explicit.operation_id), "the mark ends with its guard");
+        script(vec![(LaunchQuota::Reroute(HarnessId::Codex, why(false)), Some(6))]);
+        let full = asked("explicit-full", "claude-haiku-5-5", ReasoningLevel::Low);
+        let moved = {
+            let _mark = launch.mark_explicit_route(&full.operation_id);
+            launch.create_chat_for_work_item(&full).await.unwrap()
+        };
+        assert_eq!(config(&moved).model.as_deref(), Some("gpt-6.1-luna"));
+        // Without the mark, a fitting request is still balanced as before.
+        script(vec![(LaunchQuota::Reroute(HarnessId::Codex, why(true)), Some(7))]);
+        let balanced = launch.create_chat_for_work_item(&asked("unmarked-fits", "claude-haiku-5-5", ReasoningLevel::Low)).await.unwrap();
+        assert_eq!(config(&balanced).model.as_deref(), Some("gpt-6.1-luna"));
         core.shutdown().await;
     }
 }

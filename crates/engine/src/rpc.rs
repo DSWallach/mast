@@ -206,7 +206,9 @@ impl EngineRpc {
     async fn launch_child(
         &self, child: crate::agent_tools::ChildLaunch,
     ) -> Result<mast_proto::CreateChatForWorkItemReply, mast_proto::work_outline::WorkOutlineError> {
-        let crate::agent_tools::ChildLaunch { mut launch, continues, requested_sandbox, requested_auto } = child;
+        let crate::agent_tools::ChildLaunch { mut launch, continues, requested_sandbox, requested_auto, explicit_route } = child;
+        // Held until the launch returns; the quota check reads it.
+        let _explicit = explicit_route.then(|| self.launch.mark_explicit_route(&launch.operation_id));
         if launch.standing_role == Some(mast_proto::StandingRoleKind::Lead) {
             self.refresh_peer_leads_for_local().await;
         }
