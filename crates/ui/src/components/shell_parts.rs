@@ -47,18 +47,6 @@ pub(crate) fn sidebar_group_menu(id: SharedString, theme: &Theme, open: bool) ->
         .hover(|style| style.bg(theme.glass_hover()))
 }
 
-pub(crate) fn sidebar_separator(theme: &Theme) -> gpui::Div {
-    div()
-        .h(px(if theme.ui_style.design_roles.sidebar_border.unwrap_or(true) {
-            theme.ui_style.tokens.rule_width.unwrap_or(1.0)
-        } else { 0.0 }))
-        .bg(if theme.ui_style.tokens.rule_width.is_some() {
-            theme.border
-        } else {
-            theme.border.opacity(0.6)
-        })
-}
-
 pub(crate) fn settings_sidebar_heading(theme: &Theme) -> gpui::Div {
     div()
         .px(px(Theme::SPACE_SM))

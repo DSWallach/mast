@@ -634,6 +634,18 @@ pub fn builds_fixture(data_dir: PathBuf, window: &mut Window, cx: &mut App) -> E
     shell
 }
 
+/// The command palette searching "review": actions, chats and the Items &
+/// artifacts group (the review-queue artifact), with the Guided key legend.
+pub fn palette_fixture(data_dir: PathBuf, window: &mut Window, cx: &mut App) -> Entity<crate::shell::Shell> {
+    let shell = chat_fixture_with(
+        data_dir,
+        |state, _| state.set_test_artifacts(artifact_list_fixture("fixture-space", "api")),
+        cx,
+    );
+    shell.update(cx, |shell, cx| shell.fixture_snapshot_palette(window, cx));
+    shell
+}
+
 /// Construct an artifact pane with local, in-memory fixture content.
 pub fn artifact_fixture(window: &mut Window, cx: &mut App) -> Entity<impl Render + use<>> {
     crate::artifacts::tab::snapshot_fixture(window, cx)

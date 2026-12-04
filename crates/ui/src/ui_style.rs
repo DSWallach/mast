@@ -153,6 +153,10 @@ pub struct StyleBehavior {
     /// window and the page's own content docks along the bottom (R7).
     pub pane_dock: bool,
     pub walkthrough_rail: bool,
+    /// Secondary entries, groups and columns are shown (Minimal and Guided);
+    /// Compact drops them: the palette's Items group, the popover's log tail
+    /// and finished rows, the rail row's hover actions (R9, R10, R19).
+    pub secondary_surfaces: bool,
     /// D-70: the right pane wears its own accent-tinted fill (`--pane`).
     /// Minimal and Guided only; Compact has no right pane.
     pub pane_fill: bool,
@@ -212,6 +216,7 @@ impl UiStyle {
             outline_columns: false,
             pane_dock: false,
             walkthrough_rail: false,
+            secondary_surfaces: true,
             pane_fill: true,
             secondary_columns: true,
             detail_columns: false,
@@ -256,6 +261,7 @@ impl UiStyle {
             outline_columns: true,
             pane_dock: true,
             walkthrough_rail: true,
+            secondary_surfaces: false,
             pane_fill: false,
             secondary_columns: false,
             detail_columns: false,
@@ -299,6 +305,7 @@ impl UiStyle {
             outline_columns: false,
             pane_dock: false,
             walkthrough_rail: false,
+            secondary_surfaces: true,
             pane_fill: true,
             secondary_columns: true,
             detail_columns: true,
@@ -891,6 +898,7 @@ mod tests {
                 outline_columns: false,
                 pane_dock: false,
                 walkthrough_rail: false,
+                secondary_surfaces: true,
                 pane_fill: true,
                 secondary_columns: true,
                 detail_columns: false,

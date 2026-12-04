@@ -283,6 +283,7 @@ impl Shell {
             })).map(|latest|popover::btn_ghost(theme,"Latest run","scheduled-latest-run").id("scheduled-latest-run")
                 .on_click(cx.listener(move|this,_,_,cx|{this.state.update(cx,|s,cx|s.select_chat(Some(latest.clone()),cx));cx.notify();})).into_any_element())
         };
+        let status = self.render_header_status(&chat_id, theme, cx);
         let menu_chat_id = chat_id.clone();
         let title = crate::components::shell_parts::chat_header_title(theme, facts.title.clone());
         let stacked = crumbs.is_some();
@@ -316,6 +317,7 @@ impl Shell {
                                 .when_some(crumbs, |col, crumbs| col.child(crumbs))
                                 .child(title),
                         )
+                        .children(status)
                         .children(scheduled_latest)
                         .children(scheduled_history)
                         .children(admin_badge)
@@ -331,6 +333,56 @@ impl Shell {
                 )
                 .child(chips)
                 .children(card)
+                .into_any_element(),
+        )
+    }
+
+    /// The top bar's status (R9): the dot, the word in Guided, and how long
+    /// the turn has run (or since the last message). Absent for an idle chat.
+    fn render_header_status(
+        &self,
+        chat_id: &str,
+        theme: &Theme,
+        cx: &App,
+    ) -> Option<AnyElement> {
+        let state = self.state.read(cx);
+        let chat = state.chats.iter().find(|chat| chat.id == chat_id)?;
+        let now = Utc::now();
+        let indicator = state.display_status_for(chat, now);
+        let since = match indicator {
+            mast_proto::ChatIndicator::Working => state
+                .session_for(chat_id)
+                .and_then(|session| session.started_at),
+            _ => chat.last_message_at,
+        };
+        let (word, elapsed) = header_status(indicator, since, now)?;
+        let color = crate::status_style::status_style(indicator.into(), theme.appearance).color;
+        let words = theme.ui_style.behavior.status_words;
+        let text = match (words, elapsed) {
+            (true, Some(elapsed)) => format!("{word} \u{b7} {elapsed}"),
+            (true, None) => word.to_owned(),
+            (false, Some(elapsed)) => elapsed,
+            (false, None) => String::new(),
+        };
+        Some(
+            div()
+                .id("chat-header-status")
+                .debug_selector(|| "chat-header-status".into())
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .text_size(crate::typography::ui_rems(12.0))
+                .text_color(theme.text_muted)
+                .child(div().size(px(7.0)).rounded_full().bg(color))
+                .when(!text.is_empty(), |el| el.child(text))
+                .when(!words, |el| {
+                    let text = SharedString::from(word);
+                    el.tooltip(move |_, cx| {
+                        cx.new(|_| super::right_tab_strip::SurfaceTabTooltip { text: text.clone() })
+                            .into()
+                    })
+                })
                 .into_any_element(),
         )
     }
@@ -2311,4 +2363,22 @@ pub(super) fn ticket_link_row(
                 crate::components::shell_parts::reference_label(theme, SharedString::from(state), theme.text_muted),
             )
         })
+}
+
+/// The top bar's status word and elapsed time (R9). `None` for an idle chat,
+/// which shows no status at all.
+pub(super) fn header_status(
+    indicator: mast_proto::ChatIndicator,
+    since: Option<chrono::DateTime<Utc>>,
+    now: chrono::DateTime<Utc>,
+) -> Option<(&'static str, Option<String>)> {
+    use mast_proto::ChatIndicator;
+    let word = match indicator {
+        ChatIndicator::Working => "Working",
+        ChatIndicator::AwaitingInput => "Needs you",
+        ChatIndicator::Errored => "Errored",
+        ChatIndicator::Completed => "Done",
+        ChatIndicator::Idle => return None,
+    };
+    Some((word, since.map(|since| mast_proto::view::format_time_ago(since, now))))
 }

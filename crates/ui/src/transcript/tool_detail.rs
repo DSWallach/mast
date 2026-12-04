@@ -315,3 +315,40 @@ pub fn diff_to_file(diff: &mast_proto::ToolDiff) -> crate::changes::FileDiff {
         max_line,
     }
 }
+
+/// The folded tool row's trailing count (R9): `+6 −2` for an edit, `7 lines`
+/// for output. `None` when the detail carries no count (a thought, or no
+/// detail yet). The engine records no per-tool duration, so no row shows one.
+pub(crate) fn tool_count_label(detail: Option<&ToolDetail>) -> Option<String> {
+    let lines = |n: usize| {
+        if n >= 1000 {
+            format!("{:.1}k lines", n as f32 / 1000.0)
+        } else if n == 1 {
+            "1 line".to_owned()
+        } else {
+            format!("{n} lines")
+        }
+    };
+    let stat = |add: u64, del: u64| format!("+{add} \u{2212}{del}");
+    match detail? {
+        ToolDetail::Output {
+            lines: out,
+            truncated_by,
+        } => {
+            let n = out.len() + truncated_by;
+            (n > 0).then(|| lines(n))
+        }
+        ToolDetail::Thought { .. } => None,
+        ToolDetail::Diff { file, .. } => {
+            Some(stat(u64::from(file.additions), u64::from(file.deletions)))
+        }
+        ToolDetail::UnifiedPatch { files } => Some(stat(
+            files.iter().map(|f| u64::from(f.additions)).sum(),
+            files.iter().map(|f| u64::from(f.deletions)).sum(),
+        )),
+        ToolDetail::Stats { stats } => Some(stat(
+            stats.iter().map(|s| s.additions).sum(),
+            stats.iter().map(|s| s.deletions).sum(),
+        )),
+    }
+}
