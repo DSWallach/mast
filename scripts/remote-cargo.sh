@@ -451,6 +451,7 @@ write_done() {
         echo "passed=$(tally passed)"; echo "failed=$(tally failed)"; echo "skipped=$(tally "ignored|skipped")"
         echo "head_start=${head0:-none}"
         if [ -e "$f.moved" ]; then echo "checkout=moved"; echo "cargo_exit=${cargo_rc:-none}"; echo "moved=$(head -n 1 "$f.moved")"
+            by=$(tail -n +3 "$f.moved" | tail -n 1 | cut -f 2-); echo "moved_by=${by:-unknown (no HEAD reflog entry since the start)}"
         elif [ -n "$head0" ]; then echo "checkout=unchanged"; else echo "checkout=unwatched"; fi
     } > "$f.done.tmp" && { ln "$f.done.tmp" "$f.done" 2>/dev/null || true; }
     rm -f "$f.done.tmp"

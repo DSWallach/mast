@@ -547,6 +547,10 @@ git -C "$WT" switch -q --detach "$two" > /dev/null 2>&1 && fail "a raw switch mo
     || pass "a raw switch is refused while the job runs"
 [ "$(head_of)" = "$one" ] && pass "the running job's checkout did not move" || fail "the running job's checkout moved"
 git -C "$WT" status --porcelain > /dev/null 2>&1 && pass "git status still works in a guarded checkout" || fail "the guard broke git status"
+for ro in "rev-parse HEAD" "rev-parse --short=12 HEAD" "describe --always --dirty" "diff --quiet HEAD" "diff --stat" "ls-files" "log -1 --format=%H" "symbolic-ref --quiet HEAD" "show --stat HEAD"; do
+    out=$(git -C "$WT" $ro 2>&1); rc_ro=$?
+    case $out in *index.lock*) fail "read-only git $ro hit the guard: $out" ;; *) [ $rc_ro -le 1 ] && pass "read-only git $ro works under the guard" || fail "read-only git $ro failed ($rc_ro): $out" ;; esac
+done
 check "a select under another slot name cannot move it" 1 "held by running job $tag-g1" -- \
     rc select --checkout Work/repo "$two" Work/mast-target-a 1 h Work/mast-wt-build-a z - -- cargo list
 check "a plain start under another slot name cannot move it" 1 "held by running job $tag-g1" -- \
@@ -571,6 +575,7 @@ check "the watcher stops a job whose checkout moved" 1 "infrastructure slot-move
 check "wait shows the move" 1 "slot checkout changed mid-job (was $one, now $two)" -- rc wait h $tag-mv1 5s
 check "the receipt records the move" 0 "done.checkout=moved" -- rc receipt h $tag-mv1
 check "the receipt keeps the cargo exit" 0 "done.cargo_exit=143" -- rc receipt h $tag-mv1
+check "the receipt names the move" 0 "done.moved_by=reset: moving to $two" -- rc receipt h $tag-mv1
 grep -q "reset: moving to $two" "/tmp/$tag-mv1.moved" && pass "the move report lists the reflog entry" \
     || fail "the move report misses the reflog entry: $(cat "/tmp/$tag-mv1.moved")"
 [ ! -e "$gfile" ] && pass "a moved job releases its guard" || fail "a moved job left its guard"
@@ -581,6 +586,7 @@ check "start a job that rewrites HEAD to the same commit" 0 "started" -- co "$tw
 check "the end check fails it" 1 "infrastructure slot-moved" -- rc wait h $tag-mv2 20s
 check "it reports was and now" 0 "slot checkout changed mid-job (was $two, now $two)" -- cat /tmp/$tag-mv2.log
 check "the receipt keeps cargo's own exit" 0 "done.cargo_exit=0" -- rc receipt h $tag-mv2
+check "the receipt names the last move" 0 "done.moved_by=by hand" -- rc receipt h $tag-mv2
 unset REMOTE_CARGO_WATCH_SECS
 check "audit marks the move remote-cargo did not make" 0 "! HEAD@" -- rc audit h Work/mast-wt-build-a a 5
 check "audit shows remote-cargo moves" 0 "  HEAD@" -- rc audit h Work/mast-wt-build-a a 10
