@@ -470,6 +470,35 @@ fn is_run_wrapper(pid: i32, run_id: &str) -> bool {
 /// command from running. `$$` is the wrapper's pid even in the subshell.
 const WRAPPER_SCRIPT: &str = r#"(set -C; echo $$ > "$3.tmp") 2>/dev/null && mv "$3.tmp" "$3" 2>/dev/null; sh -c "$1" 2>&1; code=$?; echo $code > "$2.tmp"; mv "$2.tmp" "$2"; exit $code"#;
 
+/// Tool dirs a macOS login shell puts on PATH and an app started from Finder
+/// or launchd does not: rustup's proxies (`~/.cargo/bin`, Homebrew's rustup)
+/// and Homebrew itself (`gh`, `bash` 5). Without them a command finds no
+/// `cargo` or `gh` (exit 127).
+const MACOS_TOOL_DIRS: &[&str] = &["~/.cargo/bin", "/opt/homebrew/opt/rustup/bin", "/opt/homebrew/bin", "/usr/local/bin"];
+
+/// `path` with every dir of `dirs` that exists (`~/` under `home`) and is not
+/// on it yet put in front, in order. `None` when nothing is added.
+fn with_tool_dirs(
+    path: Option<&std::ffi::OsStr>,
+    dirs: &[&str],
+    home: Option<&Path>,
+    exists: impl Fn(&Path) -> bool,
+) -> Option<std::ffi::OsString> {
+    let current: Vec<PathBuf> = path.map(|p| std::env::split_paths(p).collect()).unwrap_or_default();
+    let added: Vec<PathBuf> = dirs
+        .iter()
+        .filter_map(|dir| match dir.strip_prefix("~/") {
+            Some(rest) => home.map(|home| home.join(rest)),
+            None => Some(PathBuf::from(dir)),
+        })
+        .filter(|dir| !current.contains(dir) && exists(dir))
+        .collect();
+    if added.is_empty() {
+        return None;
+    }
+    std::env::join_paths(added.into_iter().chain(current)).ok()
+}
+
 /// How often, and how many times, the engine looks for the wrapper's own pid
 /// file while that file's atomic move is still pending.
 const PID_PUBLISH_POLL: Duration = Duration::from_millis(50);
@@ -868,6 +897,14 @@ impl AgentToolsService {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null());
+        if cfg!(target_os = "macos") {
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            if let Some(path) =
+                with_tool_dirs(std::env::var_os("PATH").as_deref(), MACOS_TOOL_DIRS, home.as_deref(), Path::is_dir)
+            {
+                child.env("PATH", path);
+            }
+        }
         // Its own process group, so an engine that finds the run orphaned can
         // stop the whole command tree.
         #[cfg(unix)]
@@ -1515,12 +1552,24 @@ mod tests {
     #[allow(clippy::disallowed_methods)]
     fn an_old_run_whose_pid_is_still_its_wrapper_is_kept_until_the_wrapper_is_gone() {
         use std::os::unix::process::CommandExt;
+        /// Kills the wrapper's whole process group, so its `sleep` child does not outlive the
+        /// test (nextest flags a child left holding the output pipes as LEAK), even on a panic.
+        struct KillGroup(i32);
+        impl Drop for KillGroup {
+            fn drop(&mut self) {
+                // SAFETY: the wrapper leads its own process group (`process_group(0)`).
+                unsafe { libc::kill(-self.0, libc::SIGKILL) };
+            }
+        }
         let dir = tempfile::tempdir().unwrap();
         let mut wrapper = std::process::Command::new("sh")
             .args(["-c", "sleep 30; exit 0", &wrapper_name("orphan")])
             .process_group(0)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .spawn()
             .unwrap();
+        let group = KillGroup(i32::try_from(wrapper.id()).unwrap());
         let run = run_files(dir.path(), "orphan", &["log", "meta"]);
         std::fs::write(&run.pid, wrapper.id().to_string()).unwrap();
         let old = SystemTime::now();
@@ -1528,10 +1577,43 @@ mod tests {
         let times = [(".log", old), (".meta", old), (".pid", old)];
         prune_at(dir.path(), later, &times);
         assert!(run.log.exists() && run.meta.exists() && run.pid.exists(), "an orphan still running is kept");
-        wrapper.kill().unwrap();
+        let pgid = group.0;
+        drop(group);
         wrapper.wait().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while group_alive(pgid) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!group_alive(pgid), "the wrapper's sleep child is gone too");
         prune_at(dir.path(), later, &times);
         assert!(!run.log.exists() && !run.meta.exists() && !run.pid.exists(), "a dead wrapper's run goes");
+    }
+
+    #[test]
+    fn tool_dirs_that_exist_go_in_front_of_path_once() {
+        let home = Path::new("/Users/u");
+        let present = |dir: &Path| {
+            [Path::new("/Users/u/.cargo/bin"), Path::new("/opt/homebrew/bin"), Path::new("/usr/local/bin")].contains(&dir)
+        };
+        let path = std::ffi::OsString::from("/usr/bin:/bin:/usr/local/bin");
+        let out = with_tool_dirs(Some(&path), MACOS_TOOL_DIRS, Some(home), present).unwrap();
+        assert_eq!(
+            out,
+            std::ffi::OsString::from("/Users/u/.cargo/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/local/bin"),
+            "missing dirs are skipped, present ones lead in order, and a dir already on PATH is not repeated"
+        );
+        let full = std::ffi::OsString::from(out.to_str().unwrap());
+        assert_eq!(with_tool_dirs(Some(&full), MACOS_TOOL_DIRS, Some(home), present), None, "nothing to add");
+        assert_eq!(
+            with_tool_dirs(None, &["~/.cargo/bin"], None, |_| true),
+            None,
+            "a ~ dir without a home is skipped"
+        );
+        assert_eq!(
+            with_tool_dirs(None, &["/opt/homebrew/bin"], None, |_| true),
+            Some(std::ffi::OsString::from("/opt/homebrew/bin")),
+            "an unset PATH gets the tool dirs alone"
+        );
     }
 
     #[test]

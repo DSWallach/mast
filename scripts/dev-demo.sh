@@ -7,6 +7,12 @@
 #
 # Everything lives under /tmp/zeron-demo-*; re-runs reuse it. Ctrl-C cleans up.
 set -euo pipefail
+# The seeding below uses an associative array (bash 4+). macOS ships bash 3.2,
+# which fails on it with a confusing "declare: -A: invalid option".
+if (( BASH_VERSINFO[0] < 4 )); then
+  echo "dev-demo.sh needs bash 4 or newer (this is $BASH_VERSION). Install one (brew install bash) and run it as: \$(brew --prefix)/bin/bash scripts/dev-demo.sh" >&2
+  exit 2
+fi
 cd "$(dirname "$0")/.."
 
 DAEMON_DIR=/tmp/zeron-demo-daemon
