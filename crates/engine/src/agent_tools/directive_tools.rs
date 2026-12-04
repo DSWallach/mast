@@ -529,7 +529,7 @@ impl AgentToolsService {
         let operation_id = context.operation_id(arguments)?;
         let role = self.catalog_role(context);
         let coordinator = matches!(role, Some(mast_proto::AgentRoleProfile::Manager))
-            || (role.is_none() && crate::coordinator_handoff::has_live_workers(&context.workspace, &context.grant.chat_id));
+            || (role.is_none() && crate::coordinator_handoff::has_live_workers(context.workspace, &context.grant.chat_id));
         if !coordinator {
             return Err(AgentToolError::refused(
                 super::AgentToolErrorCode::Forbidden,
