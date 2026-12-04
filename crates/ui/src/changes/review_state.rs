@@ -324,6 +324,15 @@ mod tests {
     }
 }
 
+/// Targets whose review state follows the head: a PR, or a branch review
+/// with no PR yet (mockup 08). Their marks are pruned when the head moves,
+/// mark changes stamp the reviewed head once caught up, and re-review
+/// ("Since abc1234", Mark all reviewed) works from that baseline. Local
+/// `diff:` and `ref:` keys keep their marks as they are.
+pub(super) fn rereviewable_target(target: &str) -> bool {
+    target.starts_with("pr:") || target.starts_with("branch:")
+}
+
 fn reconcile_review_head(
     state: &mut mast_proto::DiffReviewState,
     head: Option<String>,
@@ -787,10 +796,14 @@ impl Changes {
             || !self
                 .review_target
                 .as_deref()
-                .is_some_and(|target| target.starts_with("pr:"))
+                .is_some_and(rereviewable_target)
         {
             return;
         }
+        let is_pr = self
+            .review_target
+            .as_deref()
+            .is_some_and(|target| target.starts_with("pr:"));
         let Some(parsed) = self.parsed.as_ref() else {
             return;
         };
@@ -803,7 +816,9 @@ impl Changes {
                 .map(|range| range.base_branch.as_str()),
             _ => None,
         };
-        if diff_base.is_none() || diff_base != self.review_status_base.as_deref() {
+        // A PR prunes only against a diff on the PR's own base; a branch
+        // review has no PR status, so its range's base is the base.
+        if diff_base.is_none() || (is_pr && diff_base != self.review_status_base.as_deref()) {
             return;
         }
         if parsed.truncated
@@ -1010,7 +1025,7 @@ impl Changes {
             state.viewed_hunks.insert(identity);
         }
         state.viewed_files.remove(&file_diff.path);
-        if state.target.starts_with("pr:") && !parsed.truncated {
+        if rereviewable_target(&state.target) && !parsed.truncated {
             stamp_on_mark(state, &parsed.hunk_identities);
         }
         self.review_pending
@@ -1054,7 +1069,7 @@ impl Changes {
             state.viewed_hunks.extend(identities);
             state.viewed_files.insert(file.path.clone());
         }
-        if let Some(parsed) = self.parsed.as_ref().filter(|parsed| state.target.starts_with("pr:") && !parsed.truncated) {
+        if let Some(parsed) = self.parsed.as_ref().filter(|parsed| rereviewable_target(&state.target) && !parsed.truncated) {
             stamp_on_mark(state, &parsed.hunk_identities);
         }
         self.review_pending
