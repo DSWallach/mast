@@ -284,6 +284,10 @@ pub enum RequestLinkTarget {
     },
 }
 
+/// The accepted link shapes, one example per target type, for refusals of a
+/// malformed link. The target's tag is `type`; artifacts and chats take `id`.
+pub const REQUEST_LINK_SHAPES: &str = "each link is {\"label\":\"<at most 40 chars>\",\"target\":{\"type\":...}}; targets: {\"type\":\"artifact\",\"id\":\"<artifact id>\"}, {\"type\":\"file\",\"path\":\"src/lib.rs\",\"line\":12}, {\"type\":\"diff\",\"branch\":\"feature\"}, {\"type\":\"pr\",\"url\":\"https://github.com/OWNER/REPO/pull/1\"}, {\"type\":\"chat\",\"id\":\"<chat id>\"}, {\"type\":\"url\",\"url\":\"https://example.com\"}; example: {\"label\":\"Plan\",\"target\":{\"type\":\"artifact\",\"id\":\"<artifact id>\"}}";
+
 /// A labeled fact attached to a user action request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

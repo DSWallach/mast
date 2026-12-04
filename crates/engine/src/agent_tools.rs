@@ -623,6 +623,7 @@ impl AgentToolsLaunch {
             claude_worker_setting_sources: None,
             tool_policy: None,
             autonomous_leaf: false,
+            keep_user_mast_servers: false,
             server_name: agent_tools::SERVER_NAME.into(),
             command: self.command.clone(),
             args: self.args.clone(),
@@ -3458,7 +3459,8 @@ impl AgentToolsService {
                         .and_then(Value::as_str)
                         .unwrap_or("<unlabeled>");
                     return Err(AgentToolError::invalid(format!(
-                        "invalid link {index} '{label}'; allowed target types: artifact, file, diff, pr, chat, url"
+                        "invalid link {index} '{label}'; allowed target types: artifact, file, diff, pr, chat, url; {}",
+                        mast_proto::work_outline_user_actions::REQUEST_LINK_SHAPES
                     )));
                 }
             }
@@ -3612,8 +3614,9 @@ impl AgentToolsService {
                 };
             if !valid {
                 return Err(AgentToolError::invalid(format!(
-                    "invalid link '{}'; allowed target types: artifact, file, diff, pr, chat, url; example: {{\"label\":\"Changes\",\"target\":{{\"type\":\"diff\",\"branch\":\"feature\"}}}}",
-                    link.label
+                    "invalid link '{}'; allowed target types: artifact, file, diff, pr, chat, url; {}",
+                    link.label,
+                    mast_proto::work_outline_user_actions::REQUEST_LINK_SHAPES
                 )));
             }
         }

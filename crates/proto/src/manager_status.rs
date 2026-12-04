@@ -33,8 +33,31 @@ pub fn is_manager_status_role(role: &str) -> bool {
     role.trim().eq_ignore_ascii_case(MANAGER_STATUS_ROLE)
 }
 
-/// Check a status document: size, and every section heading present once, in
-/// order. Section bodies are free text; an empty section says "None".
+/// One-line hint per section, in [`MANAGER_STATUS_SECTIONS`] order, shown
+/// in the template a refused document gets back.
+pub const MANAGER_STATUS_SECTION_HINTS: [&str; 6] = [
+    "what the project is for and what comes first now",
+    "each open work item, its worker chat and where it stands",
+    "decisions the user made, each ending \"(user, <date>)\"",
+    "what is waiting on an answer, and from whom",
+    "how the user wants work done, each ending \"(user, <date>)\"",
+    "the user's last 5 requests, quoted verbatim",
+];
+
+/// The full status template: the `Updated:` line, then every section heading
+/// in order with its one-line hint and the body placeholder.
+pub fn manager_status_template() -> String {
+    let sections: Vec<String> = MANAGER_STATUS_SECTIONS
+        .iter()
+        .zip(MANAGER_STATUS_SECTION_HINTS)
+        .map(|(heading, hint)| format!("## {heading}\n<!-- {hint} -->\n{STATUS_SECTION_PLACEHOLDER}"))
+        .collect();
+    format!("Updated: {STATUS_DATE_PLACEHOLDER}\n\n{}", sections.join("\n\n"))
+}
+
+/// Check a status document: size, and the required section headings first,
+/// in order, in any case. Sections after them are allowed. Section bodies are
+/// free text; an empty section says "None".
 pub fn validate_manager_status(content: &str) -> Result<(), String> {
     if content.trim().is_empty() {
         return Err("the status document is empty".into());
@@ -69,21 +92,23 @@ pub fn validate_manager_status(content: &str) -> Result<(), String> {
         .map(str::trim)
         .collect();
     let expected = MANAGER_STATUS_SECTIONS;
-    if headings != expected {
-        let sections =
-            expected.map(|heading| format!("## {heading}\n{STATUS_SECTION_PLACEHOLDER}"));
-        let example = format!(
-            "Updated: {STATUS_DATE_PLACEHOLDER}\n\n{}",
-            sections.join("\n\n")
-        );
+    // The required sections come first, in order, in any case; sections the
+    // manager adds after them are kept as written.
+    let required_first = headings.len() >= expected.len()
+        && headings
+            .iter()
+            .zip(expected)
+            .all(|(found, wanted)| found.eq_ignore_ascii_case(wanted));
+    if !required_first {
         return Err(format!(
-            "the status document needs exactly these level-two headings, in order: {}. Found: {}. Fill each section from the current record and update what changed. Write `None` only where a section is genuinely empty. Replace all placeholders before publishing.\nExample status document:\n{example}",
+            "the status document needs these level-two headings first, in this order (any case; extra sections may follow them): {}. Found: {}. Fill each section from the current record and update what changed. Write `None` only where a section is genuinely empty. Replace all placeholders before publishing.\nExample status document:\n{}",
             expected.join(" | "),
             if headings.is_empty() {
                 "none".to_owned()
             } else {
                 headings.join(" | ")
-            }
+            },
+            manager_status_template(),
         ));
     }
     if content
@@ -280,8 +305,8 @@ mod tests {
     fn missing_reordered_or_extra_sections_are_refused() {
         let missing = document().replace("## Decisions\nNone\n", "");
         assert!(validate_manager_status(&missing).unwrap_err().contains("Found:"));
-        let extra = format!("{}\n## Notes\nx\n", document());
-        assert!(validate_manager_status(&extra).is_err());
+        let inserted = document().replace("## Decisions\n", "## Notes\nx\n## Decisions\n");
+        assert!(validate_manager_status(&inserted).is_err());
         let mut swapped = MANAGER_STATUS_SECTIONS;
         swapped.swap(0, 1);
         let text: String = std::iter::once("Updated: now\n".to_owned())
@@ -289,6 +314,27 @@ mod tests {
             .collect();
         assert!(validate_manager_status(&text).is_err());
         assert!(validate_manager_status("  \n").is_err());
+    }
+
+    #[test]
+    fn headings_in_any_case_and_extra_sections_after_them_are_accepted() {
+        let lower = document().replace("## Goals and priorities", "## goals and PRIORITIES");
+        assert_eq!(validate_manager_status(&lower), Ok(()));
+        let extra = format!("{}\n## Notes\nx\n## Risks\ny\n", document());
+        assert_eq!(validate_manager_status(&extra), Ok(()));
+    }
+
+    #[test]
+    fn a_refusal_carries_the_whole_template_with_hints() {
+        let error = validate_manager_status("Updated: now\n## Decisions\nx\n").unwrap_err();
+        let (_, example) = error.split_once("Example status document:\n").expect(&error);
+        assert_eq!(example, manager_status_template());
+        let headings: Vec<&str> = example.lines().filter_map(|l| l.strip_prefix("## ")).collect();
+        assert_eq!(headings, MANAGER_STATUS_SECTIONS);
+        for hint in MANAGER_STATUS_SECTION_HINTS {
+            assert!(example.contains(hint), "{hint}");
+        }
+        assert!(error.contains("Found: Decisions"), "{error}");
     }
 
     #[test]

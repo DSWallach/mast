@@ -41,6 +41,10 @@ pub struct AgentToolsInjection {
     pub tool_policy: Option<LaunchToolPolicy>,
     /// Autonomous worker or review run, independent of its built-in tool policy.
     pub autonomous_leaf: bool,
+    /// Keep the user's own `mast mcp` servers (see
+    /// [`crate::user_mast_servers`]) in this run. Off: they are left out,
+    /// since the injected server covers them.
+    pub keep_user_mast_servers: bool,
     /// MCP server name (`mast-agent`).
     pub server_name: String,
     /// Executable to spawn (the running `mast` binary).
@@ -255,6 +259,7 @@ mod tests {
             claude_worker_setting_sources: None,
             tool_policy: None,
             autonomous_leaf: false,
+            keep_user_mast_servers: true,
             server_name: "mast-agent".into(),
             command: PathBuf::from("/opt/mast/bin/mast"),
             args: vec!["mcp".into()],
