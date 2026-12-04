@@ -639,10 +639,59 @@ async fn a_lead_started_worker_runs_on_the_harness_of_the_projects_worker_defaul
     .await;
     let config = lead_launch(&rig, &token, mcp_launch("cross", None, None, None)).await;
     assert_eq!((config.harness, config.model.as_deref()), (HarnessId::Mock, Some("model-worker")));
+    assert_eq!(config.reasoning, None, "nothing sets an effort");
     // A caller that names the harness keeps it.
     let mut named = mcp_launch("named", None, None, None);
     named["harnessOmitted"] = json!(false);
     let config = lead_launch(&rig, &token, named).await;
     assert_eq!(config.harness, HarnessId::ClaudeCode);
+    rig.core.shutdown().await;
+}
+
+/// The same launch from the project's Manager: model, effort and window all
+/// come from the project's worker defaults, with or without a window named.
+#[tokio::test]
+async fn a_manager_started_worker_takes_the_projects_worker_model_effort_and_window() {
+    use mast_proto::ReasoningLevel::Medium;
+    let rig = rig().await;
+    // The project and its items; the Lead stays idle here.
+    let (_lead_lease, _) = lead_in_project(&rig).await;
+    rig.client
+        .call(
+            methods::WORK_OUTLINE_MUTATE,
+            json!({"op":"assignChatToWorkItem","chatId":"manager","workItemId":item_id("proj"),"operationId":"manager-assign"}),
+        )
+        .await
+        .unwrap();
+    let manager_config = mast_proto::ChatConfig { model: Some("claude-opus-5-5".into()), ..rig.core.workspace.chat_config("lead").unwrap() };
+    rig.core.workspace.set_chat_config("manager", &manager_config).unwrap();
+    rig.core.workspace.adopt_standing_role(mast_proto::StandingRoleKind::Manager, &item_id("proj"), "manager", &[]).unwrap();
+    let lease = rig.core.sessions.agent_tokens().mint("manager", "run-1", SPACE, &rig.core.device_id);
+    let token = lease.token().to_owned();
+
+    // Nothing configured: the built-in worker launch.
+    let config = lead_launch(&rig, &token, mcp_launch("m-bare", None, None, None)).await;
+    assert_eq!((config.model.as_deref(), config.reasoning, window_of(&config)), (Some("claude-sonnet-5-5"), None, Some("200k")));
+
+    set_default(
+        &rig, "proj-worker", Some("proj"), "worker",
+        json!({"model": model_value("claude-haiku-5-5"), "effort": {"value": "medium"}, "contextWindow": {"value": 500_000}}),
+    )
+    .await;
+    let config = lead_launch(&rig, &token, mcp_launch("m-t1", None, None, None)).await;
+    assert_eq!(
+        (config.harness, config.model.as_deref(), config.reasoning, window_of(&config)),
+        (HarnessId::ClaudeCode, Some("claude-haiku-5-5"), Some(Medium), Some("500k"))
+    );
+    let config = lead_launch(&rig, &token, mcp_launch("m-t7", None, Some("200k"), None)).await;
+    assert_eq!(
+        (config.model.as_deref(), config.reasoning, window_of(&config)),
+        (Some("claude-haiku-5-5"), Some(Medium), Some("200k"))
+    );
+    // The Space's worker effort reaches it when the project leaves effort to inherit.
+    set_default(&rig, "proj-effort-inherit", Some("proj"), "worker", json!({"effort": "inherit"})).await;
+    set_default(&rig, "space-effort", None, "worker", json!({"effort": {"value": "high"}})).await;
+    let config = lead_launch(&rig, &token, mcp_launch("m-space", None, None, None)).await;
+    assert_eq!(config.reasoning, Some(mast_proto::ReasoningLevel::High));
     rig.core.shutdown().await;
 }
