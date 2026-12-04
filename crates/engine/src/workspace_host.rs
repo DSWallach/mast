@@ -3210,6 +3210,13 @@ impl WorkspaceHost {
         }
     }
 
+    /// Stamp `chat_id`'s last message at `at`, for tests that need a fixed
+    /// record time.
+    #[cfg(test)]
+    pub(crate) fn set_last_message_at_for_test(&self, chat_id: &str, at: DateTime<Utc>) {
+        self.mutate(|doc| doc.set_chat_last_message(chat_id, "test", at)).expect("the chat row exists");
+    }
+
     /// Resume continuity: stamp the chat row with the harness-native session id
     /// of its latest run and the cwd it was created under. An empty `session_id`
     /// tombstones the row ("do not resume" after a rejected resume). Best-effort:

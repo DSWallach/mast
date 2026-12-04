@@ -818,6 +818,14 @@ pub(crate) fn manager_status(artifacts: &ArtifactsService, space: &str, scope_it
 pub(crate) fn manager_status_revision(
     artifacts: &ArtifactsService, space: &str, scope_item_id: &str,
 ) -> Option<(u32, String)> {
+    manager_status_revision_at(artifacts, space, scope_item_id).map(|(revision, _, text)| (revision, text))
+}
+
+/// [`manager_status_revision`] with the epoch milliseconds the revision was
+/// published.
+pub(crate) fn manager_status_revision_at(
+    artifacts: &ArtifactsService, space: &str, scope_item_id: &str,
+) -> Option<(u32, i64, String)> {
     briefing::read(
         artifacts,
         &ProjectSubtreeScope::new(space, scope_item_id),
@@ -826,7 +834,7 @@ pub(crate) fn manager_status_revision(
     )
     .ok()
     .and_then(|entries| entries.into_iter().next())
-    .and_then(|entry| entry.content.map(|text| (entry.revision, text)))
+    .and_then(|entry| entry.content.map(|text| (entry.revision, entry.run_at, text)))
 }
 
 /// What a successor is told when its predecessor left no readable status:

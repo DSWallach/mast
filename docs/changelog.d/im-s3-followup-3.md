@@ -1,0 +1,1 @@
+- Hand-off: when a plain successor quotes its predecessor's status as the brief and that status was published more than an hour before the predecessor's last message, a note now gives its age and says the hand-off packet wins where they differ.

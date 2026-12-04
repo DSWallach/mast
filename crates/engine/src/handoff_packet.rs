@@ -475,15 +475,46 @@ pub(crate) fn predecessor_status(
     use crate::status_migration::{StatusOwner, migrate_for_handoff};
     let artifacts = records.artifacts.as_ref()?;
     let manager = workspace.standing_role_of_chat(source).is_some_and(|role| role.role == StandingRoleKind::Manager);
-    let (owner, (revision, text)) = if manager {
-        (StatusOwner::Manager, crate::automatic_manager_handoff::manager_status_revision(artifacts, space, scope_item)?)
+    let (owner, (revision, published_at, text)) = if manager {
+        (StatusOwner::Manager, crate::automatic_manager_handoff::manager_status_revision_at(artifacts, space, scope_item)?)
     } else {
-        (StatusOwner::Coordinator, crate::coordinator_handoff::status_of(artifacts, workspace, space, scope_item, source)?)
+        (StatusOwner::Coordinator, crate::coordinator_handoff::status_of_at(artifacts, workspace, space, scope_item, source)?)
     };
     if text.trim().is_empty() {
         return None;
     }
-    Some(migrate_for_handoff(workspace, Some(space), scope_item, owner, text, Some(revision)))
+    let brief = migrate_for_handoff(workspace, Some(space), scope_item, owner, text, Some(revision));
+    let last_activity = workspace.chat(source).ok().flatten()
+        .and_then(|chat| chat.last_message_at).map(|at| at.timestamp_millis());
+    Some(match last_activity.and_then(|last| stale_status_note(published_at, last)) {
+        Some(note) => format!("{note}\n\n{}", crate::automatic_manager_handoff::without_history_header(&brief).trim()),
+        None => brief,
+    })
+}
+
+/// How far a status may trail the predecessor's last message before the
+/// successor is told its age.
+pub(crate) const STALE_STATUS_MS: i64 = 60 * 60 * 1000;
+
+/// Mast's note on a status published `published_at` that trails the
+/// predecessor's last message at `last_activity` by more than
+/// [`STALE_STATUS_MS`]; `None` when it is recent enough. Both are record
+/// timestamps (epoch milliseconds), never the clock at render time, so the
+/// same records always give the same note.
+pub(crate) fn stale_status_note(published_at: i64, last_activity: i64) -> Option<String> {
+    let behind = last_activity.saturating_sub(published_at);
+    if behind <= STALE_STATUS_MS {
+        return None;
+    }
+    let minutes = behind / 60_000;
+    let age = match (minutes / 60, minutes % 60) {
+        (hours, 0) => format!("{hours} h"),
+        (hours, rest) => format!("{hours} h {rest} min"),
+    };
+    Some(format!(
+        "Mast: this status was published {age} before the predecessor's last message, so it may be out of date. \
+         Where it and the packet above disagree, the packet is current."
+    ))
 }
 
 /// Mast's composed `text` with `status` quoted under [`BRIEF_HEADING`], ahead
@@ -868,6 +899,22 @@ mod tests {
         assert_eq!(with_brief(&briefed, "NEW"), briefed);
         // Deterministic: the same inputs give the same seed.
         assert_eq!(successor_seed(&packet, &with_brief(&text, "S"), true), successor_seed(&packet, &with_brief(&text, "S"), true));
+    }
+
+    #[test]
+    fn handoff_packet_stale_status_note_comes_from_record_times() {
+        let published = 1_700_000_000_000;
+        // Within the hour, or the status written after the last message: no note.
+        assert_eq!(stale_status_note(published, published), None);
+        assert_eq!(stale_status_note(published, published + STALE_STATUS_MS), None);
+        assert_eq!(stale_status_note(published + 5_000, published), None);
+        // Past it: the age, whole hours and minutes.
+        let note = stale_status_note(published, published + STALE_STATUS_MS + 60_000).unwrap();
+        assert!(note.contains("published 1 h 1 min before"), "{note}");
+        let note = stale_status_note(published, published + 3 * STALE_STATUS_MS).unwrap();
+        assert!(note.contains("published 3 h before") && note.contains("the packet is current"), "{note}");
+        // Deterministic: the same record times give the same note.
+        assert_eq!(stale_status_note(published, published + 3 * STALE_STATUS_MS), Some(note));
     }
 
     #[test]

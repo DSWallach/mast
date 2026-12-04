@@ -117,6 +117,13 @@ pub(crate) fn absolute_limit(role: StandingRoleKind, setting: u64) -> u64 {
 pub(crate) fn status_of(
     artifacts: &crate::artifacts::ArtifactsService, workspace: &WorkspaceHost, space: &str, item: &str, source: &str,
 ) -> Option<(u32, String)> {
+    status_of_at(artifacts, workspace, space, item, source).map(|(revision, _, text)| (revision, text))
+}
+
+/// [`status_of`] with the epoch milliseconds the revision was published.
+pub(crate) fn status_of_at(
+    artifacts: &crate::artifacts::ArtifactsService, workspace: &WorkspaceHost, space: &str, item: &str, source: &str,
+) -> Option<(u32, i64, String)> {
     status_revision(artifacts, workspace, space, item, Some(source))
 }
 
@@ -150,15 +157,15 @@ fn status_artifact(workspace: &WorkspaceHost, space: &str, item: &str) -> Option
 fn status_revision(
     artifacts: &crate::artifacts::ArtifactsService, workspace: &WorkspaceHost, space: &str, item: &str,
     source: Option<&str>,
-) -> Option<(u32, String)> {
+) -> Option<(u32, i64, String)> {
     let artifact = status_artifact(workspace, space, item)?;
-    let revision = artifact.revisions.iter()
+    let (revision, at) = artifact.revisions.iter()
         .filter(|revision| revision.by.kind == mast_proto::WorkOutlineActorKind::Agent
             && source.is_none_or(|source| revision.by.chat_id.as_deref() == Some(source)))
-        .map(|revision| revision.id).max()?;
+        .map(|revision| (revision.id, revision.at)).max()?;
     let bytes = artifacts.revision_bytes(&crate::briefing::pinned_to(artifact, revision)).ok()?;
     // The publish refuses a document over MANAGER_STATUS_MAX_BYTES, so nothing is cut here.
-    Some((revision, String::from_utf8_lossy(&bytes).into_owned()))
+    Some((revision, at, String::from_utf8_lossy(&bytes).into_owned()))
 }
 
 /// Whether `chat` has live workers it started: a chat that is not archived
