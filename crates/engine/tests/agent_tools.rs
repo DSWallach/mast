@@ -14142,13 +14142,15 @@ async fn a_cited_supersession_applies_at_once_and_a_retry_returns_the_same_direc
     assert_eq!(labels_in(&list, "retired"), ["D-1"]);
     assert_eq!(list["retired"][0]["supersededBy"], json!(["D-2"]));
 
-    // The user confirms the wording over RPC.
+    // The user confirms the wording over RPC, from the project's card (the
+    // approved base is per project set; D-2 sits under the project item).
     let reviewed = a
         .rig
         .client
         .call(
             methods::REVIEW_DIRECTIVES,
-            json!({ "spaceId": SPACE, "decisions": [{ "directiveId": d3, "action": "approve" }],
+            json!({ "spaceId": SPACE, "projectItemId": a.p.project,
+                    "decisions": [{ "directiveId": d3, "action": "approve" }],
                     "operationId": "confirm" }),
         )
         .await

@@ -604,17 +604,6 @@ async fn seed_directives(
         expires_at: None,
     };
     seed.write(
-        &user,
-        WorkOutlineMutation::ReviewDirectives(Box::new(ReviewDirectivesParams {
-            space_id: seed.space_id.to_owned(),
-            project_item_id: Some(a.to_owned()),
-            review_id: None,
-            decisions: vec![edit],
-            accept_all: None,
-            operation_id: DirectiveSeed::operation_id("a-slots-edit"),
-        })),
-    )?;
-    seed.write(
         &system,
         WorkOutlineMutation::ExpireDirective(Box::new(ExpireDirectiveParams {
             directive_id: hold,
@@ -658,6 +647,20 @@ async fn seed_directives(
             })),
         )?;
     }
+    // The edit comes after the agent rows: a review that leaves the project
+    // with nothing pending records its approved base (D-118 F4), which would
+    // fold the edit into the base and drop it from the diff.
+    seed.write(
+        &user,
+        WorkOutlineMutation::ReviewDirectives(Box::new(ReviewDirectivesParams {
+            space_id: seed.space_id.to_owned(),
+            project_item_id: Some(a.to_owned()),
+            review_id: None,
+            decisions: vec![edit],
+            accept_all: None,
+            operation_id: DirectiveSeed::operation_id("a-slots-edit"),
+        })),
+    )?;
     seed.raise_card(a)?;
 
     // Project B's card is raised after A's, so it is the younger request.

@@ -1084,10 +1084,9 @@ async fn a_review_that_leaves_nothing_pending_records_the_approved_base_in_its_c
     assert_eq!(recorded.hash, mast_proto::directives::set_hash(&current), "the base is the set after the review");
     assert_eq!(recorded.entries.len(), 3);
 
-    // A replay records nothing new, and a later review with nothing to
-    // change writes no second base.
+    // A replay returns the same reply and records no second base.
     let (again, _) = review_and_reconcile(&service, &rig.host, &params, now()).unwrap();
-    assert_eq!(again.directive_set_revision_id, None);
+    assert_eq!(again.directive_set_revision_id, reply.directive_set_revision_id);
     assert_eq!(rig.host.directive_set_revisions(SPACE).len(), revisions.len());
 }
 
@@ -1206,17 +1205,21 @@ async fn the_migration_pass_stays_quiet_when_it_has_nothing_to_write() {
     rig.pass();
 
     let mut changes = rig.host.watch_changes();
+    // The host's publish task wakes on every write (multi-thread runtime):
+    // let the last write's wake land before watching for the pass's own.
+    let drain = || std::thread::sleep(std::time::Duration::from_millis(200));
     let quiet = |changes: &mut tokio::sync::watch::Receiver<u64>| {
+        drain();
         changes.borrow_and_update();
         let generation = rig.host.registry_generation();
         let report = crate::directives::migrate::run_space(&rig.host, SPACE, "dev-a", now());
         assert_eq!(rig.host.registry_generation(), generation, "no commit");
         assert!(!changes.has_changed().unwrap(), "no change notification");
-        report.expect("the pass ran")
+        report
     };
 
     // The gate is closed: nothing is written, nobody is woken.
-    let report = quiet(&mut changes);
+    let report = quiet(&mut changes).expect("the pass ran");
     assert_eq!(report.blocked_by, vec!["dev-b".to_owned()]);
     // The gate opens: one pass migrates the row, which lapses with its
     // item (D-99); every pass after it stays quiet.
@@ -1226,12 +1229,13 @@ async fn the_migration_pass_stays_quiet_when_it_has_nothing_to_write() {
     assert!(report.kept_v1.is_empty());
     let view = rig.host.directive_views(SPACE, now()).into_iter().find(|v| v.id == done_item).unwrap();
     assert!(!view.in_force(), "{view:?}");
+    // Nothing is left on the first model, so the passes after it stop at the
+    // read (no pass) and write nothing.
     for _ in 0..2 {
-        let report = quiet(&mut changes);
-        assert!(report.blocked_by.is_empty() && !report.wrote());
-        assert!(report.kept_v1.is_empty());
+        assert!(quiet(&mut changes).is_none_or(|report| !report.wrote() && report.kept_v1.is_empty()));
     }
     // A full card pass on top writes nothing either.
+    drain();
     changes.borrow_and_update();
     rig.pass();
     assert!(!changes.has_changed().unwrap(), "the card loop goes quiet");
