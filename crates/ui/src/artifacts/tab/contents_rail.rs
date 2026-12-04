@@ -87,9 +87,9 @@ impl ArtifactTab {
                     .id(SharedString::from(selector))
                     .cursor_pointer()
                     .hover(|style| style.text_color(theme.text))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.goto_question(&id, window, cx)
-                    }))
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.goto_question(&id, window, cx)),
+                    )
                     .into_any_element(),
                 );
             }

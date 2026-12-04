@@ -617,7 +617,10 @@ fn cmd_alt_s_unfolds_and_focuses_the_rail_in_every_layout(cx: &mut TestAppContex
                 vcx.debug_bounds("artifact-index-row-0").is_some(),
                 "{label}: ⌥⌘S #{press_ix} leaves the rail open"
             );
-            assert!(rail_focused(&tab, vcx), "{label}: ⌥⌘S #{press_ix} focuses the rail");
+            assert!(
+                rail_focused(&tab, vcx),
+                "{label}: ⌥⌘S #{press_ix} focuses the rail"
+            );
         }
         press(vcx, "escape");
         assert!(!rail_focused(&tab, vcx), "{label}: escape leaves the rail");
@@ -627,7 +630,9 @@ fn cmd_alt_s_unfolds_and_focuses_the_rail_in_every_layout(cx: &mut TestAppContex
 #[gpui::test]
 fn a_rail_question_row_scrolls_to_its_card_and_focuses_the_document(cx: &mut TestAppContext) {
     let _dir = init_ui(cx);
-    let long: String = (0..60).map(|n| format!("Filler paragraph {n}.\n\n")).collect();
+    let long: String = (0..60)
+        .map(|n| format!("Filler paragraph {n}.\n\n"))
+        .collect();
     let plan = format!(
         "# Plan\n\n{long}## Steps\n\n> [!question] Q-1 · First?\n> status: open\n\n{long}\
          ## Risks\n\n{long}> [!question] Q-2 · Second?\n> blocking: true\n> status: open\n\n{long}"
@@ -635,7 +640,10 @@ fn a_rail_question_row_scrolls_to_its_card_and_focuses_the_document(cx: &mut Tes
     let (tab, _probe, vcx) = open(cx, ArtifactKind::Markdown, &plan);
     let card = |vcx: &mut VisualTestContext, id: &str| {
         tab.read_with(vcx, |tab, cx| {
-            tab.markdown_for_tests().unwrap().read(cx).question_block(id)
+            tab.markdown_for_tests()
+                .unwrap()
+                .read(cx)
+                .question_block(id)
         })
         .expect("card")
     };
@@ -646,8 +654,15 @@ fn a_rail_question_row_scrolls_to_its_card_and_focuses_the_document(cx: &mut Tes
         let row = vcx.debug_bounds(selector).expect("rail row");
         vcx.simulate_click(row.center(), gpui::Modifiers::default());
         settle(vcx);
-        assert_eq!(top_block(&tab, vcx), card(vcx, id), "{id}: its card is at the top");
-        assert!(!rail_focused(&tab, vcx), "{id}: focus moves to the document");
+        assert_eq!(
+            top_block(&tab, vcx),
+            card(vcx, id),
+            "{id}: its card is at the top"
+        );
+        assert!(
+            !rail_focused(&tab, vcx),
+            "{id}: focus moves to the document"
+        );
         let in_preview = vcx.update(|window, cx| {
             let preview = tab.read(cx).markdown_for_tests().expect("preview");
             preview.read(cx).focus.is_focused(window)
@@ -984,7 +999,9 @@ fn the_contents_rail_sits_right_and_lists_the_questions(cx: &mut TestAppContext)
 > status: resolved\n> decision: no\n\n### Detail\n\nEnd.\n";
     let (_tab, _probe, vcx) = open(cx, ArtifactKind::Markdown, source);
     let rail = vcx.debug_bounds("artifact-index").expect("rail");
-    let row = vcx.debug_bounds("artifact-index-row-0").expect("section row");
+    let row = vcx
+        .debug_bounds("artifact-index-row-0")
+        .expect("section row");
     assert!(rail.origin.x > gpui::px(200.0), "the rail is on the right");
     assert!(row.origin.x >= rail.origin.x);
     assert!(vcx.debug_bounds("artifact-rail-question-Q-1").is_some());

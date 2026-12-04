@@ -389,7 +389,10 @@ mod tests {
     fn a_narrow_page_stacks_the_pane_above_the_diff() {
         assert!(!stacks(0.0), "unmeasured: the side layout");
         assert!(stacks(650.0), "the right sidebar stacks");
-        assert!(!stacks(STACK_BELOW), "the diff keeps at least the pane's width beside it");
+        assert!(
+            !stacks(STACK_BELOW),
+            "the diff keeps at least the pane's width beside it"
+        );
         assert!(!stacks(1200.0));
     }
 

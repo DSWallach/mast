@@ -186,11 +186,9 @@ impl ArtifactTab {
         }
         match self.presenter() {
             Presenter::Markdown => Some(Surface::Markdown),
-            Presenter::Web(WebKind::Fragment | WebKind::DecisionSheet | WebKind::Plan | WebKind::Page)
-                if self.web_scriptable() =>
-            {
-                Some(Surface::Web)
-            }
+            Presenter::Web(
+                WebKind::Fragment | WebKind::DecisionSheet | WebKind::Plan | WebKind::Page,
+            ) if self.web_scriptable() => Some(Surface::Web),
             _ => None,
         }
     }
@@ -872,10 +870,8 @@ impl ArtifactTab {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let index = self.section_index();
-        let open = super::contents_rail::rail_open(
-            self.nav.index_open,
-            theme.ui_style.behavior.pane_dock,
-        );
+        let open =
+            super::contents_rail::rail_open(self.nav.index_open, theme.ui_style.behavior.pane_dock);
         if !open {
             return div()
                 .id("artifact-index")
