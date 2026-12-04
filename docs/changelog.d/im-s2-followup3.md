@@ -1,0 +1,2 @@
+- Import Agents Files: when the Space's default harness cannot run read-only (Cursor or an ACP agent), the import worker runs on Claude Code or Codex instead. When neither is set up on the device, the import is refused at once with a message saying what to set up, instead of starting a worker that cannot run.
+- Codex skills: a damaged skills record in the shadow `CODEX_HOME` is removed (or rewritten) on the next launch, so it no longer warns on every launch.

@@ -280,10 +280,14 @@ fn remove_if_present(path: &Path) -> io::Result<()> {
 fn deliver_skills(shadow: &Path, skills: &[LaunchSkill]) -> io::Result<()> {
     use std::collections::BTreeMap;
     let manifest_path = shadow.join(SKILLS_MANIFEST);
-    let mut old: BTreeMap<String, String> = std::fs::read(&manifest_path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default();
+    let bytes = std::fs::read(&manifest_path).ok();
+    let parsed: Option<BTreeMap<String, String>> = bytes.as_ref().and_then(|bytes| serde_json::from_slice(bytes).ok());
+    // A manifest that is there but does not parse is bad: it is dropped below.
+    let mut bad = bytes.is_some() && parsed.is_none();
+    if bad {
+        tracing::warn!(manifest = %manifest_path.display(), "dropping a Mast skills manifest that does not parse");
+    }
+    let mut old = parsed.unwrap_or_default();
     // The manifest is a file on disk, so its names are checked before any of
     // them is joined to a path or removed: a name like `../x` would reach
     // outside `skills/`. Such an entry is dropped and nothing is removed for it.
@@ -291,10 +295,16 @@ fn deliver_skills(shadow: &Path, skills: &[LaunchSkill]) -> io::Result<()> {
         let valid = mast_proto::user_config::valid_skill_name(name);
         if !valid {
             tracing::warn!(skill = %name, "ignoring a Mast skills manifest entry whose name is not a skill name");
+            bad = true;
         }
         valid
     });
     if skills.is_empty() && old.is_empty() {
+        // Nothing to deliver and nothing Mast wrote: a bad manifest is
+        // dropped here rather than left to warn on every later launch.
+        if bad {
+            remove_if_present(&manifest_path)?;
+        }
         return Ok(());
     }
     let dir = shadow.join("skills");
@@ -592,7 +602,6 @@ mod tests {
         // launches after it find it remembered and log at debug only.
         prepare(&real, &root, &[]).unwrap();
         assert!(divergent_copies().contains(&copy));
-        assert!(!divergent_copies().insert(copy.clone()), "a second launch would not warn again");
         prepare(&real, &root, &[]).unwrap();
         assert!(divergent_copies().contains(&copy));
         // Relinked, it is forgotten: a later divergence warns again.
@@ -626,5 +635,56 @@ mod tests {
         let kept: std::collections::BTreeMap<String, String> =
             serde_json::from_slice(&std::fs::read(shadow.join(SKILLS_MANIFEST)).unwrap()).unwrap();
         assert!(kept.is_empty(), "the bad entries are dropped from the manifest: {kept:?}");
+    }
+
+    /// With no skills to deliver and no valid entry left, `deliver_skills`
+    /// returns early; a manifest holding only bad names is dropped before
+    /// that return, so it does not linger and warn on every launch.
+    #[test]
+    fn user_config_passthrough_codex_a_bad_manifest_is_dropped_before_the_early_return() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = home_with(dir.path(), None, true);
+        let root = dir.path().join("shadows");
+        let shadow = prepare(&real, &root, &[]).unwrap();
+        std::fs::create_dir_all(shadow.join("x")).unwrap();
+        let manifest_path = shadow.join(SKILLS_MANIFEST);
+        std::fs::write(&manifest_path, serde_json::json!({ "../x": "h", "/abs": "h" }).to_string()).unwrap();
+
+        prepare(&real, &root, &[]).unwrap();
+        assert!(!manifest_path.exists(), "the manifest of bad names is dropped");
+        assert!(shadow.join("x").is_dir(), "nothing outside skills/ is removed");
+        assert!(!shadow.join("skills").exists(), "no skills folder is made for nothing");
+    }
+
+    /// A manifest that does not parse is dropped on the early return too.
+    #[test]
+    fn user_config_passthrough_codex_an_unparseable_manifest_is_dropped_before_the_early_return() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = home_with(dir.path(), None, true);
+        let root = dir.path().join("shadows");
+        let shadow = prepare(&real, &root, &[]).unwrap();
+        let manifest_path = shadow.join(SKILLS_MANIFEST);
+        std::fs::write(&manifest_path, "not json").unwrap();
+
+        prepare(&real, &root, &[]).unwrap();
+        assert!(!manifest_path.exists(), "the unparseable manifest is dropped");
+    }
+
+    /// With skills to deliver, a bad manifest is rewritten with only the
+    /// delivered skills.
+    #[test]
+    fn user_config_passthrough_codex_a_bad_manifest_is_rewritten_when_skills_are_delivered() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = home_with(dir.path(), None, true);
+        let root = dir.path().join("shadows");
+        let shadow = prepare(&real, &root, &[]).unwrap();
+        let manifest_path = shadow.join(SKILLS_MANIFEST);
+        std::fs::write(&manifest_path, "not json").unwrap();
+
+        prepare(&real, &root, &[skill("notes", "v1")]).unwrap();
+        let kept: std::collections::BTreeMap<String, String> =
+            serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+        assert_eq!(kept.keys().collect::<Vec<_>>(), ["notes"]);
+        assert!(shadow.join("skills/notes").is_dir());
     }
 }

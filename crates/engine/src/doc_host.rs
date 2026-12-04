@@ -7157,6 +7157,11 @@ impl DocHost {
             .unwrap_or(self.inner.config.default_harness)
     }
 
+    /// The host's default harness: what a chat with no config runs on.
+    pub(crate) fn default_harness(&self) -> HarnessId {
+        self.inner.config.default_harness
+    }
+
     /// The harness a request dispatches on: the request's own pick when it
     /// carries one (rides the command plane, immune to registry-row races),
     /// else [`Self::harness_for`].

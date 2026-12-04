@@ -342,7 +342,12 @@ file-writing tools. Codex cannot switch its shell off, so it keeps a shell
 but runs it in Codex's read-only sandbox, where commands cannot write; the
 worker can still read files. A harness with no read-only mode (the ACP
 agents, Antigravity included, and Cursor) refuses the run rather than run
-it wider, so the import needs Claude Code or Codex.
+it wider, so the import needs Claude Code or Codex. When the Space's
+default harness for a Worker (else the host's default) has no read-only
+mode, `ImportAgentsFiles` launches the worker on Claude Code, else Codex,
+whichever this device offers, read-only on that harness's default model.
+When neither is offered it refuses before any run, item or chat exists,
+with a message naming what to set up; nothing is left to retry.
 `import_propose {path, startLine, endLine, contentHash, target,
 directiveKind?, text}` (routed to the engine by `is_engine_agent_tool`)
 rescans, requires that clause to exist now at those
