@@ -1912,8 +1912,8 @@ pub fn diagram_card_fixture(cx: &mut App) -> Entity<impl Render + use<>> {
 }
 
 /// Worker, Lead, Manager, Coordinator and Pinned rows side by side with the
-/// Worker colour on, each wearing its role rail as in the outline, so close
-/// role hues can be compared at rail size.
+/// Worker colour on, each wearing the Overview rail's role stripe, so close
+/// role hues can be compared at stripe size.
 pub fn role_stripes_fixture(cx: &mut App) -> Entity<impl Render + use<>> {
     cx.new(|_| RoleStripes)
 }
@@ -1937,7 +1937,7 @@ impl Render for RoleStripes {
                 .pl(px(14.0))
                 .py(px(6.0))
                 .bg(theme.surface)
-                .when_some(crate::components::role_accent_strip(color, &theme), |row, strip| row.child(strip))
+                .child(crate::components::outline_role_stripe(format!("role-stripe-rail-{key:?}"), 14.0, color, &theme))
                 .child(format!("{} · {hex}", key.label()))
         });
         div().size_full().p(px(24.0)).flex().flex_col().gap(px(2.0)).bg(theme.bg).text_color(theme.text).children(rows)
