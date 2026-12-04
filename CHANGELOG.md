@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+- `scripts/desktop-gate.sh` now averages memory over the window as well as CPU: it reads `/proc/meminfo` at the start and the end of the window and uses the mean. Before, it read memory once, after the window. A window of 0 seconds is refused, and the `[seconds]` argument takes precedence over `DESKTOP_GATE_SECS`.
+
 ## [0.3.10]
 
 - `scripts/desktop-gate.sh` averages CPU over 5 seconds instead of 30 (D-110). The window is one variable, `DESKTOP_GATE_SECS` (default 5); the thresholds are unchanged: memory at most 75%, CPU at most 190% of the 12 cores.
