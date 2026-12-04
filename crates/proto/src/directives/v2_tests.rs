@@ -101,9 +101,9 @@ fn directive_v2_resolver_table() {
         (Decision, Src::Cited,  Review::None,     HOUR,        active.clone(),   true,  W::Approved),
         (Task,     Src::Cited,  Review::None,     2 * DAY,     active.clone(),   true,  W::Approved),
         (Focus,    Src::Cited,  Review::None,     7 * DAY,     expired(),        true,  W::None),
-        // Approval by the register; the lapse restarts at approval.
+        // Approval by the register (at +3 days); the lapse restarts at approval.
         (Decision, Src::Agent,  Review::Approved, 8 * DAY,     active.clone(),   true,  W::Approved),
-        (Decision, Src::Agent,  Review::Approved, 8 * DAY + DAY, expired(),      true,  W::None),
+        (Decision, Src::Agent,  Review::Approved, 10 * DAY,    expired(),        true,  W::None),
         // Rejected rows are out of force.
         (Decision, Src::Agent,  Review::Rejected, HOUR,        rejected.clone(), false, W::None),
         (Decision, Src::Cited,  Review::Rejected, HOUR,        rejected.clone(), false, W::None),
@@ -113,8 +113,8 @@ fn directive_v2_resolver_table() {
         (Override, Src::Import, Review::None,     HOUR,        active.clone(),   false, W::Inert),
         (Override, Src::Cited,  Review::None,     HOUR,        active.clone(),   true,  W::Override),
         (Override, Src::Cited,  Review::None,     DAY,         expired(),        true,  W::None),
-        (Override, Src::Agent,  Review::Approved, 8 * DAY + HOUR, active.clone(), true, W::Override),
-        (Override, Src::Agent,  Review::Approved, 9 * DAY,     expired(),        true,  W::None),
+        (Override, Src::Agent,  Review::Approved, 3 * DAY + HOUR, active.clone(), true, W::Override),
+        (Override, Src::Agent,  Review::Approved, 4 * DAY,     expired(),        true,  W::None),
         (Override, Src::Agent,  Review::Rejected, HOUR,        rejected.clone(), false, W::None),
     ];
     for (i, (kind, src, review, now, status, approved, weight)) in rows.into_iter().enumerate() {
@@ -126,8 +126,7 @@ fn directive_v2_resolver_table() {
         let mut record = v2("d", 1, kind, source);
         match review {
             Review::None => {}
-            // Approved a week after creation (8 * DAY rows above).
-            Review::Approved => record = approve(record, T0 + 8 * DAY),
+            Review::Approved => record = approve(record, T0 + 3 * DAY),
             Review::Rejected => {
                 record.rejection = Some(DirectiveMark { by: user(), at: T0 + 1, reason: Some("no".into()) })
             }

@@ -57,7 +57,9 @@ async fn a_user_started_import_writes_only_proposals_by_the_system_and_is_idempo
     let rows = list(&client).await;
     assert_eq!(rows.len(), 2);
     for row in &rows {
-        assert_eq!(row["status"]["state"], "proposed", "nothing is in force: {row}");
+        // Ledger v2: imports are in force unapproved, at the lowest weight.
+        assert_eq!(row["status"]["state"], "active", "{row}");
+        assert_eq!((row["approved"].as_bool(), row["weight"].as_str()), (Some(false), Some("unapproved")), "{row}");
         assert!(row["review"].is_null(), "no approval is recorded: {row}");
         assert_eq!(row["createdBy"]["kind"], "system", "the scanner writes as the system actor: {row}");
         assert_eq!(row["source"]["kind"], "instruction");
@@ -110,7 +112,7 @@ async fn a_user_dismissal_of_a_copy_acts_once_and_never_touches_a_file() {
     let directive: Value = client
         .call(
             methods::PROPOSE_DIRECTIVE,
-            json!({"spaceId": "space-1", "scope": {"scope": "spaceRoot"}, "kind": "rule", "text": "Use slot a.", "operationId": "dir-1"}),
+            json!({"spaceId": "space-1", "scope": {"scope": "spaceRoot"}, "kind": "decision", "text": "Use slot a.", "operationId": "dir-1"}),
         )
         .await
         .unwrap();

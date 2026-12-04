@@ -586,7 +586,8 @@ fn handoff_directives_seed_reads_provisional_proposed_and_active_and_raises_the_
         };
         let label_of = |id: &str| view_label(&views, id);
 
-        // Agent rows that cite a user message in their own chat are in force and provisional.
+        // Agent rows that cite a user message in their own chat are approved at once and
+        // undoable until the user looks at them (ledger v2).
         for (label, chat) in [
             ("D-10", SmallWorld::HANDOFF_DIRECTIVES_CHAT_A),
             ("D-11", SmallWorld::HANDOFF_DIRECTIVES_CHAT_A),
@@ -594,7 +595,7 @@ fn handoff_directives_seed_reads_provisional_proposed_and_active_and_raises_the_
         ] {
             let row = view(label);
             assert_eq!(row.status, DirectiveStatus::Active, "{label}");
-            assert!(row.provisional && row.review.is_none(), "{label}");
+            assert!(row.approved && row.undoable && !row.provisional && row.review.is_none(), "{label}");
             let DirectiveSource::UserMessage { chat_id, message_id, content_hash, .. } = &row.source
             else {
                 panic!("{label} does not cite a user message");
@@ -602,10 +603,10 @@ fn handoff_directives_seed_reads_provisional_proposed_and_active_and_raises_the_
             assert_eq!(chat_id, &world.chats[chat].id, "{label}");
             assert!(!message_id.is_empty() && content_hash.len() == 64, "{label}");
         }
-        // Agent proposals and the system's import row are not in force.
+        // Agent proposals and the system's import row are in force unapproved.
         for label in ["D-12", "D-13", "D-15", "D-16"] {
-            assert_eq!(view(label).status, DirectiveStatus::Proposed, "{label}");
-            assert!(!view(label).provisional, "{label}");
+            assert_eq!(view(label).status, DirectiveStatus::Active, "{label}");
+            assert!(view(label).unapproved() && !view(label).provisional, "{label}");
         }
         assert!(matches!(view("D-12").source, DirectiveSource::Agent { .. }));
         assert!(matches!(view("D-16").source, DirectiveSource::Import { .. }));

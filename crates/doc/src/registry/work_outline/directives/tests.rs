@@ -178,7 +178,7 @@ fn only_a_user_reviews_directives() {
     let w = item(&mut doc, "op-w", None);
     assign(&mut doc, "as-1", "c1", &w);
     let id = directive_id(apply_as(&mut doc, &agent("c1"), propose("op-1", "Use option A", &[], None)));
-    assert_eq!(status(&doc, &id), DirectiveStatus::Proposed);
+    assert!(view(&doc, &id).unapproved(), "in force unapproved");
     for action in [DirectiveDecisionAction::Approve, DirectiveDecisionAction::Reject, DirectiveDecisionAction::Edit] {
         let mutation = review("rv", vec![decide(&id, action)], None);
         let error = apply_as(&mut doc, &agent("c1"), mutation.clone()).unwrap_err();
@@ -207,9 +207,10 @@ fn only_a_user_reviews_directives() {
         operation_id: "set".into(),
     }));
     assert_eq!(apply_as(&mut doc, &agent("c1"), set).unwrap_err().code, WorkOutlineErrorCode::Unauthorized);
-    assert_eq!(status(&doc, &id), DirectiveStatus::Proposed, "nothing changed");
+    assert!(view(&doc, &id).unapproved(), "nothing changed");
     apply(&mut doc, review("rv-user", vec![decide(&id, DirectiveDecisionAction::Approve)], None)).unwrap();
     assert_eq!(status(&doc, &id), DirectiveStatus::Active);
+    assert!(view(&doc, &id).approved);
 }
 
 #[test]
@@ -241,7 +242,7 @@ fn a_cited_supersession_applies_at_once_and_a_rejection_reverts_it() {
     ));
     let new = view(&doc, &d3);
     assert_eq!(new.status, DirectiveStatus::Active);
-    assert!(new.provisional);
+    assert!(new.approved && new.undoable && !new.provisional);
     assert_eq!(status(&doc, &d7), DirectiveStatus::Superseded { by: vec![d3.clone()], at: NOW });
     apply(&mut doc, review("rj", vec![decide(&d3, DirectiveDecisionAction::Reject)], None)).unwrap();
     assert!(matches!(status(&doc, &d3), DirectiveStatus::Rejected { .. }));
@@ -253,7 +254,7 @@ fn an_agent_only_supersession_is_not_in_force_until_approved() {
     let mut doc = doc_with_spaces("dev-a");
     let d7 = directive_id(apply(&mut doc, propose("op-7", "cap 3", &[], None)));
     let d3 = directive_id(apply_as(&mut doc, &agent("c1"), propose("op-3", "cap 2", &[&d7], None)));
-    assert_eq!(status(&doc, &d3), DirectiveStatus::Proposed);
+    assert!(view(&doc, &d3).unapproved());
     assert_eq!(status(&doc, &d7), DirectiveStatus::Active);
     apply(&mut doc, review("ap", vec![decide(&d3, DirectiveDecisionAction::Approve)], None)).unwrap();
     assert!(matches!(status(&doc, &d7), DirectiveStatus::Superseded { .. }));
@@ -341,10 +342,11 @@ fn accept_users_only_leaves_agent_proposals_pending() {
     let agent_only = directive_id(apply_as(&mut doc, &agent("c1"), propose("op-1", "a", &[], None)));
     let cited_one = directive_id(apply_as(&mut doc, &agent("c1"), propose("op-2", "b", &[], Some(cited("c1")))));
     apply(&mut doc, review("acc-u", vec![], Some(DirectiveAcceptScope::UserCited))).unwrap();
-    assert_eq!(status(&doc, &agent_only), DirectiveStatus::Proposed);
-    assert!(!view(&doc, &cited_one).provisional);
+    assert!(view(&doc, &agent_only).unapproved());
+    assert!(view(&doc, &cited_one).approved);
     apply(&mut doc, review("acc-a", vec![], Some(DirectiveAcceptScope::All))).unwrap();
     assert_eq!(status(&doc, &agent_only), DirectiveStatus::Active);
+    assert!(view(&doc, &agent_only).approved);
 }
 
 #[test]
@@ -678,7 +680,6 @@ mod enforcement {
         InstructionApplicationReason, verify_revision_body,
     };
 
-    const DAY: i64 = 24 * 60 * 60 * 1000;
 
     fn revision(doc: &mut RegistryDoc, op: &str, work_item: &str, base: Option<&str>, directives: bool) -> String {
         apply(
@@ -744,7 +745,7 @@ mod enforcement {
         assert_eq!(body.envelope_version, 2);
         assert_eq!(verify_revision_body(&body), Ok(()));
         let section = body.directives.as_ref().unwrap();
-        assert!(section.block.contains(&format!("{} [rule \u{b7} cargo.slots] Desktop slots", view(&doc, &new).label)));
+        assert!(section.block.contains(&format!("{} [decision \u{b7} cargo.slots] Desktop slots", view(&doc, &new).label)));
         assert!(section.block.contains("Retired"), "{}", section.block);
         assert_eq!(section.retired_count, 1);
         assert_eq!(section.block.matches("cap 3").count(), 1);
@@ -815,19 +816,18 @@ mod enforcement {
     }
 
     #[test]
-    fn a_proposal_appearing_or_expiring_never_refreshes_a_chat() {
+    fn an_unapproved_agent_directive_refreshes_a_chat() {
         let mut doc = doc_with_spaces("dev-a");
         let work = started(&mut doc);
         directive_id(apply(&mut doc, propose("d1", "Item page uses option A", &[], None)));
         let rev = revision(&mut doc, "r1", &work, None, true);
         select(&mut doc, "s1", "c1", &rev);
-        // An agent's own proposal: not in force, so not part of the key.
+        // Ledger v2: an agent's own directive is in force unapproved, at the
+        // lowest weight, so the chat is told.
         let agent_source = Some(DirectiveSource::Agent { chat_id: "c1".into() });
         let proposal = apply_as(&mut doc, &agent("c1"), propose("p1", "Heavy builds on the laptop only", &[], agent_source));
         assert!(proposal.is_ok(), "{proposal:?}");
-        assert_eq!(doc.directive_refresh("c1", NOW), DirectiveRefresh::NotNeeded);
-        // Seven days later it reads as rejected (unreviewed): still nothing.
-        assert_eq!(doc.directive_refresh("c1", NOW + 8 * DAY), DirectiveRefresh::NotNeeded);
+        assert!(matches!(doc.directive_refresh("c1", NOW), DirectiveRefresh::Needed { .. }));
     }
 
     #[test]

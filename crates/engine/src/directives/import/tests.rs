@@ -29,8 +29,8 @@ fn existing(sources: &[Source], epoch: u32) -> Vec<DirectiveView> {
 fn todays_manager_status_gives_nine_decisions_and_preferences() {
     let sources = parse_status("proj", STATUS);
     assert_eq!(sources.len(), 9);
-    assert_eq!(sources.iter().filter(|s| s.kind == DirectiveKind::Decision).count(), 5);
-    assert_eq!(sources.iter().filter(|s| s.kind == DirectiveKind::Preference).count(), 4);
+    // Ledger v2: decisions and standing preferences both import as decisions.
+    assert_eq!(sources.iter().filter(|s| s.kind == DirectiveKind::Decision).count(), 9);
     for text in ["Split W5-T12b", "there are 24 follow up task", "Ship v0.3.0", "W5-T11"] {
         assert!(sources.iter().all(|s| !s.text.contains(text)), "{text} is a fact, not a rule");
     }
@@ -151,7 +151,7 @@ fn memory_notes_import_with_a_copy_link_and_skip_retired_ones() {
     let roots = MemoryRoots::new(home.path(), &[project], &[]).unwrap();
     let sources = memory_sources(&roots, &DirectiveScope::space_root());
     assert_eq!(sources.len(), 2, "{sources:?}");
-    assert_eq!(sources[0].kind, DirectiveKind::Rule);
+    assert_eq!(sources[0].kind, DirectiveKind::Decision);
     assert_eq!(sources[0].text, "Never merge without review");
     assert_eq!(sources[1].kind, DirectiveKind::Decision);
     assert_eq!(sources[1].text, "Slots are a–f now.");

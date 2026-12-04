@@ -3219,7 +3219,7 @@ async fn overflow_encoded_handoff_revision(rig: &Rig) {
     }
     for n in 0..8 {
         rig.client.call(methods::PROPOSE_DIRECTIVE, json!({
-            "spaceId": SPACE, "scope": {"scope": "spaceRoot"}, "kind": "rule",
+            "spaceId": SPACE, "scope": {"scope": "spaceRoot"}, "kind": "decision",
             "topic": format!("historical.handoff.{n}"), "text": format!("Rule {n} {}", "a".repeat(330)),
             "operationId": format!("historical-handoff-directive-{n}"),
         })).await.unwrap();
@@ -3709,7 +3709,7 @@ async fn automatic_manager_replays_saved_command_after_directives_change_and_res
         rig.client.call(
             methods::PROPOSE_DIRECTIVE,
             json!({
-                "spaceId": SPACE, "scope": {"scope": "spaceRoot"}, "kind": "rule",
+                "spaceId": SPACE, "scope": {"scope": "spaceRoot"}, "kind": "decision",
                 "topic": topic, "text": text, "operationId": operation,
             }),
         )
@@ -11765,7 +11765,7 @@ async fn seed_slot_supersession(
             .client
             .call(
                 methods::PROPOSE_DIRECTIVE,
-                json!({ "spaceId": SPACE, "scope": { "scope": "spaceRoot" }, "kind": "rule",
+                json!({ "spaceId": SPACE, "scope": { "scope": "spaceRoot" }, "kind": "decision",
                         "topic": "cargo.slots", "text": text, "supersedes": supersedes, "operationId": op }),
             )
             .await
@@ -11792,7 +11792,7 @@ fn assert_successor_sees_the_supersession(
     let retired = prompt.find("Retired \u{2014} ignore this wording").expect("a Retired section");
     assert!(in_force < retired, "{prompt}");
     assert!(
-        prompt[in_force..retired].contains(&format!("{} [rule \u{b7} cargo.slots] {SLOT_RULE}", new.label)),
+        prompt[in_force..retired].contains(&format!("{} [decision \u{b7} cargo.slots] {SLOT_RULE}", new.label)),
         "{} is not under In force:\n{prompt}",
         new.label
     );
@@ -12165,7 +12165,7 @@ async fn a_set_over_the_revision_limit_records_nothing_and_keeps_the_hand_off_go
     for n in 0..61 {
         rig.client.call(
             methods::PROPOSE_DIRECTIVE,
-            json!({ "spaceId": SPACE, "scope": { "scope": "spaceRoot" }, "kind": "rule",
+            json!({ "spaceId": SPACE, "scope": { "scope": "spaceRoot" }, "kind": "decision",
                     "topic": format!("topic.{n}"), "text": format!("Rule number {n} stands."), "operationId": format!("bulk-{n}") }),
         ).await.unwrap();
     }

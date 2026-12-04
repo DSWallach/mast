@@ -951,7 +951,7 @@ async fn skip_review_rule_writes_no_approval() {
     assert_eq!((report.created, report.updated, report.resolved), (0, 0, 0));
     assert!(rig.open_cards().is_empty());
     let view = rig.host.directive_views(SPACE, now()).into_iter().find(|view| view.id == id).unwrap();
-    assert!(view.provisional && view.review.is_none(), "the row stays provisional and in force");
+    assert!(view.approved && view.undoable && view.review.is_none(), "the row stays undoable and in force");
     // Turning the rule off raises the card for the same rows.
     rig.set_skip_review("op-skip-2", false);
     assert_eq!(rig.pass().created, 1);

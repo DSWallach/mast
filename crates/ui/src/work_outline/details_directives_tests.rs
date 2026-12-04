@@ -238,7 +238,7 @@ fn rows_list_pending_first_and_keep_retired_ones_apart() {
 fn a_row_model_carries_everything_the_row_draws() {
     let rows = vec![view("b", "provisional"), view("d", "proposed")];
     let user = row_model(&rows[0], &rows, &env());
-    assert_eq!((user.label.as_str(), user.slug, user.kind), ("D-b", "provisional", "rule"));
+    assert_eq!((user.label.as_str(), user.slug, user.kind), ("D-b", "provisional", "decision"));
     assert_eq!(user.source.split(" \u{00b7} ").next(), Some("David (cited)"));
     assert_eq!(user.timer.as_ref().map(|chip| chip.kind), Some(model::TimerKind::Provisional));
     assert!(user.actions.has(RowAction::Approve) && user.actions.has(RowAction::Edit) && user.actions.has(RowAction::Reject));

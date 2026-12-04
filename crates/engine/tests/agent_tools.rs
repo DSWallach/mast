@@ -13904,7 +13904,7 @@ async fn a_cited_supersession_applies_at_once_and_a_retry_returns_the_same_direc
         .client
         .call(
             methods::PROPOSE_DIRECTIVE,
-            json!({ "spaceId": SPACE, "scope": { "scope": "spaceRoot" }, "kind": "rule",
+            json!({ "spaceId": SPACE, "scope": { "scope": "spaceRoot" }, "kind": "decision",
                     "topic": "cargo.slots", "text": PM_007, "operationId": "pm-007" }),
         )
         .await
@@ -13932,7 +13932,7 @@ async fn a_cited_supersession_applies_at_once_and_a_retry_returns_the_same_direc
     replacing["supersedes"] = json!(["D-1"]);
     let second = tool(&a.rig, &a.orchestrator, "directive_propose", replacing.clone()).await.unwrap();
     assert_eq!(second["status"], "active", "{second}");
-    assert_eq!(second["provisional"], true);
+    assert_eq!((second["approved"].as_bool(), second["provisional"].as_bool()), (Some(true), Some(false)), "{second}");
     assert!(second.get("sourceRejected").is_none(), "{second}");
     assert_eq!(second["label"], "D-2");
     let d3 = second["directiveId"].as_str().unwrap().to_owned();
@@ -13967,7 +13967,7 @@ async fn a_cited_supersession_applies_at_once_and_a_retry_returns_the_same_direc
         )
         .await
         .unwrap();
-    assert!(!directive(&a.rig, &d3).provisional);
+    assert!(directive(&a.rig, &d3).approved);
     let listed = a
         .rig
         .client
@@ -14010,12 +14010,12 @@ async fn a_forged_or_unverifiable_source_is_recorded_as_the_agents_own_proposal(
             args["sourceExcerpt"] = json!(excerpt);
         }
         let reply = tool(&a.rig, &a.orchestrator, "directive_propose", args).await.unwrap();
-        assert_eq!(reply["status"], "proposed", "{message}: {reply}");
-        assert_eq!(reply["provisional"], false, "{message}");
+        assert_eq!(reply["status"], "active", "{message}: {reply}");
+        assert_eq!((reply["approved"].as_bool(), reply["weight"].as_str()), (Some(false), Some("unapproved")), "{message}");
         assert!(reply["sourceRejected"].as_str().unwrap().contains(needle), "{message}: {reply}");
         let view = directive(&a.rig, reply["directiveId"].as_str().unwrap());
         assert_eq!(view.source, mast_proto::directives::DirectiveSource::Agent { chat_id: CHAT.into() });
-        assert!(!view.in_force());
+        assert!(view.unapproved());
     }
     // The real message with a matching excerpt is verified.
     let reply = tool(
@@ -14027,7 +14027,7 @@ async fn a_forged_or_unverifiable_source_is_recorded_as_the_agents_own_proposal(
     )
     .await
     .unwrap();
-    assert_eq!((reply["status"].as_str(), reply["provisional"].as_bool()), (Some("active"), Some(true)), "{reply}");
+    assert_eq!((reply["status"].as_str(), reply["approved"].as_bool()), (Some("active"), Some(true)), "{reply}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -14051,11 +14051,11 @@ async fn the_matcher_finds_pm_007_against_the_space_root_slot_rule() {
     assert_eq!(conflict["id"], instruction.as_str());
     assert_eq!(conflict["kind"], "instruction");
     assert!(conflict["reasons"].as_array().unwrap().contains(&json!("quantities")), "{conflict}");
-    // Keeping both records it as an agent proposal, not in force.
+    // Keeping both records it as an unapproved agent directive.
     let mut both = args;
     both["coexists"] = json!(true);
     let kept = tool(&a.rig, &a.orchestrator, "directive_propose", both).await.unwrap();
-    assert_eq!(kept["status"], "proposed", "{kept}");
+    assert_eq!((kept["status"].as_str(), kept["approved"].as_bool()), (Some("active"), Some(false)), "{kept}");
     assert_eq!(kept["conflicts"][0]["id"], instruction.as_str());
 }
 
@@ -14079,7 +14079,7 @@ async fn verifiers_get_no_directive_tools_and_workers_record_copies() {
         &a.rig,
         &a.planner,
         "directive_propose",
-        json!({ "text": "Planning notes go in the plan artifact.", "kind": "preference", "idempotencyKey": "pref" }),
+        json!({ "text": "Planning notes go in the plan artifact.", "kind": "decision", "idempotencyKey": "pref" }),
     )
     .await
     .unwrap();
@@ -14105,7 +14105,7 @@ async fn a_citation_must_state_the_directive_and_may_not_widen_it() {
         .call(
             methods::PROPOSE_DIRECTIVE,
             json!({ "spaceId": SPACE, "scope": { "scope": "workItem", "workItemId": a.p.planning },
-                    "kind": "rule", "topic": "cargo.slots", "text": PM_007, "operationId": "pm-007" }),
+                    "kind": "decision", "topic": "cargo.slots", "text": PM_007, "operationId": "pm-007" }),
         )
         .await
         .unwrap();
@@ -14131,7 +14131,7 @@ async fn a_citation_must_state_the_directive_and_may_not_widen_it() {
     ];
     for (case, args, needle) in adverse {
         let reply = tool(&a.rig, &a.orchestrator, "directive_propose", args).await.unwrap();
-        assert_eq!(reply["status"], "proposed", "{case}: {reply}");
+        assert_eq!((reply["status"].as_str(), reply["approved"].as_bool()), (Some("active"), Some(false)), "{case}: {reply}");
         assert!(reply["sourceRejected"].as_str().unwrap().contains(needle), "{case}: {reply}");
     }
     assert!(directive(&a.rig, &narrow).in_force(), "nothing provisional replaced the approved rule");
@@ -14145,7 +14145,7 @@ async fn a_citation_must_state_the_directive_and_may_not_widen_it() {
     )
     .await
     .unwrap();
-    assert_eq!((stated["status"].as_str(), stated["provisional"].as_bool()), (Some("active"), Some(true)), "{stated}");
+    assert_eq!((stated["status"].as_str(), stated["approved"].as_bool()), (Some("active"), Some(true)), "{stated}");
 
     // The wider replacement waits for the user, and their approval applies it.
     let pending = tool(&a.rig, &a.orchestrator, "directive_propose", propose(SLOTS_A_F, "m-mixed", json!({ "supersedes": [narrow] }), "bad-wider"))

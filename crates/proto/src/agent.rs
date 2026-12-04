@@ -2026,9 +2026,10 @@ pub mod agent_tools {
             tool: tools::DIRECTIVE_PROPOSE,
             required: &[p("text", "the directive, imperative, at most 400 characters"), KEY_CREATE],
             optional: &[
-                p("kind", "rule (default), decision, or preference"),
+                p("kind", "decision (default), focus, task, or override"),
                 p("topic", "lowercase slug such as cargo.slots"),
                 p("scope", "project (default), item, or spaceRoot"),
+                p("overrides", "override only, required: {instructionId} or {quote, scope?} naming the instruction it overrides"),
                 p("sourceMessageId", "the user's own message in this chat that states it"),
                 p("sourceExcerpt", "words quoted from that message; defaults to its start"),
                 p("supersedes", "directive ids or labels (D-7) it replaces"),
