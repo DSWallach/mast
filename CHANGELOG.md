@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.3.15]
+
+- Daily Briefing: the Space status section now reads the Space Manager (`space-manager-v1`) instead of each project's Manager. It shows the Space Manager's `space-status` summary and one line per project (state, items done, first blocker, open actions, quiet since, last digest time; capped at 20). Its asks are the Space Manager's asks that are still open Required Actions, matched by `dedupeKey` and linked to that action's card. Only revisions published by a chat that holds or held the Space's Space Manager role count. A later edit by any other chat never hides the last genuine revision. A Space with the Space Manager on but no status yet shows "Space Manager on; no Space status yet". A Space without an enabled Space Manager has no Space status section. The Daily Briefing is still off until `briefing-v1` is advertised.
+- Daily Briefing: the live-edge `registry_edge` test (`briefing_rows_converge_through_a_real_registry_do`) is deferred until an edge running `AUTH_MODE=dev` is available. It must pass before `briefing-v1` is advertised.
+
 ## [0.3.14]
 
 - **Daily Briefing (groundwork, not yet turned on).** This release carries the Daily Briefing's data model, writer, assembler and settings RPC, but nothing writes briefing rows until the `briefing-v1` capability is advertised, after the sync service is verified with the new row kinds. Until then the RPC refuses changes with "The Daily Briefing is not enabled yet." and reads still answer. The entries below describe what turns on with it.

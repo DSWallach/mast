@@ -299,7 +299,7 @@ When a bound task's execution device has not been seen since before a run was du
 
 ### 8.4 Space status section (optional source)
 
-When the Space has a Space Manager (Manager-UI) and **Include Space status** is on, the edition adds a **Space status** section from the `manager-status`/`space-status` artifact, read with the existing `BriefingKind::ManagerStatus` lookup. It shows the summary, its asks (deduped by `dedupe_key`) and one compact line per project. It is drawn with the same row components as the other sections; the project rows have status badges, not tone edges.
+When the Space has an enabled Space Manager (`space-manager-v1`) and **Include Space status** is on, the edition adds a **Space status** section from the Space Manager's `space-status` artifact (typed JSON on the Space root). Only revisions published by a chat in the Space Manager role's chain count. It shows the summary, the asks that are still open Required Actions (matched by `dedupe_key`) and one compact line per project. (0.3.14 built this section from the per-project Managers' `manager-status` records; 0.3.15 switched it to the Space Manager.) It is drawn with the same row components as the other sections; the project rows have status badges, not tone edges.
 
 ### 8.5 Provisional view (deferred)
 
