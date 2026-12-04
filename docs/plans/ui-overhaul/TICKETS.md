@@ -141,7 +141,7 @@ The first T1 and T2 workers ran in-session and stopped at a session restart. The
 ## Follow-ups (batched; one branch, one review, one landing)
 
 - **T1 iOS/bridge leftovers:** done inside T1 under D-69 (64fcbc968).
-- **T1b · single-variant `UiStyleId` plumbing (D-69):** remove the now one-variant `UiStyleId` and its plumbing (about 130 references in 27 files, plus the style field in the settings and style-overrides schema, keeping a safe load of old files) and the unused `_` parameters T1 left. This must wait until T3 and T4 have merged, because they edit the same files. Reviewer: Sonnet high.
+- ~~**T1b · single-variant `UiStyleId` plumbing (D-69):** remove the now one-variant `UiStyleId` and its plumbing (about 130 references in 27 files, plus the style field in the settings and style-overrides schema, keeping a safe load of old files) and the unused `_` parameters T1 left. This must wait until T3 and T4 have merged, because they edit the same files. Reviewer: Sonnet high.~~ Done in FU-C (`work/uio-fu-c-t1b`).
 - **T1 Swift check:** the iOS changes in T1 haven't been built (there is no Swift on Linux). They need a build and a simulator check on a Mac before the PR to main.
 - **T2 nits:** hover reopens the pop-up after Esc or ←; the placeholder says "items and chats"; `MoveUnder::has_choice` is unused; the pop-up keeps keyboard focus while other rows are hovered.
 - **T12a docs (fold into T12 phase B):** the `CheckLivingDocDriftParams` doc in crates/proto/src/project_document_inventory.rs and the "Check drift now" bullet in IMPLEMENTATION.md still say Space-folder HEAD. Correct both to the last landed commit.

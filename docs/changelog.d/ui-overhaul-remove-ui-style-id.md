@@ -1,0 +1,1 @@
+- UI: the internal style setting left over from the Industrial and Horizon removal is gone. Mast no longer writes `uiStyle` to `ui-settings.json`; an older file that still has it loads as before, and the value only picks the layout when the file has no `uiLayout`. Preview labels now read `{layout} · {theme}`, and the gallery no longer shows a style chip.
