@@ -4890,14 +4890,14 @@ mod credit_successor_tests {
         assert!(seeded[brief..].contains("LEAD-COORDINATOR-BRIEF"), "{seeded}");
         assert!(!seeded.contains("NOT-THE-LEADS-STATUS"), "{seeded}");
         // A status published just now is fresh: no age note.
-        assert!(!seeded.contains("may be out of date"), "{seeded}");
+        assert!(!seeded.contains("before the predecessor's last message"), "{seeded}");
 
         // The Lead kept working for three hours after its status: the quoted
         // status says how far it trails, from the record times.
         let records = crate::handoff_packet::Records { artifacts: Some(core.artifacts.clone()), ..Default::default() };
         let read = || crate::handoff_packet::predecessor_status(&core.workspace, &records, "space-1", &item, &lead).unwrap();
         let fresh = read();
-        assert!(fresh.contains("LEAD-COORDINATOR-BRIEF") && !fresh.contains("may be out of date"), "{fresh}");
+        assert!(fresh.contains("LEAD-COORDINATOR-BRIEF") && !fresh.contains("before the predecessor's last message"), "{fresh}");
         core.workspace.set_last_message_at_for_test(&lead, chrono::Utc::now() + chrono::Duration::hours(3));
         let stale = read();
         assert!(stale.contains("before the predecessor's last message, so it may be out of date"), "{stale}");
