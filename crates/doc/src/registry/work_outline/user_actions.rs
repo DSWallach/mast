@@ -42,6 +42,9 @@ use mast_proto::work_outline_user_actions::{
 use serde_json::{Value, json};
 
 use super::instructions::{NewInstruction, check_instruction_text, checked_source};
+
+/// The refusal for an approval that left out `approvedText`.
+pub const APPROVED_TEXT_REQUIRED: &str = "approvedText is required: pass the instruction text to approve (the proposal's text, or your edit of it), e.g. {\"op\":\"approveWorkItemInstructionProposal\",\"proposalId\":\"<id>\",\"approvedText\":\"<text>\",\"operationId\":\"<uuid>\"}";
 use super::materialize::{actor_field, decode_instruction, i64_field, space_of, str_field};
 use super::*;
 
@@ -1330,6 +1333,14 @@ impl RegistryDoc {
             .instruction_proposal(&p.proposal_id)
             .ok_or_else(|| not_found("Proposal not found"))?;
         self.require_space(&proposal.space_id)?;
+        // `approvedText` defaults to empty on the wire: name the missing
+        // field rather than reporting an instruction without text.
+        if proposal.action != ProposalAction::Remove
+            && proposal.status != InstructionProposalStatus::Approved
+            && p.approved_text.trim().is_empty()
+        {
+            return Err(invalid(APPROVED_TEXT_REQUIRED));
+        }
         if proposal.target.scope == ProposalTargetScope::ChildTemplate {
             return self.approve_template_instruction_proposal(p, &proposal, actor, now_ms);
         }

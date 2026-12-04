@@ -351,7 +351,7 @@ pub(super) fn work_outline_catalog() -> Vec<ToolDef> {
                 "commit": { "type": "string" },
                 "reason": { "type": "string" },
                 "owner": { "type": "string", "description": "Owner item." },
-                "linkedReqIds": { "type": "array", "items": { "type": "string" }, "description": "Plan REQ ids; [] clears." },
+                "linkedReqIds": { "type": "array", "maxItems": 64, "items": { "type": "string" }, "description": "Plan REQ ids, at most 64; [] clears." },
                 "watchGlobs": { "type": "array", "items": { "type": "string" }, "description": "Repo globs." },
                 "projectId": { "type": "string", "description": "Defaults to your project." },
                 "idempotencyKey": turn_idempotency_key_schema()
@@ -472,7 +472,7 @@ pub(super) fn work_outline_catalog() -> Vec<ToolDef> {
                     "workItemId": { "type": "string", "description": "Defaults to your chat's item." },
                     "status": { "type": "string", "enum": ["active", "completed"] },
                     "waitingUntil": { "type": ["integer", "null"], "description": "Unix milliseconds, or null to clear." },
-                    "waitingReason": { "type": ["string", "null"], "description": "Short reason, or null to clear." },
+                    "waitingReason": { "type": ["string", "null"], "maxLength": 200, "description": "Short reason, at most 200 characters, or null to clear." },
                     "idempotencyKey": optional_idempotency_key_schema()
                 },
                 "required": [],
@@ -955,9 +955,9 @@ pub(super) fn directive_catalog() -> Vec<ToolDef> {
             name: agent_tool_names::DIRECTIVE_PROPOSE,
             description: "Record a rule, decision or preference the user stated. Cite their message (sourceMessageId); list what it replaces (supersedes).",
             input_schema: json!({"type":"object","properties":{
-                "text":{"type":"string"},
+                "text":{"type":"string","maxLength":400},
                 "kind":{"type":"string","enum":["rule","decision","preference"]},
-                "topic":{"type":"string"},
+                "topic":{"type":"string","maxLength":64,"description":"Lowercase slug (a-z, 0-9, . _ -) such as cargo.slots."},
                 "scope":{"type":"string","enum":["project","item","spaceRoot"]},
                 "sourceMessageId":{"type":"string"},
                 "sourceExcerpt":{"type":"string"},

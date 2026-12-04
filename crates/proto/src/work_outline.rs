@@ -1861,9 +1861,11 @@ pub struct CreateWorkItemResult {
 
 /// The editable subset of a work item. `title`, `status`, and
 /// `inheritParentInstructions` are "absent = unchanged"; `description` is
-/// tri-state (absent = unchanged, `null` = clear, value = set).
+/// tri-state (absent = unchanged, `null` = clear, value = set). Unknown
+/// fields are refused, naming the field and the accepted ones: a change that
+/// was silently dropped looked like it had applied.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WorkItemChanges {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
@@ -1915,9 +1917,10 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
-/// `updateWorkItem`.
+/// `updateWorkItem`. Every change goes under `changes`; any other top-level
+/// field is refused.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UpdateWorkItemParams {
     pub work_item_id: String,
     #[serde(default)]
@@ -3262,6 +3265,22 @@ mod tests {
                 state
             );
         }
+    }
+
+    #[test]
+    fn update_work_item_refuses_unknown_fields_and_names_the_accepted_ones() {
+        let top = serde_json::json!({"op":"updateWorkItem","workItemId":"i","operationId":"o",
+            "inheritParentInstructions":false});
+        let error = serde_json::from_value::<WorkOutlineMutation>(top).unwrap_err().to_string();
+        assert!(error.contains("unknown field `inheritParentInstructions`"), "{error}");
+        assert!(error.contains("`changes`"), "{error}");
+        let nested = serde_json::json!({"op":"updateWorkItem","workItemId":"i","operationId":"o",
+            "changes":{"patch":{"title":"x"}}});
+        let error = serde_json::from_value::<WorkOutlineMutation>(nested).unwrap_err().to_string();
+        assert!(error.contains("unknown field `patch`") && error.contains("`inheritParentInstructions`"), "{error}");
+        let good = serde_json::json!({"op":"updateWorkItem","workItemId":"i","operationId":"o",
+            "changes":{"inheritParentInstructions":false}});
+        assert!(serde_json::from_value::<WorkOutlineMutation>(good).is_ok());
     }
 
     #[test]

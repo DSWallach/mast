@@ -8224,6 +8224,19 @@ async fn assistant_management_errors_list_valid_methods_and_variants() {
         unknown_op.contains("applyContainerTemplate"),
         "{unknown_op}"
     );
+    assert!(unknown_op.contains("Guide entry WorkOutlineMutate (work outline)"), "{unknown_op}");
+    // A missing field points at the method's guide entry and the call shape.
+    let missing = tool(&rig, lease.token(), name, json!({"method":"WatchWorkOutline", "params":{}}))
+        .await
+        .unwrap_err();
+    assert!(missing.contains("missing field `spaceId`"), "{missing}");
+    assert!(missing.contains("params: {\"spaceId\":\"SPACE\"}"), "{missing}");
+    assert!(missing.contains("operationId is a fresh UUID"), "{missing}");
+    // A top-level field outside method/params/view names the call shape.
+    let outer = tool(&rig, lease.token(), name, json!({"method":"WatchWorkOutline", "spaceId":"s"}))
+        .await
+        .unwrap_err();
+    assert!(outer.contains("unknown field `spaceId`") && outer.contains("Call as {"), "{outer}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

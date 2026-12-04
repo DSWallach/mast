@@ -2074,7 +2074,7 @@ pub mod agent_tools {
         ToolUsage {
             tool: tools::SET_STATUS,
             required: &[],
-            optional: &[p("status", "active or completed"), p("waitingUntil", "Unix milliseconds or null"), p("waitingReason", "short reason or null"), p("workItemId", "defaults to your chat's item"), p("idempotencyKey", "derived when omitted (per turn for a waiting change)")],
+            optional: &[p("status", "exactly active or completed"), p("waitingUntil", "Unix milliseconds or null"), p("waitingReason", "short reason, at most 200 characters, or null"), p("workItemId", "defaults to your chat's item"), p("idempotencyKey", "derived when omitted (per turn for a waiting change)")],
             example: r#"{"status": "completed"}"#,
         },
         ToolUsage {
@@ -2088,7 +2088,7 @@ pub mod agent_tools {
                     "ask, review, approve, choose, handoff, or notice; defaults to ask",
                 ),
                 p("priority", "blocking, normal, or fyi"),
-                p("links", "up to eight labeled targets"),
+                p("links", "up to eight {label (at most 40 characters), target}; target is {type: artifact, id}, {type: file, path, line?}, {type: diff, branch?}, {type: pr, url}, {type: chat, id} or {type: url, url}"),
                 p("facts", "up to eight labeled values"),
                 p("options", "choices with id, label, optional detail (the consequence), and optional recommended (mark one)"),
                 p("detail", "context for the user"),
@@ -2212,7 +2212,7 @@ pub mod agent_tools {
             required: &[p("text", "the directive, imperative, at most 400 characters")],
             optional: &[
                 p("kind", "rule (default), decision, or preference"),
-                p("topic", "lowercase slug such as cargo.slots"),
+                p("topic", "lowercase slug (a-z, 0-9, dot, dash, underscore), at most 64 characters, such as cargo.slots"),
                 p("scope", "project (default), item, or spaceRoot"),
                 p("sourceMessageId", "the user's own message in this chat that states it"),
                 p("sourceExcerpt", "words quoted from that message; defaults to its start"),
@@ -2232,7 +2232,7 @@ pub mod agent_tools {
                 p("commit", "exempt: the SHA that lands"),
                 p("reason", "exempt: why no doc update is needed"),
                 p("owner", "owner item in the project"),
-                p("linkedReqIds", "plan REQ ids; [] clears"),
+                p("linkedReqIds", "plan REQ ids, at most 64; [] clears"),
                 p("projectId", "defaults to your project"),
                 KEY_TURN,
             ],
