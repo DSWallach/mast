@@ -46,10 +46,10 @@ pub fn operations() -> Value {
         "WatchSidebarPreferences": {"section":"sidebar", "params":{}},
         "Mutate": mutations,
         "ScheduledTasks": scheduled_tasks,
-        "Briefing": {"section":"daily briefing", "notes":"Settings of the Global briefing or a Space's. setSettings replaces the whole settings; start from settings. setBinding runs on the task's device (targetDeviceId) and is the only way a task feeds a briefing; omit target to unbind.", "examples":[
+        // Reads only until `briefing-v1` is advertised: writes are refused
+        // (BRIEFING_NOT_ENABLED). Add setSettings / setBinding back then.
+        "Briefing": {"section":"daily briefing", "notes":"Read the settings of the Global briefing or a Space's, and which tasks feed a briefing. Changing them is not available yet.", "examples":[
             {"action":"settings", "briefing":"space:SPACE"},
-            {"action":"setSettings", "settings":{"scope":{"kind":"space", "homeDeviceId":"DEVICE", "spaceId":"SPACE"}, "enabled":true, "includeSpaceStatus":true, "includeInGlobal":true}},
-            {"action":"setBinding", "taskId":"TASK", "target":{"kind":"global"}},
             {"action":"bindings", "briefing":"global"}
         ]},
         "WatchWorkOutline": {"section":"work outline", "params":{"spaceId":"SPACE"}},

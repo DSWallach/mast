@@ -172,6 +172,13 @@ pub mod capabilities {
     /// assembler land: advertising it earlier would promise rows nobody writes.
     pub const BRIEFING_V1: &str = "briefing-v1";
 
+    /// Whether this build writes Daily Briefing rows at all: only once
+    /// [`BRIEFING_V1`] is advertised in [`CURRENT`], so a build that lands
+    /// before the edge is verified syncs no briefing rows.
+    pub fn briefing_enabled() -> bool {
+        CURRENT.contains(&BRIEFING_V1)
+    }
+
     /// Per-harness token: `work-outline-instruction-envelope-v1/<harness>`,
     /// where `<harness>` is the harness id's wire spelling (`claude-code`,
     /// `codex`, ...).

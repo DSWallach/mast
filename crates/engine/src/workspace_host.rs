@@ -271,7 +271,15 @@ struct WorkspaceHostInner {
     /// whole truth, so local writes settle into it instead of queueing
     /// forever (see `RegistryDoc::settle_pending_locally`).
     local_authority: std::sync::atomic::AtomicBool,
+    /// Whether briefing rows may be written (`briefing-v1` advertised; see
+    /// [`BRIEFING_NOT_ENABLED`]).
+    briefing_writes: std::sync::atomic::AtomicBool,
 }
+
+/// The refusal for any briefing row write while this build does not
+/// advertise `briefing-v1`: until the edge is verified, nothing writes
+/// briefing rows, so nothing of them syncs.
+pub const BRIEFING_NOT_ENABLED: &str = "The Daily Briefing is not enabled yet.";
 
 /// "This peer is alive" callback (device id) — see `WorkspaceHost::set_peer_alive_hook`.
 pub type PeerAliveHook = Arc<dyn Fn(&str) + Send + Sync>;
@@ -556,6 +564,7 @@ impl WorkspaceHost {
                 doc_debt: Mutex::new(None),
                 approval_proposals: Default::default(),
                 local_authority: std::sync::atomic::AtomicBool::new(local_authority),
+                briefing_writes: std::sync::atomic::AtomicBool::new(mast_proto::capabilities::briefing_enabled()),
             }),
         };
         // Persist immediately: after this boot the migration source is never
@@ -2346,12 +2355,28 @@ impl WorkspaceHost {
         index: std::collections::BTreeMap<String, serde_json::Value>,
         value: &T,
     ) -> Result<bool, String> {
+        if !self.briefing_writes_enabled() {
+            return Err(BRIEFING_NOT_ENABLED.into());
+        }
         self.mutate(|doc| doc.put_briefing_row(kind, id, index, value).map_err(|error| error.to_string()))
     }
 
-    /// Delete a briefing row and its parts. `false` when it was not live.
+    /// Delete a briefing row and its parts. `false` when it was not live,
+    /// or while briefing writes are off.
     pub(crate) fn delete_briefing_row(&self, kind: &str, id: &str) -> bool {
-        self.mutate(|doc| doc.delete_briefing_row(kind, id))
+        self.briefing_writes_enabled() && self.mutate(|doc| doc.delete_briefing_row(kind, id))
+    }
+
+    /// Whether this host writes briefing rows ([`BRIEFING_NOT_ENABLED`]).
+    pub fn briefing_writes_enabled(&self) -> bool {
+        self.inner.briefing_writes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Turn briefing writes on or off for this host (tests run the writer
+    /// before `briefing-v1` is advertised).
+    #[cfg(test)]
+    pub(crate) fn set_briefing_writes(&self, on: bool) {
+        self.inner.briefing_writes.store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Change marker of the briefing rows.

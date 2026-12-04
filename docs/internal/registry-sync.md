@@ -210,7 +210,9 @@ settings row, so the new home's retention sweep covers the old editions.
 
 **Edge precondition.** As with `chatPurges`, the deployed edge must accept and
 converge these unknown row kinds before `briefing-v1` is advertised. Until then
-the capability stays off and nothing in the UI writes settings.
+the capability stays off and nothing writes these rows: `WorkspaceHost::put_briefing_row`
+and `delete_briefing_row` refuse while `capabilities::briefing_enabled()` is
+false, so the RPC, the feed writer, the assembler and the sweeps are all inert.
 
 Protocol-level acceptance is covered by `briefing_rows_cross_the_room_and_reassemble`
 (`crates/sync/tests/registry_client.rs`): all four kinds, a chunked edition

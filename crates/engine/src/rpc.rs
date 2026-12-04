@@ -100,6 +100,13 @@ use wire_parameters::*;
 /// [`EngineRpc::handle`] costs stack on every RPC, twice when the assistant
 /// bridge re-enters `handle`. Awaiting the box keeps only a pointer there.
 #[inline(never)]
+fn boxed_future<'a, T, Fut>(make: impl FnOnce() -> Fut) -> std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>
+where
+    Fut: std::future::Future<Output = T> + Send + 'a,
+{
+    Box::pin(make())
+}
+
 /// The `Briefing` RPC, off the handler's frame (see the STACK RULE on
 /// `handle`) and off the async workers (registry reads and writes block).
 fn briefing_request(
@@ -124,13 +131,6 @@ fn briefing_request(
         .await
         .map_err(|e| e.to_string())?
     })
-}
-
-fn boxed_future<'a, T, Fut>(make: impl FnOnce() -> Fut) -> std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>
-where
-    Fut: std::future::Future<Output = T> + Send + 'a,
-{
-    Box::pin(make())
 }
 
 const FILE_SEARCH_RPC_TIMEOUT: Duration = Duration::from_secs(6);

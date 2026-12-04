@@ -518,6 +518,7 @@ fn host() -> (tempfile::TempDir, WorkspaceHost) {
         },
     )
     .unwrap();
+    host.set_briefing_writes(true);
     (dir, host)
 }
 
@@ -833,6 +834,9 @@ async fn the_briefing_rpc_reads_and_writes_settings_and_bindings() {
     assert!(call(json!({"action": "setSettings", "settings": bad_ready})).is_err());
     let no_space = BriefingSettings::new(BriefingScope::Space { home_device_id: "dev".into(), space_id: "gone".into() });
     assert!(call(json!({"action": "setSettings", "settings": no_space})).is_err());
+    let unknown_home = BriefingSettings::new(BriefingScope::Space { home_device_id: "ghost".into(), space_id: "sp".into() });
+    let refused = call(json!({"action": "setSettings", "settings": unknown_home})).unwrap_err();
+    assert!(refused.contains("no registered device"), "{refused}");
 
     let target = json!({"kind": "space", "homeDeviceId": "dev", "spaceId": "sp"});
     let bound = call(json!({"action": "setBinding", "taskId": "t1", "target": target})).unwrap();
@@ -848,4 +852,55 @@ async fn the_briefing_rpc_reads_and_writes_settings_and_bindings() {
     call(json!({"action": "setBinding", "taskId": "t1"})).unwrap();
     let binding: BriefingBinding = ws.briefing_row(KIND_BRIEFING_BINDING, "dev/t1").unwrap().unwrap();
     assert_eq!(binding.target, BindingTarget::None);
+}
+
+/// Until `briefing-v1` is advertised, nothing writes briefing rows: the RPC
+/// refuses settings and bindings, a pass writes and sweeps nothing, and
+/// reads still answer.
+#[tokio::test]
+async fn briefing_writes_are_refused_until_briefing_v1_is_advertised() {
+    use mast_proto::briefing::BriefingRequest;
+    use crate::workspace_host::BRIEFING_NOT_ENABLED;
+    let (_dir, ws) = host();
+    ws.set_briefing_writes(false);
+    let now = et("09:00");
+    let tasks = || -> Result<Vec<ScheduledTask>, String> { Ok(vec![]) };
+    let settings = BriefingSettings::new(BriefingScope::Global);
+    let refused = handle_request(&ws, &tasks, BriefingRequest::SetSettings { settings: settings.clone() }, now);
+    assert_eq!(refused.unwrap_err(), BRIEFING_NOT_ENABLED);
+    let refused = handle_request(
+        &ws,
+        &tasks,
+        BriefingRequest::SetBinding { task_id: "t1".into(), target: BindingTarget::None, after: vec![], always_full: false },
+        now,
+    );
+    assert_eq!(refused.unwrap_err(), BRIEFING_NOT_ENABLED);
+    assert_eq!(ws.put_briefing_row(KIND_BRIEFING_SETTINGS, "global", BTreeMap::new(), &settings).unwrap_err(), BRIEFING_NOT_ENABLED);
+    assert!(handle_request(&ws, &tasks, BriefingRequest::Settings { briefing: "global".into() }, now).is_ok());
+    assert!(handle_request(&ws, &tasks, BriefingRequest::Bindings { briefing: None }, now).is_ok());
+
+    // A row written while enabled is neither swept nor deleted once off.
+    ws.set_briefing_writes(true);
+    ws.put_briefing_row(KIND_BRIEFING_SETTINGS, "global", BTreeMap::new(), &settings).unwrap();
+    ws.set_briefing_writes(false);
+    assert!(!ws.delete_briefing_row(KIND_BRIEFING_SETTINGS, "global"));
+    let before = ws.briefing_generation();
+    let runs = |_: &str, _: i64, _: i64| -> Vec<ScheduledRun> { Vec::new() };
+    let report = |_: &str, _: u32| -> Option<String> { None };
+    let last = |_: &str| -> Option<String> { None };
+    let sources = make_sources(vec![], &runs, &report, &last);
+    let mut state = PassState::default();
+    assert_eq!(run_pass(&ws, &sources, &mut state, now + 2 * RETENTION_EVERY_MS), PassReport::default());
+    assert_eq!(ws.briefing_generation(), before);
+    assert!(ws.briefing_row::<BriefingSettings>(KIND_BRIEFING_SETTINGS, "global").unwrap().is_some());
+}
+
+#[test]
+fn an_edition_with_only_a_space_status_section_is_written() {
+    let now = et("09:00");
+    let mut edition = assemble_with(&[], &[], &[], now);
+    assert!(!has_content(&edition));
+    edition.space_status =
+        Some(mast_proto::briefing::SpaceStatusSection { artifact: None, summary: "1 managed project; no status record yet".into(), project_lines: vec![] });
+    assert!(has_content(&edition));
 }

@@ -310,8 +310,15 @@ pub fn space_line(edition: &BriefingEdition) -> String {
 
 /// Add one row per Space to the Global edition, and each Space's open asks
 /// to its asks (deduplicated by key). `asks_open` counts across all of them.
-/// Pure.
-pub fn roll_up(global: &mut BriefingEdition, spaces: Vec<SpaceInput>) {
+/// A Required Action ask counts only while its request is still unresolved
+/// in `requests`: a stored edition (an offline home's especially) can lag
+/// behind a resolution. Pure.
+pub fn roll_up(global: &mut BriefingEdition, spaces: Vec<SpaceInput>, requests: &[UserActionRequestView]) {
+    let unresolved: HashSet<&str> = requests.iter().filter(|r| r.is_unresolved()).map(|r| r.id.as_str()).collect();
+    let still_open = |ask: &EditionAsk| match &ask.source {
+        AskSource::RequiredAction { request_id, .. } => unresolved.contains(request_id.as_str()),
+        _ => true,
+    };
     let mut keys: HashSet<String> = global.asks.iter().map(|a| a.key.clone()).collect();
     let date = global.edition_date;
     let mut rows = Vec::new();
@@ -332,7 +339,7 @@ pub fn roll_up(global: &mut BriefingEdition, spaces: Vec<SpaceInput>) {
                 row.edition_date = edition.edition_date;
                 row.line = space_line(edition);
                 row.counts = edition.counts;
-                for ask in edition.asks.iter().filter(|a| a.state == AskState::Open) {
+                for ask in edition.asks.iter().filter(|a| a.state == AskState::Open && still_open(a)) {
                     if !row.ask_keys.contains(&ask.key) {
                         row.ask_keys.push(ask.key.clone());
                     }

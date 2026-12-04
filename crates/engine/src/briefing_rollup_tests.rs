@@ -195,7 +195,8 @@ fn the_roll_up_has_one_row_per_space_and_counts_asks_once() {
     a.sections = vec![section("t1", "Two PRs merged\nmore"), section("t2", "x")];
     a.headline = Some(TaskRef::new("dev", "t1"));
     a.counts = EditionCounts { reported: 2, failed: 1, ..Default::default() };
-    let mut b = edition_with(&[("a1", AskState::Open)]);
+    // "done" was resolved after the offline home stored its edition.
+    let mut b = edition_with(&[("a1", AskState::Open), ("done", AskState::Open)]);
     b.edition_date = date() - Duration::days(2);
     b.sections = vec![section("t3", "y"), section("t4", "z"), section("t5", "w")];
     b.counts = EditionCounts { reported: 1, missing: 2, ..Default::default() };
@@ -206,6 +207,7 @@ fn the_roll_up_has_one_row_per_space_and_counts_asks_once() {
             space_input("sa", "Alpha", Some(a), false),
             space_input("sc", "Gamma", None, false),
         ],
+        &[request("shared", "x", None, true), request("a1", "x", None, true), request("done", "x", None, false)],
     );
     let rows: Vec<(&str, &str, bool)> = global.spaces.iter().map(|r| (r.space_id.as_str(), r.line.as_str(), r.home_offline)).collect();
     assert_eq!(rows, [("sa", "Two PRs merged", false), ("sb", "1 of 3 reported", true), ("sc", "No edition yet", false)]);
@@ -213,6 +215,7 @@ fn the_roll_up_has_one_row_per_space_and_counts_asks_once() {
     assert_eq!(global.spaces[0].counts.failed, 1);
     assert_eq!(global.spaces[1].edition_date, date() - Duration::days(2));
     assert_eq!(global.spaces[1].counts.missing, 2);
+    assert_eq!(global.spaces[1].ask_keys, ["a1"]);
     assert_eq!(global.spaces[2].edition_date, date());
     assert_eq!(global.asks.iter().map(|a| a.key.as_str()).collect::<Vec<_>>(), ["shared", "a1"]);
     assert_eq!(global.counts.asks_open, 2);

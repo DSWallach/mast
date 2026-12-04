@@ -333,6 +333,10 @@ fn check_settings(workspace: &WorkspaceHost, settings: &BriefingSettings) -> Res
         if home_device_id.is_empty() {
             return Err("a Space briefing needs its home device".into());
         }
+        let devices = workspace.read_devices().map_err(|e| e.to_string())?;
+        if !devices.iter().any(|d| &d.id == home_device_id) {
+            return Err(format!("no registered device {home_device_id}"));
+        }
         let spaces = workspace.read_spaces().map_err(|e| e.to_string())?;
         if !spaces.iter().any(|s| &s.id == space_id) {
             return Err(format!("no Space {space_id}"));
@@ -363,6 +367,11 @@ pub fn handle_request(
     now: i64,
 ) -> Result<Value, String> {
     use mast_proto::briefing::{BriefingBindingsReply, BriefingRequest, BriefingSettingsReply};
+    if matches!(request, BriefingRequest::SetSettings { .. } | BriefingRequest::SetBinding { .. })
+        && !workspace.briefing_writes_enabled()
+    {
+        return Err(crate::workspace_host::BRIEFING_NOT_ENABLED.into());
+    }
     match request {
         BriefingRequest::Settings { briefing } => {
             let scope = scope_of_key(workspace, &briefing)?;
@@ -1272,7 +1281,7 @@ fn write_editions(workspace: &WorkspaceHost, sources: &Sources<'_>, state: &mut 
             if settings.include_space_status {
                 add_space_status(workspace, sources, state, &scope, tz, date == today, stored.as_ref(), &mut edition);
             }
-            if stored.is_none() && edition.sections.is_empty() && edition.not_running.is_empty() && edition.asks.is_empty() {
+            if stored.is_none() && !has_content(&edition) {
                 continue;
             }
             if stored.as_ref().is_some_and(|s| same_edition(s, &edition)) {
@@ -1290,6 +1299,12 @@ fn write_editions(workspace: &WorkspaceHost, sources: &Sources<'_>, state: &mut 
             }
         }
     }
+}
+
+/// Whether a new edition has anything to show: a section, a not-running
+/// line, an ask, or (alone is enough) the Space status section.
+fn has_content(edition: &BriefingEdition) -> bool {
+    !edition.sections.is_empty() || !edition.not_running.is_empty() || !edition.asks.is_empty() || edition.space_status.is_some()
 }
 
 /// Add the Space status section (§8.4) to a Space edition. Today's edition
@@ -1339,8 +1354,9 @@ pub fn global_edition(workspace: &WorkspaceHost, date: Option<NaiveDate>, now: i
     let settings = settings_of(workspace, &scope).unwrap_or_else(|| BriefingSettings::new(scope.clone()));
     let tz = parse_tz(settings.timezone.as_deref()).unwrap_or_else(local_tz);
     let date = date.unwrap_or_else(|| date_in(now, tz));
-    let mut edition = assemble_from_registry(workspace, &scope, &settings, tz, date, &all_required_actions(workspace), now);
-    briefing_rollup::roll_up(&mut edition, briefing_rollup::read_spaces(workspace, date, now));
+    let requests = all_required_actions(workspace);
+    let mut edition = assemble_from_registry(workspace, &scope, &settings, tz, date, &requests, now);
+    briefing_rollup::roll_up(&mut edition, briefing_rollup::read_spaces(workspace, date, now), &requests);
     edition
 }
 
@@ -1358,7 +1374,7 @@ pub fn global_edition_for_space(workspace: &WorkspaceHost, space_id: &str, date:
     let own = |b: &BriefingBinding| b.task_space_id.as_deref() == Some(space_id);
     let mut edition = assemble_bindings(workspace, &scope, &settings, tz, date, &requests, now, &own);
     let spaces = briefing_rollup::read_spaces(workspace, date, now).into_iter().filter(|s| s.space_id == space_id).collect();
-    briefing_rollup::roll_up(&mut edition, spaces);
+    briefing_rollup::roll_up(&mut edition, spaces, &requests);
     edition.counts = EditionCounts { asks_open: edition.counts.asks_open, ..whole.counts };
     edition
 }
@@ -1518,7 +1534,7 @@ fn home_briefings_any(workspace: &WorkspaceHost) -> Vec<BriefingSettings> {
 /// device is home to, and sweep once an hour.
 pub fn run_pass(workspace: &WorkspaceHost, sources: &Sources<'_>, state: &mut PassState, now: i64) -> PassReport {
     let mut report = PassReport::default();
-    if !workspace.registry_synced() {
+    if !workspace.briefing_writes_enabled() || !workspace.registry_synced() {
         return report;
     }
     refresh_bindings(workspace, &sources.tasks, now, &mut report);
