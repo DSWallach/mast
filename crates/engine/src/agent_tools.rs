@@ -623,6 +623,7 @@ impl AgentToolsLaunch {
             claude_worker_setting_sources: None,
             tool_policy: None,
             autonomous_leaf: false,
+            keep_user_mast_servers: false,
             server_name: agent_tools::SERVER_NAME.into(),
             command: self.command.clone(),
             args: self.args.clone(),

@@ -512,6 +512,36 @@ async fn new_and_recovered_chats_get_run_scoped_tools() {
     rig.harness.release.notify_one();
 }
 
+/// A chat Mast starts leaves the user's own `mast mcp` servers out by
+/// default; the Space setting keeps them for the next run.
+#[tokio::test(flavor = "multi_thread")]
+async fn user_mast_mcp_servers_follow_the_space_setting() {
+    let rig = rig().await;
+    rig.core.doc_host.queue_command(CHAT, run_command("first", &rig.space_path)).unwrap();
+    wait_for(|| rig.harness.spawns.lock().unwrap().len() == 1, "first run").await;
+    let Spawn::WithTools { tools, .. } = rig.harness.spawns.lock().unwrap()[0].clone() else {
+        panic!("a Chat in a Space gets agent tools");
+    };
+    assert!(!tools.keep_user_mast_servers, "default off");
+    rig.harness.release.notify_one();
+    wait_for(|| rig.core.sessions.agent_tokens().live_count() == 0, "first run ends").await;
+
+    rig.client
+        .call(methods::WORK_OUTLINE_MUTATE, json!({
+            "op": "setWorkerAutomation", "spaceId": SPACE, "field": "userMastMcp",
+            "userMastMcpInChats": true, "operationId": "keep-user-mast-mcp",
+        }))
+        .await
+        .unwrap();
+    rig.core.doc_host.queue_command(CHAT, run_command("second", &rig.space_path)).unwrap();
+    wait_for(|| rig.harness.spawns.lock().unwrap().len() == 2, "second run").await;
+    let Spawn::WithTools { tools, .. } = rig.harness.spawns.lock().unwrap()[1].clone() else {
+        panic!("a Chat in a Space gets agent tools");
+    };
+    assert!(tools.keep_user_mast_servers, "the Space opted back in");
+    rig.harness.release.notify_one();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn refused_tool_calls_are_recorded_on_the_completed_turn() {
     let rig = rig().await;

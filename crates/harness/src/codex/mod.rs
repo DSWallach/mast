@@ -1152,6 +1152,33 @@ fn with_agent_tools(
     }
 }
 
+/// Keep the user's own `mast mcp` servers from `<codex_dir>/config.toml` out
+/// of a thread that carries the injected Mast server, through
+/// `mcp_servers.<name>.enabled = false` in the thread's own `config` layer
+/// (see [`crate::user_mast_servers`]).
+fn without_user_mast_servers(
+    params: &mut serde_json::Map<String, Value>,
+    tools: Option<&crate::AgentToolsInjection>,
+    codex_dir: Option<&std::path::Path>,
+) {
+    let Some(tools) = tools.filter(|tools| !tools.keep_user_mast_servers) else {
+        return;
+    };
+    let names = crate::user_mast_servers::read_codex_user_mast_servers(codex_dir, &tools.server_name);
+    if names.is_empty() {
+        return;
+    }
+    let config = params
+        .entry("config")
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    if !config.is_object() {
+        *config = Value::Object(serde_json::Map::new());
+    }
+    if let Some(config) = config.as_object_mut() {
+        config.extend(crate::user_mast_servers::codex_disable_overrides(&names));
+    }
+}
+
 /// A named agent's composed instructions replace the envelope-only
 /// `developerInstructions`. They ride the start params, so every
 /// `thread/resume` re-supplies them too.
@@ -1226,6 +1253,11 @@ async fn run_session(session: Session) {
     }
     let mcp_tools = crate::context_profile::injected_server(profile, agent_tools.as_ref());
     with_agent_tools(&mut start_params, mcp_tools);
+    without_user_mast_servers(
+        &mut start_params,
+        mcp_tools,
+        crate::agent_definition::codex_user_dir(account_home.as_deref()).as_deref(),
+    );
     if !title_only {
         with_autocompact(&mut start_params, &request, agent_tools.as_ref(), account_home.as_deref());
     }
@@ -2468,6 +2500,7 @@ mod tests {
             claude_worker_setting_sources: None,
             tool_policy: None,
             autonomous_leaf: false,
+            keep_user_mast_servers: true,
             server_name: "mast-agent".into(), command: "/opt/mast".into(),
             args: vec!["mcp".into()], env: Default::default(),
         };
@@ -2484,12 +2517,50 @@ mod tests {
     }
 
     #[test]
+    fn user_mast_servers_are_disabled_for_the_thread_unless_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[mcp_servers.mast-desktop]\ncommand = \"/home/u/.local/bin/mast\"\nargs = [\"mcp\", \"--peer\", \"desktop\"]\n\
+             [mcp_servers.figma]\ncommand = \"figma-mcp\"\n",
+        )
+        .unwrap();
+        let mut tools = crate::AgentToolsInjection {
+            claude_worker_setting_sources: None,
+            tool_policy: None,
+            autonomous_leaf: false,
+            keep_user_mast_servers: false,
+            server_name: "mast-agent".into(), command: "/opt/mast".into(),
+            args: vec!["mcp".into()], env: Default::default(),
+        };
+        let request = instruction_request(None, mast_proto::InstructionTransition::Fresh);
+        let mut start = thread_start_params(&request, false);
+        with_agent_tools(&mut start, Some(&tools));
+        without_user_mast_servers(&mut start, Some(&tools), Some(dir.path()));
+        let config = start["config"].as_object().unwrap();
+        assert_eq!(config["mcp_servers.mast-desktop.enabled"], json!(false));
+        assert_eq!(config["mcp_servers.mast-agent.enabled"], json!(true));
+        assert!(!config.keys().any(|key| key.starts_with("mcp_servers.figma")), "{config:?}");
+        let resumed = thread_resume_params(&start, "thread");
+        assert_eq!(resumed["config"]["mcp_servers.mast-desktop.enabled"], json!(false));
+
+        tools.keep_user_mast_servers = true;
+        let mut kept = thread_start_params(&request, false);
+        without_user_mast_servers(&mut kept, Some(&tools), Some(dir.path()));
+        assert!(!kept.contains_key("config"));
+        let mut no_tools = thread_start_params(&request, false);
+        without_user_mast_servers(&mut no_tools, None, Some(dir.path()));
+        assert!(!no_tools.contains_key("config"));
+    }
+
+    #[test]
     fn autonomous_runs_compact_early_inside_the_selected_window() {
         let mut request = instruction_request(None, mast_proto::InstructionTransition::Fresh);
         let mut tools = crate::AgentToolsInjection {
             claude_worker_setting_sources: None,
             tool_policy: None,
             autonomous_leaf: true,
+            keep_user_mast_servers: true,
             server_name: "mast-agent".into(), command: "/opt/mast".into(),
             args: vec!["mcp".into()], env: Default::default(),
         };
@@ -2614,6 +2685,7 @@ mod tests {
             claude_worker_setting_sources: None,
             tool_policy: None,
             autonomous_leaf: false,
+            keep_user_mast_servers: true,
             server_name: "mast-agent".into(),
             command: std::path::PathBuf::from("/opt/mast/bin/mast"),
             args: vec!["mcp".into()],
