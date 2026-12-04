@@ -4,8 +4,9 @@
 # Usage: scripts/desktop-gate.sh <host> [seconds]   (runs itself on <host> over ssh -o BatchMode=yes)
 #        scripts/desktop-gate.sh --local [seconds]  (measures this machine)
 #
-# Busy when memory use is above DESKTOP_GATE_MEM_PCT (75) or CPU use, averaged over [seconds] (30),
-# is above DESKTOP_GATE_CPU_PCT (190). Exit 0 free, 1 busy, 2 error.
+# Busy when memory use is above DESKTOP_GATE_MEM_PCT (75) or CPU use, averaged over [seconds]
+# (DESKTOP_GATE_SECS, default 5; was 30 until 2026-12-03, D-110), is above DESKTOP_GATE_CPU_PCT (190).
+# Exit 0 free, 1 busy, 2 error.
 #
 # CPU unit (David, 2026-12-03): percent of the physical cores, so an SMT host can reach
 # 100% x threads per core (the 12-core / 24-thread desktop tops out at 200%). 190% there means
@@ -19,6 +20,9 @@
 # Test hooks: DESKTOP_GATE_STAT / DESKTOP_GATE_STAT2 (two /proc/stat samples; with STAT2 there is
 # no sleep), DESKTOP_GATE_MEMINFO, DESKTOP_GATE_CPUINFO.
 set -eu
+
+# The averaging window in seconds (D-110: 5 s). The only place the default is set.
+WINDOW=${DESKTOP_GATE_SECS:-5}
 
 GATE=$(cat <<'EOF'
 secs=$1
@@ -68,10 +72,10 @@ EOF
 
 if [ "${1:-}" = --local ]; then
     shift
-    exec sh -c "$GATE" sh "${1:-30}"
+    exec sh -c "$GATE" sh "${1:-$WINDOW}"
 fi
 [ $# -ge 1 ] || { sed -n '4,5p' "$0" >&2; exit 2; }
-host=$1 secs=${2:-30}
+host=$1 secs=${2:-$WINDOW}
 case $secs in ('' | *[!0-9]*) echo "error: not a whole number: '$secs'" >&2; exit 2 ;; esac
 printf '%s\n' "$GATE" | ssh -o BatchMode=yes -o ConnectTimeout=10 "$host" \
     "DESKTOP_GATE_CPU_PCT=${DESKTOP_GATE_CPU_PCT:-190} DESKTOP_GATE_MEM_PCT=${DESKTOP_GATE_MEM_PCT:-75} sh -s $secs"

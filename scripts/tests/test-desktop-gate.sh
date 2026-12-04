@@ -18,7 +18,7 @@ sample() { echo "cpu  $1 0 0 $2 $3 0 0 0 0 0" > $tmp/s2; }
 run() {
     want_rc=$1 want=$2 mem=$3; shift 3
     out=$(DESKTOP_GATE_STAT=$tmp/s1 DESKTOP_GATE_STAT2=$tmp/s2 DESKTOP_GATE_MEMINFO=$tmp/$mem \
-        DESKTOP_GATE_CPUINFO=$tmp/cpuinfo "$@" sh "$gate" --local 30 2>&1); rc=$?
+        DESKTOP_GATE_CPUINFO=$tmp/cpuinfo "$@" sh "$gate" --local 2>&1); rc=$?
     if [ "$rc" = "$want_rc" ] && printf '%s\n' "$out" | grep -qF -- "$want"; then echo "ok   - $want"
     else echo "FAIL - want rc $want_rc and '$want', got rc $rc: $out"; failures=$((failures + 1)); fi
 }
@@ -42,5 +42,8 @@ run 1 "gate (cpu <= 5% of cores" mem50 env DESKTOP_GATE_CPU_PCT=5
 sample 0 0 0
 run 2 "error: no CPU time elapsed" mem50
 run 2 "error: not a whole number" mem50 env DESKTOP_GATE_MEM_PCT=x
+sample 900 100 0
+run 0 "raw: 5s of /proc/stat" mem50
+run 2 "error: not a whole number" mem50 env DESKTOP_GATE_SECS=x
 [ $failures = 0 ] && echo "all passed" || echo "$failures failed"
 exit $failures

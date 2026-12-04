@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+- `scripts/desktop-gate.sh` averages CPU over 5 seconds instead of 30 (D-110). The window is one variable, `DESKTOP_GATE_SECS` (default 5); the thresholds are unchanged: memory at most 75%, CPU at most 190% of the 12 cores.
+
 ## [0.3.9]
 
 - Desktop auto-prune: a slot whose build output changed recently is skipped only within a quiet window that shrinks as the volume fills. The window is 30 minutes with at least 50 GiB free, 10 minutes below 50 GiB, and 2 minutes below 25 GiB, where only the hard checks still apply: slot locks, running jobs, processes in the slot, and Cargo's own locks. Free space is measured again before each delete. Before this, back-to-back jobs kept every slot "recent", and `/mnt/rust-builds` ran down to 11 GiB. Each pass now ends with one line that lists every skipped slot and why.
