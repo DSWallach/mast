@@ -5545,7 +5545,7 @@ impl DocHost {
             ));
         }
         let sessions = self.sessions().ok_or_else(|| EngineError::Other("sessions engine not wired".into()))?;
-        let _dispatch = sessions.reserve_dispatch(chat_id).await.ok_or(EngineError::WorkerSwapInProgress)?;
+        let _dispatch = sessions.reserve_queue_dispatch(chat_id).await.ok_or(EngineError::WorkerSwapInProgress)?;
         let pin = handle.doc.queued_instructions(id);
         let confirmed = handle.doc.queued_context_reset_confirmed(id);
         self.note_dispatching(&handle.chat_id, id);
@@ -5635,7 +5635,7 @@ impl DocHost {
                 crate::sessions::TURN_BOUNDARY_MESSAGE.into(),
             ));
         }
-        let _dispatch = sessions.reserve_dispatch(chat_id).await.ok_or(EngineError::WorkerSwapInProgress)?;
+        let _dispatch = sessions.reserve_queue_dispatch(chat_id).await.ok_or(EngineError::WorkerSwapInProgress)?;
         let confirmed = handle.doc.queued_context_reset_confirmed(id);
         self.note_dispatching(&handle.chat_id, id);
         let taken = self.take_queue_row_for_delivery(&handle, id);
@@ -5978,7 +5978,7 @@ impl DocHost {
             {
                 return;
             }
-            let Some(_dispatch) = sessions.reserve_dispatch(&handle.chat_id).await else { return; };
+            let Some(_dispatch) = sessions.reserve_queue_dispatch(&handle.chat_id).await else { return; };
             let send = QueueSend::NextTurn;
             let pin = handle.doc.queued_instructions(&head.id);
             let confirmed = handle.doc.queued_context_reset_confirmed(&head.id);

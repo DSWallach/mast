@@ -2231,7 +2231,21 @@ async fn archiving_a_chat_drops_its_holds() {
         .set_chat_archived(&held.chat_id, true)
         .unwrap();
     let store = fixture.core.doc_host.quota_store();
-    wait_for_no_activity(&fixture.core.sessions.quota_activity(store)).await;
+    let activity = fixture.core.sessions.quota_activity(store);
+    let quiet = tokio::time::timeout(Duration::from_secs(10), async {
+        while activity() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(
+        quiet.is_ok(),
+        "polling activity outlived the hold and every run: held {}, turn in flight {}, archived {:?}, submissions {:?}",
+        held_attempts(&fixture),
+        fixture.core.sessions.turn_in_flight(&held.chat_id),
+        fixture.core.workspace.chat(&held.chat_id).ok().flatten().map(|chat| chat.archived),
+        fixture.submissions.prompts.lock().unwrap(),
+    );
     assert!(!held_attempts(&fixture));
     fixture.core.shutdown().await;
 }

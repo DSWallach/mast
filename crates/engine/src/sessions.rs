@@ -903,6 +903,19 @@ impl SessionsEngine {
         Some(DispatchReservation { inner: self.inner.clone(), chat: chat.to_owned() })
     }
 
+    /// [`Self::reserve_dispatch`] for a queued row. A worker a completed swap
+    /// replaced runs none: the swap's queue forward moves its rows to the
+    /// successor. A drain that read the chat before the swap ended can reach
+    /// here after it, and nothing else stops the old worker then. The swap
+    /// cannot finish while the reservation is held, and a finished swap stays
+    /// finished, so the check after the lock is sound.
+    pub(crate) async fn reserve_queue_dispatch(&self, chat: &str) -> Option<DispatchReservation> {
+        let reservation = self.reserve_dispatch(chat).await?;
+        let replaced = self.inner.workspace()
+            .is_some_and(|workspace| crate::credit_fallback::worker_swap_completed_to(&workspace, chat).is_some());
+        (!replaced).then_some(reservation)
+    }
+
     /// Read while holding the source dispatch lock.
     pub(crate) fn dispatch_reserved(&self, chat: &str) -> bool {
         lock(&self.inner.dispatch_reservations).contains_key(chat)

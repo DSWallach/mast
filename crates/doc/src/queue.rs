@@ -239,7 +239,7 @@ impl SessionDoc {
         }
         let queue = self.doc().get_movable_list("queue");
         if let Some(found) = index_of(&queue, &item.id) {
-            let rows = self.read_queue()?;
+            let rows = self.read_queue_locked()?;
             let mut matching = rows.iter().filter(|row| row.id == item.id);
             let existing = matching.next();
             let Some(loro::ValueOrContainer::Container(loro::Container::Map(map))) = queue.get(found) else {
@@ -301,6 +301,14 @@ impl SessionDoc {
 
     /// The queue in send order. Malformed rows skip rather than poison the read.
     pub fn read_queue(&self) -> Result<Vec<QueuedMessage>, DocError> {
+        // A writer adds a row's map before it fills it in, and this process
+        // sees that half-written row at once: read under the same lock.
+        let _queue = self.queue_mutation.lock().unwrap_or_else(|e| e.into_inner());
+        self.read_queue_locked()
+    }
+
+    /// [`Self::read_queue`] for a caller that already holds `queue_mutation`.
+    fn read_queue_locked(&self) -> Result<Vec<QueuedMessage>, DocError> {
         let raw = self
             .doc()
             .get_movable_list("queue")
@@ -609,7 +617,7 @@ impl SessionDoc {
         let Some(index) = index_of(&queue, id) else {
             return Ok(None);
         };
-        let item = self.read_queue()?.into_iter().find(|item| item.id == id);
+        let item = self.read_queue_locked()?.into_iter().find(|item| item.id == id);
         // Delivery gates are a model invariant, not merely a UI/engine
         // convention. This keeps future take call sites from accidentally
         // sending a row that is being edited or awaiting review.
