@@ -121,6 +121,8 @@ steps:
     criterion: handoff-directives.6
     caption: D-10, accepted a moment ago, is listed.
   # 7: the project's skip-review rule.
+  - scroll: { at: "#work-item-details", dy: -400 }
+    caption: Scroll past the listed rows to the section's Skip review rule.
   - click: "#directives-skip-review"
     caption: Turn on Skip review for changes citing David.
   - expect:
