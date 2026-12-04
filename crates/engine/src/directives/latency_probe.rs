@@ -243,9 +243,9 @@ fn run(label: &str, items: usize, approved: usize, pending: usize) {
     eprintln!("PROBE {label} card_reconcile_resolve ms={:.1}", ms(t));
 }
 
-#[test]
+#[tokio::test(flavor = "multi_thread")]
 #[ignore]
-fn latency_probe() {
+async fn latency_probe() {
     run("small", 50, 40, 10);
     run("medium", 400, 120, 40);
     run("large", 2000, 400, 120);
