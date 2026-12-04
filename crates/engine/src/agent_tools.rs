@@ -3340,6 +3340,23 @@ impl AgentToolsService {
         Ok(json!({ "workItemId": target, "applied": true }))
     }
 
+    /// Whether the calling chat reviews `item`: a reviewer dispatched for it,
+    /// or a chat launched as a Reviewer on it or on an item above it (C43: a
+    /// reviewer started by hand must not complete the item either).
+    fn reviews_item(&self, context: &CallContext, item: &str) -> bool {
+        let chat = &context.grant.chat_id;
+        if lock(&self.review_dispatch).as_ref().is_some_and(|dispatch| dispatch.is_reviewer_for(item, chat)) {
+            return true;
+        }
+        if self.workspace.chat_launch_role(chat).as_deref() != Some("reviewer") {
+            return false;
+        }
+        let space = &context.grant.space_id;
+        self.workspace.chat_assigned_work_item(chat, space).is_some_and(|reviewed| {
+            reviewed == item || in_subtree(&self.work_outline.snapshot(space), &reviewed, item)
+        })
+    }
+
     fn set_status(
         &self,
         context: &CallContext,
@@ -3360,9 +3377,7 @@ impl AgentToolsService {
             Some(id) => self.resolve_work_item_id(context, &id)?,
             None => context.require_item("changing status")?,
         };
-        if lock(&self.review_dispatch).as_ref()
-            .is_some_and(|dispatch| dispatch.is_reviewer_for(&target, &context.grant.chat_id))
-        {
+        if self.reviews_item(context, &target) {
             return Err(WorkOutlineError::unauthorized(
                 "A dispatched reviewer cannot change the status of the item it reviews. \
                  Report your findings to the parent chat with report_to_parent.",
@@ -4843,8 +4858,7 @@ impl AgentToolsService {
     ) -> Result<mast_doc::registry::final_handback::FinalHandbackIntent, AgentToolError> {
         let context = self.call_context(params)?;
         if let Some(item) = context.current_item_id()
-            && lock(&self.review_dispatch).as_ref()
-                .is_some_and(|dispatch| dispatch.is_reviewer_for(&item, &context.grant.chat_id))
+            && self.reviews_item(&context, &item)
         {
             return Err(WorkOutlineError::unauthorized(
                 "A dispatched reviewer cannot hand back the item it reviews. Report your findings without finalHandback.",

@@ -61,6 +61,13 @@ pub struct ReviewDispatcher {
 /// complete without it.
 const VERDICT_TOOL_HINT: &str = "\n\nIf you have the approved_build_verdict tool, also call it once with the full 40-hex commit and approved true or false, so an approval starts its build even if the notification to the coordinator is lost. Finishing with review_publish is enough when you do not have it.";
 
+/// A review sent to a reviewer that already exists instead of a new launch.
+struct ReviewRound {
+    chat_id: String,
+    message_id: String,
+    text: String,
+}
+
 /// Takes an operation out of [`ReviewDispatcher::launching`] when its launch ends.
 struct Launching {
     set: Arc<Mutex<std::collections::BTreeSet<String>>>,
@@ -432,6 +439,9 @@ impl ReviewDispatcher {
             return Ok(None);
         };
         let operation_id = dispatch_operation_id(DispatchKind::Review, &item, &completion.tested_sha);
+        // The review reports to the orchestrator that owns the item: the
+        // deepest live Lead or Coordinator over it, else the Manager (C43).
+        let owner = self.review_owner(&space, &item, worker_chat_id).unwrap_or_else(|| manager.clone());
 
         let blocked = self.blocker(&worker, &manager);
         let (reviewer, reviewer_launch_config) = match blocked {
@@ -456,7 +466,7 @@ impl ReviewDispatcher {
             });
             Some((line, event))
         };
-        let (launch, claimed) = {
+        let (launch, claimed, round) = {
             let mut records = lock(&self.records);
             // Check the reporting chat against every review, including a
             // half-made reviewer whose launch has yet to finish recording.
@@ -492,12 +502,22 @@ impl ReviewDispatcher {
                     None,
                 )));
             }
+            let mut round = None;
             let replay = match records.get(&operation_id) {
                 Some(record) if matches!(record.state, DispatchState::Started { .. }) => {
                     if let Some(line) = replay_blocked_line(&blocked, &manager, record) {
                         return Ok(Some((line, None)));
                     }
-                    return Ok(report(started_line(record), record.clone()));
+                    // A round sent to a reviewer that already existed has no
+                    // launch: send its message again (it is sent once by id).
+                    if record.launch.is_none()
+                        && let DispatchState::Started { chat_id } = &record.state
+                    {
+                        round = Some(self.review_round(&records, record, chat_id));
+                        Some((None, record.clone()))
+                    } else {
+                        return Ok(report(started_line(record), record.clone()));
+                    }
                 }
                 // Only a half-made chat needs its original launch back, because
                 // the launch inputs include the parent. With no chat yet,
@@ -554,9 +574,42 @@ impl ReviewDispatcher {
                 // Absent, blocked earlier, or claimed with no chat: look at the blockers again.
                 _ => None,
             };
-            let chosen = match replay {
-                Some(replay) => replay,
-                None => {
+            let reuse = (replay.is_none() && blocked.is_none() && !records.contains_key(&operation_id))
+                .then(|| self.reusable_reviewer(&records, &item, &completion.tested_sha))
+                .flatten();
+            let chosen = match (replay, reuse) {
+                (Some(replay), _) => replay,
+                (None, Some((previous, chat_id))) => {
+                    // A live reviewer of an earlier commit of this item takes
+                    // the new commit too, with its earlier findings in its
+                    // own chat, instead of a second reviewer starting (C43).
+                    let record = DispatchRecord {
+                        queue_key: None,
+                        boot_id: String::new(),
+                        attempt: 0,
+                        start_path: false,
+                        kind: DispatchKind::Review,
+                        work_item_id: item.clone(),
+                        commit_sha: completion.tested_sha.clone(),
+                        operation_id: operation_id.clone(),
+                        worker_chat_id: worker_chat_id.to_owned(),
+                        manager_chat_id: manager.clone(),
+                        evidence: completion.evidence.clone(),
+                        launch: None,
+                        reviewer: previous.reviewer.clone(),
+                        pointers: completion.pointers(),
+                        state: DispatchState::Started { chat_id: chat_id.clone() },
+                        updated_at: now_ms(),
+                    };
+                    records.insert(operation_id.clone(), record.clone());
+                    if let Err(error) = self.save(&records) {
+                        records.remove(&operation_id);
+                        return Err(error);
+                    }
+                    round = Some(self.review_round(&records, &record, &chat_id));
+                    (None, record)
+                }
+                (None, None) => {
                     let earlier = records.get(&operation_id);
                     // A rebuilt launch keeps the reviewer an earlier attempt
                     // chose, so its record and its launch inputs never change
@@ -569,7 +622,7 @@ impl ReviewDispatcher {
                     let pointers = earlier.map_or_else(|| completion.pointers(), |record| record.pointers.clone());
                     let launch = blocked.is_none().then(|| {
                         let mut launch =
-                            review_launch(&item, &completion.clone().with_pointers(pointers.clone()), &manager, &operation_id, reviewer_launch_config.clone());
+                            review_launch(&item, &completion.clone().with_pointers(pointers.clone()), &owner, &operation_id, reviewer_launch_config.clone());
                         if self.verdict_tool {
                             launch.initial_prompt.text.push_str(VERDICT_TOOL_HINT);
                         }
@@ -620,8 +673,21 @@ impl ReviewDispatcher {
             if chosen.0.is_some() {
                 lock(&self.launching).insert(operation_id.clone());
             }
-            chosen
+            (chosen.0, chosen.1, round)
         };
+        if let Some(round) = round {
+            let chat_id = &round.chat_id;
+            let mut line = format!(
+                "Review sent to the existing reviewer chat {chat_id} on commit {} (operation {}).",
+                claimed.commit_sha, claimed.operation_id
+            );
+            if let Err(error) = self.launch.queue_review_round(chat_id, &round.message_id, &round.text).await {
+                line = format!(
+                    "Review not sent yet to reviewer chat {chat_id} ({error}). It is retried when this report is delivered again."
+                );
+            }
+            return Ok(report(line, claimed));
+        }
         let Some(launch) = launch else {
             return Ok(Some((blocked_line(&claimed), None)));
         };
@@ -882,6 +948,92 @@ impl ReviewDispatcher {
     }
 
     /// Why a dispatch must not start now, and who can resolve it.
+    /// The orchestrator a review of `item` reports to: the deepest live
+    /// Manager, Lead or Coordinator whose scope holds the item, on this
+    /// device. The implementing chat is never its own reviewer's parent, so a
+    /// Coordinator that reports a commit is reviewed for the role above it.
+    fn review_owner(&self, space: &str, item: &str, worker: &str) -> Option<String> {
+        let snapshot = mast_doc::materialize_work_outline(space, &self.workspace.work_outline_inputs(space));
+        let here = self.workspace.device_id();
+        let chats = self.workspace.read_chats().unwrap_or_default();
+        let live = |id: &str| chats.iter().any(|chat| chat.id == id && !chat.archived && chat.device_id == here);
+        let roles: Vec<_> = self
+            .workspace
+            .standing_roles()
+            .into_iter()
+            .filter(|role| role.current_chat_id.as_deref() != Some(worker))
+            .collect();
+        crate::coordination_tier::deepest_live_role(&roles, &snapshot, &live, item, None)
+            .and_then(|role| role.current_chat_id)
+    }
+
+    /// The reviewer of an earlier commit of `item` that can take `sha` too:
+    /// the latest started review of another commit whose chat is still live,
+    /// not archived, and on this device. Archiving it starts a fresh one.
+    fn reusable_reviewer(
+        &self,
+        records: &BTreeMap<String, DispatchRecord>,
+        item: &str,
+        sha: &str,
+    ) -> Option<(DispatchRecord, String)> {
+        let here = self.workspace.device_id();
+        records
+            .values()
+            .filter(|record| record.kind == DispatchKind::Review && record.work_item_id == item && record.commit_sha != sha)
+            .filter_map(|record| match &record.state {
+                DispatchState::Started { chat_id } => Some((record, chat_id.clone())),
+                _ => None,
+            })
+            .max_by_key(|(record, _)| record.updated_at)
+            .filter(|(_, chat_id)| {
+                self.workspace.chat(chat_id).ok().flatten().is_some_and(|chat| {
+                    !chat.archived && !chat.is_standing_role_predecessor() && chat.device_id == here
+                })
+            })
+            .map(|(record, chat_id)| (record.clone(), chat_id))
+    }
+
+    /// The message that asks an existing reviewer to review `record`'s commit,
+    /// naming the commit it reviewed before. Its id derives from the review
+    /// operation, so a repeat never sends it twice.
+    fn review_round(&self, records: &BTreeMap<String, DispatchRecord>, record: &DispatchRecord, chat_id: &str) -> ReviewRound {
+        let previous = records
+            .values()
+            .filter(|other| other.kind == DispatchKind::Review && other.work_item_id == record.work_item_id)
+            .filter(|other| other.commit_sha != record.commit_sha && other.updated_at <= record.updated_at)
+            .filter(|other| matches!(&other.state, DispatchState::Started { chat_id: id } if id == chat_id))
+            .max_by_key(|other| other.updated_at)
+            .map(|other| other.commit_sha.clone());
+        let completion = ReportCompletion {
+            tested_sha: record.commit_sha.clone(),
+            evidence: record.evidence.clone(),
+            ..ReportCompletion::default()
+        }
+        .with_pointers(record.pointers.clone());
+        let mut text = format!(
+            "[Mast: the worker reported a new commit for work item {item}.] Review commit {sha}{since}. \
+             Your earlier findings are above in this chat: check that each one is fixed, and review what \
+             changed since with `git diff {base}...{sha}` as well as the full range from the integration base. \
+             The worker reported this evidence:\n\n{evidence}\n\n{pointers}\
+             Report with report_to_parent, ending with the commit you reviewed and a clear verdict. \
+             Do not change the item's status.",
+            item = record.work_item_id,
+            sha = record.commit_sha,
+            since = previous.as_deref().map(|prev| format!(" (you reviewed {prev} before)")).unwrap_or_default(),
+            base = previous.as_deref().unwrap_or("<base>"),
+            evidence = record.evidence,
+            pointers = pointer_lines(&completion),
+        );
+        if self.verdict_tool {
+            text.push_str(VERDICT_TOOL_HINT);
+        }
+        ReviewRound {
+            chat_id: chat_id.to_owned(),
+            message_id: mast_proto::work_outline::derive_id(&record.operation_id, "review-round"),
+            text,
+        }
+    }
+
     fn blocker(&self, worker: &mast_proto::Chat, manager: &str) -> Option<(String, String)> {
         if !self.workspace.is_local_authority() {
             return Some((

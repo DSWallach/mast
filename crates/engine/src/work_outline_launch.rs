@@ -439,9 +439,10 @@ fn chat_launch_role(
 }
 
 /// A plain worker launch (no role, not a hand-off) is the only kind a Lead's
-/// Worker limits apply to.
+/// Worker limits apply to. A reviewer routed to a Lead or Coordinator reads
+/// and reports; it is not one of its Workers.
 fn hand_off_free(p: &CreateChatForWorkItemParams, hand_off: bool) -> bool {
-    !hand_off && p.standing_role.is_none()
+    !hand_off && p.standing_role.is_none() && p.launch_role != Some(mast_proto::LaunchRole::Reviewer)
 }
 
 fn same_path(a: &str, b: &str) -> bool {
@@ -1471,6 +1472,16 @@ impl WorkItemLaunchService {
             detail: Some(detail),
             failover: None,
         })
+    }
+
+    /// Queue a review round on an existing reviewer chat. The message id makes
+    /// a repeat a no-op.
+    pub(crate) async fn queue_review_round(&self, chat_id: &str, message_id: &str, text: &str) -> Result<(), String> {
+        self.doc_host
+            .queue_message_with_id(chat_id, message_id, text, Vec::new(), false)
+            .await
+            .map(drop)
+            .map_err(|error| error.to_string())
     }
 
     /// `move_standing_role`: give `source`'s Manager, Lead or Coordinator
