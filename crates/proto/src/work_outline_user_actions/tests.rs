@@ -375,6 +375,16 @@ fn new_error_codes_are_pinned_and_carry_the_count() {
 }
 
 #[test]
+fn the_agent_refusal_names_the_requests_and_the_resolve_tool() {
+    let ids = vec!["req-1".to_owned(), "req-2".to_owned()];
+    let error = WorkOutlineError::open_user_action_requests_for_agent(&ids);
+    assert_eq!(error.open_request_count(), Some(2));
+    assert!(error.message.contains("work_outline_resolve_user_action_request <id>"), "{}", error.message);
+    assert!(error.message.ends_with("Open: req-1, req-2"), "{}", error.message);
+    assert!(!error.message.contains("confirm"), "{}", error.message);
+}
+
+#[test]
 fn snapshot_lists_are_additive_and_default_empty() {
     let snapshot: WorkOutlineSnapshot =
         serde_json::from_value(json!({"spaceId":"s","available":true})).unwrap();

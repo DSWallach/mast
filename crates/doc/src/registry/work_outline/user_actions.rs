@@ -660,6 +660,14 @@ impl RegistryDoc {
             if blocking.is_empty() {
                 return Ok(Vec::new());
             }
+            if actor.kind == WorkOutlineActorKind::Agent {
+                let mut ids: Vec<String> =
+                    blocking.iter().filter(|r| r.is_unresolved()).map(|r| r.id.clone()).collect();
+                if ids.is_empty() {
+                    ids = blocking.iter().map(|r| r.id.clone()).collect();
+                }
+                return Err(WorkOutlineError::open_user_action_requests_for_agent(&ids));
+            }
             let count = blocking.iter().filter(|r| r.is_unresolved()).count().max(1);
             return Err(WorkOutlineError::open_user_action_requests(count));
         }

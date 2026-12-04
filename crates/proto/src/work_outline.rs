@@ -3018,6 +3018,23 @@ impl WorkOutlineError {
         )
     }
 
+    /// `openUserActionRequests` for an agent, which has no confirm input:
+    /// it names the open requests and the tool that resolves them. The
+    /// message still leads with the count.
+    pub fn open_user_action_requests_for_agent(ids: &[String]) -> Self {
+        let count = ids.len().max(1);
+        let noun = if count == 1 { "request" } else { "requests" };
+        Self::new(
+            WorkOutlineErrorCode::OpenUserActionRequests,
+            format!(
+                "{count} open user action {noun}: resolve {} first \
+                 (work_outline_resolve_user_action_request <id>), then complete the item. Open: {}",
+                if count == 1 { "it" } else { "them" },
+                ids.join(", "),
+            ),
+        )
+    }
+
     /// The count an `openUserActionRequests` error carries (its message's
     /// leading integer); `None` for any other error.
     pub fn open_request_count(&self) -> Option<usize> {
