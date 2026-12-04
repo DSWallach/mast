@@ -1718,7 +1718,23 @@ impl OrchestratorWakes {
         Ok(())
     }
 
+    /// [`Self::status`] on the blocking pool: it may decode a snapshot.
+    pub async fn status_async(&self, chat_id: &str) -> WakeStatus {
+        let this = self.clone();
+        let chat_id = chat_id.to_owned();
+        match tokio::task::spawn_blocking(move || this.status(&chat_id)).await {
+            Ok(status) => status,
+            Err(error) => {
+                tracing::warn!(%error, "wake status worker failed");
+                WakeStatus::default()
+            }
+        }
+    }
+
+    /// Blocking: may decode the chat's snapshot. Async callers use
+    /// [`Self::status_async`].
     pub fn status(&self, chat_id: &str) -> WakeStatus {
+        self.prime_ctx(chat_id);
         let ctx = self.ctx(chat_id);
         let now = self.now();
         let mut state = lock(&self.inner.state);
@@ -1748,7 +1764,7 @@ impl OrchestratorWakes {
     /// running turn or a queued user message.
     pub async fn deliver_now(&self, chat_id: &str) -> WakeStatus {
         self.evaluate(chat_id, true).await;
-        self.status(chat_id)
+        self.status_async(chat_id).await
     }
 
     // ── ingestion (event driven) ──────────────────────────────────────────
@@ -3409,14 +3425,30 @@ impl OrchestratorWakes {
 
     // ── delivery ──────────────────────────────────────────────────────────
 
+    /// The costly half of [`Self::ctx`], run before the wakes lock is taken:
+    /// decode the queue bit if the cached one is stale, and open the doc when
+    /// its queue holds something, so its drain runs. Never on the executor.
+    fn prime_ctx(&self, orch: &str) {
+        if self.inner.doc_host.peek_queue_nonempty(orch) {
+            let _ = self.inner.doc_host.open(orch);
+        }
+    }
+
     fn ctx(&self, orch: &str) -> Ctx {
+        // Peek rather than open: opening cached a full session doc for every
+        // orchestrator a wake was evaluated for, which held over 100 MiB
+        // after a startup ingest burst (bug daf1a2fd). `prime_ctx` has
+        // already decoded and cached the queue bit outside the lock, so this
+        // reads the open handle or the cached bit. It decodes again only if
+        // the snapshot changed in between.
         let queue_nonempty = self
             .inner
             .doc_host
-            .open(orch)
-            .ok()
-            .and_then(|h| h.doc().read_queue().ok())
-            .is_some_and(|q| !q.is_empty());
+            .cached_queue_nonempty(orch)
+            .unwrap_or_else(|| self.inner.doc_host.peek_queue_nonempty(orch));
+        if queue_nonempty && self.inner.doc_host.loaded(orch).is_none() {
+            let _ = self.inner.doc_host.open(orch);
+        }
         Ctx {
             busy: self.inner.sessions.turn_in_flight(orch),
             queue_nonempty,
@@ -3451,6 +3483,7 @@ impl OrchestratorWakes {
     fn evaluate_blocking(&self, orch: &str, force: bool) {
         let now = self.now();
         let limit_reset = self.inner.sessions.usage_limit_reset(orch).filter(|at| *at > now);
+        self.prime_ctx(orch);
         // Keep selection and queueing under the same lock: several watchers can
         // evaluate the same orchestrator concurrently.
         let mut state = lock(&self.inner.state);
