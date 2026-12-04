@@ -32,7 +32,7 @@ fn record(id: &str, seq: u32, created_at: i64, kind: DirectiveKind, text: &str) 
 }
 
 fn approved(mut record: DirectiveRecord, at: i64, supersedes: Option<Vec<String>>) -> DirectiveRecord {
-    record.approval = Some(DirectiveApproval { by: user(), at, text: None, supersedes });
+    record.approval = Some(DirectiveApproval { by: user(), at, text: None, supersedes, lapse_set: false });
     record
 }
 
@@ -362,7 +362,7 @@ fn v2(id: &str, seq: u32, kind: DirectiveKind, text: &str) -> DirectiveRecord {
 
 /// Approve a v2 row the way the registry does.
 fn approve_v2(mut record: DirectiveRecord, at: i64) -> DirectiveRecord {
-    record.approval = Some(DirectiveApproval { by: user(), at, text: None, supersedes: None });
+    record.approval = Some(DirectiveApproval { by: user(), at, text: None, supersedes: None, lapse_set: false });
     record.expires_when = Some(crate::directives::default_lapse(record.kind, &record.scope, true, at));
     record
 }

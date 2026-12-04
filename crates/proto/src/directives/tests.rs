@@ -38,7 +38,7 @@ fn cited() -> DirectiveSource {
 }
 
 fn approval(at: i64) -> DirectiveApproval {
-    DirectiveApproval { by: user(), at, text: None, supersedes: None }
+    DirectiveApproval { by: user(), at, text: None, supersedes: None, lapse_set: false }
 }
 
 fn mark(at: i64, reason: &str) -> DirectiveMark {

@@ -54,7 +54,7 @@ fn v2(id: &str, seq: u32, kind: DirectiveKind, source: DirectiveSource) -> Direc
 /// Approve `record` at `at` the way the registry does: the approval and the
 /// recomputed lapse land in one update.
 fn approve(mut record: DirectiveRecord, at: i64) -> DirectiveRecord {
-    record.approval = Some(DirectiveApproval { by: user(), at, text: None, supersedes: None });
+    record.approval = Some(DirectiveApproval { by: user(), at, text: None, supersedes: None, lapse_set: false });
     record.expires_when = Some(default_lapse(record.kind, &record.scope, true, at));
     record
 }
@@ -400,7 +400,7 @@ fn legacy(kind: DirectiveKind, source: DirectiveSource) -> DirectiveRecord {
 /// An approval written by a ledger-v1 device: the register only, the stored
 /// creation-time lapse left as it was.
 fn approve_on_v1(mut record: DirectiveRecord, at: i64) -> DirectiveRecord {
-    record.approval = Some(DirectiveApproval { by: user(), at, text: None, supersedes: None });
+    record.approval = Some(DirectiveApproval { by: user(), at, text: None, supersedes: None, lapse_set: false });
     record
 }
 

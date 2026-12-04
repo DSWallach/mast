@@ -142,8 +142,10 @@ fn decode_directive(row: &RegistryRow) -> Option<DirectiveRecord> {
 
 /// The `expiresWhen` an approval at `now_ms` writes on a ledger-v2 row, or
 /// `None` to leave it: the user's time when given, else the default lapse
-/// from approval when the row was not approved before (an item-scoped row
-/// keeps `itemCompleted`, a `commitLanded` row its commit).
+/// from approval when the row was not approved before and still holds its
+/// creation default. A lapse set at creation (an agent's 1-day lapse) or by
+/// a Renew before the approval is kept; an item-scoped row keeps
+/// `itemCompleted`, a `commitLanded` row its commit.
 fn approval_lapse(
     record: &DirectiveRecord,
     was_approved: bool,
@@ -170,7 +172,21 @@ fn approval_lapse(
     {
         return Ok(None);
     }
+    let creation_default = default_lapse(record.kind, &record.scope, false, record.created_at);
+    if record.expires_when.as_ref().is_some_and(|stored| *stored != creation_default) {
+        return Ok(None);
+    }
     Ok(Some(default_lapse(record.kind, &record.scope, true, now_ms)))
+}
+
+/// The `approval` field a ledger-v2 device writes: `lapseSet` on a v2 row,
+/// whose `expiresWhen` this same batch leaves exact.
+fn approval_value(record_is_v2: bool, by: &Value, now_ms: i64) -> Value {
+    let mut approval = json!({ "by": by, "at": now_ms });
+    if record_is_v2 {
+        approval["lapseSet"] = json!(true);
+    }
+    approval
 }
 
 fn decode_copy(row: &RegistryRow) -> Option<DirectiveCopy> {
@@ -661,10 +677,7 @@ impl RegistryDoc {
             set.insert("rationale".to_owned(), json!(rationale));
         }
         if actor.kind == WorkOutlineActorKind::User {
-            set.insert(
-                "approval".to_owned(),
-                json!({ "by": actor_row_value(actor), "at": now_ms }),
-            );
+            set.insert("approval".to_owned(), approval_value(ledger_v2, &actor_row_value(actor), now_ms));
         }
         let extra: Vec<(&str, &str)> =
             work_item_id.as_deref().map(|w| (KIND_WORK_ITEMS, w)).into_iter().collect();
@@ -907,7 +920,7 @@ impl RegistryDoc {
                         None => previous.and_then(|a| a.supersedes.clone()),
                     };
                     let text = text.or_else(|| previous.and_then(|a| a.text.clone()));
-                    let mut approval = json!({ "by": by, "at": now_ms });
+                    let mut approval = approval_value(record.is_v2(), &by, now_ms);
                     if let Some(text) = text {
                         approval["text"] = json!(text);
                     }
@@ -972,16 +985,34 @@ impl RegistryDoc {
                     ));
                 }
                 DirectiveDecisionAction::Renew => {
-                    if !record.is_v2() || !view.in_force() {
+                    if !view.in_force() {
                         return Err(invalid(format!("{} cannot be renewed: it is not in force", view.label)));
                     }
-                    let Some(DirectiveExpiry::At { at }) = &effective_expiry(record) else {
+                    if !record.is_v2() {
                         return Err(invalid(format!(
-                            "{} lapses when its work item completes; there is no date to renew",
+                            "{} has no lapse to renew: it is a first-model row the ledger migration has not rewritten yet",
                             view.label
                         )));
+                    }
+                    let at = match effective_expiry(record) {
+                        Some(DirectiveExpiry::At { at }) => at,
+                        Some(DirectiveExpiry::ItemCompleted { .. }) => {
+                            return Err(invalid(format!(
+                                "{} lapses when its work item completes; there is no date to renew",
+                                view.label
+                            )));
+                        }
+                        Some(DirectiveExpiry::CommitLanded { .. } | DirectiveExpiry::Unknown) => {
+                            return Err(invalid(format!("{} has no date to renew", view.label)));
+                        }
+                        None => {
+                            return Err(invalid(format!(
+                                "{} has no lapse to renew: it is a legacy rule waiting for your choice (make it an instruction, keep it as an override, or retire it)",
+                                view.label
+                            )));
+                        }
                     };
-                    let renewed = DirectiveExpiry::At { at: renewed_lapse(record.kind, *at) };
+                    let renewed = DirectiveExpiry::At { at: renewed_lapse(record.kind, at) };
                     plan.push(Planned::update(
                         KIND_DIRECTIVES,
                         &record.id,
@@ -1031,8 +1062,9 @@ impl RegistryDoc {
                     if !in_set || !pending || view.migration_choice || named.contains(&view.id) {
                         continue;
                     }
+                    let v2 = record_of(&view.id).is_some_and(DirectiveRecord::is_v2);
                     let mut fields =
-                        BTreeMap::from([("approval".to_owned(), json!({ "by": by, "at": now_ms }))]);
+                        BTreeMap::from([("approval".to_owned(), approval_value(v2, &by, now_ms))]);
                     if let Some(record) = record_of(&view.id)
                         && let Some(lapse) = approval_lapse(record, view.approved, None, now_ms)?
                     {

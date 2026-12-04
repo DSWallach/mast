@@ -264,13 +264,19 @@ pub fn default_lapse(kind: DirectiveKind, scope: &DirectiveScope, approved: bool
 /// that does not write the approval-time lapse (a ledger-v1 device writes only
 /// the approval) still stores its creation default; it reads as the default
 /// from the approval instead, so an approved override still lapses 24 hours
-/// after approval and any other row 7 days after it. Legacy rows are as stored.
+/// after approval and any other row 7 days after it. An approval a ledger-v2
+/// device wrote (`lapseSet`) left the exact lapse in `expiresWhen`, so the
+/// stored value holds even when it equals the creation default. Legacy rows
+/// are as stored.
 pub fn effective_expiry(record: &DirectiveRecord) -> Option<DirectiveExpiry> {
     let stored = record.expires_when.clone();
     if !record.is_v2() {
         return stored;
     }
     let Some(approval) = &record.approval else { return stored };
+    if approval.lapse_set {
+        return stored;
+    }
     if stored.as_ref() == Some(&default_lapse(record.kind, &record.scope, false, record.created_at)) {
         return Some(default_lapse(record.kind, &record.scope, true, approval.at));
     }
@@ -451,6 +457,12 @@ pub struct DirectiveApproval {
     pub text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supersedes: Option<Vec<String>>,
+    /// Written by a ledger-v2 device, which stores the lapse the approval
+    /// leaves in `expiresWhen` in the same batch: the stored lapse is then
+    /// exact and [`effective_expiry`] does not re-anchor it at the approval.
+    /// A ledger-v1 device overwrites the whole approval without it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lapse_set: bool,
 }
 
 /// A rejection or an explicit expiry: ONE registry field each.

@@ -20,8 +20,9 @@
 //! A user-cited row past its 24 hours (or any legacy rule) is marked `seen`,
 //! so it does not come back as undoable; a provisional one stays undoable,
 //! as it was still reviewable. A row tied to a work item that already
-//! completed stays v1: a v2 row lapses with its item (D-99), and the
-//! migration never takes a row out of force.
+//! completed is migrated like the rest and so lapses with its item (D-99):
+//! the one case where the migration takes a row out of force. Any other row
+//! the rewrite would take out of force stays v1 ([`LedgerMigration::kept_v1`]).
 //!
 //! The choices ([`DirectiveDecisionAction::MakeInstruction`],
 //! [`DirectiveDecisionAction::MakeGlobalInstruction`],
@@ -47,7 +48,8 @@ pub struct LedgerMigration {
     pub migrated: Vec<String>,
     /// Legacy rules now waiting for the user's choice.
     pub choices: Vec<String>,
-    /// Rows left on the first model (tied to a completed work item).
+    /// Rows left on the first model because the rewrite would take them out
+    /// of force (a safety net: none are expected).
     pub kept_v1: Vec<String>,
     /// Set revisions recorded (reason `migration`).
     pub revisions: Vec<String>,
@@ -159,7 +161,7 @@ impl RegistryDoc {
 
     /// What [`Self::migrate_directive_ledger`] would do now, without writing:
     /// [`LedgerMigration::wrote`] is false when the gate is closed or no row
-    /// would be rewritten (a row tied to a completed item stays v1 for good).
+    /// would be rewritten.
     /// The host reads this first, so a pass with nothing to write takes no
     /// write lock and wakes nobody.
     pub fn ledger_migration_preview(&self, space_id: &str, now_ms: i64) -> Outcome<LedgerMigration> {
@@ -199,12 +201,6 @@ impl RegistryDoc {
             if !matches!(view.status, DirectiveStatus::Active | DirectiveStatus::Proposed) {
                 continue;
             }
-            let item_done = record.scope.scope == DirectiveScopeKind::WorkItem
-                && record.scope.work_item_id.as_ref().is_some_and(|item| completed.contains(item));
-            if item_done {
-                report.kept_v1.push(record.id.clone());
-                continue;
-            }
             if let Some((set, next)) = migrate_row(record, view, &system, &by, now_ms) {
                 writes.insert(record.id.clone(), set);
                 *slot = next;
@@ -213,12 +209,17 @@ impl RegistryDoc {
         if writes.is_empty() {
             return Ok((report, Vec::new()));
         }
-        // The migration never takes a row out of force: a row that would
-        // drop out stays v1 (a safety net; the table above keeps them all).
+        // The migration never takes a row out of force, except a row tied to
+        // a work item that already completed: it lapses with its item (D-99).
+        // Any other row that would drop out stays v1 (a safety net; the
+        // table above keeps them all).
+        let item_done = |v: &DirectiveView| {
+            v.scope.scope == DirectiveScopeKind::WorkItem && v.scope.work_item_id.as_ref().is_some_and(|item| completed.contains(item))
+        };
         let mut after = resolve_directives(&after_records, &copies, &completed, now_ms);
         let dropped: Vec<String> = before
             .iter()
-            .filter(|v| v.in_force())
+            .filter(|v| v.in_force() && !item_done(v))
             .filter(|v| after.iter().find(|a| a.id == v.id).is_none_or(|a| !a.in_force()))
             .map(|v| v.id.clone())
             .collect();
@@ -400,7 +401,7 @@ impl RegistryDoc {
                     ("ledgerVersion".to_owned(), json!(LEDGER_VERSION_2)),
                     ("expiresWhen".to_owned(), serde_json::to_value(&lapse).unwrap_or(Value::Null)),
                     ("rationale".to_owned(), json!(format!("Kept {} as an override", view.label))),
-                    ("approval".to_owned(), json!({ "by": by, "at": now_ms })),
+                    ("approval".to_owned(), json!({ "by": by, "at": now_ms, "lapseSet": true })),
                     ("seen".to_owned(), json!({ "by": by, "at": now_ms })),
                 ]);
                 if let Some(project) = &record.project_item_id {

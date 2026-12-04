@@ -116,7 +116,7 @@ fn lapsed(id: &str, label: &str, created_at: i64) -> DirectiveView {
 
 fn approved(id: &str, label: &str, created_at: i64) -> DirectiveView {
     let mut view = row(id, label, agent_source(), DirectiveStatus::Active, false, created_at);
-    view.review = Some(DirectiveApproval { by: WorkOutlineActor::default(), at: created_at, text: None, supersedes: None });
+    view.review = Some(DirectiveApproval { by: WorkOutlineActor::default(), at: created_at, text: None, supersedes: None, lapse_set: false });
     view
 }
 
@@ -509,7 +509,7 @@ fn a_row_a_person_reviewed_never_produces_a_notice() {
     let now = T0 + 9 * DAY;
     let mut approved_after = confirmed("d1", "D-1", T0);
     approved_after.auto_confirmed_at = None;
-    approved_after.review = Some(DirectiveApproval { by: WorkOutlineActor::default(), at: T0 + HOUR, text: None, supersedes: None });
+    approved_after.review = Some(DirectiveApproval { by: WorkOutlineActor::default(), at: T0 + HOUR, text: None, supersedes: None, lapse_set: false });
     let mut rejected = lapsed("d2", "D-2", T0);
     rejected.rejection = Some(DirectiveMark { by: WorkOutlineActor::default(), at: T0 + HOUR, reason: None });
     let sim = Sim::default();
@@ -1082,7 +1082,8 @@ fn device_row(id: &str, v2: bool) -> mast_proto::entities::Device {
 
 /// The migration's change notification would wake the card loop again, so
 /// a pass that writes nothing must not take the write path: neither while
-/// the gate is closed nor for a row that stays v1 because its item is done.
+/// the gate is closed nor once the one write (the done item's row lapsing,
+/// D-99) has landed.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_migration_pass_stays_quiet_when_it_has_nothing_to_write() {
     let rig = Rig::new();
@@ -1150,12 +1151,18 @@ async fn the_migration_pass_stays_quiet_when_it_has_nothing_to_write() {
     // The gate is closed: nothing is written, nobody is woken.
     let report = quiet(&mut changes);
     assert_eq!(report.blocked_by, vec!["dev-b".to_owned()]);
-    // The gate opens: the row stays v1 for good, and every pass stays quiet.
+    // The gate opens: one pass migrates the row, which lapses with its
+    // item (D-99); every pass after it stays quiet.
     rig.host.upsert_device_row(&device_row("dev-b", true));
+    let report = crate::directives::migrate::run_space(&rig.host, SPACE, "dev-a", now()).expect("the pass ran");
+    assert_eq!(report.migrated, vec![done_item.clone()]);
+    assert!(report.kept_v1.is_empty());
+    let view = rig.host.directive_views(SPACE, now()).into_iter().find(|v| v.id == done_item).unwrap();
+    assert!(!view.in_force(), "{view:?}");
     for _ in 0..2 {
         let report = quiet(&mut changes);
         assert!(report.blocked_by.is_empty() && !report.wrote());
-        assert_eq!(report.kept_v1, vec![done_item.clone()]);
+        assert!(report.kept_v1.is_empty());
     }
     // A full card pass on top writes nothing either.
     changes.borrow_and_update();
