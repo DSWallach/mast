@@ -1212,7 +1212,7 @@ impl ToolCatalogProfile {
                 tool.description = "Read sent decisions for a decision sheet (artifactId): row IDs, outcomes, notes and revisions.";
             }
             agent_tool_names::BRIEFING_READ => {
-                tool.description = "Scheduled-task briefings and open needYou count; kind=manager-status or edition (Daily Briefing). task for one; index:true for run times.";
+                tool.description = "Scheduled-task briefings, needYou count; kind=manager-status|edition. task: one; index:true: run times.";
             }
             agent_tool_names::ARTIFACT_RENDER_CHECK => {
                 tool.description = "Check by artifactId or path after visual edits. Read warnings and open local screenshot paths. Report renderUnavailable.";
