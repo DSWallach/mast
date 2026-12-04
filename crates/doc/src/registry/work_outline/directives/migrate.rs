@@ -53,6 +53,10 @@ pub struct LedgerMigration {
     pub kept_v1: Vec<String>,
     /// Set revisions recorded (reason `migration`).
     pub revisions: Vec<String>,
+    /// Sets that got no migration revision because they hold more than
+    /// `MAX_REVISION_ENTRIES` rows (`None` = the Space level). Their rows
+    /// are migrated all the same; the engine logs a warning.
+    pub oversized_sets: Vec<Option<String>>,
 }
 
 impl LedgerMigration {
@@ -67,7 +71,9 @@ impl LedgerMigration {
 pub(super) struct GlobalInstruction {
     pub row_id: String,
     pub text: String,
-    pub source_proposal_id: String,
+    /// The legacy directive the instruction was made from
+    /// (`sourceDirectiveId` on the row).
+    pub source_directive_id: String,
     pub provenance: Value,
 }
 
@@ -268,6 +274,7 @@ impl RegistryDoc {
             }
             let entries = current_entries(&after, project.as_deref());
             if entries.len() > dlimits::MAX_REVISION_ENTRIES {
+                report.oversized_sets.push(project);
                 continue;
             }
             let generation = revisions
@@ -312,7 +319,13 @@ impl RegistryDoc {
         next_seq: &mut u32,
         now_ms: i64,
     ) -> Outcome<(Vec<Planned>, Option<GlobalInstruction>)> {
+        let derived = format!("{}/{}", p.operation_id, record.id);
         if !view.migration_choice {
+            // A replay of the review that made this choice writes nothing:
+            // the row it derived from the same operation id is there.
+            if self.migration_choice_made(&derived, decision.action) {
+                return Ok((Vec::new(), None));
+            }
             return Err(invalid(format!(
                 "{} is not a legacy rule waiting for a migration choice",
                 view.label
@@ -323,7 +336,6 @@ impl RegistryDoc {
             Some(text) => text.trim().to_owned(),
             None => view.text.clone(),
         };
-        let derived = format!("{}/{}", p.operation_id, record.id);
         let retire = |reason: &str| {
             Planned::update(
                 KIND_DIRECTIVES,
@@ -368,7 +380,7 @@ impl RegistryDoc {
                 let global = GlobalInstruction {
                     row_id: derive_id(&derived, mast_proto::user_config::roles::USER_INSTRUCTION),
                     text,
-                    source_proposal_id: record.id.clone(),
+                    source_directive_id: record.id.clone(),
                     provenance: serde_json::to_value(&source).unwrap_or(Value::Null),
                 };
                 Ok((vec![retire(MADE_INSTRUCTION_REASON)], Some(global)))
@@ -411,5 +423,22 @@ impl RegistryDoc {
             }
             _ => Err(invalid("Not a migration choice")),
         }
+    }
+
+    /// Whether a review with this derived id (`operation/directive`) already
+    /// made `action`'s choice: the row it writes exists.
+    fn migration_choice_made(&self, derived: &str, action: DirectiveDecisionAction) -> bool {
+        let (kind, id) = match action {
+            DirectiveDecisionAction::MakeInstruction => {
+                (KIND_WORK_ITEM_INSTRUCTIONS, derive_id(derived, roles::INSTRUCTION))
+            }
+            DirectiveDecisionAction::MakeGlobalInstruction => (
+                mast_proto::user_config::KIND_USER_INSTRUCTIONS,
+                derive_id(derived, mast_proto::user_config::roles::USER_INSTRUCTION),
+            ),
+            DirectiveDecisionAction::KeepAsOverride => (KIND_DIRECTIVES, derive_id(derived, droles::DIRECTIVE)),
+            _ => return false,
+        };
+        self.row_state(kind, &id) != RowState::Absent
     }
 }

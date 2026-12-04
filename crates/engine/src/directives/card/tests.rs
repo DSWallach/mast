@@ -1060,7 +1060,7 @@ fn a_legacy_rule_waiting_for_its_choice_counts_on_the_card() {
     let project = ProjectInfo { id: PROJECT.into(), title: "Alpha".into(), auto_accept: false };
     let (_, facts) = card_content(&project, &[&legacy, &fresh]);
     let value = |label: &str| facts.iter().find(|f| f.label == label).map(|f| f.value.clone());
-    assert_eq!(value(CARD_FACT_LEGACY_RULES).as_deref(), Some("1"));
+    assert_eq!(value(CARD_FACT_MOVING_TO_NEW_KINDS).as_deref(), Some("1"));
     assert_eq!(value(CARD_FACT_NEW).as_deref(), Some("1"), "the legacy rule is not New");
     assert_eq!(value(CARD_FACT_CHANGED), None);
 }

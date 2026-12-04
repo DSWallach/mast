@@ -30,7 +30,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
 
 use mast_proto::directives::{
-    CARD_FACT_AGENT_PROPOSALS, CARD_FACT_AUTO_CONFIRMS_AT, CARD_FACT_CHANGED, CARD_FACT_DROPPED, CARD_FACT_LEGACY_RULES,
+    CARD_FACT_AGENT_PROPOSALS, CARD_FACT_AUTO_CONFIRMS_AT, CARD_FACT_CHANGED, CARD_FACT_DROPPED, CARD_FACT_MOVING_TO_NEW_KINDS,
     CARD_FACT_NEW,
     DIRECTIVE_AUTOCONFIRM_NOTICE_PREFIX, DIRECTIVE_CARD_KEY_PREFIX, DIRECTIVE_LAPSED_NOTICE_PREFIX, DirectiveExpiry,
     DirectiveSource, DirectiveStatus, DirectiveView, UNREVIEWED_REASON, in_project_set, limits, text_hash,
@@ -213,7 +213,7 @@ fn pending_rows<'a>(views: &'a [DirectiveView], project: &str, auto_accept: bool
 
 /// The card's text and facts for the pending rows. Counts are by what a row
 /// does: `New` adds, `Changed` replaces an earlier directive, `Dropped` is
-/// the number of directives the pending rows replace; `Legacy rules` wait
+/// the number of directives the pending rows replace; `Moving to the new kinds` (legacy rules) wait
 /// for their migration choice and count in neither.
 fn card_content(project: &ProjectInfo, pending: &[&DirectiveView]) -> (String, Vec<RequestFact>) {
     let import_only =
@@ -254,7 +254,7 @@ fn card_content(project: &ProjectInfo, pending: &[&DirectiveView]) -> (String, V
         facts.push(fact(CARD_FACT_AGENT_PROPOSALS, agent));
     }
     if legacy > 0 {
-        facts.push(fact(CARD_FACT_LEGACY_RULES, legacy));
+        facts.push(fact(CARD_FACT_MOVING_TO_NEW_KINDS, legacy));
     }
     if let Some(at) = earliest {
         facts.push(fact(CARD_FACT_AUTO_CONFIRMS_AT, at));

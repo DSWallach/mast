@@ -392,6 +392,32 @@ pub fn seed_units_with_reserve(row: &RegistryRow) -> usize {
         + (row.fields.len() + 1) * limits::SEED_RESERVE_UNITS_PER_FIELD
 }
 
+/// Where an approved Mast-global instruction came from: the row records the
+/// proposal or the directive under its own field.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum InstructionOrigin<'a> {
+    /// An instruction proposal (`sourceProposalId`).
+    Proposal(&'a str),
+    /// A legacy directive made an instruction by its migration choice
+    /// (`sourceDirectiveId`).
+    Directive(&'a str),
+}
+
+impl InstructionOrigin<'_> {
+    fn field(self) -> &'static str {
+        match self {
+            Self::Proposal(_) => "sourceProposalId",
+            Self::Directive(_) => "sourceDirectiveId",
+        }
+    }
+
+    fn id(self) -> String {
+        match self {
+            Self::Proposal(id) | Self::Directive(id) => id.to_owned(),
+        }
+    }
+}
+
 impl RegistryDoc {
     /// Observe, mint, size-gate (op and re-seed form) and enqueue one
     /// logical mutation.
@@ -622,8 +648,9 @@ impl RegistryDoc {
 
     /// Approve a Mast-global proposal (T2): the `row_id` instruction,
     /// appended last through [`Self::instruction_placement`], created by the
-    /// approving user with `sourceProposalId` and `provenance` (the
-    /// proposal's source chat, message and excerpt), committed in ONE
+    /// approving user with its origin (`sourceProposalId` for a proposal,
+    /// `sourceDirectiveId` for a legacy rule made an instruction) and
+    /// `provenance` (the source chat, message and excerpt), committed in ONE
     /// [`Self::commit_user_config`] with the caller's `joined` writes (the
     /// proposal's review and supersede). The writer, character and budget
     /// checks run first; over budget nothing is written.
@@ -632,7 +659,7 @@ impl RegistryDoc {
         &mut self,
         row_id: &str,
         text: &str,
-        source_proposal_id: &str,
+        origin: InstructionOrigin<'_>,
         provenance: Value,
         actor: &WorkOutlineActor,
         now_ms: i64,
@@ -647,7 +674,7 @@ impl RegistryDoc {
         let mut set = set_of([
             ("text", json!(text)),
             ("orderKey", json!(order_key)),
-            ("sourceProposalId", json!(source_proposal_id)),
+            (origin.field(), json!(origin.id())),
             ("provenance", provenance),
         ]);
         creation_fields(&mut set, actor, now_ms, &UserConfigSource::User);

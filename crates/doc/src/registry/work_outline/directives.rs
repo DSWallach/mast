@@ -1091,7 +1091,7 @@ impl RegistryDoc {
                 self.approve_user_instruction_proposal(
                     &instruction.row_id,
                     &instruction.text,
-                    &instruction.source_proposal_id,
+                    crate::registry::user_config::InstructionOrigin::Directive(&instruction.source_directive_id),
                     instruction.provenance,
                     actor,
                     now_ms,

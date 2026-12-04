@@ -5,8 +5,8 @@
 //! directive card loop calls it before every reconcile; while a paired device
 //! lacks `directive-ledger-v2` it writes nothing and is tried again later.
 //! The decision is a read ([`WorkspaceHost::directive_ledger_migration_preview`]):
-//! only a pass that will write takes the write path, so a closed gate or a
-//! row that stays v1 (tied to a completed item) never wakes the loop.
+//! only a pass that will write takes the write path, so a closed gate never
+//! wakes the loop.
 
 use mast_proto::directives::{DirectiveKind, DirectiveStatus, DirectiveView};
 
@@ -34,9 +34,9 @@ pub fn run_space(
     if !workspace.directive_views_shared(space_id, now_ms).iter().any(needs_migration) {
         return None;
     }
-    // Decide with a read: a closed gate, or rows that stay v1 for good (tied
-    // to a completed item), must not take the write path, whose change
-    // notification would wake this loop again.
+    // Decide with a read: a closed gate, or rows the safety net keeps on v1,
+    // must not take the write path, whose change notification would wake
+    // this loop again.
     match workspace.directive_ledger_migration_preview(space_id, now_ms) {
         Ok(preview) if !preview.wrote() => {
             if !preview.blocked_by.is_empty() {
@@ -59,6 +59,14 @@ pub fn run_space(
                     choices = report.choices.len(),
                     "directive ledger migrated to v2"
                 );
+                if !report.oversized_sets.is_empty() {
+                    tracing::warn!(
+                        space = %space_id,
+                        sets = ?report.oversized_sets,
+                        max = mast_proto::directives::limits::MAX_REVISION_ENTRIES,
+                        "directive ledger migration recorded no revision for sets over the entry cap"
+                    );
+                }
             } else if !report.blocked_by.is_empty() {
                 tracing::debug!(space = %space_id, blocked_by = ?report.blocked_by, "directive ledger migration waits for peers");
             }

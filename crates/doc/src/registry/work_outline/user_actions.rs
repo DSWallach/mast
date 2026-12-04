@@ -1516,7 +1516,7 @@ impl RegistryDoc {
         self.approve_user_instruction_proposal(
             &row_id,
             &p.approved_text,
-            &p.proposal_id,
+            crate::registry::user_config::InstructionOrigin::Proposal(&p.proposal_id),
             serde_json::to_value(&provenance).unwrap_or(Value::Null),
             actor,
             now_ms,

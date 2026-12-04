@@ -178,9 +178,15 @@ exactly one of:
   "instruction")`, the cited message as its source; the row is retired with
   reason `made an instruction` in the same batch.
 - `makeGlobalInstruction`: a Mast-global instruction (user config) with
-  `sourceProposalId` = the directive; the review's writes join that commit.
+  `sourceDirectiveId` = the directive (not `sourceProposalId`: it is no proposal); the review's writes join that commit.
   Gated like a Mast-global proposal: refused while a paired device lacks
   `user-config-v1`.
+- One review makes at most one legacy rule an instruction (`makeInstruction`
+  or `makeGlobalInstruction`; "Make one legacy rule an instruction per
+  review"). Note for T12: a batch accept of legacy-rule choices must send one
+  review per Make instruction choice; Keep as override and Retire batch
+  freely. A replay of a review (same `operationId`) whose choice already
+  landed writes nothing and succeeds.
 - `keepAsOverride`: a new approved v2 `override` with the row's text and no
   `overrides` target (the rule names no instruction it overrides, so it keeps
   approved weight and does not outrank instructions), id
@@ -785,7 +791,6 @@ inputs are unchanged since its last clean pass, so a heartbeat costs no read of
 the outline. Between devices whose clocks differ, a row can read provisional on
 one and confirmed on the other for as long as the skew lasts (a few seconds in
 practice); each device converges as soon as its own clock passes the instant.
-
 
 A user review through the `reviewDirectives` RPC (Accept, Accept all, Accept
 David's only, Undo, Reject) does not wait for the loop: `card::review_and_reconcile`

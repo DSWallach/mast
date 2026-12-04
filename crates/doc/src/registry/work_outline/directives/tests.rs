@@ -1739,6 +1739,22 @@ fn a_legacy_rule_tied_to_a_completed_item_lapses_on_migration() {
     assert!(!doc.migrate_directive_ledger(SPACE, NOW).unwrap().wrote(), "a second run writes nothing");
 }
 
+/// A set over the revision entry cap gets no migration revision, and the
+/// report says so instead of skipping it silently.
+#[test]
+fn ledger_migration_reports_a_set_over_the_entry_cap() {
+    let mut doc = doc_with_spaces("dev-a");
+    doc.upsert_device(&peer("dev-b", "desktop", Some(DAY), false)).unwrap();
+    for n in 0..=dlimits::MAX_REVISION_ENTRIES {
+        directive_id(user_at(&mut doc, propose(&format!("p-{n}"), &format!("Decision {n}"), &[], None), NOW - DAY));
+    }
+    doc.upsert_device(&peer("dev-b", "desktop", Some(DAY), true)).unwrap();
+    let report = doc.migrate_directive_ledger(SPACE, NOW).unwrap();
+    assert_eq!(report.migrated.len(), dlimits::MAX_REVISION_ENTRIES + 1, "every row is still migrated");
+    assert!(report.revisions.is_empty(), "{report:?}");
+    assert_eq!(report.oversized_sets, vec![None]);
+}
+
 fn legacy_rule_doc() -> (RegistryDoc, String) {
     let mut f = legacy_fixture();
     f.doc.upsert_device(&peer("dev-b", "desktop", Some(DAY), true)).unwrap();
@@ -1764,9 +1780,14 @@ fn make_instruction_writes_one_space_instruction_and_retires_the_directive() {
     let retired = view(&doc, &rule);
     assert!(retired.status.is_retired(), "{:?}", retired.status);
     assert_eq!(retired.expiry.and_then(|m| m.reason).as_deref(), Some(MADE_INSTRUCTION_REASON));
-    // A replay of the same review writes nothing more.
-    apply(&mut doc, review("mk-1", vec![choose(&rule, DirectiveDecisionAction::MakeInstruction)], None)).unwrap_err();
+    // A replay of the same review succeeds and writes nothing more.
+    let generation = doc.generation();
+    apply(&mut doc, review("mk-1", vec![choose(&rule, DirectiveDecisionAction::MakeInstruction)], None)).unwrap();
+    assert_eq!(doc.generation(), generation, "the replay writes nothing");
     assert_eq!(doc.work_outline_snapshot(SPACE, true).instructions.len(), before + 1);
+    // A new review of the retired rule is still refused.
+    let error = apply(&mut doc, review("mk-2", vec![choose(&rule, DirectiveDecisionAction::MakeInstruction)], None)).unwrap_err();
+    assert_eq!(error.code, WorkOutlineErrorCode::Invalid);
 }
 
 #[test]
@@ -1775,14 +1796,21 @@ fn make_global_instruction_writes_user_config_with_the_review() {
     let generation = doc.generation();
     let mut decision = choose(&rule, DirectiveDecisionAction::MakeGlobalInstruction);
     decision.text = Some("Desktop slots a to c by default".into());
-    apply(&mut doc, review("mk-g", vec![decision], None)).unwrap();
+    apply(&mut doc, review("mk-g", vec![decision.clone()], None)).unwrap();
     assert_eq!(doc.generation(), generation + 1, "one batch");
+    apply(&mut doc, review("mk-g", vec![decision], None)).unwrap();
+    assert_eq!(doc.generation(), generation + 1, "a replay writes nothing");
     let global = doc.user_instructions(false);
     assert_eq!(global.len(), 1);
     assert_eq!(global[0].text, "Desktop slots a to c by default");
     assert_eq!(
-        doc.overlay_row(mast_proto::user_config::KIND_USER_INSTRUCTIONS, &global[0].id).and_then(|row| super::super::materialize::str_field(&row, "sourceProposalId")),
+        doc.overlay_row(mast_proto::user_config::KIND_USER_INSTRUCTIONS, &global[0].id).and_then(|row| super::super::materialize::str_field(&row, "sourceDirectiveId")),
         Some(rule.clone())
+    );
+    assert!(
+        doc.overlay_row(mast_proto::user_config::KIND_USER_INSTRUCTIONS, &global[0].id)
+            .is_some_and(|row| !row.fields.contains_key("sourceProposalId")),
+        "a directive is not a proposal"
     );
     assert!(view(&doc, &rule).status.is_retired());
 }
@@ -1791,6 +1819,9 @@ fn make_global_instruction_writes_user_config_with_the_review() {
 fn keep_as_override_writes_an_approved_override_that_lapses_in_24_hours() {
     let (mut doc, rule) = legacy_rule_doc();
     apply(&mut doc, review("ko-1", vec![choose(&rule, DirectiveDecisionAction::KeepAsOverride)], None)).unwrap();
+    let generation = doc.generation();
+    apply(&mut doc, review("ko-1", vec![choose(&rule, DirectiveDecisionAction::KeepAsOverride)], None)).unwrap();
+    assert_eq!(doc.generation(), generation, "a replay writes nothing");
     let legacy = view(&doc, &rule);
     assert_eq!(legacy.expiry.and_then(|m| m.reason).as_deref(), Some(KEPT_AS_OVERRIDE_REASON));
     let id = derive_id(&format!("ko-1/{rule}"), droles::DIRECTIVE);

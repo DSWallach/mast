@@ -124,8 +124,9 @@ pub const CARD_FACT_NEW: &str = "New";
 pub const CARD_FACT_DROPPED: &str = "Dropped";
 pub const CARD_FACT_CHANGED: &str = "Changed";
 pub const CARD_FACT_AGENT_PROPOSALS: &str = "Agent proposals";
-/// Legacy rules waiting for the migration choice (T5).
-pub const CARD_FACT_LEGACY_RULES: &str = "Legacy rules";
+/// Legacy rules waiting for the migration choice (T5), named after the
+/// Directive changes card's group for them (T12).
+pub const CARD_FACT_MOVING_TO_NEW_KINDS: &str = "Moving to the new kinds";
 
 /// Lenient: an unknown kind reads as `unknown` (mutators reject it).
 /// `rule` and `preference` are legacy: readable, no longer proposable (D-98).

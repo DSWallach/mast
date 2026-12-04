@@ -63,7 +63,7 @@ A replacement can be undone only until you approve it. While it is provisional o
 
 ### Rules recorded before directive kinds
 
-Directives recorded as `rule` or `preference` before this change wait for you to choose, once. Until you do, approved ones stay in force at approved weight and do not lapse on a timer, so nothing you relied on stops applying; one tied to a work item still ends when that item completes. One an agent proposed and you never approved is in force at unapproved weight and lapses 7 days after it was recorded unless you choose first. The card counts them as **Legacy rules**, and **Accept all** leaves them. For each one, choose:
+Directives recorded as `rule` or `preference` before this change wait for you to choose, once. Until you do, approved ones stay in force at approved weight and do not lapse on a timer, so nothing you relied on stops applying; one tied to a work item still ends when that item completes. One an agent proposed and you never approved is in force at unapproved weight and lapses 7 days after it was recorded unless you choose first. The card counts them as **Moving to the new kinds**, and **Accept all** leaves them. For each one, choose (pending: the card does not have these buttons yet; they come with the Directive changes card):
 
 - **Make instruction**: it becomes an instruction for the Space (or for its item), and the directive is retired. You can make it a Mast-global instruction instead; that needs every paired device on a Mast version that reads Mast-global instructions.
 - **Keep as override**: it becomes an approved override that lapses in 24 hours, or at the time you set.
