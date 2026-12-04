@@ -3525,9 +3525,11 @@ impl DocHost {
                 if chain.len() == 1 { break; }
                 return Err(EngineError::Other("Manager handoff destination is unavailable; retry".into()));
             };
-            // A standing role's successor, or the one a terminal hand-off of
-            // any other chat recorded on the chat itself.
-            let marker = chat.standing_role_successor.clone().or_else(|| workspace.superseded_by(current));
+            // A standing role's successor, the one a terminal hand-off of any
+            // other chat recorded on the chat itself, or the worker a
+            // successful swap started in its place.
+            let marker = chat.standing_role_successor.clone().or_else(|| workspace.superseded_by(current))
+                .or_else(|| crate::credit_fallback::worker_swap_completed_to(workspace, current));
             let Some(next) = marker.as_deref() else { break; };
             if chain.iter().any(|id| id == next) { return Err(EngineError::Other("Manager handoff chain is cyclic".into())); }
             let successor = chats.iter().find(|candidate| candidate.id == next)
@@ -3552,6 +3554,10 @@ impl DocHost {
     /// A row held for an open edit or a review is left alone (it fails closed
     /// exactly as on any chat) and the successor is told it exists.
     ///
+    /// A worker a swap replaced counts as handed off once the swap succeeded
+    /// (its successor started): its rows follow the work the same way. Before
+    /// that, or after a refused, cancelled or failed swap, it keeps its queue.
+    ///
     /// Call with `handle`'s drain lock held. `delivered` is `Some` only for the
     /// owner of a credit hand-off's intent: those ids already went into the
     /// successor's first prompt, so they are dropped, not forwarded again.
@@ -3561,10 +3567,15 @@ impl DocHost {
         let source = handle.chat_id.as_str();
         // Every drain of every chat passes here: one row lookup rules out the
         // chats no role ever left before the chain is read.
+        let mut swapped = false;
         let superseded = self.workspace().is_some_and(|workspace| {
             workspace.superseded_by(source).is_some()
                 || workspace.chat(source).ok().flatten()
                     .is_some_and(|chat| chat.is_standing_role_predecessor() && chat.standing_role_provisional().is_none())
+                || {
+                    swapped = crate::credit_fallback::worker_swap_completed_to(workspace, source).is_some();
+                    swapped
+                }
         });
         if !superseded {
             return QueueForward::NotHandedOff;
@@ -3631,6 +3642,7 @@ impl DocHost {
                 return QueueForward::Retry;
             }
         };
+        let previous = if swapped { "worker this chat replaced" } else { "previous Manager" };
         let mut outcome = QueueForward::Done;
         // Some id moved here is the successor's own (written now, or by an
         // earlier attempt or a client retry that may not be saved yet).
@@ -3661,7 +3673,7 @@ impl DocHost {
             if row.delivery_gate.is_some() {
                 let notice = mast_proto::derive_id(&format!("{source}:{}", row.id), "handoff-queue-held");
                 let text = format!(
-                    "[Mast system message: a message queued for the previous Manager (chat {source}) is waiting on an open edit or review there, so it was not sent here. It is sent here once that is finished there.]");
+                    "[Mast system message: a message queued for the {previous} (chat {source}) is waiting on an open edit or review there, so it was not sent here. It is sent here once that is finished there.]");
                 if let Err(error) = target_handle.write_system_notice(&notice, &text, now_ms()) {
                     tracing::warn!(chat = %source, %error, "could not tell the successor about a held message");
                 }
@@ -3671,7 +3683,7 @@ impl DocHost {
             let legacy = mast_proto::derive_id(&format!("{source}:{}", row.id), "credit-fallback-carry");
             if !reached.contains(&row.id) && !reached.contains(&legacy) {
                 let mut text = format!(
-                    "A message was sent to the previous Manager (chat {source}) and it never read it. Answer it now:\n{}",
+                    "A message was sent to the {previous} (chat {source}) and it never read it. Answer it now:\n{}",
                     row.text);
                 if !row.attachments.is_empty() {
                     text.push_str(&format!(

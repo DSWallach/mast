@@ -1157,6 +1157,20 @@ pub(crate) fn worker_swap_holds_turn(workspace: &WorkspaceHost, chat: &str) -> b
     })
 }
 
+/// The chat a successful worker swap continued `chat` as: the swap reached
+/// `terminal` after its successor started and settled. A refused, cancelled or
+/// failed swap, and one still running, has none, so the source keeps its queue
+/// and runs it.
+pub(crate) fn worker_swap_completed_to(workspace: &WorkspaceHost, chat: &str) -> Option<String> {
+    let key = active_swap(workspace, chat).ok().flatten()?;
+    let base = swap_progress_key(&key);
+    let completed = workspace.ledger_holds(&terminal_swap_key(&key))
+        && workspace.ledger_holds(&format!("{base}:settled"))
+        && !workspace.ledger_holds(&format!("{base}:failed"))
+        && matches!(swap_transition(workspace, &key), Ok(Some(SwapTransition::Started(_))));
+    completed.then(|| worker_swap_successor(chat))
+}
+
 pub(crate) fn swap_source_blocker(workspace: &WorkspaceHost, sessions: &SessionsEngine, chat: &str, own: Option<&str>) -> Option<String> {
     let row = match workspace.chat(chat) {
         Ok(Some(row)) => row,
