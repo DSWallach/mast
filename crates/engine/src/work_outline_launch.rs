@@ -175,10 +175,8 @@ fn validate_scheduled_item(
         mast_doc::KIND_INSTRUCTION_REVISIONS,
         &derive_id(&run.id, roles::REVISION),
     ) != RowState::Absent
-        || !mast_doc::materialize_work_outline(&space, &workspace.work_outline_inputs(&space))
-            .effective_instructions(work_item_id)
-            .entries
-            .is_empty();
+        || mast_doc::materialize_work_outline(&space, &workspace.work_outline_inputs(&space))
+            .has_launch_instructions(work_item_id);
     if deliver
         && let mast_harness::InstructionSupport::Unsupported { reason, .. } =
             sessions.instruction_support(host.harness_for_request(chat_id, request))?
@@ -2549,11 +2547,13 @@ No active workers.");
         let is_manager = match &existing_revision {
             // A revision this operation already wrote fixes the decision,
             // however far the role has moved since.
+            // Mast-global entries lead the body, so the role entry may not
+            // be first.
             Some(revision) => revision
                 .body
                 .entries
-                .first()
-                .is_some_and(|entry| entry.instruction_id == mast_proto::MANAGER_ROLE_INSTRUCTION_ID),
+                .iter()
+                .any(|entry| entry.instruction_id == mast_proto::MANAGER_ROLE_INSTRUCTION_ID),
             None => {
                 p.standing_role == Some(mast_proto::StandingRoleKind::Manager)
                     || holds_manager(&chat_id)
@@ -2575,7 +2575,9 @@ No active workers.");
         {
             return Err(conflict("Work item instructions changed before the automatic launch captured its revision"));
         }
+        // Mast-global instructions join every launch revision (D-85).
         let no_effective = manager_role.is_none()
+            && snapshot.mast_global_entry_count == 0
             && automatic.map_or(effective.entries.is_empty(), |intent| intent.instructions.entries.is_empty());
         let deliver_instructions = self.launch_delivers_instructions(&chat_id, &message_id, op, no_effective)?;
         // Capability before anything is written (ledger included).

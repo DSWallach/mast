@@ -49,7 +49,7 @@ pub(crate) fn instructions_changed_since_last_launch(
     let Some(chat_id) = last_launch_chat(snapshot, item_id) else {
         return false;
     };
-    let has_entries = !snapshot.effective_instructions(item_id).entries.is_empty();
+    let has_entries = snapshot.has_launch_instructions(item_id);
     match snapshot.chat_instruction_state(chat_id) {
         Some(state) if state.selected_revision_hash.is_some() => state.drift,
         _ => has_entries,
@@ -357,6 +357,17 @@ mod tests {
             }
         }
         assert!(!instructions_changed_since_last_launch(&snapshot, API));
+    }
+
+    #[test]
+    fn mast_global_rows_count_as_launch_instructions() {
+        let mut snapshot = execution_fixture::snapshot("s1");
+        // Launched without instructions, none now: not changed.
+        assert!(!instructions_changed_since_last_launch(&snapshot, API));
+        // A Mast-global row alone is now something the launch lacked.
+        snapshot.mast_global_entry_count = 1;
+        assert!(snapshot.has_launch_instructions(API));
+        assert!(instructions_changed_since_last_launch(&snapshot, API));
     }
 
     #[test]

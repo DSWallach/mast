@@ -424,6 +424,7 @@ impl RegistryDoc {
             chat_execution_bindings,
             execution_space,
             standing_roles: self.standing_roles(),
+            mast_global_entry_count: mast_proto::mast_global_effective_entries(&self.user_instructions(false)).len(),
             space_live: self.row_state(KIND_SPACES, space_id) == RowState::Live,
             synced,
             items: self.overlay_rows(KIND_WORK_ITEMS),
@@ -469,6 +470,7 @@ impl RegistryDoc {
             KIND_CHATS,
             KIND_SESSIONS,
             KIND_STANDING_ROLES,
+            mast_proto::user_config::KIND_USER_INSTRUCTIONS,
         ]))
     }
 

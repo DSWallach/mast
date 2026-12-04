@@ -1425,6 +1425,16 @@ pub struct WorkOutlineSnapshot {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub standing_roles: Vec<crate::StandingRole>,
+    /// How many of the user's Mast-global instructions (D-85) apply, after
+    /// the budget clamp. They join every launch, so an item with no Space or
+    /// item instructions still has instructions when this is non-zero. Older
+    /// snapshots decode with none.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub mast_global_entry_count: usize,
+}
+
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
 }
 
 impl WorkOutlineSnapshot {
@@ -1652,6 +1662,12 @@ impl WorkOutlineSnapshot {
     /// repaired tree and instructions.
     pub fn effective_instructions(&self, work_item_id: &str) -> EffectiveInstructions {
         resolve_effective_instructions_in(work_item_id, &self.items, &self.instructions)
+    }
+
+    /// Whether a launch under `work_item_id` gets any instructions: Space or
+    /// item entries, or the user's Mast-global ones.
+    pub fn has_launch_instructions(&self, work_item_id: &str) -> bool {
+        self.mast_global_entry_count > 0 || !self.effective_instructions(work_item_id).entries.is_empty()
     }
 
     /// [`Self::effective_instructions`] with the user's Mast-global
@@ -3025,6 +3041,20 @@ impl std::error::Error for WorkOutlineError {}
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn effective_instructions_mast_global_count_makes_launch_instructions_and_round_trips() {
+        let mut snapshot = WorkOutlineSnapshot::default();
+        assert!(!snapshot.has_launch_instructions("item"));
+        let value = serde_json::to_value(&snapshot).unwrap();
+        assert!(value.get("mastGlobalEntryCount").is_none(), "zero is omitted");
+        snapshot.mast_global_entry_count = 2;
+        assert!(snapshot.has_launch_instructions("item"));
+        let value = serde_json::to_value(&snapshot).unwrap();
+        assert_eq!(value["mastGlobalEntryCount"], 2);
+        let back: WorkOutlineSnapshot = serde_json::from_value(value).unwrap();
+        assert_eq!(back.mast_global_entry_count, 2);
+    }
 
     #[test]
     fn claude_tool_fields_round_trip_and_default_off() {

@@ -12216,6 +12216,76 @@ async fn a_marker_word_in_the_last_user_message_nudges_a_manager_once() {
     rig.core.shutdown().await;
 }
 
+/// A Mast-global row written on this device, as Settings does.
+fn add_mast_global_row(rig: &Rig, op: &str, text: &str) {
+    let actor = mast_proto::WorkOutlineActor {
+        kind: mast_proto::WorkOutlineActorKind::User,
+        device_id: DEVICE.into(),
+        chat_id: None,
+        message_id: None,
+    };
+    rig.core
+        .workspace
+        .create_user_instruction(
+            &mast_proto::user_config::CreateUserInstructionParams {
+                operation_id: op.into(),
+                text: text.into(),
+                before_id: None,
+                source: None,
+            },
+            &actor,
+        )
+        .unwrap();
+}
+
+/// D-85: with no Space or item instructions, a Mast-global row alone still
+/// gives a launch a revision and delivers it.
+#[tokio::test(flavor = "multi_thread")]
+async fn instruction_revision_mast_global_only_launch_delivers_a_revision() {
+    let rig = rig_with(InstructionMockHarness::default(), false).await;
+    let plain = launch(&rig, &params(&rig, "op-mg-none", "launch without rows")).await.expect("launch");
+    assert!(plain.revision_id.is_none(), "no rows anywhere: nothing to deliver");
+    add_mast_global_row(&rig, "op-mg-only-row", "Answer in English.");
+    let reply = launch(&rig, &params(&rig, "op-mg-only", "launch mast global only"))
+        .await
+        .expect("launch");
+    let revision_id = reply.revision_id.clone().expect("the Mast-global row alone gives a revision");
+    let body = rig.core.workspace.instruction_revision(&revision_id).unwrap().body;
+    assert_eq!(body.envelope_version, mast_proto::INSTRUCTION_ENVELOPE_VERSION_MAST_GLOBAL);
+    assert_eq!(body.entries[0].text, "Answer in English.");
+    wait_for(|| turns_with(&rig, "launch mast global only").len() == 1, "the turn").await;
+    assert_eq!(
+        turns_with(&rig, "launch mast global only")[0].revision_id.as_deref(),
+        Some(revision_id.as_str())
+    );
+    rig.core.shutdown().await;
+}
+
+/// A retried Manager start whose stored revision leads with Mast-global
+/// entries is still recognised as the Manager.
+#[tokio::test(flavor = "multi_thread")]
+async fn instruction_revision_manager_retry_with_mast_global_entries_first_stays_the_manager() {
+    let rig = rig().await;
+    mark_project(&rig).await;
+    add_mast_global_row(&rig, "op-mg-manager-row", "Prefer small commits.");
+    let launcher = service(&rig);
+    launcher.inject_fault(Some(LaunchStep::RevisionApplied));
+    let p = manager_params(&rig, "manager-mg-retry", "Plan");
+    assert!(launcher.create_chat_for_work_item(&p).await.is_err());
+    launcher.inject_fault(None);
+    let reply = launcher.create_chat_for_work_item(&p).await.expect("the retry finishes the start");
+    let body = rig
+        .core
+        .workspace
+        .instruction_revision(reply.revision_id.as_deref().expect("a revision"))
+        .unwrap()
+        .body;
+    assert_ne!(body.entries[0].instruction_id, mast_proto::MANAGER_ROLE_INSTRUCTION_ID, "Mast-global leads");
+    assert!(body.entries.iter().any(|entry| entry.instruction_id == mast_proto::MANAGER_ROLE_INSTRUCTION_ID));
+    assert_eq!(manager_chat(&rig).as_deref(), Some(reply.chat_id.as_str()));
+    rig.core.shutdown().await;
+}
+
 /// D-85: a Mast-global row arriving from another device gives a running chat a
 /// new revision through the engine's push, before the chat sends anything, and
 /// the next Turn carries it.
