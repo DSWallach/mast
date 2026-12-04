@@ -97,7 +97,7 @@ so `rg foo | wc -l` runs without asking but `ls && curl x` asks.
 |---|---|---|
 | `mcp__mast-agent` | Every tool on `mast-agent`, the MCP server Mast gives each chat, matched by its exact name. Its tools act only through Mast, under that chat's own permissions (Codex already approves `mast-agent` the same way). | `mast-local` and `mast-desktop`, your own `mast mcp` entries, which aren't tied to one chat; look-alike names, such as `mast_agent` in a project's `.mcp.json`, a connector called "Mast Agent" or a plugin's `mast-agent` |
 | `Bash(ls:*)`, `Bash(cat:*)`, `Bash(head:*)`, `Bash(tail:*)`, `Bash(wc:*)`, `Bash(ps:*)`, `Bash(grep:*)` | These programs with any arguments | |
-| `Bash(rg:*)` | ripgrep | `--pre`, which runs a program on each file |
+| `Bash(rg:*)` | ripgrep | `--pre`, which runs a program on each file, and `--hostname-bin`, which runs a program for hyperlinks |
 | `Bash(find:*)` | find | `-exec`, `-execdir`, `-ok`, `-okdir`, `-delete`, `-fprint`, `-fprint0`, `-fprintf`, `-fls` |
 | `Bash(sed -n:*)` | `sed -n` with print-only scripts such as `10,20p` or `5p;9p`, then file names | Any other script (`w`, `e`, `s///`), `-i` and other options |
 | `Bash(git status:*)`, `Bash(git log:*)`, `Bash(git diff:*)`, `Bash(git show:*)` | These git commands, where the git config sets none of the program keys below | `--output` (writes a file), `--ext-diff`, `--show-signature` and a `%G` signature placeholder in `--format` or `--pretty`; options before the subcommand, like `git -C repo status` |
@@ -132,6 +132,9 @@ when:
   `protocol.<name>.allow` is set;
 - the repository has submodules (a `.gitmodules` file or `submodule.*`
   config), because `git status` reads each submodule's own config;
+- the repository has an executable `post-index-change` hook, which
+  `git status` and `git diff` run when they refresh the index, or
+  `core.hooksPath` is set;
 - the config can't be read.
 
 Claude's shell would keep `cd` between commands without reporting where it
@@ -139,6 +142,8 @@ is, so Mast starts a Claude chat in Rules mode with
 `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR=1`: every Bash command starts in
 the chat's working directory, where Mast reads the config. Ask and Auto
 chats start without it, and Mast never replaces a value you set yourself.
+With `mastDefaultAllows: false` a Rules-mode Claude chat still starts with
+it; that's harmless, since no defaults apply.
 A Claude run that started without it (in Ask or Auto mode and then switched
 to Rules, or with your own value turned off) gets no git defaults until it
 restarts. The git defaults also never apply after a `cd`, `pushd` or `popd`

@@ -1541,10 +1541,10 @@ fn updated_input_with_answers(
     Value::Object(updated)
 }
 
-/// Whether Claude chats start every Bash call in the run's cwd. On while
-/// Mast's default allows are on (the engine sets it before each run), so a
-/// `cd` can't move a later `git status` away from the directory whose git
-/// config was checked.
+/// Whether Claude chats start every Bash call in the run's cwd. Set per run
+/// for Rules-mode runs ([`bash_cwd_for_run`]), so a `cd` can't move a later
+/// `git status` away from the directory whose git config was checked; a
+/// value the user set is passed through instead.
 /// Claude's Bash keeps `cd` between calls. With this set every call starts
 /// in the run's cwd, which is where Mast's git defaults read the config.
 pub const BASH_CWD_ENV: &str = "CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR";

@@ -528,8 +528,9 @@ fn default_command_rule(argv: &[String]) -> Option<&'static str> {
         "wc" => Some("Bash(wc:*)"),
         "ps" => Some("Bash(ps:*)"),
         "grep" => Some("Bash(grep:*)"),
-        // `--pre` runs a program on every file searched.
-        "rg" => (!has(&["--pre"])).then_some("Bash(rg:*)"),
+        // `--pre` runs a program on every file searched; `--hostname-bin`
+        // runs one to get the host name for hyperlinks.
+        "rg" => (!has(&["--pre", "--hostname-bin"])).then_some("Bash(rg:*)"),
         "find" => (!has(&[
             "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls",
         ]))
@@ -581,7 +582,8 @@ fn default_command_rule(argv: &[String]) -> Option<&'static str> {
 /// URL, `core.sshCommand` or `core.gitProxy`; `protocol.allow` keys are how
 /// an `ext::` URL gets enabled. `format.pretty` and `pretty.<name>` can hold
 /// a `%G` signature placeholder that `git log` and `show` then use.
-const GIT_PROGRAM_KEYS: &str = r"^(core\.fsmonitor|diff\.external|diff\..+\.(command|textconv)|filter\..+\.(clean|process)|core\.pager|pager\..+|gpg\.program|gpg\..+\.program|log\.showsignature|submodule\..+|extensions\.partialclone|remote\..+\.promisor|core\.sshcommand|core\.gitproxy|protocol\.allow|protocol\..+\.allow|format\.pretty|pretty\..+)$";
+/// `core.hooksPath` moves the hooks, one of which `git status` runs.
+const GIT_PROGRAM_KEYS: &str = r"^(core\.fsmonitor|diff\.external|diff\..+\.(command|textconv)|filter\..+\.(clean|process)|core\.pager|pager\..+|gpg\.program|gpg\..+\.program|log\.showsignature|submodule\..+|extensions\.partialclone|remote\..+\.promisor|core\.sshcommand|core\.gitproxy|protocol\.allow|protocol\..+\.allow|format\.pretty|pretty\..+|core\.hookspath)$";
 
 /// The filter settings `git lfs install` writes. They run git-lfs itself, so
 /// they don't count; any other value under `filter.lfs` does.
@@ -597,7 +599,8 @@ const GIT_LFS_FILTERS: &[(&str, &str)] = &[
 /// filters ([`GIT_LFS_FILTERS`]). A repository with
 /// submodules (a `.gitmodules` file, or `submodule.*` keys) counts as yes:
 /// `git status` recurses into them and reads their own config. A failure to
-/// read the config counts as yes. `env` is for tests.
+/// read the config counts as yes. So does an executable `post-index-change`
+/// hook ([`git_index_hook_present`]). `env` is for tests.
 pub fn git_config_runs_programs(cwd: &Path, env: &[(&str, &str)]) -> bool {
     // `.gitmodules` sits at the top of the work tree: look up to the first
     // directory holding `.git`.
@@ -620,7 +623,7 @@ pub fn git_config_runs_programs(cwd: &Path, env: &[(&str, &str)]) -> bool {
     let Ok(output) = output else {
         return true;
     };
-    match output.status.code() {
+    let config_runs = match output.status.code() {
         // Exit 1: no key matched.
         Some(1) => false,
         Some(0) => String::from_utf8_lossy(&output.stdout).lines().any(|line| {
@@ -630,6 +633,49 @@ pub fn git_config_runs_programs(cwd: &Path, env: &[(&str, &str)]) -> bool {
             !off && !GIT_LFS_FILTERS.contains(&(key, value))
         }),
         _ => true,
+    };
+    config_runs || git_index_hook_present(cwd, env)
+}
+
+/// Whether the repository has an executable `post-index-change` hook, which
+/// `git status` and `git diff` run when they refresh the index. `git rev-parse
+/// --git-path` follows `core.hooksPath`. A failure to ask git counts as yes.
+fn git_index_hook_present(cwd: &Path, env: &[(&str, &str)]) -> bool {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(["rev-parse", "--git-path", "hooks/post-index-change"])
+        .envs(env.iter().copied())
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output();
+    let Ok(output) = output else {
+        return true;
+    };
+    if !output.status.success() {
+        return true;
+    }
+    let printed = String::from_utf8_lossy(&output.stdout);
+    let printed = printed.trim_end_matches(['\n', '\r']);
+    if printed.is_empty() {
+        return true;
+    }
+    // The path is relative to `cwd` unless git printed it absolute.
+    let hook = cwd.join(printed);
+    let Ok(meta) = std::fs::metadata(&hook) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
     }
 }
 
@@ -1350,6 +1396,8 @@ mod tests {
             "find . -name x -exec rm {} ;",
             "rg --pre cat foo",
             "rg --pre=cat foo",
+            "rg --hostname-bin ./x foo",
+            "rg --hostname-bin=./x foo",
             "sed -i s/a/b/ x",
             "sed -n w/tmp/x a",
             "sed -n 1e x",
@@ -1556,6 +1604,37 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn git_defaults_ask_when_an_index_hook_is_executable() {
+        use std::os::unix::fs::PermissionsExt;
+        let env = [("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1")];
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["init", "-q"])
+            .envs(env)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let sub = dir.path().join("src");
+        std::fs::create_dir(&sub).unwrap();
+        // No hook (only git's samples): the defaults apply, from any subdirectory.
+        assert!(!git_config_runs_programs(dir.path(), &env));
+        assert!(!git_config_runs_programs(&sub, &env));
+        // `git status` and `git diff` run post-index-change: ask.
+        let hook = dir.path().join(".git/hooks/post-index-change");
+        std::fs::write(&hook, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!git_config_runs_programs(dir.path(), &env), "not executable");
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(git_config_runs_programs(dir.path(), &env));
+        assert!(git_config_runs_programs(&sub, &env));
+        std::fs::remove_file(&hook).unwrap();
+        assert!(!git_config_runs_programs(dir.path(), &env));
+    }
+
+    #[test]
     fn git_defaults_ask_when_repo_config_runs_programs() {
         let rules = with_defaults(&[], &[], &[]);
         // No working directory, or a repository whose config runs a program:
@@ -1625,6 +1704,7 @@ mod tests {
             ("core.gitProxy", "./x"),
             ("protocol.ext.allow", "always"),
             ("protocol.allow", "always"),
+            ("core.hooksPath", "./hooks"),
         ] {
             git(&["config", key, value]);
             assert!(git_config_runs_programs(dir.path(), &env), "{key}={value}");
