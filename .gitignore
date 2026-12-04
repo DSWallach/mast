@@ -25,3 +25,7 @@ target-*/
 # Python bytecode
 __pycache__/
 *.pyc
+
+# Plans and design notes live in Mast artifacts, not in git (D-124).
+/docs/plans/
+/docs/design/

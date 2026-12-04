@@ -279,7 +279,7 @@ Identical queued builds coalesce into one job only within a Space.
 
 #### Turning the queue on
 
-The queue is off until `<engine data dir>/build-queue.json` enables it and describes one build host. Every `host` field is required and no host is ever assumed. The engine reads the file at startup.
+The queue is off until `<engine data dir>/build-queue.json` (`~/.mast/build-queue.json` for a normal install) enables it and describes one build host. Until then every `build_*` tool answers "build queue is unavailable: not configured" with the path to create; build with `scripts/remote-cargo.sh start --admit --checkout` meanwhile. The `host` argument of `build_enqueue` is that file's `host.id` (an unknown id is refused with the configured ids listed), not a device name from `list_devices`. Every `host` field is required and no host is ever assumed. The engine reads the file at startup.
 
 ```json
 {

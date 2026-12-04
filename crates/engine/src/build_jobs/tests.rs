@@ -3443,3 +3443,29 @@ fn a_store_from_before_the_hash_change_is_re_hashed_once_on_open_and_blocks_noth
     let again = reopened(&fx);
     assert_eq!(again.frozen_suite("item").unwrap().unwrap().argv_hash, want);
 }
+
+#[test]
+fn an_unknown_build_host_error_names_the_configured_hosts() {
+    let text = unknown_host_message("fedora", ["desktop", "mac"].into_iter());
+    assert!(text.starts_with("unknown build host fedora: "), "{text}");
+    assert!(text.contains("`desktop`, `mac`"), "{text}");
+    assert!(text.contains("list_devices"), "{text}");
+    assert_eq!(
+        unknown_host_message("fedora", std::iter::empty()),
+        "unknown build host fedora: no build host is configured"
+    );
+}
+
+#[test]
+fn a_missing_or_disabled_build_queue_says_which_file_to_create() {
+    let dir = tempfile::tempdir().unwrap();
+    let Err(missing) = startup::load(dir.path()) else { panic!("no file is not a profile") };
+    let text = missing.to_string();
+    let file = dir.path().join(startup::SETTINGS_FILE);
+    assert!(text.contains(&format!("there is no {}", file.display())), "{text}");
+    assert!(text.contains("Create that file") && text.contains("docs/mcp.md"), "{text}");
+    std::fs::write(&file, r#"{"enabled": false}"#).unwrap();
+    let Err(disabled) = startup::load(dir.path()) else { panic!("a disabled file is not a profile") };
+    let text = disabled.to_string();
+    assert!(text.contains("\"enabled\": true") && text.contains("docs/mcp.md"), "{text}");
+}
