@@ -595,11 +595,18 @@ so the model's limit applies.
   Mast config, synced to your paired devices, and every Mast chat receives
   them. The effective order is Mast global first, then the Space root, then
   each work item from the root down; Details lists them under "Mast global".
+  Mast-global instructions rank above Space-root and work-item instructions:
+  those add detail only where they do not contradict a Mast-global one. Only
+  runtime safety and your latest message in a chat (for that chat only) rank
+  higher.
   They have their own budget of 4,000 characters and 16 entries, separate from
   the Space budget below. Only you can write them. An agent may propose one
   (target `mastGlobal`), but only you can approve or reject it; an admin grant
   does not cover it. An approval that would go over the budget is refused and
-  says by how much. A change reaches every running Mast chat on every device at
+  says by how much. If two devices each add some while apart and together go
+  over the budget, chats still launch and update: they get the leading
+  instructions that fit, in list order, and the revision carries a warning
+  until you shorten or archive some. A change reaches every running Mast chat on every device at
   that chat's next send, through the same per-harness Apply behaviour described
   below, without an **Instructions changed** prompt. A device running a Mast
   version from before Mast-global instructions keeps giving its chats the

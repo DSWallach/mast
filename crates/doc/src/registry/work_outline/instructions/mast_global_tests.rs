@@ -354,6 +354,14 @@ fn instruction_revision_mast_global_proposal_is_approved_only_by_the_user() {
     assert_eq!(doc.instruction_proposal(&proposal).unwrap().status, InstructionProposalStatus::Approved);
     let effective = doc.effective_instructions_of(&b).unwrap();
     assert_eq!(effective.entries[0].instruction_id, row);
+    // The row keeps where it came from, as an approved Space instruction does.
+    let stored = doc
+        .overlay_row(mast_proto::user_config::KIND_USER_INSTRUCTIONS, &row)
+        .unwrap();
+    assert_eq!(stored.fields.get("sourceProposalId"), Some(&serde_json::json!(proposal)));
+    let provenance = stored.fields.get("provenance").expect("provenance");
+    assert_eq!(provenance["chatId"], serde_json::json!("c1"));
+    assert_eq!(provenance["excerpt"], serde_json::json!("Use the desktop for builds."));
     // A replay writes nothing new.
     let again = apply(&mut doc, approve(&proposal, "a-1", "Use the desktop for builds.")).unwrap();
     assert_eq!(again.instruction_id, Some(row));
@@ -372,4 +380,76 @@ fn instruction_revision_mast_global_proposal_over_budget_is_refused() {
     assert!(error.message.contains("Mast-global"), "{}", error.message);
     assert_eq!(doc.user_instructions(false).len(), mast_global_limits::MAX_ENTRIES);
     assert_eq!(doc.instruction_proposal(&proposal).unwrap().status, InstructionProposalStatus::Pending);
+}
+
+#[test]
+fn instruction_revision_mast_global_merged_over_budget_is_clamped_never_failing() {
+    // Two devices each stay within the budget offline; merged they are over
+    // it. Launches and refreshes never fail: both devices keep the same
+    // leading 16 in (orderKey, id) order and carry a warning.
+    let (mut b_doc, _, item_b) = fixture("dev-b", "dev-b");
+    let mut a_doc = RegistryDoc::new("dev-a");
+    let mut server = HashMap::new();
+    let mut seq = 0u64;
+    server_round(&mut server, &mut seq, &mut [&mut a_doc, &mut b_doc]);
+    global(&mut b_doc, "g-b0", "B rule 0.").unwrap();
+    let running = revision(&mut b_doc, "r-1", &item_b, None, true).unwrap();
+    select(&mut b_doc, "s-1", &running);
+    server_round(&mut server, &mut seq, &mut [&mut a_doc, &mut b_doc]);
+    for i in 1..9 {
+        global(&mut b_doc, &format!("g-b{i}"), &format!("B rule {i}.")).unwrap();
+    }
+    for i in 0..9 {
+        global(&mut a_doc, &format!("g-a{i}"), &format!("A rule {i}.")).unwrap();
+    }
+    assert_eq!(a_doc.user_instructions(false).len(), 9);
+    assert_eq!(b_doc.user_instructions(false).len(), 9);
+    server_round(&mut server, &mut seq, &mut [&mut a_doc, &mut b_doc]);
+    assert_eq!(b_doc.user_instructions(false).len(), 18);
+
+    // The view on both devices: 16 kept, the same ones, with a warning.
+    let on_b = b_doc.effective_instructions_of(&item_b).unwrap();
+    let on_a = a_doc.effective_instructions_of(&item_b).unwrap();
+    assert_eq!(on_b.mast_global_entry_count as usize, mast_global_limits::MAX_ENTRIES);
+    assert_eq!(on_b.entries, on_a.entries);
+    assert!(on_b.within_budget, "{:?}", on_b.budget_error);
+    let warning = on_b.mast_global_warning.clone().expect("warned");
+    assert!(warning.contains("The last 2 instructions"), "{warning}");
+
+    // The running chat's refresh and a new launch both succeed.
+    let DirectiveRefresh::Needed { base_revision_id, mast_global_key, .. } =
+        b_doc.directive_refresh("c1", NOW, true)
+    else {
+        panic!("the merged list is new to the running chat");
+    };
+    let refreshed = revision(&mut b_doc, "r-2", &item_b, Some(&base_revision_id), true).unwrap();
+    let refreshed_body = body(&b_doc, &refreshed);
+    assert_eq!(verify_revision_body(&refreshed_body), Ok(()));
+    assert_eq!(refreshed_body.mast_global_warning.as_deref(), Some(warning.as_str()));
+    let global_ids: Vec<_> = refreshed_body
+        .entries
+        .iter()
+        .filter(|e| e.source_kind == InstructionSourceKind::MastGlobal)
+        .map(|e| e.instruction_id.clone())
+        .collect();
+    let view_ids: Vec<_> = on_b.entries.iter().map(|e| e.instruction_id.clone()).collect();
+    assert_eq!(global_ids, view_ids[..mast_global_limits::MAX_ENTRIES]);
+    assert_eq!(mast_global_key, Some(mast_proto::mast_global_content_key(&refreshed_body.entries)));
+    let launch = revision(&mut b_doc, "r-3", &item_b, None, true).unwrap();
+    assert_eq!(body(&b_doc, &launch).entries, refreshed_body.entries);
+    // Once applied, the chat is not refreshed again on every send.
+    select(&mut b_doc, "s-2", &refreshed);
+    assert_eq!(b_doc.directive_refresh("c1", NOW, true), DirectiveRefresh::NotNeeded);
+
+    // Writes that grow the list stay refused; archiving one passes.
+    let error = global(&mut b_doc, "g-more", "More.").unwrap_err();
+    assert_eq!(error.code, WorkOutlineErrorCode::LimitExceeded);
+    let first = b_doc.user_instructions(false)[0].id.clone();
+    b_doc
+        .update_user_instruction(
+            &UpdateUserInstructionParams { id: first, archived: Some(true), ..Default::default() },
+            &user("dev-b"),
+            NOW,
+        )
+        .unwrap();
 }

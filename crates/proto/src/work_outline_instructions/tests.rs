@@ -916,6 +916,7 @@ fn effective_instruction_wire_names_are_pinned() {
             mast_global_chars: 0,
             mast_global_entry_count: 0,
             mast_global_budget: InstructionBudget::mast_global(),
+            mast_global_warning: None,
         },
         json!({
             "workItemId":"w","boundaryWorkItemId":"b","entries":[entry_json],
@@ -941,6 +942,7 @@ fn revision_wire_names_are_pinned() {
         envelope_sha256: "e".into(),
         hash: "h".into(),
         directives: None,
+        mast_global_warning: None,
     };
     let body_json = json!({
         "entries":[{"instructionId":"i","sourceKind":"workItem","scopeId":"w","scopeTitle":"W",
@@ -1862,11 +1864,81 @@ fn instruction_revision_v3_builds_verifies_and_leaves_v1_and_v2_unchanged() {
     assert_eq!(instruction_content_key(&entries), instruction_content_key(&without));
     let other = resolve_with_global("w-leaf", &[mast_global_row("g-a", "a0", "Changed.")]).revision_entries();
     assert_ne!(mast_global_content_key(&entries), mast_global_content_key(&other));
-    // Over the Mast-global budget the build is refused, naming the overflow.
-    let many: Vec<_> = (0..=mast_global_limits::MAX_ENTRIES)
-        .map(|n| mast_global_row(&format!("g-{n:02}"), &format!("a{n:02}"), "Rule."))
-        .collect();
-    let error = build_revision_body(resolve_with_global("w-leaf", &many).revision_entries()).unwrap_err();
+    // The budget error names the overflow (writes and approvals use it).
+    let error = check_mast_global_budget(vec!["Rule."; mast_global_limits::MAX_ENTRIES + 1]).unwrap_err();
     assert_eq!(error.code, crate::work_outline::WorkOutlineErrorCode::LimitExceeded);
     assert!(error.message.contains("1 instruction over"), "{}", error.message);
+}
+
+#[test]
+fn instruction_revision_over_budget_mast_global_is_clamped_with_a_warning() {
+    // 17 rows (one over the entry limit) and, separately, rows over the
+    // character limit: the build never fails, keeps the leading rows in
+    // (orderKey, id) order and warns.
+    let many: Vec<_> = (0..=mast_global_limits::MAX_ENTRIES)
+        .rev()
+        .map(|n| mast_global_row(&format!("g-{n:02}"), &format!("a{n:02}"), "Rule."))
+        .collect();
+    let effective = resolve_with_global("w-leaf", &many);
+    assert_eq!(effective.mast_global_entry_count as usize, mast_global_limits::MAX_ENTRIES);
+    assert!(effective.within_budget, "{:?}", effective.budget_error);
+    let warning = effective.mast_global_warning.clone().expect("warned");
+    assert!(warning.contains("The last 1 instruction (5 characters) is left out"), "{warning}");
+    let body = build_revision_body(effective.revision_entries()).unwrap();
+    let global: Vec<_> = body.entries.iter().filter(|e| e.is_mast_global()).map(|e| e.instruction_id.as_str()).collect();
+    assert_eq!(global.len(), mast_global_limits::MAX_ENTRIES);
+    assert_eq!((global[0], *global.last().unwrap()), ("g-00", "g-15"));
+    assert_eq!(body.mast_global_warning.as_deref(), Some(warning.as_str()));
+    assert_eq!(verify_revision_body(&body), Ok(()));
+    // Unclamped entries handed straight to the build are clamped the same.
+    let mut raw: Vec<_> = many.iter().map(|r| r.id.clone()).collect();
+    raw.sort();
+    let entries: Vec<_> = raw
+        .iter()
+        .map(|id| entry(id, InstructionSourceKind::MastGlobal, MAST_GLOBAL_SCOPE_ID, MAST_GLOBAL_SCOPE_TITLE, "Rule."))
+        .collect();
+    let direct = build_revision_body(entries).unwrap();
+    assert_eq!(direct.entries.len(), mast_global_limits::MAX_ENTRIES);
+    // Characters: 4 rows of 1,000 fit exactly; a fifth is left out with all
+    // that follow it, even a short one.
+    let long = "x".repeat(1_000);
+    let rows = vec![
+        mast_global_row("c-0", "a0", &long),
+        mast_global_row("c-1", "a1", &long),
+        mast_global_row("c-2", "a2", &long),
+        mast_global_row("c-3", "a3", &long),
+        mast_global_row("c-4", "a4", &long),
+        mast_global_row("c-5", "a5", "Short."),
+    ];
+    let effective = resolve_with_global("w-leaf", &rows);
+    assert_eq!(effective.mast_global_entry_count, 4);
+    assert_eq!(effective.mast_global_chars, 4_000);
+    assert!(effective.mast_global_warning.as_deref().is_some_and(|w| w.contains("The last 2 instructions (1006 characters) are left out")));
+    // Within budget: no warning, on the view or the body.
+    let fine = resolve_with_global("w-leaf", &rows[..1]);
+    assert!(fine.mast_global_warning.is_none());
+    assert!(build_revision_body(fine.revision_entries()).unwrap().mast_global_warning.is_none());
+}
+
+#[test]
+fn effective_instructions_mast_global_outranks_space_and_items_in_the_rule_and_envelope() {
+    // D-85, D-96: Mast global ranks above Space root and items; those add
+    // detail only where they do not contradict it.
+    let rule = INSTRUCTION_PRECEDENCE_RULE;
+    assert!(rule.starts_with("Mast-global instructions rank highest"), "{rule}");
+    assert!(rule.contains("only where they do not contradict Mast-global instructions"), "{rule}");
+    assert!(rule.contains("the user's latest message in a chat (for that chat only)"), "{rule}");
+    assert!(!rule.contains("Space-root instructions apply first"), "{rule}");
+    let effective = resolve_with_global("w-leaf", &[mast_global_row("g-a", "a0", "Never push to fedora.")]);
+    assert_eq!(effective.precedence_rule, INSTRUCTION_PRECEDENCE_RULE);
+    let body = build_revision_body(effective.revision_entries()).unwrap();
+    let rendered = InstructionEnvelope::from_revision("r-1", &body).unwrap().rendered;
+    assert!(rendered.contains(ENVELOPE_V3_PREAMBLE), "{rendered}");
+    assert!(!rendered.contains(ENVELOPE_V1_PREAMBLE), "{rendered}");
+    assert!(ENVELOPE_V3_PREAMBLE.contains("The [Mast global] instructions rank highest"));
+    assert!(ENVELOPE_V3_PREAMBLE.contains("only where they do not contradict the Mast-global"));
+    // Versions 1 and 2 keep their preamble byte for byte.
+    let v1 = build_revision_body(golden_entries()).unwrap();
+    let v1_text = InstructionEnvelope::from_revision("r-2", &v1).unwrap().rendered;
+    assert!(v1_text.contains(ENVELOPE_V1_PREAMBLE) && !v1_text.contains(ENVELOPE_V3_PREAMBLE));
 }

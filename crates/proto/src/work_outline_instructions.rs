@@ -43,11 +43,18 @@ pub const INSTRUCTION_ENVELOPE_VERSION_MAST_GLOBAL: u32 = 3;
 
 /// The precedence rule shown by the Effective Instructions view (fixed text;
 /// [`EffectiveInstructions::precedence_rule`]).
-pub const INSTRUCTION_PRECEDENCE_RULE: &str = "Space-root instructions apply first, then \
-inherited work-item instructions from the inheritance boundary down to the parent, then this \
-item's own instructions. Later, more specific instructions take precedence over earlier ones. \
-Work Outline instructions supplement, and never override, repository, global, skill, or \
-runtime-safety instructions.";
+///
+/// Rank (D-85, D-96): runtime safety, then the user's live message (that
+/// chat only), then Mast-global instructions, then Space root, then items,
+/// with directives at their own weights. Space and item instructions add
+/// detail only where they do not contradict Mast-global ones.
+pub const INSTRUCTION_PRECEDENCE_RULE: &str = "Mast-global instructions rank highest, then \
+Space-root instructions, then inherited work-item instructions from the inheritance boundary down \
+to the parent, then this item's own instructions. Space-root and work-item instructions add \
+detail only where they do not contradict Mast-global instructions; among them, later, more \
+specific instructions take precedence over earlier ones. Directives apply at their own weights. \
+Runtime safety, and the user's latest message in a chat (for that chat only), outrank all of \
+these.";
 
 /// Heads every free-text seed a successor chat starts from, so a rule a
 /// predecessor wrote down is read as history and not as an order.
@@ -356,6 +363,10 @@ pub struct EffectiveInstructions {
     /// The separate Mast-global budget.
     #[serde(default = "InstructionBudget::mast_global")]
     pub mast_global_budget: InstructionBudget,
+    /// Set when the merged Mast-global list is over its budget and the
+    /// trailing entries were left out ([`clamp_mast_global`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mast_global_warning: Option<String>,
 }
 
 impl InstructionBudget {
@@ -431,6 +442,49 @@ pub fn check_mast_global_budget<'a>(
         None => Ok(()),
         Some(message) => Err(limit_exceeded(message)),
     }
+}
+
+/// How many leading Mast-global texts (in their list order) fit
+/// [`mast_global_limits`], and the warning when some do not. Writes refuse
+/// to go over the budget, but two devices can each stay within it and go
+/// over once their rows merge. A launch or refresh never fails for that:
+/// it keeps the longest prefix in `(orderKey, id)` order that fits (the
+/// same on every device) and carries this warning.
+pub fn clamp_mast_global<'a>(texts: impl IntoIterator<Item = &'a str>) -> (usize, Option<String>) {
+    let (mut kept, mut kept_chars, mut stopped) = (0usize, 0usize, false);
+    let (mut count, mut chars) = (0usize, 0usize);
+    for text in texts {
+        let len = text.chars().count();
+        count += 1;
+        chars += len;
+        if !stopped
+            && kept < mast_global_limits::MAX_ENTRIES
+            && kept_chars + len <= mast_global_limits::MAX_CHARS
+        {
+            kept += 1;
+            kept_chars += len;
+        } else {
+            stopped = true;
+        }
+    }
+    if kept == count {
+        return (kept, None);
+    }
+    let dropped = count - kept;
+    (
+        kept,
+        Some(format!(
+            "Mast-global instructions total {chars} characters in {count} instructions after \
+             merging your devices, over the limit of {} characters and {} instructions. The last \
+             {dropped} instruction{} ({} characters) {} left out until you shorten or archive \
+             Mast-global instructions",
+            mast_global_limits::MAX_CHARS,
+            mast_global_limits::MAX_ENTRIES,
+            if dropped == 1 { "" } else { "s" },
+            chars - kept_chars,
+            if dropped == 1 { "is" } else { "are" },
+        )),
+    )
 }
 
 impl EffectiveInstructions {
@@ -534,13 +588,23 @@ pub fn resolve_effective_instructions<'a>(
 }
 
 /// The live Mast-global rows as effective entries, in `(orderKey, id)`
-/// order, archived rows skipped. `order` is left 0; resolution numbers it.
+/// order, archived rows skipped, clamped to the budget
+/// ([`clamp_mast_global`]). `order` is left 0; resolution numbers it.
 pub fn mast_global_effective_entries(
     rows: &[crate::user_config::UserInstruction],
 ) -> Vec<EffectiveInstructionEntry> {
+    mast_global_effective_entries_with_warning(rows).0
+}
+
+/// [`mast_global_effective_entries`] with the clamp warning, if any.
+pub fn mast_global_effective_entries_with_warning(
+    rows: &[crate::user_config::UserInstruction],
+) -> (Vec<EffectiveInstructionEntry>, Option<String>) {
     let mut global: Vec<_> = rows.iter().filter(|i| i.meta.archived_at.is_none()).collect();
     global.sort_by(|a, b| (&a.order_key, &a.id).cmp(&(&b.order_key, &b.id)));
-    global
+    let (kept, warning) = clamp_mast_global(global.iter().map(|i| i.text.as_str()));
+    global.truncate(kept);
+    let entries = global
         .into_iter()
         .map(|instruction| EffectiveInstructionEntry {
             instruction_id: instruction.id.clone(),
@@ -552,7 +616,8 @@ pub fn mast_global_effective_entries(
             inherited: true,
             provenance: InstructionProvenance::default(),
         })
-        .collect()
+        .collect();
+    (entries, warning)
 }
 
 /// [`resolve_effective_instructions`] with the user's Mast-global
@@ -586,8 +651,11 @@ pub fn resolve_effective_instructions_with_global<'a>(
     let space_id = chain.first().map(|item| item.space_id.clone());
 
     let mut entries = Vec::new();
+    let mut mast_global_warning = None;
     if !chain.is_empty() {
-        entries.extend(mast_global_effective_entries(mast_global));
+        let (global, warning) = mast_global_effective_entries_with_warning(mast_global);
+        entries.extend(global);
+        mast_global_warning = warning;
     }
     let mut push = |instruction: &WorkItemInstructionView,
                     source_kind: InstructionSourceKind,
@@ -661,6 +729,7 @@ pub fn resolve_effective_instructions_with_global<'a>(
         budget_error,
         budget: InstructionBudget::default(),
         mast_global_budget: InstructionBudget::mast_global(),
+        mast_global_warning,
     }
 }
 
@@ -724,6 +793,11 @@ pub struct InstructionRevisionBody {
     /// version 1, whose bytes and hash never change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directives: Option<DirectivesSection>,
+    /// Version 3 only: why trailing Mast-global entries were left out
+    /// ([`clamp_mast_global`]). Advisory, for the UI; it is derived from the
+    /// rows, is not rendered and is not part of the hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mast_global_warning: Option<String>,
 }
 
 /// The directive section of an envelope version 2 revision: the rendered
@@ -1357,6 +1431,16 @@ they conflict, those take precedence. Sections run from the broadest scope to th
 and later, more specific instructions take precedence over earlier ones. This block replaces any \
 earlier Work Outline instructions.";
 
+/// The fixed preamble of an envelope version 3 (Mast-global entries
+/// present). Versions 1 and 2 keep [`ENVELOPE_V1_PREAMBLE`] byte for byte.
+pub const ENVELOPE_V3_PREAMBLE: &str = "These are Mast instructions for this Chat, set by the \
+user in Mast. Runtime safety comes first, and the user's latest message in this Chat outranks \
+these instructions for this Chat only. The [Mast global] instructions rank highest of them. The \
+[Space root] and work-item sections add detail only where they do not contradict the Mast-global \
+instructions; among those sections, later, more specific instructions take precedence over \
+earlier ones. Directives, when present, apply at their own weights. This block replaces any \
+earlier Work Outline instructions.";
+
 /// Line written in place of entries when a revision has none.
 pub const ENVELOPE_V1_EMPTY: &str = "No Work Outline instructions apply.";
 
@@ -1403,7 +1487,7 @@ pub fn render_instruction_envelope(
 }
 
 fn render_v1_envelope(entries: &[InstructionRevisionEntry], hash: &str, tag: &str) -> String {
-    render_envelope_text(entries, hash, tag, 1)
+    render_envelope_text(entries, hash, tag, 1, ENVELOPE_V1_PREAMBLE)
 }
 
 /// Version 2: the version 1 layout with `version="2"`, then the directive
@@ -1413,14 +1497,15 @@ fn render_v2_envelope(
     directives: &DirectivesSection,
     hash: &str,
 ) -> String {
-    let mut out = render_envelope_text(entries, hash, ENVELOPE_TAG, 2);
+    let mut out = render_envelope_text(entries, hash, ENVELOPE_TAG, 2, ENVELOPE_V1_PREAMBLE);
     out.push_str(directives.block.trim_end());
     out.push('\n');
     out
 }
 
-/// Version 3: the version 1 layout with `version="3"`, its Mast-global
-/// entries first under `[Mast global]`, then the directive block when there
+/// Version 3: the version 1 layout with `version="3"` and
+/// [`ENVELOPE_V3_PREAMBLE`], its Mast-global entries first under
+/// `[Mast global]`, then the directive block when there
 /// is one, as in version 2.
 fn render_v3_envelope(
     entries: &[InstructionRevisionEntry],
@@ -1432,6 +1517,7 @@ fn render_v3_envelope(
         hash,
         ENVELOPE_TAG,
         INSTRUCTION_ENVELOPE_VERSION_MAST_GLOBAL,
+        ENVELOPE_V3_PREAMBLE,
     );
     if let Some(directives) = directives {
         out.push_str(directives.block.trim_end());
@@ -1445,9 +1531,10 @@ fn render_envelope_text(
     hash: &str,
     tag: &str,
     version: u32,
+    preamble: &str,
 ) -> String {
     let mut out = format!(
-        "<{tag} version=\"{version}\" hash=\"{}\">\n{ENVELOPE_V1_PREAMBLE}\n",
+        "<{tag} version=\"{version}\" hash=\"{}\">\n{preamble}\n",
         &hash[..12]
     );
     if entries.is_empty() {
@@ -1508,12 +1595,31 @@ pub fn build_revision_body(
 /// [`build_revision_body`] with an optional directive section: `Some` builds
 /// an envelope version 2 body, `None` the unchanged version 1 body. Entries
 /// that include Mast-global ones build a version 3 body (with or without the
-/// directive section); the Mast-global entries are checked against
-/// [`mast_global_limits`] and the rest against the Space budget, apart.
+/// directive section). Mast-global entries are clamped to
+/// [`mast_global_limits`] ([`clamp_mast_global`], never an error; the body
+/// carries the warning) and the rest are checked against the Space budget.
 pub fn build_revision_body_with(
     mut entries: Vec<InstructionRevisionEntry>,
     directives: Option<DirectivesSection>,
 ) -> Result<InstructionRevisionBody, WorkOutlineError> {
+    // Never fail on a merged Mast-global list over its budget: keep the
+    // prefix that fits and carry the warning.
+    let (kept, mast_global_warning) = clamp_mast_global(
+        entries
+            .iter()
+            .filter(|e| e.is_mast_global())
+            .map(|e| e.text.as_str()),
+    );
+    if mast_global_warning.is_some() {
+        let mut seen = 0usize;
+        entries.retain(|e| {
+            if !e.is_mast_global() {
+                return true;
+            }
+            seen += 1;
+            seen <= kept
+        });
+    }
     for (index, entry) in entries.iter_mut().enumerate() {
         entry.order = index as u32;
         let chars = entry.text.chars().count();
@@ -1526,14 +1632,6 @@ pub fn build_revision_body_with(
         }
     }
     let has_mast_global = entries.iter().any(InstructionRevisionEntry::is_mast_global);
-    if has_mast_global {
-        check_mast_global_budget(
-            entries
-                .iter()
-                .filter(|e| e.is_mast_global())
-                .map(|e| e.text.as_str()),
-        )?;
-    }
     let (_, (total, count)) =
         split_totals(entries.iter().map(|e| (e.is_mast_global(), e.text.as_str())));
     if count > limits::MAX_REVISION_ENTRIES {
@@ -1560,6 +1658,7 @@ pub fn build_revision_body_with(
                 hash,
                 entries,
                 directives,
+                mast_global_warning,
             }
         }
         None => {
@@ -1573,6 +1672,7 @@ pub fn build_revision_body_with(
                 envelope_version: version,
                 entries,
                 directives: None,
+                mast_global_warning: None,
             }
         }
         Some(section) => {
@@ -1584,6 +1684,7 @@ pub fn build_revision_body_with(
                 hash,
                 entries,
                 directives: Some(section),
+                mast_global_warning: None,
             }
         }
     };

@@ -1430,10 +1430,13 @@ impl RegistryDoc {
     }
 
     /// Approve a Mast-global proposal (T2): only the user, never an agent
-    /// (admin grant or not). ONE batch: the `userInstructions` row
-    /// `derive_id(proposalId, "userInstruction")`, appended last, and the
-    /// review. Over the Mast-global budget nothing is written and the error
-    /// names the overflow. Already approved: returns the row id.
+    /// (admin grant or not). ONE user-config commit
+    /// (`approve_user_instruction_proposal`, so T1's placement and size
+    /// gates apply): the `userInstructions` row
+    /// `derive_id(proposalId, "userInstruction")`, appended last, with
+    /// `sourceProposalId` and `provenance`, plus the review and supersede.
+    /// Over the Mast-global budget nothing is written and the error names
+    /// the overflow. Already approved: returns the row id.
     fn approve_mast_global_proposal(
         &mut self,
         p: &ApproveWorkItemInstructionProposalParams,
@@ -1456,13 +1459,18 @@ impl RegistryDoc {
             RowState::Absent => {}
         }
         check_instruction_text(&p.approved_text)?;
-        let set = self.plan_user_instruction_from_proposal(&p.approved_text, actor, now_ms)?;
-        let mut plan = vec![Planned::upsert(
-            mast_proto::user_config::KIND_USER_INSTRUCTIONS,
-            &row_id,
-            set,
-        )];
-        plan.push(Planned::update(
+        // Provenance as on an approved Space instruction: the proposal's
+        // source chat and message and an excerpt of the proposal's text.
+        let provenance = checked_source(Some(&InstructionSource {
+            chat_id: proposal.source_ref.chat_id.clone(),
+            message_id: proposal.source_ref.message_id.clone(),
+            excerpt: Some(truncate_chars(
+                &proposal.text,
+                limits::MAX_INSTRUCTION_EXCERPT_CHARS,
+            )),
+            content_hash: None,
+        }))?;
+        let mut joined = vec![Planned::update(
             KIND_WORK_ITEM_INSTRUCTION_PROPOSALS,
             &p.proposal_id,
             BTreeMap::from([(
@@ -1474,9 +1482,27 @@ impl RegistryDoc {
                     "instructionId": row_id,
                 }),
             )]),
-        ));
-        plan.extend(self.plan_superseded_proposal(proposal, actor, now_ms));
-        self.commit(plan, &[])?;
+        )];
+        joined.extend(self.plan_superseded_proposal(proposal, actor, now_ms));
+        let joined = joined
+            .into_iter()
+            .map(|w| {
+                // Plain writes only: no kept clocks, no HLC stamp.
+                if !w.keep_clocks.is_empty() || w.stamp_hlc.is_some() {
+                    return Err(invalid("The proposal review cannot join a user-config write"));
+                }
+                Ok((w.kind, w.id, w.op, w.set))
+            })
+            .collect::<Outcome<Vec<_>>>()?;
+        self.approve_user_instruction_proposal(
+            &row_id,
+            &p.approved_text,
+            &p.proposal_id,
+            serde_json::to_value(&provenance).unwrap_or(Value::Null),
+            actor,
+            now_ms,
+            joined,
+        )?;
         Ok(row_id)
     }
 

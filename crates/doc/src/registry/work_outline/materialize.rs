@@ -566,6 +566,7 @@ fn empty_revision_body() -> InstructionRevisionBody {
         envelope_sha256: String::new(),
         hash: String::new(),
         directives: None,
+        mast_global_warning: None,
     }
 }
 

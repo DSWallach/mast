@@ -413,7 +413,17 @@ impl RegistryDoc {
             if let Err(e) = check_op_size(op) {
                 return Err(err(WorkOutlineErrorCode::LimitExceeded, e.to_string()));
             }
-            if op.op == OpKind::Delete {
+            // Rows of other kinds joined into the commit (a proposal's
+            // review, T2) keep their own module's gate: op size only.
+            if op.op == OpKind::Delete
+                || ![
+                    KIND_USER_INSTRUCTIONS,
+                    KIND_USER_SKILLS,
+                    KIND_USER_SKILL_FILES,
+                    KIND_USER_HOOKS,
+                ]
+                .contains(&op.kind.as_str())
+            {
                 continue;
             }
             let current = self.overlay_row_any(&op.kind, &op.id);
@@ -562,6 +572,7 @@ impl RegistryDoc {
         if let Some(id) = self.replayed_create(KIND_USER_INSTRUCTIONS, &id, &hash, "instruction")? {
             return Ok(id);
         }
+        self.check_mast_global_budget_after(None, Some(text))?;
         let (order_key, mut plan) =
             self.instruction_placement(None, None, p.before_id.as_deref(), now_ms)?;
         let mut set = set_of([
@@ -575,6 +586,73 @@ impl RegistryDoc {
         Ok(id)
     }
 
+    /// The Mast-global budget (T2) over the live instructions after a
+    /// change: `changed` replaces one row's text (`None` text: archived),
+    /// `added` appends one. Over budget names the overflow; a change that
+    /// does not grow an already over-budget list (after a merge) passes.
+    pub(crate) fn check_mast_global_budget_after(
+        &self,
+        changed: Option<(&str, Option<&str>)>,
+        added: Option<&str>,
+    ) -> Outcome<()> {
+        let live = self.user_instructions(false);
+        let before: usize = live.iter().map(|i| i.text.chars().count()).sum();
+        let mut texts: Vec<&str> = live
+            .iter()
+            .filter_map(|i| match changed {
+                Some((id, text)) if id == i.id => text,
+                _ => Some(i.text.as_str()),
+            })
+            .collect();
+        if let Some((id, Some(text))) = changed
+            && !live.iter().any(|i| i.id == id)
+        {
+            texts.push(text);
+        }
+        texts.extend(added);
+        let after: usize = texts.iter().map(|t| t.chars().count()).sum();
+        if after <= before && texts.len() <= live.len() {
+            return Ok(());
+        }
+        mast_proto::check_mast_global_budget(texts)
+    }
+
+    /// Approve a Mast-global proposal (T2): the `row_id` instruction,
+    /// appended last through [`Self::instruction_placement`], created by the
+    /// approving user with `sourceProposalId` and `provenance` (the
+    /// proposal's source chat, message and excerpt), committed in ONE
+    /// [`Self::commit_user_config`] with the caller's `joined` writes (the
+    /// proposal's review and supersede). The writer, character and budget
+    /// checks run first; over budget nothing is written.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn approve_user_instruction_proposal(
+        &mut self,
+        row_id: &str,
+        text: &str,
+        source_proposal_id: &str,
+        provenance: Value,
+        actor: &WorkOutlineActor,
+        now_ms: i64,
+        joined: Vec<(&'static str, String, OpKind, Option<BTreeMap<String, Value>>)>,
+    ) -> Outcome<()> {
+        check_writer(UserConfigTarget::Instruction, actor)?;
+        check_actor_ids(actor)?;
+        let text = text.trim();
+        check_chars("The instruction", text, limits::MAX_INSTRUCTION_CHARS, true)?;
+        self.check_mast_global_budget_after(None, Some(text))?;
+        let (order_key, mut plan) = self.instruction_placement(None, None, None, now_ms)?;
+        let mut set = set_of([
+            ("text", json!(text)),
+            ("orderKey", json!(order_key)),
+            ("sourceProposalId", json!(source_proposal_id)),
+            ("provenance", provenance),
+        ]);
+        creation_fields(&mut set, actor, now_ms, &UserConfigSource::User);
+        plan.push(Write::upsert(KIND_USER_INSTRUCTIONS, row_id, set));
+        plan.extend(joined.into_iter().map(|(kind, id, op, set)| Write { kind, id, op, set }));
+        self.commit_user_config(plan)
+    }
+
     /// Edit, reorder, archive or restore an instruction. User actor only.
     pub fn update_user_instruction(
         &mut self,
@@ -583,7 +661,7 @@ impl RegistryDoc {
         now_ms: i64,
     ) -> Outcome<()> {
         check_writer(UserConfigTarget::Instruction, actor)?;
-        self.live_user_row(KIND_USER_INSTRUCTIONS, &p.id, "Instruction")?;
+        let row = self.live_user_row(KIND_USER_INSTRUCTIONS, &p.id, "Instruction")?;
         let mut plan = Vec::new();
         let mut set = set_of([("updatedAt", json!(now_ms))]);
         if let Some(text) = &p.text {
@@ -591,6 +669,20 @@ impl RegistryDoc {
             check_chars("The instruction", text, limits::MAX_INSTRUCTION_CHARS, true)?;
             set.insert("text".to_owned(), json!(text));
         }
+        // The Mast-global budget (T2) over the list after this edit.
+        let archived = p
+            .archived
+            .unwrap_or_else(|| field::<i64>(&row, "archivedAt").is_some());
+        let text_after = p
+            .text
+            .as_deref()
+            .map(|t| t.trim().to_owned())
+            .or_else(|| field::<String>(&row, "text"))
+            .unwrap_or_default();
+        self.check_mast_global_budget_after(
+            Some((&p.id, (!archived).then_some(text_after.as_str()))),
+            None,
+        )?;
         if let Some(r) = &p.reorder {
             let (key, rekeys) = self.instruction_placement(
                 Some(&p.id),
