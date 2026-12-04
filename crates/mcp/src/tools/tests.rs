@@ -3373,6 +3373,8 @@ async fn whoami_lists_only_the_roles_tools() {
     assert!(outline.contains(&json!(agent_tool_names::READ_CURRENT)), "{outline:?}");
     assert!(!outline.contains(&json!(agent_tool_names::CREATE_USER_ACTION_REQUEST)), "{outline:?}");
     assert!(!me["artifactTools"].as_array().unwrap().contains(&json!(agent_tool_names::ARTIFACT_PUBLISH)));
+    // C26: a Verifier reads any artifact of its Space by id.
+    assert!(me["artifactTools"].as_array().unwrap().contains(&json!(agent_tool_names::ARTIFACT_READ)));
     let note = me["note"].as_str().unwrap();
     assert!(!note.contains("create_chat") && !note.contains("mast_manage"), "{note}");
     let worker = tools(sibling_world(Some("worker")), Some(BETA_TOKEN));

@@ -2414,6 +2414,10 @@ impl AgentToolsService {
                 let (service, caller) = self.artifact_call(context)?;
                 Ok(service.agent_get_decisions(&caller, arguments)?)
             }
+            tools::ARTIFACT_READ => {
+                let (service, caller) = self.artifact_call(context)?;
+                Ok(service.agent_read(&caller, arguments, context.personal_assistant)?)
+            }
             tools::BRIEFING_READ => self.briefing_read(context, arguments),
             tools::ARTIFACT_RENDER_CHECK => {
                 let (service, caller) = self.artifact_call(context)?;

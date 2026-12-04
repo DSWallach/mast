@@ -467,12 +467,123 @@ impl AgentCaller {
     }
 }
 
+/// Stage `artifact_publish`'s inline `content` as a file in a private
+/// folder: `<title slug>.<extension of kind>`. The folder is removed when the
+/// returned guard drops. Refuses `path` with `content`, kinds that need more
+/// than one file (options) or binary data (image), and content over the
+/// artifact size limit.
+fn stage_inline_content(
+    args: &PublishArgs,
+    kind: Option<ArtifactKind>,
+    content: &str,
+) -> Outcome<(tempfile::TempDir, PathBuf)> {
+    if !args.path.trim().is_empty() {
+        return Err(ArtifactError::invalid("send either `path` or `content`, not both"));
+    }
+    if content.trim().is_empty() {
+        return Err(ArtifactError::invalid("`content` is empty"));
+    }
+    if content.len() as u64 > artifact_limits::MAX_FILE_BYTES {
+        return Err(ArtifactError::new(
+            ArtifactErrorCode::TooLarge,
+            format!(
+                "`content` is {} bytes; artifacts are limited to {} bytes",
+                content.len(),
+                artifact_limits::MAX_FILE_BYTES
+            ),
+        ));
+    }
+    let extension = match kind.unwrap_or(ArtifactKind::Markdown) {
+        ArtifactKind::Image | ArtifactKind::Options => {
+            return Err(ArtifactError::invalid(
+                "image and options artifacts need files: publish them with `path`",
+            ));
+        }
+        ArtifactKind::HtmlFragment => "fragment.html",
+        ArtifactKind::HtmlPage => "html",
+        ArtifactKind::Mermaid => "mmd",
+        ArtifactKind::DecisionSheet | ArtifactKind::Plan => "json",
+        _ => "md",
+    };
+    let slug: String = args
+        .title
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+        .collect::<String>()
+        .split('-')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    let slug: String = slug.chars().take(60).collect();
+    let stem = if slug.is_empty() { "artifact".to_owned() } else { slug };
+    let dir = tempfile::tempdir().map_err(|e| ArtifactError::io(e.to_string()))?;
+    let path = dir.path().join(format!("{stem}.{extension}"));
+    std::fs::write(&path, content)
+        .map_err(|e| ArtifactError::invalid(format!("could not stage the inline content: {e}")))?;
+    Ok((dir, path))
+}
+
+/// Default, smallest and largest `maxTokens` of `artifact_read`.
+const READ_DEFAULT_TOKENS: u32 = 6000;
+const READ_MIN_TOKENS: u32 = 200;
+const READ_MAX_TOKENS: u32 = 20_000;
+
+/// Arguments of `artifact_read`.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReadArgs {
+    #[serde(default, alias = "id", alias = "artifact")]
+    artifact_id: String,
+    #[serde(default)]
+    revision: Option<u32>,
+    #[serde(default)]
+    max_tokens: Option<u32>,
+    #[serde(default)]
+    offset: Option<usize>,
+}
+
+/// The artifact id in an `artifact_read` argument: a bare id or prefix, or a
+/// `mast-artifact:<id>` URL (a query or fragment is dropped).
+fn artifact_read_id(raw: &str) -> Option<&str> {
+    let raw = raw.trim();
+    let raw = mast_proto::artifacts::strip_artifact_scheme(raw).unwrap_or(raw);
+    let id = raw.trim_start_matches('/').split(['?', '#']).next().unwrap_or("").trim();
+    (!id.is_empty()).then_some(id)
+}
+
+/// The byte window `[start, end)` of `text` that starts at `offset` and holds
+/// at most `budget` bytes, both on character boundaries. A window that does
+/// not reach the end is cut after its last newline when that keeps at least
+/// half of it.
+fn read_window(text: &str, offset: usize, budget: usize) -> (usize, usize) {
+    let mut start = offset.min(text.len());
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    let mut end = start.saturating_add(budget.max(1)).min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    if end < text.len()
+        && let Some(newline) = text[start..end].rfind('\n')
+        && newline + 1 >= (end - start) / 2
+    {
+        end = start + newline + 1;
+    }
+    if end == start && start < text.len() {
+        // A single character wider than the budget: return it whole.
+        end = start + text[start..].chars().next().map_or(0, char::len_utf8);
+    }
+    (start, end)
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PublishArgs {
     #[serde(default)]
     path: String,
-    /// The whole document, instead of a file. Only for the Manager status.
+    /// The whole document, instead of a file: any role (staged as a file named
+    /// after the title), and the only way to publish the Manager status.
     #[serde(default)]
     content: Option<String>,
     title: String,
@@ -3267,8 +3378,12 @@ impl ArtifactsService {
             let _serial = lock(&self.inner.agent_publish_serial);
             return self.publish_space_status(caller, &args, operation_id);
         }
-        if args.content.is_some()
-            || args.role.as_deref().is_some_and(mast_proto::is_manager_status_role)
+        // The Manager status keeps its own path; inline content under its
+        // title (whatever the role) goes there too, so a wrong role is named.
+        let status_title = mast_proto::artifacts::normalize_title(&args.title)
+            == mast_proto::artifacts::normalize_title(mast_proto::MANAGER_STATUS_TITLE);
+        if args.role.as_deref().is_some_and(mast_proto::is_manager_status_role)
+            || (args.content.is_some() && status_title)
         {
             let _serial = lock(&self.inner.agent_publish_serial);
             return self.publish_manager_status(caller, &args, operation_id);
@@ -3280,7 +3395,17 @@ impl ArtifactsService {
                 "the coordinator-status role is published as inline `content` with the title \"Coordinator status\", not a file path".to_owned(),
             ));
         }
-        let source = self.agent_path(caller, &args.path)?;
+        // Inline content (a role that cannot write files) is staged as a file
+        // named after the title in a private folder that lives for the call,
+        // then published like any path, under the same size limit.
+        let staged = match args.content.as_deref() {
+            Some(content) => Some(stage_inline_content(&args, kind, content)?),
+            None => None,
+        };
+        let source = match &staged {
+            Some((_, path)) => path.clone(),
+            None => self.agent_path(caller, &args.path)?,
+        };
         let _serial = lock(&self.inner.agent_publish_serial);
         self.guard_results_publish(caller, &args, &operation_id)?;
         let reply = self.record(PublishRequest {
@@ -4040,14 +4165,16 @@ impl ArtifactsService {
         let id = arguments.get("artifactId").and_then(Value::as_str)
             .ok_or_else(|| ArtifactError::invalid("artifactId is required"))?;
         let artifact = self.workspace().artifact(id)
-            .ok_or_else(|| ArtifactError::not_found("artifact not found"))?;
+            .ok_or_else(|| ArtifactError::not_found("artifact not found: artifact_get_decisions takes a full decision sheet id; read any artifact by id, prefix or URL with artifact_read"))?;
         let in_scope = artifact.space_id == caller.space_id && match (&caller.work_item_id, artifact.plan_scope()) {
             (Some(item), Some(PlanScope::WorkItem(theirs))) => item == theirs,
             (None, Some(PlanScope::Chat(chat))) => chat == caller.chat_id,
             _ => false,
         };
         if !in_scope || artifact.kind != ArtifactKind::DecisionSheet || artifact.archived_at.is_some() {
-            return Err(ArtifactError::not_found("decision sheet not found"));
+            return Err(ArtifactError::not_found(
+                "decision sheet not found: artifact_get_decisions reads the decision sheets of your own work item; read any other artifact by id with artifact_read",
+            ));
         }
         let bytes = self.current_bytes(&artifact)?;
         let source = std::str::from_utf8(&bytes).map_err(|_| ArtifactError::invalid("sheet is not UTF-8"))?;
@@ -4056,6 +4183,134 @@ impl ArtifactsService {
         let orphan_ids: Vec<&str> = orphans.iter().map(|d| d.row_id.as_str()).collect();
         Ok(json!({"artifactId": artifact.id, "title": artifact.title, "revision": artifact.current_revision,
             "decisions": artifact.decisions.iter().map(|d| { let mut value = serde_json::to_value(d).unwrap(); value["answer"] = if d.override_recommendation { json!(d.note) } else { Value::Null }; value }).collect::<Vec<_>>(), "orphanedRowIds": orphan_ids}))
+    }
+
+    /// `artifact_read`: any artifact of the caller's Space (every Space when
+    /// `any_space`, the personal assistant's reach) by full id, unique prefix
+    /// or `mast-artifact:` URL, optionally one revision, sliced for long
+    /// text. An artifact on another device, or a binary one, returns its
+    /// metadata with `contentAvailable: false`.
+    pub fn agent_read(&self, caller: &AgentCaller, arguments: &Value, any_space: bool) -> Outcome<Value> {
+        let args: ReadArgs = parse_args(arguments)?;
+        let id = artifact_read_id(&args.artifact_id)
+            .ok_or_else(|| ArtifactError::invalid("artifactId is required: an artifact id, a unique prefix or a mast-artifact:<id> URL"))?;
+        let artifact = match self.workspace().artifact(id) {
+            Some(artifact) => artifact,
+            None => self.artifact_by_prefix(&caller.space_id, id)?,
+        };
+        if !any_space && artifact.space_id != caller.space_id {
+            return Err(ArtifactError::forbidden(format!(
+                "artifact {} belongs to another Space; artifact_read reaches the artifacts of your chat's Space only",
+                artifact.id
+            )));
+        }
+        let revision = match args.revision {
+            Some(number) => Some(artifact.revision(number).cloned().ok_or_else(|| {
+                let kept: Vec<String> = artifact.revisions.iter().map(|r| r.id.to_string()).collect();
+                ArtifactError::not_found(format!(
+                    "artifact {} has no revision {number}; kept revisions: {}",
+                    artifact.id,
+                    if kept.is_empty() { "none".to_owned() } else { kept.join(", ") }
+                ))
+            })?),
+            None => artifact.current().cloned(),
+        };
+        let revision_number = revision.as_ref().map_or(artifact.current_revision, |r| r.id);
+        let mut reply = json!({
+            "artifactId": artifact.id,
+            "title": artifact.title,
+            "kind": artifact.kind,
+            "role": artifact.role,
+            "workItemId": artifact.work_item_id,
+            "chatId": artifact.chat_id,
+            "revision": revision_number,
+            "currentRevision": artifact.current_revision,
+            "storedPath": artifact.stored_path,
+            "url": artifact.url(),
+            "deviceId": artifact.device_id,
+            "archived": artifact.archived_at.is_some(),
+            "pinnedAsPlan": artifact.pinned_as_plan,
+            "contentAvailable": false,
+            "content": Value::Null,
+        });
+        if let Some(revision) = &revision {
+            reply["revisionNote"] = json!(revision.note);
+            reply["revisionAt"] = json!(revision.at);
+        }
+        if artifact.device_id != self.device_id() {
+            reply["note"] = json!(format!(
+                "This artifact is stored on device {}; its content is not readable from this device. Open it in Mast, or ask a chat on that device.",
+                artifact.device_id
+            ));
+            return Ok(reply);
+        }
+        if artifact.kind == ArtifactKind::Image {
+            reply["note"] = json!("This artifact is an image; open storedPath to view it.");
+            return Ok(reply);
+        }
+        let bytes = match &revision {
+            Some(revision) if revision.id != artifact.current_revision => self.bytes_of_revision(&artifact, revision)?,
+            _ => self.current_bytes(&artifact)?,
+        };
+        let Ok(text) = String::from_utf8(bytes) else {
+            reply["note"] = json!("This artifact is not UTF-8 text; open storedPath instead.");
+            return Ok(reply);
+        };
+        let max_tokens = args.max_tokens.unwrap_or(READ_DEFAULT_TOKENS).clamp(READ_MIN_TOKENS, READ_MAX_TOKENS);
+        let (start, end) = read_window(&text, args.offset.unwrap_or(0), max_tokens as usize * 4);
+        reply["contentAvailable"] = json!(true);
+        reply["content"] = json!(&text[start..end]);
+        reply["offset"] = json!(start);
+        reply["totalBytes"] = json!(text.len());
+        reply["nextOffset"] = if end < text.len() { json!(end) } else { Value::Null };
+        if end < text.len() {
+            reply["note"] = json!(format!(
+                "Bytes {start}-{end} of {}. Call artifact_read again with offset {end} for the rest.",
+                text.len()
+            ));
+        }
+        Ok(reply)
+    }
+
+    /// The one artifact of `space_id` whose id starts with `prefix` (at
+    /// least 6 characters).
+    fn artifact_by_prefix(&self, space_id: &str, prefix: &str) -> Outcome<ArtifactView> {
+        if prefix.chars().count() < 6 {
+            return Err(ArtifactError::not_found(format!(
+                "artifact {prefix} not found; an id prefix must be at least 6 characters"
+            )));
+        }
+        let mut matches: Vec<ArtifactView> = self
+            .workspace()
+            .artifacts_of_space(space_id)
+            .into_iter()
+            .filter(|artifact| artifact.id.starts_with(prefix))
+            .collect();
+        match matches.len() {
+            1 => Ok(matches.remove(0)),
+            0 => Err(ArtifactError::not_found(format!(
+                "artifact {prefix} not found in your chat's Space; artifact_read reaches the artifacts of your chat's Space only"
+            ))),
+            _ => Err(ArtifactError::invalid(format!(
+                "artifact prefix {prefix} is ambiguous: matches {}",
+                matches.iter().map(|a| a.id.as_str()).collect::<Vec<_>>().join(", ")
+            ))),
+        }
+    }
+
+    /// The bytes of a kept, non-current revision: its snapshot, else the
+    /// stored file when it still hashes to that revision.
+    fn bytes_of_revision(&self, artifact: &ArtifactView, revision: &ArtifactRevision) -> Outcome<Vec<u8>> {
+        if let Ok(bytes) = std::fs::read(self.snapshot_path(&artifact.id, &revision.hash)) {
+            return Ok(bytes);
+        }
+        match read_file(Path::new(&artifact.stored_path)) {
+            Ok(live) if content_hash(&live) == revision.hash => Ok(live),
+            _ => Err(ArtifactError::not_found(format!(
+                "the content of revision {} of artifact {} is no longer kept",
+                revision.id, artifact.id
+            ))),
+        }
     }
 
     /// Options artifacts in the caller's scope with a pick:

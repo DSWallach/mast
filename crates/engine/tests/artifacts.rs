@@ -4005,3 +4005,205 @@ async fn a_new_revision_tells_the_publish_hook_and_an_unchanged_one_does_not() {
     let expected: Vec<_> = row.revisions.iter().rev().map(|r| (id.clone(), r.hash.clone())).collect();
     assert_eq!(seen, expected);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn artifact_read_reads_any_space_artifact_by_id_prefix_or_url() {
+    let rig = rig().await;
+    std::fs::write(rig.worktree.join("other-notes.md"), "# Other\n\nfirst\n").unwrap();
+    let published = publish(
+        &rig,
+        &rig.other_token,
+        json!({"path":"other-notes.md", "title":"Other notes", "note":"n", "idempotencyKey":"r1"}),
+    )
+    .await;
+    let id = published["artifactId"].as_str().unwrap().to_owned();
+    // Another chat (and an unassociated one) reads it by full id.
+    for token in [&rig.token, &rig.lone_token] {
+        let read = tool(&rig, token, "artifact_read", json!({"artifactId": id}))
+            .await
+            .unwrap();
+        assert_eq!(read["artifactId"], id);
+        assert_eq!(read["title"], "Other notes");
+        assert_eq!(read["content"], "# Other\n\nfirst\n");
+        assert_eq!(read["revision"], 1);
+        assert_eq!(read["contentAvailable"], true);
+    }
+    // By an eight-character prefix and by a mast-artifact URL.
+    let prefix = &id[..8];
+    let read = tool(&rig, &rig.token, "artifact_read", json!({"artifactId": prefix}))
+        .await
+        .unwrap();
+    assert_eq!(read["artifactId"], id);
+    let url = format!("mast-artifact:{id}");
+    let read = tool(&rig, &rig.token, "artifact_read", json!({"artifactId": url}))
+        .await
+        .unwrap();
+    assert_eq!(read["artifactId"], id);
+    // A too-short prefix and an unknown id are clear refusals.
+    let short = tool(&rig, &rig.token, "artifact_read", json!({"artifactId": "ab"}))
+        .await
+        .unwrap_err();
+    assert!(short.contains("artifact"), "{short}");
+    let missing = tool(&rig, &rig.token, "artifact_read", json!({"artifactId": "0123456789abcdef"}))
+        .await
+        .unwrap_err();
+    assert!(missing.contains("not found"), "{missing}");
+    // Earlier revisions stay readable.
+    std::fs::write(rig.worktree.join("other-notes.md"), "# Other\n\nsecond\n").unwrap();
+    publish(
+        &rig,
+        &rig.other_token,
+        json!({"path":"other-notes.md", "title":"Other notes", "note":"n2", "idempotencyKey":"r2"}),
+    )
+    .await;
+    let latest = tool(&rig, &rig.token, "artifact_read", json!({"artifactId": id}))
+        .await
+        .unwrap();
+    assert_eq!(latest["revision"], 2);
+    assert_eq!(latest["content"], "# Other\n\nsecond\n");
+    let first = tool(&rig, &rig.token, "artifact_read", json!({"artifactId": id, "revision": 1}))
+        .await
+        .unwrap();
+    assert_eq!(first["revision"], 1);
+    assert_eq!(first["content"], "# Other\n\nfirst\n");
+    let absent = tool(&rig, &rig.token, "artifact_read", json!({"artifactId": id, "revision": 9}))
+        .await
+        .unwrap_err();
+    assert!(absent.contains("revision"), "{absent}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn artifact_read_slices_long_artifacts_with_a_next_offset() {
+    let rig = rig().await;
+    let line = "0123456789 abcdefghij klmnopqrst uvwxyz\n";
+    let body = line.repeat(400);
+    std::fs::write(rig.worktree.join("long.md"), &body).unwrap();
+    let published = publish(
+        &rig,
+        &rig.token,
+        json!({"path":"long.md", "title":"Long", "note":"n", "idempotencyKey":"long"}),
+    )
+    .await;
+    let id = published["artifactId"].as_str().unwrap();
+    let mut offset = 0usize;
+    let mut joined = String::new();
+    for _ in 0..100 {
+        let read = tool(
+            &rig,
+            &rig.other_token,
+            "artifact_read",
+            json!({"artifactId": id, "maxTokens": 200, "offset": offset}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(read["totalBytes"], body.len());
+        assert_eq!(read["offset"], offset);
+        let chunk = read["content"].as_str().unwrap();
+        assert!(!chunk.is_empty());
+        assert!(chunk.len() <= 200 * 4, "{}", chunk.len());
+        joined.push_str(chunk);
+        match read["nextOffset"].as_u64() {
+            Some(next) => offset = next as usize,
+            None => break,
+        }
+    }
+    assert_eq!(joined, body);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn artifact_read_refuses_other_spaces_and_redirects_narrow_readers() {
+    let rig = rig().await;
+    let other_space = rig.root.join("elsewhere");
+    git_init(&other_space);
+    mutate(
+        &rig.client,
+        json!({ "op": "createSpace", "spaceId": "space-2", "deviceId": rig.core.device_id,
+                "path": other_space.to_string_lossy() }),
+    )
+    .await;
+    mutate(
+        &rig.client,
+        json!({ "op": "createChat", "chatId": "chat-elsewhere", "spaceId": "space-2",
+                "deviceId": rig.core.device_id, "cwd": other_space.to_string_lossy() }),
+    )
+    .await;
+    let lease = rig
+        .core
+        .sessions
+        .agent_tokens()
+        .mint("chat-elsewhere", "run-9", "space-2", &rig.core.device_id);
+    std::fs::write(rig.worktree.join("mine.md"), "# Mine\n").unwrap();
+    let published = publish(
+        &rig,
+        &rig.token,
+        json!({"path":"mine.md", "title":"Mine", "note":"n", "idempotencyKey":"mine"}),
+    )
+    .await;
+    let id = published["artifactId"].as_str().unwrap();
+    let refused = tool(&rig, lease.token(), "artifact_read", json!({"artifactId": id}))
+        .await
+        .unwrap_err();
+    assert!(refused.contains("your chat's Space only"), "{refused}");
+    // The narrow readers name artifact_read in their errors.
+    let decisions = tool(&rig, &rig.token, "artifact_get_decisions", json!({"artifactId": id}))
+        .await
+        .unwrap_err();
+    assert!(decisions.contains("artifact_read"), "{decisions}");
+    let slice = tool(&rig, &rig.token, "context_read_slice", json!({"target": id, "reason": "read a peer artifact"}))
+        .await
+        .unwrap_err();
+    assert!(slice.contains("artifact_read"), "{slice}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn any_chat_publishes_inline_content_with_the_file_limits() {
+    let rig = rig().await;
+    // An ordinary worker chat and an unassociated chat publish inline text.
+    let published = publish(
+        &rig,
+        &rig.other_token,
+        json!({"content": "# Findings\n\nAll good.\n", "title": "Review findings",
+               "note": "n", "idempotencyKey": "inline-1"}),
+    )
+    .await;
+    let id = published["artifactId"].as_str().unwrap();
+    let row = artifact(&rig, id);
+    assert_eq!(row.title, "Review findings");
+    assert_eq!(row.kind, ArtifactKind::Markdown);
+    assert!(row.stored_path.ends_with(".md"), "{}", row.stored_path);
+    let read = tool(&rig, &rig.token, "artifact_read", json!({"artifactId": id}))
+        .await
+        .unwrap();
+    assert_eq!(read["content"], "# Findings\n\nAll good.\n");
+    // Republishing revises the same artifact.
+    let again = publish(
+        &rig,
+        &rig.other_token,
+        json!({"content": "# Findings\n\nStill good.\n", "title": "Review findings",
+               "note": "n2", "idempotencyKey": "inline-2"}),
+    )
+    .await;
+    assert_eq!(again["artifactId"], id);
+    assert_eq!(artifact(&rig, id).revisions.len(), 2);
+    // HTML inline content keeps its kind.
+    let html = publish(
+        &rig,
+        &rig.token,
+        json!({"content": "<!doctype html><html><body><p>Hi</p></body></html>",
+               "title": "Page", "kind": "html", "note": "n", "idempotencyKey": "inline-3"}),
+    )
+    .await;
+    assert!(artifact(&rig, html["artifactId"].as_str().unwrap()).stored_path.ends_with(".html"));
+    // Path and content together, empty content and oversize content are refused.
+    std::fs::write(rig.worktree.join("both.md"), "# Both\n").unwrap();
+    let both = tool(&rig, &rig.token, "artifact_publish", json!({"path": "both.md", "content": "# x\n",
+        "title": "Both", "note": "n", "idempotencyKey": "inline-4"})).await.unwrap_err();
+    assert!(both.contains("path") && both.contains("content"), "{both}");
+    let empty = tool(&rig, &rig.token, "artifact_publish", json!({"content": "  ",
+        "title": "Empty", "note": "n", "idempotencyKey": "inline-5"})).await.unwrap_err();
+    assert!(empty.contains("content"), "{empty}");
+    let huge = "x".repeat(10 * 1024 * 1024 + 1);
+    let too_large = tool(&rig, &rig.token, "artifact_publish", json!({"content": huge,
+        "title": "Huge", "note": "n", "idempotencyKey": "inline-6"})).await.unwrap_err();
+    assert!(too_large.to_lowercase().contains("large") || too_large.contains("MiB"), "{too_large}");
+}

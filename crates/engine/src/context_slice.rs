@@ -1007,7 +1007,7 @@ impl SliceTarget {
         };
         match kind {
             "plan" => Ok(Self::Plan { anchor }),
-            _ => Err(format!("unknown target {target:?}: use plan, plan#<heading-anchor> or agents:<heading>")),
+            _ => Err(format!("unknown target {target:?}: use plan, plan#<heading-anchor> or agents:<heading>; context_read_slice reads only your pinned plan and AGENTS.md, so read any other artifact by id with artifact_read")),
         }
     }
 }

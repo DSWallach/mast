@@ -1480,6 +1480,9 @@ pub mod agent_tools {
         /// ancestor's within its project, plus the project's readable Living Doc rows.
         pub const ARTIFACT_GET_PLAN: &str = "artifact_get_plan";
         pub const ARTIFACT_GET_DECISIONS: &str = "artifact_get_decisions";
+        /// Read any artifact the chat can reach by id (full, unique prefix or
+        /// `mast-artifact:` URL), optionally one revision, sliced for long text.
+        pub const ARTIFACT_READ: &str = "artifact_read";
         /// Read part of the pinned plan the caller reads (its item's, else its project's), cut at headings.
         pub const CONTEXT_READ_SLICE: &str = "context_read_slice";
         /// Read-only: the latest results artifact of one scheduled task, or of
@@ -1528,9 +1531,10 @@ pub mod agent_tools {
         pub const SWAP_WORKER: &str = "swap_worker";
 
         /// The planning artifact tools, in catalog order.
-        pub const ARTIFACTS: [&str; 8] = [
+        pub const ARTIFACTS: [&str; 9] = [
             ARTIFACT_PUBLISH,
             ARTIFACT_GET_PLAN,
+            ARTIFACT_READ,
             ARTIFACT_GET_DECISIONS,
             CONTEXT_READ_SLICE,
             BRIEFING_READ,
@@ -2348,7 +2352,7 @@ pub mod agent_tools {
         ToolUsage {
             tool: tools::ARTIFACT_PUBLISH,
             required: &[
-                p("path", "file you wrote; a project Manager sends `content` instead"),
+                p("path or content", "file you wrote, or the whole document as inline text"),
                 p("title", "human title"),
                 p("note", "one line: what changed"),
             ],
@@ -2359,7 +2363,6 @@ pub mod agent_tools {
                 ),
                 p("role", "plan, diagram, state-machine, comparison, or doc"),
                 p("pinAsPlan", "boolean"),
-                p("content", "the whole document as text, for the Manager status only"),
                 p(
                     "addressedComments",
                     "comment ids (C-n from artifact_get_plan) this revision addresses; marked resolved",
@@ -2402,6 +2405,16 @@ pub mod agent_tools {
             tool: tools::ARTIFACT_GET_DECISIONS,
             required: &[p("artifactId", "decision sheet artifact id")],
             optional: &[],
+            example: r#"{"artifactId": "<artifact id>"}"#,
+        },
+        ToolUsage {
+            tool: tools::ARTIFACT_READ,
+            required: &[p("artifactId", "artifact id, a unique prefix of 6+ characters, or a mast-artifact: URL")],
+            optional: &[
+                p("revision", "revision number; default the current one"),
+                p("maxTokens", "200-20000, default 6000"),
+                p("offset", "byte offset to continue from (nextOffset of the last reply)"),
+            ],
             example: r#"{"artifactId": "<artifact id>"}"#,
         },
         ToolUsage {

@@ -660,12 +660,12 @@ pub(super) fn artifact_catalog() -> Vec<ToolDef> {
     vec![
         ToolDef {
             name: agent_tool_names::ARTIFACT_PUBLISH,
-            description: "Publish every file you wrote that the user should see (plan, diagram, state machine, option comparison) as a planning artifact of your chat's work item. Mast copies it into the work item's artifact folder (<canonical checkout>/.mast/artifacts/<work item>/), records a revision when the content changed, and returns {artifactId, revision, url, storedPath}. Later publishes with the same title and role add revisions to the same artifact. Link it in your message as [title](mast-artifact:<artifactId>), never as a bare path. HTML: write <name>.fragment.html (body content only) and publish it; a sibling <name>.preview.html is copied too. Options: publish the JSON manifest with kind options; its fragments are copied with it. Side by side renders each option at a fixed design width (default 1100 px) and scales it to the column, so set `designWidth` (px) on each manifest entry or at the top level, or `data-mast-design-width` in the fragment. A project's Manager, which cannot write files, publishes its Manager status with inline `content` instead of `path`, with title \"Manager status\" and role \"manager-status\"; no one else may use `content`.",
+            description: "Publish every file you wrote that the user should see (plan, diagram, state machine, option comparison) as a planning artifact of your chat's work item. Mast copies it into the work item's artifact folder (<canonical checkout>/.mast/artifacts/<work item>/), records a revision when the content changed, and returns {artifactId, revision, url, storedPath}. Later publishes with the same title and role add revisions to the same artifact. Link it in your message as [title](mast-artifact:<artifactId>), never as a bare path. HTML: write <name>.fragment.html (body content only) and publish it; a sibling <name>.preview.html is copied too. Options: publish the JSON manifest with kind options; its fragments are copied with it. Side by side renders each option at a fixed design width (default 1100 px) and scales it to the column, so set `designWidth` (px) on each manifest entry or at the top level, or `data-mast-design-width` in the fragment. If you cannot write files (no shell or Write tool), send the whole document as inline `content` instead of `path`: it is staged as a file named after the title and published the same way, with the same size limit (kind decides the extension; image and options need a file). A project's Manager publishes its Manager status as inline `content` with title \"Manager status\" and role \"manager-status\".",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "The file you wrote: absolute, or relative to your working directory (your worktree, the Space folder, or a temp folder). Not used with `content`." },
-                    "content": { "type": "string", "description": "The whole document as text, instead of a file. Only the project Manager's status record (role manager-status)." },
+                    "content": { "type": "string", "description": "The whole document as text, instead of a file (for roles that cannot write files, and the Manager status record)." },
                     "title": { "type": "string", "description": "Human title, e.g. \"Receiving flow — plan\". Same title + role on the same work item = same artifact." },
                     "kind": { "type": "string", "enum": ["markdown", "html-fragment", "html-page", "mermaid", "image", "options", "decision-sheet", "plan"], "description": "Structured plan JSON uses kind plan; otherwise defaults from the file extension." },
                     "role": { "type": "string", "description": "plan, diagram, state-machine, comparison, or doc (free-form)." },
@@ -682,6 +682,20 @@ pub(super) fn artifact_catalog() -> Vec<ToolDef> {
             name: agent_tool_names::ARTIFACT_GET_PLAN,
             description: "The pinned plan of your chat's work item: {artifactId, title, revision, storedPath, content, openQuestions, unverifiedClaims, answeredQuestions: [{id, answer, at, revision}], comments: [{id, text, quote, anchor, revision, at, anchorStatus}], pickedOptions: [{artifactId, title, optionId, label, note, at, revision}]}, or null. answeredQuestions are answers the user gave in Mast (the plan's question card or Required Actions) that the document may not reflect yet: fold each into the plan (`status: resolved` + `decision:`) in your next revision. comments are the open comments on an HTML or Mermaid plan, each with its anchor and quoted text (anchorStatus found|outdated|unknown): address them in the next revision and pass their ids as addressedComments to artifact_publish. pickedOptions are the options the user picked on your options artifacts (also in the plan-less reply): continue with that option. Call it at the start of every chat under a work item; if a plan exists, work from it and publish new revisions of it instead of writing a new one.",
             input_schema: json!({ "type": "object", "properties": {} }),
+        },
+        ToolDef {
+            name: agent_tool_names::ARTIFACT_READ,
+            description: "Read any artifact you can reach by id: {artifactId, title, kind, role, workItemId, revision, currentRevision, storedPath, url, deviceId, contentAvailable, content, offset, nextOffset, totalBytes}. artifactId takes the full id, a unique prefix of at least 6 characters, or a mast-artifact:<id> URL. Reaches every artifact of your chat's Space (any work item, any chat); another Space's artifacts are refused. Pass revision for an older revision (default the current one). Long text comes in slices of about maxTokens (default 6000): when nextOffset is set, call again with offset: nextOffset. An artifact stored on a paired device, or a binary one (image), returns its metadata with contentAvailable false and a note. Use this to read a plan, review, decision sheet or doc that is not your own pinned plan; artifact_get_plan and context_read_slice only read your pinned plan.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "artifactId": { "type": "string", "description": "Artifact id, a unique prefix (6+ characters), or a mast-artifact:<id> URL." },
+                    "revision": { "type": "integer", "minimum": 1, "description": "Revision number; default the current one." },
+                    "maxTokens": { "type": "integer", "description": "200-20000, default 6000 (about 4 bytes per token)." },
+                    "offset": { "type": "integer", "minimum": 0, "description": "Byte offset to continue from: the nextOffset of the previous reply." }
+                },
+                "required": ["artifactId"]
+            }),
         },
         ToolDef {
             name: agent_tool_names::ARTIFACT_GET_DECISIONS,
@@ -1026,7 +1040,7 @@ pub(crate) enum ToolCatalogProfile {
     Compact,
 }
 
-const WORKER_TOOLS: [&str; 27] = mast_proto::context_slice::WORKER_TOOL_NAMES;
+const WORKER_TOOLS: [&str; 28] = mast_proto::context_slice::WORKER_TOOL_NAMES;
 
 pub(crate) fn worker_catalog(role: Option<AgentRoleProfile>) -> bool {
     role == Some(AgentRoleProfile::Worker)
@@ -1215,13 +1229,16 @@ impl ToolCatalogProfile {
                 tool.description = "Admin only: undo a workflow pack import by receiptId if untouched since apply.";
             }
             agent_tool_names::ARTIFACT_PUBLISH => {
-                tool.description = "Publish a file (or Manager status content) as an artifact; link mast-artifact:<id>. pinAsPlan pins; addressedComments resolves comments.";
+                tool.description = "Publish a file (path) or inline text (content) as an artifact; link mast-artifact:<id>. pinAsPlan pins; addressedComments resolves comments.";
             }
             agent_tool_names::ARTIFACT_GET_PLAN => {
                 tool.description = "Read your item's pinned plan (else nearest ancestor's), answers, comments, picked options, livingDocs. Call at chat start.";
             }
+            agent_tool_names::ARTIFACT_READ => {
+                tool.description = "Read any artifact of your Space by id, prefix or mast-artifact: URL; revision optional; long text in slices (offset: nextOffset).";
+            }
             agent_tool_names::ARTIFACT_GET_DECISIONS => {
-                tool.description = "Read sent decisions for a decision sheet (artifactId): row IDs, outcomes, notes and revisions.";
+                tool.description = "Read sent decisions for a decision sheet (artifactId): row IDs, outcomes, notes and revisions. Other artifacts: artifact_read.";
             }
             agent_tool_names::BRIEFING_READ => {
                 tool.description = "Scheduled-task briefings, needYou count; kind=manager-status|edition. task: one; index:true: run times.";
