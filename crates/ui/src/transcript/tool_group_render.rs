@@ -434,6 +434,7 @@ impl Transcript {
         // broke" (user report). Failures still show on the individual
         // chips (destructive tint, zeron tool-chip.tsx) and in the
         // summary's "· N failed" count.
+        .debug_selector(|| "tool-group-header".into())
         .on_click(cx.listener(move |this, _, _, cx| {
             cx.stop_propagation();
             this.toggle_fold(toggle_id.clone(), viewport_height, effective_auto_open);
@@ -605,7 +606,9 @@ impl Transcript {
                 // Invocation first (what was asked), then output/diff (what
                 // came back), separated by a small gap.
                 if open || animating {
+                    let output_selector = format!("tool-row-output-{}", tool.part_id);
                     let mut panel = div()
+                        .debug_selector(move || output_selector.clone())
                         .flex_none()
                         .min_w_0()
                         .flex()

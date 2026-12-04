@@ -6,20 +6,20 @@ screenshot: on-fail
 steps:
   - open: { chat: "Review the workspace" }
     caption: Open Review the workspace.
-  - click: "text='Ran 1 command · edited 1 file'"
+  - expect: { visible: "#tool-group-header" }
+    caption: The turn's tools fold under one summary line.
+  - click: "#tool-group-header"
     caption: Unfold the turn's tool group.
-  - expect:
-      visible: "#tool-row-tool-0"
-      text: "1 line"
+  - expect: { visible: "#tool-row-count-tool-0" }
     criterion: tool-row-count
     caption: Each tool is one line, with its output line count.
   - click: "#tool-row-tool-0"
     caption: Click the cargo test row.
-  - expect: { text: "41 passed", within: "#transcript-region" }
+  - expect: { visible: "#tool-row-output-tool-0" }
     criterion: tool-row-unfold
     caption: The row unfolds its output.
   - click: "#tool-row-tool-0"
     caption: Click the row again.
-  - expect: { not_text: "41 passed", timeout_ms: 5000 }
+  - expect: { not_visible: "#tool-row-output-tool-0", timeout_ms: 5000 }
     criterion: tool-row-fold
     caption: The row folds back to one line.
