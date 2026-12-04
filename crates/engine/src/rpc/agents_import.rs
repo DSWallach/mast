@@ -125,10 +125,13 @@ impl EngineRpc {
             reply.work_item_id = Some(run.work_item_id);
             return RpcReply::value(&reply);
         }
+        // T6: place the clauses with the decision model. Only `suggest` waits
+        // (bounded) for the prompt's hints; `shadow` asks in the background.
+        let hints = self.import_classification_hints(&prepared.fresh, now).await;
         let launch = mast_proto::CreateChatForWorkItemParams {
             work_item_id: run.work_item_id.clone(),
             initial_prompt: mast_proto::WorkItemPrompt {
-                text: agents_files::worker_prompt(&prepared.fresh),
+                text: agents_files::worker_prompt(&prepared.fresh, &hints),
                 attachments: Vec::new(),
             },
             // The Space's default when it can run read-only, as before; else
@@ -286,5 +289,39 @@ mod tests {
         assert!(!session_ended(Some(SessionStatus::Working), false, true));
         assert!(!session_ended(Some(SessionStatus::AwaitingInput), true, true));
         assert!(session_ended(Some(SessionStatus::Errored), false, false));
+    }
+}
+
+impl EngineRpc {
+    /// The decision model's placements for a run's clauses: empty unless
+    /// import classification is in `suggest` mode, and never later than
+    /// [`crate::decision_suggestions::IMPORT_DEADLINE`].
+    async fn import_classification_hints(
+        &self,
+        fresh: &[agents_files::Clause],
+        now: i64,
+    ) -> crate::decision_suggestions::ClassificationHints {
+        use mast_proto::decision_suggestions::{DecisionSuggestionFeature, DecisionSuggestionMode};
+        let suggestions = crate::decision_suggestions::shared(&self.workspace.store_root());
+        let inputs = agents_files::classification_inputs(fresh);
+        match suggestions.mode(DecisionSuggestionFeature::ImportClassification) {
+            DecisionSuggestionMode::Suggest if !inputs.is_empty() => {
+                // Spawned, so answers that arrive after the deadline are still
+                // logged (and shown on the proposals).
+                let task = tokio::spawn(async move { suggestions.classify_clauses(&inputs, now).await });
+                tokio::time::timeout(crate::decision_suggestions::IMPORT_DEADLINE, task)
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default()
+            }
+            DecisionSuggestionMode::Shadow if !inputs.is_empty() => {
+                tokio::spawn(async move {
+                    suggestions.classify_clauses(&inputs, now).await;
+                });
+                Default::default()
+            }
+            _ => Default::default(),
+        }
     }
 }

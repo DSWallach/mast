@@ -294,6 +294,9 @@ fn copy_retirement_methods_are_forwardable_and_not_streams() {
         methods::IMPORT_AGENTS_FILES,
         methods::LIST_AGENTS_IMPORT,
         methods::REVIEW_AGENTS_IMPORT,
+        methods::GET_DECISION_SUGGESTION_SETTINGS,
+        methods::SET_DECISION_SUGGESTION_SETTINGS,
+        methods::DISMISS_UNRECORDED_DECISION,
     ] {
         assert!(forwardable(method), "{method} is device-addressable");
         assert!(!is_stream_method(method), "{method} does not stream");

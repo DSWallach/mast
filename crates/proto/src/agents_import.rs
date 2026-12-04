@@ -129,6 +129,11 @@ pub struct AgentsImportProposalView {
     /// Skill and hook proposals live only here until approved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub written_id: Option<String>,
+    /// Where the decision model would put the clause (T6, `suggest` mode):
+    /// `mastGlobal`, `spaceInstruction`, `directive:<kind>`, `skill`, `hook`
+    /// or `drop`. A suggestion only; `target` is where it lands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_placement: Option<String>,
 }
 
 /// `ImportAgentsFiles` (RPC, user): scan this device's agents files and

@@ -85,6 +85,7 @@ use crate::workspace_host::WorkspaceHost;
 mod build_watch;
 mod context_profile;
 mod agents_import;
+mod decision_suggestions;
 mod directives;
 mod forwarding_policy;
 mod model_recommendations;
@@ -4401,6 +4402,9 @@ impl RpcService for EngineRpc {
             }
             methods::IMPORT_AGENTS_FILES | methods::LIST_AGENTS_IMPORT | methods::REVIEW_AGENTS_IMPORT => {
                 self.agents_import_rpc(method, params).await
+            }
+            methods::GET_DECISION_SUGGESTION_SETTINGS | methods::SET_DECISION_SUGGESTION_SETTINGS | methods::DISMISS_UNRECORDED_DECISION => {
+                self.decision_suggestion_rpc(method, params).await
             }
             methods::WORK_OUTLINE_QUERY => {
                 let query: mast_proto::WorkOutlineQueryRequest = parse_params(params)?;

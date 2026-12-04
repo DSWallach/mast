@@ -139,6 +139,7 @@ pub mod token_usage;
 pub mod tool_watch;
 mod transcript_history;
 pub mod typesafe;
+pub mod decision_suggestions;
 pub mod uploads;
 pub mod user_config_delivery;
 mod watch_budget;

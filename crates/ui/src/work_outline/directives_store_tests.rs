@@ -689,6 +689,7 @@ fn which_holds_choices_review_and_pairs_hide_for_the_session(cx: &mut TestAppCon
     let pair = mast_proto::directives::ConflictPair {
         left: mast_proto::directives::ConflictSide { directive_id: None, label: "instruction".into(), text: "tabs".into(), locator: None },
         right: mast_proto::directives::ConflictSide { directive_id: Some("p".into()), label: "D-p".into(), text: "spaces".into(), locator: None },
+        may_replace_percent: None,
     };
     rig.store.update(cx, |store, cx| store.choose_conflict(surface, &pair, Side::Left, cx));
     rig.settle(cx);
@@ -701,6 +702,7 @@ fn which_holds_choices_review_and_pairs_hide_for_the_session(cx: &mut TestAppCon
     let settled = mast_proto::directives::ConflictPair {
         left: mast_proto::directives::ConflictSide { directive_id: None, label: "instruction".into(), text: "tabs".into(), locator: None },
         right: mast_proto::directives::ConflictSide { directive_id: Some("a".into()), label: "D-a".into(), text: "spaces".into(), locator: None },
+        may_replace_percent: None,
     };
     rig.store.update(cx, |store, cx| store.choose_conflict(surface, &settled, Side::Left, cx));
     rig.settle(cx);

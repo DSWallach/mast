@@ -242,7 +242,7 @@ async fn agents_file_import_fixture_home_gives_one_proposal_per_clause_and_a_sec
     assert_eq!(by_target(fresh, ImportTargetKind::UserHook).len(), 1);
     assert_eq!(fresh.len(), 9);
     assert!(fresh.iter().all(|c| !c.path.ends_with("MEMORY.md")), "the memory index is not a clause");
-    let prompt = worker_prompt(fresh);
+    let prompt = worker_prompt(fresh, &Default::default());
     for clause in fresh {
         assert!(prompt.contains(&clause.content_hash), "the prompt cites every clause");
     }
@@ -256,6 +256,7 @@ async fn agents_file_import_fixture_home_gives_one_proposal_per_clause_and_a_sec
         assert_eq!((view.path.as_str(), view.start_line, view.end_line), (clause.path.as_str(), clause.start_line, clause.end_line));
         assert_eq!(view.content_hash, clause.content_hash);
         assert_eq!(view.state, ImportProposalState::Pending);
+        assert_eq!(view.suggested_placement, None, "no TypeSafe key in tests: no suggestion");
     }
     // The proposals carry their citation.
     let snapshot = rig.service.snapshot(SPACE);
@@ -885,6 +886,30 @@ async fn agents_file_import_a_run_whose_chat_ended_is_relaunched() {
     assert_eq!(live, vec![next.work_item_id.clone()], "the dead run's item is archived");
     let old = rig.import.load().unwrap().workers.into_iter().find(|w| w.chat_id == rig.worker).unwrap();
     assert!(old.completed_at_ms.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_file_import_a_decision_model_hint_reaches_only_directive_clauses() {
+    use crate::decision_suggestions::{ClassificationHints, Placement, clause_subject};
+    let rig = Rig::new();
+    let fresh = rig.prepare().fresh;
+    let inputs = classification_inputs(&fresh);
+    assert_eq!(inputs.len(), 7, "text clauses only: no skill, no hook");
+    let directive = by_target(&fresh, ImportTargetKind::Directive)[0];
+    let global = by_target(&fresh, ImportTargetKind::MastGlobal)[0];
+    let focus = Placement::Directive(DirectiveKind::Focus);
+    let hints: ClassificationHints = [
+        (clause_subject(&directive.path, &directive.content_hash), focus),
+        (clause_subject(&global.path, &global.content_hash), focus),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(classification_hint(directive, &hints), Some(DirectiveKind::Focus));
+    // The target stays D-104's: a global instruction gets no directive kind.
+    assert_eq!(classification_hint(global, &hints), None);
+    let prompt = worker_prompt(&fresh, &hints);
+    assert_eq!(prompt.matches("suggested directiveKind: focus").count(), 1, "{prompt}");
+    assert!(!worker_prompt(&fresh, &Default::default()).contains("suggested directiveKind"));
 }
 
 #[test]

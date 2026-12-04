@@ -1,9 +1,9 @@
 //! Generic TypeSafe (Jev, System One) client pieces: the key lookup, one
 //! bounded `POST /v1/systemone` call, and a small circuit breaker.
 //!
-//! Kept for reuse; no caller since chat classification was removed.
-//! `chat_workspace_plan.rs` still carries its own copy of the endpoint/model
-//! constants and request code for its needs-worktree judgment.
+//! Used by the decision-model suggestions ([`crate::decision_suggestions`],
+//! T6). `chat_workspace_plan.rs` still carries its own copy of the
+//! endpoint/model constants and request code for its needs-worktree judgment.
 //!
 //! The contract every caller is meant to follow: Jev first, a local heuristic
 //! on ANY failure (no key, HTTP error, timeout, bad JSON, torn answer).

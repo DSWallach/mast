@@ -52,8 +52,19 @@ impl EngineRpc {
                     let p: ListDirectivesParams = parse_params(params)?;
                     let mut reply = crate::directives::ledger::list(&self.workspace, &p, now).map_err(failed)?;
                     crate::directives::ledger::mark_orphaned_copies(&self.workspace, &mut reply.directives);
-                    let instructions = self.work_outline.snapshot(&p.space_id).instructions;
-                    reply.conflict_pairs = crate::directives::import::conflict_pairs(&reply.directives, &instructions);
+                    let snapshot = self.work_outline.snapshot(&p.space_id);
+                    reply.conflict_pairs = crate::directives::import::conflict_pairs(&reply.directives, &snapshot.instructions);
+                    // T6: suggestions only annotate; scoring runs off this call.
+                    let suggestions = crate::decision_suggestions::shared(&self.workspace.store_root());
+                    suggestions.annotate_pairs(&p.space_id, &mut reply.conflict_pairs, &reply.directives, now);
+                    let parents: std::collections::HashMap<&str, Option<&str>> = snapshot
+                        .items
+                        .iter()
+                        .map(|item| (item.id.as_str(), item.parent_work_item_id.as_deref()))
+                        .collect();
+                    reply.unrecorded_decisions = suggestions.unrecorded(&p.space_id, |scope| {
+                        crate::decision_suggestions::in_scope(p.work_item_id.as_deref(), scope, &parents)
+                    });
                     return RpcReply::value(&reply);
                 }
                 methods::GET_DIRECTIVE_SET => {

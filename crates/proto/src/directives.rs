@@ -1816,6 +1816,11 @@ pub struct ConflictPair {
     pub left: ConflictSide,
     #[serde(default)]
     pub right: ConflictSide,
+    /// The decision model's chance, in percent, that `left` replaces
+    /// `right` (T6, `suggest` mode only): shown as "may replace <right>".
+    /// A suggestion: nothing writes a `supersedes` link from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub may_replace_percent: Option<u8>,
 }
 
 /// `ImportDirectives` (RPC, user triggers; the rows are written by the
@@ -1911,6 +1916,11 @@ pub struct ListDirectivesReply {
     /// user approved. Absent when there is none (or on an older host).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approved_base: Option<ApprovedBase>,
+    /// Messages of the user's the decision model flags as a standing
+    /// decision or focus no directive records (T6, `suggest` mode only, from
+    /// the answering device). Each is a "Record as directive" row.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unrecorded_decisions: Vec<crate::decision_suggestions::UnrecordedDecision>,
 }
 
 /// The base a project's "what changed" diff is taken against.

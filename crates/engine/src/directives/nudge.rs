@@ -3,6 +3,10 @@
 //! list of marker words. If one matches and the turn proposed no directive, a
 //! one-line system message asks the chat to propose it or reply "none". No
 //! model runs; each user message is nudged at most once, by a derived id.
+//!
+//! The same message also goes to the unrecorded-decision suggestion (T6,
+//! [`crate::decision_suggestions`]) when that feature is on; the marker words
+//! stay the local fallback.
 
 use mast_doc::{MessagePart, MessageRole};
 use mast_proto::ToolCall;
@@ -48,15 +52,35 @@ fn entry_text(entry: &mast_doc::SessionMessageEntry) -> String {
         .join("\n")
 }
 
+/// At the end of a coordinating chat's turn: the marker-word nudge, and the
+/// unrecorded-decision suggestion for David's last message (asked once per
+/// message, off this call). `scope_item_id` is the chat role's work item.
+pub(crate) fn after_coordinating_turn(
+    host: &DocHost,
+    workspace: &crate::WorkspaceHost,
+    chat_id: &str,
+    scope_item_id: Option<&str>,
+) {
+    let Some((message_id, text, proposed)) = last_human_message(host, chat_id) else { return };
+    nudge(host, chat_id, &message_id, &text, proposed);
+    use mast_proto::decision_suggestions::{DecisionSuggestionFeature, DecisionSuggestionMode};
+    let suggestions = crate::decision_suggestions::shared(&workspace.store_root());
+    if suggestions.mode(DecisionSuggestionFeature::UnrecordedDecision) == DecisionSuggestionMode::Disabled {
+        return;
+    }
+    if let Some(space_id) = workspace.chat(chat_id).ok().flatten().and_then(|chat| chat.space_id) {
+        suggestions.check_message(&space_id, chat_id, &message_id, &text, scope_item_id, proposed);
+    }
+}
+
 /// Queue the nudge for `chat_id` when its last human message has a marker
 /// word, the turn proposed no directive, and that message was not nudged
 /// before. Best effort: a failure is logged and the turn goes on.
-pub(crate) fn nudge_if_due(host: &DocHost, chat_id: &str) {
-    let Some((message_id, text, proposed)) = last_human_message(host, chat_id) else { return };
-    if proposed || !has_directive_marker(&text) {
+fn nudge(host: &DocHost, chat_id: &str, message_id: &str, text: &str, proposed: bool) {
+    if proposed || !has_directive_marker(text) {
         return;
     }
-    let id = marker_nudge_message_id(chat_id, &message_id);
+    let id = marker_nudge_message_id(chat_id, message_id);
     // A process remembers what it nudged, so a delivered row that no longer
     // shows in the queue, commands or transcript cannot be nudged twice.
     static NUDGED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =

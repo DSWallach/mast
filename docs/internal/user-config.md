@@ -381,8 +381,12 @@ completes the run when it was the last one. At 0 the engine completes the run's
 work item as the system actor and records `completedAtMs` on the worker
 record; the worker's prompt tells it to reply once and stop.
 
-T6 hook point: `classification_hint` returns the classifier's suggested kind
-for the prompt; it returns none until T6 lands.
+Decision-model suggestions (T6): when import classification is on, the
+clauses are classified before the worker's prompt is written.
+`classification_hint` gives the prompt the suggested directive kind of a
+clause whose D-104 target is a directive (`suggest` mode only); any other
+placement is recorded on the proposal as `suggestedPlacement`. The target is
+never changed. See `docs/internal/decision-suggestions.md`.
 
 **Ledger.** `<data dir>/agents-import.json` (device-local, written
 atomically): the registered workers and one record per proposed span (path,

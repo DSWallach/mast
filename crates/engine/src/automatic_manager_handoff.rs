@@ -386,9 +386,15 @@ fn start_inner(
                 }
                 // A coordinating chat that did not propose a directive David's
                 // last message may have stated is asked once (IS-T2). Workers
-                // and the assistant are not nagged.
+                // and the assistant are not nagged. The same message goes to the
+                // unrecorded-decision suggestion (T6) when it is on.
                 if coordinator || matches!(role.role, StandingRoleKind::Manager | StandingRoleKind::Lead) {
-                    crate::directives::nudge::nudge_if_due(&host, &session.chat_id);
+                    crate::directives::nudge::after_coordinating_turn(
+                        &host,
+                        &workspace,
+                        &session.chat_id,
+                        Some(role.scope_item_id.as_str()),
+                    );
                 }
                 deferred.insert(session.chat_id.clone());
                 let manager_reserved = role.role == StandingRoleKind::Manager

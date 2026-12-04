@@ -299,6 +299,14 @@ pub mod methods {
     pub const IMPORT_AGENTS_FILES: &str = "ImportAgentsFiles";
     pub const LIST_AGENTS_IMPORT: &str = "ListAgentsImport";
     pub const REVIEW_AGENTS_IMPORT: &str = "ReviewAgentsImport";
+    /// Decision-model suggestions (T6, `docs/internal/decision-suggestions.md`),
+    /// user only and device-addressable (the TypeSafe key and the log are
+    /// this device's): `{}` → `DecisionSuggestionStatus`;
+    /// `DecisionSuggestionSettings` → `DecisionSuggestionStatus`;
+    /// `DismissUnrecordedDecisionParams` → `DismissUnrecordedDecisionReply`.
+    pub const GET_DECISION_SUGGESTION_SETTINGS: &str = "GetDecisionSuggestionSettings";
+    pub const SET_DECISION_SUGGESTION_SETTINGS: &str = "SetDecisionSuggestionSettings";
+    pub const DISMISS_UNRECORDED_DECISION: &str = "DismissUnrecordedDecision";
     /// Validate a Work Outline execution configuration on the Space's owning
     /// device: `mast_proto::ValidateExecutionConfigurationParams` (`{scope}`
     /// | `{chatId}` | `{resolved}`, `hostCapabilities`) →

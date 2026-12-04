@@ -50,6 +50,7 @@ use mast_proto::{WorkItemStatus, WorkOutlineErrorCode, WorkOutlineMutation, deri
 use serde::{Deserialize, Serialize};
 
 use crate::WorkspaceHost;
+use crate::decision_suggestions::{ClassificationHints, ClauseInput, Placement, clause_subject};
 use crate::work_outline::WorkOutlineService;
 
 /// The device-local import ledger, in the engine data dir.
@@ -240,12 +241,36 @@ fn hook_group_prefix(path: &str, hook: &HookPayload) -> String {
     format!("agentsFile:{path}#{}:{}:", hook.event, hook.matcher.as_deref().unwrap_or("*"))
 }
 
-/// T6 hook point: the classifier's suggested directive kind for a clause.
-/// T6 is not on this branch, so there is no suggestion and the worker decides
-/// (`decision` when unsure). When T6 lands, return its kind here; the worker
-/// prompt already shows a suggestion when there is one.
-pub fn classification_hint(_clause: &Clause) -> Option<DirectiveKind> {
-    None
+/// The T6 hook: the decision model's suggested directive kind for a clause,
+/// from `hints` ([`crate::decision_suggestions`], filled only in `suggest`
+/// mode). Only a directive placement of a directive clause is a kind the
+/// worker can use: the target stays the deterministic mapping (D-104), and
+/// any other placement is recorded on the proposal for the user instead.
+/// No hint: the worker decides (`decision` when unsure).
+pub fn classification_hint(clause: &Clause, hints: &ClassificationHints) -> Option<DirectiveKind> {
+    match hints.get(&clause_subject(&clause.path, &clause.content_hash))? {
+        Placement::Directive(kind) if clause.target() == ImportTargetKind::Directive => Some(*kind),
+        _ => None,
+    }
+}
+
+/// The clauses the decision model is asked to place: text clauses only (a
+/// skill or a hook has one placement), at most the prompt's cap.
+pub fn classification_inputs(fresh: &[Clause]) -> Vec<ClauseInput> {
+    fresh
+        .iter()
+        .take(MAX_PROMPT_CLAUSES)
+        .filter(|clause| matches!(clause.payload, Payload::Text))
+        .map(|clause| ClauseInput {
+            subject: clause_subject(&clause.path, &clause.content_hash),
+            text: clause.text.clone(),
+            file_kind: serde_json::to_value(clause.kind)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default(),
+            target: clause.target().as_str().to_owned(),
+        })
+        .collect()
 }
 
 /// What one scan found.
@@ -956,6 +981,10 @@ pub struct SpanRecord {
     pub over_budget: Option<String>,
     pub written: Written,
     pub created_at_ms: i64,
+    /// The decision model's placement (T6, `suggest` mode): a suggestion
+    /// shown with the proposal, never applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_placement: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1497,6 +1526,7 @@ impl AgentsImport {
                     over_budget: span.over_budget.clone(),
                     source_changed,
                     written_id,
+                    suggested_placement: span.suggested_placement.clone(),
                 }
             })
             .collect()
@@ -1655,7 +1685,7 @@ impl AgentsImport {
             Written::Directive { directive_id, .. } => Some(directive_id.clone()),
             Written::Local { .. } | Written::Unknown => None,
         };
-        let record = SpanRecord {
+        let mut record = SpanRecord {
             id: span_id(&clause.path, &clause.content_hash),
             path: clause.path.clone(),
             start_line: clause.start_line,
@@ -1669,7 +1699,17 @@ impl AgentsImport {
             over_budget: over_budget.clone(),
             written,
             created_at_ms: now_ms,
+            suggested_placement: None,
         };
+        // T6: the outcome of the clause's placement, and the suggestion to
+        // show with the proposal (`suggest` mode).
+        let proposed_as = match directive_kind {
+            Some(kind) => format!("directive:{}", directive_kind_name(kind)),
+            None => target.as_str().to_owned(),
+        };
+        record.suggested_placement = crate::decision_suggestions::shared(&workspace.store_root())
+            .import_proposed(&clause_subject(&clause.path, &clause.content_hash), &proposed_as, now_ms)
+            .map(|placement| placement.as_str().to_owned());
         let mut outcome = ProposeOutcome {
             status: "proposed",
             proposal_id: record.id.clone(),
@@ -1977,7 +2017,7 @@ fn replaced_hook<'a>(hooks: &'a [UserHook], clause: &Clause, hook: &HookPayload)
 pub const WORK_ITEM_TITLE: &str = "Import agents files";
 
 /// The worker's first prompt: its job, the rules, and the clauses to propose.
-pub fn worker_prompt(fresh: &[Clause]) -> String {
+pub fn worker_prompt(fresh: &[Clause], hints: &ClassificationHints) -> String {
     use std::fmt::Write as _;
     let mut prompt = String::from(
         "You are the Import Agents Files worker. Turn each clause below into exactly one proposal by calling \
@@ -2016,7 +2056,7 @@ pub fn worker_prompt(fresh: &[Clause]) -> String {
                 clause.content_hash,
                 clause.target().as_str()
             );
-            if let Some(hint) = classification_hint(clause) {
+            if let Some(hint) = classification_hint(clause, hints) {
                 let _ = write!(prompt, " (suggested directiveKind: {})", directive_kind_name(hint));
             }
             prompt.push('\n');

@@ -69,6 +69,10 @@ pub(super) fn forwardable(method: &str) -> bool {
             | methods::IMPORT_AGENTS_FILES
             | methods::LIST_AGENTS_IMPORT
             | methods::REVIEW_AGENTS_IMPORT
+            // The TypeSafe key, the settings and the log are this device's.
+            | methods::GET_DECISION_SUGGESTION_SETTINGS
+            | methods::SET_DECISION_SUGGESTION_SETTINGS
+            | methods::DISMISS_UNRECORDED_DECISION
             | methods::SET_HARNESS_ENABLED
             | methods::LIST_MODELS
             | methods::LIST_COMMANDS

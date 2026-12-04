@@ -313,7 +313,7 @@ fn side(id: Option<&str>, label: &str, text: &str) -> ConflictSide {
 fn conflict_choice_maps_to_decisions() {
     let views = vec![approved("a"), proposed("b", 0), provisional("c", 0)];
     // Both sides are rows: approve the chosen one, superseding the other.
-    let pair = ConflictPair { left: side(Some("b"), "D-b", "use tabs"), right: side(Some("a"), "D-a", "use spaces") };
+    let pair = ConflictPair { left: side(Some("b"), "D-b", "use tabs"), right: side(Some("a"), "D-a", "use spaces"), may_replace_percent: None };
     let ConflictChoice::Decisions(decisions) = conflict_choice(&pair, Side::Left, &views) else { panic!("rows decide") };
     assert_eq!(decisions.len(), 1);
     assert_eq!((decisions[0].directive_id.as_str(), decisions[0].action), ("b", Action::Approve));
@@ -323,20 +323,20 @@ fn conflict_choice_maps_to_decisions() {
     assert_eq!(right[0].supersedes.as_deref(), Some(&["b".to_owned()][..]));
 
     // The chosen side is a live instruction: a pending row on the other side is rejected.
-    let instruction = ConflictPair { left: side(None, "instruction", "use spaces"), right: side(Some("b"), "D-b", "use tabs") };
+    let instruction = ConflictPair { left: side(None, "instruction", "use spaces"), right: side(Some("b"), "D-b", "use tabs"), may_replace_percent: None };
     let ConflictChoice::Decisions(reject) = conflict_choice(&instruction, Side::Left, &views) else { panic!() };
     assert_eq!((reject[0].directive_id.as_str(), reject[0].action), ("b", Action::Reject));
     assert!(reject[0].supersedes.is_none());
 
     // Nothing pending to reject: it is edited in Instructions and nothing is written.
-    let settled = ConflictPair { left: side(None, "instruction", "use spaces"), right: side(Some("a"), "D-a", "use tabs") };
+    let settled = ConflictPair { left: side(None, "instruction", "use spaces"), right: side(Some("a"), "D-a", "use tabs"), may_replace_percent: None };
     assert_eq!(conflict_choice(&settled, Side::Left, &views), ConflictChoice::EditInInstructions);
-    let two_files = ConflictPair { left: side(None, "file", "x"), right: side(None, "file", "y") };
+    let two_files = ConflictPair { left: side(None, "file", "x"), right: side(None, "file", "y"), may_replace_percent: None };
     assert_eq!(conflict_choice(&two_files, Side::Right, &views), ConflictChoice::EditInInstructions);
     // A row that was chosen keeps the links it already had.
     let mut linked = approved("l");
     linked.supersedes = vec!["old".into()];
-    let pair = ConflictPair { left: side(Some("l"), "D-l", "x"), right: side(Some("a"), "D-a", "y") };
+    let pair = ConflictPair { left: side(Some("l"), "D-l", "x"), right: side(Some("a"), "D-a", "y"), may_replace_percent: None };
     let ConflictChoice::Decisions(kept) = conflict_choice(&pair, Side::Left, &[linked, approved("a")]) else { panic!() };
     assert_eq!(kept[0].supersedes.as_deref(), Some(&["old".to_owned(), "a".to_owned()][..]));
     assert_ne!(conflict_key(&pair), conflict_key(&instruction));
