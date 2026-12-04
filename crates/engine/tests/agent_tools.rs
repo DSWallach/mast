@@ -785,9 +785,17 @@ async fn each_tool_is_allowed_or_denied_per_the_agent_policy() {
     })).await.unwrap();
     assert_eq!(snapshot(&rig).item(&root_a).unwrap().waiting_until, Some(1800000000000));
     assert_eq!(snapshot(&rig).item(&root_a).unwrap().waiting_reason.as_deref(), Some("Observe"));
-    // Without a key, clearing a wait derives one for this turn (C04).
+    // Without a key, clearing a wait derives one for this turn (C04), and
+    // set, clear, set in one turn ends set.
     tool(&rig, &token, "work_outline_set_status", json!({"waitingUntil": null})).await.unwrap();
     assert_eq!(snapshot(&rig).item(&root_a).unwrap().waiting_until, None);
+    let wait = json!({"waitingUntil": 1800000000000_i64, "waitingReason": "Toggle"});
+    tool(&rig, &token, "work_outline_set_status", wait.clone()).await.unwrap();
+    tool(&rig, &token, "work_outline_set_status", json!({"waitingUntil": null, "waitingReason": null})).await.unwrap();
+    assert_eq!(snapshot(&rig).item(&root_a).unwrap().waiting_until, None);
+    tool(&rig, &token, "work_outline_set_status", wait).await.unwrap();
+    assert_eq!(snapshot(&rig).item(&root_a).unwrap().waiting_until, Some(1800000000000));
+    tool(&rig, &token, "work_outline_set_status", json!({"waitingUntil": null, "waitingReason": null})).await.unwrap();
     tool(&rig, &token, "work_outline_set_status", json!({
         "waitingUntil": null, "waitingReason": null, "idempotencyKey": "wait-clear"
     })).await.unwrap();
@@ -12451,6 +12459,31 @@ async fn a_retried_queue_operation_does_not_move_twice() {
     assert_eq!(queue_ids(&read), vec![t2, p.ticket]);
 }
 
+/// C04: a keyless toggle derives its key from the row it changes, so
+/// place, remove, place in one turn ends queued, and pause, resume, pause
+/// ends paused (the replay ledger would otherwise return the first reply).
+#[tokio::test(flavor = "multi_thread")]
+async fn keyless_queue_toggles_in_one_turn_each_apply() {
+    let (rig, p, [t2, _t3]) = queue_rig().await;
+    let (_lease, manager) = mint_token(&rig, CHAT);
+    let set = |item: &str, action: &str| json!({ "workItemId": item, "action": action });
+    tool(&rig, &manager, "work_queue_set", set(&p.ticket, "place")).await.unwrap();
+    let read = tool(&rig, &manager, "work_queue_set", set(&t2, "place")).await.unwrap();
+    assert_eq!(queue_ids(&read), vec![p.ticket.clone(), t2.clone()]);
+    let read = tool(&rig, &manager, "work_queue_set", set(&t2, "remove")).await.unwrap();
+    assert_eq!(queue_ids(&read), vec![p.ticket.clone()]);
+    let read = tool(&rig, &manager, "work_queue_set", set(&t2, "place")).await.unwrap();
+    assert_eq!(queue_ids(&read), vec![p.ticket.clone(), t2.clone()]);
+
+    let pause = |paused: bool| json!({ "paused": paused, "reason": "release freeze" });
+    let read = tool(&rig, &manager, "work_queue_pause", pause(true)).await.unwrap();
+    assert_eq!(read["paused"], true, "{read}");
+    let read = tool(&rig, &manager, "work_queue_pause", pause(false)).await.unwrap();
+    assert_eq!(read["paused"], false, "{read}");
+    let read = tool(&rig, &manager, "work_queue_pause", pause(true)).await.unwrap();
+    assert_eq!(read["paused"], true, "{read}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_manager_queues_prerequisites_and_a_dependent_waits_with_its_reason() {
     let (rig, p, [t2, t3]) = queue_rig().await;
@@ -13917,6 +13950,32 @@ async fn a_retry_after_a_new_commit_replays_the_first_build() {
     let again = tool(&rig, owner.token(), "build_enqueue", args).await.expect("the same key replays");
     assert_eq!((&again["job"]["jobId"], &again["job"]["headSha"], again["replay"].as_bool()),
         (&first["job"]["jobId"], &first["job"]["headSha"], Some(true)));
+    rig.core.shutdown().await;
+}
+
+/// C04: a keyless enqueue derives its key with the checked-out commit: a
+/// retry replays, a re-enqueue in the same turn after a new commit is a new job.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_keyless_re_enqueue_after_a_new_commit_is_a_new_job() {
+    let rig = rig_with_build_settings(Some(build_settings())).await;
+    configure_command_chat(&rig, CHAT, command_config(false, false, SandboxLevel::WorkspaceWrite));
+    let item = create_item(&rig, "build-item", "Build", None).await;
+    assign_chat(&rig, "build-assign", CHAT, &item).await;
+    let owner = build_token(&rig, CHAT);
+    let commit = |message: &str| {
+        for args in [&["init", "-q"][..], &["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", message]] {
+            assert!(mast_harness::git_command().current_dir(&rig.space_path).args(args).status().unwrap().success());
+        }
+    };
+    commit("one");
+    let args = json!({ "argv": ["cargo", "check"] });
+    let first = tool(&rig, owner.token(), "build_enqueue", args.clone()).await.unwrap();
+    let retry = tool(&rig, owner.token(), "build_enqueue", args.clone()).await.unwrap();
+    assert_eq!((&retry["job"]["jobId"], retry["replay"].as_bool()), (&first["job"]["jobId"], Some(true)));
+    commit("two");
+    let next = tool(&rig, owner.token(), "build_enqueue", args).await.unwrap();
+    assert_ne!(next["job"]["jobId"], first["job"]["jobId"], "{next}");
+    assert_ne!(next["replay"].as_bool(), Some(true), "{next}");
     rig.core.shutdown().await;
 }
 

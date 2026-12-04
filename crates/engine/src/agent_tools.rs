@@ -1345,6 +1345,16 @@ impl CallContext<'_> {
         Ok(agent_tools::operation_id(&self.grant.chat_id, &derive()?))
     }
 
+    /// The operation id for the caller's key or, when it is omitted, for a
+    /// [`agent_tools::turn_idempotency_key`] that also takes `state` (see
+    /// [`agent_tools::STATE_KEY_TOOLS`]): a repeat in one turn replays only
+    /// while that state is unchanged.
+    fn state_operation_id(&self, tool: &str, arguments: &Value, state: &[&str]) -> Result<String, AgentToolError> {
+        self.operation_id_or_derived(arguments, || {
+            Ok(agent_tools::turn_idempotency_key(tool, &self.grant.chat_id, &self.grant.run_id, arguments, state))
+        })
+    }
+
     /// A registry row's numeric field as text (`""` when absent): the state
     /// a derived key depends on, so a later call never replays an older one.
     fn row_stamp(&self, kind: &str, id: &str, field: &str) -> String {
@@ -2450,7 +2460,6 @@ impl AgentToolsService {
     /// Queue a validated argv. A Space `ApprovalRule` match queues it at once (and counts as a rule
     /// use); otherwise it waits in `awaiting_approval` behind an Approve Required Action.
     fn build_enqueue(&self, context: &CallContext, jobs: &crate::build_jobs::BuildJobs, arguments: &Value) -> Result<Value, AgentToolError> {
-        let op_id = context.operation_id(arguments)?;
         let string_list = |key: &str| arguments.get(key).and_then(Value::as_array)
             .map(|items| items.iter().map(|v| v.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>());
         let argv = string_list("argv").flatten().ok_or_else(|| AgentToolError::invalid("argv must be an array of strings"))?;
@@ -2478,6 +2487,11 @@ impl AgentToolsService {
             return Err(AgentToolError::invalid("label cannot contain control, bidirectional or invisible characters"));
         }
         let cwd_text = cwd.to_string_lossy().into_owned();
+        // An omitted key derives from the call, the turn and the commit
+        // checked out in cwd: a retry replays, a re-enqueue after a new
+        // commit is a new job.
+        let checked_out = checked_out_commit(&cwd).unwrap_or_default();
+        let op_id = context.state_operation_id("build_enqueue", arguments, &[&cwd_text, &checked_out])?;
         let sessions = lock(&self.sessions).clone();
         let rule = sessions.as_ref().and_then(|s| s.match_build_rule(&context.grant.chat_id, &argv, &cwd_text));
         if rule.is_none() && context.current_item_id().is_none() {
@@ -3335,17 +3349,12 @@ impl AgentToolsService {
         if status.is_none() && !waiting_changed {
             return Err(AgentToolError::invalid("Provide status or waitingUntil"));
         }
-        // A waiting change derives per turn: the same call in one turn replays,
-        // a later turn sets it again.
-        let operation_id = if waiting_changed { context.operation_id_or_derived(arguments, || {
-            Ok(agent_tools::turn_idempotency_key(
-                tools::SET_STATUS,
-                &context.grant.chat_id,
-                &context.grant.run_id,
-                arguments,
-                &[],
-            ))
-        })? } else { context.operation_id_or_derived(arguments, || {
+        // A waiting change derives per turn and the item's updatedAt: a
+        // retry replays, but set, clear, set in one turn sets it again.
+        let operation_id = if waiting_changed {
+            let updated = context.row_stamp(mast_doc::work_outline::KIND_WORK_ITEMS, &target, "updatedAt");
+            context.state_operation_id(tools::SET_STATUS, arguments, &[&target, &updated])?
+        } else { context.operation_id_or_derived(arguments, || {
             let updated = context.row_stamp(
                 mast_doc::work_outline::KIND_WORK_ITEMS,
                 &target,

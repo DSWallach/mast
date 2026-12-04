@@ -1755,8 +1755,6 @@ pub mod agent_tools {
     /// twice in one turn must run it twice), and tools whose key is "derived when omitted" in [`USAGE`] derive
     /// from the state they change.
     pub const TURN_KEY_TOOLS: &[&str] = &[
-        tools::WORK_QUEUE_SET,
-        tools::WORK_QUEUE_PAUSE,
         tools::CREATE_CHILD,
         tools::LINK,
         tools::CREATE_USER_ACTION_REQUEST,
@@ -1765,11 +1763,23 @@ pub mod agent_tools {
         tools::DIRECTIVE_PROPOSE,
         tools::DIRECTIVE_RECORD_COPY,
         tools::LIVING_DOC_REGISTER,
-        tools::APPROVED_BUILD_CONTROL,
         tools::SWAP_WORKER,
-        "build_enqueue",
         "create_chat",
         "send_message",
+    ];
+
+    /// Tools whose omitted key the engine derives in the handler, because a
+    /// same-turn repeat of the same arguments can mean a new change: the
+    /// [`turn_idempotency_key`] also takes the target's current state (the
+    /// queue item or project row, the approved build rows) or, for
+    /// `build_enqueue`, the commit checked out in `cwd`. So place, remove,
+    /// place in one turn places again, and a re-enqueue after a new commit
+    /// is a new job, while a retry against unchanged state replays.
+    pub const STATE_KEY_TOOLS: &[&str] = &[
+        tools::WORK_QUEUE_SET,
+        tools::WORK_QUEUE_PAUSE,
+        tools::APPROVED_BUILD_CONTROL,
+        "build_enqueue",
     ];
 
     /// `value` as compact JSON with every object's keys sorted, so two calls
@@ -2855,7 +2865,7 @@ pub mod agent_tools {
             assert_eq!(fill_turn_idempotency_key(tools::CREATE_USER_ACTION_REQUEST, "c", "r", &mut args), None);
             let mut args = json!({ "request": "Q?" });
             assert!(fill_turn_idempotency_key(tools::CREATE_USER_ACTION_REQUEST, "c", "r", &mut args).is_some());
-            for tool in [tools::ADMIN, tools::HAND_OFF_ORCHESTRATOR, tools::COMMAND_STATUS, tools::SET_STATUS, tools::ARTIFACT_PUBLISH] {
+            for tool in [tools::ADMIN, tools::HAND_OFF_ORCHESTRATOR, tools::COMMAND_STATUS, tools::SET_STATUS, tools::ARTIFACT_PUBLISH, tools::WORK_QUEUE_SET, tools::WORK_QUEUE_PAUSE, tools::APPROVED_BUILD_CONTROL, "build_enqueue"] {
                 let mut args = json!({});
                 assert_eq!(fill_turn_idempotency_key(tool, "c", "r", &mut args), None, "{tool}");
                 assert_eq!(args, json!({}));
@@ -2872,7 +2882,7 @@ pub mod agent_tools {
                     "{} requires idempotencyKey: {required}",
                     usage.tool
                 );
-                if TURN_KEY_TOOLS.contains(&usage.tool) {
+                if TURN_KEY_TOOLS.contains(&usage.tool) || STATE_KEY_TOOLS.contains(&usage.tool) {
                     assert!(
                         usage.optional.iter().any(|p| p.name == "idempotencyKey"),
                         "{} should list idempotencyKey as optional",

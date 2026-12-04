@@ -31,8 +31,16 @@ always wins, and retrying with it stays idempotent across turns. Exceptions:
   in the same turn adds a revision.
 - `run_command` gets a fresh key for each call. The key is returned, so you can
   attach to the run with `command_status` or by repeating it.
+- `work_queue_set`, `work_queue_pause` and `approved_build_control` also hash
+  the current state of their target (the queued item, the project, the
+  commit's approved build rows), and a waiting change in
+  `work_outline_set_status` hashes the item's `updatedAt`. A retry against
+  unchanged state replays, but place, remove, place in one turn places the
+  item again.
+- `build_enqueue` also hashes `cwd` and the commit checked out there, so a
+  re-enqueue after a new commit is a new job.
 - Tools that already derived a key from the state they change keep doing so:
-  `work_outline_set_status` (a waiting change now derives per turn),
+  `work_outline_set_status` (a status change),
   `associate_current_chat`, `resolve_user_action_request`, external runs,
   `bind_chat_worktree`, and a Required Action with a `dedupeKey`.
 
@@ -196,7 +204,7 @@ Six compact tools queue and follow builds on the shared build queue (`build_jobs
 
 | Tool | Purpose | Scoping |
 |---|---|---|
-| `build_enqueue {argv, idempotencyKey?, cwd?, headSha?, host?, label?, wake?, integration?}` | Queue a job. Returns the job, its queue `position`, `replay`/`coalesced`, `approvalRequestId` and `matchedRule`. | Refused in a read-only chat, like `run_command`. `cwd` (relative paths start at the chat's directory) stays inside it. A retry with the same key returns the first job, even after a new commit; the same key with a different command fails with `operationConflict`. |
+| `build_enqueue {argv, idempotencyKey?, cwd?, headSha?, host?, label?, wake?, integration?}` | Queue a job. Returns the job, its queue `position`, `replay`/`coalesced`, `approvalRequestId` and `matchedRule`. | Refused in a read-only chat, like `run_command`. `cwd` (relative paths start at the chat's directory) stays inside it. A retry with the same key returns the first job, even after a new commit (an omitted key is derived with the checked-out commit, so a keyless re-enqueue after a new commit is a new job); the same key with a different command fails with `operationConflict`. |
 | `build_status {jobId}` | State, slot, exit code, summary and queue position. | A chat attached to the job (its owner or a coalesced waiter) in the same Space, or a Verifier on the owner's work item. |
 | `build_list {activeOnly?, limit?}` | Jobs, newest first (default 50, at most 100). | The chat's own jobs in its Space. A Verifier also sees those of chats on its own work item. |
 | `build_wait {jobId}` | Register the completion wake and return at once; end the turn and the engine wakes the chat. | Attached chats only. |
