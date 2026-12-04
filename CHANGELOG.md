@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+- Engine memory (bug daf1a2fd). The wake evaluator no longer opens a coordinator's transcript just to check its queue: it reads the saved snapshot and leaves the doc closed, unless the queue holds something. Before, every coordinator it looked at stayed open; on a copy of a real profile that held over 130 MB after startup and kept growing.
+- Engine memory: open transcripts are swept against the warm-doc limits every 30 seconds. Before, eviction ran only when another doc opened, so docs opened in a burst stayed resident.
+- Linux: the engine limits glibc to 2 malloc arenas (unless `MALLOC_ARENA_MAX` is set) and returns freed heap pages to the OS once a minute. Per-thread arenas kept freed memory resident, which is how the laptop engine reached 2.3 GiB.
+
 ## [0.3.10]
 
 - `scripts/desktop-gate.sh` averages CPU over 5 seconds instead of 30 (D-110). The window is one variable, `DESKTOP_GATE_SECS` (default 5); the thresholds are unchanged: memory at most 75%, CPU at most 190% of the 12 cores.
