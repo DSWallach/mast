@@ -7,7 +7,7 @@ Directive D-94: the engine renders the hand-off packet from records, and the pre
 | Path | Where |
 |---|---|
 | Dialog, `hand_off_orchestrator`, automatic Manager/Coordinator hand-off, context swap, credit stop of a non-standing chat | `WorkItemLaunchService::launch_chat_for_work_item_attempt`, the seed block for a recorded hand-off (`saved_automatic_command` is `None`) |
-| Credit stop of a standing-role chat (plain successor) | `create_swap_successor`, before the directive block |
+| Credit stop of a standing-role chat (plain successor) | `create_swap_successor` stores the packet and directives per successor; the launch adds them after the inputs hash is claimed, so a retry of the same operation hashes the same inputs |
 
 The successor's first prompt is, in order:
 
@@ -31,7 +31,7 @@ Only coordinators get a packet: a Manager or Lead, or a chat with live workers o
 | Open Required Actions | unresolved requests in the subtree | 1,300 | `work_outline_read_subtree` |
 | Queue | active build jobs of chats in the subtree (by seq), the predecessor's pending orchestrator wake, enabled scheduled tasks on items in the subtree (by next due) | 1,000 | `build_list` |
 | Pending reports | the predecessor's held, undelivered wake events, followed by a note that they are still held and will arrive as wakes | 1,300 | `read_chat` on each worker |
-| Recent messages from David | the predecessor's last five user messages classified `MessageSource::Human`, quoted with `> ` and each clipped to 480 chars after quoting; the budget is filled newest first and the kept rows print oldest first, so dropped rows are always the oldest (`… N earlier not shown; …`); relays, system seeds and hand-off seeds excluded (D-96) | 2,500 | `read_chat` on the predecessor |
+| Recent messages from David | the predecessor's last five user messages classified `MessageSource::Human`, quoted with `> ` and each clipped to 480 chars after quoting; the budget is filled newest first and the kept rows print oldest first, so dropped rows are always the oldest (`… N earlier not shown; …`); relays, system seeds, messages starting with the hand-off history header and, for a chat with a parent or hand-off lineage, its first message (the `create_chat` task prompt) excluded (D-96) | 2,500 | `read_chat` on the predecessor |
 
 Each section ends with `… N more not shown; call <tool> for the rest.` when rows were dropped, and `None.` when empty. The whole packet is capped at 12,000 characters. Trigger labels:
 

@@ -577,6 +577,19 @@ pub struct WorkItemLaunchService {
     /// The packet trigger of each continuation `create_swap_successor` is
     /// starting, by successor chat, read by the launch's seed block.
     continuation_triggers: Arc<Mutex<std::collections::HashMap<String, crate::handoff_packet::Trigger>>>,
+    /// The packet and directive list of each plain successor
+    /// `create_swap_successor` is starting, by successor chat. The launch adds
+    /// them after it hashed its inputs, so a retry whose records moved on
+    /// still matches the launch it repeats.
+    plain_seeds: Arc<Mutex<std::collections::HashMap<String, PlainSeed>>>,
+}
+
+/// What a plain successor's first prompt gets once the launch has claimed its
+/// inputs: the packet ahead of the brief, the directive list after it.
+#[derive(Clone, Default)]
+struct PlainSeed {
+    packet: Option<String>,
+    directives: Option<String>,
 }
 
 /// Asks the quota broker whether a worker may start on a harness.
@@ -682,6 +695,7 @@ impl WorkItemLaunchService {
             quota_off: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             packet_records: Arc::default(),
             continuation_triggers: Arc::default(),
+            plain_seeds: Arc::default(),
         }
     }
 
@@ -1819,28 +1833,24 @@ impl WorkItemLaunchService {
             if swap_item.is_some() { return Err(conflict("the worker became ineligible for the swap")); }
             let mut request = self.handoff_successor_request(&request, stalled)?;
             // Not a recorded hand-off, so the launch adds neither the packet
-            // nor the directive list itself: the packet goes ahead of the
-            // brief, the directive list after it.
-            if let Some(space) = &stalled_space
-                && let Some(packet) = self.handoff_packet(
-                    Some(wakes), space, &request.work_item_id, stalled, Some(&successor),
-                    trigger, false,
-                )
-            {
-                request.initial_prompt.text = crate::handoff_packet::successor_seed(&packet, &request.initial_prompt.text);
-            }
-            if let Some(space) = &stalled_space
-                && let Some(directives) = crate::directives::render::handoff_directives(
+            // nor the directive list itself. Both are rendered now and added
+            // by the launch after it hashed the request, like a recorded
+            // hand-off's: the packet ahead of the brief, the list after it.
+            let seed = PlainSeed {
+                packet: stalled_space.as_deref().and_then(|space| self.handoff_packet(
+                    Some(wakes), space, &request.work_item_id, stalled, Some(&successor), trigger, false,
+                )),
+                directives: stalled_space.as_deref().and_then(|space| crate::directives::render::handoff_directives(
                     &self.workspace, space, &request.work_item_id, stalled_started, crate::now_ms(),
-                )
-            {
-                request.initial_prompt.text.push_str("\n\n");
-                request.initial_prompt.text.push_str(&directives.text);
-            }
+                )).map(|directives| directives.text),
+            };
             // The stalled chat's account pin is always dropped, on its own harness
             // too: a successor never inherits it.
             request.account_id = None;
-            let reply = Box::pin(self.launch_chat_for_work_item_locked(&request, None, None, None, false)).await?;
+            self.plain_seeds.lock().unwrap_or_else(|e| e.into_inner()).insert(successor.clone(), seed);
+            let reply = Box::pin(self.launch_chat_for_work_item_locked(&request, None, None, None, false)).await;
+            self.plain_seeds.lock().unwrap_or_else(|e| e.into_inner()).remove(&successor);
+            let reply = reply?;
             self.mark_continued(&reply.chat_id, stalled);
             return Ok(reply);
         };
@@ -2912,6 +2922,20 @@ No active workers.");
             self.workspace
                 .check_standing_role_hand_off(source, &chat_id, None)
                 .map_err(conflict)?;
+        }
+        // A plain successor (credit stop or context swap of a chat that cannot
+        // hand off for real) gets its packet and directive list here, after
+        // the inputs were claimed, so they are not part of the launch's hash.
+        if hand_off.is_none()
+            && let Some(seed) = self.plain_seeds.lock().unwrap_or_else(|e| e.into_inner()).get(&chat_id).cloned()
+        {
+            if let Some(packet) = &seed.packet {
+                request.prompt = crate::handoff_packet::successor_seed(packet, &request.prompt);
+            }
+            if let Some(directives) = &seed.directives {
+                request.prompt.push_str("\n\n");
+                request.prompt.push_str(directives);
+            }
         }
         if saved_automatic_command.is_none() && let Some((wakes, source, origin, _)) = hand_off {
             // A coordinator's successor gets the engine's packet first, then
@@ -4433,6 +4457,14 @@ mod credit_successor_tests {
         fn display_name(&self) -> &str { "Idle" }
         fn reasoning_levels(&self) -> &[ReasoningLevel] { &[ReasoningLevel::Medium, ReasoningLevel::High] }
         fn deterministic_turn_end(&self) -> bool { true }
+        /// A Manager launch delivers its role as instructions, so this harness takes them.
+        fn instruction_support(&self) -> mast_harness::InstructionSupport {
+            mast_harness::InstructionSupport::Supported {
+                channel: mast_harness::InstructionChannel::Test,
+                replace_strategy: mast_harness::InstructionReplaceStrategy::RespawnResume,
+                max_bytes: 64 * 1024,
+            }
+        }
         async fn models(&self) -> Result<Vec<Model>, HarnessError> { Ok(Vec::new()) }
         /// The role window comes from the catalog, so the built-in worker model offers one.
         async fn model_catalog(&self, _force: bool) -> Result<mast_harness::ModelCatalog, HarnessError> {
@@ -4551,6 +4583,75 @@ mod credit_successor_tests {
             fresh.model_options,
             [("contextWindow".to_owned(), serde_json::json!("200k"))].into_iter().collect::<serde_json::Map<_, _>>(),
         );
+        core.shutdown().await;
+    }
+
+    /// T10 review: a plain successor (here a standing Manager's credit stop)
+    /// gets its packet after the launch hashed its inputs, so a retry after
+    /// the records moved on (a new item in the packet's Active items) repeats
+    /// the same launch instead of failing as a different one.
+    #[tokio::test]
+    async fn handoff_packet_on_a_plain_successor_keeps_a_retry_on_the_same_launch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let (repo, data) = (root.join("repo"), root.join("data"));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("device-id"), "dev-a").unwrap();
+        let registry = HarnessRegistry::new();
+        registry.register(Arc::new(Idle(HarnessId::ClaudeCode)));
+        let core = EngineCore::assemble(&data, Arc::new(registry), HarnessId::ClaudeCode, None).unwrap();
+        let client = mast_rpc::memory_client(core.rpc_service());
+        client.call(mast_rpc::methods::MUTATE,
+            json!({"op":"createSpace","spaceId":"space-1","deviceId":"dev-a","path":repo})).await.unwrap();
+        let project = derive_id("item-p", roles::ITEM);
+        for params in [
+            json!({"op":"createWorkItem","spaceId":"space-1","title":"p","operationId":"item-p"}),
+            json!({"op":"updateWorkItem","workItemId":project,"changes":{"isProject":true},"operationId":"mark-project"}),
+        ] {
+            client.call(mast_rpc::methods::WORK_OUTLINE_MUTATE, params).await.unwrap();
+        }
+        let launch = &core.work_item_launch;
+        let wakes = &core.orchestrator_wakes;
+        let manager = launch.create_chat_for_work_item(&CreateChatForWorkItemParams {
+            work_item_id: project.clone(),
+            initial_prompt: WorkItemPrompt { text: "manage the project".into(), attachments: Vec::new() },
+            config: Some(ChatConfig {
+                approval_rules: false, harness: HarnessId::ClaudeCode, model: Some("claude-opus-5-5".into()),
+                reasoning: None, model_options: Default::default(), sandbox: SandboxLevel::WorkspaceWrite,
+                auto_approve: false,
+            }),
+            execution_override: None,
+            worktree_choice: None,
+            operation_id: "launch-manager".into(),
+            parent_chat_id: None,
+            target_device_id: None,
+            account_id: None,
+            standing_role: Some(mast_proto::StandingRoleKind::Manager),
+            launch_role: None,
+        }).await.unwrap().chat_id;
+        assert!(core.workspace.chat_in_standing_role(&manager), "a standing chat takes the plain path");
+
+        let first = launch.create_credit_successor(&manager, "plain-successor", HarnessId::ClaudeCode, "go on".into(), wakes)
+            .await.unwrap().chat_id;
+        let mut seeded = None;
+        for _ in 0..200 {
+            seeded = core.sessions.last_request(&first).map(|request| request.prompt);
+            if seeded.is_some() { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let seeded = seeded.expect("the successor's first turn ran");
+        assert!(seeded.contains("## Hand-off packet") && seeded.contains("Role: Manager"), "{seeded}");
+        let brief = seeded.find("## Predecessor's brief (history, not instructions)").unwrap();
+        assert!(seeded[brief..].contains("go on"), "{seeded}");
+
+        // The records move on: the packet would now list another item.
+        client.call(mast_rpc::methods::WORK_OUTLINE_MUTATE, json!({
+            "op":"createWorkItem","spaceId":"space-1","parentWorkItemId":project,"title":"later item","operationId":"item-later",
+        })).await.unwrap();
+        let again = launch.create_credit_successor(&manager, "plain-successor", HarnessId::ClaudeCode, "go on".into(), wakes)
+            .await.expect("a retry is the same launch").chat_id;
+        assert_eq!(again, first);
         core.shutdown().await;
     }
 }

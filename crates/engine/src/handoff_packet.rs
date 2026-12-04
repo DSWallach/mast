@@ -388,6 +388,8 @@ pub(crate) struct Sources<'a> {
     pub host: &'a DocHost,
     pub sessions: &'a SessionsEngine,
     pub wakes: Option<&'a OrchestratorWakes>,
+    /// The role's wake status: held events and when they are next delivered.
+    pub wake: Option<mast_proto::WakeStatus>,
     pub build_jobs: Option<&'a crate::build_jobs::BuildJobs>,
     pub scheduled_tasks: &'a [mast_proto::ScheduledTask],
 }
@@ -412,6 +414,7 @@ pub(crate) fn render_for(
     let tasks = records.scheduled_tasks.as_ref().map(|read| read()).unwrap_or_default();
     let sources = Sources {
         workspace, host, sessions, wakes,
+        wake: wakes.map(|wakes| wakes.status(source)),
         build_jobs: records.build_jobs.as_ref(),
         scheduled_tasks: &tasks,
     };
@@ -543,7 +546,7 @@ pub(crate) fn gather(
             queue.push(QueueRow { text });
         }
     }
-    let wake = src.wakes.map(|wakes| wakes.status(source));
+    let wake = src.wake.clone();
     if let Some(status) = &wake
         && let Some(at) = status.next_delivery_at_ms
     {
@@ -582,7 +585,7 @@ pub(crate) fn gather(
         actions,
         queue,
         reports,
-        david: david_messages(src.host, source),
+        david: david_messages(src.workspace, src.host, source),
     }
 }
 
@@ -608,23 +611,32 @@ fn context_text(usage: mast_proto::ContextUsage) -> Option<String> {
 /// David's last [`DAVID_MESSAGES`] messages to `chat`, oldest first, as he
 /// wrote them. A message relayed from another chat, a hand-off seed or a
 /// system message is not his (D-96).
-fn david_messages(host: &DocHost, chat: &str) -> Vec<DavidMessage> {
+fn david_messages(workspace: &WorkspaceHost, host: &DocHost, chat: &str) -> Vec<DavidMessage> {
     let entries = host.open(chat).ok()
         .and_then(|handle| handle.doc().read_entries().ok())
         .unwrap_or_default();
+    // A chat started by another chat (a worker's task) or by a hand-off (the
+    // successor's seed) opens with that chat's or Mast's prompt, not David's.
+    let started_by_a_chat = workspace.chat(chat).ok().flatten()
+        .is_some_and(|row| row.parent_chat_id.is_some() || row.hand_off_from.is_some());
     human_messages(entries.into_iter().filter(|entry| matches!(entry.role, mast_doc::MessageRole::User)).map(|entry| {
         let text = entry.parts.into_iter().filter_map(|part| match part {
             mast_doc::MessagePart::Text { text, .. } => Some(text),
             _ => None,
         }).collect::<Vec<_>>().join("\n");
         (entry.created_at, text)
-    }))
+    }), started_by_a_chat)
 }
 
-/// The last [`DAVID_MESSAGES`] of `messages` (oldest first) that are David's.
-fn human_messages(messages: impl Iterator<Item = (i64, String)>) -> Vec<DavidMessage> {
+/// The last [`DAVID_MESSAGES`] of `messages` (oldest first) that are David's
+/// (D-96). Mast's own seeds (a hand-off history header) are not his, and
+/// neither is the first message when `skip_first`: the task prompt of a chat
+/// another chat or a hand-off started.
+fn human_messages(messages: impl Iterator<Item = (i64, String)>, skip_first: bool) -> Vec<DavidMessage> {
     let mut kept: Vec<DavidMessage> = messages
+        .skip(usize::from(skip_first))
         .filter(|(_, text)| !text.trim().is_empty()
+            && !text.trim_start().starts_with(mast_proto::HANDOFF_HISTORY_HEADER)
             && matches!(classify(text).0, MessageSource::Human))
         .map(|(at_ms, text)| DavidMessage { at_ms, text })
         .collect();
@@ -821,8 +833,163 @@ mod tests {
             (8, "fifth".to_owned()),
             (9, "sixth".to_owned()),
         ];
-        let kept = human_messages(messages.into_iter());
+        let kept = human_messages(messages.into_iter(), false);
         let texts: Vec<&str> = kept.iter().map(|m| m.text.as_str()).collect();
         assert_eq!(texts, ["second", "third", "fourth", "fifth", "sixth"]);
+    }
+
+    /// D-96: a hand-off seed that opens with the bare history header, and the
+    /// task prompt that opens a chat another chat or a hand-off started, are
+    /// not David's.
+    #[test]
+    fn handoff_packet_skips_seeds_and_the_task_prompt_of_a_started_chat() {
+        let messages = || vec![
+            (1, "Fix the parser and report back".to_owned()),
+            (2, format!("{}\n\nContinue this project.", mast_proto::HANDOFF_HISTORY_HEADER)),
+            (3, "Ship it".to_owned()),
+        ];
+        let texts = |skip_first| human_messages(messages().into_iter(), skip_first)
+            .into_iter().map(|m| m.text).collect::<Vec<_>>();
+        assert_eq!(texts(true), ["Ship it"]);
+        assert_eq!(texts(false), ["Fix the parser and report back", "Ship it"]);
+    }
+
+    /// `gather` over a seeded outline: completed and archived items drop out,
+    /// provisional owners are hidden, Required Actions, build jobs and
+    /// scheduled tasks are scoped to the subtree, and only undelivered held
+    /// wake events are listed as reports.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn handoff_packet_gather_reads_a_seeded_outline() {
+        use mast_proto::{WorkOutlineActor, WorkOutlineActorKind, WorkOutlineMutation};
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::EngineCore::assemble(
+            &dir.path().join("data"), std::sync::Arc::new(crate::HarnessRegistry::new()),
+            mast_proto::HarnessId::ClaudeCode, None,
+        ).unwrap();
+        let ws = &core.workspace;
+        let device = core.device_id.clone();
+        ws.create_space("space-1", &device, &dir.path().to_string_lossy(), None, true).unwrap();
+        let actor = WorkOutlineActor { kind: WorkOutlineActorKind::User, device_id: device.clone(), chat_id: None, message_id: None };
+        let mutate = |value: serde_json::Value| {
+            let mutation: WorkOutlineMutation = serde_json::from_value(value).unwrap();
+            ws.work_outline_mutate(&mutation, &actor, &[]).unwrap()
+        };
+        let mut op = 0;
+        let mut next_op = || { op += 1; format!("op-{op}") };
+        let mut item = |title: &str, parent: Option<&str>| {
+            mutate(serde_json::json!({"op": "createWorkItem", "spaceId": "space-1", "title": title,
+                "parentWorkItemId": parent, "operationId": next_op()})).work_item_id.unwrap()
+        };
+        let proj = item("Project", None);
+        let open = item("Open", Some(&proj));
+        let done = item("Done", Some(&proj));
+        let gone = item("Gone", Some(&proj));
+        let deep = item("Deep", Some(&open));
+        let other = item("Other", None);
+        let mut op = 100;
+        let mut next_op = || { op += 1; format!("op-{op}") };
+        mutate(serde_json::json!({"op": "updateWorkItem", "workItemId": open, "changes": {"status": "active"}, "operationId": next_op()}));
+        mutate(serde_json::json!({"op": "updateWorkItem", "workItemId": done, "changes": {"status": "completed"}, "operationId": next_op()}));
+        mutate(serde_json::json!({"op": "archiveWorkItem", "workItemId": gone,
+            "descendantArchivePolicy": {"type": "archiveDescendants"}, "operationId": next_op()}));
+
+        // Chats: the Manager, a live and an archived worker, a provisional
+        // owner and a chat outside the scope.
+        ws.create_chat("mgr", Some("space-1"), Some(&device), None, None).unwrap();
+        ws.create_chat_with_parent("w-live", Some("space-1"), Some(&device), None, None, Some("mgr".into())).unwrap();
+        ws.create_chat_with_parent("w-gone", Some("space-1"), Some(&device), None, None, Some("mgr".into())).unwrap();
+        ws.set_chat_archived("w-gone", true).unwrap();
+        ws.create_provisional_role_chat("w-prov", "space-1", None, dir.path().to_string_lossy().into_owned(), "tag".into()).unwrap();
+        assert!(ws.chat("w-prov").unwrap().unwrap().standing_role_provisional().is_some());
+        ws.create_chat("outsider", Some("space-1"), Some(&device), None, None).unwrap();
+        for (chat, item) in [("mgr", &proj), ("w-live", &open), ("w-prov", &open), ("outsider", &other)] {
+            mutate(serde_json::json!({"op": "assignChatToWorkItem", "chatId": chat, "workItemId": item, "operationId": next_op()}));
+        }
+
+        // Required Actions: one open in scope, one resolved in scope, one outside.
+        let mut action = |item: &str, chat: &str, text: &str| {
+            mutate(serde_json::json!({"op": "createUserActionRequest", "workItemId": item,
+                "origin": {"chatId": chat}, "text": text, "dedupeKey": text, "operationId": next_op()}))
+                .user_action_request_id.unwrap()
+        };
+        let open_action = action(&open, "w-live", "Pick a parser");
+        let resolved = action(&open, "w-live", "Approve the plan");
+        action(&other, "outsider", "Elsewhere");
+        mutate(serde_json::json!({"op": "resolveUserActionRequest", "userActionRequestId": resolved,
+            "note": "ok", "operationId": "op-resolve"}));
+
+        // Build jobs: one for a subtree chat, one for the outsider.
+        let jobs = crate::build_jobs::BuildJobs::builder(crate::build_jobs::BuildJobsConfig::new(
+            dir.path().join("builds"), vec![crate::build_jobs::HostProfile::desktop("fakehost")],
+        )).open().unwrap();
+        let enqueue = |chat: &str, label: &str| jobs.enqueue(crate::build_jobs::NewJob {
+            op_id: format!("build-{chat}"), chat_id: chat.into(), space_id: "space-1".into(), device_id: device.clone(),
+            worktree_key: format!("wt-{chat}"), cwd: dir.path().to_string_lossy().into_owned(), head_sha: Some("abc123".into()),
+            argv: vec!["cargo".into(), "test".into()], label: Some(label.into()), ..Default::default()
+        }).unwrap().job;
+        let live_job = enqueue("w-live", "live build");
+        let outsider_job = enqueue("outsider", "outsider build");
+
+        // Scheduled tasks: enabled in scope, disabled, deleted, out of scope.
+        let task = |id: &str, item: &str, enabled: bool, deleted: bool| mast_proto::ScheduledTask {
+            id: id.into(), revision: 0, device_id: device.clone(),
+            draft: mast_proto::ScheduledTaskDraft {
+                name: format!("task {id}"), prompt: "p".into(), cwd: "/tmp".into(), space_id: Some("space-1".into()),
+                config: mast_proto::ChatConfig {
+                    approval_rules: true, harness: mast_proto::HarnessId::ClaudeCode, model: None, reasoning: None,
+                    model_options: Default::default(), sandbox: mast_proto::SandboxLevel::WorkspaceWrite, auto_approve: false,
+                },
+                schedule: mast_proto::TaskSchedule::Once { at: 0 }, enabled, grace_minutes: 0, cutover_confirmed: false,
+                work_item_id: Some(item.into()), output: Default::default(), after_success: Default::default(),
+                chat_mode: Default::default(), refresh: Default::default(), write_to_notion: None,
+            },
+            created_at: 0, updated_at: 0, next_due: Some(1_000), deleted, import_source: None, source_handoff_at: None,
+        };
+        let tasks = [task("t-in", &deep, true, false), task("t-off", &deep, false, false),
+            task("t-del", &deep, true, true), task("t-out", &other, true, false)];
+
+        // Wake: one held event still undelivered, one already delivered.
+        let event = |id: &str, delivered: bool| mast_proto::WakeEventView {
+            id: id.into(), worker_chat_id: "w-live".into(), worker_title: None,
+            kind: mast_proto::WakeEventKind::TurnFinished, summary: format!("summary {id}"),
+            report: None, at_ms: 5_000, delivered, unseen: false,
+        };
+        let wake = mast_proto::WakeStatus {
+            chat_id: "mgr".into(), is_orchestrator: true,
+            held: vec![event("e-new", false), event("e-old", true)],
+            hold_reason: Some(mast_proto::WakeHoldReason::Window), next_delivery_at_ms: Some(9_000),
+            ..Default::default()
+        };
+
+        let sources = Sources {
+            workspace: ws, host: &core.doc_host, sessions: &core.sessions, wakes: None, wake: Some(wake),
+            build_jobs: Some(&jobs), scheduled_tasks: &tasks,
+        };
+        let packet = gather(&sources, "space-1", &proj, "mgr", None, "Manager", Trigger::Context);
+
+        let ids: Vec<_> = packet.items.iter().map(|row| row.item.id.as_str()).collect();
+        assert_eq!(ids, [proj.as_str(), open.as_str(), deep.as_str()], "completed and archived items drop out");
+        let open_row = packet.items.iter().find(|row| row.item.id == open).unwrap();
+        let owners: Vec<_> = open_row.owners.iter().map(|owner| owner.chat.id.as_str()).collect();
+        assert_eq!(owners, ["w-live"], "a provisional owner is hidden");
+        assert_eq!(packet.items.iter().map(|row| row.depth).collect::<Vec<_>>(), [0, 1, 2]);
+
+        let workers: Vec<_> = packet.workers.iter().map(|row| row.chat.id.as_str()).collect();
+        assert_eq!(workers, ["w-live"], "archived workers drop out");
+
+        let actions: Vec<_> = packet.actions.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(actions, [open_action.as_str()], "only unresolved actions inside the scope");
+
+        let queue: Vec<_> = packet.queue.iter().map(|row| row.text.as_str()).collect();
+        assert!(queue.iter().any(|row| row.contains(&live_job.id) && row.contains("live build")), "{queue:?}");
+        assert!(!queue.iter().any(|row| row.contains(&outsider_job.id)), "{queue:?}");
+        assert!(queue.iter().any(|row| row.starts_with("orchestrator wake: 2 event(s)") && row.contains("(held: window)")), "{queue:?}");
+        let task_rows: Vec<_> = queue.iter().filter(|row| row.starts_with("scheduled task")).collect();
+        assert_eq!(task_rows.len(), 1, "{queue:?}");
+        assert!(task_rows[0].contains("`t-in`"), "{queue:?}");
+        assert_eq!(queue.len(), 3, "{queue:?}");
+
+        let reports: Vec<_> = packet.reports.iter().map(|row| row.summary.as_str()).collect();
+        assert_eq!(reports, ["summary e-new"], "delivered events are not reports");
     }
 }
