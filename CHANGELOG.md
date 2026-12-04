@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.16]
+
+- Quota failover keeps the requested model tier: a launch moved to another provider now runs on the model of the same tier there (small, mid-tier or top-tier, from the provider's catalog), never on the provider default. On Codex, Luna is small, Terra mid-tier and Sol and Astra top-tier, so Sonnet moves to Terra and Opus to Sol. A launch that names no model keeps the tier of its harness default. It keeps the requested reasoning, or the nearest lower level the new model offers, and moves up only when nothing lower is offered, with a note. If the new provider has no equivalent, the launch stays on the requested provider when it fits under its hard cap, and is refused with a clear error otherwise. A chat that names its harness or model is no longer moved by balanced failover while that provider is under its soft cap; past the soft cap it still moves, at the same tier. The failover record and create_chat's result now show the requested and actual reasoning as well as the model. Also covers earlier reports of an explicit Sonnet or Claude launch being moved to Codex with no model.
+
 ## [0.3.15]
 
 - Daily Briefing: the Space status section now reads the Space Manager (`space-manager-v1`) instead of each project's Manager. It shows the Space Manager's `space-status` summary and one line per project (state, items done, first blocker, open actions, quiet since, last digest time; capped at 20). Its asks are the Space Manager's asks that are still open Required Actions, matched by `dedupeKey` and linked to that action's card. Only revisions published by a chat that holds or held the Space's Space Manager role count. A later edit by any other chat never hides the last genuine revision. A Space with the Space Manager on but no status yet shows "Space Manager on; no Space status yet". A Space without an enabled Space Manager has no Space status section. The Daily Briefing is still off until `briefing-v1` is advertised.
