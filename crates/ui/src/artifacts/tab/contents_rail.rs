@@ -26,6 +26,29 @@ pub(super) fn short_line(text: &str, max: usize) -> String {
     format!("{}…", cut.trim_end())
 }
 
+/// A Guided revision row: `rev 3 · 2h · agent · note` (the note cut to 20
+/// characters). A revision with no time (`at` 0, stored before revisions
+/// carried one) leaves the age out.
+pub(super) fn revision_line(revision: &mast_proto::ArtifactRevision, now: i64) -> String {
+    let mut parts = vec![format!("rev {}", revision.id)];
+    if revision.at > 0 {
+        parts.push(crate::artifacts::model::age_label(now, revision.at));
+    }
+    parts.push(
+        match revision.by.kind {
+            mast_proto::WorkOutlineActorKind::User => "you",
+            mast_proto::WorkOutlineActorKind::Agent => "agent",
+            mast_proto::WorkOutlineActorKind::System => "Mast",
+        }
+        .to_string(),
+    );
+    let note = short_line(&revision.note, 20);
+    if !note.is_empty() {
+        parts.push(note);
+    }
+    parts.join(" · ")
+}
+
 impl ArtifactTab {
     /// Questions, Comments and (Guided) Revisions and Stored, for the rail.
     pub(super) fn rail_extras(
@@ -126,13 +149,9 @@ impl ArtifactTab {
         if guided {
             if !artifact.revisions.is_empty() {
                 out.push(header("Revisions"));
+                let now = crate::artifacts::model::now_ms();
                 for revision in artifact.revisions.iter().take(5) {
-                    let note = short_line(&revision.note, 20);
-                    let text = if note.is_empty() {
-                        format!("rev {}", revision.id)
-                    } else {
-                        format!("rev {} · {note}", revision.id)
-                    };
+                    let text = revision_line(revision, now);
                     out.push(
                         row(
                             format!("artifact-rail-revision-{}", revision.id),
@@ -162,6 +181,25 @@ impl ArtifactTab {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn revision_rows_carry_age_and_author() {
+        let mut revision = mast_proto::ArtifactRevision {
+            id: 3,
+            note: "Tighten the rollout section".into(),
+            at: 1_000_000,
+            ..Default::default()
+        };
+        revision.by.kind = mast_proto::WorkOutlineActorKind::Agent;
+        assert_eq!(
+            revision_line(&revision, 1_000_000 + 2 * 3_600_000),
+            "rev 3 · 2h · agent · Tighten the rollout…"
+        );
+        revision.at = 0;
+        revision.note.clear();
+        revision.by.kind = mast_proto::WorkOutlineActorKind::User;
+        assert_eq!(revision_line(&revision, 5), "rev 3 · you");
+    }
 
     #[test]
     fn compact_starts_folded_and_the_toggle_flips_it() {
