@@ -785,7 +785,17 @@ async fn each_tool_is_allowed_or_denied_per_the_agent_policy() {
     })).await.unwrap();
     assert_eq!(snapshot(&rig).item(&root_a).unwrap().waiting_until, Some(1800000000000));
     assert_eq!(snapshot(&rig).item(&root_a).unwrap().waiting_reason.as_deref(), Some("Observe"));
-    assert!(tool(&rig, &token, "work_outline_set_status", json!({"waitingUntil": null})).await.is_err());
+    // Without a key, clearing a wait derives one for this turn (C04), and
+    // set, clear, set in one turn ends set.
+    tool(&rig, &token, "work_outline_set_status", json!({"waitingUntil": null})).await.unwrap();
+    assert_eq!(snapshot(&rig).item(&root_a).unwrap().waiting_until, None);
+    let wait = json!({"waitingUntil": 1800000000000_i64, "waitingReason": "Toggle"});
+    tool(&rig, &token, "work_outline_set_status", wait.clone()).await.unwrap();
+    tool(&rig, &token, "work_outline_set_status", json!({"waitingUntil": null, "waitingReason": null})).await.unwrap();
+    assert_eq!(snapshot(&rig).item(&root_a).unwrap().waiting_until, None);
+    tool(&rig, &token, "work_outline_set_status", wait).await.unwrap();
+    assert_eq!(snapshot(&rig).item(&root_a).unwrap().waiting_until, Some(1800000000000));
+    tool(&rig, &token, "work_outline_set_status", json!({"waitingUntil": null, "waitingReason": null})).await.unwrap();
     tool(&rig, &token, "work_outline_set_status", json!({
         "waitingUntil": null, "waitingReason": null, "idempotencyKey": "wait-clear"
     })).await.unwrap();
@@ -977,19 +987,8 @@ async fn retries_with_one_key_dedupe_across_runs_and_conflict_on_new_inputs() {
     .await
     .unwrap();
 
-    let err = tool(
-        &rig,
-        first.token(),
-        "work_outline_create_child",
-        json!({ "title": "Step" }),
-    )
-    .await
-    .unwrap_err();
-    assert!(
-        err.contains("agent-tools/invalid") && err.contains("idempotencyKey"),
-        "{err}"
-    );
-
+    // A keyless call derives its key (covered elsewhere); this test is about
+    // explicit keys.
     let args = json!({ "title": "Step", "idempotencyKey": "step-1" });
     let a = tool(
         &rig,
@@ -4082,20 +4081,44 @@ async fn first_guess_calls_succeed_or_say_exactly_what_to_pass() {
         reasked["userActionRequestId"].as_str().unwrap()
     ));
 
-    // Create-style tools keep their key but say exactly what is missing.
-    let err = call(
+    // Create-style tools derive an omitted key from the call and the turn:
+    // the same call in the same turn replays, a later turn is a new change.
+    let asked = call(
         "work_outline_create_user_action_request",
         json!({ "request": "No key, no dedupeKey" }),
     )
     .await
-    .unwrap_err();
-    assert!(err.contains("idempotencyKey is required"), "{err}");
-    assert!(err.contains("dedupeKey"), "{err}");
-    assert!(
-        err.contains("Usage of work_outline_create_user_action_request"),
-        "{err}"
-    );
-    assert!(err.contains("example:"), "{err}");
+    .unwrap();
+    let asked_again = call(
+        "work_outline_create_user_action_request",
+        json!({ "request": "No key, no dedupeKey" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(asked["userActionRequestId"], asked_again["userActionRequestId"]);
+    let later_lease = rig
+        .core
+        .sessions
+        .agent_tokens()
+        .mint(CHAT, "run-2", SPACE, &rig.core.device_id);
+    let asked_later = tool(
+        &rig,
+        later_lease.token(),
+        "work_outline_create_user_action_request",
+        json!({ "request": "No key, no dedupeKey" }),
+    )
+    .await
+    .unwrap();
+    assert_ne!(asked["userActionRequestId"], asked_later["userActionRequestId"]);
+    drop(later_lease);
+    for id in [&asked["userActionRequestId"], &asked_later["userActionRequestId"]] {
+        call(
+            "work_outline_resolve_user_action_request",
+            json!({ "requestId": id }),
+        )
+        .await
+        .unwrap();
+    }
     let err = call("work_outline_create_user_action_request", json!({}))
         .await
         .unwrap_err();
@@ -4104,11 +4127,20 @@ async fn first_guess_calls_succeed_or_say_exactly_what_to_pass() {
     assert!(err.contains("optional: kind"), "{err}");
     assert!(err.contains("detail (context for the user)"), "{err}");
     assert!(err.contains("example: {\"request\""), "{err}");
-    let err = call("work_outline_create_child", json!({ "title": "x" }))
+    let keyless = call("work_outline_create_child", json!({ "title": "Keyless", "parentWorkItemId": root }))
+        .await
+        .unwrap();
+    let keyless_retry = call("work_outline_create_child", json!({ "parentWorkItemId": root, "title": "Keyless" }))
+        .await
+        .unwrap();
+    assert_eq!(keyless["workItemId"], keyless_retry["workItemId"]);
+    // A work-outline argument error carries the usage too.
+    let err = call("work_outline_create_child", json!({ "title": " " }))
         .await
         .unwrap_err();
-    assert!(err.contains("idempotencyKey is required"), "{err}");
     assert!(err.contains("Usage of work_outline_create_child"), "{err}");
+    assert!(err.contains("required: title"), "{err}");
+    assert!(err.contains("example: {\"title\""), "{err}");
     let err = call(
         "work_outline_propose_instruction",
         json!({ "idempotencyKey": "k" }),
@@ -11464,13 +11496,7 @@ async fn command_and_background_errors_name_the_missing_field_and_show_a_full_ca
             "run_command",
             json!({"idempotencyKey":"status-1"}),
             "missing field `command`",
-            r#"{"command":"git status --short","idempotencyKey":"status-1"}"#,
-        ),
-        (
-            "run_command",
-            json!({"command":"git status --short"}),
-            "idempotencyKey is required",
-            r#"{"command":"git status --short","idempotencyKey":"status-1"}"#,
+            r#"{"command":"git status --short"}"#,
         ),
     ] {
         let err = tool(&rig, lease.token(), name, arguments)
@@ -12431,6 +12457,31 @@ async fn a_retried_queue_operation_does_not_move_twice() {
     assert!(err.contains("operationId") || err.contains("idempotencyKey") || err.contains("different"), "{err}");
     let read = qset(&rig, &manager, &t2, "place", "r-e", json!({ "position": "first" })).await.unwrap();
     assert_eq!(queue_ids(&read), vec![t2, p.ticket]);
+}
+
+/// C04: a keyless toggle derives its key from the row it changes, so
+/// place, remove, place in one turn ends queued, and pause, resume, pause
+/// ends paused (the replay ledger would otherwise return the first reply).
+#[tokio::test(flavor = "multi_thread")]
+async fn keyless_queue_toggles_in_one_turn_each_apply() {
+    let (rig, p, [t2, _t3]) = queue_rig().await;
+    let (_lease, manager) = mint_token(&rig, CHAT);
+    let set = |item: &str, action: &str| json!({ "workItemId": item, "action": action });
+    tool(&rig, &manager, "work_queue_set", set(&p.ticket, "place")).await.unwrap();
+    let read = tool(&rig, &manager, "work_queue_set", set(&t2, "place")).await.unwrap();
+    assert_eq!(queue_ids(&read), vec![p.ticket.clone(), t2.clone()]);
+    let read = tool(&rig, &manager, "work_queue_set", set(&t2, "remove")).await.unwrap();
+    assert_eq!(queue_ids(&read), vec![p.ticket.clone()]);
+    let read = tool(&rig, &manager, "work_queue_set", set(&t2, "place")).await.unwrap();
+    assert_eq!(queue_ids(&read), vec![p.ticket.clone(), t2.clone()]);
+
+    let pause = |paused: bool| json!({ "paused": paused, "reason": "release freeze" });
+    let read = tool(&rig, &manager, "work_queue_pause", pause(true)).await.unwrap();
+    assert_eq!(read["paused"], true, "{read}");
+    let read = tool(&rig, &manager, "work_queue_pause", pause(false)).await.unwrap();
+    assert_eq!(read["paused"], false, "{read}");
+    let read = tool(&rig, &manager, "work_queue_pause", pause(true)).await.unwrap();
+    assert_eq!(read["paused"], true, "{read}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -13899,6 +13950,32 @@ async fn a_retry_after_a_new_commit_replays_the_first_build() {
     let again = tool(&rig, owner.token(), "build_enqueue", args).await.expect("the same key replays");
     assert_eq!((&again["job"]["jobId"], &again["job"]["headSha"], again["replay"].as_bool()),
         (&first["job"]["jobId"], &first["job"]["headSha"], Some(true)));
+    rig.core.shutdown().await;
+}
+
+/// C04: a keyless enqueue derives its key with the checked-out commit: a
+/// retry replays, a re-enqueue in the same turn after a new commit is a new job.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_keyless_re_enqueue_after_a_new_commit_is_a_new_job() {
+    let rig = rig_with_build_settings(Some(build_settings())).await;
+    configure_command_chat(&rig, CHAT, command_config(false, false, SandboxLevel::WorkspaceWrite));
+    let item = create_item(&rig, "build-item", "Build", None).await;
+    assign_chat(&rig, "build-assign", CHAT, &item).await;
+    let owner = build_token(&rig, CHAT);
+    let commit = |message: &str| {
+        for args in [&["init", "-q"][..], &["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", message]] {
+            assert!(mast_harness::git_command().current_dir(&rig.space_path).args(args).status().unwrap().success());
+        }
+    };
+    commit("one");
+    let args = json!({ "argv": ["cargo", "check"] });
+    let first = tool(&rig, owner.token(), "build_enqueue", args.clone()).await.unwrap();
+    let retry = tool(&rig, owner.token(), "build_enqueue", args.clone()).await.unwrap();
+    assert_eq!((&retry["job"]["jobId"], retry["replay"].as_bool()), (&first["job"]["jobId"], Some(true)));
+    commit("two");
+    let next = tool(&rig, owner.token(), "build_enqueue", args).await.unwrap();
+    assert_ne!(next["job"]["jobId"], first["job"]["jobId"], "{next}");
+    assert_ne!(next["replay"].as_bool(), Some(true), "{next}");
     rig.core.shutdown().await;
 }
 

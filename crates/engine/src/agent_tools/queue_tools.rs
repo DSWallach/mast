@@ -135,6 +135,14 @@ impl AgentToolsService {
     }
 
     /// An item the caller names must sit inside the project (never the project).
+    /// The queue item's (or project's) current row as JSON, the state a
+    /// derived queue key depends on: place, remove, place in one turn is
+    /// three changes, while a retry against the same row replays.
+    fn queue_state_stamp(&self, context: &CallContext<'_>, id: &str) -> String {
+        let snapshot = self.work_outline.snapshot(&context.grant.space_id);
+        snapshot.item(id).and_then(|item| serde_json::to_string(item).ok()).unwrap_or_default()
+    }
+
     fn queue_item(&self, context: &CallContext<'_>, project: &str, raw: &str) -> Result<String, AgentToolError> {
         let id = self.resolve_work_item_id(context, raw)?;
         let snapshot = self.work_outline.snapshot(&context.grant.space_id);
@@ -206,9 +214,10 @@ impl AgentToolsService {
 
     pub(super) fn work_queue_set(&self, context: &CallContext<'_>, arguments: &Value) -> Result<Value, AgentToolError> {
         let args: SetArgs = parse_args(arguments)?;
-        let operation_id = context.operation_id(arguments)?;
         let (project, by) = self.queue_scope(context, None)?;
         let item = self.queue_item(context, &project, &args.work_item_id)?;
+        let state = self.queue_state_stamp(context, &item);
+        let operation_id = context.state_operation_id(mast_proto::agent_tools::tools::WORK_QUEUE_SET, arguments, &[&state])?;
         let mut inside = vec![item.clone()];
         let mut waiting_reason = None;
         let mutation = match args.action.as_str() {
@@ -317,8 +326,9 @@ impl AgentToolsService {
 
     pub(super) fn work_queue_pause(&self, context: &CallContext<'_>, arguments: &Value) -> Result<Value, AgentToolError> {
         let args: PauseArgs = parse_args(arguments)?;
-        let operation_id = context.operation_id(arguments)?;
         let (project, by) = self.queue_scope(context, non_empty(args.project_id))?;
+        let state = self.queue_state_stamp(context, &project);
+        let operation_id = context.state_operation_id(mast_proto::agent_tools::tools::WORK_QUEUE_PAUSE, arguments, &[&state])?;
         if by == QueuePausedBy::Manager && non_empty(args.reason.clone()).is_none() {
             return Err(invalid("a Manager must give a reason to pause or resume the queue"));
         }

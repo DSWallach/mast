@@ -10,7 +10,8 @@
 //! re-authenticates the token with the engine, and the Work Outline agent
 //! tools are listed and forwarded to `AgentToolCall`. Agent mode is scoped to
 //! the token's Chat, Space, and device:
-//! - `create_chat` takes a mandatory idempotency key (the Chat, message, and
+//! - `create_chat` takes an idempotency key, derived from the call, the
+//!   token's Chat and its Run (turn) when omitted (the Chat, message, and
 //!   command ids derive from the token's Chat and that key, so a retry never
 //!   creates a second Chat or Turn; a retry with other inputs is
 //!   `operationConflict`), creates only children of the caller, in the
@@ -373,6 +374,22 @@ struct AnswerArg {
     labels: Vec<String>,
 }
 
+/// Whether a tool error is about its arguments (a parse failure or an
+/// `invalid` refusal), so it should carry the tool's usage.
+fn is_argument_error(error: &str) -> bool {
+    [
+        "invalid arguments",
+        "missing field",
+        "unknown field",
+        "invalid type",
+        "agent-tools/invalid",
+        "artifact/invalid",
+        "work-outline/invalid",
+    ]
+    .iter()
+    .any(|marker| error.contains(marker))
+}
+
 fn parse<T: serde::de::DeserializeOwned>(args: Value) -> Result<T, String> {
     serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))
 }
@@ -681,20 +698,34 @@ impl Tools {
     }
 
     /// Run one tool. Guessed argument names are normalised first (one place:
-    /// `agent_tools::normalize_arguments`), and an argument error from
-    /// `create_chat` lists its parameters and an example (engine tools add
-    /// theirs engine-side).
+    /// `agent_tools::normalize_arguments`), and every argument error lists
+    /// the tool's required parameters and an example call: from the shared
+    /// usage table when the tool has an entry (engine tools add theirs
+    /// engine-side), else from the tool's input schema.
     async fn call_value(&self, name: &str, args: Value) -> Result<Value, String> {
         let args = agent_tools::normalize_arguments(name, &args);
-        Box::pin(self.call_normalized(name, args)).await.map_err(|error| {
-            let argument_error = error.starts_with("invalid arguments")
-                || error.contains("idempotencyKey is required");
-            if matches!(name, "create_chat" | "respond_to_input") && argument_error {
-                agent_tools::with_usage(name, &error)
-            } else {
-                error
-            }
-        })
+        Box::pin(self.call_normalized(name, args))
+            .await
+            .map_err(|error| self.with_argument_usage(name, error))
+    }
+
+    fn with_argument_usage(&self, name: &str, error: String) -> String {
+        if !is_argument_error(&error) || error.contains("\nUsage of ") {
+            return error;
+        }
+        if agent_tools::usage_of(name).is_some() {
+            return agent_tools::with_usage(name, &error);
+        }
+        let schema = self
+            .list()
+            .into_iter()
+            .chain(peer_catalog())
+            .find(|tool| tool.name == name)
+            .map(|tool| tool.input_schema);
+        match schema {
+            Some(schema) => format!("{error}\n{}", tool_catalog::schema_usage(name, &schema)),
+            None => error,
+        }
     }
 
     async fn call_normalized(&self, name: &str, mut args: Value) -> Result<Value, String> {
@@ -723,6 +754,11 @@ impl Tools {
         let origin = origin.as_ref();
         if !tool_catalog::tool_visible(origin.and_then(|origin| origin.catalog_role), name) {
             return Err("tool is not available to this role".into());
+        }
+        // `create_chat` and `send_message` without a key get one derived from
+        // the call, the chat and the turn (engine tools derive engine-side).
+        if let Some(origin) = origin {
+            agent_tools::fill_turn_idempotency_key(name, &origin.chat_id, &origin.run_id, &mut args);
         }
         let result = match name {
             "whoami" => self.whoami(origin).await,
@@ -845,7 +881,7 @@ impl Tools {
                  You can reach only the chats you created (plus read this one), and \
                  create_chat works only in this chat's Space, never with a wider \
                  sandbox than this chat's. Mutating Work Outline tools and create_chat \
-                 need an idempotency key. Admin chats (user-granted, per Space, expiring) \
+                 take an optional idempotency key (derived per turn when omitted). Admin chats (user-granted, per Space, expiring) \
                  also reach every chat and item of their Space; see adminSpaceId. The chat \
                  holding a project's manager role (see managerScopeItemId; no expiry, it \
                  moves with the role on hand-off) reaches every chat and item inside that \

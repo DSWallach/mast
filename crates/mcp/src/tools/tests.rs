@@ -457,7 +457,8 @@ async fn catalog_is_well_formed() {
         assert!(!def.description.is_empty());
     }
     // Every mutating Work Outline tool takes an idempotency key; only the
-    // create-style ones demand it (the rest derive one when omitted).
+    // admin tool demands it (the rest derive one when omitted, per turn or
+    // from the state they change).
     for def in work_outline_catalog() {
         if def.name != agent_tool_names::READ_CURRENT
             && def.name != agent_tool_names::GET_USER_ACTION_REQUEST
@@ -477,22 +478,11 @@ async fn catalog_is_well_formed() {
                 "{}",
                 def.name
             );
-            let required = def.input_schema["required"].as_array().unwrap();
+            let required = def.input_schema["required"].as_array().cloned().unwrap_or_default();
             let demands_key = required.contains(&json!("idempotencyKey"));
             assert_eq!(
                 demands_key,
-                [
-                    agent_tool_names::CREATE_CHILD,
-                    agent_tool_names::LINK,
-                    agent_tool_names::WORK_QUEUE_SET,
-                    agent_tool_names::WORK_QUEUE_PAUSE,
-                    agent_tool_names::LIVING_DOC_REGISTER,
-                    agent_tool_names::ANSWER_USER_ACTION_REQUEST,
-                    agent_tool_names::PROPOSE_INSTRUCTION,
-                    agent_tool_names::PROPOSE_APPROVAL_RULE,
-                    agent_tool_names::ADMIN
-                ]
-                .contains(&def.name),
+                agent_tools::KEY_NEVER_DERIVED.contains(&def.name),
                 "{}",
                 def.name
             );
@@ -510,7 +500,26 @@ async fn catalog_is_well_formed() {
     assert_eq!(artifacts, agent_tool_names::ARTIFACTS);
     let publish = &artifact_catalog()[0];
     let required = publish.input_schema["required"].as_array().unwrap();
-    assert!(required.contains(&json!("idempotencyKey")));
+    assert!(!required.contains(&json!("idempotencyKey")));
+    // Every catalog schema demands a key only where it is never derived.
+    for def in catalog()
+        .into_iter()
+        .chain(work_outline_catalog())
+        .chain(artifact_catalog())
+        .chain(diff_target_catalog())
+        .chain(friction_catalog())
+        .chain(peer_catalog())
+        .chain(directive_catalog())
+        .chain(approved_build_catalog())
+    {
+        let required = def.input_schema["required"].as_array().cloned().unwrap_or_default();
+        assert_eq!(
+            required.contains(&json!("idempotencyKey")),
+            agent_tools::KEY_NEVER_DERIVED.contains(&def.name),
+            "{}",
+            def.name
+        );
+    }
 }
 
 #[test]
@@ -2551,17 +2560,53 @@ async fn create_chat_reports_the_model_the_engine_resolved_for_omitted_and_expli
 }
 
 #[tokio::test]
-async fn agent_create_chat_needs_a_key_and_retries_return_the_same_chat() {
+async fn argument_errors_of_mcp_tools_show_the_schema_usage() {
     let world = Arc::new(World::default());
     let tools = tools(world.clone(), Some(BETA_TOKEN));
     let err = tools
-        .call("create_chat", json!({ "project": "/repo/comet" }))
+        .call("send_message", json!({ "chat": 5, "text": "hi" }))
         .await
         .unwrap_err();
-    assert!(err.contains("idempotencyKey is required"), "{err}");
-    // The error lists the parameters and shows an example call.
+    assert!(err.contains("invalid arguments"), "{err}");
+    assert!(err.contains("\nUsage of send_message:\n  required: chat"), "{err}");
+    assert!(err.contains("example: {\"chat\":\"<chat>\"}"), "{err}");
+}
+
+#[tokio::test]
+async fn agent_create_chat_without_a_key_replays_within_the_turn() {
+    let world = Arc::new(World::default());
+    let tools = tools(world.clone(), Some(BETA_TOKEN));
+    // Without a key, one is derived from the call, the chat and the turn:
+    // the same call in the same turn returns the same chat.
+    let keyless = json!({ "project": "/repo/comet", "title": "Keyless", "prompt": "go" });
+    let first = tools.call("create_chat", keyless.clone()).await.unwrap();
+    assert_eq!(first["replayed"], false);
+    let again = tools.call("create_chat", json!({ "prompt": "go", "title": "Keyless", "project": "/repo/comet" })).await.unwrap();
+    assert_eq!(first["chatId"], again["chatId"]);
+    assert_eq!(again["replayed"], true);
+    let key = agent_tools::turn_idempotency_key("create_chat", "chat-beta-2", "run-1", &keyless, &[]);
+    let op = agent_tools::operation_id("chat-beta-2", &key);
+    assert_eq!(first["chatId"], mast_proto::derive_id(&op, mast_proto::roles::CHAT));
+    // An explicit key wins over the derived one.
+    let explicit = tools
+        .call("create_chat", json!({ "project": "/repo/comet", "title": "Keyless", "prompt": "go", "idempotency_key": "mine" }))
+        .await
+        .unwrap();
+    assert_ne!(explicit["chatId"], first["chatId"]);
+}
+
+#[tokio::test]
+async fn agent_create_chat_derives_an_omitted_key_and_retries_return_the_same_chat() {
+    let world = Arc::new(World::default());
+    let tools = tools(world.clone(), Some(BETA_TOKEN));
+    // An argument error lists the parameters and shows an example call.
+    let err = tools
+        .call("create_chat", json!({ "project": 5 }))
+        .await
+        .unwrap_err();
+    assert!(err.contains("invalid type"), "{err}");
     assert!(err.contains("Usage of create_chat:"), "{err}");
-    assert!(err.contains("required: idempotencyKey"), "{err}");
+    assert!(err.contains("required: none"), "{err}");
     assert!(err.contains("optional: project"), "{err}");
     assert!(err.contains("example: {\"workItemId\""), "{err}");
 

@@ -3205,9 +3205,35 @@ impl ArtifactsService {
         arguments: &Value,
     ) -> Outcome<(Value, Option<u32>)> {
         let args: PublishArgs = parse_args(arguments)?;
-        let key =
-            mast_proto::agent_tools::validate_idempotency_key(args.idempotency_key.as_deref())
-                .map_err(ArtifactError::invalid)?;
+        // An omitted key is derived from the call, the chat, the turn and the
+        // file's current bytes: a same-turn retry replays, but republishing an
+        // edited file (or the same call in a later turn) is a new revision.
+        let derived;
+        let key = match args.idempotency_key.as_deref().map(str::trim) {
+            Some(key) if !key.is_empty() => key,
+            _ => {
+                use sha2::Digest as _;
+                let digest = match &args.content {
+                    Some(_) => String::new(),
+                    None => self
+                        .agent_path(caller, &args.path)
+                        .ok()
+                        .and_then(|path| std::fs::read(path).ok())
+                        .map(|bytes| format!("{:x}", sha2::Sha256::digest(&bytes)))
+                        .unwrap_or_default(),
+                };
+                derived = mast_proto::agent_tools::turn_idempotency_key(
+                    mast_proto::agent_tools::tools::ARTIFACT_PUBLISH,
+                    &caller.chat_id,
+                    &caller.run_id,
+                    arguments,
+                    &[&digest],
+                );
+                derived.as_str()
+            }
+        };
+        let key = mast_proto::agent_tools::validate_idempotency_key(Some(key))
+            .map_err(ArtifactError::invalid)?;
         let kind = match args
             .kind
             .as_deref()

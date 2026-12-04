@@ -1732,6 +1732,169 @@ pub mod agent_tools {
         )
     }
 
+    /// Tools whose `idempotencyKey` is never derived: the key names something
+    /// the caller quotes back later (`command_status` and
+    /// `peer_command_status` look a run up by it), a hand-off replay is
+    /// matched on the caller's own key before dispatch, and an admin bulk
+    /// change is confirmed by repeating the same key with its `confirmToken`
+    /// in a later turn.
+    pub const KEY_NEVER_DERIVED: &[&str] = &[
+        tools::COMMAND_STATUS,
+        tools::PEER_COMMAND_STATUS,
+        tools::HAND_OFF_ORCHESTRATOR,
+        tools::ADMIN,
+    ];
+
+    /// Mutations that, when the caller omits `idempotencyKey`, get one
+    /// derived from the tool, the call's canonical arguments, the chat and
+    /// the turn (Run): see [`fill_turn_idempotency_key`]. A retry of the same
+    /// call in the same turn replays the first result; the same call in a
+    /// later turn is a new change. An explicit key always wins.
+    /// `artifact_publish` derives its own (the file's bytes are part of it),
+    /// `run_command` gets a fresh key per call (running the same command
+    /// twice in one turn must run it twice), and tools whose key is "derived when omitted" in [`USAGE`] derive
+    /// from the state they change.
+    pub const TURN_KEY_TOOLS: &[&str] = &[
+        tools::CREATE_CHILD,
+        tools::LINK,
+        tools::CREATE_USER_ACTION_REQUEST,
+        tools::ANSWER_USER_ACTION_REQUEST,
+        tools::PROPOSE_INSTRUCTION,
+        tools::DIRECTIVE_PROPOSE,
+        tools::DIRECTIVE_RECORD_COPY,
+        tools::LIVING_DOC_REGISTER,
+        tools::SWAP_WORKER,
+        "create_chat",
+        "send_message",
+    ];
+
+    /// Tools whose omitted key the engine derives in the handler, because a
+    /// same-turn repeat of the same arguments can mean a new change: the
+    /// [`turn_idempotency_key`] also takes the target's current state (the
+    /// queue item or project row, the approved build rows) or, for
+    /// `build_enqueue`, the commit checked out in `cwd`. So place, remove,
+    /// place in one turn places again, and a re-enqueue after a new commit
+    /// is a new job, while a retry against unchanged state replays.
+    pub const STATE_KEY_TOOLS: &[&str] = &[
+        tools::WORK_QUEUE_SET,
+        tools::WORK_QUEUE_PAUSE,
+        tools::APPROVED_BUILD_CONTROL,
+        "build_enqueue",
+    ];
+
+    /// `value` as compact JSON with every object's keys sorted, so two calls
+    /// that differ only in argument order hash the same (whether or not
+    /// serde_json's `preserve_order` is on).
+    pub fn canonical_json(value: &Value) -> String {
+        fn write(value: &Value, out: &mut String) {
+            match value {
+                Value::Object(object) => {
+                    out.push('{');
+                    let mut keys: Vec<&String> = object.keys().collect();
+                    keys.sort();
+                    for (i, key) in keys.into_iter().enumerate() {
+                        if i > 0 {
+                            out.push(',');
+                        }
+                        out.push_str(&Value::String(key.clone()).to_string());
+                        out.push(':');
+                        write(&object[key.as_str()], out);
+                    }
+                    out.push('}');
+                }
+                Value::Array(items) => {
+                    out.push('[');
+                    for (i, item) in items.iter().enumerate() {
+                        if i > 0 {
+                            out.push(',');
+                        }
+                        write(item, out);
+                    }
+                    out.push(']');
+                }
+                other => out.push_str(&other.to_string()),
+            }
+        }
+        let mut out = String::new();
+        write(value, &mut out);
+        out
+    }
+
+    /// Whether the caller passed a non-empty key, under either spelling.
+    pub fn has_explicit_key(arguments: &Value) -> bool {
+        ["idempotencyKey", "idempotency_key"].into_iter().any(|name| {
+            arguments
+                .get(name)
+                .and_then(Value::as_str)
+                .is_some_and(|key| !key.trim().is_empty())
+        })
+    }
+
+    /// The key a call gets when its caller omits one: a
+    /// [`derived_idempotency_key`] of the chat, the turn (`run_id`), the
+    /// arguments without any key field (canonical JSON) and `extra` (state
+    /// the call depends on that its arguments do not show, such as a file's
+    /// digest).
+    pub fn turn_idempotency_key(
+        tool: &str,
+        chat_id: &str,
+        run_id: &str,
+        arguments: &Value,
+        extra: &[&str],
+    ) -> String {
+        let mut stripped = arguments.clone();
+        if let Some(object) = stripped.as_object_mut() {
+            object.remove("idempotencyKey");
+            object.remove("idempotency_key");
+        }
+        let canonical = canonical_json(&stripped);
+        let mut parts = vec![chat_id, run_id, canonical.as_str()];
+        parts.extend_from_slice(extra);
+        derived_idempotency_key(tool, &parts)
+    }
+
+    /// Give a [`TURN_KEY_TOOLS`] call that omits `idempotencyKey` (or leaves
+    /// it blank) the [`turn_idempotency_key`], and return it. An explicit key
+    /// is left as it is (returns `None`), as are other tools and a
+    /// `work_outline_create_user_action_request` with a `dedupeKey` (which
+    /// derives its own key from the request). The key is written as
+    /// `idempotency_key` for the snake_case chat tools (`create_chat`,
+    /// `send_message`) and `idempotencyKey` otherwise.
+    pub fn fill_turn_idempotency_key(
+        tool: &str,
+        chat_id: &str,
+        run_id: &str,
+        arguments: &mut Value,
+    ) -> Option<String> {
+        if !TURN_KEY_TOOLS.contains(&tool) || has_explicit_key(arguments) {
+            return None;
+        }
+        if tool == tools::CREATE_USER_ACTION_REQUEST
+            && ["dedupeKey", "dedupe_key"].into_iter().any(|name| {
+                arguments
+                    .get(name)
+                    .and_then(Value::as_str)
+                    .is_some_and(|key| !key.trim().is_empty())
+            })
+        {
+            return None;
+        }
+        if arguments.is_null() {
+            *arguments = Value::Object(Default::default());
+        }
+        let key = turn_idempotency_key(tool, chat_id, run_id, arguments, &[]);
+        let object = arguments.as_object_mut()?;
+        object.remove("idempotencyKey");
+        object.remove("idempotency_key");
+        let field = if matches!(tool, "create_chat" | "send_message") {
+            "idempotency_key"
+        } else {
+            "idempotencyKey"
+        };
+        object.insert(field.to_owned(), Value::String(key.clone()));
+        Some(key)
+    }
+
     /// One parameter of a tool as shown in argument errors.
     #[derive(Debug, Clone, Copy)]
     pub struct ParamUsage {
@@ -1753,9 +1916,15 @@ pub mod agent_tools {
     }
 
     const KEY_DERIVED: ParamUsage = p("idempotencyKey", "derived when omitted");
+    /// Only `work_outline_admin` still requires its key (see [`KEY_NEVER_DERIVED`]).
     const KEY_CREATE: ParamUsage = p(
         "idempotencyKey",
         "a stable string; reuse it only to retry the same call",
+    );
+    /// The key of a [`TURN_KEY_TOOLS`] tool.
+    const KEY_TURN: ParamUsage = p(
+        "idempotencyKey",
+        "derived from the call and turn when omitted; pass your own to retry in a later turn",
     );
 
     /// Usage of every engine-side agent tool and `create_chat`.
@@ -1799,23 +1968,24 @@ pub mod agent_tools {
             required: &[
                 p("workItemId", "an item inside your project"),
                 p("action", "place | remove | offload | resume"),
-                KEY_CREATE,
             ],
             optional: &[
                 p("position", "first | last | {before: id} | {after: id}; default last"),
                 p("reason", "required for offload"),
                 p("waitingUntil", "offload: unix ms or ISO time"),
+                KEY_TURN,
             ],
-            example: r#"{"workItemId": "<item id>", "action": "place", "position": {"before": "<queued item id>"}, "idempotencyKey": "queue-1"}"#,
+            example: r#"{"workItemId": "<item id>", "action": "place", "position": {"before": "<queued item id>"}}"#,
         },
         ToolUsage {
             tool: tools::WORK_QUEUE_PAUSE,
-            required: &[p("paused", "true to pause, false to resume"), KEY_CREATE],
+            required: &[p("paused", "true to pause, false to resume")],
             optional: &[
                 p("reason", "why, at most 500 characters; required for a Manager (pause and resume), optional for an admin"),
                 p("projectId", "defaults to your managed project"),
+                KEY_TURN,
             ],
-            example: r#"{"paused": true, "reason": "waiting on the release freeze", "idempotencyKey": "pause-1"}"#,
+            example: r#"{"paused": true, "reason": "waiting on the release freeze"}"#,
         },
         ToolUsage {
             tool: tools::MERGE_QUEUE_ARM,
@@ -1832,24 +2002,26 @@ pub mod agent_tools {
         },
         ToolUsage {
             tool: tools::CREATE_CHILD,
-            required: &[p("title", "string"), KEY_CREATE],
+            required: &[p("title", "string")],
             optional: &[
                 p("description", "string"),
                 p("linearIssue", "Linear issue identifier or URL"),
                 p("parentWorkItemId", "defaults to your chat's item"),
                 p("status", "pending or active"),
+                KEY_TURN,
             ],
-            example: r#"{"title": "Fix the importer", "idempotencyKey": "create-fix-importer"}"#,
+            example: r#"{"title": "Fix the importer"}"#,
         },
         ToolUsage {
             tool: tools::LINK,
-            required: &[p("workItemId", "work item id"), KEY_CREATE],
+            required: &[p("workItemId", "work item id")],
             optional: &[
                 p("pullRequest", "GitHub PR URL or owner/repo#number"),
                 p("linearIssue", "Linear issue identifier or URL"),
                 p("linearProject", "Linear project URL or id"),
+                KEY_TURN,
             ],
-            example: r#"{"workItemId":"<item id>","linearIssue":"ENG-123","idempotencyKey":"link-issue"}"#,
+            example: r#"{"workItemId":"<item id>","linearIssue":"ENG-123"}"#,
         },
         ToolUsage {
             tool: tools::EXTERNAL_RUN_UPSERT,
@@ -1902,14 +2074,13 @@ pub mod agent_tools {
         ToolUsage {
             tool: tools::SET_STATUS,
             required: &[],
-            optional: &[p("status", "active or completed"), p("waitingUntil", "Unix milliseconds or null; requires idempotencyKey"), p("waitingReason", "short reason or null"), p("workItemId", "defaults to your chat's item"), KEY_DERIVED],
+            optional: &[p("status", "active or completed"), p("waitingUntil", "Unix milliseconds or null"), p("waitingReason", "short reason or null"), p("workItemId", "defaults to your chat's item"), p("idempotencyKey", "derived when omitted (per turn for a waiting change)")],
             example: r#"{"status": "completed"}"#,
         },
         ToolUsage {
             tool: tools::CREATE_USER_ACTION_REQUEST,
             required: &[
                 p("request", "the one-line question or action"),
-                p("idempotencyKey", "or pass dedupeKey instead"),
             ],
             optional: &[
                 p(
@@ -1926,6 +2097,7 @@ pub mod agent_tools {
                     "one per topic; open requests with the same key are not repeated",
                 ),
                 p("toolCallId", "string"),
+                KEY_TURN,
             ],
             example: r#"{"request": "Which branch should this target?", "detail": "main or release?", "dedupeKey": "target-branch"}"#,
         },
@@ -1953,10 +2125,9 @@ pub mod agent_tools {
                     "userMessageId",
                     "id of the user's own message in YOUR chat (read_chat on yourself)",
                 ),
-                p("idempotencyKey", "stable key for this answer"),
             ],
-            optional: &[],
-            example: r#"{"requestId": "<request id>", "userMessageId": "<message id>", "idempotencyKey": "answer-<request id>"}"#,
+            optional: &[KEY_TURN],
+            example: r#"{"requestId": "<request id>", "userMessageId": "<message id>"}"#,
         },
         ToolUsage {
             tool: tools::APPLY_CONTAINER_TEMPLATE,
@@ -2020,7 +2191,7 @@ pub mod agent_tools {
         },
         ToolUsage {
             tool: tools::PROPOSE_INSTRUCTION,
-            required: &[KEY_CREATE],
+            required: &[],
             optional: &[
                 p("text", "the instruction (add, edit)"),
                 p("action", "add (default), edit, or remove"),
@@ -2032,12 +2203,13 @@ pub mod agent_tools {
                 p("ruleNodePath", "child rule title path from template root; alternative to ruleNodeId"),
                 p("toolCallId", "string"),
                 p("supersedesProposalId", "pending proposal this one replaces; approving this one rejects it"),
+                KEY_TURN,
             ],
-            example: r#"{"text": "Run cargo fmt before committing.", "idempotencyKey": "propose-fmt"}"#,
+            example: r#"{"text": "Run cargo fmt before committing."}"#,
         },
         ToolUsage {
             tool: tools::DIRECTIVE_PROPOSE,
-            required: &[p("text", "the directive, imperative, at most 400 characters"), KEY_CREATE],
+            required: &[p("text", "the directive, imperative, at most 400 characters")],
             optional: &[
                 p("kind", "rule (default), decision, or preference"),
                 p("topic", "lowercase slug such as cargo.slots"),
@@ -2048,12 +2220,13 @@ pub mod agent_tools {
                 p("coexists", "true when listed conflicts stay in force alongside it"),
                 p("expiresWhen", "{kind: itemCompleted, workItemId} | {kind: at, at} | {kind: commitLanded, sha}"),
                 p("rationale", "short reason"),
+                KEY_TURN,
             ],
-            example: r#"{"text": "Desktop slots a-f; heavy cap 2 in a-d, 1 in e/f.", "topic": "cargo.slots", "sourceMessageId": "<id from read_chat>", "supersedes": ["D-7"], "idempotencyKey": "slots-a-f"}"#,
+            example: r#"{"text": "Desktop slots a-f; heavy cap 2 in a-d, 1 in e/f.", "topic": "cargo.slots", "sourceMessageId": "<id from read_chat>", "supersedes": ["D-7"]}"#,
         },
         ToolUsage {
             tool: tools::LIVING_DOC_REGISTER,
-            required: &[p("doc", "repo path or artifact:<id>"), KEY_CREATE],
+            required: &[p("doc", "repo path or artifact:<id>")],
             optional: &[
                 p("op", "register (default), unregister or exempt"),
                 p("commit", "exempt: the SHA that lands"),
@@ -2061,8 +2234,9 @@ pub mod agent_tools {
                 p("owner", "owner item in the project"),
                 p("linkedReqIds", "plan REQ ids; [] clears"),
                 p("projectId", "defaults to your project"),
+                KEY_TURN,
             ],
-            example: r#"{"doc": "docs/mcp.md", "linkedReqIds": ["REQ-2"], "idempotencyKey": "reg-mcp-doc"}"#,
+            example: r#"{"doc": "docs/mcp.md", "linkedReqIds": ["REQ-2"]}"#,
         },
         ToolUsage {
             tool: tools::SPEC_LOOP,
@@ -2089,10 +2263,9 @@ pub mod agent_tools {
                 p("directiveId", "directive id or label"),
                 p("kind", "instruction, claudeMemory, artifact, repoDoc, or chatPacket"),
                 p("locator", "path, artifact id or URL of the copy"),
-                KEY_CREATE,
             ],
-            optional: &[p("hash", "sha256 of the copied text")],
-            example: r#"{"directiveId": "D-3", "kind": "claudeMemory", "locator": "memory/desktop-build-capacity.md", "idempotencyKey": "copy-d3"}"#,
+            optional: &[p("hash", "sha256 of the copied text"), KEY_TURN],
+            example: r#"{"directiveId": "D-3", "kind": "claudeMemory", "locator": "memory/desktop-build-capacity.md"}"#,
         },
         ToolUsage {
             tool: tools::APPROVED_BUILD_VERDICT,
@@ -2102,21 +2275,22 @@ pub mod agent_tools {
         },
         ToolUsage {
             tool: tools::APPROVED_BUILD_CONTROL,
-            required: &[p("action", "freeze, retry or withdraw"), p("item", "the work item"), KEY_CREATE],
+            required: &[p("action", "freeze, retry or withdraw"), p("item", "the work item")],
             optional: &[
                 p("suiteId", "freeze and retry: your name for the suite"),
                 p("argv", "freeze: the command, as an array"),
                 p("host", "freeze: build host id"),
                 p("timeoutSecs", "freeze: job timeout"),
                 p("sha", "retry and withdraw: the full 40-hex commit"),
+                KEY_TURN,
             ],
-            example: r#"{"action": "freeze", "item": "<item id>", "suiteId": "full", "argv": ["cargo", "test", "--workspace"], "idempotencyKey": "freeze-full"}"#,
+            example: r#"{"action": "freeze", "item": "<item id>", "suiteId": "full", "argv": ["cargo", "test", "--workspace"]}"#,
         },
         ToolUsage {
             tool: tools::PROPOSE_APPROVAL_RULE,
-            required: &[p("label", "rule label"), KEY_CREATE],
-            optional: &[p("argvPrefix", "command argument prefix"), p("commandRegex", "command regex"), p("cwdScope", "absolute working directory scope"), p("repositoryExecutable", "repository-relative executable, with anchored regex and checkout scope"), p("harness", "codex, claude-code, or any"), p("rationale", "reason for the proposal")],
-            example: r#"{"label":"Rust tests","argvPrefix":["cargo","test"],"idempotencyKey":"propose-tests"}"#,
+            required: &[p("label", "rule label")],
+            optional: &[p("argvPrefix", "command argument prefix"), p("commandRegex", "command regex"), p("cwdScope", "absolute working directory scope"), p("repositoryExecutable", "repository-relative executable, with anchored regex and checkout scope"), p("harness", "codex, claude-code, or any"), p("rationale", "reason for the proposal"), p("idempotencyKey", "optional; the card is deduplicated by its rule")],
+            example: r#"{"label":"Rust tests","argvPrefix":["cargo","test"]}"#,
         },
         ToolUsage {
             tool: tools::REPORT_FRICTION,
@@ -2138,9 +2312,9 @@ pub mod agent_tools {
         },
         ToolUsage {
             tool: tools::RUN_COMMAND,
-            required: &[p("command", "shell command line"), p("idempotencyKey", "stable key for this run; repeat it to attach")],
-            optional: &[p("cwd", "absolute working directory, default the Chat's")],
-            example: r#"{"command":"git status --short","idempotencyKey":"status-1"}"#,
+            required: &[p("command", "shell command line")],
+            optional: &[p("cwd", "absolute working directory, default the Chat's"), p("idempotencyKey", "names the run; a fresh one is made and returned when omitted; repeat it to attach")],
+            example: r#"{"command":"git status --short"}"#,
         },
         ToolUsage {
             tool: tools::COMMAND_STATUS,
@@ -2172,7 +2346,6 @@ pub mod agent_tools {
                 p("path", "file you wrote; a project Manager sends `content` instead"),
                 p("title", "human title"),
                 p("note", "one line: what changed"),
-                KEY_CREATE,
             ],
             optional: &[
                 p(
@@ -2186,8 +2359,9 @@ pub mod agent_tools {
                     "addressedComments",
                     "comment ids (C-n from artifact_get_plan) this revision addresses; marked resolved",
                 ),
+                KEY_TURN,
             ],
-            example: r#"{"path": "plan.md", "title": "Importer plan", "note": "first draft", "idempotencyKey": "publish-plan-1"}"#,
+            example: r#"{"path": "plan.md", "title": "Importer plan", "note": "first draft"}"#,
         },
         ToolUsage {
             tool: tools::REVIEW_PUBLISH,
@@ -2252,15 +2426,16 @@ pub mod agent_tools {
         },
         ToolUsage {
             tool: tools::SWAP_WORKER,
-            required: &[p("chat", "a worker you created or one in your item's subtree"), p("idempotencyKey", "stable key for this swap")],
+            required: &[p("chat", "a worker you created or one in your item's subtree")],
             optional: &[
+                KEY_TURN,
                 p("harness", "target harness id; omit to keep the worker's"),
                 p("model", "target model id; omit to keep the worker's"),
                 p("accountId", "managed account of the target harness"),
                 p("when", "after_turn (default) or now, which interrupts the running turn"),
                 p("reason", "short reason recorded with the request, at most 200 characters"),
             ],
-            example: r#"{"chat": "<worker chat id>", "harness": "codex", "idempotencyKey": "swap-worker-1"}"#,
+            example: r#"{"chat": "<worker chat id>", "harness": "codex"}"#,
         },
         ToolUsage {
             tool: "respond_to_input",
@@ -2270,7 +2445,7 @@ pub mod agent_tools {
         },
         ToolUsage {
             tool: "create_chat",
-            required: &[p("idempotencyKey", "inside a Mast chat; a stable string")],
+            required: &[],
             optional: &[
                 p("project", "project path or id"),
                 p("prompt", "first message (required with workItemId)"),
@@ -2279,8 +2454,9 @@ pub mod agent_tools {
                 p("harness", "see list_harnesses"),
                 p("model", "see list_models"),
                 p("autoApprove", "true only if your chat is on Auto"),
+                KEY_TURN,
             ],
-            example: r#"{"workItemId": "<item id>", "prompt": "Implement the requested change and report the result.", "idempotencyKey": "start-x", "wait": false}"#,
+            example: r#"{"workItemId": "<item id>", "prompt": "Implement the requested change and report the result.", "wait": false}"#,
         },
     ];
 
@@ -2616,12 +2792,105 @@ pub mod agent_tools {
                 "invalid arguments: missing field `status`",
             );
             assert!(text.starts_with("invalid arguments: missing field `status`\nUsage of"));
-            assert!(text.contains("waitingUntil (Unix milliseconds or null; requires idempotencyKey)"));
+            assert!(text.contains("waitingUntil (Unix milliseconds or null)"));
             assert!(text.contains("workItemId (defaults to your chat's item)"));
             assert!(text.contains(r#"example: {"status": "completed"}"#));
             // Not appended twice, and unknown tools pass through.
             assert_eq!(with_usage(tools::SET_STATUS, &text), text);
             assert_eq!(with_usage("nope", "x"), "x");
+            // Every argument error names the required list and an example.
+            let text = with_usage(tools::CREATE_CHILD, "invalid arguments: missing field `title`");
+            assert!(text.contains("required: title"), "{text}");
+            assert!(text.contains(r#"example: {"title": "Fix the importer"}"#), "{text}");
+        }
+
+        #[test]
+        fn turn_keys_are_stable_per_call_and_turn() {
+            use serde_json::json;
+            let args = json!({ "title": "Fix", "parentWorkItemId": "p", "nested": { "b": 1, "a": [2, { "y": 0, "x": 1 }] } });
+            let reordered = json!({ "nested": { "a": [2, { "x": 1, "y": 0 }], "b": 1 }, "parentWorkItemId": "p", "title": "Fix" });
+            let key = |chat: &str, run: &str, args: &Value| {
+                turn_idempotency_key(tools::CREATE_CHILD, chat, run, args, &[])
+            };
+            // Same inputs, same key; argument order does not matter.
+            assert_eq!(key("c", "r1", &args), key("c", "r1", &args));
+            assert_eq!(key("c", "r1", &args), key("c", "r1", &reordered));
+            assert!(key("c", "r1", &args).starts_with("auto:"));
+            validate_idempotency_key(Some(&key("c", "r1", &args))).unwrap();
+            // A later turn, another chat, other arguments or another tool: a new key.
+            assert_ne!(key("c", "r1", &args), key("c", "r2", &args));
+            assert_ne!(key("c", "r1", &args), key("d", "r1", &args));
+            assert_ne!(key("c", "r1", &args), key("c", "r1", &json!({ "title": "Other" })));
+            assert_ne!(
+                key("c", "r1", &args),
+                turn_idempotency_key(tools::LINK, "c", "r1", &args, &[])
+            );
+            // Extra state (a file digest) is part of the key.
+            assert_ne!(
+                turn_idempotency_key(tools::ARTIFACT_PUBLISH, "c", "r1", &args, &["a"]),
+                turn_idempotency_key(tools::ARTIFACT_PUBLISH, "c", "r1", &args, &["b"])
+            );
+            assert_eq!(canonical_json(&args), canonical_json(&reordered));
+        }
+
+        #[test]
+        fn omitted_keys_are_filled_and_explicit_keys_win() {
+            use serde_json::json;
+            let mut args = json!({ "title": "Fix" });
+            let filled = fill_turn_idempotency_key(tools::CREATE_CHILD, "c", "r", &mut args).unwrap();
+            assert_eq!(args["idempotencyKey"], json!(filled));
+            assert_eq!(filled, turn_idempotency_key(tools::CREATE_CHILD, "c", "r", &json!({ "title": "Fix" }), &[]));
+            // Filling again (a retry with the filled key) keeps it.
+            let before = args.clone();
+            assert_eq!(fill_turn_idempotency_key(tools::CREATE_CHILD, "c", "r", &mut args), None);
+            assert_eq!(args, before);
+            // An explicit key wins, under either spelling.
+            for field in ["idempotencyKey", "idempotency_key"] {
+                let mut args = json!({ "title": "Fix", field: "mine" });
+                assert_eq!(fill_turn_idempotency_key(tools::CREATE_CHILD, "c", "r", &mut args), None);
+                assert_eq!(args[field], json!("mine"));
+            }
+            // A blank key counts as omitted.
+            let mut args = json!({ "title": "Fix", "idempotencyKey": " " });
+            assert_eq!(
+                fill_turn_idempotency_key(tools::CREATE_CHILD, "c", "r", &mut args),
+                Some(filled.clone())
+            );
+            // Snake-case chat tools get the snake-case field; null becomes {}.
+            let mut args = Value::Null;
+            fill_turn_idempotency_key("send_message", "c", "r", &mut args).unwrap();
+            assert!(args.get("idempotency_key").is_some(), "{args}");
+            // A dedupeKey request derives its own; other tools are left alone.
+            let mut args = json!({ "request": "Q?", "dedupeKey": "topic" });
+            assert_eq!(fill_turn_idempotency_key(tools::CREATE_USER_ACTION_REQUEST, "c", "r", &mut args), None);
+            let mut args = json!({ "request": "Q?" });
+            assert!(fill_turn_idempotency_key(tools::CREATE_USER_ACTION_REQUEST, "c", "r", &mut args).is_some());
+            for tool in [tools::ADMIN, tools::HAND_OFF_ORCHESTRATOR, tools::COMMAND_STATUS, tools::SET_STATUS, tools::ARTIFACT_PUBLISH, tools::WORK_QUEUE_SET, tools::WORK_QUEUE_PAUSE, tools::APPROVED_BUILD_CONTROL, "build_enqueue"] {
+                let mut args = json!({});
+                assert_eq!(fill_turn_idempotency_key(tool, "c", "r", &mut args), None, "{tool}");
+                assert_eq!(args, json!({}));
+            }
+        }
+
+        #[test]
+        fn only_never_derived_tools_require_a_key() {
+            for usage in USAGE {
+                let required = usage.required.iter().any(|p| p.name == "idempotencyKey");
+                assert_eq!(
+                    required,
+                    KEY_NEVER_DERIVED.contains(&usage.tool),
+                    "{} requires idempotencyKey: {required}",
+                    usage.tool
+                );
+                if TURN_KEY_TOOLS.contains(&usage.tool) || STATE_KEY_TOOLS.contains(&usage.tool) {
+                    assert!(
+                        usage.optional.iter().any(|p| p.name == "idempotencyKey"),
+                        "{} should list idempotencyKey as optional",
+                        usage.tool
+                    );
+                    assert!(!usage.example.contains("idempotencyKey"), "{}", usage.tool);
+                }
+            }
         }
 
         #[test]

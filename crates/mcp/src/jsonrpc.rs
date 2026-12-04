@@ -51,8 +51,8 @@ Chats: reference by id, unique prefix, or exact title; `whoami` is yours. `send_
 the reply once that turn finishes; answer an `awaitingInput` chat with \
 `respond_to_input`.\n\
 \n\
-Work Outline tools (`work_outline_*`) manage your item and descendants. Mutations and `create_chat` need an idempotency key: reuse it for retries, \
-use a new key for a new change.\n\
+Work Outline tools (`work_outline_*`) manage your item and descendants. Mutations and `create_chat` take an optional idempotency key (derived per \
+turn when omitted).\n\
 \n\
 Coordinating: `create_chat` with `workItemId` (your item or a descendant) \
 and a `prompt` runs work. Workers can use `report_to_parent`; use \
@@ -438,6 +438,43 @@ mod catalog_tests {
         }
     }
 
+    /// C09: the compact schema drops field descriptions and `anyOf`, so the
+    /// description itself must name every required field and alternative.
+    #[tokio::test]
+    async fn compact_descriptions_name_every_required_field() {
+        let tools = agent_tools(Arc::new(CatalogEngine::default()));
+        let mut definitions = tools.list();
+        definitions.extend(crate::tools::tool_catalog::peer_catalog());
+        for mut tool in definitions {
+            let alternatives: Vec<String> = tool.input_schema["anyOf"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|alternative| alternative["required"].as_array().cloned().unwrap_or_default())
+                .filter_map(|name| name.as_str().map(str::to_owned))
+                .collect();
+            ToolCatalogProfile::Compact.shape(&mut tool);
+            let required = tool.input_schema["required"].as_array().cloned().unwrap_or_default();
+            for name in required.iter().filter_map(Value::as_str).map(str::to_owned).chain(alternatives) {
+                assert!(
+                    tool.description.contains(&name),
+                    "{}: compact description does not name required {name}: {}",
+                    tool.name,
+                    tool.description
+                );
+            }
+        }
+        // The Full profile keeps descriptions as written.
+        let mut publish = tools
+            .list()
+            .into_iter()
+            .find(|tool| tool.name == "artifact_publish")
+            .expect("artifact_publish is listed");
+        publish.description = "Publish a file.";
+        ToolCatalogProfile::Full.shape(&mut publish);
+        assert_eq!(publish.description, "Publish a file.");
+    }
+
     #[tokio::test]
     async fn role_catalogs_fit_their_token_budgets() {
         let engine = Arc::new(CatalogEngine::default());
@@ -748,7 +785,8 @@ mod catalog_tests {
         // the total serialized tool-declaration payload approaches ~38-39 KB.
         // Every role's compact catalog must stay comfortably below that ceiling
         // while exposing the exact same tool names as Claude Code and Codex.
-        const ANTIGRAVITY_TOTAL_BUDGET_BYTES: usize = 33_000;
+        // 33.5 KB since the compact descriptions name their required fields (C09).
+        const ANTIGRAVITY_TOTAL_BUDGET_BYTES: usize = 33_500;
         const PER_TOOL_BUDGET_BYTES: usize = 1_200;
 
         let roles: [(Option<AgentRoleProfile>, &[&str]); 6] = [
