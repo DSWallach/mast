@@ -198,6 +198,108 @@ fn preview_mast_manager(
     }
 }
 
+/// The Mast Manager's all-Spaces Needs you (`MAST_PREVIEW_MAST_MANAGER_NEEDS`):
+/// a Space-less Mast Manager chat is open on its Item tab. "PhotoPhind" is
+/// hosted on the Desktop, offline for two hours, with an ask, a choice and a
+/// due waiting item; the fixture Space keeps its own two requests.
+fn preview_mast_manager_needs(state: &mut crate::state::AppState, harness: &str, model: &str) {
+    use crate::work_outline::store::{fixture_ids, fixture_snapshot};
+    use mast_proto::work_outline_user_actions::{RequestOption, UserActionKind, UserActionOriginKind, UserActionPriority};
+    use mast_proto::{UserActionRequestState, UserActionRequestView};
+
+    let now = chrono::Utc::now();
+    let chat = |id: &str, space: Option<&str>, device: &str, title: &str| -> mast_proto::Chat {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "deviceId": device, "spaceId": space, "title": title, "archived": false,
+            "createdAt": "2026-09-08T00:00:00Z",
+            "config": {"harness": harness, "model": model, "reasoning": "high", "sandbox": "workspace-write"}
+        }))
+        .expect("Mast Manager needs chat fixture")
+    };
+    state.chats.push(chat("fixture-mast-manager", None, "local", "Mast Manager"));
+    state.chats.push(chat("fixture-peer-schema", Some("fixture-peer"), "desktop", "Schema migration"));
+    state.chats.push(chat("fixture-peer-import", Some("fixture-peer"), "desktop", "Photo import worker"));
+    let designated = mast_proto::MastManagerDesignation::for_chat(state.chats.iter().find(|chat| chat.id == "fixture-mast-manager").unwrap(), 0);
+    state.mast_manager.apply(mast_proto::MastManagerReply { assistant: Some(designated), enabled: Some(true) });
+    state.selected_chat = Some("fixture-mast-manager".into());
+    state.spaces.push(
+        serde_json::from_value(serde_json::json!({
+            "id": "fixture-peer", "deviceId": "desktop", "path": "/home/me/PhotoPhind", "name": "PhotoPhind",
+            "createdAt": "2026-09-08T00:00:00Z"
+        }))
+        .unwrap(),
+    );
+    if let Some(space) = state.spaces.iter_mut().find(|space| space.id == "fixture-space") {
+        space.name = Some("Masts".into());
+    }
+    for (id, name, seen) in [("local", "Laptop", now), ("desktop", "Desktop", now - chrono::Duration::hours(2))] {
+        state.devices.push(
+            serde_json::from_value(serde_json::json!({"id": id, "name": name, "platform": "linux", "lastSeenAt": seen}))
+                .unwrap(),
+        );
+    }
+    let mut peer = fixture_snapshot("fixture-peer");
+    peer.external_references.clear();
+    let at = |minutes: i64| (now - chrono::Duration::minutes(minutes)).timestamp_millis();
+    let request = |id: &str, item: &str, chat: &str, text: &str, kind: UserActionKind, created_at: i64| UserActionRequestView {
+        id: id.into(),
+        space_id: "fixture-peer".into(),
+        work_item_id: item.into(),
+        chat_id: chat.into(),
+        text: text.into(),
+        state: UserActionRequestState::Open,
+        options: Vec::new(),
+        kind: Some(kind),
+        priority: None,
+        origin_kind: Default::default(),
+        message_id: None,
+        tool_call_id: None,
+        info: None,
+        links: Vec::new(),
+        facts: Vec::new(),
+        dedupe_key: None,
+        created_by: None,
+        created_at,
+        resolution: None,
+        deduped: false,
+        origin_chat_available: true,
+    };
+    peer.user_action_requests.push(request(
+        "peer-ask",
+        fixture_ids::API,
+        "fixture-peer-schema",
+        "Which bucket should the migrated thumbnails go to?",
+        UserActionKind::Ask,
+        at(95),
+    ));
+    let mut choose = request(
+        "peer-choose",
+        fixture_ids::UI,
+        "fixture-peer-import",
+        "Import duplicates: keep both or keep the newest?",
+        UserActionKind::Choose,
+        at(40),
+    );
+    choose.priority = Some(UserActionPriority::Blocking);
+    choose.options = vec![
+        RequestOption { id: "newest".into(), label: "Keep the newest".into(), detail: Some("Older copies move to the trash.".into()), recommended: true },
+        RequestOption { id: "both".into(), label: "Keep both".into(), detail: None, recommended: false },
+    ];
+    peer.user_action_requests.push(choose);
+    let mut due = request(
+        "peer-due",
+        fixture_ids::UI,
+        "",
+        &format!("{}re-run the nightly import check", mast_proto::work_outline_user_actions::WAITING_DUE_TEXT_PREFIX),
+        UserActionKind::Notice,
+        at(20),
+    );
+    due.origin_kind = UserActionOriginKind::System;
+    due.priority = Some(UserActionPriority::Fyi);
+    peer.user_action_requests.push(due);
+    state.set_work_outline_for_test(peer);
+}
+
 /// [`chat_fixture`] with extra state applied before the shell is built.
 fn chat_fixture_with(
     data_dir: PathBuf,
@@ -265,6 +367,9 @@ fn chat_fixture_with(
             }
         }
         preview_chat_outline(&mut state);
+        if std::env::var_os("MAST_PREVIEW_MAST_MANAGER_NEEDS").is_some() {
+            preview_mast_manager_needs(&mut state, harness, model);
+        }
         if std::env::var_os("MAST_PREVIEW_CODE_REF").is_some() {
             state.add_code_ref("fixture-chat", crate::code_ref::StagedCodeRef {
                 id: "fixture-reference".into(),
@@ -331,6 +436,9 @@ fn chat_fixture_with(
     });
     shell.update(cx, |shell, cx| {
         shell.fixture_snapshot_item_panel(cx);
+        if std::env::var_os("MAST_PREVIEW_MAST_MANAGER_NEEDS").is_some() {
+            shell.fixture_snapshot_item_panel_for("fixture-mast-manager", cx);
+        }
         if std::env::var_os("MAST_PREVIEW_SETTINGS_TAB").is_some() {
             shell.fixture_snapshot_settings_tab(cx);
         }

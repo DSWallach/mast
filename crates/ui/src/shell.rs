@@ -5091,6 +5091,16 @@ impl Shell {
         });
     }
 
+    /// [`Self::fixture_snapshot_item_panel`] on another chat.
+    pub fn fixture_snapshot_item_panel_for(&mut self, chat_id: &str, cx: &mut Context<Self>) {
+        self.active_chat = chat_id.into();
+        let key = self.panel_key(cx);
+        self.panels.update(&key, |panel| {
+            panel.changes_open = true;
+            panel.right_active = RightSurface::Item;
+        });
+    }
+
     /// Open the Settings tab the way the `+` menu does.
     pub fn fixture_snapshot_settings_tab(&mut self, cx: &mut Context<Self>) {
         self.add_settings_surface(cx);
