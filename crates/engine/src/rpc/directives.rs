@@ -50,10 +50,19 @@ impl EngineRpc {
                 )),
                 methods::LIST_DIRECTIVES => {
                     let p: ListDirectivesParams = parse_params(params)?;
-                    let mut reply = crate::directives::ledger::list(&self.workspace, &p, now).map_err(failed)?;
-                    crate::directives::ledger::mark_orphaned_copies(&self.workspace, &mut reply.directives);
-                    let instructions = self.work_outline.snapshot(&p.space_id).instructions;
-                    reply.conflict_pairs = crate::directives::import::conflict_pairs(&reply.directives, &instructions);
+                    // The ledger read and the outline snapshot both
+                    // materialize on disk state: off the async path.
+                    let (service, workspace) = (self.work_outline.clone(), self.workspace.clone());
+                    let reply = tokio::task::spawn_blocking(move || -> Result<_, mast_proto::WorkOutlineError> {
+                        let mut reply = crate::directives::ledger::list(&workspace, &p, now)?;
+                        crate::directives::ledger::mark_orphaned_copies(&workspace, &mut reply.directives);
+                        let instructions = service.snapshot(&p.space_id).instructions;
+                        reply.conflict_pairs = crate::directives::import::conflict_pairs(&reply.directives, &instructions);
+                        Ok(reply)
+                    })
+                    .await
+                    .map_err(|e| RpcError::Failed(e.to_string()))?
+                    .map_err(failed)?;
                     return RpcReply::value(&reply);
                 }
                 methods::GET_DIRECTIVE_SET => {

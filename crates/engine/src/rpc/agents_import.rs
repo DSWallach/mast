@@ -87,17 +87,23 @@ impl EngineRpc {
         // which an ACP or Cursor harness cannot enforce, so its run would be
         // refused. Pick a harness that can, or refuse here, before any run,
         // item or chat exists: never a launch that fails at every click.
-        let space_default = crate::model_defaults::role_default_harness(
-            &self.work_outline.snapshot(&p.space_id),
+        // The snapshot materializes the Space's outline: off the async path.
+        let (service, space_id) = (self.work_outline.clone(), p.space_id.clone());
+        let snapshot = tokio::task::spawn_blocking(move || service.snapshot(&space_id))
+            .await
+            .map_err(|e| RpcError::Failed(e.to_string()))?;
+        let role_default = crate::model_defaults::role_default_harness(
+            &snapshot,
             "",
             mast_proto::LaunchRole::Worker,
             false,
             &|harness| self.sessions.reasoning_levels_of(harness),
-        )
-        .unwrap_or_else(|| self.doc_host.default_harness());
+        );
+        let source = if role_default.is_some() { DefaultSource::Space } else { DefaultSource::Host };
+        let space_default = role_default.unwrap_or_else(|| self.doc_host.default_harness());
         let registered = |harness| self.sessions.reasoning_levels_of(harness).is_some();
         let Some(harness) = import_worker_harness(space_default, registered) else {
-            return Err(RpcError::Failed(no_read_only_harness_message(space_default)));
+            return Err(RpcError::Failed(no_read_only_harness_message(space_default, source)));
         };
         if harness != space_default {
             tracing::info!(from = ?space_default, to = ?harness, "agents import: the default harness cannot run read-only; the worker runs on another");
@@ -174,28 +180,43 @@ impl EngineRpc {
 /// is picked when the Space's default cannot.
 const READ_ONLY_HARNESSES: [mast_proto::HarnessId; 2] = [mast_proto::HarnessId::ClaudeCode, mast_proto::HarnessId::Codex];
 
-/// The harness the import worker runs on: `space_default` when it can run
-/// read-only, else the first harness this host offers (`registered`) that
-/// can. `None` when none can: the import is refused up front.
+/// The harness the import worker runs on: `space_default` when this host
+/// offers it (`registered`) and it can run read-only, else the first harness
+/// this host offers that can. `None` when none can: the import is refused up
+/// front. The default may be the host's fallback, which is not checked
+/// against the registry before here.
 fn import_worker_harness(
     space_default: mast_proto::HarnessId,
     registered: impl Fn(mast_proto::HarnessId) -> bool,
 ) -> Option<mast_proto::HarnessId> {
-    if mast_harness::capabilities(space_default).read_only {
+    let usable = |harness| mast_harness::capabilities(harness).read_only && registered(harness);
+    if usable(space_default) {
         return Some(space_default);
     }
-    READ_ONLY_HARNESSES
-        .into_iter()
-        .find(|harness| mast_harness::capabilities(*harness).read_only && registered(*harness))
+    READ_ONLY_HARNESSES.into_iter().find(|harness| usable(*harness))
+}
+
+/// Where the default harness of an import came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DefaultSource {
+    /// The Space's worker role default.
+    Space,
+    /// The host's default harness: the Space sets none this host offers.
+    Host,
 }
 
 /// The refusal when no harness here can run the import worker read-only.
-fn no_read_only_harness_message(space_default: mast_proto::HarnessId) -> String {
+fn no_read_only_harness_message(default: mast_proto::HarnessId, source: DefaultSource) -> String {
+    let whose = match source {
+        DefaultSource::Space => "this Space's default",
+        DefaultSource::Host => "this device's default",
+    };
+    let why = if mast_harness::capabilities(default).read_only { "is not available here" } else { "has no read-only mode" };
     format!(
         "Import Agents Files needs Claude Code or Codex on this device, and neither is available. \
-         Its worker runs read-only, and {} (this Space's default) has no read-only mode. \
+         Its worker runs read-only, and {} ({whose}) {why}. \
          Set up Claude Code or Codex here, then import again.",
-        crate::instruction_delivery::harness_label(space_default)
+        crate::instruction_delivery::harness_label(default)
     )
 }
 
@@ -265,9 +286,29 @@ mod tests {
             // Neither offered here: refused up front.
             assert_eq!(import_worker_harness(default, |h| h == default), None, "{default:?}");
         }
-        let message = no_read_only_harness_message(HarnessId::Cursor);
+        // A read-only default this host does not offer (the host's fallback
+        // is not checked against the registry) is not kept: Codex runs it.
+        assert_eq!(
+            import_worker_harness(HarnessId::ClaudeCode, |h| h != HarnessId::ClaudeCode),
+            Some(HarnessId::Codex)
+        );
+        assert_eq!(
+            import_worker_harness(HarnessId::Codex, |h| h != HarnessId::Codex),
+            Some(HarnessId::ClaudeCode)
+        );
+        assert_eq!(import_worker_harness(HarnessId::ClaudeCode, |_| false), None);
+    }
+
+    #[test]
+    fn agents_import_the_refusal_names_where_the_default_came_from() {
+        let message = no_read_only_harness_message(HarnessId::Cursor, DefaultSource::Space);
         assert!(message.contains("Claude Code or Codex"), "{message}");
-        assert!(message.contains("Cursor"), "{message}");
+        assert!(message.contains("Cursor (this Space's default) has no read-only mode"), "{message}");
+        let message = no_read_only_harness_message(HarnessId::Cursor, DefaultSource::Host);
+        assert!(message.contains("Cursor (this device's default) has no read-only mode"), "{message}");
+        assert!(!message.contains("Space's default"), "{message}");
+        let message = no_read_only_harness_message(HarnessId::ClaudeCode, DefaultSource::Host);
+        assert!(message.contains("(this device's default) is not available here"), "{message}");
     }
 
     #[test]

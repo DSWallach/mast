@@ -283,7 +283,8 @@ fn deliver_skills(shadow: &Path, skills: &[LaunchSkill]) -> io::Result<()> {
     let bytes = std::fs::read(&manifest_path).ok();
     let parsed: Option<BTreeMap<String, String>> = bytes.as_ref().and_then(|bytes| serde_json::from_slice(bytes).ok());
     // A manifest that is there but does not parse is bad: it is dropped below.
-    let mut bad = bytes.is_some() && parsed.is_none();
+    let unparseable = bytes.is_some() && parsed.is_none();
+    let mut bad = unparseable;
     if bad {
         tracing::warn!(manifest = %manifest_path.display(), "dropping a Mast skills manifest that does not parse");
     }
@@ -326,7 +327,13 @@ fn deliver_skills(shadow: &Path, skills: &[LaunchSkill]) -> io::Result<()> {
         .filter(|name| !old.contains_key(name))
         .collect();
     for skill in wanted {
-        if others.iter().any(|other| other.eq_ignore_ascii_case(&skill.name)) {
+        // With no readable manifest, a folder Mast wrote earlier looks like
+        // Codex's own. One that holds exactly this skill's files is Mast's:
+        // it is adopted, not skipped. Any other same-name folder is kept.
+        let adopted = unparseable
+            && others.iter().any(|other| other == &skill.name)
+            && folder_holds_skill(&dir.join(&skill.name), skill);
+        if !adopted && others.iter().any(|other| other.eq_ignore_ascii_case(&skill.name)) {
             tracing::warn!(skill = %skill.name, "user skill skipped: the shadow Codex home already has a skill folder of that name");
             continue;
         }
@@ -352,6 +359,41 @@ fn deliver_skills(shadow: &Path, skills: &[LaunchSkill]) -> io::Result<()> {
     std::fs::write(temp.path(), bytes)?;
     temp.persist(&manifest_path).map_err(|error| error.error)?;
     Ok(())
+}
+
+/// Whether `folder` is a real directory holding exactly `skill`'s files (the
+/// same relative paths and contents, nothing more): what Mast wrote for it.
+#[cfg(unix)]
+fn folder_holds_skill(folder: &Path, skill: &LaunchSkill) -> bool {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) -> io::Result<()> {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            let path = entry.path();
+            if kind.is_dir() {
+                walk(root, &path, out)?;
+            } else if kind.is_file() {
+                let rel = path.strip_prefix(root).map_err(io::Error::other)?;
+                let rel = rel.to_str().ok_or_else(|| io::Error::other("non-UTF-8 path"))?.to_owned();
+                out.push((rel, std::fs::read(&path)?));
+            } else {
+                return Err(io::Error::other("not a skill file"));
+            }
+        }
+        Ok(())
+    }
+    if !std::fs::symlink_metadata(folder).is_ok_and(|meta| meta.is_dir()) {
+        return false;
+    }
+    let mut found = Vec::new();
+    if walk(folder, folder, &mut found).is_err() {
+        return false;
+    }
+    let mut expected: Vec<(String, Vec<u8>)> =
+        skill.files.iter().map(|f| (f.path.clone(), f.content.as_bytes().to_vec())).collect();
+    found.sort();
+    expected.sort();
+    found == expected
 }
 
 #[cfg(unix)]
@@ -686,5 +728,48 @@ mod tests {
             serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
         assert_eq!(kept.keys().collect::<Vec<_>>(), ["notes"]);
         assert!(shadow.join("skills/notes").is_dir());
+    }
+
+    /// With an unparseable manifest, a folder Mast wrote earlier (it holds
+    /// exactly the skill's files) is adopted, not skipped as Codex's own; a
+    /// same-name folder with other content is still Codex's and is kept.
+    #[test]
+    fn user_config_passthrough_codex_an_unparseable_manifest_adopts_folders_mast_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = home_with(dir.path(), None, true);
+        let root = dir.path().join("shadows");
+        let shadow = prepare(&real, &root, &[skill("notes", "v1"), skill("mine", "mast")]).unwrap();
+        let manifest_path = shadow.join(SKILLS_MANIFEST);
+        // Codex's own folder now sits where Mast's "mine" was.
+        std::fs::remove_dir_all(shadow.join("skills/mine")).unwrap();
+        std::fs::create_dir_all(shadow.join("skills/mine")).unwrap();
+        std::fs::write(shadow.join("skills/mine/SKILL.md"), "codex").unwrap();
+        std::fs::write(&manifest_path, "not json").unwrap();
+
+        prepare(&real, &root, &[skill("notes", "v1"), skill("mine", "mast")]).unwrap();
+        let kept: std::collections::BTreeMap<String, String> =
+            serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+        assert_eq!(kept.keys().collect::<Vec<_>>(), ["notes"], "the folder Mast wrote is adopted");
+        assert_eq!(std::fs::read_to_string(shadow.join("skills/notes/SKILL.md")).unwrap(), "v1");
+        assert_eq!(
+            std::fs::read_to_string(shadow.join("skills/mine/SKILL.md")).unwrap(),
+            "codex",
+            "a same-name folder with other content is Codex's and is kept"
+        );
+        // Tracked again, a later change rewrites it.
+        prepare(&real, &root, &[skill("notes", "v2")]).unwrap();
+        assert_eq!(std::fs::read_to_string(shadow.join("skills/notes/SKILL.md")).unwrap(), "v2");
+    }
+
+    #[test]
+    fn user_config_passthrough_codex_folder_holds_skill_matches_exactly() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("notes");
+        crate::account_home::write_skill(&folder, &skill("notes", "v1")).unwrap();
+        assert!(folder_holds_skill(&folder, &skill("notes", "v1")));
+        assert!(!folder_holds_skill(&folder, &skill("notes", "v2")), "other content");
+        std::fs::write(folder.join("extra.md"), "x").unwrap();
+        assert!(!folder_holds_skill(&folder, &skill("notes", "v1")), "an extra file");
+        assert!(!folder_holds_skill(&dir.path().join("missing"), &skill("notes", "v1")));
     }
 }

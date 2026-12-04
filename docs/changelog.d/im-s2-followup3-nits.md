@@ -1,0 +1,2 @@
+- Import Agents Files: when the device's default harness is Claude Code or Codex but that harness is not set up here, the import worker runs on the other one instead of failing to launch. The refusal message now says whether the default came from the Space or the device.
+- Codex skills: when the skills record in the shadow `CODEX_HOME` is damaged, a skill folder Mast wrote earlier is recognised by its content and kept up to date, instead of being skipped as Codex's own.
