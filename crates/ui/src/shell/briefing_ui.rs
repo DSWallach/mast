@@ -38,7 +38,11 @@ impl Shell {
         self.route = Route::Briefing;
         self.nav.push(NavEntry::Briefing(target.clone()));
         let page = self.ensure_briefing_page(window, cx);
-        page.update(cx, |p, cx| p.show(target, cx));
+        let hosts = self.settings.briefing_trusted_hosts.clone();
+        page.update(cx, |p, cx| {
+            p.set_trusted_hosts(hosts);
+            p.show(target, cx);
+        });
         cx.notify();
     }
 }

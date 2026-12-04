@@ -45,6 +45,36 @@ pub(crate) fn ms_until_greeting_changes(hour: u32, minute: u32, second: u32) -> 
     (next_s.saturating_sub(now_s)).max(1) * 1000
 }
 
+/// The longest the page waits between wake-ups: a timer that slept through
+/// a suspend fires at most this late.
+pub(crate) const MAX_WAIT_MS: u64 = 60_000;
+
+/// The page's next wake-up (re-render and re-read): within a minute, and no
+/// later than the next local midnight, so today's edition replaces
+/// yesterday's at the rollover.
+pub(crate) fn ms_until_refresh(hour: u32, minute: u32, second: u32) -> u64 {
+    let now_s = u64::from(hour * 3600 + minute * 60 + second);
+    // One second past midnight, so the new day has begun when it fires.
+    let midnight_s = 24 * 3600 + 1;
+    (midnight_s.saturating_sub(now_s) * 1000).clamp(1000, MAX_WAIT_MS)
+}
+
+/// The day picker's ‹ and › targets: the nearest listed day before and after
+/// `current`. `dates` is newest first, and `current` needn't be listed (a
+/// day with no edition), so the arrows still step from it.
+pub(crate) fn neighbour_days(dates: &[NaiveDate], current: Option<NaiveDate>) -> (Option<NaiveDate>, Option<NaiveDate>) {
+    let Some(current) = current else { return (None, None) };
+    let older = dates.iter().copied().filter(|d| *d < current).max();
+    let newer = dates.iter().copied().filter(|d| *d > current).min();
+    (older, newer)
+}
+
+/// A selector-safe form of a section key (`device/task`): section, link and
+/// body selectors use it, since task ids are unique only per device.
+pub(crate) fn selector_key(key: &str) -> String {
+    key.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect()
+}
+
 /// The section's leading status badge (§10): an icon on a washed square.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Tone {
@@ -96,6 +126,8 @@ pub(crate) struct AskView {
     /// A parsed ("soft") ask, with no Needs-you card behind it.
     pub soft: bool,
     pub card: Option<String>,
+    /// Why its action buttons are disabled, shown as their tooltip.
+    pub action_hint: String,
 }
 
 /// One link chip or body link, before the click-time check.
@@ -163,14 +195,21 @@ pub(crate) struct SectionView {
     /// "rev 312 · 23:50 · laptop".
     pub provenance: Option<String>,
     pub artifact: Option<String>,
+    /// The device holding the report artifact; "Open full report" is
+    /// disabled while it's offline.
+    pub artifact_device: Option<String>,
     pub runs: RunListView,
 }
 
 /// The Quiet line and the slim rows it opens to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct QuietView {
-    /// "Overnight watchdog · 36 runs · no stalls · Personal calendar sync · 1 run".
+    /// "Overnight watchdog · 36 runs · no stalls · Personal calendar sync · 1 run",
+    /// or "7 tasks" when there are too many to name.
     pub line: String,
+    /// Each named task's phrase ("Overnight watchdog · 36 runs · no stalls"),
+    /// drawn with a fainter separator between tasks; empty when counted.
+    pub phrases: Vec<String>,
     /// Compact: "6 tasks".
     pub compact_line: String,
     pub sections: Vec<SectionView>,
@@ -215,13 +254,15 @@ impl SpaceStatusView {
         })
     }
 
-    pub(crate) fn title(&self) -> &'static str {
-        match self {
-            Self::Normal { .. } => "Space status",
+    /// The card's title; `None` for Normal, whose section heading already
+    /// says "Space status".
+    pub(crate) fn title(&self) -> Option<&'static str> {
+        Some(match self {
+            Self::Normal { .. } => return None,
             Self::NotYet => "No Space status yet",
             Self::Off => "The Space Manager is off",
             Self::Invalid => "The Space status record can't be read",
-        }
+        })
     }
 
     pub(crate) fn body(&self) -> String {
@@ -500,6 +541,9 @@ fn section_view(
         links,
         provenance,
         artifact: digest.map(|d| d.artifact.artifact_id.clone()),
+        artifact_device: digest.map(|d| {
+            if d.artifact.device_id.is_empty() { executing.to_owned() } else { d.artifact.device_id.clone() }
+        }),
         runs: run_list,
     }
 }
@@ -517,6 +561,15 @@ fn quiet_phrase(section: &SectionView, total_runs: usize) -> String {
 fn ask_views(edition: &BriefingEdition, ctx: &ViewContext) -> Vec<AskView> {
     let names: std::collections::HashMap<&TaskRef, &str> =
         edition.sections.iter().map(|s| (&s.task, s.task_name.as_str())).collect();
+    // On Global, an ask from a Space's task names that Space: the Space's
+    // sections aren't in the Global edition.
+    let space_of = |key: &str| {
+        edition
+            .spaces
+            .iter()
+            .find(|row| row.ask_keys.iter().any(|k| k == key))
+            .map(|row| if row.space_name.trim().is_empty() { row.space_id.clone() } else { row.space_name.clone() })
+    };
     edition
         .asks
         .iter()
@@ -527,18 +580,28 @@ fn ask_views(edition: &BriefingEdition, ctx: &ViewContext) -> Vec<AskView> {
                 // A task's Required Action names its task; one without a
                 // task on a page with a Space status came from that status.
                 mast_proto::briefing::AskSource::RequiredAction { task: Some(task), .. } => {
-                    (names.get(task).map(|n| (*n).to_owned()), false)
+                    (names.get(task).map(|n| (*n).to_owned()).or_else(|| space_of(&ask.key)), false)
                 }
                 mast_proto::briefing::AskSource::RequiredAction { task: None, .. } => (
                     edition.space_status.as_ref().filter(|_| ask.card.is_some()).map(|_| "Space status".to_owned()),
                     false,
                 ),
                 mast_proto::briefing::AskSource::Parsed { task } => {
-                    (names.get(task).map(|n| (*n).to_owned()), true)
+                    (names.get(task).map(|n| (*n).to_owned()).or_else(|| space_of(&ask.key)), true)
                 }
-                mast_proto::briefing::AskSource::Unknown => (None, false),
+                mast_proto::briefing::AskSource::Unknown => (space_of(&ask.key), false),
             };
             let _ = ctx;
+            let action_hint = if ask.card.is_some() {
+                "Answer it from its Needs you card".to_owned()
+            } else if soft {
+                match &source {
+                    Some(from) => format!("Read from {from}'s report; there's no Needs you card to answer it from yet"),
+                    None => "Read from a report; there's no Needs you card to answer it from yet".to_owned(),
+                }
+            } else {
+                "There's no Needs you card to answer it from".to_owned()
+            };
             AskView {
                 number: index + 1,
                 key: ask.key.clone(),
@@ -548,6 +611,7 @@ fn ask_views(edition: &BriefingEdition, ctx: &ViewContext) -> Vec<AskView> {
                 actions: ask.actions.clone(),
                 soft,
                 card: ask.card.clone(),
+                action_hint,
             }
         })
         .collect()
@@ -619,12 +683,10 @@ pub(crate) fn edition_view(reply: &BriefingEditionReply, ctx: &ViewContext) -> E
             sections.push(view);
         }
     }
+    let counted = quiet_phrases.len() > QUIET_NAMED;
     let quiet = (!quiet_sections.is_empty()).then(|| QuietView {
-        line: if quiet_phrases.len() > QUIET_NAMED {
-            plural(quiet_phrases.len(), "task", "tasks")
-        } else {
-            quiet_phrases.join(" \u{b7} ")
-        },
+        line: if counted { plural(quiet_phrases.len(), "task", "tasks") } else { quiet_phrases.join(" \u{b7} ") },
+        phrases: if counted { Vec::new() } else { quiet_phrases.clone() },
         compact_line: plural(quiet_sections.len(), "task", "tasks"),
         sections: quiet_sections,
     });

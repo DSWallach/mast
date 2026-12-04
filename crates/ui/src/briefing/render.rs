@@ -44,6 +44,14 @@ impl Density {
     }
 }
 
+/// The keyboard focus ring for a clickable row (the mockup's
+/// `.sec-hd:focus-visible`): a 2 px accent ring drawn on a border that is
+/// transparent until the row has keyboard focus.
+fn focus_ring<E: Styled + InteractiveElement>(el: E, theme: &Theme) -> E {
+    let accent = theme.accent;
+    el.border_2().border_color(gpui::transparent_black()).focus_visible(move |s| s.border_color(accent))
+}
+
 fn card(theme: &Theme) -> Div {
     div().rounded(panel_radius(theme)).border_1().border_color(theme.border).bg(theme.surface_raised)
 }
@@ -148,10 +156,9 @@ impl BriefingPage {
         let dates: Vec<(NaiveDate, mast_proto::briefing::DayTone)> =
             self.reply.as_ref().map(|r| r.dates.iter().map(|d| (d.date, d.tone)).collect()).unwrap_or_default();
         let current = self.reply.as_ref().map(|r| r.date);
-        let position = current.and_then(|c| dates.iter().position(|(d, _)| *d == c));
-        // `dates` is newest first: ‹ goes to an older day, › to a newer one.
-        let older = position.and_then(|i| dates.get(i + 1)).map(|(d, _)| *d);
-        let newer = position.and_then(|i| i.checked_sub(1)).and_then(|i| dates.get(i)).map(|(d, _)| *d);
+        // ‹ goes to an older day, › to a newer one, even from a day with no edition.
+        let days: Vec<NaiveDate> = dates.iter().map(|(d, _)| *d).collect();
+        let (older, newer) = view::neighbour_days(&days, current);
         let step = |id: &'static str, icon: &'static str, label: &'static str, target: Option<NaiveDate>, cx: &mut Context<Self>| {
             let enabled = target.is_some();
             div()
@@ -164,7 +171,13 @@ impl BriefingPage {
                 .flex()
                 .items_center()
                 .justify_center()
-                .when(enabled, |el| el.cursor_pointer().hover(|s| s.bg(theme.element_hover)))
+                .when(enabled, |el| {
+                    let accent = theme.accent;
+                    el.cursor_pointer()
+                        .hover(|s| s.bg(theme.element_hover))
+                        .tab_index(0)
+                        .focus_visible(move |s| s.bg(accent.opacity(0.18)))
+                })
                 .child(crate::icons::icon(icon).size(px(14.0)).text_color(if enabled { theme.text } else { theme.text_faint }))
                 .when_some(target, |el, date| {
                     el.on_click(cx.listener(move |page, _, _, cx| page.set_date(Some(date), cx)))
@@ -267,7 +280,9 @@ impl BriefingPage {
         } else if ask.card.is_some() {
             meta.push("Needs you card".into());
         }
+        let hint = SharedString::from(ask.action_hint.clone());
         let buttons = ask.actions.iter().take(if layout.dense { 1 } else { 3 }).enumerate().map(|(index, label)| {
+            let hint = hint.clone();
             let variant = if index == 0 { ButtonVariant::Primary } else { ButtonVariant::Secondary };
             crate::components::button_disabled(
                 SharedString::from(format!("briefing-ask-{}-{index}", ask.number)),
@@ -277,7 +292,7 @@ impl BriefingPage {
                 theme,
                 true,
             )
-            .tooltip(|_, cx| cx.new(|_| crate::work_outline::chips::TextTooltip("Answer it from its Needs you card".into())).into())
+            .tooltip(move |_, cx| cx.new(|_| crate::work_outline::chips::TextTooltip(hint.clone())).into())
         });
         card(theme)
             .debug_selector(move || selector.clone())
@@ -313,18 +328,21 @@ impl BriefingPage {
 
     fn render_space_row(&self, row: &SpaceRowView, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let id = row.space_id.clone();
-        let selector = format!("briefing-space-{}", row.space_id);
+        let selector = format!("briefing-space-{}", view::selector_key(&row.space_id));
+        let ring = theme.accent;
         div()
             .id(SharedString::from(selector.clone()))
             .debug_selector(move || selector.clone())
             .role(gpui::Role::Button)
             .aria_label(format!("Open {}'s briefing", row.name))
             .cursor_pointer()
+            .tab_index(0)
             .px(px(16.0))
             .py(px(12.0))
             .border_b_1()
             .border_color(theme.border)
             .hover(|s| s.bg(theme.element_hover))
+            .focus_visible(move |s| s.bg(ring.opacity(0.12)))
             .flex()
             .items_center()
             .gap(px(12.0))
@@ -373,7 +391,7 @@ impl BriefingPage {
                     .flex()
                     .flex_col()
                     .gap(px(4.0))
-                    .child(div().font_weight(gpui::FontWeight::BOLD).text_color(theme.text).child(status.title()))
+                    .children(status.title().map(|t| div().font_weight(gpui::FontWeight::BOLD).text_color(theme.text).child(t)))
                     .child(div().text_color(theme.text_muted).child(status.body()))
                     .children(lines.into_iter().map(|l| muted(l, theme)))
                     .when(layout.words, |el| {
@@ -383,7 +401,8 @@ impl BriefingPage {
                         ))
                     })
                     .children(artifact.map(|id| {
-                        div().child(
+                        // A row, so the button keeps its own width.
+                        div().flex().pt(px(4.0)).child(
                             button("briefing-space-status-open", "Open", ButtonVariant::Secondary, ButtonSize::Sm, theme)
                                 .on_click(cx.listener(move |_, _, _, cx| {
                                     cx.emit(BriefingPageEvent::OpenArtifact(format!("mast-artifact:{id}")))
@@ -398,6 +417,19 @@ impl BriefingPage {
         let (url, text) = (link.url.clone(), link.text.clone());
         let label = if text.trim().is_empty() { url.clone() } else { text.clone() };
         let selector = id.to_string();
+        // Vetted again at render, not only at click: a link that can never open
+        // is drawn as plain text with the reason, so it doesn't look clickable.
+        if let links::LinkDecision::Blocked { reason } = links::check(&url, &text, &self.trusted_hosts) {
+            let reason = SharedString::from(reason);
+            return div()
+                .id(id)
+                .debug_selector(move || selector.clone())
+                .text_color(theme.text_muted)
+                .line_through()
+                .child(label)
+                .tooltip(move |_, cx| cx.new(|_| crate::work_outline::chips::TextTooltip(reason.clone())).into())
+                .into_any_element();
+        }
         div()
             .id(id)
             .debug_selector(move || selector.clone())
@@ -488,9 +520,18 @@ impl BriefingPage {
                 RunEntry::Quiet { key: group, range, count, runs } => {
                     let open = self.open_quiet_groups.contains(group);
                     let group_key = group.clone();
+                    let selector = format!("briefing-quiet-runs-{}", view::selector_key(group));
                     list = list.child(
-                        div()
-                            .id(SharedString::from(format!("briefing-quiet-runs-{group}")))
+                        focus_ring(
+                            div()
+                                .id(SharedString::from(selector.clone()))
+                                .debug_selector(move || selector.clone())
+                                .role(gpui::Role::Button)
+                                .aria_label(format!("{range}: {count} quiet runs"))
+                                .aria_expanded(open)
+                                .tab_index(0),
+                            theme,
+                        )
                             .cursor_pointer()
                             .rounded(control_radius(theme))
                             .hover(|s| s.bg(theme.element_hover))
@@ -518,7 +559,8 @@ impl BriefingPage {
     fn render_section(&self, section: &SectionView, slim: bool, theme: &Theme, layout: Density, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let open = self.open_sections.contains(&section.key);
         let key = section.key.clone();
-        let selector = format!("briefing-section-{}", section.task.task_id);
+        let sel = view::selector_key(&section.key);
+        let selector = format!("briefing-section-{sel}");
         let name_row = div()
             .flex()
             .items_center()
@@ -527,14 +569,21 @@ impl BriefingPage {
             .when(layout.words, |el| el.child(div().text_color(tone_colour(section.badge.tone, theme)).child(section.badge.word)))
             .children(section.device.clone().map(|d| chip(theme, d)));
         let show_headline = open || !layout.dense;
-        let header = div()
-            .id(SharedString::from(selector.clone()))
-            .debug_selector(move || selector.clone())
-            .role(gpui::Role::Button)
-            .aria_label(format!("{}: {}", section.name, section.badge.word))
+        let header = focus_ring(
+            div()
+                .id(SharedString::from(selector.clone()))
+                .debug_selector(move || selector.clone())
+                .role(gpui::Role::Button)
+                .aria_label(format!("{}: {}", section.name, section.badge.word))
+                .aria_expanded(open)
+                .tab_index(0),
+            theme,
+        )
+            .rounded(panel_radius(theme))
             .cursor_pointer()
-            .px(px(if slim { 12.0 } else { 16.0 }))
-            .py(px(if slim { 6.0 } else { 12.0 }))
+            // 2 px less than the design's padding: the focus ring's border takes it.
+            .px(px(if slim { 10.0 } else { 14.0 }))
+            .py(px(if slim { 4.0 } else { 10.0 }))
             .hover(|s| s.bg(theme.element_hover))
             .flex()
             .gap(px(12.0))
@@ -563,20 +612,20 @@ impl BriefingPage {
             body = body.children(section.reason.clone().map(|r| div().text_color(theme.text).child(r)));
             body = body.children(section.dependency_note.clone().map(|n| muted(n, theme)));
             if let Some(text) = &section.body {
-                body = body.child(self.render_body(&section.task.task_id, text, theme, window, cx));
+                body = body.child(self.render_body(&sel, text, theme, window, cx));
                 if section.body_truncated {
                     body = body.child(muted("The report is longer; open the full report to read it all.", theme));
                 }
             }
             if !section.links.is_empty() {
                 body = body.child(div().flex().flex_wrap().gap(px(12.0)).children(section.links.iter().enumerate().map(|(i, link)| {
-                    self.render_link(SharedString::from(format!("briefing-link-{}-{i}", section.task.task_id)), link, theme, cx)
+                    self.render_link(SharedString::from(format!("briefing-link-{sel}-{i}")), link, theme, cx)
                 })));
             }
             let has_runs = section.runs.gap.is_some() || section.runs.entries.len() > 1;
             if has_runs {
                 body = body.child(self.render_runs(
-                    &section.task.task_id,
+                    &sel,
                     &section.runs,
                     section.task.device_id.clone(),
                     section.task.task_id.clone(),
@@ -590,18 +639,24 @@ impl BriefingPage {
             }
             footer = footer.child(div().flex_1());
             if let Some(artifact) = section.artifact.clone() {
-                footer = footer.child(
-                    button(
-                        SharedString::from(format!("briefing-open-report-{}", section.task.task_id)),
-                        "Open full report",
-                        ButtonVariant::Secondary,
-                        ButtonSize::Sm,
-                        theme,
-                    )
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        cx.emit(BriefingPageEvent::OpenArtifact(format!("mast-artifact:{artifact}")))
-                    })),
-                );
+                let id = SharedString::from(format!("briefing-open-report-{sel}"));
+                let offline = section.artifact_device.as_deref().filter(|device| {
+                    !self.state.read(cx).device_online(device, chrono::Utc::now())
+                });
+                footer = footer.child(match offline {
+                    // The report lives on that device: nothing can fetch it now.
+                    Some(device) => {
+                        let name = self.state.read(cx).device_name(device).unwrap_or(device).to_owned();
+                        let hint = SharedString::from(format!("{name} is offline, so its report can't be opened now"));
+                        crate::components::button_disabled(id, "Open full report", ButtonVariant::Secondary, ButtonSize::Sm, theme, true)
+                            .tooltip(move |_, cx| cx.new(|_| crate::work_outline::chips::TextTooltip(hint.clone())).into())
+                    }
+                    None => button(id, "Open full report", ButtonVariant::Secondary, ButtonSize::Sm, theme).on_click(
+                        cx.listener(move |_, _, _, cx| {
+                            cx.emit(BriefingPageEvent::OpenArtifact(format!("mast-artifact:{artifact}")))
+                        }),
+                    ),
+                });
             }
             container = container.child(body.child(footer));
         }
@@ -654,7 +709,7 @@ impl BriefingPage {
                     .text_color(theme.text_muted),
             )
             .child(div().font_weight(gpui::FontWeight::BOLD).text_color(theme.text_muted).child("Quiet"))
-            .child(div().flex_1().min_w_0().truncate().text_color(theme.text_muted).child(line))
+            .child(quiet_line(quiet, line, layout, theme))
             .on_click(cx.listener(|page, _, window, cx| {
                 page.quiet_focus.focus(window, cx);
                 page.toggle_quiet(cx);
@@ -882,6 +937,23 @@ impl Render for BriefingPage {
             .children(confirm)
             .into_any_element()
     }
+}
+
+/// The Quiet line's text: each quiet task's phrase, with a fainter, wider
+/// "·" between tasks than inside one (mockup 3 A), so the tasks read apart.
+fn quiet_line(quiet: &QuietView, line: String, layout: Density, theme: &Theme) -> AnyElement {
+    let row = div().flex_1().min_w_0().truncate().text_color(theme.text_muted);
+    if layout.dense || quiet.phrases.is_empty() {
+        return row.child(line).into_any_element();
+    }
+    let mut row = row.flex().items_center().gap(px(10.0));
+    for (index, phrase) in quiet.phrases.iter().enumerate() {
+        if index > 0 {
+            row = row.child(div().flex_none().text_color(theme.text_faint).child("\u{b7}"));
+        }
+        row = row.child(div().flex_none().child(phrase.clone()));
+    }
+    row.into_any_element()
 }
 
 /// The body of a rail "Briefing" row (Global at the top of Overview, or

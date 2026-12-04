@@ -1,0 +1,12 @@
+- Daily Briefing: follow-ups from the P3 review.
+  - Links are checked when they're drawn as well as when they're clicked. A link that can never open (a blocked scheme, no host, too long) shows as struck-through text with the reason as a tooltip.
+  - Bare file names in a link's text ("README.md", "lib.rs", "Cargo.toml") no longer count as hosts, so a link to a report file isn't flagged as a look-alike.
+  - The day arrows step to the nearest older or newer edition even when the day shown has none.
+  - An open briefing re-reads its edition every minute and just after local midnight, so it moves to the new day on its own. The greeting re-checks at least once a minute.
+  - Soft asks explain why their buttons are off: they come from a report and have no Needs you card. On Global, asks from a Space's reports carry the Space's name.
+  - Section ids include the device, so two devices running a task with the same id no longer collide.
+  - The Quiet line separates tasks with a spaced "·" of their own, so a task's details and the next task's name don't run together.
+  - Saved trusted hosts reach the page each time it's opened.
+  - "Open full report" is off, with a tooltip, while the report's device is offline.
+  - Section headers, quiet run groups, Space rows and the day arrows can be reached with the keyboard and show a focus ring.
+  - The Space status's Open button keeps its own width, and the card no longer repeats its heading when the Space is on track.

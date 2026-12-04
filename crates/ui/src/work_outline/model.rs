@@ -62,11 +62,11 @@ pub(crate) mod row_key {
     pub(crate) fn notice(space_id: &str) -> String {
         format!("notice:{space_id}")
     }
-    /// The Space Manager's own row (roles not combined with their item).
     /// A Space's Daily Briefing row (first under its Space).
     pub(crate) fn briefing(space_id: &str) -> String {
         format!("briefing:{space_id}")
     }
+    /// The Space Manager's own row (roles not combined with their item).
     pub(crate) fn space_manager(space_id: &str) -> String {
         format!("space-manager:{space_id}")
     }

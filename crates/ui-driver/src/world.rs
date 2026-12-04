@@ -195,6 +195,11 @@ impl SmallWorld {
     pub const REPARENT_WORKER_CHAT: usize = 3;
     pub const REPARENT_REMOTE_CHAT: usize = 4;
 
+    /// The small world with a Daily Briefing on Space 0: its settings (on, in Global) and today's
+    /// edition, shaped like the P3 Space mockup (a failed section, a report with links to check,
+    /// and two quiet tasks). Briefing writes stay off, so no sync pass replaces it.
+    pub const BRIEFING: &'static str = "briefing";
+
     pub fn preset_name(preset: &str) -> Result<&'static str, String> {
         match preset {
             Self::PRESET => Ok(Self::PRESET),
@@ -211,6 +216,7 @@ impl SmallWorld {
             Self::SPACE_MANAGER_START => Ok(Self::SPACE_MANAGER_START),
             Self::ROLES_OUTLINE_C => Ok(Self::ROLES_OUTLINE_C),
             Self::REPARENT => Ok(Self::REPARENT),
+            Self::BRIEFING => Ok(Self::BRIEFING),
             _ => Err(format!("unknown preset {preset:?}")),
         }
     }

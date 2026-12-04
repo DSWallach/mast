@@ -68,18 +68,36 @@ pub(crate) enum LinkDecision {
     Confirm(Confirm),
 }
 
+/// File extensions that read as a bare file name, not a host, when the link
+/// text is just `name.ext` ("README.md", "view.rs", "Cargo.toml"). Several
+/// are also country domains, so only bare text is read this way: with a
+/// scheme or a path after it, the first part is still taken as a host.
+const FILE_EXTENSIONS: &[&str] = &[
+    "c", "cfg", "conf", "cpp", "cs", "css", "csv", "dart", "diff", "env", "ex", "exs", "gif", "go", "gz", "h", "hpp",
+    "html", "ini", "ipynb", "java", "jpeg", "jpg", "js", "json", "jsx", "kt", "lock", "log", "lua", "md", "mjs", "mod",
+    "nix", "patch", "pdf", "php", "pl", "png", "proto", "py", "rb", "rs", "scss", "sh", "sql", "sum", "svelte", "svg",
+    "swift", "tar", "toml", "ts", "tsx", "txt", "vue", "xml", "yaml", "yml", "zip",
+];
+
 /// The host a link's text names, when the text reads as one
-/// ("github.com/acme/api", "https://linear.app/x").
+/// ("github.com/acme/api", "https://linear.app/x"). A bare file name
+/// ("README.md", "view.rs") isn't a host.
 fn text_host(text: &str) -> Option<String> {
     let text = text.trim();
-    let rest = text.split_once("://").map_or(text, |(_, rest)| rest);
-    let host = rest.split(['/', '?', '#', ' ']).next()?.trim_end_matches('.').to_ascii_lowercase();
+    let (has_scheme, rest) = text.split_once("://").map_or((false, text), |(_, rest)| (true, rest));
+    let first = rest.split(['?', '#', ' ']).next()?;
+    let has_path = first.contains('/');
+    let host = first.split('/').next()?.trim_end_matches('.').to_ascii_lowercase();
     let host = host.rsplit('@').next()?.split(':').next()?.to_owned();
     let labels: Vec<&str> = host.split('.').collect();
     let looks_like_host = labels.len() >= 2
         && labels.iter().all(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
         && labels.last().is_some_and(|tld| tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic()));
-    looks_like_host.then_some(host)
+    let bare_file_name = !has_scheme
+        && !has_path
+        && labels.len() == 2
+        && labels.last().is_some_and(|ext| FILE_EXTENSIONS.contains(ext));
+    (looks_like_host && !bare_file_name).then_some(host)
 }
 
 fn same_site(host: &str, other: &str) -> bool {
@@ -276,5 +294,21 @@ mod tests {
         assert!(matches!(check("https://github.com/acme/api", "www.github.com/acme", &none()), LinkDecision::Open { .. }));
         assert!(matches!(check("https://github.com/acme/api", "the api repo", &none()), LinkDecision::Open { .. }));
         assert!(matches!(check("https://github.com/x", "v1.2", &none()), LinkDecision::Open { .. }));
+    }
+
+    #[test]
+    fn a_file_name_in_the_link_text_is_not_a_host() {
+        for text in ["README.md", "lib.rs", "Cargo.toml", "view.rs", "package.json"] {
+            let url = format!("https://github.com/acme/api/blob/main/{text}");
+            assert!(matches!(check(&url, text, &none()), LinkDecision::Open { .. }), "{text}");
+        }
+        // On an untrusted host the confirm still offers "Don't ask again".
+        let c = confirm("https://git.acme.test/api/README.md", "README.md");
+        assert!(c.warnings.is_empty());
+        assert!(c.can_trust);
+        // With a scheme or a path, the first part is still read as a host.
+        assert_eq!(text_host("https://evil.md/x"), Some("evil.md".into()));
+        assert_eq!(text_host("evil.rs/login"), Some("evil.rs".into()));
+        assert_eq!(text_host("github.com"), Some("github.com".into()));
     }
 }

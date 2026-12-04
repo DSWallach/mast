@@ -184,6 +184,9 @@ fn the_space_status_section_has_four_states() {
     assert!(matches!(SpaceStatusView::of(edition), Some(SpaceStatusView::Normal { .. })));
     edition.space_status = Some(mast_proto::briefing::SpaceStatusSection { artifact: None, summary: NO_STATUS_YET.into(), project_lines: vec![] });
     assert_eq!(SpaceStatusView::of(edition), Some(SpaceStatusView::NotYet));
+    // Normal has no card title: the section heading already says "Space status".
+    let normal = SpaceStatusView::Normal { summary: "s".into(), project_lines: vec![], artifact: None };
+    assert_eq!(normal.title(), None);
     edition.space_status = None;
     assert_eq!(SpaceStatusView::of(edition), None);
     for (state, title) in [
@@ -191,7 +194,7 @@ fn the_space_status_section_has_four_states() {
         (SpaceStatusView::Off, "The Space Manager is off"),
         (SpaceStatusView::Invalid, "The Space status record can't be read"),
     ] {
-        assert_eq!(state.title(), title);
+        assert_eq!(state.title(), Some(title));
         assert!(!state.body().is_empty());
     }
 }
@@ -227,4 +230,62 @@ fn a_task_ask_names_its_task_not_the_space_status() {
     assert_eq!(view.asks[0].source.as_deref(), Some("Space status"), "a status ask keeps its chip");
     assert_eq!(view.asks[2].source.as_deref(), Some("Overnight watchdog"));
     assert!(!view.asks[2].soft);
+}
+
+#[test]
+fn the_day_arrows_step_from_a_day_with_no_edition() {
+    let d = |day| NaiveDate::from_ymd_opt(2026, 12, day).unwrap();
+    // Newest first, with no edition on the 2nd.
+    let dates = [d(4), d(3), d(1)];
+    assert_eq!(neighbour_days(&dates, Some(d(3))), (Some(d(1)), Some(d(4))));
+    assert_eq!(neighbour_days(&dates, Some(d(2))), (Some(d(1)), Some(d(3))));
+    assert_eq!(neighbour_days(&dates, Some(d(4))), (Some(d(3)), None));
+    assert_eq!(neighbour_days(&dates, Some(d(1))), (None, Some(d(3))));
+    assert_eq!(neighbour_days(&dates, None), (None, None));
+}
+
+#[test]
+fn the_page_wakes_within_a_minute_and_just_after_midnight() {
+    assert_eq!(ms_until_refresh(9, 0, 0), MAX_WAIT_MS);
+    assert_eq!(ms_until_refresh(23, 59, 50), 11_000);
+    assert_eq!(ms_until_refresh(0, 0, 0), MAX_WAIT_MS);
+    assert!(ms_until_greeting_changes(17, 0, 0).min(MAX_WAIT_MS) <= MAX_WAIT_MS);
+}
+
+#[test]
+fn section_selectors_carry_the_device() {
+    let a = selector_key(&mast_proto::briefing::TaskRef::new("laptop", "t1").key());
+    let b = selector_key(&mast_proto::briefing::TaskRef::new("desktop", "t1").key());
+    assert_ne!(a, b);
+    assert_eq!(a, "laptop-t1");
+}
+
+#[test]
+fn quiet_tasks_are_listed_as_separate_phrases() {
+    let device_name = names;
+    let view = edition_view(&fixtures::space(), &ctx(&device_name, Some("Mast")));
+    let quiet = view.quiet.unwrap();
+    assert_eq!(quiet.phrases, ["Codespace watcher \u{b7} 42 runs \u{b7} no stalls found", "Scheduler smoke test \u{b7} 1 run \u{b7} passed"]);
+}
+
+#[test]
+fn a_space_ask_on_global_names_its_space_and_soft_asks_explain_their_buttons() {
+    let mut reply = fixtures::global();
+    let edition = reply.edition.as_mut().unwrap();
+    let row = edition.spaces[0].clone();
+    let mut soft = edition.asks[0].clone();
+    soft.key = "parsed-space-ask".into();
+    soft.card = None;
+    soft.source = mast_proto::briefing::AskSource::Parsed {
+        task: mast_proto::briefing::TaskRef::new(fixtures::LAPTOP, "not-a-global-task"),
+    };
+    edition.asks.insert(0, soft);
+    edition.spaces[0].ask_keys.push("parsed-space-ask".into());
+    let device_name = names;
+    let view = edition_view(&reply, &ctx(&device_name, None));
+    let ask = &view.asks[0];
+    assert!(ask.soft);
+    assert_eq!(ask.source.as_deref(), Some(row.space_name.as_str()));
+    assert!(!ask.action_hint.contains("Answer it from its Needs you card"), "{}", ask.action_hint);
+    assert!(ask.action_hint.contains("no Needs you card"));
 }

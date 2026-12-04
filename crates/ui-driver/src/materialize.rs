@@ -914,6 +914,9 @@ pub(crate) async fn materialize_engine(
     if world.preset == SmallWorld::REPARENT {
         seed_reparent(core, &client, world).await?;
     }
+    if world.preset == SmallWorld::BRIEFING {
+        seed_briefing(core, world)?;
+    }
     materialize_feature_data(scratch, world, core, &client).await
 }
 
@@ -1048,6 +1051,32 @@ async fn seed_space_manager(
         })
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// The `briefing` preset: the P3 Space fixture edition, moved to Space 0 with this device as its
+/// home and dated today in this device's zone, so the rail, Global and the Space page all show it.
+fn seed_briefing(core: &EngineCore, world: &SmallWorld) -> Result<(), String> {
+    use mast_proto::briefing::{BriefingScope, BriefingSettings};
+    let mut edition = mast_ui::briefing::fixtures::space().edition.ok_or("the Space fixture has no edition")?;
+    let scope = BriefingScope::Space {
+        home_device_id: core.workspace.device_id().to_owned(),
+        space_id: world.spaces[0].id.clone(),
+    };
+    let tz = mast_engine::briefing_sync::local_tz();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or(world.clock_ms);
+    edition.briefing = scope.clone();
+    edition.edition_date = mast_engine::briefing_sync::date_in(now_ms, tz);
+    edition.timezone = tz.name().to_owned();
+    let settings = BriefingSettings {
+        enabled: true,
+        include_in_global: true,
+        timezone: Some(tz.name().to_owned()),
+        ..BriefingSettings::new(scope)
+    };
+    mast_engine::briefing_sync::seed_edition(&core.workspace, &settings, &edition)
 }
 
 /// The `roles-outline-c` preset's Chats: each joins its item, then records its launch role.

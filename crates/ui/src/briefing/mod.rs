@@ -75,6 +75,9 @@ pub struct BriefingPage {
     fetch: Option<Task<()>>,
     /// Re-renders the page when the greeting's hour boundary passes.
     greeting_timer: Option<Task<()>>,
+    /// Re-reads the edition every minute and just after local midnight, so
+    /// an open page moves to the new day's edition on its own.
+    refresh_timer: Option<Task<()>>,
     _observe: Option<gpui::Subscription>,
 }
 
@@ -100,6 +103,7 @@ impl BriefingPage {
         page._observe = Some(observe);
         page.refresh(cx);
         page.schedule_greeting(cx);
+        page.schedule_refresh(cx);
         page
     }
 
@@ -124,6 +128,7 @@ impl BriefingPage {
             fixed_hour: None,
             fetch: None,
             greeting_timer: None,
+            refresh_timer: None,
             _observe: None,
         }
     }
@@ -157,6 +162,7 @@ impl BriefingPage {
         self.refresh(cx);
     }
 
+    /// Take the saved trusted hosts again (the page holds its own copy).
     pub fn set_trusted_hosts(&mut self, hosts: Vec<String>) {
         self.trusted_hosts = hosts;
     }
@@ -217,11 +223,31 @@ impl BriefingPage {
         cx.notify();
     }
 
+    /// Re-read the edition every minute and just after local midnight. The
+    /// engine pushes no briefing changes, so this is how an open page picks
+    /// up new runs and, at the rollover, today's edition. Skipped while a
+    /// read is still in flight.
+    fn schedule_refresh(&mut self, cx: &mut Context<Self>) {
+        let (hour, minute, second) = view::local_hour(chrono::Utc::now());
+        let wait = view::ms_until_refresh(hour, minute, second);
+        self.refresh_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(wait)).await;
+            this.update(cx, |page, cx| {
+                if !page.loading {
+                    page.refresh(cx);
+                }
+                page.schedule_refresh(cx);
+            })
+            .ok();
+        }));
+    }
+
     /// Re-render when the greeting's hour boundary (05:00, 12:00, 17:00)
-    /// passes, so it changes on its own.
+    /// passes, so it changes on its own. The wait is capped at a minute so a
+    /// timer that slept through a suspend can't leave a stale greeting.
     fn schedule_greeting(&mut self, cx: &mut Context<Self>) {
         let (hour, minute, second) = view::local_hour(chrono::Utc::now());
-        let wait = view::ms_until_greeting_changes(hour, minute, second);
+        let wait = view::ms_until_greeting_changes(hour, minute, second).min(view::MAX_WAIT_MS);
         self.greeting_timer = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(std::time::Duration::from_millis(wait)).await;
             this.update(cx, |page, cx| {

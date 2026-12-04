@@ -1,0 +1,55 @@
+# Daily Briefing P3 (mockups 1 A, 3 A, 4 B) on the embedded engine. The briefing world seeds engine
+# data only: Space 0's briefing settings (on, in Global) and today's edition in the shape of the P3
+# Space fixture (a failed cleanup, a report with three links, two quiet tasks). Briefing writes stay
+# off, so no sync pass replaces it. No view state is seeded: every step below is a UI action.
+name: daily-briefing-p3
+world: { preset: briefing, seed: 1 }
+screenshot: every-step
+steps:
+  - settle
+  - expect:
+      visible: "#briefing-rail-global"
+      timeout_ms: 15000
+    criterion: DB-P3-1.rail-row
+    caption: The Overview rail shows the Global "Briefing" row with today's date.
+  - click: "#briefing-rail-global"
+    caption: Open the Global briefing.
+  - expect:
+      visible: "#briefing-space-space-910a2dec89025cc1"
+      timeout_ms: 10000
+    criterion: DB-P3-1.global-space-row
+    caption: Global lists the opted-in Space as a row.
+  - click: "#briefing-space-space-910a2dec89025cc1"
+    caption: Open the Space's briefing from its Global row.
+  - expect:
+      visible: "#briefing-quiet"
+      within: "#briefing-quiet"
+      text: "Codespace watcher"
+      timeout_ms: 10000
+    criterion: DB-P3-3.quiet-line
+    caption: The Quiet line names both quiet tasks, each its own phrase.
+  - expect: { not_visible: "#briefing-section-dev-laptop-quiet-watch" }
+  - click: "#briefing-quiet"
+    caption: Click the Quiet row itself (no Show button; mockup 3 A).
+  - expect:
+      visible: "#briefing-section-dev-laptop-quiet-watch"
+      timeout_ms: 5000
+    criterion: DB-P3-3.quiet-whole-row-click
+    caption: Clicking anywhere on the Quiet row expands it to the quiet tasks' slim rows.
+  - click: "#briefing-section-dev-laptop-nudger"
+    caption: Open the Build-queue nudger's report.
+  - expect:
+      visible: "#briefing-link-dev-laptop-nudger-1"
+      within: "#briefing-link-dev-laptop-nudger-1"
+      text: "intranet status"
+      timeout_ms: 5000
+    caption: The report lists its links.
+  - click: "#briefing-link-dev-laptop-nudger-1"
+    caption: Click the link to a host that isn't trusted.
+  - expect:
+      visible: "#briefing-link-confirm"
+      within: "#briefing-link-confirm"
+      text: "intranet.acme.test"
+      timeout_ms: 5000
+    criterion: DB-P3-4.link-confirm
+    caption: The link doesn't open; the confirm (mockup 4 B) names the real host first.

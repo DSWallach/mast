@@ -1513,6 +1513,17 @@ pub fn global_edition_for_space(workspace: &WorkspaceHost, space_id: &str, date:
     edition
 }
 
+/// For the ui driver: store a Space's settings and one edition as the home
+/// device's sync pass would, with briefing writes left off.
+#[cfg(feature = "ui-driver-hooks")]
+pub fn seed_edition(workspace: &WorkspaceHost, settings: &BriefingSettings, edition: &BriefingEdition) -> Result<(), String> {
+    workspace.seed_briefing_row(KIND_BRIEFING_SETTINGS, &settings.scope.key(), BTreeMap::new(), settings)?;
+    let (key, day_key) = (edition.briefing.key(), date_key(edition.edition_date));
+    let ix = index(&[(IX_BRIEFING, key.as_str()), (IX_DATE, day_key.as_str())]);
+    workspace.seed_briefing_row(KIND_BRIEFING_EDITION, &BriefingEdition::row_key(&edition.briefing, edition.edition_date), ix, edition)?;
+    Ok(())
+}
+
 /// A Space's stored edition for `date` (today in its zone when `None`).
 pub fn space_edition(workspace: &WorkspaceHost, space_id: &str, date: Option<NaiveDate>, now: i64) -> Result<Option<BriefingEdition>, String> {
     let key = format!("space:{space_id}");

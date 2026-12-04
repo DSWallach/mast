@@ -2607,6 +2607,19 @@ impl WorkspaceHost {
         self.mutate(|doc| doc.put_briefing_row(kind, id, index, value).map_err(|error| error.to_string()))
     }
 
+    /// Write a briefing row while briefing writes are off, so the ui driver
+    /// can seed editions that no sync pass will overwrite.
+    #[cfg(feature = "ui-driver-hooks")]
+    pub fn seed_briefing_row<T: serde::Serialize>(
+        &self,
+        kind: &str,
+        id: &str,
+        index: std::collections::BTreeMap<String, serde_json::Value>,
+        value: &T,
+    ) -> Result<bool, String> {
+        self.mutate(|doc| doc.put_briefing_row(kind, id, index, value).map_err(|error| error.to_string()))
+    }
+
     /// Delete a briefing row and its parts. `false` when it was not live,
     /// or while briefing writes are off.
     pub(crate) fn delete_briefing_row(&self, kind: &str, id: &str) -> bool {

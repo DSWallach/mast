@@ -91,7 +91,7 @@ fn the_feed_cap_gap_row_draws_when_the_section_opens(cx: &mut TestAppContext) {
         let section = view.sections.iter().find(|s| s.name == "Overnight watchdog").unwrap();
         (section.key.clone(), section.task.task_id.clone())
     });
-    let gap = format!("briefing-gap-{task_id}").leak();
+    let gap = format!("briefing-gap-{}", super::view::selector_key(&key)).leak();
     assert!(cx.debug_bounds(gap).is_none(), "closed sections hide their runs");
     page.update(cx, |p, cx| p.toggle_section(&key, cx));
     cx.run_until_parked();
@@ -144,7 +144,7 @@ fn a_digest_body_renders_as_markdown_and_its_links_are_checked(cx: &mut TestAppC
     assert!(runs.iter().all(|r| !r.text.contains('<')), "no tag is left as text: {runs:?}");
     assert!(runs.iter().any(|r| r.style.link.as_deref() == Some("https://ci.internal.example/queue")));
 
-    let selector = format!("briefing-body-{task_id}").leak();
+    let selector = format!("briefing-body-{}", super::view::selector_key(&key)).leak();
     assert!(cx.debug_bounds(selector).is_none());
     page.update(cx, |p, cx| p.toggle_section(&key, cx));
     cx.run_until_parked();
