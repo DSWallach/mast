@@ -1230,6 +1230,7 @@ fn remote_wrapper_and_ambiguous_outcomes_fail_without_a_cargo_exit() {
         ("infrastructure log", "build log"),
         ("infrastructure cwd", "build directory"),
         ("infrastructure cargo-unavailable", "Cargo on PATH"),
+        ("infrastructure slot-moved", "slot checkout changed mid-job"),
         ("exit 126", "exit 126 is ambiguous"),
         ("exit 127", "exit 127 is ambiguous"),
         ("infrastructure ambiguous-exit-126", "exit 126 is ambiguous"),

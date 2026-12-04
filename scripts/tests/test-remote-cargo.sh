@@ -70,11 +70,15 @@ list) echo a; echo b; echo c ;;
 list0) ;;
 listfail) echo a; exit 1 ;;
 mixed) echo "test result: FAILED. 4 passed; 2 failed; 1 ignored; 0 measured" ;;
+movelist) git update-ref -m "by hand" --no-deref HEAD "$2"; echo a; echo b ;;
+clean) git clean -fdq; echo "test result: ok. 1 passed" ;;
+untracked) echo new > made-by-the-job; echo "test result: ok. 1 passed" ;;
+movehead) git update-ref -m "by hand" --no-deref HEAD "$2"; git update-ref -m "by hand" --no-deref HEAD "$3"; echo "test result: ok. 1 passed" ;;
 esac
 EOF
 chmod +x "$tmp"/bin/* "$tmp/home/.cargo/bin/cargo"
 [ -n "${RC_SH:-}" ] && ln -s "$(command -v "$RC_SH")" "$tmp/bin/sh"
-export PATH="$tmp/bin:$PATH" HOME="$tmp/home" FAKE_CARGO_DIR="$tmp" \
+export PATH="$tmp/bin:$PATH" HOME="$tmp/home" FAKE_CARGO_DIR="$tmp" REMOTE_CARGO_DIR_LOCK_PREFIX="$tmp/dir-" \
     REMOTE_CARGO_QUIET_LOCK="$tmp/initial-quiet.lock"
 
 rc() { ${RC_SH:-sh} "$script" "$@"; }
@@ -457,8 +461,10 @@ mkdir -p "$HOME/Work/repo"
 G init -q; G commit -q --allow-empty -m one; one=$(G rev-parse HEAD); G commit -q --allow-empty -m two; two=$(G rev-parse HEAD)
 rm -rf "$HOME/Work/mast-wt-build-a" "$HOME/Work/mast-slot-a.env"
 head_of() { git -C "$HOME/Work/mast-wt-build-a" rev-parse HEAD; }
-co() { # co <sha> <name> <cargo word>
-    rc start --admit --checkout Work/repo "$1" Work/mast-target-a 1 h Work/mast-wt-build-a a "$2" -- cargo "$3"
+co() { # co <sha> <name> <cargo args...>
+    cosha=$1 coname=$2
+    shift 2
+    rc start --admit --checkout Work/repo "$cosha" Work/mast-target-a 1 h Work/mast-wt-build-a a "$coname" -- cargo "$@"
 }
 check "an admitted start creates the missing slot checkout" 0 "started" -- co "$one" $tag-co1 sleep
 [ "$(head_of)" = "$one" ] && pass "the checkout is at the job's commit" || fail "the checkout is not at the job's commit"
@@ -527,6 +533,168 @@ check "select refuses to move a busy slot" 1 "slot a busy" -- sel "$one"
 [ "$(head_of)" = "$three" ] && pass "a refused select left the busy tree alone" || fail "select moved a busy slot"
 check "stop the busy job" 0 "stopped" -- rc stop h $tag-sel1
 check "select refuses a commit the host lacks" 1 "is not on this host" -- sel 0123456789012345678901234567890123456789
+
+# Checkout guard: while a job runs, its slot checkout cannot be moved by hand or under another slot
+# name, a move that gets through anyway stops the job with a clear result, and every move is named.
+WT=$HOME/Work/mast-wt-build-a
+gfile=$(git -C "$WT" rev-parse --absolute-git-dir)/index.lock
+check "start a guarded job" 0 "started" -- co "$one" $tag-g1 sleep
+grep -q "^remote-cargo $tag-g1 slot=a owner=macbook since=" "$gfile" && pass "the running job holds the checkout guard" \
+    || fail "no guard for the running job: $(cat "$gfile" 2>&1)"
+check "the start receipt names the guard" 0 "start.guard=$gfile" -- rc receipt h $tag-g1
+out=$(git -C "$WT" checkout -q --detach "$two" 2>&1) && fail "a raw checkout moved a running job's checkout" \
+    || case $out in (*index.lock*) pass "a raw checkout is refused while the job runs" ;; (*) fail "a raw checkout failed oddly: $out" ;; esac
+git -C "$WT" reset -q --hard "$two" > /dev/null 2>&1 && fail "a raw reset --hard moved a running job's checkout" \
+    || pass "a raw reset --hard is refused while the job runs"
+git -C "$WT" switch -q --detach "$two" > /dev/null 2>&1 && fail "a raw switch moved a running job's checkout" \
+    || pass "a raw switch is refused while the job runs"
+[ "$(head_of)" = "$one" ] && pass "the running job's checkout did not move" || fail "the running job's checkout moved"
+git -C "$WT" status --porcelain > /dev/null 2>&1 && pass "git status still works in a guarded checkout" || fail "the guard broke git status"
+for ro in "rev-parse HEAD" "rev-parse --short=12 HEAD" "describe --always --dirty" "diff --quiet HEAD" "diff --stat" "ls-files" "log -1 --format=%H" "symbolic-ref --quiet HEAD" "show --stat HEAD"; do
+    out=$(git -C "$WT" $ro 2>&1); rc_ro=$?
+    case $out in *index.lock*) fail "read-only git $ro hit the guard: $out" ;; *) [ $rc_ro -le 1 ] && pass "read-only git $ro works under the guard" || fail "read-only git $ro failed ($rc_ro): $out" ;; esac
+done
+check "a select under another slot name cannot move it" 1 "held by running job $tag-g1" -- \
+    rc select --checkout Work/repo "$two" Work/mast-target-a 1 h Work/mast-wt-build-a z - -- cargo list
+check "a plain start under another slot name cannot move it" 1 "held by running job $tag-g1" -- \
+    rc start --checkout Work/repo "$two" Work/mast-target-a 1 h Work/mast-wt-build-a z $tag-g2 -- cargo ok
+check "a plain start without a checkout cannot share it" 1 "held by running job $tag-g1" -- \
+    rc start h "$WT" z $tag-g3 -- cargo ok
+[ "$(head_of)" = "$one" ] && pass "the aliased starts did not move the checkout" || fail "an aliased start moved the checkout"
+check "the guarded job still runs" 0 running -- rc status h $tag-g1
+check "stop the guarded job" 0 "stopped" -- rc stop h $tag-g1
+[ ! -e "$gfile" ] && pass "a stopped job releases its guard" || fail "a stopped job left its guard: $(cat "$gfile")"
+check "an untouched job's receipt says so" 0 "done.checkout=unchanged" -- rc receipt h $tag-g1
+git -C "$WT" reflog -1 --format=%gs | grep -q "^remote-cargo start $tag-g1 slot=a: moving from " \
+    && pass "the reflog names the job that moved the checkout" || fail "unnamed reflog entry: $(git -C "$WT" reflog -1 --format=%gs)"
+grep -q "slot=a dir=$WT from=.* to=$one job=$tag-g1 via=start" "$HOME/Work/mast-slot-checkouts.log" \
+    && pass "the checkout log attributes the move" || fail "no checkout log line for $tag-g1"
+
+# A move that gets through (reset --soft, update-ref: no index lock) is caught by the watcher.
+export REMOTE_CARGO_WATCH_SECS=1
+check "start a job to move under" 0 "started" -- co "$one" $tag-mv1 sleep
+git -C "$WT" reset -q --soft "$two"
+check "the watcher stops a job whose checkout moved" 1 "infrastructure slot-moved" -- rc wait h $tag-mv1 20s
+check "wait shows the move" 1 "slot checkout changed mid-job (was $one, now $two)" -- rc wait h $tag-mv1 5s
+check "the receipt records the move" 0 "done.checkout=moved" -- rc receipt h $tag-mv1
+check "the receipt keeps the cargo exit" 0 "done.cargo_exit=143" -- rc receipt h $tag-mv1
+check "the receipt names the move" 0 "done.moved_by=reset: moving to $two" -- rc receipt h $tag-mv1
+grep -q "reset: moving to $two" "/tmp/$tag-mv1.moved" && pass "the move report lists the reflog entry" \
+    || fail "the move report misses the reflog entry: $(cat "/tmp/$tag-mv1.moved")"
+[ ! -e "$gfile" ] && pass "a moved job releases its guard" || fail "a moved job left its guard"
+kill -KILL "$(cat "$tmp/sleep.pid")" 2>/dev/null
+# A move back to the same commit during the job is still a move; the end check catches it too.
+export REMOTE_CARGO_WATCH_SECS=1000
+check "start a job that rewrites HEAD to the same commit" 0 "started" -- co "$two" $tag-mv2 movehead "$one" "$two"
+check "the end check fails it" 1 "infrastructure slot-moved" -- rc wait h $tag-mv2 20s
+check "it reports was and now" 0 "slot checkout changed mid-job (was $two, now $two)" -- cat /tmp/$tag-mv2.log
+check "the receipt keeps cargo's own exit" 0 "done.cargo_exit=0" -- rc receipt h $tag-mv2
+check "the receipt names the last move" 0 "done.moved_by=by hand" -- rc receipt h $tag-mv2
+unset REMOTE_CARGO_WATCH_SECS
+check "audit marks the move remote-cargo did not make" 0 "! HEAD@" -- rc audit h Work/mast-wt-build-a a 5
+check "audit shows remote-cargo moves" 0 "  HEAD@" -- rc audit h Work/mast-wt-build-a a 10
+check "audit shows the checkout log" 0 "job=$tag-mv2 via=start" -- rc audit h Work/mast-wt-build-a a 10
+check "audit shows an idle slot unguarded" 0 "guard: none" -- rc audit h Work/mast-wt-build-a a 5
+
+# A guard left by a job that died is cleared by the next start; a lock git holds is not touched.
+check "start a job to lose with its guard" 0 "started" -- co "$two" $tag-gl sleep
+sleep 1
+kill -KILL "$(cat "/tmp/$tag-gl.pid")"; kill -KILL "$(cat "$tmp/sleep.pid")" 2>/dev/null
+sleep 1
+[ -e "$gfile" ] && pass "a killed runner leaves its guard" || fail "the killed runner's guard vanished"
+check "the next start clears a dead job's guard" 0 "started" -- co "$three" $tag-gl2 ok
+check "wait gl2" 0 "exit 0" -- rc wait h $tag-gl2 20s
+grep -q "stale-guard-cleared dir=$WT job=$tag-gl" "$HOME/Work/mast-slot-checkouts.log" \
+    && pass "the cleared guard is logged" || fail "the cleared guard is not logged"
+: > "$gfile"
+check "a lock git holds refuses the start" 1 "a git operation holds $gfile" -- co "$one" $tag-gl3 ok
+[ -e "$gfile" ] && pass "git's own lock is left alone" || fail "a foreign index.lock was removed"
+[ ! -e "/tmp/$tag-gl3.pid" ] && pass "a guard refusal leaves no pid file" || fail "a guard refusal left a pid file"
+rm -f "$gfile"
+check "a job outside a linked worktree is unwatched" 0 "done.checkout=unwatched" -- rc receipt h $tag-ok
+
+# Two slot names on one directory. The directory lock keeps a second name out while a start is between
+# its checkout and its guard; a start whose checkout was moved there anyway fails, never building the
+# wrong commit; and real concurrent starts under both names only ever run their own commit.
+dl="$REMOTE_CARGO_DIR_LOCK_PREFIX$(printf %s "$(cd "$WT" && pwd -P)" | cksum | cut -d" " -f1).lock"
+( exec 4> "$dl"; "$REAL_FLOCK" 4; sleep 3 ) &
+dlp=$!
+sleep 0.5
+before=$(head_of)
+export REMOTE_CARGO_DIR_LOCK_WAIT=1
+check "a start under another slot name waits out the directory lock" 1 "slot z lock timeout: another slot name is starting in $WT" -- \
+    rc start --checkout Work/repo "$one" Work/mast-target-a 1 h Work/mast-wt-build-a z $tag-al1 -- cargo ok
+check "so does a select under another slot name" 1 "lock timeout: another slot name is starting in $WT" -- \
+    rc select --checkout Work/repo "$one" Work/mast-target-a 1 h Work/mast-wt-build-a z - -- cargo list
+unset REMOTE_CARGO_DIR_LOCK_WAIT
+[ "$(head_of)" = "$before" ] && pass "neither moved the checkout" || fail "a start under another name moved a locked checkout"
+wait "$dlp"
+mkdir -p "$tmp/gitmove"
+realgit=$(command -v git)
+cat > "$tmp/gitmove/git" <<EOF
+#!/bin/sh
+# git, then (once the slot checkout is done) the move a racing start under another slot name would make.
+"$realgit" "\$@"; r=\$?
+case " \$* " in (*" checkout --detach --force "*) [ -z "\${RC_TEST_MOVE_TO:-}" ] || "$realgit" -C "\$RC_TEST_MOVE_DIR" update-ref -m "alias z" --no-deref HEAD "\$RC_TEST_MOVE_TO" ;; esac
+exit \$r
+EOF
+chmod +x "$tmp/gitmove/git"
+savepath=$PATH
+PATH="$tmp/gitmove:$PATH" RC_TEST_MOVE_TO=$one RC_TEST_MOVE_DIR=$WT
+export PATH RC_TEST_MOVE_TO RC_TEST_MOVE_DIR
+check "a start whose checkout moved before its guard fails" 1 "infrastructure slot-checkout-mismatch: slot checkout $WT not at requested sha (want $two, have $one)" -- co "$two" $tag-al2 ok
+PATH=$savepath; export PATH; unset RC_TEST_MOVE_TO RC_TEST_MOVE_DIR
+[ ! -e "/tmp/$tag-al2.pid" ] && [ ! -e "/tmp/$tag-al2.log" ] && pass "the wrong-commit job never ran" || fail "the wrong-commit job ran"
+[ ! -e "$gfile" ] && pass "the failed start released its guard" || fail "the failed start kept its guard"
+check "select refuses a listing whose checkout moved under it" 1 "the checkout moved during the listing: slot checkout $WT not at requested sha (want $two, have $one)" -- \
+    rc select --checkout Work/repo "$two" Work/mast-target-a 1 h Work/mast-wt-build-a a - -- cargo movelist "$one"
+raced=0
+for i in 1 2 3 4 5 6; do
+    if [ $((i % 2)) = 1 ]; then sa=$one sz=$two; else sa=$two sz=$one; fi
+    co "$sa" $tag-r$i-a ok > "$tmp/race-a" 2>&1 &
+    rc start --checkout Work/repo "$sz" Work/mast-target-a 1 h Work/mast-wt-build-a z $tag-r$i-z -- cargo ok > "$tmp/race-z" 2>&1 &
+    wait
+    for j in a z; do
+        if [ $j = a ]; then want=$sa; else want=$sz; fi
+        case $(cat "$tmp/race-$j") in
+        (started*)
+            raced=$((raced + 1))
+            rc wait h $tag-r$i-$j 20s > /dev/null 2>&1
+            r=$(rc receipt h $tag-r$i-$j 2>&1)
+            case $r in (*"start.sha=$want"*"done.head_start=$want"*"done.checkout=unchanged"*) pass "race $i: $j ran its own commit" ;;
+            (*) fail "race $i: $j ran with the wrong commit: $r" ;; esac ;;
+        (*"busy"* | *"lock timeout"* | *"held by running job"*) pass "race $i: $j was refused cleanly" ;;
+        (*) fail "race $i: $j failed oddly: $(cat "$tmp/race-$j")" ;;
+        esac
+    done
+done
+[ "$raced" -ge 6 ] && pass "the races ran $raced jobs" || fail "only $raced race jobs ran"
+
+# A runner killed with SIGKILL cannot stop its watcher; the watcher sees the runner gone and leaves.
+export REMOTE_CARGO_WATCH_SECS=1
+check "start a job whose runner will be killed" 0 "started" -- co "$one" $tag-ow sleep
+sleep 1
+rp=$(cat "/tmp/$tag-ow.pid")
+kids=$(ps -o pid= --ppid "$rp")
+[ -n "$kids" ] && pass "the runner has a watcher" || fail "the runner has no children"
+kill -KILL "$rp"; kill -KILL "$(cat "$tmp/sleep.pid")" 2>/dev/null
+sleep 4
+left=
+for k in $kids; do if kill -0 "$k" 2>/dev/null; then left="$left $k"; fi; done
+[ -z "$left" ] && pass "the watcher exits once its runner is gone" || { fail "an orphan watcher still runs:$left"; kill $left 2>/dev/null; }
+unset REMOTE_CARGO_WATCH_SECS
+
+# git clean takes no index lock, so the guard cannot stop it: the end check reports removed untracked files.
+echo stray > "$WT/stray-at-start"
+check "start a job that runs git clean in its checkout" 0 "started" -- co "$one" $tag-cl clean
+check "the end check fails a cleaned checkout" 1 "infrastructure slot-moved" -- rc wait h $tag-cl 20s
+check "the log names the removed file" 0 "stray-at-start" -- cat "/tmp/$tag-cl.log"
+check "the receipt says what moved" 0 "done.moved_by=untracked files removed (git clean or another tool)" -- rc receipt h $tag-cl
+check "and keeps cargo's exit" 0 "done.cargo_exit=0" -- rc receipt h $tag-cl
+check "a job that only adds untracked files is fine" 0 "started" -- co "$one" $tag-ut untracked
+check "wait ut" 0 "exit 0" -- rc wait h $tag-ut 20s
+check "its receipt says unchanged" 0 "done.checkout=unchanged" -- rc receipt h $tag-ut
+rm -f "$WT/made-by-the-job"
 
 check "--checkout refuses a path outside HOME" 2 "Usage" -- rc start --checkout ../repo "$one" t 0 h wt a $tag-co6 -- cargo ok
 check "--checkout refuses an option-like commit" 2 "Usage" -- rc start --checkout Work/repo --force t 0 h wt a $tag-co7 -- cargo ok
