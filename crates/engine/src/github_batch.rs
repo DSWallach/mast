@@ -358,7 +358,7 @@ fn dedupe(targets: &mut Vec<Target>) {
 
 /// Split repositories so no call carries more than `MAX_TARGETS_PER_CALL`
 /// targets; one repository's targets may span calls.
-fn chunk_targets<'a>(repos: Vec<(&'a RepoId, Vec<Target>)>) -> Vec<Vec<(&'a RepoId, Vec<Target>)>> {
+fn chunk_targets(repos: Vec<(&RepoId, Vec<Target>)>) -> Vec<Vec<(&RepoId, Vec<Target>)>> {
     let mut chunks = Vec::new();
     let mut current: Vec<(&RepoId, Vec<Target>)> = Vec::new();
     let mut count = 0;
