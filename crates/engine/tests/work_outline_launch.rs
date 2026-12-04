@@ -2897,7 +2897,11 @@ async fn automatic_handoff_retries_rejected_first_turn_on_same_successor() {
     assert!(commands.iter().any(|command| command.status == mast_doc::SessionCommandStatus::Applied));
     let logical_message = derive_id(&pending.operation_id, roles::MESSAGE);
     assert_eq!(successor.doc().read_entries().unwrap().iter().filter(|entry| entry.id == logical_message).count(), 1);
-    assert_eq!(rig.mock.turns().iter().filter(|turn| turn.prompt.contains("coordinator hand-off")).count(), 1);
+    // The role commits when the successor's command is applied; the harness
+    // records the turn once the spawned driver starts it.
+    let hand_off_turns = || rig.mock.turns().iter().filter(|turn| turn.prompt.contains("coordinator hand-off")).count();
+    wait_for(|| hand_off_turns() >= 1, "the successor's hand-off turn to start").await;
+    assert_eq!(hand_off_turns(), 1);
     rig.core.shutdown().await;
 }
 
