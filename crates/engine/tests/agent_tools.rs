@@ -8926,7 +8926,9 @@ async fn a_prompt_steered_into_a_parked_run_is_numbered_before_the_agent_can_act
 
     // Turn one changes nothing, then parks.
     rig.core.doc_host.queue_command(CHAT, run_command("turn one", &rig.space_path)).unwrap();
-    wait_for(|| rig.harness.spawns.lock().unwrap().len() == 1 && status_is(mast_proto::SessionStatus::Working), "turn one").await;
+    // The run's feed too: Working can be published before the harness stores it.
+    wait_for(|| rig.harness.spawns.lock().unwrap().len() == 1 && status_is(mast_proto::SessionStatus::Working)
+        && warm.feed.lock().unwrap().is_some(), "turn one").await;
     feed_done();
     wait_for(|| status_is(mast_proto::SessionStatus::Idle), "the park").await;
     // The agent's first state-changing call completes the instant the harness is
@@ -11532,6 +11534,10 @@ async fn a_finished_watched_job_wakes_the_chat_and_clears_its_waiting_state() {
     rig.core.workspace.create_chat(chat, Some(SPACE), Some(&rig.core.device_id), None, None).unwrap();
     let lease = rig.core.sessions.agent_tokens().mint(chat, "job-wake", SPACE, &rig.core.device_id);
     let name = format!("jobwake-{}", unique_key("n"));
+    // A claim marks the job as registered and running: with no trace at all a
+    // local job counts as lost after a few probes, which a loaded host can
+    // reach before this test writes the receipt.
+    std::fs::write(format!("/tmp/{name}.claim"), "running\n").unwrap();
     let reply = tool(
         &rig,
         lease.token(),
@@ -11550,7 +11556,9 @@ async fn a_finished_watched_job_wakes_the_chat_and_clears_its_waiting_state() {
     std::fs::write(format!("/tmp/{name}.done"), "name=x\nexit=0\n").unwrap();
     wait_for(|| wake_count(&rig, chat, &id) == 1, "the job-finish wake").await;
     wait_for(|| mast_engine::agent_tools::chat_job_waits(chat).is_empty(), "the waiting state to clear").await;
+    assert!(!wake_text_of(&rig, chat, &id).unwrap().contains("is lost"), "the job finished, it was not lost");
     let _ = std::fs::remove_file(format!("/tmp/{name}.done"));
+    let _ = std::fs::remove_file(format!("/tmp/{name}.claim"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -12024,11 +12032,16 @@ async fn a_chat_may_have_only_a_few_commands_running_but_can_still_attach_to_the
     configure_command_chat(&rig, CHAT, command_config(true, false, SandboxLevel::WorkspaceWrite));
     let lease = rig.core.sessions.agent_tokens().mint(CHAT, "run-limit", SPACE, &rig.core.device_id);
     let keys: Vec<String> = (0..4).map(|i| unique_key(&format!("limit-{i}"))).collect();
-    for key in &keys {
-        tool(&rig, lease.token(), "run_command", json!({ "idempotencyKey": key, "command": "sleep 2" })).await.unwrap();
+    // Each command runs until the test removes its gate: a fixed sleep can end
+    // before the fifth start on a loaded host.
+    let gate = |i: usize| std::path::Path::new(&rig.space_path).join(format!("limit-gate-{i}"));
+    for (i, key) in keys.iter().enumerate() {
+        std::fs::write(gate(i), "").unwrap();
+        let command = format!("while [ -e '{}' ]; do sleep 0.05; done", gate(i).display());
+        tool(&rig, lease.token(), "run_command", json!({ "idempotencyKey": key, "command": command })).await.unwrap();
     }
     let extra = unique_key("limit-extra");
-    let refused = tool(&rig, lease.token(), "run_command", json!({ "idempotencyKey": extra, "command": "sleep 2" })).await.unwrap_err();
+    let refused = tool(&rig, lease.token(), "run_command", json!({ "idempotencyKey": extra, "command": "true" })).await.unwrap_err();
     assert!(refused.contains("already has 4 commands running") && refused.contains("limit is 4"), "{refused}");
     // Runs in another runs directory are not counted against this one.
     configure_command_chat(&elsewhere, CHAT, command_config(true, false, SandboxLevel::WorkspaceWrite));
@@ -12038,16 +12051,20 @@ async fn a_chat_may_have_only_a_few_commands_running_but_can_still_attach_to_the
     let unknown = tool(&rig, lease.token(), "command_status", json!({ "idempotencyKey": extra })).await.unwrap_err();
     assert!(unknown.contains("no run was started"), "{unknown}");
     // A repeat of a running command attaches to it instead of counting again.
-    let again = tool(&rig, lease.token(), "run_command", json!({ "idempotencyKey": keys[0], "command": "sleep 2" })).await.unwrap();
+    let again = tool(&rig, lease.token(), "run_command", json!({ "idempotencyKey": keys[0], "command": format!("while [ -e '{}' ]; do sleep 0.05; done", gate(0).display()) })).await.unwrap();
     assert_eq!(again["state"], "running");
     // Another chat is not held back by this one's runs.
     configure_command_chat(&rig, OTHER_CHAT, command_config(true, false, SandboxLevel::WorkspaceWrite));
     let other = rig.core.sessions.agent_tokens().mint(OTHER_CHAT, "run-limit-other", SPACE, &rig.core.device_id);
     tool(&rig, other.token(), "run_command", json!({ "idempotencyKey": unique_key("limit-other"), "command": "true" })).await.unwrap();
     // Once one finishes there is room again.
+    std::fs::remove_file(gate(0)).unwrap();
     let first = wake_message_id(CHAT, &keys[0]);
     wait_for(|| wake_count(&rig, CHAT, &first) == 1, "a command to finish").await;
     tool(&rig, lease.token(), "run_command", json!({ "idempotencyKey": extra, "command": "true" })).await.unwrap();
+    for i in 1..keys.len() {
+        std::fs::remove_file(gate(i)).unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
