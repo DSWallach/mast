@@ -97,3 +97,62 @@ fn the_feed_cap_gap_row_draws_when_the_section_opens(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(cx.debug_bounds(gap).is_some());
 }
+
+#[gpui::test]
+fn holding_enter_on_the_quiet_row_toggles_once(cx: &mut TestAppContext) {
+    let (page, cx) = page(cx, fixtures::space());
+    cx.update(|window, cx| page.read(cx).quiet_focus.clone().focus(window, cx));
+    cx.run_until_parked();
+    let press = |held: bool, cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            window.dispatch_event(
+                gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+                    keystroke: gpui::Keystroke::parse("enter").unwrap(),
+                    is_held: held,
+                    prefer_character_input: false,
+                }),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+    };
+    press(false, cx);
+    press(true, cx);
+    press(true, cx);
+    assert!(page.read_with(cx, |p, _| p.quiet_open), "key repeat is ignored");
+}
+
+#[gpui::test]
+fn a_digest_body_renders_as_markdown_and_its_links_are_checked(cx: &mut TestAppContext) {
+    let (page, cx) = page(cx, fixtures::space());
+    let (key, task_id, body) = page.read_with(cx, |p, cx| {
+        let view = p.view_model(cx).unwrap();
+        let section = view.sections.iter().find(|s| s.name == "Build-queue nudger").unwrap();
+        (section.key.clone(), section.task.task_id.clone(), section.body.clone().unwrap())
+    });
+    assert!(body.contains("<b>") && body.contains("<code>") && body.contains("](https://"), "the fixture carries markup");
+
+    // Raw HTML stays text (untrusted), Markdown emphasis and code are styled,
+    // and the link is a real link, not literal brackets.
+    let tree = crate::markdown::parser::parse_full(&body);
+    let text = format!("{tree:?}");
+    assert!(text.contains("<b>") && text.contains("<code>"), "raw HTML is kept as text: {text}");
+    assert!(!text.contains("**b**"), "emphasis is parsed: {text}");
+    assert!(text.contains("https://ci.internal.example/queue"), "the link is parsed: {text}");
+
+    let selector = format!("briefing-body-{task_id}").leak();
+    assert!(cx.debug_bounds(selector).is_none());
+    page.update(cx, |p, cx| p.toggle_section(&key, cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds(selector).is_some(), "the body draws through the Markdown renderer");
+
+    // A body link click goes through the page's link check: an unknown host asks first.
+    cx.update(|window, cx| {
+        let ui = page.update(cx, |p, cx| p.body_link_ui(cx));
+        let target = crate::markdown::render::LinkTarget::new("the queue", "https://ci.internal.example/queue");
+        crate::markdown::render::activate_link(target, crate::markdown::render::LinkAction::Primary, Some(&ui), window, cx);
+    });
+    cx.run_until_parked();
+    let confirm = page.read_with(cx, |p, _| p.confirm.clone()).expect("an unknown host asks before opening");
+    assert_eq!(confirm.host, "ci.internal.example");
+}

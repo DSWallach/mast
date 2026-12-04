@@ -400,6 +400,7 @@ fn row_kind_name(kind: &OutlineRowKind) -> &'static str {
         OutlineRowKind::Role(role) if role.kind.is_coordinator() => "coordinator",
         OutlineRowKind::Role(_) => "manager",
         OutlineRowKind::SpaceManager(_) => "space-manager",
+        OutlineRowKind::Briefing { .. } => "briefing",
         OutlineRowKind::Chat(_) => "chat",
         OutlineRowKind::Unassociated { .. } => "unassociated",
         OutlineRowKind::Notice { .. } => "notice",
@@ -504,6 +505,7 @@ pub(crate) struct OutlineView {
     /// Chat shown in the Overview's chat panel (row highlight).
     panel_chat: Option<String>,
     pinned_chats: HashSet<String>,
+    briefing_spaces: std::collections::BTreeMap<String, usize>,
     pinned_always_visible: bool,
     /// Owner of the drift confirmation and the revision comparison.
     shell: Option<WeakEntity<Shell>>,
@@ -628,6 +630,7 @@ impl OutlineView {
             details_key: None,
             panel_chat: None,
             pinned_chats: HashSet::new(),
+            briefing_spaces: Default::default(),
             pinned_always_visible: crate::settings::current(cx).pinned_always_visible,
             shell: None,
             attempt: None,
@@ -855,6 +858,20 @@ impl OutlineView {
         }
     }
 
+    /// Spaces with a Daily Briefing (and their open asks): each gets a
+    /// "Briefing" row first under its Space.
+    pub(crate) fn set_briefing_spaces(
+        &mut self,
+        spaces: std::collections::BTreeMap<String, usize>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.briefing_spaces != spaces {
+            self.briefing_spaces = spaces;
+            self.reflatten();
+            cx.notify();
+        }
+    }
+
     pub(crate) fn set_pinned_chats(&mut self, pins: HashSet<String>, cx: &mut Context<Self>) {
         if self.pinned_chats != pins {
             self.pinned_chats = pins;
@@ -904,6 +921,7 @@ impl OutlineView {
             show_hidden_spaces: self.show_hidden_spaces,
             compact_single_chat: self.compact_single_chat && !self.sidebar,
             combine_role_with_item: self.combine_role_with_item,
+            briefing_spaces: self.briefing_spaces.clone(),
             ..self.inputs.options.clone()
         };
         model::flatten(
@@ -1146,7 +1164,7 @@ impl OutlineView {
         }
     }
 
-    fn open_selected(&mut self, cx: &mut Context<Self>) {
+    fn open_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_editing() {
             cx.propagate();
             return;
@@ -1154,7 +1172,7 @@ impl OutlineView {
         let Some(row) = self.selected_row().cloned() else {
             return;
         };
-        self.open_row(&row, cx);
+        self.open_row(&row, window, cx);
     }
 
     /// ⌘I: open the selected item's Work Item Details (a compact row's
@@ -1182,7 +1200,7 @@ impl OutlineView {
         cx.emit(OutlineEvent::OpenDetails { space_id, item_id });
     }
 
-    fn open_row(&mut self, row: &OutlineRow, cx: &mut Context<Self>) {
+    fn open_row(&mut self, row: &OutlineRow, window: &mut Window, cx: &mut Context<Self>) {
         match &row.kind {
             // A compact row opens its Chat (the common action); Open Details
             // in its context menu reaches the item.
@@ -1213,6 +1231,15 @@ impl OutlineView {
             }),
             // Opens the chat, or starts it from the placeholder.
             OutlineRowKind::SpaceManager(sm) => self.open_space_manager(sm, cx),
+            // The Shell owns the Briefing route; open it after this update.
+            OutlineRowKind::Briefing { space_id, .. } => {
+                if let Some(shell) = self.shell.clone() {
+                    let target = crate::briefing::BriefingTarget::Space(space_id.clone());
+                    window.defer(cx, move |window, cx| {
+                        shell.update(cx, |shell, cx| shell.open_briefing(target, window, cx)).ok();
+                    });
+                }
+            }
             OutlineRowKind::Space { .. } | OutlineRowKind::Unassociated { .. } => {
                 if row.has_children {
                     let collapse = !row.collapsed;
@@ -3224,6 +3251,7 @@ impl OutlineView {
                 .into_any_element(),
             OutlineRowKind::Role(manager) => self.manager_body(&key, manager, paint.label, theme),
             OutlineRowKind::SpaceManager(sm) => self.render_space_manager_row_body(sm, theme, cx),
+            OutlineRowKind::Briefing { asks, .. } => crate::briefing::rail_body(&key, None, *asks, theme),
             OutlineRowKind::Item(item) if self.sidebar && !renaming => {
                 self.quiet_item_body(&key, item, paint.label, theme, cx)
             }
@@ -3616,7 +3644,7 @@ impl OutlineView {
                     {
                         cx.emit(OutlineEvent::OpenChatFromClick(chat_id));
                     } else {
-                        this.open_row(&open_row, cx);
+                        this.open_row(&open_row, window, cx);
                     }
                 } else if moved {
                     cx.emit(OutlineEvent::SelectionMoved);
@@ -4467,7 +4495,7 @@ impl Render for OutlineView {
             .on_action(
                 cx.listener(|this, _: &Collapse, _, cx| this.navigate(NavCommand::Collapse, cx)),
             )
-            .on_action(cx.listener(|this, _: &OpenSelected, _, cx| this.open_selected(cx)))
+            .on_action(cx.listener(|this, _: &OpenSelected, window, cx| this.open_selected(window, cx)))
             .on_action(
                 cx.listener(|this, _: &OpenDetailsSelected, _, cx| this.open_details_selected(cx)),
             )

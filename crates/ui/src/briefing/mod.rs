@@ -9,6 +9,7 @@
 pub mod fixtures;
 pub(crate) mod links;
 mod render;
+pub(crate) use render::rail_body;
 pub(crate) mod view;
 
 use std::collections::HashSet;
@@ -259,6 +260,20 @@ impl BriefingPage {
             links::LinkDecision::Confirm(confirm) => self.confirm = Some(confirm),
         }
         cx.notify();
+    }
+
+    /// Link routing for Markdown digest bodies: the renderer hands each click
+    /// (not Copy) to [`Self::activate_link`]; nothing reaches the opener directly.
+    fn body_link_ui(&self, cx: &mut Context<Self>) -> crate::markdown::render::LinkUi {
+        let page = cx.entity().downgrade();
+        crate::markdown::render::LinkUi {
+            source_session: None,
+            handler: std::rc::Rc::new(move |activation, _, cx| {
+                let target = &activation.target;
+                page.update(cx, |page, cx| page.activate_link(&target.original, &target.label, cx)).ok();
+                crate::markdown::render::LinkOutcome::Internal
+            }),
+        }
     }
 
     fn confirm_open(&mut self, trust: bool, cx: &mut Context<Self>) {

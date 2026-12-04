@@ -515,7 +515,7 @@ impl BriefingPage {
         list.children(runs.footer.clone().map(|f| muted(f, theme)))
     }
 
-    fn render_section(&self, section: &SectionView, slim: bool, theme: &Theme, layout: Density, cx: &mut Context<Self>) -> AnyElement {
+    fn render_section(&self, section: &SectionView, slim: bool, theme: &Theme, layout: Density, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let open = self.open_sections.contains(&section.key);
         let key = section.key.clone();
         let selector = format!("briefing-section-{}", section.task.task_id);
@@ -563,7 +563,7 @@ impl BriefingPage {
             body = body.children(section.reason.clone().map(|r| div().text_color(theme.text).child(r)));
             body = body.children(section.dependency_note.clone().map(|n| muted(n, theme)));
             if let Some(text) = &section.body {
-                body = body.child(div().text_color(theme.text).child(text.clone()));
+                body = body.child(self.render_body(&section.task.task_id, text, theme, window, cx));
                 if section.body_truncated {
                     body = body.child(muted("The report is longer; open the full report to read it all.", theme));
                 }
@@ -608,6 +608,21 @@ impl BriefingPage {
         container.into_any_element()
     }
 
+    /// A digest body is untrusted run output: it renders as Markdown with raw
+    /// HTML shown as text, and every link goes through [`BriefingPage::activate_link`]
+    /// so the look-alike check and the trusted-hosts list apply.
+    fn render_body(&self, task_id: &str, text: &str, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let tree = crate::markdown::parser::parse_full(text);
+        let mut options = crate::markdown::render::RenderOptions::settled(format!("briefing-body-{task_id}").into());
+        options.link = Some(self.body_link_ui(cx));
+        let selector = format!("briefing-body-{task_id}");
+        div()
+            .debug_selector(move || selector.clone())
+            .text_color(theme.text)
+            .child(crate::markdown::render::render_tree(&tree, &options, theme, window, &|_| None))
+            .into_any_element()
+    }
+
     /// The Quiet line (mockup 3 A): one slim dashed row. The whole row is the
     /// click target; Enter or Space toggles it when focused.
     fn render_quiet(&self, quiet: &QuietView, theme: &Theme, layout: Density, window: &Window, cx: &mut Context<Self>) -> AnyElement {
@@ -646,6 +661,10 @@ impl BriefingPage {
             .on_key_down(cx.listener(|page, event: &KeyDownEvent, _, cx| {
                 if matches!(event.keystroke.key.as_str(), "enter" | "space") {
                     cx.stop_propagation();
+                    // Holding the key must not flap the row open and shut.
+                    if event.is_held {
+                        return;
+                    }
                     page.toggle_quiet(cx);
                 }
             }));
@@ -653,7 +672,7 @@ impl BriefingPage {
         if open {
             column = column.child(
                 card(theme).overflow_hidden().flex().flex_col().children(
-                    quiet.sections.iter().map(|section| self.render_section(section, true, theme, layout, cx)),
+                    quiet.sections.iter().map(|section| self.render_section(section, true, theme, layout, window, cx)),
                 ),
             );
         }
@@ -812,7 +831,7 @@ impl Render for BriefingPage {
         }
         if !view.sections.is_empty() {
             page = page.child(heading(if view.global { "Global tasks" } else { "Tasks" }, &theme));
-            page = page.children(view.sections.iter().map(|section| self.render_section(section, false, &theme, layout, cx)));
+            page = page.children(view.sections.iter().map(|section| self.render_section(section, false, &theme, layout, window, cx)));
         }
         if let Some(quiet) = &view.quiet {
             page = page.child(self.render_quiet(quiet, &theme, layout, window, cx));
@@ -862,4 +881,46 @@ impl Render for BriefingPage {
             .children(confirm)
             .into_any_element()
     }
+}
+
+/// The body of a rail "Briefing" row (Global at the top of Overview, or
+/// first under a Space): the title, an optional muted line (the date) and
+/// an open-asks badge. Plain: the row carries no role stripe (D-68).
+pub(crate) fn rail_body(key: &str, line: Option<String>, asks: usize, theme: &Theme) -> AnyElement {
+    let badge_id = format!("{key}-asks");
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .child(
+            crate::icons::icon(crate::icons::CALENDAR)
+                .flex_none()
+                .size(px(12.0))
+                .text_color(theme.text_muted),
+        )
+        .child(div().flex_none().font_weight(gpui::FontWeight::SEMIBOLD).text_color(theme.text).child("Briefing"))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_color(theme.text_muted)
+                .children(line.map(SharedString::from)),
+        )
+        .when(asks > 0, |el| {
+            el.child(
+                div()
+                    .debug_selector(move || badge_id.clone())
+                    .flex_none()
+                    .px(px(6.0))
+                    .rounded(control_radius(theme))
+                    .bg(theme.accent)
+                    .text_color(theme.on_accent)
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .child(SharedString::from(asks.to_string())),
+            )
+        })
+        .into_any_element()
 }

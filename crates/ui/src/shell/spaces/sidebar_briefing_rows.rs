@@ -1,19 +1,25 @@
-//! The Overview rail's Daily Briefing rows: "Briefing" (the Global edition)
-//! and one row per opted-in Space under it. Plain outline rows with no role
-//! stripe (D-68: stripes only on chat and item rows). Hidden until the
+//! The Overview rail's Daily Briefing rows (mockup 1 A, plan §3): a Global
+//! "Briefing" row at the top of Overview with today's date and an open-asks
+//! badge, and a "Briefing" row first under each opted-in Space with that
+//! Space's asks (drawn by the outline, fed from here). Plain rows with no
+//! role stripe (D-68: stripes only on chat and item rows). Hidden until the
 //! engine has a Global edition to show.
+
+use std::collections::BTreeMap;
 
 use super::*;
 use crate::briefing::BriefingTarget;
-use mast_proto::briefing::{BriefingEditionReply, BriefingRequest};
+use mast_proto::briefing::{AskState, BriefingEditionReply, BriefingRequest};
 
 /// What the rail shows, read once per engine connection.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(in crate::shell) struct BriefingRail {
-    /// Today's Global summary line ("3 Spaces · 2 need you").
-    pub line: String,
-    /// `(space id, Space name)` in the Global edition's order.
-    pub spaces: Vec<(String, String)>,
+    /// The Global edition's date ("Fri 4 Dec").
+    pub date: String,
+    /// Open asks across the Global edition.
+    pub asks: usize,
+    /// Opted-in Spaces by id, with their open asks.
+    pub spaces: BTreeMap<String, usize>,
 }
 
 impl BriefingRail {
@@ -22,23 +28,14 @@ impl BriefingRail {
         if edition.sections.is_empty() && edition.spaces.is_empty() {
             return None;
         }
-        let asks = edition.asks.iter().filter(|a| a.state == mast_proto::briefing::AskState::Open).count();
-        let spaces: Vec<(String, String)> = edition
+        let open: std::collections::HashSet<&str> =
+            edition.asks.iter().filter(|a| a.state == AskState::Open).map(|a| a.key.as_str()).collect();
+        let spaces = edition
             .spaces
             .iter()
-            .map(|s| {
-                let name = if s.space_name.trim().is_empty() { s.space_id.clone() } else { s.space_name.clone() };
-                (s.space_id.clone(), name)
-            })
+            .map(|s| (s.space_id.clone(), s.ask_keys.iter().filter(|k| open.contains(k.as_str())).count()))
             .collect();
-        let mut parts = Vec::new();
-        if !spaces.is_empty() {
-            parts.push(format!("{} Space{}", spaces.len(), if spaces.len() == 1 { "" } else { "s" }));
-        }
-        if asks > 0 {
-            parts.push(format!("{asks} need{} you", if asks == 1 { "s" } else { "" }));
-        }
-        Some(Self { line: parts.join(" \u{b7} "), spaces })
+        Some(Self { date: edition.edition_date.format("%a %-d %b").to_string(), asks: open.len(), spaces })
     }
 }
 
@@ -76,50 +73,37 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         self.probe_briefing_rail(cx);
+        // Each Space's own row lives in the outline, first under the Space.
+        let spaces = self.briefing_rail.as_ref().map(|rail| rail.spaces.clone()).unwrap_or_default();
+        if let Some(page) = &self.overview_page {
+            page.read(cx).outline_entity().update(cx, |outline, cx| outline.set_briefing_spaces(spaces, cx));
+        }
         let rail = self.briefing_rail.clone()?;
         let height = crate::work_outline::outline_view::sidebar_row_height(
             self.settings.sidebar_compact,
             crate::ui_style::current(cx).tokens,
             cx,
         );
-        let current = (self.route == Route::Briefing)
-            .then(|| self.briefing_page.as_ref().map(|p| p.read(cx).target().clone()))
-            .flatten();
-        let row = |key: String, title: String, summary: String, indent: u16, target: BriefingTarget, cx: &mut Context<Self>| {
-            let selected = current.as_ref() == Some(&target);
-            let row_theme = crate::components::outline_row_theme(theme, selected);
+        let selected = self.route == Route::Briefing
+            && self.briefing_page.as_ref().is_some_and(|p| p.read(cx).target() == &BriefingTarget::Global);
+        let row_theme = crate::components::outline_row_theme(theme, selected);
+        let key = "briefing-rail-global";
+        Some(
             crate::components::outline_row(
                 SharedString::from(format!("outline-row-{key}")),
                 height,
-                crate::work_outline::outline_view::OutlineView::indent(indent),
+                crate::work_outline::outline_view::OutlineView::indent(0),
                 &row_theme,
             )
-            .debug_selector(move || key.clone())
+            .debug_selector(move || key.into())
+            .role(gpui::Role::Button)
+            .aria_label(format!("Briefing, {}", rail.date))
             .cursor_pointer()
             .hover(|el| el.bg(row_theme.element_hover.opacity(0.6)))
-            .on_click(cx.listener(move |this, _, window, cx| this.open_briefing(target.clone(), window, cx)))
-            .child(crate::work_outline::outline_view::group_body(
-                "briefing",
-                &title,
-                summary,
-                row_theme.text,
-                &row_theme,
-            ))
-            .into_any_element()
-        };
-        let mut list = div().flex().flex_col();
-        list = list.child(row("briefing-rail-global".into(), "Briefing".into(), rail.line.clone(), 0, BriefingTarget::Global, cx));
-        for (id, name) in &rail.spaces {
-            list = list.child(row(
-                format!("briefing-rail-space-{id}"),
-                name.clone(),
-                String::new(),
-                1,
-                BriefingTarget::Space(id.clone()),
-                cx,
-            ));
-        }
-        Some(list.into_any_element())
+            .on_click(cx.listener(|this, _, window, cx| this.open_briefing(BriefingTarget::Global, window, cx)))
+            .child(crate::briefing::rail_body(key, Some(rail.date.clone()), rail.asks, &row_theme))
+            .into_any_element(),
+        )
     }
 }
 
@@ -131,8 +115,19 @@ mod tests {
     fn the_rail_shows_only_when_there_is_a_global_edition() {
         let mut reply = crate::briefing::fixtures::global();
         let rail = BriefingRail::of(&reply).expect("the fixture has Spaces");
-        assert_eq!(rail.spaces.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(), ["Mast", "Personal", "Work"]);
-        assert_eq!(rail.line, "3 Spaces \u{b7} 5 need you");
+        assert_eq!(rail.asks, 5);
+        assert!(!rail.date.is_empty());
+        let edition = reply.edition.as_ref().unwrap();
+        // Each Space counts only its own open asks.
+        for space in &edition.spaces {
+            let own = space
+                .ask_keys
+                .iter()
+                .filter(|k| edition.asks.iter().any(|a| &a.key == *k && a.state == AskState::Open))
+                .count();
+            assert_eq!(rail.spaces.get(&space.space_id), Some(&own), "{}", space.space_name);
+        }
+        assert_eq!(rail.spaces.len(), 3);
         let edition = reply.edition.as_mut().unwrap();
         edition.sections.clear();
         edition.spaces.clear();

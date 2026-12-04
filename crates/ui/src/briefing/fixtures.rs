@@ -232,7 +232,7 @@ pub fn space() -> BriefingEditionReply {
             LAPTOP,
             at(d, 6, 30),
             "Nudged 2 stuck builds; both finished.",
-            "Nudged remote-cargo slots b and d; both builds completed by 06:41.",
+            "Nudged remote-cargo slots **b** and `d`; <b>both</b> builds completed by 06:41 (<code>cargo nextest</code>). See [the queue](https://ci.internal.example/queue).",
             vec![
                 link("github.com/acme/api", "https://github.com/acme/api/pull/4182"),
                 link("intranet status", "https://intranet.acme.test/status"),

@@ -63,6 +63,10 @@ pub(crate) mod row_key {
         format!("notice:{space_id}")
     }
     /// The Space Manager's own row (roles not combined with their item).
+    /// A Space's Daily Briefing row (first under its Space).
+    pub(crate) fn briefing(space_id: &str) -> String {
+        format!("briefing:{space_id}")
+    }
     pub(crate) fn space_manager(space_id: &str) -> String {
         format!("space-manager:{space_id}")
     }
@@ -146,6 +150,9 @@ pub(crate) struct OutlineOptions {
     /// Fold a live Manager or Coordinator Chat into its work item's row
     /// (`combineRoleWithItem`). Off at model level; the Outline view sets it.
     pub combine_role_with_item: bool,
+    /// Spaces with a Daily Briefing today, by Space id, with their open
+    /// asks: each gets a "Briefing" row first under its Space.
+    pub briefing_spaces: std::collections::BTreeMap<String, usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -487,6 +494,12 @@ pub(crate) enum OutlineRowKind {
     /// The Space Manager's own row, first under its Space, when roles are
     /// not combined with their item.
     SpaceManager(SpaceManagerRow),
+    /// The Space's Daily Briefing: a plain row (no role stripe, D-68), first
+    /// under its Space, with the edition's open asks as a badge.
+    Briefing {
+        space_id: String,
+        asks: usize,
+    },
     Chat(ChatRow),
     Unassociated {
         space_id: Option<String>,
@@ -576,7 +589,9 @@ impl OutlineRow {
     /// its Chats).
     pub(crate) fn space_id(&self) -> Option<&str> {
         match &self.kind {
-            OutlineRowKind::Space { space_id, .. } | OutlineRowKind::Notice { space_id, .. } => {
+            OutlineRowKind::Space { space_id, .. }
+            | OutlineRowKind::Notice { space_id, .. }
+            | OutlineRowKind::Briefing { space_id, .. } => {
                 Some(space_id)
             }
             OutlineRowKind::Item(item) => Some(&item.space_id),
@@ -775,6 +790,19 @@ pub(crate) fn flatten(
             continue;
         }
         let mut children = space_children(space, &mut ctx, root_matched);
+        if let Some(&asks) = options.briefing_spaces.get(&space.id)
+            && options.query.is_empty()
+            && (!options.attention_only || asks > 0)
+        {
+            children.insert(
+                0,
+                Node {
+                    key: row_key::briefing(&space.id),
+                    kind: OutlineRowKind::Briefing { space_id: space.id.clone(), asks },
+                    children: Vec::new(),
+                },
+            );
+        }
         if !multi_space {
             // Single Space: projectless Chats share its Unassociated group.
             if options.all_spaces {
@@ -2058,6 +2086,30 @@ pub(crate) mod tests {
         let model = flatten(&spaces, &chats, &HashSet::new(), &opts());
         assert!(model.row(&row_key::space_manager("s1")).is_none());
         assert!(model.row(&row_key::chat("chat-sm")).is_some_and(|row| row.chat().is_some()));
+    }
+
+    #[test]
+    fn a_space_with_a_briefing_gets_a_briefing_row_first_under_it() {
+        let (_, spaces, chats) = space_manager_fixture();
+        let briefed = |asks: usize| OutlineOptions {
+            briefing_spaces: [("s1".to_string(), asks)].into_iter().collect(),
+            ..opts()
+        };
+        let model = flatten(&spaces, &chats, &HashSet::new(), &briefed(2));
+        let space_row = model.position(&row_key::space("s1")).unwrap();
+        let row = model.position(&row_key::briefing("s1")).expect("s1 has a Briefing row");
+        assert_eq!(row, space_row + 1, "first under its Space, ahead of the Space Manager");
+        assert_eq!(model.rows[row].parent, Some(space_row));
+        assert_eq!(model.rows[row].kind, OutlineRowKind::Briefing { space_id: "s1".into(), asks: 2 });
+        assert!(model.rows[row].row_role().is_none(), "a plain row: no role stripe (D-68)");
+        assert!(model.row(&row_key::briefing("s2")).is_none(), "only opted-in Spaces");
+
+        // Search hides it; the attention filter keeps it only with open asks.
+        let searched = OutlineOptions { query: "zzz".into(), ..briefed(2) };
+        assert!(flatten(&spaces, &chats, &HashSet::new(), &searched).row(&row_key::briefing("s1")).is_none());
+        let attention = |asks| OutlineOptions { attention_only: true, ..briefed(asks) };
+        assert!(flatten(&spaces, &chats, &HashSet::new(), &attention(0)).row(&row_key::briefing("s1")).is_none());
+        assert!(flatten(&spaces, &chats, &HashSet::new(), &attention(1)).row(&row_key::briefing("s1")).is_some());
     }
 
     #[test]
