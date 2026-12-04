@@ -1,0 +1,2 @@
+- Import Agents Files: the import worker always runs read-only, so it cannot run shell commands or edit files on Claude Code, and on Codex its shell cannot write. A harness with no read-only mode refuses to run it.
+- Codex skills: a damaged skills record in the shadow `CODEX_HOME` can no longer delete anything outside its `skills` folder. A shadow file that differs from the real home's is warned about once, not on every launch.

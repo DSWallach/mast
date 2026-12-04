@@ -2,10 +2,10 @@
 //! run is live returns that run's chat and work item, launches no new chat
 //! and does not fail; a launch that fails leaves no run behind, so the next
 //! import launches afresh; a run whose chat ended with clauses left is
-//! launched again rather than returned.
+//! launched again rather than returned; the worker runs read-only.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -15,7 +15,7 @@ use mast_engine::work_outline_launch::LaunchStep;
 use mast_engine::{EngineCore, HarnessRegistry};
 use mast_harness::{Harness, HarnessError, RunControls};
 use mast_proto::agents_import::{AgentsFileKind, ImportAgentsFilesReply};
-use mast_proto::{AgentEvent, DoneStatus, HarnessId, Model, ReasoningLevel, RunRequest, SteeringMode};
+use mast_proto::{AgentEvent, DoneStatus, HarnessId, Model, ReasoningLevel, RunRequest, SandboxLevel, SteeringMode};
 use mast_rpc::{RpcClient, methods};
 use serde_json::{Value, json};
 
@@ -23,9 +23,10 @@ const SPACE: &str = "space-1";
 const USER_CLAUDE: &str = "# Rules\n\n- Run every build on the desktop.\n\n- Never push to the fedora remote.\n\n- Commits carry no agent attribution.\n";
 
 /// Stands in for Claude Code: completes every run at once, or (`hold`)
-/// keeps it running until the test ends.
+/// keeps it running until the test ends. Records each run's sandbox.
 struct FakeClaude {
     hold: bool,
+    sandboxes: Arc<Mutex<Vec<SandboxLevel>>>,
 }
 
 #[async_trait]
@@ -50,9 +51,10 @@ impl Harness for FakeClaude {
     }
     async fn run(
         &self,
-        _request: RunRequest,
+        request: RunRequest,
         _controls: RunControls,
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
+        self.sandboxes.lock().unwrap().push(request.sandbox);
         if self.hold {
             return Ok(futures::stream::pending().boxed());
         }
@@ -94,6 +96,7 @@ struct Fixture {
     user_claude: std::path::PathBuf,
     core: EngineCore,
     client: RpcClient,
+    sandboxes: Arc<Mutex<Vec<SandboxLevel>>>,
     previous_home: Option<std::ffi::OsString>,
 }
 
@@ -123,7 +126,8 @@ async fn fixture(test: &str, hold: bool) -> Fixture {
     unsafe { std::env::set_var("HOME", &home) };
 
     let registry = HarnessRegistry::new();
-    registry.register(Arc::new(FakeClaude { hold }));
+    let sandboxes = Arc::new(Mutex::new(Vec::new()));
+    registry.register(Arc::new(FakeClaude { hold, sandboxes: sandboxes.clone() }));
     std::fs::create_dir_all(root.join("data")).unwrap();
     let core = EngineCore::assemble(&root.join("data"), Arc::new(registry), HarnessId::ClaudeCode, None)
         .expect("engine core assembles");
@@ -136,7 +140,23 @@ async fn fixture(test: &str, hold: bool) -> Fixture {
         )
         .await
         .unwrap();
-    Fixture { _tmp: tmp, user_claude, core, client, previous_home }
+    Fixture { _tmp: tmp, user_claude, core, client, sandboxes, previous_home }
+}
+
+/// Its prompt quotes the user's agents files and it needs only
+/// `import_propose`, so the worker never runs with shell or write tools:
+/// every run is read-only, whatever the Space's default sandbox.
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_file_import_rpc_the_worker_runs_read_only() {
+    let fx = fixture("agents_file_import_rpc_the_worker_runs_read_only", true).await;
+    let first = import(&fx.client).await;
+    first.chat_id.expect("the import launches a worker");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while fx.sandboxes.lock().unwrap().is_empty() {
+        assert!(std::time::Instant::now() < deadline, "the worker's run reaches the harness");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(*fx.sandboxes.lock().unwrap(), [SandboxLevel::ReadOnly]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -368,6 +368,9 @@ struct DocHostInner {
     /// Peer links (engine assembly, edge runtimes only) — the transport that
     /// pushes queued attachment bytes to a remote host.
     links: OnceLock<Arc<mast_rpc::LinkCache>>,
+    /// Import Agents Files (engine assembly): its worker chats run read-only
+    /// (see [`DocHost::restrict_manager_request`]).
+    agents_import: OnceLock<Arc<crate::directives::import::agents_files::AgentsImport>>,
     /// Shared client for sidecar blob PUT/GET (30s timeout, uploads.rs
     /// discipline — diff_sync's untimed client hung on dead links).
     http: reqwest::Client,
@@ -1383,6 +1386,7 @@ impl DocHost {
                 stopping: Mutex::new(HashSet::new()),
                 first_turn_retries: Mutex::new(HashSet::new()),
                 links: OnceLock::new(),
+                agents_import: OnceLock::new(),
                 instruction_registry: Mutex::new(None),
                 revision_wait: Mutex::new(RevisionWait::default()),
                 revision_wait_started: Mutex::new(HashMap::new()),
@@ -1561,6 +1565,12 @@ impl DocHost {
     /// builds it lazily from the workspace host and repos). First set wins.
     pub fn set_execution_scope(&self, scope: crate::execution_scope::ExecutionScopeService) {
         let _ = self.inner.execution_scope.set(scope);
+    }
+
+    /// Wire Import Agents Files (engine assembly), whose worker chats every
+    /// dispatch restricts to read-only. First set wins.
+    pub fn set_agents_import(&self, import: Arc<crate::directives::import::agents_files::AgentsImport>) {
+        let _ = self.inner.agents_import.set(import);
     }
 
     /// The engine's data directory, once the repos engine is wired.
@@ -9154,10 +9164,19 @@ impl DocHost {
     ///
     /// A Lead is restricted the same way, always: its stored config is the cap
     /// for its Workers, so only its own runs are read-only.
+    ///
+    /// An Import Agents Files worker is restricted too, always: it needs only
+    /// `import_propose`, and its prompt quotes the user's agents files, which
+    /// it must not act on. Claude Code then denies Bash and the file-writing
+    /// tools, and Codex, whose shell cannot be switched off, runs it in its
+    /// read-only sandbox. A harness with no read-only mode refuses the run
+    /// (`mast_harness::require_read_only_support`); it never runs wider.
     fn restrict_manager_request(&self, chat_id: &str, request: &mut mast_proto::RunRequest) {
-        if self
-            .workspace()
-            .is_some_and(|workspace| workspace.manager_runs_read_only(chat_id) || workspace.chat_is_lead(chat_id))
+        let import_worker = self.inner.agents_import.get().is_some_and(|import| import.is_worker(chat_id));
+        if import_worker
+            || self
+                .workspace()
+                .is_some_and(|workspace| workspace.manager_runs_read_only(chat_id) || workspace.chat_is_lead(chat_id))
         {
             request.restrict_to_read_only();
         }

@@ -227,23 +227,35 @@ fn link_to(target: &Path, link: &Path) -> io::Result<()> {
 /// A regular file in the shadow where the real home has an entry of the same
 /// name: Codex wrote a copy and renamed it over the link. Once the real file
 /// has the same bytes it is a link again; until then the copy is kept, and
-/// warned about, since the run sees it instead of the real file.
+/// warned about, since the run sees it instead of the real file. The warning
+/// is given once per copy in this process; later launches log it at debug.
 #[cfg(unix)]
 fn relink_if_same(real: &Path, copy: &Path) -> io::Result<()> {
     let same = std::fs::metadata(real).is_ok_and(|meta| meta.is_file())
         && std::fs::metadata(copy).ok().map(|meta| meta.len()) == std::fs::metadata(real).ok().map(|meta| meta.len())
         && std::fs::read(real).ok() == std::fs::read(copy).ok();
     if same {
+        divergent_copies().remove(copy);
         remove_if_present(copy)?;
         return link_to(real, copy);
     }
-    tracing::warn!(
-        entry = %copy.display(),
-        real = %real.display(),
-        "the shadow Codex home has its own copy of this file, which differs from the real home's; \
-         Codex runs see the copy (D-90)"
-    );
+    let message = "the shadow Codex home has its own copy of this file, which differs from the real home's; \
+                   Codex runs see the copy (D-90)";
+    if divergent_copies().insert(copy.to_path_buf()) {
+        tracing::warn!(entry = %copy.display(), real = %real.display(), "{message}");
+    } else {
+        tracing::debug!(entry = %copy.display(), real = %real.display(), "{message}");
+    }
     Ok(())
+}
+
+/// The shadow copies already warned about by [`relink_if_same`]; a copy that
+/// is relinked is forgotten, so a later divergence warns again.
+#[cfg(unix)]
+fn divergent_copies() -> std::sync::MutexGuard<'static, std::collections::HashSet<PathBuf>> {
+    static WARNED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+        std::sync::LazyLock::new(Default::default);
+    WARNED.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[cfg(not(unix))]
@@ -268,10 +280,20 @@ fn remove_if_present(path: &Path) -> io::Result<()> {
 fn deliver_skills(shadow: &Path, skills: &[LaunchSkill]) -> io::Result<()> {
     use std::collections::BTreeMap;
     let manifest_path = shadow.join(SKILLS_MANIFEST);
-    let old: BTreeMap<String, String> = std::fs::read(&manifest_path)
+    let mut old: BTreeMap<String, String> = std::fs::read(&manifest_path)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
+    // The manifest is a file on disk, so its names are checked before any of
+    // them is joined to a path or removed: a name like `../x` would reach
+    // outside `skills/`. Such an entry is dropped and nothing is removed for it.
+    old.retain(|name, _| {
+        let valid = mast_proto::user_config::valid_skill_name(name);
+        if !valid {
+            tracing::warn!(skill = %name, "ignoring a Mast skills manifest entry whose name is not a skill name");
+        }
+        valid
+    });
     if skills.is_empty() && old.is_empty() {
         return Ok(());
     }
@@ -554,5 +576,55 @@ mod tests {
         assert_eq!(names(&skills), [".system", "codex-own"]);
         // The real home never gained a skills folder.
         assert!(!real.join("skills").exists());
+    }
+
+    #[test]
+    fn native_agent_files_a_divergent_copy_warns_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = home_with(dir.path(), Some("model = \"a\"\n"), true);
+        let root = dir.path().join("shadows");
+        let shadow = prepare(&real, &root, &[]).unwrap();
+        let copy = shadow.join("config.toml");
+        std::fs::remove_file(&copy).unwrap();
+        std::fs::write(&copy, "model = \"b\"\n").unwrap();
+        assert!(!divergent_copies().contains(&copy));
+        // The first launch that finds it warns and remembers it, so the
+        // launches after it find it remembered and log at debug only.
+        prepare(&real, &root, &[]).unwrap();
+        assert!(divergent_copies().contains(&copy));
+        assert!(!divergent_copies().insert(copy.clone()), "a second launch would not warn again");
+        prepare(&real, &root, &[]).unwrap();
+        assert!(divergent_copies().contains(&copy));
+        // Relinked, it is forgotten: a later divergence warns again.
+        std::fs::write(real.join("config.toml"), "model = \"b\"\n").unwrap();
+        prepare(&real, &root, &[]).unwrap();
+        assert!(std::fs::symlink_metadata(&copy).unwrap().file_type().is_symlink());
+        assert!(!divergent_copies().contains(&copy));
+    }
+
+    #[test]
+    fn user_config_passthrough_codex_a_bad_manifest_name_removes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("home");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("auth.json"), "{}").unwrap();
+        let root = dir.path().join("shadows");
+        let shadow = prepare(&real, &root, &[skill("notes", "v1")]).unwrap();
+        // Folders a path-escaping manifest name would reach: beside `skills/`
+        // in the shadow, and beside the shadow itself.
+        std::fs::create_dir_all(shadow.join("x")).unwrap();
+        std::fs::create_dir_all(root.join("victim")).unwrap();
+        let manifest = serde_json::json!({ "../x": "h", "../../victim": "h", "/abs": "h", "notes": "stale" });
+        std::fs::write(shadow.join(SKILLS_MANIFEST), manifest.to_string()).unwrap();
+
+        // The next launch drops every skill, so each manifest name is a
+        // removal candidate; only the valid one is removed.
+        prepare(&real, &root, &[]).unwrap();
+        assert!(shadow.join("x").is_dir(), "nothing outside skills/ is removed");
+        assert!(root.join("victim").is_dir(), "nothing outside the shadow is removed");
+        assert!(!shadow.join("skills/notes").exists(), "the valid entry is still removed");
+        let kept: std::collections::BTreeMap<String, String> =
+            serde_json::from_slice(&std::fs::read(shadow.join(SKILLS_MANIFEST)).unwrap()).unwrap();
+        assert!(kept.is_empty(), "the bad entries are dropped from the manifest: {kept:?}");
     }
 }
