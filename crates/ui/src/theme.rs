@@ -1197,6 +1197,14 @@ impl Theme {
         self.worker_colour
     }
 
+    /// Turns the Worker colour on in the installed theme, for the role
+    /// stripe previews (`MAST_PREVIEW_ROLE_STRIPES`), which run without
+    /// saved settings.
+    #[cfg(feature = "snapshot")]
+    pub(crate) fn enable_worker_colour_for_preview(cx: &mut App) {
+        cx.global_mut::<Theme>().worker_colour = true;
+    }
+
     #[cfg(test)]
     pub(crate) fn with_worker_colour(mut self, enabled: bool) -> Self {
         self.worker_colour = enabled;

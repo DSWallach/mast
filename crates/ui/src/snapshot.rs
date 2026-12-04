@@ -51,6 +51,9 @@ pub fn render_to_png_with_layout<V: Render + 'static>(
         gpui_base::init(cx);
         ui_style::init_with_layout(style, layout, cx);
         Theme::install(appearance, cx);
+        if std::env::var_os("MAST_PREVIEW_ROLE_STRIPES").is_some() {
+            Theme::enable_worker_colour_for_preview(cx);
+        }
     });
     let window = cx.open_window(size, build_view)?;
     cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear())?;
@@ -1161,13 +1164,15 @@ fn outline_with_requests(space: &str) -> mast_proto::WorkOutlineSnapshot {
         });
     }
     if std::env::var_os("MAST_PREVIEW_ROLE_STRIPES").is_some() {
-        // D-68 stripes: a Manager on API, a Lead on API › Auth, plain rows elsewhere.
+        // D-68 stripes: a Manager on API, a Lead on API › Auth, a Coordinator
+        // on UI, and Worker stripes (the Worker colour is on) on item chats.
         if let Some(auth) = snapshot.items.iter_mut().find(|item| item.id == fixture_ids::API_AUTH) {
             auth.chat_ids.push("fixture-design".into());
         }
         for (role, scope, chat) in [
             (mast_proto::StandingRoleKind::Manager, fixture_ids::API, "fixture-chat"),
             (mast_proto::StandingRoleKind::Lead, fixture_ids::API_AUTH, "fixture-design"),
+            (mast_proto::StandingRoleKind::Coordinator, fixture_ids::UI, fixture_ids::CHAT_UI),
         ] {
             snapshot.standing_roles.push(mast_proto::StandingRole {
                 id: mast_proto::standing_role_id(role, scope),
