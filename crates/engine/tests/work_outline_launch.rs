@@ -11846,7 +11846,7 @@ async fn manager_hand_off_after_supersession(
 
 const PROPOSAL_TEXT: &str = "Release notes are drafted on Fridays.";
 
-/// An agent's own proposal: recorded, and not in force until David approves it.
+/// An agent's own proposal: in force unapproved, at the lowest weight, until David approves it.
 async fn propose_as_agent(rig: &Rig, chat: &str, key: &str) -> String {
     let lease = rig.core.sessions.agent_tokens().mint(chat, key, SPACE, &rig.core.device_id);
     let reply = rig.client.call(mast_proto::agent_tools::TOOL_CALL_METHOD, json!({
@@ -11855,7 +11855,7 @@ async fn propose_as_agent(rig: &Rig, chat: &str, key: &str) -> String {
     })).await.unwrap();
     let id = reply["directiveId"].as_str().expect("a directive id").to_owned();
     let views = rig.core.workspace.directive_views(SPACE, chrono::Utc::now().timestamp_millis());
-    assert!(!views.iter().find(|view| view.id == id).unwrap().in_force(), "an agent proposal is not in force");
+    assert!(views.iter().find(|view| view.id == id).unwrap().unapproved(), "an agent proposal is in force unapproved");
     id
 }
 
@@ -11866,12 +11866,12 @@ async fn a_manager_successor_gets_the_directive_list_and_a_substituted_status() 
     let prompt = rig.mock.turns().iter().find(|turn| turn.prompt.contains("project continuity evidence")).unwrap().prompt.clone();
 
     assert_successor_sees_the_supersession(&prompt, &old, &new);
-    // The pending agent proposal is shown, and marked as not in force.
-    let proposed = prompt.find("Proposed, NOT in force").expect("a Proposed section");
-    let retired = prompt.find("Retired \u{2014} ignore this wording").unwrap();
-    assert!(proposed < retired && prompt[proposed..retired].contains(PROPOSAL_TEXT), "{prompt}");
+    // Ledger v2: the agent's unapproved directive is in force at low weight,
+    // so it is listed before the retired set (T4 owns how it is marked).
     let in_force = prompt.find("In force:").unwrap();
-    assert!(!prompt[in_force..proposed].contains(PROPOSAL_TEXT), "the proposal is not under In force:\n{prompt}");
+    let retired = prompt.find("Retired \u{2014} ignore this wording").unwrap();
+    assert!(in_force < retired && prompt[in_force..retired].contains(PROPOSAL_TEXT), "{prompt}");
+    assert!(!prompt.contains("Proposed, NOT in force"), "{prompt}");
     let _ = proposal;
     assert!(prompt.contains(&format!("Replaced by Mast with the current directive set ({}; see <mast_directives>).", new.label)), "{prompt}");
     assert!(!prompt.contains("(user, 11-20)"), "the stale bullet is not in the seed:\n{prompt}");
@@ -11898,7 +11898,8 @@ async fn a_later_approval_reaches_the_live_successor_as_a_new_revision_without_a
     let section = before_body.directives.as_ref().expect("a directive section");
     let before_key = section.delivery_key.clone();
     assert!(section.block.contains(&new.label));
-    assert!(section.block.contains("Proposed, NOT in force") && section.block.contains(PROPOSAL_TEXT));
+    // Ledger v2: in force unapproved before the approval.
+    assert!(section.block.contains(PROPOSAL_TEXT) && !section.block.contains("Proposed, NOT in force"));
 
     // David approves the pending proposal; nothing about the successor is restarted.
     rig.client.call(
