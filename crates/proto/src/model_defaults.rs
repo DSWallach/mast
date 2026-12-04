@@ -252,8 +252,9 @@ fn pick<T: Clone>(
     }
     for layer in layers {
         match field(&layer.setting) {
-            FieldSetting::Inherit => {}
-            FieldSetting::Auto => return ResolvedField { value: None, source: FieldSource::Auto },
+            // No router chooses yet, so a stored `Auto` takes the next level
+            // up like `Inherit` (D-107: every launch reaches its role default).
+            FieldSetting::Inherit | FieldSetting::Auto => {}
             FieldSetting::Value(value) => {
                 return ResolvedField { value: Some(value.clone()), source: layer.source.clone() };
             }
@@ -396,13 +397,30 @@ mod tests {
     }
 
     #[test]
-    fn auto_stops_the_search_and_nothing_set_is_the_built_in() {
+    fn auto_takes_the_next_level_up_and_nothing_set_is_the_built_in() {
+        let auto = RoleModelSetting {
+            model: FieldSetting::Auto,
+            effort: FieldSetting::Auto,
+            context_window: FieldSetting::Auto,
+            ..Default::default()
+        };
+        let space = RoleModelSetting {
+            effort: FieldSetting::Value(ReasoningLevel::High),
+            context_window: FieldSetting::Value(500_000),
+            ..model_only("space-model")
+        };
         let layers = vec![
-            layer(FieldSource::Item { id: "i".into() }, RoleModelSetting { model: FieldSetting::Auto, ..Default::default() }),
-            layer(FieldSource::Space, model_only("space-model")),
+            layer(FieldSource::Item { id: "i".into() }, auto.clone()),
+            layer(FieldSource::Project { id: "p".into() }, auto),
+            layer(FieldSource::Space, space),
         ];
         let resolved = resolve_layers(&layers, &ExplicitChoice::default());
-        assert_eq!(resolved.model, ResolvedField { value: None, source: FieldSource::Auto });
+        assert_eq!(resolved.model, ResolvedField { value: Some(model("space-model")), source: FieldSource::Space });
+        assert_eq!(resolved.effort, ResolvedField { value: Some(ReasoningLevel::High), source: FieldSource::Space });
+        assert_eq!(resolved.context_window, ResolvedField { value: Some(500_000), source: FieldSource::Space });
+        let only_auto = [layer(FieldSource::Space, RoleModelSetting { model: FieldSetting::Auto, ..Default::default() })];
+        let resolved = resolve_layers(&only_auto, &ExplicitChoice::default());
+        assert_eq!(resolved.model, ResolvedField { value: None, source: FieldSource::BuiltIn });
         assert_eq!(resolved.effort, ResolvedField { value: None, source: FieldSource::BuiltIn });
         let none = resolve_layers(&[layer(FieldSource::Space, RoleModelSetting::default())], &ExplicitChoice::default());
         assert_eq!(none.model.source, FieldSource::BuiltIn);

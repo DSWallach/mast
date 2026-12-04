@@ -83,11 +83,19 @@ fn source_badges_name_item_project_space_auto_and_built_in() {
     let worker = role_row(&snapshot, fixture_ids::API_AUTH, LaunchRole::Worker);
     assert_eq!(worker.model, Cell { text: "codex, gpt-5".into(), badge: "From API".into() });
     assert_eq!(worker.effort, Cell { text: "Low".into(), badge: "From project".into() });
-    assert_eq!(worker.window, Cell { text: "200K".into(), badge: "Space".into() });
+    assert_eq!(
+        worker.window,
+        Cell { text: "200K".into(), badge: "Built-in".into() },
+        "the built-in window the Space row carries is not a Space setting"
+    );
     let lead = role_row(&snapshot, fixture_ids::API_AUTH, LaunchRole::Lead);
     assert_eq!((lead.model.text.as_str(), lead.model.badge.as_str()), ("claude-code, claude-opus-5-5", "This item"));
     let reviewer = role_row(&snapshot, fixture_ids::API_AUTH, LaunchRole::Reviewer);
-    assert_eq!((reviewer.model.text.as_str(), reviewer.model.badge.as_str()), ("Auto (router picks)", "Auto"));
+    assert_eq!(
+        (reviewer.model.text.as_str(), reviewer.model.badge.as_str()),
+        ("claude-code, claude-sonnet-5-5", "Built-in"),
+        "a stored Auto takes the next level up until a router chooses"
+    );
     let verifier = role_row(&snapshot, fixture_ids::API_AUTH, LaunchRole::Verifier);
     assert_eq!((verifier.model.text.as_str(), verifier.model.badge.as_str()), ("claude-code, claude-sonnet-5-5", "Built-in"));
     assert_eq!((verifier.effort.text.as_str(), verifier.effort.badge.as_str()), ("Default", "Built-in"));
@@ -100,7 +108,7 @@ fn source_badges_name_item_project_space_auto_and_built_in() {
     assert_eq!(on_project.effort.badge, "Project", "a project reads its own level as Project");
     let on_root = role_row(&snapshot, SPACE_ROOT_ITEM_ID, LaunchRole::Worker);
     assert_eq!(on_root.effort.badge, "Built-in");
-    assert_eq!(on_root.window.badge, "Space");
+    assert_eq!(on_root.window.badge, "Built-in");
 }
 
 #[test]
@@ -121,8 +129,8 @@ fn inherit_label_names_the_next_level_up() {
     assert_eq!(label(SPACE_ROOT_ITEM_ID, LaunchRole::Worker, Field::Window), "Inherit: Built-in");
     assert_eq!(label(fixture_ids::API_AUTH, LaunchRole::Worker, Field::Model), "Inherit: codex, gpt-5 \u{b7} From API");
     assert_eq!(label(fixture_ids::API_AUTH, LaunchRole::Worker, Field::Effort), "Inherit: Low \u{b7} From project");
-    assert_eq!(label(fixture_ids::API_AUTH, LaunchRole::Worker, Field::Window), "Inherit: 200K \u{b7} Space");
-    assert_eq!(label(fixture_ids::API_AUTH, LaunchRole::Reviewer, Field::Model), "Inherit: Auto (router picks)");
+    assert_eq!(label(fixture_ids::API_AUTH, LaunchRole::Worker, Field::Window), "Inherit: Built-in");
+    assert_eq!(label(fixture_ids::API_AUTH, LaunchRole::Reviewer, Field::Model), "Inherit: Built-in", "Auto above falls through");
     assert_eq!(
         label(fixture_ids::LAUNCH, LaunchRole::Worker, Field::Effort),
         "Inherit: Built-in",
@@ -790,4 +798,45 @@ fn the_refetch_button_is_offered_on_the_space_root_only() {
     assert!(!refetch_visible(PRICE_REFETCH_AVAILABLE, false));
     assert!(refetch_visible(true, true));
     assert!(!refetch_visible(true, false), "only the Space root can re-fetch");
+}
+
+/// A Space where nobody set the Worker defaults reads as built-in on every
+/// chip, so it never looks configured; a saved Space value reads as Space.
+#[test]
+fn an_unset_space_worker_reads_as_built_in_and_a_saved_one_as_space() {
+    let mut snapshot = fixture_snapshot(SPACE);
+    let unset = role_row(&snapshot, SPACE_ROOT_ITEM_ID, LaunchRole::Worker);
+    assert_eq!(
+        [unset.model.badge.as_str(), unset.effort.badge.as_str(), unset.window.badge.as_str()],
+        ["Built-in", "Built-in", "Built-in"]
+    );
+    assert_eq!(count_custom(&snapshot, SPACE_ROOT_ITEM_ID, true), 0);
+
+    snapshot.space_settings.worker_default_model = Some("claude-haiku-5-5".into());
+    snapshot.space_settings.worker_context_window = Some(500_000);
+    snapshot.space_settings.role_model_defaults.set(LaunchRole::Worker, RoleModelSetting {
+        effort: FieldSetting::Value(ReasoningLevel::High),
+        ..Default::default()
+    });
+    let saved = role_row(&snapshot, SPACE_ROOT_ITEM_ID, LaunchRole::Worker);
+    assert_eq!(saved.model, Cell { text: "claude-code, claude-haiku-5-5".into(), badge: "Space".into() });
+    assert_eq!(saved.effort, Cell { text: "High".into(), badge: "Space".into() });
+    assert_eq!(saved.window, Cell { text: "500K".into(), badge: "Space".into() });
+    let below = role_row(&snapshot, fixture_ids::API_AUTH, LaunchRole::Worker);
+    assert_eq!(below.window.badge, "Space");
+}
+
+/// A Space Worker window saved at the built-in size is stored in the role's
+/// own cell and reads "Space", at the root and below: the label follows what
+/// was saved, not the size.
+#[test]
+fn a_saved_built_in_space_worker_window_reads_as_space() {
+    let mut snapshot = fixture_snapshot(SPACE);
+    snapshot.space_settings.role_model_defaults.set(LaunchRole::Worker, RoleModelSetting {
+        context_window: FieldSetting::Value(200_000),
+        ..Default::default()
+    });
+    let saved = role_row(&snapshot, SPACE_ROOT_ITEM_ID, LaunchRole::Worker);
+    assert_eq!(saved.window, Cell { text: "200K".into(), badge: "Space".into() });
+    assert_eq!(role_row(&snapshot, fixture_ids::API_AUTH, LaunchRole::Worker).window.badge, "Space");
 }

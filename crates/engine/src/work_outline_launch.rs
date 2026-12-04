@@ -2068,9 +2068,10 @@ impl WorkItemLaunchService {
     ) -> Result<AutomaticHandoff, WorkOutlineError> {
         let request = self.handoff_successor_request(request, source)?;
         let successor = derive_id(&request.operation_id, roles::CHAT);
-        let (request, _) = self.prepare_launch_model(&request, &successor, None, true).await?;
-        let execution = self.effective_configuration(&request, space).await?;
+        // The role defaults fill a model the source left empty (D-107).
         let snapshot = mast_doc::materialize_work_outline(space, &self.workspace.work_outline_inputs(space));
+        let (request, _) = self.prepare_launch_model(&request, &successor, Some(&snapshot), true).await?;
+        let execution = self.effective_configuration(&request, space).await?;
         let instructions = snapshot.effective_instructions(&request.work_item_id);
         let workers = self.workspace.read_chats().map_err(engine_error)?.into_iter()
             .filter(|chat| !chat.archived && chat.parent_chat_id.as_deref() == Some(source))

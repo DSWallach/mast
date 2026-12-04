@@ -3122,7 +3122,7 @@ impl RpcService for EngineRpc {
             }
             methods::GET_WAKE_STATUS => {
                 let p: ChatParams = parse_params(params)?;
-                RpcReply::value(&self.orchestrator_wakes.status(&p.chat_id))
+                RpcReply::value(&self.orchestrator_wakes.status_async(&p.chat_id).await)
             }
             methods::SET_WAKE_SETTINGS => {
                 let p: mast_proto::SetWakeSettingsParams = parse_params(params)?;

@@ -33,17 +33,19 @@ Receipts: /tmp/<name>.receipt (start: slot, target, SHA, pid, command, selected)
 and the completion receipt before the exit marker. consume prints the completion receipt once and marks
 /tmp/<name>.consumed; later calls exit 3, so a hand-off successor handles each completion exactly once.
 --owner <name> (default macbook): who the job is for, recorded in /tmp/<name>.owner. The MacBook manages every
-desktop slot (a-f), so only --owner macbook is accepted; any other owner, including the retired laptop, is
-refused. At most three heavy jobs across a-d and one across e+f at once, with load under 24, 6 GiB
-available and 50 GiB projected free disk, is policy: the script does not classify jobs.
---admit: concurrent slots. Only slots a b c d e f, each in ~/Work/mast-wt-build-<slot> with CARGO_TARGET_DIR
+desktop slot (a-e), so only --owner macbook is accepted; any other owner, including the retired laptop, is
+refused. Slot policy (D-73 as amended by D-75; the caller picks the slot, the script only checks the
+slot list): a b c by default, targets on /mnt/rust-builds; d and e are overflow slots, targets on
+/home, used when CPU and RAM pass the D-25 gate and either a b c are all busy or /mnt/rust-builds
+lacks disk. f, g and h are retired. The script does not classify jobs.
+--admit: concurrent slots. Only the slots in REMOTE_CARGO_SLOTS (default a b c d e; f, g, h are retired), each in ~/Work/mast-wt-build-<slot> with CARGO_TARGET_DIR
 ~/Work/mast-target-<slot>, and CARGO_INCREMENTAL from the slot env (--checkout <0|1>; 0 when the env is missing or leaves it unset, outside slot a), and CARGO_BUILD_JOBS, NEXTEST_TEST_THREADS and RUST_TEST_THREADS default to 6 (a-d: 4 slots x 6 = 24 cores) when the slot env sets none. Refuses when REMOTE_CARGO_MAX_JOBS (6)
 jobs already run, when free disk on the filesystem of the slot's CARGO_TARGET_DIR (symlinks followed, not $HOME) after reserving 10 GiB per running job whose target is on that same filesystem is under 15 GiB, or when
-MemAvailable less 2 GiB per running job is under 4 GiB. It shares the device lock, so it excludes
+MemAvailable less 1 GiB per running job (D-112; was 2 GiB) is under 4 GiB. It shares the device lock, so it excludes
 --device-serial jobs, and it holds the quiet-window lock shared. --quiet-window: same slot policy; needs an
 idle host and takes both locks exclusively. Every start, with or without an option, holds the quiet-window
 lock shared, so no start runs during a window. The options cannot be combined.
-<name> is [A-Za-z0-9._-]+ and is single-use; <slot> is [A-Za-z0-9_-]+ (a-f). The command after
+<name> is [A-Za-z0-9._-]+ and is single-use; <slot> is [A-Za-z0-9_-]+ (a-e). The command after
 `--` must be a `cargo` command and runs verbatim. Files on the host:
 /tmp/<name>.log|.pid|.start|.claim|.exit.
 Exit codes (wait): 0 job ok, 1 job failed, 2 unknown job/usage, 124 timeout, 125 job died
@@ -122,6 +124,12 @@ START=$(cat <<'EOF'
 dir=$1 slot=$2 name=$3 device=$4 mode=$5 repo=$6 sha=$7 target=$8 incr=$9
 owner=${10} selected=${11}
 shift 11
+# --admit / --quiet-window limit defaults; ~/Work/mast-remote-cargo.conf or the environment overrides
+# each. The only place each default is set.
+MAX_JOBS_DEFAULT=6
+JOB_RESERVE_KIB_DEFAULT=10485760  # 10 GiB of disk held back per running job on the same filesystem
+MIN_MEM_KIB_DEFAULT=4194304       # 4 GiB MemAvailable floor
+JOB_MEM_KIB_DEFAULT=1048576       # 1 GiB of memory held back per running job (D-112; was 2 GiB)
 f=/tmp/$name
 pfx=${REMOTE_CARGO_SLOT_PREFIX:-/tmp/remote-cargo-slot-}
 slotf=$pfx$slot.job
@@ -172,20 +180,20 @@ if [ -e "$f.log" ] || [ -e "$f.exit" ] || [ -e "$f.claim" ]; then echo "name in 
 for helper in flock setsid nohup sh mv; do
     command -v "$helper" >/dev/null 2>&1 || fail "infrastructure missing launcher helper: $helper"
 done
-# The MacBook manages every desktop slot (a-f). The laptop is retired and no other owner is accepted.
+# The MacBook manages every desktop slot (a-e). The laptop is retired and no other owner is accepted.
 [ "$owner" = macbook ] || fail "refused: only --owner macbook may start jobs on this host, the laptop is retired (got $owner)"
 if [ "$mode" != - ]; then
     # Resource policy for the concurrent slots: a known slot, its own checkout, its own cache.
-    max=$(conf REMOTE_CARGO_MAX_JOBS 6) || fail "$confbad"; num REMOTE_CARGO_MAX_JOBS "$max"
-    reserve=$(conf REMOTE_CARGO_JOB_RESERVE_KIB 10485760) || fail "$confbad"; num REMOTE_CARGO_JOB_RESERVE_KIB "$reserve"
-    minmem=$(conf REMOTE_CARGO_MIN_MEM_KIB 4194304) || fail "$confbad"; num REMOTE_CARGO_MIN_MEM_KIB "$minmem"
-    jobmem=$(conf REMOTE_CARGO_JOB_MEM_KIB 2097152) || fail "$confbad"; num REMOTE_CARGO_JOB_MEM_KIB "$jobmem"
-    slots=$(conf REMOTE_CARGO_SLOTS "a b c d e f") || fail "$confbad"
+    max=$(conf REMOTE_CARGO_MAX_JOBS "$MAX_JOBS_DEFAULT") || fail "$confbad"; num REMOTE_CARGO_MAX_JOBS "$max"
+    reserve=$(conf REMOTE_CARGO_JOB_RESERVE_KIB "$JOB_RESERVE_KIB_DEFAULT") || fail "$confbad"; num REMOTE_CARGO_JOB_RESERVE_KIB "$reserve"
+    minmem=$(conf REMOTE_CARGO_MIN_MEM_KIB "$MIN_MEM_KIB_DEFAULT") || fail "$confbad"; num REMOTE_CARGO_MIN_MEM_KIB "$minmem"
+    jobmem=$(conf REMOTE_CARGO_JOB_MEM_KIB "$JOB_MEM_KIB_DEFAULT") || fail "$confbad"; num REMOTE_CARGO_JOB_MEM_KIB "$jobmem"
+    slots=$(conf REMOTE_CARGO_SLOTS "a b c d e") || fail "$confbad"
     ok=0
     for sl in $slots; do [ "$sl" = "$slot" ] && ok=1; done
     [ "$ok" = 1 ] || fail "refused: slot $slot is not one of: $slots"
-    # Slots g and h are retired: refused even when a conf file still lists them.
-    case $slot in (a | b | c | d | e | f) ;; (*) fail "refused: slot $slot is retired or unknown; only a b c d e f exist" ;; esac
+    # Slots f, g and h are retired (f by D-73): refused even when a conf file still lists them.
+    case $slot in (a | b | c | d | e) ;; (*) fail "refused: slot $slot is retired or unknown; only a b c d e exist" ;; esac
     want=$(conf "REMOTE_CARGO_DIR_$slot" "$HOME/Work/mast-wt-build-$slot") || fail "$confbad"
     d1=$(physical "$dir"); d2=$(physical "$want")
     [ "$sha" != - ] || [ -d "$want" ] || d2=

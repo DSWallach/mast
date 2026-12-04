@@ -305,13 +305,14 @@ check "that plain job finishes" 0 "exit 0" -- rc wait h $tag-free 20s
 
 # Admission cap, aggregate disk and memory, and the serial rollback.
 M="rc start --admit --owner macbook h"
-check "six admitted jobs start side by side (1)" 0 "started $tag-ad1" -- $A $W/mast-wt-build-a a $tag-ad1 -- cargo sleep
-check "six admitted jobs start side by side (2)" 0 "started $tag-ad2" -- $A $W/mast-wt-build-b b $tag-ad2 -- cargo sleep
-check "six admitted jobs start side by side (3)" 0 "started $tag-ad3" -- $A $W/mast-wt-build-c c $tag-ad3 -- cargo sleep
-check "six admitted jobs start side by side (4)" 0 "started $tag-ad8" -- $A $W/mast-wt-build-d d $tag-ad8 -- cargo sleep
-check "six admitted jobs start side by side (5, slot e)" 0 "started $tag-ad9" -- $M $W/mast-wt-build-e e $tag-ad9 -- cargo sleep
-check "six admitted jobs start side by side (6, slot f)" 0 "started $tag-ad10" -- $M $W/mast-wt-build-f f $tag-ad10 -- cargo sleep
-check "another job is refused at the cap (5 others running, limit 5)" 1 "limit 5" -- env REMOTE_CARGO_MAX_JOBS=5 sh "$script" start --admit h $W/mast-wt-build-a a $tag-ad4 -- cargo ok
+check "five admitted jobs start side by side (1)" 0 "started $tag-ad1" -- $A $W/mast-wt-build-a a $tag-ad1 -- cargo sleep
+check "five admitted jobs start side by side (2)" 0 "started $tag-ad2" -- $A $W/mast-wt-build-b b $tag-ad2 -- cargo sleep
+check "five admitted jobs start side by side (3)" 0 "started $tag-ad3" -- $A $W/mast-wt-build-c c $tag-ad3 -- cargo sleep
+check "five admitted jobs start side by side (4)" 0 "started $tag-ad8" -- $A $W/mast-wt-build-d d $tag-ad8 -- cargo sleep
+check "five admitted jobs start side by side (5, slot e)" 0 "started $tag-ad9" -- $M $W/mast-wt-build-e e $tag-ad9 -- cargo sleep
+check "slot f is outside the default slot list (D-73)" 1 "is not one of: a b c d e" -- $M $W/mast-wt-build-f f $tag-ad10 -- cargo sleep
+check "retired slot f is refused even when the conf lists it" 1 "retired or unknown; only a b c d e exist" -- env REMOTE_CARGO_SLOTS="a b c d e f" sh "$script" start --admit --owner macbook h $W/mast-wt-build-f f $tag-ad10 -- cargo sleep
+check "another job is refused at the cap (4 others running, limit 4)" 1 "limit 4" -- env REMOTE_CARGO_MAX_JOBS=4 sh "$script" start --admit h $W/mast-wt-build-a a $tag-ad4 -- cargo ok
 check "a retired slot is refused even when the conf lists it" 1 "retired or unknown" -- env REMOTE_CARGO_SLOTS="a b c d e f g h" sh "$script" start --admit h $W/mast-wt-build-g g $tag-ad5 -- cargo ok
 [ ! -e "/tmp/$tag-ad4.pid" ] && pass "a refused admission leaves no pid file" || fail "a refused admission left its pid file"
 check "an occupied slot is refused" 1 "slot a busy" -- env REMOTE_CARGO_MAX_JOBS=9 sh "$script" start --admit h $W/mast-wt-build-a a $tag-ad5 -- cargo ok
@@ -321,15 +322,15 @@ check "a quiet window is refused while admitted jobs run" 1 "refused" -- rc star
 check "a --device-serial start is refused while admitted jobs run" 1 "device SER busy" -- rc start --device-serial SER h $W/other zz $tag-dev0 -- cargo ok
 check "a plain start still runs beside admitted jobs" 0 "started" -- rc start h $W/other zz $tag-plain -- cargo ok
 check "the plain job finishes" 0 "exit 0" -- rc wait h $tag-plain 20s
-for n in ad1 ad2 ad3 ad8 ad9 ad10; do check "stop $n" 0 "stopped" -- rc stop h $tag-$n; done
+for n in ad1 ad2 ad3 ad8 ad9; do check "stop $n" 0 "stopped" -- rc stop h $tag-$n; done
 
 # Owner policy: the MacBook manages every desktop slot (a-f); any other owner is refused.
 check "a laptop-owned start on a is refused" 1 "only --owner macbook" -- rc start --admit --owner laptop h $W/mast-wt-build-a a $tag-ow2 -- cargo ok
 check "a laptop-owned start on e is refused" 1 "the laptop is retired" -- rc start --admit --owner laptop h $W/mast-wt-build-e e $tag-ow1 -- cargo ok
-check "an other-owned start on f is refused" 1 "only --owner macbook" -- rc start --admit --owner desk h $W/mast-wt-build-f f $tag-ow3 -- cargo ok
+check "an other-owned start on d is refused" 1 "only --owner macbook" -- rc start --admit --owner desk h $W/mast-wt-build-d d $tag-ow3 -- cargo ok
 check "an other-owned plain start is refused too" 1 "only --owner macbook" -- rc start --owner desk h $W/mast-wt-build-a a $tag-ow4 -- cargo ok
 [ ! -e "/tmp/$tag-ow1.pid" ] && [ ! -e "/tmp/$tag-ow2.pid" ] && pass "a refused owner leaves no pid file" || fail "a refused owner left a pid file"
-for s in a b c d e f; do
+for s in a b c d e; do
     check "a macbook start on $s is admitted" 0 "started $tag-ows$s" -- $M $W/mast-wt-build-$s $s $tag-ows$s -- cargo ok
     check "the macbook job on $s finishes" 0 "exit 0" -- rc wait h $tag-ows$s 20s
     [ "$(cat /tmp/$tag-ows$s.owner)" = macbook ] && pass "the owner is recorded for a macbook job on $s" || fail "owner file for macbook on $s: $(cat /tmp/$tag-ows$s.owner 2>&1)"
@@ -396,6 +397,14 @@ rm -f $W/mast-target-e
 export FAKE_DF_AVAIL_KIB=$((40 * 1048576))
 check "jobs on the other filesystem reserve nothing against \$HOME (40 GiB, not 20)" 0 "40 GiB projected free" -- $A $W/mast-wt-build-a a $tag-fs4 -- cargo sleep
 for n in fs1 fs2 fs4; do check "stop $n" 0 "stopped" -- rc stop h $tag-$n; done
+# D-73: an overflow slot with a plain target dir on /home ($HOME here) is admitted when the build
+# volume is short, and is measured on $HOME, not on the build volume.
+rm -f $W/mast-target-d; mkdir -p $W/mast-target-d
+export FAKE_DF_ALT_AVAIL_KIB=$((5 * 1048576))
+check "a slot c target on a full build volume is refused" 1 "below the 15 GiB floor" -- $A $W/mast-wt-build-c c $tag-fs8 -- cargo ok
+check "overflow slot d with its target on \$HOME is admitted" 0 "40 GiB projected free" -- $A $W/mast-wt-build-d d $tag-fs9 -- cargo sleep
+check "stop fs9" 0 "stopped" -- rc stop h $tag-fs9
+rm -rf $W/mast-target-d
 # Fail closed: a dangling target link (unmounted disk) and a df failure are refused, not measured on $HOME.
 ln -sfn "$tmp/nonexistent-mount/t-a" $W/mast-target-a
 check "a target on an unmounted disk (dangling link) is refused" 1 "cannot resolve or measure" -- $A $W/mast-wt-build-a a $tag-fs5 -- cargo ok
@@ -410,6 +419,16 @@ fi
 
 check "a missing MemAvailable warns and skips the memory check" 0 "cannot read MemAvailable" -- env REMOTE_CARGO_MEMINFO=$tmp/no-meminfo sh "$script" start --admit h $W/mast-wt-build-a a $tag-nomem -- cargo ok
 check "that job finishes" 0 "exit 0" -- rc wait h $tag-nomem 20s
+# D-112: the default memory reservation is 1 GiB per running job (was 2 GiB). With one job running
+# and a 4 GiB floor, 5.5 GiB available is admitted (4.5 GiB after the hold); a 2 GiB hold would refuse it.
+printf 'MemTotal: 33554432 kB\nMemAvailable: 5767168 kB\n' > $tmp/meminfo-5.5g
+check "a running job for the reservation check" 0 "started $tag-jm1" -- $A $W/mast-wt-build-b b $tag-jm1 -- cargo sleep
+check "the default 1 GiB per-job hold admits 5.5 GiB with one job running" 0 "started $tag-jm2" -- env -u REMOTE_CARGO_JOB_MEM_KIB REMOTE_CARGO_MIN_MEM_KIB=4194304 REMOTE_CARGO_MEMINFO=$tmp/meminfo-5.5g sh "$script" start --admit h $W/mast-wt-build-c c $tag-jm2 -- cargo ok
+check "that job finishes" 0 "exit 0" -- rc wait h $tag-jm2 20s
+check "a 2 GiB hold (the old default) refuses it" 1 "2048 MiB reserved for 1 running job(s)" -- env REMOTE_CARGO_JOB_MEM_KIB=2097152 REMOTE_CARGO_MIN_MEM_KIB=4194304 REMOTE_CARGO_MEMINFO=$tmp/meminfo-5.5g sh "$script" start --admit h $W/mast-wt-build-c c $tag-jm3 -- cargo ok
+printf 'MemTotal: 33554432 kB\nMemAvailable: 4718592 kB\n' > $tmp/meminfo-4.5g
+check "the default hold still refuses 4.5 GiB with one job running" 1 "1024 MiB reserved for 1 running job(s)" -- env -u REMOTE_CARGO_JOB_MEM_KIB REMOTE_CARGO_MIN_MEM_KIB=4194304 REMOTE_CARGO_MEMINFO=$tmp/meminfo-4.5g sh "$script" start --admit h $W/mast-wt-build-c c $tag-jm4 -- cargo ok
+check "stop jm1" 0 "stopped" -- rc stop h $tag-jm1
 
 # A quiet window excludes every kind of start, and every kind of start excludes a window.
 check "a quiet window starts on an idle host" 0 "started $tag-q1" -- rc start --quiet-window h $W/mast-wt-build-a a $tag-q1 -- cargo sleep

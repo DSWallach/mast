@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.3.12]
+
+- Engine memory (bug daf1a2fd). The wake evaluator no longer opens a coordinator's transcript just to check its queue. It keeps one cached bit per closed transcript, checked against the saved snapshot's row stamp, and decodes the snapshot only when that changes, outside the wake lock and off the async executor. It still opens the doc when the queue holds something. Before, every coordinator it looked at stayed open; on a copy of a real profile that held over 130 MB after startup and kept growing. A queue check during an eviction reads the closing doc rather than the older snapshot.
+- Engine memory: open transcripts are swept against the warm-doc limits every 30 seconds. Before, eviction ran only when another doc opened, so docs opened in a burst stayed resident.
+- Linux: the engine limits glibc to 2 malloc arenas (unless `MALLOC_ARENA_MAX` or `glibc.malloc.arena_max` in `GLIBC_TUNABLES` is set) and returns freed heap pages to the OS once a minute. Per-thread arenas kept freed memory resident, which is how the laptop engine reached 2.3 GiB.
+
+## [0.3.11]
+
+- Role defaults (D-107): a worker a Lead starts with no model, effort or window now takes the project's worker-role model, effort and window, as a Manager's workers already did. That includes a project default on another harness. Naming only a context window no longer pins the launch to the local default model (Opus): the window is kept and the model comes from the role default. A worker or reviewer launch that arrives without the work-outline snapshot, such as an automatic hand-off whose model was empty, starts on the role default or the built-in worker model, never on the harness default. A Lead the Manager starts takes the Lead default, and a verifier the Manager or a Lead starts takes the Verifier default, never the Worker or Reviewer one. A model, effort or window the caller names still wins.
+- Role defaults: a stored "Auto" model, effort or window no longer stops the lookup. Until a router chooses, Auto acts like Inherit, so a launch under an Auto project or item takes the next level up, down to the Space default. The settings panel shows that inherited value instead of "Auto (router picks)".
+- Model defaults panel: the Space's Worker window shows "Built-in" when nobody set one. Before, the built-in 200K size the Space row always carries was labelled "Space", so a Space with no Worker defaults looked configured. A saved Space Worker model, effort and window still read as "Space", including a window saved at the built-in 200K size, and reach every Manager- and Lead-started worker.
+- `scripts/desktop-gate.sh` now averages memory over the window as well as CPU: it reads `/proc/meminfo` at the start and the end of the window and uses the mean. Before, it read memory once, after the window. A window of 0 seconds is refused, and the `[seconds]` argument takes precedence over `DESKTOP_GATE_SECS`.
+- Desktop build gate loosened so more jobs fit (D-112); the desktop's large, fast swap absorbs overshoot. `scripts/desktop-gate.sh` now admits a start while memory is at most 85% used (was 75%); CPU stays at most 190% of the 12 cores, averaged over 5 s. `remote-cargo.sh --admit` holds back 1 GiB of `MemAvailable` per running job (was 2 GiB) against the unchanged 4 GiB floor, so four running jobs reserve 4 GiB instead of 8 GiB. Each default is now one named constant: `MEM_PCT` and `CPU_PCT` in the gate, and `JOB_MEM_KIB_DEFAULT` (with `MAX_JOBS_DEFAULT`, `JOB_RESERVE_KIB_DEFAULT` and `MIN_MEM_KIB_DEFAULT`) in `remote-cargo.sh`.
+
+## [0.3.10]
+
+- `scripts/desktop-gate.sh` averages CPU over 5 seconds instead of 30 (D-110). The window is one variable, `DESKTOP_GATE_SECS` (default 5); the thresholds are unchanged: memory at most 75%, CPU at most 190% of the 12 cores.
+
+## [0.3.9]
+
+- Desktop auto-prune: a slot whose build output changed recently is skipped only within a quiet window that shrinks as the volume fills. The window is 30 minutes with at least 50 GiB free, 10 minutes below 50 GiB, and 2 minutes below 25 GiB, where only the hard checks still apply: slot locks, running jobs, processes in the slot, and Cargo's own locks. Free space is measured again before each delete. Before this, back-to-back jobs kept every slot "recent", and `/mnt/rust-builds` ran down to 11 GiB. Each pass now ends with one line that lists every skipped slot and why.
+
+## [0.3.8]
+
+- Desktop builds: the slot policy is D-73 as amended by D-75. Slots `a`, `b` and `c` are the default, with targets on `/mnt/rust-builds`. The overflow slots `d` and `e` keep their targets on `/home` and take builds when the live gate passes and either `a`, `b` and `c` are all busy or `/mnt/rust-builds` is short on disk. Slot `f` is retired, and `remote-cargo.sh` refuses it like `g` and `h`.
+- `remote-cargo.sh --admit` measures the disk floor on the filesystem the slot's target really lives on.
+- The automatic desktop prune also cleans the `d` and `e` targets on `/home`, with its own thresholds. It still runs when `/mnt/rust-builds` is not mounted.
+- New `scripts/desktop-gate.sh` runs the D-25 live gate. CPU is measured in percent of the physical cores: busy means above 190% of the 12 cores, which is 95% of the 24 threads. I/O wait counts as idle. The memory limit stays at 75%. Only exit 0 permits a start.
+
 ## [0.3.7]
 
 - Build: `cargo clippy --workspace --all-targets -- -D warnings` passes again on stable Rust 1.100 without pinning the toolchain. The lints are fixed mechanically, with no behaviour change. Where a fix would reshape a wire type or its callers, or behave differently on macOS, the lint is allowed on that one item with a one-line reason.

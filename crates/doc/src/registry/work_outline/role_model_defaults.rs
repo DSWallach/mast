@@ -4,14 +4,15 @@
 //! ids so a replayed operation applies once.
 //!
 //! A value the legacy fields can hold lives only there (the Space's manager
-//! and worker model and worker window, a project's Manager's worker model),
+//! and worker model and worker window other than the built-in size, a
+//! project's Manager's worker model),
 //! so a legacy writer and `SetRoleModelDefault` change the same cell and the
 //! two never disagree.
 
 use std::collections::BTreeMap;
 
 use mast_proto::work_outline::{
-    FieldPatch, SetRoleModelDefaultParams, WORKER_CONTEXT_WINDOW_SIZES,
+    DEFAULT_WORKER_CONTEXT_WINDOW, FieldPatch, SetRoleModelDefaultParams, WORKER_CONTEXT_WINDOW_SIZES,
 };
 use mast_proto::{
     FieldSetting, HarnessId, LaunchRole, RoleModelDefaults, RoleModelSetting, StandingRoleModel,
@@ -146,7 +147,13 @@ fn patch_space(stored: &mut RoleModelSetting, set: &mut BTreeMap<String, Value>,
     if let Some(window) = &p.context_window {
         let worker = p.role == LaunchRole::Worker;
         match window {
-            FieldSetting::Value(tokens) if worker && WORKER_CONTEXT_WINDOW_SIZES.contains(tokens) => {
+            // The legacy cell reads the built-in size whether or not it was
+            // saved, so a saved built-in size lives in the role's own cell:
+            // the panel can then tell it from a Space where nobody set one.
+            // Older builds read the cleared legacy cell as that same size.
+            FieldSetting::Value(tokens)
+                if worker && WORKER_CONTEXT_WINDOW_SIZES.contains(tokens) && *tokens != DEFAULT_WORKER_CONTEXT_WINDOW =>
+            {
                 stored.context_window = FieldSetting::Inherit;
                 set.insert("workerContextWindow".to_owned(), json!(tokens));
             }
