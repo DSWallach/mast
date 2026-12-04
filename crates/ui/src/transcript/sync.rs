@@ -208,7 +208,7 @@ impl Transcript {
             let prepared = self
                 .chat_id
                 .as_ref()
-                .and_then(|id| state.prepared_transcripts.get(id));
+                .and_then(|id| prepared_for(state, id, self.doc_override.is_some()));
             for entry in entries {
                 if let Some(rows) = prepared.and_then(|p| p.rows.get(&entry.id)) {
                     #[cfg(test)]
@@ -245,7 +245,14 @@ impl Transcript {
         let baseline = self
             .chat_id
             .as_deref()
-            .and_then(|id| self.state.read(cx).transcript_baseline(id))
+            .and_then(|id| {
+                let state = self.state.read(cx);
+                if self.doc_override.is_some() {
+                    state.sub_transcript_baseline(id)
+                } else {
+                    state.transcript_baseline(id)
+                }
+            })
             .cloned();
         let baseline_changed = baseline.as_ref().is_some_and(|baseline| {
             self.last_replay_baseline
@@ -265,7 +272,7 @@ impl Transcript {
             let prepared = self
                 .chat_id
                 .as_ref()
-                .and_then(|id| state.prepared_transcripts.get(id));
+                .and_then(|id| prepared_for(state, id, self.doc_override.is_some()));
             let mut historical_rows = Vec::new();
             for entry in entries {
                 let covered = prepared.map_or_else(
@@ -282,7 +289,7 @@ impl Transcript {
                 if let Some(rows) = self
                     .chat_id
                     .as_ref()
-                    .and_then(|id| state.prepared_transcripts.get(id))
+                    .and_then(|id| prepared_for(state, id, self.doc_override.is_some()))
                     .and_then(|p| p.historical.get(&entry.id))
                 {
                     historical_rows.extend(rows.iter().cloned());
@@ -621,4 +628,19 @@ impl Transcript {
         cx.notify();
     }
 
+}
+
+/// The prepared rows for a view: a sub-doc view (`doc_override`) reads the
+/// sub-watch's own map, the main view the selected chat's, so a chat open in
+/// both never shares or loses rows.
+fn prepared_for<'a>(
+    state: &'a crate::state::AppState,
+    id: &str,
+    sub_doc: bool,
+) -> Option<&'a std::sync::Arc<crate::transcript::PreparedTranscript>> {
+    if sub_doc {
+        state.sub_prepared.get(id)
+    } else {
+        state.prepared_transcripts.get(id)
+    }
 }

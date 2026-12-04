@@ -928,6 +928,75 @@ mod tests {
         });
     }
 
+    /// A peer pane can show the chat that is also selected as the main one:
+    /// its sub-watch frames and its close must leave the main view's prepared
+    /// rows and replay baseline alone, and its own view reads the sub-watch's.
+    #[gpui::test]
+    fn a_peer_pane_on_the_selected_chat_keeps_its_main_transcript_cache(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::work_outline::store::fixture_ids::{CHAT_API, CHAT_UI};
+        use std::sync::Arc;
+        let (shell, cx) = super::super::chat_item_tests::mount(cx, CHAT_API, false, |_| {});
+        shell.update(cx, |shell, cx| shell.open_chat_in_overview_pane(CHAT_UI.into(), cx));
+        cx.run_until_parked();
+        let state = shell.read_with(cx, |shell, _| shell.state.clone());
+        let entries = |text: &str| {
+            vec![SessionMessageEntry {
+                id: "m1".into(),
+                role: MessageRole::User,
+                parts: vec![MessagePart::Text { id: "m1-t".into(), text: text.into() }],
+                created_at: 0,
+                device_id: "d".into(),
+                status: None,
+                continuation_of: None,
+            }]
+        };
+        let prepare = |entries: &[SessionMessageEntry]| {
+            let update = mast_doc::TranscriptUpdate {
+                frame: mast_doc::TranscriptFrame::reset(entries),
+                context_usage: None,
+                replay_baseline: Some(mast_doc::TranscriptBaseline::capture(entries)),
+            };
+            let prepared =
+                crate::transcript::TranscriptPreparation::default().prepare(&update).unwrap();
+            (update, prepared)
+        };
+        // The user selects the peer pane's chat as the main chat too.
+        let (update, prepared) = prepare(&entries("main"));
+        let baseline = state.update(cx, |state, cx| {
+            state.selected_chat = Some(CHAT_UI.into());
+            state.receive_transcript_update(update, cx).unwrap();
+            state.prepared_transcripts.insert(CHAT_UI.into(), prepared.clone());
+            state.transcript_baseline(CHAT_UI).cloned().unwrap()
+        });
+        let main_cache_intact = |state: &AppState| {
+            state.prepared_transcripts.get(CHAT_UI).is_some_and(|p| Arc::ptr_eq(p, &prepared))
+                && state.transcript_baseline(CHAT_UI).is_some_and(|b| Arc::ptr_eq(b, &baseline))
+        };
+        // The pane's watch delivers its own prepared frame.
+        let sub_entries = entries("pane");
+        let (_, sub_prepared) = prepare(&sub_entries);
+        state.update(cx, |state, _| {
+            state.set_prepared_subagent_snapshot(CHAT_UI.into(), sub_entries, sub_prepared.clone())
+        });
+        state.read_with(cx, |state, _| {
+            assert!(main_cache_intact(state), "the pane's frame overwrote the main cache");
+            assert!(state.sub_prepared.get(CHAT_UI).is_some_and(|p| Arc::ptr_eq(p, &sub_prepared)));
+            assert!(state.sub_transcript_baseline(CHAT_UI).is_some());
+        });
+        shell.update(cx, |shell, cx| {
+            let pane = shell.side_chat_pane(1).unwrap().clone();
+            pane.update(cx, |_, cx| cx.emit(SideChatPaneEvent::Close));
+        });
+        cx.run_until_parked();
+        shell.read_with(cx, |shell, _| assert!(shell.side_chat_pane(1).is_none()));
+        state.read_with(cx, |state, _| {
+            assert!(state.sub_prepared.get(CHAT_UI).is_none(), "the pane's own rows go with it");
+            assert!(main_cache_intact(state), "closing the pane dropped the main cache");
+        });
+    }
+
     #[test]
     fn absorbed_notice_names_the_delivery() {
         let reply = |delivery, exchanges| mast_proto::AbsorbSideChatReply {

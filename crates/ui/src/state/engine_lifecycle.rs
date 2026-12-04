@@ -53,6 +53,8 @@ impl AppState {
         self.transcript_baselines.clear();
         self.transcript_cache.clear();
         self.prepared_transcripts.clear();
+        self.sub_prepared.clear();
+        self.sub_baselines.clear();
         self.context_usage = None;
         self.transcript_revision = self.transcript_revision.wrapping_add(1);
         self.transcript_replayed = false;

@@ -777,11 +777,11 @@ pub(super) fn spawn_subagent_watch(
                             desync = true;
                         }
                         if !desync {
-                            state.prepared_transcripts.insert(doc_id.clone(), prepared);
+                            state.sub_prepared.insert(doc_id.clone(), prepared);
                         }
                         if !desync && let Some(baseline) = update.replay_baseline {
                             state
-                                .transcript_baselines
+                                .sub_baselines
                                 .insert(doc_id.clone(), Arc::new(baseline));
                         }
                         if text_only && !desync {

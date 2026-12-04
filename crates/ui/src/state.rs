@@ -251,6 +251,13 @@ pub struct AppState {
     transcript_baselines: HashMap<String, Arc<mast_doc::TranscriptBaseline>>,
     transcript_cache: std::collections::VecDeque<CachedTranscript>,
     pub(crate) prepared_transcripts: HashMap<String, Arc<crate::transcript::PreparedTranscript>>,
+    /// Prepared rows and replay baselines of sub-watched docs (side and
+    /// peer panes, pop-outs, the Needs You origin tail). Kept apart from the
+    /// main transcript's maps above: a sub-watched doc can also be the
+    /// selected chat, and its watch must not overwrite or drop the main
+    /// view's rows and baseline.
+    pub(crate) sub_prepared: HashMap<String, Arc<crate::transcript::PreparedTranscript>>,
+    sub_baselines: HashMap<String, Arc<mast_doc::TranscriptBaseline>>,
     /// Changes only when transcript/optimistic content changes. Presence,
     /// catalogs and other app-state notifications need no row derivation.
     pub(crate) transcript_revision: u64,
@@ -429,6 +436,8 @@ impl AppState {
             transcript_baselines: HashMap::new(),
             transcript_cache: Default::default(),
             prepared_transcripts: HashMap::new(),
+            sub_prepared: HashMap::new(),
+            sub_baselines: HashMap::new(),
             transcript_revision: 0,
             board_status_revision: 0,
             echoes: HashMap::new(),
