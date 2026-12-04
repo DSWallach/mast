@@ -1708,6 +1708,9 @@ impl DocHost {
         let chats = workspace.watch_chats();
         if self.inner.workspace.set(workspace).is_ok() {
             self.spawn_cutover_watcher(chats);
+            if let Some(workspace) = self.workspace() {
+                self.spawn_unarchive_watcher(workspace.watch_chats());
+            }
             self.spawn_migration_sweep();
             self.spawn_handoff_queue_sweep();
         }
@@ -1777,6 +1780,36 @@ impl DocHost {
     /// the chat2 adopt path. A handle with a LIVE local writer (a running
     /// turn's doc ref) is left alone — the host never flips mid-run, and a
     /// racing writer must never lose its doc out from under it.
+    /// Drain a chat when it is un-archived: worker work issued before an
+    /// explicit archive waited for this (see `explicit_archive_time`).
+    fn spawn_unarchive_watcher(&self, mut chats: watch::Receiver<Vec<mast_proto::Chat>>) {
+        let host = self.clone();
+        let archived_ids = |chats: &[mast_proto::Chat]| -> HashSet<String> {
+            chats.iter().filter(|c| c.archived).map(|c| c.id.clone()).collect()
+        };
+        let mut archived = archived_ids(chats.borrow_and_update().as_slice());
+        self.spawn_worker(async move {
+            loop {
+                if chats.changed().await.is_err() {
+                    return; // workspace host gone (shutdown)
+                }
+                let now = archived_ids(chats.borrow_and_update().as_slice());
+                let restored: Vec<Arc<ChatDocHandle>> = {
+                    let handles = lock(&host.inner.handles);
+                    archived
+                        .difference(&now)
+                        .filter_map(|chat_id| handles.get(chat_id).cloned())
+                        .collect()
+                };
+                archived = now;
+                for handle in restored {
+                    let drain = host.clone();
+                    host.spawn_worker(async move { drain.drain_commands(&handle).await });
+                }
+            }
+        });
+    }
+
     fn spawn_cutover_watcher(&self, mut chats: watch::Receiver<Vec<mast_proto::Chat>>) {
         let host = self.clone();
         self.spawn_worker(async move {
@@ -7283,6 +7316,29 @@ impl DocHost {
         command.status == SessionCommandStatus::Pending && Self::command_has_worker_work(&command.payload)
     }
 
+    /// When the user archived `chat_id`, if they did: an explicit archive
+    /// (setChatArchived, archive_chat) is their stop signal, so worker work
+    /// issued before it waits for an un-archive instead of reviving the chat.
+    /// `None` for a live chat and for archives that are not a stop: a side
+    /// chat (retired for good elsewhere), a hand-off's predecessor
+    /// (`superseded_by`, forwards to the successor), a swapped-out worker
+    /// (`worker_swap_completed_to`, forwards likewise), a final hand-back
+    /// (restored by new work), and an archive with no stamp of its own
+    /// (standing-role rotation, or a backfilled time).
+    fn explicit_archive_time(&self, chat_id: &str) -> Option<i64> {
+        let workspace = self.workspace()?;
+        let chat = workspace.chat(chat_id).ok().flatten()?;
+        if !chat.archived
+            || chat.is_side_chat()
+            || workspace.superseded_by(chat_id).is_some()
+            || crate::credit_fallback::worker_swap_completed_to(&workspace, chat_id).is_some()
+            || workspace.chat_archived_by_final_handback(chat_id)
+        {
+            return None;
+        }
+        workspace.chat_archived_since(chat_id)
+    }
+
     fn command_has_worker_work(payload: &SessionCommandPayload) -> bool {
         matches!(
             payload,
@@ -7469,12 +7525,26 @@ impl DocHost {
             {
                 return;
             }
+            // Worker work issued before an explicit archive waits, pending
+            // and with no quota hold, until the chat is un-archived; the
+            // un-archive drains it. Work issued after the archive (a peer's
+            // send) revives the chat as a send does, and the earlier work
+            // then runs in order.
+            let paused_before = self.explicit_archive_time(&handle.chat_id).filter(|archived_at| {
+                !commands.iter().any(|c| Self::pending_worker_command(c) && c.issued_at >= *archived_at)
+            });
+            let paused = |c: &SessionCommandEntry| {
+                paused_before.is_some_and(|archived_at| {
+                    Self::command_has_worker_work(&c.payload) && c.issued_at < archived_at
+                })
+            };
             let Some(entry) = commands
                 .iter()
                 .find(|c| {
                     c.status == SessionCommandStatus::Pending
                         && !skipped.contains(&c.id)
                         && !is_processed(&c.id)
+                        && !paused(c)
                         && (!quota_blocks_delivery || matches!(
                             c.payload,
                             SessionCommandPayload::Interrupt {} | SessionCommandPayload::RespondLiveInput { .. }

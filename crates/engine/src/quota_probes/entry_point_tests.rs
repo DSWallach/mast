@@ -2250,6 +2250,78 @@ async fn archiving_a_chat_drops_its_holds() {
     fixture.core.shutdown().await;
 }
 
+/// Archive the chat holding `prompt`'s command and wait until its hold and
+/// polling are gone, then give the provider room.
+async fn archive_held(fixture: &Fixture, operation: &str, prompt: &str) -> CreateChatForWorkItemReply {
+    let held = fixture.submit(operation, prompt, None).await;
+    fixture.wait_for_verdict(&held.command_id, "reading_missing").await;
+    fixture.core.workspace.set_chat_archived(&held.chat_id, true).unwrap();
+    let activity = fixture.core.sessions.quota_activity(fixture.core.doc_host.quota_store());
+    wait_for_no_activity(&activity).await;
+    assert!(!held_attempts(&fixture));
+    fixture.reading(Provider::ClaudeCode, 0.10);
+    fixture.poll();
+    held
+}
+
+fn chat_archived(fixture: &Fixture, chat_id: &str) -> bool {
+    fixture.core.workspace.chat(chat_id).unwrap().unwrap().archived
+}
+
+#[tokio::test]
+async fn a_command_held_when_the_chat_is_archived_runs_once_when_it_is_unarchived() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    let prompt = "quota fixture paused by the archive";
+    let held = archive_held(&fixture, "archive-pause", prompt).await;
+
+    // Room and a drain do not bring the archived chat back.
+    let commands = fixture.drain(&held.chat_id).await;
+    let command = commands.iter().find(|command| command.id == held.command_id).unwrap();
+    assert_eq!(command.status, SessionCommandStatus::Pending, "the command waits");
+    assert!(chat_archived(&fixture, &held.chat_id), "the archive stands");
+    assert!(fixture.starts(prompt).is_empty());
+    assert!(!held_attempts(&fixture), "a paused command takes no quota hold");
+
+    // Un-archiving runs it, once.
+    fixture.core.workspace.set_chat_archived(&held.chat_id, false).unwrap();
+    fixture.wait_for_start(prompt).await;
+    fixture.drain(&held.chat_id).await;
+    fixture.core.doc_host.kick_drains();
+    fixture.drain(&held.chat_id).await;
+    assert_eq!(fixture.starts(prompt).len(), 1);
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_send_to_a_chat_archived_with_a_held_command_revives_it() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    let prompt = "quota fixture archived before a send";
+    let held = archive_held(&fixture, "archive-send", prompt).await;
+
+    let later = "quota fixture sent after the archive";
+    let request: RunRequest = serde_json::from_value(json!({
+        "prompt": later, "model": null, "reasoning": null, "cwd": "/tmp",
+        "sandbox": "workspace-write", "resume": null
+    }))
+    .unwrap();
+    fixture
+        .core
+        .doc_host
+        .queue_command_from_sender(
+            &held.chat_id,
+            "after-archive",
+            mast_doc::SessionCommandPayload::Run { request, message_id: "after-archive-message".into() },
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+    assert!(!chat_archived(&fixture, &held.chat_id), "the send revives the chat");
+    fixture.drain(&held.chat_id).await;
+    fixture.wait_for_start(prompt).await;
+    assert_eq!(fixture.starts(prompt).len(), 1);
+    fixture.core.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_resolved_command_drops_its_hold() {
     let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;

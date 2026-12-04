@@ -4057,6 +4057,16 @@ impl WorkspaceHost {
         self.read(RegistryDoc::chat_retention_stamps)
     }
 
+    /// True when the final hand-back archived `chat_id`.
+    pub(crate) fn chat_archived_by_final_handback(&self, chat_id: &str) -> bool {
+        self.read(|doc| doc.chat_archived_by_final_handback(chat_id))
+    }
+
+    /// When `chat_id` was archived by an archive that stamped its own time.
+    pub(crate) fn chat_archived_since(&self, chat_id: &str) -> Option<i64> {
+        self.read(|doc| doc.chat_archived_since(chat_id))
+    }
+
     /// Chats a standing role holds or has held in its chain.
     pub(crate) fn standing_role_chat_ids(&self) -> std::collections::HashSet<String> {
         self.read(|doc| {
