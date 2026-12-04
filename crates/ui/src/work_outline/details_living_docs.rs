@@ -549,8 +549,8 @@ impl WorkItemDetails {
         let mut body = outline_detail_section(theme).debug_selector(|| "living-docs".into());
         body = body.children(components::help_card(
             "living-docs",
-            "TODO(T13): Living docs",
-            "TODO(T13)",
+            "Living docs",
+            crate::guided_help::LIVING_DOCS_CARD,
             theme,
             cx,
         ));
@@ -954,11 +954,13 @@ impl WorkItemDetails {
         }
 
         if !owed.is_empty() {
-            pane = pane.child(ledger_group_heading(
-                "Owed updates",
-                Some((owed.len(), LedgerTone::Warn)),
-                theme,
-            ));
+            pane = pane
+                .child(ledger_group_heading(
+                    "Owed updates",
+                    Some((owed.len(), LedgerTone::Warn)),
+                    theme,
+                ))
+                .children(components::explainer(&crate::guided_help::LIVING_DOCS_ACTIONS, theme, cx));
         }
         for (index, line) in owed.iter().enumerate() {
             let mut text = div()
