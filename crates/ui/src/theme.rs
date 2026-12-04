@@ -893,16 +893,13 @@ impl Theme {
         let reviewer =
             self.extra_role_accent(&[manager, lead_paint, pinned, coordinator, space_manager, verifier]);
         // Workers are the plainest role: the hue with the most room left
-        // after every other role.
-        let worker = self.extra_role_accent(&[
-            manager,
-            lead_paint,
-            pinned,
-            coordinator,
-            space_manager,
-            verifier,
-            reviewer,
-        ]);
+        // after every other role, unless the theme sets a default that stays
+        // clear of the accent and every other role.
+        let others = [manager, lead_paint, pinned, coordinator, space_manager, verifier, reviewer];
+        let worker = self
+            .theme_role_default(RoleColorKey::Worker)
+            .filter(|color| others.iter().all(|other| hue_clear(*color, *other, ROLE_HUE_FLOOR)))
+            .unwrap_or_else(|| self.extra_role_accent(&others));
         RoleAccents {
             manager,
             coordinator,
@@ -912,6 +909,15 @@ impl Theme {
             reviewer,
             worker,
         }
+    }
+
+    /// The theme's own default for a role's strip, from [`THEME_ROLE_DEFAULTS`].
+    /// The user's Role colours still win over it.
+    fn theme_role_default(&self, key: RoleColorKey) -> Option<Hsla> {
+        THEME_ROLE_DEFAULTS
+            .iter()
+            .find(|(id, role, _)| *id == self.variant_id.as_ref() && *role == key)
+            .map(|&(_, _, hex)| gpui::rgb(hex).into())
     }
 
     fn compute_manager_accent(&self) -> Hsla {
@@ -2365,6 +2371,7 @@ struct RoleAccentInputs {
     text: Hsla,
     text_muted: Hsla,
     dark: bool,
+    worker_default: Option<Hsla>,
 }
 
 impl RoleAccentInputs {
@@ -2379,6 +2386,7 @@ impl RoleAccentInputs {
             text: theme.text,
             text_muted: theme.text_muted,
             dark: theme.appearance.is_dark(),
+            worker_default: theme.theme_role_default(RoleColorKey::Worker),
         }
     }
 }
@@ -2420,6 +2428,13 @@ const ROLE_HUE_TIERS: [(f32, f32); 4] = [
     (0.08, ALERT_HUE_FLOOR),
     (0.06, ALERT_HUE_FLOOR),
 ];
+
+/// Role strip defaults a theme sets instead of the derived hue. mast-light's
+/// derived Worker green sat 0.10 from the Coordinator green, and no hue clears
+/// all seven roles there by [`ROLE_HUE_GAP`], so Workers take blue (David,
+/// TM follow-up). A default is dropped when the accent or another role comes
+/// within [`ROLE_HUE_FLOOR`], so a user accent can never make it clash.
+const THEME_ROLE_DEFAULTS: &[(&str, RoleColorKey, u32)] = &[("mast-light", RoleColorKey::Worker, 0x2563eb)];
 
 fn hue_clear(color: Hsla, other: Hsla, gap: f32) -> bool {
     other.s < 0.15 || hue_distance(color, other) > gap
@@ -2852,6 +2867,22 @@ mod tests {
             }
         }
         assert!(checked > 16, "only {checked} palettes checked");
+    }
+
+    #[test]
+    fn mast_light_workers_default_to_blue_clear_of_the_coordinator() {
+        let theme = Theme::for_selection(Appearance::Light, "mast-light", AccentSelection::ThemeDefault, SurfacePreference::Opaque);
+        let blue: Hsla = gpui::rgb(0x2563eb).into();
+        let worker = theme.worker_accent();
+        assert_eq!(worker, blue);
+        assert!(super::hue_distance(worker, theme.coordinator_accent()) > ROLE_HUE_GAP);
+        // A user accent on the same blue keeps the derived hue instead.
+        let mut clashing = theme.clone();
+        clashing.accent = blue;
+        assert_ne!(clashing.worker_accent(), blue);
+        // Other themes keep the derived Worker hue.
+        let dark = Theme::for_selection(Appearance::Dark, "mast-dark", AccentSelection::ThemeDefault, SurfacePreference::Opaque);
+        assert_ne!(dark.worker_accent(), blue);
     }
 
     #[test]
