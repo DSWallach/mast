@@ -438,6 +438,76 @@ impl Rig {
     fn propose_with(&self, args: &ProposeArgs) -> Result<ProposeOutcome, String> {
         self.import.propose(&self.service, &self.host, &self.worker, args, now())
     }
+
+    fn complete_item(&self, id: &str) {
+        self.mutate(WorkOutlineMutation::UpdateWorkItem(mast_proto::UpdateWorkItemParams {
+            work_item_id: id.to_owned(),
+            changes: mast_proto::WorkItemChanges {
+                status: Some(mast_proto::WorkItemStatus::Completed),
+                ..Default::default()
+            },
+            operation_id: format!("complete-{id}"),
+        }));
+    }
+
+    fn run_item(&self) -> mast_proto::WorkItemView {
+        self.items_titled_import().into_iter().find(|i| i.id == self.run.work_item_id).unwrap()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_file_import_a_second_click_mid_run_returns_the_live_run() {
+    let rig = Rig::new();
+    let fresh = rig.prepare().fresh;
+    let first = rig.propose(&fresh[0]).unwrap();
+    assert_eq!(first.remaining, fresh.len() as u32 - 1);
+    // Import again: the fresh clauses are now one fewer, but the run is live.
+    let after = rig.prepare().fresh;
+    assert_eq!(after.len(), fresh.len() - 1);
+    let again = rig.import.start_run(&rig.service, DEVICE, SPACE, &after, &[], now()).unwrap();
+    assert!(again.existing);
+    assert_eq!(
+        (&again.work_item_id, &again.chat_id, &again.chat_operation_id),
+        (&rig.run.work_item_id, &rig.run.chat_id, &rig.run.chat_operation_id)
+    );
+    assert_eq!(rig.items_titled_import().len(), 1, "no new item");
+    assert_eq!(rig.import.load().unwrap().workers.len(), 1, "no new worker");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_file_import_a_source_changed_mid_run_still_completes_the_run() {
+    let rig = Rig::new();
+    let fresh = rig.prepare().fresh;
+    let rule = fresh.iter().position(|c| c.kind == AgentsFileKind::Rule).unwrap();
+    let others: Vec<&Clause> = fresh.iter().enumerate().filter(|(i, _)| *i != rule).map(|(_, c)| c).collect();
+    let (last, rest) = others.split_last().unwrap();
+    for clause in rest {
+        rig.propose(clause).unwrap();
+    }
+    // The rule's file changes before the worker gets to it.
+    write(Path::new(&fresh[rule].path), "Prefer plain module names.\n");
+    let outcome = rig.propose(last).unwrap();
+    assert_eq!(outcome.remaining, 0, "the changed clause counts as resolved");
+    assert_eq!(rig.run_item().status, mast_proto::WorkItemStatus::Completed);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_file_import_a_refused_stale_citation_completes_the_run() {
+    let rig = Rig::new();
+    let fresh = rig.prepare().fresh;
+    let rule = fresh.iter().position(|c| c.kind == AgentsFileKind::Rule).unwrap();
+    for (i, clause) in fresh.iter().enumerate() {
+        if i != rule {
+            rig.propose(clause).unwrap();
+        }
+    }
+    assert_ne!(rig.run_item().status, mast_proto::WorkItemStatus::Completed);
+    // The worker's last clause changed under it: refused, and the run ends.
+    write(Path::new(&fresh[rule].path), "Prefer plain module names.\n");
+    assert!(rig.propose(&fresh[rule]).is_err());
+    assert_eq!(rig.run_item().status, mast_proto::WorkItemStatus::Completed);
+    // The edited text is a new clause for the next run.
+    assert_eq!(rig.prepare().fresh.len(), 1);
 }
 
 const SIBLING_HOOKS: &str = r#"{
@@ -585,9 +655,10 @@ async fn agents_file_import_skips_project_level_skills_and_hooks_with_a_note() {
     assert!(skipped.iter().any(|p| p.ends_with("proj/.claude/settings.json")));
     assert!(prepared.skipped.iter().all(|s| s.note == PROJECT_LEVEL_SKIPPED_NOTE));
 
-    // The run's item says what was skipped. (Other clauses than the rig's
-    // live run, so this is a new run.)
-    let run = rig.import.start_run(&rig.service, DEVICE, SPACE, &prepared.fresh[..1], &prepared.skipped, now()).unwrap();
+    // The run's item says what was skipped. (The rig's run is completed
+    // first: a live run would be returned as it is.)
+    rig.complete_item(&rig.run.work_item_id);
+    let run = rig.import.start_run(&rig.service, DEVICE, SPACE, &prepared.fresh, &prepared.skipped, now()).unwrap();
     assert!(!run.existing);
     let item = rig.items_titled_import().into_iter().find(|i| i.id == run.work_item_id).unwrap();
     assert!(item.description.as_deref().is_some_and(|d| d.contains(PROJECT_LEVEL_SKIPPED_NOTE)));

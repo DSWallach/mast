@@ -824,8 +824,9 @@ pub struct ProposeOutcome {
     pub written_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub over_budget: Option<String>,
-    /// Clauses this worker was given that are not proposed yet. At 0 the
-    /// run's work item is completed: the worker replies and stops.
+    /// Clauses this worker was given that are not resolved yet (neither
+    /// proposed nor gone from their file). At 0 the run's work item is
+    /// completed: the worker replies and stops.
     pub remaining: u32,
 }
 
@@ -952,9 +953,12 @@ impl AgentsImport {
     /// caller with [`StartedRun::chat_operation_id`].
     ///
     /// The run's nonce is this device, Space and the clauses it hands out,
-    /// plus how many earlier runs of the same clauses finished. A retry of
-    /// the same click (a double click, a resent request) finds the live run
-    /// and gets the same item and chat back; nothing is created twice.
+    /// plus how many earlier runs of the same clauses finished.
+    ///
+    /// While a run in this Space is live (its item neither completed nor
+    /// archived), every start returns that run, whatever it has proposed
+    /// since: a double click, a resent request or a second click mid-run
+    /// gets the same item and chat back, and nothing is created twice.
     pub fn start_run(
         &self,
         service: &WorkOutlineService,
@@ -981,8 +985,11 @@ impl AgentsImport {
                 .any(|i| i.id == item_id && i.archived_at.is_none() && i.status != WorkItemStatus::Completed)
         };
         let same_run = |w: &&WorkerRecord| w.run_nonce.as_deref().is_some_and(|n| n.starts_with(&format!("{base}.")));
-        if let Some(run) = ledger.workers.iter().filter(same_run).find(|w| {
-            w.completed_at_ms.is_none() && w.work_item_id.as_deref().is_some_and(live)
+        if let Some(run) = ledger.workers.iter().find(|w| {
+            w.space_id == space_id
+                && w.run_nonce.is_some()
+                && w.completed_at_ms.is_none()
+                && w.work_item_id.as_deref().is_some_and(live)
         }) {
             return Ok(StartedRun {
                 work_item_id: run.work_item_id.clone().unwrap_or_default(),
@@ -1035,13 +1042,30 @@ impl AgentsImport {
         Ok(StartedRun { work_item_id, chat_id, chat_operation_id, existing: false })
     }
 
-    /// Complete the worker's run once every clause it was given is proposed:
-    /// its work item is marked completed (so the item and its chat finish).
-    /// Returns how many of its clauses are still unproposed.
-    fn finish_run(&self, service: &WorkOutlineService, ledger: &mut Ledger, chat_id: &str, now_ms: i64) -> u32 {
+    /// Complete the worker's run once every clause it was given is resolved:
+    /// proposed, or no longer in its file ("source changed": the edited text
+    /// is a new clause for the next run). Its work item is marked completed
+    /// (so the item and its chat finish). `current` is the scan's
+    /// `(path, hash)` set, read only when some clause is still unproposed.
+    /// Returns how many of its clauses are still unresolved.
+    fn finish_run(
+        &self,
+        service: &WorkOutlineService,
+        ledger: &mut Ledger,
+        chat_id: &str,
+        now_ms: i64,
+        current: impl FnOnce() -> BTreeSet<(String, String)>,
+    ) -> u32 {
         let Some(index) = ledger.workers.iter().position(|w| w.chat_id == chat_id) else { return 0 };
         let worker = &ledger.workers[index];
-        let remaining = worker.clauses.iter().filter(|(p, h)| ledger.find(p, h).is_none()).count() as u32;
+        let unproposed: Vec<&(String, String)> =
+            worker.clauses.iter().filter(|(p, h)| ledger.find(p, h).is_none()).collect();
+        let remaining = if unproposed.is_empty() {
+            0
+        } else {
+            let current = current();
+            unproposed.iter().filter(|key| current.contains(**key)).count() as u32
+        };
         if remaining > 0 || worker.completed_at_ms.is_some() {
             return remaining;
         }
@@ -1222,18 +1246,30 @@ impl AgentsImport {
                 remaining: 0,
             };
             let before = ledger.clone();
-            outcome.remaining = self.finish_run(service, &mut ledger, chat_id, now_ms);
+            outcome.remaining = self.finish_run(service, &mut ledger, chat_id, now_ms, || {
+                current_keys(&scan(&self.home, &self.spaces(workspace)))
+            });
             if ledger != before {
                 self.save(&ledger)?;
             }
             return Ok(outcome);
         }
         let scan = scan(&self.home, &self.spaces(workspace));
-        let clause = scan
-            .clauses
-            .iter()
-            .find(|c| c.path == args.path && c.content_hash == args.content_hash)
-            .ok_or("No clause of that file has that contentHash now: the file changed or the citation is wrong")?;
+        let Some(clause) = scan.clauses.iter().find(|c| c.path == args.path && c.content_hash == args.content_hash)
+        else {
+            // The file changed mid-run: this clause is resolved ("source
+            // changed"), so the run can still complete.
+            let before = ledger.clone();
+            self.finish_run(service, &mut ledger, chat_id, now_ms, || current_keys(&scan));
+            if ledger != before {
+                self.save(&ledger)?;
+            }
+            return Err(
+                "No clause of that file has that contentHash now: the file changed (skip it; the next run \
+                 proposes the new text) or the citation is wrong"
+                    .to_owned(),
+            );
+        };
         if (clause.start_line, clause.end_line) != (args.start_line, args.end_line) {
             return Err(format!(
                 "The clause with that contentHash is at lines {}-{}, not {}-{}",
@@ -1358,7 +1394,7 @@ impl AgentsImport {
         // Save the span first: completing the item must never lose it.
         self.save(&ledger)?;
         let before = ledger.clone();
-        outcome.remaining = self.finish_run(service, &mut ledger, chat_id, now_ms);
+        outcome.remaining = self.finish_run(service, &mut ledger, chat_id, now_ms, || current_keys(&scan));
         if ledger != before {
             self.save(&ledger)?;
         }
@@ -1481,6 +1517,11 @@ impl AgentsImport {
             .ok_or("The reviewed proposal could not be read back")?;
         Ok(view)
     }
+}
+
+/// The `(path, contentHash)` of every clause a scan found.
+fn current_keys(scan: &Scan) -> BTreeSet<(String, String)> {
+    scan.clauses.iter().map(|c| (c.path.clone(), c.content_hash.clone())).collect()
 }
 
 fn pending_texts(
@@ -1621,7 +1662,8 @@ pub fn worker_prompt(fresh: &[Clause]) -> String {
          - Nothing you propose is applied until David approves it. A proposal over its budget is flagged, not \
          refused.\n\
          - `alreadyProposed` means it was proposed before; move on.\n\
-         - Each answer's `remaining` counts your clauses not yet proposed. At 0 Mast completes your work item.\n\
+         - Each answer's `remaining` counts your clauses not yet proposed. At 0 Mast completes your work item. \
+         A clause whose file changed since is refused; skip it.\n\
          \n\
          When `remaining` is 0, reply with one line (how many you proposed and how many were flagged) and stop.\n",
     );

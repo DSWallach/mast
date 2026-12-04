@@ -302,10 +302,11 @@ chat there (`launchRole: worker`) with up to 200 clauses in its prompt.
 `AgentsImport::start_run` creates the item and registers the worker under
 one lock. The run's nonce is the device, Space and the sorted `(path, hash)`
 of its clauses, plus the number of earlier runs of the same clauses; no
-time. A retry (double click, resent request) finds the live run and returns
-its item and chat (`create_chat` with the same operation id is one chat).
-Once that run's item is completed or archived, the next run gets a new
-nonce. The chat id is derived from the launch operation id and registered
+time. While a run in the Space is live (item neither completed nor
+archived), every start returns it, even mid-run when the fresh set has
+shrunk: a double click, a resent request or a second click is one item and
+one chat (`create_chat` with the same operation id is one chat). Once that
+run's item is completed or archived, the next run gets a new nonce. The chat id is derived from the launch operation id and registered
 before the launch, so its first tool list is already its catalog: the
 `AgentsImport` role sees only `import_propose`, and no other role sees it.
 `import_propose {path, startLine, endLine, contentHash, target,
@@ -325,8 +326,11 @@ device's system actor, so nothing is in force:
   approve}`. Approving re-reads the source and refuses if it changed, then
   writes the row as the user (`source: import {locator, contentHash}`).
 
-Each answer carries `remaining`, the run's clauses not yet in the ledger
-(including `alreadyProposed` answers). At 0 the engine completes the run's
+Each answer carries `remaining`, the run's clauses neither in the ledger
+nor gone from their file (including `alreadyProposed` answers). A clause
+whose file changed mid-run counts as resolved ("source changed"; the edited
+text is a new clause for the next run), and a refused stale citation also
+completes the run when it was the last one. At 0 the engine completes the run's
 work item as the system actor and records `completedAtMs` on the worker
 record; the worker's prompt tells it to reply once and stop.
 
