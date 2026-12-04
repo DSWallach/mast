@@ -926,7 +926,7 @@ impl Shell {
                     RequiredActionsEvent::OpenProposals { .. } | RequiredActionsEvent::Close => {}
                 });
                 self.item_needs = Some(ItemNeeds {
-                    key,
+                    key: key.clone(),
                     list: list.clone(),
                     _subscription: subscription,
                 });
