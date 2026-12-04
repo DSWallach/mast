@@ -264,6 +264,7 @@ When the Manager lands those branches, the merge is already in, so it lands clea
   - the item's Directives entry.
 - Screens: needs-you-directives, hand-off-directives.
 - Interactive: accept one row; open the diff.
+- **R13 cap applies (2026-12-03):** the directive card renders through RequiredActionsList (Needs You page, item Needs You list, details requests), so after T7 lands it moves into T7's capped card. The title and chips go in the pinned header, and Accept all, Accept mine, Open diff and Review later in the pinned action row. Its first flow run showed a 727 px card with Open diff off-screen; the -400 scroll workaround (bc9253445) is reverted, and a view test checks 340/232 px with Open diff visible.
 
 ### T11 · Swarm and the verification matrix (item d873acfa; R21, R22)
 - Branch `work/uio-t11-swarm-matrix`. Page: 11-directives-swarm-docs, Swarm section.
