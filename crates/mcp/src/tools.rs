@@ -863,8 +863,8 @@ impl Tools {
             },
             "localDeviceId": local_device,
             "workspaceScope": engine.get("workspaceScope").cloned().unwrap_or(Value::Null),
-            "workOutlineTools": visible_tools(origin, agent_tool_names::WORK_OUTLINE),
-            "artifactTools": visible_tools(origin, agent_tool_names::ARTIFACTS),
+            "workOutlineTools": visible_tools(origin, &agent_tool_names::WORK_OUTLINE),
+            "artifactTools": visible_tools(origin, &agent_tool_names::ARTIFACTS),
             "note": if origin.is_some_and(|o| leaf_role(o.catalog_role)) {
                 "Messages you send are attributed to this chat. Your role's catalog \
                  (tools/list) is the full set of Mast tools you can call; report to your \
