@@ -127,6 +127,8 @@ fn render_preview(request: Option<&serde_json::Value>) -> anyhow::Result<std::pa
         "token-usage-efficiency",
         "token-usage-turns",
         "scheduled-task-editor",
+        "scheduled",
+        "scheduled-beside-sidebar",
         "scheduled-tasks-briefing-index",
         "team",
         "side-chat",
@@ -155,6 +157,7 @@ fn render_preview(request: Option<&serde_json::Value>) -> anyhow::Result<std::pa
         "tracker-docked-narrow",
         "start-chat-prefill",
         "needs-you",
+        "start-chat-worktrees",
         "needs-you-directives",
         "directive-diff",
         "details-directives",
@@ -384,6 +387,7 @@ fn render_preview(request: Option<&serde_json::Value>) -> anyhow::Result<std::pa
     Ok(manifest_path)
 }
 
+#[cfg(feature = "snapshot")]
 fn preview_width() -> u32 {
     std::env::var("MAST_PREVIEW_WIDTH")
         .ok()

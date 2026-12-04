@@ -41,6 +41,8 @@ Behaviour (`StyleBehavior`). These components read the flags:
 - `help_cards` (Guided): `components::help_card` (`components/help_card_parts.rs`) and `changes_parts.rs` walkthrough guidance.
 - `full_breadcrumbs` (new, Guided): `components::breadcrumb_depth`, read by the chat header breadcrumb (`shell/chat_item_ui.rs`). Minimal and Compact show the last two path segments.
 - `single_summary_chip` (new, Minimal): `components::visible_summary_chips`, read by `detail_section_keyed` (`components/outline_parts/sections.rs`), so a closed section shows one summary chip.
+- `secondary_columns` (new, T9; Minimal and Guided, the mockups' `.mg`): tables and KPI rows keep their secondary columns. Readers: the Scheduled table's Agent and Run/Open columns, its Paused filter and the next-24-hours strip (`scheduled_tasks/table.rs`); the Token usage Share column and side column beside the ledger (`settings/token_usage/ledger.rs`).
+- `detail_columns` (new, T9; Guided only, the mockups' `.g`): detail columns and fields. Readers: the Scheduled Work item column, `interactive` tag and device note; the Token usage trend bar, the fifth and sixth KPIs and the filter row labels; six account windows instead of four (`settings/accounts/windows.rs`).
 
 Help cards: one component, `components::help_card(page, title, body, theme, cx)`. It renders only when the layout has help cards and the page id isn't in `UiSettings.dismissed_help_cards`. "Dismiss" calls `ui_style::dismiss_help_card` (saved immediately); Settings → Appearance → Layout → "Show help cards again" calls `ui_style::show_help_cards_again`. Pages with a card: Appearance (`appearance`), review walkthrough (`review-walkthrough`), Overview sidebar (`sidebar`), item details (`item-details`), work outline (`outline`). Selectors: `help-card-<page>`, `dismiss-help-<page>`.
 
@@ -92,6 +94,13 @@ Appearance page built (ticket T3, R5) in `crates/ui/src/settings/appearance.rs`.
 - Status light: the Live app icon toggle (`appearance-live-app-icon-toggle`), the same `live_app_icon` setting as on the Notifications page.
 - Settings: `UiSettings.dismissed_help_cards` (list of page ids) and `UiSettings.compact_sidebar_width` (new, default 232) round-trip with the rest of the settings file.
 
+Token usage and Accounts built (ticket T9a, R15):
+- Token usage (`settings/token_usage.rs`, `settings/token_usage/ledger.rs`): a KPI row (Total tokens, Cache read share, Output, Runs; Guided adds Failed or partial and Findings), then on Overview an activity ledger (`usage-ledger`, rows `usage-activity-<n>`: Activity, Runs, Tokens, Share in Minimal and Guided, a trend bar in Guided) beside a side column (By role, top three Efficiency findings). Compact puts the side column under the ledger. Filter rows lose their labels outside Guided. All six existing tabs stay, so every view is reachable in every layout (D-63).
+- Accounts (`settings/accounts.rs`, `settings/accounts/windows.rs`): under the subtitle, a strip of the active accounts' usage windows (`accounts-windows`): percent used, reset and the cap that applies (hard cap, or freeze cap once past it). Four tiles, six in Guided; more windows than fit end in a `+N` tile (`accounts-windows-more`). A Guided help card (`accounts`) explains the windows and caps; T13 may revise the wording. Caps, overrides and headroom stay in the Quota caps section below.
+- Shared parts: `components/table_parts.rs` (data table, header, row, cells, state dot, chip, KPI tile and row, segmented control, page top bar, pane section header). `CELL_GAP` is the cell gap and row padding, so a page can work out which columns fit.
+
+Data gaps (shown as `—` or left out, not faked): no per-group cost, output or cache figures, so no Cost column or Estimated cost KPI (the engine keeps a price list but sends the UI only its status through `GetPricingStatus`, not per-model prices, and the snapshot has no per-model split to price; engine gap) and no per-activity Agent type, Output or Trend columns; no By model or By token type breakdown; no Headroom KPI on Token usage; no Export CSV; Accounts has no "Used by N chats" count, no reservation list or Release reservation action, and no credit fallback order editor.
+
 Deviations: the mockup puts Layout first; the ticket order (Theme, Accent, Fonts, Layout, Overview, Status light) is used. The mockup's per-state status light toggles don't exist in the app, so the section holds the single Live app icon toggle. Background effect and Panels hold existing rows the mockup doesn't place.
 
 ## Workspace (R7–R9)
@@ -141,10 +150,71 @@ Built (ticket T7). The list is `work_outline/required_actions_view.rs`; groups a
 - Data gaps: the origin chat's transcript tail (a Guided note says so) and request priority numbers (the kind label shows the group instead).
 
 ## Dialogs (R14)
-Not started.
+Built on `work/uio-t8-dialogs` (T8). Start Chat, New item and Hand off share a dialog kit, `components::dialog_parts`: a card in three bands (header, scrolling body, footer with a rule above), labelled fields, one-line radio options, checkboxes, segmented choices, dropdown buttons, a tinted callout and Guided-only key chips on the footer buttons. Widths follow the mockup: Start Chat 640 px, the others 520 px; Compact 560 and 460 px with tighter padding. All three also shrink to the window.
+
+Layout differences are read from two new `StyleBehavior` flags and `labels`, never from `UiLayout`. The flags match the ones T9 adds, so the merge dedupes them:
+- `detail_columns` (the mockups' `.g`, Guided only): hints under fields, provenance wording and footer keys.
+- `secondary_columns` (`.mg`, Minimal and Guided): paths, the directive rows on Hand off, and the wide widths.
+- `labels` = `All` picks the long labels (`.lbl`); the other layouts use the short ones.
+
+Radios, checkboxes and segments report their on/off state to assistive tech (`aria_toggled`); radio labels truncate rather than overflow in narrow layouts.
+
+**Start Chat.**
+- Header: "Start chat in" (or "Start Manager in") with the item as an accent chip, and the parent path on the right (`start-chat-item`), hidden in Compact. With no item path the header reads "Start chat" and drops the chip.
+- Help card (Guided): "Start a chat on this item" — the agent and settings come from the item's launch defaults, the item's instructions travel with the prompt, and the chat runs where the user picks below.
+- Prompt field, with the instructions toggle under it: "Instructions delivered with it: N" in Guided, "Instructions: N" otherwise. It still expands the effective list.
+- Agent field: the existing launcher pickers chip, then the model source line. In Guided the line reads "Launch settings: …"; elsewhere it shows just the source.
+- "Where it runs" as one-line radio options: New worktree, each existing checkout (with its branch), and "Space folder, no worktree" (short label "Space folder"). Each shows its path or branch on the right, dropped in Compact. Beside it are the worktree name (for New worktree) and "Runs in" (execution and validation).
+- Footer: the account chip on the left, then Cancel (esc) and Start Chat (mod-enter). All existing selectors are kept.
+- Preview `start-chat-worktrees` shows the radios with a resolved Space and listed worktrees; `start-chat-prefill` shows the unresolved Space.
+
+**New item.**
+- Title first. Then Parent (dropdown, with a Guided hint that names the path) beside Placement (First / Last). Then Status (Pending / Active / Completed; Compact hides Completed unless it is selected) beside Space. Description last ("optional" suffix in Guided).
+- The Parent and Space lists open under their own row (`create-item-choices`, a list box whose options are named by their path). The title field shows the focus ring while focused, as the Start chat worktree name does.
+- Enter in the title still creates the item, so the keyboard path is title → Enter. Covered by the ui-flow scenario `crates/ui-driver/scenarios/new-item-title-enter.yaml`, which then reopens New item and finds the new item in the Parent list.
+
+**Hand off.**
+- Header: "Hand off", a neutral chip naming the source (item + role, such as "API Manager", or the chat title), and a `ctx N%` tag. The tag shows only when the source is the selected chat, and turns warning at 80% or more.
+- Body:
+  - Directive callout: counts and Open diff.
+  - The directive rows, in Minimal and Guided only.
+  - "Accept all waiting rows" (" before handing off" in Guided), on by default.
+  - Workers ("Workers that move with it" in Guided): one row each, with a status dot, the status spelled out after the title in every layout, and an open-requests tag.
+  - Then "Summary for the successor" and "Archive this chat".
+- Footer: "Successor:" with the model pickers, then Cancel (esc) and Hand off.
+- Workers are now structured (`HandOffWorker`), built once by `live_workers` for both open and refresh.
+
+**Deviations.**
+- The Hand off source chip is neutral, not in the role colour the mockup note asks for: D-68 keeps role colours on outline rows (`colour_rules_lint`).
+- Start Chat keeps the composer's single pickers chip for agent, model, reasoning, context window and approvals instead of the mockup's six separate fields; splitting it means a second picker UI over the same state.
+- The model source line also shows in Minimal and Compact (short form), because it is the only cue that a default was changed.
+- New item keeps Pending as the default status (the mockup shows Active).
+- The Hand off summary sits after the workers, as the ticket and mockup note say (the mockup's HTML draws it before them).
+- Hand off and New item have no explainer: those are T13's.
+
+**Data gaps (shown as nothing, not faked).**
+- New item: Kind (Item / Project), Template, "Start a chat after creating" and "After selection" placement.
+- Start Chat: Bind and Wake the Manager options; directive counts in the instructions line; the base commit / D-44 hint under the branch; the "default branch" tag on the Space folder.
+- Hand off: per-worker toggles (`HandOffOrchestratorParams` has no worker selection), Keep pin, "since generation N", and the summary's provenance.
 
 ## Scheduled (R16)
-Not started.
+Built (ticket T9a) in `crates/ui/src/scheduled_tasks.rs` and `scheduled_tasks/table.rs`.
+- Top bar: device segments (`task-host-<id>`), filter segments All, Due (next run within 24 h), Failing (newest run failed or interrupted) and Paused (Minimal and Guided; `tasks-filter-<name>`), Refresh, New task.
+- Table (`scheduled-task-table`, rows `task-row-<id>`): state dot, Task, Schedule, Next run, Last run (`ok · 6h · 2m 10s`; the state word only in Guided), Agent (the model's catalog name, the id only when no catalog lists it) and Run/Open (Minimal and Guided), Work item (Guided), and the enabled switch (`task-toggle-<id>`). Clicking a row opens its definition.
+- Adaptive columns: the table measures its own width (`table_width_probe`) and `table_columns` drops Work item, Agent, Run/Open, Schedule and Last run, in that order, until the row fits; Task, Next run and the switch always stay. Beside the sidebar and the 400 px pane the table keeps Task, Next run and the switch at any window width the app allows.
+- Compact has no Paused segment; a Paused choice made in another layout reads as All there (`shown_filter`).
+- Next 24 hours strip (`scheduled-day-strip`, Minimal and Guided): one mark per enabled task at its first run, `×N` for repeats, counted with the engine's schedule evaluator. Times read on the schedule's own clock (`07:00 EST`, `evaluator::clock_time`), not the viewer's.
+- Enabled state: the stored task is the one source. The row switch and the pane's Pause or Enable save the stored definition with only `enabled` changed; when that task is open, the reply updates the editor's revision and enabled state in place, so unsaved edits stay. A saved task has no enabled toggle in the editor; a new task picks it there and saves it with the rest.
+- Unsaved edits: a row click, New, Close and esc ask before leaving a definition that differs from the stored task (`task-leave-guard`: Keep editing, Discard). esc on the question keeps editing. Clicking the open task's row keeps it.
+- Opening a definition (row, New, or `show_task` from elsewhere) sends `PaneOpened`, so an expanded Compact dock collapses and the definition shows.
+- Definition pane (`scheduled-task-pane`): name, active or paused chip, run count and Close (`tasks-manage`); sections Definition (the existing editor fields, then Save, Preview, Run now, Pause or Enable, Delete), Last result (the newest results artifact's title and revision, Open run chat) and Runs (`N ok · M failed`; three rows in Compact, five otherwise, then Show all).
+- Minimal and Guided put the pane on the right at 400 px on the pane fill (`pane_bg`). Compact (D-70, `pane_dock`) makes the definition the main window with the table docked under it at 188 px (`scheduled-tasks-dock`, header `▴ Tasks ⌘J`). ⌘J expands the dock and esc closes the definition; the shell routes both to the page while it owns them (`Shell::scheduled_dock_page`).
+- Guided help card (`scheduled`) says what runs when and where results go; T13 may revise the wording.
+- Tests: view-model units in `scheduled_tasks/table.rs` (columns, filters, strip); gpui tests for Pause keeping edits and the unsaved-edits guard in `scheduled_tasks.rs`; ui-driver scenario `scheduled-dock` (sidebar showing, the switch clear of the pane in Minimal and Guided); preview screens `scheduled` and `scheduled-beside-sidebar` (1000 px, the width a 1280 px window leaves beside the sidebar).
+
+Data gaps: no task order field, so no reordering; no per-task account; the Agent column shows a model's id until that harness's catalog has loaded (the page loads one harness's catalog at a time); runs carry no tokens or cost, so the Runs rows show date, title and state only; the page can open a run's chat but not the results artifact itself (`TaskPageEvent` has only `OpenChat`).
+
+Deviations: the import, cleanup, briefing index, retention, retired tasks and import candidates controls stay under the table. The editor keeps every field in every layout so nothing becomes unreachable.
 
 ## Review (R17)
 Not started.

@@ -151,6 +151,11 @@ The first T1 and T2 workers ran in-session and stopped at a session restart. The
 - T5 review nits (9bf8fa3e):
   - The status bar's native Needs-you count uses the running snapshot's needs_you (awaiting, errored and tool-failed chats), not pending_native_inputs, so it can differ from the Overview pill when a chat has errored. Use the same source as the pill.
   - Remove the unread `walkthrough_rail` field beside `pane_dock` in ui_style.rs (a base merge restored it, and T9a keeps it).
+- T9a review nits (ae7fcfc9):
+  - N3: switch the Token usage page to the shared `side_column` flag once T7 and T11 have landed.
+  - D1: a failed toggle leaves `toggling` set; clear it on Err.
+  - D2: the leave guard can fire when the host normalises fields on a toggle; compare against the normalised values.
+  - D3: trimming name and cwd counts trailing spaces as edits; compare trimmed values.
 
 ## After D-70 is approved
 
@@ -293,7 +298,7 @@ When the Manager lands those branches, the merge is already in, so it lands clea
 | T10 | 427df61f | 876f132b | work/uio-t10-directives |
 | T11 | 43a7450b | d873acfa | work/uio-t11-swarm-matrix |
 
-T4, T4b and T5 are merged (4beac82f9, 970d8bb70, 7800a849b). T11 is reviewed CLEAR at 7e15549df and lands last. Merge order: T5, T9a, T8 (T8 carries T9a), then T6, T7, T12b, T10, T11 and T9b as they clear.
+T4, T4b, T5, T9a and T8 are merged (4beac82f9, 970d8bb70, 7800a849b, 652e03eeb, 68159dc66). T11 is reviewed CLEAR at 7e15549df and lands last. Merge order: T5, T9a, T8 (T8 carries T9a), then T6, T7, T12b, T10, T11 and T9b as they clear.
 - **Engine data gaps found by the page tickets:**
   - token usage needs per-model prices (`GetPricingStatus`) and a per-model usage split, so T9a can show a cost column;
   - tool calls have no recorded durations (T6);

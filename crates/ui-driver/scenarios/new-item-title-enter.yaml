@@ -1,0 +1,40 @@
+# New item's keyboard path (R14, page 05): open the dialog, type a title, press Enter, and the item
+# is created with the defaults for parent, placement and status. The world seeds engine data only
+# and starts on the Overview; every step below is a UI action.
+name: new-item-title-enter
+world: { preset: small, seed: 1 }
+screenshot: every-step
+steps:
+  - click: "#outline-new-item"
+    caption: Open New item from the Overview toolbar.
+  - expect:
+      visible: "#create-item-title"
+      timeout_ms: 10000
+    criterion: new-item-title-enter.1
+    caption: New item opens with Title as its first row.
+  - expect:
+      visible: "#create-item-status"
+    criterion: new-item-title-enter.2
+    caption: Parent and Status sit right under the title, already filled in.
+  - type: { into: "#create-item-title", text: "Scheduled tasks page mockup" }
+    caption: Type the title.
+  - key: "enter"
+    caption: Press Enter.
+  - expect:
+      not_visible: "#create-item-submit"
+      timeout_ms: 10000
+    criterion: new-item-title-enter.3
+    caption: Enter creates the item and closes the dialog.
+  # The dialog closes only after the engine confirms the create. Outline item rows have no
+  # accessible name yet, so the new item is looked up in New item's Parent list, which is built
+  # from the engine's outline.
+  - click: "#outline-new-item"
+    caption: Open New item again.
+  - click: "#create-item-parent"
+    caption: Open the Parent list.
+  - expect:
+      text: "Scheduled tasks page mockup"
+      within: "#create-item-choices"
+      timeout_ms: 10000
+    criterion: new-item-title-enter.4
+    caption: The new item is in the outline, so it is offered as a parent.
