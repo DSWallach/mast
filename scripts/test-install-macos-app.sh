@@ -40,6 +40,9 @@ cmp "$directory/binary" "$app/Contents/MacOS/mast"
 [[ ! -e "$app/Contents/MacOS/zeron" && ! -L "$app/Contents/MacOS/zeron" ]]  # the alias is removed
 plist="$app/Contents/Info.plist"
 buddy=/usr/libexec/PlistBuddy
+version=$(python3 "$root/scripts/macos-bundle-version.py")
+[[ $("$buddy" -c 'Print :CFBundleShortVersionString' "$plist") == "$version" ]]
+[[ $("$buddy" -c 'Print :CFBundleVersion' "$plist") == "$version" ]]
 [[ $("$buddy" -c 'Print :CFBundleExecutable' "$plist") == mast ]]
 [[ $("$buddy" -c 'Print :CFBundleIdentifier' "$plist") == computer.mikey.mast.dev ]]
 [[ $("$buddy" -c 'Print :CFBundleURLTypes:0:CFBundleURLSchemes:0' "$plist") == mast ]]

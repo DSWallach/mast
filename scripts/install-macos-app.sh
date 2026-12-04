@@ -45,10 +45,12 @@ else
 fi
 
 staged_binary=$(mktemp "$contents/MacOS/.mast.XXXXXXXX")
-trap 'rm -f "$staged_binary"' EXIT
+staged_plist=$(mktemp "$contents/.Info.plist.XXXXXXXX")
+trap 'rm -f "$staged_binary" "$staged_plist"' EXIT
 install -m 755 "$binary" "$staged_binary"
-mv -f "$staged_binary" "$contents/MacOS/mast"
-rm -f "$contents/MacOS/zeron"
+cp -p "$plist" "$staged_plist"
+original_plist=$plist
+plist=$staged_plist
 
 "$plist_buddy" -c 'Set :CFBundleExecutable mast' "$plist"
 "$plist_buddy" -c "Set :CFBundleIdentifier $bundle_id" "$plist"
@@ -69,6 +71,12 @@ for scheme in mast; do
     "$plist_buddy" -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes: string $scheme" "$plist"
   fi
 done
+
+# Complete and validate all plist edits before replacing the installed binary.
+python3 "$(dirname "$0")/macos-bundle-version.py" --check "$plist"
+mv -f "$staged_binary" "$contents/MacOS/mast"
+mv -f "$staged_plist" "$original_plist"
+rm -f "$contents/MacOS/zeron"
 
 "$codesign_command" --force --sign - --identifier "$bundle_id" "$app"
 "$lsregister" -f "$app"
