@@ -3480,6 +3480,9 @@ impl DocHost {
         let _target = if target != chat_id { Some(target_handle.drain_lock.lock().await) } else { None };
         if self.committed_handoff_chain(chat_id)? != chain { return Err(EngineError::Other("Manager handoff changed during send; retry".into())); }
         if target != chat_id && matches!(&payload, SessionCommandPayload::Steer { .. }) {
+            if self.workspace().and_then(|workspace| crate::credit_fallback::worker_swap_completed_to(workspace, chat_id)).is_some() {
+                return Err(EngineError::Other(format!("This worker was replaced by chat {target}; send the message to it instead")));
+            }
             return Err(EngineError::Other("The Manager changed during steering; send the message to the successor instead".into()));
         }
         if let Some(id) = command_id {
