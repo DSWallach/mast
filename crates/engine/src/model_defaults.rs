@@ -256,8 +256,8 @@ fn harness_of(model: &StandingRoleModel) -> Option<HarnessId> {
 /// reuses that config and resolves nothing, so the chat row and its first turn
 /// never differ after a default changes in between. A hand-off successor
 /// (`successor`) keeps its frozen intent: only its empty model is filled. With
-/// no `snapshot` (an automatic hand-off, which froze its model into its
-/// durable intent) no role default applies.
+/// no `snapshot` no configured default can be read, but a worker-like launch
+/// still starts on the built-in worker model, never the harness default.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn with_role_defaults(
     p: &CreateChatForWorkItemParams,
@@ -384,8 +384,7 @@ pub(crate) fn with_role_defaults(
     // default.
     let worker_like = role == Some(LaunchRole::Reviewer)
         || (matches!(role, Some(LaunchRole::Worker | LaunchRole::Coordinator)) && p.parent_chat_id.is_some());
-    let built_in = snapshot.is_some() && worker_like;
-    if config.fill_role_default_model(built_in.then_some(mast_proto::DEFAULT_WORKER_CLAUDE_MODEL)) {
+    if config.fill_role_default_model(worker_like.then_some(mast_proto::DEFAULT_WORKER_CLAUDE_MODEL)) {
         tracing::debug!(chat = %chat_id, "work item launch had no model; filled in the role default");
     }
     if let (Some(wanted), Some(role)) = (window_default, role) {
