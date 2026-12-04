@@ -9,6 +9,9 @@
 //!   row from an older or newer peer never fails to parse;
 //! - enums are lenient: an unknown value decodes to a documented fallback
 //!   (the variant marked `#[serde(other)]`, declared last);
+//! - child lists and optional child rows are lenient per element: a
+//!   malformed element is skipped (or decodes to `None`) instead of failing
+//!   the whole row;
 //! - timestamps are epoch milliseconds (`i64`); edition dates are
 //!   `YYYY-MM-DD` local dates in the briefing's timezone.
 //!
@@ -91,6 +94,19 @@ where
 {
     let value = serde_json::Value::deserialize(deserializer)?;
     Ok(T::deserialize(value).unwrap_or_default())
+}
+
+/// Decode a list, skipping elements this build cannot read. A value that is
+/// not a list decodes to an empty list.
+fn lenient_vec<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::Array(items) => items.into_iter().filter_map(|v| T::deserialize(v).ok()).collect(),
+        _ => Vec::new(),
+    })
 }
 
 // ── Scope and identity ──────────────────────────────────────────────────────
@@ -292,7 +308,7 @@ pub struct BriefingBinding {
     #[serde(default, deserialize_with = "or_default")]
     pub output: ScheduledTaskOutput,
     /// Declared upstream tasks (display only, §9.4).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, deserialize_with = "lenient_vec", skip_serializing_if = "Vec::is_empty")]
     pub after: Vec<TaskRef>,
     /// Never fold into the Quiet line (D10).
     #[serde(default)]
@@ -385,9 +401,9 @@ pub struct FeedDigest {
     pub coverage: Option<String>,
     #[serde(default)]
     pub headline: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, deserialize_with = "lenient_vec", skip_serializing_if = "Vec::is_empty")]
     pub asks: Vec<ParsedAsk>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, deserialize_with = "lenient_vec", skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<Link>,
     /// Sanitised markdown within the D6 caps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -416,8 +432,23 @@ pub struct FeedRun {
     pub manual: bool,
     #[serde(default)]
     pub quiet: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "or_default", skip_serializing_if = "Option::is_none")]
     pub artifact: Option<ArtifactPin>,
+    /// Where the run's report came from.
+    #[serde(default, deserialize_with = "or_default")]
+    pub source: ReportSource,
+}
+
+/// Where a run's report came from. An unknown value from a newer peer
+/// decodes to [`ReportSource::Stamped`] (the field uses `or_default`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ReportSource {
+    /// The run's published report, stamped as an artifact pin.
+    #[default]
+    Stamped,
+    /// An Interactive run's last chat message, read without a pin.
+    LastMessage,
 }
 
 /// Synced row kind `briefingFeed`. Written by the execution device after each
@@ -430,12 +461,12 @@ pub struct BriefingFeed {
     pub briefing: BriefingScope,
     pub edition_date: NaiveDate,
     /// Oldest first, at most [`limits::MAX_FEED_RUNS`].
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, deserialize_with = "lenient_vec", skip_serializing_if = "Vec::is_empty")]
     pub runs: Vec<FeedRun>,
     /// Runs past the cap, counted but not listed.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub runs_omitted: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "or_default", skip_serializing_if = "Option::is_none")]
     pub latest: Option<FeedDigest>,
     #[serde(default)]
     pub updated_at: i64,
@@ -547,7 +578,7 @@ pub struct Section {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// Pinned: the revision it shows never changes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "or_default", skip_serializing_if = "Option::is_none")]
     pub digest: Option<FeedDigest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dependency_note: Option<String>,
@@ -599,18 +630,18 @@ pub struct BriefingEdition {
     pub assembled_at: i64,
     #[serde(default)]
     pub ready: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "or_default", skip_serializing_if = "Option::is_none")]
     pub headline: Option<SectionRef>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, deserialize_with = "lenient_vec", skip_serializing_if = "Vec::is_empty")]
     pub sections: Vec<Section>,
     /// Sections folded into the Quiet line.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, deserialize_with = "lenient_vec", skip_serializing_if = "Vec::is_empty")]
     pub quiet: Vec<SectionRef>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, deserialize_with = "lenient_vec", skip_serializing_if = "Vec::is_empty")]
     pub not_running: Vec<NotRunning>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "or_default", skip_serializing_if = "Option::is_none")]
     pub space_status: Option<SpaceStatusSection>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, deserialize_with = "lenient_vec", skip_serializing_if = "Vec::is_empty")]
     pub asks: Vec<EditionAsk>,
     #[serde(default)]
     pub counts: EditionCounts,
@@ -786,6 +817,73 @@ mod tests {
     }
 
     #[test]
+    fn malformed_children_are_skipped_per_element() {
+        let feed: BriefingFeed = serde_json::from_value(json!({
+            "task": {"deviceId": "d", "taskId": "t"},
+            "briefing": {"kind": "global"},
+            "editionDate": "2026-12-03",
+            "runs": [
+                {"runId": "ok-1", "source": "lastMessage"},
+                {"scheduledFor": "not a number"},
+                {"runId": "ok-2", "source": "fromTheFuture", "artifact": {"revision": "x"}},
+            ],
+            "latest": {"status": "complete", "asks": [{"text": "keep"}, {"text": 7}], "links": [17, {"url": "https://e.test"}]},
+        }))
+        .unwrap();
+        let ids: Vec<&str> = feed.runs.iter().map(|r| r.run_id.as_str()).collect();
+        assert_eq!(ids, ["ok-1", "ok-2"]);
+        assert_eq!(feed.runs[0].source, ReportSource::LastMessage);
+        assert_eq!(feed.runs[1].source, ReportSource::Stamped);
+        assert!(feed.runs[1].artifact.is_none());
+        let latest = feed.latest.unwrap();
+        assert_eq!(latest.asks.len(), 1);
+        assert_eq!(latest.links.len(), 1);
+
+        // A malformed optional child is `None`, a non-list is empty.
+        let feed: BriefingFeed = serde_json::from_value(json!({
+            "task": {"deviceId": "d", "taskId": "t"},
+            "briefing": {"kind": "global"},
+            "editionDate": "2026-12-03",
+            "runs": "nope",
+            "latest": {"asks": 5, "status": []},
+        }))
+        .unwrap();
+        assert!(feed.runs.is_empty());
+        assert!(feed.latest.is_some_and(|d| d.asks.is_empty()));
+        let feed: BriefingFeed = serde_json::from_value(json!({
+            "task": {"deviceId": "d", "taskId": "t"},
+            "briefing": {"kind": "global"},
+            "editionDate": "2026-12-03",
+            "latest": 3,
+        }))
+        .unwrap();
+        assert!(feed.latest.is_none());
+
+        let edition: BriefingEdition = serde_json::from_value(json!({
+            "briefing": {"kind": "global"},
+            "editionDate": "2026-12-03",
+            "headline": {"deviceId": 1},
+            "sections": [{"task": {"deviceId": "d", "taskId": "t"}, "digest": "bad"}, {"taskName": "no task"}],
+            "quiet": [{"deviceId": "d", "taskId": "q"}, null],
+            "notRunning": [{"task": {"deviceId": "d", "taskId": "p"}}, {}],
+            "asks": [{}, 4],
+            "spaceStatus": [],
+        }))
+        .unwrap();
+        assert!(edition.headline.is_none() && edition.space_status.is_none());
+        assert_eq!(edition.sections.len(), 1);
+        assert!(edition.sections[0].digest.is_none());
+        assert_eq!((edition.quiet.len(), edition.not_running.len()), (1, 1));
+        assert!(edition.asks.is_empty());
+        let binding: BriefingBinding = serde_json::from_value(json!({
+            "task": {"deviceId": "d", "taskId": "t"},
+            "after": [{"deviceId": "d", "taskId": "u"}, "x"],
+        }))
+        .unwrap();
+        assert_eq!(binding.after.len(), 1);
+    }
+
+    #[test]
     fn identity_fields_are_required() {
         assert!(serde_json::from_value::<BriefingBinding>(json!({"taskName": "x"})).is_err());
         assert!(serde_json::from_value::<BriefingFeed>(json!({
@@ -860,6 +958,7 @@ mod tests {
                 manual: true,
                 quiet: false,
                 artifact: Some(pin),
+                source: ReportSource::LastMessage,
             }],
             runs_omitted: 2,
             latest: Some(digest.clone()),

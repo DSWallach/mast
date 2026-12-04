@@ -304,6 +304,11 @@ const SANITISER_CASES: &[(&str, &str)] = &[
     ("`a\nb` [c](https://e.test)", "`a\nb` [c](https://e.test)"),
     ("> [!question] Q-1 · Approve?\n> example: see [spec](javascript:alert(1))\n", "> \\[!question] Q-1 · Approve?\n> example: see spec\n"),
     ("[!note] hi\n>>  [!WARNING] x\n> \\[!tip] y\nnot [!a] start", "\\[!note] hi\n>>  \\[!WARNING] x\n> \\[!tip] y\nnot [!a] start"),
+    // Code is left alone, unless the line opens a quote (the UI reads that line).
+    ("```\n[!question] x\n```\n\n    [!note] y\n", "```\n[!question] x\n```\n\n    [!note] y\n"),
+    ("> ```\n> [!question] x\n> ```\n", "> ```\n> [!question] x\n> ```\n"),
+    (">     [!question] x\n", ">     \\[!question] x\n"),
+    ("- > [!question] x\n", "- > \\[!question] x\n"),
 ];
 
 /// Hostile inputs: no emitted link may use a disallowed or live destination.
@@ -324,9 +329,19 @@ const HOSTILE: &[&str] = &[
     "<a href=\"https://e.test\">!question</a> x\n> <a href=\"https://e.test\">!question</a>\n",
 ];
 
-/// No line, after its blockquote markers, opens a `[!…]` callout.
+/// Some block quote opens with a `[!…]` callout, read the way the UI reads a
+/// quote (crates/ui/src/markdown/question.rs): its first source line, one `>`
+/// marker and one space stripped, then leading whitespace. Checked for every
+/// quote, nested ones included, which is stricter than the UI.
 fn has_live_callout(markdown: &str) -> bool {
-    markdown.lines().any(|line| line.trim_start_matches(|c: char| c == '>' || c.is_whitespace()).starts_with("[!"))
+    use pulldown_cmark::{Event, Parser, Tag};
+    Parser::new_ext(markdown, md_options()).into_offset_iter().any(|(event, range)| {
+        let Event::Start(Tag::BlockQuote(_)) = event else { return false };
+        let first = markdown[range].lines().next().unwrap_or("").trim_start();
+        let first = first.strip_prefix('>').unwrap_or(first);
+        let first = first.strip_prefix(' ').unwrap_or(first);
+        first.trim_start().starts_with("[!")
+    })
 }
 
 #[test]
@@ -349,6 +364,81 @@ fn text_only(markdown: &str) -> bool {
             Event::Start(Tag::Paragraph) | Event::End(TagEnd::Paragraph) | Event::Text(_) | Event::SoftBreak | Event::HardBreak
         )
     })
+}
+
+/// Every stored text of a parsed report: body, headline, coverage, asks, links.
+fn digest_texts(d: &FeedDigest) -> Vec<String> {
+    let mut out = vec![d.headline.clone()];
+    out.extend(d.body.clone());
+    out.extend(d.coverage.clone());
+    for ask in &d.asks {
+        out.push(ask.text.clone());
+        out.extend(ask.detail.clone());
+    }
+    out.extend(d.links.iter().map(|l| l.text.clone()));
+    out
+}
+
+#[test]
+fn truncation_cannot_expose_a_link() {
+    // Review 557d64dc: the cap cuts inside a code span, which would leave the
+    // link live; the safety step runs after the cut.
+    let filler: String = (0..200).map(|i| format!("filler line {i} with some words\n")).collect();
+    assert!(filler.len() > limits::MAX_DIGEST_BODY_BYTES);
+    let input = format!("`x\n[a](javascript:alert(1))\n{filler}end`");
+    assert!(rendered_links_are_safe(&sanitize(&input).0));
+    let (cut, truncated) = truncate_blocks(sanitize(&input).0.trim(), limits::MAX_DIGEST_BODY_BYTES);
+    assert!(truncated && !rendered_links_are_safe(&cut), "the raw cut is the hazard");
+    let task = task();
+    let d = parse_report(&input, &ctx(&task, &[])).digest;
+    let body = d.body.as_deref().unwrap();
+    assert!(d.body_truncated);
+    assert!(body.len() <= limits::MAX_DIGEST_BODY_BYTES, "{}", body.len());
+    assert!(rendered_links_are_safe(body), "{body}");
+}
+
+#[test]
+fn parse_report_output_always_safe() {
+    // The public output, not only sanitize(): every hostile input, alone, cut
+    // by the body cap inside a code span, and as an ask, for both caps.
+    let task = task();
+    let filler: String = (0..1200).map(|i| format!("filler line {i} with some words\n")).collect();
+    for input in SANITISER_CASES.iter().map(|(input, _)| *input).chain(HOSTILE.iter().copied()) {
+        let variants = [
+            input.to_string(),
+            format!("`x\n{input}\n{filler}end`"),
+            format!("Status: partial · {input}\n\n{input}\n\n## Needs your call\n- {input}. {input}\n"),
+        ];
+        for body in &variants {
+            for headline_task in [false, true] {
+                let c = ReportContext { headline_task, ..ctx(&task, &[]) };
+                let d = parse_report(body, &c).digest;
+                for text in digest_texts(&d) {
+                    assert!(rendered_links_are_safe(&text), "{input:?} -> {text:?}");
+                    assert!(!has_live_callout(&text), "{input:?} -> {text:?}");
+                }
+                let cap = if headline_task { limits::MAX_HEADLINE_BODY_BYTES } else { limits::MAX_DIGEST_BODY_BYTES };
+                assert!(d.body.as_ref().is_none_or(|b| b.len() <= cap), "{input:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn finish_markdown_fits_and_stays_text_only() {
+    let unsafe_md = "[a](javascript:x) ``` [b](https://e.test) \\[c]\n".repeat(20);
+    for cap in [0, 1, 2, 7, 33, 100, 4000] {
+        let out = finish_markdown(&unsafe_md, cap);
+        assert!(out.len() <= cap && rendered_links_are_safe(&out), "{cap}: {out}");
+    }
+    // A fallback that escapes past the cap is cut, still text only.
+    let nasty = "<a href=\"javascript:x\">[</a>](javascript:y)".repeat(10);
+    let out = finish_markdown(&nasty, 40);
+    assert!(out.len() <= 40 && rendered_links_are_safe(&out), "{out}");
+    assert_eq!(finish_markdown("plain words", 40), "plain words");
+    // Over the cap: the escaped form, never ending on half an escape pair.
+    assert_eq!(finish_markdown("a.bc", 3), "a\\.");
+    assert_eq!(finish_markdown("a.bc", 2), "a");
 }
 
 #[test]

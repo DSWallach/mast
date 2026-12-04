@@ -5,12 +5,15 @@
 //! scheduler's evaluator, so DST skips and repeats match what actually runs.
 use chrono::{Duration, NaiveDate, TimeZone, Utc};
 use chrono_tz::Tz;
-use mast_proto::ScheduledRunState;
-use mast_proto::briefing::{BriefingBinding, FeedDigest, FeedRun, Outcome, ReportStatus};
+use mast_proto::{ScheduledRunState, ScheduledTaskOutput};
+use mast_proto::briefing::{BriefingBinding, FeedDigest, FeedRun, Outcome, ReportSource, ReportStatus};
 
 use crate::scheduled_tasks::evaluator::occurrences_between;
 
 const MINUTE_MS: i64 = 60_000;
+
+/// The reason on a Published Interactive run read from its last message.
+pub const UNSTAMPED: &str = "unstamped: read from the chat's last message";
 
 /// `[start, end)` of `date` in `tz`, epoch ms. A local midnight that does not
 /// exist (DST at midnight) moves to the first local minute that does.
@@ -198,7 +201,7 @@ fn run_entry(at: i64, expected: bool, run: &FeedRun, input: &OutcomeInput<'_>) -
             (Outcome::Skipped, Some(run.detail.clone().unwrap_or_else(|| "skipped".into())))
         }
         Some(ScheduledRunState::Cancelled) => (Outcome::Skipped, Some("cancelled".into())),
-        Some(ScheduledRunState::Completed) => published(run, input.latest),
+        Some(ScheduledRunState::Completed) => published(run, input.binding.output, input.latest),
         // A state from a newer peer: report it, never guess.
         Some(_) | None => (Outcome::Unknown, run.detail.clone()),
     };
@@ -206,10 +209,15 @@ fn run_entry(at: i64, expected: bool, run: &FeedRun, input: &OutcomeInput<'_>) -
 }
 
 /// A completed run with no stamped artifact published nothing and is Failed
-/// (§9.2). Otherwise it reads its status from the latest digest when that
-/// digest is this run's report, and is plainly Published when it is not.
-fn published(run: &FeedRun, latest: Option<&FeedDigest>) -> (Outcome, Option<String>) {
+/// (§9.2), except an Interactive task's run whose report is its last chat
+/// message (D3): that is Published, labelled unstamped. Otherwise the run
+/// reads its status from the latest digest when that digest is this run's
+/// report, and is plainly Published when it is not.
+fn published(run: &FeedRun, output: ScheduledTaskOutput, latest: Option<&FeedDigest>) -> (Outcome, Option<String>) {
     if run.artifact.is_none() {
+        if output == ScheduledTaskOutput::Interactive && run.source == ReportSource::LastMessage {
+            return (Outcome::Published, Some(UNSTAMPED.into()));
+        }
         return (Outcome::Failed, Some("published nothing".into()));
     }
     let digest = latest.filter(|d| {

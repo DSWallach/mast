@@ -2,7 +2,8 @@
 //! follow the P0 fixture list; all data is synthetic.
 use super::*;
 use mast_proto::briefing::{ArtifactPin, BindingTarget, TaskRef};
-use mast_proto::TaskSchedule;
+use mast_proto::briefing::ReportSource;
+use mast_proto::{ScheduledTaskOutput, TaskSchedule};
 
 const NY: Tz = chrono_tz::America::New_York;
 
@@ -143,6 +144,29 @@ fn state_table() {
         // Completed but nothing stamped: the run published nothing.
         case("completed without artifact", daily(), vec![FeedRun { artifact: None, ..run(et("05:00"), S::Completed) }], et("06:00"))
             .want(Failed, Some("published nothing"), 1, 1),
+        // D3: an Interactive run read from its last message is Published,
+        // unstamped; a Background run with the same marker still published nothing.
+        case(
+            "interactive last message",
+            BriefingBinding { output: ScheduledTaskOutput::Interactive, ..daily() },
+            vec![FeedRun { artifact: None, source: ReportSource::LastMessage, ..run(et("05:00"), S::Completed) }],
+            et("06:00"),
+        )
+        .want(Published, Some(UNSTAMPED), 1, 1),
+        case(
+            "background without pin",
+            BriefingBinding { output: ScheduledTaskOutput::Background, ..daily() },
+            vec![FeedRun { artifact: None, source: ReportSource::LastMessage, ..run(et("05:00"), S::Completed) }],
+            et("06:00"),
+        )
+        .want(Failed, Some("published nothing"), 1, 1),
+        case(
+            "interactive stamped source without pin",
+            BriefingBinding { output: ScheduledTaskOutput::Interactive, ..daily() },
+            vec![FeedRun { artifact: None, ..run(et("05:00"), S::Completed) }],
+            et("06:00"),
+        )
+        .want(Failed, Some("published nothing"), 1, 1),
         case("deleted after running", BriefingBinding { deleted: true, ..daily() }, vec![run(et("05:00"), S::Completed)], et("08:00"))
             .want(Published, None, 1, 0),
         // N: manual-only task.

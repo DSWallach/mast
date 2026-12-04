@@ -59,8 +59,7 @@ pub fn parse_report(body: &str, ctx: &ReportContext<'_>) -> ParsedReport {
     let lines: Vec<&str> = clean.lines().collect();
     let header = parse_header(&lines);
     let rest = &lines[header.consumed..];
-    let mut headline = headline_lines(rest, header.lead_line.as_deref());
-    headline = cap_chars(&headline, limits::MAX_HEADLINE_CHARS);
+    let headline = cap_chars(&headline_lines(rest, header.lead_line.as_deref()), limits::MAX_HEADLINE_CHARS);
 
     let task_key = ctx.task.map(TaskRef::key).unwrap_or_default();
     let open_titles: Vec<String> =
@@ -92,20 +91,54 @@ pub fn parse_report(body: &str, ctx: &ReportContext<'_>) -> ParsedReport {
     links.truncate(limits::MAX_LINKS);
     fit_meta(&mut asks, &mut links);
 
+    // Structurally last: every text that is stored or synced passes the
+    // safety step after all cutting and capping.
+    for ask in &mut asks {
+        ask.text = finish_markdown(&ask.text, 4 * limits::MAX_ASK_TEXT_CHARS);
+        ask.detail = ask.detail.take().map(|d| finish_markdown(&d, 4 * limits::MAX_ASK_DETAIL_CHARS));
+    }
+    for link in &mut links {
+        link.text = finish_markdown(&link.text, 4 * limits::MAX_LINK_TEXT_CHARS);
+    }
+    let body = (!body_text.is_empty()).then(|| finish_markdown(&body_text, cap));
     ParsedReport {
         digest: FeedDigest {
             artifact: ctx.artifact.clone(),
             status: header.status,
-            coverage: header.coverage.map(|c| cap_chars(&c, limits::MAX_COVERAGE_CHARS)),
-            headline,
+            coverage: header
+                .coverage
+                .map(|c| finish_markdown(&cap_chars(&c, limits::MAX_COVERAGE_CHARS), 4 * limits::MAX_COVERAGE_CHARS)),
+            headline: finish_markdown(&headline, 4 * limits::MAX_HEADLINE_CHARS),
             asks,
             links,
-            body: (!body_text.is_empty()).then_some(body_text),
+            body,
             body_truncated,
             executing_device_id: ctx.executing_device_id.clone(),
         },
         quiet,
     }
+}
+
+/// The last step for any stored or synced text (body, headline, coverage,
+/// asks, link text): callout markers made inert, then [`guarantee_safe`]. A
+/// result over `max_bytes` (only possible after a fallback escaped it) is the
+/// escaped text-only form cut to fit, which stays text-only at any cut.
+pub fn finish_markdown(text: &str, max_bytes: usize) -> String {
+    let out = guarantee_safe(neutralise_callouts(text));
+    if out.len() <= max_bytes {
+        return out;
+    }
+    let plain = escaped_plain(text);
+    let mut end = max_bytes.min(plain.len());
+    while !plain.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut cut = plain[..end].to_string();
+    // Never end on the first half of an escape pair.
+    if cut.chars().rev().take_while(|c| *c == '\\').count() % 2 == 1 {
+        cut.pop();
+    }
+    cut
 }
 
 /// Keep asks and links inside [`limits::MAX_DIGEST_META_BYTES`]: drop the
@@ -633,31 +666,45 @@ fn guarantee_safe(out: String) -> String {
 }
 
 /// Escape the `[` of a `[!…]` callout marker (`> [!question]`, `> [!note]`)
-/// at the start of a line, after any blockquote markers, so the UI does not
-/// re-parse report text as a question card or callout.
+/// at the start of a line after any blockquote markers, and right after the
+/// marker of every block quote (including one opened mid-line, `- > [!q]`), so
+/// the UI never re-parses report text as a question card or callout. Lines
+/// inside fenced or indented code are left alone unless they open a quote: the
+/// UI reads a quote's first source line as a card header even when it is code.
 fn neutralise_callouts(markdown: &str) -> String {
-    let mut out = String::with_capacity(markdown.len());
-    for line in markdown.split_inclusive('\n') {
-        let mut t = line;
-        loop {
-            let s = t.trim_start();
-            match s.strip_prefix('>') {
-                Some(rest) => t = rest,
-                None => {
-                    t = s;
-                    break;
-                }
-            }
-        }
-        if t.starts_with("[!") {
-            let at = line.len() - t.len();
-            out.push_str(&line[..at]);
-            out.push('\\');
-            out.push_str(t);
-        } else {
-            out.push_str(line);
+    use pulldown_cmark::{Event, Parser, Tag};
+    let after_markers = |from: usize| {
+        let rest = &markdown[from..];
+        from + rest.len() - rest.trim_start_matches(|c: char| c == '>' || c == ' ' || c == '\t').len()
+    };
+    let mut code: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut escape: Vec<usize> = Vec::new();
+    for (event, range) in Parser::new_ext(markdown, md_options()).into_offset_iter() {
+        match event {
+            Event::Start(Tag::CodeBlock(_)) => code.push(range),
+            Event::Start(Tag::BlockQuote(_)) => escape.push(after_markers(range.start)),
+            _ => {}
         }
     }
+    let mut pos = 0;
+    for line in markdown.split_inclusive('\n') {
+        let at = after_markers(pos);
+        if !code.iter().any(|r| r.contains(&at)) {
+            escape.push(at);
+        }
+        pos += line.len();
+    }
+    escape.retain(|&at| markdown[at..].starts_with("[!"));
+    escape.sort_unstable();
+    escape.dedup();
+    let mut out = String::with_capacity(markdown.len() + escape.len());
+    let mut last = 0;
+    for at in escape {
+        out.push_str(&markdown[last..at]);
+        out.push('\\');
+        last = at;
+    }
+    out.push_str(&markdown[last..]);
     out
 }
 
