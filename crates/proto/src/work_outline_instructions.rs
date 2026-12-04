@@ -353,7 +353,7 @@ pub struct EffectiveInstructions {
     pub budget_error: Option<String>,
     #[serde(default)]
     pub budget: InstructionBudget,
-    /// The separate Mast-global budget (D-86).
+    /// The separate Mast-global budget.
     #[serde(default = "InstructionBudget::mast_global")]
     pub mast_global_budget: InstructionBudget,
 }

@@ -913,11 +913,16 @@ fn effective_instruction_wire_names_are_pinned() {
             within_budget: false,
             budget_error: Some("too big".into()),
             budget: InstructionBudget::default(),
+            mast_global_chars: 0,
+            mast_global_entry_count: 0,
+            mast_global_budget: InstructionBudget::mast_global(),
         },
         json!({
             "workItemId":"w","boundaryWorkItemId":"b","entries":[entry_json],
             "precedenceRule":"rule","renderedChars":1,"entryCount":1,"withinBudget":false,
-            "budgetError":"too big","budget":{"maxChars":9000,"maxEntries":32}
+            "budgetError":"too big","budget":{"maxChars":9000,"maxEntries":32},
+            "mastGlobalChars":0,"mastGlobalEntryCount":0,
+            "mastGlobalBudget":{"maxChars":4000,"maxEntries":16}
         }),
     );
     // Lenient source kind.
