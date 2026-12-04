@@ -699,7 +699,7 @@ async fn a_failed_swap_leaves_the_queue_on_the_worker_and_runs_it_there() {
     let args = json!({"chat": chat, "harness": "codex", "idempotencyKey": "failed"});
     assert_eq!(swap(&rig, args.clone()).await.unwrap()["status"], "scheduled");
     until("the durable start", || reached.load(Relaxed)).await;
-    let queued = rig.core.doc_host.queue_message(&chat, "queued before a failed swap", Vec::new()).unwrap();
+    rig.core.doc_host.queue_message(&chat, "queued before a failed swap", Vec::new()).unwrap();
 
     // The worker loses eligibility after the start: the swap fails before any successor exists.
     rig.core.workspace.set_chat_archived(&chat, true).unwrap();
@@ -711,13 +711,10 @@ async fn a_failed_swap_leaves_the_queue_on_the_worker_and_runs_it_there() {
     }
     assert!(failed.is_some(), "the swap failed");
     assert_eq!(children_of_manager(&rig), vec![chat.clone()], "no successor");
-    let source_doc = rig.core.doc_host.open(&chat).unwrap();
-    // The failed swap's drain kick may already have revived the worker for it.
-    assert!(source_doc.doc().read_queue().unwrap().iter().any(|row| row.id == queued)
-        || runs_with(&rig, HarnessId::ClaudeCode, "queued before a failed swap") == 1, "the row stays with the worker");
-
-    // Back in service, the worker runs its own row: the failed swap forwarded nothing.
+    // The failed swap drains the worker's queue itself, and that may revive the
+    // archived worker for its row; if not, it runs once the worker is back.
     rig.core.workspace.set_chat_archived(&chat, false).unwrap();
+    let source_doc = rig.core.doc_host.open(&chat).unwrap();
     rig.core.doc_host.drain_queue(&source_doc).await;
     until("the row on the worker", || runs_with(&rig, HarnessId::ClaudeCode, "queued before a failed swap") > 0).await;
     settle().await;
