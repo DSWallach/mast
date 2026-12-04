@@ -81,8 +81,8 @@ pub struct PassState {
     /// Settled Interactive runs' last messages by run id; a settled run's
     /// chat does not change.
     messages: HashMap<String, String>,
-    /// Goals lines of Manager status records by (artifact, revision).
-    goals: HashMap<(String, u32), Option<String>>,
+    /// Parsed Space status records by (artifact, revision).
+    space_status: HashMap<(String, u32), Option<mast_proto::SpaceStatus>>,
     last_retention: i64,
 }
 
@@ -1308,7 +1308,7 @@ fn has_content(edition: &BriefingEdition) -> bool {
 }
 
 /// Add the Space status section (§8.4) to a Space edition. Today's edition
-/// reads the Space's Managers now; an earlier one keeps what it stored.
+/// reads the Space Manager's status now; an earlier one keeps what it stored.
 #[allow(clippy::too_many_arguments)]
 fn add_space_status(
     workspace: &WorkspaceHost,
@@ -1322,21 +1322,21 @@ fn add_space_status(
 ) {
     let BriefingScope::Space { space_id, .. } = scope else { return };
     if today {
-        let cache = &mut state.goals;
-        let mut goals = |artifact_id: &str, revision: u32| -> Option<String> {
+        let cache = &mut state.space_status;
+        let mut read = |artifact_id: &str, revision: u32| -> Option<mast_proto::SpaceStatus> {
             let key = (artifact_id.to_owned(), revision);
             if let Some(hit) = cache.get(&key) {
                 return hit.clone();
             }
             let text = (sources.report)(artifact_id, revision)?;
-            let line = briefing_rollup::goals_line(&text);
+            let record = mast_proto::validate_space_status(&text).ok();
             if cache.len() > 500 {
                 cache.clear();
             }
-            cache.insert(key, line.clone());
-            line
+            cache.insert(key, record.clone());
+            record
         };
-        let Some(status) = briefing_rollup::read_space_status(workspace, space_id, &mut goals, tz) else { return };
+        let Some(status) = briefing_rollup::read_space_status(workspace, space_id, &mut read, tz) else { return };
         briefing_rollup::apply_space_status(edition, status);
     } else if let Some(stored) = stored {
         briefing_rollup::carry_space_status(edition, stored, &sources.required_actions);
