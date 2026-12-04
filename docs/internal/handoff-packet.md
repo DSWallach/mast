@@ -60,8 +60,9 @@ The predecessor's part of the seed is the brief (D-94, `crates/proto/src/manager
 | Publish, Coordinator | `ArtifactsService::publish_coordinator_status`, `validate_coordinator_status_publish` | a brief always; free text without a brief heading only while no agent-written Coordinator status revision on the item is a brief (`coordinator_handoff::status_briefed`) |
 | Seed | `status_migration::migrate_for_handoff`, from the automatic Manager and Coordinator hand-offs and `credit_fallback::manager_intent` | a brief passes through with no write; an old layout is migrated |
 
-
 A plain successor's brief is the predecessor's latest status, read as a recorded hand-off would read it (`predecessor_status`): a Manager's from the project's Manager status, any other standing role's (a Lead) from the Coordinator status that chat wrote itself on the item. An old layout is migrated. If the status revision was published more than `STALE_STATUS_MS` (one hour) before the predecessor's last message (`Chat.last_message_at`), `stale_status_note` puts a line ahead of it giving the gap (`published 3 h before the predecessor's last message, so it may be out of date`) and saying the packet wins where they differ. The status is still quoted: it is the only record of what the predecessor meant to do next. Both times are record timestamps, never the clock at render time, so the same records always give the same brief.
+
+The last message is a proxy for freshness. A conversation with no state changes can still trigger the note. Work item updates record a time without recording who made the latest edit, and the Manager status tracker keeps tool-completion generations in memory. Using only attributable records such as child creation and directive proposals would miss other changes, including item status edits.
 
 Migration of an old layout at its first hand-off (`status_migration::plan`):
 
