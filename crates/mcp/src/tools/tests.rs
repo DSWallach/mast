@@ -3299,6 +3299,28 @@ async fn whoami_reports_the_engine_authenticated_origin() {
     assert_eq!(me["authenticated"], false);
 }
 
+/// C31: whoami lists only tools the caller's role catalog has, and a Worker or
+/// Verifier note does not offer create_chat or mast_manage.
+#[tokio::test]
+async fn whoami_lists_only_the_roles_tools() {
+    let verifier = tools(sibling_world(Some("verifier")), Some(BETA_TOKEN));
+    let me = verifier.call("whoami", json!({})).await.unwrap();
+    let outline = me["workOutlineTools"].as_array().unwrap();
+    assert!(outline.contains(&json!(agent_tool_names::READ_CURRENT)), "{outline:?}");
+    assert!(!outline.contains(&json!(agent_tool_names::CREATE_USER_ACTION_REQUEST)), "{outline:?}");
+    assert!(!me["artifactTools"].as_array().unwrap().contains(&json!(agent_tool_names::ARTIFACT_PUBLISH)));
+    let note = me["note"].as_str().unwrap();
+    assert!(!note.contains("create_chat") && !note.contains("mast_manage"), "{note}");
+    let worker = tools(sibling_world(Some("worker")), Some(BETA_TOKEN));
+    let me = worker.call("whoami", json!({})).await.unwrap();
+    assert!(me["workOutlineTools"].as_array().unwrap().contains(&json!(agent_tool_names::CREATE_USER_ACTION_REQUEST)));
+    assert!(!me["workOutlineTools"].as_array().unwrap().contains(&json!(agent_tool_names::READ_SUBTREE)));
+    let manager = tools(sibling_world(Some("manager")), Some(BETA_TOKEN));
+    let me = manager.call("whoami", json!({})).await.unwrap();
+    assert!(me["workOutlineTools"].as_array().unwrap().contains(&json!(agent_tool_names::READ_SUBTREE)));
+    assert!(me["note"].as_str().unwrap().contains("create_chat"));
+}
+
 /// F18: whoami keeps `personalAssistant` and adds `mastManager`.
 #[tokio::test]
 async fn whoami_reports_mast_manager() {
