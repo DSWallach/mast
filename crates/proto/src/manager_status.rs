@@ -407,7 +407,8 @@ pub fn manager_status_nudge_text(baseline_revision: u32) -> String {
         format!("the latest revision is {baseline_revision}")
     };
     format!(
-        "{} for the Manager status record]\nPublish your Manager status brief now ({basis}) with `artifact_publish`: `role: \"manager-status\"`, `title: \"Manager status\"`, the whole brief as inline `content` (no `path`), a one-line `note` and an `idempotencyKey`. \
+        "{} for the Manager status record]\nYour last turn changed state but did not publish a new Manager status ({basis}). \
+Publish the brief now with `artifact_publish`: `role: \"manager-status\"`, `title: \"Manager status\"`, the whole brief as inline `content` (no `path`), a one-line `note` and an `idempotencyKey`. \
 {STATUS_BRIEF_SHAPE} {STATUS_BRIEF_LEDGER} {checkpoint} Then stop; do not do other work in this turn.",
         crate::SYSTEM_MESSAGE_PREFIX,
         checkpoint = DIRECTIVE_CHECKPOINT_SENTENCE,

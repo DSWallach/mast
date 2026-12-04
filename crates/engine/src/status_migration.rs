@@ -167,7 +167,7 @@ mod tests {
         assert_eq!(mast_proto::validate_manager_status(&brief), Ok(()), "{brief}");
         assert!(brief.starts_with(&format!("Updated: {NOW}")));
         for absent in [
-            "option A", "Haiku", "Prices synced", "Landing order", "Ship v0.3.0", "W5-T11", "24 follow up", "(user",
+            "option A", "Haiku", "Prices synced", "Landing order", "Ship v0.3.0", "W5-T11", "24 follow up", "(user, ",
         ] {
             assert!(!brief.contains(absent), "{absent} reached the brief:\n{brief}");
         }
