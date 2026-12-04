@@ -574,7 +574,10 @@ impl ReviewDispatcher {
                 // Absent, blocked earlier, or claimed with no chat: look at the blockers again.
                 _ => None,
             };
-            let reuse = (replay.is_none() && blocked.is_none() && !records.contains_key(&operation_id))
+            // With no replay, this commit has no reviewer of its own: its record
+            // is absent, blocked earlier, or claimed with no chat or launch.
+            // Each takes the live reviewer of an earlier commit if there is one.
+            let reuse = (replay.is_none() && blocked.is_none())
                 .then(|| self.reusable_reviewer(&records, &item, &completion.tested_sha))
                 .flatten();
             let chosen = match (replay, reuse) {
@@ -583,6 +586,8 @@ impl ReviewDispatcher {
                     // A live reviewer of an earlier commit of this item takes
                     // the new commit too, with its earlier findings in its
                     // own chat, instead of a second reviewer starting (C43).
+                    // A record blocked earlier keeps its first report's evidence and pointers.
+                    let earlier = records.get(&operation_id).cloned();
                     let record = DispatchRecord {
                         queue_key: None,
                         boot_id: String::new(),
@@ -592,18 +597,21 @@ impl ReviewDispatcher {
                         work_item_id: item.clone(),
                         commit_sha: completion.tested_sha.clone(),
                         operation_id: operation_id.clone(),
-                        worker_chat_id: worker_chat_id.to_owned(),
+                        worker_chat_id: earlier.as_ref().map_or_else(|| worker_chat_id.to_owned(), |e| e.worker_chat_id.clone()),
                         manager_chat_id: manager.clone(),
-                        evidence: completion.evidence.clone(),
+                        evidence: earlier.as_ref().map_or_else(|| completion.evidence.clone(), |e| e.evidence.clone()),
                         launch: None,
                         reviewer: previous.reviewer.clone(),
-                        pointers: completion.pointers(),
+                        pointers: earlier.as_ref().map_or_else(|| completion.pointers(), |e| e.pointers.clone()),
                         state: DispatchState::Started { chat_id: chat_id.clone() },
                         updated_at: now_ms(),
                     };
                     records.insert(operation_id.clone(), record.clone());
                     if let Err(error) = self.save(&records) {
-                        records.remove(&operation_id);
+                        match earlier {
+                            Some(earlier) => records.insert(operation_id.clone(), earlier),
+                            None => records.remove(&operation_id),
+                        };
                         return Err(error);
                     }
                     round = Some(self.review_round(&records, &record, &chat_id));

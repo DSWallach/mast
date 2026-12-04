@@ -603,6 +603,23 @@ pub(super) fn role_doc(ids: &[&str]) -> (RegistryDoc, String) {
 }
 
 #[test]
+fn abandoning_a_hand_off_to_a_deleted_successor_brings_its_workers_back() {
+    let (mut doc, item) = role_doc(&["first", "second", "worker"]);
+    let mut worker = doc.chat("worker").unwrap().unwrap();
+    worker.parent_chat_id = Some("first".into());
+    doc.upsert_chat(&worker).unwrap();
+    doc.adopt_standing_role(StandingRoleKind::Manager, &item, "first", &[]).unwrap();
+    doc.reserve_standing_role_hand_off("first", "second", "op-second", Some("space")).unwrap();
+    doc.hand_off_chat_children("first", "second", "first", 1).unwrap();
+    assert_eq!(doc.chat("worker").unwrap().unwrap().parent_chat_id.as_deref(), Some("second"));
+    // The successor's chat is deleted before it took the role.
+    assert!(doc.delete_chat("second").unwrap());
+    assert_eq!(doc.abandon_standing_role_hand_off("first", "second", "op-second").unwrap(), vec!["worker".to_owned()]);
+    assert_eq!(doc.chat("worker").unwrap().unwrap().parent_chat_id.as_deref(), Some("first"));
+    assert!(doc.pending_standing_hand_off(StandingRoleKind::Manager, &item).is_none());
+}
+
+#[test]
 fn the_completion_marker_is_set_once_and_survives_a_holder_rotation() {
     let (mut doc, item) = role_doc(&["first", "second"]);
     doc.adopt_standing_role(StandingRoleKind::Manager, &item, "first", &[]).unwrap();

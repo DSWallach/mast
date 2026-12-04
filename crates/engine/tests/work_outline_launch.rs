@@ -8277,6 +8277,37 @@ async fn a_claimed_review_with_no_chat_starts_over_on_retry() {
     rig.core.shutdown().await;
 }
 
+// A commit that was blocked while an earlier commit's reviewer was live goes
+// to that reviewer once the blocker clears, keeping its first report's
+// evidence, instead of starting a second reviewer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_blocked_earlier_goes_to_the_live_reviewer_once_the_blocker_clears() {
+    use mast_proto::DispatchState;
+    let rig = rig().await;
+    let (manager, item, worker) = manager_with_worker(&rig, "bl").await;
+    report_completion(&rig, &worker, "abcdef1").await;
+    let reviewer = reviewer_of(&item, "abcdef1");
+    assert_eq!(dispatch_state(&rig, &item, "abcdef1"), DispatchState::Started { chat_id: reviewer.clone() });
+
+    rig.core.workspace.set_chat_archived(&manager, true).unwrap();
+    let line = rig.core.review_dispatch.dispatch(&worker, &completion("abcdef2")).await.unwrap().unwrap();
+    assert!(line.contains("blocked"), "{line}");
+    assert!(matches!(dispatch_state(&rig, &item, "abcdef2"), DispatchState::Blocked { .. }));
+    rig.core.workspace.set_chat_archived(&manager, false).unwrap();
+
+    let before = all_chats(&rig);
+    let retry = mast_proto::ReportCompletion { evidence: "a later report".into(), ..completion("abcdef2") };
+    let line = rig.core.review_dispatch.dispatch(&worker, &retry).await.unwrap().unwrap();
+    assert!(line.contains("existing reviewer chat") && line.contains(&reviewer), "{line}");
+    assert_eq!(all_chats(&rig), before, "no second reviewer starts");
+    assert!(rig.core.workspace.chat(&reviewer_of(&item, "abcdef2")).unwrap().is_none());
+    let record = rig.core.review_dispatch.records_for_item(&item).into_iter()
+        .find(|record| record.commit_sha == "abcdef2").unwrap();
+    assert_eq!(record.state, DispatchState::Started { chat_id: reviewer });
+    assert_eq!(record.evidence, "nextest: 120 passed", "the first report's evidence is kept");
+    rig.core.shutdown().await;
+}
+
 /// A blocked claim that resumes is Claimed again before its launch runs, so a
 /// reviewer whose launch failed after queuing its first turn is still known
 /// as a reviewer and its own report dispatches nothing.

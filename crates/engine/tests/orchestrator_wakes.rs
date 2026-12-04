@@ -806,6 +806,51 @@ async fn hand_off_retry_after_settings_write_failure() {
     rig.core.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hand_off_whose_wake_save_fails_leaves_nothing_moved() {
+    let rig = Rig::new().await;
+    rig.core.workspace.create_space("unwind-space", &rig.core.device_id, "/tmp", None, false).unwrap();
+    for (id, parent) in [
+        ("unwind-source", None),
+        ("unwind-successor", None),
+        ("unwind-worker", Some("unwind-source")),
+        ("unwind-own", Some("unwind-successor")),
+    ] {
+        rig.core.workspace.create_chat_with_parent(id, Some("unwind-space"), Some(&rig.core.device_id), None, None, parent.map(str::to_owned)).unwrap();
+    }
+    let directory = rig.store.parent().unwrap().join("missing-unwind-directory");
+    let path = directory.join("wakes.json");
+    let tick = rig.clock.clone();
+    let wakes = OrchestratorWakes::new(rig.core.sessions.clone(), rig.core.doc_host.clone(),
+        rig.core.workspace.clone(), Some(path.clone()), Arc::new(move || tick.load(Ordering::SeqCst)));
+    let (source_settings, own_settings) = (
+        WakeSettings { auto_continue: true, ..WakeSettings::default() },
+        WakeSettings { turn_finished: true, ..WakeSettings::default() },
+    );
+    wakes.set_settings("unwind-source", source_settings).await;
+    wakes.set_settings("unwind-successor", own_settings).await;
+    wakes.report_to_parent("unwind-worker", "the source's report").await.unwrap();
+    wakes.report_to_parent("unwind-own", "the successor's own report").await.unwrap();
+
+    assert!(wakes.hand_off_orchestrator("unwind-source", "unwind-successor", "unwind-source").await.is_err());
+    let parent = |id: &str| rig.core.workspace.chat(id).unwrap().unwrap().parent_chat_id;
+    assert_eq!(parent("unwind-worker").as_deref(), Some("unwind-source"), "the worker's row came back");
+    assert_eq!(parent("unwind-own").as_deref(), Some("unwind-successor"));
+    let held = |id: &str| wakes.status(id).held.iter().map(|e| e.worker_chat_id.clone()).collect::<Vec<_>>();
+    assert_eq!(held("unwind-source"), vec!["unwind-worker"], "the moved report came back");
+    assert_eq!(held("unwind-successor"), vec!["unwind-own"], "the successor keeps only its own");
+    assert_eq!(wakes.settings("unwind-successor"), own_settings, "the successor's settings came back");
+    let routed = wakes.report_to_parent("unwind-worker", "after the failure").await.unwrap();
+    assert_eq!(routed.parent_chat_id, "unwind-source", "no route to the successor stays");
+
+    // Once saving works, the same hand-off goes through.
+    std::fs::create_dir(&directory).unwrap();
+    assert_eq!(wakes.hand_off_orchestrator("unwind-source", "unwind-successor", "unwind-source").await.unwrap(), vec!["unwind-worker"]);
+    assert!(wakes.status("unwind-source").held.is_empty());
+    assert_eq!(wakes.status("unwind-successor").held.len(), 3);
+    rig.core.shutdown().await;
+}
+
 /// Ends held turns. A `send` that arrives before the run has subscribed is kept
 /// for the next run, so a test that finishes a turn the moment it is in flight
 /// does not lose the signal.

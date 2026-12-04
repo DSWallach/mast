@@ -490,7 +490,9 @@ struct PeerWorktree {
     path: PathBuf,
     branch_ref: String,
     last_used: SystemTime,
-    merged: bool,
+    /// The tip the survey found merged into main, if it was. Pruning deletes
+    /// the branch only while it still points there.
+    merged: Option<String>,
     /// Why it may not be pruned; `None` when it may.
     keep: Option<&'static str>,
 }
@@ -538,12 +540,16 @@ fn survey_peer_worktrees(
         .map(|(path, branch_ref)| {
             let last_used = last_used(path);
             let age = now.duration_since(last_used).unwrap_or_default();
-            let merged = main.is_some_and(|main| git_ok(repo, &["merge-base", "--is-ancestor", branch_ref, main]));
+            let merged = git(repo, &["rev-parse", "--verify", "--quiet", &format!("{branch_ref}^{{commit}}")])
+                .ok()
+                .map(|sha| sha.trim().to_owned())
+                .filter(|sha| !sha.is_empty())
+                .filter(|sha| main.is_some_and(|main| git_ok(repo, &["merge-base", "--is-ancestor", sha, main])));
             let keep = if !path.exists() {
                 None
             } else if age < PRUNE_GRACE {
                 Some("used in the last hour")
-            } else if !merged && age < policy.idle_age {
+            } else if merged.is_none() && age < policy.idle_age {
                 Some("not merged and used recently")
             } else if !git(path, &["status", "--porcelain"]).is_ok_and(|s| s.is_empty()) {
                 Some("uncommitted changes")
@@ -571,12 +577,14 @@ fn prune_peer_worktrees(repo: &Path, candidates: &[PeerWorktree]) -> Vec<PathBuf
         if !gone {
             continue;
         }
-        if w.merged
-            && let Some(name) = w.branch_ref.strip_prefix("refs/heads/")
+        // Compare and delete: a commit or bundle that moved the branch since
+        // the survey keeps it, as newer work may not be merged.
+        if let Some(sha) = &w.merged
+            && w.branch_ref.starts_with("refs/heads/")
         {
-            let _ = git(repo, &["branch", "-D", "--quiet", name]);
+            let _ = git(repo, &["update-ref", "-d", &w.branch_ref, sha]);
         }
-        tracing::info!(worktree = %w.path.display(), merged = w.merged, "pruned an unused peer worktree to make room");
+        tracing::info!(worktree = %w.path.display(), merged = w.merged.is_some(), "pruned an unused peer worktree to make room");
         removed.push(w.path.clone());
     }
     removed
@@ -1154,6 +1162,33 @@ mod tests {
         let again = send(&sender, &root, &repo, "c", &policy, in_a_month + Duration::from_secs(60 * 24 * 60 * 60), &never).unwrap();
         assert!(Path::new(&again.worktree_path).join("c.txt").exists());
         assert!(!Path::new(&d.worktree_path).exists());
+    }
+
+    #[test]
+    fn a_merged_branch_that_moved_after_the_survey_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        repo_with_commit(&repo);
+        run(&repo, &["branch", "peer/peerone/moving"]);
+        run(&repo, &["branch", "peer/peerone/still"]);
+        let gone = |name: &str| dir.path().join(format!("gone-{name}"));
+        let owned = vec![
+            (gone("moving"), "refs/heads/peer/peerone/moving".to_owned()),
+            (gone("still"), "refs/heads/peer/peerone/still".to_owned()),
+        ];
+        let policy = PeerWorktreePolicy { limit: 2, idle_age: Duration::from_secs(60) };
+        let candidates = survey_peer_worktrees(&repo, &owned, &policy, SystemTime::now(), &|_: &Path| false);
+        assert!(candidates.iter().all(|w| w.merged.is_some() && w.keep.is_none()));
+        // New, unmerged work lands on one branch between the survey and the prune.
+        run(&repo, &["checkout", "-q", "peer/peerone/moving"]);
+        std::fs::write(repo.join("new.txt"), "x\n").unwrap();
+        run(&repo, &["add", "."]);
+        run(&repo, &["commit", "-q", "-m", "new"]);
+        run(&repo, &["checkout", "-q", "main"]);
+        prune_peer_worktrees(&repo, &candidates);
+        assert!(git_ok(&repo, &["show-ref", "--verify", "--quiet", "refs/heads/peer/peerone/moving"]), "the moved branch is kept");
+        assert!(!git_ok(&repo, &["show-ref", "--verify", "--quiet", "refs/heads/peer/peerone/still"]), "the unmoved merged branch goes");
     }
 
     #[cfg(unix)]

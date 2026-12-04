@@ -642,6 +642,28 @@ struct TurnStart {
 }
 
 #[derive(Default)]
+/// What one wake transfer changed, so a failed hand-off can put it back.
+#[derive(Debug, Clone)]
+pub(crate) struct WakeTransfer {
+    held_ids: HashSet<String>,
+    window_start: Option<i64>,
+    target_settings: WakeSettings,
+    target_override: Option<WakeSettings>,
+    prior_route: Option<String>,
+    timer: Option<i64>,
+}
+
+/// What one orchestrator hand-off changed.
+#[derive(Debug, Clone)]
+pub(crate) struct OrchestratorHandOff {
+    /// The workers now under the successor.
+    pub workers: Vec<String>,
+    /// This call moved a paired peer's Lead to the successor.
+    pub lead_moved: bool,
+    /// The wake transfer this call made, if it made one.
+    wakes: Option<WakeTransfer>,
+}
+
 struct State {
     core: WakeCore,
     auto_continue: auto_continue::AutoContinue,
@@ -1584,7 +1606,7 @@ impl OrchestratorWakes {
 
     /// Reclaim a queued wake and transfer its events and effective settings.
     /// Call under the wake state lock, serialized with wake delivery.
-    fn transfer_wakes(&self, state: &mut State, from: &str, to: &str) {
+    fn transfer_wakes(&self, state: &mut State, from: &str, to: &str) -> WakeTransfer {
         self.inner.doc_host.pull_pending_event_message(from);
         let cancelled = self.inner.event_turns.take_cancelled(from);
         state.core.restore_for_hand_off(from, cancelled, self.now());
@@ -1592,15 +1614,55 @@ impl OrchestratorWakes {
             auto_continue: state.auto_continue_default,
             ..WakeSettings::default()
         });
+        let undo = WakeTransfer {
+            held_ids: state.core.held_events().remove(from).unwrap_or_default().into_iter().map(|event| event.id).collect(),
+            window_start: state.core.window_start(from),
+            target_settings: state.core.settings(to),
+            target_override: state.settings_overrides.get(to).copied(),
+            prior_route: state.handed_off_to.get(from).cloned(),
+            timer: state.timers.get(from).copied(),
+        };
         state.core.set_settings_preserving_held(to, settings);
         state.settings_overrides.insert(to.to_owned(), settings);
-        let held_ids: HashSet<String> = state.core.held_events().remove(from).unwrap_or_default().into_iter().map(|event| event.id).collect();
         state.core.transfer_held(from, to);
         if let Some(persistence) = lock(&self.inner.event_turns.persistence).as_mut() {
-            persistence.store.transfer(from, to, &held_ids);
+            persistence.store.transfer(from, to, &undo.held_ids);
         }
         state.handed_off_to.insert(from.to_owned(), to.to_owned());
         state.timers.remove(from);
+        undo
+    }
+
+    /// Put back what one `transfer_wakes(from, to)` changed: only the events
+    /// it moved go back to `from`, the target keeps its own wakes and gets its
+    /// own settings back, and no route is left in either direction.
+    fn revert_wake_transfer(&self, state: &mut State, from: &str, to: &str, undo: &WakeTransfer) {
+        match &undo.prior_route {
+            Some(route) => state.handed_off_to.insert(from.to_owned(), route.clone()),
+            None => state.handed_off_to.remove(from),
+        };
+        let back = state.core.take_held_with_ids(to, &undo.held_ids);
+        state.core.put_held(from, back, self.now());
+        state.core.keep_window_start(from, undo.window_start);
+        state.core.set_settings_preserving_held(to, undo.target_settings);
+        match undo.target_override {
+            Some(settings) => state.settings_overrides.insert(to.to_owned(), settings),
+            None => state.settings_overrides.remove(to),
+        };
+        if let Some(at) = undo.timer {
+            state.timers.entry(from.to_owned()).or_insert(at);
+        }
+        if let Some(persistence) = lock(&self.inner.event_turns.persistence).as_mut() {
+            persistence.store.transfer(to, from, &undo.held_ids);
+        }
+    }
+
+    /// Write the wake store and the wake settings.
+    fn save_hand_off(&self, state: &State) -> Result<(), String> {
+        if let Some(persistence) = lock(&self.inner.event_turns.persistence).as_mut() {
+            persistence.write().map_err(|error| format!("could not save transferred wake events: {error}"))?;
+        }
+        self.persist_checked(state).map_err(|error| format!("could not save wake settings: {error}"))
     }
 
     /// Move `from`'s pending wakes to `to` when its item completed. Unlike a
@@ -1839,12 +1901,12 @@ impl OrchestratorWakes {
     }
 
     pub(crate) async fn hand_off_orchestrator_without_delivery(&self, from: &str, to: &str, actor: &str) -> Result<Vec<String>, String> {
-        self.hand_off_orchestrator_tracked(from, to, actor).await.map(|(workers, _)| workers)
+        self.hand_off_orchestrator_tracked(from, to, actor).await.map(|done| done.workers)
     }
 
-    /// As `hand_off_orchestrator_without_delivery`, also saying whether this
-    /// call moved a paired peer's Lead to `to` (so an undo can give it back).
-    pub(crate) async fn hand_off_orchestrator_tracked(&self, from: &str, to: &str, actor: &str) -> Result<(Vec<String>, bool), String> {
+    /// As `hand_off_orchestrator_without_delivery`, also returning what the
+    /// call changed so `revert_orchestrator_hand_off` can put it back.
+    pub(crate) async fn hand_off_orchestrator_tracked(&self, from: &str, to: &str, actor: &str) -> Result<OrchestratorHandOff, String> {
         let this = self.clone();
         let (from, to, actor) = (from.to_owned(), to.to_owned(), actor.to_owned());
         tokio::task::spawn_blocking(move || this.hand_off_orchestrator_blocking(&from, &to, &actor)).await
@@ -1859,8 +1921,8 @@ impl OrchestratorWakes {
         }
     }
 
-    fn hand_off_orchestrator_blocking(&self, from: &str, to: &str, actor: &str) -> Result<(Vec<String>, bool), String> {
-        let (workers, lead_moved) = {
+    fn hand_off_orchestrator_blocking(&self, from: &str, to: &str, actor: &str) -> Result<OrchestratorHandOff, String> {
+        {
             let mut state = lock(&self.inner.state);
             if lock(&self.inner.event_turns.persistence).as_ref().is_some_and(|persistence| persistence.unavailable.contains(from)) {
                 return Err("wake recovery is blocked for the source chat; restart and retry the hand-off".into());
@@ -1902,24 +1964,73 @@ impl OrchestratorWakes {
                     return Err(error);
                 }
             };
-            state.hand_off_pending.insert(to.to_owned());
+            let was_pending = !state.hand_off_pending.insert(to.to_owned());
             // Registry and wake settings use separate stores. If a process
             // stopped after the registry write, complete the transfer on retry.
-            if !replayed || state.handed_off_to.get(from).map(String::as_str) != Some(to) {
-                self.transfer_wakes(&mut state, from, to);
+            let mut parents = Vec::new();
+            let wakes = (!replayed || state.handed_off_to.get(from).map(String::as_str) != Some(to)).then(|| {
+                let undo = self.transfer_wakes(&mut state, from, to);
                 for worker in &workers {
                     if let Some(info) = state.chats.get_mut(worker) {
-                        info.parent = Some(to.to_owned());
+                        parents.push((worker.clone(), info.parent.replace(to.to_owned())));
                     }
                 }
+                undo
+            });
+            if let Err(error) = self.save_hand_off(&state) {
+                // Nothing of this call may stay: give back the wakes it moved,
+                // the workers' parents and rows, and a paired peer's Lead.
+                if let Some(undo) = &wakes {
+                    self.revert_wake_transfer(&mut state, from, to, undo);
+                }
+                for (worker, parent) in parents {
+                    if let Some(info) = state.chats.get_mut(&worker) {
+                        info.parent = parent;
+                    }
+                }
+                if !was_pending {
+                    state.hand_off_pending.remove(to);
+                }
+                if !replayed && let Err(undo) = self.inner.workspace.undo_chat_hand_off(from, to, &workers) {
+                    tracing::warn!(%from, %to, error = %undo, "could not return workers after a failed wake save");
+                }
+                if lead_moved
+                    && let Some(sink) = self.inner.remote_reports.get()
+                    && let Err(undo) = sink.transfer_lead(to, from)
+                {
+                    tracing::warn!(%from, %to, error = %undo, "could not give a Lead's role back after a failed wake save");
+                }
+                if let Err(undo) = self.save_hand_off(&state) {
+                    tracing::warn!(%from, %to, error = %undo, "could not save the undone wake hand-off");
+                }
+                return Err(error);
             }
-            if let Some(persistence) = lock(&self.inner.event_turns.persistence).as_mut() {
-                persistence.write().map_err(|error| format!("could not save transferred wake events: {error}"))?;
+            Ok(OrchestratorHandOff { workers, lead_moved, wakes })
+        }
+    }
+
+    /// Undo a hand-off `hand_off_orchestrator_tracked` made whose next step
+    /// failed: only the wake events it moved go back to `from`, the workers
+    /// it moved point at `from` again, and no route is left between the two.
+    /// The registry rows and a paired peer's Lead are the caller's to undo.
+    pub(crate) fn revert_orchestrator_hand_off(&self, from: &str, to: &str, done: &OrchestratorHandOff) -> Result<(), String> {
+        let mut state = lock(&self.inner.state);
+        match &done.wakes {
+            Some(undo) => self.revert_wake_transfer(&mut state, from, to, undo),
+            // A replay found the transfer already made by an earlier call;
+            // that call's route still has to go.
+            None if state.handed_off_to.get(from).map(String::as_str) == Some(to) => {
+                state.handed_off_to.remove(from);
             }
-            self.persist_checked(&state).map_err(|error| format!("could not save wake settings: {error}"))?;
-            (workers, lead_moved)
-        };
-        Ok((workers, lead_moved))
+            None => {}
+        }
+        for worker in &done.workers {
+            if let Some(info) = state.chats.get_mut(worker) {
+                info.parent = Some(from.to_owned());
+            }
+        }
+        state.hand_off_pending.remove(to);
+        self.save_hand_off(&state)
     }
 
     /// A worker report is being delivered to `chat_id`: a wake is queued or

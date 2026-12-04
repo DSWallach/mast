@@ -1630,8 +1630,8 @@ impl WorkItemLaunchService {
                 }
             }
         };
-        let (workers, lead_moved) = match wakes.hand_off_orchestrator_tracked(source, target, source).await {
-            Ok(moved) => moved,
+        let done = match wakes.hand_off_orchestrator_tracked(source, target, source).await {
+            Ok(done) => done,
             Err(detail) => {
                 restore_assignment();
                 restore_target();
@@ -1642,10 +1642,11 @@ impl WorkItemLaunchService {
             // The registry still names the source: give it back exactly the
             // workers (and any paired peer Lead) this move took, clear the
             // hand-off recorded on the target, then return the target's item
-            // and parent. Chats the target held before stay with it.
-            if let Err(undo) = self.workspace.undo_chat_hand_off(source, target, &workers)
-                .and_then(|_| wakes.undo_orchestrator_hand_off(source, target, &workers))
-                .and_then(|()| if lead_moved { wakes.give_lead_back(source, target) } else { Ok(()) })
+            // and parent. Chats and wakes the target held before stay with
+            // it, and no route is left between the two chats.
+            if let Err(undo) = self.workspace.undo_chat_hand_off(source, target, &done.workers)
+                .and_then(|_| wakes.revert_orchestrator_hand_off(source, target, &done))
+                .and_then(|()| if done.lead_moved { wakes.give_lead_back(source, target) } else { Ok(()) })
             {
                 tracing::warn!(%source, %target, error = %undo, "could not return workers after a failed role move");
             }
@@ -1653,6 +1654,7 @@ impl WorkItemLaunchService {
             restore_target();
             invalid(detail)
         })?;
+        let workers = done.workers;
         self.workspace.persist_registry_now().map_err(engine_error)?;
         self.record_handoff_notice(source, target, operation_id)?;
         let mut notice = format!(

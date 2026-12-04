@@ -337,6 +337,17 @@ impl WakeCore {
         taken
     }
 
+    /// Take `orch`'s held events with these ids out of the held set.
+    pub fn take_held_with_ids(&mut self, orch: &str, ids: &std::collections::HashSet<String>) -> Vec<WakeEvent> {
+        let Some(o) = self.orchs.get_mut(orch) else { return Vec::new() };
+        let (taken, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut o.held).into_iter().partition(|e| ids.contains(&e.id));
+        o.held = kept;
+        if o.held.is_empty() {
+            o.window_start_ms = None;
+        }
+        taken
+    }
+
     /// When `orch`'s open batch window started, if one is open.
     pub fn window_start(&self, orch: &str) -> Option<i64> {
         self.orchs.get(orch).and_then(|o| o.window_start_ms)
