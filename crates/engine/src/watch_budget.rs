@@ -103,12 +103,13 @@ pub(crate) fn inotify_near_limit() -> bool {
     {
         use std::sync::Mutex;
         use std::time::{Duration, Instant};
-        static CACHE: OnceLock<Mutex<Option<(Instant, Option<InotifyUsage>)>>> = OnceLock::new();
+        type CachedUsage = Option<(Instant, Option<InotifyUsage>)>;
+        static CACHE: OnceLock<Mutex<CachedUsage>> = OnceLock::new();
         let mut cache = CACHE.get_or_init(|| Mutex::new(None)).lock().unwrap_or_else(|e| e.into_inner());
         if cache.as_ref().is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(5)) {
             *cache = Some((Instant::now(), sample_inotify_usage()));
         }
-        return cache.as_ref().and_then(|(_, usage)| *usage).is_some_and(InotifyUsage::near_limit);
+        cache.as_ref().and_then(|(_, usage)| *usage).is_some_and(InotifyUsage::near_limit)
     }
     #[cfg(not(target_os = "linux"))]
     false
