@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.3.10]
 
 - `scripts/desktop-gate.sh` averages CPU over 5 seconds instead of 30 (D-110). The window is one variable, `DESKTOP_GATE_SECS` (default 5); the thresholds are unchanged: memory at most 75%, CPU at most 190% of the 12 cores.
 
