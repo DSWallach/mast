@@ -875,6 +875,44 @@ pub fn scheduled_tasks_briefing_index_fixture(cx: &mut App) -> Entity<impl Rende
     cx.new(|cx| crate::scheduled_tasks::ScheduledTasksPage::offline_list_fixture(state, cx))
 }
 
+/// Daily Briefing (P3) previews: `which` is "global", "space", "feed-cap"
+/// (the watchdog open over 96 runs), "quiet" (the Quiet line open) or
+/// "link-confirm" (the confirm for a user-name link).
+pub fn briefing_fixture(which: &str, cx: &mut App) -> Entity<impl Render + use<>> {
+    use crate::briefing::fixtures;
+    let state = cx.new(|_| {
+        let mut state = crate::state::AppState::new();
+        for (id, name) in [(fixtures::LAPTOP, "laptop"), (fixtures::MACBOOK, "MacBook"), (fixtures::DESKTOP, "Desktop")] {
+            state.devices.push(
+                serde_json::from_value(serde_json::json!({ "id": id, "name": name, "platform": "linux" })).unwrap(),
+            );
+        }
+        state.spaces = vec![serde_json::from_value(serde_json::json!({
+            "id": fixtures::MAST_SPACE, "deviceId": fixtures::LAPTOP, "path": "/work/mast", "name": "Mast",
+            "createdAt": "2026-09-08T00:00:00Z",
+        }))
+        .unwrap()];
+        state.auth = Some(mast_proto::AuthState::SignedIn {
+            user: mast_proto::UserProfile { id: "u1".into(), email: "user@example.test".into(), name: Some("David Example".into()) },
+            org_id: Some("org".into()),
+        });
+        state
+    });
+    let reply = if which == "global" { fixtures::global() } else { fixtures::space() };
+    let which = which.to_owned();
+    cx.new(|cx| {
+        let mut page = crate::briefing::BriefingPage::fixture(state, reply, cx);
+        let watchdog = format!("{}/watchdog", fixtures::LAPTOP);
+        match which.as_str() {
+            "feed-cap" => page.open_for_preview(&[watchdog.as_str()], false, None, cx),
+            "quiet" => page.open_for_preview(&[], true, None, cx),
+            "link-confirm" => page.open_for_preview(&[], false, Some(("https://github.com@evil.test/login", "github.com login")), cx),
+            _ => {}
+        }
+        page
+    })
+}
+
 /// The editor taller than the preview window, shifted up so its lower controls show.
 struct ScrolledEditorFixture(Entity<crate::scheduled_tasks::ScheduledTasksPage>);
 impl Render for ScrolledEditorFixture {

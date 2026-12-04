@@ -159,7 +159,7 @@ impl Shell {
     ) -> AnyElement {
         match self.route {
             Route::Chat | Route::Review => self.render_session_title_bar(viewport_height, cx),
-            Route::Settings(_) | Route::ScheduledTasks => {
+            Route::Settings(_) | Route::ScheduledTasks | Route::Briefing => {
                 let inner = div()
                     .size_full()
                     .flex()

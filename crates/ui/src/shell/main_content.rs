@@ -31,6 +31,17 @@ impl Shell {
                 .into_any_element();
         }
 
+        if self.route == Route::Briefing {
+            let outlet = self.ensure_briefing_page(window, cx);
+            return div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .pt(px(Theme::TITLEBAR_HEIGHT))
+                .child(outlet)
+                .into_any_element();
+        }
+
         if self.route == Route::ScheduledTasks {
             let outlet = self.ensure_scheduled_tasks_page(cx);
             return div()

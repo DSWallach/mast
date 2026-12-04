@@ -215,6 +215,7 @@ impl Render for SidebarPane {
                 Route::Chat
                 | Route::Overview
                 | Route::ScheduledTasks
+                | Route::Briefing
                 | Route::PrReviewChats
                 | Route::Review => shell.render_chat_sidebar(&theme, cx),
             }

@@ -72,6 +72,7 @@ mod account_synchronization;
 mod actions_ui;
 mod code_ref;
 mod local_merge;
+mod briefing_ui;
 #[cfg(test)]
 use account_synchronization::{
     AccountMenuAction, account_menu_action, import_summary_outcome, local_work_phrase,
@@ -671,6 +672,12 @@ pub struct Shell {
     overview_visible_chat_ids: Option<std::collections::HashSet<String>>,
     scheduled_tasks_page: Option<Entity<crate::scheduled_tasks::ScheduledTasksPage>>,
     scheduled_tasks_events: Option<Subscription>,
+    briefing_page: Option<Entity<crate::briefing::BriefingPage>>,
+    briefing_events: Option<Subscription>,
+    /// The Overview rail's Briefing rows; `None` hides them.
+    briefing_rail: Option<spaces::BriefingRail>,
+    /// The connection the rail was read on, and the read.
+    briefing_probe: Option<(crate::state::EngineHandle, Task<()>)>,
     pr_review_chats_page: Option<Entity<crate::chat_type_view::ChatTypeView>>,
     /// `StartPrReview` operation ids (one per PR + action + agent).
     pr_review_ops: crate::pr_review_launch::PrReviewOperations,
@@ -1173,6 +1180,7 @@ impl Shell {
             Some("settings/token-usage") => Route::Settings(SettingsSection::TokenUsage),
             Some("settings/workflow-pack") => Route::Settings(SettingsSection::WorkflowPack),
             Some("pr-reviews") | Some("pr-review-chats") => Route::PrReviewChats,
+            Some("briefing") => Route::Briefing,
             // `new` pins the new-chat canvas (suppresses boot auto-select).
             Some("new") => {
                 state.update(cx, |s, _| s.auto_selected = true);
@@ -1204,6 +1212,7 @@ impl Shell {
             Route::Overview => NavEntry::Overview,
             Route::ScheduledTasks => NavEntry::ScheduledTasks,
             Route::PrReviewChats => NavEntry::PrReviewChats,
+            Route::Briefing => NavEntry::Briefing(crate::briefing::BriefingTarget::Global),
             Route::Review => NavEntry::Chat(String::new()),
         });
         // Parent notifications carry presentation changes (session status,
@@ -1298,6 +1307,10 @@ impl Shell {
             overview_visible_chat_ids: None,
             scheduled_tasks_page: None,
             scheduled_tasks_events: None,
+            briefing_page: None,
+            briefing_events: None,
+            briefing_rail: None,
+            briefing_probe: None,
             pr_review_chats_page: None,
             review_hosts: Default::default(),
             pr_review_ops: Default::default(),

@@ -19,6 +19,7 @@ pub mod appshots;
 pub(crate) mod artifacts;
 pub mod attachments;
 pub mod badges;
+pub mod briefing;
 pub mod browser;
 pub mod build_watch;
 pub mod change_requests;

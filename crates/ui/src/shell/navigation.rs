@@ -63,6 +63,8 @@ pub enum NavEntry {
     Overview,
     ScheduledTasks,
     PrReviewChats,
+    /// The Daily Briefing: the Global roll-up or one Space's edition.
+    Briefing(crate::briefing::BriefingTarget),
 }
 
 /// Browser-style navigation history for the titlebar back/forward buttons
@@ -213,6 +215,8 @@ pub enum Route {
     /// The PR page: dashboards plus the chats launched to review PRs.
     PrReviewChats,
     Review,
+    /// The Daily Briefing page; which briefing lives on the page entity.
+    Briefing,
 }
 
 impl Shell {
@@ -443,6 +447,12 @@ impl Shell {
             }
             NavEntry::PrReviewChats => {
                 self.route = Route::PrReviewChats;
+            }
+            NavEntry::Briefing(target) => {
+                self.route = Route::Briefing;
+                if let Some(page) = &self.briefing_page {
+                    page.update(cx, |p, cx| p.show(target, cx));
+                }
             }
         }
         self.close_user_menu(cx);

@@ -904,3 +904,85 @@ fn an_edition_with_only_a_space_status_section_is_written() {
         Some(mast_proto::briefing::SpaceStatusSection { artifact: None, summary: "1 managed project; no status record yet".into(), project_lines: vec![] });
     assert!(has_content(&edition));
 }
+
+/// The Briefing page's `edition` read: a Space's stored edition with its
+/// sections' runs (dropped runs counted, with the times they most likely
+/// had) and the picker's days; Global is assembled here. It answers while
+/// writes are off.
+#[tokio::test]
+async fn the_edition_read_returns_the_edition_its_runs_and_days() {
+    use mast_proto::briefing::{BriefingEditionReply, BriefingRequest, DayTone};
+    let (_dir, ws) = host();
+    let now = et("23:55");
+    ws.create_space("sp", "dev", "/w/sp", None, false).unwrap();
+    ws.put_briefing_row(KIND_BRIEFING_SETTINGS, &space().key(), BTreeMap::new(), &settings()).unwrap();
+    // Every 10 minutes: 144 occurrences, the newest 96 kept.
+    let b = binding("w", "Watchdog", "*/10 * * * *");
+    ws.put_briefing_row(KIND_BRIEFING_BINDING, &b.task.key(), index(&[(IX_BRIEFING, "space:sp")]), &b).unwrap();
+    let start = et("08:00");
+    let runs: Vec<FeedRun> = (0..96).map(|i| completed("w", &format!("w{i}"), start + i * 600_000, true)).collect();
+    let feed = BriefingFeed {
+        task: b.task.clone(),
+        briefing: space(),
+        edition_date: date(),
+        runs,
+        runs_omitted: 48,
+        latest: Some(digest("w", et("23:50"), "No stalled workers.", &[])),
+        updated_at: now,
+    };
+    let feed_id = BriefingFeed::row_key(&b.task, date(), &space());
+    let day_key = date_key(date());
+    ws.put_briefing_row(KIND_BRIEFING_FEED, &feed_id, index(&[(IX_BRIEFING, "space:sp"), (IX_DATE, &day_key)]), &feed).unwrap();
+    let tasks = vec![TaskDay { binding: b.clone(), runs: feed.runs.clone(), latest: feed.latest.clone(), runs_omitted: 48 }];
+    let edition = assemble_with(&tasks, &[], &[], now);
+    let id = BriefingEdition::row_key(&space(), date());
+    ws.put_briefing_row(KIND_BRIEFING_EDITION, &id, index(&[(IX_BRIEFING, "space:sp"), (IX_DATE, &day_key)]), &edition).unwrap();
+    let yesterday = date() - Duration::days(1);
+    let mut failed = BriefingEdition { edition_date: yesterday, ..edition.clone() };
+    failed.counts.failed = 1;
+    ws.put_briefing_row(
+        KIND_BRIEFING_EDITION,
+        &BriefingEdition::row_key(&space(), yesterday),
+        index(&[(IX_BRIEFING, "space:sp"), (IX_DATE, &date_key(yesterday))]),
+        &failed,
+    )
+    .unwrap();
+
+    ws.set_briefing_writes(false);
+    let no_tasks = || -> Result<Vec<ScheduledTask>, String> { Ok(vec![]) };
+    let read = |briefing: &str, date: Option<NaiveDate>| -> Result<BriefingEditionReply, String> {
+        let value = handle_request(&ws, &no_tasks, BriefingRequest::Edition { briefing: briefing.into(), date }, now)?;
+        Ok(serde_json::from_value(value).unwrap())
+    };
+    let reply = read("space:sp", None).unwrap();
+    assert_eq!(reply.date, date());
+    assert!(!reply.writes_enabled);
+    assert_eq!(reply.edition.as_ref().unwrap().sections.len(), 1);
+    let runs = &reply.runs[0];
+    assert_eq!((runs.runs.len(), runs.runs_omitted), (96, 48));
+    assert_eq!((runs.omitted_from, runs.omitted_to), (Some(et("00:00")), Some(et("07:50"))));
+    assert_eq!(
+        reply.dates.iter().map(|d| (d.date, d.tone)).collect::<Vec<_>>(),
+        vec![(date(), DayTone::Ok), (yesterday, DayTone::Failed)]
+    );
+    // A day with nothing stored.
+    let empty = read("space:sp", Some(date() - Duration::days(5))).unwrap();
+    assert!(empty.edition.is_none() && empty.runs.is_empty());
+    // Global is assembled here and rolls up the Space.
+    let global = read("global", Some(date())).unwrap();
+    let spaces = &global.edition.unwrap().spaces;
+    assert_eq!(spaces.iter().map(|s| s.space_id.as_str()).collect::<Vec<_>>(), vec!["sp"]);
+    assert!(global.dates.iter().any(|d| d.date == date()));
+    assert!(read("space:nope", None).is_err());
+}
+
+#[test]
+fn omitted_runs_are_dated_only_when_the_schedule_accounts_for_them() {
+    let b = binding("w", "Watchdog", "*/10 * * * *");
+    let kept = vec![completed("w", "w1", et("08:00"), true)];
+    let task = |runs_omitted| TaskDay { binding: b.clone(), runs: kept.clone(), latest: None, runs_omitted };
+    assert_eq!(omitted_range(&task(0), day()), (None, None));
+    assert_eq!(omitted_range(&task(3), day()), (Some(et("07:30")), Some(et("07:50"))));
+    // More dropped runs than the schedule has before 08:00 (manual runs).
+    assert_eq!(omitted_range(&task(49), day()), (None, None));
+}

@@ -11,6 +11,7 @@
 mod add_space_flow;
 mod sidebar_disclosure;
 mod sidebar_drag_transfer;
+mod sidebar_briefing_rows;
 mod sidebar_scheduled_section;
 mod sidebar_session_list;
 mod sidebar_view_menu;
@@ -18,6 +19,7 @@ mod space_overlays;
 mod spaces_menu;
 
 use super::*;
+pub(in crate::shell) use sidebar_briefing_rows::BriefingRail;
 use crate::pickers::{breadcrumbs, browser_rows, completion_prefix_len, parent_path};
 use gpui::{FocusHandle, Window};
 use mast_proto::{ChatIndicator, Device, DriveEntry, DriveListing, FolderListing, Space};

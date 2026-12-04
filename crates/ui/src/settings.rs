@@ -764,6 +764,10 @@ pub struct UiSettings {
     pub changes_file_list_width: f32,
     pub changes_scope_map: bool,
     pub sidebar_collapsed: bool,
+    /// Daily Briefing: hosts whose links open without asking ("Don't ask
+    /// again for this host"). Added to the four preset hosts.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub briefing_trusted_hosts: Vec<String>,
     /// Legacy: the grouped-by-project toggle predates spaces (which group by
     /// folder inherently). Kept for file compatibility; no longer read.
     pub sidebar_grouped: bool,
@@ -1042,6 +1046,7 @@ impl Default for UiSettings {
             window_geometry: None,
             sidebar_width: SIDEBAR_DEFAULT,
             changes_file_list_width: 240.0,
+            briefing_trusted_hosts: Vec::new(),
             changes_scope_map: false,
             sidebar_collapsed: false,
             sidebar_grouped: false,

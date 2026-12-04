@@ -302,6 +302,11 @@ impl Shell {
         } else {
             None
         };
+        let overview_briefing = if self.sidebar_shows_overview() {
+            self.render_overview_briefing_rows(theme, cx)
+        } else {
+            None
+        };
         self.prune_sidebar_row_views();
 
         div()
@@ -328,6 +333,9 @@ impl Shell {
                         .min_w_0()
                         .child(self.ensure_overview_navigation(cx)),
                 )
+            })
+            .when_some(overview_briefing, |el, rows| {
+                el.child(div().id("overview-briefing").flex_none().child(rows))
             })
             .when_some(overview_scheduled, |el, section| {
                 el.child(

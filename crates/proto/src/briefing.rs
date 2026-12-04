@@ -47,7 +47,7 @@ pub const BRIEFING_KINDS: &[&str] = &[
 
 /// Settings row id of the single Global briefing.
 pub const GLOBAL_BRIEFING_KEY: &str = "global";
-const SPACE_BRIEFING_KEY_PREFIX: &str = "space:";
+pub const SPACE_BRIEFING_KEY_PREFIX: &str = "space:";
 
 /// Size caps (Decision D6).
 pub mod limits {
@@ -715,6 +715,88 @@ pub enum BriefingRequest {
         #[serde(default)]
         briefing: Option<String>,
     },
+    /// One edition for the Briefing page: `briefing` is "global" (assembled
+    /// on the answering device) or "space:<id>" (the stored row), `date` is
+    /// today in the briefing's zone when absent. A read: it answers while
+    /// briefing writes are off. Reply: [`BriefingEditionReply`].
+    Edition {
+        briefing: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        date: Option<NaiveDate>,
+    },
+}
+
+/// Reply to [`BriefingRequest::Edition`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BriefingEditionReply {
+    pub briefing: String,
+    /// The day read (the requested one, or today in the briefing's zone).
+    pub date: NaiveDate,
+    /// `None` when nothing is stored for the day (a Space briefing).
+    #[serde(default, deserialize_with = "or_default", skip_serializing_if = "Option::is_none")]
+    pub edition: Option<BriefingEdition>,
+    /// Each section's runs of the day, from the synced feeds.
+    #[serde(default, deserialize_with = "lenient_vec", skip_serializing_if = "Vec::is_empty")]
+    pub runs: Vec<SectionRuns>,
+    /// Days with an edition within retention, newest first (day picker).
+    #[serde(default, deserialize_with = "lenient_vec", skip_serializing_if = "Vec::is_empty")]
+    pub dates: Vec<EditionDay>,
+    /// Whether this device writes briefing rows (`briefing-v1` advertised).
+    #[serde(default)]
+    pub writes_enabled: bool,
+}
+
+/// One section's runs on the edition day (oldest first, at most
+/// [`limits::MAX_FEED_RUNS`]) and the older runs the feed only counted.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SectionRuns {
+    pub task: TaskRef,
+    #[serde(default, deserialize_with = "lenient_vec", skip_serializing_if = "Vec::is_empty")]
+    pub runs: Vec<FeedRun>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub runs_omitted: u32,
+    /// The scheduled times the omitted runs most likely had (epoch ms), from
+    /// the binding's schedule; `None` when they cannot be known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omitted_from: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omitted_to: Option<i64>,
+}
+
+/// How a day in the picker went.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DayTone {
+    Ok,
+    Partial,
+    Failed,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// One day in the day picker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditionDay {
+    pub date: NaiveDate,
+    #[serde(default, deserialize_with = "or_default")]
+    pub tone: DayTone,
+}
+
+impl DayTone {
+    /// The tone of an edition's counts.
+    pub fn of(counts: &EditionCounts) -> Self {
+        if counts.failed > 0 || counts.missing > 0 {
+            Self::Failed
+        } else if counts.partial > 0 || counts.late > 0 {
+            Self::Partial
+        } else {
+            Self::Ok
+        }
+    }
 }
 
 /// Reply to [`BriefingRequest::Settings`] and [`BriefingRequest::SetSettings`].

@@ -1,0 +1,96 @@
+use gpui::{px, AppContext as _, TestAppContext, VisualTestContext};
+
+use super::*;
+use crate::theme::Theme;
+
+fn page(cx: &mut TestAppContext, reply: BriefingEditionReply) -> (Entity<BriefingPage>, &mut VisualTestContext) {
+    cx.update(|cx| cx.set_global(Theme::default()));
+    let state = cx.new(|_| AppState::new());
+    let (page, cx) = cx.add_window_view(|_, cx| BriefingPage::fixture(state.clone(), reply, cx));
+    cx.simulate_resize(gpui::size(px(1000.0), px(2400.0)));
+    cx.run_until_parked();
+    (page, cx)
+}
+
+#[gpui::test]
+fn the_whole_quiet_row_toggles_by_click_and_by_key(cx: &mut TestAppContext) {
+    let (page, cx) = page(cx, fixtures::space());
+    let open = |cx: &mut VisualTestContext| page.read_with(cx, |p, _| p.quiet_open);
+    assert!(!open(cx));
+
+    // A click anywhere on the row, not only the caret.
+    let bounds = cx.debug_bounds("briefing-quiet").expect("the Quiet row is drawn");
+    let near_the_end = gpui::point(bounds.right() - px(20.0), bounds.top() + px(10.0));
+    cx.simulate_click(near_the_end, gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(open(cx));
+
+    // Focused, Enter and Space toggle it too.
+    cx.update(|window, cx| page.read(cx).quiet_focus.clone().focus(window, cx));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(!open(cx));
+    cx.simulate_keystrokes("space");
+    cx.run_until_parked();
+    assert!(open(cx));
+}
+
+#[gpui::test]
+fn a_lookalike_link_asks_and_cant_be_trusted(cx: &mut TestAppContext) {
+    let (page, cx) = page(cx, fixtures::space());
+    page.update(cx, |p, cx| p.activate_link("https://github.com@evil.test/login", "github.com login", cx));
+    cx.run_until_parked();
+    let confirm = page.read_with(cx, |p, _| p.confirm.clone()).expect("it asks first");
+    assert_eq!(confirm.host, "evil.test");
+    assert!(!confirm.can_trust);
+    assert!(cx.debug_bounds("briefing-link-confirm").is_some());
+    // "Don't ask again" is ignored for a host that can't be trusted.
+    page.update(cx, |p, cx| p.confirm_open(true, cx));
+    assert!(page.read_with(cx, |p, _| p.confirm.is_none() && p.trusted_hosts.is_empty()));
+}
+
+#[gpui::test]
+fn trusting_a_host_skips_the_question_next_time(cx: &mut TestAppContext) {
+    let (page, cx) = page(cx, fixtures::space());
+    let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen = events.clone();
+    cx.update(|_, cx| {
+        cx.subscribe(&page, move |_, event: &BriefingPageEvent, _| seen.borrow_mut().push(event.clone())).detach();
+    });
+    let url = "https://ci.internal.example/build/42";
+    page.update(cx, |p, cx| p.activate_link(url, "build 42", cx));
+    let confirm = page.read_with(cx, |p, _| p.confirm.clone()).expect("an unknown host asks");
+    assert!(confirm.can_trust);
+    page.update(cx, |p, cx| p.confirm_open(true, cx));
+    cx.run_until_parked();
+    assert_eq!(*events.borrow(), [BriefingPageEvent::TrustHost("ci.internal.example".into())]);
+    page.update(cx, |p, cx| p.activate_link(url, "build 42", cx));
+    assert!(page.read_with(cx, |p, _| p.confirm.is_none()), "a trusted host opens straight away");
+}
+
+#[gpui::test]
+fn a_mast_artifact_link_opens_in_mast_and_a_bad_scheme_is_blocked(cx: &mut TestAppContext) {
+    let (page, cx) = page(cx, fixtures::space());
+    let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen = events.clone();
+    cx.update(|_, cx| {
+        cx.subscribe(&page, move |_, event: &BriefingPageEvent, _| seen.borrow_mut().push(event.clone())).detach();
+    });
+    page.update(cx, |p, cx| p.activate_link("mast-artifact:abc", "report", cx));
+    page.update(cx, |p, cx| p.activate_link("javascript:alert(1)", "x", cx));
+    cx.run_until_parked();
+    assert_eq!(*events.borrow(), [BriefingPageEvent::OpenArtifact("mast-artifact:abc".into())]);
+    assert!(page.read_with(cx, |p, _| p.toast.is_some() && p.confirm.is_none()));
+}
+
+#[gpui::test]
+fn the_feed_cap_gap_row_draws_when_the_section_opens(cx: &mut TestAppContext) {
+    let (page, cx) = page(cx, fixtures::space());
+    let key = page.read_with(cx, |p, cx| {
+        let view = p.view_model(cx).unwrap();
+        view.sections.iter().find(|s| s.name == "Overnight watchdog").unwrap().key.clone()
+    });
+    page.update(cx, |p, cx| p.toggle_section(&key, cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds(&format!("briefing-gap-{key}")).is_some());
+}

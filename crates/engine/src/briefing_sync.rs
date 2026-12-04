@@ -417,7 +417,140 @@ pub fn handle_request(
             bindings.sort_by(|a, b| a.task.cmp(&b.task));
             json(&BriefingBindingsReply { bindings })
         }
+        BriefingRequest::Edition { briefing, date } => json(&edition_reply(workspace, &briefing, date, now)?),
     }
+}
+
+/// The Briefing page's read (`BriefingRequest::Edition`): the edition, its
+/// sections' runs from the synced feeds, and the days in the picker.
+pub fn edition_reply(
+    workspace: &WorkspaceHost,
+    briefing: &str,
+    date: Option<NaiveDate>,
+    now: i64,
+) -> Result<mast_proto::briefing::BriefingEditionReply, String> {
+    let scope = scope_of_key(workspace, briefing)?;
+    let settings = settings_of(workspace, &scope);
+    let tz = match &scope {
+        BriefingScope::Global => parse_tz(settings.as_ref().and_then(|s| s.timezone.as_deref())).unwrap_or_else(local_tz),
+        BriefingScope::Space { .. } => briefing_tz(workspace, &scope, settings.as_ref()),
+    };
+    let date = date.unwrap_or_else(|| date_in(now, tz));
+    let edition = match &scope {
+        BriefingScope::Global => Some(global_edition(workspace, Some(date), now)),
+        BriefingScope::Space { space_id, .. } => space_edition(workspace, space_id, Some(date), now)?,
+    };
+    let tz = edition.as_ref().and_then(|e| parse_tz(Some(&e.timezone))).unwrap_or(tz);
+    let runs = section_runs(workspace, &scope, date, tz, edition.as_ref());
+    let today = date_in(now, tz);
+    let retention = settings.as_ref().map(|s| s.retention).unwrap_or_default();
+    Ok(mast_proto::briefing::BriefingEditionReply {
+        briefing: scope.key(),
+        date,
+        edition,
+        runs,
+        dates: edition_days(workspace, &scope, today, retention),
+        writes_enabled: workspace.briefing_writes_enabled(),
+    })
+}
+
+/// The runs of each of `edition`'s sections on `date`, with the times the
+/// feed's dropped runs most likely had.
+fn section_runs(
+    workspace: &WorkspaceHost,
+    scope: &BriefingScope,
+    date: NaiveDate,
+    tz: Tz,
+    edition: Option<&BriefingEdition>,
+) -> Vec<mast_proto::briefing::SectionRuns> {
+    let Some(edition) = edition else { return Vec::new() };
+    let wanted: HashSet<&TaskRef> = edition.sections.iter().map(|s| &s.task).collect();
+    let bindings = bindings_of(workspace, scope).into_iter().filter(|b| wanted.contains(&b.task)).collect();
+    let day = briefing_outcome::edition_day(date, tz);
+    task_days(bindings, &feeds_near(workspace, scope, date), date, day)
+        .into_iter()
+        .filter(|t| !t.runs.is_empty() || t.runs_omitted > 0)
+        .map(|t| {
+            let (omitted_from, omitted_to) = omitted_range(&t, day);
+            mast_proto::briefing::SectionRuns {
+                task: t.binding.task,
+                runs: t.runs,
+                runs_omitted: t.runs_omitted,
+                omitted_from,
+                omitted_to,
+            }
+        })
+        .collect()
+}
+
+/// The first and last scheduled time of a feed's dropped runs: the last
+/// `runs_omitted` expected occurrences before the oldest kept run. `None`
+/// when the schedule cannot account for them all.
+pub fn omitted_range(task: &TaskDay, day: (i64, i64)) -> (Option<i64>, Option<i64>) {
+    let n = task.runs_omitted as usize;
+    if n == 0 {
+        return (None, None);
+    }
+    let oldest = task.runs.first().map_or(day.1, |r| r.scheduled_for);
+    let Ok(expected) = briefing_outcome::expected_runs(&task.binding, day) else { return (None, None) };
+    let before: Vec<i64> = expected.into_iter().filter(|at| *at < oldest).collect();
+    if before.len() < n {
+        return (None, None);
+    }
+    let dropped = &before[before.len() - n..];
+    (dropped.first().copied(), dropped.last().copied())
+}
+
+/// The days in the picker, newest first: a Space's stored editions within
+/// retention; for Global, the days a Global feed or an included Space's
+/// edition was filed.
+fn edition_days(
+    workspace: &WorkspaceHost,
+    scope: &BriefingScope,
+    today: NaiveDate,
+    retention: mast_proto::briefing::Retention,
+) -> Vec<mast_proto::briefing::EditionDay> {
+    use mast_proto::briefing::{DayTone, EditionDay};
+    let key = scope.key();
+    let parse = |d: &str| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok();
+    // Edition ids are `briefingKey/date`; feed ids `device/task/date/briefingKey`.
+    let edition_date = |id: &str| id.rsplit('/').next().and_then(parse);
+    let feed_date = |id: &str| id.rsplit('/').nth(1).and_then(parse);
+    let mut days: BTreeMap<NaiveDate, DayTone> = BTreeMap::new();
+    match scope {
+        BriefingScope::Space { .. } => {
+            for id in workspace.briefing_row_ids(KIND_BRIEFING_EDITION, |f| field_is(f, IX_BRIEFING, &key)) {
+                let Some(date) = edition_date(&id) else { continue };
+                let tone = workspace
+                    .briefing_row::<BriefingEdition>(KIND_BRIEFING_EDITION, &id)
+                    .ok()
+                    .flatten()
+                    .map_or(DayTone::Unknown, |e| DayTone::of(&e.counts));
+                days.insert(date, tone);
+            }
+        }
+        BriefingScope::Global => {
+            let included: HashSet<String> = workspace
+                .briefing_rows::<BriefingSettings>(KIND_BRIEFING_SETTINGS, |_| true)
+                .into_iter()
+                .filter_map(|(_, row)| row.ok())
+                .filter(|s| s.enabled && s.include_in_global && matches!(s.scope, BriefingScope::Space { .. }))
+                .map(|s| s.scope.key())
+                .collect();
+            let feeds = workspace.briefing_row_ids(KIND_BRIEFING_FEED, |f| field_is(f, IX_BRIEFING, &key));
+            let editions = workspace.briefing_row_ids(KIND_BRIEFING_EDITION, |f| {
+                f.get(IX_BRIEFING).and_then(Value::as_str).is_some_and(|b| included.contains(b))
+            });
+            for date in feeds.iter().filter_map(|id| feed_date(id)).chain(editions.iter().filter_map(|id| edition_date(id))) {
+                days.entry(date).or_insert(DayTone::Unknown);
+            }
+        }
+    }
+    days.into_iter()
+        .rev()
+        .filter(|(date, _)| *date <= today && !expired(*date, today, retention))
+        .map(|(date, tone)| EditionDay { date, tone })
+        .collect()
 }
 
 // ── Settings and zones ──────────────────────────────────────────────────────
