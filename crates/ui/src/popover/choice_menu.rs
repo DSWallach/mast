@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use gpui::{Context, SharedString, Window, div, prelude::*, px};
 
-use super::{MenuKey, classify_key, menu_step};
+use super::{MenuKey, classify_keystroke, menu_step};
 use crate::theme::Theme;
 
 /// One row of a [`choice_menu_body`].
@@ -84,8 +84,7 @@ pub(crate) fn choice_key(
     active: Option<usize>,
     count: usize,
 ) -> ChoiceKey {
-    let modifiers = keystroke.modifiers;
-    match classify_key(&keystroke.key, modifiers.platform, modifiers.control) {
+    match classify_keystroke(keystroke) {
         MenuKey::Up => ChoiceKey::Moved(menu_step(active, count, -1)),
         MenuKey::Down => ChoiceKey::Moved(menu_step(active, count, 1)),
         MenuKey::Enter => match active.filter(|&ix| ix < count) {

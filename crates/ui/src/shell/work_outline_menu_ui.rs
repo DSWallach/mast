@@ -456,11 +456,7 @@ impl Shell {
         let Some(state) = self.work_outline_menu.open_mut() else {
             return;
         };
-        match popover::classify_key(
-            &keystroke.key,
-            keystroke.modifiers.platform,
-            keystroke.modifiers.control,
-        ) {
+        match popover::classify_keystroke(keystroke) {
             popover::MenuKey::Up => state.step(-1),
             popover::MenuKey::Down => state.step(1),
             popover::MenuKey::Escape => self.escape_work_outline_menu(window, cx),
@@ -598,11 +594,7 @@ impl Shell {
         else {
             return;
         };
-        match popover::classify_key(
-            &keystroke.key,
-            keystroke.modifiers.platform,
-            keystroke.modifiers.control,
-        ) {
+        match popover::classify_keystroke(keystroke) {
             popover::MenuKey::Up => sub.model.step(-1),
             popover::MenuKey::Down => sub.model.step(1),
             popover::MenuKey::Escape => {

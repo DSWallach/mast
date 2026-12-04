@@ -152,11 +152,7 @@ impl Shell {
         if !self.spaces_menu.is_open() {
             return;
         }
-        let key = popover::classify_key(
-            event.keystroke.key.as_str(),
-            event.keystroke.modifiers.platform,
-            event.keystroke.modifiers.control,
-        );
+        let key = popover::classify_keystroke(&event.keystroke);
         match key {
             popover::MenuKey::Escape => {
                 self.close_spaces_menu(cx);
