@@ -230,6 +230,12 @@ fn chat_fixture_with(
             ("fixture-design", "Design review"),
             ("fixture-tests", "Verify the changes"),
         ].into_iter().map(|(id, title)| serde_json::from_value(serde_json::json!({"id":id,"deviceId":"local","spaceId":"fixture-space","title":title,"archived":false,"createdAt":"2026-09-08T00:00:00Z","config":{"harness":harness,"model":model,"reasoning":"high","sandbox":"workspace-write"}})).unwrap()).collect();
+        if std::env::var_os("MAST_PREVIEW_ROLE_STRIPES").is_some() {
+            // The Outline fixture's chats, so its Worker and Coordinator rows are live.
+            for (id, title) in [("chat-api", "API worker"), ("chat-auth", "Auth worker"), ("chat-ui", "UI coordinator")] {
+                state.chats.push(serde_json::from_value(serde_json::json!({"id":id,"deviceId":"local","spaceId":"fixture-space","title":title,"archived":false,"createdAt":"2026-09-08T00:00:00Z","config":{"harness":harness,"model":model,"reasoning":"high","sandbox":"workspace-write"}})).unwrap());
+            }
+        }
         if std::env::var_os("MAST_PREVIEW_ASSISTANT").is_some() {
             // Two runs of one scheduled task; the older one is designated and
             // the section shows the newer.
@@ -1164,8 +1170,12 @@ fn outline_with_requests(space: &str) -> mast_proto::WorkOutlineSnapshot {
         });
     }
     if std::env::var_os("MAST_PREVIEW_ROLE_STRIPES").is_some() {
-        // D-68 stripes: a Manager on API, a Lead on API › Auth, a Coordinator
-        // on UI, and Worker stripes (the Worker colour is on) on item chats.
+        // D-68 stripes: a Manager on the API project, a Lead on API › Auth, a
+        // Coordinator on UI, and Worker stripes (the Worker colour is on) on
+        // item chats.
+        if let Some(api) = snapshot.items.iter_mut().find(|item| item.id == fixture_ids::API) {
+            api.is_project = true;
+        }
         if let Some(auth) = snapshot.items.iter_mut().find(|item| item.id == fixture_ids::API_AUTH) {
             auth.chat_ids.push("fixture-design".into());
         }
