@@ -276,6 +276,18 @@ fn directive_card_starts_collapsed(cx: &mut TestAppContext) {
     assert!(!drawn(vcx, &card_sel("accept-all")), "its buttons stay hidden until it is opened");
 }
 
+/// Review opens the card with the real R13 cap in place (the ui-flows click it).
+#[gpui::test]
+fn review_opens_the_capped_card(cx: &mut TestAppContext) {
+    let (harness, vcx) = harness_unopened(cx, RequestScope::Global, true, quiet());
+    vcx.update(|_, cx| cx.set_global(Theme::default()));
+    harness.list.update(vcx, |_, cx| cx.notify());
+    draw(vcx);
+    click(vcx, &card_sel("expand"));
+    assert!(drawn(vcx, &card_sel("accept-all")), "Review opens the capped card");
+    assert!(drawn(vcx, &card_sel("open-diff")), "with Open diff in its action row");
+}
+
 #[gpui::test]
 fn reopening_directives_resets_the_card(cx: &mut TestAppContext) {
     let (harness, vcx) = harness(cx, true, quiet());
