@@ -1,4 +1,91 @@
 #[test]
+fn malformed_role_colour_hex_falls_back() {
+    use mast_theme::{AccentPreset, Color, OutlineColor, RoleColorKey};
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        UiSettings::path(dir.path()),
+        r##"{"roleColors":{
+            "pinned":{"highlight":{"custom":{"light":"bad hex","dark":"#223344"}},"border":"off"},
+            "projectManager":{"highlight":"off"},
+            "coordinator":{"highlight":{"preset":"blue"},"border":{"custom":{"light":"#123456","dark":"#abcdef"}}}
+        }}"##,
+    )
+    .unwrap();
+    let settings = UiSettings::load(dir.path());
+    let pinned = settings.role_colors[&RoleColorKey::Pinned];
+    let coordinator = settings.role_colors[&RoleColorKey::Coordinator];
+    assert_eq!(pinned.highlight, OutlineColor::ThemeDefault);
+    assert_eq!(pinned.border, OutlineColor::Off);
+    assert!(!settings.role_colors.contains_key(&RoleColorKey::ProjectManager));
+    assert_eq!(coordinator.highlight, OutlineColor::Preset(AccentPreset::Blue));
+    assert_eq!(
+        coordinator.border,
+        OutlineColor::Custom {
+            light: Color::rgb(0x12, 0x34, 0x56),
+            dark: Color::rgb(0xab, 0xcd, 0xef),
+        },
+    );
+    settings.save(dir.path()).unwrap();
+    assert_eq!(UiSettings::load(dir.path()).role_colors, settings.role_colors);
+}
+
+#[test]
+fn role_colour_item_manager_key_reads_as_lead() {
+    use mast_theme::{AccentPreset, OutlineColor, RoleColorKey};
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        UiSettings::path(dir.path()),
+        r#"{"roleColors":{"itemManager":{"highlight":{"preset":"blue"}}}}"#,
+    )
+    .unwrap();
+    let settings = UiSettings::load(dir.path());
+    assert_eq!(
+        settings.role_colors[&RoleColorKey::Lead].highlight,
+        OutlineColor::Preset(AccentPreset::Blue)
+    );
+    settings.save(dir.path()).unwrap();
+    let saved = std::fs::read_to_string(UiSettings::path(dir.path())).unwrap();
+    assert!(saved.contains("\"lead\"") && !saved.contains("itemManager"), "{saved}");
+}
+
+#[test]
+fn role_colour_bad_entries_never_reset_other_settings() {
+    use mast_theme::{AccentPreset, OutlineColor, RoleColorKey};
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        UiSettings::path(dir.path()),
+        r##"{"filesWordWrap":true,"roleColors":{
+            "futureRole":{"highlight":{"preset":"blue"}},
+            "pinned":"blue",
+            "itemManager":42,
+            "coordinator":{"highlight":{"preset":"blue"}}
+        }}"##,
+    )
+    .unwrap();
+    let settings = UiSettings::load(dir.path());
+    assert!(settings.files_word_wrap, "a bad roleColors entry reset UiSettings");
+    assert_eq!(settings.role_colors.len(), 1);
+    assert_eq!(
+        settings.role_colors[&RoleColorKey::Coordinator].highlight,
+        OutlineColor::Preset(AccentPreset::Blue)
+    );
+
+    for role_colors in [r#""nope""#, "[1,2]", "7"] {
+        std::fs::write(
+            UiSettings::path(dir.path()),
+            format!(r#"{{"filesWordWrap":true,"roleColors":{role_colors}}}"#),
+        )
+        .unwrap();
+        let settings = UiSettings::load(dir.path());
+        assert!(settings.files_word_wrap, "roleColors {role_colors} reset UiSettings");
+        assert!(settings.role_colors.is_empty());
+    }
+}
+
+#[test]
 fn migration_distinguishes_engine_files_from_prior_workspace() {
     for prior_space in [false, true] {
         let parent = tempfile::tempdir().unwrap();
@@ -943,9 +1030,11 @@ fn round_trip() {
         sidebar_organization: SidebarOrganization::ByDevice,
         sidebar_sort: SidebarSort::Created,
         sidebar_outline_groups: true,
+        worker_role_colour: true,
         team_tab_visibility: TeamTabVisibility::Auto,
         compact_single_chat: true,
         pinned_always_visible: true,
+        combine_role_with_item: false,
         show_scheduled_tasks_in_overview: false,
         sidebar_show_project_icon: false,
         sidebar_show_project_label: false,
@@ -1030,6 +1119,7 @@ fn round_trip() {
         ui_font_size: crate::typography::UiFontSize::ALL[5],
         ui_style: crate::ui_style::UiStyleId::Default,
         ui_layout: crate::ui_style::UiLayout::Compact,
+        role_colors: std::collections::BTreeMap::new(),
         developer_design_enabled: false,
         dismissed_help_cards: vec!["outline".into()],
         theme_selection: mast_theme::ThemeSelection {
@@ -1189,6 +1279,17 @@ fn pinned_always_visible_defaults_off_and_persists() {
     settings.pinned_always_visible = true;
     settings.save(dir.path()).unwrap();
     assert!(UiSettings::load_for_startup(dir.path()).pinned_always_visible);
+}
+
+#[test]
+fn combine_role_with_item_defaults_on_and_persists() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(UiSettings::path(dir.path()), "{}").unwrap();
+    let mut settings = UiSettings::load_for_startup(dir.path());
+    assert!(settings.combine_role_with_item);
+    settings.combine_role_with_item = false;
+    settings.save(dir.path()).unwrap();
+    assert!(!UiSettings::load_for_startup(dir.path()).combine_role_with_item);
 }
 
 #[test]

@@ -106,6 +106,8 @@ pub(super) enum WorkOutlineModal {
     /// Start Chat from a work item (`start_chat_ui`).
     StartChat(super::start_chat_ui::StartChatDialog),
     HandOff(super::hand_off_ui::HandOffDialog),
+    /// Set Lead / Set Coordinator on an item (`set_role_ui`).
+    SetRole(super::set_role_ui::SetRoleDialog),
     /// A project's hand-off contents (`work_outline::directive_diff`).
     DirectiveDiff(gpui::Entity<crate::work_outline::directive_diff::DirectiveDiffView>),
     /// The on-demand Outline shortcut reference (read-only; Esc closes).
@@ -728,7 +730,7 @@ fn icon_legend(theme: &Theme, stacked: bool) -> AnyElement {
 }
 
 /// Run the modal's decision callback (at most once).
-fn deliver_decision(modal: WorkOutlineModal, accept: bool, window: &mut Window, cx: &mut App) {
+pub(super) fn deliver_decision(modal: WorkOutlineModal, accept: bool, window: &mut Window, cx: &mut App) {
     match modal {
         WorkOutlineModal::Confirm(mut dialog) => {
             if let Some(callback) = dialog.on_decision.take() {
@@ -751,6 +753,7 @@ fn deliver_decision(modal: WorkOutlineModal, accept: bool, window: &mut Window, 
         | WorkOutlineModal::FromChat(_)
         | WorkOutlineModal::StartChat(_)
         | WorkOutlineModal::HandOff(_)
+        | WorkOutlineModal::SetRole(_)
         | WorkOutlineModal::DirectiveDiff(_)
         | WorkOutlineModal::Shortcuts => {}
     }
@@ -1029,6 +1032,7 @@ impl Shell {
     ) -> bool {
         if matches!(self.work_outline_modal.as_ref(), Some(WorkOutlineModal::CreateItem(dialog)) if dialog.saving())
             || matches!(self.work_outline_modal.as_ref(), Some(WorkOutlineModal::HandOff(dialog)) if dialog.is_submitting())
+            || matches!(self.work_outline_modal.as_ref(), Some(WorkOutlineModal::SetRole(dialog)) if dialog.is_submitting())
         {
             return true;
         }
@@ -1366,6 +1370,9 @@ impl Shell {
             ),
             WorkOutlineModal::HandOff(dialog) => {
                 super::hand_off_ui::hand_off_card(dialog, self, viewport, &theme, cx)
+            }
+            WorkOutlineModal::SetRole(dialog) => {
+                return Some(super::set_role_ui::set_role_popover(dialog, self, viewport, &theme, cx));
             }
             WorkOutlineModal::DirectiveDiff(view) => view.clone().into_any_element(),
             WorkOutlineModal::Shortcuts => shortcuts_card(&theme, viewport, cx),

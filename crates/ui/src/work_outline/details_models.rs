@@ -213,7 +213,8 @@ struct RoleRow {
 /// A role's three chips at `item_id` (`""` for the Space root), from the
 /// resolver, so the table never re-implements precedence.
 fn role_row(snapshot: &WorkOutlineSnapshot, item_id: &str, role: LaunchRole) -> RoleRow {
-    let resolved = resolve(snapshot, item_id, role, &ExplicitChoice::default());
+    let mut resolved = resolve(snapshot, item_id, role, &ExplicitChoice::default());
+    resolved.context_window = shown_window(snapshot, role, resolved.context_window);
     let badge = |source: &FieldSource| source_badge(source, item_id, snapshot);
     RoleRow {
         model: Cell { text: model_value_text(role, &resolved.model), badge: badge(&resolved.model.source) },
@@ -240,12 +241,30 @@ pub(super) fn worker_model_chip(snapshot: &WorkOutlineSnapshot, item_id: &str) -
     role_row(snapshot, item_id, LaunchRole::Worker).model
 }
 
+/// The Space's Worker window when nobody saved one: the legacy cell always
+/// reads a size (its default is [`DEFAULT_WORKER_CONTEXT_WINDOW`]), so a Space
+/// where nobody set a window would otherwise read as set there. A saved
+/// built-in size is stored in the role's own cell and reads "Space".
+fn shown_window(snapshot: &WorkOutlineSnapshot, role: LaunchRole, field: ResolvedField<u64>) -> ResolvedField<u64> {
+    let saved = snapshot
+        .space_settings
+        .role_model_defaults
+        .get(LaunchRole::Worker)
+        .is_some_and(|setting| matches!(setting.context_window, FieldSetting::Value(_)));
+    let built_in = role == LaunchRole::Worker
+        && field.source == FieldSource::Space
+        && field.value == Some(DEFAULT_WORKER_CONTEXT_WINDOW)
+        && !saved;
+    if built_in { ResolvedField { source: FieldSource::BuiltIn, ..field } } else { field }
+}
+
 /// The next level up, as the text of the Inherit choice. Layer 0 is always
 /// the level being edited, so the rest is what clearing the field would give.
 fn inherit_label(snapshot: &WorkOutlineSnapshot, item_id: &str, role: LaunchRole, field: Field) -> String {
     let layers = layers_for(snapshot, item_id, role);
     let above = layers.get(1..).unwrap_or(&[]);
-    let resolved = resolve_layers(above, &ExplicitChoice::default());
+    let mut resolved = resolve_layers(above, &ExplicitChoice::default());
+    resolved.context_window = shown_window(snapshot, role, resolved.context_window);
     let (text, source) = match field {
         Field::Model => (model_value_text(role, &resolved.model), resolved.model.source),
         Field::Effort => (effort_value_text(&resolved.effort), resolved.effort.source),

@@ -26,7 +26,9 @@ pub use chat_client::{
 pub use registry::{
     ReconnectState, RegistryClient, RegistryEvent, RegistryTransport, RegistryTuning,
 };
-pub use store::{DocsStore, QuotaAttemptRecord, QuotaAttemptState, QuotaWrite, StoreError};
+pub use store::{
+    DocsStore, QuotaAttemptRecord, QuotaAttemptState, QuotaWrite, SnapshotStamp, StoreError,
+};
 pub use types::{RoomStatsSnapshot, StaticUrl, SyncError, UrlProvider};
 
 #[cfg(test)]

@@ -581,6 +581,7 @@ mod tests {
             state: mast_proto::StandingRoleState::Idle,
             worker_model: None,
             read_only: None,
+            disabled_at_ms: None,
         });
         let manager = manager_of(&snapshot).unwrap();
         assert!(manager.read_only());

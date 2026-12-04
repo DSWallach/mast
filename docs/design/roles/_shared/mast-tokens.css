@@ -27,6 +27,8 @@
   --manager:#0e7490; --manager-wash:rgba(14,116,144,.12); --manager-wash-item:rgba(14,116,144,.07);
   --space-manager:#be185d; --space-manager-wash:rgba(190,24,93,.11);
   --coordinator:#16a34a; --coordinator-wash:rgba(22,163,74,.12);
+  /* Lead = the Manager hue at 60% (theme.rs role_strip Lead, compute_lead_strip); #6eacbc on --bg. */
+  --lead:rgba(14,116,144,.6); --lead-wash:rgba(14,116,144,.07);
   --pinned:var(--accent); --pinned-wash:var(--accent-wash);
   --on-role:#ffffff;
 }
@@ -45,6 +47,8 @@
   --manager:#22d3ee; --manager-wash:rgba(34,211,238,.22); --manager-wash-item:rgba(34,211,238,.13);
   --space-manager:#f472b6; --space-manager-wash:rgba(244,114,182,.20);
   --coordinator:#4ade80; --coordinator-wash:rgba(74,222,128,.22);
+  /* Lead = the Manager hue at 60%; #178191 on --bg. */
+  --lead:rgba(34,211,238,.6); --lead-wash:rgba(34,211,238,.13);
   --on-role:#06121a;
 }
 *{box-sizing:border-box}

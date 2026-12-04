@@ -21,7 +21,11 @@ so a slot listed for both is handled once. A slot is skipped, and left untouched
     slot lock once a job has started, so the lock alone does not prove the slot idle),
   - any process except an sccache server has its cwd in the target or the slot checkout
     ~/Work/mast-wt-build-<slot>, or has CARGO_TARGET_DIR pointing into the target,
-  - its build output was modified in the last --quiet-minutes, or
+  - its build output was modified within the quiet window, which shrinks as the volume fills
+    (measured before each delete): --quiet-minutes (30) with at least --tight-free-gib (50) free,
+    --tight-quiet-minutes (10) below that, and below --critical-free-gib (25) only the hard checks
+    in this list plus a --critical-quiet-minutes (2) floor; a fixed 30 minutes let back-to-back jobs
+    keep every slot "recent" while the volume ran down to 11 GiB, or
   - Cargo's own .cargo-lock/.cargo-build-lock in a profile it would delete is held.
 The process scan runs again after Cargo's locks are taken, right before the rename, so a cargo that
 started (and is now waiting on .cargo-lock) during the checks is seen and the slot skipped.
@@ -271,7 +275,16 @@ def slot_users(slot, target):
                           [os.path.realpath(HOME / "Work" / f"mast-wt-build-{slot}")])
 
 
-def claim_next(slot, target, args, log, name):
+def quiet_minutes(free, args):
+    """The quiet window for a volume with `free` KiB free: shorter the fuller it is."""
+    if free < args.critical_free_gib * GIB_KIB:
+        return args.critical_quiet_minutes
+    if free < args.tight_free_gib * GIB_KIB:
+        return min(args.quiet_minutes, args.tight_quiet_minutes)
+    return args.quiet_minutes
+
+
+def claim_next(slot, target, root, args, log, name):
     """With every check passed and the locks held, move the next doomed dir aside. Returns
     (original, trash path) on a move, the whole plan on a dry run, [] when nothing is left, or None
     when the slot is skipped (the reason is logged). All locks are released before it returns."""
@@ -299,8 +312,11 @@ def claim_next(slot, target, args, log, name):
         now = time.time()
         activity = max([newest_mtime([target / ".rustc_info.json"])]
                        + [profile_activity(p) for p in profiles(target)])
-        if now - activity < args.quiet_minutes * 60:
-            log(f"skip {name}: build output modified {int((now - activity) // 60)} min ago")
+        free = free_kib(root)
+        quiet = quiet_minutes(free, args)
+        if now - activity < quiet * 60:
+            log(f"skip {name}: build output modified {int((now - activity) // 60)} min ago"
+                f" (quiet window {quiet:g} min at {gib(free)} free)")
             return None
         plan = plan_slot(target, now, args.stale_profile_hours * 3600)
         if not plan or args.dry_run:
@@ -336,7 +352,7 @@ def prune_slot(slot, target, size, goal, root, args, log):
     name = f"slot {slot} ({gib(size)})"
     deleted = 0
     while free_kib(root) < goal:
-        claimed = claim_next(slot, target, args, log, name)
+        claimed = claim_next(slot, target, root, args, log, name)
         if claimed is None:
             return
         if not claimed or args.dry_run:
@@ -358,7 +374,11 @@ def main():
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--min-free-gib", type=float, default=100)
     parser.add_argument("--target-free-gib", type=float, default=200)
-    parser.add_argument("--quiet-minutes", type=int, default=30)
+    parser.add_argument("--quiet-minutes", type=float, default=30)
+    parser.add_argument("--tight-free-gib", type=float, default=50)
+    parser.add_argument("--tight-quiet-minutes", type=float, default=10)
+    parser.add_argument("--critical-free-gib", type=float, default=25)
+    parser.add_argument("--critical-quiet-minutes", type=float, default=2)
     parser.add_argument("--stale-profile-hours", type=int, default=24)
     parser.add_argument("--slots", default="a b c d e")
     parser.add_argument("--home-min-free-gib", type=float, default=100)
@@ -369,6 +389,8 @@ def main():
         parser.error("--target-free-gib must be at least --min-free-gib")
     if args.home_target_free_gib < args.home_min_free_gib:
         parser.error("--home-target-free-gib must be at least --home-min-free-gib")
+    if args.critical_free_gib > args.tight_free_gib:
+        parser.error("--critical-free-gib must be at most --tight-free-gib")
 
     log = Log(log_path(), args.dry_run)
     run_lock = try_lock(RUN_LOCK, create=True)
@@ -398,6 +420,23 @@ def run(args, log):
 
 
 def run_volume(root, slot_names, min_gib, target_gib, args, log):
+    skips = {}
+
+    def note(message):
+        # Every "skip slot <x> ...: reason" also goes into the one-line summary at the end.
+        log(message)
+        if message.startswith("skip slot "):
+            head, _, reason = message.partition(": ")
+            skips[head.split()[2]] = reason
+
+    try:
+        _run_volume(root, slot_names, min_gib, target_gib, args, note)
+    finally:
+        if skips:
+            log(f"{root}: skipped {len(skips)}: " + "; ".join(f"{slot}: {why}" for slot, why in skips.items()))
+
+
+def _run_volume(root, slot_names, min_gib, target_gib, args, log):
     before = free_kib(root)
     floor, goal = min_gib * GIB_KIB, target_gib * GIB_KIB
     if before >= floor:

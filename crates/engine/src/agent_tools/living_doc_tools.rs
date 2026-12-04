@@ -148,7 +148,7 @@ impl AgentToolsService {
         let snapshot = self.work_outline.snapshot(space_id);
         let project = snapshot.project_root(item?)?.id.clone();
         let store = self.tokens.pending_handoffs.living_docs()?;
-        let full = matches!(role, Some(AgentRoleProfile::Lead | AgentRoleProfile::Manager | AgentRoleProfile::Admin));
+        let full = matches!(role, Some(AgentRoleProfile::Lead | AgentRoleProfile::Manager | AgentRoleProfile::Admin | AgentRoleProfile::SpaceManager));
         let rows: Vec<_> = store
             .ledger(&project)
             .rows

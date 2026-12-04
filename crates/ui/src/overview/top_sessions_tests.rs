@@ -13,6 +13,7 @@ fn fixed_session_cards_confirm_before_discarding_details(cx: &mut gpui::TestAppC
                     state.chats.iter().find(|chat| chat.id == CHAT_UI).unwrap(),
                     0,
                 )),
+                enabled: None,
             });
         cx.notify();
     });

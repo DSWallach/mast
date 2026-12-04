@@ -329,11 +329,6 @@ impl Shell {
             cx.notify();
             return true;
         }
-        if let Some(page) = self.overview_page.clone()
-            && page.update(cx, |page, cx| page.dismiss_assistant_chooser(cx))
-        {
-            return true;
-        }
         if self.spaces_menu.is_open() {
             self.close_spaces_menu(cx);
             return true;
