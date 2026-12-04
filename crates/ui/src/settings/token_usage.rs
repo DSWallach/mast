@@ -5,6 +5,7 @@ use gpui::{Context, Entity, EventEmitter, SharedString, Task, Window, div, prelu
 use mast_proto::token_usage::*;
 
 mod efficiency;
+mod ledger;
 mod turns;
 
 #[derive(Clone)]
@@ -415,6 +416,9 @@ impl Render for TokenUsagePage {
             }));
         }
         let theme = Theme::of(cx).clone();
+        let behavior = theme.ui_style.behavior;
+        // Guided names each filter row; Minimal and Compact read as a bar.
+        let labelled = behavior.detail_columns;
         let mut content=widgets::page_column()
             .child(widgets::page_header(&theme,"Token usage",None))
             .child(widgets::page_subtitle(&theme,"Find expensive activities, tools, and instructions. Compare provider usage with observed payload overhead."));
@@ -460,7 +464,7 @@ impl Render for TokenUsagePage {
                     }),
             );
         content = content
-            .child(widgets::field_label(&theme, "Device"))
+            .when(labelled, |el| el.child(widgets::field_label(&theme, "Device")))
             .child(device_choices);
         if offline {
             content = content.child(widgets::warning_strip(
@@ -490,7 +494,7 @@ impl Render for TokenUsagePage {
             }),
         );
         content = content
-            .child(widgets::field_label(&theme, "Time range"))
+            .when(labelled, |el| el.child(widgets::field_label(&theme, "Time range")))
             .child(dates);
         let mut models = vec![None];
         if let Some(s) = &self.snapshot {
@@ -500,7 +504,7 @@ impl Render for TokenUsagePage {
         if self.query.model.is_some() && !models.contains(&self.query.model) {
             models.push(self.query.model.clone());
         }
-        content = content.child(widgets::field_label(&theme, "Model")).child(
+        content = content.when(labelled, |el| el.child(widgets::field_label(&theme, "Model"))).child(
             div()
                 .flex()
                 .flex_wrap()
@@ -527,7 +531,7 @@ impl Render for TokenUsagePage {
         }
         content =
             content
-                .child(widgets::field_label(&theme, "Agent type"))
+                .when(labelled, |el| el.child(widgets::field_label(&theme, "Agent type")))
                 .child(div().flex().flex_wrap().gap_2().children(
                     agents.into_iter().enumerate().map(|(i, agent)| {
                         choice(
@@ -543,7 +547,7 @@ impl Render for TokenUsagePage {
                     }),
                 ));
         content = content
-            .child(widgets::field_label(&theme, "Token type"))
+            .when(labelled, |el| el.child(widgets::field_label(&theme, "Token type")))
             .child(div().flex().flex_wrap().gap_2().children(
                 TokenKind::ALL.into_iter().enumerate().map(|(i, kind)| {
                     choice(
@@ -599,12 +603,7 @@ impl Render for TokenUsagePage {
             content = content.child(widgets::error_strip(&theme, error.clone()));
         }
         if let Some(snapshot) = &self.snapshot {
-            content = content.child(widgets::section_card(&theme).child(
-                widgets::card_row(&theme, true).child(format!(
-                    "{} tokens · {} recorded turns",
-                    snapshot.total, snapshot.runs
-                )),
-            ));
+            content = content.child(self.render_kpis(snapshot, &theme));
             if snapshot.unknown_breakdown > 0 {
                 content=content.child(widgets::warning_strip(&theme,format!("{} measurements have no reported breakdown for this token type. Missing values are excluded, not measured zeroes.",snapshot.unknown_breakdown)));
             }
@@ -613,24 +612,18 @@ impl Render for TokenUsagePage {
             }
             match self.tab {
                 0 => {
-                    content = content.child(self.agent_breakdown(snapshot, &theme, cx));
-                    content = content.child(widgets::field_label(
-                        &theme,
-                        "Activities · most tokens first",
-                    ));
-                    for (i, g) in snapshot.activities.iter().enumerate() {
-                        let activity = g.label.clone();
-                        content = content.child(
-                            widgets::card_row(&theme, i == 0)
-                                .id(SharedString::from(format!("usage-activity-{i}")))
-                                .cursor_pointer()
-                                .child(rows(&theme, std::slice::from_ref(g), snapshot.total))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.query.activity = Some(activity.clone());
-                                    this.reset(cx);
-                                })),
-                        );
-                    }
+                    let ledger = self.render_ledger(snapshot, &theme, cx);
+                    let side = self.render_side(snapshot, &theme, cx);
+                    content = content.child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .gap(gpui::px(12.0))
+                            .when(behavior.secondary_columns, |el| el.items_start())
+                            .when(!behavior.secondary_columns, |el| el.flex_col())
+                            .child(div().flex_1().min_w_0().w_full().child(ledger))
+                            .child(side),
+                    );
                     if self.query.activity.is_some() {
                         content = content.child(
                             choice(
@@ -645,9 +638,7 @@ impl Render for TokenUsagePage {
                             })),
                         )
                     }
-                    content = content
-                        .child(widgets::field_label(&theme, "Execution role"))
-                        .child(rows(&theme, &snapshot.roles, snapshot.total));
+                    content = content.child(self.agent_breakdown(snapshot, &theme, cx));
                     content = content.child(widgets::field_label(
                         &theme,
                         "Contributing runs · newest first",

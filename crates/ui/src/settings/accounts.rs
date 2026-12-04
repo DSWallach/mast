@@ -34,6 +34,8 @@ use crate::settings::widgets;
 use crate::state::AppState;
 use crate::theme::Theme;
 
+mod windows;
+
 // ---------------------------------------------------------------------------
 // Pure: usage meters + labels
 // ---------------------------------------------------------------------------
@@ -211,8 +213,8 @@ pub struct AccountsPage {
     account_flow_sub: Option<Subscription>,
     /// The "Quota caps" section; follows `target_device`.
     quota: Entity<QuotaCaps>,
-    /// Preview only: show the page header and the Quota caps section, not the
-    /// account lists above it.
+    /// Preview only: show the page header, the usage windows and the Quota
+    /// caps section, not the account lists.
     quota_only: bool,
     /// The quota broker's view of the page device, once read.
     headroom: Option<mast_engine::quota_probes::QuotaHeadroom>,
@@ -1621,6 +1623,22 @@ impl Render for AccountsPage {
             popover::modal("account-flow-dialog", window.viewport_size(), card)
         });
         let refreshing = matches!(self.snapshot, Loadable::Loading);
+        let window_strip = self.snapshot.ready().and_then(|snapshot| {
+            windows::render_window_strip(
+                &snapshot.accounts,
+                self.quota.read(cx).saved_settings(),
+                &theme,
+                now,
+            )
+        });
+        // Guided only (mockup slot); T13 may revise the wording.
+        let help = crate::components::help_card(
+            "accounts",
+            "Accounts and caps",
+            "Agents run on the active account for each provider. The tiles are the usage windows that gate new work. At a provider's hard cap, agent-led work stops starting there, so the rest of the plan stays free for your own chats; Pinned freeze waits at the lower of the hard cap and the freeze cap. Set the caps under Quota caps below.",
+            &theme,
+            cx,
+        );
         let account_count = self
             .snapshot
             .ready()
@@ -1880,6 +1898,8 @@ impl Render for AccountsPage {
                                  detects the live session, keeps each account backed up, and can \
                                  swap between them.",
                             ))
+                            .children(help)
+                            .children(window_strip)
                             .when_some(self.error.clone(), |el, message| {
                                 el.child(
                                     widgets::error_strip(&theme, message)

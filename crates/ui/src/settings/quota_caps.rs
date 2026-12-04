@@ -331,6 +331,11 @@ pub struct QuotaCaps {
 }
 
 impl QuotaCaps {
+    /// The caps the page device has saved, once loaded.
+    pub(crate) fn saved_settings(&self) -> Option<&QuotaSettings> {
+        self.editor.ready().map(|editor| &editor.saved)
+    }
+
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let mut section = Self {
             state,

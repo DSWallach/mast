@@ -258,8 +258,10 @@ pub(super) fn create_item_card(
     shell: &Shell,
     viewport: gpui::Size<Pixels>,
     theme: &Theme,
+    window: &Window,
     cx: &mut Context<Shell>,
 ) -> AnyElement {
+    use crate::components::dialog_parts as d;
     let state = shell.state.read(cx);
     let space_label = dialog
         .space
@@ -271,25 +273,23 @@ pub(super) fn create_item_card(
         .space
         .as_deref()
         .and_then(|id| state.work_outline(id).snapshot().cloned());
-    let parent_label = dialog
+    let parent_item = dialog
         .parent
         .as_deref()
-        .and_then(|id| snapshot.as_ref()?.item(id))
+        .and_then(|id| snapshot.as_ref()?.item(id));
+    let parent_label = parent_item
         .map(|item| item.title.clone())
-        .unwrap_or_else(|| "Space root (no parent)".into());
-    let label = |text: &'static str| {
-        div()
-            .flex_none()
-            .mt(px(10.0))
-            .mb(px(4.0))
-            .text_size(crate::typography::ui_rems(11.0))
-            .text_color(theme.text_muted)
-            .child(text)
+        .unwrap_or_else(|| "Space root".into());
+    // Guided: where the parent sits, Space first.
+    let parent_hint = {
+        let path = parent_item
+            .zip(snapshot.as_ref())
+            .map(|(item, snapshot)| item_path(snapshot, item))
+            .unwrap_or_else(|| "no parent".into());
+        format!("{space_label} \u{203a} {path}")
     };
     let picker_button = |id: &'static str, value: String, picker| {
-        popover::btn_ghost(theme, &format!("{value} ▾"), id)
-            .id(id)
-            .flex_none()
+        d::dialog_dropdown(theme, id, value)
             .debug_selector(move || id.into())
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.edit_create_item(
@@ -331,6 +331,9 @@ pub(super) fn create_item_card(
         popover::menu_row(theme, selected, selector.clone())
             .id(SharedString::from(selector.clone()))
             .debug_selector(move || selector.clone())
+            .role(gpui::Role::ListBoxOption)
+            .aria_label(text.clone())
+            .aria_selected(selected)
             .child(div().min_w_0().truncate().child(text))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.edit_create_item(
@@ -347,137 +350,149 @@ pub(super) fn create_item_card(
                 )
             }))
     });
-    let status = div().flex_none().flex().flex_wrap().gap(px(6.0)).children(
-        [
-            (WorkItemStatus::Pending, "Pending"),
-            (WorkItemStatus::Active, "Active"),
-            (WorkItemStatus::Completed, "Completed"),
-        ]
-        .into_iter()
-        .map(|(status, text)| {
-            crate::components::outline_toolbar_button(
-                text,
-                text.into(),
-                dialog.status == status,
-                theme,
-            )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.edit_create_item(|dialog| dialog.status = status, cx)
-            }))
-        }),
-    );
-    popover::dialog_card(theme)
-        .w(px((f32::from(viewport.width) - 32.0).clamp(0.0, 520.0)))
-        .max_h(px(f32::from(viewport.height) * 0.85))
-        .overflow_hidden()
-        .debug_selector(|| "create-work-item-dialog".into())
-        .child(popover::dialog_title(theme, "Create work item").flex_none())
+    let choice_list = picker.map(|_| {
+        div()
+            .id("create-item-choices")
+            .debug_selector(|| "create-item-choices".into())
+            .role(gpui::Role::ListBox)
+            .aria_label(if picker == Some(Picker::Space) { "Spaces" } else { "Parents" })
+            .flex_none()
+            .mb(px(8.0))
+            .max_h(px(150.0))
+            .overflow_y_scroll()
+            .children(rows)
+    });
+    // The open list sits under the row of the field that opened it.
+    let (parent_choices, space_choices) = match picker {
+        Some(Picker::Space) => (None, choice_list),
+        _ => (choice_list, None),
+    };
+    let field = |label: &'static str, control: AnyElement| {
+        d::dialog_field_block(theme)
+            .child(d::dialog_label(theme, label, None))
+            .child(control)
+    };
+    let status = d::dialog_segments(theme)
+        .debug_selector(|| "create-item-status".into())
+        .children(
+            [
+                (WorkItemStatus::Pending, "Pending", true),
+                (WorkItemStatus::Active, "Active", true),
+                // Compact drops the rarely used third choice unless it is picked.
+                (
+                    WorkItemStatus::Completed,
+                    "Completed",
+                    d::shows_optional(theme) || dialog.status == WorkItemStatus::Completed,
+                ),
+            ]
+            .into_iter()
+            .filter(|(_, _, shown)| *shown)
+            .map(|(status, text, _)| {
+                let selector = format!("create-item-status-{}", text.to_lowercase());
+                d::dialog_segment(theme, SharedString::from(selector.clone()), text, dialog.status == status)
+                    .debug_selector(move || selector.clone())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.edit_create_item(|dialog| dialog.status = status, cx)
+                    }))
+            }),
+        );
+    let placement = d::dialog_segments(theme)
+        .debug_selector(|| "create-item-placement".into())
+        .children([(true, "First"), (false, "Last")].into_iter().map(|(first, text)| {
+            let selector = format!("create-item-placement-{}", text.to_lowercase());
+            d::dialog_segment(theme, SharedString::from(selector.clone()), text, dialog.first == first)
+                .debug_selector(move || selector.clone())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.edit_create_item(|dialog| dialog.first = first, cx)
+                }))
+        }));
+    let parent_field = d::dialog_field_block(theme)
+        .child(d::dialog_label(theme, "Parent", None))
+        .child(picker_button("create-item-parent", parent_label, Picker::Parent))
+        .when(d::shows_detail(theme), |el| {
+            el.child(d::dialog_hint(theme, "create-item-parent-hint", parent_hint))
+        });
+    let title = d::dialog_field_block(theme)
+        .child(d::dialog_label(theme, "Title", None))
         .child(
-            div()
-                .id("create-item-scroll")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .child(label("Title"))
-                .child(
-                    popover::dialog_field(theme, dialog.title.clone().into_any_element())
-                        .flex_none()
-                        .debug_selector(|| "create-item-title".into()),
-                )
-                .child(label("Space"))
-                .child(picker_button(
-                    "create-item-space",
-                    space_label,
-                    Picker::Space,
-                ))
-                .child(label("Parent work item"))
-                .child(picker_button(
-                    "create-item-parent",
-                    parent_label,
-                    Picker::Parent,
-                ))
-                .when(picker.is_some(), |el| {
-                    el.child(
-                        div()
-                            .id("create-item-choices")
-                            .flex_none()
-                            .max_h(px(150.0))
-                            .overflow_y_scroll()
-                            .children(rows),
+            d::dialog_input(theme, dialog.title.clone().into_any_element(), gpui::Focusable::focus_handle(&dialog.title, cx).is_focused(window))
+                .debug_selector(|| "create-item-title".into()),
+        );
+    let description = d::dialog_field_block(theme)
+        .child(d::dialog_label(
+            theme,
+            "Description",
+            d::shows_detail(theme).then(|| "optional".into()),
+        ))
+        .child(d::dialog_textarea(
+            theme,
+            dialog.description.clone().into_any_element(),
+            48.0,
+        ));
+    let submit = popover::btn_primary(
+        theme,
+        if dialog.saving { "Creating\u{2026}" } else { "Create" },
+    )
+    .flex()
+    .items_center()
+    .children(d::dialog_key(theme, "enter"))
+    .id("create-item-submit")
+    .debug_selector(|| "create-item-submit".into())
+    .on_click(cx.listener(|this, _, window, cx| this.submit_create_work_item(window, cx)));
+    d::dialog_frame(theme, d::DialogWidth::Small, f32::from(viewport.width))
+        .max_h(px(f32::from(viewport.height) * 0.85))
+        .debug_selector(|| "create-work-item-dialog".into())
+        .child(d::dialog_header(theme, "New work item"))
+        .child(
+            d::dialog_body_band(theme, "create-item-scroll")
+                // Title, parent and status come first, so the keyboard path
+                // is the title, then Enter.
+                .child(title)
+                .child(d::dialog_grid(vec![
+                    parent_field.into_any_element(),
+                    field("Placement", placement.into_any_element()).into_any_element(),
+                ]))
+                .children(parent_choices)
+                .child(d::dialog_grid(vec![
+                    field("Status", status.into_any_element()).into_any_element(),
+                    field(
+                        "Space",
+                        picker_button("create-item-space", space_label, Picker::Space)
+                            .into_any_element(),
                     )
-                })
+                    .into_any_element(),
+                ]))
+                .children(space_choices)
                 .when(state.spaces.is_empty(), |el| {
                     el.child(popover::dialog_body(
                         theme,
                         "Add a Space before creating work items.",
                     ))
                 })
-                .child(label("Description"))
-                .child(
-                    popover::dialog_field(theme, dialog.description.clone().into_any_element())
-                        .flex_none(),
-                )
-                .child(label("Status"))
-                .child(status)
-                .child(label("Placement"))
-                .child(
-                    div().flex_none().flex().gap(px(6.0)).children(
-                        [(true, "First"), (false, "Last")]
-                            .into_iter()
-                            .map(|(first, text)| {
-                                crate::components::outline_toolbar_button(
-                                    text,
-                                    text.into(),
-                                    dialog.first == first,
-                                    theme,
-                                )
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.edit_create_item(|dialog| dialog.first = first, cx)
-                                    },
-                                ))
-                            }),
-                    ),
-                )
+                .child(description)
                 .children(dialog.error.as_ref().map(|error| {
                     div()
-                        .mt(px(8.0))
+                        .debug_selector(|| "create-item-error".into())
+                        .mt(px(4.0))
                         .text_color(theme.danger)
                         .child(error.clone())
                 })),
         )
         .child(
-            div()
-                .mt(px(14.0))
-                .flex_none()
-                .flex()
-                .justify_end()
-                .gap(px(8.0))
+            d::dialog_footer(theme)
+                .child(div().flex_1())
                 .child(
                     popover::btn_ghost(theme, "Cancel", "create-item-cancel")
+                        .flex()
+                        .items_center()
+                        .children(d::dialog_key(theme, "escape"))
                         .id("create-item-cancel")
                         .debug_selector(|| "create-item-cancel".into())
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.cancel_work_outline_modal(window, cx);
                         })),
                 )
-                .child(
-                    popover::btn_primary(
-                        theme,
-                        if dialog.saving {
-                            "Creating…"
-                        } else {
-                            "Create item"
-                        },
-                    )
-                    .id("create-item-submit")
-                    .debug_selector(|| "create-item-submit".into())
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.submit_create_work_item(window, cx)),
-                    ),
-                ),
+                .child(submit),
         )
         .into_any_element()
 }

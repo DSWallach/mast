@@ -21,6 +21,7 @@ pub(crate) fn scheduled_tasks_page(theme: &Theme) -> Div {
 pub(crate) fn scheduled_tasks_navigation(theme: &Theme) -> gpui::Stateful<Div> {
     div()
         .id("scheduled-tasks-navigation")
+        .debug_selector(|| "scheduled-tasks-navigation".into())
         .size(px(29.0))
         .flex()
         .items_center()
@@ -2032,17 +2033,6 @@ pub(crate) fn start_chat_validation_issue(
         )
 }
 
-pub(crate) fn start_chat_worktree_input(theme: &Theme) -> gpui::Div {
-    div()
-        .ml(px(22.0))
-        .px(px(8.0))
-        .py(px(4.0))
-        .rounded(px(6.0))
-        .border_1()
-        .border_color(theme.border_strong)
-        .bg(theme.input_bg)
-}
-
 pub(crate) fn start_chat_prompt(theme: &Theme) -> gpui::Div {
     div()
         .relative()
@@ -2061,7 +2051,7 @@ pub(crate) fn start_chat_prompt(theme: &Theme) -> gpui::Div {
 pub(crate) fn start_chat_instructions_toggle(
     theme: &Theme,
     open: bool,
-    count: usize,
+    label: SharedString,
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id("start-chat-instructions-toggle")
@@ -2084,9 +2074,7 @@ pub(crate) fn start_chat_instructions_toggle(
             .size(px(10.0))
             .text_color(theme.text_muted),
         )
-        .child(SharedString::from(format!(
-            "Effective instructions ({count})"
-        )))
+        .child(label)
 }
 
 pub(crate) fn start_chat_instruction(

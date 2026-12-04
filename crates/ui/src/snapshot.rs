@@ -827,8 +827,9 @@ pub fn scheduled_task_editor_fixture(cx: &mut App) -> Entity<impl Render + use<>
         );
         state
     });
-    let page = cx.new(|cx| crate::scheduled_tasks::ScheduledTasksPage::offline_editor_fixture(state, cx));
-    cx.new(|_| ScrolledEditorFixture(page))
+    // The editor is the side pane; the preview frame is tall enough to show
+    // it down to Save and the run history.
+    cx.new(|cx| crate::scheduled_tasks::ScheduledTasksPage::offline_editor_fixture(state, cx))
 }
 
 /// Offline Scheduled tasks list on a current device, with the briefing index switch on.
@@ -851,15 +852,25 @@ pub fn scheduled_tasks_briefing_index_fixture(cx: &mut App) -> Entity<impl Rende
     cx.new(|cx| crate::scheduled_tasks::ScheduledTasksPage::offline_list_fixture(state, cx))
 }
 
-/// The editor taller than the preview window, shifted up so its lower controls show.
-struct ScrolledEditorFixture(Entity<crate::scheduled_tasks::ScheduledTasksPage>);
-impl Render for ScrolledEditorFixture {
-    fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
-        use gpui::{ParentElement, Styled, div, px};
-        div().size_full().relative().overflow_hidden().child(
-            div().absolute().top(px(-520.0)).left_0().w_full().h(px(1500.0)).child(self.0.clone()),
-        )
-    }
+/// Offline Scheduled page: five tasks in every state, Morning briefing open
+/// in the definition pane (R16, mockup 07-scheduled).
+pub fn scheduled_fixture(cx: &mut App) -> Entity<impl Render + use<>> {
+    let state = cx.new(|_| {
+        let mut state = crate::state::AppState::new();
+        state.devices.push(
+            serde_json::from_value(serde_json::json!({
+                "id": "local", "name": "laptop", "platform": "linux",
+                "capabilities": [
+                    mast_proto::capabilities::SCHEDULED_TASK_WORK_ITEM_V1,
+                    mast_proto::capabilities::SCHEDULED_TASK_OUTPUT_V1,
+                ],
+            }))
+            .unwrap(),
+        );
+        state.local_device_id = Some("local".into());
+        state
+    });
+    cx.new(|cx| crate::scheduled_tasks::ScheduledTasksPage::offline_table_fixture(state, cx))
 }
 
 /// Offline chat shell where the agent asks a question and the user has typed
@@ -1013,6 +1024,14 @@ pub fn model_selector_fixture(data_dir: PathBuf, window: &mut Window, cx: &mut A
     shell.update(cx, |shell, cx| {
         shell.fixture_snapshot_model_selector(matches!(case.as_str(), "window" | "window-250k").then_some("contextWindow"), window, cx)
     });
+    shell
+}
+
+/// The chat fixture with its work item open on the Item tab. In Compact the
+/// Item tab is the main window and the chat docks below it (D-70).
+pub fn chat_item_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<crate::shell::Shell> {
+    let shell = chat_fixture_with(data_dir, |state, _| preview_chat_outline(state), cx);
+    shell.update(cx, |shell, cx| shell.open_item_tab(cx));
     shell
 }
 
@@ -1445,6 +1464,29 @@ pub fn start_chat_prefill_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<cra
     );
     shell.update(cx, |shell, cx| {
         let _ = shell.open_start_chat("fixture-space", crate::work_outline::store::fixture_ids::API, cx);
+    });
+    shell
+}
+
+/// Start Chat on an item whose Space resolves on this device: the target is the Space folder's
+/// checkout, its worktrees are listed and validation passed, so "Where it runs" offers its radios.
+pub fn start_chat_worktrees_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<crate::shell::Shell> {
+    let shell = chat_fixture_with(
+        data_dir,
+        |state, _| {
+            let mut snapshot = outline_with_requests("fixture-space");
+            snapshot.execution_space = Some(mast_proto::ExecutionSpace {
+                space_id: "fixture-space".into(),
+                path: "/work/mast".into(),
+                device_id: String::new(),
+            });
+            state.set_work_outline_for_test(snapshot);
+        },
+        cx,
+    );
+    shell.update(cx, |shell, cx| {
+        let _ = shell.open_start_chat("fixture-space", crate::work_outline::store::fixture_ids::API, cx);
+        shell.preview_start_chat_ready(cx);
     });
     shell
 }

@@ -121,6 +121,19 @@ pub fn display_time(schedule: &TaskSchedule, at: i64) -> String {
     }
     utc.format("%a, %b %e · %H:%M UTC").to_string()
 }
+/// The clock time of `at` in the schedule's own time zone, `07:00 EST`;
+/// a one-time or unparsable zone reads in UTC.
+pub fn clock_time(schedule: &TaskSchedule, at: i64) -> String {
+    let Some(utc) = Utc.timestamp_millis_opt(at).single() else {
+        return "Invalid time".into();
+    };
+    if let TaskSchedule::Cron { timezone, .. } = schedule
+        && let Ok(zone) = timezone.parse::<Tz>()
+    {
+        return utc.with_timezone(&zone).format("%H:%M %Z").to_string();
+    }
+    utc.format("%H:%M UTC").to_string()
+}
 pub fn next(schedule: &TaskSchedule, after: i64) -> Result<Option<i64>, String> {
     match schedule {
         TaskSchedule::Once { at } => Ok((*at > after).then_some(*at)),
@@ -198,6 +211,12 @@ mod tests {
         );
         assert!(validate(&schedule("*/0 * * * *")).is_err());
         assert!(validate(&schedule("60 * * * *")).is_err());
+    }
+    #[test]
+    fn clock_time_reads_in_the_schedules_zone() {
+        let at = ms("2026-12-03T12:00:00Z");
+        assert_eq!(clock_time(&schedule("0 7 * * *"), at), "07:00 EST");
+        assert_eq!(clock_time(&TaskSchedule::Once { at }, at), "12:00 UTC");
     }
     #[test]
     fn daylight_saving() {
