@@ -685,7 +685,8 @@ fn a_markdown_comment_row_scrolls_to_its_quoted_block(cx: &mut TestAppContext) {
     let long: String = (0..60)
         .map(|n| format!("Filler paragraph {n}.\n\n"))
         .collect();
-    let plan = format!("# Plan\n\n{long}The rollout waits for the canary.\n\n{long}");
+    // Three headings, so the contents rail (and its comment rows) shows.
+    let plan = format!("# Plan\n\n## Scope\n\n{long}## Rollout\n\nThe rollout waits for the canary.\n\n## Risks\n\n{long}");
     let mut item = artifact(&id(1), "Plan", ArtifactKind::Markdown);
     item.comments = vec![mast_proto::ArtifactComment {
         id: "c1".into(),
