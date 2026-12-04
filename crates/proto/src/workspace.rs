@@ -382,7 +382,8 @@ mod tests {
                     "role-model-defaults-v1",
                     "directive-ledger-v1",
                     "peer-keyed-call-v1",
-                    "directive-retire-v1"
+                    "directive-retire-v1",
+                    "directive-ledger-v2"
                 ],
             })
         );

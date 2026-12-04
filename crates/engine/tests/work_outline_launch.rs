@@ -11845,6 +11845,7 @@ async fn manager_hand_off_after_supersession(
 }
 
 const PROPOSAL_TEXT: &str = "Release notes are drafted on Fridays.";
+const EDITED_TEXT: &str = "Release notes are drafted on Thursdays.";
 
 /// An agent's own proposal: in force unapproved, at the lowest weight, until David approves it.
 async fn propose_as_agent(rig: &Rig, chat: &str, key: &str) -> String {
@@ -11872,8 +11873,9 @@ async fn a_manager_successor_gets_the_directive_list_and_a_substituted_status() 
     let retired = prompt.find("Retired \u{2014} ignore this wording").unwrap();
     assert!(in_force < retired && prompt[in_force..retired].contains(PROPOSAL_TEXT), "{prompt}");
     assert!(!prompt.contains("Proposed, NOT in force"), "{prompt}");
-    let _ = proposal;
-    assert!(prompt.contains(&format!("Replaced by Mast with the current directive set ({}; see <mast_directives>).", new.label)), "{prompt}");
+    // The unapproved agent directive is in force too, so it is listed.
+    let proposal_label = rig.core.workspace.directive_views(SPACE, chrono::Utc::now().timestamp_millis()).into_iter().find(|v| v.id == proposal).unwrap().label;
+    assert!(prompt.contains(&format!("Replaced by Mast with the current directive set ({}, {proposal_label}; see <mast_directives>).", new.label)), "{prompt}");
     assert!(!prompt.contains("(user, 11-20)"), "the stale bullet is not in the seed:\n{prompt}");
     for heading in mast_proto::MANAGER_STATUS_SECTIONS {
         assert!(prompt.contains(&format!("## {heading}")), "the heading {heading} stays");
@@ -11901,10 +11903,12 @@ async fn a_later_approval_reaches_the_live_successor_as_a_new_revision_without_a
     // Ledger v2: in force unapproved before the approval.
     assert!(section.block.contains(PROPOSAL_TEXT) && !section.block.contains("Proposed, NOT in force"));
 
-    // David approves the pending proposal; nothing about the successor is restarted.
+    // David approves the agent's directive with new wording; nothing about the
+    // successor is restarted. (Ledger v2 renders an unapproved row in force,
+    // so the edit is what changes the block until T4 marks unapproved rows.)
     rig.client.call(
         methods::REVIEW_DIRECTIVES,
-        json!({ "spaceId": SPACE, "decisions": [{ "directiveId": proposal, "action": "approve" }], "operationId": "approve-proposal" }),
+        json!({ "spaceId": SPACE, "decisions": [{ "directiveId": proposal, "action": "edit", "text": EDITED_TEXT }], "operationId": "approve-proposal" }),
     ).await.unwrap();
     continue_chat(&rig, &successor, "live-next-turn", "Next step").await.unwrap();
     wait_for(|| workspace.selected_instruction_revision(&successor).is_some_and(|pin| pin.revision_id != before.revision_id), "the refreshed revision").await;
@@ -11916,7 +11920,7 @@ async fn a_later_approval_reaches_the_live_successor_as_a_new_revision_without_a
     assert_ne!(section.delivery_key, before_key);
     let in_force = section.block.find("In force:").unwrap();
     let proposed = section.block.find("Proposed, NOT in force");
-    assert!(section.block[in_force..proposed.unwrap_or(section.block.len())].contains(PROPOSAL_TEXT), "approved, so under In force:\n{}", section.block);
+    assert!(section.block[in_force..proposed.unwrap_or(section.block.len())].contains(EDITED_TEXT), "approved, so under In force:\n{}", section.block);
     assert!(proposed.is_none(), "nothing is pending now:\n{}", section.block);
     // Same chat, same role holder, no second successor.
     assert_eq!(manager_chat(&rig).as_deref(), Some(successor.as_str()));
