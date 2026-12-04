@@ -640,6 +640,8 @@ use super::{
 mod chips_links;
 mod details;
 mod guides_proposals;
+mod item_page;
+mod needs_card;
 mod pickers;
 mod required_instructions;
 mod rows;
@@ -649,6 +651,8 @@ pub use chips_links::*;
 pub use details::*;
 pub(crate) use guides_proposals::outline_proposal_diff;
 pub use guides_proposals::*;
+pub use item_page::*;
+pub use needs_card::*;
 pub use pickers::*;
 pub(crate) use required_instructions::outline_revision_line;
 pub use required_instructions::*;

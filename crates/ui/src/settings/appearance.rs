@@ -25,6 +25,8 @@ use crate::theme::{Appearance, Theme};
 use crate::theme_library;
 use crate::typography::{self, FontAvailability, UiFontFamily, UiFontSize};
 
+mod role_colours;
+
 struct ImportDialog {
     input: Entity<ComposerInput>,
     _events: Subscription,
@@ -53,6 +55,7 @@ pub enum AppearanceSettingsEvent {
     TeamTabVisibilityChanged(crate::settings::TeamTabVisibility),
     CompactSingleChatChanged(bool),
     PinnedAlwaysVisibleChanged(bool),
+    CombineRoleWithItemChanged(bool),
     ScheduledTasksInOverviewChanged(bool),
     LayoutChanged(crate::ui_style::UiLayout),
     LiveAppIconChanged(bool),
@@ -190,6 +193,7 @@ impl Render for TranscriptWidthDrag {
 }
 
 pub struct AppearancePage {
+    role_colour_picker: Option<role_colours::Picker>,
     width_focus: FocusHandle,
     width_hovered: bool,
     width_pressed: bool,
@@ -471,6 +475,7 @@ impl AppearancePage {
             }
         });
         Self {
+            role_colour_picker: None,
             width_focus: cx.focus_handle(),
             width_hovered: false,
             width_pressed: false,
@@ -2573,6 +2578,7 @@ impl Render for AppearancePage {
                     ),
                 )
                 .id(SharedString::from(format!("appearance-{}", mode.label())))
+                .debug_selector(move || format!("appearance-{}", mode.label()))
                 .on_click(cx.listener(move |_, _, _, cx| {
                     appearance::set_mode(mode, cx);
                     cx.notify();
@@ -2767,6 +2773,21 @@ impl Render for AppearancePage {
                 .id("compact-single-chat-toggle").cursor_pointer()
                 .on_click(cx.listener(move |_, _, _, cx| {
                     cx.emit(AppearanceSettingsEvent::CompactSingleChatChanged(!ui_settings.compact_single_chat));
+                    cx.notify();
+                }))).into_any_element());
+        overview_rows.push(widgets::card_row(&theme, false)
+            .child(widgets::row_tile(&theme, icons::LIST))
+            .child(div().flex_1().child(widgets::row_title(&theme, "Combine role chats with their item"))
+                .child(widgets::meta_line(&theme, vec![div().child("Combine a Manager or Coordinator chat with its work item's row.").into_any_element()])))
+            .child(widgets::toggle_switch(&theme, ui_settings.combine_role_with_item)
+                .id("combine-role-with-item-toggle")
+                .debug_selector({
+                    let on = ui_settings.combine_role_with_item;
+                    move || if on { "combine-role-with-item-toggle-on" } else { "combine-role-with-item-toggle-off" }.into()
+                })
+                .cursor_pointer()
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.emit(AppearanceSettingsEvent::CombineRoleWithItemChanged(!ui_settings.combine_role_with_item));
                     cx.notify();
                 }))).into_any_element());
         overview_rows.push(widgets::card_row(&theme, false)
@@ -3184,6 +3205,7 @@ impl Render for AppearancePage {
                             })
                             .child(settings_section(&theme, "Accent", "Role colours (Manager, Coordinator, pinned) are derived from it and checked for contrast."))
                             .child(widgets::section_card(&theme).mt(px(12.0)).children(accent_rows))
+                            .child(div().mt(px(16.0)).child(self.render_role_colours(&theme, cx)))
                             .child(
                                 settings_section(&theme, "Fonts", "Interface and terminal fonts. Monospace is used for counts, times and paths everywhere.")
                                     .child(font_section),

@@ -441,9 +441,15 @@ pub(crate) struct RequiredActionsList {
     decision: Option<String>,
     /// Explicit detail visibility choices for open requests.
     info_visibility: HashMap<String, bool>,
+    /// Each capped card's body scroll (R13 card height cap), by card selector.
+    card_scroll: HashMap<String, gpui::ScrollHandle>,
     /// The list being drawn has exactly one open row.
     single_open: bool,
     selected_request: Option<String>,
+    /// The kind filter over the global list (R13).
+    needs_filter: required_actions::NeedsFilter,
+    /// The width the list is shown at; the origin column needs room.
+    panel_width: f32,
     scroll: gpui::ScrollHandle,
     pub(crate) history_open: bool,
     /// One operation id per request, reused across retries of the same note.
@@ -566,8 +572,11 @@ impl RequiredActionsList {
             directive_cards_open: false,
             decision: None,
             info_visibility: HashMap::new(),
+            card_scroll: HashMap::new(),
             single_open: false,
             selected_request: None,
+            needs_filter: required_actions::NeedsFilter::All,
+            panel_width: 0.0,
             scroll: gpui::ScrollHandle::new(),
             history_open: false,
             ops: HashMap::new(),
@@ -585,6 +594,11 @@ impl RequiredActionsList {
     }
 
     /// Fed by the host every frame it renders the list.
+    /// The width the surface shows the list at (the origin column needs 760 px).
+    pub(crate) fn set_panel_width(&mut self, width: f32) {
+        self.panel_width = width;
+    }
+
     pub(crate) fn set_data(&mut self, spaces: Vec<SpaceSnapshot>, chats: Arc<Vec<OutlineChat>>) {
         self.spaces = spaces;
         self.chats = chats;
@@ -1348,7 +1362,9 @@ impl RequiredActionsList {
         cx.notify();
     }
 
-    fn render_native_answer(&self, row: &NativeInputRow, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// The open answer wizard as (question body, button row): the body
+    /// scrolls with the card and only the buttons are pinned.
+    fn render_native_answer(&self, row: &NativeInputRow, theme: &Theme, cx: &mut Context<Self>) -> Option<(AnyElement, AnyElement)> {
         let (chat_id, wizard) = self.native_answer.as_ref()?;
         if chat_id != &row.chat_id || wizard.request_id != row.input.request_id {
             return None;
@@ -1378,12 +1394,13 @@ impl RequiredActionsList {
                     })),
             );
         }
-        Some(div().flex().flex_col().gap(px(4.0))
+        let body = div().flex().flex_col().gap(px(4.0))
             .child(crate::markdown::render::plain_text(format!("Question {counter}"), theme))
             .child(crate::markdown::render::plain_text(prompt, theme))
             .child(options)
             .children(accepts_typed.then(|| self.native_answer_input.clone()))
-            .child(div().flex().gap(px(4.0))
+            .into_any_element();
+        let buttons = div().flex().gap(px(4.0))
                 .children(can_go_back.then(|| Self::button(SharedString::from(format!("native-back-{id}")), "Back", !busy, theme)
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Some((_, wizard)) = &mut this.native_answer
@@ -1400,8 +1417,9 @@ impl RequiredActionsList {
                 .child(Self::button(SharedString::from(format!("native-submit-{id}")), if last_page { "Send answer" } else { "Next" }, !busy && ready, theme)
                     .on_click(cx.listener(|this, _, _, cx| this.advance_native_answer(cx))))
                 .child(Self::button(SharedString::from(format!("native-cancel-{id}")), "Cancel", true, theme)
-                    .on_click(cx.listener(|this, _, _, cx| { this.native_answer = None; cx.notify(); }))))
-            .into_any_element())
+                    .on_click(cx.listener(|this, _, _, cx| { this.native_answer = None; cx.notify(); })))
+            .into_any_element();
+        Some((body, buttons))
     }
 
     fn prefill_pending_approval(&mut self, space_id: String, chat_id: String, request_id: String, question: mast_proto::UserInputQuestion, cx: &mut Context<Self>) {
@@ -1942,8 +1960,10 @@ impl RequiredActionsList {
             let input = if let Some(input) = self.reply_inputs.get(&id) {
                 input.clone()
             } else {
+                let label = format!("Reply to: {}", row.text);
                 let input = cx.new(|cx| {
                     ComposerInput::new("Reply…", cx)
+                        .with_accessibility_label(label)
                         .with_text_metrics(12.0, 18.0)
                         .with_auto_grow()
                 });
@@ -1999,7 +2019,8 @@ impl RequiredActionsList {
         } else {
             None
         };
-        let resolve_form = resolving.then(|| {
+        // The note scrolls with the card body; only its buttons are pinned.
+        let resolve_input = resolving.then(|| {
             crate::components::outline_detail_section(theme)
                 .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
                     if event.keystroke.key == "escape" {
@@ -2010,7 +2031,8 @@ impl RequiredActionsList {
                 .child(
                     crate::components::outline_resolve_input(self.note_input.clone(), theme),
                 )
-                .child(
+        });
+        let resolve_form = resolving.then(|| {
                     crate::components::outline_action_row(theme)
                         .when(self.decision.is_some(), |el| {
                             el.child(
@@ -2071,8 +2093,7 @@ impl RequiredActionsList {
                         .child(
                             Self::button("required-actions-resolve-cancel", "Cancel", true, theme)
                                 .on_click(cx.listener(|this, _, _, cx| this.cancel_resolve(cx))),
-                        ),
-                )
+                        )
         });
         // Answered by Reply & resolve here: the resolved row links the Chat.
         let replied_chat = self
@@ -2212,7 +2233,14 @@ impl RequiredActionsList {
             });
             crate::markdown::render::render_tree(&tree, &options, theme, window, &|_| None)
         });
-        crate::components::outline_required_action_row(SharedString::from(selector), theme)
+        let body_selector = format!("required-actions-body-{id}");
+        let body_scroll = self.card_scroll.entry(body_selector.clone()).or_default().clone();
+        let capped = crate::components::needs_card_is_capped(&body_scroll);
+        let card = crate::components::needs_card_capped(
+            crate::components::outline_required_action_row(SharedString::from(selector), theme),
+            theme,
+        );
+        card
             // The card edge is the status colour of what it asks for.
             .border_l(px(3.0))
             .border_color(crate::status_style::needs_you_edge(row.kind, theme))
@@ -2227,53 +2255,71 @@ impl RequiredActionsList {
                         }
             }))
             .child(
-                div()
-                    .flex()
-                    .items_start()
-                    .gap(px(6.0))
-                    .child(
-                        div().debug_selector({
-                            let selector = format!("required-actions-kind-{id}-{:?}", row.kind);
-                            move || selector.clone()
-                        }).child(crate::icons::icon(match row.kind {
-                            mast_proto::work_outline_user_actions::UserActionKind::Ask => crate::icons::CHAT_ROUND_LINE,
-                            mast_proto::work_outline_user_actions::UserActionKind::Review => crate::icons::EYE,
-                            mast_proto::work_outline_user_actions::UserActionKind::Approve => crate::icons::CHECK,
-                            mast_proto::work_outline_user_actions::UserActionKind::Choose => crate::icons::CHECKLIST,
-                            mast_proto::work_outline_user_actions::UserActionKind::Handoff => crate::icons::GIT_BRANCH,
-                            mast_proto::work_outline_user_actions::UserActionKind::Notice => crate::icons::INFO_CIRCLE,
-                        })
-                            .size(px(12.0))
-                            .text_color(if open { attention } else { theme.text_faint })),
-                    )
-                    .child(
-                        crate::components::outline_required_text(format!("required-actions-text-{id}"), row.text.clone(), open, info_open, theme),
-                    )
-                    .when_some(lifecycle, |el, lifecycle| el.child(
-                        crate::components::outline_required_lifecycle(format!("required-actions-lifecycle-{id}-{lifecycle}"), lifecycle.to_string(), theme)
-                    )),
-            )
-            .child(div().pl(px(12.0)).child(meta))
-            .when_some(choices, |el, choices| el.child(choices))
-            .children(row.facts.iter().filter(|fact| row.kind == mast_proto::work_outline_user_actions::UserActionKind::Handoff && (fact.label.eq_ignore_ascii_case("branch") || fact.label.eq_ignore_ascii_case("tests"))).chain(row.facts.iter().filter(|fact| row.kind != mast_proto::work_outline_user_actions::UserActionKind::Handoff || !(fact.label.eq_ignore_ascii_case("branch") || fact.label.eq_ignore_ascii_case("tests")))).map(|fact| {
-                crate::components::outline_required_fact(format!("required-actions-fact-{id}-{}", fact.label), format!("{}: {}", fact.label, fact.value), row.kind == mast_proto::work_outline_user_actions::UserActionKind::Handoff && (fact.label.eq_ignore_ascii_case("branch") || fact.label.eq_ignore_ascii_case("tests")), theme)
-            }))
-            .when_some(request_links, |el, links| el.child(links))
-            .when_some(artifact_links, |el, links| el.child(links))
-            .when(info_open, |el| {
-                el.child(
-                    crate::components::outline_required_info(format!("required-actions-info-{id}"))
-                        .children(detail),
+                crate::components::needs_card_head(theme)
+                .when(open && theme.ui_style.behavior.labels == crate::ui_style::LabelMode::All, |el| {
+                    el.child(crate::components::needs_kind_label(format!("{} · {}", required_actions::kind_word(row.kind), row.group.label()), theme).pl(px(18.0)))
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap(px(6.0))
+                        .child(
+                            div().debug_selector({
+                                let selector = format!("required-actions-kind-{id}-{:?}", row.kind);
+                                move || selector.clone()
+                            }).child(crate::icons::icon(match row.kind {
+                                mast_proto::work_outline_user_actions::UserActionKind::Ask => crate::icons::CHAT_ROUND_LINE,
+                                mast_proto::work_outline_user_actions::UserActionKind::Review => crate::icons::EYE,
+                                mast_proto::work_outline_user_actions::UserActionKind::Approve => crate::icons::CHECK,
+                                mast_proto::work_outline_user_actions::UserActionKind::Choose => crate::icons::CHECKLIST,
+                                mast_proto::work_outline_user_actions::UserActionKind::Handoff => crate::icons::GIT_BRANCH,
+                                mast_proto::work_outline_user_actions::UserActionKind::Notice => crate::icons::INFO_CIRCLE,
+                            })
+                                .size(px(12.0))
+                                .text_color(if open { attention } else { theme.text_faint })),
+                        )
+                        .child(
+                            crate::components::outline_required_text(format!("required-actions-text-{id}"), row.text.clone(), open, false, theme),
+                        )
+                        .when_some(lifecycle, |el, lifecycle| el.child(
+                            crate::components::outline_required_lifecycle(format!("required-actions-lifecycle-{id}-{lifecycle}"), lifecycle.to_string(), theme)
+                        )),
                 )
-            })
-            .when_some(resolution, |el, line| {
-                el.child(div().pl(px(12.0)).child(line))
-            })
-            .when_some(inline_reply, |el, reply| el.child(reply))
-            .when_some(actions, |el, actions| el.child(actions))
-            .when_some(resolve_form, |el, form| {
-                el.child(div().pl(px(12.0)).child(form))
-            })
+            )
+            .child(
+                crate::components::needs_card_body(body_selector, &body_scroll, theme)
+                .child(div().pl(px(12.0)).child(meta))
+                .when_some(choices, |el, choices| el.child(choices))
+                .children(row.facts.iter().filter(|fact| row.kind == mast_proto::work_outline_user_actions::UserActionKind::Handoff && (fact.label.eq_ignore_ascii_case("branch") || fact.label.eq_ignore_ascii_case("tests"))).chain(row.facts.iter().filter(|fact| row.kind != mast_proto::work_outline_user_actions::UserActionKind::Handoff || !(fact.label.eq_ignore_ascii_case("branch") || fact.label.eq_ignore_ascii_case("tests")))).map(|fact| {
+                    crate::components::outline_required_fact(format!("required-actions-fact-{id}-{}", fact.label), format!("{}: {}", fact.label, fact.value), row.kind == mast_proto::work_outline_user_actions::UserActionKind::Handoff && (fact.label.eq_ignore_ascii_case("branch") || fact.label.eq_ignore_ascii_case("tests")), theme)
+                }))
+                .when_some(request_links, |el, links| el.child(links))
+                .when_some(artifact_links, |el, links| el.child(links))
+                .when(info_open, |el| {
+                    // The pinned title stays clamped; Details shows the
+                    // whole text here, where it scrolls.
+                    el.when(open, |el| el.child(div().pl(px(18.0)).child(
+                        crate::components::outline_required_text(format!("required-actions-full-text-{id}"), row.text.clone(), open, true, theme),
+                    )))
+                    .child(
+                        crate::components::outline_required_info(format!("required-actions-info-{id}"))
+                            .children(detail),
+                    )
+                })
+                .when_some(resolution, |el, line| {
+                    el.child(div().pl(px(12.0)).child(line))
+                })
+                .when_some(resolve_input, |el, input| el.child(div().pl(px(12.0)).child(input)))
+            )
+            .child(
+                crate::components::needs_card_actions(capped, theme)
+                .when_some(inline_reply, |el, reply| el.child(reply))
+                .when_some(actions, |el, actions| el.child(actions))
+                .when_some(resolve_form, |el, form| {
+                    el.child(div().pl(px(12.0)).child(form))
+                })
+            )
             .into_any_element()
     }
 
@@ -2472,6 +2518,100 @@ impl RequiredActionsList {
     }
 
     /// The list body: open rows and proposals, then the collapsed history.
+    /// The kind filter chips with their counts (R13). Compact offers the
+    /// kinds that block a worker; native inputs count as Asks.
+    fn render_filter_strip(&self, open: &[RequiredActionRow], native: usize, theme: &Theme, cx: &mut Context<Self>) -> gpui::Div {
+        use required_actions::NeedsFilter;
+        let kinds: Vec<_> = open.iter().map(|row| row.kind).collect();
+        let filters = Self::offered_filters(theme);
+        let current = self.effective_filter(theme);
+        let chips = filters.iter().map(|filter| {
+            let filter = *filter;
+            let native = if matches!(filter, NeedsFilter::All | NeedsFilter::Asks) { native } else { 0 };
+            let selector = format!("needs-you-filter-{}", filter.label().replace(' ', "-").to_lowercase());
+            crate::components::needs_filter_chip(selector, filter.label(), filter.count(&kinds) + native, current == filter, theme)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.needs_filter = filter;
+                    cx.notify();
+                }))
+        });
+        crate::components::needs_filter_strip(theme)
+            .children(chips)
+            .when(theme.ui_style.behavior.labels == crate::ui_style::LabelMode::All, |el| {
+                el.child(crate::components::key_hint("1–9", "pick an option", theme))
+            })
+    }
+
+    /// The filters the layout offers: Compact keeps the kinds that block a
+    /// worker.
+    fn offered_filters(theme: &Theme) -> &'static [required_actions::NeedsFilter] {
+        use required_actions::NeedsFilter;
+        if theme.ui_style.behavior.side_column { &NeedsFilter::ALL } else { &NeedsFilter::COMPACT }
+    }
+
+    /// The filter in force. A filter picked in another layout that this one
+    /// does not offer falls back to All, so no hidden chip filters the list.
+    fn effective_filter(&self, theme: &Theme) -> required_actions::NeedsFilter {
+        if Self::offered_filters(theme).contains(&self.needs_filter) { self.needs_filter } else { required_actions::NeedsFilter::All }
+    }
+
+    /// The origin column beside the global list (R13): the chat that asked
+    /// the selected (or first) request, its item, model and branch, with
+    /// Open chat and Open item. Only in a layout with a side column and when
+    /// the surface is wide enough.
+    fn render_origin_column(&self, open: &[RequiredActionRow], theme: &Theme, cx: &mut Context<Self>) -> Option<Vec<AnyElement>> {
+        use crate::components::{glance_row, glance_value, side_card, side_card_note};
+        if !(self.global && theme.ui_style.behavior.side_column && self.panel_width >= 760.0) {
+            return None;
+        }
+        let filter = self.effective_filter(theme);
+        let shown: Vec<&RequiredActionRow> = open.iter().filter(|row| filter.admits(row.kind) && !row.system).collect();
+        let row = self
+            .selected_request
+            .as_ref()
+            .and_then(|id| shown.iter().find(|row| &row.request_id == id))
+            .or_else(|| shown.first())?;
+        let chat = self.chats.iter().find(|chat| chat.id == row.chat_id);
+        let guided = theme.ui_style.behavior.labels == crate::ui_style::LabelMode::All;
+        let age = required_actions::age_label(row.created_at, chrono::Utc::now());
+        let chat_id = row.chat_id.clone();
+        let (space_id, item_id) = (row.space_id.clone(), row.work_item_id.clone());
+        let mut card = side_card("needs-you-origin", format!("Origin: {}", row.chat_label), theme)
+            .child(glance_row("Waiting", theme).child(glance_value(age, false, theme)))
+            .child(glance_row("Item", theme).child(glance_value(row.path.clone(), false, theme)))
+            .child(glance_row("Model", theme).child(glance_value(chat.and_then(|chat| chat.harness.clone()).unwrap_or_else(|| "—".into()), false, theme)))
+            .child(glance_row("Branch", theme).child(glance_value(chat.and_then(|chat| chat.branch.clone()).unwrap_or_else(|| "—".into()), true, theme)));
+        // The origin chat's last message, from the chat list the app
+        // already holds. A multi-turn tail needs a transcript fetch.
+        let tail = self.state.read(cx).chats.iter().find(|chat| chat.id == row.chat_id)
+            .and_then(|chat| chat.last_message_preview.clone())
+            .map(|text| text.trim().to_owned())
+            .filter(|text| !text.is_empty());
+        if let Some(text) = tail {
+            if guided {
+                card = card.child(side_card_note("Last message", theme));
+            }
+            card = card.child(crate::components::origin_tail(text, theme));
+        } else if guided {
+            card = card.child(side_card_note("The chat has no messages yet.", theme));
+        }
+        card = card.child(
+            div()
+                .flex()
+                .gap(px(6.0))
+                .pt(px(6.0))
+                .when(row.chat_available, |el| {
+                    el.child(Self::button("needs-you-origin-open-chat", "Open chat", true, theme)
+                        .debug_selector(|| "needs-you-origin-open-chat".into())
+                        .on_click(cx.listener(move |_, _, _, cx| cx.emit(RequiredActionsEvent::OpenChat(chat_id.clone())))))
+                })
+                .child(Self::button("needs-you-origin-open-item", "Open item", true, theme)
+                    .debug_selector(|| "needs-you-origin-open-item".into())
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(RequiredActionsEvent::OpenItem { space_id: space_id.clone(), item_id: item_id.clone() })))),
+        );
+        Some(vec![card.into_any_element()])
+    }
+
     fn render_body(
         &mut self,
         rows: RequiredActionRows,
@@ -2483,6 +2623,18 @@ impl RequiredActionsList {
         let now = chrono::Utc::now();
         let history_count = rows.resolved.len();
         let mut body = div().flex().flex_col().gap(px(2.0));
+        // Keep a card's scroll handle only while its request is listed, so
+        // the map does not grow with every request the session has seen.
+        let live: std::collections::HashSet<String> = rows
+            .open
+            .iter()
+            .chain(rows.resolved.iter())
+            .map(|row| format!("required-actions-body-{}", row.request_id))
+            .chain(pending.iter().flat_map(|row| {
+                row.input.questions.first().map(|question| format!("approval-body-{}", derive_id(&row.input.request_id, &question.id)))
+            }))
+            .collect();
+        self.card_scroll.retain(|key, _| live.contains(key));
         let proposal_count = if self.global {
             required_actions::pending_instruction_proposals(&self.spaces).count()
         } else {
@@ -2498,6 +2650,14 @@ impl RequiredActionsList {
                     .child("Nothing needs you right now"),
             );
         }
+        let filter = self.effective_filter(theme);
+        let anything_open = !(rows.open.is_empty() && pending.is_empty() && proposal_count == 0);
+        if self.global && (rows.open.len() + pending.len()) > 0 {
+            body = body.child(self.render_filter_strip(&rows.open, pending.len(), theme, cx));
+        }
+        let pending: Vec<NativeInputRow> = if matches!(filter, required_actions::NeedsFilter::All | required_actions::NeedsFilter::Asks) { pending } else { Vec::new() };
+        let pending_shown = pending.len();
+        let proposal_count = if filter == required_actions::NeedsFilter::All { proposal_count } else { 0 };
         if self.global && !pending.is_empty() {
             body = body.child(group_heading(ActionGroup::Native, pending.len(), theme));
         }
@@ -2517,38 +2677,57 @@ impl RequiredActionsList {
                 (Some(details), None) => details.original_command().into_owned(),
                 (None, None) => question.question.clone(),
             };
-            let mut card = crate::components::outline_approval_card(selector.clone(), theme)
-                .id(SharedString::from(selector))
+            // R13 card height cap: worker and title stay pinned at the top,
+            // the answer buttons at the bottom, and the command scrolls between.
+            let body_selector = format!("approval-body-{id}");
+            let body_scroll = self.card_scroll.entry(body_selector.clone()).or_default().clone();
+            let capped = crate::components::needs_card_is_capped(&body_scroll);
+            let head = crate::components::needs_card_head(theme)
                 .child(div().text_color(theme.text).child(crate::markdown::render::plain_text(worker, theme)))
-                .child(div().text_color(theme.text).child(crate::markdown::render::plain_text(question.header.clone(), theme)))
-                .child(div().text_color(theme.text_muted).child(crate::markdown::render::plain_text(display, theme)))
-                .child(Self::button(SharedString::from(format!("approval-open-{id}")), "Open chat", true, theme)
-                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(RequiredActionsEvent::OpenChat(chat_id.clone())))));
+                .child(div().text_color(theme.text).child(crate::markdown::render::plain_text(question.header.clone(), theme)));
+            let mut card_body = crate::components::needs_card_body(body_selector, &body_scroll, theme);
+            if command.is_some() {
+                let command_id = format!("approval-command-{id}");
+                let toggle_id = format!("approval-command-toggle-{id}");
+                let expanded = self.info_visibility.get(&toggle_id).copied().unwrap_or(false);
+                let overflows = crate::components::needs_command_overflows(&display, theme);
+                card_body = card_body
+                    .child(crate::components::needs_command_block(command_id, display.clone(), expanded, theme))
+                    .when(overflows, |el| el.child(
+                        crate::components::needs_command_toggle(toggle_id.clone(), &display, expanded, theme)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.info_visibility.insert(toggle_id.clone(), !expanded);
+                                cx.notify();
+                            })),
+                    ));
+            } else {
+                card_body = card_body.child(div().text_color(theme.text_muted).child(crate::markdown::render::plain_text(display, theme)));
+            }
             if let Some(cwd) = command.and_then(|details| details.cwd.as_ref()) {
-                card = card.child(div().text_color(theme.text_muted).child(crate::markdown::render::plain_text(format!("Working directory: {cwd}"), theme)));
+                card_body = card_body.child(div().text_color(theme.text_muted).child(crate::markdown::render::plain_text(format!("Working directory: {cwd}"), theme)));
             }
             if let Some(reason) = command.and_then(|details| details.review_reason()) {
-                card = card.child(div().text_color(theme.text_muted).child(crate::markdown::render::plain_text(format!("Reason: {reason}"), theme)));
+                card_body = card_body.child(div().text_color(theme.text_muted).child(crate::markdown::render::plain_text(format!("Reason: {reason}"), theme)));
             }
             if let Some(permissions) = command.and_then(|details| details.sandbox_permissions.as_ref()) {
-                card = card.child(div().text_color(theme.text_muted).child(crate::markdown::render::plain_text(format!("Sandbox permissions: {permissions}"), theme)));
+                card_body = card_body.child(div().text_color(theme.text_muted).child(crate::markdown::render::plain_text(format!("Sandbox permissions: {permissions}"), theme)));
             }
             if let Some(details) = command.filter(|_| headline.is_some()) {
                 let details_id = format!("approval-command-details-{id}");
                 let expanded = self.info_visibility.get(&details_id).copied().unwrap_or(false);
                 let raw_id = format!("approval-original-command-{id}");
-                card = card
+                card_body = card_body
                     .child(Self::button(SharedString::from(details_id.clone()), if expanded { "Hide original command" } else { "Show original command" }, true, theme)
                         .debug_selector({ let details_id = details_id.clone(); move || details_id.clone() })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.info_visibility.insert(details_id.clone(), !expanded);
                             cx.notify();
                         })))
-                    .when(expanded, |card| card.child(div()
-                        .debug_selector(move || raw_id.clone())
-                        .text_color(theme.text_muted)
-                        .child(crate::markdown::render::plain_text(details.original_command().into_owned(), theme))));
+                    .when(expanded, |card| card.child(
+                        crate::components::needs_command_block(raw_id, details.original_command().into_owned(), true, theme)));
             }
+            let mut actions = crate::components::needs_card_actions(capped, theme);
+            let mut buttons_row = div().flex().flex_wrap().gap(px(4.0));
             let supported = native_answer_supported(self.state.read(cx), &row.chat_id);
             let busy = self.in_flight.contains(request_id);
             if supported && let [question] = row.input.questions.as_slice()
@@ -2565,19 +2744,22 @@ impl RequiredActionsList {
                     let question_id = question.id.clone();
                     let selector = format!("native-answer-{id}-{label}");
                     Self::button(SharedString::from(selector.clone()), title, !busy, theme)
+                        .role(gpui::Role::Button)
+                        .aria_label(title)
                         .debug_selector(move || selector.clone())
                         .on_click(cx.listener(move |this, _, _, cx| this.submit_native_answer(chat_id.clone(), request_id.clone(),
                             vec![mast_proto::UserInputAnswer { question_id: question_id.clone(), labels: vec![label.into()] }], cx)))
                 });
-                card = card.child(div().flex().gap(px(4.0)).children(buttons));
+                buttons_row = buttons_row.children(buttons);
             } else if supported && !row.input.questions.iter().any(mast_proto::UserInputQuestion::is_approval) {
-                if let Some(answer) = self.render_native_answer(&row, theme, cx) {
-                    card = card.child(answer);
+                if let Some((question, answer)) = self.render_native_answer(&row, theme, cx) {
+                    card_body = card_body.child(question);
+                    actions = actions.child(answer);
                 } else {
                     let chat_id = row.chat_id.clone();
                     let input = row.input.clone();
                     let selector = format!("native-answer-{id}");
-                    card = card.child(Self::button(SharedString::from(selector.clone()), "Answer", !busy, theme)
+                    buttons_row = buttons_row.child(Self::button(SharedString::from(selector.clone()), "Answer", !busy, theme)
                         .debug_selector(move || selector.clone())
                         .on_click(cx.listener(move |this, _, window, cx| this.open_native_answer(chat_id.clone(), input.clone(), window, cx))));
                 }
@@ -2587,20 +2769,36 @@ impl RequiredActionsList {
                 let rule_chat = row.chat_id.clone();
                 let rule_request = request_id.clone();
                 let rule_question = question.clone();
-                card = card.child(Self::button(SharedString::from(format!("approval-prefill-{id}")), "Always allow commands like this…", true, theme)
+                buttons_row = buttons_row.child(Self::button(SharedString::from(format!("approval-prefill-{id}")), "Always allow commands like this…", true, theme)
                     .debug_selector(move || prefill_selector.clone())
                     .on_click(cx.listener(move |this, _, _, cx| this.prefill_pending_approval(rule_space.clone(), rule_chat.clone(), rule_request.clone(), rule_question.clone(), cx))));
             }
+            buttons_row = buttons_row.child(Self::button(SharedString::from(format!("approval-open-{id}")), "Open chat", true, theme)
+                .on_click(cx.listener(move |_, _, _, cx| cx.emit(RequiredActionsEvent::OpenChat(chat_id.clone())))));
             if self.approval_draft.as_ref().is_some_and(|(_, draft_request, draft_question, _)| draft_request == request_id && draft_question == &question.id) {
                 let cwd = self.approval_draft.as_ref().and_then(|(_, _, _, rule)| rule.cwd_scope.clone()).unwrap_or_else(|| "Any permitted directory".into());
-                card = card.child(div().text_color(theme.text_muted).child(SharedString::from(format!("Scope: {cwd}"))))
-                    .child(self.approval_label_input.clone()).child(self.approval_prefix_input.clone())
+                card_body = card_body.child(div().text_color(theme.text_muted).child(SharedString::from(format!("Scope: {cwd}"))))
+                    .child(self.approval_label_input.clone()).child(self.approval_prefix_input.clone());
+                // The rule's Save and Cancel join the pinned actions so a
+                // scrolled body never hides them.
+                actions = actions.child(div().flex().gap(px(4.0))
                     .child(Self::button(SharedString::from(format!("approval-save-{id}")), "Save and enable", true, theme)
                         .debug_selector(move || save_selector.clone())
                         .on_click(cx.listener(|this, _, _, cx| this.save_pending_approval(cx))))
                     .child(Self::button(SharedString::from(format!("approval-cancel-{id}")), "Cancel", true, theme)
-                        .on_click(cx.listener(|this, _, _, cx| { this.approval_draft = None; cx.notify(); })));
+                        .on_click(cx.listener(|this, _, _, cx| { this.approval_draft = None; cx.notify(); }))));
             }
+            actions = actions.child(buttons_row);
+            let card = crate::components::needs_card_capped(
+                crate::components::outline_approval_card(selector.clone(), theme)
+                    .id(SharedString::from(selector))
+                    .role(gpui::Role::Group)
+                    .aria_label("Approval request"),
+                theme,
+            )
+            .child(head)
+            .child(card_body)
+            .child(actions);
             body = body.child(card);
         }
         // Grouped Blocking → Ready to merge → FYI (rows arrive sorted that
@@ -2611,6 +2809,19 @@ impl RequiredActionsList {
             self.info_visibility.remove(&row.request_id);
         }
         let mut open_rows = rows.open;
+        open_rows.retain(|row| filter.admits(row.kind));
+        // Requests are open but the filter leaves none: say so rather than
+        // show a blank list.
+        if anything_open && open_rows.is_empty() && pending_shown == 0 && proposal_count == 0 {
+            body = body.child(
+                div()
+                    .debug_selector(|| "required-actions-filter-empty".into())
+                    .px(px(6.0))
+                    .text_size(crate::typography::ui_rems(11.5))
+                    .text_color(theme.text_faint)
+                    .child(SharedString::from(format!("Nothing under {}; pick All to see the rest", filter.label()))),
+            );
+        }
         if let Some(id) = &self.selected_request
             && let Some(index) = open_rows.iter().position(|row| &row.request_id == id) {
                 let selected = open_rows.remove(index);
@@ -2791,20 +3002,21 @@ enum ActionGroup {
 /// "Blocking · 2" over a run of rows.
 fn group_heading(group: ActionGroup, count: usize, theme: &Theme) -> gpui::Div {
     let attention = chips::attention_color(theme);
-    let (label, color) = match group {
-        ActionGroup::Native => ("Awaiting input", attention),
-        ActionGroup::Selected => ("Selected request", attention),
+    let (label, displayed, color) = match group {
+        ActionGroup::Native => ("Awaiting input", "Awaiting input", attention),
+        ActionGroup::Selected => ("Selected request", "Selected request", attention),
         ActionGroup::Request(group) => (
             group.label(),
+            group.heading(),
             match group {
                 NeedsGroup::Blocking => attention,
                 NeedsGroup::ReadyToMerge => theme.success,
                 NeedsGroup::Fyi => theme.text_muted,
             },
         ),
-        ActionGroup::Proposals => ("Proposed instructions", attention),
+        ActionGroup::Proposals => ("Proposed instructions", "Proposed instructions", attention),
     };
-    crate::components::outline_needs_heading(label, count, color, theme)
+    crate::components::outline_needs_heading(label, displayed, count, color, theme)
 }
 
 impl Render for RequiredActionsList {
@@ -2840,11 +3052,14 @@ impl Render for RequiredActionsList {
                 crate::components::outline_required_header(count, chips::attention_color(&theme), &theme)
                     .child(close),
             )
-            .child(
-                crate::components::outline_required_body(&theme)
-                    .track_scroll(&self.scroll)
-                    .child(self.render_body(rows, pending, &theme, window, cx)),
-            )
+            .child({
+                let origin = self.render_origin_column(&rows.open, &theme, cx);
+                let body = self.render_body(rows, pending, &theme, window, cx).into_any_element();
+                crate::components::outline_required_body(&theme).track_scroll(&self.scroll).child(match origin {
+                    Some(origin) => crate::components::page_with_side_column(vec![body], origin, &theme).into_any_element(),
+                    None => body,
+                })
+            })
     }
 }
 

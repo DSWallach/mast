@@ -47,7 +47,8 @@ fn row_title(row: &OutlineRow) -> Option<&str> {
             Some(label)
         }
         OutlineRowKind::Chat(chat) => Some(&chat.chat.title),
-        OutlineRowKind::Manager(manager) => Some(manager.label()),
+        OutlineRowKind::Role(manager) => Some(manager.label()),
+        OutlineRowKind::SpaceManager(sm) => Some(sm.label()),
         OutlineRowKind::Notice { .. } => None,
     }
 }

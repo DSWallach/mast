@@ -66,6 +66,14 @@ fn failed_tool_label(count: u64) -> String {
     format!("{} failed", count_label(count, "tool call"))
 }
 
+/// A row's Outline C role label and its colour (see
+/// [`super::role_accent::row_paint`]).
+pub(super) type RoleLabel = Option<(crate::work_outline::model::RowRole, gpui::Hsla)>;
+
+fn label_element(key: &str, label: RoleLabel) -> Option<AnyElement> {
+    label.map(|(role, color)| super::role_accent::role_label(key, role, color))
+}
+
 pub(super) fn entries_label(count: usize) -> String {
     format!("{count} {}", if count == 1 { "entry" } else { "entries" })
 }
@@ -163,17 +171,53 @@ impl OutlineView {
     pub(super) fn manager_body(
         &self,
         key: &str,
-        manager: &super::ManagerRow,
+        manager: &super::RoleRow,
+        role_label: RoleLabel,
         theme: &Theme,
     ) -> AnyElement {
-        let summary = match (&manager.model, manager.chat_id.is_some()) {
+        let mut summary = match (&manager.model, manager.chat_id.is_some()) {
             (Some(model), _) => model.clone(),
             (None, true) => String::new(),
+            // The label already names the role.
             (None, false) => "Starts on your first message".to_owned(),
         };
-        let label = theme.identity_foreground(theme.manager_accent());
+        if manager.handing_off {
+            summary = if summary.is_empty() {
+                "handing off".to_owned()
+            } else {
+                format!("{summary} \u{b7} handing off")
+            };
+        }
+        let label = theme.identity_foreground(super::role_accent::role_accent(theme, manager.kind));
+        let name = manager.display_label();
         if self.sidebar {
-            return self.quiet_group_body(key, manager.label(), summary, label, theme);
+            // Outline C: the title in the text colour, the role label in
+            // the role's colour leading the metadata line.
+            let tip: SharedString = if summary.is_empty() {
+                name.clone()
+            } else {
+                format!("{name} · {summary}")
+            }
+            .into();
+            let title = div()
+                .w_full()
+                .min_w_0()
+                .truncate()
+                .line_height(crate::typography::ui_rems(16.0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(if manager.is_placeholder() {
+                    theme.text_muted
+                } else {
+                    theme.text
+                })
+                .child(SharedString::from(name))
+                .into_any_element();
+            let metadata = metadata_line(key, theme)
+                .pl(px(0.0))
+                .children(label_element(key, role_label))
+                .child(div().flex_1().min_w_0().truncate().child(SharedString::from(summary)))
+                .into_any_element();
+            return two_lines(key, title, metadata, tip);
         }
         div()
             .debug_selector({
@@ -191,8 +235,14 @@ impl OutlineView {
                     .truncate()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(label)
-                    .child(SharedString::from(manager.label().to_owned())),
+                    .child(SharedString::from(name)),
             )
+            .child(super::role_accent::role_chips(
+                key,
+                manager.kind,
+                manager.handing_off,
+                theme,
+            ))
             .child(
                 div()
                     .flex_none()
@@ -236,11 +286,23 @@ impl OutlineView {
         &self,
         key: &str,
         item: &ItemRow,
+        role_label: RoleLabel,
         theme: &Theme,
         cx: &Context<Self>,
     ) -> AnyElement {
         let (_, status, color) = chips::status_style(item.effective_status, theme);
         let mut details = Vec::new();
+        // A folded Manager or Coordinator: its role label (drawn before the
+        // status), hand-off state and model lead the metadata line.
+        if let Some(role) = &item.combined_role {
+            if role_label.is_none() {
+                details.push(role.kind.name().to_owned());
+            }
+            if role.handing_off {
+                details.push("handing off".to_owned());
+            }
+            details.extend(role.model.clone());
+        }
         if item.unresolved_actions > 0 {
             details.push(count_label(item.unresolved_actions, "action"));
         }
@@ -315,6 +377,7 @@ impl OutlineView {
         let summary: SharedString = details.join(" · ").into();
         let tip: SharedString = format!("{} · {status} · {summary}", item.title).into();
         let metadata = metadata_line(key, theme)
+            .children(label_element(key, role_label))
             .child(
                 div()
                     .min_w_0()
@@ -336,6 +399,7 @@ impl OutlineView {
         &self,
         key: &str,
         row: &ChatRow,
+        role_label: RoleLabel,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -391,7 +455,7 @@ impl OutlineView {
         }
         let state = self.state.read(cx);
         if state.is_personal_assistant(&chat.id) {
-            details.push("Assistant".into());
+            details.push(crate::personal_assistant::ROLE_LABEL.into());
         }
         if state.selected_chat.as_deref() == Some(chat.id.as_str()) {
             details.push("Current".into());
@@ -413,6 +477,7 @@ impl OutlineView {
         let selector = format!("outline-drift-{key}");
         let chat_id = chat.id.clone();
         let metadata = metadata_line(key, theme)
+            .children(label_element(key, role_label))
             .child(crate::components::outline_chat_indicator(
                 status,
                 format!("outline-chat-status-{key}"),

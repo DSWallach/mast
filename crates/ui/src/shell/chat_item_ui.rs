@@ -78,6 +78,44 @@ fn section_icon(name: &str) -> &'static str {
     }
 }
 
+/// The Item tab's chip: "Chat" while the Details tab leads the strip.
+pub(super) fn item_tab_label(details_present: bool) -> &'static str {
+    if details_present { "Chat" } else { "Item" }
+}
+
+/// Every chat as the work-outline components read it.
+pub(super) fn outline_chats(state: &AppState) -> Vec<OutlineChat> {
+    let now = chrono::Utc::now();
+    state
+        .chats
+        .iter()
+        .map(|chat| OutlineChat {
+            id: chat.id.clone(),
+            space_id: chat.space_id.clone(),
+            parent_chat_id: chat.parent_chat_id.clone(),
+            title: chat
+                .title
+                .clone()
+                .unwrap_or_else(|| "New session".to_owned()),
+            status: state.display_status_for(chat, now),
+            archived: chat.archived,
+            stale: false,
+            branch: chat.branch.clone(),
+            harness: None,
+            pr_number: None,
+            visible: !crate::state::chat_hidden_by_standing_role(chat),
+            activity: chat
+                .last_message_at
+                .unwrap_or(chat.created_at)
+                .timestamp_millis(),
+            launch_role: chat.launch_role,
+            tool_failures: state
+                .session_for(&chat.id)
+                .and_then(|s| s.last_turn_tool_failures.clone()),
+        })
+        .collect()
+}
+
 /// The Item tab's embedded Needs-you list (the Details panel's Required
 /// Actions component, scoped to the chat's item and everything below it).
 pub(super) struct ItemNeeds {
@@ -307,6 +345,7 @@ impl Shell {
             })).map(|latest|popover::btn_ghost(theme,"Latest run","scheduled-latest-run").id("scheduled-latest-run")
                 .on_click(cx.listener(move|this,_,_,cx|{this.state.update(cx,|s,cx|s.select_chat(Some(latest.clone()),cx));cx.notify();})).into_any_element())
         };
+        let status = self.render_header_status(&chat_id, theme, cx);
         let menu_chat_id = chat_id.clone();
         let title = crate::components::shell_parts::chat_header_title(theme, facts.title.clone());
         let stacked = crumbs.is_some();
@@ -340,6 +379,7 @@ impl Shell {
                                 .when_some(crumbs, |col, crumbs| col.child(crumbs))
                                 .child(title),
                         )
+                        .children(status)
                         .children(scheduled_latest)
                         .children(scheduled_history)
                         .children(admin_badge)
@@ -356,6 +396,56 @@ impl Shell {
                 )
                 .child(chips)
                 .children(card)
+                .into_any_element(),
+        )
+    }
+
+    /// The top bar's status (R9): the dot, the word in Guided, and how long
+    /// the turn has run (or since the last message). Absent for an idle chat.
+    fn render_header_status(
+        &self,
+        chat_id: &str,
+        theme: &Theme,
+        cx: &App,
+    ) -> Option<AnyElement> {
+        let state = self.state.read(cx);
+        let chat = state.chats.iter().find(|chat| chat.id == chat_id)?;
+        let now = Utc::now();
+        let indicator = state.display_status_for(chat, now);
+        let since = match indicator {
+            mast_proto::ChatIndicator::Working => state
+                .session_for(chat_id)
+                .and_then(|session| session.started_at),
+            _ => chat.last_message_at,
+        };
+        let (word, elapsed) = header_status(indicator, since, now)?;
+        let color = crate::status_style::status_style(indicator.into(), theme.appearance).color;
+        let words = theme.ui_style.behavior.status_words;
+        let text = match (words, elapsed) {
+            (true, Some(elapsed)) => format!("{word} \u{b7} {elapsed}"),
+            (true, None) => word.to_owned(),
+            (false, Some(elapsed)) => elapsed,
+            (false, None) => String::new(),
+        };
+        Some(
+            div()
+                .id("chat-header-status")
+                .debug_selector(|| "chat-header-status".into())
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .text_size(crate::typography::ui_rems(12.0))
+                .text_color(theme.text_muted)
+                .child(div().size(px(7.0)).rounded_full().bg(color))
+                .when(!text.is_empty(), |el| el.child(text))
+                .when(!words, |el| {
+                    let text = SharedString::from(word);
+                    el.tooltip(move |_, cx| {
+                        cx.new(|_| super::right_tab_strip::SurfaceTabTooltip { text: text.clone() })
+                            .into()
+                    })
+                })
                 .into_any_element(),
         )
     }
@@ -800,7 +890,9 @@ impl Shell {
             .chat_item_facts(&self.active_chat.clone(), cx)
             .and_then(|facts| facts.item)
             .is_some_and(|item| item.attention_count() + item.question_count() > 0);
-        crate::components::shell_parts::panel_tab(&theme, "right-surface-item-tab", "Item", "Item".into(), active)
+        // "Chat" while the Details tab leads the strip.
+        let label = item_tab_label(self.details_tab_present(cx));
+        crate::components::shell_parts::panel_tab(&theme, "right-surface-item-tab", label, label.into(), active)
             .on_click(cx.listener(|this, _, _, cx| {
                 cx.stop_propagation();
                 this.set_right_active(RightSurface::Item, cx);
@@ -885,34 +977,7 @@ impl Shell {
                 })
                 .into_iter()
                 .collect();
-            let now = chrono::Utc::now();
-            let chats: Vec<OutlineChat> = state
-                .chats
-                .iter()
-                .map(|chat| OutlineChat {
-                    id: chat.id.clone(),
-                    space_id: chat.space_id.clone(),
-                    parent_chat_id: chat.parent_chat_id.clone(),
-                    title: chat
-                        .title
-                        .clone()
-                        .unwrap_or_else(|| "New session".to_owned()),
-                    status: state.display_status_for(chat, now),
-                    archived: chat.archived,
-                    stale: false,
-                    branch: chat.branch.clone(),
-                    harness: None,
-                    pr_number: None,
-                    visible: !crate::state::chat_hidden_by_standing_role(chat),
-                    activity: chat
-                        .last_message_at
-                        .unwrap_or(chat.created_at)
-                        .timestamp_millis(),
-                    tool_failures: state
-                        .session_for(&chat.id)
-                        .and_then(|s| s.last_turn_tool_failures.clone()),
-                })
-                .collect();
+            let chats = outline_chats(state);
             (spaces, chats)
         };
         list.update(cx, |list, _| {
@@ -1326,6 +1391,21 @@ impl Shell {
         let muted = |value: String| crate::components::shell_parts::panel_text(theme, value, true);
         let link = |id: String, color: gpui::Hsla, underline: bool| crate::components::shell_parts::panel_link(theme, id, color, underline);
         let mut col = div().flex().flex_col().gap(px(10.0));
+        if let Some((parent_id, parent_title, kind)) = self.reports_to(&facts.chat_id, cx) {
+            col = col.child(
+                div()
+                    .debug_selector(|| "chat-item-reports-to".into())
+                    .flex()
+                    .flex_row()
+                    .gap(px(4.0))
+                    .child(muted("Reports to:".into()))
+                    .child(
+                        link("chat-item-reports-to-link".into(), theme.accent, false)
+                            .child(format!("{parent_title} ({kind})"))
+                            .on_click(cx.listener(move |this, _, _, cx| this.open_chat(parent_id.clone(), cx))),
+                    ),
+            );
+        }
         let review_chat = self.branch_review_target(&facts.chat_id).map(|_| facts.chat_id.clone()).or_else(|| {
             let item = facts.item.as_ref()?;
             let state = self.state.read(cx);
@@ -2336,4 +2416,22 @@ pub(super) fn ticket_link_row(
                 crate::components::shell_parts::reference_label(theme, SharedString::from(state), theme.text_muted),
             )
         })
+}
+
+/// The top bar's status word and elapsed time (R9). `None` for an idle chat,
+/// which shows no status at all.
+pub(super) fn header_status(
+    indicator: mast_proto::ChatIndicator,
+    since: Option<chrono::DateTime<Utc>>,
+    now: chrono::DateTime<Utc>,
+) -> Option<(&'static str, Option<String>)> {
+    use mast_proto::ChatIndicator;
+    let word = match indicator {
+        ChatIndicator::Working => "Working",
+        ChatIndicator::AwaitingInput => "Needs you",
+        ChatIndicator::Errored => "Errored",
+        ChatIndicator::Completed => "Done",
+        ChatIndicator::Idle => return None,
+    };
+    Some((word, since.map(|since| mast_proto::view::format_time_ago(since, now))))
 }

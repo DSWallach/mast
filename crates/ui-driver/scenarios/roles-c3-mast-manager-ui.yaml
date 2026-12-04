@@ -1,0 +1,84 @@
+# Roles C3, option A: the Mast Manager's Overview card and Settings → General. A fresh world has
+# no Mast Manager, so the card starts off; Settings turns it on, Start makes its chat, and turning
+# it off again brings the off card back.
+name: roles-c3-mast-manager-ui
+world: { preset: small, seed: 1 }
+screenshot: every-step
+steps:
+  - expect:
+      visible: "#overview-mast-manager-off"
+      timeout_ms: 10000
+    criterion: MM-A-1.off
+    caption: With no Mast Manager set, the Overview's top card reads "Mast Manager is off".
+  - click: "#overview-mast-manager-settings"
+    caption: Click Settings on the card.
+  - expect:
+      visible: "#settings-mast-manager"
+      timeout_ms: 10000
+    criterion: MM-A-1.settings-general
+    caption: Settings opens on General, which holds only the Mast Manager row.
+  - click: "#settings-mast-manager-toggle"
+    caption: Turn the Mast Manager on.
+  - expect:
+      visible: "#settings-mast-manager-none"
+      timeout_ms: 10000
+    criterion: MM-A-2.settings-none
+    caption: With no chat yet, General offers Start and Change chat.
+  - click: "#settings-back"
+    caption: Leave Settings.
+  - expect:
+      visible: "#overview-mast-manager-none"
+      timeout_ms: 10000
+    criterion: MM-A-2.no-chat
+    caption: The card reads "No Mast Manager chat yet".
+  - click: "#overview-mast-manager-start"
+    caption: Click Start Mast Manager.
+  - expect:
+      visible: "#overview-assistant"
+      timeout_ms: 15000
+    criterion: MM-A-2.enabled
+    caption: The card now shows the new Mast Manager chat in the Manager colour.
+  - hover: "#overview-assistant"
+    caption: Rest the pointer on the Mast Manager card.
+  - expect:
+      not_visible: "#overview-mast-manager-digest"
+      timeout_ms: 2000
+    criterion: MM-A-4.row-hover
+    caption: Hovering the card itself shows no digest card.
+  - hover: "#overview-mast-manager-info"
+    caption: Hover the card's info icon.
+  - expect:
+      visible: "#overview-mast-manager-digest"
+      timeout_ms: 5000
+    criterion: MM-A-4.info-card
+    caption: The info icon shows the digest card with the latest message and Open chat.
+  - click: "#overview-assistant"
+    caption: Click the Mast Manager card once.
+  - expect:
+      visible: "#overview-mast-manager-current"
+      timeout_ms: 10000
+    criterion: MM-A-4.one-click
+    caption: One click opens the Mast Manager chat; the card shows "Mast Manager · Current".
+  - expect:
+      not_visible: "#overview-mast-manager-digest"
+      timeout_ms: 5000
+    criterion: MM-A-4.card-closed
+    caption: Opening the chat closes the digest card, so it never covers the chat.
+  - key: "mod-,"
+    caption: Open Settings again.
+  - click: "#settings-nav-General"
+    caption: Open General.
+  - expect:
+      visible: "#settings-mast-manager-holder"
+      timeout_ms: 10000
+    criterion: MM-A-3.settings-holder
+    caption: General shows the holder chat with Open and Change chat.
+  - click: "#settings-mast-manager-toggle"
+    caption: Turn the Mast Manager off.
+  - click: "#settings-back"
+    caption: Leave Settings.
+  - expect:
+      visible: "#overview-mast-manager-off"
+      timeout_ms: 10000
+    criterion: MM-A-3.off-again
+    caption: The card is back to "Mast Manager is off".

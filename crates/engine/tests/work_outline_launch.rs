@@ -2036,6 +2036,52 @@ async fn mark_project(rig: &Rig) {
         .unwrap();
 }
 
+async fn set_coordination(rig: &Rig, operation_id: &str, coordination: Value) -> Result<Value, mast_rpc::RpcError> {
+    rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({
+        "op": "setProjectCoordination", "workItemId": rig.item,
+        "coordination": coordination, "operationId": operation_id,
+    })).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn coordination_replay_cannot_undo_a_newer_edit_after_restart() {
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let manager = json!({"kind": "manager", "delegate": true});
+    let off = json!({"kind": "off"});
+    let original = set_coordination(&rig, "coordination-first", manager.clone()).await.unwrap();
+    assert_eq!(set_coordination(&rig, "coordination-first", manager.clone()).await.unwrap(), original);
+    let rig = restarted(rig).await;
+    assert_eq!(set_coordination(&rig, "coordination-first", manager.clone()).await.unwrap(), original);
+    set_coordination(&rig, "coordination-newer", off.clone()).await.unwrap();
+    let rig = restarted(rig).await;
+    assert_eq!(set_coordination(&rig, "coordination-first", manager).await.unwrap(), original);
+    assert_eq!(row_field(&rig, "workItems", &rig.item, "coordination"), Some(off));
+    assert!(set_coordination(&rig, "coordination-first", json!({"kind": "coordinator"})).await.is_err());
+    assert!(launch(&rig, &manager_params(&rig, "manager-while-off", "start")).await.is_err());
+    assert!(manager_chat(&rig).is_none());
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn coordination_cannot_displace_a_reserved_or_running_manager() {
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let manager = json!({"kind": "manager", "delegate": false});
+    set_coordination(&rig, "enable-manager", manager.clone()).await.unwrap();
+    let params = manager_params(&rig, "start-reserved-manager", "start");
+    let service = rig.core.rpc_service();
+    service.inject_launch_fault(Some(LaunchStep::RegistryPersisted));
+    let failing = mast_rpc::memory_client(service);
+    assert!(failing.call(methods::CREATE_CHAT_FOR_WORK_ITEM, serde_json::to_value(&params).unwrap()).await.is_err());
+    assert!(set_coordination(&rig, "off-during-reservation", json!({"kind": "off"})).await.is_err());
+    let chat = launch(&rig, &params).await.unwrap().chat_id;
+    assert!(set_coordination(&rig, "switch-with-holder", json!({"kind": "coordinator"})).await.is_err());
+    assert_eq!(manager_chat(&rig).as_deref(), Some(chat.as_str()));
+    assert_eq!(row_field(&rig, "workItems", &rig.item, "coordination"), Some(manager));
+    rig.core.shutdown().await;
+}
+
 fn manager_params(rig: &Rig, op: &str, prompt: &str) -> CreateChatForWorkItemParams {
     CreateChatForWorkItemParams {
         standing_role: Some(mast_proto::StandingRoleKind::Manager),
@@ -2145,7 +2191,7 @@ async fn assistant_context_threshold_hands_off_and_moves_designation() {
     settle(&rig, &source).await;
     let source_chat = rig.core.workspace.chat(&source).unwrap().unwrap();
     let tokens = rig.core.sessions.agent_tokens();
-    tokens.personal_assistant().set(&source_chat);
+    tokens.personal_assistant().set(&source_chat).unwrap();
 
     rig.mock.hold_matching(Some("At threshold"));
     continue_chat(&rig, &source, "assistant-at", "At threshold").await.unwrap();
@@ -2201,7 +2247,7 @@ async fn assistant_handoff_resumes_after_restart_with_one_successor() {
     settle(&rig, &source).await;
     let source_chat = rig.core.workspace.chat(&source).unwrap().unwrap();
     let tokens = rig.core.sessions.agent_tokens();
-    tokens.personal_assistant().set(&source_chat);
+    tokens.personal_assistant().set(&source_chat).unwrap();
     // The intent is saved, but no attempt may start before the restart.
     let block = Arc::new(AtomicBool::new(true));
     let blocking = block.clone();
@@ -4478,6 +4524,7 @@ async fn scheduled_shutdown_cancels_wait_for_handoff_gate() {
 #[tokio::test(flavor = "multi_thread")]
 async fn manager_send_allows_rowless_chat_but_rejects_incomplete_handoff() {
     let rig = rig().await;
+    mark_project(&rig).await;
     let rowless = "document-only-send";
     assert!(rig.core.workspace.chat(rowless).unwrap().is_none());
     rig.client.call(methods::QUEUE_MESSAGE, json!({ "chatId": rowless, "messageId": "rowless-message", "text": "Document-only message", "attachments": [], "holdForTurnEnd": true })).await.expect("rowless send remains supported");
@@ -6720,6 +6767,27 @@ async fn ordinary_chats_are_not_given_the_role_or_restricted() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn ordinary_launch_request_is_byte_identical_after_enabling_coordination() {
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let first = launch(&rig, &params(&rig, "ordinary-before-coordination", "Same prompt")).await.unwrap();
+    settle(&rig, &first.chat_id).await;
+    set_coordination(&rig, "manager-with-delegation", json!({"kind": "manager", "delegate": true})).await.unwrap();
+    let second = launch(&rig, &params(&rig, "ordinary-after-coordination", "Same prompt")).await.unwrap();
+    settle(&rig, &second.chat_id).await;
+    let request_bytes = |chat: &str| {
+        commands(&rig, chat).into_iter().find_map(|entry| match entry.payload {
+            SessionCommandPayload::Run { request, .. } => Some((false, serde_json::to_vec(&request).unwrap())),
+            SessionCommandPayload::RunWithInstructions { request, .. } => Some((true, serde_json::to_vec(&request).unwrap())),
+            _ => None,
+        }).expect("ordinary launch queues its first request")
+    };
+    assert_eq!(request_bytes(&first.chat_id), request_bytes(&second.chat_id));
+    assert!(manager_chat(&rig).is_none());
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_explicitly_pinned_message_to_an_existing_manager_keeps_its_pin() {
     let rig = rig().await;
     let chat = pre_upgrade_manager(&rig, "op-pinned-manager").await;
@@ -8746,11 +8814,39 @@ async fn lead_launch_is_read_only_under_the_manager_and_refused_elsewhere() {
     assert_eq!(follow_up_run(&rig, "Do the leaf work").sandbox, SandboxLevel::WorkspaceWrite, "a Lead's Worker can edit and run commands");
     // A project is not a Lead's slice.
     let project = start_lead(&rig, &rig.item.clone(), "lead-project", Some(&manager)).await.unwrap_err();
-    assert!(project.message.contains("not the project"), "{}", project.message);
-    // A Lead cannot start a Lead.
+    assert!(project.message.contains("takes a work item inside a project"), "{}", project.message);
+    // A Lead may start a sub-role inside its own item, never outside it.
     let nested = lead_item(&rig, "Nested", Some(&item), json!({})).await;
-    let refused = start_lead(&rig, &nested, "lead-nested", Some(&lead)).await.unwrap_err();
-    assert!(refused.message.contains("must be started by the project's Manager"), "{}", refused.message);
+    start_lead(&rig, &nested, "lead-nested", Some(&lead)).await.unwrap();
+    let outside = lead_item(&rig, "Outside", None, json!({})).await;
+    let refused = start_lead(&rig, &outside, "lead-outside", Some(&lead)).await.unwrap_err();
+    assert!(refused.message.contains("must be inside its parent role's item"), "{}", refused.message);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_project_takes_a_coordinator_only_in_coordinator_mode() {
+    let rig = rig().await;
+    mark_project(&rig).await;
+    // Off and Manager both refuse a Coordinator on the project.
+    for (op, mode) in [("off", json!({"kind": "off"})), ("manager", json!({"kind": "manager", "delegate": false}))] {
+        set_coordination(&rig, &format!("coordination-{op}"), mode).await.unwrap();
+        let refused = start_role(&rig, Coordinator, &rig.item, &format!("coordinator-while-{op}"), None).await.unwrap_err();
+        assert!(refused.message.contains("only when its coordination is Coordinator"), "{op}: {}", refused.message);
+        assert!(rig.core.workspace.standing_role_chat(mast_proto::StandingRoleKind::Coordinator, &rig.item).is_none());
+    }
+    set_coordination(&rig, "coordination-coordinator", json!({"kind": "coordinator"})).await.unwrap();
+    // The project's Coordinator is its top role: it reports to no other role.
+    let parented = start_role(&rig, Coordinator, &rig.item, "coordinator-with-parent", Some("someone")).await.unwrap_err();
+    assert!(parented.message.contains("reports to no other role"), "{}", parented.message);
+    let chat = start_role(&rig, Coordinator, &rig.item, "coordinator-start", None).await.unwrap();
+    assert!(rig.core.workspace.chat(&chat).unwrap().unwrap().parent_chat_id.is_none());
+    // A Manager stays refused, and the mode cannot change under the Coordinator.
+    assert!(launch(&rig, &manager_params(&rig, "manager-under-coordinator", "start")).await.is_err());
+    let switch = set_coordination(&rig, "coordination-back-to-off", json!({"kind": "off"})).await.unwrap_err();
+    assert!(switch.to_string().contains("Coordinator must end"), "{switch}");
+    // A second start finds the role already held.
+    assert!(start_role(&rig, Coordinator, &rig.item, "coordinator-second", None).await.is_err());
     rig.core.shutdown().await;
 }
 
@@ -8767,6 +8863,82 @@ async fn a_project_has_at_most_four_leads_and_a_released_slot_is_reusable() {
     assert!(refused.message.contains("already has 4 Leads"), "{}", refused.message);
     rig.core.workspace.set_chat_archived(&leads[0], true).unwrap();
     start_lead(&rig, &fifth, "lead-4", Some(&manager)).await.unwrap();
+    rig.core.shutdown().await;
+}
+
+/// "Use an existing chat" for a project's own Coordinator follows the same
+/// mode rule as a start: accepted only in Coordinator mode, with no parent;
+/// refused in Off and Manager modes, leaving the slot and the chat as they were.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_existing_chat_becomes_a_projects_coordinator_only_in_coordinator_mode() {
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let chat = ordinary_chat(&rig, "adopt-top-ordinary").await;
+    for (op, mode) in [("off", json!({"kind": "off"})), ("manager", json!({"kind": "manager", "delegate": false}))] {
+        set_coordination(&rig, &format!("adopt-top-coordination-{op}"), mode).await.unwrap();
+        let refused = adopt_item_role(&rig, &rig.item.clone(), &chat, "coordinator", &format!("adopt-top-{op}")).await.unwrap_err();
+        assert!(refused.to_string().contains("Coordinator"), "{op}: {refused}");
+        assert!(rig.core.workspace.standing_role_chat(Coordinator, &rig.item).is_none(), "{op}");
+        assert!(rig.core.workspace.chat(&chat).unwrap().unwrap().parent_chat_id.is_none(), "{op}");
+    }
+    set_coordination(&rig, "adopt-top-coordination-coordinator", json!({"kind": "coordinator"})).await.unwrap();
+    let reply = adopt_item_role(&rig, &rig.item.clone(), &chat, "coordinator", "adopt-top-coordinator").await.unwrap();
+    assert_eq!(reply["replayed"], false);
+    assert_eq!(rig.core.workspace.standing_role_chat(Coordinator, &rig.item).as_deref(), Some(chat.as_str()));
+    assert!(rig.core.workspace.chat(&chat).unwrap().unwrap().parent_chat_id.is_none(), "the project's Coordinator reports to no role");
+    rig.core.shutdown().await;
+}
+
+async fn adopt_item_role(rig: &Rig, item: &str, chat: &str, role: &str, op: &str) -> Result<Value, mast_rpc::RpcError> {
+    rig.client
+        .call(
+            methods::ADOPT_MANAGER_CHAT,
+            json!({ "projectItemId": item, "chatId": chat, "operationId": op, "role": role }),
+        )
+        .await
+}
+
+/// A plain top-level chat in the project, to be adopted.
+async fn ordinary_chat(rig: &Rig, op: &str) -> String {
+    let chat = launch(rig, &params(rig, op, "An ordinary chat")).await.unwrap().chat_id;
+    settle(rig, &chat).await;
+    chat
+}
+
+/// "Use an existing chat" for an item role runs a launch's checks: the chat
+/// takes the slot under the nearest Manager, a retry replays, and the
+/// project, a second role on the item, a chat already in a role and the
+/// project's Lead cap are each refused, leaving the slot as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_existing_chat_fills_an_item_role_with_the_launch_checks() {
+    let (rig, manager) = lead_rig().await;
+    let item = lead_item(&rig, "Adopted slice", None, json!({ "ownedPaths": ["crates/adopted/**"] })).await;
+    let chat = ordinary_chat(&rig, "adopt-ordinary").await;
+    // Refused: the project is not an item role's slot.
+    let project = adopt_item_role(&rig, &rig.item.clone(), &chat, "lead", "adopt-project").await.unwrap_err();
+    assert!(project.to_string().contains("takes a work item inside a project"), "{project}");
+    // Accepted: the chat holds the Lead and now reports to the Manager.
+    let reply = adopt_item_role(&rig, &item, &chat, "lead", "adopt-lead").await.unwrap();
+    assert_eq!(reply["replayed"], false);
+    assert_eq!(rig.core.workspace.standing_role_chat(Lead, &item).as_deref(), Some(chat.as_str()));
+    assert_eq!(rig.core.workspace.chat(&chat).unwrap().unwrap().parent_chat_id.as_deref(), Some(manager.as_str()));
+    assert_eq!(adopt_item_role(&rig, &item, &chat, "lead", "adopt-lead").await.unwrap()["replayed"], true);
+    // Refused: a second role on the same item, and a chat that holds a role.
+    let second = ordinary_chat(&rig, "adopt-second").await;
+    let taken = adopt_item_role(&rig, &item, &second, "coordinator", "adopt-second-role").await.unwrap_err();
+    assert!(taken.to_string().contains("already has a Lead or Coordinator"), "{taken}");
+    let other = lead_item(&rig, "Other slice", None, json!({ "ownedPaths": ["crates/other/**"] })).await;
+    let held = adopt_item_role(&rig, &other, &chat, "coordinator", "adopt-held").await.unwrap_err();
+    assert!(held.to_string().contains("only an ordinary chat"), "{held}");
+    // Refused at the cap: three more Leads fill the project's four.
+    for n in 0..3 {
+        let slice = lead_item(&rig, &format!("Cap slice {n}"), None, json!({ "ownedPaths": [format!("crates/cap{n}/**")] })).await;
+        start_lead(&rig, &slice, &format!("adopt-cap-{n}"), Some(&manager)).await.unwrap();
+    }
+    let capped = adopt_item_role(&rig, &other, &second, "coordinator", "adopt-capped").await.unwrap_err();
+    assert!(capped.to_string().contains("already has 4 Leads"), "{capped}");
+    assert!(rig.core.workspace.standing_role_chat(Coordinator, &other).is_none());
+    assert!(rig.core.workspace.chat(&second).unwrap().unwrap().parent_chat_id.is_none(), "a refusal moves nothing");
     rig.core.shutdown().await;
 }
 
@@ -8810,7 +8982,7 @@ async fn a_lead_runs_six_workers_and_depth_three_is_refused() {
     // Depth 3: a Worker of a Worker of a Lead.
     let deeper = lead_item(&rig, "Deeper", Some(&slice), json!({})).await;
     let refused = start_worker(&rig, &deeper, "deeper", &workers[0]).await.unwrap_err();
-    assert!(refused.message.contains("depth 3 is over the limit of 2"), "{}", refused.message);
+    assert!(refused.message.contains("depth 4 is over the limit of 3"), "{}", refused.message);
     // An archived Worker frees its place.
     rig.core.workspace.set_chat_archived(&workers[0], true).unwrap();
     start_worker(&rig, &seventh, "leaf-6", &lead).await.unwrap();
@@ -8846,7 +9018,7 @@ async fn a_parented_manager_runs_its_own_lead_tier_from_depth_zero() {
     // The limit still applies below the Lead.
     let deeper = lead_item(&rig, "Nested deeper", Some(&slice), json!({})).await;
     let refused = start_worker(&rig, &deeper, "nested-deeper", &worker).await.unwrap_err();
-    assert!(refused.message.contains("depth 3 is over the limit of 2"), "{}", refused.message);
+    assert!(refused.message.contains("depth 4 is over the limit of 3"), "{}", refused.message);
     // A Manager the user moved under another Manager behaves the same.
     let other = child_project(&rig, "moved-child").await;
     let mut moved = manager_params(&rig, "moved-manager", "Manage the other child");
@@ -8862,7 +9034,7 @@ async fn a_parented_manager_runs_its_own_lead_tier_from_depth_zero() {
     let worker = start_worker(&rig, &leaf, "moved-leaf", &lead).await.unwrap();
     let deeper = lead_item(&rig, "Moved deeper", Some(&slice), json!({})).await;
     let refused = start_worker(&rig, &deeper, "moved-deeper", &worker).await.unwrap_err();
-    assert!(refused.message.contains("depth 3 is over the limit of 2"), "{}", refused.message);
+    assert!(refused.message.contains("depth 4 is over the limit of 3"), "{}", refused.message);
     rig.core.shutdown().await;
 }
 
@@ -9021,7 +9193,7 @@ async fn a_lead_can_start_workers_through_create_chat_only_within_the_caps() {
     let seventh = format!("{:?}", make("plain-6".into(), lead.clone()).await.unwrap_err());
     assert!(seventh.contains("already has 6 Workers"), "{seventh}");
     let deeper = format!("{:?}", make("plain-deep".into(), "plain-0".into()).await.unwrap_err());
-    assert!(deeper.contains("depth 3 is over the limit of 2"), "{deeper}");
+    assert!(deeper.contains("depth 4 is over the limit of 3"), "{deeper}");
     // A Manager's plain children are not a Lead's concern.
     make("under-manager".into(), manager.clone()).await.unwrap();
     rig.core.shutdown().await;
@@ -9534,7 +9706,7 @@ async fn only_the_manager_can_start_a_peer_lead_not_a_lead_or_a_worker_under_one
     // A Lead reaches the engine's admission and is refused there; a depth-2
     // Worker is turned away by its role. Neither starts anything on the peer.
     let refused = peer_lead(&rig, &lead, "by-lead", &other).await.unwrap_err();
-    assert!(refused.contains("must be started by the project's Manager"), "{refused}");
+    assert!(refused.contains("must be inside its parent role's item"), "{refused}");
     let refused = peer_lead(&rig, &worker, "by-worker", &other).await.unwrap_err();
     assert!(refused.contains("not available to this role") || refused.contains("must be started by the project's Manager"), "{refused}");
     assert!(peer_lead_chats(&b).is_empty());
@@ -10312,7 +10484,7 @@ async fn adopt(rig: &Rig, project: &str, chat: &str, op: &str) -> Result<Value, 
 }
 
 fn adopt_params(project: &str, chat: &str) -> mast_proto::AdoptManagerChatParams {
-    mast_proto::AdoptManagerChatParams { project_item_id: project.into(), chat_id: chat.into(), operation_id: "adopt-op".into(), target_device_id: None }
+    mast_proto::AdoptManagerChatParams { project_item_id: project.into(), chat_id: chat.into(), operation_id: "adopt-op".into(), target_device_id: None, role: None }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -11956,7 +12128,7 @@ async fn an_assistant_successor_with_no_status_gets_the_directive_list_once() {
     wait_for_first_role_turn(&rig, &source).await;
     let (old, new) = seed_slot_supersession(&rig).await;
     let source_chat = rig.core.workspace.chat(&source).unwrap().unwrap();
-    rig.core.sessions.agent_tokens().personal_assistant().set(&source_chat);
+    rig.core.sessions.agent_tokens().personal_assistant().set(&source_chat).unwrap();
     continue_role_at_context(&rig, &source, "directive-assistant-at", "At threshold", 80).await;
     wait_for(|| assistant_chat(&rig).is_some_and(|chat| chat != source), "assistant successor").await;
     wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains("personal assistant role") && turn.prompt.contains(&source)), "successor first turn").await;
@@ -12199,3 +12371,1647 @@ async fn a_marker_word_in_the_last_user_message_nudges_a_manager_once() {
     assert_eq!(directive_update_turns(&rig, "directive check]"), 1);
     rig.core.shutdown().await;
 }
+
+// ---------------------------------------------------------------------------
+// Roles A2: Coordinator, nested item roles, the completion rule.
+// ---------------------------------------------------------------------------
+
+use mast_proto::StandingRoleKind::Coordinator;
+
+async fn start_role(
+    rig: &Rig,
+    kind: mast_proto::StandingRoleKind,
+    item: &str,
+    op: &str,
+    parent: Option<&str>,
+) -> Result<String, WorkOutlineError> {
+    let mut p = params(rig, op, "Run this slice");
+    p.work_item_id = item.into();
+    p.parent_chat_id = parent.map(str::to_owned);
+    p.standing_role = Some(kind);
+    let chat = launch(rig, &p).await?.chat_id;
+    wait_for(|| rig.core.workspace.standing_role_chat(kind, item).as_deref() == Some(chat.as_str()), "role holder").await;
+    Ok(chat)
+}
+
+async fn complete_item(rig: &Rig, item: &str, op: &str) {
+    rig.client
+        .call(
+            methods::WORK_OUTLINE_MUTATE,
+            json!({ "op": "updateWorkItem", "workItemId": item, "changes": { "status": "completed" }, "operationId": op }),
+        )
+        .await
+        .unwrap();
+}
+
+/// What the wake router sees on a status change: the chat rows, then the outline.
+async fn wake_pass(rig: &Rig) {
+    rig.core.orchestrator_wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
+    rig.core.orchestrator_wakes.ingest_snapshot(&outline(rig)).await;
+}
+
+fn parent_of(rig: &Rig, chat: &str) -> Option<String> {
+    rig.core.workspace.chat(chat).unwrap().unwrap().parent_chat_id
+}
+
+fn final_status_wakes(core: &EngineCore, chat: &str) -> usize {
+    let status = core.orchestrator_wakes.status(chat);
+    // An event can be both held and in the recent log: count it once.
+    status.held.iter().chain(&status.recent)
+        .filter(|e| e.summary.contains("Your item is complete"))
+        .map(|e| e.id.as_str())
+        .collect::<std::collections::HashSet<_>>()
+        .len()
+}
+
+fn held_report(core: &EngineCore, chat: &str, text: &str) -> bool {
+    core.orchestrator_wakes.status(chat).held.iter().any(|e| e.report.as_deref() == Some(text))
+}
+
+async fn role_tool(rig: &Rig, chat: &str, key: &str, tool: &str, arguments: Value) -> Result<Value, String> {
+    let lease = rig.core.sessions.agent_tokens().mint(chat, key, SPACE, &rig.core.device_id);
+    rig.client
+        .call(mast_proto::agent_tools::TOOL_CALL_METHOD, json!({ "token": lease.token(), "tool": tool, "arguments": arguments }))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn completion_reparents_sub_roles_and_workers_moves_wakes_and_tells_the_holder_once() {
+    let (rig, manager) = lead_rig().await;
+    let slice = lead_item(&rig, "Slice", None, json!({})).await;
+    let lead = start_lead(&rig, &slice, "lead", Some(&manager)).await.unwrap();
+    let nested = lead_item(&rig, "Nested", Some(&slice), json!({})).await;
+    let sub = start_role(&rig, Lead, &nested, "sub", Some(&lead)).await.unwrap();
+    let leaf = lead_item(&rig, "Leaf", Some(&slice), json!({})).await;
+    let worker = start_worker(&rig, &leaf, "leaf", &lead).await.unwrap();
+    rig.core.orchestrator_wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
+    rig.core.orchestrator_wakes.report_to_parent(&worker, "LEAF-DONE-REPORT").await.unwrap();
+    assert!(held_report(&rig.core, &lead, "LEAF-DONE-REPORT"));
+
+    // Nothing moves while the item is open.
+    wake_pass(&rig).await;
+    assert_eq!(parent_of(&rig, &sub).as_deref(), Some(lead.as_str()));
+    assert_eq!(final_status_wakes(&rig.core, &lead), 0);
+
+    complete_item(&rig, &slice, "complete-slice").await;
+    wake_pass(&rig).await;
+    assert_eq!(parent_of(&rig, &sub).as_deref(), Some(manager.as_str()), "an open sub-role moves up");
+    assert_eq!(parent_of(&rig, &worker).as_deref(), Some(manager.as_str()), "so does a worker");
+    assert!(held_report(&rig.core, &manager, "LEAF-DONE-REPORT"), "the pending wake moved up");
+    assert!(!held_report(&rig.core, &lead, "LEAF-DONE-REPORT"));
+    assert_eq!(final_status_wakes(&rig.core, &lead), 1, "the holder is told to send its final status");
+    assert_eq!(final_status_wakes(&rig.core, &manager), 0, "the final-status wake never moves up");
+    assert!(rig.core.workspace.standing_role_completion_notified(Lead, &slice));
+
+    // A repeat pass, and one after the wake dedupe window expired, change nothing.
+    wake_pass(&rig).await;
+    rig.core.orchestrator_wakes.test_advance_clock(86_400_000);
+    wake_pass(&rig).await;
+    wake_pass(&rig).await;
+    assert_eq!(final_status_wakes(&rig.core, &lead), 1);
+    // The moved report may since have been delivered; it is never doubled.
+    let status = rig.core.orchestrator_wakes.status(&manager);
+    let copies: std::collections::HashSet<_> = status.held.iter().chain(&status.recent)
+        .filter(|e| e.report.as_deref() == Some("LEAF-DONE-REPORT")).map(|e| e.id.clone()).collect();
+    assert!(copies.len() <= 1, "{status:?}");
+    assert_eq!(parent_of(&rig, &sub).as_deref(), Some(manager.as_str()));
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn completion_during_a_hand_off_moves_wakes_and_reparents() {
+    let (rig, manager) = lead_rig().await;
+    let slice = lead_item(&rig, "Slice", None, json!({})).await;
+    let lead = start_lead(&rig, &slice, "lead", Some(&manager)).await.unwrap();
+    settle(&rig, &lead).await;
+    let leaf = lead_item(&rig, "Leaf", Some(&slice), json!({})).await;
+    let worker = start_worker(&rig, &leaf, "leaf", &lead).await.unwrap();
+    rig.client
+        .call(methods::HAND_OFF_ORCHESTRATOR, json!({ "chatId": lead, "summary": "Continue", "operationId": "lead-handoff" }))
+        .await
+        .unwrap();
+    wait_for(|| rig.core.workspace.standing_role_chat(Lead, &slice).is_some_and(|chat| chat != lead), "Lead successor").await;
+    let successor = rig.core.workspace.standing_role_chat(Lead, &slice).unwrap();
+    rig.core.orchestrator_wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
+    rig.core.orchestrator_wakes.report_to_parent(&worker, "REPORT-AFTER-HANDOFF").await.unwrap();
+    assert!(held_report(&rig.core, &successor, "REPORT-AFTER-HANDOFF"));
+    complete_item(&rig, &slice, "complete-slice").await;
+    wake_pass(&rig).await;
+    // The successor is the holder now: its work moves to the Manager and it is told once.
+    assert_eq!(parent_of(&rig, &worker).as_deref(), Some(manager.as_str()));
+    assert!(held_report(&rig.core, &manager, "REPORT-AFTER-HANDOFF"));
+    assert_eq!(final_status_wakes(&rig.core, &successor), 1);
+    assert_eq!(final_status_wakes(&rig.core, &lead), 0, "the predecessor is not told");
+    rig.core.shutdown().await;
+}
+
+/// A worker under a handed-off Lead, with a report held for the successor
+/// and a snapshot of the chats read before anything below moves it.
+struct StaleRig {
+    rig: Rig,
+    manager: String,
+    slice: String,
+    worker: String,
+    successor: String,
+    before: Vec<mast_proto::Chat>,
+}
+
+async fn stale_rig(report: &str) -> StaleRig {
+    let (rig, manager) = lead_rig().await;
+    let slice = lead_item(&rig, "Slice", None, json!({})).await;
+    let lead = start_lead(&rig, &slice, "lead", Some(&manager)).await.unwrap();
+    settle(&rig, &lead).await;
+    let leaf = lead_item(&rig, "Leaf", Some(&slice), json!({})).await;
+    let worker = start_worker(&rig, &leaf, "leaf", &lead).await.unwrap();
+    rig.client
+        .call(methods::HAND_OFF_ORCHESTRATOR, json!({ "chatId": lead, "summary": "Continue", "operationId": "lead-handoff" }))
+        .await
+        .unwrap();
+    wait_for(|| rig.core.workspace.standing_role_chat(Lead, &slice).is_some_and(|chat| chat != lead), "Lead successor").await;
+    let successor = rig.core.workspace.standing_role_chat(Lead, &slice).unwrap();
+    // The rows carry their launch roles, so recording one republishes the chats.
+    rig.core.workspace.set_chat_launch_role_if_absent(&worker, mast_proto::LaunchRole::Worker).unwrap();
+    rig.core.workspace.set_chat_launch_role_if_absent(&successor, mast_proto::LaunchRole::Lead).unwrap();
+    let before = rig.core.workspace.read_chats().unwrap();
+    let role_of = |id: &str| before.iter().find(|chat| chat.id == id).and_then(|chat| chat.launch_role);
+    assert!(role_of(&worker).is_some() && role_of(&successor).is_some());
+    rig.core.orchestrator_wakes.ingest_chats(&before).await;
+    rig.core.orchestrator_wakes.report_to_parent(&worker, report).await.unwrap();
+    assert!(held_report(&rig.core, &successor, report));
+    StaleRig { rig, manager, slice, worker, successor, before }
+}
+
+/// MUI-v035: an ingest that read the stored rows before a completion's
+/// re-parent, and applies them after it, would take the worker's old parent
+/// for a move and send its held report back to the completed Lead. The
+/// re-parent waits for the ingest under the chat ingest lock, so the report
+/// stays with the Manager.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ingest_read_before_a_completion_reparent_never_moves_the_report_back() {
+    let StaleRig { rig, manager, slice, worker, successor, .. } = stale_rig("REPORT-INTERLEAVED").await;
+    let (read_tx, read_rx) = std::sync::mpsc::channel::<()>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    rig.core.orchestrator_wakes.test_pause_next_ingest(&worker, move || {
+        let _ = read_tx.send(());
+        let _ = go_rx.recv_timeout(std::time::Duration::from_secs(30));
+    });
+    // An ingest carrying the worker reads the rows (the worker still under
+    // the successor) and stops before applying them. Completing the item
+    // only after that read keeps any watcher's completion pass behind it.
+    let wakes = rig.core.orchestrator_wakes.clone();
+    let rows = rig.core.workspace.read_chats().unwrap();
+    let ingest = tokio::spawn(async move { wakes.ingest_chats(&rows).await });
+    tokio::task::spawn_blocking(move || read_rx.recv_timeout(std::time::Duration::from_secs(30)))
+        .await
+        .unwrap()
+        .expect("the ingest read the rows");
+    complete_item(&rig, &slice, "complete-slice").await;
+    // The completion pass runs meanwhile. Without the lock it re-parents and
+    // moves the report now; with it, the re-parent waits for the ingest.
+    let wakes = rig.core.orchestrator_wakes.clone();
+    let snapshot = outline(&rig);
+    let completion = tokio::spawn(async move { wakes.ingest_snapshot(&snapshot).await });
+    for _ in 0..50 {
+        if completion.is_finished() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    // While the ingest is paused, the completion's re-parent waits on it.
+    assert!(!completion.is_finished(), "the completion ran past the paused ingest");
+    assert_eq!(parent_of(&rig, &worker).as_deref(), Some(successor.as_str()), "re-parented under a paused ingest");
+    go_tx.send(()).unwrap();
+    ingest.await.unwrap();
+    completion.await.unwrap();
+    assert_eq!(parent_of(&rig, &worker).as_deref(), Some(manager.as_str()));
+    assert!(held_report(&rig.core, &manager, "REPORT-INTERLEAVED"), "the late ingest moved the report back");
+    assert!(!held_report(&rig.core, &successor, "REPORT-INTERLEAVED"));
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_chat_snapshot_never_moves_a_held_report_back_after_a_hand_off() {
+    let StaleRig { rig, manager, slice, worker, successor, before } = stale_rig("REPORT-BEFORE-STALE").await;
+    complete_item(&rig, &slice, "complete-slice").await;
+    wake_pass(&rig).await;
+    assert_eq!(parent_of(&rig, &worker).as_deref(), Some(manager.as_str()));
+    assert!(held_report(&rig.core, &manager, "REPORT-BEFORE-STALE"));
+    // A watcher's snapshot from before the re-parent arrives late.
+    rig.core.orchestrator_wakes.ingest_chats(&before).await;
+    assert!(held_report(&rig.core, &manager, "REPORT-BEFORE-STALE"), "a stale snapshot moved the report back");
+    assert!(!held_report(&rig.core, &successor, "REPORT-BEFORE-STALE"));
+    // The current rows still apply.
+    rig.core.orchestrator_wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
+    assert!(held_report(&rig.core, &manager, "REPORT-BEFORE-STALE"));
+    rig.core.shutdown().await;
+}
+
+/// A parent written by another device (a synced row) or by a direct
+/// re-parent applies even when the next ingest carries an older snapshot,
+/// and moving A to B and back to A leaves the report with A.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_synced_re_parent_applies_through_a_stale_snapshot_and_a_to_b_to_a_settles_on_a() {
+    let StaleRig { rig, manager, worker, successor, before, .. } = stale_rig("REPORT-SYNCED").await;
+    let at = || chrono::Utc::now().timestamp_millis();
+    // The row changes under the engine as a merged write from a peer would.
+    assert!(rig.core.workspace.set_chat_parent(&worker, Some(&manager), "peer-device", at()).unwrap());
+    rig.core.orchestrator_wakes.ingest_chats(&before).await;
+    assert!(held_report(&rig.core, &manager, "REPORT-SYNCED"), "the synced re-parent was skipped");
+    assert!(!held_report(&rig.core, &successor, "REPORT-SYNCED"));
+    // A to B and back to A, each followed by the same stale snapshot.
+    assert!(rig.core.workspace.set_chat_parent(&worker, Some(&successor), "peer-device", at()).unwrap());
+    rig.core.orchestrator_wakes.ingest_chats(&before).await;
+    assert!(held_report(&rig.core, &successor, "REPORT-SYNCED"));
+    assert!(rig.core.workspace.set_chat_parent(&worker, Some(&manager), "peer-device", at()).unwrap());
+    rig.core.orchestrator_wakes.ingest_chats(&before).await;
+    assert!(held_report(&rig.core, &manager, "REPORT-SYNCED"));
+    assert!(!held_report(&rig.core, &successor, "REPORT-SYNCED"));
+    // The engine's own watchers converge on the same answer.
+    wake_pass(&rig).await;
+    assert!(held_report(&rig.core, &manager, "REPORT-SYNCED"));
+    rig.core.shutdown().await;
+}
+
+/// A stale snapshot cannot roll back a title or an archive: a late
+/// snapshot that still shows the old title and a live chat changes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_chat_snapshot_never_rolls_back_a_title_or_an_archive() {
+    let StaleRig { rig, worker, before, .. } = stale_rig("REPORT-ARCHIVE").await;
+    let old = before.iter().find(|chat| chat.id == worker).unwrap();
+    assert!(!old.archived);
+    assert_ne!(old.title.as_deref(), Some("Renamed worker"));
+    rig.core.workspace.rename_chat(&worker, "Renamed worker").unwrap();
+    rig.core.workspace.set_chat_archived(&worker, true).unwrap();
+    rig.core.orchestrator_wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
+    rig.core.orchestrator_wakes.ingest_chats(&before).await;
+    let (title, _, archived) = rig.core.orchestrator_wakes.ingested_chat(&worker).unwrap();
+    assert!(archived, "a stale snapshot un-archived the chat");
+    assert_eq!(title.as_deref(), Some("Renamed worker"), "a stale snapshot restored the old title");
+    rig.core.shutdown().await;
+}
+
+/// Recording a launch role that is already recorded writes nothing, so it
+/// does not wake the chat watchers again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeated_launch_role_write_does_not_republish() {
+    let StaleRig { rig, worker, .. } = stale_rig("REPORT-NO-OP").await;
+    let changes = rig.core.workspace.watch_changes();
+    // Background work can bump the counter at any moment; a no-op write
+    // must leave it alone at least once in a few tries, a real write never.
+    let quiet = (0..20).any(|_| {
+        let before = *changes.borrow();
+        let wrote = rig.core.workspace.set_chat_launch_role_if_absent(&worker, mast_proto::LaunchRole::Reviewer).unwrap();
+        assert!(!wrote, "the first launch role wins");
+        *changes.borrow() == before
+    });
+    assert!(quiet, "a no-op launch role write bumped the change counter");
+    assert!(!rig.core.workspace.set_chat_launch_role_if_absent("no-such-chat", mast_proto::LaunchRole::Worker).unwrap());
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_never_sends_a_second_final_status_wake() {
+    let (rig, manager) = lead_rig().await;
+    let slice = lead_item(&rig, "Slice", None, json!({})).await;
+    let lead = start_lead(&rig, &slice, "lead", Some(&manager)).await.unwrap();
+    complete_item(&rig, &slice, "complete-slice").await;
+    wake_pass(&rig).await;
+    assert_eq!(final_status_wakes(&rig.core, &lead), 1);
+    let Rig { _tmp, core, mock, client, root, .. } = rig;
+    drop(client);
+    core.shutdown().await;
+    drop(core);
+    let registry = HarnessRegistry::new();
+    registry.register(Arc::new(mock.clone()));
+    let restarted = EngineCore::assemble(&root.join("data"), Arc::new(registry), HarnessId::Mock, None).unwrap();
+    assert!(restarted.workspace.standing_role_completion_notified(Lead, &slice), "the marker is synced state");
+    restarted.orchestrator_wakes.ingest_chats(&restarted.workspace.read_chats().unwrap()).await;
+    let before = final_status_wakes(&restarted, &lead);
+    let outline = mast_doc::materialize_work_outline(SPACE, &restarted.workspace.work_outline_inputs(SPACE));
+    restarted.orchestrator_wakes.ingest_snapshot(&outline).await;
+    restarted.orchestrator_wakes.test_advance_clock(86_400_000);
+    restarted.orchestrator_wakes.ingest_snapshot(&outline).await;
+    // A held wake may be delivered meanwhile; no new one is made.
+    assert!(final_status_wakes(&restarted, &lead) <= before.min(1), "a restart sends no second wake");
+    restarted.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reopened_item_tells_its_new_holder_again() {
+    let (rig, manager) = lead_rig().await;
+    let slice = lead_item(&rig, "Slice", None, json!({})).await;
+    let lead = start_lead(&rig, &slice, "lead", Some(&manager)).await.unwrap();
+    settle(&rig, &lead).await;
+    complete_item(&rig, &slice, "complete-slice").await;
+    wake_pass(&rig).await;
+    assert_eq!(final_status_wakes(&rig.core, &lead), 1);
+    assert!(rig.core.workspace.standing_role_completion_notified(Lead, &slice));
+
+    // The item reopens: the marker clears, so its next completion is told.
+    rig.client
+        .call(
+            methods::WORK_OUTLINE_MUTATE,
+            json!({ "op": "updateWorkItem", "workItemId": slice, "changes": { "status": "active" }, "operationId": "reopen-slice" }),
+        )
+        .await
+        .unwrap();
+    wake_pass(&rig).await;
+    assert!(!rig.core.workspace.standing_role_completion_notified(Lead, &slice), "a reopened item clears the marker");
+
+    // A new holder takes the role, and the item completes again.
+    settle(&rig, &lead).await;
+    rig.client
+        .call(methods::HAND_OFF_ORCHESTRATOR, json!({ "chatId": lead, "summary": "Continue", "operationId": "reopen-handoff" }))
+        .await
+        .unwrap();
+    wait_for(|| rig.core.workspace.standing_role_chat(Lead, &slice).is_some_and(|chat| chat != lead), "Lead successor").await;
+    let successor = rig.core.workspace.standing_role_chat(Lead, &slice).unwrap();
+    rig.core.orchestrator_wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
+    let before = final_status_wakes(&rig.core, &successor);
+    complete_item(&rig, &slice, "complete-slice-again").await;
+    wake_pass(&rig).await;
+    assert_eq!(final_status_wakes(&rig.core, &successor), before + 1, "the new holder is told to send its final status");
+    assert!(rig.core.workspace.standing_role_completion_notified(Lead, &slice));
+    wake_pass(&rig).await;
+    assert_eq!(final_status_wakes(&rig.core, &successor), before + 1, "once");
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_reparent_on_completion_moves_nothing_and_a_later_pass_converges() {
+    let (rig, manager) = lead_rig().await;
+    let slice = lead_item(&rig, "Slice", None, json!({})).await;
+    let lead = start_lead(&rig, &slice, "lead", Some(&manager)).await.unwrap();
+    let nested = lead_item(&rig, "Nested", Some(&slice), json!({})).await;
+    let sub = start_role(&rig, Lead, &nested, "sub", Some(&lead)).await.unwrap();
+    let leaf = lead_item(&rig, "Leaf", Some(&slice), json!({})).await;
+    let worker = start_worker(&rig, &leaf, "leaf", &lead).await.unwrap();
+    rig.core.orchestrator_wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
+    rig.core.orchestrator_wakes.report_to_parent(&worker, "RETRY-REPORT").await.unwrap();
+    assert!(held_report(&rig.core, &lead, "RETRY-REPORT"));
+
+    rig.core.workspace.set_fail_reparent_chat_children(true);
+    complete_item(&rig, &slice, "complete-slice").await;
+    wake_pass(&rig).await;
+    // The failed pass moved nothing and recorded nothing.
+    assert_eq!(parent_of(&rig, &sub).as_deref(), Some(lead.as_str()));
+    assert_eq!(parent_of(&rig, &worker).as_deref(), Some(lead.as_str()));
+    assert!(held_report(&rig.core, &lead, "RETRY-REPORT"), "the wakes stay with the holder");
+    assert!(!held_report(&rig.core, &manager, "RETRY-REPORT"));
+    assert_eq!(final_status_wakes(&rig.core, &lead), 0);
+    assert!(!rig.core.workspace.standing_role_completion_notified(Lead, &slice));
+
+    // Once the write works again, the next pass retries and converges, once.
+    rig.core.workspace.set_fail_reparent_chat_children(false);
+    wake_pass(&rig).await;
+    assert_eq!(parent_of(&rig, &sub).as_deref(), Some(manager.as_str()));
+    assert_eq!(parent_of(&rig, &worker).as_deref(), Some(manager.as_str()));
+    assert!(held_report(&rig.core, &manager, "RETRY-REPORT"));
+    assert!(!held_report(&rig.core, &lead, "RETRY-REPORT"));
+    assert_eq!(final_status_wakes(&rig.core, &lead), 1);
+    assert!(rig.core.workspace.standing_role_completion_notified(Lead, &slice));
+    wake_pass(&rig).await;
+    assert_eq!(final_status_wakes(&rig.core, &lead), 1, "a further pass changes nothing");
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_archived_holder_is_not_told_but_its_work_still_moves_up() {
+    let (rig, manager) = lead_rig().await;
+    let slice = lead_item(&rig, "Slice", None, json!({})).await;
+    let lead = start_lead(&rig, &slice, "lead", Some(&manager)).await.unwrap();
+    let nested = lead_item(&rig, "Nested", Some(&slice), json!({})).await;
+    let sub = start_role(&rig, Lead, &nested, "sub", Some(&lead)).await.unwrap();
+    let leaf = lead_item(&rig, "Leaf", Some(&slice), json!({})).await;
+    let worker = start_worker(&rig, &leaf, "leaf", &lead).await.unwrap();
+    rig.core.orchestrator_wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
+    rig.core.orchestrator_wakes.report_to_parent(&worker, "ARCHIVED-HOLDER-REPORT").await.unwrap();
+    assert!(held_report(&rig.core, &lead, "ARCHIVED-HOLDER-REPORT"));
+    rig.core.workspace.set_chat_archived(&lead, true).unwrap();
+    wake_pass(&rig).await;
+    // Archiving discards the holder's held wakes, so none is left to move.
+    assert!(!held_report(&rig.core, &lead, "ARCHIVED-HOLDER-REPORT"));
+    complete_item(&rig, &slice, "complete-slice").await;
+    wake_pass(&rig).await;
+    assert_eq!(parent_of(&rig, &sub).as_deref(), Some(manager.as_str()), "the sub-role still moves up");
+    assert_eq!(parent_of(&rig, &worker).as_deref(), Some(manager.as_str()), "so does the worker");
+    assert!(!held_report(&rig.core, &manager, "ARCHIVED-HOLDER-REPORT"), "a discarded wake is not revived");
+    assert_eq!(final_status_wakes(&rig.core, &lead), 0, "an archived holder is not told");
+    assert_eq!(final_status_wakes(&rig.core, &manager), 0);
+    assert!(rig.core.workspace.standing_role_completion_notified(Lead, &slice), "the pass is recorded");
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_role_has_two_sub_roles_and_a_second_role_on_one_item_is_refused() {
+    let (rig, manager) = lead_rig().await;
+    let slice = lead_item(&rig, "Slice", None, json!({})).await;
+    let lead = start_lead(&rig, &slice, "lead", Some(&manager)).await.unwrap();
+    let mut subs = Vec::new();
+    for n in 0..2 {
+        let item = lead_item(&rig, &format!("Sub {n}"), Some(&slice), json!({})).await;
+        subs.push(start_role(&rig, Lead, &item, &format!("sub-{n}"), Some(&lead)).await.unwrap());
+    }
+    let third = lead_item(&rig, "Sub 2", Some(&slice), json!({})).await;
+    let refused = start_role(&rig, Lead, &third, "sub-2", Some(&lead)).await.unwrap_err();
+    assert!(refused.message.contains("already has 2 sub-roles"), "{}", refused.message);
+    // The same item cannot take a Coordinator beside its Lead.
+    let clash = start_role(&rig, Coordinator, &slice, "clash", Some(&manager)).await.unwrap_err();
+    assert!(clash.message.contains("already has a Lead or Coordinator"), "{}", clash.message);
+    // An archived sub-role frees its place.
+    rig.core.workspace.set_chat_archived(&subs[0], true).unwrap();
+    start_role(&rig, Lead, &third, "sub-2", Some(&lead)).await.unwrap();
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_coordinator_takes_no_sub_roles_and_its_hand_off_keeps_its_role() {
+    let (rig, manager) = lead_rig().await;
+    let slice = lead_item(&rig, "Coordinated", None, json!({})).await;
+    let coordinator = start_role(&rig, Coordinator, &slice, "coordinator", Some(&manager)).await.unwrap();
+    settle(&rig, &coordinator).await;
+    let nested = lead_item(&rig, "Nested", Some(&slice), json!({})).await;
+    let refused = start_role(&rig, Lead, &nested, "under-coordinator", Some(&coordinator)).await.unwrap_err();
+    assert!(refused.message.contains("A Coordinator cannot start sub-roles"), "{}", refused.message);
+    // A Coordinator's own run writes; a Lead's does not.
+    wait_for(|| rig.mock.turns().iter().any(|t| t.prompt.contains("Run this slice")), "the Coordinator's first turn").await;
+    assert_eq!(follow_up_run(&rig, "Run this slice").sandbox, SandboxLevel::WorkspaceWrite);
+    rig.client
+        .call(methods::HAND_OFF_ORCHESTRATOR, json!({ "chatId": coordinator, "summary": "Keep coordinating", "operationId": "coord-handoff" }))
+        .await
+        .unwrap();
+    wait_for(|| rig.core.workspace.standing_role_chat(Coordinator, &slice).is_some_and(|chat| chat != coordinator), "Coordinator successor").await;
+    let successor = rig.core.workspace.standing_role_chat(Coordinator, &slice).unwrap();
+    assert_eq!(parent_of(&rig, &successor).as_deref(), Some(manager.as_str()), "the parent is kept");
+    assert_eq!(rig.core.workspace.chat(&successor).unwrap().unwrap().config.unwrap().sandbox, SandboxLevel::WorkspaceWrite);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sub_role_budget_is_carved_from_its_parent_role() {
+    let (rig, manager) = lead_rig().await;
+    let slice = lead_item(&rig, "Slice", None, json!({ "itemBudget": { "maxTokens": 600 } })).await;
+    let lead = start_lead(&rig, &slice, "lead", Some(&manager)).await.unwrap();
+    let a = lead_item(&rig, "Sub A", Some(&slice), json!({ "itemBudget": { "maxTokens": 400 } })).await;
+    start_role(&rig, Lead, &a, "sub-a", Some(&lead)).await.unwrap();
+    let b = lead_item(&rig, "Sub B", Some(&slice), json!({ "itemBudget": { "maxTokens": 201 } })).await;
+    let refused = start_role(&rig, Lead, &b, "sub-b", Some(&lead)).await.unwrap_err();
+    assert!(refused.message.contains("exceeds the 200 left"), "{}", refused.message);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_cannot_archive_a_role_holder_before_its_item_completes() {
+    let (rig, manager) = lead_rig().await;
+    let slice = lead_item(&rig, "Slice", None, json!({})).await;
+    let lead = start_lead(&rig, &slice, "lead", Some(&manager)).await.unwrap();
+    for (key, args) in [("plain", json!({ "chatId": lead })), ("forced", json!({ "chatId": lead, "force": true, "reason": "done" }))] {
+        let refused = role_tool(&rig, &manager, key, mast_proto::agent_tools::tools::CHAT_ARCHIVE, args).await.unwrap_err();
+        assert!(refused.contains("hand off instead"), "{refused}");
+    }
+    assert!(!rig.core.workspace.chat(&lead).unwrap().unwrap().archived);
+    // The info path (and so the finished-worker sweep, which shares the rule) says the same.
+    let info = role_tool(&rig, &manager, "info", mast_proto::agent_tools::tools::CHAT_ARCHIVE_INFO, json!({ "chatIds": [lead] })).await.unwrap();
+    assert_eq!(info["chats"][&lead]["archivable"], false, "{info}");
+    complete_item(&rig, &slice, "complete-slice").await;
+    role_tool(&rig, &manager, "after", mast_proto::agent_tools::tools::CHAT_ARCHIVE, json!({ "chatId": lead })).await.unwrap();
+    assert!(rig.core.workspace.chat(&lead).unwrap().unwrap().archived, "archivable once the item completes");
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lead_never_archives_its_parent() {
+    let (rig, manager) = lead_rig().await;
+    let slice = lead_item(&rig, "Slice", None, json!({})).await;
+    let lead = start_lead(&rig, &slice, "lead", Some(&manager)).await.unwrap();
+    let info = role_tool(&rig, &lead, "info", mast_proto::agent_tools::tools::CHAT_ARCHIVE_INFO, json!({})).await.unwrap();
+    assert!(info["chats"].get(&manager).is_none(), "{info}");
+    let refused = role_tool(&rig, &lead, "archive", mast_proto::agent_tools::tools::CHAT_ARCHIVE, json!({ "chatId": manager, "force": true, "reason": "r" }))
+        .await
+        .unwrap_err();
+    assert!(refused.contains("can only archive"), "{refused}");
+    assert!(!rig.core.workspace.chat(&manager).unwrap().unwrap().archived);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_role_reaches_its_own_subtree_and_a_sibling_subtree_is_refused() {
+    let (rig, manager) = lead_rig().await;
+    let a = lead_item(&rig, "Slice A", None, json!({})).await;
+    let b = lead_item(&rig, "Slice B", None, json!({})).await;
+    let lead_a = start_lead(&rig, &a, "lead-a", Some(&manager)).await.unwrap();
+    let lead_b = start_lead(&rig, &b, "lead-b", Some(&manager)).await.unwrap();
+    let leaf_a = lead_item(&rig, "Leaf A", Some(&a), json!({})).await;
+    let leaf_b = lead_item(&rig, "Leaf B", Some(&b), json!({})).await;
+    let worker_a = start_worker(&rig, &leaf_a, "leaf-a", &lead_a).await.unwrap();
+    let worker_b = start_worker(&rig, &leaf_b, "leaf-b", &lead_b).await.unwrap();
+    let info = role_tool(
+        &rig,
+        &lead_a,
+        "reach",
+        mast_proto::agent_tools::tools::CHAT_ARCHIVE_INFO,
+        json!({ "chatIds": [worker_a, worker_b, lead_b] }),
+    )
+    .await
+    .unwrap();
+    assert!(info["chats"].get(&worker_a).is_some(), "{info}");
+    assert!(info["chats"].get(&worker_b).is_none(), "a sibling's worker is out of reach: {info}");
+    assert!(info["chats"].get(&lead_b).is_none(), "a sibling role is out of reach: {info}");
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_coordinators_first_prompt_starts_with_its_instructions() {
+    let (rig, manager) = lead_rig().await;
+    let slice = lead_item(&rig, "Coordinated", None, json!({})).await;
+    start_role(&rig, Coordinator, &slice, "coordinator", Some(&manager)).await.unwrap();
+    wait_for(|| rig.mock.turns().iter().any(|t| t.prompt.contains("Run this slice")), "the Coordinator's first turn").await;
+    let turn = rig.mock.turns().into_iter().find(|t| t.prompt.contains("Run this slice")).unwrap();
+    let instructions = mast_proto::coordinator_role_instructions(&mast_proto::default_manager_worker_model());
+    let first_line = instructions.lines().next().unwrap();
+    let at = turn.prompt.find(first_line).unwrap_or_else(|| panic!("no Coordinator instructions: {}", turn.prompt));
+    assert!(turn.prompt.contains("You cannot start sub-roles."), "{}", turn.prompt);
+    assert!(at < turn.prompt.find("Run this slice").unwrap(), "the instructions come before the task: {}", turn.prompt);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_coordinators_preface_names_the_configured_worker_model() {
+    let (rig, manager) = lead_rig().await;
+    rig.client
+        .call(methods::WORK_OUTLINE_MUTATE, json!({
+            "op": "setRoleModelDefault", "spaceId": SPACE, "role": "worker",
+            "model": { "value": { "harness": "mock", "model": "model-configured" } },
+            "operationId": "coord-worker-model"
+        }))
+        .await
+        .unwrap();
+    let slice = lead_item(&rig, "Coordinated", None, json!({})).await;
+    start_role(&rig, Coordinator, &slice, "coordinator", Some(&manager)).await.unwrap();
+    wait_for(|| rig.mock.turns().iter().any(|t| t.prompt.contains("Run this slice")), "the Coordinator's first turn").await;
+    let turn = rig.mock.turns().into_iter().find(|t| t.prompt.contains("Run this slice")).unwrap();
+    assert!(turn.prompt.contains("Workers start on mock (model-configured)"), "{}", turn.prompt);
+    let default = mast_proto::default_manager_worker_model();
+    assert_ne!(default.model.as_deref(), Some("model-configured"));
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ordinary_chat_launch_carries_no_role_text() {
+    let (rig, _manager) = lead_rig().await;
+    let item = lead_item(&rig, "Plain", None, json!({})).await;
+    let mut p = params(&rig, "plain", "Just do the thing");
+    p.work_item_id = item;
+    launch(&rig, &p).await.unwrap();
+    wait_for(|| rig.mock.turns().iter().any(|t| t.prompt.contains("Just do the thing")), "the first turn").await;
+    let turn = rig.mock.turns().into_iter().find(|t| t.prompt.contains("Just do the thing")).unwrap();
+    assert!(!turn.prompt.contains(mast_proto::ROLE_DELEGATION_PARAGRAPH), "an ordinary chat gets no role preface");
+    assert!(!turn.prompt.contains("sub-roles"), "no role text in an ordinary prompt: {}", turn.prompt);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forwarded_coordinator_launch_needs_the_owners_coordinator_capability() {
+    use mast_proto::capabilities as caps;
+    let (rig, manager) = lead_rig().await;
+    let cwd = rig.root.join("remote-work");
+    std::fs::create_dir_all(&cwd).unwrap();
+    rig.core.workspace.create_space("remote-space", "other-device", cwd.to_str().unwrap(), None, false).unwrap();
+    rig.core.workspace.create_chat("remote-chat", Some("remote-space"), None, None, None).unwrap();
+    let remote_item = rig.core.workspace.ensure_chat_work_item("remote-chat").unwrap();
+    let mut device = rig.core.workspace.read_devices().unwrap().into_iter().find(|d| d.id == rig.core.device_id).unwrap();
+    device.id = "other-device".into();
+    device.capabilities = [caps::WORK_OUTLINE_LAUNCH_V1, caps::STANDING_ROLE_LAUNCH_V1, caps::LEAD_TIER_V1]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    rig.core.workspace.upsert_device_row(&device);
+    let mut p = params(&rig, "fwd", "Coordinate");
+    p.work_item_id = remote_item;
+    p.parent_chat_id = Some(manager);
+    p.standing_role = Some(Coordinator);
+    let refused = launch(&rig, &p).await.unwrap_err();
+    assert!(refused.message.contains(caps::COORDINATOR_ROLE_V1), "{}", refused.message);
+    device.capabilities.push(caps::COORDINATOR_ROLE_V1.into());
+    rig.core.workspace.upsert_device_row(&device);
+    if let Err(error) = launch(&rig, &p).await {
+        assert!(!error.message.contains(caps::COORDINATOR_ROLE_V1), "the capability gate is passed: {}", error.message);
+    }
+    rig.core.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Space Manager: start, replay, read-only runs, workers and coordination
+// ---------------------------------------------------------------------------
+
+async fn space_manager_enabled(rig: &Rig, enabled: bool, op: &str) -> Value {
+    rig.client
+        .call(methods::SET_SPACE_MANAGER_ENABLED, json!({ "spaceId": SPACE, "enabled": enabled, "operationId": op }))
+        .await
+        .unwrap()
+}
+
+async fn start_space_manager(rig: &Rig, op: &str) -> Result<Value, mast_rpc::RpcError> {
+    rig.client
+        .call(methods::START_SPACE_MANAGER, json!({ "spaceId": SPACE, "prompt": "Survey the Space", "operationId": op }))
+        .await
+}
+
+/// A launch from the Space Manager `chat` for `item`, read-only and on Ask
+/// unless the caller changes it.
+fn space_manager_worker(rig: &Rig, chat: &str, item: &str, op: &str) -> CreateChatForWorkItemParams {
+    let mut p = params(rig, op, "Read the code");
+    p.work_item_id = item.into();
+    p.parent_chat_id = Some(chat.into());
+    let config = p.config.as_mut().unwrap();
+    config.sandbox = SandboxLevel::ReadOnly;
+    config.auto_approve = false;
+    p
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn space_manager_start_replays_once_and_runs_read_only() {
+    // F15: a retry with the same operation finishes the same start once.
+    let rig = rig().await;
+    assert!(start_space_manager(&rig, "sm-off").await.is_err(), "the role must be on");
+    let on = space_manager_enabled(&rig, true, "sm-on").await;
+    assert_eq!(on["changed"], json!(true));
+    assert_eq!(on["role"]["id"], json!(format!("spaceManager:{SPACE}")));
+    let first = start_space_manager(&rig, "sm-start").await.unwrap();
+    let chat = first["chatId"].as_str().unwrap().to_owned();
+    assert_eq!(first["replayed"], json!(false));
+    let again = start_space_manager(&rig, "sm-start").await.unwrap();
+    assert_eq!(again["chatId"], json!(chat));
+    assert_eq!(again["replayed"], json!(true));
+    let second = start_space_manager(&rig, "sm-start-2").await.unwrap_err().to_string();
+    assert!(second.contains("already runs"), "{second}");
+    wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains("Survey the Space")), "the first turn").await;
+    assert_eq!(
+        rig.mock.turns().iter().filter(|turn| turn.prompt.contains("Survey the Space")).count(),
+        1,
+        "one first turn"
+    );
+    assert_eq!(follow_up_run(&rig, "Survey the Space").sandbox, SandboxLevel::ReadOnly);
+    assert_eq!(row_field(&rig, "chats", &chat, "workItemId"), None, "a Space Manager has no work item");
+
+    // Turning it off keeps the chain; turning it on again takes a new start.
+    let off = space_manager_enabled(&rig, false, "sm-off-1").await;
+    assert_eq!(off["role"]["currentChatId"], Value::Null);
+    assert_eq!(off["role"]["chain"], json!([chat]));
+    space_manager_enabled(&rig, true, "sm-on-2").await;
+    let next = start_space_manager(&rig, "sm-start-3").await.unwrap();
+    let next_chat = next["chatId"].as_str().unwrap().to_owned();
+    let role = space_manager_enabled(&rig, true, "sm-on-3").await;
+    assert_eq!(role["role"]["chain"], json!([chat, next_chat]));
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn space_manager_cannot_start_worker_in_coordinated_project() {
+    // REQ-45, F12, F13
+    let rig = rig().await;
+    rig.client
+        .call(
+            methods::WORK_OUTLINE_MUTATE,
+            json!({ "op": "createWorkItem", "spaceId": SPACE, "parentWorkItemId": rig.item,
+                    "title": "Nested task", "operationId": "op-nested" }),
+        )
+        .await
+        .unwrap();
+    let nested = derive_id("op-nested", roles::ITEM);
+    mark_project(&rig).await;
+    set_coordination(&rig, "sm-coordinated", json!({"kind": "manager", "delegate": true})).await.unwrap();
+    space_manager_enabled(&rig, true, "sm-on").await;
+    let sm = start_space_manager(&rig, "sm-start").await.unwrap()["chatId"].as_str().unwrap().to_owned();
+
+    let refused = launch(&rig, &space_manager_worker(&rig, &sm, &nested, "sm-worker-1")).await.unwrap_err();
+    assert!(refused.message.contains("is coordinated"), "{}", refused.message);
+    assert!(refused.message.contains(&rig.item), "names the project: {}", refused.message);
+
+    set_coordination(&rig, "sm-uncoordinated", json!({"kind": "off"})).await.unwrap();
+    let mut writable = space_manager_worker(&rig, &sm, &nested, "sm-worker-2");
+    writable.config.as_mut().unwrap().sandbox = SandboxLevel::WorkspaceWrite;
+    let refused = launch(&rig, &writable).await.unwrap_err();
+    assert!(refused.message.contains("read-only"), "{}", refused.message);
+    let mut auto = space_manager_worker(&rig, &sm, &nested, "sm-worker-3");
+    auto.config.as_mut().unwrap().auto_approve = true;
+    assert!(launch(&rig, &auto).await.is_err(), "never Auto");
+
+    let worker = launch(&rig, &space_manager_worker(&rig, &sm, &nested, "sm-worker-4")).await.unwrap();
+    assert_eq!(
+        row_field(&rig, "chats", &worker.chat_id, "parentChatId"),
+        Some(json!(sm)),
+        "the worker reports to the Space Manager"
+    );
+    rig.core.shutdown().await;
+}
+
+/// A started Space Manager past its first turn, with one read-only worker
+/// whose report is held for it.
+async fn space_manager_with_report(rig: &Rig, report: &str) -> (String, String) {
+    space_manager_enabled(rig, true, "sm-on").await;
+    let sm = start_space_manager(rig, "sm-start").await.unwrap()["chatId"].as_str().unwrap().to_owned();
+    wait_for_first_role_turn(rig, &sm).await;
+    let worker = launch(rig, &space_manager_worker(rig, &sm, &rig.item, "sm-worker")).await.unwrap().chat_id;
+    rig.core.orchestrator_wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
+    rig.core.orchestrator_wakes.report_to_parent(&worker, report).await.unwrap();
+    (sm, worker)
+}
+
+fn space_manager_holder(rig: &Rig) -> Option<String> {
+    rig.core.workspace.space_manager(SPACE).and_then(|role| role.current_chat_id)
+}
+
+fn turned_off_notices(rig: &Rig, chat: &str) -> usize {
+    let status = rig.core.orchestrator_wakes.status(chat);
+    status.held.iter().chain(&status.recent)
+        .filter(|e| e.summary.contains("turned the Space Manager off"))
+        .map(|e| e.id.as_str())
+        .collect::<std::collections::HashSet<_>>()
+        .len()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn space_manager_hands_itself_off_with_the_agent_tool() {
+    let rig = rig().await;
+    let (sm, worker) = space_manager_with_report(&rig, "SM-WORKER-REPORT").await;
+    assert!(held_report(&rig.core, &sm, "SM-WORKER-REPORT"));
+    let refused = role_tool(&rig, &sm, "sm-handoff-source", "hand_off_orchestrator",
+        json!({ "summary": "x", "sourceChat": worker, "idempotencyKey": "sm-handoff-source" })).await.unwrap_err();
+    assert!(refused.contains("hands off only itself"), "{refused}");
+    let refused = role_tool(&rig, &sm, "sm-handoff-auto", "hand_off_orchestrator",
+        json!({ "summary": "x", "autoApprove": true, "idempotencyKey": "sm-handoff-auto" })).await.unwrap_err();
+    assert!(refused.to_lowercase().contains("auto"), "{refused}");
+
+    let reply = role_tool(&rig, &sm, "sm-handoff", "hand_off_orchestrator",
+        json!({ "summary": "Continue the Space survey", "idempotencyKey": "sm-handoff" })).await.unwrap();
+    let successor = reply["chatId"].as_str().unwrap().to_owned();
+    assert_ne!(successor, sm);
+    assert_eq!(space_manager_holder(&rig).as_deref(), Some(successor.as_str()), "the rights moved");
+    assert!(rig.core.workspace.chat_is_space_manager(&successor));
+    assert!(!rig.core.workspace.chat_is_space_manager(&sm), "the predecessor lost the rights");
+    assert!(rig.core.workspace.chat(&sm).unwrap().unwrap().archived);
+    assert_eq!(parent_of(&rig, &worker).as_deref(), Some(successor.as_str()), "the worker moved");
+    assert!(held_report(&rig.core, &successor, "SM-WORKER-REPORT"), "the held report moved");
+    assert!(!held_report(&rig.core, &sm, "SM-WORKER-REPORT"));
+    assert_eq!(row_field(&rig, "chats", &successor, "workItemId"), None);
+    wait_for(|| rig.mock.turns().iter().any(|t| t.prompt.contains("Continue the Space survey")), "the successor's first turn").await;
+    assert_eq!(follow_up_run(&rig, "Continue the Space survey").sandbox, SandboxLevel::ReadOnly);
+    let role = rig.core.workspace.space_manager(SPACE).unwrap();
+    assert_eq!(role.chain, vec![sm.clone(), successor.clone()]);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn space_manager_hands_off_automatically_at_its_context_limit() {
+    let rig = rig().await;
+    let (sm, worker) = space_manager_with_report(&rig, "SM-AUTO-REPORT").await;
+    // A Space Manager has no work item: the user's message is a plain queued
+    // one. The mock holds the turn until the usage is set, as for other roles.
+    let (_, mut events) = rig.core.sessions.subscribe(&sm, 0).unwrap();
+    rig.client.call(methods::QUEUE_MESSAGE, json!({
+        "chatId": sm, "messageId": "sm-at-limit", "text": "Keep surveying [ack:sm-at-limit] [hold]",
+        "attachments": [], "holdForTurnEnd": true,
+    })).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let event = events.recv().await.expect("the Space Manager's event stream");
+            if matches!(event.event, mast_proto::AgentEvent::TextDelta { text } if text == "ack sm-at-limit") {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the held threshold turn to reply");
+    rig.core.doc_host.open(&sm).unwrap().doc().update_context_usage(Some(80), Some(100)).unwrap();
+    rig.mock.release();
+    wait_for(|| space_manager_holder(&rig).is_some_and(|chat| chat != sm), "the automatic successor").await;
+    let successor = space_manager_holder(&rig).unwrap();
+    // The successor was reserved before it existed, so it ran read-only from
+    // its first turn, and the worker and the held report moved with the role.
+    assert!(rig.core.workspace.chat(&sm).unwrap().unwrap().archived);
+    assert_eq!(parent_of(&rig, &worker).as_deref(), Some(successor.as_str()));
+    assert!(!held_report(&rig.core, &sm, "SM-AUTO-REPORT"), "nothing stays on the predecessor");
+    wait_for(|| rig.mock.turns().iter().any(|t| t.prompt.contains("Continue the Space Manager role") && t.prompt.contains(&sm)), "the successor's first turn").await;
+    assert_eq!(follow_up_run(&rig, "Continue the Space Manager role").sandbox, SandboxLevel::ReadOnly);
+    assert!(rig.core.workspace.pending_standing_hand_off(mast_proto::StandingRoleKind::SpaceManager, SPACE).is_none());
+    assert_eq!(rig.core.workspace.space_manager(SPACE).unwrap().chain, vec![sm, successor]);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn space_manager_turn_off_drops_its_wakes_and_tells_it_once() {
+    // F3
+    let rig = rig().await;
+    let (sm, worker) = space_manager_with_report(&rig, "SM-OFF-REPORT").await;
+    assert!(held_report(&rig.core, &sm, "SM-OFF-REPORT"));
+    space_manager_enabled(&rig, false, "sm-off").await;
+    assert!(!held_report(&rig.core, &sm, "SM-OFF-REPORT"), "its pending wakes are dropped");
+    assert_eq!(turned_off_notices(&rig, &sm), 1, "one notice");
+    let role_id = format!("spaceManager:{SPACE}");
+    assert!(row_field(&rig, "standingRoles", &role_id, "disableHandledAtMs").is_some_and(|v| v.is_number()));
+    assert_eq!(parent_of(&rig, &worker).as_deref(), Some(sm.as_str()), "workers keep their parent");
+    // A further pass (the wake router's, or a restart's) changes nothing.
+    wake_pass(&rig).await;
+    rig.core.orchestrator_wakes.test_advance_clock(86_400_000);
+    wake_pass(&rig).await;
+    assert_eq!(turned_off_notices(&rig, &sm), 1, "a re-run is a no-op");
+    assert!(!rig.core.workspace.chat_is_space_manager(&sm), "the rights are gone");
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn space_manager_start_is_not_forwarded_to_an_older_host() {
+    // F7
+    use mast_proto::capabilities as caps;
+    let rig = rig().await;
+    let cwd = rig.root.join("remote-sm");
+    std::fs::create_dir_all(&cwd).unwrap();
+    rig.core.workspace.create_space("remote-space", "other-device", cwd.to_str().unwrap(), None, false).unwrap();
+    let mut device = rig.core.workspace.read_devices().unwrap().into_iter().find(|d| d.id == rig.core.device_id).unwrap();
+    device.id = "other-device".into();
+    device.capabilities = [caps::WORK_OUTLINE_LAUNCH_V1, caps::STANDING_ROLE_LAUNCH_V1].into_iter().map(str::to_owned).collect();
+    rig.core.workspace.upsert_device_row(&device);
+    rig.client
+        .call(methods::SET_SPACE_MANAGER_ENABLED, json!({ "spaceId": "remote-space", "enabled": true, "operationId": "remote-on" }))
+        .await
+        .unwrap();
+    let start = json!({ "spaceId": "remote-space", "operationId": "remote-start" });
+    let refused = rig.client.call(methods::START_SPACE_MANAGER, start.clone()).await.unwrap_err().to_string();
+    assert!(refused.contains("Update Mast on") && refused.contains("start a Space Manager"), "{refused}");
+    device.capabilities.push(caps::SPACE_MANAGER_V1.into());
+    rig.core.workspace.upsert_device_row(&device);
+    if let Err(error) = rig.client.call(methods::START_SPACE_MANAGER, start).await {
+        assert!(!error.to_string().contains("Update Mast on"), "the capability gate is passed: {error}");
+    }
+    assert_eq!(rig.core.workspace.space_manager("remote-space").and_then(|r| r.current_chat_id), None, "nothing started here");
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn space_manager_holder_is_not_archived_while_the_role_is_on() {
+    // F14
+    let rig = rig().await;
+    space_manager_enabled(&rig, true, "sm-on").await;
+    let sm = start_space_manager(&rig, "sm-start").await.unwrap()["chatId"].as_str().unwrap().to_owned();
+    let admin = launch(&rig, &params(&rig, "admin-chat", "Administer")).await.unwrap().chat_id;
+    rig.core.sessions.agent_tokens().admin().grant(&admin, SPACE, None, false);
+    for (key, args) in [("plain", json!({ "chatId": sm })), ("forced", json!({ "chatId": sm, "force": true, "reason": "done" }))] {
+        let refused = role_tool(&rig, &admin, key, mast_proto::agent_tools::tools::CHAT_ARCHIVE, args).await.unwrap_err();
+        assert!(refused.contains("hand off instead"), "{refused}");
+    }
+    assert!(!rig.core.workspace.chat(&sm).unwrap().unwrap().archived);
+    space_manager_enabled(&rig, false, "sm-off").await;
+    role_tool(&rig, &admin, "after-off", mast_proto::agent_tools::tools::CHAT_ARCHIVE, json!({ "chatId": sm })).await.unwrap();
+    assert!(rig.core.workspace.chat(&sm).unwrap().unwrap().archived, "archivable once the role is off");
+    rig.core.shutdown().await;
+}
+
+fn outline_title(rig: &Rig, item: &str) -> Option<String> {
+    let inputs = rig.core.workspace.work_outline_inputs(SPACE);
+    mast_doc::materialize_work_outline(SPACE, &inputs).item(item).map(|item| item.title.clone())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn space_manager_admin_write_applies_in_its_space() {
+    // F11 (engine half): a batch of at most 10 items applies without an
+    // approval, and stops once the role is off.
+    let rig = rig().await;
+    space_manager_enabled(&rig, true, "sm-on").await;
+    let sm = start_space_manager(&rig, "sm-start").await.unwrap()["chatId"].as_str().unwrap().to_owned();
+    let done = role_tool(&rig, &sm, "sm-admin", "work_outline_admin", json!({ "idempotencyKey": "sm-admin-1", "steps": [
+        { "op": "rename", "itemId": rig.item, "title": "Renamed by the Space Manager" },
+        { "op": "create", "parentId": rig.item, "title": "Filed by the Space Manager" },
+    ]})).await.unwrap();
+    assert_eq!(done["applied"], 2, "{done}");
+    assert_eq!(outline_title(&rig, &rig.item).as_deref(), Some("Renamed by the Space Manager"));
+    space_manager_enabled(&rig, false, "sm-off").await;
+    assert!(role_tool(&rig, &sm, "sm-admin-off", "work_outline_admin", json!({ "idempotencyKey": "sm-admin-2", "steps": [
+        { "op": "rename", "itemId": rig.item, "title": "After the turn-off" },
+    ]})).await.is_err(), "no rights once the role is off");
+    assert_eq!(outline_title(&rig, &rig.item).as_deref(), Some("Renamed by the Space Manager"));
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn admin_grant_outranks_space_manager() {
+    // A chat with both an admin grant and the role acts as the admin: the
+    // grant's bulk choice applies and it carries no Space Manager origin.
+    let rig = rig().await;
+    space_manager_enabled(&rig, true, "sm-on").await;
+    let sm = start_space_manager(&rig, "sm-start").await.unwrap()["chatId"].as_str().unwrap().to_owned();
+    rig.core.sessions.agent_tokens().admin().grant(&sm, SPACE, None, true);
+    let lease = rig.core.sessions.agent_tokens().mint(&sm, "both", SPACE, &rig.core.device_id);
+    let origin = rig.client.call(mast_proto::agent_tools::AUTHENTICATE_METHOD, json!({ "token": lease.token() })).await.unwrap();
+    assert_eq!(origin["adminSpaceId"], SPACE, "{origin}");
+    assert!(origin.get("spaceManagerSpaceId").is_none(), "{origin}");
+    let steps: Vec<Value> = (0..11)
+        .map(|i| json!({ "op": "create", "parentId": rig.item, "title": format!("Bulk {i}") }))
+        .collect();
+    let done = call_tool(&rig, lease.token(), "work_outline_admin", json!({ "idempotencyKey": "both-bulk", "steps": steps }))
+        .await
+        .unwrap();
+    assert_eq!(done["applied"], 11, "the grant's skip applies, not the role's: {done}");
+    rig.core.shutdown().await;
+}
+
+fn antigravity_config(rig: &Rig) -> mast_proto::ChatConfig {
+    let mut config = params(rig, "agy", "x").config.unwrap();
+    config.harness = HarnessId::Antigravity;
+    config.sandbox = SandboxLevel::ReadOnly;
+    config
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn space_manager_needs_a_harness_with_a_read_only_mode() {
+    let rig = rig().await;
+    space_manager_enabled(&rig, true, "sm-on").await;
+    let refused = rig.client
+        .call(methods::START_SPACE_MANAGER, json!({ "spaceId": SPACE, "operationId": "sm-agy", "config": antigravity_config(&rig) }))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("no read-only mode"), "{refused}");
+    assert_eq!(space_manager_holder(&rig), None, "nothing started");
+    assert!(rig.core.workspace.chat(&derive_id("sm-agy", roles::CHAT)).unwrap().is_none());
+
+    let sm = start_space_manager(&rig, "sm-start").await.unwrap()["chatId"].as_str().unwrap().to_owned();
+    rig.core.workspace.set_chat_config(&sm, &antigravity_config(&rig)).unwrap();
+    let by_rpc = rig.client
+        .call(methods::HAND_OFF_ORCHESTRATOR, json!({ "chatId": sm, "summary": "Continue", "operationId": "sm-agy-rpc" }))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(by_rpc.contains("no read-only mode"), "{by_rpc}");
+    let by_tool = role_tool(&rig, &sm, "sm-agy-tool", "hand_off_orchestrator",
+        json!({ "summary": "Continue", "idempotencyKey": "sm-agy-tool" })).await.unwrap_err();
+    assert!(by_tool.contains("no read-only mode"), "{by_tool}");
+    assert_eq!(space_manager_holder(&rig).as_deref(), Some(sm.as_str()), "the role stays");
+    assert!(rig.core.workspace.pending_standing_hand_off(mast_proto::StandingRoleKind::SpaceManager, SPACE).is_none());
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn space_manager_hand_off_forwards_its_queue_after_the_predecessor_stops() {
+    // Both the agent tool and the RPC: a message queued behind the running
+    // turn reaches the successor once, after its first turn, which starts
+    // only once the predecessor's turn has ended.
+    for via_tool in [true, false] {
+        let rig = rig().await;
+        space_manager_enabled(&rig, true, "sm-on").await;
+        let sm = start_space_manager(&rig, "sm-start").await.unwrap()["chatId"].as_str().unwrap().to_owned();
+        wait_for_first_role_turn(&rig, &sm).await;
+        settle(&rig, &sm).await;
+        rig.mock.hold_matching(Some("sm-busy"));
+        rig.client.call(methods::QUEUE_MESSAGE, json!({
+            "chatId": sm, "messageId": "sm-busy", "text": "sm-busy", "attachments": [], "holdForTurnEnd": true,
+        })).await.unwrap();
+        wait_for(|| rig.core.sessions.turn_in_flight(&sm), "the busy turn").await;
+        rig.client.call(methods::QUEUE_MESSAGE, json!({
+            "chatId": sm, "messageId": "sm-queued", "text": "SM-QUEUED-NOTE", "attachments": [], "holdForTurnEnd": true,
+        })).await.unwrap();
+        let successor = if via_tool {
+            role_tool(&rig, &sm, "sm-handoff", "hand_off_orchestrator",
+                json!({ "summary": "Continue the Space survey", "idempotencyKey": "sm-handoff" })).await.unwrap()
+        } else {
+            rig.client.call(methods::HAND_OFF_ORCHESTRATOR,
+                json!({ "chatId": sm, "summary": "Continue the Space survey", "operationId": "sm-handoff" })).await.unwrap()
+        }["chatId"].as_str().unwrap().to_owned();
+        wait_for(|| mock_turns_with(&rig.mock, "Continue the Space survey") == 1, "the successor's first turn").await;
+        assert!(!rig.core.sessions.turn_in_flight(&sm), "the predecessor stopped before the successor ran ({via_tool})");
+        wait_for(|| mock_turns_with(&rig.mock, "SM-QUEUED-NOTE") == 1, "the queued message at the successor").await;
+        let turns = rig.mock.turns();
+        let first = turns.iter().position(|t| t.prompt.contains("Continue the Space survey")).unwrap();
+        let note = turns.iter().position(|t| t.prompt.contains("SM-QUEUED-NOTE")).unwrap();
+        assert!(first < note, "the first turn runs before the forwarded message ({via_tool})");
+        assert_eq!(entries_with(&rig.core, &successor, "sm-queued"), 1);
+        assert_eq!(entries_with(&rig.core, &sm, "sm-queued"), 0, "nothing ran on the predecessor");
+        assert_eq!(space_manager_holder(&rig).as_deref(), Some(successor.as_str()));
+        rig.mock.release();
+        rig.core.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forwarded_space_manager_worker_needs_the_owners_space_manager_capability() {
+    // F13 on an older owner.
+    use mast_proto::capabilities as caps;
+    let rig = rig().await;
+    space_manager_enabled(&rig, true, "sm-on").await;
+    let sm = start_space_manager(&rig, "sm-start").await.unwrap()["chatId"].as_str().unwrap().to_owned();
+    let cwd = rig.root.join("remote-sm-work");
+    std::fs::create_dir_all(&cwd).unwrap();
+    rig.core.workspace.create_space("remote-space", "other-device", cwd.to_str().unwrap(), None, false).unwrap();
+    rig.core.workspace.create_chat("remote-chat", Some("remote-space"), None, None, None).unwrap();
+    let remote_item = rig.core.workspace.ensure_chat_work_item("remote-chat").unwrap();
+    let mut device = rig.core.workspace.read_devices().unwrap().into_iter().find(|d| d.id == rig.core.device_id).unwrap();
+    device.id = "other-device".into();
+    device.capabilities = [caps::WORK_OUTLINE_LAUNCH_V1, caps::STANDING_ROLE_LAUNCH_V1].into_iter().map(str::to_owned).collect();
+    rig.core.workspace.upsert_device_row(&device);
+    let p = space_manager_worker(&rig, &sm, &remote_item, "sm-remote");
+    let refused = launch(&rig, &p).await.unwrap_err();
+    assert!(refused.message.contains(caps::SPACE_MANAGER_V1), "{}", refused.message);
+    device.capabilities.push(caps::SPACE_MANAGER_V1.into());
+    rig.core.workspace.upsert_device_row(&device);
+    if let Err(error) = launch(&rig, &p).await {
+        assert!(!error.message.contains(caps::SPACE_MANAGER_V1), "the capability gate is passed: {}", error.message);
+    }
+    rig.core.shutdown().await;
+}
+
+fn bulk_creates(parent: Option<&str>, prefix: &str) -> Vec<Value> {
+    (0..11)
+        .map(|i| match parent {
+            Some(parent) => json!({ "op": "create", "parentId": parent, "title": format!("{prefix} {i}") }),
+            None => json!({ "op": "create", "title": format!("{prefix} {i}") }),
+        })
+        .collect()
+}
+
+fn outline_titles_with(rig: &Rig, prefix: &str) -> usize {
+    let inputs = rig.core.workspace.work_outline_inputs(SPACE);
+    mast_doc::materialize_work_outline(SPACE, &inputs)
+        .items
+        .iter()
+        .filter(|item| item.title.starts_with(prefix))
+        .count()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn space_manager_bulk_change_waits_for_approval_unless_the_user_skips_it() {
+    // F11: over 10 items opens the dry run and an "Approve bulk change"
+    // Required Action on the target's project; the user's skip lets it run.
+    let rig = rig().await;
+    space_manager_enabled(&rig, true, "sm-on").await;
+    let sm = start_space_manager(&rig, "sm-start").await.unwrap()["chatId"].as_str().unwrap().to_owned();
+    let preview = role_tool(&rig, &sm, "sm-bulk", "work_outline_admin",
+        json!({ "idempotencyKey": "sm-bulk-1", "steps": bulk_creates(Some(&rig.item), "Held bulk") })).await.unwrap();
+    assert_eq!(preview["needsApproval"], true, "{preview}");
+    assert_eq!(preview["count"], 11);
+    assert!(preview["preview"].as_array().is_some_and(|lines| !lines.is_empty()), "the dry run is shown");
+    assert_eq!(outline_titles_with(&rig, "Held bulk"), 0, "nothing ran");
+    let request_id = preview["requestId"].as_str().unwrap();
+    let inputs = rig.core.workspace.work_outline_inputs(SPACE);
+    let snapshot = mast_doc::materialize_work_outline(SPACE, &inputs);
+    let request = snapshot.user_action_requests.iter().find(|r| r.id == request_id).unwrap();
+    assert!(request.text.starts_with("Approve bulk change"), "{}", request.text);
+    assert!(request.text.contains("Space Manager"), "{}", request.text);
+    assert_eq!(request.work_item_id, rig.item, "filed on the target's item");
+
+    // A bulk change naming no existing item has nowhere to file: a clear refusal.
+    let refused = role_tool(&rig, &sm, "sm-bulk-root", "work_outline_admin",
+        json!({ "idempotencyKey": "sm-bulk-root", "steps": bulk_creates(None, "Root bulk") })).await.unwrap_err();
+    assert!(refused.contains("names no existing work item"), "{refused}");
+    assert_eq!(outline_titles_with(&rig, "Root bulk"), 0);
+
+    rig.client.call(methods::SET_SPACE_MANAGER_BULK_CONFIRMATION,
+        json!({ "spaceId": SPACE, "skipBulkConfirmation": true, "operationId": "sm-skip" })).await.unwrap();
+    let done = role_tool(&rig, &sm, "sm-bulk-skip", "work_outline_admin",
+        json!({ "idempotencyKey": "sm-bulk-2", "steps": bulk_creates(Some(&rig.item), "Skipped bulk") })).await.unwrap();
+    assert_eq!(done["applied"], 11, "{done}");
+    assert_eq!(outline_titles_with(&rig, "Skipped bulk"), 11);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn space_manager_worker_is_refused_when_coordination_turns_on_mid_launch() {
+    // F13: the second check, just before the first turn, sees a change made
+    // after the first one passed.
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let rig = rig().await;
+    rig.client
+        .call(
+            methods::WORK_OUTLINE_MUTATE,
+            json!({ "op": "createWorkItem", "spaceId": SPACE, "parentWorkItemId": rig.item,
+                    "title": "Nested task", "operationId": "op-nested" }),
+        )
+        .await
+        .unwrap();
+    let nested = derive_id("op-nested", roles::ITEM);
+    mark_project(&rig).await;
+    set_coordination(&rig, "sm-off-first", json!({"kind": "off"})).await.unwrap();
+    space_manager_enabled(&rig, true, "sm-on").await;
+    let sm = start_space_manager(&rig, "sm-start").await.unwrap()["chatId"].as_str().unwrap().to_owned();
+    let hold = Arc::new(AtomicBool::new(true));
+    let entered = Arc::new(AtomicBool::new(false));
+    let (held, seen) = (hold.clone(), entered.clone());
+    rig.core.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(move |event, key| {
+        if event == "space_manager_worker_hold" && key == "sm-flip" {
+            seen.store(true, SeqCst);
+            return held.load(SeqCst);
+        }
+        false
+    })));
+    let p = space_manager_worker(&rig, &sm, &nested, "sm-flip");
+    let flip = async {
+        wait_for(|| entered.load(SeqCst), "the worker launch past its first check").await;
+        set_coordination(&rig, "sm-on-mid", json!({"kind": "manager", "delegate": true})).await.unwrap();
+        hold.store(false, SeqCst);
+    };
+    let (result, ()) = tokio::join!(launch(&rig, &p), flip);
+    let refused = result.unwrap_err();
+    assert!(refused.message.contains("is coordinated"), "{}", refused.message);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(mock_turns_with(&rig.mock, "Read the code"), 0, "no first turn was queued");
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn space_manager_cannot_reach_another_space_or_a_guessed_id() {
+    // F10: the role's rights end at its own Space.
+    let rig = rig().await;
+    space_manager_enabled(&rig, true, "sm-on").await;
+    let sm = start_space_manager(&rig, "sm-start").await.unwrap()["chatId"].as_str().unwrap().to_owned();
+    let cwd = rig.root.join("other-sm-space");
+    std::fs::create_dir_all(&cwd).unwrap();
+    rig.core.workspace.create_space("other-space", &rig.core.device_id, cwd.to_str().unwrap(), None, false).unwrap();
+    rig.core.workspace.create_chat("other-chat", Some("other-space"), None, None, None).unwrap();
+    let other_item = rig.core.workspace.ensure_chat_work_item("other-chat").unwrap();
+    let other_title = || {
+        let inputs = rig.core.workspace.work_outline_inputs("other-space");
+        mast_doc::materialize_work_outline("other-space", &inputs).item(&other_item).map(|item| item.title.clone())
+    };
+    let before = other_title();
+    for (key, item) in [("sm-foreign-item", other_item.as_str()), ("sm-guessed-item", "0123456789abcdef0123456789abcdef")] {
+        let refused = role_tool(&rig, &sm, key, "work_outline_admin", json!({ "idempotencyKey": key, "steps": [
+            { "op": "rename", "itemId": item, "title": "Reached" },
+        ]})).await;
+        assert!(refused.is_err(), "{key}: {refused:?}");
+    }
+    assert_eq!(other_title(), before, "the other Space's item is untouched");
+    for (key, chat) in [("sm-foreign-chat", "other-chat"), ("sm-guessed-chat", "guessed-chat-id")] {
+        let refused = role_tool(&rig, &sm, key, mast_proto::agent_tools::tools::CHAT_ARCHIVE,
+            json!({ "chatId": chat, "force": true, "reason": "reach" })).await;
+        assert!(refused.is_err(), "{key}: {refused:?}");
+    }
+    assert!(!rig.core.workspace.chat("other-chat").unwrap().unwrap().archived);
+    rig.core.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Space Manager B2: project digests
+// ---------------------------------------------------------------------------
+
+/// A started Space Manager past its first turn, known to the wake router.
+async fn live_space_manager(rig: &Rig) -> String {
+    space_manager_enabled(rig, true, "sm-on").await;
+    let sm = start_space_manager(rig, "sm-start").await.unwrap()["chatId"].as_str().unwrap().to_owned();
+    wait_for_first_role_turn(rig, &sm).await;
+    rig.core.orchestrator_wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
+    sm
+}
+
+/// A second top-level project with its own Manager.
+async fn second_project_manager(rig: &Rig, op: &str) -> (String, String) {
+    rig.client
+        .call(methods::WORK_OUTLINE_MUTATE, json!({ "op": "createWorkItem", "spaceId": SPACE, "title": op, "operationId": op }))
+        .await
+        .unwrap();
+    let item = derive_id(op, roles::ITEM);
+    rig.client
+        .call(methods::WORK_OUTLINE_MUTATE, json!({ "op": "updateWorkItem", "workItemId": item, "changes": { "isProject": true }, "operationId": format!("{op}-mark") }))
+        .await
+        .unwrap();
+    let mut p = manager_params(rig, &format!("{op}-manager"), "Manage the other project");
+    p.work_item_id = item.clone();
+    let manager = launch(rig, &p).await.unwrap().chat_id;
+    wait_for(|| rig.core.workspace.standing_role_chat(mast_proto::StandingRoleKind::Manager, &item).as_deref() == Some(manager.as_str()), "second Manager role").await;
+    settle(rig, &manager).await;
+    (item, manager)
+}
+
+fn held_reports(rig: &Rig, chat: &str) -> Vec<String> {
+    rig.core.orchestrator_wakes.status(chat).held.iter().filter_map(|e| e.report.clone()).collect()
+}
+
+/// Reports `chat` holds or was already told, once each. A slow run can pass
+/// the 120 s batch window, so a report may be delivered before it is checked.
+fn reports_seen(rig: &Rig, chat: &str) -> Vec<String> {
+    let status = rig.core.orchestrator_wakes.status(chat);
+    let mut seen = std::collections::HashSet::new();
+    status.held.iter().chain(&status.recent).filter(|e| seen.insert(e.id.clone())).filter_map(|e| e.report.clone()).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn digest_routing_with_and_without_space_manager() {
+    // REQ-49
+    let (rig, manager) = lead_rig().await;
+    rig.core.orchestrator_wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
+    // No Space Manager: a top-level Manager has nobody to report to, as before.
+    let refused = rig.core.orchestrator_wakes.report_to_parent(&manager, "PROJ-A before").await.unwrap_err();
+    assert!(refused.contains("no parent chat"), "{refused}");
+
+    let sm = live_space_manager(&rig).await;
+    let sent = rig.core.orchestrator_wakes.report_to_parent(&manager, "PROJ-A release cut").await.unwrap();
+    assert_eq!(sent.parent_chat_id, sm);
+    assert_eq!(sent.delivery, "queuedForParent");
+    let held = held_reports(&rig, &sm);
+    assert_eq!(held.len(), 1, "{held:?}");
+    let header = format!("[Project digest, manager, project {}, chat {manager}] status: InProgress", rig.item);
+    assert!(held[0].starts_with(&header), "{}", held[0]);
+    assert!(held[0].contains("PROJ-A release cut"));
+    // A long report arrives bounded.
+    let long = format!("PROJ-A long\n{}", "detail ".repeat(3_000));
+    let sent = rig.core.orchestrator_wakes.report_to_parent(&manager, &long).await.unwrap();
+    assert!(sent.truncated);
+    let held = held_reports(&rig, &sm);
+    assert_eq!(held.len(), 1, "the newer digest replaces the older: {held:?}");
+    assert!(mast_proto::approx_tokens(&held[0]) <= mast_proto::MAX_LEAD_DIGEST_TOKENS);
+
+    // A Lead still reports to its Manager, never to the Space Manager.
+    let slice = lead_item(&rig, "Slice", None, json!({})).await;
+    let lead = start_lead(&rig, &slice, "lead", Some(&manager)).await.unwrap();
+    rig.core.orchestrator_wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
+    let sent = rig.core.orchestrator_wakes.report_to_parent(&lead, "LEAD-NOTE slice green").await.unwrap();
+    assert_eq!(sent.parent_chat_id, manager);
+    assert!(reports_seen(&rig, &sm).iter().all(|r| !r.contains("LEAD-NOTE")));
+
+    // The Space Manager's own direct child reports to it as any child does.
+    let child = launch(&rig, &params(&rig, "sm-child", "Space Manager helper")).await.unwrap().chat_id;
+    rig.core.workspace.set_chat_parent(&child, Some(&sm), "user", 1).unwrap();
+    rig.core.orchestrator_wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
+    let sent = rig.core.orchestrator_wakes.report_to_parent(&child, "SM-CHILD sweep done").await.unwrap();
+    assert_eq!(sent.parent_chat_id, sm);
+    assert_eq!(reports_seen(&rig, &sm).iter().filter(|r| r.contains("SM-CHILD")).count(), 1);
+
+    // A live parent keeps the report; the Space Manager gets a digest copy.
+    let (_, boss) = second_project_manager(&rig, "project-boss").await;
+    rig.core.workspace.set_chat_parent(&manager, Some(&boss), "user", 2).unwrap();
+    rig.core.orchestrator_wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
+    let sent = rig.core.orchestrator_wakes.report_to_parent(&manager, "PROJ-A copied up").await.unwrap();
+    assert_eq!(sent.parent_chat_id, boss);
+    wait_for(
+        || held_reports(&rig, &boss).iter().any(|r| r.contains("PROJ-A copied up")) || rig.mock.turns().iter().any(|t| t.prompt.contains("PROJ-A copied up")),
+        "the parent's report",
+    )
+    .await;
+    let copies: Vec<String> = reports_seen(&rig, &sm).into_iter().filter(|r| r.contains("PROJ-A copied up")).collect();
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    assert!(copies[0].starts_with(&header), "{}", copies[0]);
+    // The copy does not depend on the parent's own report setting.
+    let mut off = rig.core.orchestrator_wakes.status(&boss).settings;
+    off.worker_reports = false;
+    rig.core.orchestrator_wakes.set_settings(&boss, off).await;
+    let sent = rig.core.orchestrator_wakes.report_to_parent(&manager, "PROJ-A quiet parent").await.unwrap();
+    assert_eq!((sent.parent_chat_id.as_str(), sent.delivery.as_str()), (boss.as_str(), "parentReportsOff"));
+    assert!(reports_seen(&rig, &sm).iter().any(|r| r.starts_with(&header) && r.contains("PROJ-A quiet parent")));
+    // A parent that is the Space Manager itself gets the report once, not a copy too.
+    rig.core.workspace.set_chat_parent(&manager, Some(&sm), "user", 3).unwrap();
+    rig.core.orchestrator_wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
+    let sent = rig.core.orchestrator_wakes.report_to_parent(&manager, "PROJ-A to its parent").await.unwrap();
+    assert_eq!(sent.parent_chat_id, sm);
+    let to_sm: Vec<String> = reports_seen(&rig, &sm).into_iter().filter(|r| r.contains("PROJ-A to its parent")).collect();
+    assert_eq!(to_sm.len(), 1, "{to_sm:?}");
+    assert!(!to_sm[0].starts_with("[Project digest"), "{}", to_sm[0]);
+    rig.core.workspace.set_chat_parent(&manager, Some(&boss), "user", 4).unwrap();
+    // The parent gone: the Space Manager gets the digest alone.
+    rig.core.workspace.set_chat_archived(&boss, true).unwrap();
+    rig.core.orchestrator_wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
+    let sent = rig.core.orchestrator_wakes.report_to_parent(&manager, "PROJ-A orphaned").await.unwrap();
+    assert_eq!(sent.parent_chat_id, sm);
+    assert!(reports_seen(&rig, &sm).iter().any(|r| r.starts_with(&header) && r.contains("PROJ-A orphaned")));
+
+    // Turned off: back to the behaviour without one.
+    space_manager_enabled(&rig, false, "sm-off").await;
+    let refused = rig.core.orchestrator_wakes.report_to_parent(&manager, "PROJ-A after").await.unwrap_err();
+    assert!(refused.contains("archived"), "{refused}");
+    assert!(reports_seen(&rig, &sm).iter().all(|r| !r.contains("PROJ-A after")));
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn worker_event_never_reaches_space_manager() {
+    // REQ-50
+    let (rig, manager) = lead_rig().await;
+    let sm = live_space_manager(&rig).await;
+    let slice = lead_item(&rig, "Slice", None, json!({})).await;
+    let lead = start_lead(&rig, &slice, "lead", Some(&manager)).await.unwrap();
+    let leaf = lead_item(&rig, "Leaf", Some(&slice), json!({})).await;
+    let leaf_worker = start_worker(&rig, &leaf, "leaf", &lead).await.unwrap();
+    let plain = lead_item(&rig, "Plain", None, json!({})).await;
+    let plain_worker = start_worker(&rig, &plain, "plain", &manager).await.unwrap();
+    rig.core.orchestrator_wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
+    let workers = [&leaf_worker, &plain_worker];
+    for worker in workers {
+        rig.core.orchestrator_wakes.report_to_parent(worker, "LEAF-NOISE tests green").await.unwrap();
+        rig.core.orchestrator_wakes.ingest_sessions(&[leaf_session(worker, mast_proto::SessionStatus::Errored)]).await;
+    }
+    // Even with every role above them archived, nothing falls through.
+    for chat in [&lead, &manager] {
+        rig.core.workspace.set_chat_archived(chat, true).unwrap();
+    }
+    wake_pass(&rig).await;
+    for worker in workers {
+        let _ = rig.core.orchestrator_wakes.report_to_parent(worker, "LEAF-NOISE again").await;
+        rig.core.orchestrator_wakes.ingest_sessions(&[leaf_session(worker, mast_proto::SessionStatus::Idle)]).await;
+        rig.core.orchestrator_wakes.ingest_sessions(&[leaf_session(worker, mast_proto::SessionStatus::Errored)]).await;
+    }
+    for worker in workers {
+        assert_manager_hears_nothing_of(&rig, &sm, worker);
+    }
+    // Its own child's turn ends and errors do not wake it either.
+    let helper = launch(&rig, &params(&rig, "sm-helper", "Space Manager helper")).await.unwrap().chat_id;
+    rig.core.workspace.set_chat_parent(&helper, Some(&sm), "user", 1).unwrap();
+    rig.core.orchestrator_wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
+    for status in [mast_proto::SessionStatus::Working, mast_proto::SessionStatus::Idle, mast_proto::SessionStatus::Errored] {
+        rig.core.orchestrator_wakes.ingest_sessions(&[leaf_session(&helper, status)]).await;
+    }
+    assert_manager_hears_nothing_of(&rig, &sm, &helper);
+    rig.core.shutdown().await;
+}
+
+/// A started Mast Manager on this device, known to the wake router.
+async fn live_mast_manager(rig: &Rig) -> String {
+    rig.client.call(methods::SET_MAST_MANAGER_ENABLED, json!({ "enabled": true })).await.unwrap();
+    let started = rig.client.call(methods::START_MAST_MANAGER, json!({ "idempotencyKey": "mm-digests" })).await.unwrap();
+    let mm = started["assistant"]["chatId"].as_str().unwrap().to_owned();
+    rig.core.orchestrator_wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
+    mm
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mast_manager_digest_routing_with_and_without_space_managers() {
+    // C2 (P2)
+    let (rig, manager) = lead_rig().await;
+    let wakes = &rig.core.orchestrator_wakes;
+    wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
+    // No Mast Manager, no Space Manager: nothing changes.
+    let refused = wakes.report_to_parent(&manager, "PROJ-A before").await.unwrap_err();
+    assert!(refused.contains("no parent chat"), "{refused}");
+
+    // No Space Manager: the project Manager's digest goes to the Mast Manager.
+    let mm = live_mast_manager(&rig).await;
+    let sent = wakes.report_to_parent(&manager, "PROJ-A to the Mast Manager").await.unwrap();
+    assert_eq!((sent.parent_chat_id.as_str(), sent.delivery.as_str()), (mm.as_str(), "queuedForParent"));
+    let header = format!("[Project digest, manager, project {}, chat {manager}] status: InProgress", rig.item);
+    let held = held_reports(&rig, &mm);
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert!(held[0].starts_with(&header), "{}", held[0]);
+    // Bounded, and the newer digest replaces the older.
+    let long = format!("PROJ-A long\n{}", "detail ".repeat(3_000));
+    assert!(wakes.report_to_parent(&manager, &long).await.unwrap().truncated);
+    let held = held_reports(&rig, &mm);
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert!(mast_proto::approx_tokens(&held[0]) <= mast_proto::MAX_LEAD_DIGEST_TOKENS);
+
+    // Worker and Lead reports never reach it.
+    let slice = lead_item(&rig, "Slice", None, json!({})).await;
+    let lead = start_lead(&rig, &slice, "lead", Some(&manager)).await.unwrap();
+    let plain = lead_item(&rig, "Plain", None, json!({})).await;
+    let worker = start_worker(&rig, &plain, "plain", &manager).await.unwrap();
+    wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
+    assert_eq!(wakes.report_to_parent(&lead, "LEAD-NOTE slice green").await.unwrap().parent_chat_id, manager);
+    assert_eq!(wakes.report_to_parent(&worker, "WORKER-NOTE tests green").await.unwrap().parent_chat_id, manager);
+    assert!(reports_seen(&rig, &mm).iter().all(|r| !r.contains("LEAD-NOTE") && !r.contains("WORKER-NOTE")));
+
+    // With a Space Manager: projects report to it, and it reports to the
+    // Mast Manager as one bounded digest per Space.
+    let sm = live_space_manager(&rig).await;
+    let sent = wakes.report_to_parent(&manager, "PROJ-A to the Space Manager").await.unwrap();
+    assert_eq!(sent.parent_chat_id, sm);
+    assert!(reports_seen(&rig, &mm).iter().all(|r| !r.contains("PROJ-A to the Space Manager")));
+    let turns_before = rig.mock.turns().len();
+    let sent = wakes.report_to_parent(&sm, "SPACE-FIRST weekly").await.unwrap();
+    assert_eq!((sent.parent_chat_id.as_str(), sent.delivery.as_str()), (mm.as_str(), "queuedForParent"));
+    wakes.report_to_parent(&sm, &format!("SPACE-SECOND weekly\n{}", "detail ".repeat(3_000))).await.unwrap();
+    let from_sm: Vec<String> = held_reports(&rig, &mm).into_iter().filter(|r| r.contains(&format!("chat {sm}]"))).collect();
+    assert_eq!(from_sm.len(), 1, "the newer Space digest replaces the older: {from_sm:?}");
+    assert!(from_sm[0].starts_with(&format!("[Project digest, spaceManager, project {SPACE}, chat {sm}]")), "{}", from_sm[0]);
+    assert!(from_sm[0].contains("SPACE-SECOND") && !from_sm[0].contains("SPACE-FIRST"), "{}", from_sm[0]);
+    assert!(mast_proto::approx_tokens(&from_sm[0]) <= mast_proto::MAX_LEAD_DIGEST_TOKENS);
+
+    // One wake carries the batch, after the window.
+    wakes.evaluate(&mm, false).await;
+    assert!(rig.mock.turns()[turns_before..].iter().all(|t| !t.prompt.contains("SPACE-SECOND")));
+    wakes.test_advance_clock(WAKE_WINDOW_MS + 1_000);
+    wakes.evaluate(&mm, false).await;
+    wait_for(|| rig.mock.turns().iter().any(|t| t.prompt.contains("SPACE-SECOND")), "the Mast Manager's wake").await;
+    settle(&rig, &mm).await;
+    wakes.evaluate(&mm, false).await;
+    let woken = rig.mock.turns()[turns_before..].iter().filter(|t| t.prompt.contains("SPACE-")).count();
+    assert_eq!(woken, 1, "one wake for the batch");
+    assert!(held_reports(&rig, &mm).is_empty());
+
+    // Turned off: back to the behaviour without one.
+    rig.client.call(methods::SET_MAST_MANAGER_ENABLED, json!({ "enabled": false })).await.unwrap();
+    assert!(wakes.report_to_parent(&sm, "SPACE-AFTER off").await.is_err());
+    space_manager_enabled(&rig, false, "sm-off").await;
+    assert!(wakes.report_to_parent(&manager, "PROJ-A after").await.is_err());
+    assert!(reports_seen(&rig, &mm).iter().all(|r| !r.contains("SPACE-AFTER") && !r.contains("PROJ-A after")));
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn space_manager_wakes_once_per_digest_batch() {
+    // REQ-51: two projects report within one window; one wake carries both.
+    let (rig, manager_a) = lead_rig().await;
+    let (_, manager_b) = second_project_manager(&rig, "project-b").await;
+    let sm = live_space_manager(&rig).await;
+    let turns_before = rig.mock.turns().len();
+    let wakes = &rig.core.orchestrator_wakes;
+    wakes.report_to_parent(&manager_a, "PROJ-A-FIRST draft").await.unwrap();
+    wakes.report_to_parent(&manager_b, "PROJ-B-ONLY merged").await.unwrap();
+    wakes.report_to_parent(&manager_a, "PROJ-A-SECOND release cut").await.unwrap();
+    let held = held_reports(&rig, &sm);
+    assert_eq!(held.len(), 2, "one digest per project: {held:?}");
+    assert!(held.iter().any(|r| r.contains("PROJ-A-SECOND")) && held.iter().any(|r| r.contains("PROJ-B-ONLY")));
+    assert!(held.iter().all(|r| !r.contains("PROJ-A-FIRST")), "replaced: {held:?}");
+    // Nothing is said inside the window.
+    wakes.evaluate(&sm, false).await;
+    assert!(rig.mock.turns()[turns_before..].iter().all(|t| !t.prompt.contains("PROJ-")));
+
+    wakes.test_advance_clock(WAKE_WINDOW_MS + 1_000);
+    wakes.evaluate(&sm, false).await;
+    wait_for(|| rig.mock.turns().iter().any(|t| t.prompt.contains("PROJ-A-SECOND")), "the Space Manager's wake").await;
+    settle(&rig, &sm).await;
+    wakes.evaluate(&sm, false).await;
+    let turns = rig.mock.turns();
+    let woken: Vec<_> = turns[turns_before..].iter().filter(|t| t.prompt.contains("PROJ-")).collect();
+    assert_eq!(woken.len(), 1, "one wake for the batch");
+    assert!(woken[0].prompt.contains("PROJ-B-ONLY"), "{}", woken[0].prompt);
+    assert!(!woken[0].prompt.contains("PROJ-A-FIRST"), "{}", woken[0].prompt);
+    assert!(held_reports(&rig, &sm).is_empty());
+
+    // Coalescing: Done holds if either digest said it; the newest blockers win.
+    let done = mast_proto::ReportCompletion { tested_sha: "abcdef1".into(), evidence: "tests green".into(), ..Default::default() };
+    wakes.report_to_parent_with(&manager_b, "PROJ-B shipped\nBlocker: old CI red", Some(&done)).await.unwrap();
+    wakes.report_to_parent(&manager_b, "PROJ-B follow-up\nBlocker: keys pending").await.unwrap();
+    let held = held_reports(&rig, &sm);
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert!(held[0].lines().next().unwrap().ends_with("status: Done"), "{}", held[0]);
+    assert!(held[0].contains("\nBlocker: keys pending") && !held[0].contains("old CI red"), "{}", held[0]);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn space_manager_is_nudged_once_when_its_status_is_stale_and_the_space_moved() {
+    use mast_engine::orchestrator_wakes::SPACE_STATUS_NUDGE_MS;
+    let (rig, manager) = lead_rig().await;
+    let sm = live_space_manager(&rig).await;
+    let wakes = &rig.core.orchestrator_wakes;
+    // Held or delivered, by id: a delivered nudge still counts.
+    let held_nudges = || {
+        let status = wakes.status(&sm);
+        let ids: std::collections::HashSet<String> = status
+            .held
+            .iter()
+            .chain(&status.recent)
+            .filter(|e| e.summary.contains("Space status is more than 24 h old"))
+            .map(|e| e.id.clone())
+            .collect();
+        ids.len()
+    };
+    // A fresh status: activity does not nudge.
+    let status = json!({ "updatedAtMs": chrono::Utc::now().timestamp_millis(), "summary": "One project moving" }).to_string();
+    role_tool(&rig, &sm, "sm-status", "artifact_publish",
+        json!({ "title": "Space status", "role": "space-status", "content": status, "idempotencyKey": "space-status" })).await.unwrap();
+    wakes.test_advance_clock(1_000);
+    wakes.report_to_parent(&manager, "PROJ-A moved").await.unwrap();
+    wakes.nudge_stale_space_statuses().await;
+    assert_eq!(held_nudges(), 0, "the status is fresh");
+
+    // Past 24 h with activity since the status: exactly one nudge.
+    wakes.test_advance_clock(SPACE_STATUS_NUDGE_MS + 60_000);
+    wakes.nudge_stale_space_statuses().await;
+    wakes.nudge_stale_space_statuses().await;
+    assert_eq!(held_nudges(), 1);
+    // More activity, but within 24 h of the nudge: none.
+    wakes.test_advance_clock(60_000);
+    wakes.report_to_parent(&manager, "PROJ-A moved again").await.unwrap();
+    wakes.nudge_stale_space_statuses().await;
+    assert_eq!(held_nudges(), 1);
+    // 24 h later, with that activity since the nudge: one more.
+    wakes.test_advance_clock(SPACE_STATUS_NUDGE_MS);
+    wakes.nudge_stale_space_statuses().await;
+    assert_eq!(held_nudges(), 2);
+    // Idle for another day: an idle Space is never nudged.
+    wakes.test_advance_clock(SPACE_STATUS_NUDGE_MS + 60_000);
+    wakes.nudge_stale_space_statuses().await;
+    assert_eq!(held_nudges(), 2);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_space_manager_publishes_the_space_status() {
+    let (rig, manager) = lead_rig().await;
+    let sm = live_space_manager(&rig).await;
+    let status = json!({
+        "updatedAtMs": 1_700_000_000_000_i64, "summary": "Two projects moving",
+        "asks": [{ "topic": "release", "title": "Approve the release", "dedupeKey": "release-1", "futureField": 1 }],
+        "projects": [{ "itemId": rig.item, "name": "Project A", "coordination": "manager", "state": "active", "done": 1, "total": 3 }],
+    })
+    .to_string();
+    let args = |content: &str| json!({ "title": "Space status", "role": "space-status", "content": content, "idempotencyKey": "space-status" });
+    let published = role_tool(&rig, &sm, "sm-status", "artifact_publish", args(&status)).await.unwrap();
+    assert!(published.to_string().contains("artifactId"), "{published}");
+    let refused = role_tool(&rig, &manager, "mgr-status", "artifact_publish", args(&status)).await.unwrap_err();
+    assert!(refused.contains("only this Space's Space Manager"), "{refused}");
+    let bad = role_tool(&rig, &sm, "sm-bad", "artifact_publish", args("{\"updatedAtMs\":0}")).await.unwrap_err();
+    assert!(bad.contains("updatedAtMs"), "{bad}");
+    // A time more than 5 minutes ahead would hold off the stale-status nudge.
+    let ahead = json!({ "updatedAtMs": chrono::Utc::now().timestamp_millis() + 10 * 60_000, "summary": "From the future" }).to_string();
+    let bad = role_tool(&rig, &sm, "sm-ahead", "artifact_publish", args(&ahead)).await.unwrap_err();
+    assert!(bad.contains("in the future"), "{bad}");
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_project_reporting_every_90_s_still_wakes_the_space_manager_within_the_window() {
+    let (rig, manager) = lead_rig().await;
+    let sm = live_space_manager(&rig).await;
+    let wakes = &rig.core.orchestrator_wakes;
+    let before = rig.mock.turns().len();
+    wakes.report_to_parent(&manager, "PROJ-TICK 0").await.unwrap();
+    wakes.test_advance_clock(90_000);
+    wakes.report_to_parent(&manager, "PROJ-TICK 1").await.unwrap();
+    // The replacing digest keeps the window the first one opened.
+    wakes.test_advance_clock(31_000);
+    wakes.evaluate(&sm, false).await;
+    wait_for(|| rig.mock.turns()[before..].iter().any(|t| t.prompt.contains("PROJ-TICK 1")), "a wake by 120 s").await;
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_duplicate_digest_leaves_the_held_one_in_place() {
+    let (rig, manager) = lead_rig().await;
+    let sm = live_space_manager(&rig).await;
+    let wakes = &rig.core.orchestrator_wakes;
+    // Start early in a 120 s dedupe bucket so the steps below share one.
+    let into = chrono::Utc::now().timestamp_millis().rem_euclid(WAKE_WINDOW_MS);
+    if into > WAKE_WINDOW_MS / 2 {
+        wakes.test_advance_clock(WAKE_WINDOW_MS - into + 1_000);
+    }
+    wakes.report_to_parent(&manager, "PROJ-DUP same").await.unwrap();
+    wakes.evaluate(&sm, true).await;
+    wait_for(|| rig.mock.turns().iter().any(|t| t.prompt.contains("PROJ-DUP same")), "the first digest delivered").await;
+    settle(&rig, &sm).await;
+    wakes.report_to_parent(&manager, "PROJ-DUP other").await.unwrap();
+    // Already delivered in this bucket: not held again, and the newer held digest stays.
+    wakes.report_to_parent(&manager, "PROJ-DUP same").await.unwrap();
+    let held = held_reports(&rig, &sm);
+    assert!(held.iter().any(|r| r.contains("PROJ-DUP other")), "{held:?}");
+    rig.core.shutdown().await;
+}
+
+/// A peer that holds the parent of `.0`.
+struct RemoteParent(String);
+
+impl mast_engine::peer_link::RemoteReportSink for RemoteParent {
+    fn report(&self, chat_id: &str, _title: Option<&str>, _text: &str) -> Option<Result<mast_proto::ReportToParentResult, String>> {
+        (chat_id == self.0).then(|| {
+            Ok(mast_proto::ReportToParentResult {
+                parent_chat_id: "peer:remote-boss".into(),
+                delivery: "queuedForPeer".into(),
+                held_reason: None,
+                next_delivery_at_ms: None,
+                truncated: false,
+            })
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_project_role_with_a_parent_on_another_device_still_digests_to_the_space_manager() {
+    let (rig, manager) = lead_rig().await;
+    let sm = live_space_manager(&rig).await;
+    let wakes = &rig.core.orchestrator_wakes;
+    let header = format!("[Project digest, manager, project {}, chat {manager}]", rig.item);
+    // A parent row on another device and no peer link: the digest alone.
+    rig.core.workspace.create_chat_with_parent("remote-boss", Some(SPACE), None, None, None, None).unwrap();
+    let local = rig.core.workspace.chat("remote-boss").unwrap().unwrap();
+    rig.core.workspace.import_chat_row(&mast_proto::Chat { device_id: "other-device".into(), ..local }).unwrap();
+    rig.core.workspace.set_chat_parent(&manager, Some("remote-boss"), "user", 1).unwrap();
+    wakes.ingest_chats(&rig.core.workspace.read_chats().unwrap()).await;
+    let sent = wakes.report_to_parent(&manager, "PROJ-R no link").await.unwrap();
+    assert_eq!(sent.parent_chat_id, sm);
+    assert!(reports_seen(&rig, &sm).iter().any(|r| r.starts_with(&header) && r.contains("PROJ-R no link")));
+    // Through a peer link: the peer gets the report and the Space Manager a copy.
+    wakes.set_remote_reports(Arc::new(RemoteParent(manager.clone())));
+    let sent = wakes.report_to_parent(&manager, "PROJ-R via peer").await.unwrap();
+    assert_eq!(sent.parent_chat_id, "peer:remote-boss");
+    assert!(reports_seen(&rig, &sm).iter().any(|r| r.starts_with(&header) && r.contains("PROJ-R via peer")));
+    let done = mast_proto::ReportCompletion { tested_sha: "abcdef1".into(), evidence: "green".into(), ..Default::default() };
+    wakes.report_to_parent_with(&manager, "PROJ-R peer done", Some(&done)).await.unwrap();
+    let held = reports_seen(&rig, &sm);
+    assert!(held.iter().any(|r| r.contains("PROJ-R peer done") && r.lines().next().unwrap().ends_with("status: Done")), "{held:?}");
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_space_manager_cannot_force_an_archive() {
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let sm = live_space_manager(&rig).await;
+    let helper = launch(&rig, &params(&rig, "sm-force-helper", "Space Manager helper")).await.unwrap().chat_id;
+    rig.core.workspace.set_chat_parent(&helper, Some(&sm), "user", 1).unwrap();
+    let refused = role_tool(&rig, &sm, "sm-force", mast_proto::agent_tools::tools::CHAT_ARCHIVE,
+        json!({ "chatId": helper, "force": true, "reason": "tidy" })).await.unwrap_err();
+    assert!(refused.contains("cannot force an archive"), "{refused}");
+    assert!(!rig.core.workspace.chat(&helper).unwrap().unwrap().archived);
+    rig.core.shutdown().await;
+}
+
+// Reviewer and Verifier item roles (T5b).
+#[path = "work_outline_launch/review_roles.rs"]
+mod review_roles;

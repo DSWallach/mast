@@ -296,9 +296,20 @@ impl AdminGrants {
         }
     }
 
+    /// An automatic save (expiry pruning): a no-op while the file could not
+    /// be read, so it is never replaced by the empty state loaded instead.
     fn persist(state: &State) {
         let grants: Vec<_> = state.grants.values().collect();
         if let Err(error) = state.store.save(grants) {
+            tracing::warn!(%error, "could not save admin grants");
+        }
+    }
+
+    /// A save the user asked for (grant, revoke): backs up an unreadable
+    /// file to `<name>.corrupt` first.
+    fn persist_user(state: &mut State) {
+        let grants: Vec<_> = state.grants.values().cloned().collect();
+        if let Err(error) = state.store.save_user(grants) {
             tracing::warn!(%error, "could not save admin grants");
         }
     }
@@ -328,7 +339,7 @@ impl AdminGrants {
                 revision: Some(crate::new_id()),
             },
         );
-        Self::persist(&state);
+        Self::persist_user(&mut state);
         grant
     }
 
@@ -387,7 +398,7 @@ impl AdminGrants {
         let mut state = lock(&self.state);
         let had = state.grants.remove(chat_id).is_some();
         if had {
-            Self::persist(&state);
+            Self::persist_user(&mut state);
         }
         had
     }
@@ -701,6 +712,12 @@ impl AdminGrants {
 /// attributed, never as the user.
 pub fn attribution(chat_title: &str) -> String {
     format!("by admin chat {chat_title} (granted by Mikey)")
+}
+
+/// "Space Manager <title>": how a Space Manager's outline changes are
+/// attributed. The role is the user's choice for the Space, not a grant.
+pub fn space_manager_attribution(chat_title: &str) -> String {
+    format!("by Space Manager {chat_title}")
 }
 
 /// "project manager <title>": how a manager's outline changes are

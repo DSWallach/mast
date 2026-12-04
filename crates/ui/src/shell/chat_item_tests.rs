@@ -1061,6 +1061,7 @@ fn api_manager_stored_off(snapshot: &mut WorkOutlineSnapshot) {
         state: mast_proto::StandingRoleState::Idle,
         worker_model: None,
         read_only: Some(false),
+        disabled_at_ms: None,
     });
 }
 
@@ -1164,6 +1165,7 @@ fn a_chain_chip_toggles_its_entry_off_and_on_at_once(cx: &mut TestAppContext) {
             state: mast_proto::StandingRoleState::Idle,
             worker_model: None,
             read_only: None,
+            disabled_at_ms: None,
         });
     });
     assert!(has(vcx, "chat-item-manager-fallback-row:1. claude-code, claude-sonnet-5-5"));
@@ -1190,6 +1192,7 @@ fn manager_role_with_worker_model(worker_model: Option<mast_proto::StandingRoleM
             state: mast_proto::StandingRoleState::Idle,
             worker_model,
             read_only: None,
+            disabled_at_ms: None,
         });
     }
 }
@@ -1341,6 +1344,7 @@ fn the_settings_tab_manager_settings_follow_a_role_that_hands_off(cx: &mut TestA
             state: mast_proto::StandingRoleState::Idle,
             worker_model: None,
             read_only: Some(false),
+            disabled_at_ms: None,
         });
     });
     open_settings(&shell, vcx);
@@ -5565,4 +5569,20 @@ fn a_zero_count_appears_only_after_its_source_loaded(cx: &mut TestAppContext) {
     assert_eq!(stage_counts(&shell, vcx), loaded);
     assert!(!has(vcx, "tracker-pr-pending") && !has(vcx, "tracker-section-pr-details-unavailable"));
     assert!(has(vcx, "tracker-stage-Ready to merge-true"));
+}
+
+#[test]
+fn header_status_words_and_elapsed() {
+    use mast_proto::ChatIndicator;
+    let now = Utc::now();
+    let since = now - chrono::Duration::minutes(2);
+    assert_eq!(
+        super::chat_item_ui::header_status(ChatIndicator::Working, Some(since), now),
+        Some(("Working", Some("2m".to_owned())))
+    );
+    assert_eq!(
+        super::chat_item_ui::header_status(ChatIndicator::AwaitingInput, None, now),
+        Some(("Needs you", None))
+    );
+    assert_eq!(super::chat_item_ui::header_status(ChatIndicator::Idle, Some(since), now), None);
 }

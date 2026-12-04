@@ -277,6 +277,7 @@ pub(super) fn chat(id: &str, device_id: &str) -> Chat {
         scheduled_task: None,
         scheduled_task_info: None,
         standing_role_successor: None,
+        launch_role: None,
         hand_off_from: None,
         parent_chat_id: Some("parent-chat".into()),
         side_of: None,
@@ -310,6 +311,23 @@ fn scheduled_metadata_preserves_the_legacy_name() {
     doc.upsert_chat(&read).unwrap();
     assert_eq!(doc.chat("scheduled").unwrap().unwrap(), read);
     assert!(!doc.set_chat_scheduled_task_info("missing", &info).unwrap());
+}
+
+#[test]
+fn launch_role_reads_onto_the_chat_and_survives_an_upsert() {
+    let mut doc = RegistryDoc::new("dev-a");
+    doc.upsert_chat(&chat("review", "dev-a")).unwrap();
+    // A row written before roles were stored has none.
+    assert_eq!(doc.chat("review").unwrap().unwrap().launch_role, None);
+    assert!(doc.set_chat_launch_role_if_absent("review", "reviewer").unwrap());
+    let read = doc.chat("review").unwrap().unwrap();
+    assert_eq!(read.launch_role, Some(mast_proto::LaunchRole::Reviewer));
+    // A full-row upsert of a copy without the role leaves the engine's marker.
+    doc.upsert_chat(&chat("review", "dev-a")).unwrap();
+    assert_eq!(
+        doc.chat("review").unwrap().unwrap().launch_role,
+        Some(mast_proto::LaunchRole::Reviewer)
+    );
 }
 
 #[test]
@@ -352,6 +370,42 @@ fn hand_off_chat_children_records_provenance_and_replays() {
     assert_eq!(archived.parent_chat_id.as_deref(), Some("destination"));
     let provenance = doc.overlay_row(KIND_CHATS, "destination").unwrap().fields["orchestratorHandOff"].clone();
     assert_eq!(provenance["at"], 123);
+}
+
+// Two chats with no Space on one device hand off (the Mast Manager); an
+// empty Space id counts as none. Another device, or one chat in a Space,
+// still refuses.
+#[test]
+fn hand_off_chat_children_between_spaceless_chats_on_one_device() {
+    let mut doc = RegistryDoc::new("dev-a");
+    for (id, space, device) in [("mm", None, "dev-a"), ("mm-next", Some(""), "dev-a"), ("away", None, "dev-b"), ("spaced", Some("space"), "dev-a")] {
+        let mut row = chat(id, device);
+        row.space_id = space.map(str::to_owned);
+        doc.upsert_chat(&row).unwrap();
+    }
+    assert_eq!(doc.hand_off_chat_children("mm", "mm-next", "mm", 1).unwrap(), (Vec::new(), false));
+    assert_eq!(doc.hand_off_chat_children("mm-next", "away", "mm-next", 2).unwrap_err(), "chats must belong to the same Space");
+    assert_eq!(doc.hand_off_chat_children("mm-next", "spaced", "mm-next", 3).unwrap_err(), "chats must belong to the same Space");
+}
+
+#[test]
+fn completion_reparent_moves_children_up_without_provenance_and_is_idempotent() {
+    let mut doc = chain_doc(&[("mgr", None, false), ("role", Some("mgr"), false), ("w1", Some("role"), false), ("w2", Some("role"), false)]);
+    let moved = doc.reparent_chat_children("role", "mgr");
+    assert_eq!(moved.len(), 2);
+    for id in ["w1", "w2"] {
+        assert_eq!(doc.chat(id).unwrap().unwrap().parent_chat_id.as_deref(), Some("mgr"));
+    }
+    assert!(doc.overlay_row(KIND_CHATS, "mgr").is_none_or(|row| !row.fields.contains_key("orchestratorHandOff")));
+    assert!(doc.reparent_chat_children("role", "mgr").is_empty(), "a repeat finds nothing under the role");
+    assert!(doc.reparent_chat_children("mgr", "mgr").is_empty());
+}
+
+#[test]
+fn completion_reparent_to_a_missing_target_moves_nothing() {
+    let mut doc = chain_doc(&[("role", None, false), ("w1", Some("role"), false)]);
+    assert!(doc.reparent_chat_children("role", "nobody").is_empty());
+    assert_eq!(parent_of(&doc, "w1").as_deref(), Some("role"));
 }
 
 /// Chats `ids` in one Space on `dev-a`, each `(id, parent, archived)`.
@@ -488,7 +542,7 @@ fn hand_off_chat_children_refuses_archived_cross_space_and_child() {
 
 /// A registry with one Space on `dev-a`, a work item to scope roles to, and
 /// the given chats in that Space. Returns the doc and the item id.
-fn role_doc(ids: &[&str]) -> (RegistryDoc, String) {
+pub(super) fn role_doc(ids: &[&str]) -> (RegistryDoc, String) {
     use mast_proto::work_outline::{
         CreateWorkItemParams, WorkOutlineActor, WorkOutlineActorKind, WorkOutlineMutation,
         WorkOutlinePlacement,
@@ -525,6 +579,31 @@ fn role_doc(ids: &[&str]) -> (RegistryDoc, String) {
         doc.upsert_chat(&row).unwrap();
     }
     (doc, item)
+}
+
+#[test]
+fn the_completion_marker_is_set_once_and_survives_a_holder_rotation() {
+    let (mut doc, item) = role_doc(&["first", "second"]);
+    doc.adopt_standing_role(StandingRoleKind::Manager, &item, "first", &[]).unwrap();
+    assert!(!doc.standing_role_completion_notified(StandingRoleKind::Manager, &item));
+    doc.set_standing_role_completion_notified(StandingRoleKind::Manager, &item, true).unwrap();
+    doc.set_standing_role_completion_notified(StandingRoleKind::Manager, &item, true).unwrap();
+    assert!(doc.standing_role_completion_notified(StandingRoleKind::Manager, &item));
+    assert!(doc.set_standing_role_completion_notified(StandingRoleKind::Lead, &item, true).is_err(), "no such role");
+    doc.set_standing_role_completion_notified(StandingRoleKind::Manager, &item, false).unwrap();
+    assert!(!doc.standing_role_completion_notified(StandingRoleKind::Manager, &item), "a reopened item clears it");
+}
+
+#[test]
+fn adopting_a_vacated_role_clears_the_completion_marker() {
+    let (mut doc, item) = role_doc(&["first"]);
+    // A settings write leaves a role row with no holder.
+    doc.set_manager_read_only(&item, false, "op-read-only").unwrap();
+    assert_eq!(doc.standing_role_chat(StandingRoleKind::Manager, &item), None);
+    doc.set_standing_role_completion_notified(StandingRoleKind::Manager, &item, true).unwrap();
+    doc.adopt_standing_role(StandingRoleKind::Manager, &item, "first", &[]).unwrap();
+    assert_eq!(doc.standing_role_chat(StandingRoleKind::Manager, &item).as_deref(), Some("first"));
+    assert!(!doc.standing_role_completion_notified(StandingRoleKind::Manager, &item), "the new holder is told again");
 }
 
 #[test]
@@ -1078,9 +1157,9 @@ fn standing_role_rows_tolerate_newer_peers() {
     doc.write(KIND_STANDING_ROLES, &format!("manager:{item}"), OpKind::Update, fields([("futureField", json!(1))]));
     doc.write(
         KIND_STANDING_ROLES,
-        "reviewer:project",
+        "auditor:project",
         OpKind::Upsert,
-        fields([("id", json!("reviewer:project")), ("role", json!("reviewer")), ("scopeItemId", json!("project"))]),
+        fields([("id", json!("auditor:project")), ("role", json!("auditor")), ("scopeItemId", json!("project"))]),
     );
     let roles = doc.standing_roles();
     assert_eq!(roles.len(), 1);

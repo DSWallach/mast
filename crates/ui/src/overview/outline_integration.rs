@@ -88,6 +88,8 @@ impl Overview {
                 compact_single_chat: false,
                 // Likewise: the view applies the setting to its own pins.
                 pinned_always_visible: false,
+                // Likewise: the view applies the setting itself.
+                combine_role_with_item: false,
             },
         };
         self.outline
@@ -572,6 +574,12 @@ impl Overview {
                 });
                 self.open_chat_panel(chat_id, cx);
             }
+            DetailsExit::OpenRoleDetails(chat_id) => {
+                self.apply_details_exit(DetailsExit::OpenFullChat(chat_id), cx);
+                if let Some(shell) = self.shell.upgrade() {
+                    cx.defer(move |cx| shell.update(cx, |shell, cx| shell.open_details_tab(cx)));
+                }
+            }
             DetailsExit::OpenTracker(chat_id) => {
                 self.close_work_item_details(cx);
                 if let Some(shell) = self.shell.upgrade() {
@@ -653,6 +661,12 @@ impl Overview {
                 this.outline.update(cx, |outline, cx| {
                     outline.reassociate_chat(space_id, chat_id, work_item_id.clone(), cx)
                 });
+            }
+            DetailsEvent::SetRole { space_id, item_id, choice } => {
+                let (space_id, item_id, choice) = (space_id.clone(), item_id.clone(), *choice);
+                this.shell
+                    .update(cx, |shell, cx| shell.open_set_role(&space_id, &item_id, choice, cx))
+                    .ok();
             }
             DetailsEvent::StartChat { space_id, item_id } => {
                 if let Err(notice) = this.start_chat_for_item(space_id.clone(), item_id.clone(), cx)
@@ -920,7 +934,7 @@ impl Overview {
             let row = (self.view_mode == OverviewMode::Outline)
                 .then(|| self.outline.read(cx).selected_row())
                 .flatten()?;
-            if let Some(manager) = row.manager() {
+            if let Some(manager) = row.role() {
                 return manager.chat_id.clone();
             }
             row.open_chat()

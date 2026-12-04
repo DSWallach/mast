@@ -122,6 +122,7 @@ impl WorkItemDetails {
     /// Cancel: discard the draft (an explicit action; no confirmation).
     pub(crate) fn cancel_instruction(&mut self, cx: &mut Context<Self>) {
         self.instruction_draft = None;
+        self.clear_shared_draft(cx);
         self.instructions_error = None;
         cx.notify();
     }
@@ -1191,6 +1192,7 @@ impl WorkItemDetails {
         let templates = self.render_templates_section(&snapshot, theme, cx);
         let friction = self.render_friction_section(theme, cx);
         let approval_rules = self.render_approval_rules(&snapshot, theme, cx);
+        let space_manager = self.render_space_manager_section(&snapshot, theme, cx);
         let attention = section_group(
             "details-group-attention",
             "Attention",
@@ -1232,6 +1234,8 @@ impl WorkItemDetails {
             vec![one(Some(linear)), one(Some(pr_sync))],
             theme,
         );
+        // Roles stays last (D-52), after every other group.
+        let roles = section_group("details-group-roles", "Roles", vec![one(Some(space_manager))], theme);
         frame.child(header).child(
             crate::components::outline_details_body(theme)
                 .debug_selector(|| "space-root-details".into())
@@ -1240,8 +1244,39 @@ impl WorkItemDetails {
                 .children(instruction_group)
                 .children(automation)
                 .children(models_review)
-                .children(integrations),
+                .children(integrations)
+                .children(roles),
         )
+    }
+
+    /// Space settings → Roles → Space Manager: the on/off row, its chat, the
+    /// latest Space status and "Skip bulk confirmation". The card entity
+    /// lives on the panel so it keeps its state across redraws.
+    fn render_space_manager_section(
+        &mut self,
+        snapshot: &mast_proto::WorkOutlineSnapshot,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let summary = crate::settings::space_manager::summary(snapshot);
+        let chip = crate::components::SummaryChip::neutral(if summary.enabled { "on" } else { "off" }.to_owned());
+        self.section("space-manager", "Space Manager", vec![chip], false, theme, cx, |this, cx| {
+            let current = this
+                .space_manager_card
+                .as_ref()
+                .filter(|card| card.read(cx).space_id() == this.space_id)
+                .cloned();
+            let card = current.unwrap_or_else(|| {
+                let (state, shell, space_id) = (this.state.clone(), this.shell.clone(), this.space_id.clone());
+                let card = cx.new(|cx| crate::settings::space_manager::SpaceManagerSettings::new(state, shell, space_id, cx));
+                this.space_manager_card = Some(card.clone());
+                card
+            });
+            div()
+                .debug_selector(|| "space-root-space-manager".into())
+                .child(card)
+                .into_any_element()
+        })
     }
 }
 

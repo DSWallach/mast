@@ -496,6 +496,26 @@ fn space_role_defaults_mirror_the_legacy_fields_both_ways() {
     assert!(after.role_model_defaults.get(LaunchRole::Worker).is_none_or(|s| s.effort.is_inherit()));
 }
 
+/// The legacy window cell reads the built-in size whether or not anyone saved
+/// it, so a saved built-in size lives in the role's own cell, where the panel
+/// can tell it from a Space where nobody set one. The legacy cell still reads
+/// that size, as older builds see it.
+#[test]
+fn a_saved_built_in_worker_window_is_kept_apart_from_an_unset_one() {
+    use mast_proto::{FieldSetting, LaunchRole};
+    let mut doc = doc();
+    let user = WorkOutlineActorKind::User;
+    let settings = |doc: &RegistryDoc| snap(doc).space_settings;
+    assert!(settings(&doc).role_model_defaults.get(LaunchRole::Worker).is_none(), "nothing saved yet");
+    role_default(&mut doc, user, None, LaunchRole::Worker, |p| p.context_window = Some(FieldSetting::Value(200_000)), "win-200k").unwrap();
+    assert_eq!(settings(&doc).worker_context_window, Some(200_000));
+    assert_eq!(settings(&doc).role_model_defaults.get(LaunchRole::Worker).unwrap().context_window, FieldSetting::Value(200_000));
+    // Another size moves back to the legacy cell and releases the role's.
+    role_default(&mut doc, user, None, LaunchRole::Worker, |p| p.context_window = Some(FieldSetting::Value(500_000)), "win-500k").unwrap();
+    assert_eq!(settings(&doc).worker_context_window, Some(500_000));
+    assert!(settings(&doc).role_model_defaults.get(LaunchRole::Worker).is_none_or(|s| s.context_window.is_inherit()));
+}
+
 #[test]
 fn a_role_default_operation_applies_once_even_after_a_later_change() {
     use mast_proto::LaunchRole;
