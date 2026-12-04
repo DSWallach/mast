@@ -140,3 +140,23 @@ fn rows_survive_a_reload() {
     let reopened = RegistryDoc::from_bytes(&doc.to_bytes().unwrap(), "dev").unwrap();
     assert_eq!(reopened.briefing_row::<String>(KIND, "row").unwrap(), Some(big));
 }
+
+#[test]
+fn deleting_a_space_removes_its_settings_editions_and_parts() {
+    let mut doc = RegistryDoc::new("dev");
+    let index = |key: &str| BTreeMap::from([(INDEX_BRIEFING.to_owned(), Value::from(key))]);
+    doc.put_briefing_row(KIND_BRIEFING_SETTINGS, "space:sp", no_index(), &"settings").unwrap();
+    doc.put_briefing_row(KIND_BRIEFING_SETTINGS, "space:other", no_index(), &"settings").unwrap();
+    doc.put_briefing_row(KIND, "space:sp/2026-12-03", index("space:sp"), &"e".repeat(CHUNK_UNITS * 2)).unwrap();
+    doc.put_briefing_row(KIND, "space:other/2026-12-03", index("space:other"), &"o".repeat(CHUNK_UNITS * 2)).unwrap();
+    doc.delete_space("sp").unwrap();
+    for id in ["space:sp/2026-12-03", "space:sp/2026-12-03#0", "space:sp/2026-12-03#1"] {
+        assert_eq!(doc.row_state(KIND, id), RowState::Tombstoned, "{id}");
+    }
+    assert_eq!(doc.row_state(KIND_BRIEFING_SETTINGS, "space:sp"), RowState::Tombstoned);
+    assert_eq!(doc.row_state(KIND_BRIEFING_SETTINGS, "space:other"), RowState::Live);
+    for id in ["space:other/2026-12-03", "space:other/2026-12-03#0", "space:other/2026-12-03#1"] {
+        assert_eq!(doc.row_state(KIND, id), RowState::Live, "{id}");
+    }
+    assert_ops_fit(&doc);
+}

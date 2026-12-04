@@ -1332,6 +1332,9 @@ impl RegistryDoc {
         let item_ids: Vec<&str> = outline_keys.iter().filter_map(|(kind, id)| (*kind == work_outline::KIND_WORK_ITEMS).then_some(id.as_str())).collect();
         let inventory_ids = self.project_document_inventory_rows_of_space(space_id, &item_ids);
         let orchestration_ids = self.orchestration_state_rows_of_space(space_id);
+        // Its briefing settings and editions (bindings and feeds belong to
+        // their execution devices; see `briefing_rows_of_space`).
+        let briefing_keys = self.briefing_rows_of_space(space_id);
         let mut keys: Vec<(&str, &str)> = Vec::with_capacity(
             chat_ids.len() * 2 + pr_link_ids.len() + diff_target_ids.len() + outline_keys.len() + 1,
         );
@@ -1352,6 +1355,9 @@ impl RegistryDoc {
             keys.push((KIND_ORCHESTRATION_STATES, id));
         }
         for (kind, id) in &outline_keys {
+            keys.push((kind, id));
+        }
+        for (kind, id) in &briefing_keys {
             keys.push((kind, id));
         }
         keys.push((KIND_SPACES, space_id));

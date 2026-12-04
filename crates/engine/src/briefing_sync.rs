@@ -36,6 +36,7 @@ use serde_json::Value;
 
 use crate::briefing_feed::{self, ParsedReport, ReportContext};
 use crate::briefing_outcome::{self, OutcomeInput};
+use crate::briefing_rollup;
 use crate::workspace_host::WorkspaceHost;
 
 const HOUR_MS: i64 = 3_600_000;
@@ -47,7 +48,7 @@ const RETENTION_EVERY_MS: i64 = HOUR_MS;
 const READY_BY_CUTOFF_MINUTES: u32 = 12 * 60;
 /// Index field names on briefing rows.
 const IX_DEVICE: &str = "device";
-const IX_BRIEFING: &str = "briefing";
+const IX_BRIEFING: &str = mast_doc::registry::briefing_rows::INDEX_BRIEFING;
 const IX_DATE: &str = "date";
 /// Index value of a binding with no target.
 const NO_BRIEFING: &str = "none";
@@ -80,6 +81,8 @@ pub struct PassState {
     /// Settled Interactive runs' last messages by run id; a settled run's
     /// chat does not change.
     messages: HashMap<String, String>,
+    /// Goals lines of Manager status records by (artifact, revision).
+    goals: HashMap<(String, u32), Option<String>>,
     last_retention: i64,
 }
 
@@ -270,15 +273,27 @@ fn own_bindings(workspace: &WorkspaceHost) -> Vec<BriefingBinding> {
         .collect()
 }
 
+/// Whether the Space was deleted. A Space this device has not seen yet is
+/// absent, not deleted.
+fn space_deleted(workspace: &WorkspaceHost, space_id: &str) -> bool {
+    workspace.registry_row_state(mast_doc::registry::KIND_SPACES, space_id) == mast_doc::registry::RowState::Tombstoned
+}
+
 /// Refresh every existing binding of this device from its task; a task that
-/// is gone is marked deleted.
+/// is gone is marked deleted, and a binding to a deleted Space's briefing
+/// goes back to no briefing.
 fn refresh_bindings(workspace: &WorkspaceHost, tasks: &[ScheduledTask], now: i64, report: &mut PassReport) {
     let by_id: HashMap<&str, &ScheduledTask> = tasks.iter().map(|t| (t.id.as_str(), t)).collect();
     for old in own_bindings(workspace) {
-        let fresh = match by_id.get(old.task.task_id.as_str()) {
+        let mut fresh = match by_id.get(old.task.task_id.as_str()) {
             Some(task) => binding_for(task, &old),
             None => BriefingBinding { deleted: true, enabled: false, ..old.clone() },
         };
+        if let BindingTarget::Space { space_id, .. } = &fresh.target
+            && space_deleted(workspace, space_id)
+        {
+            fresh.target = BindingTarget::None;
+        }
         match put_binding(workspace, fresh, now) {
             Ok(true) => report.bindings += 1,
             Ok(false) => {}
@@ -286,6 +301,112 @@ fn refresh_bindings(workspace: &WorkspaceHost, tasks: &[ScheduledTask], now: i64
                 report.failed += 1;
                 tracing::warn!(task = %old.task.key(), %error, "briefing binding write failed");
             }
+        }
+    }
+}
+
+// ── The `Briefing` RPC ──────────────────────────────────────────────────────
+
+/// The scope a briefing key names, with a Space's home taken from its
+/// settings row, else the Space's owner device.
+fn scope_of_key(workspace: &WorkspaceHost, key: &str) -> Result<BriefingScope, String> {
+    if key == mast_proto::briefing::GLOBAL_BRIEFING_KEY {
+        return Ok(BriefingScope::Global);
+    }
+    let space_id = BriefingScope::space_id_from_key(key).ok_or_else(|| format!("unknown briefing {key:?}: use \"global\" or \"space:<id>\""))?;
+    if let Some(settings) = workspace.briefing_row::<BriefingSettings>(KIND_BRIEFING_SETTINGS, key)? {
+        return Ok(settings.scope);
+    }
+    let space = workspace
+        .read_spaces()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|s| s.id == space_id)
+        .ok_or_else(|| format!("no Space {space_id}"))?;
+    Ok(BriefingScope::Space { home_device_id: space.device_id, space_id: space.id })
+}
+
+/// Refuse settings that name a Space this device does not have, a missing
+/// home device, a zone that does not parse or a ready-by time past midnight.
+fn check_settings(workspace: &WorkspaceHost, settings: &BriefingSettings) -> Result<(), String> {
+    if let BriefingScope::Space { home_device_id, space_id } = &settings.scope {
+        if home_device_id.is_empty() {
+            return Err("a Space briefing needs its home device".into());
+        }
+        let spaces = workspace.read_spaces().map_err(|e| e.to_string())?;
+        if !spaces.iter().any(|s| &s.id == space_id) {
+            return Err(format!("no Space {space_id}"));
+        }
+    }
+    if let Some(zone) = settings.timezone.as_deref()
+        && parse_tz(Some(zone)).is_none()
+    {
+        return Err(format!("unknown time zone {zone:?}"));
+    }
+    if settings.ready_by_minutes.is_some_and(|m| m >= 24 * 60) {
+        return Err("readyByMinutes must be under 1440".into());
+    }
+    Ok(())
+}
+
+fn json<T: serde::Serialize>(value: &T) -> Result<Value, String> {
+    serde_json::to_value(value).map_err(|e| e.to_string())
+}
+
+/// Answer one `Briefing` request. `tasks` reads this device's scheduled
+/// tasks (only `setBinding` needs them). A binding is only ever written
+/// here, on an explicit request (D-82).
+pub fn handle_request(
+    workspace: &WorkspaceHost,
+    tasks: &dyn Fn() -> Result<Vec<ScheduledTask>, String>,
+    request: mast_proto::briefing::BriefingRequest,
+    now: i64,
+) -> Result<Value, String> {
+    use mast_proto::briefing::{BriefingBindingsReply, BriefingRequest, BriefingSettingsReply};
+    match request {
+        BriefingRequest::Settings { briefing } => {
+            let scope = scope_of_key(workspace, &briefing)?;
+            let stored: Option<BriefingSettings> = workspace.briefing_row(KIND_BRIEFING_SETTINGS, &scope.key())?;
+            let reply = BriefingSettingsReply {
+                stored: stored.is_some(),
+                settings: stored.unwrap_or_else(|| BriefingSettings::new(scope)),
+            };
+            json(&reply)
+        }
+        BriefingRequest::SetSettings { mut settings } => {
+            check_settings(workspace, &settings)?;
+            settings.updated_at = now;
+            workspace.put_briefing_row(KIND_BRIEFING_SETTINGS, &settings.scope.key(), BTreeMap::new(), &settings)?;
+            json(&BriefingSettingsReply { settings, stored: true })
+        }
+        BriefingRequest::SetBinding { task_id, target, after, always_full } => {
+            if let BindingTarget::Space { space_id, home_device_id } = &target {
+                if home_device_id.is_empty() {
+                    return Err("a Space target needs its home device".into());
+                }
+                if space_deleted(workspace, space_id)
+                    || !workspace.read_spaces().map_err(|e| e.to_string())?.iter().any(|s| &s.id == space_id)
+                {
+                    return Err(format!("no Space {space_id}"));
+                }
+            }
+            let me = workspace.device_id().to_owned();
+            let task = tasks()?
+                .into_iter()
+                .find(|t| t.id == task_id && t.device_id == me && !t.deleted)
+                .ok_or_else(|| format!("no scheduled task {task_id} on this device"))?;
+            json(&set_binding(workspace, &task, target, after, always_full, now)?)
+        }
+        BriefingRequest::Bindings { briefing } => {
+            let mut bindings: Vec<BriefingBinding> = workspace
+                .briefing_rows::<BriefingBinding>(KIND_BRIEFING_BINDING, |f| {
+                    briefing.as_deref().is_none_or(|key| field_is(f, IX_BRIEFING, key))
+                })
+                .into_iter()
+                .filter_map(|(_, row)| row.ok())
+                .collect();
+            bindings.sort_by(|a, b| a.task.cmp(&b.task));
+            json(&BriefingBindingsReply { bindings })
         }
     }
 }
@@ -819,6 +940,7 @@ pub fn assemble(input: &AssembleInput<'_>) -> BriefingEdition {
         space_status: None,
         asks,
         counts: EditionCounts::default(),
+        spaces: Vec::new(),
     };
     fit_edition(&mut edition);
     edition.counts = counts(&edition);
@@ -1006,6 +1128,11 @@ pub fn fit_edition(edition: &mut BriefingEdition) {
         }
     }
     while !edition_fits(edition) && edition.not_running.pop().is_some() {}
+    if !edition_fits(edition)
+        && let Some(status) = edition.space_status.as_mut()
+    {
+        status.project_lines.clear();
+    }
     while !edition_fits(edition) {
         let Some(dropped) = edition.sections.pop() else { break };
         edition.quiet.retain(|q| q != &dropped.task);
@@ -1133,7 +1260,7 @@ fn home_briefings(workspace: &WorkspaceHost) -> Vec<BriefingSettings> {
         .collect()
 }
 
-fn write_editions(workspace: &WorkspaceHost, sources: &Sources<'_>, now: i64, report: &mut PassReport) {
+fn write_editions(workspace: &WorkspaceHost, sources: &Sources<'_>, state: &mut PassState, now: i64, report: &mut PassReport) {
     for settings in home_briefings(workspace) {
         let scope = settings.scope.clone();
         let tz = parse_tz(settings.timezone.as_deref()).unwrap_or_else(local_tz);
@@ -1141,7 +1268,10 @@ fn write_editions(workspace: &WorkspaceHost, sources: &Sources<'_>, now: i64, re
         for date in [today - Duration::days(1), today] {
             let id = BriefingEdition::row_key(&scope, date);
             let stored: Option<BriefingEdition> = workspace.briefing_row(KIND_BRIEFING_EDITION, &id).ok().flatten();
-            let edition = assemble_from_registry(workspace, &scope, &settings, tz, date, &sources.required_actions, now);
+            let mut edition = assemble_from_registry(workspace, &scope, &settings, tz, date, &sources.required_actions, now);
+            if settings.include_space_status {
+                add_space_status(workspace, sources, state, &scope, tz, date == today, stored.as_ref(), &mut edition);
+            }
             if stored.is_none() && edition.sections.is_empty() && edition.not_running.is_empty() && edition.asks.is_empty() {
                 continue;
             }
@@ -1162,6 +1292,46 @@ fn write_editions(workspace: &WorkspaceHost, sources: &Sources<'_>, now: i64, re
     }
 }
 
+/// Add the Space status section (§8.4) to a Space edition. Today's edition
+/// reads the Space's Managers now; an earlier one keeps what it stored.
+#[allow(clippy::too_many_arguments)]
+fn add_space_status(
+    workspace: &WorkspaceHost,
+    sources: &Sources<'_>,
+    state: &mut PassState,
+    scope: &BriefingScope,
+    tz: Tz,
+    today: bool,
+    stored: Option<&BriefingEdition>,
+    edition: &mut BriefingEdition,
+) {
+    let BriefingScope::Space { space_id, .. } = scope else { return };
+    if today {
+        let cache = &mut state.goals;
+        let mut goals = |artifact_id: &str, revision: u32| -> Option<String> {
+            let key = (artifact_id.to_owned(), revision);
+            if let Some(hit) = cache.get(&key) {
+                return hit.clone();
+            }
+            let text = (sources.report)(artifact_id, revision)?;
+            let line = briefing_rollup::goals_line(&text);
+            if cache.len() > 500 {
+                cache.clear();
+            }
+            cache.insert(key, line.clone());
+            line
+        };
+        let Some(status) = briefing_rollup::read_space_status(workspace, space_id, &mut goals, tz) else { return };
+        briefing_rollup::apply_space_status(edition, status);
+    } else if let Some(stored) = stored {
+        briefing_rollup::carry_space_status(edition, stored, &sources.required_actions);
+    } else {
+        return;
+    }
+    fit_edition(edition);
+    edition.counts = counts(edition);
+}
+
 /// The Global edition for `date` (today in its zone when `None`), assembled
 /// on this device from Global-bound feeds. Never stored or synced.
 pub fn global_edition(workspace: &WorkspaceHost, date: Option<NaiveDate>, now: i64) -> BriefingEdition {
@@ -1169,12 +1339,15 @@ pub fn global_edition(workspace: &WorkspaceHost, date: Option<NaiveDate>, now: i
     let settings = settings_of(workspace, &scope).unwrap_or_else(|| BriefingSettings::new(scope.clone()));
     let tz = parse_tz(settings.timezone.as_deref()).unwrap_or_else(local_tz);
     let date = date.unwrap_or_else(|| date_in(now, tz));
-    assemble_from_registry(workspace, &scope, &settings, tz, date, &all_required_actions(workspace), now)
+    let mut edition = assemble_from_registry(workspace, &scope, &settings, tz, date, &all_required_actions(workspace), now);
+    briefing_rollup::roll_up(&mut edition, briefing_rollup::read_spaces(workspace, date, now));
+    edition
 }
 
 /// The Global edition as an agent in `space_id` may read it (until P4):
 /// only the sections, asks and not-running lines of tasks that run in that
-/// Space, with the whole edition's counts.
+/// Space and that Space's roll-up row, with the whole edition's section
+/// counts.
 pub fn global_edition_for_space(workspace: &WorkspaceHost, space_id: &str, date: Option<NaiveDate>, now: i64) -> BriefingEdition {
     let scope = BriefingScope::Global;
     let settings = settings_of(workspace, &scope).unwrap_or_else(|| BriefingSettings::new(scope.clone()));
@@ -1184,7 +1357,9 @@ pub fn global_edition_for_space(workspace: &WorkspaceHost, space_id: &str, date:
     let whole = assemble_from_registry(workspace, &scope, &settings, tz, date, &requests, now);
     let own = |b: &BriefingBinding| b.task_space_id.as_deref() == Some(space_id);
     let mut edition = assemble_bindings(workspace, &scope, &settings, tz, date, &requests, now, &own);
-    edition.counts = whole.counts;
+    let spaces = briefing_rollup::read_spaces(workspace, date, now).into_iter().filter(|s| s.space_id == space_id).collect();
+    briefing_rollup::roll_up(&mut edition, spaces);
+    edition.counts = EditionCounts { asks_open: edition.counts.asks_open, ..whole.counts };
     edition
 }
 
@@ -1250,6 +1425,7 @@ fn sweep(workspace: &WorkspaceHost, now: i64, report: &mut PassReport) {
             report.deleted += 1;
         }
     }
+    sweep_orphans(workspace, now, report);
     for settings in home_briefings_any(workspace) {
         let key = settings.scope.key();
         let Some((settings, today)) = settings_for(&key) else { continue };
@@ -1260,6 +1436,67 @@ fn sweep(workspace: &WorkspaceHost, now: i64, report: &mut PassReport) {
             if workspace.delete_briefing_row(KIND_BRIEFING_EDITION, &id) {
                 report.deleted += 1;
             }
+        }
+    }
+}
+
+/// Delete Space briefing rows that the retention sweep of a home device
+/// would never reach (the safe owner of each is documented per case):
+///
+/// - A deleted Space's settings and editions: any device. The deletes are
+///   idempotent tombstones, as in the work-outline orphan sweep, and the
+///   Space delete already cascaded them on the deleting device.
+/// - Editions whose briefing has no settings row: the device that wrote
+///   them (the edition's home device), or any device once that device is
+///   no longer registered. They go once past the default retention.
+///
+/// A briefing whose home moved keeps its settings row, so the new home's
+/// retention sweep already covers the old home's editions (it sweeps by
+/// briefing key, whoever wrote them).
+fn sweep_orphans(workspace: &WorkspaceHost, now: i64, report: &mut PassReport) {
+    let me = workspace.device_id().to_owned();
+    let devices: HashSet<String> = workspace.read_devices().unwrap_or_default().into_iter().map(|d| d.id).collect();
+    let settings: HashMap<String, BriefingSettings> = workspace
+        .briefing_rows::<BriefingSettings>(KIND_BRIEFING_SETTINGS, |_| true)
+        .into_iter()
+        .filter_map(|(id, row)| row.ok().map(|s| (id, s)))
+        .collect();
+    let mut delete = |kind: &str, id: &str, report: &mut PassReport| {
+        if workspace.delete_briefing_row(kind, id) {
+            report.deleted += 1;
+        }
+    };
+    for (id, s) in &settings {
+        if let BriefingScope::Space { space_id, .. } = &s.scope
+            && space_deleted(workspace, space_id)
+        {
+            delete(KIND_BRIEFING_SETTINGS, id, report);
+        }
+    }
+    // `briefingKey/date`
+    let editions: Vec<(String, String, NaiveDate)> = workspace
+        .briefing_row_ids(KIND_BRIEFING_EDITION, |_| true)
+        .into_iter()
+        .filter_map(|id| {
+            let (key, date) = id.rsplit_once('/')?;
+            let date = NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()?;
+            Some((id.clone(), key.to_owned(), date))
+        })
+        .collect();
+    let today = date_in(now, local_tz());
+    for (id, key, date) in editions {
+        let Some(space_id) = BriefingScope::space_id_from_key(&key) else { continue };
+        if space_deleted(workspace, space_id) {
+            delete(KIND_BRIEFING_EDITION, &id, report);
+            continue;
+        }
+        if settings.contains_key(&key) || !expired(date, today, Default::default()) {
+            continue;
+        }
+        let Ok(Some(edition)) = workspace.briefing_row::<BriefingEdition>(KIND_BRIEFING_EDITION, &id) else { continue };
+        let BriefingScope::Space { home_device_id: writer, .. } = &edition.briefing else { continue };
+        if *writer == me || !devices.contains(writer) {
+            delete(KIND_BRIEFING_EDITION, &id, report);
         }
     }
 }
@@ -1286,7 +1523,7 @@ pub fn run_pass(workspace: &WorkspaceHost, sources: &Sources<'_>, state: &mut Pa
     }
     refresh_bindings(workspace, &sources.tasks, now, &mut report);
     write_feeds(workspace, sources, state, now, &mut report);
-    write_editions(workspace, sources, now, &mut report);
+    write_editions(workspace, sources, state, now, &mut report);
     if now - state.last_retention >= RETENTION_EVERY_MS {
         state.last_retention = now;
         sweep(workspace, now, &mut report);

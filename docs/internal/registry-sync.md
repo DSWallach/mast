@@ -199,6 +199,23 @@ the Space's home device. The Global edition is assembled locally on each device
 and never stored. Feeds and editions past the briefing's retention (7, 30 or 90
 days, or forever) are deleted at most hourly by the device that wrote them.
 
+Deleting a Space tombstones its settings row and every edition head and part
+indexed `briefing == "space:<id>"` in the same transaction, and each device
+resets its own bindings to that Space to no briefing on its next pass. Rows a
+device misses (written by a peer after the delete arrived) are swept by any
+device once the Space row is tombstoned. An edition whose settings row is gone
+is swept after the default retention by the device that wrote it, or by any
+device once that writer is no longer registered. A moved home keeps the
+settings row, so the new home's retention sweep covers the old editions.
+
 **Edge precondition.** As with `chatPurges`, the deployed edge must accept and
 converge these unknown row kinds before `briefing-v1` is advertised. Until then
 the capability stays off and nothing in the UI writes settings.
+
+Protocol-level acceptance is covered by `briefing_rows_cross_the_room_and_reassemble`
+(`crates/sync/tests/registry_client.rs`): all four kinds, a chunked edition
+with its parts, through the mock room that shares `apply_op` with the edge
+mirror, every op under the 16,384-unit cap. The deployed TS edge is checked by
+the ignored `briefing_rows_converge_through_a_real_registry_do`
+(`crates/sync/tests/registry_edge.rs`, needs `MAST_EDGE_WS`); run it against
+the edge build before `briefing-v1` goes into `CURRENT`.

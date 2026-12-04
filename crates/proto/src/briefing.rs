@@ -651,6 +651,88 @@ pub struct BriefingEdition {
     pub asks: Vec<EditionAsk>,
     #[serde(default)]
     pub counts: EditionCounts,
+    /// Global only (§9.6): one row per opted-in Space. Never set on a
+    /// synced Space edition.
+    #[serde(default, deserialize_with = "lenient_vec", skip_serializing_if = "Vec::is_empty")]
+    pub spaces: Vec<GlobalSpaceRow>,
+}
+
+/// One Space's line in the Global edition (§9.6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalSpaceRow {
+    pub space_id: String,
+    #[serde(default)]
+    pub space_name: String,
+    #[serde(default)]
+    pub home_device_id: String,
+    #[serde(default)]
+    pub home_device_name: String,
+    /// The date of the edition the row was read from: the Global date, or
+    /// an earlier one when the home device is offline.
+    pub edition_date: NaiveDate,
+    /// The headline section's headline, else "N of M reported".
+    #[serde(default)]
+    pub line: String,
+    /// The keys of this Space's asks in the Global edition's `asks`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ask_keys: Vec<String>,
+    #[serde(default)]
+    pub counts: EditionCounts,
+    /// The home device is offline: the row shows its last edition's line.
+    #[serde(default)]
+    pub home_offline: bool,
+}
+
+// ── Engine RPC (`Briefing`) ─────────────────────────────────────────────────
+
+/// Requests of the `Briefing` RPC: read or change a briefing's settings, and
+/// set or clear a task's binding. Nothing is ever bound implicitly (D-82):
+/// a binding exists only after an explicit [`BriefingRequest::SetBinding`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum BriefingRequest {
+    /// The settings of `briefing` ("global" or "space:<id>"); the defaults
+    /// when no row is stored. Reply: [`BriefingSettingsReply`].
+    Settings { briefing: String },
+    /// Store `settings` (its scope names the row). Reply: [`BriefingSettingsReply`].
+    SetSettings { settings: BriefingSettings },
+    /// Bind a task on the answering device, or unbind it with
+    /// [`BindingTarget::None`]. Must reach the task's execution device.
+    /// Reply: the stored [`BriefingBinding`].
+    SetBinding {
+        task_id: String,
+        #[serde(default)]
+        target: BindingTarget,
+        #[serde(default)]
+        after: Vec<TaskRef>,
+        #[serde(default)]
+        always_full: bool,
+    },
+    /// Every binding row (any device), or those feeding `briefing`.
+    /// Reply: [`BriefingBindingsReply`].
+    Bindings {
+        #[serde(default)]
+        briefing: Option<String>,
+    },
+}
+
+/// Reply to [`BriefingRequest::Settings`] and [`BriefingRequest::SetSettings`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BriefingSettingsReply {
+    pub settings: BriefingSettings,
+    /// Whether a row is stored (false: `settings` are the defaults).
+    #[serde(default)]
+    pub stored: bool,
+}
+
+/// Reply to [`BriefingRequest::Bindings`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BriefingBindingsReply {
+    #[serde(default)]
+    pub bindings: Vec<BriefingBinding>,
 }
 
 impl BriefingEdition {
@@ -1016,7 +1098,62 @@ mod tests {
                 },
             ],
             counts: EditionCounts { reported: 1, failed: 0, late: 0, missing: 0, partial: 1, asks_open: 0 },
+            spaces: vec![],
         };
         round_trip(&edition);
+        let global = BriefingEdition {
+            briefing: BriefingScope::Global,
+            spaces: vec![GlobalSpaceRow {
+                space_id: "sp".into(),
+                space_name: "Work".into(),
+                home_device_id: "dev-a".into(),
+                home_device_name: "Laptop".into(),
+                edition_date: date(),
+                line: "2 of 3 reported".into(),
+                ask_keys: vec!["k1".into()],
+                counts: EditionCounts { reported: 2, ..Default::default() },
+                home_offline: true,
+            }],
+            ..edition
+        };
+        round_trip(&global);
+        let wire = serde_json::to_value(&global).unwrap();
+        assert_eq!(wire["spaces"][0]["homeOffline"], json!(true));
+        // A malformed row is skipped, not fatal.
+        let mut lenient = wire.clone();
+        lenient["spaces"] = json!([{"spaceName": "no id"}, wire["spaces"][0].clone()]);
+        let decoded: BriefingEdition = serde_json::from_value(lenient).unwrap();
+        assert_eq!(decoded.spaces.len(), 1);
+    }
+
+    #[test]
+    fn requests_decode() {
+        let request: BriefingRequest = serde_json::from_value(json!({
+            "action": "setBinding",
+            "taskId": "t1",
+            "target": {"kind": "space", "homeDeviceId": "dev-a", "spaceId": "sp"},
+        }))
+        .unwrap();
+        assert_eq!(
+            request,
+            BriefingRequest::SetBinding {
+                task_id: "t1".into(),
+                target: BindingTarget::Space { home_device_id: "dev-a".into(), space_id: "sp".into() },
+                after: vec![],
+                always_full: false,
+            }
+        );
+        let clear: BriefingRequest = serde_json::from_value(json!({"action": "setBinding", "taskId": "t1"})).unwrap();
+        assert!(matches!(clear, BriefingRequest::SetBinding { target: BindingTarget::None, .. }));
+        let settings: BriefingRequest = serde_json::from_value(json!({"action": "settings", "briefing": "global"})).unwrap();
+        assert_eq!(settings, BriefingRequest::Settings { briefing: "global".into() });
+        let set: BriefingRequest = serde_json::from_value(json!({
+            "action": "setSettings",
+            "settings": {"scope": {"kind": "space", "homeDeviceId": "dev-a", "spaceId": "sp"}, "enabled": true},
+        }))
+        .unwrap();
+        assert!(matches!(set, BriefingRequest::SetSettings { settings } if settings.enabled && settings.include_in_global));
+        let list: BriefingRequest = serde_json::from_value(json!({"action": "bindings"})).unwrap();
+        assert_eq!(list, BriefingRequest::Bindings { briefing: None });
     }
 }

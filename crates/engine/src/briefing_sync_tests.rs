@@ -486,6 +486,7 @@ fn an_edition_at_every_cap_fits_64_kb_and_the_edge_op_cap() {
         space_status: None,
         asks,
         counts: EditionCounts::default(),
+        spaces: vec![],
     };
     fit_edition(&mut edition);
     assert!(edition_bytes(&edition) <= limits::MAX_EDITION_BYTES, "{} bytes", edition_bytes(&edition));
@@ -703,4 +704,149 @@ async fn the_pass_has_work_only_with_own_bindings_or_a_home_briefing() {
     let (_dir, ws) = host();
     set_binding(&ws, &task("t1", "T", "0 6 * * *", "background"), BindingTarget::Global, vec![], false, 0).unwrap();
     assert!(has_briefing_work(&ws), "an own binding");
+}
+
+fn device_row(id: &str, name: &str, last_seen: i64) -> mast_proto::Device {
+    serde_json::from_value(json!({
+        "id": id, "name": name, "platform": "linux",
+        "lastSeenAt": Utc.timestamp_millis_opt(last_seen).unwrap().to_rfc3339(),
+    }))
+    .unwrap()
+}
+
+/// §9.6: an opted-in Space gets a Global row; an offline home shows its
+/// last edition, marked; a Space left out of Global, or turned off, has no
+/// row.
+#[tokio::test]
+async fn the_global_edition_rolls_up_opted_in_spaces() {
+    let (_dir, ws) = host();
+    let now = et("09:00");
+    for (id, name) in [("sp", "Mast"), ("sp2", "Notes"), ("sp3", "Hidden")] {
+        ws.create_space(id, "dev", &format!("/w/{id}"), Some(name.into()), false).unwrap();
+    }
+    ws.upsert_device_row(&device_row("home", "Desktop", now - 3_600_000));
+    let remote = BriefingScope::Space { home_device_id: "home".into(), space_id: "sp2".into() };
+    let mut s2 = BriefingSettings { enabled: true, ..BriefingSettings::new(remote.clone()) };
+    ws.put_briefing_row(KIND_BRIEFING_SETTINGS, &remote.key(), BTreeMap::new(), &s2).unwrap();
+    let old_date = date() - Duration::days(2);
+    let mut old = BriefingEdition { briefing: remote.clone(), edition_date: old_date, ..assemble_with(&[], &[], &[], now) };
+    old.counts.reported = 0;
+    let ix = index(&[(IX_BRIEFING, "space:sp2"), (IX_DATE, &date_key(old_date))]);
+    ws.put_briefing_row(KIND_BRIEFING_EDITION, &BriefingEdition::row_key(&remote, old_date), ix, &old).unwrap();
+    let hidden = BriefingScope::Space { home_device_id: "dev".into(), space_id: "sp3".into() };
+    let s3 = BriefingSettings { enabled: true, include_in_global: false, ..BriefingSettings::new(hidden.clone()) };
+    ws.put_briefing_row(KIND_BRIEFING_SETTINGS, &hidden.key(), BTreeMap::new(), &s3).unwrap();
+    ws.put_briefing_row(KIND_BRIEFING_SETTINGS, &space().key(), BTreeMap::new(), &settings()).unwrap();
+
+    let global = global_edition(&ws, Some(date()), now);
+    let rows: Vec<(&str, &str, bool, NaiveDate)> =
+        global.spaces.iter().map(|r| (r.space_id.as_str(), r.space_name.as_str(), r.home_offline, r.edition_date)).collect();
+    assert_eq!(rows, [("sp", "Mast", false, date()), ("sp2", "Notes", true, old_date)]);
+    assert_eq!(global.spaces[0].line, "No edition yet");
+    assert_eq!(global.spaces[1].home_device_name, "Desktop");
+    assert!(ws.briefing_row_ids(KIND_BRIEFING_EDITION, |f| field_is(f, IX_BRIEFING, "global")).is_empty());
+
+    // An agent in sp sees only sp's row.
+    let mine = global_edition_for_space(&ws, "sp", Some(date()), now);
+    assert_eq!(mine.spaces.iter().map(|r| r.space_id.as_str()).collect::<Vec<_>>(), ["sp"]);
+
+    // Turned off: no row.
+    s2.enabled = false;
+    ws.put_briefing_row(KIND_BRIEFING_SETTINGS, &remote.key(), BTreeMap::new(), &s2).unwrap();
+    assert_eq!(global_edition(&ws, Some(date()), now).spaces.len(), 1);
+}
+
+/// Deleting a Space removes its briefing rows and points its bindings back
+/// at no briefing; editions whose settings are gone are swept by the device
+/// that wrote them once past the default retention.
+#[tokio::test]
+async fn a_deleted_space_takes_its_briefing_rows_and_bindings_with_it() {
+    let (_dir, ws) = host();
+    let now = et("09:00");
+    ws.create_space("sp", "dev", "/w/sp", None, false).unwrap();
+    ws.create_space("sp9", "dev", "/w/sp9", None, false).unwrap();
+    ws.put_briefing_row(KIND_BRIEFING_SETTINGS, &space().key(), BTreeMap::new(), &settings()).unwrap();
+    let t = task("t1", "GitHub", "45 5 * * *", "background");
+    let target = BindingTarget::Space { home_device_id: "dev".into(), space_id: "sp".into() };
+    set_binding(&ws, &t, target, vec![], false, now).unwrap();
+    let ix = |d: NaiveDate, key: &str| index(&[(IX_BRIEFING, key), (IX_DATE, &date_key(d))]);
+    let edition = BriefingEdition { briefing: space(), ..assemble_with(&[], &[], &[], now) };
+    ws.put_briefing_row(KIND_BRIEFING_EDITION, &BriefingEdition::row_key(&space(), date()), ix(date(), "space:sp"), &edition).unwrap();
+    // sp9 never had settings: its old edition is an orphan.
+    let orphan_scope = BriefingScope::Space { home_device_id: "dev".into(), space_id: "sp9".into() };
+    let orphan_old = date() - Duration::days(40);
+    let orphan_new = date() - Duration::days(3);
+    for d in [orphan_old, orphan_new] {
+        let e = BriefingEdition { briefing: orphan_scope.clone(), edition_date: d, ..edition.clone() };
+        ws.put_briefing_row(KIND_BRIEFING_EDITION, &BriefingEdition::row_key(&orphan_scope, d), ix(d, "space:sp9"), &e).unwrap();
+    }
+
+    ws.delete_space("sp").unwrap();
+    assert_eq!(ws.briefing_row::<BriefingSettings>(KIND_BRIEFING_SETTINGS, "space:sp"), Ok(None));
+    assert!(ws.briefing_row_ids(KIND_BRIEFING_EDITION, |f| field_is(f, IX_BRIEFING, "space:sp")).is_empty());
+
+    let fake = Fake { runs: vec![], reports: HashMap::new(), messages: HashMap::new() };
+    let runs = |task_id: &str, from: i64, to: i64| belonging(&fake.runs, task_id, from, to);
+    let report = |_: &str, _: u32| None;
+    let last = |_: &str| None;
+    let sources = make_sources(vec![t], &runs, &report, &last);
+    let pass = run_pass(&ws, &sources, &mut PassState::default(), now);
+    assert_eq!((pass.bindings, pass.deleted), (1, 1));
+    let binding: BriefingBinding = ws.briefing_row(KIND_BRIEFING_BINDING, "dev/t1").unwrap().unwrap();
+    assert_eq!(binding.target, BindingTarget::None);
+    assert_eq!(
+        ws.briefing_row_ids(KIND_BRIEFING_EDITION, |_| true),
+        [BriefingEdition::row_key(&orphan_scope, orphan_new)]
+    );
+}
+
+/// The `Briefing` RPC: settings default until stored, a binding exists only
+/// after an explicit `setBinding` on the task's own device, and bad input is
+/// refused.
+#[tokio::test]
+async fn the_briefing_rpc_reads_and_writes_settings_and_bindings() {
+    use mast_proto::briefing::BriefingRequest;
+    let (_dir, ws) = host();
+    let now = et("09:00");
+    ws.create_space("sp", "dev", "/w/sp", None, false).unwrap();
+    let t = task("t1", "GitHub", "45 5 * * *", "background");
+    let tasks = || Ok(vec![t.clone()]);
+    let call = |request: serde_json::Value| handle_request(&ws, &tasks, serde_json::from_value(request).unwrap(), now);
+
+    let read = call(json!({"action": "settings", "briefing": "space:sp"})).unwrap();
+    assert_eq!(read["stored"], json!(false));
+    assert_eq!(read["settings"]["scope"]["homeDeviceId"], json!("dev"));
+    assert_eq!(read["settings"]["enabled"], json!(false));
+    assert!(call(json!({"action": "settings", "briefing": "space:nope"})).is_err());
+    assert!(call(json!({"action": "settings", "briefing": "bogus"})).is_err());
+    assert_eq!(call(json!({"action": "bindings"})).unwrap()["bindings"], json!([]), "nothing is bound implicitly");
+
+    let mut settings = serde_json::from_value::<BriefingSettings>(read["settings"].clone()).unwrap();
+    settings.enabled = true;
+    settings.include_space_status = true;
+    let stored = call(json!({"action": "setSettings", "settings": settings})).unwrap();
+    assert_eq!((stored["stored"].clone(), stored["settings"]["updatedAt"].clone()), (json!(true), json!(now)));
+    let back: BriefingSettings = ws.briefing_row(KIND_BRIEFING_SETTINGS, "space:sp").unwrap().unwrap();
+    assert!(back.enabled && back.include_space_status);
+    let bad_zone = BriefingSettings { timezone: Some("Mars/Base".into()), ..back.clone() };
+    assert!(call(json!({"action": "setSettings", "settings": bad_zone})).is_err());
+    let bad_ready = BriefingSettings { ready_by_minutes: Some(1440), ..back.clone() };
+    assert!(call(json!({"action": "setSettings", "settings": bad_ready})).is_err());
+    let no_space = BriefingSettings::new(BriefingScope::Space { home_device_id: "dev".into(), space_id: "gone".into() });
+    assert!(call(json!({"action": "setSettings", "settings": no_space})).is_err());
+
+    let target = json!({"kind": "space", "homeDeviceId": "dev", "spaceId": "sp"});
+    let bound = call(json!({"action": "setBinding", "taskId": "t1", "target": target})).unwrap();
+    assert_eq!(bound["taskName"], json!("GitHub"));
+    assert!(call(json!({"action": "setBinding", "taskId": "t9", "target": target})).is_err());
+    let missing = json!({"kind": "space", "homeDeviceId": "dev", "spaceId": "gone"});
+    assert!(call(json!({"action": "setBinding", "taskId": "t1", "target": missing})).is_err());
+    let listed = call(json!({"action": "bindings", "briefing": "space:sp"})).unwrap();
+    assert_eq!(listed["bindings"].as_array().unwrap().len(), 1);
+    assert_eq!(call(json!({"action": "bindings", "briefing": "global"})).unwrap()["bindings"], json!([]));
+
+    // Unbinding keeps the row, pointing at no briefing.
+    call(json!({"action": "setBinding", "taskId": "t1"})).unwrap();
+    let binding: BriefingBinding = ws.briefing_row(KIND_BRIEFING_BINDING, "dev/t1").unwrap().unwrap();
+    assert_eq!(binding.target, BindingTarget::None);
 }

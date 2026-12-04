@@ -35,6 +35,7 @@ pub mod auth;
 pub mod briefing;
 pub mod briefing_feed;
 pub mod briefing_outcome;
+pub mod briefing_rollup;
 pub mod briefing_sync;
 mod call_nudge;
 pub mod change_requests;

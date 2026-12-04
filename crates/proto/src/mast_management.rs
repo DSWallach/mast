@@ -46,6 +46,12 @@ pub fn operations() -> Value {
         "WatchSidebarPreferences": {"section":"sidebar", "params":{}},
         "Mutate": mutations,
         "ScheduledTasks": scheduled_tasks,
+        "Briefing": {"section":"daily briefing", "notes":"Settings of the Global briefing or a Space's. setSettings replaces the whole settings; start from settings. setBinding runs on the task's device (targetDeviceId) and is the only way a task feeds a briefing; omit target to unbind.", "examples":[
+            {"action":"settings", "briefing":"space:SPACE"},
+            {"action":"setSettings", "settings":{"scope":{"kind":"space", "homeDeviceId":"DEVICE", "spaceId":"SPACE"}, "enabled":true, "includeSpaceStatus":true, "includeInGlobal":true}},
+            {"action":"setBinding", "taskId":"TASK", "target":{"kind":"global"}},
+            {"action":"bindings", "briefing":"global"}
+        ]},
         "WatchWorkOutline": {"section":"work outline", "params":{"spaceId":"SPACE"}},
         "WorkOutlineMutate": {"section":"work outline", "notes":"Uses desktop WorkOutlineMutation operations, across all Spaces. Every mutation needs operationId. Supports items, movement, descriptions, instructions, execution settings, templates, references and requests. setManagerReadOnly with readOnly:false is refused for the project this chat is the Manager of; any other project can be changed. Directive operations (proposeDirective, reviewDirectives, recordDirectiveCopy, recordDirectiveSetRevision, expireDirective, setDirectiveAutoAccept) are refused here; propose with directive_propose and the user reviews.", "examples":[
             {"op":"createWorkItem", "spaceId":"SPACE", "title":"Title", "operationId":"UNIQUE"},
@@ -136,6 +142,9 @@ mod tests {
         let guide = operations();
         for example in guide["ScheduledTasks"]["examples"].as_array().unwrap() {
             serde_json::from_value::<crate::ScheduledTasksRequest>(example.clone()).unwrap();
+        }
+        for example in guide["Briefing"]["examples"].as_array().unwrap() {
+            serde_json::from_value::<crate::briefing::BriefingRequest>(example.clone()).unwrap();
         }
         for example in guide["WorkOutlineMutate"]["examples"].as_array().unwrap() {
             serde_json::from_value::<crate::WorkOutlineMutation>(example.clone()).unwrap();

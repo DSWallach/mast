@@ -690,6 +690,7 @@ fn edition_cap_drops_oldest_non_headline_bodies() {
         space_status: None,
         asks: vec![],
         counts: Default::default(),
+        spaces: vec![],
     };
     let dropped = enforce_edition_cap(&mut edition);
     assert!(dropped > 0);

@@ -20,6 +20,10 @@
 use super::*;
 use serde::de::DeserializeOwned;
 
+/// Index field naming the briefing (`BriefingScope::key`) on edition and
+/// feed rows. The Space cascade finds a Space's editions by it.
+pub const INDEX_BRIEFING: &str = "briefing";
+
 /// JSON-escaped UTF-16 budget of one chunk (and of an inline payload).
 pub const CHUNK_UNITS: usize = 10_000;
 /// Longest accepted row id, in characters. Ids are built from device, task
@@ -202,6 +206,42 @@ impl RegistryDoc {
         let keys: Vec<(&str, &str)> = ids.iter().map(|i| (kind, i.as_str())).collect();
         self.delete_row_ops(&keys);
         true
+    }
+
+    /// The briefing rows a Space's deletion takes with it: its settings row
+    /// and every edition filed under it, each with all its parts (also parts
+    /// a head no longer counts). Bindings and feeds are not here: they belong
+    /// to their execution devices, whose briefing pass clears them once it
+    /// sees the Space row tombstoned.
+    pub(crate) fn briefing_rows_of_space(&self, space_id: &str) -> Vec<(&'static str, String)> {
+        let key = mast_proto::briefing::BriefingScope::Space { home_device_id: String::new(), space_id: space_id.to_owned() }.key();
+        let mut out = Vec::new();
+        for kind in [KIND_BRIEFING_SETTINGS, KIND_BRIEFING_EDITION] {
+            let rows = self.overlay_rows(kind);
+            let heads: HashSet<&str> = rows
+                .iter()
+                .filter(|row| !is_part(row))
+                .filter(|row| {
+                    if kind == KIND_BRIEFING_SETTINGS {
+                        row.id == key
+                    } else {
+                        row.fields.get(INDEX_BRIEFING).and_then(Value::as_str) == Some(key.as_str())
+                    }
+                })
+                .map(|row| row.id.as_str())
+                .collect();
+            for row in &rows {
+                let doomed = if is_part(row) {
+                    row.fields.get("partOf").and_then(Value::as_str).is_some_and(|head| heads.contains(head))
+                } else {
+                    heads.contains(row.id.as_str())
+                };
+                if doomed {
+                    out.push((kind, row.id.clone()));
+                }
+            }
+        }
+        out
     }
 
     /// One briefing row: `Ok(None)` when absent, an error when it exists but
