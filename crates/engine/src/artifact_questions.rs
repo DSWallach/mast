@@ -160,7 +160,7 @@ impl ArtifactQuestionSync {
         let mut changes = ws.watch_changes();
         tokio::spawn(async move {
             let diagnose = std::env::var_os("MAST_ARTIFACT_SYNC_BENCH").is_some();
-            let mut previous_kinds = Vec::new();
+            let mut previous_kinds: Vec<(&'static str, u64)> = Vec::new();
             let mut sweep = tokio::time::interval(SAFETY_SWEEP);
             sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             sweep.tick().await; // the boot pass below stands in for the first tick
@@ -172,7 +172,7 @@ impl ArtifactQuestionSync {
                 if seen != Some(generation) {
                     let started = std::time::Instant::now();
                     let kinds = if diagnose { ws.outline_kind_generations() } else { Vec::new() };
-                    let changed: Vec<_> = kinds.iter().filter(|entry| !previous_kinds.contains(entry)).map(|entry| entry.0).collect();
+                    let changed: Vec<_> = kinds.iter().filter(|entry| !previous_kinds.contains(*entry)).map(|entry| entry.0).collect();
                     seen = Some(generation);
                     let sync = sync.clone();
                     let result = tokio::task::spawn_blocking(move || sync.reconcile_all()).await;
