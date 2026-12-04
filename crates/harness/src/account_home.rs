@@ -399,7 +399,32 @@ fn valid_skill_path(path: &str) -> bool {
         && path.split('/').all(|seg| !seg.is_empty() && seg != "." && seg != "..")
 }
 
+/// Why a skill's file list cannot be written as one directory tree, if it
+/// cannot. Paths are compared case-insensitively, because a case-insensitive
+/// file system (macOS, Windows) folds them onto one file: two paths that
+/// differ only in case, and a path used both as a file and as a folder
+/// (`x` alongside `x/y`), are rejected.
+fn skill_path_clash(files: &[crate::agent_tools::LaunchSkillFile]) -> Option<String> {
+    let mut files_seen = std::collections::HashSet::new();
+    let mut dirs_seen = std::collections::HashSet::new();
+    for file in files {
+        let folded = file.path.to_lowercase();
+        if !files_seen.insert(folded.clone()) {
+            return Some(format!("{} is listed twice (paths are compared without case)", file.path));
+        }
+        let segments: Vec<&str> = folded.split('/').collect();
+        for depth in 1..segments.len() {
+            dirs_seen.insert(segments[..depth].join("/"));
+        }
+    }
+    files
+        .iter()
+        .find(|file| dirs_seen.contains(&file.path.to_lowercase()))
+        .map(|file| format!("{} is both a file and a folder", file.path))
+}
+
 /// The skills that can be written, in name order, first of each name only.
+/// Names are compared case-insensitively, like paths in [`skill_path_clash`].
 fn deliverable_skills(skills: &[crate::agent_tools::LaunchSkill]) -> Vec<&crate::agent_tools::LaunchSkill> {
     let mut out: Vec<&crate::agent_tools::LaunchSkill> = Vec::new();
     for skill in skills {
@@ -407,7 +432,9 @@ fn deliverable_skills(skills: &[crate::agent_tools::LaunchSkill]) -> Vec<&crate:
             tracing::warn!(skill = %skill.name, "user skill skipped: its name cannot be a directory name");
         } else if let Some(file) = skill.files.iter().find(|f| !valid_skill_path(&f.path)) {
             tracing::warn!(skill = %skill.name, path = %file.path, "user skill skipped: unsafe file path");
-        } else if out.iter().any(|s| s.name == skill.name) {
+        } else if let Some(clash) = skill_path_clash(&skill.files) {
+            tracing::warn!(skill = %skill.name, %clash, "user skill skipped: its files clash");
+        } else if out.iter().any(|s| s.name.eq_ignore_ascii_case(&skill.name)) {
             tracing::warn!(skill = %skill.name, "user skill skipped: another skill has the same name");
         } else {
             out.push(skill);
@@ -415,6 +442,20 @@ fn deliverable_skills(skills: &[crate::agent_tools::LaunchSkill]) -> Vec<&crate:
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     out
+}
+
+/// Write one skill's directory. On error the caller removes what it left.
+fn write_skill(skill_dir: &Path, skill: &crate::agent_tools::LaunchSkill) -> std::io::Result<()> {
+    std::fs::create_dir_all(skill_dir)?;
+    for file in &skill.files {
+        let path = skill_dir.join(&file.path);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mode = if file.executable { 0o700 } else { 0o600 };
+        write_new_file(&path, file.content.as_bytes(), mode)?;
+    }
+    Ok(())
 }
 
 fn hash_field(hash: &mut sha2::Sha256, bytes: &[u8]) {
@@ -508,7 +549,10 @@ fn prune_skill_sets(base: &Path, keep: &Path) {
 /// deliver. An existing directory for the same set is reused untouched (only
 /// its use marker is refreshed); a new set is written to a temp directory and
 /// renamed into place, so a launch never sees a half-written set. Skills with
-/// a name or path that is not safe on disk are skipped with a warning.
+/// a name or path that is not safe on disk, or that clash, are skipped with a
+/// warning. Each skill is written on its own: one that fails to write is
+/// removed and skipped with a warning, and the set is addressed by the skills
+/// actually written.
 pub fn materialize_user_skills(
     root: &Path,
     home: Option<&Path>,
@@ -542,18 +586,31 @@ pub fn materialize_user_skills(
         manifest.to_string().as_bytes(),
         0o600,
     )?;
-    for skill in &skills {
+    std::fs::create_dir(dir.join("skills"))?;
+    let mut written = Vec::with_capacity(skills.len());
+    for &skill in &skills {
         let skill_dir = dir.join("skills").join(&skill.name);
-        std::fs::create_dir_all(&skill_dir)?;
-        for file in &skill.files {
-            let path = skill_dir.join(&file.path);
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
+        match write_skill(&skill_dir, skill) {
+            Ok(()) => written.push(skill),
+            Err(error) => {
+                tracing::warn!(skill = %skill.name, %error, "user skill skipped: it could not be written");
+                let _ = std::fs::remove_dir_all(&skill_dir);
             }
-            let mode = if file.executable { 0o700 } else { 0o600 };
-            write_new_file(&path, file.content.as_bytes(), mode)?;
         }
     }
+    if written.is_empty() {
+        return Ok(None);
+    }
+    let target = if written.len() == skills.len() {
+        target
+    } else {
+        let target = base.join(skill_set_hash(&written));
+        if target.join(".claude-plugin").join("plugin.json").is_file() {
+            touch_last_used(&target);
+            return Ok(Some(target));
+        }
+        target
+    };
     touch_last_used(dir);
     let staged = staging.keep();
     if let Err(error) = std::fs::rename(&staged, &target) {
@@ -604,6 +661,73 @@ mod user_skills_tests {
         assert_eq!(manifest["name"], USER_SKILLS_PLUGIN);
         assert_eq!(materialize_user_skills(root.path(), None, &[skill("..", "x", "")]).unwrap(), None);
         assert_eq!(materialize_user_skills(root.path(), None, &[]).unwrap(), None);
+    }
+
+    fn skill_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(dir.join("skills"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn files(name: &str, paths: &[&str]) -> LaunchSkill {
+        LaunchSkill {
+            name: name.into(),
+            files: paths
+                .iter()
+                .map(|path| LaunchSkillFile { path: (*path).into(), content: "x".into(), executable: false })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn user_config_passthrough_names_and_paths_clash_without_case() {
+        let root = tempfile::tempdir().unwrap();
+        let skills = [
+            skill("Review", "SKILL.md", "first"),
+            skill("review", "SKILL.md", "same name, other case"),
+            files("dup-path", &["SKILL.md", "notes.md", "NOTES.md"]),
+            files("file-and-dir", &["SKILL.md", "x", "x/y.md"]),
+            files("file-and-dir-case", &["SKILL.md", "Lib", "lib/a.sh"]),
+            files("nested-ok", &["SKILL.md", "x/y.md", "x/z/w.md", "xy"]),
+        ];
+        let dir = materialize_user_skills(root.path(), None, &skills).unwrap().unwrap();
+        assert_eq!(skill_names(&dir), ["Review", "nested-ok"]);
+        assert_eq!(std::fs::read_to_string(dir.join("skills/Review/SKILL.md")).unwrap(), "first");
+        assert!(dir.join("skills/nested-ok/x/z/w.md").is_file());
+        assert_eq!(skill_path_clash(&files("a", &["a/b", "A"]).files).as_deref(), Some("A is both a file and a folder"));
+    }
+
+    #[test]
+    fn user_config_passthrough_one_failing_skill_does_not_stop_the_rest() {
+        let root = tempfile::tempdir().unwrap();
+        // A 256-byte segment passes the path check but exceeds the file
+        // system's name limit, so writing this skill fails.
+        let too_long = "n".repeat(256);
+        let skills = [
+            skill("alpha", "SKILL.md", "a"),
+            files("broken", &["SKILL.md", too_long.as_str()]),
+            skill("zulu", "SKILL.md", "z"),
+        ];
+        let dir = materialize_user_skills(root.path(), None, &skills).unwrap().unwrap();
+        assert_eq!(skill_names(&dir), ["alpha", "zulu"]);
+        // The set is addressed by what was written, so the same two skills
+        // alone reuse it.
+        let alone = [skill("alpha", "SKILL.md", "a"), skill("zulu", "SKILL.md", "z")];
+        assert_eq!(materialize_user_skills(root.path(), None, &alone).unwrap().unwrap(), dir);
+        // A second launch with the failing skill reuses it too.
+        assert_eq!(materialize_user_skills(root.path(), None, &skills).unwrap().unwrap(), dir);
+        // Only failing skills: nothing to deliver.
+        assert_eq!(materialize_user_skills(root.path(), None, &skills[1..2]).unwrap(), None);
+        let leftovers: Vec<_> = std::fs::read_dir(dir.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".staging-"))
+            .collect();
+        assert!(leftovers.is_empty(), "staging dirs are cleaned up");
     }
 
     #[test]

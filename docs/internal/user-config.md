@@ -240,7 +240,12 @@ is written to a staging directory and renamed into place. Directories are
 `0700`, files `0600` (`0700` when executable). Sets unused for 7 days are
 pruned when a new set is written. Names that are not safe directory names
 (`[A-Za-z0-9._-]`, no leading `.`, at most 64) and paths with empty, `.` or
-`..` segments are skipped with a warning; so is a second skill of one name.
+`..` segments are skipped with a warning. Names and paths are compared
+without case (a case-insensitive file system would fold them): a second
+skill of one name, a path listed twice, and a path used both as a file and as
+a folder (`x` alongside `x/y`) are skipped with a warning too. Each skill is
+written on its own; one that fails to write is removed and skipped with a
+warning, and the set is addressed by the skills actually written.
 Nothing is written into the account home.
 
 ## Edge precondition
