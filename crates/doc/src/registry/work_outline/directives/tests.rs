@@ -1797,3 +1797,208 @@ fn a_legacy_rule_with_a_user_set_lapse_lapses_on_time() {
     assert!(matches!(after.status, DirectiveStatus::Expired { .. }), "{after:?}");
     assert!(!after.migration_choice);
 }
+
+// ── T15: the configurable directive lifetime ─────────────────────────────
+
+fn set_lifetime(level: DirectiveLifetimeLevel, item: Option<&str>, ms: Option<i64>, op: &str) -> WorkOutlineMutation {
+    WorkOutlineMutation::SetDirectiveLifetime(Box::new(mast_proto::directives::SetDirectiveLifetimeParams {
+        space_id: SPACE.into(),
+        level,
+        work_item_id: item.map(str::to_owned),
+        lifetime_ms: ms,
+        citation: None,
+        operation_id: op.into(),
+    }))
+}
+
+fn record_of(doc: &RegistryDoc, id: &str) -> DirectiveRecord {
+    doc.directive_records(SPACE).into_iter().find(|r| r.id == id).unwrap()
+}
+
+use mast_proto::directives::{DirectiveLifetimeLevel, LapseBasis, LifetimeSource};
+
+#[test]
+fn lifetime_resolves_item_then_ancestor_then_space_then_global_then_builtin() {
+    let mut doc = doc_with_spaces("dev-a");
+    let parent = item(&mut doc, "op-p", None);
+    let child = item(&mut doc, "op-c", Some(&parent));
+    let at = |doc: &RegistryDoc| doc.directive_lifetime_levels(SPACE, Some(&child)).resolved;
+    assert_eq!(at(&doc).source, LifetimeSource::Builtin);
+    assert_eq!(at(&doc).ms, 7 * DAY);
+    apply(&mut doc, set_lifetime(DirectiveLifetimeLevel::Global, None, Some(5 * DAY), "g")).unwrap();
+    assert_eq!((at(&doc).ms, at(&doc).source), (5 * DAY, LifetimeSource::Global));
+    apply(&mut doc, set_lifetime(DirectiveLifetimeLevel::Space, None, Some(4 * DAY), "s")).unwrap();
+    assert_eq!((at(&doc).ms, at(&doc).source), (4 * DAY, LifetimeSource::Space));
+    apply(&mut doc, set_lifetime(DirectiveLifetimeLevel::Item, Some(&parent), Some(3 * DAY), "p")).unwrap();
+    assert_eq!((at(&doc).ms, at(&doc).source), (3 * DAY, LifetimeSource::Item { work_item_id: parent.clone() }));
+    apply(&mut doc, set_lifetime(DirectiveLifetimeLevel::Item, Some(&child), Some(2 * DAY), "c")).unwrap();
+    assert_eq!((at(&doc).ms, at(&doc).source), (2 * DAY, LifetimeSource::Item { work_item_id: child.clone() }));
+    // Clearing inherits from the next level up.
+    apply(&mut doc, set_lifetime(DirectiveLifetimeLevel::Item, Some(&child), None, "c-clear")).unwrap();
+    assert_eq!(at(&doc).ms, 3 * DAY);
+    // Out of range is refused with a message naming the range.
+    for ms in [HOUR - 1, 90 * DAY + 1, 0, -DAY] {
+        let error = apply(&mut doc, set_lifetime(DirectiveLifetimeLevel::Space, None, Some(ms), &format!("bad-{ms}"))).unwrap_err();
+        assert_eq!(error.code, WorkOutlineErrorCode::Invalid);
+        assert!(error.message.contains("1 hour and 90 days"), "{}", error.message);
+    }
+    assert!(apply(&mut doc, set_lifetime(DirectiveLifetimeLevel::Space, None, Some(HOUR), "min")).is_ok());
+    assert!(apply(&mut doc, set_lifetime(DirectiveLifetimeLevel::Space, None, Some(90 * DAY), "max")).is_ok());
+    // The system never sets it; a retried operation applies once.
+    assert!(apply_as(&mut doc, &system(), set_lifetime(DirectiveLifetimeLevel::Space, None, Some(DAY), "sys")).is_err());
+    let generation = doc.generation();
+    apply(&mut doc, set_lifetime(DirectiveLifetimeLevel::Space, None, Some(90 * DAY), "max")).unwrap();
+    assert_eq!(doc.generation(), generation);
+}
+
+#[test]
+fn lifetime_a_space_setting_dates_space_rows_but_item_rows_lapse_with_their_item() {
+    let mut doc = doc_with_spaces("dev-a");
+    apply(&mut doc, set_lifetime(DirectiveLifetimeLevel::Space, None, Some(14 * DAY), "s")).unwrap();
+    let w = item(&mut doc, "op-w", None);
+    let task = directive_id(apply(&mut doc, propose_kind("t", DirectiveKind::Task, DirectiveScope::space_root(), None)));
+    assert_eq!(view(&doc, &task).expires_when, Some(DirectiveExpiry::At { at: NOW + 14 * DAY }));
+    assert_eq!(record_of(&doc, &task).lapse_basis, Some(LapseBasis::Default { anchor: NOW }));
+    let scoped = directive_id(apply(&mut doc, propose_kind("d", DirectiveKind::Decision, DirectiveScope::work_item(w.clone()), None)));
+    assert_eq!(view(&doc, &scoped).expires_when, Some(DirectiveExpiry::ItemCompleted { work_item_id: w }));
+    assert_eq!(record_of(&doc, &scoped).lapse_basis, None);
+}
+
+#[test]
+fn lifetime_overrides_stay_24_hours_and_a_users_date_stands() {
+    let mut doc = doc_with_spaces("dev-a");
+    let target = DirectiveOverrides::Text { scope: DirectiveScope::space_root(), quote: "No builds on the laptop".into() };
+    let over = directive_id(apply(&mut doc, propose_kind("o", DirectiveKind::Override, DirectiveScope::space_root(), Some(target))));
+    assert_eq!(view(&doc, &over).expires_when, Some(DirectiveExpiry::At { at: NOW + DAY }));
+    let mut dated = propose_kind("dated", DirectiveKind::Decision, DirectiveScope::space_root(), None);
+    if let WorkOutlineMutation::ProposeDirective(p) = &mut dated {
+        p.expires_when = Some(DirectiveExpiry::At { at: NOW + 30 * DAY });
+    }
+    let dated = directive_id(apply(&mut doc, dated));
+    assert_eq!(record_of(&doc, &dated).lapse_basis, Some(LapseBasis::Explicit));
+    apply(&mut doc, set_lifetime(DirectiveLifetimeLevel::Space, None, Some(3 * DAY), "s")).unwrap();
+    assert_eq!(view(&doc, &over).expires_when, Some(DirectiveExpiry::At { at: NOW + DAY }));
+    assert_eq!(view(&doc, &dated).expires_when, Some(DirectiveExpiry::At { at: NOW + 30 * DAY }));
+}
+
+#[test]
+fn lifetime_shortening_moves_default_rows_in_one_batch_and_can_expire_them() {
+    let mut doc = doc_with_spaces("dev-a");
+    let old = directive_id(user_at(&mut doc, propose_kind("old", DirectiveKind::Focus, DirectiveScope::space_root(), None), NOW - 5 * DAY));
+    let new = directive_id(apply(&mut doc, propose_kind("new", DirectiveKind::Task, DirectiveScope::space_root(), None)));
+    let generation = doc.generation();
+    apply(&mut doc, set_lifetime(DirectiveLifetimeLevel::Space, None, Some(3 * DAY), "s")).unwrap();
+    assert_eq!(doc.generation(), generation + 1, "the setting and the re-dates are one batch");
+    assert_eq!(view(&doc, &new).expires_when, Some(DirectiveExpiry::At { at: NOW + 3 * DAY }));
+    // Anchor - 5 d + 3 d is in the past: it reads expired by time.
+    assert!(matches!(status(&doc, &old), DirectiveStatus::Expired { .. }), "{:?}", status(&doc, &old));
+    // Lengthening again does not revive a row that lapsed.
+    apply(&mut doc, set_lifetime(DirectiveLifetimeLevel::Space, None, Some(14 * DAY), "s2")).unwrap();
+    assert!(matches!(status(&doc, &old), DirectiveStatus::Expired { .. }));
+    assert_eq!(view(&doc, &new).expires_when, Some(DirectiveExpiry::At { at: NOW + 14 * DAY }));
+}
+
+#[test]
+fn lifetime_renew_adds_the_lifetime_and_approval_starts_it() {
+    let mut doc = doc_with_spaces("dev-a");
+    apply(&mut doc, set_lifetime(DirectiveLifetimeLevel::Space, None, Some(2 * DAY), "s")).unwrap();
+    let w = item(&mut doc, "op-w", None);
+    assign(&mut doc, "as-1", "c1", &w);
+    let id = directive_id(apply_as(&mut doc, &agent("c1"), propose_kind("d", DirectiveKind::Decision, DirectiveScope::space_root(), None)));
+    let approved_at = NOW + HOUR;
+    user_at(&mut doc, review("rv", vec![decide(&id, DirectiveDecisionAction::Approve)], None), approved_at).unwrap();
+    assert_eq!(view_at(&doc, &id, approved_at).expires_when, Some(DirectiveExpiry::At { at: approved_at + 2 * DAY }));
+    user_at(&mut doc, review("renew", vec![decide(&id, DirectiveDecisionAction::Renew)], None), approved_at + DAY).unwrap();
+    assert_eq!(view_at(&doc, &id, approved_at).expires_when, Some(DirectiveExpiry::At { at: approved_at + 4 * DAY }));
+}
+
+#[test]
+fn lifetime_bounds_an_agents_date_and_the_refusal_names_value_and_source() {
+    let mut doc = doc_with_spaces("dev-a");
+    apply(&mut doc, set_lifetime(DirectiveLifetimeLevel::Space, None, Some(3 * DAY), "s")).unwrap();
+    let w = item(&mut doc, "op-w", None);
+    assign(&mut doc, "as-1", "c1", &w);
+    let mut far = propose_kind("far", DirectiveKind::Decision, DirectiveScope::work_item(w.as_str()), None);
+    if let WorkOutlineMutation::ProposeDirective(p) = &mut far {
+        p.expires_when = Some(DirectiveExpiry::At { at: NOW + 4 * DAY });
+    }
+    let error = apply_as(&mut doc, &agent("c1"), far).unwrap_err();
+    assert!(error.message.contains("3 d (the Space setting)"), "{}", error.message);
+}
+
+#[test]
+fn lifetime_an_agent_sets_it_only_on_a_cited_user_message_of_its_own_chat() {
+    let mut doc = doc_with_spaces("dev-a");
+    let with = |citation: Option<DirectiveSource>, op: &str| {
+        let mut m = set_lifetime(DirectiveLifetimeLevel::Space, None, Some(14 * DAY), op);
+        if let WorkOutlineMutation::SetDirectiveLifetime(p) = &mut m {
+            p.citation = citation;
+        }
+        m
+    };
+    assert_eq!(apply_as(&mut doc, &agent("c1"), with(None, "none")).unwrap_err().code, WorkOutlineErrorCode::Unauthorized);
+    assert!(apply_as(&mut doc, &agent("c1"), with(Some(cited("c2")), "other")).is_err());
+    apply_as(&mut doc, &agent("c1"), with(Some(cited("c1")), "ok")).unwrap();
+    assert_eq!(doc.directive_lifetime_levels(SPACE, None).space, Some(14 * DAY));
+}
+
+#[test]
+fn lifetime_upgrade_gives_bases_keeps_dates_and_runs_once() {
+    let mut doc = doc_with_spaces("dev-a");
+    let w = item(&mut doc, "op-w", None);
+    let target = DirectiveOverrides::Text { scope: DirectiveScope::space_root(), quote: "No builds on the laptop".into() };
+    let created = directive_id(apply(&mut doc, propose_kind("c", DirectiveKind::Task, DirectiveScope::space_root(), None)));
+    let over = directive_id(apply(&mut doc, propose_kind("o", DirectiveKind::Override, DirectiveScope::space_root(), Some(target))));
+    let scoped = directive_id(apply(&mut doc, propose_kind("i", DirectiveKind::Task, DirectiveScope::work_item(w), None)));
+    let mut dated = propose_kind("dated", DirectiveKind::Decision, DirectiveScope::space_root(), None);
+    if let WorkOutlineMutation::ProposeDirective(p) = &mut dated {
+        p.expires_when = Some(DirectiveExpiry::At { at: NOW + 20 * DAY });
+    }
+    let dated = directive_id(apply(&mut doc, dated));
+    // Strip the bases, as rows written before T15 have none.
+    let ids = [&created, &over, &scoped, &dated];
+    let plan: Vec<Planned> = ids
+        .iter()
+        .map(|id| Planned::update(KIND_DIRECTIVES, id, BTreeMap::from([("lapseBasis".to_owned(), Value::Null)])))
+        .collect();
+    doc.commit(plan, &[]).unwrap();
+    let before: Vec<(String, DirectiveStatus, Option<DirectiveExpiry>)> =
+        doc.directive_views(SPACE, NOW).into_iter().map(|v| (v.id, v.status, v.expires_when)).collect();
+
+    let report = doc.reconcile_directive_lapses(SPACE, NOW).unwrap();
+    assert!(report.restamped.is_empty(), "{report:?}");
+    assert_eq!(record_of(&doc, &created).lapse_basis, Some(LapseBasis::Default { anchor: NOW }));
+    assert_eq!(record_of(&doc, &over).lapse_basis, Some(LapseBasis::Explicit));
+    assert_eq!(record_of(&doc, &dated).lapse_basis, Some(LapseBasis::Explicit));
+    assert_eq!(record_of(&doc, &scoped).lapse_basis, None);
+    let after: Vec<(String, DirectiveStatus, Option<DirectiveExpiry>)> =
+        doc.directive_views(SPACE, NOW).into_iter().map(|v| (v.id, v.status, v.expires_when)).collect();
+    assert_eq!(before, after, "every row keeps its status and date");
+    let generation = doc.generation();
+    assert!(!doc.reconcile_directive_lapses(SPACE, NOW).unwrap().wrote());
+    assert_eq!(doc.generation(), generation, "a second run writes nothing");
+}
+
+#[test]
+fn lifetime_reconcile_restamps_a_peer_row_once() {
+    let mut doc = doc_with_spaces("dev-a");
+    apply(&mut doc, set_lifetime(DirectiveLifetimeLevel::Space, None, Some(14 * DAY), "s")).unwrap();
+    let id = directive_id(apply(&mut doc, propose_kind("t", DirectiveKind::Task, DirectiveScope::space_root(), None)));
+    // An older peer wrote the row with the built-in 7 days.
+    doc.commit(
+        vec![Planned::update(
+            KIND_DIRECTIVES,
+            &id,
+            BTreeMap::from([
+                ("expiresWhen".to_owned(), serde_json::to_value(DirectiveExpiry::At { at: NOW + 7 * DAY }).unwrap()),
+                ("lapseBasis".to_owned(), Value::Null),
+            ]),
+        )],
+        &[],
+    )
+    .unwrap();
+    let report = doc.reconcile_directive_lapses(SPACE, NOW).unwrap();
+    assert_eq!(report.restamped, vec![id.clone()]);
+    assert_eq!(view(&doc, &id).expires_when, Some(DirectiveExpiry::At { at: NOW + 14 * DAY }));
+    assert!(!doc.reconcile_directive_lapses(SPACE, NOW).unwrap().wrote());
+}

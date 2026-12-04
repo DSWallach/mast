@@ -39,9 +39,27 @@ An unapproved `override` is shown but has **no effect** until you approve it.
 Every directive carries the date it lapses, so every device agrees on it:
 
 - A directive scoped to one item lapses when that item completes.
-- Any other directive lapses 7 days after you approve it (or, while unapproved, 7 days after it was recorded). **Renew** adds 7 days (pending: no button sends Renew yet).
+- Any other directive lapses one *directive lifetime* after you approve it (or, while unapproved, after it was recorded). The lifetime is 7 days unless you change it. **Renew** adds one lifetime (pending: no button sends Renew yet).
 - An `override` lapses 24 hours after you approve it, unless you set another time when approving. **Renew** adds 24 hours (pending). An override scoped to one item also lapses when that item completes.
-- An agent can only pick its own item's completion, or a time within 7 days.
+- An agent can only pick its own item's completion, or a time within the lifetime.
+
+#### The directive lifetime
+
+You can set the lifetime, from 1 hour to 90 days, in three places. The most specific one wins:
+
+1. A work item: applies to directives on that item and everything below it.
+2. The Space.
+3. Globally, for every Space.
+
+With none of these set, the lifetime is 7 days. The setting in the app is pending. Until it arrives, ask a Manager or Coordinator in chat: it can set the lifetime only on your own message asking for it, and Leads, workers and reviewers can only read it.
+
+When you change the lifetime, every directive in force that is on the lifetime moves to its start plus the new lifetime. The start is when it was recorded, approved or renewed. A directive whose new date has already passed lapses. These keep their date:
+
+- dates you set yourself;
+- overrides (24 hours);
+- directives that lapse with their item.
+
+Every directive in force shows when it lapses, both in `directive_list` and in the block a chat reads.
 
 While a paired device seen in the last 30 days runs an older Mast, new directives are recorded the older way (decisions only); the message names that device. Focus, task and override become available once it is updated. A device not seen for 30 days does not hold this back.
 

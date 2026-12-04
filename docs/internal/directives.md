@@ -107,6 +107,42 @@ written by a v2 host; rows without it are legacy and resolve exactly as before.
    approves it explicitly). Rejecting it while undoable puts back what it
    replaced; a seen row must be retired instead.
 
+### The directive lifetime (T15)
+
+The lapse of a dated non-override v2 row follows one configurable duration, 1 h to 90 d (`MIN_LIFETIME_MS`, `MAX_LIFETIME_MS`). It is resolved most specific first:
+
+1. `workItems.directiveLifetimeMs` on the nearest item on the path from the row's scope item (else its project item) up to the root.
+2. `workOutlineSpaceSettings.directiveLifetimeMs`.
+3. The `preferences` row `directiveLifetime` (`directiveLifetimeMs`).
+4. The built-in 7 days.
+
+Overrides keep 24 h after approval (D-106), and item-scoped rows keep `itemCompleted` (D-99). Code: `crates/doc/src/registry/work_outline/directives/lifetime.rs`.
+
+Each `at` lapse records `lapseBasis`:
+
+- `{kind: default, anchor}` means `at = anchor + lifetime`. The anchor is the creation, approval or renewal time. Renew sets the anchor to the current date and adds one lifetime.
+- `{kind: explicit}` is a user-set date, a caller-given date or an override. It never moves.
+
+Rows tied to an item or a commit, and legacy kinds, carry no basis. `effective_expiry` trusts a stored default-basis `expiresWhen` as is.
+
+`setDirectiveLifetime {spaceId, level, workItemId?, lifetimeMs?, citation?, operationId}` writes the level's row:
+
+- the value, or null to clear it;
+- `directiveLifetimeSetBy {by, source, at}`;
+- an op ring `directiveLifetimeOps` (16 entries), so a retry applies once.
+
+In the same batch it re-dates every default-basis row in force that resolves through the level; a global change covers every live Space. The user may call it. An agent may call it only with a `userMessage` citation of its own chat (`authorize_agent_directive`), and the engine tool also requires a Manager, or a parentless chat with live workers (D3). The system is refused.
+
+`reconcileDirectiveLapses` (system only; the host runs it in the card loop through `crates/engine/src/directives/lapse.rs` after the T5 migration, read-first with `directive_lapse_reconcile_preview`) is both the upgrade pass and the safety net:
+
+- A row in force with no basis gets one. An override is `explicit`. Otherwise, when `at - 7 d` equals its creation, approval or a T5 migration revision time, it is `default` with that anchor; the date the row read as is written alongside, so a v1-device approval keeps its date. Any other date is `explicit`.
+- A default-basis row whose `at` differs from anchor + the resolved lifetime is re-stamped.
+- While a recently seen paired device lacks `directive-lifetime-v1`, its writes are read for what they meant. An approval that stored `approval + 7 d` re-anchors at the approval. A Renew that stored `anchor + lifetime + 7 d` re-anchors at the date it renewed from.
+
+The pass is idempotent: a second run writes nothing.
+
+The rendered block shows every in-force non-override row's lapse (`lapses <UTC>`, `lapses when work item X completes`). The delivery key includes the `at` of every dated row in force, so a Renew or a lifetime change refreshes running chats (one refresh of every chat on upgrade).
+
 ### Legacy rows
 
 1. **Base.** An `approval` makes it approved, whatever the `rejection` says.

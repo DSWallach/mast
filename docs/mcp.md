@@ -428,6 +428,9 @@ cannot silence the card for its own proposals.
   `{inForce, proposedNotInForce, retiredCount}`; `status: "retired"` lists
   `retired` instead of the count, and `status: "all"` adds `rejected`.
 - `directive_record_copy {directiveId, kind, locator, idempotencyKey, hash?}`
+- `directive_lifetime_get {workItemId?}`: the directive lifetime at every level (global, Space, items on the path up) and the one that applies, with its source. Managers, Coordinators and Leads; not in the Worker or Verifier catalog.
+- `directive_lifetime_set {level: global|space|item, days?|hours?|clear?, workItemId?, sourceMessageId, sourceExcerpt?, idempotencyKey}`: set or clear the lifetime (1 h to 90 d). Only a Manager, or a chat with live workers that holds no Lead or worker role, may call it, and only citing a message the user typed in its own chat (verified like `directive_propose`). It re-dates every default-basis directive in force under that level in the same batch.
+- `directive_list` entries in force carry `lapse` (`at`, `itemCompleted` or `commitLanded`), `lapsesAt`, `lapseBasis` (`default` or `explicit`) and, on the lifetime, `lapseSource` (`builtin`, `global`, `space` or `item:<id>`) and `lifetime`.
   records where the directive's text was copied (`instruction`, `claudeMemory`,
   `artifact`, `repoDoc` or `chatPacket`) so the copy can be retired when the
   directive is.
