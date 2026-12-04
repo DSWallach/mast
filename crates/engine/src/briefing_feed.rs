@@ -614,10 +614,63 @@ pub fn sanitize(body: &str) -> (String, Vec<Link>) {
         text.push_str(&break_label_continuation(line));
     }
     sanitize_text(&text, &mut out, &mut links);
-    if !rendered_links_are_safe(&out) {
-        out = rebuild_safe(&out);
+    let out = neutralise_callouts(&out);
+    (guarantee_safe(out), links.0)
+}
+
+/// The final guarantee: the scanner's output if the renderer's parser finds
+/// only allowed destinations, else the rebuild from that parser's events, else
+/// (if even the rebuild fails the check) fully escaped text with no links.
+fn guarantee_safe(out: String) -> String {
+    if rendered_links_are_safe(&out) {
+        return out;
     }
-    (out, links.0)
+    let rebuilt = rebuild_safe(&out);
+    if rendered_links_are_safe(&rebuilt) {
+        return rebuilt;
+    }
+    escaped_plain(&out)
+}
+
+/// Escape the `[` of a `[!…]` callout marker (`> [!question]`, `> [!note]`)
+/// at the start of a line, after any blockquote markers, so the UI does not
+/// re-parse report text as a question card or callout.
+fn neutralise_callouts(markdown: &str) -> String {
+    let mut out = String::with_capacity(markdown.len());
+    for line in markdown.split_inclusive('\n') {
+        let mut t = line;
+        loop {
+            let s = t.trim_start();
+            match s.strip_prefix('>') {
+                Some(rest) => t = rest,
+                None => {
+                    t = s;
+                    break;
+                }
+            }
+        }
+        if t.starts_with("[!") {
+            let at = line.len() - t.len();
+            out.push_str(&line[..at]);
+            out.push('\\');
+            out.push_str(t);
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+/// Text only, provably: leading indentation is dropped (no code blocks) and
+/// every ASCII punctuation character is escaped, so no line can open a block
+/// construct, a link, an autolink, inline HTML or an entity.
+fn escaped_plain(markdown: &str) -> String {
+    let mut out = String::with_capacity(markdown.len() * 2);
+    for line in markdown.lines() {
+        escape_markdown(line.trim(), &mut out);
+        out.push('\n');
+    }
+    out
 }
 
 /// The line after any blockquote and list-item markers, so definitions nested
@@ -784,7 +837,9 @@ fn sanitize_text(text: &str, out: &mut String, links: &mut Links) {
         if c == b'`' {
             let run = rest.bytes().take_while(|b| *b == b'`').count();
             let ticks = &rest[..run];
-            if let Some(end) = find_backtick_run(&rest[run..], run) {
+            // A code span ends at its paragraph: one that closes only after a
+            // blank line is literal backticks, as the renderer sees it.
+            if let Some(end) = find_backtick_run(until_blank_line(&rest[run..]), run) {
                 let span = &rest[..run + end + run];
                 out.push_str(span);
                 i += span.len();
@@ -852,6 +907,19 @@ fn bare_url_len(rest: &str) -> Option<usize> {
     }
     let url = &rest[..len];
     vetted_dest(url).is_some().then_some(len)
+}
+
+/// `text` up to the first blank line (blank after any container markers).
+/// The first piece is the rest of the current line, never a blank line.
+fn until_blank_line(text: &str) -> &str {
+    let mut pos = 0;
+    for line in text.split_inclusive('\n') {
+        if pos > 0 && strip_containers(line).trim().is_empty() {
+            return &text[..pos];
+        }
+        pos += line.len();
+    }
+    text
 }
 
 fn find_backtick_run(text: &str, run: usize) -> Option<usize> {

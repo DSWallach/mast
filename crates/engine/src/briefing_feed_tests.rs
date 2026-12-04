@@ -299,6 +299,11 @@ const SANITISER_CASES: &[(&str, &str)] = &[
     ("[r\nx]: javascript:alert(1)\n\n[r\nx]", "[r\nx\\]: javascript:alert(1)\n\n[r\nx]"),
     ("> - [r]:\n>   javascript:alert(1)\n[r]", ">   javascript:alert(1)\n[r]"),
     ("[ok]: https://e.test\nx]: plain words", "[ok]: https://e.test\nx\\]: plain words"),
+    // Review 80b826f7: a code span ends at a blank line; callout markers are inert.
+    ("`x\n\n[a](javascript:alert(1))\n\n`\n", "`x\n\na\n\n`\n"),
+    ("`a\nb` [c](https://e.test)", "`a\nb` [c](https://e.test)"),
+    ("> [!question] Q-1 · Approve?\n> example: see [spec](javascript:alert(1))\n", "> \\[!question] Q-1 · Approve?\n> example: see spec\n"),
+    ("[!note] hi\n>>  [!WARNING] x\n> \\[!tip] y\nnot [!a] start", "\\[!note] hi\n>>  \\[!WARNING] x\n> \\[!tip] y\nnot [!a] start"),
 ];
 
 /// Hostile inputs: no emitted link may use a disallowed or live destination.
@@ -313,7 +318,54 @@ const HOSTILE: &[&str] = &[
     "> [r]: javascript:alert(1)\n\n[r] and [t][r]",
     "- [r]: javascript:alert(1)\n\n[r] and [t][r]",
     "[r\nx]: javascript:alert(1)\n\n[r\nx] and [t][r\nx]",
+    "`x\n\n[a](javascript:alert(1))\n\n-     [c](javascript:alert(2))\n\n`\n",
+    "> [!question] Q-1 · Approve?\n> example: see [spec](javascript:alert(1))\n> blocking: true\n",
+    "> [!question] Q-2 · Ship?\n> example: see [spec](https://e.test/s)\n",
+    "<a href=\"https://e.test\">!question</a> x\n> <a href=\"https://e.test\">!question</a>\n",
 ];
+
+/// No line, after its blockquote markers, opens a `[!…]` callout.
+fn has_live_callout(markdown: &str) -> bool {
+    markdown.lines().any(|line| line.trim_start_matches(|c: char| c == '>' || c.is_whitespace()).starts_with("[!"))
+}
+
+#[test]
+fn sanitize_output_always_safe() {
+    // The guarantee: the final output passes the renderer check and opens no
+    // callout, for every table, hostile and fuzz input.
+    for input in SANITISER_CASES.iter().map(|(input, _)| *input).chain(HOSTILE.iter().copied()) {
+        let (out, _) = sanitize(input);
+        assert!(rendered_links_are_safe(&out), "{input:?} -> {out:?}");
+        assert!(!has_live_callout(&out), "{input:?} -> {out:?}");
+    }
+}
+
+/// Only paragraphs of plain text: no links, code, HTML, lists or quotes.
+fn text_only(markdown: &str) -> bool {
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+    Parser::new_ext(markdown, md_options()).all(|event| {
+        matches!(
+            event,
+            Event::Start(Tag::Paragraph) | Event::End(TagEnd::Paragraph) | Event::Text(_) | Event::SoftBreak | Event::HardBreak
+        )
+    })
+}
+
+#[test]
+fn escaped_plain_is_text_only() {
+    let nasty = "# h\n    code\n> [!question] q\n- [a](javascript:x)\n1. <b>x</b> &amp; <https://x>\n[r]: javascript:y\n[r]\n---\n| a | b |\n|---|---|\n`c` ![i](data:x) \\\n===\n";
+    let out = escaped_plain(nasty);
+    assert!(text_only(&out), "{out}");
+    assert!(rendered_destinations(&out).is_empty() && !has_live_callout(&out), "{out}");
+    for input in SANITISER_CASES.iter().map(|(input, _)| *input).chain(HOSTILE.iter().copied()) {
+        let out = escaped_plain(input);
+        assert!(text_only(&out), "{input:?} -> {out:?}");
+    }
+    // The last resort only runs when the rebuild still fails the check.
+    assert_eq!(guarantee_safe("[a](https://e.test)\n".into()), "[a](https://e.test)\n");
+    let out = guarantee_safe("[a](javascript:x) [b](https://e.test)\n".into());
+    assert_eq!(rendered_destinations(&out), vec!["https://e.test"]);
+}
 
 #[test]
 fn sanitiser_table() {
@@ -413,6 +465,8 @@ fn fuzz_link_markup() {
         let (out, links) = sanitize(&input);
         let bad: Vec<String> = rendered_destinations(&out).into_iter().filter(|d| !allowed_url(d)).collect();
         assert!(bad.is_empty(), "{input:?} -> {out:?}: {bad:?}");
+        assert!(!has_live_callout(&out), "{input:?} -> {out:?}");
+        assert!(text_only(&escaped_plain(&input)), "{input:?}");
         assert!(links.iter().all(|l| allowed_url(&l.url)), "{input:?}");
     }
 }
