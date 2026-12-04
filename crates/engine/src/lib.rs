@@ -957,6 +957,7 @@ impl EngineCore {
                 artifacts.note_assistant_text(chat_id, text);
             }));
         }
+        work_item_launch.set_packet_artifacts(artifacts.clone());
         artifacts.spawn_backfill_run_stamps();
         artifacts.spawn_watch_loop();
         artifact_questions::ArtifactQuestionSync::new(artifacts.clone()).spawn_loop();

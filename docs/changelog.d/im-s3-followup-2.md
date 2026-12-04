@@ -1,0 +1,1 @@
+- Hand-off: the plain successor of a Manager or Lead (after a credit stop or a full context window) now gets the predecessor's latest status as its brief, as a recorded hand-off does, instead of being told no brief was left. Publishing a status brief no longer reads every earlier revision: that check runs only for a document that is not a valid brief.
