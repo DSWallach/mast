@@ -2516,18 +2516,23 @@ impl OrchestratorWakes {
             return;
         }
         self.ingest_snapshot(&snapshot).await;
-        let Some(item) = snapshot
-            .items
-            .iter()
-            .find(|item| item.chat_ids.contains(worker))
-        else {
+        let Some(assignment) = snapshot.assignments.iter().find(|assignment| {
+            assignment.chat_id == *worker && assignment.state == mast_proto::WorkItemChatAssignmentState::Associated
+        }) else {
             return;
         };
-        // The assignment list is authoritative: only a chat the item is
-        // assigned to is nudged, never one that merely appears among the
-        // item's chats.
-        let Some(assignment) = snapshot.assignments.iter().find(|assignment| assignment.chat_id == *worker) else {
+        let Some(item) = assignment.work_item_id.as_deref().and_then(|id| snapshot.item(id)) else {
             return;
+        };
+        let owns_item = match self.inner.workspace.standing_role_of_chat(worker) {
+            Some(role) => role.scope_item_id == item.id && matches!(
+                role.role,
+                mast_proto::StandingRoleKind::Lead | mast_proto::StandingRoleKind::Manager | mast_proto::StandingRoleKind::Coordinator
+            ),
+            None => auto_continue::owns_item(chat.launch_role, item.is_project, chat.parent_chat_id.is_some())
+                && !item.task_spec.as_ref().is_some_and(|spec| matches!(
+                    spec.task_class.role, mast_proto::TaskRole::Reviewer | mast_proto::TaskRole::SpecAuditor
+                )),
         };
         if assignment.generation.as_deref()
             .is_some_and(|generation| self.inner.workspace.has_final_handback_for_assignment(worker, generation))
@@ -2548,6 +2553,22 @@ impl OrchestratorWakes {
             .user_action_requests
             .iter()
             .any(|request| request.chat_id == *worker && request.is_unresolved());
+        let handoff_resolved = snapshot.user_action_requests.iter().any(|request| {
+            request.chat_id == *worker && request.work_item_id == item.id
+                && request.created_at >= assignment.assigned_at
+                && request.effective_kind() == mast_proto::UserActionKind::Handoff
+                && request.state == mast_proto::UserActionRequestState::Resolved
+        });
+        let reports = self.inner.latest_reports.clone();
+        let (reporter, assigned_at) = (worker.to_owned(), assignment.assigned_at);
+        let work_reported = handoff_resolved || tokio::task::spawn_blocking(move || {
+            reports.latest(&reporter).ok().flatten()
+                .is_some_and(|report| report.done && report.recorded_at_ms >= assigned_at)
+        }).await.unwrap_or(false);
+        let child_running = chats.iter().any(|child| {
+            child.parent_chat_id.as_deref() == Some(worker) && !child.archived
+                && self.inner.sessions.turn_in_flight(&child.id)
+        });
         // An autonomous worker's task spec turns auto-continue on; the
         // orchestrator's master switch still turns it off.
         let autonomous = self.worker_policy(worker).is_some();
@@ -2574,6 +2595,9 @@ impl OrchestratorWakes {
                 item_open: item.status != mast_proto::WorkItemStatus::Completed
                     && item.archived_at.is_none(),
                 item_waiting: item.waiting_until.is_some(),
+                owns_item,
+                work_reported,
+                child_running,
                 action_open,
                 completed: limited || (session.last_completed_turn.is_some()
                     && session.last_completed_turn != start.last_completed_turn),

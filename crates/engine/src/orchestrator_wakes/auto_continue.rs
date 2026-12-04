@@ -28,6 +28,9 @@ pub struct Turn<'a> {
     pub last_message_id: Option<&'a str>,
     pub enabled: bool,
     pub item_open: bool,
+    pub owns_item: bool,
+    pub work_reported: bool,
+    pub child_running: bool,
     /// A scheduled item remains paused until the waiting field is cleared.
     pub item_waiting: bool,
     pub action_open: bool,
@@ -38,6 +41,17 @@ pub struct Turn<'a> {
     pub queue_nonempty: bool,
     /// The worker started a command it will be woken for when it exits.
     pub command_running: bool,
+}
+
+/// Legacy child workers may have no launch stamp. Project roots need an
+/// orchestration role, since helper chats also bind there.
+pub(super) fn owns_item(role: Option<mast_proto::LaunchRole>, project: bool, child: bool) -> bool {
+    use mast_proto::LaunchRole::*;
+    match role {
+        Some(Worker) | None => child && !project,
+        Some(Lead | Manager | Coordinator) => true,
+        Some(_) => false,
+    }
 }
 
 impl AutoContinue {
@@ -59,6 +73,9 @@ impl AutoContinue {
         }
         if !turn.enabled
             || !turn.item_open
+            || !turn.owns_item
+            || turn.work_reported
+            || turn.child_running
             || turn.item_waiting
             || turn.action_open
             || !turn.completed
@@ -93,6 +110,9 @@ mod tests {
             last_message_id: Some("message"),
             enabled: true,
             item_open: true,
+            owns_item: true,
+            work_reported: false,
+            child_running: false,
             item_waiting: false,
             action_open: false,
             completed: true,
@@ -102,6 +122,33 @@ mod tests {
             queue_nonempty: false,
             command_running: false,
         }
+    }
+
+    #[test]
+    fn only_work_owners_are_eligible() {
+        use mast_proto::LaunchRole::*;
+        for role in [Reviewer, Verifier, Assistant, Unknown] {
+            assert!(!owns_item(Some(role), false, true));
+        }
+        assert!(!owns_item(Some(Worker), true, true));
+        assert!(!owns_item(None, false, false));
+        assert!(owns_item(None, false, true));
+        for role in [Lead, Manager, Coordinator] {
+            assert!(owns_item(Some(role), true, false));
+        }
+    }
+
+    #[test]
+    fn reports_and_running_children_suppress_nudges() {
+        let mut state = AutoContinue::default();
+        for blocked in [
+            Turn { owns_item: false, ..turn() },
+            Turn { work_reported: true, ..turn() },
+            Turn { child_running: true, ..turn() },
+        ] {
+            assert_eq!(state.decide(blocked), Decision::None);
+        }
+        assert_eq!(state.decide(turn()), Decision::Continue(1));
     }
 
     #[test]
