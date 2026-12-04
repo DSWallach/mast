@@ -768,6 +768,13 @@ impl WorkspaceHost {
         }
     }
 
+    /// Test seam: run `f` on the live registry as a local write (seeding
+    /// rows that have no RPC yet, such as user-config skills and hooks).
+    #[doc(hidden)]
+    pub fn mutate_registry<R>(&self, f: impl FnOnce(&mut RegistryDoc) -> R) -> R {
+        self.mutate(f)
+    }
+
     /// Test seam: apply registry rows as if a peer (or a newer build) had
     /// written them (malformed-row tests; production rows arrive via sync).
     #[doc(hidden)]

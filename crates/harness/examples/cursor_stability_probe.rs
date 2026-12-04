@@ -30,6 +30,7 @@ async fn turn(
             let _ = tx.send(vec![]);
             rx
         }),
+        user_config: Default::default(),
     };
     let request = RunRequest {
         origin: Default::default(),
@@ -154,6 +155,7 @@ async fn parked(harness: &CursorHarness, count: usize) {
             let _ = tx.send(vec![]);
             rx
         }),
+        user_config: Default::default(),
     };
     let request = RunRequest {
         origin: Default::default(),
@@ -268,6 +270,7 @@ async fn burst(harness: &CursorHarness, count: usize, cancel: bool) {
             let _ = tx.send(vec![]);
             rx
         }),
+        user_config: Default::default(),
     };
     let request = RunRequest {
         origin: Default::default(),
@@ -410,6 +413,7 @@ async fn history(harness: &CursorHarness, count: usize) {
             let _ = tx.send(vec![]);
             rx
         }),
+        user_config: Default::default(),
     };
     let request = RunRequest {
         origin: Default::default(),

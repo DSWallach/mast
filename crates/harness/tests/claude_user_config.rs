@@ -49,7 +49,7 @@ fn request(cwd: &Path) -> RunRequest {
 }
 
 /// Controls for one run, and the steering sender that must outlive it.
-fn controls() -> (RunControls, mpsc::Sender<mast_harness::SteerMessage>) {
+fn controls(user_config: UserConfigLaunch) -> (RunControls, mpsc::Sender<mast_harness::SteerMessage>) {
     let (steer_tx, steer_rx) = mpsc::channel(1);
     let controls = RunControls {
         request_input: Box::new(|_| oneshot::channel::<Vec<mast_proto::UserInputAnswer>>().1),
@@ -57,11 +57,12 @@ fn controls() -> (RunControls, mpsc::Sender<mast_harness::SteerMessage>) {
         interrupt: CancellationToken::new(),
         context_profile: None,
         approval: None,
+        user_config,
     };
     (controls, steer_tx)
 }
 
-fn tools(user_config: UserConfigLaunch) -> AgentToolsInjection {
+fn tools() -> AgentToolsInjection {
     AgentToolsInjection {
         claude_worker_setting_sources: None,
         tool_policy: None,
@@ -70,7 +71,6 @@ fn tools(user_config: UserConfigLaunch) -> AgentToolsInjection {
         command: "/opt/mast/bin/mast".into(),
         args: vec!["mcp".into()],
         env: [("MAST_AGENT_TOKEN".into(), "private".into())].into(),
-        user_config,
     }
 }
 
@@ -132,13 +132,20 @@ impl Fixture {
     }
 
     async fn run(&self, user_config: UserConfigLaunch) -> Value {
+        self.run_with(user_config, true).await
+    }
+
+    /// One run; `agent_tools: false` is a plain launch with no agent-tool
+    /// injection (a projectless chat, or no IPC port).
+    async fn run_with(&self, user_config: UserConfigLaunch, agent_tools: bool) -> Value {
         let _ = std::fs::remove_file(self.path("user-config-report.json"));
-        let (controls, _steer) = controls();
-        let stream = self
-            .harness
-            .run_with_agent_tools(request(self.dir.path()), controls, tools(user_config))
-            .await
-            .expect("run starts");
+        let (controls, _steer) = controls(user_config);
+        let started = if agent_tools {
+            self.harness.run_with_agent_tools(request(self.dir.path()), controls, tools()).await
+        } else {
+            self.harness.run(request(self.dir.path()), controls).await
+        };
+        let stream = started.expect("run starts");
         let events: Vec<_> = tokio::time::timeout(Duration::from_secs(20), stream.collect::<Vec<_>>())
             .await
             .expect("run finished in time");
@@ -189,6 +196,21 @@ async fn user_config_passthrough_store_skill_and_hook_take_effect_and_home_ones_
     assert_eq!(script.metadata().unwrap().permissions().mode() & 0o777, 0o700);
     assert_eq!(homes[0].metadata().unwrap().permissions().mode() & 0o777, 0o700);
     assert!(!fx.path("home").join(".claude").join("plugins").exists(), "nothing written into the home");
+}
+
+#[tokio::test]
+async fn user_config_passthrough_reaches_a_launch_without_agent_tools() {
+    let fx = Fixture::new();
+    let launch = UserConfigLaunch {
+        skills: vec![skill("release-notes", "STORE VERSION")],
+        hooks: vec![pre_tool_use(&fx.path("store-hook"))],
+    };
+    let report = fx.run_with(launch, false).await;
+    let skills = report["skills"].as_object().unwrap();
+    assert_eq!(skills.keys().collect::<Vec<_>>(), ["mast:release-notes"]);
+    assert_eq!(std::fs::read_to_string(fx.path("store-hook")).unwrap(), "store\n");
+    assert!(!fx.path("home-hook").exists());
+    assert_eq!(report["sources"], serde_json::json!([]));
 }
 
 #[tokio::test]

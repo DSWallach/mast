@@ -46,6 +46,7 @@ async fn silent_agent_errors_via_the_prompt_stall_watchdog() {
         interrupt: token.clone(),
         context_profile: None,
         approval: None,
+        user_config: Default::default(),
     };
     let request = RunRequest {
         origin: Default::default(),

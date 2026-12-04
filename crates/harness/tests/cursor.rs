@@ -62,6 +62,7 @@ fn controls() -> (RunControls, mpsc::Sender<SteerMessage>, CancellationToken) {
         interrupt: token.clone(),
         context_profile: None,
         approval: None,
+        user_config: Default::default(),
     };
     (controls, steer_tx, token)
 }
@@ -556,7 +557,6 @@ fn tools_injection() -> mast_harness::AgentToolsInjection {
         command: PathBuf::from("/opt/mast/bin/mast"),
         args: vec!["mcp".into()],
         env: [("MAST_AGENT_TOKEN".to_owned(), "secret".to_owned())].into(),
-        user_config: Default::default(),
     }
 }
 

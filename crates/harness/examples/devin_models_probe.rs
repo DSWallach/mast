@@ -36,6 +36,7 @@ async fn main() -> anyhow::Result<()> {
         interrupt: CancellationToken::new(),
         context_profile: None,
         approval: None,
+        user_config: Default::default(),
     };
     let request = RunRequest {
         origin: Default::default(),

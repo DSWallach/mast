@@ -41,6 +41,7 @@ async fn main() {
         interrupt: CancellationToken::new(),
         context_profile: None,
         approval: None,
+        user_config: Default::default(),
     };
     // Optional second arg overrides the prompt (e.g. the mock rig's
     // "TWO subagents" variant exercising concurrent binding).

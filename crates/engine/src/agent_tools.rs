@@ -630,7 +630,6 @@ impl AgentToolsLaunch {
             ]
             .into_iter()
             .collect(),
-            user_config: Default::default(),
         })
     }
 

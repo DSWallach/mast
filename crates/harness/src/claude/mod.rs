@@ -913,11 +913,8 @@ impl ClaudeHarness {
             None
         };
         let mut settings = worker_settings(title_only);
-        if let Some(user_config) = agent_tools
-            .map(|tools| &tools.user_config)
-            .filter(|_| !title_only)
-        {
-            extra_args.extend(self.user_config_args(user_config, &mut settings));
+        if !title_only {
+            extra_args.extend(self.user_config_args(&controls.user_config, &mut settings));
         }
         let mut cmd = self.build_command(
             &exe,
@@ -2194,7 +2191,6 @@ mod tests {
                 "MAST_AGENT_TOKEN".into(),
                 "secret-token".into(),
             )]),
-            user_config: Default::default(),
         }
     }
 

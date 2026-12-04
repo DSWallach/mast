@@ -9,7 +9,7 @@ Mast runs harnesses without their settings files (see [What each harness reads](
 - **Skills** reach every launch on a harness the skill's **Harnesses** list includes (default: every harness that supports skills). A disabled or archived skill is left out, and so is one whose files are still syncing to this device. The next launch picks it up once the sync finishes.
 - **Hooks** reach a launch only on a device their **Devices** list includes, and only on a harness their **Harnesses** list includes. A new or imported hook runs only on the device that created it. Add your other devices by hand when you want it there too.
 - Turning a hook off takes it out of the next launch. A chat that is already running keeps the hooks it started with until its next launch.
-- Title runs (the short run that names a chat) get neither.
+- Chats in a Space and chats outside one get them alike. Title runs (the short run that names a chat) get neither.
 
 ## By harness
 

@@ -1091,7 +1091,6 @@ mod tests {
                 .into_iter()
                 .chain(flag.map(|v| (WORKER_SCRUB_ENV.to_owned(), v.to_owned())))
                 .collect(),
-            user_config: Default::default(),
         };
         let flagged = tools(Some("1"));
         assert!(is_sandboxed_worker(

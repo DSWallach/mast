@@ -28,6 +28,7 @@ async fn real_pi_mock_lifecycle() {
                 let _ = tx.send(Vec::new());
                 rx
             }),
+            user_config: Default::default(),
         };
         let request = RunRequest {
             origin: Default::default(),

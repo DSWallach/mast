@@ -50,8 +50,6 @@ pub struct AgentToolsInjection {
     /// Environment for the server: the capability token and the IPC port.
     /// Secret: never logged, never placed in argv.
     pub env: BTreeMap<String, String>,
-    /// The user-config skills and hooks this launch delivers (T8, D-102).
-    pub user_config: UserConfigLaunch,
 }
 
 /// The user-config skills and hooks for one launch (D-92, D-102). The engine
@@ -337,7 +335,6 @@ mod tests {
                 ("MAST_AGENT_TOKEN".into(), "secret-token".into()),
                 ("MAST_IPC_PORT".into(), "27654".into()),
             ]),
-            user_config: UserConfigLaunch::default(),
         }
     }
 

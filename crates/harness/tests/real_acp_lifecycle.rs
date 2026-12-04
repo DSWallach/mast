@@ -23,6 +23,7 @@ async fn live_run(cancel: bool) {
             let _ = tx.send(Vec::new());
             rx
         }),
+        user_config: Default::default(),
     };
     let request = RunRequest {
         origin: Default::default(),

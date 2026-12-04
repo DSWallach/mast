@@ -89,6 +89,7 @@ async fn main() {
                 interrupt: interrupt.clone(),
                 context_profile: None,
                 approval: None,
+                user_config: Default::default(),
             },
         )
         .await

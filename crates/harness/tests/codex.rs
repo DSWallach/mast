@@ -79,6 +79,7 @@ fn controls(
         interrupt: token.clone(),
         context_profile: None,
         approval: None,
+        user_config: Default::default(),
     };
     (controls, steer_tx, token)
 }
@@ -660,6 +661,7 @@ async fn approvals_round_trip_as_input_requests() {
         interrupt: token.clone(),
         context_profile: None,
         approval: None,
+        user_config: Default::default(),
     };
     let mut req = request("scenario:approve");
     req.auto_approve = false;
@@ -717,6 +719,7 @@ async fn mast_elicitation_is_accepted_and_other_servers_require_input() {
         interrupt: CancellationToken::new(),
         context_profile: None,
         approval: None,
+        user_config: Default::default(),
     };
     let events = run_to_end(&harness(), gated_request("scenario:elicitation"), controls).await;
     let questions = asked.lock().unwrap();
@@ -788,6 +791,7 @@ fn silent_controls() -> (
         interrupt: token.clone(),
         context_profile: None,
         approval: None,
+        user_config: Default::default(),
     };
     (controls, steer_tx, token, asked_rx)
 }
@@ -812,6 +816,7 @@ async fn auto_approve_keeps_yolo_wire_and_never_asks_the_user() {
         interrupt: CancellationToken::new(),
         context_profile: None,
         approval: None,
+        user_config: Default::default(),
     };
     let mut req = request("scenario:ask-yolo");
     // A requested workspace-write sandbox is widened under auto_approve
@@ -877,6 +882,7 @@ async fn file_change_approval_lists_paths_from_the_item_and_carries_reason() {
         interrupt: CancellationToken::new(),
         context_profile: None,
         approval: None,
+        user_config: Default::default(),
     };
     let events = run_to_end(&harness(), gated_request("scenario:approve"), controls).await;
     let asked = asked.lock().unwrap();
@@ -916,6 +922,7 @@ async fn subagent_thread_approval_is_labelled_and_declined_on_no() {
         interrupt: CancellationToken::new(),
         context_profile: None,
         approval: None,
+        user_config: Default::default(),
     };
     run_to_end(&harness(), gated_request("scenario:ask-subagent"), controls).await;
     let asked = asked.lock().unwrap();
@@ -954,6 +961,7 @@ async fn dropped_input_channel_cancels_instead_of_allowing() {
         interrupt: CancellationToken::new(),
         context_profile: None,
         approval: None,
+        user_config: Default::default(),
     };
     let events = run_to_end(&harness(), gated_request("scenario:ask-dropped"), controls).await;
     // The fake only aborts the turn after seeing `cancel` (anything else
@@ -1964,7 +1972,6 @@ fn agent_tools_injection() -> mast_harness::AgentToolsInjection {
         command: PathBuf::from("/opt/mast/bin/mast"),
         args: vec!["mcp".into()],
         env: std::collections::BTreeMap::from([("MAST_AGENT_TOKEN".into(), "tok-1".into())]),
-        user_config: Default::default(),
     }
 }
 

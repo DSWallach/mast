@@ -196,8 +196,13 @@ whose `devices` include this device. `harnesses: "all"` means every harness
 with a native mechanism. A row whose `harnesses` *names* a harness without
 one is skipped with the note `not supported on <harness>` (logged at launch;
 `DeliveryPlan::notes` carries it for a settings UI to show). The payload rides
-`AgentToolsInjection::user_config`, so runs without Mast agent tools (title
-and one-shot runs, projectless chats) get none.
+`RunControls::user_config`, apart from the agent-tool injection: the engine
+fills it for every chat run, in a Space or projectless, with agent tools or
+without (no IPC port). Title runs and Mast's own one-shot model steps (the
+project re-sync) build their own controls and get none. The engine test
+`user_config_passthrough_store_rows_reach_every_claude_launch` (in
+`crates/engine/tests/e2e.rs`) seeds store rows and checks all three launch
+kinds.
 
 **Support.**
 
