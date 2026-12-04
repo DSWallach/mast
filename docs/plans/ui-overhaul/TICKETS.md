@@ -156,6 +156,7 @@ The first T1 and T2 workers ran in-session and stopped at a session restart. The
   - D1: a failed toggle leaves `toggling` set; clear it on Err.
   - D2: the leave guard can fire when the host normalises fields on a toggle; compare against the normalised values.
   - D3: trimming name and cwd counts trailing spaces as edits; compare trimmed values.
+- Modifier audit (from T6 review 4f63a3ab): "open in new pane" and other ⌘ shortcuts must use `Modifiers::secondary()` (⌘ on Mac, Ctrl elsewhere), not `modifiers.platform` (Super off Mac). T6 fixes its own handlers and running_ui.rs:341. Audit the remaining `modifiers.platform` uses that predate the overhaul: changes/file_list.rs:1083, changes/ref_and_checkout_menus.rs:100/229, changes/ref_picker.rs:104, pickers.rs:3931/3941, popover/choice_menu.rs:88, settings/appearance.rs:837/2239. Some may be correct as is (for example, "no modifier held" guards).
 
 ## After D-70 is approved
 
@@ -305,4 +306,8 @@ T4, T4b, T5, T9a and T8 are merged (4beac82f9, 970d8bb70, 7800a849b, 652e03eeb, 
   - tool calls have no recorded durations (T6);
   - there is no file index for the palette (T6);
   - Lead digests and burn per hour (T11).
-- **T6b** (work/uio-t6b-workspace-rest, a fresh worker after T6 hands in): rail hover actions (open, pin, archive), flat View options, and the composer's effort, context and Auto/Ask controls on top of T5's dock.
+- **T6b** (no new chat while new UIO chats are paused; continue in T6's chat 4613bb7d after T6 lands, or join the follow-up batch). Brief from T6 (241b84d21):
+  1. Rail hover open, pin and archive on chat and item rows: work_outline/outline_view.rs render_row and components/outline_parts/rows.rs, gated on secondary_surfaces, with the D-68 stripe only.
+  2. Flat View options menu per mockup 02-outline: shell/spaces/sidebar_view_menu.rs. "Pinned always visible" has no setting yet.
+  3. Composer effort, context and Auto/Ask controls on top of T5's dock.
+  Each needs a ui-flow plus previews in all 3 layouts.
