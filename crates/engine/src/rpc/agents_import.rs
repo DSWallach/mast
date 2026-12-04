@@ -115,7 +115,19 @@ impl EngineRpc {
             standing_role: None,
             launch_role: Some(mast_proto::LaunchRole::Worker),
         };
-        let launched = self.create_chat_for_work_item(launch).await?;
+        let launched = match self.create_chat_for_work_item(launch).await {
+            Ok(launched) => launched,
+            Err(error) => {
+                // Close the run so the next click launches afresh rather than
+                // returning a run with no chat.
+                let (import, service) = (self.agents_import.clone(), self.work_outline.clone());
+                let abandoned = tokio::task::spawn_blocking(move || import.abandon_run(&service, &run, now)).await;
+                if let Ok(Err(cleanup)) | Err(cleanup) = abandoned.map_err(|e| e.to_string()) {
+                    tracing::warn!(%cleanup, "agents import: the failed run was not closed");
+                }
+                return Err(error);
+            }
+        };
         reply.chat_id = Some(launched.chat_id);
         reply.work_item_id = Some(run.work_item_id);
         RpcReply::value(&reply)

@@ -551,6 +551,48 @@ async fn agents_file_import_sibling_hooks_in_one_group_are_separate_rows() {
     assert_eq!(live(&rig), vec!["echo one", "echo two"], "approving the sibling archives nothing");
 }
 
+fn live_hook_commands(rig: &Rig) -> Vec<String> {
+    let mut commands: Vec<String> = rig
+        .host
+        .user_config_rows()
+        .1
+        .into_iter()
+        .filter(|h| h.meta.archived_at.is_none())
+        .map(|h| h.command)
+        .collect();
+    commands.sort();
+    commands
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_file_import_a_hook_inserted_before_an_approved_one_never_archives_it() {
+    for approve_inserted in [true, false] {
+        let rig = Rig::new();
+        let fresh = rig.prepare().fresh;
+        let a = by_target(&fresh, ImportTargetKind::UserHook)[0].clone();
+        let outcome = rig.propose(&a).unwrap();
+        rig.import.review(&rig.service, &rig.host, &outcome.proposal_id, true, now()).unwrap();
+        assert_eq!(live_hook_commands(&rig), vec!["echo pre"]);
+
+        // Hook B goes in ahead of A, in A's own event and matcher.
+        write(
+            &rig.home().join(".claude/settings.json"),
+            &SETTINGS.replace(
+                r#"[ { "type": "command", "command": "echo pre""#,
+                r#"[ { "type": "command", "command": "echo first" }, { "type": "command", "command": "echo pre""#,
+            ),
+        );
+        let again = rig.prepare().fresh;
+        let hooks = by_target(&again, ImportTargetKind::UserHook);
+        assert_eq!(hooks.len(), 1, "A is unchanged, only B is new: {hooks:#?}");
+        assert!(matches!(&hooks[0].payload, Payload::Hook(h) if h.command == "echo first"));
+        let b = rig.propose(hooks[0]).unwrap();
+        rig.import.review(&rig.service, &rig.host, &b.proposal_id, approve_inserted, now()).unwrap();
+        let expected: Vec<&str> = if approve_inserted { vec!["echo first", "echo pre"] } else { vec!["echo pre"] };
+        assert_eq!(live_hook_commands(&rig), expected, "A stays (approved B: {approve_inserted})");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn agents_file_import_keeps_and_backs_up_a_ledger_that_does_not_parse() {
     let rig = Rig::new();
@@ -662,4 +704,60 @@ async fn agents_file_import_skips_project_level_skills_and_hooks_with_a_note() {
     assert!(!run.existing);
     let item = rig.items_titled_import().into_iter().find(|i| i.id == run.work_item_id).unwrap();
     assert!(item.description.as_deref().is_some_and(|d| d.contains(PROJECT_LEVEL_SKIPPED_NOTE)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_file_import_a_directive_is_neither_in_force_nor_rendered_until_approved() {
+    use mast_proto::directives_render::{BlockOptions, render_directive_block};
+    let rig = Rig::new();
+    let fresh = rig.prepare().fresh;
+    let clause = by_target(&fresh, ImportTargetKind::Directive)[0].clone();
+    let outcome = rig.propose(&clause).unwrap();
+    let id = outcome.written_id.clone().unwrap();
+    let text = args(&clause).text;
+    let rendered = |views: &[DirectiveView]| {
+        render_directive_block(views, None, &BlockOptions::default()).map(|b| b.text).unwrap_or_default()
+    };
+
+    let views = rig.host.directive_views(SPACE, now());
+    let view = views.iter().find(|v| v.id == id).unwrap();
+    assert!(!view.in_force() && !view.has_effect(), "{view:#?}");
+    assert!(view.awaits_review());
+    assert!(!views.iter().any(|v| v.id == id && v.in_force()), "not in the in-force set");
+    assert!(!rendered(&views).contains(&text), "not rendered: {}", rendered(&views));
+
+    rig.mutate(WorkOutlineMutation::ReviewDirectives(Box::new(ReviewDirectivesParams {
+        space_id: SPACE.into(),
+        project_item_id: None,
+        review_id: None,
+        decisions: vec![DirectiveDecision {
+            directive_id: id.clone(),
+            action: DirectiveDecisionAction::Approve,
+            text: None,
+            supersedes: None,
+            reason: None,
+            expires_at: None,
+        }],
+        accept_all: None,
+        operation_id: "approve-import".into(),
+    })));
+    let views = rig.host.directive_views(SPACE, now());
+    let view = views.iter().find(|v| v.id == id).unwrap();
+    assert!(view.in_force() && view.has_effect() && view.approved, "{view:#?}");
+    assert!(rendered(&views).contains(&text), "rendered once approved: {}", rendered(&views));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_file_import_flags_oversize_and_unreadable_files_as_skipped() {
+    let rig = Rig::new();
+    let big = rig.home().join(".codex/AGENTS.md");
+    write(&big, &"- a rule\n".repeat((MAX_FILE_BYTES as usize / 9) + 10));
+    let unreadable = rig.home().join(".gemini/GEMINI.md");
+    std::fs::create_dir_all(unreadable.parent().unwrap()).unwrap();
+    std::fs::write(&unreadable, [0xff, 0xfe, 0x00, 0x80]).unwrap();
+    let prepared = rig.prepare();
+    let note = |path: &Path| prepared.skipped.iter().find(|s| s.path == path.to_string_lossy()).map(|s| s.note.clone());
+    assert!(note(&big).is_some_and(|n| n.contains("over the 512 KiB file limit")), "{:#?}", prepared.skipped);
+    assert!(note(&unreadable).is_some_and(|n| n.starts_with("Not read:")), "{:#?}", prepared.skipped);
+    assert!(prepared.fresh.iter().all(|c| c.path != big.to_string_lossy() && c.path != unreadable.to_string_lossy()));
 }

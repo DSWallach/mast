@@ -281,8 +281,11 @@ would run in every Space. Each one skipped is listed in the reply's
 a decision`) and in the run's work item description.
 
 A file is claimed once (user level first, then Spaces by id). Only Spaces
-hosted on this device are read; files over 512 KiB are skipped; one scan
-stops at 2,000 clauses.
+hosted on this device are read; one scan stops at 2,000 clauses. A file's
+size is checked before it is read: one over 512 KiB (a skill file over
+128 KiB) is not read, and a file that is over the limit or cannot be read is
+listed in `skipped` with a `Not read: …` note (a skill file is the skill's
+problem instead).
 
 **Clauses.** Markdown: one clause per top-level list item (with its
 continuation and nested lines) or paragraph; frontmatter, headings, thematic
@@ -293,8 +296,10 @@ whole `SKILL.md`, hashed over the folder's file manifest (path, content hash,
 executable bit), so any file edit is a new hash. A hook is one clause per
 command, cited at the line of its command, hashed over its canonical JSON
 (event as lower camel case, matcher, command, timeout). Its locator is
-`agentsFile:<path>#<event>:<matcher or *>:<index>`, the index counting
-commands within one event and matcher, so sibling hooks are separate rows.
+`agentsFile:<path>#<event>:<matcher or *>:<command hash>:<index>`: a hook is
+identified by its event, matcher and command, and the index (its place among
+identical commands) is only a tie-break. Sibling hooks are separate rows, and
+inserting a hook never changes another hook's locator.
 
 **The worker.** `ImportAgentsFiles {spaceId}` scans and, when a clause is new,
 creates an "Import agents files" work item in that Space and starts a worker
@@ -305,8 +310,11 @@ of its clauses, plus the number of earlier runs of the same clauses; no
 time. While a run in the Space is live (item neither completed nor
 archived), every start returns it, even mid-run when the fresh set has
 shrunk: a double click, a resent request or a second click is one item and
-one chat (`create_chat` with the same operation id is one chat). Once that
-run's item is completed or archived, the next run gets a new nonce. The chat id is derived from the launch operation id and registered
+one chat (`create_chat` with the same operation id is one chat), and a live
+run is answered with its chat and item without launching again. Once that
+run's item is completed or archived, the next run gets a new nonce. A
+launch that fails closes its run (`abandon_run`: the record is finished and
+the item archived), so the next click launches afresh. The chat id is derived from the launch operation id and registered
 before the launch, so its first tool list is already its catalog: the
 `AgentsImport` role sees only `import_propose`, and no other role sees it.
 `import_propose {path, startLine, endLine, contentHash, target,
@@ -319,7 +327,10 @@ device's system actor, so nothing is in force:
 - `mastGlobal` / `spaceInstruction`: `proposeWorkItemInstruction` (action
   `add`), reviewed under Proposed instructions.
 - `directive`: `proposeDirective` with source `import` and locator
-  `agentsFile:<path>#L<a>-L<b>`, reviewed on Directive changes. `override` is
+  `agentsFile:<path>#L<a>-L<b>`, reviewed on Directive changes. Unlike a
+  directive created in chat (D-88), such a row stays `proposed` until
+  approved (D-93): it is not in force and not in the rendered directive
+  block (`DirectiveSource::is_agents_file_import`). `override` is
   refused: an imported rule names no instruction.
 - `userSkill` / `userHook`: nothing is written to the user config; the
   proposal lives only in the ledger until `ReviewAgentsImport {proposalId,
@@ -358,7 +369,9 @@ the approved copy, and the edited span is a new clause.
 **Re-import policy (pending David's confirmation).** Approving a new version
 of a skill or hook imported before (same locator) replaces the earlier row:
 a skill is updated in place, a hook is created anew and the old one archived
-(an identical hook is a no-op). Whether the user's `enabled`, `harnesses` and
+(an identical hook is a no-op). An edited hook replaces a row of the same
+file, event and matcher only when that row's command is gone from the file
+(the nearest by position); a hook still in the file is never archived. Whether the user's `enabled`, `harnesses` and
 (hooks) `devices` are kept is one constant, `REIMPORT_KEEPS_USER_SETTINGS`
 (currently `true`: kept).
 

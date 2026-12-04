@@ -1,6 +1,7 @@
 //! `ImportAgentsFiles` through the RPC: a second import while the first
 //! run is live returns that run's chat and work item, launches no new chat
-//! and does not fail.
+//! and does not fail; a launch that fails leaves no run behind, so the next
+//! import launches afresh.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -9,6 +10,7 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use mast_engine::directives::import::agents_files::markdown_clauses;
+use mast_engine::work_outline_launch::LaunchStep;
 use mast_engine::{EngineCore, HarnessRegistry};
 use mast_harness::{Harness, HarnessError, RunControls};
 use mast_proto::agents_import::{AgentsFileKind, ImportAgentsFilesReply};
@@ -70,7 +72,7 @@ fn import_items(core: &EngineCore) -> usize {
     mast_doc::materialize_work_outline(SPACE, &inputs)
         .items
         .iter()
-        .filter(|i| i.title == "Import agents files")
+        .filter(|i| i.title == "Import agents files" && i.archived_at.is_none())
         .count()
 }
 
@@ -79,9 +81,27 @@ fn write(path: &Path, text: &str) {
     std::fs::write(path, text).unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn agents_file_import_rpc_a_second_import_mid_run_returns_the_live_run() {
-    crate::require_process_per_test("agents_file_import_rpc_a_second_import_mid_run_returns_the_live_run");
+/// An engine whose HOME holds a user `CLAUDE.md`, with one Space.
+struct Fixture {
+    _tmp: tempfile::TempDir,
+    user_claude: std::path::PathBuf,
+    core: EngineCore,
+    client: RpcClient,
+    previous_home: Option<std::ffi::OsString>,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        // SAFETY: test-only; each test runs in its own process (nextest).
+        match self.previous_home.take() {
+            Some(home) => unsafe { std::env::set_var("HOME", home) },
+            None => unsafe { std::env::remove_var("HOME") },
+        }
+    }
+}
+
+async fn fixture(test: &str) -> Fixture {
+    crate::require_process_per_test(test);
     let tmp = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(tmp.path()).unwrap();
     let home = root.join("home");
@@ -92,7 +112,7 @@ async fn agents_file_import_rpc_a_second_import_mid_run_returns_the_live_run() {
     // The engine reads the agents files under HOME; this test's process is
     // its own (nextest), so pointing HOME at the fixture is contained.
     let previous_home = std::env::var_os("HOME");
-    // SAFETY: test-only, single test function in this binary; restored below.
+    // SAFETY: test-only, one test per process; restored on drop.
     unsafe { std::env::set_var("HOME", &home) };
 
     let registry = HarnessRegistry::new();
@@ -109,15 +129,22 @@ async fn agents_file_import_rpc_a_second_import_mid_run_returns_the_live_run() {
         )
         .await
         .unwrap();
+    Fixture { _tmp: tmp, user_claude, core, client, previous_home }
+}
 
-    let first = import(&client).await;
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_file_import_rpc_a_second_import_mid_run_returns_the_live_run() {
+    let fx = fixture("agents_file_import_rpc_a_second_import_mid_run_returns_the_live_run").await;
+    let (core, client) = (&fx.core, &fx.client);
+
+    let first = import(client).await;
     let chat_id = first.chat_id.clone().expect("the first import launches a worker");
     let work_item_id = first.work_item_id.clone().expect("the first import makes a work item");
     let chats_after_first = core.workspace.read_chats().unwrap().len();
-    assert_eq!(import_items(&core), 1);
+    assert_eq!(import_items(core), 1);
 
     // The worker proposes one clause.
-    let clauses = markdown_clauses(&user_claude, USER_CLAUDE, AgentsFileKind::UserInstructions, None);
+    let clauses = markdown_clauses(&fx.user_claude, USER_CLAUDE, AgentsFileKind::UserInstructions, None);
     assert!(clauses.len() >= 2, "{clauses:?}");
     let clause = &clauses[0];
     let lease = core.sessions.agent_tokens().mint(&chat_id, "run-1", SPACE, &core.device_id);
@@ -136,15 +163,33 @@ async fn agents_file_import_rpc_a_second_import_mid_run_returns_the_live_run() {
     assert_eq!(proposed["remaining"], json!(clauses.len() as u32 - 1), "{proposed}");
 
     // Import again: fewer fresh clauses, so a different prompt, but the run is live.
-    let second = import(&client).await;
+    let second = import(client).await;
     assert_eq!(second.chat_id.as_deref(), Some(chat_id.as_str()));
     assert_eq!(second.work_item_id.as_deref(), Some(work_item_id.as_str()));
     assert_eq!(core.workspace.read_chats().unwrap().len(), chats_after_first, "no new chat");
-    assert_eq!(import_items(&core), 1, "no new work item");
+    assert_eq!(import_items(core), 1, "no new work item");
+}
 
-    // SAFETY: as above.
-    match previous_home {
-        Some(home) => unsafe { std::env::set_var("HOME", home) },
-        None => unsafe { std::env::remove_var("HOME") },
-    }
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_file_import_rpc_a_failed_launch_leaves_no_run_and_the_next_import_launches() {
+    let fx = fixture("agents_file_import_rpc_a_failed_launch_leaves_no_run_and_the_next_import_launches").await;
+    let (core, client) = (&fx.core, &fx.client);
+
+    core.test_inject_work_item_launch_fault(LaunchStep::Validated);
+    let failed = client.call(methods::IMPORT_AGENTS_FILES, json!({ "spaceId": SPACE })).await;
+    assert!(failed.is_err(), "the injected launch failure is reported: {failed:?}");
+    assert_eq!(import_items(core), 0, "the failed run's item is archived");
+
+    // The next click launches afresh: a chat that exists, not the failed run.
+    let next = import(client).await;
+    let chat_id = next.chat_id.clone().expect("a fresh worker is launched");
+    let work_item_id = next.work_item_id.clone().expect("with a fresh work item");
+    assert!(core.workspace.chat(&chat_id).unwrap().is_some(), "the returned chat exists");
+    assert_eq!(import_items(core), 1);
+    let item = core.workspace.work_item_space(&work_item_id);
+    assert_eq!(item.as_deref(), Some(SPACE));
+
+    // And it is the live run from now on.
+    let again = import(client).await;
+    assert_eq!(again.chat_id.as_deref(), Some(chat_id.as_str()));
 }

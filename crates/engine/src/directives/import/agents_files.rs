@@ -39,7 +39,7 @@ use mast_proto::directives::{
 };
 use mast_proto::user_config::{
     CreateUserHookParams, DeviceScope, HarnessScope, PutUserSkillParams, SkillFileInput, UpdateUserHookParams,
-    UserConfigSource,
+    UserConfigSource, UserHook,
 };
 use mast_proto::work_outline_instructions::mast_global_budget_error;
 use mast_proto::work_outline_user_actions::{
@@ -124,8 +124,9 @@ pub struct HookPayload {
     pub matcher: Option<String>,
     pub command: String,
     pub timeout_secs: Option<u32>,
-    /// The command's place among the commands of its event and matcher (in
-    /// file order), so sibling hooks have their own locators. Not hashed.
+    /// The command's place among identical commands (same event, matcher
+    /// and command) in file order: only a tie-break, so inserting another
+    /// hook never shifts this one's locator. Not hashed.
     #[serde(skip)]
     pub index: usize,
 }
@@ -177,16 +178,16 @@ impl Clause {
             Payload::Text => format!("agentsFile:{}", self.citation()),
             Payload::Skill(skill) => format!("agentsFile:{}", skill.dir.display()),
             Payload::Hook(hook) => {
-                format!(
-                    "agentsFile:{}#{}:{}:{}",
-                    self.path,
-                    hook.event,
-                    hook.matcher.as_deref().unwrap_or("*"),
-                    hook.index
-                )
+                format!("{}{}:{}", hook_group_prefix(&self.path, hook), &text_hash(&hook.command)[..16], hook.index)
             }
         }
     }
+}
+
+/// `agentsFile:<path>#<event>:<matcher or *>:`, the part of a hook locator
+/// shared by every command of one event and matcher in one file.
+fn hook_group_prefix(path: &str, hook: &HookPayload) -> String {
+    format!("agentsFile:{path}#{}:{}:", hook.event, hook.matcher.as_deref().unwrap_or("*"))
 }
 
 /// T6 hook point: the classifier's suggested directive kind for a clause.
@@ -273,47 +274,76 @@ pub fn scan(home: &Path, spaces: &[ImportSpace]) -> Scan {
         }
     }
 
-    skipped.sort_by(|a, b| a.path.cmp(&b.path));
-    skipped.dedup();
     let mut scan = Scan { skipped, ..Default::default() };
     let mut keys = BTreeSet::new();
-    for (path, kind, space_id) in files {
+    'files: for (path, kind, space_id) in files {
+        // A file too big or unreadable is listed as skipped, with why.
+        let not_read = |shown: &Path, note: String, scan: &mut Scan| {
+            scan.skipped.push(SkippedSource { path: shown.to_string_lossy().into_owned(), note });
+        };
         let clauses = match kind {
-            AgentsFileKind::Skill => skill_clause(&path, space_id.as_deref()).into_iter().collect(),
-            AgentsFileKind::Hook => match read_small(&path) {
-                Some(text) => hook_clauses(&path, &text, space_id.as_deref()),
-                None => continue,
+            AgentsFileKind::Skill => match skill_clause(&path, space_id.as_deref()) {
+                Ok(clause) => vec![clause],
+                Err(note) => {
+                    not_read(&path.join("SKILL.md"), note, &mut scan);
+                    continue;
+                }
             },
-            AgentsFileKind::MemoryNote => match read_small(&path) {
-                Some(text) if crate::directives::memory::read_marker(&text).is_none() => {
+            AgentsFileKind::Hook => match read_source(&path) {
+                Ok(text) => hook_clauses(&path, &text, space_id.as_deref()),
+                Err(note) => {
+                    not_read(&path, note, &mut scan);
+                    continue;
+                }
+            },
+            AgentsFileKind::MemoryNote => match read_source(&path) {
+                Ok(text) if crate::directives::memory::read_marker(&text).is_none() => {
                     whole_file_clause(&path, &text, kind, space_id.as_deref()).into_iter().collect()
                 }
-                _ => continue,
+                Ok(_) => continue,
+                Err(note) => {
+                    not_read(&path, note, &mut scan);
+                    continue;
+                }
             },
-            _ => match read_small(&path) {
-                Some(text) => markdown_clauses(&path, &text, kind, space_id.as_deref()),
-                None => continue,
+            _ => match read_source(&path) {
+                Ok(text) => markdown_clauses(&path, &text, kind, space_id.as_deref()),
+                Err(note) => {
+                    not_read(&path, note, &mut scan);
+                    continue;
+                }
             },
         };
         scan.files += 1;
         for clause in clauses {
             if scan.clauses.len() >= MAX_CLAUSES {
-                return scan;
+                break 'files;
             }
             if keys.insert(clause.key()) {
                 scan.clauses.push(clause);
             }
         }
     }
+    scan.skipped.sort_by(|a, b| a.path.cmp(&b.path));
+    scan.skipped.dedup();
     scan
 }
 
 fn read_small(path: &Path) -> Option<String> {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
-        return None;
+    read_source(path).ok()
+}
+
+/// A source file's text, its size checked before it is read. `Err` is the
+/// note the run summary shows for a file that is too big or unreadable.
+fn read_source(path: &Path) -> Result<String, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("Not read: {e}"))?;
+    if !meta.is_file() {
+        return Err("Not read: not a file".to_owned());
     }
-    std::fs::read_to_string(path).ok()
+    if meta.len() > MAX_FILE_BYTES {
+        return Err(format!("Not read: over the {} KiB file limit", MAX_FILE_BYTES / 1024));
+    }
+    std::fs::read_to_string(path).map_err(|e| format!("Not read: {e}"))
 }
 
 /// `CLAUDE.md` and `AGENTS.md` anywhere below a Space folder (git-ignored and
@@ -546,9 +576,9 @@ fn frontmatter_field(text: &str, field: &str) -> Option<String> {
 
 /// A skill folder as one clause cited at its whole `SKILL.md`, hashed over its
 /// file manifest (so an edit to any file is a new hash).
-fn skill_clause(dir: &Path, space_id: Option<&str>) -> Option<Clause> {
+fn skill_clause(dir: &Path, space_id: Option<&str>) -> Result<Clause, String> {
     let skill_md = dir.join("SKILL.md");
-    let manifest_text = std::fs::read_to_string(&skill_md).ok()?;
+    let manifest_text = read_source(&skill_md)?;
     let mut files = Vec::new();
     let mut problem = None;
     let mut stack = vec![dir.to_path_buf()];
@@ -569,11 +599,21 @@ fn skill_clause(dir: &Path, space_id: Option<&str>) -> Option<Clause> {
                 .strip_prefix(dir)
                 .map(|p| p.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/"))
                 .unwrap_or_default();
-            let bytes = std::fs::read(&path).unwrap_or_default();
-            total += bytes.len();
-            if bytes.len() > MAX_SKILL_FILE_BYTES {
+            // The size is checked before the file is read.
+            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            if size > MAX_SKILL_FILE_BYTES as u64 {
+                total = total.saturating_add(usize::try_from(size).unwrap_or(usize::MAX));
                 problem.get_or_insert(format!("{relative} is over the 128 KiB file limit"));
+                continue;
             }
+            let bytes = match std::fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    problem.get_or_insert(format!("{relative} could not be read: {error}"));
+                    continue;
+                }
+            };
+            total += bytes.len();
             let content = match String::from_utf8(bytes) {
                 Ok(content) => content,
                 Err(_) => {
@@ -597,7 +637,7 @@ fn skill_clause(dir: &Path, space_id: Option<&str>) -> Option<Clause> {
         .collect();
     let dir_name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let lines = manifest_text.lines().count().max(1) as u32;
-    Some(Clause {
+    Ok(Clause {
         path: skill_md.to_string_lossy().into_owned(),
         start_line: 1,
         end_line: lines,
@@ -642,7 +682,7 @@ pub fn hook_clauses(path: &Path, text: &str, space_id: Option<&str>) -> Vec<Clau
     let Some(events) = value.get("hooks").and_then(|h| h.as_object()) else { return Vec::new() };
     let lines: Vec<&str> = text.lines().collect();
     let mut clauses = Vec::new();
-    let mut seen: HashMap<(String, Option<String>), usize> = HashMap::new();
+    let mut seen: HashMap<(String, Option<String>, String), usize> = HashMap::new();
     for (event, groups) in events {
         for group in groups.as_array().into_iter().flatten() {
             let matcher = group.get("matcher").and_then(|m| m.as_str()).filter(|m| !m.is_empty() && *m != "*");
@@ -656,7 +696,7 @@ pub fn hook_clauses(path: &Path, text: &str, space_id: Option<&str>) -> Vec<Clau
                 };
                 let timeout_secs =
                     hook.get("timeout").and_then(|t| t.as_u64()).and_then(|t| u32::try_from(t).ok());
-                let slot = seen.entry((event.clone(), matcher.map(str::to_owned))).or_default();
+                let slot = seen.entry((event.clone(), matcher.map(str::to_owned), command.to_owned())).or_default();
                 let index = *slot;
                 *slot += 1;
                 let payload = HookPayload {
@@ -1040,6 +1080,23 @@ impl AgentsImport {
         self.save(&ledger)?;
         self.remember_worker(&chat_id);
         Ok(StartedRun { work_item_id, chat_id, chat_operation_id, existing: false })
+    }
+
+    /// The run's chat did not launch: close the run (its item archived, its
+    /// record finished) so the next click starts a fresh run with a fresh
+    /// chat instead of returning this one.
+    pub fn abandon_run(&self, service: &WorkOutlineService, run: &StartedRun, now_ms: i64) -> Result<(), String> {
+        let _guard = self.guard();
+        let mut ledger = self.load()?;
+        let Some(record) = ledger.workers.iter_mut().find(|w| w.chat_id == run.chat_id) else { return Ok(()) };
+        record.completed_at_ms = Some(now_ms);
+        self.save(&ledger)?;
+        let archive = WorkOutlineMutation::ArchiveWorkItem(mast_proto::ArchiveWorkItemParams {
+            work_item_id: run.work_item_id.clone(),
+            descendant_archive_policy: mast_proto::DescendantArchivePolicy::ArchiveDescendants,
+            operation_id: format!("agents-import-abandon:{}", run.chat_id),
+        });
+        service.mutate(&archive).map(|_| ()).map_err(|e| e.to_wire_message())
     }
 
     /// Complete the worker's run once every clause it was given is resolved:
@@ -1605,7 +1662,12 @@ fn apply(service: &WorkOutlineService, workspace: &WorkspaceHost, clause: &Claus
             workspace.put_user_skill(&params, &actor).map_err(|e| e.to_wire_message())
         }
         Payload::Hook(hook) => {
-            let existing = hooks.iter().find(|h| h.meta.archived_at.is_none() && from_here(&h.meta.source));
+            // The same hook (event, matcher and command) imported before; else,
+            // when the command was edited, a row of this event and matcher
+            // whose hook is gone from the file now. A hook still in the file
+            // is never replaced, so inserting another one leaves it alone.
+            let same = hooks.iter().find(|h| h.meta.archived_at.is_none() && from_here(&h.meta.source));
+            let existing = same.or_else(|| replaced_hook(&hooks, clause, hook));
             if let Some(row) = existing
                 && row.command == hook.command
                 && row.timeout_secs == hook.timeout_secs
@@ -1638,6 +1700,28 @@ fn apply(service: &WorkOutlineService, workspace: &WorkspaceHost, clause: &Claus
         }
         Payload::Text => Err("Only skill and hook proposals are applied here".to_owned()),
     }
+}
+
+/// The live imported row an edited hook replaces: one of the same file,
+/// event and matcher whose locator is no longer in the file (its command
+/// changed). The nearest by position wins. None when the file cannot be read.
+fn replaced_hook<'a>(hooks: &'a [UserHook], clause: &Clause, hook: &HookPayload) -> Option<&'a UserHook> {
+    let text = read_small(Path::new(&clause.path))?;
+    let current: BTreeSet<String> =
+        hook_clauses(Path::new(&clause.path), &text, clause.space_id.as_deref()).iter().map(Clause::locator).collect();
+    let prefix = hook_group_prefix(&clause.path, hook);
+    hooks
+        .iter()
+        .filter(|h| h.meta.archived_at.is_none())
+        .filter_map(|h| match &h.meta.source {
+            UserConfigSource::Import { locator, .. } if locator.starts_with(&prefix) && !current.contains(locator) => {
+                let index = locator.rsplit(':').next().and_then(|i| i.parse::<usize>().ok()).unwrap_or(usize::MAX);
+                Some((index.abs_diff(hook.index), h))
+            }
+            _ => None,
+        })
+        .min_by_key(|(distance, _)| *distance)
+        .map(|(_, h)| h)
 }
 
 // ── the worker ──────────────────────────────────────────────────────────────

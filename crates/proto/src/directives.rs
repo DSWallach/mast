@@ -336,9 +336,19 @@ pub enum DirectiveSource {
     Unknown,
 }
 
+/// Locator prefix of a row the Import Agents Files worker proposed.
+pub const AGENTS_FILE_LOCATOR_PREFIX: &str = "agentsFile:";
+
 impl DirectiveSource {
     pub fn is_user_message(&self) -> bool {
         matches!(self, Self::UserMessage { .. })
+    }
+
+    /// Proposed by the Import Agents Files worker. Such a row is a proposal
+    /// David approves (D-93): neither in force nor rendered until approved,
+    /// unlike a directive created in chat (D-88).
+    pub fn is_agents_file_import(&self) -> bool {
+        matches!(self, Self::Import { locator } if locator.starts_with(AGENTS_FILE_LOCATOR_PREFIX))
     }
 
     pub fn kind_str(&self) -> &'static str {
@@ -954,7 +964,9 @@ fn base_of(record: &DirectiveRecord, now_ms: i64) -> (Base, Option<i64>) {
         return (Base::Rejected, None);
     }
     if record.is_v2() {
-        return if record.source.is_user_message() {
+        return if record.source.is_agents_file_import() {
+            (Base::Proposed, None)
+        } else if record.source.is_user_message() {
             (Base::Approved, None)
         } else {
             (Base::Unapproved, None)
