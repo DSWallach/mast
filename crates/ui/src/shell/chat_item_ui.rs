@@ -1340,6 +1340,21 @@ impl Shell {
         .detach();
     }
 
+    /// Every open Needs you entry across the Spaces this device syncs, counted
+    /// like the Mast Manager slot's amber count.
+    fn mast_manager_needs_count(&self, cx: &App) -> usize {
+        let state = self.state.read(cx);
+        let spaces = all_space_snapshots(state);
+        let chats = outline_chats(state);
+        let native = crate::work_outline::required_actions_view::pending_native_inputs(
+            state,
+            &spaces,
+            &chats,
+            &RequestScope::Global,
+        );
+        crate::work_outline::required_actions::needs_you_count(&spaces, native.len())
+    }
+
     /// The Mast Manager's Needs you card: the count, the scope note, a filter
     /// chip per Space with open entries, a banner per offline host device,
     /// then the list of every Space's entries (or the picked Space's).
@@ -2117,8 +2132,29 @@ impl Shell {
             col = col.child(block);
         }
 
-        // Needs you.
-        if let Some(item) = &facts.item
+        // Needs you. The Mast Manager's card counts every Space's and links to
+        // its Item tab, where they are listed.
+        let mast_manager = self.state.read(cx).is_mast_manager(&facts.chat_id);
+        if mast_manager && !tab {
+            let count = self.mast_manager_needs_count(cx);
+            if count > 0 {
+                let label = format!("{count} need{} you across all Spaces", if count == 1 { "s" } else { "" });
+                col = col.child(
+                    section("needs-you", "Needs you").child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(div().flex_none().text_color(theme.warning).child("\u{26a0}"))
+                            .child(div().flex_1().min_w_0().truncate().child(text(label)))
+                            .child(
+                                action_link(format!("{prefix}-needs-you-all"), "Open")
+                                    .on_click(cx.listener(|this, _, _, cx| this.open_item_tab(cx))),
+                            ),
+                    ),
+                );
+            }
+        } else if let Some(item) = &facts.item
             && !item.actions.is_empty()
         {
             let mut block = section("needs-you", "Needs you");

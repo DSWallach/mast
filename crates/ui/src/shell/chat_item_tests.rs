@@ -5570,3 +5570,120 @@ fn a_zero_count_appears_only_after_its_source_loaded(cx: &mut TestAppContext) {
     assert!(!has(vcx, "tracker-pr-pending") && !has(vcx, "tracker-section-pr-details-unavailable"));
     assert!(has(vcx, "tracker-stage-Ready to merge-true"));
 }
+
+/// Two Spaces: "Masts" (s1) on this device and "PhotoPhind" (s2) on the
+/// desktop, which went quiet an hour ago with one open ask. `manager` is the
+/// chat this device designates as its Mast Manager.
+fn two_spaces_one_offline(shell: &Entity<Shell>, vcx: &mut VisualTestContext, manager: &str) {
+    let manager = manager.to_owned();
+    shell.update(vcx, |shell, cx| {
+        shell.state.update(cx, |state, _| {
+            let now = chrono::Utc::now();
+            let space = |id: &str, device: &str, name: &str| -> mast_proto::Space {
+                serde_json::from_value(serde_json::json!({
+                    "id": id, "deviceId": device, "path": format!("/work/{id}"), "name": name,
+                    "createdAt": chrono::Utc.timestamp_opt(1, 0).unwrap(),
+                }))
+                .unwrap()
+            };
+            let device = |id: &str, name: &str, seen: chrono::DateTime<chrono::Utc>| -> mast_proto::Device {
+                serde_json::from_value(serde_json::json!({
+                    "id": id, "name": name, "platform": "linux", "lastSeenAt": seen,
+                }))
+                .unwrap()
+            };
+            state.local_device_id = Some("device".into());
+            state.spaces = vec![space("s1", "device", "Masts"), space("s2", "desk", "PhotoPhind")];
+            state.devices = vec![
+                device("device", "Laptop", now),
+                device("desk", "Desktop", now - chrono::Duration::hours(1)),
+            ];
+            let mut peer = fixture_snapshot("s2");
+            peer.user_action_requests.push(request("req-peer", "s2", API, "peer-chat", "Approve the schema"));
+            state.set_work_outline_for_test(peer);
+            let designated = state.chats.iter().find(|chat| chat.id == manager).unwrap().clone();
+            state.mast_manager.apply(mast_proto::MastManagerReply {
+                assistant: Some(mast_proto::MastManagerDesignation::for_chat(&designated, 0)),
+                enabled: None,
+            });
+        });
+        cx.notify();
+    });
+    draw(vcx);
+}
+
+fn click(vcx: &mut VisualTestContext, selector: &'static str) {
+    let at = vcx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} not drawn")).center();
+    vcx.simulate_click(at, gpui::Modifiers::default());
+    draw(vcx);
+}
+
+#[gpui::test]
+fn the_mast_manager_lists_every_spaces_needs_you_with_their_source(cx: &mut TestAppContext) {
+    let (shell, vcx) = mount(cx, CHAT_LOOSE_A, true, needs_attention);
+    assert!(!has(vcx, "chat-item-needs-you"), "no item and not the Mast Manager: no card");
+    two_spaces_one_offline(&shell, vcx, CHAT_LOOSE_A);
+    for selector in [
+        "chat-item-needs-you",
+        "required-actions-row-req-ui",
+        "required-actions-row-req-peer",
+        "required-actions-space-req-peer",
+        "required-actions-chat-req-peer",
+        "required-actions-host-req-peer-offline",
+        "required-actions-host-req-ui-online",
+        "chat-item-needs-offline-desk",
+        "chat-item-needs-filter-all-on",
+        "chat-item-needs-filter-s2-off",
+    ] {
+        assert!(has(vcx, selector), "{selector} should be drawn");
+    }
+    let item: &'static str = Box::leak(format!("required-actions-item-req-peer-{API}").into_boxed_str());
+    assert!(has(vcx, item), "the item path links each segment");
+
+    // The Space filter narrows the list to the desktop's entries.
+    click(vcx, "chat-item-needs-filter-s2-off");
+    assert!(has(vcx, "chat-item-needs-filter-s2-on"));
+    assert!(has(vcx, "required-actions-row-req-peer"));
+    assert!(!has(vcx, "required-actions-row-req-ui"));
+
+    // Resolving the desktop's only entry removes its row, its filter and its
+    // offline banner; the list falls back to every Space.
+    shell.update(vcx, |shell, cx| {
+        shell.state.update(cx, |state, _| {
+            let mut peer = state.work_outline("s2").snapshot().unwrap().as_ref().clone();
+            peer.user_action_requests[0].state =
+                mast_proto::work_outline_user_actions::UserActionRequestState::Resolved;
+            state.set_work_outline_for_test(peer);
+        });
+        cx.notify();
+    });
+    draw(vcx);
+    assert!(!has(vcx, "required-actions-row-req-peer"));
+    assert!(!has(vcx, "chat-item-needs-offline-desk"));
+    assert!(has(vcx, "required-actions-row-req-ui"));
+}
+
+#[gpui::test]
+fn any_other_chat_keeps_its_own_subtree_without_the_source_line(cx: &mut TestAppContext) {
+    let (shell, vcx) = mount(cx, CHAT_API, true, needs_attention);
+    two_spaces_one_offline(&shell, vcx, CHAT_LOOSE_A);
+    assert!(has(vcx, "required-actions-row-req-ui"));
+    assert!(!has(vcx, "required-actions-row-req-peer"), "another Space's entry stays out");
+    assert!(!has(vcx, "chat-item-needs-filters"));
+    assert!(!has(vcx, "chat-item-needs-offline-desk"));
+    assert!(!has(vcx, "required-actions-space-req-ui"));
+}
+
+#[gpui::test]
+fn the_mast_managers_hover_card_counts_every_space_and_opens_the_item_tab(cx: &mut TestAppContext) {
+    let (shell, vcx) = mount(cx, CHAT_LOOSE_A, false, needs_attention);
+    two_spaces_one_offline(&shell, vcx, CHAT_LOOSE_A);
+    hover_header(vcx);
+    wait(vcx, 500);
+    assert!(has(vcx, "chat-item-card-needs-you"));
+    click(vcx, "chat-item-card-needs-you-all");
+    shell.read_with(vcx, |shell, cx| {
+        assert!(shell.right_pane_open(cx));
+        assert_eq!(shell.resolved_right_active(cx), RightSurface::Item);
+    });
+}
