@@ -237,9 +237,7 @@ impl Shell {
 
     fn open_running_chat_in_pane(&mut self, chat_id: String, cx: &mut Context<Self>) {
         self.running.open = false;
-        let page = self.ensure_overview_page(cx);
-        self.open_overview(cx);
-        page.update(cx, |overview, cx| overview.open_chat_panel(chat_id, cx));
+        self.open_chat_in_overview_pane(chat_id, cx);
     }
 
     fn toggle_running_fold(&mut self, key: &str, cx: &mut Context<Self>) {
@@ -1885,6 +1883,7 @@ mod tests {
         assert_eq!(selected(&shell, cx).as_deref(), Some("c1"));
         // ⌘↩ on macOS, Ctrl+Enter elsewhere (`Modifiers::secondary`).
         press(&shell, cx, &crate::settings::platform_combo("mod-enter"));
+        cx.run_until_parked();
         shell.read_with(cx, |shell, cx| {
             assert!(!shell.running.open, "opening closes the popover");
             assert!(matches!(shell.route, Route::Overview));

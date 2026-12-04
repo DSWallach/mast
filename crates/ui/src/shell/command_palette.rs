@@ -354,9 +354,7 @@ impl Shell {
         match entry {
             Entry::Chat(id) => {
                 self.close_command_palette(window, cx);
-                let page = self.ensure_overview_page(cx);
-                self.open_overview(cx);
-                page.update(cx, |overview, cx| overview.open_chat_panel(id, cx));
+                self.open_chat_in_overview_pane(id, cx);
             }
             Entry::Item { space_id, item_id } => {
                 self.close_command_palette(window, cx);
