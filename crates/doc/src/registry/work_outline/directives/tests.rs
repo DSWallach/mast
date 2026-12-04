@@ -474,6 +474,28 @@ fn approving_a_superseding_proposal_rejects_the_one_it_replaces() {
     assert_eq!(error.code, WorkOutlineErrorCode::Invalid);
 }
 
+#[test]
+fn approving_without_approved_text_names_the_missing_field() {
+    let mut doc = doc_with_spaces("dev-a");
+    let id = apply(&mut doc, propose_instruction("p-1", "Slots a–d", None)).unwrap().proposal_id.unwrap();
+    let error = apply(
+        &mut doc,
+        WorkOutlineMutation::ApproveWorkItemInstructionProposal(ApproveWorkItemInstructionProposalParams {
+            proposal_id: id.clone(),
+            approved_text: "  ".into(),
+            placement: None,
+            allow_stale: false,
+            project_only: false,
+            operation_id: "ap-1".into(),
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(error.code, WorkOutlineErrorCode::Invalid);
+    assert!(error.message.starts_with("approvedText is required"), "{}", error.message);
+    assert!(!error.message.contains("needs text"), "{}", error.message);
+    assert_eq!(doc.instruction_proposal(&id).unwrap().status, InstructionProposalStatus::Pending);
+}
+
 // ── standing checks: lost reply, restart, delayed sync, new operation ids ──
 
 #[test]

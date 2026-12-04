@@ -932,7 +932,8 @@ Managed Codespace tasks use the same Tracker records as manually registered runs
 Agents cannot:
 
 - Add or change instructions. Proposals wait for your review.
-- Complete an item that has open requests.
+- Complete an item that has open requests. The refusal lists the open request
+  ids; resolve each with `work_outline_resolve_user_action_request` first.
 - Resolve another Chat's requests.
 - Associate a Chat other than their own.
 - Move their own Chat outside its current item's subtree, or re-associate a
