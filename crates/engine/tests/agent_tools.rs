@@ -12061,7 +12061,17 @@ async fn a_chat_may_have_only_a_few_commands_running_but_can_still_attach_to_the
     std::fs::remove_file(gate(0)).unwrap();
     let first = wake_message_id(CHAT, &keys[0]);
     wait_for(|| wake_count(&rig, CHAT, &first) == 1, "a command to finish").await;
-    tool(&rig, lease.token(), "run_command", json!({ "idempotencyKey": extra, "command": "true" })).await.unwrap();
+    // The wake is written before the finished run leaves the live set, so the
+    // slot frees just after it.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        match tool(&rig, lease.token(), "run_command", json!({ "idempotencyKey": extra, "command": "true" })).await {
+            Ok(_) => break,
+            Err(error) if error.contains("commands running or finishing") && tokio::time::Instant::now() < deadline =>
+                tokio::time::sleep(Duration::from_millis(20)).await,
+            Err(error) => panic!("{error}"),
+        }
+    }
     for i in 1..keys.len() {
         std::fs::remove_file(gate(i)).unwrap();
     }
