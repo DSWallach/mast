@@ -10833,8 +10833,15 @@ async fn a_successor_takes_each_held_row_exactly_once() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_forwarded_held_row_does_not_wake_the_successor() {
     let rig = rig().await;
-    let (_source, successor) = manager_handoff_with_held_rows(&rig).await;
-    wait_for(|| held_queue_ids(&rig,&successor) == ["held-1", "held-2"], "the held rows at the successor").await;
+    let (source, successor) = manager_handoff_with_held_rows(&rig).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while held_queue_ids(&rig,&successor) != ["held-1", "held-2"] {
+        assert!(tokio::time::Instant::now() < deadline, "the held rows at the successor: successor queue {:?}, source queue {:?}, successor entries {:?}, source entries {:?}",
+            held_queue_ids(&rig, &successor), held_queue_ids(&rig, &source),
+            rig.core.doc_host.open(&successor).unwrap().doc().read_entries().unwrap().iter().map(|entry| entry.id.clone()).collect::<Vec<_>>(),
+            rig.core.doc_host.open(&source).unwrap().doc().read_entries().unwrap().iter().map(|entry| entry.id.clone()).collect::<Vec<_>>());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     while rig.core.sessions.turn_in_flight(&successor) {
         assert!(tokio::time::Instant::now() < deadline, "successor did not settle");
@@ -10877,7 +10884,9 @@ async fn held_rows_follow_a_pending_successor(kick: bool) {
     }
     rig.core.doc_host.drain_queue(&source_handle).await;
     wait_for(|| waited.load(SeqCst), "the forward to wait for the successor's command").await;
-    assert!(held_queue_ids(&rig, &successor).is_empty(), "nothing moves while its command is pending");
+    assert!(held_queue_ids(&rig, &successor).is_empty(), "nothing moves while its command is pending: {:?}",
+        rig.core.doc_host.open(&successor).unwrap().doc().read_commands().unwrap().iter()
+            .map(|command| (command.id.clone(), command.status, command.resolution.clone())).collect::<Vec<_>>());
     holding.store(false, SeqCst);
     rig.core.doc_host.drain_commands(&rig.core.doc_host.open(&successor).unwrap()).await;
     wait_for(|| held_queue_ids(&rig, &successor) == ["held-1", "held-2"] && held_queue_ids(&rig, &source).is_empty(),

@@ -3698,7 +3698,7 @@ impl DocHost {
             tracing::warn!(chat = %source, %error, "the successor could not save a forwarded message yet");
             return QueueForward::Retry;
         }
-        tracing::debug!(chat = %source, successor = %target, moved = moved.len(), "queue forwarded to the successor");
+        tracing::debug!(chat = %source, successor = %target, moved = ?moved, "queue forwarded to the successor");
         for id in moved {
             if let Err(error) = self.remove_queued_row(handle, &id) {
                 tracing::warn!(chat = %source, %error, "a forwarded message could not be removed from the previous chat yet");
