@@ -2655,7 +2655,7 @@ mod tests {
         )
         .unwrap();
         let mut tools = crate::AgentToolsInjection {
-            claude_worker_setting_sources: None,
+            claude_isolated_worker: false,
             tool_policy: None,
             autonomous_leaf: false,
             keep_user_mast_servers: false,

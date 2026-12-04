@@ -394,6 +394,8 @@ fn instruction_target(workspace: &WorkspaceHost, params: &serde_json::Value) -> 
             let item = match p.scope {
                 mast_proto::InstructionScope::WorkItem { work_item_id } => Some(work_item_id),
                 mast_proto::InstructionScope::SpaceRoot => None,
+                // Not a Space write: the registry refuses it for any agent.
+                mast_proto::InstructionScope::MastGlobal | mast_proto::InstructionScope::Unknown => return None,
             };
             let scope = if item.is_some() { "work item" } else { "Space root" };
             Some((p.space_id, item, format!("Add a {scope} instruction: {}", clip(&p.text))))

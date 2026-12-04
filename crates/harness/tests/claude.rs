@@ -1212,7 +1212,7 @@ printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"ok\"}'
     let mut req = request("hello");
     req.cwd = cwd_text;
     let mut tools = mast_harness::AgentToolsInjection {
-        claude_worker_setting_sources: None,
+        claude_isolated_worker: false,
         tool_policy: None,
         autonomous_leaf: false,
         keep_user_mast_servers: false,
