@@ -1447,9 +1447,12 @@ async fn run_session(session: Session) {
     // waiting when the session ends (dropping the guard cancels the token).
     let approvals_done = CancellationToken::new();
     let _approvals_guard = approvals_done.clone().drop_guard();
-    // fileChange item id → affected paths, for approval prompts (see
-    // [`ApprovalCtx::file_paths`]). Recorded for every thread, before routing.
-    let mut file_change_paths: HashMap<String, Vec<String>> = HashMap::new();
+    // fileChange item id → affected paths and their access, for approval
+    // prompts (see [`ApprovalCtx::file_paths`]). Recorded for every thread,
+    // before routing.
+    let mut file_change_paths: HashMap<String, Vec<FileChange>> = HashMap::new();
+    let run_read_only = request.sandbox == mast_proto::SandboxLevel::ReadOnly;
+    let run_cwd = (!request.cwd.is_empty()).then(|| request.cwd.clone());
 
     'main: loop {
         tokio::select! {
@@ -1463,7 +1466,7 @@ async fn run_session(session: Session) {
                             if file_change_paths.len() >= 256 {
                                 file_change_paths.clear();
                             }
-                            file_change_paths.insert(id, file_change_item_paths(item));
+                            file_change_paths.insert(id, file_changes(item.get("changes")));
                         }
                         // A request can land just after its item completes
                         // (declined items complete instantly), so entries
@@ -1744,6 +1747,8 @@ async fn run_session(session: Session) {
                             root_thread: &thread_id,
                             file_paths: &file_change_paths,
                             done: &approvals_done,
+                            read_only: run_read_only,
+                            cwd: run_cwd.as_deref(),
                         },
                     ).await;
                 }
@@ -1958,11 +1963,17 @@ struct ApprovalCtx<'a> {
     event_tx: &'a mpsc::Sender<Result<AgentEvent, HarnessError>>,
     /// The parent thread; a request from any other thread is a subagent's.
     root_thread: &'a str,
-    /// `fileChange` item id → paths, from the item's `item/started` (0.154.0's
+    /// `fileChange` item id → changes, from the item's `item/started` (0.154.0's
     /// `item/fileChange/requestApproval` carries only the item id).
-    file_paths: &'a HashMap<String, Vec<String>>,
+    file_paths: &'a HashMap<String, Vec<FileChange>>,
     /// Cancelled when the session ends; pending approval tasks stop waiting.
     done: &'a CancellationToken,
+    /// A read-only run: approvals are decided here, never asked (see
+    /// [`read_only_verdict`]).
+    read_only: bool,
+    /// The run's working directory: relative paths resolve against it and it
+    /// is the workspace root for [`file_permission`].
+    cwd: Option<&'a str>,
 }
 
 /// The user's verdict on one approval question. `Gone` = the answer channel
@@ -2095,22 +2106,47 @@ async fn handle_server_request(
         let _ = ctx.event_tx.send(Ok(AgentEvent::ServerRequestRejected { method: method.to_owned(), server_name: server_name.to_owned() })).await;
         return;
     }
+    if ctx.read_only {
+        // The read-only sandbox answers on its own: read-only commands run,
+        // anything else (file changes, extra permissions, writing or network
+        // commands) is declined without asking.
+        let client = client.clone();
+        let method = method.to_owned();
+        let params = params.clone();
+        let cwd = params
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| ctx.cwd.map(str::to_owned));
+        tokio::spawn(async move {
+            let response = tokio::task::spawn_blocking(move || read_only_verdict(&method, &params, cwd.as_deref()))
+                .await
+                .unwrap_or_else(|_| json!({ "decision": "decline" }));
+            client.respond(&id, response);
+        });
+        return;
+    }
     if auto_approve {
         client.respond(&id, json!({ "decision": "accept" }));
         return;
     }
 
-    let paths = params
+    let changes = params
         .get("itemId")
         .and_then(Value::as_str)
         .and_then(|item| ctx.file_paths.get(item))
         .map(Vec::as_slice)
         .unwrap_or_default();
+    let paths: Vec<String> = changes.iter().map(|c| c.path.clone()).collect();
     let from_subagent = params
         .get("threadId")
         .and_then(Value::as_str)
         .is_some_and(|thread| !thread.is_empty() && thread != ctx.root_thread);
-    let question = approval_question(method, params, paths, from_subagent);
+    let mut question = approval_question(method, params, &paths, from_subagent);
+    if question.permission.is_none() {
+        let cwd = params.get("cwd").and_then(Value::as_str).or(ctx.cwd);
+        question.permission = file_permission(method, params, changes, cwd, ctx.cwd);
+    }
     let client = client.clone();
     let request_input = Arc::clone(request_input);
     let done = ctx.done.clone();
@@ -2265,16 +2301,182 @@ fn user_input_questions(params: &Value) -> Vec<(String, UserInputQuestion)> {
         .collect()
 }
 
-/// The `changes[].path`s of a `fileChange` item (empty when absent).
-fn file_change_item_paths(item: &Value) -> Vec<String> {
-    item.get("changes")
-        .and_then(Value::as_array)
-        .map(|a| a.as_slice())
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|c| c.get("path").and_then(Value::as_str))
-        .map(str::to_owned)
-        .collect()
+/// One path a `fileChange` touches and what it does there.
+#[derive(Debug, Clone, PartialEq)]
+struct FileChange {
+    path: String,
+    access: mast_proto::FileAccess,
+}
+
+/// The paths of a `fileChange` item's `changes` (empty when absent): `add`
+/// writes a new file, `update` edits one (a move writes both the old and the
+/// new path), `delete` deletes; an unknown kind counts as a write.
+fn file_changes(changes: Option<&Value>) -> Vec<FileChange> {
+    use mast_proto::FileAccess;
+    let mut out = Vec::new();
+    for change in changes.and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default() {
+        let Some(path) = change.get("path").and_then(Value::as_str) else {
+            continue;
+        };
+        let kind = change.get("kind");
+        let kind_name = kind
+            .and_then(|k| k.get("type").or(Some(k)))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let moved_to = kind
+            .and_then(|k| k.get("move_path").or_else(|| k.get("movePath")))
+            .and_then(Value::as_str)
+            .filter(|p| !p.is_empty());
+        let access = match (kind_name, moved_to) {
+            ("update", None) => FileAccess::Edit,
+            ("delete", _) => FileAccess::Delete,
+            _ => FileAccess::Write,
+        };
+        out.push(FileChange { path: path.to_owned(), access });
+        if let Some(to) = moved_to {
+            out.push(FileChange { path: to.to_owned(), access: FileAccess::Write });
+        }
+    }
+    out
+}
+
+/// A lexically absolute, `.`/`..`-free form of `path` (relative paths join
+/// `cwd`); `None` when relative with no cwd or when `..` climbs past `/`.
+fn absolute_path(path: &str, cwd: Option<&str>) -> Option<std::path::PathBuf> {
+    use std::path::{Component, Path, PathBuf};
+    let joined = if Path::new(path).is_absolute() {
+        PathBuf::from(path)
+    } else {
+        Path::new(cwd.filter(|c| Path::new(c).is_absolute())?).join(path)
+    };
+    let mut out = PathBuf::new();
+    for part in joined.components() {
+        match part {
+            Component::RootDir | Component::Prefix(_) => out.push(part.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() || out.as_os_str().is_empty() {
+                    return None;
+                }
+            }
+            Component::Normal(name) => out.push(name),
+        }
+    }
+    Some(out)
+}
+
+/// The structured permission a file approval carries, so Mast rules and
+/// suggestions treat it like Claude's Read/Edit/Write: a `fileChange`'s
+/// strongest access over its paths, or a permissions request that only asks
+/// for plain filesystem paths (`write` when any path is written). Paths are
+/// made absolute against `cwd`; `insideWorkspace` holds when every path sits
+/// under the run's `workspace` directory. `None` when nothing is structured
+/// (no paths, a glob or special path, a deny entry, network access).
+fn file_permission(
+    method: &str,
+    params: &Value,
+    item_changes: &[FileChange],
+    cwd: Option<&str>,
+    workspace: Option<&str>,
+) -> Option<mast_proto::PermissionRequest> {
+    use mast_proto::FileAccess;
+    let entries: Vec<(String, FileAccess)> = if method.contains("fileChange") {
+        let inline = file_changes(params.get("changes"));
+        let changes = if inline.is_empty() { item_changes } else { inline.as_slice() };
+        changes.iter().map(|c| (c.path.clone(), c.access)).collect()
+    } else if method.contains("permissions") {
+        permission_file_entries(params.get("permissions")?)?
+    } else {
+        return None;
+    };
+    let access = entries.iter().map(|(_, access)| *access).max()?;
+    let mut paths: Vec<String> = Vec::new();
+    for (path, _) in &entries {
+        let path = absolute_path(path, cwd)?.to_string_lossy().into_owned();
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    let root = workspace.and_then(|w| absolute_path(w, None));
+    let inside_workspace = root.is_some_and(|root| {
+        paths.iter().all(|p| std::path::Path::new(p).starts_with(&root))
+    });
+    Some(mast_proto::PermissionRequest::File { access, paths, inside_workspace })
+}
+
+/// The plain paths an `item/permissions/requestApproval` profile asks for:
+/// `fileSystem.read`/`write` arrays and `entries` of `access: read|write`
+/// with `path: {type: "path"}`. `None` if it also asks for network access or
+/// holds a glob, special path or deny entry.
+fn permission_file_entries(permissions: &Value) -> Option<Vec<(String, mast_proto::FileAccess)>> {
+    use mast_proto::FileAccess;
+    let object = permissions.as_object()?;
+    for (key, value) in object {
+        match key.as_str() {
+            "fileSystem" => {}
+            "network" if value.is_null() => {}
+            "network" if value.get("enabled").and_then(Value::as_bool) != Some(true)
+                && value.as_object().is_some_and(|n| n.keys().all(|k| k == "enabled")) => {}
+            _ => return None,
+        }
+    }
+    let fs = object.get("fileSystem")?.as_object()?;
+    let mut out = Vec::new();
+    for (key, value) in fs {
+        match key.as_str() {
+            "read" | "write" => {
+                let access = if key == "read" { FileAccess::Read } else { FileAccess::Write };
+                for path in value.as_array().map(Vec::as_slice).unwrap_or_default() {
+                    out.push((path.as_str()?.to_owned(), access));
+                }
+                if !value.is_null() && !value.is_array() {
+                    return None;
+                }
+            }
+            "entries" => {
+                for entry in value.as_array().map(Vec::as_slice).unwrap_or_default() {
+                    let access = match entry.get("access").and_then(Value::as_str)? {
+                        "read" => FileAccess::Read,
+                        "write" => FileAccess::Write,
+                        _ => return None,
+                    };
+                    let path = entry.get("path")?;
+                    if path.get("type").and_then(Value::as_str)? != "path" {
+                        return None;
+                    }
+                    out.push((path.get("path")?.as_str()?.to_owned(), access));
+                }
+                if !value.is_null() && !value.is_array() {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// The reply a read-only run gives an approval request without asking: a
+/// command that passes [`crate::shell_commands::read_only_check`] is accepted,
+/// any other command or file change is declined, and a permissions request is
+/// granted nothing.
+fn read_only_verdict(method: &str, params: &Value, cwd: Option<&str>) -> Value {
+    if method.contains("permissions") {
+        return json!({ "permissions": {}, "scope": "turn" });
+    }
+    if !method.contains("commandExecution") {
+        return json!({ "decision": "decline" });
+    }
+    let Some(command) = params.get("command").filter(|c| c.is_string() || c.is_array()) else {
+        return json!({ "decision": "decline" });
+    };
+    let allowed = crate::shell_commands::read_only_check(command, &mut || {
+        cwd.is_some_and(|dir| !crate::shell_commands::git_config_runs_programs(std::path::Path::new(dir), &[]))
+    });
+    if let Err(reason) = &allowed {
+        tracing::info!(target: "mast_harness::codex", reason = %reason, "read-only sandbox declined a command");
+    }
+    json!({ "decision": if allowed.is_ok() { "accept" } else { "decline" } })
 }
 
 /// Synthesize the yes/no question an approval request surfaces to the user.
@@ -2823,6 +3025,130 @@ mod tests {
         assert!(question.question.contains("other: Allow?"));
         assert!(question.question.contains("https://example.com"));
         assert_eq!(question.options, vec!["Yes", "No"]);
+    }
+
+    #[test]
+    fn file_changes_carry_a_structured_permission() {
+        use mast_proto::FileAccess;
+        let changes = json!([
+            {"path": "src/a.rs", "kind": {"type": "update"}},
+            {"path": "/w/new.rs", "kind": {"type": "add"}},
+        ]);
+        let entries = file_changes(Some(&changes));
+        assert_eq!(entries[0], FileChange { path: "src/a.rs".into(), access: FileAccess::Edit });
+        assert_eq!(entries[1].access, FileAccess::Write);
+        // Moves write both paths; deletes delete; an unknown kind writes.
+        let moved = file_changes(Some(&json!([
+            {"path": "/w/a", "kind": {"type": "update", "move_path": "/w/b"}},
+            {"path": "/w/c", "kind": {"type": "delete"}},
+            {"path": "/w/d", "kind": "weird"},
+        ])));
+        let access: Vec<_> = moved.iter().map(|c| (c.path.as_str(), c.access)).collect();
+        assert_eq!(
+            access,
+            [("/w/a", FileAccess::Write), ("/w/b", FileAccess::Write), ("/w/c", FileAccess::Delete), ("/w/d", FileAccess::Write)],
+        );
+
+        // The strongest access wins; relative paths resolve against the
+        // request cwd; inside the workspace only when every path is.
+        let item = file_changes(Some(&changes));
+        let permission = file_permission("item/fileChange/requestApproval", &json!({"itemId": "f1"}), &item, Some("/w"), Some("/w"));
+        assert_eq!(
+            permission,
+            Some(PermissionRequest::File {
+                access: FileAccess::Write,
+                paths: vec!["/w/src/a.rs".into(), "/w/new.rs".into()],
+                inside_workspace: true,
+            }),
+        );
+        let edit_only = [FileChange { path: "../other/x.rs".into(), access: FileAccess::Edit }];
+        assert_eq!(
+            file_permission("item/fileChange/requestApproval", &json!({}), &edit_only, Some("/w/sub"), Some("/w/sub")),
+            Some(PermissionRequest::File {
+                access: FileAccess::Edit,
+                paths: vec!["/w/other/x.rs".into()],
+                inside_workspace: false,
+            }),
+        );
+        // Inline changes (older builds) win over the item's; a relative path
+        // with no cwd, or no paths at all, has no structured permission.
+        let inline = json!({"changes": [{"path": "/w/z", "kind": {"type": "delete"}}]});
+        assert!(matches!(
+            file_permission("item/fileChange/requestApproval", &inline, &item, None, Some("/w")),
+            Some(PermissionRequest::File { access: FileAccess::Delete, .. }),
+        ));
+        assert_eq!(file_permission("item/fileChange/requestApproval", &json!({}), &item, None, None), None);
+        assert_eq!(file_permission("item/fileChange/requestApproval", &json!({}), &[], Some("/w"), None), None);
+        assert_eq!(absolute_path("/a/../..", None), None);
+        assert_eq!(absolute_path("./x/./y", Some("/w")), Some("/w/x/y".into()));
+    }
+
+    #[test]
+    fn filesystem_permission_requests_become_file_permissions() {
+        use mast_proto::FileAccess;
+        let ask = |permissions: Value| {
+            file_permission(
+                "item/permissions/requestApproval",
+                &json!({"permissions": permissions}),
+                &[],
+                Some("/w"),
+                Some("/w"),
+            )
+        };
+        assert_eq!(
+            ask(json!({"fileSystem": {"read": ["/w/docs", "/etc/hosts"], "write": null}, "network": null})),
+            Some(PermissionRequest::File {
+                access: FileAccess::Read,
+                paths: vec!["/w/docs".into(), "/etc/hosts".into()],
+                inside_workspace: false,
+            }),
+        );
+        assert_eq!(
+            ask(json!({"fileSystem": {"entries": [
+                {"access": "read", "path": {"type": "path", "path": "/w/a"}},
+                {"access": "write", "path": {"type": "path", "path": "/w/b"}},
+            ]}, "network": {"enabled": false}})),
+            Some(PermissionRequest::File {
+                access: FileAccess::Write,
+                paths: vec!["/w/a".into(), "/w/b".into()],
+                inside_workspace: true,
+            }),
+        );
+        // Network, globs, special paths and deny entries stay unstructured.
+        for unstructured in [
+            json!({"network": {"enabled": true}}),
+            json!({"fileSystem": {"read": ["/w"]}, "network": {"enabled": true}}),
+            json!({"fileSystem": {"entries": [{"access": "read", "path": {"type": "glob_pattern", "pattern": "**"}}]}}),
+            json!({"fileSystem": {"entries": [{"access": "read", "path": {"type": "special", "value": "root"}}]}}),
+            json!({"fileSystem": {"entries": [{"access": "deny", "path": {"type": "path", "path": "/w"}}]}}),
+            json!({"fileSystem": {"read": []}}),
+            json!(null),
+        ] {
+            assert_eq!(ask(unstructured.clone()), None, "{unstructured}");
+        }
+    }
+
+    #[test]
+    fn read_only_runs_answer_approvals_without_asking() {
+        let command = |command: Value| {
+            read_only_verdict("item/commandExecution/requestApproval", &json!({"command": command}), None)
+        };
+        let accept = json!({"decision": "accept"});
+        let decline = json!({"decision": "decline"});
+        assert_eq!(command(json!("ls -la | head -5")), accept);
+        assert_eq!(command(json!(["/bin/zsh", "-lc", "rg -n foo src && wc -l x"])), accept);
+        assert_eq!(command(json!("ps aux | grep codex")), accept);
+        assert_eq!(command(json!("rm -rf x")), decline);
+        assert_eq!(command(json!("ls > out")), decline);
+        assert_eq!(command(json!("curl https://x")), decline);
+        // git needs a checked cwd.
+        assert_eq!(command(json!("git status")), decline);
+        assert_eq!(command(json!(7)), decline);
+        assert_eq!(read_only_verdict("item/fileChange/requestApproval", &json!({}), None), decline);
+        assert_eq!(
+            read_only_verdict("item/permissions/requestApproval", &json!({"permissions": {"network": {"enabled": true}}}), None),
+            json!({"permissions": {}, "scope": "turn"}),
+        );
     }
 
     #[test]

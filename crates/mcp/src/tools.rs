@@ -437,15 +437,15 @@ fn status_of(session: Option<&Session>) -> (String, Option<i64>) {
 }
 
 /// Whether `run_command` will run for this chat, mirroring the engine's
-/// check: read-only chats never run it, and an Ask chat refuses it because
-/// it would have to ask. Managers and Leads have their own refusals, which
-/// the engine reports when called.
+/// check: read-only chats run only read-only commands (`available` stays
+/// false), and an Ask chat refuses it because it would have to ask. Managers
+/// and Leads have their own refusals, which the engine reports when called.
 fn run_command_access(config: Option<&mast_proto::ChatConfig>) -> Value {
     let Some(config) = config else {
         return Value::Null;
     };
     let (available, note) = if config.sandbox == mast_proto::SandboxLevel::ReadOnly {
-        (false, "run_command refuses in a read-only chat.")
+        (false, "Read-only chat: run_command runs only read-only commands (ls, cat, grep, rg, find, wc, ps, git status/log/diff/show/fetch, …) and refuses anything else.")
     } else if config.auto_approve || !mast_harness::capabilities(config.harness).approval_prompts {
         (true, "run_command runs commands without asking.")
     } else if config.approval_rules {

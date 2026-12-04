@@ -691,7 +691,7 @@ impl AgentToolsService {
             .flatten()
             .ok_or_else(|| AgentToolError::invalid("the Chat no longer exists"))?;
         let forbidden = |message: &str| AgentToolError::refused(AgentToolErrorCode::Forbidden, message);
-        let config = self.writable_config(context, &chat)?;
+        let writable = self.writable_config(context, &chat);
         let rules = lock(&self.sessions)
             .as_ref()
             .map(|s| s.permission_rules())
@@ -699,6 +699,28 @@ impl AgentToolsService {
         let request = PermissionRequest::Command { command: Value::String(command.to_owned()) };
         // The git defaults read the config of the repository the command runs in.
         let decision = rules.decide_in(&request, cwd.or(chat.cwd.as_deref()).map(std::path::Path::new));
+        let config = match writable {
+            Ok(config) => config,
+            // A read-only chat, Manager or Lead may still run the read-only
+            // command subset the harness sandboxes allow; a deny rule wins.
+            Err(error) => {
+                if let RuleDecision::Deny(rule) = &decision {
+                    return Err(forbidden(&format!("denied by permission rule {rule}")));
+                }
+                let why = match &error {
+                    AgentToolError::Refused { message, .. } => message.clone(),
+                    other => other.to_string(),
+                };
+                read_only_command(&why, command, cwd.or(chat.cwd.as_deref()).map(Path::new))
+                    .map_err(|message| forbidden(&message))?;
+                let harness = lock(&self.sessions)
+                    .as_ref()
+                    .and_then(|s| s.run_harness(&context.grant.chat_id, &context.grant.run_id))
+                    .or_else(|| chat.config.as_ref().map(|c| c.harness))
+                    .unwrap_or(HarnessId::ClaudeCode);
+                return Ok((chat.cwd, harness, LedgerDecider::Auto, None));
+            }
+        };
         // The ledger row is keyed by the tool call's operation id, so a retried
         // call writes it once. Written before the command can start.
         let deny = |reason: String, harness, decider, rule: Option<String>| {
@@ -1163,9 +1185,39 @@ fn key_of(arguments: &Value) -> String {
         .to_owned()
 }
 
+/// Whether a chat that may not start commands (`why`: read-only, a read-only
+/// Manager, a Lead) may still run `command`: only the read-only subset the
+/// harness sandboxes allow (see [`mast_harness::shell_commands::read_only_check`]),
+/// with git only in a repository whose config runs no programs.
+fn read_only_command(why: &str, command: &str, dir: Option<&Path>) -> Result<(), String> {
+    mast_harness::shell_commands::read_only_check(&Value::String(command.to_owned()), &mut || {
+        dir.is_some_and(|dir| !mast_harness::shell_commands::git_config_runs_programs(dir, &[]))
+    })
+    .map_err(|message| format!("{why} (read-only commands excepted). {message}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_only_chats_may_run_only_read_only_commands() {
+        let why = "a read-only chat cannot start commands";
+        for allowed in ["ls -la | head -5", "rg -n 'fn main' src 2>/dev/null | wc -l", "ps aux | grep cargo", "cat a; tail -n 5 b"] {
+            assert_eq!(read_only_command(why, allowed, None), Ok(()), "{allowed}");
+        }
+        for refused in ["true", "cargo test", "ls > out", "rm -rf build", "curl https://x", "git status"] {
+            let message = read_only_command(why, refused, None).unwrap_err();
+            assert!(message.starts_with(why), "{message}");
+            assert!(message.contains(&format!("`{refused}`")), "{message}");
+            assert!(message.contains("read-only sandbox"), "{message}");
+        }
+        // git runs once the repository's config has been checked.
+        let repo = tempfile::tempdir().unwrap();
+        assert!(mast_harness::git_command().arg("init").arg("-q").arg(repo.path()).status().unwrap().success());
+        assert_eq!(read_only_command(why, "git status && git log --oneline -3", Some(repo.path())), Ok(()));
+        assert!(read_only_command(why, "git push origin main", Some(repo.path())).is_err());
+    }
 
     #[test]
     fn failed_spawn_and_failed_error_save_leave_an_unconfirmed_launch() {

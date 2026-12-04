@@ -419,8 +419,10 @@ impl ClaudeHarness {
         {
             cmd.args(["--agent", agent]);
         }
-        // `read-only` is enforced by the CLI itself: file-mutating tools and
-        // Bash (which cannot be restricted to read-only use) are denied, and
+        // `read-only` is enforced by the CLI and the harness together:
+        // file-mutating tools are denied, every Bash call is forced through
+        // `can_use_tool` (an `ask` rule) where only the read-only command
+        // subset ([`crate::shell_commands::read_only_check`]) is allowed, and
         // auto-approve never selects bypass mode for it. `workspace-write` is
         // the CLI's default (file tools confined to the cwd by its own
         // prompts; Bash is not sandboxed); `danger-full-access` is unchanged.
@@ -442,6 +444,19 @@ impl ClaudeHarness {
         }
         if read_only {
             cmd.args(["--disallowedTools", READ_ONLY_DISALLOWED_TOOLS]);
+            // An allow rule in the user's own Claude settings must not let
+            // Bash skip the harness's read-only check.
+            if let Some(permissions) = settings
+                .entry("permissions")
+                .or_insert_with(|| serde_json::json!({}))
+                .as_object_mut()
+                && let Some(ask) = permissions
+                    .entry("ask")
+                    .or_insert_with(|| serde_json::json!([]))
+                    .as_array_mut()
+            {
+                ask.push(Value::String("Bash".into()));
+            }
         }
         if let Some(resume) = &request.resume {
             cmd.arg(format!("--resume={resume}"));
@@ -650,7 +665,7 @@ fn parse_initialize_commands(response: &Value) -> Vec<SlashCommand> {
 }
 
 /// Tools denied for a `read-only` run (one comma-separated argument).
-const READ_ONLY_DISALLOWED_TOOLS: &str = "Edit,Write,MultiEdit,NotebookEdit,Bash,PowerShell";
+const READ_ONLY_DISALLOWED_TOOLS: &str = "Edit,Write,MultiEdit,NotebookEdit,PowerShell";
 
 #[async_trait]
 impl Harness for ClaudeHarness {
@@ -1244,7 +1259,7 @@ async fn run_session(session: Session) {
                             }));
                             let _ = stdin_tx.send(StdinMsg::Line(line));
                         } else {
-                            handle_control_request(req, &request_input, &stdin_tx, rules_mode, cwd.as_deref());
+                            handle_control_request(req, &request_input, &stdin_tx, rules_mode, read_only, cwd.as_deref());
                         }
                         continue;
                     }
@@ -1372,12 +1387,15 @@ type RequestInputFn = Box<
 /// surface the questions through the engine's input bridge (which owns the
 /// `InputRequested`/`InputResolved` lifecycle), wait for the user's answers
 /// (in a subtask so the frame loop keeps flowing), and hand them back keyed
-/// by question text, as the tool expects.
+/// by question text, as the tool expects. In a read-only run, Bash is
+/// checked against the read-only command subset first: a command outside it
+/// is denied with a message naming it, one inside it goes on as usual.
 fn handle_control_request(
     req: ControlRequestFrame,
     request_input: &Arc<RequestInputFn>,
     stdin_tx: &mpsc::UnboundedSender<StdinMsg>,
     rules_mode: bool,
+    read_only: bool,
     cwd: Option<&str>,
 ) {
     if req.request.subtype != "can_use_tool" {
@@ -1385,6 +1403,33 @@ fn handle_control_request(
             target: "mast_harness::claude",
             "unhandled control_request subtype: {}", req.request.subtype
         );
+        return;
+    }
+    if read_only && req.request.tool_name == "Bash" {
+        let request_input = Arc::clone(request_input);
+        let stdin_tx = stdin_tx.clone();
+        let cwd = cwd.map(str::to_owned);
+        tokio::spawn(async move {
+            let command = req.request.input.get("command").cloned().unwrap_or(Value::Null);
+            let probe_dir = cwd.clone();
+            // The git probe runs a process; keep it off the frame loop.
+            let check = tokio::task::spawn_blocking(move || {
+                crate::shell_commands::read_only_check(&command, &mut || {
+                    probe_dir.as_deref().is_some_and(|dir| {
+                        !crate::shell_commands::git_config_runs_programs(std::path::Path::new(dir), &[])
+                    })
+                })
+            })
+            .await
+            .unwrap_or_else(|_| Err("The read-only sandbox could not check this command.".into()));
+            match check {
+                Err(message) => {
+                    let response = serde_json::json!({ "behavior": "deny", "message": message });
+                    let _ = stdin_tx.send(StdinMsg::Line(control_response_line(&req.request_id, response)));
+                }
+                Ok(()) => handle_control_request(req, &request_input, &stdin_tx, rules_mode, false, cwd.as_deref()),
+            }
+        });
         return;
     }
     if req.request.tool_name != "AskUserQuestion" && rules_mode {
@@ -1734,6 +1779,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_only_runs_allow_the_read_only_shell_subset_and_refuse_the_rest() {
+        let never_asked: Arc<RequestInputFn> = Arc::new(Box::new(|_questions: Vec<UserInputQuestion>| {
+            panic!("a read-only check must not ask the user")
+        }));
+        let respond = |command: &str, rules_mode: bool, callback: Arc<RequestInputFn>| {
+            let request: ControlRequestFrame = serde_json::from_value(json!({
+                "request_id":"r1", "request":{"subtype":"can_use_tool", "tool_name":"Bash", "input":{"command":command}}
+            })).unwrap();
+            async move {
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                handle_control_request(request, &callback, &tx, rules_mode, true, None);
+                let StdinMsg::Line(line) = rx.recv().await.unwrap() else { panic!("expected response") };
+                serde_json::from_str::<Value>(&line).unwrap()["response"]["response"].clone()
+            }
+        };
+        for command in ["ls -la crates | head -5", "rg -n 'fn (a|b)' src 2>/dev/null | wc -l", "ps aux | grep cargo", "env"] {
+            let response = respond(command, false, Arc::clone(&never_asked)).await;
+            assert_eq!(response["behavior"], "allow", "{command}: {response}");
+        }
+        for command in ["git push origin main", "rm x", "ls > out", "cat x | python3 -c 'import sys'", "curl https://x", "git status"] {
+            let response = respond(command, false, Arc::clone(&never_asked)).await;
+            assert_eq!(response["behavior"], "deny", "{command}: {response}");
+            let message = response["message"].as_str().unwrap();
+            assert!(message.contains("read-only sandbox"), "{message}");
+        }
+        let refused = respond("git push origin main", false, Arc::clone(&never_asked)).await;
+        assert!(refused["message"].as_str().unwrap().contains("`git push origin main`"), "{refused}");
+        // In Rules mode a command that passes still goes to the engine.
+        let asked: Arc<RequestInputFn> = Arc::new(Box::new(|questions: Vec<UserInputQuestion>| {
+            assert_eq!(questions[0].permission, Some(PermissionRequest::Command { command: json!("ls") }));
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tx.send(vec![UserInputAnswer { question_id: questions[0].id.clone(), labels: vec!["No".into()] }]).unwrap();
+            rx
+        }));
+        assert_eq!(respond("ls", true, asked).await["behavior"], "deny");
+        // Other tools are untouched by the shell check.
+        let request: ControlRequestFrame = serde_json::from_value(json!({
+            "request_id":"r2", "request":{"subtype":"can_use_tool", "tool_name":"Read", "input":{"file_path":"/x"}}
+        })).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        handle_control_request(request, &never_asked, &tx, false, true, None);
+        let StdinMsg::Line(line) = rx.recv().await.unwrap() else { panic!("expected response") };
+        assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["response"]["response"]["behavior"], "allow");
+    }
+
+    #[tokio::test]
     async fn rules_mode_routes_tool_calls_to_the_engine_and_denies_on_no() {
         for (label, behavior) in [("Yes", "allow"), ("No", "deny")] {
             let request: ControlRequestFrame = serde_json::from_value(json!({
@@ -1747,7 +1838,7 @@ mod tests {
                 rx
             }));
             let (tx, mut rx) = mpsc::unbounded_channel();
-            handle_control_request(request, &callback, &tx, true, None);
+            handle_control_request(request, &callback, &tx, true, false, None);
             let StdinMsg::Line(line) = rx.recv().await.unwrap() else { panic!("expected response") };
             let response: Value = serde_json::from_str(&line).unwrap();
             assert_eq!(response["response"]["response"]["behavior"], behavior);
@@ -2139,9 +2230,13 @@ mod tests {
         for auto_approve in [false, true] {
             let args = argv(&harness, &sandbox_request("read-only", auto_approve));
             let denied = flag_value(&args, "--disallowedTools").expect("deny list");
-            for tool in ["Edit", "Write", "MultiEdit", "NotebookEdit", "Bash"] {
+            for tool in ["Edit", "Write", "MultiEdit", "NotebookEdit", "PowerShell"] {
                 assert!(denied.split(',').any(|t| t == tool), "{tool} in {denied}");
             }
+            // Bash runs, but every call reaches the harness's read-only check.
+            assert!(!denied.split(',').any(|t| t == "Bash"), "{denied}");
+            let settings: Value = serde_json::from_str(flag_value(&args, "--settings").expect("settings")).unwrap();
+            assert!(settings["permissions"]["ask"].as_array().unwrap().iter().any(|t| t == "Bash"), "{settings}");
             assert_eq!(flag_value(&args, "--permission-mode"), Some("default"));
             assert!(
                 !args
@@ -2152,16 +2247,17 @@ mod tests {
     }
 
     #[test]
-    fn a_manager_run_denies_file_writing_and_shell_tools_even_when_auto() {
+    fn a_manager_run_denies_file_writing_and_checks_shell_tools_even_when_auto() {
         let harness = ClaudeHarness::new();
         for sandbox in ["workspace-write", "danger-full-access"] {
             let mut request = sandbox_request(sandbox, true);
             request.restrict_to_read_only();
             let args = argv(&harness, &request);
             let denied = flag_value(&args, "--disallowedTools").expect("deny list");
-            for tool in ["Edit", "Write", "MultiEdit", "NotebookEdit", "Bash"] {
+            for tool in ["Edit", "Write", "MultiEdit", "NotebookEdit", "PowerShell"] {
                 assert!(denied.split(',').any(|t| t == tool), "{sandbox}: {tool} in {denied}");
             }
+            assert!(flag_value(&args, "--settings").is_some_and(|s| s.contains(r#""ask":["Bash"]"#)), "{args:?}");
             assert!(!args.iter().any(|a| a.contains("bypass") || a == "--dangerously-skip-permissions"));
         }
     }
@@ -2449,7 +2545,7 @@ mod tests {
             rx
         }));
         let (tx, mut rx) = mpsc::unbounded_channel();
-        handle_control_request(request, &callback, &tx, false, None);
+        handle_control_request(request, &callback, &tx, false, false, None);
         let StdinMsg::Line(line) = rx.recv().await.unwrap() else { panic!("expected response") };
         let response: Value = serde_json::from_str(&line).unwrap();
         let mut expected_input = input;

@@ -714,7 +714,9 @@ async fn auto_approve_keeps_yolo_wire_and_never_asks_the_user() {
 
 #[tokio::test]
 async fn non_yolo_run_honors_the_requested_sandbox() {
-    let (controls, _steer, _token) = controls("Yes");
+    // The fake also checks the read-only sandbox's own approval answers; the
+    // user is never asked ("No" would fail the accepted `ls`).
+    let (controls, _steer, _token) = controls("No");
     let mut req = gated_request("scenario:ask-readonly");
     req.sandbox = SandboxLevel::ReadOnly;
     let events = run_to_end(&harness(), req, controls).await;
@@ -765,6 +767,15 @@ async fn file_change_approval_lists_paths_from_the_item_and_carries_reason() {
     assert!(asked[0].question.contains("Reason: outside the workspace"));
     assert_eq!(asked[1].header, "Approve file change");
     assert!(asked[1].question.contains("/tmp/a.rs"), "{:?}", asked[1]);
+    // The file change carries a structured permission for Mast's rules.
+    assert_eq!(
+        asked[1].permission,
+        Some(mast_proto::PermissionRequest::File {
+            access: mast_proto::FileAccess::Edit,
+            paths: vec!["/tmp/a.rs".into()],
+            inside_workspace: false,
+        }),
+    );
 }
 
 #[tokio::test]

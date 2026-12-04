@@ -414,6 +414,25 @@ case "$turnline" in
     { fail_turn "$tid" "turn sandbox should be readOnly"; exit 0; }
   emit "{\"id\":$tid,\"result\":{\"turn\":{\"id\":\"t-1\"}}}"
   emit '{"method":"turn/started","params":{"turn":{"id":"t-1"}}}'
+  # The read-only sandbox answers approvals itself: read-only commands
+  # (compounds included) are accepted, writes and file changes declined,
+  # extra permissions granted nothing.
+  emit '{"id":161,"method":"item/commandExecution/requestApproval","params":{"itemId":"c1","command":"ls -la | head -5","cwd":"/tmp"}}'
+  read -r a1 || exit 1
+  { has "$a1" '"id":161' && has "$a1" '"decision":"accept"'; } ||
+    { emit '{"method":"turn/failed","params":{"turn":{"id":"t-1","error":{"message":"read-only command not accepted"}}}}'; exit 0; }
+  emit '{"id":162,"method":"item/commandExecution/requestApproval","params":{"itemId":"c2","command":"rm -rf x"}}'
+  read -r a2 || exit 1
+  { has "$a2" '"id":162' && has "$a2" '"decision":"decline"'; } ||
+    { emit '{"method":"turn/failed","params":{"turn":{"id":"t-1","error":{"message":"write command not declined"}}}}'; exit 0; }
+  emit '{"id":163,"method":"item/fileChange/requestApproval","params":{"itemId":"f1"}}'
+  read -r a3 || exit 1
+  { has "$a3" '"id":163' && has "$a3" '"decision":"decline"'; } ||
+    { emit '{"method":"turn/failed","params":{"turn":{"id":"t-1","error":{"message":"file change not declined"}}}}'; exit 0; }
+  emit '{"id":164,"method":"item/permissions/requestApproval","params":{"itemId":"p1","permissions":{"network":{"enabled":true}}}}'
+  read -r a4 || exit 1
+  { has "$a4" '"id":164' && has "$a4" '"permissions":{}'; } ||
+    { emit '{"method":"turn/failed","params":{"turn":{"id":"t-1","error":{"message":"permissions not refused"}}}}'; exit 0; }
   emit '{"method":"turn/completed","params":{"turn":{"id":"t-1"}}}'
   ;;
 
