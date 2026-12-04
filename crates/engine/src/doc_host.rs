@@ -1478,6 +1478,27 @@ impl DocHost {
                 host.retry_queued_steer_recoveries();
             }
         });
+        self.spawn_lru_sweep();
+    }
+
+    /// Eviction otherwise runs only inside `open`, and skips docs touched in
+    /// the last [`EVICT_MIN_IDLE_MS`]: a burst of opens followed by quiet
+    /// left every doc of the burst resident until the next open (bug
+    /// daf1a2fd). Sweep on the idle window so the LRU caps hold without one.
+    fn spawn_lru_sweep(&self) {
+        let host = self.clone();
+        self.spawn_worker(async move {
+            let period = std::time::Duration::from_millis(EVICT_MIN_IDLE_MS as u64);
+            let mut sweep = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+            sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                sweep.tick().await;
+                let sweeper = host.clone();
+                if let Err(error) = tokio::task::spawn_blocking(move || sweeper.evict_over_budget()).await {
+                    tracing::warn!(%error, "doc LRU sweep failed");
+                }
+            }
+        });
     }
 
     /// The turn-end hook for held messages. Doc changes drive `drain_queue` for
@@ -1886,6 +1907,24 @@ impl DocHost {
         let raw = loro::LoroDoc::new();
         raw.import(&bytes).ok()?;
         SessionDoc::from_doc(raw).read_entries().ok()
+    }
+
+    /// Whether the chat's send queue holds anything, read like
+    /// [`Self::peek_entries`]: from the open handle when there is one, else
+    /// from the persisted snapshot, without caching a handle. A missing or
+    /// unreadable doc reads as empty, as a failed open did before.
+    pub fn peek_queue_nonempty(&self, chat_id: &str) -> bool {
+        if let Some(handle) = self.loaded(chat_id) {
+            return handle.doc().read_queue().is_ok_and(|queue| !queue.is_empty());
+        }
+        let Ok(Some((bytes, _cursor, _epoch))) = self.inner.store.load_snapshot_with_cursor(chat_id) else {
+            return false;
+        };
+        let raw = loro::LoroDoc::new();
+        if raw.import(&bytes).is_err() {
+            return false;
+        }
+        SessionDoc::from_doc(raw).read_queue().is_ok_and(|queue| !queue.is_empty())
     }
 
     /// Open (or return) the chat's doc handle: load the local snapshot (or init fresh),
@@ -10085,6 +10124,68 @@ mod publication_eviction_tests {
         );
         assert_eq!(store.pending_chat_updates("evicted").unwrap(), before);
         drop(reopened);
+        host.shutdown_workers().await;
+    }
+}
+
+/// Bug daf1a2fd: the engine held every transcript it had looked at.
+#[cfg(test)]
+mod resident_doc_tests {
+    use super::*;
+
+    fn host(dir: &std::path::Path) -> DocHost {
+        DocHost::new(
+            Arc::new(DocsStore::open(dir).unwrap()),
+            DocHostConfig { device_id: "writer".into(), default_harness: HarnessId::Codex, edge: None },
+        )
+    }
+
+    /// The wake evaluator asks whether a coordinator's queue holds anything for every
+    /// coordinator it looks at. Answering reads the snapshot and leaves no doc open.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn queue_peek_reads_the_snapshot_without_opening_the_doc() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = host(dir.path());
+        let queued = first.open("queued").unwrap();
+        let empty = first.open("empty").unwrap();
+        queued.doc.push_queued(&QueuedMessage::new("row", "hello", "writer")).unwrap();
+        assert!(first.peek_queue_nonempty("queued"), "an open handle answers directly");
+        assert!(!first.peek_queue_nonempty("empty"));
+        first.save_snapshot(&queued);
+        first.save_snapshot(&empty);
+        first.shutdown_workers().await;
+        drop((queued, empty, first));
+
+        let second = host(dir.path());
+        assert!(second.peek_queue_nonempty("queued"));
+        assert!(!second.peek_queue_nonempty("empty"));
+        assert!(!second.peek_queue_nonempty("missing"));
+        assert!(lock(&second.inner.handles).is_empty(), "a peek must not cache a doc");
+        second.shutdown_workers().await;
+    }
+
+    /// Docs opened in a burst and then left alone are evicted by the idle sweep, without
+    /// waiting for another open to run the LRU.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn idle_sweep_evicts_docs_left_over_from_a_burst() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = host(dir.path());
+        let burst = WARM_DOC_CAP + 4;
+        for i in 0..burst {
+            host.open(&format!("chat-{i}")).unwrap();
+        }
+        assert_eq!(lock(&host.inner.handles).len(), burst, "fresh docs are never evicted");
+        for handle in lock(&host.inner.handles).values() {
+            handle.last_access.store(now_ms() - 2 * EVICT_MIN_IDLE_MS, Ordering::Relaxed);
+        }
+        host.spawn_lru_sweep();
+        tokio::time::timeout(std::time::Duration::from_millis(10 * EVICT_MIN_IDLE_MS as u64), async {
+            while lock(&host.inner.handles).len() > WARM_DOC_CAP {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        })
+        .await
+        .expect("the sweep trims the warm set to the cap");
         host.shutdown_workers().await;
     }
 }

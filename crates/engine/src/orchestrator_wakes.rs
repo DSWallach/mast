@@ -3410,13 +3410,14 @@ impl OrchestratorWakes {
     // ── delivery ──────────────────────────────────────────────────────────
 
     fn ctx(&self, orch: &str) -> Ctx {
-        let queue_nonempty = self
-            .inner
-            .doc_host
-            .open(orch)
-            .ok()
-            .and_then(|h| h.doc().read_queue().ok())
-            .is_some_and(|q| !q.is_empty());
+        // Peek rather than open: opening cached a full session doc for every
+        // orchestrator a wake was evaluated for, which held over 100 MiB
+        // after a startup ingest burst (bug daf1a2fd). A queue that holds
+        // something still opens the doc, as before, so its drain runs.
+        let queue_nonempty = self.inner.doc_host.peek_queue_nonempty(orch);
+        if queue_nonempty {
+            let _ = self.inner.doc_host.open(orch);
+        }
         Ctx {
             busy: self.inner.sessions.turn_in_flight(orch),
             queue_nonempty,
