@@ -2379,17 +2379,20 @@ impl WorkspaceHost {
         Ok(self.mutate(|doc| doc.set_friction_status(space_id, fingerprint, status, item_id, promoted_at))?)
     }
 
-    pub fn dismiss_friction(&self, space_id: &str, fingerprint: &str, reason: &str) -> Result<mast_proto::FrictionReport, EngineError> {
-        Ok(self.mutate(|doc| -> Result<_, mast_doc::DocError> {
-            let report = doc.set_friction_status(space_id, fingerprint, mast_proto::FrictionStatus::Dismissed, None, None)?;
-            let hlc = doc.mint_hlc();
-            doc.write_ops(vec![mast_doc::registry::RowOp {
-                kind: mast_doc::registry::friction::KIND_FRICTION_REPORTS.into(),
-                id: report.id.clone(), op: mast_doc::registry::OpKind::Update,
-                set: Some(BTreeMap::from([("dismissalReason".into(), serde_json::json!(reason))])), hlc, clocks: None,
-            }])?;
-            Ok(report)
-        })?)
+    /// Dismiss report `id` of `space_id`: one row lookup and one single-op
+    /// batch under the registry lock (no scan of the Space's reports).
+    pub fn dismiss_friction(&self, space_id: &str, id: &str, reason: &str) -> Result<mast_proto::FrictionReport, EngineError> {
+        Ok(self.mutate(|doc| doc.dismiss_friction(space_id, id, reason))?)
+    }
+
+    /// Ids of a Space's live friction reports, without decoding them.
+    pub fn friction_report_ids(&self, space_id: &str) -> Vec<String> {
+        self.read(|doc| doc.friction_report_ids(space_id))
+    }
+
+    /// Whether a chat of `space_id` has `parent` as its parent (no chat decode).
+    pub fn has_child_chat_in_space(&self, parent: &str, space_id: &str) -> bool {
+        self.read(|doc| doc.has_child_chat_in_space(parent, space_id))
     }
 
     pub fn record_friction(&self, report: mast_proto::FrictionReport) -> Result<mast_proto::FrictionReport, EngineError> {

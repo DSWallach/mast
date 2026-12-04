@@ -1560,6 +1560,18 @@ impl RegistryDoc {
             .map(Chat::from))
     }
 
+    /// Whether any chat of `space_id` names `parent` as its parent, read
+    /// from the row fields without decoding a chat.
+    pub fn has_child_chat_in_space(&self, parent: &str, space_id: &str) -> bool {
+        let mut found = false;
+        self.visit_rows(KIND_CHATS, |row| {
+            found = found
+                || (row.fields.get("parentChatId").and_then(Value::as_str) == Some(parent)
+                    && row.fields.get("spaceId").and_then(Value::as_str) == Some(space_id));
+        });
+        found
+    }
+
     pub fn read_chats(&self) -> Result<Vec<Chat>, DocError> {
         let mut chats: Vec<Chat> = self
             .read_kind::<crate::workspace::RawChat>(KIND_CHATS)
