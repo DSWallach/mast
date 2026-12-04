@@ -1957,6 +1957,38 @@ fn reconciler_watches_exactly_the_visible_live_spaces(cx: &mut gpui::TestAppCont
     });
 }
 
+/// Designating the selected chat as the Mast Manager watches every Space (its
+/// Item pane lists them all); clearing it goes back to the chat's own Space.
+#[gpui::test]
+fn the_mast_manager_designation_reconciles_the_outline_watches(cx: &mut gpui::TestAppContext) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _guard = runtime.enter();
+    let (out, _requests) = tokio::sync::mpsc::channel::<String>(64);
+    let (_replies, inbound) = tokio::sync::mpsc::channel::<String>(64);
+    let state = cx.new(|_| AppState::new());
+    state.update(cx, |state, cx| {
+        state.set_test_engine(EngineHandle::from_test_client(RpcClient::new(out, inbound)));
+        state.apply_spaces(vec![space("s1", "dev", "/a", 1), space("s2", "dev", "/b", 2)]);
+        let mut manager = chat("c1", 1, None);
+        manager.space_id = Some("s1".into());
+        state.chats = vec![manager];
+        state.selected_chat = Some("c1".into());
+        state.reconcile_work_outline_watches(cx);
+        assert_eq!(state.work_outline_tasks.keys().collect::<Vec<_>>(), ["s1"]);
+
+        state.set_mast_manager("c1", cx);
+        let mut keys: Vec<_> = state.work_outline_tasks.keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["s1", "s2"]);
+
+        state.clear_mast_manager(cx);
+        assert_eq!(state.work_outline_tasks.keys().collect::<Vec<_>>(), ["s1"]);
+    });
+}
+
 /// `WatchArtifacts` follows the Work Outline watch set; frames land in
 /// the artifact store; `unknown method` marks the Space unsupported and
 /// is terminal; hiding the Outline drops tasks and snapshots.
