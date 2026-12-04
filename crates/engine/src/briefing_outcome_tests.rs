@@ -304,9 +304,9 @@ fn omitted_runs_count_and_are_not_reported_missing() {
         latest: None,
         day: day(),
         tz: NY,
-        now: et("07:01"),
+        now: et("06:58"),
         ready_by: None,
-        device_last_seen: Some(et("07:01")),
+        device_last_seen: Some(et("06:58")),
     };
     let s = evaluate(&input).unwrap().unwrap();
     assert_eq!(s.runs_today, 84);
