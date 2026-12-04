@@ -517,3 +517,21 @@ fn the_rule_proposal_marker_and_title_are_reserved_in_every_spelling() {
     assert!(!is_reserved_request_text("Please review the proposed approval rule"));
     assert!(!is_reserved_request_text("Approve plan"));
 }
+
+#[test]
+fn every_link_shape_in_the_refusal_hint_parses() {
+    let hint = REQUEST_LINK_SHAPES;
+    // Each target example in the hint is a valid target, and the full example
+    // is a valid link.
+    let targets = hint.split("targets: ").nth(1).unwrap().split("; example: ").next().unwrap();
+    let parsed: Vec<RequestLinkTarget> = serde_json::from_str(&format!("[{targets}]")).unwrap();
+    assert_eq!(parsed.len(), 6);
+    let example = hint.split("; example: ").nth(1).unwrap();
+    let link: RequestLink = serde_json::from_str(example).unwrap();
+    assert!(matches!(link.target, RequestLinkTarget::Artifact { .. }));
+    // The shapes callers guessed are not accepted, so the hint must not show them.
+    for wrong in [r#"{"kind":"artifact","artifactId":"a"}"#, r#"{"type":"artifact","artifactId":"a"}"#] {
+        assert!(serde_json::from_str::<RequestLinkTarget>(wrong).is_err(), "{wrong}");
+        assert!(!hint.contains("artifactId"));
+    }
+}
