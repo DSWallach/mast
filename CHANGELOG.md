@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.31]
+
+- Releases: `scripts/run_release_tests.sh` is faster and easier to read.
+  - It now selects crates only from the branch diff (`BASE...HEAD`) plus tracked uncommitted edits. Untracked leftovers in a shared desktop slot checkout no longer widen the run. A scripts- or docs-only branch selects no crate suites.
+  - The report-only UI driver scenarios no longer run by default. Pass `--ui-driver-scenarios` to run them.
+  - Every step prints a UTC timestamp. Compiling and running tests are timed separately (`nextest --no-run`, then run; the same for `mast-ui`), and a per-step timing summary prints at the end.
+  - A scripts-only branch's gate run took 17m 19s, down from 47m 34s.
+
 ## [0.3.30]
 
 - Transcript: drag-selecting text while a reply streams works again. Previously the transcript could scroll before the first mouse move, so the drag did nothing or selected the wrong text. The drag now stays anchored to the text you pressed beside. Following the reply pauses only while the button is down and resumes on release or when the window loses focus. Dragging up past the top edge into history stops following, so the selection stays in view.
