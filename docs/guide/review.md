@@ -15,6 +15,23 @@ Use the **Tour / Free diff** segmented control to switch views. In **Tour**, fol
 
 Keys can be rebound and do not apply while typing. If the head changes, heed the stale warning and refresh the review. The review engine supports fixed commit ranges for worker branches, including unpushed branches, but there is not yet a button to start a branch review. Matching reviewed hunks can carry over to a PR review.
 
+## How an agent publishes its review
+
+A review agent publishes its walkthrough with the `review_publish` tool: a
+summary, ordered steps over the diff's hunks, highlights, questions and
+suggested comments. The tool's description and every argument error include a
+complete example call, so an agent sees every field after its first mistake;
+`summary` is one string, not a list. The full field list is in
+[MCP tools](../mcp.md#publishing-a-review-review_publish).
+
+A highlight or suggested comment that points outside the diff no longer makes
+Mast refuse the whole review. If it is within 3 lines of a hunk in the same file
+and side, Mast moves it onto that hunk. Otherwise Mast leaves it out. Either
+way, the agent gets a warning naming the anchor and the valid hunks, so it can
+republish a fix. A tour step stays even when all of its highlights were left
+out. Mast still refuses a review whose steps point outside the diff or that is
+missing required fields.
+
 ## Changes and code references
 
 Use **Map** in the Changes sidebar to see files grouped by folder and sized by added and deleted lines. Select a tile to jump to its diff; hover for its path, counts, viewed state, and any walkthrough risk note. Viewed files fade, and an outline marks a file with a risk note. The header shows review progress in files and lines. **List** shows folder totals and addition/deletion bars. Mast remembers your choice; List is the default. For very small diffs the map uses a row, and for large diffs it groups small files within folders.

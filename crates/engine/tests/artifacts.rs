@@ -301,9 +301,12 @@ async fn review_publish_and_get_validate_identity_and_scope() {
     .await
     .unwrap_err();
     assert!(error.contains("does not match prUrl"), "{error}");
+    // An anchor outside the diff no longer refuses the review (C10): it is
+    // dropped, or moved onto a nearby hunk, and the reply warns about it.
+    assert!(reply.get("warnings").is_none(), "{reply}");
     let mut bad_anchor = review.clone();
     bad_anchor["highlights"][0]["anchor"]["file"] = json!("missing.txt");
-    let error = tool(
+    let published = tool(
         &rig,
         &rig.token,
         "review_publish",
@@ -312,16 +315,37 @@ async fn review_publish_and_get_validate_identity_and_scope() {
         }),
     )
     .await
-    .unwrap_err();
+    .unwrap();
+    let warning = published["warnings"][0].as_str().unwrap();
     assert!(
-        error.contains("Valid hunks per file") && error.contains("README.md"),
-        "{error}"
+        warning.starts_with("review.highlights[0]: dropped anchor missing.txt:1-1 (right)")
+            && warning.contains("Valid hunks per file")
+            && warning.contains("README.md"),
+        "{published}"
     );
+    let read = tool(&rig, &rig.token, "review_get", json!({"prUrl": url})).await.unwrap();
+    assert_eq!(read["review"]["highlights"], json!([]));
+    assert_eq!(read["review"]["suggestedComments"][0]["id"], "suggestion-1");
+    let mut near_suggestion = review.clone();
+    near_suggestion["suggestedComments"][0]["anchor"]["startLine"] = json!(3);
+    near_suggestion["suggestedComments"][0]["anchor"]["endLine"] = json!(3);
+    let published = tool(&rig, &rig.token, "review_publish", json!({"prUrl":url, "headSha":head, "review":near_suggestion})).await.unwrap();
+    let warning = published["warnings"][0].as_str().unwrap();
+    assert!(warning.starts_with("review.suggestedComments[0]: re-anchored README.md:3-3 (right) to 1-1"), "{published}");
+    let read = tool(&rig, &rig.token, "review_get", json!({"prUrl": url})).await.unwrap();
+    assert_eq!(read["review"]["suggestedComments"][0]["anchor"]["startLine"], 1);
     let mut bad_suggestion = review.clone();
     bad_suggestion["suggestedComments"][0]["anchor"]["startLine"] = json!(999);
     bad_suggestion["suggestedComments"][0]["anchor"]["endLine"] = json!(999);
-    let error = tool(&rig, &rig.token, "review_publish", json!({"prUrl":url, "headSha":head, "review":bad_suggestion})).await.unwrap_err();
-    assert!(error.contains("Valid hunks per file") && error.contains("README.md"), "{error}");
+    let published = tool(&rig, &rig.token, "review_publish", json!({"prUrl":url, "headSha":head, "review":bad_suggestion})).await.unwrap();
+    let warning = published["warnings"][0].as_str().unwrap();
+    assert!(warning.contains("dropped anchor README.md:999-999 (right)") && warning.contains("Valid right hunks in README.md: 1-1"), "{published}");
+    // A step's hunk outside the diff is structural and still refuses it.
+    let mut bad_step = review.clone();
+    bad_step["steps"] = json!([{"id": "s1", "title": "Readme", "file": "README.md", "hunks": [{"newStart": 40, "newEnd": 41}],
+        "what": "Changes it", "why": "Docs", "risk": "low", "riskNote": "None", "tags": []}]);
+    let error = tool(&rig, &rig.token, "review_publish", json!({"prUrl":url, "headSha":head, "review":bad_step})).await.unwrap_err();
+    assert!(error.contains("Invalid step hunk README.md:40-41") && error.contains("Usage of review_publish"), "{error}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -390,17 +414,18 @@ async fn branch_review_publish_validates_range_anchors() {
     );
     let mut invalid = review.clone();
     invalid["highlights"][0]["anchor"]["file"] = json!("missing");
-    let error = tool(
+    let published = tool(
         &rig,
         &rig.token,
         "review_publish",
         json!({"target": target, "review": invalid}),
     )
     .await
-    .unwrap_err();
+    .unwrap();
+    let warning = published["warnings"][0].as_str().unwrap();
     assert!(
-        error.contains("Valid hunks per file") && error.contains("README.md"),
-        "{error}"
+        warning.contains("Valid hunks per file") && warning.contains("README.md"),
+        "{published}"
     );
     git(
         &rig.worktree,

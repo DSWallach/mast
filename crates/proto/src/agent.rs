@@ -1927,6 +1927,11 @@ pub mod agent_tools {
         "derived from the call and turn when omitted; pass your own to retry in a later turn",
     );
 
+    /// A complete `review_publish` call: a branch target and a review with
+    /// every step, highlight and suggested-comment field. It is the example in
+    /// the tool's description and in every argument error (C29).
+    pub const REVIEW_PUBLISH_EXAMPLE: &str = r#"{"target": {"kind": "branch", "checkoutPath": "/abs/path/to/worktree", "baseSha": "<full base sha>", "headSha": "<full head sha>"}, "review": {"schema": "mast.review/v1", "summary": "Adds range checks to the parser\nTests cover reversed and empty ranges\nOne risk: empty input", "steps": [{"id": "s1", "title": "Validate ranges", "file": "src/lib.rs", "hunks": [{"newStart": 10, "newEnd": 24}], "what": "Rejects reversed ranges", "why": "Reversed ranges panicked", "risk": "low", "riskNote": "Covered by new tests", "tags": ["validation"]}], "highlights": [{"kind": "risk", "severity": "med", "text": "Empty input still overflows", "anchor": {"file": "src/lib.rs", "side": "right", "startLine": 12, "endLine": 14}}], "questions": ["Is the 4096 limit intended?"], "suggestedComments": [{"anchor": {"file": "src/lib.rs", "side": "right", "startLine": 13, "endLine": 13}, "body": "Use checked_add here", "severity": "low"}]}}"#;
+
     /// Usage of every engine-side agent tool and `create_chat`.
     pub const USAGE: &[ToolUsage] = &[
         ToolUsage {
@@ -2366,12 +2371,20 @@ pub mod agent_tools {
         ToolUsage {
             tool: tools::REVIEW_PUBLISH,
             required: &[
-                p("prUrl", "pull request URL"),
-                p("headSha", "reviewed head commit"),
-                p("review", "mast.review/v1 review object"),
+                p(
+                    "review",
+                    "{schema: \"mast.review/v1\", summary: ONE string (3-8 lines joined by \\n, not an array), steps: [{id, title, file, hunks: [{newStart, newEnd}], what, why, risk: none|low|med|high, riskNote, tags: []}], highlights: [{kind, severity, text, anchor: {file, side: left|right, startLine, endLine}}], questions: [], suggestedComments: [{anchor, body, severity}]}",
+                ),
+                p(
+                    "target or prUrl",
+                    "target {kind: \"branch\", checkoutPath or repo, baseSha or baseRef, headSha} or {kind: \"pr\", repo, number, baseSha, headSha}; or prUrl with headSha and review.pr {repo, number, baseSha, headSha}",
+                ),
             ],
-            optional: &[],
-            example: r#"{"prUrl": "https://github.com/owner/repo/pull/1", "headSha": "<head sha>", "review": {}}"#,
+            optional: &[p(
+                "headSha",
+                "full reviewed head SHA; required with prUrl",
+            )],
+            example: REVIEW_PUBLISH_EXAMPLE,
         },
         ToolUsage {
             tool: tools::REVIEW_GET,

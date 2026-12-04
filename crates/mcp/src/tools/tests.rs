@@ -713,6 +713,70 @@ fn review_schema_matches_serde_types() {
     }
 }
 
+#[test]
+fn review_publish_names_step_fields_in_both_profiles() {
+    use tool_catalog::ToolCatalogProfile;
+    // The compact profile names the step fields in its description; its
+    // schema stays small to fit the per-tool budget.
+    let mut compact = artifact_catalog()
+        .into_iter()
+        .find(|def| def.name == agent_tool_names::REVIEW_PUBLISH)
+        .unwrap();
+    ToolCatalogProfile::Compact.shape(&mut compact);
+    assert_eq!(compact.input_schema["properties"]["review"]["properties"]["summary"]["type"], "string");
+    for field in ["summary", "id", "title", "file", "hunks", "newStart", "newEnd", "what", "why", "risk", "riskNote", "tags", "warnings"] {
+        assert!(compact.description.contains(field), "compact lacks {field}: {}", compact.description);
+    }
+    {
+        let profile = ToolCatalogProfile::Full;
+        let mut def = artifact_catalog()
+            .into_iter()
+            .find(|def| def.name == agent_tool_names::REVIEW_PUBLISH)
+            .unwrap();
+        profile.shape(&mut def);
+        let review = &def.input_schema["properties"]["review"];
+        assert_eq!(review["properties"]["summary"]["type"], "string", "{profile:?}");
+        let step = &review["properties"]["steps"]["items"];
+        assert_eq!(step["type"], "object", "{profile:?}");
+        for field in ["id", "title", "file", "hunks", "what", "why", "risk", "riskNote", "tags"] {
+            assert!(step["properties"].get(field).is_some(), "{profile:?} step lacks {field}");
+            assert!(step["required"].as_array().unwrap().contains(&json!(field)), "{profile:?} {field}");
+        }
+        assert_eq!(
+            step["properties"]["hunks"]["items"]["required"],
+            json!(["newStart", "newEnd"]),
+            "{profile:?}"
+        );
+        let highlight = &review["properties"]["highlights"]["items"];
+        assert_eq!(highlight["required"], json!(["kind", "severity", "text", "anchor"]), "{profile:?}");
+        assert_eq!(
+            highlight["properties"]["anchor"]["required"],
+            json!(["file", "side", "startLine", "endLine"]),
+            "{profile:?}"
+        );
+        let comment = &review["properties"]["suggestedComments"]["items"];
+        assert_eq!(comment["required"], json!(["anchor", "body", "severity"]), "{profile:?}");
+        assert!(def.description.contains("warnings"), "{profile:?}: {}", def.description);
+    }
+    // The full description ends with the complete example, which decodes.
+    let full = artifact_catalog()
+        .into_iter()
+        .find(|def| def.name == agent_tool_names::REVIEW_PUBLISH)
+        .unwrap();
+    let example: Value =
+        serde_json::from_str(full.description.split_once("Example: ").unwrap().1).unwrap();
+    assert_eq!(
+        example,
+        serde_json::from_str::<Value>(mast_proto::agent_tools::REVIEW_PUBLISH_EXAMPLE).unwrap()
+    );
+    serde_json::from_value::<mast_proto::ReviewSidecar>({
+        let mut review = example["review"].clone();
+        review["pr"] = json!({"repo": "a/b", "number": 0, "baseSha": "b", "headSha": "a"});
+        review
+    })
+    .expect("the example review decodes");
+}
+
 #[tokio::test]
 async fn review_publish_forwards_review_to_engine() {
     let def = artifact_catalog()
