@@ -61,6 +61,17 @@ pub const COMPLETION_RESOLUTION_NOTE: &str = "Resolved by completing the work it
 /// (see [`is_reserved_request_text`] for the matching title).
 pub const APPROVAL_RULE_PROPOSAL_DEDUPE_PREFIX: &str = "approval-rule:";
 
+/// The text every due-waiting-item notice starts with (the host engine raises
+/// one when an item's `waitingUntil` passes). The Needs you lists label such a
+/// notice "Due".
+pub const WAITING_DUE_TEXT_PREFIX: &str = "Waiting period ended: ";
+
+/// Whether `request` is a due-waiting-item notice: a system `notice` whose text
+/// starts with [`WAITING_DUE_TEXT_PREFIX`].
+pub fn is_waiting_due_notice(kind: UserActionKind, system: bool, text: &str) -> bool {
+    system && kind == UserActionKind::Notice && text.starts_with(WAITING_DUE_TEXT_PREFIX)
+}
+
 /// The title every rule proposal starts with.
 pub const APPROVAL_RULE_PROPOSAL_TEXT_PREFIX: &str = "Review proposed approval rule: ";
 

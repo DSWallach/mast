@@ -1451,7 +1451,7 @@ impl OrchestratorWakes {
                     kind: Some(UserActionKind::Notice), priority: Some(UserActionPriority::Fyi),
                     work_item_id: item.id.clone(),
                     origin: UserActionRequestOrigin { kind: UserActionOriginKind::System, ..Default::default() },
-                    text: format!("Waiting period ended: {}", reason.chars().take(150).collect::<String>()),
+                    text: format!("{}{}", mast_proto::work_outline_user_actions::WAITING_DUE_TEXT_PREFIX, reason.chars().take(150).collect::<String>()),
                     info: None, dedupe_key: Some(operation_id.clone()), operation_id,
                 });
                 let _ = workspace.work_outline_mutate(&mutation, &actor, &[]);

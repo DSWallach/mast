@@ -517,3 +517,12 @@ fn the_rule_proposal_marker_and_title_are_reserved_in_every_spelling() {
     assert!(!is_reserved_request_text("Please review the proposed approval rule"));
     assert!(!is_reserved_request_text("Approve plan"));
 }
+
+#[test]
+fn waiting_due_notice_needs_system_notice_and_prefix() {
+    let text = format!("{WAITING_DUE_TEXT_PREFIX}Observation");
+    assert!(is_waiting_due_notice(UserActionKind::Notice, true, &text));
+    assert!(!is_waiting_due_notice(UserActionKind::Notice, false, &text), "an agent cannot imitate it");
+    assert!(!is_waiting_due_notice(UserActionKind::Ask, true, &text));
+    assert!(!is_waiting_due_notice(UserActionKind::Notice, true, "Observation"));
+}
