@@ -65,6 +65,7 @@ pub mod git_gate;
 mod http_error;
 pub mod instance_lock;
 mod approval_proposals;
+mod failover_tier;
 mod handoff_role_file;
 mod handoff_roles;
 pub mod instruction_delivery;

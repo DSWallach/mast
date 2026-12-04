@@ -156,16 +156,20 @@ fn tokens(s: &str) -> impl Iterator<Item = String> + '_ {
         .map(|t| t.to_ascii_lowercase())
 }
 
+/// The model's factor from [`MODEL_FACTORS`], or `None` for a model the table
+/// does not name.
+pub(crate) fn known_model_factor(provider: Provider, model: &str) -> Option<f32> {
+    tokens(model).find_map(|token| {
+        MODEL_FACTORS
+            .iter()
+            .find(|(p, name, _)| *p == provider && *name == token)
+            .map(|(_, _, factor)| *factor)
+    })
+}
+
 pub(crate) fn model_factor(provider: Provider, model: Option<&str>) -> f32 {
     model
-        .and_then(|model| {
-            tokens(model).find_map(|token| {
-                MODEL_FACTORS
-                    .iter()
-                    .find(|(p, name, _)| *p == provider && *name == token)
-                    .map(|(_, _, factor)| *factor)
-            })
-        })
+        .and_then(|model| known_model_factor(provider, model))
         .unwrap_or_else(|| {
             DEFAULT_MODEL_FACTOR
                 .iter()

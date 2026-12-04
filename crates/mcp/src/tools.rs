@@ -1653,6 +1653,7 @@ impl Tools {
         };
         let requested_harness = harness;
         let requested_model = args.model.as_deref().map(str::trim).filter(|m| !m.is_empty()).map(str::to_owned);
+        let requested_reasoning = args.reasoning.as_deref().is_some_and(|r| !r.trim().is_empty()).then_some(reasoning).flatten();
         // The engine may have resolved a different harness or model than the
         // local defaults above (a Manager's worker default): report and keep
         // what the chat actually runs on.
@@ -1728,7 +1729,7 @@ impl Tools {
             "parentChatId": parent_chat_id,
             "replayed": replayed,
         });
-        add_failover_report(&mut result, requested_harness, requested_model, launched.as_ref());
+        add_failover_report(&mut result, requested_harness, requested_model, requested_reasoning, launched.as_ref());
         if let Some(item) = &work_item_id {
             result["workItemId"] = json!(item);
             result["executionRoot"] = json!(cwd);
@@ -2888,9 +2889,10 @@ fn add_failover_report(
     result: &mut Value,
     requested_harness: HarnessId,
     requested_model: Option<String>,
+    requested_reasoning: Option<ReasoningLevel>,
     launched: Option<&Value>,
 ) {
-    result["requested"] = json!({ "harness": requested_harness, "model": requested_model });
+    result["requested"] = json!({ "harness": requested_harness, "model": requested_model, "reasoning": requested_reasoning });
     let failover = launched.and_then(|r| r.get("failover")).filter(|f| f.is_object());
     result["failedOver"] = json!(failover.is_some());
     if let Some(failover) = failover {
