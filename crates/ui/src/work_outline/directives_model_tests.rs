@@ -512,7 +512,10 @@ fn v2_unapproved(id: &str) -> DirectiveView {
 
 #[test]
 fn ledger_v2_rows_are_pending_with_accept_and_undo_and_their_own_slugs() {
-    let views = vec![approved("a"), v2_undoable("u"), v2_unapproved("n"), provisional("p", 0), proposed("q", 0)];
+    let mut views = vec![approved("a"), v2_undoable("u"), v2_unapproved("n"), provisional("p", 0), proposed("q", 0)];
+    for view in &mut views {
+        view.scope = mast_proto::directives::DirectiveScope::space_root();
+    }
     let parts = partition(&views);
     assert_eq!(ids(&parts.in_force), ["a"]);
     assert_eq!(ids(&parts.provisional), ["u", "p"]);
@@ -536,7 +539,8 @@ fn ledger_v2_rows_are_pending_with_accept_and_undo_and_their_own_slugs() {
     assert_eq!(state_slug(&views[0]), "active");
 
     // An accepted v2 row (approval written, no longer undoable) is just in force.
-    let accepted = view("x", "D-x", json!({"source": USER_MESSAGE(), "ledgerVersion": 2, "approved": true, "weight": "approved"}));
+    let mut accepted = view("x", "D-x", json!({"source": USER_MESSAGE(), "ledgerVersion": 2, "approved": true, "weight": "approved"}));
+    accepted.scope = mast_proto::directives::DirectiveScope::space_root();
     assert_eq!(state_slug(&accepted), "active");
     assert!(pending_ids(std::slice::from_ref(&accepted), None).is_empty());
     // v2 rows never auto-confirm.
