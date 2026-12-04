@@ -2184,3 +2184,64 @@ fn a_filter_compact_does_not_offer_falls_back_to_all(cx: &mut gpui::TestAppConte
     assert!(vcx.debug_bounds("required-actions-filter-empty").is_none());
     assert!(vcx.debug_bounds("needs-you-filter-reviews").is_none(), "Compact offers no Reviews chip");
 }
+
+#[gpui::test]
+fn the_origin_card_shows_the_origin_chats_last_turns(cx: &mut gpui::TestAppContext) {
+    use crate::ui_style::UiStyle;
+    use crate::work_outline::store::fixture_ids::CHAT_UI;
+    use mast_doc::{MessagePart, MessageRole, SessionMessageEntry};
+    let dir = tempfile::tempdir().unwrap();
+    let (overview, _calls, vcx) = m4_overview(cx, dir.path(), m4::snapshot("s1"), reply_ok);
+    vcx.update(|_, cx| cx.set_global(Theme::default().with_ui_style(UiStyle::GUIDED)));
+    vcx.simulate_resize(gpui::size(px(1800.0), px(1000.0)));
+    overview.update(vcx, |o, _| o.details_width.width = 1100.0);
+    let list = open_global(&overview, vcx);
+    list.update(vcx, |list, cx| list.select_request(m4::R_UI.into(), cx));
+    draw(vcx);
+    assert!(vcx.debug_bounds("needs-you-origin").is_some(), "Guided at 1100 px has the origin column");
+    let state = overview.read_with(vcx, |o, _| o.state.clone());
+    assert_eq!(
+        list.read_with(vcx, |list, _| list.origin_tail.held_chat().map(str::to_owned)),
+        Some(CHAT_UI.to_owned()),
+        "the selected request's origin chat is watched"
+    );
+    let entry = |id: &str, role, text: &str| SessionMessageEntry {
+        id: id.into(),
+        role,
+        parts: vec![MessagePart::Text { id: format!("{id}-t"), text: text.into() }],
+        created_at: 0,
+        device_id: "d".into(),
+        status: None,
+        continuation_of: None,
+    };
+    state.update(vcx, |state, _| {
+        state.set_subagent_snapshot(
+            CHAT_UI.into(),
+            vec![
+                entry("1", MessageRole::User, "Pick a palette for the dashboard."),
+                entry("2", MessageRole::Assistant, "Two options drafted."),
+                entry("3", MessageRole::User, "Show both side by side."),
+                entry("4", MessageRole::Assistant, "Waiting on your choice of palette."),
+            ],
+        )
+    });
+    draw(vcx);
+    let tail = vcx.debug_bounds("needs-you-origin-tail").expect("the tail renders");
+    for ix in 0..3 {
+        let turn = vcx
+            .debug_bounds(&format!("needs-you-origin-turn-{ix}"))
+            .unwrap_or_else(|| panic!("turn {ix} renders"));
+        assert!(tail.contains(&turn.origin), "turn {ix} sits in the tail");
+    }
+    assert!(vcx.debug_bounds("needs-you-origin-turn-3").is_none(), "only the last three turns show");
+
+    // The watch is the list's own: it does not follow the selected chat,
+    // and it is released when the origin column goes away.
+    select_chat(&overview, vcx, "some-other-chat");
+    draw(vcx);
+    assert!(vcx.debug_bounds("needs-you-origin-turn-2").is_some());
+    overview.update(vcx, |o, _| o.details_width.width = 500.0);
+    draw(vcx);
+    assert!(vcx.debug_bounds("needs-you-origin").is_none());
+    assert!(list.read_with(vcx, |list, _| list.origin_tail.held_chat().is_none()));
+}

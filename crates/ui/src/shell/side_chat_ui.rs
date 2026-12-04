@@ -66,7 +66,12 @@ impl gpui::EventEmitter<SideChatPaneEvent> for SideChatPane {}
 impl SideChatPane {
     fn new(state: Entity<AppState>, chat_id: String, peer: bool, cx: &mut Context<Self>) -> Self {
         let transcript = cx.new(|cx| Transcript::for_doc(state.clone(), chat_id.clone(), true, cx));
-        state.update(cx, |s, cx| s.watch_subagent_doc(chat_id.clone(), cx));
+        // Count as a holder, so the Needs-you origin card or another pane
+        // watching the same chat keeps its feed when this one closes.
+        state.update(cx, |s, cx| {
+            s.acquire_subagent_doc(&chat_id);
+            s.watch_subagent_doc(chat_id.clone(), cx)
+        });
         let input = cx.new(|cx| {
             ComposerInput::new(
                 if peer {

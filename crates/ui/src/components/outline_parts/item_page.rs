@@ -420,18 +420,44 @@ pub fn needs_kind_label(text: String, theme: &Theme) -> Div {
         .child(SharedString::from(crate::popover::tracked_upper(&text)))
 }
 
-/// The origin chat's last words, set apart as a quote in the origin column.
-pub fn origin_tail(text: String, theme: &Theme) -> Div {
+/// The origin chat's last turns, set apart as a quote in the origin column:
+/// each turn's speaker over its text, clamped to a few lines.
+pub fn origin_tail(turns: Vec<(&'static str, String)>, theme: &Theme) -> Div {
     let scale = super::layout_spacing(theme);
+    let adjust = super::layout_type_adjustment(theme);
+    let lines = if theme.ui_style.behavior.secondary_surfaces {
+        4
+    } else {
+        3
+    };
     div()
         .debug_selector(|| "needs-you-origin-tail".into())
         .mt(px(4.0 * scale))
         .p(px(8.0 * scale))
+        .flex()
+        .flex_col()
+        .gap(px(6.0 * scale))
         .rounded(px(theme.ui_style.tokens.control_radius.unwrap_or(6.0)))
         .bg(theme.element_hover)
-        .text_size(crate::typography::ui_rems(
-            12.0 + super::layout_type_adjustment(theme),
-        ))
-        .text_color(theme.text)
-        .child(SharedString::from(text))
+        .children(turns.into_iter().enumerate().map(|(ix, (speaker, text))| {
+            div()
+                .debug_selector(move || format!("needs-you-origin-turn-{ix}"))
+                .flex()
+                .flex_col()
+                .gap(px(1.0))
+                .child(
+                    div()
+                        .text_size(crate::typography::ui_rems(10.5 + adjust))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.text_faint)
+                        .child(speaker),
+                )
+                .child(
+                    div()
+                        .text_size(crate::typography::ui_rems(12.0 + adjust))
+                        .text_color(theme.text)
+                        .line_clamp(lines)
+                        .child(SharedString::from(text)),
+                )
+        }))
 }
